@@ -1,10 +1,39 @@
 # Kagami Docker Compose
 
-Tools for generating Docker Compose configuration for Iroha.
+## Prepare a localnet
+
+From the repository root on Linux, use a local image that contains both
+`kagami` and `iroha3d`. The Docker daemon must be able to bind-mount your
+chosen directory with the same numeric file owners. The helper never pulls
+or builds an image. To use the published development image, pull it first.
+
+```bash
+docker pull hyperledger/iroha:dev &&
+  bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose" hyperledger/iroha:dev &&
+  cd "$HOME/iroha-compose" &&
+  docker compose up --no-build --pull never --wait --wait-timeout 180
+```
+
+`--prepare` creates a private mode-`0700` directory and refuses existing
+paths. It runs the image's Kagami twice,
+first for `localnet generate`, then for `docker`. It validates the project
+with Compose v2 and leaves the validators stopped. Compose automatically reads
+`compose.yml` and `compose.override.yml` from the project directory. The override
+runs each daemon as the user who generated the bundle and gives it a writable
+`/config/runtime` tmpfs. Keep both files and the private `localnet/` directory
+together. Use `docker compose down` to stop, then repeat the `up` command to
+resume the same network. If preparation fails, the new directory may contain
+private keys.
+
+For a disposable check of the current checkout, follow the
+[daemon Compose check](../../irohad/README.md#docker). It builds the pinned
+local image and runs the helper without `--prepare`. That mode checks all
+three seeded samples, starts a fresh four-validator network, waits for health
+and removes its temporary project on exit.
 
 ## Usage
 
-```bash
+```text
 kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-file <FILE>
 ```
 
@@ -15,7 +44,7 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
 
 - `-s, --seed <SEED>`: Enables deterministic development mode.
   - This mode generates validator identities from the public seed and requires the three
-    `IROHA_GENESIS_*_FILE` source paths when Compose is evaluated.
+    `IROHA_GENESIS_*_FILE` sources plus one `IROHA_PEER<N>_CONFIG_FILE` per peer when Compose is evaluated.
   - Omit this option for the normal prepared-bundle workflow. There is no implicit random
     identity generation.
 
@@ -56,7 +85,7 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
     secret. Before publication it reparses the projection without ambient
     overrides or inheritance and proves that the Sumeragi fingerprint,
     deterministic execution policy, and Nexus/AMX consensus context are
-    unchanged. The launcher passes the projection's BLAKE3 digest to `irohad`,
+    unchanged. The launcher passes the projection's BLAKE3 digest to `iroha3d`,
     which reads, hashes, and parses the same bytes at startup.
   - Projection of a flat peer config (Sora network bundles) rewrites durable
     paths to `/storage` and public auxiliary paths to `/config/runtime`. Private
@@ -88,18 +117,27 @@ nor migrates an existing live validator state tree into those volumes.
 Fresh-state admission checks every effective path that the projection
 replaces; relative paths, including omitted defaults, are resolved against the
 prepared bundle directory instead of Kagami's ambient working directory. The
-generator cannot silently produce a roster different from the one signed into
-genesis:
+generator checks that the roster matches signed genesis.
+
+To generate the manifest manually, use the local candidate from the
+[daemon Compose check](../../irohad/README.md#docker) and Kagami from the
+same revision. Run the commands from the repository root.
 
 ```bash
+image="iroha-compose-candidate:$(git rev-parse --verify 'HEAD^{commit}')"
 kagami localnet generate --peers 4 --out-dir ./localnet
 kagami docker \
     --peers 4 \
     --config-dir ./localnet \
-    --image hyperledger/iroha:dev \
-    --out-file ./my-configs/docker-compose.yml
-docker compose -f ./my-configs/docker-compose.yml up
+    --image "$image" \
+    --out-file ./compose.yml
 ```
+
+The manual command writes `compose.yml` and the projected configs without
+generating the override. Before starting the project, ensure that
+the daemon UID (1001 by default in the root Dockerfile) matches the bundle
+owner and can write `/config/runtime`. The helper in
+[Prepare a localnet](#prepare-a-localnet) sets both through an override.
 
 `kagami localnet generate` emits and cross-checks the complete prepared bundle. An
 equivalent manually prepared bundle may use
@@ -141,11 +179,17 @@ form:
   Do not run the containers and the bundle's `start.sh` against one bundle at
   the same time.
 - The launcher runs `iroha3d` from `/var/lib/iroha` with `umask 077` and passes
-  `--sumeragi-assert-fresh-key` exactly while
-  `/var/lib/iroha/state/kura-sumeragi-records` does not exist, the same rule
-  as the generated `start.sh`. Deriving that assertion from a missing
-  directory is for disposable developer networks only, so Kagami refuses a
-  `data_dir` bundle whose chain is a public chain identity.
+  `--sumeragi-assert-fresh-key` only by consuming the empty one-shot token
+  `/var/lib/iroha/state/sumeragi-first-boot` that bundle generation writes,
+  and only while neither the safety records nor the installation log exist:
+  the same rule as the generated `start.sh` (Sumeragi spec §7.4). Missing
+  history alone never asserts freshness, because a key whose history was lost
+  may already have signed. Without history and without a token the container
+  refuses to start and names the two choices: create the empty one-shot
+  marker `state/sumeragi-reanchor` to start once without the assertion, so the
+  same key re-anchors through probes (§7.4 R2), or rotate the key. A token
+  beside existing history also refuses. Kagami refuses a `data_dir` bundle
+  whose chain is a public chain identity.
 - Kagami refuses a `data_dir` config that sets an inline private key, an
   explicit key file, or a state path the layout derives (such as
   `kura.store_dir` or `sumeragi.records_dir`): keys and consensus state outside
@@ -153,14 +197,26 @@ form:
   A config that selects a compiled `profile` is refused as well.
 
 The explicit `--seed` development mode is for relocatable samples such as the
-checked-in Compose fixtures. It requires source paths at evaluation time:
+checked-in Compose fixtures. For an existing `docker-compose.dev.yml` rendered
+as in [Examples](#examples) with `--print` omitted, supply the matching inputs
+when Compose evaluates the file.
 
 ```bash
 export IROHA_GENESIS_PUBLIC_KEY_FILE="$PWD/dev-bundle/genesis.public_key"
 export IROHA_GENESIS_SIGNED_FILE="$PWD/dev-bundle/genesis.signed.nrt"
 export IROHA_GENESIS_EXPECTED_HASH_FILE="$PWD/dev-bundle/genesis.expected_hash"
-docker compose -f ./my-configs/docker-compose.dev.yml up
+export IROHA_PEER0_CONFIG_FILE="$PWD/dev-bundle/peer0.toml"
+export IROHA_PEER1_CONFIG_FILE="$PWD/dev-bundle/peer1.toml"
+export IROHA_PEER2_CONFIG_FILE="$PWD/dev-bundle/peer2.toml"
+export IROHA_PEER3_CONFIG_FILE="$PWD/dev-bundle/peer3.toml"
+docker compose -f ./docker-compose.dev.yml up --no-build --pull never
 ```
+
+Each peer requires an existing single-link, mode-0600 TOML file owned by the
+container daemon UID. Use a prepared bundle without `--seed` when a config
+references a node data directory with its own keys and first-boot token.
+The [Compose check](../../../scripts/check_docker_compose.sh) uses that mode
+to run all four validators.
 
 Those files must have been prepared by the same Kagami revision for the exact
 same seed, peer count, and consensus/profile policy. Port and service-name
@@ -173,7 +229,10 @@ custody path.
   - Pass the `--build` option to build the image from a Dockerfile instead. 
   - The image must be built from the same Git revision as Kagami.
 
-- `-b, --build <DIR>`: Builds the image from the Dockerfile in the specified directory. 
+- `-b, --build <DIR>`: Sets the Compose build context to the specified directory.
+  - This option does not supply Dockerfile build arguments. For the repository
+    Dockerfile, use the [pinned prebuild](../../irohad/README.md#docker) and pass
+    its local image name to `--image` without `--build`.
   - Do not rebuild if the image has been cached. 
   - The provided path is resolved relative to the current working directory.
 
@@ -194,30 +253,31 @@ custody path.
 
 ## Examples
 
-Generate a normal configuration from an authoritative prepared bundle and build
-the image locally:
+To keep a project built from this checkout, run the
+[pinned build and disposable check](../../irohad/README.md#docker) from a clean
+checkout first. Prepare a separate directory with the same local image.
 
 ```bash
-kagami docker \
-    --peers 4 \
-    --config-dir ./localnet \
-    --image myiroha:local \
-    --build . \
-    --out-file ./my-configs/docker-compose.build.yml
+image="iroha-compose-candidate:$(git rev-parse --verify 'HEAD^{commit}')"
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose-local" "$image"
 ```
 
-Generate an explicit deterministic development manifest using an existing image.
-The output is printed to stdout; the target path is still required for relative
-path resolution:
+The short `kagami docker --build` form only selects a build directory.
+It does not supply the repository Dockerfile's required arguments.
+
+To preview a deterministic development manifest, use the generated
+`localnet/genesis.json` for policy validation. The preview prints to stdout.
+The target path determines relative paths. Launching a seeded manifest
+requires the matching development files described above.
 
 ```bash
 kagami docker \
     --peers 4 \
     --seed Iroha \
     --healthcheck \
-    --config-dir ./defaults \
-    --image hyperledger/iroha:dev \
-    --out-file ./my-configs/docker-compose.pull.yml \
+    --config-dir "$HOME/iroha-compose-local/localnet" \
+    --image "$image" \
+    --out-file ./docker-compose.dev.yml \
     --print
 ```
 
@@ -242,15 +302,12 @@ kagami docker \
        --peers 4 \
        --config-dir ./cfg \
        --image hyperledger/iroha:dev \
-       --out-file ./my-configs/docker-compose.npos.yml
-   docker compose -f ./my-configs/docker-compose.npos.yml up
+       --out-file ./compose.yml
    ```
 
-Kagami derives the runtime identities from the validated configs, so there is no
-separate “use the same roster” operator step to get wrong. The source localnet
-configs retain account-onboarding and faucet services for bare-metal operation.
-Generated Compose retains configured services only after replacing their
-private-key paths with dedicated Compose secrets.
+Kagami derives the runtime identities from the validated configs. Use the same
+daemon ownership and writable runtime settings as for a fixed committee.
+Developer localnets omit account onboarding and faucet services.
 
 The exact `3f + 1` committee and projection checks do not remove the standard
 BFT assumptions: liveness remains conditional on at most `f` Byzantine

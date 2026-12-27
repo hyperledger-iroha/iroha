@@ -1,6 +1,38 @@
 use iroha_primitives::nonzero;
 
 #[tokio::test]
+async fn ledger_headers_retry_uses_the_endpoint_pool_while_state_is_occupied() {
+    let app = mk_native_app_state_for_tests();
+    app.kura
+        .forget_cached_block_for_testing(nonzero!(1_usize))
+        .unwrap();
+    let endpoint = app.endpoint_execution.budget();
+    let held = endpoint.try_reserve_bytes(endpoint.limit_bytes()).unwrap();
+    let read = || {
+        super::handler_ledger_headers(
+            State(app.clone()),
+            crate::NoritoQuery(routing::HistoryWindowQuery {
+                from: Some(1),
+                limit: Some(1),
+            }),
+            HeaderMap::new(),
+        )
+    };
+    assert_eq!(
+        read().await.unwrap_err().into_response().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(held);
+    let state = app.state.ivm_execution_budget();
+    let limit = state.limit_bytes();
+    state.set_limit_bytes(0);
+    let response = read().await;
+    state.set_limit_bytes(limit);
+    assert_eq!(response.unwrap().status(), StatusCode::OK);
+    assert_eq!(endpoint.reserved_bytes(), 0);
+}
+
+#[tokio::test]
 async fn ledger_headers_reports_missing_canonical_body() {
     let app = mk_app_state_for_tests();
     let (block, _) = make_signed_block(1, None);

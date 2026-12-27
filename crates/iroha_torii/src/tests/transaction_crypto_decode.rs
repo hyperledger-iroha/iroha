@@ -8,20 +8,30 @@ use axum::{
 };
 use iroha_crypto::{Algorithm, CryptoOperation, PublicKey, UnsupportedImplementation};
 use iroha_data_model::{
-    Level,
-    isi::Log,
+    account::{Account, AccountController},
+    isi::{InstructionBox, Register, frame_instruction_payload, framed_instruction_payload},
     transaction::{
         FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionEntrypoint,
-        signed::{MultisigSignature, MultisigSignatures},
+        signed::TransactionSignatureError,
     },
 };
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
 use norito::{codec::Encode as _, core as ncore};
 
 use crate::utils::extractors::{JsonOrNoritoVersioned, SupportsVersionedJsonDecode};
 
 const GOST: Algorithm = Algorithm::Gost3410_2012_256ParamSetA;
+
+// The account ID commits to the controller and the authority witness carries
+// unparsed bytes. Bob's explicit controller supplies one typed PublicKey while
+// the existing JSON witness checks still exercise Alice's own signing material.
+fn registration() -> InstructionBox {
+    Register::account(Account::new((*BOB_ID).clone()).with_controller(Some(
+        AccountController::single(BOB_KEYPAIR.public_key().clone()),
+    )))
+    .into()
+}
 
 fn signed_fixture() -> SignedTransaction {
     TransactionBuilder::new(
@@ -31,14 +41,14 @@ fn signed_fixture() -> SignedTransaction {
         (*ALICE_ID).clone(),
         FeePaymentIntent::authority(Vec::new(), None),
     )
-    .with_instructions([Log::new(Level::INFO, "parser readiness".to_owned())])
+    .with_instructions([registration()])
     .sign(ALICE_KEYPAIR.private_key())
 }
 
 fn retag_versioned_key(original: &[u8], tag: u8) -> Vec<u8> {
     assert_eq!(original[0], 1, "declared fixed-V1 transaction layout");
     let flags = ncore::default_encode_flags();
-    let key = ALICE_KEYPAIR.public_key();
+    let key = BOB_KEYPAIR.public_key();
     let encoded_key = key.encode();
     let (_, key_payload) = key.try_to_bytes().unwrap();
     let mut algorithm_offset = None;
@@ -48,19 +58,43 @@ fn retag_versioned_key(original: &[u8], tag: u8) -> Vec<u8> {
     })
     .unwrap();
     let algorithm_offset = algorithm_offset.unwrap();
-    let matches = original[1..]
+    // The V1 transaction is bare after its version byte. Its registered
+    // instruction has its own Norito frame. Re-encode that frame so the
+    // controller parser sees the intended tag under a valid checksum.
+    let instruction = registration();
+    let (wire_id, frame) = framed_instruction_payload(&instruction).unwrap();
+    let view = ncore::from_bytes_view(&frame).unwrap();
+    assert_eq!(view.flags(), flags);
+    assert_eq!(
+        original[1..]
+            .windows(encoded_key.len())
+            .filter(|bytes| *bytes == encoded_key)
+            .count(),
+        1,
+        "one typed key in the transaction"
+    );
+    let mut payload = view.as_bytes().to_vec();
+    let matches = payload
         .windows(encoded_key.len())
         .enumerate()
         .filter_map(|(offset, bytes)| (bytes == encoded_key).then_some(offset))
         .collect::<Vec<_>>();
-    assert_eq!(matches.len(), 1, "fixture contains the one authority key");
-    let mut payload = original[1..].to_vec();
+    assert_eq!(matches.len(), 1, "one typed controller key");
     payload[matches[0] + algorithm_offset] = tag;
-    // Version 1 fixes the bare layout; there is no nested frame to guess or
-    // checksum to repair. The absent parser is reached before key validation;
-    // this fixture does not claim its retagged key or signature is valid.
-    let mut wire = vec![original[0]];
-    wire.extend(payload);
+    let replacement = frame_instruction_payload(wire_id, &payload).unwrap();
+    assert_eq!(replacement.len(), frame.len());
+    assert_eq!(
+        ncore::from_bytes_view(&replacement).unwrap().as_bytes(),
+        payload
+    );
+    let mut wire = original.to_vec();
+    let mut offsets = original[1..]
+        .windows(frame.len())
+        .enumerate()
+        .filter_map(|(index, bytes)| (bytes == frame).then_some(index + 1));
+    let offset = offsets.next().expect("registration frame");
+    assert!(offsets.next().is_none(), "one registration frame");
+    wire[offset..offset + frame.len()].copy_from_slice(&replacement);
     wire
 }
 
@@ -78,6 +112,12 @@ fn assert_retagged_key_error<T: DecodeVersioned>(wire: &[u8]) {
             matches!(error, norito::Error::UnsupportedFeature(name) if name == GOST.as_static_str())
         );
     } else {
+        assert!(matches!(
+            &error,
+            norito::Error::InvalidValue {
+                context: "public key"
+            }
+        ));
         assert!(!matches!(error, norito::Error::UnsupportedFeature(_)));
         assert!(iroha_core::execution_attempt::crypto_public_key_decode_deferred(&error).is_none());
     }
@@ -214,15 +254,6 @@ async fn entrypoint_binary_retagged_key_matches_actual_parser_capability() {
     .await;
 }
 
-fn signed_json_fixture() -> SignedTransaction {
-    let mut signed = signed_fixture();
-    signed.set_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
-        ALICE_KEYPAIR.public_key().clone(),
-        signed.signature().0.clone(),
-    )]));
-    signed
-}
-
 fn gost_json_key() -> String {
     // Canonical varints: public-key multicodec 0x1200, 64-byte payload.
     let payload = include_str!("../../../../fixtures/account/gost256a_public_key.hex").trim();
@@ -241,14 +272,19 @@ fn gost_json_key() -> String {
     literal
 }
 
-fn versioned_json_with_signer<T: norito::json::JsonSerialize>(value: &T, signer: &str) -> Vec<u8> {
+/// The JSON of `value` with its one key literal, the carried authority
+/// witness's key, replaced by `key`.
+fn versioned_json_with_witness_key<T: norito::json::JsonSerialize>(
+    value: &T,
+    key: &str,
+) -> Vec<u8> {
     let content = norito::json::to_string(value).unwrap();
     let old_key = norito::json::to_string(ALICE_KEYPAIR.public_key()).unwrap();
-    let new_key = norito::json::to_string(signer).unwrap();
+    let new_key = norito::json::to_string(key).unwrap();
     assert_eq!(
         content.matches(&old_key).count(),
         1,
-        "one multisig signer literal"
+        "one authority witness key literal"
     );
     format!(
         "{{\"version\":1,\"content\":{}}}",
@@ -257,32 +293,77 @@ fn versioned_json_with_signer<T: norito::json::JsonSerialize>(value: &T, signer:
     .into_bytes()
 }
 
+/// The JSON decoder reads a witness key's algorithm and bytes and decodes no
+/// key (`specs/account_id_commitment.md` section 5.2), so a key whose parser
+/// this build lacks decodes all the same; verification refuses it at the
+/// binding (section 5.3, step W4), before step A would decode it.
+async fn assert_witness_key_is_not_parsed<T>(
+    body: Vec<u8>,
+    transaction: impl FnOnce(&T) -> &SignedTransaction,
+) where
+    T: DecodeVersioned
+        + SupportsVersionedJsonDecode
+        + norito::json::JsonSerialize
+        + std::fmt::Debug
+        + 'static,
+{
+    let expected: norito::json::Value = norito::json::from_slice(&body).unwrap();
+    let decoded = extract::<T>(body, "application/json").await.unwrap();
+    assert_eq!(
+        &norito::json::to_value(&decoded).unwrap(),
+        expected.get("content").unwrap()
+    );
+    let transaction = transaction(&decoded);
+    // The carried witness is the GOST key, kept as undecoded bytes; it does
+    // not bind Alice's authority, so the checked accessor refuses it.
+    assert_ne!(
+        transaction.carried_authority_witness().encode(),
+        signed_fixture().carried_authority_witness().encode()
+    );
+    assert!(matches!(
+        transaction.bound_authority_witness(),
+        Err(TransactionSignatureError::AuthorityWitnessMismatch)
+    ));
+    assert!(matches!(
+        transaction.verify_signature(),
+        Err(TransactionSignatureError::AuthorityWitnessMismatch)
+    ));
+}
+
 #[tokio::test]
-async fn signed_json_known_signer_preserves_actual_parser_outcome() {
-    let signed = signed_json_fixture();
-    let original = versioned_json_with_signer(&signed, &ALICE_KEYPAIR.public_key().to_string());
+async fn signed_json_witness_key_is_read_without_its_parser() {
+    let signed = signed_fixture();
+    let original =
+        versioned_json_with_witness_key(&signed, &ALICE_KEYPAIR.public_key().to_string());
     assert_eq!(
         extract::<SignedTransaction>(original, "application/json")
             .await
             .unwrap(),
         signed
     );
-    let unavailable = versioned_json_with_signer(&signed, &gost_json_key());
-    assert_actual_json_outcome::<SignedTransaction>(unavailable).await;
+    let retagged = versioned_json_with_witness_key(&signed, &gost_json_key());
+    assert_witness_key_is_not_parsed::<SignedTransaction>(retagged, |signed| signed).await;
 }
 
 #[tokio::test]
-async fn entrypoint_json_known_signer_preserves_actual_parser_outcome() {
-    let entrypoint = TransactionEntrypoint::External(signed_json_fixture());
-    let original = versioned_json_with_signer(&entrypoint, &ALICE_KEYPAIR.public_key().to_string());
+async fn entrypoint_json_witness_key_is_read_without_its_parser() {
+    let entrypoint = TransactionEntrypoint::External(signed_fixture());
+    let original =
+        versioned_json_with_witness_key(&entrypoint, &ALICE_KEYPAIR.public_key().to_string());
     assert_eq!(
         extract::<TransactionEntrypoint>(original, "application/json")
             .await
             .unwrap(),
         entrypoint
     );
-    let unavailable = versioned_json_with_signer(&entrypoint, &gost_json_key());
-    assert_actual_json_outcome::<TransactionEntrypoint>(unavailable).await;
+    let retagged = versioned_json_with_witness_key(&entrypoint, &gost_json_key());
+    assert_witness_key_is_not_parsed::<TransactionEntrypoint>(retagged, |entrypoint| {
+        let TransactionEntrypoint::External(signed) = entrypoint else {
+            panic!("external entrypoint expected");
+        };
+        signed
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -292,6 +373,7 @@ async fn programmatic_redecode_matches_actual_parser_capability() {
     assert_eq!(
         super::decode_signed_transaction_for_ingress(&original)
             .unwrap()
+            .signed()
             .hash(),
         signed.hash()
     );
@@ -385,10 +467,11 @@ async fn malformed_binary_identity_and_trailing_bytes_remain_bad_request() {
 }
 
 #[tokio::test]
-async fn malformed_json_key_does_not_become_parser_deferral() {
-    let signed = signed_json_fixture();
-    for signer in ["invalid public key", "ed0101AA", "ff7f01AA"] {
-        let body = versioned_json_with_signer(&signed, signer);
+async fn malformed_json_witness_key_does_not_become_parser_deferral() {
+    let signed = signed_fixture();
+    // Text that spells no key of a known algorithm fails the decoder.
+    for key in ["invalid public key", "ff7f01AA"] {
+        let body = versioned_json_with_witness_key(&signed, key);
         let response = extract::<SignedTransaction>(body, "application/json")
             .await
             .unwrap_err();
@@ -399,13 +482,24 @@ async fn malformed_json_key_does_not_become_parser_deferral() {
         );
         assert!(response.headers().get("retry-after").is_none());
         let body =
-            versioned_json_with_signer(&TransactionEntrypoint::External(signed.clone()), signer);
+            versioned_json_with_witness_key(&TransactionEntrypoint::External(signed.clone()), key);
         let response = extract::<TransactionEntrypoint>(body, "application/json")
             .await
             .unwrap_err();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.headers().get("retry-after").is_none());
     }
+    // A known algorithm's key of the wrong length decodes, since the decoder
+    // checks no structure; verification refuses it at the witness structure
+    // (section 5.3, step W3), not as a deferral.
+    let body = versioned_json_with_witness_key(&signed, "ed0101AA");
+    let decoded = extract::<SignedTransaction>(body, "application/json")
+        .await
+        .unwrap();
+    assert!(matches!(
+        decoded.verify_signature(),
+        Err(TransactionSignatureError::MalformedAuthorityWitness(_))
+    ));
 }
 
 #[tokio::test]

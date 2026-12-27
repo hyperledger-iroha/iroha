@@ -83,12 +83,22 @@ fn page(
                 });
                 break 'routes;
             }
+            use mv::storage::StorageReadOnly as _;
+            let risk = world
+                .sccp_risk()
+                .get(&iroha_data_model::sccp::risk::risk_key(*network, *revision))
+                .copied();
             revisions.push(SccpForgeryHoldRevisionV1 {
                 network: *network,
                 revision: *revision,
                 forgery_floor: record.forgery_floor,
                 held: hold::taira(world, *network, *revision, Some(time)),
                 quarantine: record.quarantine,
+                pending_refunds: world
+                    .sccp_pending_refund_amount()
+                    .get(&(*network, *revision))
+                    .copied(),
+                risk,
                 reconciliation: reconciliation_store::get(world, &(*network, *revision)).copied(),
             });
         }
@@ -188,6 +198,7 @@ mod tests {
         assert_eq!(single.data().revisions.len(), 1);
         assert_eq!(single.data().revisions[0].revision, 90);
         assert_eq!(single.data().revisions[0].reconciliation, Some(settled));
+        assert_eq!(single.data().revisions[0].risk, None);
         assert!(
             single.data().revisions[0].held,
             "other hold legs remain effective after reconciliation"

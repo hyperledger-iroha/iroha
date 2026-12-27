@@ -408,8 +408,8 @@ for await (const event of torii.streamEvents({
 Explorer telemetry surfaces two helper endpoints so SDKs can capture the same replay
 snapshots and QR payloads exposed in the portal. `getExplorerMetrics()` fetches
 `/v1/explorer/metrics`, normalises the payload, and returns `null` when the route is
-disabled or gated. Pair it with `getExplorerAccountQr()` when you need a share-ready
-preferred i105 literal (or the i105 literal) plus inline SVG for QR buttons.
+disabled or gated. Use `getExplorerAccountQr()` for the canonical I105
+literal and inline SVG.
 
 ```js
 import { promises as fs } from "node:fs";
@@ -425,17 +425,16 @@ if (!snapshot) {
 
 const qr = await torii.getExplorerAccountQr("<i105-account-id>");
 console.log("explorer literal", qr.literal);
-await fs.promises.writeFile("alice.svg", qr.svg, "utf8");
+await fs.writeFile("alice.svg", qr.svg, "utf8");
 console.log(
   `qr metadata v${qr.qrVersion} ec=${qr.errorCorrection} prefix=${qr.networkPrefix}`,
 );
 ```
 
-`getExplorerAccountQr()` returns canonical I105 output. The helper trims invalid
-combinations locally and always returns the canonical I105 account identifier,
-selected literal, and QR metadata (version, error correction level, module count,
-network prefix, and inline SVG) so automation can cache or embed the same payloads the
-Explorer renders.
+`getExplorerAccountQr()` requires an exact I105 account identifier. Resolve
+aliases separately. The helper checks the returned identifiers, network prefix,
+version, error correction level, display size and SVG structure. It does not
+decode the symbol. For payment details, see the [payment QR format](../../payment_qr.md).
 
 ## Connect Sessions & Queueing
 

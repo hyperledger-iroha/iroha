@@ -18,14 +18,12 @@ struct HttpJson {
     status: u16,
     body: Option<Value>,
 }
-fn remaining_prepared_budget(deadline: Instant) -> Result<Duration> {
+fn remaining_prepared_budget(deadline: Instant, stage: &'static str) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "prepared action exhausted its original deadline",
-        )
-        .into());
+        // Keep the public message stable. Only the static stage enters the cause chain.
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, stage))
+            .wrap_err("prepared action exhausted its original deadline");
     }
     Ok(remaining)
 }
@@ -51,7 +49,10 @@ pub fn solve_account_faucet_claim(
     let response = http
         .get(puzzle_url)
         .header(reqwest::header::ACCEPT, "application/json")
-        .timeout(Duration::from_secs(30).min(remaining_prepared_budget(deadline)?))
+        .timeout(Duration::from_secs(30).min(remaining_prepared_budget(
+            deadline,
+            "deadline reached before requesting the faucet puzzle",
+        )?))
         .send()
         .wrap_err("faucet puzzle request failed")?;
     let status = response.status().as_u16();
@@ -253,12 +254,12 @@ pub(crate) fn solve_faucet_pow(
     deadline: Instant,
 ) -> Result<[u8; 8]> {
     for nonce in 0_u64..(1_u64 << 63) {
-        remaining_prepared_budget(deadline)?;
+        remaining_prepared_budget(deadline, "deadline reached before a faucet scrypt trial")?;
         let nonce_bytes = nonce.to_be_bytes();
         let mut digest = [0_u8; 32];
         derive_scrypt(&nonce_bytes, challenge, params, &mut digest)
             .map_err(|err| eyre!("failed faucet scrypt derivation: {err}"))?;
-        remaining_prepared_budget(deadline)?;
+        remaining_prepared_budget(deadline, "deadline reached after a faucet scrypt trial")?;
         if leading_zero_bits(&digest) >= difficulty_bits {
             return Ok(nonce_bytes);
         }
@@ -353,6 +354,14 @@ mod resource_tests {
         let params = ScryptParams::new(1, 1, 1).unwrap();
         let error = solve_faucet_pow(&[0; 32], &params, 1, expired).unwrap_err();
         assert_eq!(
+            error.to_string(),
+            "prepared action exhausted its original deadline"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "deadline reached before a faucet scrypt trial"
+        );
+        assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::TimedOut
         );
@@ -415,7 +424,7 @@ mod migrated_tests {
     fn faucet_challenge_matches_python_fixture_shape() {
         let network_id = crate::operations::tests::fixture_config().network_id;
         let challenge = build_faucet_challenge(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             7,
             &"11".repeat(32),
@@ -430,7 +439,7 @@ mod migrated_tests {
     fn faucet_challenge_rejects_noncanonical_anchor_hash_hex() {
         let network_id = crate::operations::tests::fixture_config().network_id;
         let _error = build_faucet_challenge(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             7,
             &"AA".repeat(32),
@@ -449,7 +458,7 @@ mod migrated_tests {
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(genesis_hash)),
         );
         let challenge = build_faucet_challenge(
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             &network_id,
             68,
             "d5c0016a6345e8ea379da42aab1fdc16ba82756e19e0b63c48c14735e8caf7ef",
@@ -458,7 +467,7 @@ mod migrated_tests {
         .expect("V1 faucet challenge");
         assert_eq!(
             hex::encode(challenge),
-            "21e547302359214b28f0d1e0b04b6aeaf62a0e597dbad018d93ab0ce6af81a05"
+            "80603da6114ee01dff74c3de95772f073572181f4deb35f805b57db7fad61406"
         );
     }
     #[test]
@@ -470,7 +479,7 @@ mod migrated_tests {
             Value::from("scrypt-leading-zero-bits-v2"),
         );
         let error = solve_faucet_puzzle(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             DEFAULT_CHAIN_DISCRIMINANT,
             &puzzle,
@@ -488,7 +497,7 @@ mod migrated_tests {
             NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
                 iroha_crypto::Hash::new(b"foreign-faucet-genesis"),
             ));
-        let account_id = "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let account_id = "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let first = build_faucet_challenge(
             account_id,
             &first_network,
@@ -516,7 +525,7 @@ mod migrated_tests {
             .expect("puzzle object")
             .insert("difficulty_bits".to_owned(), Value::from(0_u64));
         let error = solve_faucet_puzzle(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             DEFAULT_CHAIN_DISCRIMINANT,
             &puzzle,
@@ -543,7 +552,7 @@ mod migrated_tests {
                 .expect("puzzle object")
                 .remove(field);
             let error = solve_faucet_puzzle(
-                "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 &network_id,
                 DEFAULT_CHAIN_DISCRIMINANT,
                 &missing,
@@ -560,7 +569,7 @@ mod migrated_tests {
             .insert("legacy_salt".to_owned(), Value::Null);
         assert!(
             solve_faucet_puzzle(
-                "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 &network_id,
                 DEFAULT_CHAIN_DISCRIMINANT,
                 &unknown,

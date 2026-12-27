@@ -213,7 +213,7 @@ fn vector_from_segment(segment: &EncodedSegment) -> StreamingTestVector {
     };
     let ticket = StreamingTicket {
         ticket_id: fill_hash(0x44),
-        owner: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
+        owner: "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".into(),
         dsid: 42,
         lane_id: 7,
         capabilities,

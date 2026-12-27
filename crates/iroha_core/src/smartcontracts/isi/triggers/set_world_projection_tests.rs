@@ -113,11 +113,12 @@ fn log_instruction() -> InstructionBox {
 }
 
 fn halt_blob() -> IvmBytecode {
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     IvmBytecode::from_compiled(program)
 }
 
@@ -139,7 +140,7 @@ fn invocation() -> ContractInvocation {
     }
 }
 
-fn register_call(tx: &mut SetTransaction<'_>, id: &str, executable: Executable) {
+fn register_call(tx: &mut SetTransaction<'_, '_>, id: &str, executable: Executable) {
     let action = SpecializedAction::new(
         executable,
         Repeats::Exactly(3),

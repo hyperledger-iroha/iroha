@@ -382,12 +382,10 @@ impl NativeContextArchive {
             });
         }
         // Admit every destination byte before encoding, from the original finite pool.
-        let mut bytes = ChargedBuffer::new(length, &self.budget)?;
-        norito::core::write_canonical_to_writer(&coordinates, &mut BufferWriter(&mut bytes))?;
-        if bytes.as_slice().len() != length {
-            return Err(norito::Error::LengthMismatch.into());
-        }
-        original.prepared_intents = Some(bytes);
+        original.prepared_intents = Some(encode_prepaid_record(
+            &coordinates,
+            ChargedBuffer::new(length, &self.budget)?,
+        )?);
         original.intents_complete = true;
         Ok(())
     }

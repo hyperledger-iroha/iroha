@@ -1,11 +1,56 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   ConnectDirection,
   ConnectJournalRecord,
   ConnectJournalError,
 } from "../src/connectJournalRecord.js";
+import { crc64Xz } from "../src/crc64Xz.js";
+
+test("ConnectJournalRecord matches the shared BLAKE3 journal frame byte for byte", () => {
+  const fixture = new URL("../../../fixtures/sdk/connect_journal_record_v1.hex", import.meta.url);
+  const frame = Buffer.from(readFileSync(fixture, "utf8").trim(), "hex");
+  const ciphertext = new TextEncoder().encode("payload-hash");
+  const record = ConnectJournalRecord.fromCiphertext({
+    direction: ConnectDirection.APP_TO_WALLET,
+    sequence: 1,
+    receivedAtMs: 0,
+    retentionMs: 60_000,
+    ciphertext,
+  });
+  ciphertext.fill(0);
+  assert.deepEqual(Buffer.from(record.encode()), frame);
+  const { record: decoded, bytesConsumed } = ConnectJournalRecord.decode(frame);
+  assert.equal(bytesConsumed, frame.length);
+  assert.deepEqual([...decoded.payloadHash], [...record.payloadHash]);
+  assert.deepEqual([...decoded.ciphertext], [...record.ciphertext]);
+  const wrongFlags = Buffer.from(frame);
+  wrongFlags[39] = 0x02;
+  assert.throws(() => ConnectJournalRecord.decode(wrongFlags), /unsupported flags/u);
+  frame.fill(0);
+  assert.deepEqual(Buffer.from(decoded.encode()), Buffer.from(record.encode()));
+});
+
+test("journal decode consumes exactly one frame and its entire declared ciphertext", () => {
+  const fixture = new URL("../../../fixtures/sdk/connect_journal_record_v1.hex", import.meta.url);
+  const frame = Buffer.from(readFileSync(fixture, "utf8").trim(), "hex");
+  const pair = Buffer.concat([frame, frame]);
+  const first = ConnectJournalRecord.decode(pair);
+  const second = ConnectJournalRecord.decode(pair, first.bytesConsumed);
+  assert.equal(first.bytesConsumed + second.bytesConsumed, pair.length);
+  assert.deepEqual(first.record, second.record);
+  for (const offset of [-1, "0", 0.5, null]) {
+    assert.throws(() => ConnectJournalRecord.decode(pair, offset), ConnectJournalError);
+  }
+  for (const length of [11, 13]) {
+    const invalid = Buffer.from(frame);
+    invalid.writeUInt32LE(length, 40 + 1 + 8 * 3);
+    invalid.writeBigUInt64LE(crc64Xz(invalid.subarray(40)), 31);
+    assert.throws(() => ConnectJournalRecord.decode(invalid), /ciphertext length/u);
+  }
+});
 
 test("ConnectJournalRecord encode/decode roundtrip", () => {
   const ciphertext = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
@@ -28,7 +73,7 @@ test("ConnectJournalRecord encode/decode roundtrip", () => {
   assert.equal(decoded.payloadHash.length, 32);
 });
 
-test("ConnectJournalRecord header matches Norito v1 defaults", () => {
+test("ConnectJournalRecord header declares fixed-width Norito v1", () => {
   const record = new ConnectJournalRecord({
     direction: ConnectDirection.APP_TO_WALLET,
     sequence: 1n,
@@ -39,6 +84,7 @@ test("ConnectJournalRecord header matches Norito v1 defaults", () => {
   const encoded = record.encode();
   assert.equal(encoded[4], 0);
   assert.equal(encoded[5], 0);
+  assert.equal(encoded[39], 0);
   const schemaHex = Buffer.from(encoded.subarray(6, 22)).toString("hex");
   assert.equal(schemaHex, "94edb5aca5951d6089a2a6305326429e");
 });

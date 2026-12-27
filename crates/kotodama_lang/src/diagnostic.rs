@@ -1055,7 +1055,7 @@ mod tests {
                 "seiyaku Shadow { const int limit = 1; view fn run(int limit) authorize(anyone) -> int { return limit; } }",
             ),
         ] {
-            let diagnostics = CompilerSession::c10()
+            let diagnostics = CompilerSession::default()
                 .check(CompileRequest {
                     source,
                     source_name: Some("phase-parity.ko"),
@@ -1343,7 +1343,11 @@ mod tests {
     }
     #[test]
     fn relativized_paths_match_between_absolute_and_logical_sources() {
-        let base = std::path::Path::new("/work/project");
+        let base = std::env::current_dir()
+            .expect("absolute working directory")
+            .join("project");
+        let local = base.join("src").join("a.ko");
+        let other = base.with_file_name("elsewhere").join("c.ko");
         let span = |source: &str| SourceSpan {
             package_identity: None,
             source: Some(source.to_owned()),
@@ -1356,17 +1360,17 @@ mod tests {
                 "K1001",
                 DiagnosticPhase::Parse,
                 "a",
-                Some(span("/work/project/src/a.ko")),
+                Some(span(local.to_str().unwrap())),
             ),
             Diagnostic::error("K1001", DiagnosticPhase::Parse, "b", Some(span("src/b.ko"))),
             Diagnostic::error(
                 "K1001",
                 DiagnosticPhase::Parse,
                 "c",
-                Some(span("/elsewhere/c.ko")),
+                Some(span(other.to_str().unwrap())),
             ),
         ]);
-        bundle.relativize_sources(base);
+        bundle.relativize_sources(&base);
         let sources = bundle
             .diagnostics
             .iter()
@@ -1374,7 +1378,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(sources.contains(&"src/a.ko".to_owned()), "{sources:?}");
         assert!(sources.contains(&"src/b.ko".to_owned()));
-        assert!(sources.contains(&"/elsewhere/c.ko".to_owned()));
+        assert!(sources.contains(&other.to_str().unwrap().to_owned()));
     }
     #[test]
     fn explanation_text_includes_registered_examples() {

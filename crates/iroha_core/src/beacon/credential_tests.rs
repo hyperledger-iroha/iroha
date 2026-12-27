@@ -11,7 +11,7 @@ use super::*;
 use crate::beacon::{
     GlobalThresholdBeaconChainAnchorV1, GlobalThresholdBeaconPartialSignerV1 as _,
     GlobalThresholdBeaconPulseAggregatorV1, ValidatedGlobalThresholdBeaconSessionV1,
-    fixtures::{adaptive_beacon_fixture_for_session_and_keys, adaptive_fixture_signing_keys},
+    fixtures::{adaptive_beacon_fixture_for_session_and_keys, adaptive_fixture_signing_keys_for},
     global_threshold_beacon_roster_hash_v1,
 };
 use iroha_model_base::peer::PeerId;
@@ -38,7 +38,24 @@ fn seat_fixture(
     committee_size: u16,
     budget: &AllocationBudget,
 ) -> SeatFixture {
-    let roster = adaptive_fixture_signing_keys(committee_size)
+    seat_fixture_with_algorithm(
+        network_id,
+        session_byte,
+        committee_size,
+        budget,
+        iroha_crypto::Algorithm::BlsNormal,
+    )
+}
+
+fn seat_fixture_with_algorithm(
+    network_id: NetworkId,
+    session_byte: u8,
+    committee_size: u16,
+    budget: &AllocationBudget,
+    algorithm: iroha_crypto::Algorithm,
+) -> SeatFixture {
+    let keys = adaptive_fixture_signing_keys_for(committee_size, algorithm);
+    let roster = keys
         .iter()
         .map(|key| PeerId::new(key.public_key().clone()))
         .collect::<Vec<_>>();
@@ -57,7 +74,7 @@ fn seat_fixture(
             deliveries_end_height: 3,
             acceptances_end_height: 4,
         },
-        &adaptive_fixture_signing_keys(committee_size),
+        &keys,
         budget,
     );
     let components = (1..=committee_size)
@@ -825,6 +842,47 @@ fn shared_framing_validators_reject_malformed_qualification() {
 }
 
 #[test]
+fn full_mldsa_rotation_credential_roundtrips_both_original_transcripts() {
+    let network = network_id(0xC1);
+    let budget = AllocationBudget::new(128 * 1024 * 1024);
+    let mut inventory = Vec::new();
+    for marker in [0x91, 0x92] {
+        let fixture = seat_fixture_with_algorithm(
+            network,
+            marker,
+            31,
+            &budget,
+            iroha_crypto::Algorithm::MlDsa,
+        );
+        inventory.extend(provisioning(&fixture, 2));
+    }
+    let digest = global_beacon_partial_signer_inventory_digest_v1(network, &inventory).unwrap();
+    let credential = credential_fixture(network, HANDLE, REVISION, digest, inventory, &budget)
+        .expect("encode active and pending sessions");
+    assert!(credential.len() > 16 * 1024 * 1024);
+    assert!(credential.len() <= MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1);
+    let importer = AllocationBudget::new(64 * 1024 * 1024);
+    let shares = decode_global_beacon_partial_signer_credential_shares_v1(
+        &credential,
+        &network,
+        HANDLE,
+        REVISION,
+        digest,
+        &importer,
+    )
+    .expect("authenticate both original sessions on restart");
+    assert_eq!(shares.len(), 2);
+    for (share, marker) in shares.iter().zip([0x91, 0x92]) {
+        assert_eq!(share.public_session().session_id, [marker; 32]);
+        assert_eq!(share.signer_index(), 2);
+    }
+    drop(shares);
+    drop(credential);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(importer.reserved_bytes(), 0);
+}
+
+#[test]
 fn decode_budget_scales_with_the_frame_and_rejects_empty_or_oversized_bytes() {
     let small = consensus_threshold_credential_decode_limits_v1(4096);
     let largest = consensus_threshold_credential_decode_limits_v1(
@@ -834,6 +892,12 @@ fn decode_budget_scales_with_the_frame_and_rejects_empty_or_oversized_bytes() {
         assert_eq!(limits.max_sequence_elements(), 16_384);
         assert_eq!(limits.max_nesting_depth(), 64);
     }
+    let over = consensus_threshold_credential_decode_limits_v1(usize::MAX);
+    assert_eq!(over.max_field_bytes(), largest.max_field_bytes());
+    assert_eq!(
+        over.max_total_allocated_bytes(),
+        largest.max_total_allocated_bytes()
+    );
     assert_eq!(small.max_field_bytes(), 4096);
     assert!(small.max_total_allocated_bytes() < largest.max_total_allocated_bytes());
     // Signed all-edge transcripts decode to about 16 times their encoded size.

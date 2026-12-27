@@ -10,6 +10,7 @@ pub mod execution_proofs;
 #[cfg(test)]
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 mod ivm_test_support;
+mod merkle_frontier;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod privacy_dispatch;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]

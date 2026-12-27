@@ -12,7 +12,6 @@ fn localnet_selects_the_complete_compiled_recipe_before_custody_authoring() {
         Some(SoraProfile::Dataspace),
         Some(SoraProfile::PrivateSbp),
         Some(SoraProfile::PrivateCbuae),
-        Some(SoraProfile::PrivateBpng),
         Some(SoraProfile::Nexus),
     ] {
         for sccp in [false, true] {

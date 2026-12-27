@@ -237,6 +237,108 @@ fn pause_direct_source_binds_each_signed_slot_and_cannot_be_rearmed_or_substitut
 }
 
 #[test]
+fn sccp_pause_signed_endorsement_rechecks_the_current_bond_after_admission() {
+    use crate::smartcontracts::{
+        Execute as _,
+        isi::sccp::{
+            fast_pause,
+            pause_record::RetainedSccpPausePanel,
+            store,
+            test_support::{sample_pause_panel, sample_route},
+        },
+    };
+    use iroha_data_model::{
+        IntoKeyValue, Registrable,
+        account::Account,
+        bridge::SccpNetworkV1,
+        isi::sccp::EndorseSccpFastPauseV1,
+        sccp::{
+            fast_pause::SccpPanelRoleV1, params::SccpParametersV1, registry::SccpRouteActivationV1,
+        },
+    };
+    let mut state = blank_state();
+    state.gov.citizenship_bond_amount = 10_u64.into();
+    let mut block = state.block(header(2));
+    let mut panel = sample_pause_panel(1);
+    panel.drawn[0] = ALICE_ID.clone();
+    panel.accepted.clear();
+    let instruction = EndorseSccpFastPauseV1 {
+        network_id: *state.network_id_ref(),
+        network: SccpNetworkV1::EthereumMainnet,
+        panel_id: panel.primary_id,
+        head: 0,
+        incident_digest: [7; 32],
+    };
+    let signed = signed(&state, vec![instruction.into()]);
+    let input = TransactionEntrypoint::External(signed.clone());
+    let mut tx = block.transaction();
+    let (_, account) = Account::new(ALICE_ID.clone())
+        .build(&ALICE_ID)
+        .into_key_value();
+    tx.world.accounts.insert(ALICE_ID.clone(), account);
+    let citizen = |amount: u64| crate::state::CitizenshipRecord {
+        owner: ALICE_ID.clone(),
+        amount: amount.into(),
+        bonded_height: 1,
+    };
+    tx.world.citizens.insert(ALICE_ID.clone(), citizen(10));
+    store::parameters::set(&mut tx, Some(SccpParametersV1::taira_default()));
+    let retained =
+        RetainedSccpPausePanel::admit(&panel, tx.sccp_evidence_preparation_budget()).unwrap();
+    store::pause_panel::set(&mut tx, Some(retained));
+    let mut route = sample_route(instruction.network);
+    route.revisions.get_mut(&1).unwrap().activation = SccpRouteActivationV1::Bidirectional;
+    store::routes::insert(&mut tx, instruction.network, route).unwrap();
+    tx.apply();
+    let admit = |block: &crate::state::StateBlock<'_>, time| {
+        fast_pause::admit(
+            &block.world,
+            *state.network_id_ref(),
+            signed.payload(),
+            time,
+            &block.gov.citizenship_bond_amount,
+        )
+    };
+    assert!(admit(&block, None).is_err());
+    admit(&block, Some(8_000)).unwrap();
+    for reduced in [true, false] {
+        let mut tx = block.transaction();
+        if reduced {
+            tx.world.citizens.insert(ALICE_ID.clone(), citizen(9));
+        }
+        source(&mut tx, &input);
+        tx.arm_direct_sccp_forgery(&signed, &ALICE_ID, &instruction.into(), 0, true);
+        let result = instruction.execute(&ALICE_ID, &mut tx);
+        let key = (instruction.network, SccpPanelRoleV1::Primary);
+        if reduced {
+            assert!(result.is_err());
+            assert!(store::fast_pause_rounds::get(&*tx.world, &key).is_none());
+            assert!(
+                store::pause_panel::get(&*tx.world)
+                    .as_ref()
+                    .unwrap()
+                    .accepted
+                    .is_empty()
+            );
+            continue;
+        }
+        result.unwrap();
+        let round = store::fast_pause_rounds::get(&*tx.world, &key).unwrap();
+        assert_eq!(round.endorsers.len(), 1);
+        assert_eq!(round.endorsers[0].0, *ALICE_ID);
+        assert_eq!(round.endorsers[0].1.recorded_at_height, 2);
+        assert!(!round.certify_due);
+        tx.apply();
+    }
+    assert!(
+        admit(&block, Some(8_000))
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate endorsement")
+    );
+}
+
+#[test]
 fn sccp_pause_acceptance_executes_only_from_the_actual_signed_frame_and_rolls_back() {
     use crate::smartcontracts::{
         Execute as _,
@@ -275,7 +377,14 @@ fn sccp_pause_acceptance_executes_only_from_the_actual_signed_frame_and_rolls_ba
     {
         let mut tx = block.transaction();
         assert!(
-            fast_pause::admit(&*tx.world, *state.network_id_ref(), signed.payload(), None).is_ok()
+            fast_pause::admit(
+                &*tx.world,
+                *state.network_id_ref(),
+                signed.payload(),
+                None,
+                &tx.gov.citizenship_bond_amount
+            )
+            .is_ok()
         );
         assert!(acceptance.execute(&ALICE_ID, &mut tx).is_err());
         source(&mut tx, &input);
@@ -290,7 +399,14 @@ fn sccp_pause_acceptance_executes_only_from_the_actual_signed_frame_and_rolls_ba
                 .is_ok()
         );
         assert!(
-            fast_pause::admit(&*tx.world, *state.network_id_ref(), signed.payload(), None).is_err()
+            fast_pause::admit(
+                &*tx.world,
+                *state.network_id_ref(),
+                signed.payload(),
+                None,
+                &tx.gov.citizenship_bond_amount
+            )
+            .is_err()
         );
         assert!(acceptance.execute(&ALICE_ID, &mut tx).is_err());
         // Dropping the actual transaction discards both the account graph and its event.

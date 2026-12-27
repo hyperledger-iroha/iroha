@@ -17,6 +17,43 @@ struct Wallet {
     map: Map,
 }
 
+/// Finalizes twice under one entropy: as a wallet does, and in the earlier
+/// configuration (templates left in the builder's form, 32 MiB M-plan
+/// groups). Both must release the same completion bytes.
+fn finalize_both(
+    engine: &NativeEngine,
+    prepared: PreparedOperation,
+    selected: &HardwareAdvanceReceipt,
+    parameters: &AuthenticatedParameters,
+) -> CompletedOperation {
+    use engine::test_schedule;
+    let key = *blake3::hash(&prepared.capsule().encode().unwrap()).as_bytes();
+    test_schedule::fix_next_entropy(key);
+    let (prepared, now) = engine
+        .finalize_selected(prepared, selected, parameters)
+        .unwrap();
+    test_schedule::set_builder_templates(true);
+    crate::uniform::test_build::set_m_plan_group(Some(32 << 20));
+    test_schedule::fix_next_entropy(key);
+    let earlier = engine.finalize_selected(prepared, selected, parameters);
+    test_schedule::set_builder_templates(false);
+    crate::uniform::test_build::set_m_plan_group(None);
+    let (prepared, earlier) = earlier.unwrap();
+    assert_eq!(
+        now.completion().encode().unwrap(),
+        earlier.completion().encode().unwrap(),
+        "kind {}: the completion's bytes are the earlier configuration's",
+        prepared.capsule().kind()
+    );
+    eprintln!(
+        "lifecycle parity kind {}: completion {} B identical in both configurations, blake3 {}",
+        prepared.capsule().kind(),
+        now.completion().encode().unwrap().len(),
+        blake3::hash(&now.completion().encode().unwrap()).to_hex()
+    );
+    now
+}
+
 fn finish(
     parameters: &AuthenticatedParameters,
     key: &WalletKey,
@@ -26,7 +63,7 @@ fn finish(
     let engine = NativeEngine::default();
     let prepared = engine.prepare(operation, predecessor, parameters).unwrap();
     let selected = sign_selected(&prepared, &key.d, "isolated Control lifecycle").unwrap();
-    engine.finalize(prepared, &selected, parameters).unwrap()
+    finalize_both(&engine, prepared, &selected, parameters)
 }
 
 impl Wallet {
@@ -212,7 +249,7 @@ impl Wallet {
                 .is_err()
         );
         engine.before_selection(&capsule, params).unwrap();
-        let completed = engine.finalize(prepared, &selected, params).unwrap();
+        let completed = finalize_both(&engine, prepared, &selected, params);
         let bytes = completed.completion().output_part(3).unwrap();
         assert!(completed.completion().output_part(1).unwrap().is_empty());
         let reread = NativeEngine::default()

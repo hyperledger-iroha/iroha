@@ -1,13 +1,16 @@
 //! Retained governance source allowance before custody changes and on restore.
 //!
 //! Every retained record occupies the global corpus, including zero/slashed and
-//! failed overdue releases. Variable controller identities are measured from the
-//! actual record; the supported source profile is not a global controller bound.
+//! failed overdue releases. Release transcripts carry fixed-width account
+//! commitments. Controller membership is stored separately.
+
+use std::borrow::Cow;
 
 use mv::storage::StorageReadOnly;
 
 use super::{
-    AccountId, GovernanceLockCustody, GovernanceLocksForReferendum, Hash, StateTransaction,
+    AccountId, GovernanceLockCustody, GovernanceLockRecord, GovernanceLocksForReferendum, Hash,
+    StateTransaction, WorldReadOnly,
 };
 use crate::fastpq::{
     FastpqSourceStatementBuildLimits,
@@ -44,7 +47,7 @@ fn future_release(
     custody: &GovernanceLockCustody,
     ceiling: FastpqSourceLimitsV1,
 ) -> Result<FastpqSourceLimitsV1, String> {
-    // Reject oversized variable identities before cloning them into a frame.
+    // Check that the account and asset identities fit before building the transcript.
     let identity_bytes = [
         norito::canonical_frame_len(owner),
         norito::canonical_frame_len(&custody.bond_escrow_account),
@@ -178,6 +181,42 @@ pub(super) fn validate_retained<'a>(
     Ok(())
 }
 
+/// Check whether the next block, at `height`, has room for a ballot of `owner`.
+///
+/// This is [`StateTransaction::validate_fastpq_governance_lock`] for a reader of the committed
+/// World. The start of that block first releases the locks that expired in the last committed
+/// block. A lock that expired earlier failed its release and stays in the corpus.
+///
+/// # Errors
+/// Returns the reason that the instruction would report.
+pub(crate) fn validate_next_block_governance_lock(
+    world: &impl WorldReadOnly,
+    referendum: &str,
+    owner: &AccountId,
+    custody: &GovernanceLockCustody,
+    height: u64,
+) -> Result<(), String> {
+    let due = |lock: &GovernanceLockRecord| lock.expiry_height.checked_add(1) == Some(height);
+    let groups: Vec<_> = world
+        .governance_locks()
+        .iter()
+        .filter_map(|(id, locks)| {
+            if !locks.locks.values().any(due) {
+                return Some((id, Cow::Borrowed(locks)));
+            }
+            let mut left = locks.clone();
+            left.locks.retain(|_, lock| !due(lock));
+            (!left.locks.is_empty()).then_some((id, Cow::Owned(left)))
+        })
+        .collect();
+    validate_retained(
+        world.parameters().block().fastpq_source(),
+        groups.iter().map(|(id, locks)| (*id, locks.as_ref())),
+        Some((referendum, owner, custody)),
+        None,
+    )
+}
+
 impl StateTransaction<'_, '_> {
     /// Preflight the complete prospective retained corpus before escrow movement.
     pub(crate) fn validate_fastpq_governance_lock(
@@ -200,7 +239,7 @@ impl StateTransaction<'_, '_> {
         Ok(())
     }
 
-    /// Preflight owner identity growth before rekey changes any State field.
+    /// Preflight the prospective owner and retained obligations before changing State.
     pub(crate) fn validate_fastpq_governance_rekey(
         &self,
         old: &AccountId,

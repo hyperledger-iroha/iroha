@@ -27,7 +27,7 @@ def token : Target → Perm
   | .definition d => ⟨"CanModifyAssetDefinitionMetadata", [d.id]⟩
 
 def reserved (k : String) : Bool :=
-  k.startsWith "kaigi__" || k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_feedback__"
+  k.startsWith "kaigi__" || k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_lease__" || k.startsWith "kaigi_relay_feedback__"
 
 def issuerKey := "iroha:asset_issuer_usage_policy_v1"
 
@@ -54,7 +54,7 @@ def nativeGuards (w : World State) (t : Target) (a : AccountId) (k : String)
     | none => [])
   | .definition _ =>
     if k = issuerKey && !w.fam.ctx.genesis then
-      [((owner w t).isSome, .notFound), (owner w t == some a, .unauthorized)]
+      [((owner w t).isSome, .notFound), (owner w t == some a, .policy)]
     else []
 
 def guards (w : World State) (t : Target) (a : AccountId) (k : String) (v : Option String) :

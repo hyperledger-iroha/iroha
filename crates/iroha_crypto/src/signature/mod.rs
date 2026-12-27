@@ -1,18 +1,22 @@
 // pub(crate) for inner modules it is not redundant, the contents of `signature` module get re-exported at root
 #![allow(clippy::redundant_pub_crate)]
 pub(crate) mod admission;
+#[cfg(feature = "pqc")]
+pub(crate) mod aigis;
 mod allocation;
 mod borrowed_payload;
 mod encoding;
 #[cfg(feature = "bls")]
 pub use allocation::PrepaidBlsSignatureError;
+#[cfg(feature = "pqc")]
+pub use allocation::PrepaidMlDsaSignatureError;
 pub use allocation::{ChargedSignature, SignatureAllocationError};
 #[cfg(feature = "bls")]
 pub use bls::BlsSigningError;
 pub use borrowed_payload::{BorrowedSignaturePayload, BorrowedSignaturePayloadError};
 pub use encoding::{
     SignatureEncodingError, ed25519_validate_signature_encoding,
-    mldsa65_validate_signature_encoding,
+    mldsa65_validate_signature_encoding, mldsa87_validate_signature_encoding,
 };
 #[cfg(feature = "bls")]
 pub(crate) mod bls;
@@ -20,6 +24,10 @@ pub(crate) mod ed25519;
 #[cfg(feature = "gost")]
 pub(crate) mod gost;
 pub(crate) mod mldsa;
+#[cfg(all(feature = "bls", feature = "pqc"))]
+pub mod mldsa_consensus;
+#[cfg(feature = "pqc")]
+pub mod mldsa_settlement;
 pub(crate) mod secp256k1;
 #[cfg(feature = "sm")]
 pub(crate) mod sm;
@@ -88,7 +96,10 @@ pub(crate) fn bls_full_key_cache_accesses_for_tests() -> usize {
 
 fn public_key_material_cached(public_key: &PublicKey) -> Result<PublicKeyMaterial<'_>, Error> {
     let (algorithm, payload) = public_key.try_to_bytes()?;
-    if algorithm == Algorithm::MlDsa {
+    if matches!(
+        algorithm,
+        Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3
+    ) {
         return crate::parse_public_key_material(algorithm, payload).map_err(Error::from);
     }
     #[cfg(feature = "sm")]
@@ -182,6 +193,13 @@ impl Signature {
                 secp256k1::EcdsaSecp256k1Sha256::try_sign(payload, sk)?
             }
             #[cfg(feature = "pqc")]
+            crate::PrivateKeyInner::AigisSig2Sm3(key) => {
+                reject_unsupported_signing_context(context, Algorithm::AigisSig2Sm3)?;
+                iroha_aigis::sign(&key.seed, payload)
+                    .ok_or_else(|| Error::Signing("Aigis-Sig2-SM3 sampling exhausted".into()))?
+                    .to_vec()
+            }
+            #[cfg(feature = "pqc")]
             crate::PrivateKeyInner::MlDsa(sk) if context.is_empty() => sk.try_sign(payload)?,
             #[cfg(feature = "pqc")]
             crate::PrivateKeyInner::MlDsa(sk) => sk.try_sign_with_context(context, payload)?,
@@ -248,14 +266,6 @@ impl Signature {
             payload: ConstVec::new(payload),
         }
     }
-    /// Transfer owned signature bytes into immutable storage, shrinking spare capacity as needed.
-    /// This constructor, like [`Self::from_bytes`], makes no validity claim.
-    #[must_use]
-    pub fn from_owned_bytes(payload: Vec<u8>) -> Self {
-        Self {
-            payload: ConstVec::from(payload),
-        }
-    }
     /// Fallibly create a signature from raw bytes received from an external boundary.
     ///
     /// This preserves [`Signature::from_bytes`] for tests and callers that intentionally reproduce
@@ -318,8 +328,9 @@ impl Signature {
     /// # Errors
     /// If passed string is not a valid hex.
     pub fn from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Ok(Self::from_bytes(&payload))
+        Ok(Self {
+            payload: ConstVec::from(hex_decode(payload.as_ref())?),
+        })
     }
     /// Fallibly create a signature from hex received from an external boundary.
     ///
@@ -330,8 +341,9 @@ impl Signature {
     /// Returns [`ParseError`] when the string is not valid hex, or when the
     /// decoded payload is empty or all zero.
     pub fn try_from_hex(payload: impl AsRef<str>) -> Result<Self, ParseError> {
-        let payload: Vec<u8> = hex_decode(payload.as_ref())?;
-        Self::try_from_bytes(&payload)
+        let signature = Self::from_hex(payload)?;
+        validate_signature_payload_for_admission(signature.payload())?;
+        Ok(signature)
     }
     /// Verify a message with its FIPS 204 signing context.
     ///
@@ -350,10 +362,8 @@ impl Signature {
             return self.verify(public_key, payload);
         }
         let (algorithm, bytes) = public_key.try_to_bytes()?;
-        if algorithm != Algorithm::MlDsa {
-            return Err(Error::BadSignature);
-        }
-        mldsa::verify_with_context(bytes, context, &self.payload, payload)
+        let parameters = mldsa::Parameters::for_algorithm(algorithm).ok_or(Error::BadSignature)?;
+        mldsa::verify_with_context(parameters, bytes, context, &self.payload, payload)
             .map_err(mldsa::Rejection::into_error)
     }
     /// Verify `payload` using signed data and [`crate::KeyPair::public_key`].
@@ -362,11 +372,8 @@ impl Signature {
     /// Fails if the message doesn't pass verification
     pub fn verify(&self, public_key: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let algorithm = public_key.try_algorithm()?;
-        if algorithm != Algorithm::MlDsa {
-            algorithm
-                .require_implementation(crate::CryptoOperation::VerifySignature)
-                .map_err(Error::UnsupportedImplementation)?;
-        }
+        admission::require_verifier(algorithm, self.payload())
+            .map_err(admission::SignatureVerificationError::into_error)?;
         #[cfg(feature = "bls")]
         {
             let (algorithm, key_bytes) = public_key.try_to_bytes()?;
@@ -376,8 +383,12 @@ impl Signature {
         }
         let material = public_key_material_cached(public_key)?;
         let public_key_full = match material {
-            PublicKeyMaterial::MlDsa(bytes) => {
-                return mldsa::verify(bytes, &self.payload, payload)
+            PublicKeyMaterial::AigisSig2Sm3(_) => {
+                return admission::verify_signature_borrowed(self, public_key, payload)
+                    .map_err(admission::SignatureVerificationError::into_error);
+            }
+            PublicKeyMaterial::MlDsa(parameters, bytes) => {
+                return mldsa::verify(parameters, bytes, &self.payload, payload)
                     .map_err(mldsa::Rejection::into_error);
             }
             #[cfg(feature = "sm")]
@@ -524,6 +535,15 @@ fn visit_signature_payload_elements(
         }
         if end != bytes.len() {
             return Err(ncore::Error::LengthMismatch);
+        }
+        return Ok(());
+    }
+    // All visitors here only copy or compare bytes. No visitor changes the field
+    // ceiling or layout, so identical one-byte prefixes share one ceiling check.
+    let body = bytes.get(offset..).ok_or(ncore::Error::LengthMismatch)?;
+    if let Some(elements) = ncore::inspect_framed_byte_elements(body, count) {
+        for (index, byte) in elements.enumerate() {
+            visit(index, byte);
         }
         return Ok(());
     }
@@ -1227,6 +1247,37 @@ mod tests {
         assert_eq!(signature.payload(), &[0x11u8; 64]);
     }
     #[test]
+    fn signature_element_walk_keeps_the_original_prefix_on_late_refusal() {
+        for flags in [0, ncore::header_flags::COMPACT_LEN] {
+            let _flags = ncore::DecodeFlagsGuard::enter(flags);
+            let header = if flags == 0 { 8 } else { 1 };
+            let mut bytes = 4_u64.to_le_bytes().to_vec();
+            for byte in [7, 9, 0, 8] {
+                bytes.extend_from_slice(&1_u64.to_le_bytes()[..header]);
+                bytes.push(byte);
+            }
+            let (count, offset) = signature_payload_geometry(&bytes).unwrap();
+            let mut out = [0xff; 4];
+            assert_eq!(count, out.len());
+            decode_signature_payload_elements(&bytes, offset, &mut out).unwrap();
+            assert_eq!(out, [7, 9, 0, 8]);
+            let limits = ncore::DecodeLimits::new(4, 1, 4, 4, 0);
+            for index in 0..count {
+                let mut malformed = bytes.clone();
+                malformed[offset + index * (header + 1)] = 2;
+                let mut prefix = [0xff; 4];
+                let error = ncore::with_decode_limits(limits, || {
+                    decode_signature_payload_elements(&malformed, offset, &mut prefix)
+                })
+                .unwrap_err();
+                assert!(error.is_decode_resource_limit());
+                assert_eq!(&prefix[..index], &out[..index]);
+                assert!(prefix[index..].iter().all(|&byte| byte == 0xff));
+            }
+        }
+    }
+
+    #[test]
     fn canonical_unpacked_signature_decode_uses_exact_fallible_storage() {
         let payload = [0x11_u8; 64];
         let mut bytes = Vec::with_capacity(8 + payload.len() * 9);
@@ -1500,15 +1551,6 @@ mod tests {
             "unexpected all-zero bare typed signature error: {err}"
         );
     }
-    #[test]
-    fn exact_owned_signature_preserves_its_backing() {
-        let bytes = vec![0x5a; 128];
-        let original = bytes.as_ptr();
-        let signature = Signature::from_owned_bytes(bytes);
-        assert_eq!(signature.payload().as_ptr(), original);
-        assert_eq!(signature.payload(), &[0x5a; 128]);
-    }
-
     #[test]
     fn signature_of_from_signature_wraps_payload() {
         let payload = (0u8..64).collect::<Vec<_>>();

@@ -3,29 +3,18 @@
 //! Products use four 64-bit limbs and division scans exactly 256 bits. No floating point,
 //! allocation or platform-specific reduction changes the result across validators.
 
-/// Compute a claim's payout, including cumulative rounding and the remaining-backing cap.
+/// Give each registered claim its own fixed entitlement, independent of the order in
+/// which other claimants settle, retry, bounce or become creditable.
 ///
-/// Returns `None` for an invalid rate (`denominator == 0` or `backing > denominator`). The
-/// face sum may exceed `u128`: two separate 256-bit products and their remainders avoid a
-/// 257-bit intermediate while computing the exact difference of floors.
+/// An invalid rate or insufficient remaining reserve is an accounting error. Silently
+/// capping a payment at the remaining balance would turn a shortfall into a race.
 #[must_use]
-pub fn payout(
-    backing: u128,
-    denominator: u128,
-    settled_face: u128,
-    amount: u128,
-    available: u128,
-) -> Option<u128> {
+pub fn payout(backing: u128, denominator: u128, amount: u128, available: u128) -> Option<u128> {
     if denominator == 0 || backing > denominator {
         return None;
     }
-    let (_, prior_remainder) = mul_div(settled_face, backing, denominator);
-    let (quotient, amount_remainder) = mul_div(amount, backing, denominator);
-    let (remainders, carry) = prior_remainder.overflowing_add(amount_remainder);
-    let rounds_up = carry || remainders >= denominator;
-    // Because backing <= denominator, the incremental rounded payout is <= amount.
-    let uncapped = quotient.checked_add(u128::from(rounds_up))?;
-    Some(uncapped.min(available))
+    let (entitlement, _) = mul_div(amount, backing, denominator);
+    (entitlement <= available).then_some(entitlement)
 }
 
 /// Multiply two u128 values into their exact four-limb little-endian product.
@@ -97,30 +86,30 @@ mod tests {
     }
 
     #[test]
-    fn payout_handles_full_width_face_sum_and_remainder_carry() {
+    fn payout_handles_full_width_products_and_rejects_unfunded_entitlements() {
         let max = u128::MAX;
-        assert_eq!(payout(max, max, max, max, max), Some(max));
-        assert_eq!(payout(max - 1, max, max - 1, max - 1, max), Some(max - 2));
-        assert_eq!(payout(1, 3, max, max, max), Some(max / 3));
-        assert_eq!(payout(1, 2, max, max, max), Some(1u128 << 127));
-        assert_eq!(payout(0, 1, max, max, max), Some(0));
-        assert_eq!(payout(1, 0, 0, 1, 1), None);
-        assert_eq!(payout(2, 1, 0, 1, 1), None);
+        assert_eq!(payout(max, max, max, max), Some(max));
+        assert_eq!(payout(max - 1, max, max - 1, max), Some(max - 2));
+        assert_eq!(payout(1, 3, max, max), Some(max / 3));
+        assert_eq!(payout(1, 2, max, max), Some(max / 2));
+        assert_eq!(payout(0, 1, max, 0), Some(0));
+        assert_eq!(payout(1, 0, 1, 1), None);
+        assert_eq!(payout(2, 1, 1, 1), None);
+        assert_eq!(payout(7, 10, 10, 2), None);
     }
 
     #[test]
-    fn cumulative_rounding_pays_exact_backing_in_any_partition() {
-        for parts in [[1u128, 2, 4, 3], [3, 4, 2, 1], [10, 0, 0, 0]] {
-            let mut face = 0;
+    fn payout_is_independent_of_order_and_retry() {
+        let claims = [1, 2, 4, 3];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
             let mut left = 7;
-            for amount in parts {
-                let paid = payout(7, 10, face, amount, left).unwrap();
-                face += amount;
-                left -= paid;
+            let mut paid = [0; 4];
+            for i in order {
+                paid[i] = payout(7, 10, claims[i], left).unwrap();
+                left -= paid[i];
             }
-            assert_eq!(left, 0);
-            assert_eq!(payout(7, 10, face, 100, left), Some(0));
+            assert_eq!(paid, [0, 1, 2, 2]);
+            assert_eq!(left, 2);
         }
-        assert_eq!(payout(7, 10, 0, 10, 2), Some(2));
     }
 }

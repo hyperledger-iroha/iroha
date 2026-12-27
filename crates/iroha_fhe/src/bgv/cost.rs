@@ -8,8 +8,8 @@
 //!
 //! # Sizes
 //!
-//! A resident residue and every key-frame residue occupy eight bytes. Ciphertext
-//! frame residues use their profile-derived prime bit widths. Every frame size is
+//! Resident residues and public-key frame residues occupy eight bytes. Ciphertext
+//! and switching-key frames use their profile-derived prime bit widths. Every frame size is
 //! the length of the canonical frame
 //! the crate encodes and decodes: [`super::Ciphertext::encoded_len`],
 //! [`super::PublicKey::encoded_len`], [`super::SwitchingKey::encoded_len`],
@@ -30,7 +30,9 @@
 //! Additions, subtractions, permutations and copies are not counted. The
 //! formulas below compose these per operation exactly as the code performs
 //! them, so the model changes only when the algorithm does.
-use super::{BgvError, BgvProfile, Ciphertext, EvaluationKeys, PublicKey, SecretKey, SwitchingKey};
+use super::{
+    BgvError, BgvProfile, Ciphertext, PublicKey, SecretKey, keys::evaluation_key_frame_bytes,
+};
 
 /// Bytes of one residue.
 pub const RESIDUE_BYTES: u64 = 8;
@@ -68,7 +70,12 @@ impl<'profile> CostModel<'profile> {
     /// Units of one forward transform of one limb: `(n/2) * log2(n)`.
     #[must_use]
     pub fn forward_transform_units(self) -> u64 {
-        self.degree() / 2 * u64::from(self.profile.degree().ilog2())
+        Self::forward_units_for_degree(self.profile.degree())
+    }
+
+    /// Butterfly multiplications for a validated power-of-two transform length.
+    pub(super) fn forward_units_for_degree(degree: usize) -> u64 {
+        word(degree) / 2 * u64::from(degree.ilog2())
     }
 
     /// Units of one inverse transform of one limb: forward plus the scaling by `n^-1`.
@@ -107,13 +114,13 @@ impl<'profile> CostModel<'profile> {
     /// Frame bytes of one switching key.
     #[must_use]
     pub fn switching_key_bytes(self) -> u64 {
-        word(SwitchingKey::encoded_len(self.profile))
+        evaluation_key_frame_bytes(self.profile, 0)
     }
 
     /// Frame bytes of the relinearization key and `galois_keys` Galois keys.
     #[must_use]
     pub fn evaluation_key_bytes(self, galois_keys: usize) -> u64 {
-        word(EvaluationKeys::encoded_len(self.profile, galois_keys))
+        evaluation_key_frame_bytes(self.profile, galois_keys)
     }
 
     /// Custody-frame bytes of the secret key.
@@ -299,6 +306,40 @@ mod tests {
     }
 
     #[test]
+    fn forward_units_for_degree_count_one_product_per_radix_two_butterfly() {
+        // Walk the stages of a length-n transform and count its butterflies.
+        let butterflies = |length: usize| {
+            let values = vec![0_u8; length];
+            let mut products = 0_u64;
+            let mut span = length;
+            while span > 1 {
+                span /= 2;
+                for chunk in values.chunks_exact(2 * span) {
+                    let (low, high) = chunk.split_at(span);
+                    products += word(low.iter().zip(high).count());
+                }
+            }
+            products
+        };
+        for bits in 0..=14 {
+            let length = 1_usize << bits;
+            assert_eq!(
+                CostModel::forward_units_for_degree(length),
+                butterflies(length),
+                "length {length}"
+            );
+        }
+        // The per-limb profile figure is the same count at N = 16 and N = 2^14.
+        let candidate = BgvProfile::candidate(BgvCandidate::AffineF257).expect("profile");
+        for profile in [toy(), candidate] {
+            assert_eq!(
+                CostModel::new(&profile).forward_transform_units(),
+                butterflies(profile.degree())
+            );
+        }
+    }
+
+    #[test]
     fn sizes_match_the_encoded_objects() {
         let profile = toy();
         let model = CostModel::new(&profile);
@@ -316,7 +357,10 @@ mod tests {
         );
         assert_eq!(model.public_key_bytes(), 32 + 8 * 2 * 3 * 16);
         // Two digits, two polynomials, five limbs.
-        assert_eq!(model.switching_key_bytes(), 37 + 8 * 2 * 2 * 5 * 16);
+        assert_eq!(
+            model.switching_key_bytes(),
+            37 + 2 * 2 * (3 * 30 + 2 * 31) * 16 / 8
+        );
         assert_eq!(
             model.evaluation_key_bytes(7),
             8 * model.switching_key_bytes()
@@ -421,8 +465,11 @@ mod tests {
             model.ciphertext_bytes(5, 2),
             Ok(36 + 8 * 5 + 50 * 2 * 6 * 16_384 / 8)
         );
-        // Three digits, two polynomials, eight limbs: 6 MiB plus the frame.
-        assert_eq!(model.switching_key_bytes(), 37 + 8 * 3 * 2 * 8 * 16_384);
+        // Each of the six digit polynomials has six 50-bit and two 60-bit limbs.
+        assert_eq!(
+            model.switching_key_bytes(),
+            37 + 3 * 2 * (6 * 50 + 2 * 60) * 16_384 / 8
+        );
         assert_eq!(model.public_key_bytes(), 32 + 8 * 2 * 6 * 16_384);
     }
 

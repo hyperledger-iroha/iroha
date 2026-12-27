@@ -3,8 +3,9 @@ groups:
     interval: 1m
     rules:
       - alert: SoranetSn16MixedMode
+        # The share of the rarer suite. A relay whose clients all use one suite is not mixed.
         expr: |
-          (sum by (mode) (increase(sn16_handshake_mode_total{handshake!="nk2"}[5m])))
+          min by (mode) (sum by (mode, handshake) (increase(sn16_handshake_mode_total[5m])))
           /
           clamp_min(sum by (mode) (increase(sn16_handshake_mode_total[5m])), 1)
           > 0.05
@@ -12,8 +13,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "SoraNet SNNet-16 mixed-mode detected"
-          description: "More than 5% of handshakes over the last 5 minutes negotiated non-hybrid suites; investigate relay/client capability drift before PQ enforcement."
+          summary: "SoraNet clients use both handshake suites"
+          description: "Each of the hybrid suites NK2 and NK3 made up more than 5% of the handshakes of the last 5 minutes; find the clients or relays that still prefer the other suite."
       - alert: SoranetSn16DowngradeSpike
         expr: sum by (mode) (increase(sn16_handshake_downgrade_total[5m])) > 5
         for: 5m
@@ -21,31 +22,39 @@ groups:
           severity: critical
         annotations:
           summary: "SoraNet SNNet-16 downgrade spike"
-          description: "Downgrade detections exceeded the expected burst budget; inspect downgrade reasons and pause proxy policy ratchets if necessary."
-      - alert: SoranetSn16PuzzleLatencyCritical
-        expr: |
-          (sum by (mode) (increase(sn16_puzzle_verify_seconds_sum[5m])))
-          /
-          clamp_min(sum by (mode) (increase(sn16_puzzle_verify_seconds_count[5m])), 1)
-          > 0.35
-        for: 3m
-        labels:
-          severity: critical
-        annotations:
-          summary: "SoraNet SNNet-16 puzzle verification slow"
-          description: "Average Argon2 puzzle verification time exceeded 350ms over the last 5 minutes; verify puzzle services and relay CPU headroom."
+          description: "Clients offered this relay too little more often than expected. A single client can cause this; compare the reasons and the other relays before changing a policy."
       - alert: SoranetSn16PuzzleSlow
         expr: |
           (sum by (mode) (increase(sn16_puzzle_verify_seconds_sum[5m])))
           /
           clamp_min(sum by (mode) (increase(sn16_puzzle_verify_seconds_count[5m])), 1)
-          > 0.75
+          > 0.35
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "SoraNet SNNet-16 puzzle verification degraded"
-          description: "Median Argon2 verification time stayed above 750ms for 10 minutes; check GPU/CPU saturation and puzzle-service backends."
+          summary: "SoraNet SNNet-16 puzzle verification slow"
+          description: "The average Argon2 verification stayed above 350ms for 10 minutes; check the CPU headroom of the relay."
+      - alert: SoranetSn16PuzzleLatencyCritical
+        expr: |
+          (sum by (mode) (increase(sn16_puzzle_verify_seconds_sum[5m])))
+          /
+          clamp_min(sum by (mode) (increase(sn16_puzzle_verify_seconds_count[5m])), 1)
+          > 0.75
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SoraNet SNNet-16 puzzle verification critically slow"
+          description: "The average Argon2 verification exceeded 750ms for 3 minutes; the relay admits far fewer clients than it is sized for."
+      - alert: SoranetHandshakeQuotaTableFull
+        expr: increase(soranet_handshake_untracked_remote_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SoraNet relay admits clients without a quota"
+          description: "The table of client networks is full, so unknown networks only have to solve the puzzle. Check for a flood, or raise pow.quotas.max_entries."
       - alert: SoranetSn16ProxyToggleStuck
         expr: soranet_proxy_policy_queue_depth > 0
         for: 5m

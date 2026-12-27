@@ -76,10 +76,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             XCTAssertEqual(payload.timeToLiveMs, descriptor.timeToLiveMs, name)
             XCTAssertEqual(payload.nonce, descriptor.nonce, name)
             XCTAssertEqual(payload.metadata, descriptor.metadata, name)
-            let authority = try AccountAddress.fromCanonicalCompactAccountPayload(
-                payload.authority,
-                layout: .dense
-            )
+            let authority = try AccountIdCodec.decode(payload.authority, layout: .dense)
             XCTAssertEqual(
                 try authority.toI105(networkPrefix: Self.networkPrefix),
                 descriptor.authority,
@@ -125,9 +122,10 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             )
             XCTAssertEqual(rebuiltPayload, fixture.densePayload, "\(name): rebuilt dense payload")
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedTransaction(
+                try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                     transactionPayload: rebuiltPayload,
                     signature: inspected.signature,
+                    authorityWitness: .single(algorithm: .ed25519, publicKey: inspected.signerPublicKey),
                     layout: .dense
                 ),
                 fixture.denseSigned,
@@ -152,8 +150,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             XCTAssertEqual(compact.signerPublicKey, inspected.signerPublicKey, name)
             XCTAssertNotEqual(compact.signature, inspected.signature, name)
             XCTAssertEqual(
-                try AccountAddress.fromCanonicalCompactAccountPayload(compact.payload.authority)
-                    .canonicalBytes(),
+                try AccountIdCodec.decode(compact.payload.authority).canonicalBytes(),
                 try authority.canonicalBytes(),
                 name
             )
@@ -190,18 +187,20 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                 "\(name): rebuilt compact payload"
             )
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedTransaction(
+                try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                     transactionPayload: fixture.compactPayload,
                     signature: compact.signature,
+                    authorityWitness: .single(algorithm: .ed25519, publicKey: compact.signerPublicKey),
                     layout: .compact
                 ),
                 fixture.compactSigned,
                 "\(name): rebuilt compact signed transaction"
             )
             XCTAssertEqual(
-                SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+                try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
                     transactionPayload: fixture.compactPayload,
-                    signature: compact.signature
+                    signature: compact.signature,
+                    authorityWitness: .single(algorithm: .ed25519, publicKey: compact.signerPublicKey)
                 ).signedTransaction,
                 fixture.compactSigned,
                 "\(name): the versioned envelope still carries the compact layout"
@@ -216,8 +215,9 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             compactTotal += fixture.compactSigned.count
             XCTAssertLessThan(fixture.denseSigned.count, fixture.compactSigned.count, name)
         }
-        // Measured by the Rust data model on the same fixtures: about 47% smaller.
-        XCTAssertLessThan(denseTotal * 100, compactTotal * 56)
+        // Pin both Rust corpus sizes so growth in either encoding is visible.
+        XCTAssertEqual(compactTotal, 16_487)
+        XCTAssertEqual(denseTotal, 10_538)
     }
 
     func testSdkSignedDenseTransactionVerifiesOnlyInTheDenseLayout() throws {
@@ -245,9 +245,10 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
 
             // The SDK signs the hash of the dense payload bytes.
             let signature = try signingKey.sign(IrohaHash.hash(fixture.densePayload))
-            let signed = SingleInstructionSwiftNoritoEncoder.signedTransaction(
+            let signed = try SingleInstructionSwiftNoritoEncoder.signedTransaction(
                 transactionPayload: fixture.densePayload,
                 signature: signature,
+                authorityWitness: SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey),
                 layout: .dense
             )
             let inspected = try ToriiCanonicalTransactionDraft.inspectSignedTransaction(
@@ -271,6 +272,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                     SingleInstructionSwiftNoritoEncoder.signedTransaction(
                         transactionPayload: fixture.densePayload,
                         signature: compactSignature,
+                        authorityWitness: SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey),
                         layout: .dense
                     ),
                     layout: .dense,
@@ -283,6 +285,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                     SingleInstructionSwiftNoritoEncoder.signedTransaction(
                         transactionPayload: fixture.compactPayload,
                         signature: signature,
+                        authorityWitness: SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey),
                         layout: .compact
                     ),
                     layout: .compact,
@@ -402,17 +405,15 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
 
     // MARK: - Typed parts in the dense layout
 
-    func testAccountControllerPayloadsRoundTripInTheDenseLayout() throws {
-        try requireNativeTestCapability(
-            NoritoNativeBridge.shared.isAccountAddressCodecAvailable,
-            "account-address validation needs the NoritoBridge address codec"
-        )
+    /// A Norito `AccountId` is the `Vec<u8>` payload of the 50 ID bytes: a varint count in the
+    /// dense layout, a u64 count in the current ones (`specs/account_id_commitment.md` section 2.3).
+    func testAccountIdPayloadsRoundTripInTheDenseLayout() throws {
         let url = Self.repositoryRoot.appendingPathComponent("fixtures/account/multisig_wire_v1.json")
         let root = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
         )
         let positives = try XCTUnwrap(root["positive"] as? [[String: Any]])
-        XCTAssertEqual(positives.count, 16)
+        XCTAssertFalse(positives.isEmpty)
         for item in positives {
             let name = try XCTUnwrap(item["name"] as? String)
             let literal = try XCTUnwrap(item["i105"] as? String)
@@ -420,93 +421,23 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                 Data(hexString: XCTUnwrap(item["account_id_payload_hex"] as? String))
             )
             let address = try AccountAddress.parseEncoded(literal, expectedPrefix: Self.networkPrefix)
+            let id = try address.canonicalBytes()
 
-            // The current layouts are unchanged.
-            XCTAssertEqual(try address.compactNoritoAccountControllerPayload(), compact, name)
-            XCTAssertEqual(try address.noritoAccountControllerPayload(layout: .compact), compact, name)
-            XCTAssertEqual(
-                try address.noritoAccountControllerPayload(layout: .fixed),
-                try address.noritoAccountControllerPayload(),
-                name
-            )
+            // The current layouts write the same bytes.
+            XCTAssertEqual(address.noritoAccountIdPayload(), compact, name)
+            XCTAssertEqual(address.noritoAccountIdPayload(layout: .fixed), compact, name)
+            XCTAssertEqual(compact, Data([0x32, 0, 0, 0, 0, 0, 0, 0]) + id, name)
 
-            let dense = try address.noritoAccountControllerPayload(layout: .dense)
-            XCTAssertLessThan(dense.count, compact.count, name)
-            let expectedTag: UInt8 = item["policy"] is [String: Any] ? 1 : 0
-            XCTAssertEqual(dense.first, expectedTag, name)
-            // The typed decoder reads the dense payload back to the same address
-            // and requires it to be the exact dense encoding of that address.
-            let decoded = try AccountAddress.fromCanonicalCompactAccountPayload(dense, layout: .dense)
-            XCTAssertEqual(try decoded.canonicalBytes(), try address.canonicalBytes(), name)
-            // Neither layout reads the other, and truncation or a suffix is
-            // refused. The Swift decoder refuses each before any validation.
-            XCTAssertFalse(AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(dense), name)
-            XCTAssertFalse(
-                AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(compact, layout: .dense),
-                name
-            )
-            XCTAssertFalse(
-                AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                    Data(dense.dropLast()),
-                    layout: .dense
-                ),
-                name
-            )
-            XCTAssertFalse(
-                AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                    dense + Data([0]),
-                    layout: .dense
-                ),
-                name
-            )
+            let dense = address.noritoAccountIdPayload(layout: .dense)
+            XCTAssertEqual(dense, Data([0x32]) + id, name)
+            XCTAssertEqual(try CanonicalNorito.encodeAccountId(literal, layout: .dense), dense, name)
+            XCTAssertEqual(try AccountIdCodec.decode(dense, layout: .dense), address, name)
+            // Neither layout reads the other, and truncation or a suffix is refused.
+            XCTAssertFalse(AccountIdCodec.isCanonical(dense), name)
+            XCTAssertFalse(AccountIdCodec.isCanonical(compact, layout: .dense), name)
+            XCTAssertFalse(AccountIdCodec.isCanonical(Data(dense.dropLast()), layout: .dense), name)
+            XCTAssertFalse(AccountIdCodec.isCanonical(dense + Data([0]), layout: .dense), name)
         }
-
-        // Exact dense bytes, written out by hand from the layout rules.
-        func item(_ name: String) throws -> [String: Any] {
-            try XCTUnwrap(positives.first { $0["name"] as? String == name }, name)
-        }
-        let single = try item("ed25519")
-        let singleCanonical = try XCTUnwrap(
-            Data(hexString: XCTUnwrap(single["canonical_address_hex"] as? String))
-        )
-        // tag 0, field(34) = count 33, algorithm 0, the 32-byte key.
-        let singleDense = Data([0x00, 0x22, 0x21, 0x00]) + singleCanonical.suffix(32)
-        let singleLiteral = try XCTUnwrap(single["i105"] as? String)
-        XCTAssertEqual(try CanonicalNorito.encodeAccountId(singleLiteral, layout: .dense), singleDense)
-        XCTAssertEqual(
-            try CanonicalNorito.encodeAccountId(singleLiteral, layout: .compact),
-            try CanonicalNorito.encodeCompactAccountId(singleLiteral)
-        )
-        XCTAssertTrue(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(singleDense, layout: .dense)
-        )
-
-        let multisig = try item("weighted-two")
-        let policy = try XCTUnwrap(multisig["policy"] as? [String: Any])
-        let members = try XCTUnwrap(policy["members"] as? [[String: Any]])
-        XCTAssertEqual(members.count, 2)
-        var expected = Data([
-            0x01, 0x55, // tag 1 (multisig), policy field of 85 bytes
-            0x01, 0x01, // version
-            0x02, 0x02, 0x00, // threshold
-            0x4F, 0x02, // members field of 79 bytes, two members
-        ])
-        for member in members {
-            XCTAssertEqual(member["algorithm"] as? String, "ed25519")
-            let key = try XCTUnwrap(Data(hexString: XCTUnwrap(member["public_key_hex"] as? String)))
-            let weight = try XCTUnwrap(member["weight"] as? Int)
-            // member field(38): key field(34) = count 33, algorithm 0, key; weight field(2).
-            expected.append(contentsOf: [0x26, 0x22, 0x21, 0x00])
-            expected.append(key)
-            expected.append(contentsOf: [0x02, UInt8(weight), 0x00])
-        }
-        XCTAssertEqual(
-            try CanonicalNorito.encodeAccountId(XCTUnwrap(multisig["i105"] as? String), layout: .dense),
-            expected
-        )
-        XCTAssertTrue(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(expected, layout: .dense)
-        )
     }
 
     func testFeePaymentAndMetadataFollowTheNamedLayout() throws {
@@ -521,7 +452,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
         ]
         if NoritoNativeBridge.shared.isAccountAddressCodecAvailable {
             // The sponsor account literal is validated by the native address codec.
-            let sponsor = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+            let sponsor = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
             intents.append(
                 .sponsor(
                     programId: try FeeSponsorProgramId(sponsor: sponsor, name: "wallet_fx"),
@@ -946,42 +877,23 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             )
         )
 
+        // The signer is the transaction's authority witness; its layout is never inferred.
         let key = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
-        func controller(_ layout: NoritoWireLayout) -> Data {
-            NoritoLayoutCodec.encodeEnum(
-                tag: 0,
-                fields: [NoritoLayoutCodec.encodeConstVec(Data([0]) + key, layout: layout)],
-                layout: layout
-            )
-        }
+        let witness = AuthorityWitness.single(algorithm: .ed25519, publicKey: key)
         XCTAssertEqual(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.compact),
-                context: "authority"
-            ),
-            key
+            try AuthorityWitness.decode(witness.encode(layout: .compact), layout: .compact),
+            witness
         )
         XCTAssertEqual(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.dense),
-                context: "authority",
-                layout: .dense
-            ),
-            key
+            try AuthorityWitness.decode(witness.encode(layout: .dense), layout: .dense),
+            witness
         )
-        XCTAssertEqual(controller(.dense), Data([0x00, 0x22, 0x21, 0x00]) + key)
+        XCTAssertNotEqual(witness.encode(layout: .dense), witness.encode(layout: .compact))
         XCTAssertThrowsError(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.dense),
-                context: "authority"
-            )
+            try AuthorityWitness.decode(witness.encode(layout: .dense), layout: .compact)
         )
         XCTAssertThrowsError(
-            try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-                controller(.compact),
-                context: "authority",
-                layout: .dense
-            )
+            try AuthorityWitness.decode(witness.encode(layout: .compact), layout: .dense)
         )
     }
 

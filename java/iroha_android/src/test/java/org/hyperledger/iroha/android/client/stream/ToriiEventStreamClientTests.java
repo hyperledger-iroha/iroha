@@ -81,7 +81,8 @@ public final class ToriiEventStreamClientTests {
               return new byte[] {1, 2, 3};
             },
             Long.valueOf(timestampMs),
-            nonce);
+            nonce,
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     final ToriiEventStreamClient client =
         ToriiEventStreamClient.builder()
             .setBaseUri(URI.create("https://example.com/api"))
@@ -682,7 +683,7 @@ public final class ToriiEventStreamClientTests {
     for (final String filter :
         List.of(
             "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"halo2/ipa/orchard\",\"name\":\"vk\"},\"event_set\":{\"Registered\":true}}}",
-            "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\" halo2/ipa\",\"name\":\"vk\"},\"event_set\":{\"Registered\":true}}}",
+            "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\" pipa-r/pasta\",\"name\":\"vk\"},\"event_set\":{\"Registered\":true}}}",
             "{\"Proof\":{\"id_matcher\":{\"backend\":\"mock/dev\",\"hash_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"event_set\":{\"Verified\":true}}}",
             "{\"Proof\":{\"id_matcher\":{\"backend\":\"groth16/bls12-377\",\"hash_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"event_set\":{\"Verified\":true}}}")) {
       try {
@@ -720,7 +721,7 @@ public final class ToriiEventStreamClientTests {
             "\"vk:main\"",
             "42")) {
       final String filter =
-          "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"name\":"
+          "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"pipa-r/pasta\",\"name\":"
               + nameJson
               + "},\"event_set\":{\"Registered\":true}}}";
       try {
@@ -760,7 +761,7 @@ public final class ToriiEventStreamClientTests {
             "\"0x0x" + "a".repeat(64) + "\"",
             "42")) {
       final String filter =
-          "{\"Proof\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"hash_hex\":"
+          "{\"Proof\":{\"id_matcher\":{\"backend\":\"pipa-r/pasta\",\"hash_hex\":"
               + hashJson
               + "},\"event_set\":{\"Verified\":true}}}";
       try {
@@ -819,7 +820,7 @@ public final class ToriiEventStreamClientTests {
             .setTransportExecutor(executor)
             .build();
     final String filter =
-        "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"name\":\" vk_main \"},\"event_set\":{\"Registered\":true}}}";
+        "{\"VerifyingKey\":{\"id_matcher\":{\"backend\":\"pipa-r/pasta\",\"name\":\" vk_main \"},\"event_set\":{\"Registered\":true}}}";
 
     client
         .openSseStream("/v1/events/sse", eventFilterOptions(filter), event -> {})
@@ -850,7 +851,7 @@ public final class ToriiEventStreamClientTests {
     final String hash = "A".repeat(64);
     final String proofHash = "B".repeat(64);
     final String filter =
-        "{\"Proof\":{\"id_matcher\":{\"backend\":\"halo2/ipa\",\"hash_hex\":\"0x"
+        "{\"Proof\":{\"id_matcher\":{\"backend\":\"pipa-r/pasta\",\"hash_hex\":\"0x"
             + hash
             + "\",\"proof_hash_hex\":\""
             + proofHash

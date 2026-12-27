@@ -1,6 +1,8 @@
-"""Exercise rendered native signer-descriptor custody and the one-shot first boot with disposable fixtures."""
+"""Exercise native signer custody, first boot and storage recovery with disposable fixtures."""
 import ast
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,8 @@ unit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(unit)
 
 FRESH_KEY = "--sumeragi-assert-fresh-key"
+STORAGE_RESTORED = "--sumeragi-storage-restored"
+STORAGE_MARKER = "sumeragi-storage-restored"
 
 
 class ValidatorUnitTests(unittest.TestCase):
@@ -186,9 +190,10 @@ class ValidatorUnitTests(unittest.TestCase):
         return path
 
     def execute(self, paths, *, beacon=True, reached_exec=True, occupy=False, config_file="config.toml",
-                fresh_key=False, exec_outcome="fail", during_staging=None):
+                fresh_key=False, storage_restored=False, exec_outcome="fail", during_staging=None):
         runtime, credential = paths
         state_root = self.state(paths)
+        marker = state_root / "sumeragi-records" / STORAGE_MARKER
         code = unit.launcher(
             "taira-validator-1", str(runtime),
             str(credential) if beacon else None, config_file=config_file, state_root=str(state_root),
@@ -198,7 +203,7 @@ class ValidatorUnitTests(unittest.TestCase):
         # exercise production cleanup or ends the process like a real exec,
         # which never returns to the launcher. Fixture bytes never enter output.
         # `during_staging` changes the state root at the first signer read,
-        # after the launcher's initial first-boot check and before its exec.
+        # after the launcher's initial safety checks and before its exec.
         driver = r'''
 import json, os, sys
 request = json.load(sys.stdin)
@@ -213,13 +218,24 @@ if request["during_staging"] is not None:
     def mutate_then_read(descriptor, buffers):
         if not mutated:
             mutated.append(request["during_staging"])
-            if request["during_staging"] == "replace-token":
+            change = request["during_staging"]
+            if change in ("replace-token", "replace-marker"):
                 # A new inode created beside the old one, then renamed over it.
-                replacement = request["token"] + ".replacement"
+                current = request["token"] if change == "replace-token" else request["marker"]
+                replacement = current + ".replacement"
                 os.close(os.open(replacement, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-                os.rename(replacement, request["token"])
-            else:
+                os.rename(replacement, current)
+            elif change == "remove-marker":
+                os.unlink(request["marker"])
+            elif change == "add-marker":
+                os.close(os.open(request["marker"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            elif change == "stage-first-boot":
+                pending = os.path.join(request["state_root"], ".sumeragi-first-boot.next")
+                os.close(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            elif change == "create-records":
                 os.mkdir(os.path.join(request["state_root"], "sumeragi-records"), 0o700)
+            else:
+                raise AssertionError(change)
         return signer_read(descriptor, buffers)
     os.readv = mutate_then_read
 def observe_exec(executable, argv):
@@ -231,6 +247,11 @@ def observe_exec(executable, argv):
                      "--sora"]
     if request["fresh_key"]:
         expected_argv.append("--sumeragi-assert-fresh-key")
+    if request["storage_restored"]:
+        expected_argv.append("--sumeragi-storage-restored")
+        assert not request["fresh_key"]
+        # Core moves the marker with its records. The launcher never consumes it.
+        assert os.lstat(request["marker"]).st_ino == request["marker_inode"]
     assert argv == expected_argv, argv
     # A first-boot token never survives into the daemon's lifetime.
     assert not os.path.lexists(request["token"])
@@ -272,6 +293,8 @@ sys.stdout.write(json.dumps({"failure": failure}))
                               "beacon": beacon, "reached_exec": reached_exec,
                               "occupy": occupy, "config_file": config_file,
                               "fresh_key": fresh_key, "exec_outcome": exec_outcome,
+                              "storage_restored": storage_restored, "marker": str(marker),
+                              "marker_inode": marker.lstat().st_ino if storage_restored else None,
                               "during_staging": during_staging, "state_root": str(state_root),
                               "token": str(state_root / "sumeragi-first-boot")}),
             text=True, capture_output=True, timeout=10, check=False,
@@ -562,6 +585,204 @@ sys.stdout.write(json.dumps({"failure": failure}))
                     unit.arm_first_boot("taira-validator-2", state_root=invalid)
             with self.assertRaises(ValueError):
                 unit.arm_first_boot("taira-validator-5", state_root=str(root))
+
+    def test_storage_recovery_retries_until_core_quarantines_the_records(self):
+        for beacon, config_file in ((False, "config.toml"), (True, "beacon.toml")):
+            with self.subTest(beacon=beacon), tempfile.TemporaryDirectory() as directory:
+                paths = self.inputs(directory)
+                root = self.state(paths)
+                records = root / "sumeragi-records"
+                records.mkdir(mode=0o700)
+                old = self.fixture(records, "old-record", 47)
+                log = self.fixture(root, "sumeragi-installation.log", 59)
+                retained = {path: path.read_bytes() for path in (*paths, log)}
+                old_bytes = old.read_bytes()
+                marker = records / STORAGE_MARKER
+                self.assertEqual(unit.arm_storage_restored("taira-validator-1", state_root=str(root)),
+                                 str(marker))
+                self.assert_token(marker)
+                armed = marker.lstat()
+                with self.assertRaises((RuntimeError, FileExistsError)):
+                    unit.arm_storage_restored("taira-validator-1", state_root=str(root))
+                options = {"beacon": beacon, "config_file": config_file}
+                failed = self.execute(paths, storage_restored=True, **options)
+                self.assertEqual(failed["failure"], "simulated exec failure")
+                self.assert_no_launch_copies(paths)
+                for _ in range(2):
+                    launch = self.execute(paths, storage_restored=True, exec_outcome="replace", **options)
+                    self.assertEqual(launch["exec"].count(STORAGE_RESTORED), 1)
+                    self.assertNotIn(FRESH_KEY, launch["exec"])
+                    self.assert_token(marker)
+                    self.assertEqual(marker.lstat().st_ino, armed.st_ino)
+                    self.assertEqual(old.read_bytes(), old_bytes)
+                # Model Core's durable rename, then starts both before and after
+                # it has created a new live records directory.
+                quarantine = root / "sumeragi-records.quarantined-1"
+                records.rename(quarantine)
+                for recreate in (False, True):
+                    if recreate:
+                        records.mkdir(mode=0o700)
+                    launch = self.execute(paths, exec_outcome="replace", **options)
+                    self.assertNotIn(STORAGE_RESTORED, launch["exec"])
+                    self.assertNotIn(FRESH_KEY, launch["exec"])
+                    self.assertFalse(os.path.lexists(marker))
+                    self.assertEqual((quarantine / old.name).read_bytes(), old_bytes)
+                    self.assertEqual((quarantine / STORAGE_MARKER).lstat().st_ino, armed.st_ino)
+                    self.assertEqual({path: path.read_bytes() for path in retained}, retained)
+
+    def test_storage_recovery_residual_history_forbids_a_fresh_key_but_allows_restart(self):
+        for history in ("sumeragi-records.quarantined-1", "storage-sumeragi-bodies"):
+            with self.subTest(history=history), tempfile.TemporaryDirectory() as directory:
+                paths = self.inputs(directory)
+                root = self.state(paths)
+                retained = root / history
+                retained.mkdir(mode=0o700)
+                evidence = self.fixture(retained, "old-entry", 43)
+                original = evidence.read_bytes()
+                token = root / "sumeragi-first-boot"
+                with self.assertRaisesRegex(RuntimeError, "safety history already exists"):
+                    self.arm(paths)
+                self.assertFalse(os.path.lexists(token))
+                self.place_token(token)
+                refused = self.execute(paths, reached_exec=False)
+                self.assertIn("safety history already exists", refused["failure"])
+                self.assert_token(token)
+                self.assert_no_launch_copies(paths)
+                token.unlink()
+                restart = self.execute(paths, exec_outcome="replace")
+                self.assertNotIn(FRESH_KEY, restart["exec"])
+                self.assertNotIn(STORAGE_RESTORED, restart["exec"])
+                self.assertEqual(evidence.read_bytes(), original)
+                self.assertEqual(list(root.iterdir()), [retained])
+
+    def test_storage_recovery_requires_existing_trusted_records(self):
+        for change in ("absent", "symlink", "writable-records", "writable-root"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                paths = self.inputs(directory)
+                root = self.state(paths)
+                records = root / "sumeragi-records"
+                marker = records / STORAGE_MARKER
+                if change == "symlink":
+                    actual = root / "other-records"
+                    actual.mkdir(mode=0o700)
+                    records.symlink_to(actual)
+                elif change != "absent":
+                    records.mkdir(mode=0o700)
+                    (records if change == "writable-records" else root).chmod(0o770)
+                with self.assertRaises((RuntimeError, OSError)):
+                    unit.arm_storage_restored("taira-validator-1", state_root=str(root))
+                self.assertFalse(os.path.lexists(marker))
+                if change == "absent":
+                    self.assertFalse(os.path.lexists(records))
+                    continue
+                self.place_token(marker)
+                self.execute(paths, reached_exec=False)
+                self.assert_token(marker)
+                self.assert_no_launch_copies(paths)
+
+    def test_storage_recovery_rejects_both_first_boot_slots(self):
+        for name in ("sumeragi-first-boot", ".sumeragi-first-boot.next"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                paths = self.inputs(directory)
+                root = self.state(paths)
+                records = root / "sumeragi-records"
+                records.mkdir(mode=0o700)
+                token = self.place_token(root / name)
+                marker = records / STORAGE_MARKER
+                with self.assertRaises(RuntimeError):
+                    unit.arm_storage_restored("taira-validator-1", state_root=str(root))
+                self.assertFalse(os.path.lexists(marker))
+                self.place_token(marker)
+                self.execute(paths, reached_exec=False)
+                self.assert_token(token)
+                self.assert_token(marker)
+                self.assert_no_launch_copies(paths)
+
+    def test_storage_recovery_never_replaces_or_uses_an_untrusted_marker(self):
+        for change in ("nonempty", "directory", "symlink", "hardlink", "mode"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                paths = self.inputs(directory)
+                root = self.state(paths)
+                records = root / "sumeragi-records"
+                records.mkdir(mode=0o700)
+                marker = records / STORAGE_MARKER
+                if change == "symlink":
+                    marker.symlink_to(self.place_token(root / "other-marker"))
+                elif change == "directory":
+                    marker.mkdir(mode=0o700)
+                else:
+                    self.place_token(marker)
+                    if change == "nonempty":
+                        marker.write_bytes(b"unexpected content")
+                    elif change == "hardlink":
+                        os.link(marker, root / "other-marker")
+                    else:
+                        marker.chmod(0o640)
+                original = marker.lstat()
+                with self.assertRaises((RuntimeError, FileExistsError)):
+                    unit.arm_storage_restored("taira-validator-1", state_root=str(root))
+                self.execute(paths, reached_exec=False)
+                self.assertEqual(marker.lstat(), original)
+                self.assert_no_launch_copies(paths)
+
+    def test_storage_recovery_marker_cannot_alias_either_signer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.inputs(directory)
+            root = self.state(paths)
+            marker = str(root / "sumeragi-records" / STORAGE_MARKER)
+            for runtime, beacon in ((marker, None), (str(paths[0]), marker)):
+                with self.subTest(runtime=runtime), self.assertRaises(ValueError):
+                    unit.launcher("taira-validator-1", runtime, beacon, state_root=str(root))
+
+    def test_storage_recovery_rechecks_marker_while_staging_signers(self):
+        for change in ("replace-marker", "remove-marker", "add-marker", "stage-first-boot"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                paths = self.inputs(directory)
+                root = self.state(paths)
+                records = root / "sumeragi-records"
+                records.mkdir(mode=0o700)
+                old = self.fixture(records, "old-record", 17)
+                originals = {path: path.read_bytes() for path in (*paths, old)}
+                marker = records / STORAGE_MARKER
+                if change != "add-marker":
+                    self.place_token(marker)
+                    before = marker.lstat()
+                self.execute(paths, reached_exec=False, during_staging=change)
+                if change == "remove-marker":
+                    self.assertFalse(os.path.lexists(marker))
+                else:
+                    self.assert_token(marker)
+                if change == "replace-marker":
+                    self.assertNotEqual(marker.lstat().st_ino, before.st_ino)
+                if change == "stage-first-boot":
+                    self.assert_token(root / ".sumeragi-first-boot.next")
+                self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+                self.assert_no_launch_copies(paths)
+
+    def test_storage_recovery_cli_takes_only_role_and_reports_the_armed_path(self):
+        role = "taira-validator-1"
+        with tempfile.TemporaryDirectory() as directory, patch.object(unit, "STATE_ROOT_PARENT", directory):
+            root = Path(directory) / role
+            records = root / "sumeragi-records"
+            records.mkdir(mode=0o700, parents=True)
+            marker = records / STORAGE_MARKER
+            base = [str(SCRIPT), "--arm-storage-restored", "--role", role]
+            for argv in (base[:2], base + ["--arm-first-boot"],
+                         base + ["--runtime-key", str(root / "key")],
+                         base + ["--global-beacon-credential", str(root / "beacon")],
+                         base + ["--config-file", "config.toml"],
+                         base + ["--amend-unit", str(root / "unit")],
+                         base + ["--rate-config-receipt", str(root / "receipt")],
+                         base + ["--output", str(root / "output")]):
+                with self.subTest(argv=argv), patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as rejected:
+                        unit.main()
+                    self.assertEqual(rejected.exception.code, 2)
+                    self.assertFalse(os.path.lexists(marker))
+            with patch.object(sys, "argv", base), redirect_stdout(io.StringIO()) as output:
+                unit.main()
+            self.assertEqual(output.getvalue(), str(marker) + "\n")
+            self.assert_token(marker)
 
     def test_cli_arming_takes_only_a_role(self):
         base = [sys.executable, str(SCRIPT), "--arm-first-boot"]

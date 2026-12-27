@@ -607,6 +607,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
             }
             _ => return Err(Error::Invalid("review operation")),
         };
+        self.require_operation_authority(kind)?;
         let (selected, manifest) = self.sync_manifest()?;
         let released = self.indexed_step(&manifest, manifest.indexed.ok_or(Error::NoHead)?)?;
         let binding = self.review_source(selected, &manifest, &released)?;
@@ -992,7 +993,8 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     /// preparation intake can issue a newly approved recovery capability, never replan one.
     /// A current Archive fold or selected Pending returns tokenless `Waiting`.
     /// # Errors
-    /// Invalid/foreign Request, missing or changed source/fold/originals, failed controls or unavailable storage/observations.
+    /// Unqualified Send authority, invalid/foreign Request, missing or changed source,
+    /// fold or originals, failed controls or unavailable storage/observations.
     pub fn review_send(
         &mut self,
         request_id: [u8; 32],

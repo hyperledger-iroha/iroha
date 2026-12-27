@@ -25,10 +25,16 @@ pub const DELTA_NOMINAL: Millis = 500;
 pub const LOCAL_DELAY_NOMINAL: Millis = 50;
 /// Extra frame budget over `max_block_bytes`: the certificate/header allowance plus the
 /// complete bounded control frame and worst-case member key/TC overhead up to the generic core committee bound (§9.4, O10).
-#[allow(clippy::cast_possible_truncation, reason = "const operands ≤ 64 KiB")]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "closed static frame limits fit u32"
+)]
 pub const FRAME_OVERHEAD: u32 = 64 * 1024
     + crate::types::MAX_COMMITTEE_SIZE as u32 * (crate::types::MAX_PUBLIC_KEY_LEN + 64) as u32
     + crate::types::MAX_CONTROL_WITNESS_BYTES as u32
+    + crate::availability::MAX_AVAILABILITY_FRAME_BYTES as u32
+    + 4 * crate::types::MAX_SIGNATURE_BUNDLE_BYTES as u32
+    + crate::types::ML_DSA_SIGNATURE_LEN as u32
     + 32;
 
 /// Transport frame budget for a committed payload and its sync response.
@@ -972,9 +978,12 @@ mod tests {
                 + crate::types::MAX_COMMITTEE_SIZE as u64
                     * (crate::types::MAX_PUBLIC_KEY_LEN + 64) as u64
                 + crate::types::MAX_CONTROL_WITNESS_BYTES as u64
+                + crate::availability::MAX_AVAILABILITY_FRAME_BYTES as u64
+                + 4 * crate::types::MAX_SIGNATURE_BUNDLE_BYTES as u64
+                + crate::types::ML_DSA_SIGNATURE_LEN as u64
                 + 32
         );
-        assert_eq!(FRAME_OVERHEAD, 264_224);
+        assert_eq!(FRAME_OVERHEAD, 5_970_122);
         let local = LocalParams::default();
         assert_eq!(local.sync_max_bytes, 16 * 1024 * 1024 + FRAME_OVERHEAD);
         let with_payload = |max_block_bytes: u32| {
@@ -1006,7 +1015,7 @@ mod tests {
             u64::from(local.sync_max_bytes) + u64::from(FRAME_OVERHEAD),
             transport
         );
-        assert!(transport <= 17 * 1024 * 1024);
+        assert!(transport <= 32 * 1024 * 1024);
     }
 
     /// A committed payload must leave at least one local sync setting that can serve it.
@@ -1088,6 +1097,9 @@ mod tests {
             64 * 1024,
             crate::types::MAX_COMMITTEE_SIZE * operands,
             crate::types::MAX_CONTROL_WITNESS_BYTES,
+            crate::availability::MAX_AVAILABILITY_FRAME_BYTES,
+            4 * crate::types::MAX_SIGNATURE_BUNDLE_BYTES,
+            crate::types::ML_DSA_SIGNATURE_LEN,
             32,
         ]
         .map(|bytes| u64::try_from(bytes).expect("usize fits u64"))

@@ -161,6 +161,7 @@ pub(crate) fn config_for_root(parent: NetworkId, home: DataSpaceId) -> TestChain
                     .collect(),
                 threshold: 2,
                 notice: RuntimeUpgradePolicyV1 {
+                    support_window_blocks: std::num::NonZeroU64::MIN,
                     activation: notice,
                     disable: notice,
                 },

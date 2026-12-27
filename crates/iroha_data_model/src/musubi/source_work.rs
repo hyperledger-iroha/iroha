@@ -198,16 +198,26 @@ impl SourceGeometry {
     }
     fn account(&mut self, value: &AccountId) -> Result<(), SourceGeometryError> {
         self.node()?;
-        match value.controller() {
-            AccountController::Single(key) => self.key(key),
-            AccountController::Multisig(policy) => {
-                self.items(policy.members().len())?;
-                for member in policy.members() {
-                    self.key(member.public_key())?;
-                }
-                Ok(())
-            }
+        // An ID is its 50 bytes (`specs/account_id_commitment.md` section 2):
+        // one node retaining those bytes, with no nested key or policy.
+        self.add(
+            SourceGeometryDimension::VariableBytes,
+            value.id_bytes().as_bytes().len(),
+        )
+    }
+    /// A carried approval policy (`specs/account_id_commitment.md` section
+    /// 6.2): nothing when absent, and when present one node with one key per
+    /// member, as a multisig controller is counted.
+    fn signer_policy(&mut self, value: Option<&MultisigPolicy>) -> Result<(), SourceGeometryError> {
+        let Some(policy) = value else {
+            return Ok(());
+        };
+        self.node()?;
+        self.items(policy.members().len())?;
+        for member in policy.members() {
+            self.key(member.public_key())?;
         }
+        Ok(())
     }
     fn package_id(&mut self, value: &MusubiPackageIdV1) -> Result<(), SourceGeometryError> {
         let MusubiPackageIdV1 {

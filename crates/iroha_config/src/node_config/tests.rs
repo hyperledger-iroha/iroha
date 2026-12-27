@@ -57,6 +57,10 @@ impl NodeDir {
         self.root.join("data")
     }
 
+    fn data_dir_toml(&self) -> toml::Value {
+        toml::Value::String(self.data_dir().to_str().unwrap().to_owned())
+    }
+
     fn secret(&self, file: NodeSecretFile, contents: &str) {
         let path = actual::DataDir::new(self.data_dir()).secret(file);
         fs::write(&path, format!("{contents}\n")).unwrap();
@@ -116,7 +120,7 @@ fn profile_node(dir: &NodeDir, role: &str, extra: &str) -> String {
          role = \"{role}\"\n\
          validators = 4\n\
          chain = \"fc56984b-2be7-431d-840e-21514d1883f0\"\n\
-         data_dir = \"{}\"\n\
+         data_dir = {}\n\
          public_key = \"{VALIDATOR_PUBLIC}\"\n\
          trusted_peers_pop = [{{ public_key = \"{VALIDATOR_PUBLIC}\", pop_hex = \"{VALIDATOR_POP}\" }}]\n\
          {extra}\n\
@@ -129,7 +133,7 @@ fn profile_node(dir: &NodeDir, role: &str, extra: &str) -> String {
          public_key = \"{GENESIS_PUBLIC}\"\n\
          expected_hash = \"{EXPECTED_HASH}\"\n\
          {signer}",
-        dir.data_dir().display()
+        dir.data_dir_toml()
     )
 }
 
@@ -523,10 +527,7 @@ fn selectors_and_profile_rules_are_enforced() {
             )
         }),
         (
-            base.replace(
-                &format!("data_dir = \"{}\"\n", dir.data_dir().display()),
-                "",
-            ),
+            base.replace(&format!("data_dir = {}\n", dir.data_dir_toml()), ""),
             |error| matches!(error, NodeConfigError::MissingDataDir(_)),
         ),
         (format!("extends = \"base.toml\"\n{base}"), |error| {
@@ -673,13 +674,15 @@ fn flat_files_load_exactly_as_before() {
 #[test]
 fn flat_data_dir_derives_paths_and_keeps_explicit_overrides() {
     let dir = NodeDir::new("flat_data_dir");
+    let explicit = dir.root.join("explicit/kura");
+    let store_dir = toml::Value::String(explicit.to_str().unwrap().to_owned());
     let flat = format!(
         "chain = \"0\"\n\
          data_dir = \"data\"\n\
          public_key = \"{VALIDATOR_PUBLIC}\"\n\
          private_key = \"{VALIDATOR_PRIVATE}\"\n\
          trusted_peers_pop = [{{ public_key = \"{VALIDATOR_PUBLIC}\", pop_hex = \"{VALIDATOR_POP}\" }}]\n\
-         [kura]\nstore_dir = \"/explicit/kura\"\n\
+         [kura]\nstore_dir = {store_dir}\n\
          [network]\naddress = \"addr:127.0.0.1:1337#8F78\"\npublic_address = \"addr:127.0.0.1:1337#8F78\"\n\
          [torii]\naddress = \"addr:127.0.0.1:8080#8942\"\n\
          [genesis]\npublic_key = \"{GENESIS_PUBLIC}\"\nexpected_hash = \"{EXPECTED_HASH}\"\n"
@@ -706,10 +709,7 @@ fn flat_data_dir_derives_paths_and_keeps_explicit_overrides() {
         config.data_dir.as_ref().map(actual::DataDir::root),
         Some(data_dir.as_path())
     );
-    assert_eq!(
-        config.kura.store_dir.resolve_relative_path(),
-        PathBuf::from("/explicit/kura")
-    );
+    assert_eq!(config.kura.store_dir.resolve_relative_path(), explicit);
     assert_eq!(config.torii.data_dir, state.join("torii"));
     assert_eq!(config.torii.sorafs_storage.data_dir, state.join("sorafs"));
     assert_eq!(config.torii.sorafs_por.state_dir, state.join("sorafs/por"));
@@ -1152,9 +1152,10 @@ fn profile_nodes_reject_removed_publisher_configuration() {
 fn relative_config_and_data_dir_paths_complete_absolute_paths() {
     let cwd = std::env::current_dir().unwrap();
     let flat = |data_dir: &str| -> toml::Table {
+        let data_dir = toml::Value::String(data_dir.to_owned());
         toml::from_str(&format!(
             "chain = \"0\"\n\
-             data_dir = \"{data_dir}\"\n\
+             data_dir = {data_dir}\n\
              public_key = \"{VALIDATOR_PUBLIC}\"\n\
              private_key = \"{VALIDATOR_PRIVATE}\"\n\
              soranet_transport_private_key = \"{TRANSPORT_PRIVATE}\"\n\
@@ -1166,14 +1167,15 @@ fn relative_config_and_data_dir_paths_complete_absolute_paths() {
         ))
         .unwrap()
     };
+    let absolute = cwd.join("abs-data");
     for (config_path, data_dir, expected) in [
         ("cfg/node.toml", "data", cwd.join("cfg/data")),
         ("node2.toml", "./data", cwd.join("data")),
         ("cfg/sub/node.toml", "../data", cwd.join("cfg/data")),
         (
             "cfg/node.toml",
-            "/tmp/abs-data",
-            PathBuf::from("/tmp/abs-data"),
+            absolute.to_str().unwrap(),
+            absolute.clone(),
         ),
     ] {
         let reader = open_node_config(
@@ -1210,7 +1212,7 @@ fn relative_config_and_data_dir_paths_complete_absolute_paths() {
     // absolute, including the secret files the parser opens.
     let dir = NodeDir::new("relative_profile");
     let node = profile_node(&dir, "observer", "").replace(
-        &format!("data_dir = \"{}\"", dir.data_dir().display()),
+        &format!("data_dir = {}", dir.data_dir_toml()),
         "data_dir = \"data\"",
     );
     let reader = open_node_config(
@@ -1225,11 +1227,14 @@ fn relative_config_and_data_dir_paths_complete_absolute_paths() {
     assert_eq!(reader.data_dir(), Some(expected.as_path()));
     assert_eq!(
         completed_value(&reader, &["kura", "store_dir"]),
-        expected.join("state/kura").to_string_lossy()
+        expected.join("state").join("kura").to_string_lossy()
     );
     assert_eq!(
         completed_value(&reader, &["private_key_file"]),
-        expected.join("secrets/validator.key").to_string_lossy()
+        expected
+            .join("secrets")
+            .join("validator.key")
+            .to_string_lossy()
     );
     assert_eq!(
         completed_value(&reader, &["data_dir"]),
@@ -1245,27 +1250,27 @@ fn absolute_lexical_resolves_against_the_working_directory() {
     assert_eq!(absolute_lexical(Path::new("a/../b")), Some(cwd.join("b")));
     assert_eq!(
         absolute_lexical(Path::new("/x/y/../../../z")),
-        Some(PathBuf::from("/z"))
+        Some(cwd.join(Path::new("/z")))
     );
     assert_eq!(absolute_lexical(Path::new("")), None);
 }
 
 #[test]
 fn resolve_data_dir_uses_the_last_source_that_sets_it() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = cwd.join("etc/iroha");
+    let first = toml::Value::String(cwd.join("var/lib/a").to_str().unwrap().to_owned());
     let reader = ConfigReader::new()
         .without_env()
         .with_toml_source(TomlSource::new(
-            PathBuf::from("/etc/iroha/base.toml"),
-            toml::from_str("data_dir = \"/var/lib/a\"").unwrap(),
+            dir.join("base.toml"),
+            toml::from_str(&format!("data_dir = {first}")).unwrap(),
         ))
         .with_toml_source(TomlSource::new(
-            PathBuf::from("/etc/iroha/node.toml"),
+            dir.join("node.toml"),
             toml::from_str("data_dir = \"b\"").unwrap(),
         ));
-    assert_eq!(
-        resolve_data_dir(&reader).unwrap().unwrap(),
-        PathBuf::from("/etc/iroha/b")
-    );
+    assert_eq!(resolve_data_dir(&reader).unwrap().unwrap(), dir.join("b"));
     let _ = reader.into_result();
     let reader = ConfigReader::new()
         .without_env()

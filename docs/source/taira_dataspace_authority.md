@@ -1,10 +1,13 @@
-# Retained dataspace authority originals
+# Retained data space authority originals
 
 A successful `iroha dataspace status` invocation can export the exact public
-originals needed to authenticate a completed allocation:
+originals needed to authenticate a completed allocation. The
+[data space definition](taira_dataspace_deploy.md) supplies the owner key path.
+Use the separate operator key for authenticated reads.
 
 ```sh
-iroha --config /private/original-client.toml dataspace status /private/definition.toml \
+iroha --operator-private-key-file /private/operator.key \
+  dataspace status /private/definition.toml \
   --trust /private/original-trust.json --state /private/dataspace-state \
   --export-authority /private/fresh-authority-bundle
 ```
@@ -49,7 +52,7 @@ carrier bytes. Runtime-update public receipts prove their semantic joins only;
 portable verification makes no claim about historical or present host custody.
 
 All numeric projection values are canonical decimal strings, including 64-bit
-dataspace IDs and block heights. The returned JSON is diagnostic output, never
+data space IDs and block heights. The returned JSON is diagnostic output, never
 an admission credential. Saved output must not replace fresh original replay.
 It does not prove source signatures, current network readiness, current validator
 processes or a subsequent asset deployment.

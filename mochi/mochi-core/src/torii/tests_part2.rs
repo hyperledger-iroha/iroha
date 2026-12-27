@@ -1664,33 +1664,20 @@ fn asset_transfer_summaries_cover_direct_and_batch_events() {
     assert!(detail.contains("status=Applied"));
 }
 #[test]
-fn account_controller_replaced_summary_mentions_old_and_new_controllers() {
-    let event_box = EventBox::Data(
-        DataEvent::from(AccountEvent::ControllerReplaced(
-            AccountControllerReplaced {
-                account: ALICE_ID.clone(),
-                previous_account: BOB_ID.clone(),
-                previous_controller: iroha_data_model::account::AccountController::single(
-                    BOB_KEYPAIR.public_key().clone(),
-                ),
-                new_controller: iroha_data_model::account::AccountController::single(
-                    ALICE_KEYPAIR.public_key().clone(),
-                ),
-            },
-        ))
-        .into(),
-    );
+fn account_controller_replaced_summary_mentions_both_ids_and_only_the_new_controller() {
+    let controller =
+        iroha_data_model::account::AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let change = AccountControllerReplaced::new(BOB_ID.clone(), controller)
+        .expect("the replacement controller commits to Alice");
+    let event_box =
+        EventBox::Data(DataEvent::from(AccountEvent::ControllerReplaced(change)).into());
     let summary = EventSummary::from_event(&event_box);
     assert_eq!(summary.label, "Account controller replaced");
     let detail = summary.detail.expect("detail");
-    assert!(
-        detail.contains(&ALICE_ID.to_string()) && detail.contains(&BOB_ID.to_string()),
-        "detail `{detail}` should mention both account ids"
-    );
-    assert!(
-        detail.contains("previous_controller=single") && detail.contains("new_controller=single"),
-        "detail `{detail}` should mention both controller summaries"
-    );
+    assert!(detail.contains(&format!("account={}", *ALICE_ID)));
+    assert!(detail.contains(&format!("previous_account={}", *BOB_ID)));
+    assert!(detail.contains("new_controller=single"));
+    assert!(!detail.contains("previous_controller="));
 }
 #[test]
 fn account_recovery_policy_summary_mentions_alias_and_quorum() {

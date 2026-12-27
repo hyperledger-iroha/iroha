@@ -109,7 +109,13 @@ fn reported_return_journal_recovers_without_rewriting_original_settlement() {
 
 #[test]
 fn reported_return_rejects_terms_outside_original_payment() {
-    for (amount, currency) in [("0", "USD"), ("11", "USD"), ("10", "EUR")] {
+    for (amount, currency) in [
+        ("0", "USD"),
+        ("11", "USD"),
+        ("10", "EUR"),
+        ("5.001", "USD"),
+        ("5.000", "USD"),
+    ] {
         let runtime = sample_runtime();
         record_settled_report_original(&runtime, "return-terms-original");
         record_lifecycle(&runtime, "return-terms-report", "pacs.004");
@@ -122,7 +128,8 @@ fn reported_return_rejects_terms_outside_original_payment() {
         assert!(
             runtime
                 .apply_inbound_lifecycle_message("return-terms-report", "pacs.004", &parsed)
-                .is_err()
+                .is_err(),
+            "accepted {amount} {currency}"
         );
         assert_eq!(
             runtime
@@ -138,6 +145,82 @@ fn reported_return_rejects_terms_outside_original_payment() {
                 .status_label(),
             "Pending"
         );
+    }
+}
+
+#[test]
+fn reported_return_checks_currency_precision_before_canonicalization() {
+    let runtime = sample_runtime();
+    for (currency, valid, invalid) in [
+        ("USD", "5.01", "5.000"),
+        ("JPY", "5", "5.0"),
+        ("KWD", "5.001", "5.0001"),
+        ("CLF", "5.0001", "5.00001"),
+    ] {
+        let validate = |amount| {
+            let parsed = reported_return_message("original", "report", amount, currency);
+            runtime.validate_profile_submission(
+                runtime.default_profile(),
+                "pacs.004",
+                &parsed,
+                b"return",
+            )
+        };
+        validate(valid).expect("valid return precision");
+        assert!(
+            matches!(
+                validate(invalid),
+                Err(MsgError::InvalidValue { field, kind: InvalidValueKind::Amount })
+                    if field == "TxInf[0]/RtrdInstdAmt"
+            ),
+            "accepted {invalid} {currency}"
+        );
+    }
+}
+
+#[test]
+fn reported_return_uses_bound_payment_family_and_stricter_return_limit() {
+    let mut runtime = sample_runtime();
+    let profile = Arc::make_mut(&mut runtime.profiles)
+        .get_mut("generic-iso20022")
+        .unwrap();
+    for entry in &mut profile.message_profiles {
+        let limit = match entry.message_type.as_str() {
+            "pacs.008" => 1,
+            "pacs.009" => 3,
+            "pacs.004" => 2,
+            _ => continue,
+        };
+        entry.amount_minor_units.insert("USD".to_owned(), limit);
+    }
+    for (id, family, valid, invalid) in [
+        ("customer", "pacs.008.001.08", "5.1", "5.01"),
+        ("bank", "pacs.009.001.08", "5.01", "5.001"),
+    ] {
+        let mut metadata = inbound_metadata(id, family);
+        metadata.payload_hash = Some(sha256_hex(id.as_bytes()));
+        assert!(runtime.check_and_record_inbound(id, &metadata));
+        let lifecycle_id = format!("{id}-report");
+        record_lifecycle(&runtime, &lifecycle_id, "pacs.004");
+        // The payment builder has not yet written amount, currency or carrier.
+        let check = |amount| {
+            let parsed = reported_return_message(id, &lifecycle_id, amount, "USD");
+            let preflight = runtime.validate_profile_submission(
+                runtime.default_profile(),
+                "pacs.004",
+                &parsed,
+                b"return",
+            );
+            let applied =
+                runtime.apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed);
+            (preflight.is_ok(), applied.is_ok())
+        };
+        assert_eq!(
+            check(invalid),
+            (false, false),
+            "{family} accepted {invalid}"
+        );
+        assert_eq!(check(valid), (true, true), "{family} rejected {valid}");
     }
 }
 
@@ -460,7 +543,7 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
 
 #[test]
 fn reported_return_pending_resolution_rechecks_exact_parties_terms_and_reference() {
-    for corruption in ["amount", "currency", "payload", "party"] {
+    for corruption in ["amount", "currency", "payload", "party", "precision"] {
         let runtime = sample_runtime();
         let hash = record_report_original(&runtime, "rechecked-original", false);
         record_lifecycle(&runtime, "rechecked-report", "pacs.004");
@@ -469,7 +552,10 @@ fn reported_return_pending_resolution_rechecks_exact_parties_terms_and_reference
             .apply_inbound_lifecycle_message("rechecked-report", "pacs.004", &parsed)
             .unwrap();
         // Deliberately model invalid source replacement/terms at the final journal boundary.
-        {
+        if corruption == "precision" {
+            let mut record = runtime.records.get_mut("rechecked-report").unwrap();
+            record.context.reported_return.as_mut().unwrap().amount = "5.001".to_owned();
+        } else {
             let mut original = runtime.records.get_mut("rechecked-original").unwrap();
             match corruption {
                 "amount" => original.context.settlement_amount = Some("4".to_owned()),

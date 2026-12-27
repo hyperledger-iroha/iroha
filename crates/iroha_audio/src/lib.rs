@@ -30,8 +30,7 @@ impl ChannelLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "schema-structural", derive(::iroha_schema::IntoSchema))]
 pub enum BackendPreference {
-    /// Select the best supported backend automatically. Falls back to ADPCM if
-    /// the libopus backend is unavailable or does not support the requested layout.
+    /// Select the native Norito codec, which supports every current layout.
     #[default]
     Auto,
     /// Force the deterministic ADPCM backend regardless of libopus availability.
@@ -44,6 +43,7 @@ pub enum BackendPreference {
 /// Encoder configuration shared across the deterministic helpers.
 #[derive(Clone, Copy, Debug)]
 pub struct EncoderConfig {
+    /// Number of samples per channel per second.
     pub sample_rate: u32,
     /// Number of samples per channel in each frame. Must be non-zero.
     pub frame_samples: u16,
@@ -132,14 +132,14 @@ impl CodecError {
     }
 }
 enum EncoderBackend {
-    Adpcm(adpcm::Encoder),
-    Native(native::Encoder),
+    Adpcm(adpcm::Codec),
+    Native(native::Codec),
     #[cfg(feature = "libopus")]
     Libopus(opus::Encoder),
 }
 enum DecoderBackend {
-    Adpcm(adpcm::Decoder),
-    Native(native::Decoder),
+    Adpcm(adpcm::Codec),
+    Native(native::Codec),
     #[cfg(feature = "libopus")]
     Libopus(opus::Decoder),
 }
@@ -152,7 +152,20 @@ impl Encoder {
     /// Construct a new encoder using the preferred backend.
     pub fn new(config: EncoderConfig) -> Result<Self, CodecError> {
         validate_config(&config)?;
-        let backend = select_encoder_backend(&config)?;
+        let backend = match config.backend {
+            BackendPreference::Auto | BackendPreference::Native => {
+                EncoderBackend::Native(native::Codec::new(&config))
+            }
+            BackendPreference::Adpcm => EncoderBackend::Adpcm(adpcm::Codec::new(&config)),
+            #[cfg(feature = "libopus")]
+            BackendPreference::Libopus => EncoderBackend::Libopus(opus::Encoder::new(&config)?),
+            #[cfg(not(feature = "libopus"))]
+            BackendPreference::Libopus => {
+                return Err(CodecError::BackendUnavailable {
+                    layout: config.layout,
+                });
+            }
+        };
         Ok(Self { config, backend })
     }
     /// Returns a reference to the configuration used by this encoder.
@@ -181,7 +194,20 @@ impl Decoder {
     /// Construct a new decoder mirroring the encoder configuration.
     pub fn new(config: EncoderConfig) -> Result<Self, CodecError> {
         validate_config(&config)?;
-        let backend = select_decoder_backend(&config)?;
+        let backend = match config.backend {
+            BackendPreference::Auto | BackendPreference::Native => {
+                DecoderBackend::Native(native::Codec::new(&config))
+            }
+            BackendPreference::Adpcm => DecoderBackend::Adpcm(adpcm::Codec::new(&config)),
+            #[cfg(feature = "libopus")]
+            BackendPreference::Libopus => DecoderBackend::Libopus(opus::Decoder::new(&config)?),
+            #[cfg(not(feature = "libopus"))]
+            BackendPreference::Libopus => {
+                return Err(CodecError::BackendUnavailable {
+                    layout: config.layout,
+                });
+            }
+        };
         Ok(Self { backend })
     }
     /// Decode an encoded payload back into signed 16-bit PCM samples.
@@ -201,87 +227,14 @@ fn validate_config(config: &EncoderConfig) -> Result<(), CodecError> {
             found: 0,
         });
     }
+    let channels = config.layout.channel_count();
+    if channels > usize::from(MAX_CHANNELS) {
+        return Err(CodecError::InvalidChannelCount {
+            expected: Some(MAX_CHANNELS),
+            found: channels as u8,
+        });
+    }
     Ok(())
-}
-fn select_encoder_backend(config: &EncoderConfig) -> Result<EncoderBackend, CodecError> {
-    match config.backend {
-        BackendPreference::Adpcm => adpcm::Encoder::new(config).map(EncoderBackend::Adpcm),
-        BackendPreference::Native => native::Encoder::new(config).map(EncoderBackend::Native),
-        BackendPreference::Libopus => {
-            #[cfg(feature = "libopus")]
-            {
-                opus::Encoder::new(config).map(EncoderBackend::Libopus)
-            }
-            #[cfg(not(feature = "libopus"))]
-            {
-                Err(CodecError::BackendUnavailable {
-                    layout: config.layout,
-                })
-            }
-        }
-        BackendPreference::Auto => {
-            if let Ok(encoder) = native::Encoder::new(config) {
-                return Ok(EncoderBackend::Native(encoder));
-            }
-            #[cfg(feature = "libopus")]
-            {
-                match opus::Encoder::new(config) {
-                    Ok(encoder) => Ok(EncoderBackend::Libopus(encoder)),
-                    Err(CodecError::UnsupportedLayout { .. }) => {
-                        adpcm::Encoder::new(config).map(EncoderBackend::Adpcm)
-                    }
-                    Err(CodecError::BackendUnavailable { .. }) => {
-                        adpcm::Encoder::new(config).map(EncoderBackend::Adpcm)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            #[cfg(not(feature = "libopus"))]
-            {
-                adpcm::Encoder::new(config).map(EncoderBackend::Adpcm)
-            }
-        }
-    }
-}
-fn select_decoder_backend(config: &EncoderConfig) -> Result<DecoderBackend, CodecError> {
-    match config.backend {
-        BackendPreference::Adpcm => adpcm::Decoder::new(config).map(DecoderBackend::Adpcm),
-        BackendPreference::Native => native::Decoder::new(config).map(DecoderBackend::Native),
-        BackendPreference::Libopus => {
-            #[cfg(feature = "libopus")]
-            {
-                opus::Decoder::new(config).map(DecoderBackend::Libopus)
-            }
-            #[cfg(not(feature = "libopus"))]
-            {
-                Err(CodecError::BackendUnavailable {
-                    layout: config.layout,
-                })
-            }
-        }
-        BackendPreference::Auto => {
-            if let Ok(decoder) = native::Decoder::new(config) {
-                return Ok(DecoderBackend::Native(decoder));
-            }
-            #[cfg(feature = "libopus")]
-            {
-                match opus::Decoder::new(config) {
-                    Ok(decoder) => Ok(DecoderBackend::Libopus(decoder)),
-                    Err(CodecError::UnsupportedLayout { .. }) => {
-                        adpcm::Decoder::new(config).map(DecoderBackend::Adpcm)
-                    }
-                    Err(CodecError::BackendUnavailable { .. }) => {
-                        adpcm::Decoder::new(config).map(DecoderBackend::Adpcm)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            #[cfg(not(feature = "libopus"))]
-            {
-                adpcm::Decoder::new(config).map(DecoderBackend::Adpcm)
-            }
-        }
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -300,6 +253,55 @@ mod tests {
             }
         }
         pcm
+    }
+    #[test]
+    fn auto_matches_native_for_every_layout() {
+        for layout in [
+            ChannelLayout::Mono,
+            ChannelLayout::Stereo,
+            ChannelLayout::FirstOrderAmbisonics,
+        ] {
+            let auto = EncoderConfig {
+                layout,
+                frame_samples: 6,
+                ..EncoderConfig::default()
+            };
+            let native = EncoderConfig {
+                backend: BackendPreference::Native,
+                ..auto
+            };
+            let pcm = sine_pcm(usize::from(auto.frame_samples), layout.channel_count());
+            let mut encoder = Encoder::new(auto).unwrap();
+            assert_eq!(encoder.config().backend, BackendPreference::Auto);
+            let packet = encoder.encode(&pcm).unwrap();
+            assert_eq!(packet, Encoder::new(native).unwrap().encode(&pcm).unwrap());
+            assert_eq!(
+                Decoder::new(auto).unwrap().decode(&packet).unwrap(),
+                Decoder::new(native).unwrap().decode(&packet).unwrap()
+            );
+        }
+    }
+    #[test]
+    fn adpcm_packet_carries_the_encoders_previous_state() {
+        let config = EncoderConfig {
+            layout: ChannelLayout::Mono,
+            frame_samples: 3,
+            backend: BackendPreference::Adpcm,
+            ..EncoderConfig::default()
+        };
+        let mut encoder = Encoder::new(config).unwrap();
+        let pcm = [500, 900, 1500];
+        let first = encoder.encode(&pcm).unwrap();
+        let second = encoder.encode(&pcm).unwrap();
+        assert_eq!(first, Encoder::new(config).unwrap().encode(&pcm).unwrap());
+        let mut decoder = Decoder::new(config).unwrap();
+        let previous = decoder.decode(&first).unwrap();
+        assert_eq!(&second[4..6], &previous[2].to_le_bytes());
+        assert_ne!(first, second);
+        assert_eq!(
+            decoder.decode(&second).unwrap(),
+            Decoder::new(config).unwrap().decode(&second).unwrap()
+        );
     }
     #[test]
     fn adpcm_roundtrip_stereo() {
@@ -532,31 +534,37 @@ mod tests {
     #[cfg(not(feature = "libopus"))]
     #[test]
     fn libopus_preference_requires_feature() {
-        let err = match Encoder::new(EncoderConfig {
+        let config = EncoderConfig {
             backend: BackendPreference::Libopus,
             ..EncoderConfig::default()
-        }) {
-            Ok(_) => panic!("libopus backend must be unavailable without feature"),
-            Err(err) => err,
         };
-        assert!(matches!(err, CodecError::BackendUnavailable { .. }));
+        let expected = CodecError::BackendUnavailable {
+            layout: config.layout,
+        };
+        assert_eq!(Encoder::new(config).err(), Some(expected.clone()));
+        assert_eq!(Decoder::new(config).err(), Some(expected));
+    }
+    #[cfg(feature = "libopus")]
+    #[test]
+    fn explicit_libopus_never_falls_back_for_ambisonics() {
+        let layout = ChannelLayout::FirstOrderAmbisonics;
+        let config = EncoderConfig {
+            layout,
+            backend: BackendPreference::Libopus,
+            ..EncoderConfig::default()
+        };
+        let expected = CodecError::UnsupportedLayout { layout };
+        assert_eq!(Encoder::new(config).err(), Some(expected.clone()));
+        assert_eq!(Decoder::new(config).err(), Some(expected));
     }
 }
 mod adpcm {
-    use super::{CodecError, EncoderConfig, MAX_CHANNELS};
+    use super::{CodecError, EncoderConfig};
     use std::cmp;
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Default)]
     struct AdpcmState {
         predictor: i32,
         index: u8,
-    }
-    impl AdpcmState {
-        fn new() -> Self {
-            Self {
-                predictor: 0,
-                index: 0,
-            }
-        }
     }
     const STEP_TABLE: [i16; 89] = [
         7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
@@ -567,25 +575,19 @@ mod adpcm {
         29794, 32767,
     ];
     const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
-    pub(crate) struct Encoder {
+    pub(crate) struct Codec {
         frame_samples: u16,
         channels: usize,
         state: Vec<AdpcmState>,
     }
-    impl Encoder {
-        pub(crate) fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
+    impl Codec {
+        pub(crate) fn new(config: &EncoderConfig) -> Self {
             let channels = config.layout.channel_count();
-            if channels > usize::from(MAX_CHANNELS) {
-                return Err(CodecError::InvalidChannelCount {
-                    expected: Some(MAX_CHANNELS),
-                    found: channels as u8,
-                });
-            }
-            Ok(Self {
+            Self {
                 frame_samples: config.frame_samples,
                 channels,
-                state: vec![AdpcmState::new(); channels],
-            })
+                state: vec![AdpcmState::default(); channels],
+            }
         }
         pub(crate) fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
             let samples_per_channel = self.frame_samples as usize;
@@ -624,27 +626,6 @@ mod adpcm {
             }
             self.state = local_state;
             Ok(payload)
-        }
-    }
-    pub(crate) struct Decoder {
-        frame_samples: u16,
-        channels: usize,
-        state: Vec<AdpcmState>,
-    }
-    impl Decoder {
-        pub(crate) fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
-            let channels = config.layout.channel_count();
-            if channels > usize::from(MAX_CHANNELS) {
-                return Err(CodecError::InvalidChannelCount {
-                    expected: Some(MAX_CHANNELS),
-                    found: channels as u8,
-                });
-            }
-            Ok(Self {
-                frame_samples: config.frame_samples,
-                channels,
-                state: vec![AdpcmState::new(); channels],
-            })
         }
         pub(crate) fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
             if payload.len() < 4 {
@@ -772,32 +753,20 @@ mod adpcm {
     }
 }
 mod native {
-    use super::{CodecError, EncoderConfig, MAX_CHANNELS};
+    use super::{CodecError, EncoderConfig};
     const VERSION: u8 = 0;
     const HEADER_LEN: usize = 5;
-    pub(crate) struct Encoder {
+    pub(crate) struct Codec {
         frame_samples: u16,
         channels: usize,
     }
-    impl Encoder {
-        pub(crate) fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
+    impl Codec {
+        pub(crate) fn new(config: &EncoderConfig) -> Self {
             let channels = config.layout.channel_count();
-            if channels > usize::from(MAX_CHANNELS) {
-                return Err(CodecError::InvalidChannelCount {
-                    expected: Some(MAX_CHANNELS),
-                    found: channels as u8,
-                });
-            }
-            if config.frame_samples == 0 {
-                return Err(CodecError::InvalidSampleCount {
-                    expected: 1,
-                    found: 0,
-                });
-            }
-            Ok(Self {
+            Self {
                 frame_samples: config.frame_samples,
                 channels,
-            })
+            }
         }
         pub(crate) fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, CodecError> {
             let samples_per_channel = self.frame_samples as usize;
@@ -849,31 +818,6 @@ mod native {
                 payload.push(nibble_acc);
             }
             Ok(payload)
-        }
-    }
-    pub(crate) struct Decoder {
-        frame_samples: u16,
-        channels: usize,
-    }
-    impl Decoder {
-        pub(crate) fn new(config: &EncoderConfig) -> Result<Self, CodecError> {
-            let channels = config.layout.channel_count();
-            if channels > usize::from(MAX_CHANNELS) {
-                return Err(CodecError::InvalidChannelCount {
-                    expected: Some(MAX_CHANNELS),
-                    found: channels as u8,
-                });
-            }
-            if config.frame_samples == 0 {
-                return Err(CodecError::InvalidSampleCount {
-                    expected: 1,
-                    found: 0,
-                });
-            }
-            Ok(Self {
-                frame_samples: config.frame_samples,
-                channels,
-            })
         }
         pub(crate) fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, CodecError> {
             if payload.len() < HEADER_LEN {

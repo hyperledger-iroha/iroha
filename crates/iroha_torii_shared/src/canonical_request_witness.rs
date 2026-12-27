@@ -1,4 +1,9 @@
 //! The single V1 signing preimage for canonical request witnesses.
+//!
+//! A witness's `policy` has no bound of its own here: the policy's canonical
+//! decode and construction refuse more than
+//! [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1)
+//! encoded bytes (`specs/account_id_commitment.md` section 6.3).
 
 use std::borrow::Cow;
 
@@ -9,7 +14,8 @@ use norito::core::{BoundedEncodeError, DecodeFlagsGuard, SerializePayload};
 /// Encode the complete canonical frame signed by a request witness.
 ///
 /// The preimage contains the version, subject account, timestamp, nonce and
-/// canonical request hash in that order. It excludes the signature vector.
+/// canonical request hash in that order. It excludes the signature vector and
+/// the policy, which the subject account binds.
 /// Account and nonce storage is borrowed, and the complete frame is counted
 /// before reserving its bounded output buffer. Ambient layout flags do not
 /// affect these signed bytes.
@@ -35,8 +41,8 @@ pub fn encode_signing_message(
     norito::core::to_bytes_bounded(&payload, max_frame_bytes)
 }
 
-// This field adapter delegates the owned AccountId payload without cloning its
-// controller. It is never an independently framed value.
+// This field adapter borrows the commitment payload without creating a
+// separately framed value.
 struct BorrowedCanonicalRequestAccountId<'a>(&'a AccountId);
 
 impl SerializePayload for BorrowedCanonicalRequestAccountId<'_> {

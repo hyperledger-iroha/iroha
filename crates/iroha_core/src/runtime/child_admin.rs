@@ -31,6 +31,7 @@ use iroha_data_model::{
     },
 };
 use mv::storage::StorageReadOnly;
+use std::num::NonZeroU64;
 
 use super::change_set::{self, PublishedDefinitions};
 use crate::{
@@ -354,12 +355,20 @@ fn prepare_action(
             }
             scheduled
                 .sort_unstable_by_key(|(id, record)| (record.change_set.effective_height, **id));
-            change_set::successor_from_ordered_records(
+            let projection = change_set::successor_from_ordered_records(
                 change_set,
                 id,
                 state.world.runtime_selection.canonical(),
                 &scheduled,
                 &PublishedDefinitions(&state.world.runtime_definitions),
+            )?;
+            let support_window_blocks = change_set::checked_support_window(
+                change_set,
+                if projection.spartan_cutover {
+                    NonZeroU64::MIN
+                } else {
+                    committed.policy.notice.support_window_blocks
+                },
             )?;
             let now = change_set::block_ms(state);
             Ok(PreparedAction::Schedule(
@@ -371,6 +380,7 @@ fn prepare_action(
                     approved_height: height,
                     approved_ms: now,
                     notice,
+                    support_window_blocks,
                     attestations: Vec::new(),
                 },
             ))
@@ -458,7 +468,7 @@ impl Execute for AttestChildRuntimeSupportV1 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod certified_tests;

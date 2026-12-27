@@ -143,6 +143,10 @@ structure State where
   /-- Both canonical and malformed markers block a generic lock mutation. -/
   orderMarker : Escrow.Id → Option (List UInt8)
   channelMarker : Escrow.Id → Option (List UInt8)
+  /-- `reject_pinned_lock`: a registered private-settlement bundle pins this funding lock (its
+  staged `AccountLock` row). A generic lock mutation refuses it; only that bundle's Finalize
+  moves it, and Abort or the bundle's expiry releases it. -/
+  pinned : Escrow.Id → Bool
   encodeBatch : Escrow.Row → AccountId → Nat → Escrow.UidPolicy → Link → Terms → Nat → Nat → Nat → Bool
 
 def readControl (s : State) (id : Escrow.Id) : Option (Option Terms) := do

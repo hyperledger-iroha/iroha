@@ -14,7 +14,7 @@ public sealed class ReplicationOrderInstructionTests
     private const string ProviderId =
         "1010101010101010101010101010101010101010101010101010101010101010";
     private const string FixtureAccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string PolicyId =
         "2121212121212121212121212121212121212121212121212121212121212121";
     private const string PredecessorDigest =

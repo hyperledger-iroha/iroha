@@ -33,12 +33,13 @@ def setupRent (rows : List (Key × Option Record)) : Rent.State :=
 
 /-- Keys of algorithm 1 are admitted; nothing is registered with extensions. -/
 def setupRegistration : Registration :=
-  ⟨⟨2, 1, none⟩, 0, none, some [1], some [1], none, fun _ => [some 1], ⟨[], []⟩, fun _ => false, none,
+  ⟨⟨2, 1, none⟩, 0, none, some [1], some [1], none, fun _ => .singleKey (some 1), false, ⟨[], []⟩,
+   fun _ => false, none,
    0, fun _ _ _ => ⟨0⟩, [], fun _ => none, fun _ => none, fun _ => [], fun _ => none,
    fun _ _ => false, fun _ => none⟩
 
 def setupReopen : Iroha.Isi.Account.Reopen.PolicySource :=
-  ⟨none, ⟨fun _ => alice, fun _ => none, fun _ => none⟩, fun _ => true, 2, 5⟩
+  ⟨none, ⟨fun _ => alice, fun _ => none⟩, fun _ => true, 2, 5⟩
 
 def setupBindings : Bindings := {noBindings with owner := fun _ => none, validDomain := fun _ => true}
 
@@ -102,5 +103,18 @@ theorem ensure_account_alias_succeeds :
   succeeds_created rfl (by decide +kernel) (by decide +kernel)
 
 witness "iroha.alias.ensure" / "AccountAlias" := ensure_account_alias_succeeds
+
+/-- On an existing account with no primary, an additional alias keeps the universal
+scope. Setting the same alias as primary removes that fallback in the live directory. -/
+theorem repaired_alias_scope :
+    let ledger := accountAliasWorld.ledger
+    let w := {accountAliasWorld with
+      ledger := {ledger with account := Alias.put ledger.account carol true}}
+    let spaces := fun primary =>
+      match repairAccount w carolAlias carol primary with
+      | .ok s => (s.bindings.scopeDirectory carol).map ScopeEntry.spaces
+      | .error _ => none
+    spaces false = some [⟨88⟩, ⟨0⟩] ∧ spaces true = some [⟨88⟩] := by
+  decide +kernel
 
 end Iroha.Isi.Witness.Account

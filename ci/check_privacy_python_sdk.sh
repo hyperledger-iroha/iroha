@@ -15,7 +15,7 @@ TEST_VENV_OVERRIDE="${PRIVACY_PYTHON_SDK_TEST_VENV:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REQUIREMENTS_LOCKFILE="${ROOT_DIR}/python/iroha_python/requirements-ci.lock"
 CHECKOUT_NATIVE_DIR="${ROOT_DIR}/python"
-ABI33_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
+ABI_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
 WHEEL_PATH=""
 WHEEL_SEAL=""
 SDK_WHEEL_PATH=""
@@ -416,6 +416,40 @@ for path in canonical_root.rglob("*"):
             "error: privacy Python SDK venv contains forbidden Python startup "
             f"injection: {path.relative_to(canonical_root)}"
         )
+PY
+}
+
+# setuptools installs one startup file that replaces the standard library's
+# distutils. Python 3.12 has no distutils, and setuptools works without the file.
+# Remove it only with its exact known content; anything else stays in place for
+# assert_no_python_startup_injection to refuse.
+remove_setuptools_startup_file() {
+  "${PYTHON_BIN}" -I - "${VENV_DIR}" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+KNOWN = (
+    b"import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+    b"enabled = os.environ.get(var, 'local') == 'local'; "
+    b"enabled and __import__('_distutils_hack').add_shim(); \n"
+)
+path = (
+    Path(sys.argv[1]) / "lib/python3.12/site-packages/distutils-precedence.pth"
+)
+try:
+    metadata = os.stat(path, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+if (
+    stat.S_ISREG(metadata.st_mode)
+    and metadata.st_nlink == 1
+    and metadata.st_size == len(KNOWN)
+    and path.resolve(strict=True) == path
+    and path.read_bytes() == KNOWN
+):
+    path.unlink()
 PY
 }
 
@@ -1036,6 +1070,7 @@ PIP_CONFIG_FILE=/dev/null \
   --only-binary=:all: \
   --force-reinstall \
   -r "${REQUIREMENTS_LOCKFILE}"
+remove_setuptools_startup_file
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then
   assert_expected_venv_distributions 0
@@ -1045,8 +1080,8 @@ MATURIN_VERSION="$(
   "${VENV_DIR}/bin/python" -I -c \
     'from importlib.metadata import version; print(version("maturin"))'
 )"
-if [[ "${MATURIN_VERSION}" != "1.14.1" ]]; then
-  echo "error: privacy Python SDK requires authenticated Maturin 1.14.1" >&2
+if [[ "${MATURIN_VERSION}" != "1.15.0" ]]; then
+  echo "error: privacy Python SDK requires authenticated Maturin 1.15.0" >&2
   exit 1
 fi
 export IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION="${MATURIN_VERSION}"
@@ -1161,17 +1196,17 @@ case "${INSTALLED_NATIVE_PATH}" in
 esac
 assert_privacy_sdk_inputs_unchanged
 
-NATIVE_ABI33_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi33.json"
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" record \
+NATIVE_ABI_MANIFEST="${PRIVATE_CARGO_WRAPPER_DIR}/python-native-abi.json"
+"${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" record \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python" \
   --sdk python \
   --target "${AUTHENTICATED_RUST_HOST_TRIPLE}-py312"
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" verify \
+"${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
@@ -1198,9 +1233,9 @@ PYTEST_STATUS=0
   "${ROOT_DIR}/scripts/tests/check_privacy_python_witness_boundary_test.py" || PYTEST_STATUS=$?
 assert_privacy_sdk_inputs_unchanged
 
-"${VENV_DIR}/bin/python" -I -S "${ABI33_CHECKER}" verify \
+"${VENV_DIR}/bin/python" -I -S "${ABI_CHECKER}" verify \
   --artifact "${INSTALLED_NATIVE_PATH}" \
-  --manifest "${NATIVE_ABI33_MANIFEST}" \
+  --manifest "${NATIVE_ABI_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --python "${VENV_DIR}/bin/python"
 assert_privacy_sdk_inputs_unchanged
@@ -1215,7 +1250,7 @@ if [[ -n "${EVIDENCE_OUTPUT}" ]]; then
     --native "${INSTALLED_NATIVE_PATH}" \
     --native-wheel "${WHEEL_PATH}" --native-wheel-seal "${WHEEL_SEAL}" \
     --sdk-wheel "${SDK_WHEEL_PATH}" --sdk-wheel-seal "${SDK_WHEEL_SEAL}" \
-    --manifest "${NATIVE_ABI33_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
+    --manifest "${NATIVE_ABI_MANIFEST}" --source-pin "${SOURCE_BEFORE_PIN}" \
     --tests "${NATIVE_TEST_XML}" --test-exit "${PYTEST_STATUS}" \
     --cargo-audit "${PRIVATE_CARGO_AUDIT_PATH}"
 fi

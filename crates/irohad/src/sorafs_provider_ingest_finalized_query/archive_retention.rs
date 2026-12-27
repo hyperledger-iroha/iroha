@@ -1,7 +1,7 @@
 //! Supervised retention of the daemon-owned finalized provider-ingest archive.
 //!
-//! The archive refuses new records at its capacity bounds, and a refused capture holds the
-//! committed decision, so reaching a bound stops this node committing. This worker keeps the
+//! Local capacity refusals suspend provider ingest. This worker restores certified
+//! archive coverage before assignment reads reopen. It also keeps the
 //! archive below the bounds in small steps, off the commit path. Every checkpoint still needs the
 //! deployment-owned sealed authority's approval, so a node without one stays in manual retention
 //! and the worker only warns while there is time to act. It never stops on a failure: stopping a
@@ -20,8 +20,8 @@ use eyre::{Result, WrapErr, eyre};
 use iroha_core::{
     kura::Kura,
     query::provider_ingest_finalized::{
-        ProviderIngestFinalizedArchiveCapacityV1, ProviderIngestFinalizedArchiveRetentionStepV1,
-        ProviderIngestFinalizedArchiveV1,
+        ProviderIngestArchiveRecoveryV1, ProviderIngestFinalizedArchiveCapacityV1,
+        ProviderIngestFinalizedArchiveRetentionStepV1, ProviderIngestFinalizedArchiveV1,
     },
     state::State,
 };
@@ -85,7 +85,7 @@ impl ArchiveAnchorLeaseRegistryV1 {
             .active
             .lock()
             .map_err(|_| ProviderIngestFinalizedLedgerErrorV1::Unavailable)?;
-        if self.admission_blocked.load(Ordering::Acquire) {
+        if self.admission_blocked.load(Ordering::Acquire) || archive.capture_suspended() {
             return Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable);
         }
         archive
@@ -199,6 +199,7 @@ pub(super) struct ProviderIngestArchiveRetentionWorkerV1 {
     authority: Option<QualifiedProviderIngestRetentionAuthorityV1>,
     pins: ProviderIngestArchivePinsV1,
     anchor_leases: Arc<ArchiveAnchorLeaseRegistryV1>,
+    recovery: Mutex<ProviderIngestArchiveRecoveryV1>,
 }
 
 impl ProviderIngestArchiveRetentionWorkerV1 {
@@ -217,10 +218,32 @@ impl ProviderIngestArchiveRetentionWorkerV1 {
             authority,
             pins,
             anchor_leases,
+            recovery: Mutex::default(),
         }
     }
 
+    pub(super) fn with_replay_seed(
+        mut self,
+        seed: iroha_core::sumeragi::node::NativeReplaySeed,
+    ) -> Self {
+        self.recovery = Mutex::new(ProviderIngestArchiveRecoveryV1::new(seed));
+        self
+    }
+
     fn tick(&self) -> Result<RetentionTickV1> {
+        let outcome = self.retain_once()?;
+        // Release the job/lease fence before any replay I/O, even under manual retention.
+        if self.archive.capture_suspended() {
+            self.recovery
+                .lock()
+                .map_err(|_| eyre!("provider archive replay owner unavailable"))?
+                .retry(&self.archive, &self.state)
+                .map_err(|error| eyre!("provider archive catch-up: {error}"))?;
+        }
+        Ok(outcome)
+    }
+
+    fn retain_once(&self) -> Result<RetentionTickV1> {
         let Some(authority) = &self.authority else {
             return self
                 .archive
@@ -298,7 +321,7 @@ impl RetentionReporterV1 {
                         maximum_entries = capacity.maximum_entries(),
                         total_bytes = capacity.total_bytes(),
                         maximum_total_bytes = capacity.maximum_total_bytes(),
-                        "finalized provider-ingest archive is nearly full and no retention authority is configured; at its bound this node stops committing"
+                        "finalized provider-ingest archive is nearly full and no retention authority is configured; at its bound provider ingest will pause"
                     );
                 }
             }

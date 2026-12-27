@@ -413,8 +413,11 @@ fn run_fund(
         policy.amount
     ));
     let journal = store.operation_path(name, "fund").map_err(wallet_error)?;
+    // Discovery bound the advertised key to the advertised authority before it
+    // returned the advertisement; the faucet policy binds it again.
     let request = FaucetRequest {
         issuer: policy.authority,
+        issuer_public_key: policy.authority_public_key,
         asset_definition: policy.asset_definition_id,
         amount: policy.amount,
         fee_payment: FeePaymentIntent::authority(Vec::new(), None),

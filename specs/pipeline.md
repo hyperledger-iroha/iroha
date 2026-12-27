@@ -93,17 +93,16 @@ All of the above share the same validation and consensus pipeline once they beco
 - Update telemetry metrics, logs, and any plug‑in indexers.
 - Clear included transactions from mempool; decrement TTL on remaining transactions and purge expired ones.
 - If the block contains an executor upgrade, the new IVM bytecode becomes active at the defined point (typically next block), and the node updates the executor cache (`IvmCache`).
-- Executor migration is guest-defined: every production upgrade runs the admitted
-  IVM program and accepts only its canonical Norito migration result: a
-  standard `Result<ExecutorDataModel, ValidationFail>` installs a data model,
-  and `Result<(), ValidationFail>`, the same framing as a validation verdict,
-  keeps the current one. Header
-  fields, bytecode size, and other artifact shape do not select
-  host-side migration or permission behavior. The host applies the declared
-  executor data model exactly; it has no legacy permission-name purge or
-  pre-release grant migration step. Synthetic executor emulation is
-  available only in builds that explicitly enable the non-default
-  `iroha-core-tests` feature.
+- Executor migration runs the admitted IVM program. Register `r10` points to
+  an eight-byte little-endian length that includes the prefix itself. The
+  remaining bytes contain exactly one compact Norito `Result` frame with a
+  one-byte tag, a field length and a field body. Success (tag `0`) keeps the
+  current model when the field is empty, as in the bundled executor's
+  `00 00` verdict. A nonempty success field installs exactly one
+  `ExecutorDataModel`. Rejection (tag `1`) carries one `ValidationFail`.
+  Invalid tags, malformed fields and trailing bytes reject the upgrade.
+  The [host](../crates/iroha_core/src/executor.rs) reads only this frame to
+  determine the guest's verdict.
 
 ## Validation Details
 
@@ -312,7 +311,7 @@ Iroha can group signatures by scheme during block validation and verify them in 
 - Configuration (pipeline section; prefer `iroha_config` over envs in production):
   - `signature_batch_max_ed25519` (usize, default 64)
   - `signature_batch_max_secp256k1` (usize, default 16)
-  - `signature_batch_max_pqc` (usize, default 8; ML‑DSA/Dilithium3)
+  - `signature_batch_max_pqc` (usize, default 8)
   - `signature_batch_max_bls` (usize, default 16)
   - Each scheme uses only its own cap; there is no aggregate or cross-scheme fallback.
 
@@ -326,12 +325,32 @@ Iroha can group signatures by scheme during block validation and verify them in 
 - Ordinary signatures and every account controller use the canonical `CryptoAdmissionPolicyV1` from the original committed parameter view. Changes made while executing block N take effect for admission in block N+1. Curves are derived from that one algorithm list; a node-local list cannot change acceptance. Consensus votes use the validator BLS key and authenticated committee PoP independently, and BLS account controllers still require membership in the ordinary policy. See [ordinary crypto admission](crypto_admission_policy.md) for genesis initialization and policy ownership.
 
 - Scheme specifics:
-  - Ed25519 and ML‑DSA: use deterministic batch verification (not cryptographic aggregation). Security and outputs remain identical to per‑signature checks.
+  - Ed25519 uses deterministic batch verification.
+  - For raw ML-DSA signatures, `iroha_crypto::pqc_verify_batch_deterministic` and
+    `pqc_verify_aggregate` take an explicit `MlDsaSuite` for the entire batch.
+    Both check each supplied signature against its key and message with an empty
+    FIPS 204 context. ML-DSA-44, ML-DSA-65 and ML-DSA-87 use 2,420, 3,309
+    and 4,627 bytes per signature, respectively. Sumeragi uses a 96-byte BLS
+    aggregate plus a signer bitmap for its quorum certificates.
   - BLS: same‑message aggregates plus multi‑message aggregates over distinct payloads; deterministic per‑signature bisection remains the fallback when an aggregate fails.
 
 - Determinism:
-  - Batches derive a per‑batch seed from a stable tuple ordering of `(pk, msg, sig)` and use fixed hashing (`SHA‑256`).
-  - On batch failure, a binary bisection over the same deterministic ordering identifies an offending transaction.
+  - Both ML-DSA batch verifiers bind each message, signature and public key
+    by input position. Every tuple must pass its own challenge check. Consecutive
+    byte-identical encoded keys share a matrix and transformed public vector
+    for that run. For recurring signers, `pqc_verify_prepared_batch_deterministic`
+    takes immutable, caller-owned keys for the selected suite. All keys in
+    a batch can be distinct. There is no process-wide key cache.
+  - Both paths schedule windows of up to 128 signatures and 8 MiB of messages.
+    Each window takes the longest prefix that fits both limits. A message
+    larger than 8 MiB runs alone. A failure rejects the batch before any
+    work starts on the next window or run.
+  - With the `rayon` feature, up to eight participants process windows starting
+    at four singleton encoded keys or 16 signatures with prepared keys. Short
+    uniform messages can run individually if pairs would leave workers idle.
+    The verifier respects an enclosing Rayon pool. On macOS it uses synchronous
+    system dispatch outside such a pool. Scheduling never changes the verdict.
+  - Block admission can bisect a failed aggregate batch in deterministic order to identify an offending transaction.
 
 - Notes:
   - Setting any cap to `0` disables batching for that scheme.

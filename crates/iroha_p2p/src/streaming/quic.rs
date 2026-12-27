@@ -55,7 +55,7 @@ const MAX_DATAGRAM_INBOX_ENTRIES: usize = 256;
 const DATAGRAM_NEGOTIATING: usize = usize::MAX;
 const DATAGRAM_PROTOCOL_ERROR_CODE: u32 = 0x4e53_4301;
 const MEDIA_PROTOCOL_ERROR_CODE: u32 = 0x4e53_4302;
-const QUIC_DEPENDENCY_BLOCK_REASON: &str = "streaming QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "streaming QUIC is unavailable pending transport requalification of locked quinn-proto; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 const SETUP_PENDING: u8 = 0;
 const SETUP_COMPLETE: u8 = 1;
 const SETUP_TIMED_OUT: u8 = 2;
@@ -266,7 +266,7 @@ impl StreamingServer {
         let certificate_fingerprint = crate::transport::certificate_fingerprint(cert_der.as_ref());
         let priv_key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
         let mut rustls_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| Error::TlsServer(error.to_string()))?
@@ -359,7 +359,7 @@ impl StreamingClient {
             crate::transport::CertificateKeyProofVerifier::pinned(expected_certificate_fingerprint),
         );
         let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::TlsClient(error.to_string()))?
@@ -697,7 +697,7 @@ impl StreamingConnection {
         // Drain Quinn continuously before the control stream is authenticated.
         // The bounded application inbox counts entries as well as bytes and
         // closes the connection on the first empty DATAGRAM.
-        // Locked quinn-proto 0.11.18 independently charges fixed per-entry
+        // Locked quinn-proto independently charges fixed per-entry
         // overhead before this pump polls. TODO: Complete whole-transport
         // qualification before enabling the shipping endpoint constructors.
         let datagram_task = spawn_datagram_pump(
@@ -1946,7 +1946,7 @@ mod tests {
             let Error::TransportConfig(reason) = error else {
                 panic!("unexpected error: {error:?}");
             };
-            assert!(reason.contains("quinn-proto 0.11.18"));
+            assert!(reason.contains("locked quinn-proto;"));
             assert!(reason.contains("transport requalification"));
             assert!(reason.contains("requalification"));
         }
@@ -2154,7 +2154,7 @@ mod tests {
                 crate::transport::CertificateKeyProofVerifier::pinned(fingerprint),
             );
             let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("test TLS provider")
@@ -2419,7 +2419,7 @@ mod tests {
                     server_certificate_fingerprint,
                 ));
             let mut tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("test TLS provider")

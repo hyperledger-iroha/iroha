@@ -104,7 +104,11 @@ fn run(cancelled: Arc<AtomicBool>, hook: Hook) -> (Fixture, Result<BodyHistory>,
     )
     .unwrap();
     let (checkpoint, current) = fixture.current();
-    let terms = Terms::new(now_ms().unwrap() + 8_000, &fixture.options()).unwrap();
+    let terms = Terms::new(
+        now_ms().unwrap() + fixture.policy.max_validity_ms,
+        &fixture.options(),
+    )
+    .unwrap();
     let unsigned = fixture
         .owner
         .select_renewal_unsigned(
@@ -171,13 +175,11 @@ fn signing_boundary_refuses_body_expiry_during_final_snapshot() {
     let (fixture, result, counts) = run(
         Arc::new(AtomicBool::new(false)),
         Box::new(|history| {
-            let expires = history.bodies[0]
-                .reservation
-                .unsigned
-                .statement
-                .expires_at_unix_ms;
+            let statement = &history.bodies[0].reservation.unsigned.statement;
+            let expires = statement.expires_at_unix_ms;
+            let validity_ms = expires - statement.issued_at_unix_ms;
             assert!(now_ms().unwrap() < expires, "body was live at the boundary");
-            wait_until(expires, Duration::from_secs(10));
+            wait_until(expires, Duration::from_millis(validity_ms + 2_000));
         }),
     );
     assert!(matches!(

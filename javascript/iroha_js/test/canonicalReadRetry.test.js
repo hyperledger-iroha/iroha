@@ -16,11 +16,12 @@ import {
 const READ = { method: "POST", path: "/v1/multisig/proposals/query" };
 const NOW = 1_800_000_000_000;
 const refusal = (extra = {}) => Object.assign(new Error("capacity is busy"), {
-  status: 429, code: "query_validation_failed", ...extra,
+  status: 429, code: "query_capacity_exceeded", ...extra,
 });
 
 function mockClock(t) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  t.mock.method(performance, "now", () => Date.now() - NOW);
 }
 
 async function advance(t, milliseconds) {
@@ -48,6 +49,7 @@ test("capacity retries rebuild canonical signatures with fresh nonce and timesta
           messages.push(message);
           return ed25519.sign(message, privateKey);
         },
+        publicKey,
       });
       requests.push(request);
       if (attempt < 2) throw refusal();
@@ -125,6 +127,37 @@ test("authentication, validation, transport and untyped failures execute once", 
     refusal({ code: undefined }), refusal({ status: "429" }),
     new TypeError("Failed to fetch"),
   ]) {
+    let calls = 0;
+    await assert.rejects(withCanonicalReadRetry({ ...READ, operation: () => {
+      calls += 1;
+      throw error;
+    } }), (actual) => actual === error);
+    assert.equal(calls, 1);
+  }
+});
+
+test("generic validation cannot acquire capacity retry authority from its message", async () => {
+  for (const message of [
+    "capacity is busy",
+    "Reached the limit of parallel queries. Either wait for previous queries to complete, or increase the limit in the config.",
+  ]) {
+    const error = refusal({
+      code: "query_validation_failed",
+      message,
+      retryAfterSeconds: 1,
+    });
+    let calls = 0;
+    await assert.rejects(withCanonicalReadRetry({ ...READ, operation: () => {
+      calls += 1;
+      throw error;
+    } }), (actual) => actual === error);
+    assert.equal(calls, 1);
+  }
+});
+
+test("retired query capacity aliases execute once and preserve their error", async () => {
+  for (const code of ["capacity_limit", "authority_quota_exceeded"]) {
+    const error = refusal({ code, retryAfterSeconds: 1 });
     let calls = 0;
     await assert.rejects(withCanonicalReadRetry({ ...READ, operation: () => {
       calls += 1;
@@ -297,4 +330,79 @@ test("a write receives no read timeout and retains exactly the caller signal", a
     } });
   assert.equal(calls, 1);
   assert.equal(result, "submitted");
+});
+
+for (const cause of ["caller", "deadline"]) {
+  test(`${cause} cancellation settles a read even when its transport ignores the signal`, async (t) => {
+    mockClock(t);
+    const caller = new AbortController();
+    const pending = Promise.withResolvers();
+    const reason = new Error("caller disconnected");
+    let attempts = 0;
+    const read = withCanonicalReadRetry({
+      ...READ,
+      signal: caller.signal,
+      operation: () => {
+        attempts += 1;
+        return pending.promise;
+      },
+    });
+    const observed = read.catch((error) => error);
+    if (cause === "caller") caller.abort(reason);
+    else await advance(t, CANONICAL_READ_TOTAL_TIMEOUT_MS);
+    // Wait only one turn. The underlying transport stays pending.
+    const failure = await Promise.race([observed, setImmediate("still waiting")]);
+    pending.reject(refusal());
+    await setImmediate();
+    if (cause === "caller") assert.equal(failure, reason);
+    else assert.equal(failure.name, "AbortError");
+    assert.equal(attempts, 1);
+  });
+}
+
+test("a late synchronous read cannot outrun the total deadline timer", async (t) => {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  let signal;
+  await assert.rejects(withCanonicalReadRetry({
+    ...READ,
+    operation: (_attempt, context) => {
+      signal = context.signal;
+      elapsed += CANONICAL_READ_TOTAL_TIMEOUT_MS;
+      return "late result";
+    },
+  }), { name: "AbortError" });
+  assert.equal(signal.aborted, true);
+});
+
+test("a backwards wall-clock change cannot make a full retry fit after the budget is spent", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const first = refusal();
+  let calls = 0;
+  const result = withCanonicalReadRetry({ ...READ, operation: () => {
+    calls += 1;
+    if (calls > 1) return "unexpected retry";
+    elapsed += 60_000;
+    t.mock.timers.setTime(NOW - 60_000);
+    throw first;
+  } });
+  const rejected = assert.rejects(result, (error) => error === first);
+  await advance(t, 250);
+  await rejected;
+  assert.equal(calls, 1);
+});
+
+test("Retry-After fractions round up to a whole timer millisecond", async (t) => {
+  mockClock(t);
+  let calls = 0;
+  const result = withCanonicalReadRetry({ ...READ, operation: () => {
+    if (++calls === 1) throw refusal({ retryAfterSeconds: 0.2501 });
+    return "ready";
+  } });
+  await advance(t, 250);
+  assert.equal(calls, 1);
+  await advance(t, 1);
+  assert.equal(await result, "ready");
 });

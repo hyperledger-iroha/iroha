@@ -10,6 +10,7 @@ import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
+import org.hyperledger.iroha.sdk.json.JsonWriter
 
 /** Typed first-release models for Torii DA commitment and pin-intent proofs. */
 object DaModels {
@@ -1131,56 +1132,18 @@ internal object DaJson {
     private fun append(value: Any?, out: StringBuilder) {
         when (value) {
             null -> out.append("null")
-            is String -> appendString(value, out)
+            is String -> JsonWriter.writeString(value, out)
             is Boolean -> out.append(if (value) "true" else "false")
-            is BigInteger -> out.append(value.toString())
-            is Byte, is Short, is Int, is Long -> out.append(value.toString())
-            is List<*> -> {
-                out.append('[')
-                value.forEachIndexed { index, item ->
-                    if (index != 0) out.append(',')
-                    append(item, out)
-                }
-                out.append(']')
-            }
+            is BigInteger, is Byte, is Short, is Int, is Long -> out.append(value.toString())
+            is List<*> -> JsonWriter.writeArray(value, out) { append(it, out) }
             is Map<*, *> -> {
                 val keys = value.keys.map {
                     it as? String ?: throw IllegalArgumentException("JSON object key must be a string")
                 }.sorted()
-                out.append('{')
-                keys.forEachIndexed { index, key ->
-                    if (index != 0) out.append(',')
-                    appendString(key, out)
-                    out.append(':')
-                    append(value[key], out)
-                }
-                out.append('}')
+                JsonWriter.writeObject(keys, out) { append(value[it], out) }
             }
             else -> throw IllegalArgumentException("unsupported JSON value ${value.javaClass.name}")
         }
-    }
-
-    private fun appendString(value: String, out: StringBuilder) {
-        out.append('"')
-        value.forEach { character ->
-            when (character) {
-                '"' -> out.append("\\\"")
-                '\\' -> out.append("\\\\")
-                '\b' -> out.append("\\b")
-                '\u000C' -> out.append("\\f")
-                '\n' -> out.append("\\n")
-                '\r' -> out.append("\\r")
-                '\t' -> out.append("\\t")
-                else -> {
-                    if (character.code < 0x20) {
-                        out.append("\\u").append(character.code.toString(16).padStart(4, '0'))
-                    } else {
-                        out.append(character)
-                    }
-                }
-            }
-        }
-        out.append('"')
     }
 
     private fun hashChecksum(body: String): Int {

@@ -85,9 +85,9 @@ class RetainedReleaseTests(unittest.TestCase):
                                   identity=owner.identity(info), allocated_bytes=info.st_blocks * 512,
                                   parent_identity=owner.identity(self.bins.stat())[:2]))
         ref = lambda name: dict(path=str(self.root / name), sha256="a" * 64)
-        self.plan = dict(schema=owner.SCHEMA, provider="macstadium-dublin",
-            controller=dict(commit="b" * 40, signer="C" * 40), guest_ssh={}, backing_ssh={},
-            backing_path=str(self.root), deployment=ref("deployment.json"), current_inventory=ref("assembly94/inventory.json"),
+        self.plan = dict(schema=owner.SCHEMA, provider="ovh",
+            controller=dict(commit="b" * 40, signer="C" * 40), guest_ssh={}, edge_ssh={},
+            deployment=ref("deployment.json"), current_inventory=ref("assembly94/inventory.json"),
             units=[dict(path=f"/etc/systemd/system/iroha3d-taira-validator-{i}.service", sha256="d" * 64) for i in range(1, 5)],
             releases=[{name: ref(name + ".json") for name in ("inventory", "terminal", "binary_manifest", "source_manifest")}])
         self.deployment = dict(runtime_root=str(self.root))
@@ -118,7 +118,7 @@ class RetainedReleaseTests(unittest.TestCase):
         first = self.retire()
         self.assertEqual(first, self.retire())
         self.assertFalse(first["deployment_authorized"])
-        self.assertEqual(first["files"], 4)
+        self.assertEqual(first["files"], len(self.rows))
         self.assertEqual(list(self.bins.iterdir()), [])
         self.assertEqual(receipt.read_bytes(), b"retained source identity")
 
@@ -131,7 +131,7 @@ class RetainedReleaseTests(unittest.TestCase):
             return original(path, *args, **kwargs)
         with patch.object(os, "unlink", side_effect=unlink):
             self.retire()
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), len(self.rows))
 
     def test_current_authority_changes_during_quarantine_unlinks_nothing(self):
         rename = owner.rename_exclusive
@@ -211,7 +211,7 @@ class RetainedReleaseTests(unittest.TestCase):
         with patch.object(os, "unlink", side_effect=unlink):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 self.retire()
-        self.assertEqual(sum(path.exists() for path in self.quarantines()), 3)
+        self.assertEqual(sum(path.exists() for path in self.quarantines()), len(self.rows) - 1)
         self.assertTrue(self.retire()["retired"])
 
     def test_quarantine_corruption_on_resume_stops(self):
@@ -273,17 +273,18 @@ class RetainedReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "public inventory namespace"):
                 owner.current_bindings(plan, self.deployment)
 
-    def test_actual_three_runtime_roles_join_four_receipt_binaries(self):
-        # Match the current production public records: Kagami is a transfer
-        # artifact, while native runtime hosts consume the other three roles.
+    def test_all_native_roles_join_the_exact_ordered_release_receipt(self):
         release = dict(inventory=dict(path=str(self.root / "assembly85/inventory.json"), sha256="1" * 64),
             terminal=dict(path=str(self.root / "journal-v1/rolled-back" / ("2" * 64 + ".json")), sha256="3" * 64),
             binary_manifest=dict(path=str(self.root / "release85/verified-manifest.json"), sha256="4" * 64),
             source_manifest=dict(path=str(self.root / "source-transfer85/verified-manifest.json"), sha256="5" * 64))
         plan = {**self.plan, "releases": [release]}
         revision = dict(commit="a" * 40, tree="b" * 40, source_root="/opt/iroha/signed-source")
+        roles = ("iroha3d", "iroha_cli", "sorafs_node", "kagami", "attachment_sanitizer",
+                 "iroha_taira_connect", "taira_bootle_lantern_broker", "sorafs_governance_dag",
+                 "sorafs_external_software_signer")
         artifacts = [dict(role=role, local_path=row["path"], sha256=row["sha256"], size=row["size"])
-            for role, row in zip(("iroha3d", "iroha_cli", "sorafs_node"), self.rows)]
+            for role, row in zip(roles, self.rows, strict=True)]
         inventory = dict(revision=revision, deployment_id="closed-release", authorization_nonce="nonce",
             validators=[dict(artifacts=artifacts)] * 4, edge=dict(artifacts=artifacts))
         terminal = dict(inventory_sha256="1" * 64, authorization_nonce="nonce", authorization_sha256="2" * 64)
@@ -296,7 +297,17 @@ class RetainedReleaseTests(unittest.TestCase):
         with patch.object(owner, "pin_json", side_effect=lambda ref: records[ref["path"]]), \
              patch.object(taira_retry, "_retire_validate_terminal") as native_admission:
             rows, sources = owner.authority_rows(plan, self.deployment)
-        native_admission.assert_called_once()
+            native_admission.assert_called_once()
+            missing = artifacts.pop()
+            with self.assertRaisesRegex(ValueError, "omits runtime binary role"):
+                owner.authority_rows(plan, self.deployment)
+            artifacts.append({**missing, "sha256": "0" * 64})
+            with self.assertRaisesRegex(ValueError, "native artifact binding"):
+                owner.authority_rows(plan, self.deployment)
+            artifacts[-1] = missing
+            binary["artifacts"].reverse()
+            with self.assertRaisesRegex(ValueError, "ordered release binary roles"):
+                owner.authority_rows(plan, self.deployment)
         self.assertEqual([Path(row["path"]).name for row in rows], list(owner.NAMES))
         self.assertEqual(sources, [dict(commit=revision["commit"], tree=revision["tree"])])
 
@@ -365,7 +376,7 @@ class RetainedReleaseTests(unittest.TestCase):
                 row["size"] += 1024**3
             owner.retirement_capacity(larger, "0" * 64)
         self.assertLess(abs(captured[1][0] - captured[0][0]), 1024)
-        self.assertEqual(captured[0][1:], (24, 2))
+        self.assertEqual(captured[0][1:], (3 * len(self.rows) + 12, 2))
         self.assertEqual(owner.RESERVE, 256 * 1024**2)
         self.assertEqual(owner.RETIRE_GUEST_RESERVE, 32 * 1024**2)
 
@@ -404,7 +415,7 @@ class RetainedReleaseTests(unittest.TestCase):
             with patch.object(owner, "authority_locks", return_value=contextlib.nullcontext()), \
                  patch.object(owner, "inspect", return_value=self.admission) as inspect:
                 owner.archive_stream(self.plan, self.deployment, self.admission, write_fd)
-            self.assertEqual(len(inspect.call_args.kwargs["own_fds"]), 4)
+            self.assertEqual(len(inspect.call_args.kwargs["own_fds"]), len(self.rows))
             reader = owner.Reader(read_fd, timeout=1)
             self.assertEqual(reader.frame(), self.admission)
             for row in self.rows:
@@ -495,7 +506,8 @@ class RetainedReleaseTests(unittest.TestCase):
         import json
         self.stack.close()
         roles = [f"taira-validator-{i}" for i in range(1, 5)]
-        deployment = dict(runtime_root=str(self.root), state_root="/var/lib/taira",
+        deployment = dict(provider="ovh", guest_ssh={}, edge_ssh={},
+            runtime_root=str(self.root), state_root="/var/lib/taira",
             config_root="/srv/taira", current=dict(daemon=str(self.root / "current/bin/iroha3d_taira")),
             roles=roles)
         host = dict(service_root="/srv/taira/validator", state_root="/var/lib/taira/validator",
@@ -504,36 +516,99 @@ class RetainedReleaseTests(unittest.TestCase):
         def unit(path, digest):
             index = int(Path(path).stem.removeprefix("iroha3d-taira-validator-"))
             command = [deployment["current"]["daemon"], "--config",
-                       f"/srv/taira/taira-validator-{index}/current/config/config.toml", "--sora"]
+                       f"/srv/taira/taira-validator-{index}/current/config/{unit_filename}", "--sora"]
             return ("ExecStart=/usr/bin/python3 -c " + json.dumps("cmd=" + repr(command))).encode()
         def systemd(name, fields):
             self.assertEqual(fields, ("FragmentPath", "DropInPaths", "Job"))
             return dict(FragmentPath="/etc/systemd/system/" + name, DropInPaths="", Job="")
-        with patch.object(owner, "pin_json", return_value=inventory), \
-             patch.object(owner, "read", side_effect=unit), \
-             patch.object(owner, "systemd_fields", side_effect=systemd) as probe:
-            protected = owner.current_bindings(self.plan, deployment)
-        self.assertIn(str(owner.DEPLOYMENT_STATE_ROOT), protected)
-        self.assertIn("/retained/source", protected)
-        self.assertIn("/retained/binary", protected)
-        self.assertEqual(probe.call_count, 4)
+        completed = dict(deployment["current"], kind="completed-update")
+        for fields, expected in (
+            (dict(schema="taira.runtime-deployment.v1"), "config.toml"),
+            (dict(schema="taira.runtime-deployment.v2", current=completed, config_filename="config.toml"), "config.toml"),
+            (dict(schema="taira.runtime-deployment.v2", current=completed, config_filename="beacon.toml"), "beacon.toml"),
+        ):
+            with self.subTest(fields=fields), \
+                 patch.object(owner, "pin_json", return_value={**deployment, **fields}) as pin, \
+                 patch.object(owner, "read", side_effect=unit), \
+                 patch.object(owner, "systemd_fields", side_effect=systemd) as probe:
+                projected = owner.deployment_projection(self.plan)
+                pin.return_value = inventory
+                unit_filename = expected
+                protected = owner.current_bindings(self.plan, projected)
+                self.assertIn(str(owner.DEPLOYMENT_STATE_ROOT), protected)
+                self.assertIn(str(self.root / "current/bin"), protected)
+                self.assertIn("/retained/source", protected)
+                self.assertIn("/retained/binary", protected)
+                self.assertEqual(probe.call_count, 4)
+                unit_filename = "config.toml" if expected == "beacon.toml" else "beacon.toml"
+                with self.assertRaisesRegex(ValueError, "current daemon binding differs"):
+                    owner.current_bindings(self.plan, projected)
+                self.assertEqual(probe.call_count, 4)
 
-    def test_backing_demand_mirrors_guest_then_adds_physical_reserve(self):
-        with patch.object(owner.sys, "platform", "darwin"), patch.object(owner, "send_frame") as send:
-            owner.remote(dict(operation="backing-capacity", path=str(self.root), bytes=owner.RESERVE + 1024))
-        result = send.call_args.args[1]
-        self.assertTrue(result["passed"])
-        self.assertEqual(result["filesystems"][0]["required_bytes"], owner.RESERVE * 2 + 1024)
+    def test_retention_requires_one_bound_daemon_before_inspection_and_revalidation(self):
+        self.stack.close()
+        daemon = str(self.root / "current/bin/iroha3d_taira")
+        roles = [f"taira-validator-{i}" for i in range(1, 5)]
+        observed = dict(kind="observed-installation", commit="a" * 40, daemons={
+            role: dict(command=f"/config/{role}/current/bin/iroha3d_taira",
+                       resolved=f"/config/{role}/releases/{'a' * 40}/bin/iroha3d_taira",
+                       sha256="b" * 64, size=2_000_000) for role in roles})
+        v1 = dict(self.deployment, provider="ovh", guest_ssh={}, edge_ssh={}, state_root="/state",
+                  config_root="/config", roles=roles, schema="taira.runtime-deployment.v1")
+        v2 = dict(v1, schema="taira.runtime-deployment.v2", config_filename="beacon.toml")
+        for record, current in (
+            (v2, observed), (v2, dict(observed, daemon=daemon)),
+            (v2, dict(observed, kind="completed-update", daemon=daemon)),
+            (v2, dict(daemon=daemon)), (v2, dict(kind="completed-update")),
+            (v2, dict(kind="completed-update", daemon="/elsewhere/iroha3d_taira")),
+            (v1, dict(kind="completed-update", daemon=daemon)), (v1, {}), (v1, None),
+        ):
+            value = dict(record, current=current)
+            with self.subTest(current=current), patch.object(owner, "pin_json", return_value=value) as pin:
+                with self.assertRaisesRegex(owner.RetainedReleaseError, "current daemon"):
+                    owner.deployment_projection(self.plan)
+                with self.assertRaisesRegex(owner.RetainedReleaseError, "current daemon"):
+                    owner.current_bindings(self.plan, value)
+                pin.assert_called_once_with(self.plan["deployment"])
 
-    def test_binary_backing_demand_has_its_own_fixed_operating_reserve(self):
-        with patch.object(owner.sys, "platform", "darwin"), patch.object(owner, "send_frame") as send:
-            owner.remote(dict(operation="binary-retirement-backing-capacity", path=str(self.root),
-                              bytes=owner.RETIRE_GUEST_RESERVE + 1024))
-        result = send.call_args.args[1]
-        self.assertTrue(result["passed"])
-        self.assertEqual(result["filesystems"][0]["required_bytes"],
-                         owner.RETIRE_GUEST_RESERVE + owner.RETIRE_BACKING_RESERVE + 1024)
-        self.assertEqual(owner.RESERVE, 256 * 1024**2, "archive/shared default is unchanged")
+    def test_deployment_projection_requires_the_schema_defined_config(self):
+        value = dict(self.deployment, provider="ovh", guest_ssh={}, edge_ssh={},
+                     state_root="/state", config_root="/config", current={}, roles=[])
+        for fields in (
+            {},
+            dict(schema="unknown", config_filename="config.toml"),
+            dict(schema="taira.runtime-deployment.v1", config_filename="beacon.toml"),
+            dict(schema="taira.runtime-deployment.v1", config_filename="config.toml"),
+            dict(schema="taira.runtime-deployment.v2"),
+            dict(schema="taira.runtime-deployment.v2", config_filename=None),
+            dict(schema="taira.runtime-deployment.v2", config_filename="../config.toml"),
+            dict(schema="taira.runtime-deployment.v2", config_filename="other.toml"),
+        ):
+            with self.subTest(fields=fields), \
+                 patch.object(owner, "pin_json", return_value={**value, **fields}), \
+                 self.assertRaisesRegex(ValueError, "deployment schema|config filename"):
+                owner.deployment_projection(self.plan)
+
+    def test_retirement_requires_ovh_deployment_and_validator_and_edge_bindings(self):
+        plan = self.plan
+        self.assertEqual(owner.validate_plan(plan)["provider"], "ovh")
+        for change in ({"provider": "macstadium-dublin"}, {"backing_path": "/old"}):
+            with self.assertRaisesRegex(ValueError, "closed approved plan"):
+                owner.validate_plan(dict(plan, **change))
+        value = dict(self.deployment, schema="taira.runtime-deployment.v1", provider="ovh", guest_ssh={}, edge_ssh={},
+                     state_root="/state", config_root="/config",
+                     current=dict(daemon=str(self.root / "current/bin/iroha3d_taira")), roles=[])
+        with patch.object(owner, "pin_json", return_value=value):
+            owner.deployment_projection(plan)
+        for change in ({"provider": "macstadium-dublin"}, {"backing_ssh": {}}, {"edge_ssh": {"other": 1}}):
+            with patch.object(owner, "pin_json", return_value=dict(value, **change)), self.assertRaisesRegex(
+                    ValueError, "route binding differs"):
+                owner.deployment_projection(plan)
+
+    def test_retirement_refuses_non_ovh_architecture_before_assembly(self):
+        with patch.object(owner.sys, "platform", "linux"), patch.object(owner.platform, "machine", return_value="aarch64"), \
+             patch.object(owner.os, "geteuid", return_value=0), self.assertRaisesRegex(ValueError, "x86_64"):
+            owner.remote(dict(operation="retire"))
 
     def test_maximum_enforced_metadata_fits_each_binary_operating_reserve(self):
         maximum = copy.deepcopy(self.admission)
@@ -545,12 +620,11 @@ class RetainedReleaseTests(unittest.TestCase):
         plan, _ = owner.retirement_capacity(maximum, "0" * 64)
         self.assertEqual(plan["allocations"][0]["bytes"], 26_435_428)
         self.assertLess(plan["allocations"][0]["bytes"], owner.RETIRE_GUEST_RESERVE)
-        self.assertLess(plan["allocations"][0]["bytes"], owner.RETIRE_BACKING_RESERVE)
         maximum["rows"][0]["padding"] += "x"
         with self.assertRaisesRegex(ValueError, "intent exceeds"):
             owner.retirement_capacity(maximum, "0" * 64)
         with self.assertRaisesRegex(ValueError, "bounded.*census"):
-            owner.retirement_intent({**self.admission, "rows": self.rows * 13}, "0" * 64)
+            owner.retirement_intent({**self.admission, "rows": self.rows * (owner.MAX_RELEASES + 1)}, "0" * 64)
 
     def test_large_fragment_metadata_peak_refuses_before_writes(self):
         large_bound = capacity.allocation_bound(3 * owner.MAX_RECORD + (3 * owner.MAX_FILES + 8) * 4096,
@@ -685,6 +759,16 @@ class RetainedReleaseTests(unittest.TestCase):
         self.assertTrue(all(Path(row["path"]).exists() for row in self.rows))
         self.assertFalse(any(path.exists() for path in self.quarantines()))
         self.assertTrue(self.retire()["retired"])
+
+    def test_complete_release_count_respects_the_retained_file_bound(self):
+        releases = []
+        for index in range(owner.MAX_FILES // len(owner.NAMES) + 1):
+            release = copy.deepcopy(self.plan["releases"][0])
+            release["inventory"]["sha256"] = f"{index:064x}"
+            releases.append(release)
+        owner.validate_plan({**self.plan, "releases": releases[:-1]})
+        with self.assertRaisesRegex(ValueError, "retained releases"):
+            owner.validate_plan({**self.plan, "releases": releases})
 
     def test_plan_rejects_unknown_fields_duplicates_and_traversal(self):
         owner.validate_plan(self.plan)

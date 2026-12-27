@@ -38,8 +38,10 @@ const CONTENT_SECURITY_POLICY_HEADER: HeaderName =
 const CONTENT_SECURITY_POLICY_VALUE: HeaderValue =
     HeaderValue::from_static("sandbox; default-src 'none'");
 /// Exact `Vary` value for content whose manifest requires canonical authentication.
-pub const CANONICAL_CONTENT_AUTH_VARY: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+pub const CANONICAL_CONTENT_AUTH_VARY: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 impl IntoResponse for ContentError {
     fn into_response(self) -> Response {
         match self {
@@ -818,6 +820,13 @@ mod tests {
                 .expect("signature header"),
         );
         headers.insert(
+            crate::HEADER_PUBLIC_KEY,
+            crate::canonical_public_key_header_value(key_pair.public_key())
+                .expect("encode valid public key header")
+                .parse()
+                .expect("public key header"),
+        );
+        headers.insert(
             crate::HEADER_TIMESTAMP_MS,
             timestamp_ms.to_string().parse().expect("timestamp header"),
         );
@@ -1102,9 +1111,10 @@ mod tests {
             length: 4,
             file_hash: [5; 32],
         };
-        let creator =
-            AccountId::parse_encoded("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-                .expect("valid account id");
+        let creator = AccountId::parse_encoded(
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+        )
+        .expect("valid account id");
         let bundle = ContentBundleRecord {
             bundle_id: Hash::new(b"bundle"),
             manifest,

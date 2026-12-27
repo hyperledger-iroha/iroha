@@ -134,6 +134,21 @@ fn portable_bootstrap_reopens_exact_holes_and_never_creates_native_frames() {
             Kura::open_test_kura_with_configured_lane_config(&config, &LaneConfig::default())
                 .unwrap();
         assert_eq!(reopened.checkpoint_prefix_height(), Some(2));
+        reopened
+            .walk_checkpoint_prefix(
+                fixture.chain.state().chain_id_ref(),
+                fixture.chain.network_id(),
+                &fixture.hashes,
+                &mut |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            reopened
+                .emergency_fast_snapshot_hash_mapping(4)
+                .unwrap()
+                .is_some()
+        );
         assert!(
             reopened
                 .native_frame_read(2, fixture.hashes[1])
@@ -156,16 +171,19 @@ fn portable_bootstrap_manifest_is_the_only_owner_of_unbound_canonical_history() 
         let manifest = directory.path().join(DIRECTORY).join(MANIFEST);
         std::fs::rename(&manifest, aside.path().join(MANIFEST)).unwrap();
         assert!(!is_published(directory.path()).unwrap());
-        let Err(Error::IO(error, _)) = open() else {
+        let Err(Error::IO(error, path)) = open() else {
             panic!("unbound canonical bodies opened without their portable manifest")
         };
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-        assert!(
-            error
-                .to_string()
-                .contains("unbound configured primary block store is not empty"),
-            "{error}"
-        );
+        // Directory enumeration may encounter the occupied commit marker before a journal.
+        let expected = match path.file_name().and_then(|name| name.to_str()) {
+            Some(COUNT_FILE_NAME) => "unbound configured primary block-store marker is not empty",
+            Some(DATA_FILE_NAME | INDEX_FILE_NAME | HASHES_FILE_NAME) => {
+                "unbound configured primary block store is not empty"
+            }
+            _ => panic!("unexpected unbound storage refusal at {path:?}: {error}"),
+        };
+        assert_eq!(error.to_string(), expected);
         std::fs::rename(aside.path().join(MANIFEST), &manifest).unwrap();
         // A pending fresh-store intent is not a published prefix.
         let intent = directory.path().join(DIRECTORY).join(INTENT);
@@ -411,6 +429,24 @@ fn bootstrap_journal_comparison_checks_every_record_and_exact_extent() {
 }
 
 #[test]
+fn checkpoint_reader_rejects_equal_byte_journal_replacement_during_handoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = BlockStore::new(directory.path());
+    store.create_files_if_they_do_not_exist().unwrap();
+    store.ensure_index_file().unwrap();
+    let mut scratch = None;
+    let reader = store.checkpoint_reader(&mut scratch).unwrap();
+    let path = directory.path().join(INDEX_FILE_NAME);
+    let original = directory.path().join("original.index");
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::copy(&original, &path).unwrap();
+    assert!(matches!(
+        reader.checkpoint_source(INDEX_FILE_NAME),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData
+    ));
+}
+
+#[test]
 fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix() {
     const WINDOW: usize = journal_scan::BATCH_BYTES / Hash::LENGTH;
     let directory = tempfile::tempdir().unwrap();
@@ -421,11 +457,12 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
         .collect();
     store.overwrite_block_hashes(&hashes).unwrap();
     let path = store.path_to_blockchain.join(HASHES_FILE_NAME);
-    let capture = || Source::capture(&path).unwrap();
-    let source = capture();
-    assert!(store.checkpoint_hashes_match(&source, &hashes).unwrap());
+    let mut scratch = None;
+    let reader = store.checkpoint_reader(&mut scratch).unwrap();
+    let source = reader.checkpoint_source(HASHES_FILE_NAME).unwrap();
+    assert!(reader.checkpoint_hashes_match(&source, &hashes).unwrap());
     assert!(
-        store
+        reader
             .checkpoint_hashes_match(&source, &hashes[..=WINDOW])
             .unwrap()
     );
@@ -434,14 +471,21 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
     let copy = directory.path().join("copy.hashes");
     std::fs::copy(&path, &copy).unwrap();
     assert!(
-        matches!(store.checkpoint_hashes_match(&Source::capture(&copy).unwrap(), &hashes),
+        matches!(reader.checkpoint_hashes_match(&Source::capture(&copy).unwrap(), &hashes),
         Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData)
     );
 
     let mut different = hashes.clone();
     *different.last_mut().unwrap() = hashes[0];
-    assert!(!store.checkpoint_hashes_match(&source, &different).unwrap());
+    assert!(!reader.checkpoint_hashes_match(&source, &different).unwrap());
     drop(source);
+    drop(scratch);
+    let check = |store: &mut BlockStore, expected: &[HashOf<BlockHeader>]| {
+        let mut scratch = None;
+        let reader = store.checkpoint_reader(&mut scratch).unwrap();
+        let source = reader.checkpoint_source(HASHES_FILE_NAME).unwrap();
+        reader.checkpoint_hashes_match(&source, expected)
+    };
 
     // A mismatched identity in the first window cannot mask malformed bytes in the last.
     different[0] = hashes[1];
@@ -455,12 +499,10 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
             file.write_all(&[0])
         })
         .unwrap();
-    assert!(
-        matches!(store.checkpoint_hashes_match(&capture(), &different),
-        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData)
-    );
+    assert!(matches!(check(&mut store, &different),
+        Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData));
     store.overwrite_block_hashes(&hashes[..last]).unwrap();
-    assert!(matches!(store.checkpoint_hashes_match(&capture(), &hashes),
+    assert!(matches!(check(&mut store, &hashes),
         Err(Error::OutOfBoundsBlockRead { start_block_height, block_count: 1 })
             if start_block_height == last as u64));
     // A malformed earlier window still takes precedence over a later short extent.
@@ -472,7 +514,7 @@ fn checkpoint_hash_reread_checks_multiple_windows_and_the_exact_requested_prefix
             file.write_all(&[0])
         })
         .unwrap();
-    assert!(matches!(store.checkpoint_hashes_match(&capture(), &hashes),
+    assert!(matches!(check(&mut store, &hashes),
         Err(Error::IO(error, _)) if error.kind() == ErrorKind::InvalidData));
 }
 

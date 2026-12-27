@@ -16,6 +16,8 @@ pub(crate) mod committee;
 /// test-only avoids creating a second node-owned coordinator path.
 #[cfg(test)]
 pub(crate) mod coordinator;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub use global_state::registration_fixture::PreparedRegistration;
 /// Globally replicated roots, replay items, outputs, and receipts.
 pub(crate) mod global_state;
 /// Bounded operational Prepare/Commit voting and durable QC handoff.
@@ -46,7 +48,10 @@ pub use availability::{
     verify_private_settlement_auditor_view_attestation_v1,
     verify_private_settlement_availability_share_v1,
 };
+pub use carrier::private_settlement_carrier_frame_bytes_v1;
+pub use committee::PrivateSettlementCommitteeErrorV1;
 pub use phase::{PrivateSettlementPhaseErrorV1, PrivateSettlementPhaseSignerV1};
+pub use policy::read as read_private_settlement_policy_v1;
 pub use protocol::{
     PrivateSettlementCommitteeAuthorityErrorV1, validate_private_settlement_committee_authority_v1,
 };
@@ -58,11 +63,13 @@ pub use sidecar_store::{
     PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_TOTAL_BYTES_V1,
     PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1, PrivateSettlementAuditCollectionOutcomeV1,
     PrivateSettlementAuditorSidecarViewV1, PrivateSettlementAuthenticatedAuditorViewV1,
-    PrivateSettlementCommitteeSidecarViewV1, PrivateSettlementFileSidecarStoreV1,
-    PrivateSettlementPublicBundleStatusV1, PrivateSettlementPublicSidecarStatusV1,
-    PrivateSettlementReconciliationCandidateV1, PrivateSettlementReconciliationOutcomeV1,
-    PrivateSettlementReconciliationPageV1, PrivateSettlementRestrictedSidecarV1,
-    PrivateSettlementSidecarLifecycleV1, PrivateSettlementSidecarStoreConfigV1,
+    PrivateSettlementAuthenticatedRetainedAuditorViewV1, PrivateSettlementCommitteeSidecarViewV1,
+    PrivateSettlementFileSidecarStoreV1, PrivateSettlementPublicBundleStatusV1,
+    PrivateSettlementPublicSidecarStatusV1, PrivateSettlementReconciliationCandidateV1,
+    PrivateSettlementReconciliationOutcomeV1, PrivateSettlementReconciliationPageV1,
+    PrivateSettlementRestrictedSidecarV1, PrivateSettlementRetainedCommitteeViewV1,
+    PrivateSettlementRetainedLegMaterialV1, PrivateSettlementSidecarLifecycleV1,
+    PrivateSettlementSidecarObligationsV1, PrivateSettlementSidecarStoreConfigV1,
     PrivateSettlementSidecarStoreErrorV1, PrivateSettlementSidecarStoreOutcomeV1,
     PrivateSettlementSponsorPhaseCertificatesV1,
 };
@@ -70,4 +77,11 @@ pub use sidecar_store::{
 pub use sidecar_store::{
     PrivateSettlementStagedLockCountsV1, PrivateSettlementStagedLockEvidenceV1,
 };
-pub use state::fetch_private_settlement_auditor_view_v1;
+// The phase endpoint redacts this distinction. Integration tests check it against
+// the spent keys authenticated by the same block as the returned receipt.
+#[cfg(feature = "iroha-core-tests")]
+pub use state::{PrivateSettlementStateErrorV1, check_private_settlement_replay_v1};
+pub use state::{
+    fetch_private_settlement_auditor_view_v1, fetch_private_settlement_retained_auditor_view_v1,
+    fetch_private_settlement_retained_committee_view_v1,
+};

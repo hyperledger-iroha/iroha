@@ -270,6 +270,11 @@ fn sweep(name: &str, builder: fn(u64) -> Scenario) {
             failures.observe(seed, result);
         },
     );
+    eprintln!(
+        "{name}: {} seeds passed, {} failed",
+        failures.passed,
+        failures.failed()
+    );
     failures.finish(name);
 }
 

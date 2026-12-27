@@ -689,10 +689,9 @@ impl ManifestScaffoldProfileArgs {
             .clone()
             .unwrap_or_else(|| format!("profile.{dataspace}.v1"));
         let activation_epoch = self.activation_epoch.unwrap_or(manifest.activation_epoch);
-        let governance_issuer = self
-            .governance_issuer
-            .clone()
-            .unwrap_or_else(|| "sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A".to_owned());
+        let governance_issuer = self.governance_issuer.clone().unwrap_or_else(|| {
+            "soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316".to_owned()
+        });
         let governance_ticket = self
             .governance_ticket
             .clone()
@@ -700,8 +699,9 @@ impl ManifestScaffoldProfileArgs {
         let governance_quorum = self.governance_quorum.unwrap_or(1);
         let validators = if self.validators.is_empty() {
             vec![
-                "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".to_owned(),
-                "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB".to_owned(),
+                "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
+                    .to_owned(),
+                "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664".to_owned(),
             ]
         } else {
             self.validators.clone()
@@ -718,8 +718,8 @@ impl ManifestScaffoldProfileArgs {
         let da_quorum = self.da_quorum.unwrap_or(4);
         let da_attesters = if self.da_attesters.is_empty() {
             vec![
-                "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6".to_owned(),
-                "sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36".to_owned(),
+                "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD".to_owned(),
+                "soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS".to_owned(),
             ]
         } else {
             self.da_attesters.clone()
@@ -1466,21 +1466,22 @@ mod tests {
         let profile_args = ManifestScaffoldProfileArgs {
             profile_id: Some("profile.cbdc.preview".to_owned()),
             governance_issuer: Some(
-                "sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A".to_owned(),
+                "soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316".to_owned(),
             ),
             governance_ticket: Some("gov-ticket".to_owned()),
             governance_quorum: Some(4),
             validators: vec![
-                "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".to_owned(),
-                "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB".to_owned(),
+                "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
+                    .to_owned(),
+                "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664".to_owned(),
             ],
             validator_quorum: Some(2),
             protected_namespaces: vec!["cbdc".to_owned(), "gov".to_owned()],
             da_class: Some("A".to_owned()),
             da_quorum: Some(8),
             da_attesters: vec![
-                "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6".to_owned(),
-                "sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36".to_owned(),
+                "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD".to_owned(),
+                "soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS".to_owned(),
             ],
             da_rotation_epochs: Some(96),
             composability_group: Some(

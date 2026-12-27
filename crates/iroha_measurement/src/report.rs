@@ -7,6 +7,8 @@
 //! transaction validity, gas, effects and certified roots never depend on a
 //! measurement, a target or a local limit recorded here.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use norito::json::Value;
 
 use crate::{
@@ -297,7 +299,28 @@ fn union_bound(covered: u64, children: u128, peak: u32) -> bool {
     u128::from(covered) <= children && children <= u128::from(peak) * u128::from(covered)
 }
 
+#[derive(Default)]
+struct ChildTotals {
+    calls: u128,
+    wall: u128,
+    thread_cpu: u128,
+    process_cpu: u128,
+}
+
 fn node_findings(nodes: &[PhaseNode], findings: &mut Vec<Finding>) {
+    // Count direct children once, including forward references in malformed trees.
+    let mut totals = BTreeMap::<u32, ChildTotals>::new();
+    for child in nodes {
+        if let Some(parent) = child.parent {
+            let sum = totals.entry(parent).or_default();
+            sum.calls += u128::from(child.calls);
+            sum.wall += u128::from(child.wall_inclusive_ns);
+            sum.thread_cpu += u128::from(child.thread_cpu_inclusive_ns);
+            sum.process_cpu += u128::from(child.process_cpu_window_inclusive_ns);
+        }
+    }
+    let leaf = ChildTotals::default();
+    let mut siblings = BTreeSet::new();
     for (position, node) in nodes.iter().enumerate() {
         let index = narrow(position);
         match (position, node.parent) {
@@ -319,10 +342,7 @@ fn node_findings(nodes: &[PhaseNode], findings: &mut Vec<Finding>) {
                 index,
             });
         }
-        if nodes[..position]
-            .iter()
-            .any(|earlier| earlier.parent == node.parent && earlier.label == node.label)
-        {
+        if !siblings.insert((node.parent, node.label.as_str())) {
             findings.push(Finding::DuplicateSibling { index });
         }
         if node.completed.checked_add(node.interrupted) != Some(node.calls)
@@ -331,38 +351,28 @@ fn node_findings(nodes: &[PhaseNode], findings: &mut Vec<Finding>) {
         {
             findings.push(Finding::CallAccounting { index });
         }
-        let children = || nodes.iter().filter(|child| child.parent == Some(index));
-        let child_calls: u128 = children().map(|child| u128::from(child.calls)).sum();
-        let child_wall: u128 = children()
-            .map(|child| u128::from(child.wall_inclusive_ns))
-            .sum();
-        let child_thread: u128 = children()
-            .map(|child| u128::from(child.thread_cpu_inclusive_ns))
-            .sum();
-        let child_process: u128 = children()
-            .map(|child| u128::from(child.process_cpu_window_inclusive_ns))
-            .sum();
+        let children = totals.get(&index).unwrap_or(&leaf);
         let peak = node.peak_concurrent_children;
         match node.wall_inclusive_ns.checked_sub(node.wall_exclusive_ns) {
-            Some(covered) if union_bound(covered, child_wall, peak) => {}
+            Some(covered) if union_bound(covered, children.wall, peak) => {}
             _ => findings.push(Finding::WallAccounting { index }),
         }
         match node
             .thread_cpu_inclusive_ns
             .checked_sub(node.thread_cpu_exclusive_ns)
         {
-            Some(covered) if u128::from(covered) <= child_thread => {}
+            Some(covered) if u128::from(covered) <= children.thread_cpu => {}
             _ => findings.push(Finding::ThreadCpuAccounting { index }),
         }
         match node
             .process_cpu_window_inclusive_ns
             .checked_sub(node.process_cpu_window_exclusive_ns)
         {
-            Some(covered) if union_bound(covered, child_process, peak) => {}
+            Some(covered) if union_bound(covered, children.process_cpu, peak) => {}
             _ => findings.push(Finding::ProcessCpuAccounting { index }),
         }
-        if (peak == 0) != (child_calls == 0)
-            || u128::from(peak) > child_calls
+        if (peak == 0) != (children.calls == 0)
+            || u128::from(peak) > children.calls
             || node.load_milli_max < node.load_milli_first_enter
             || node.load_milli_max < node.load_milli_last_exit
             || (node.calls > 0 && node.active_threads_max == 0)
@@ -370,6 +380,11 @@ fn node_findings(nodes: &[PhaseNode], findings: &mut Vec<Finding>) {
             findings.push(Finding::BoundaryAccounting { index });
         }
     }
+}
+
+fn counter_balances(count: u64, total: u64, min: u64, max: u64) -> bool {
+    let count = u128::from(count);
+    count != 0 && (count * u128::from(min)..=count * u128::from(max)).contains(&u128::from(total))
 }
 
 impl MeasurementRecord {
@@ -522,64 +537,56 @@ impl MeasurementRecord {
 
     fn counter_findings(&self, findings: &mut Vec<Finding>) {
         let phases = narrow(self.phase_tree.nodes.len());
+        let check_entry = |findings: &mut Vec<_>, section, index, phase, labels_valid: bool| {
+            if phase >= phases {
+                findings.push(Finding::PhaseReference { section, index });
+            }
+            if !labels_valid {
+                findings.push(Finding::LabelNotPublic { section, index });
+            }
+        };
         for (position, failure) in self.failures.entries.iter().enumerate() {
-            let index = narrow(position);
-            if failure.phase >= phases {
-                findings.push(Finding::PhaseReference {
-                    section: "failures",
-                    index,
-                });
-            }
-            if !text::is_public_label(&failure.stage) || !text::is_public_label(&failure.code) {
-                findings.push(Finding::LabelNotPublic {
-                    section: "failures",
-                    index,
-                });
-            }
+            check_entry(
+                findings,
+                "failures",
+                narrow(position),
+                failure.phase,
+                text::is_public_label(&failure.stage) && text::is_public_label(&failure.code),
+            );
         }
         for (position, counter) in self.byte_counters.entries.iter().enumerate() {
             let index = narrow(position);
-            if counter.phase >= phases {
-                findings.push(Finding::PhaseReference {
-                    section: "byte_counters",
-                    index,
-                });
-            }
-            if !text::is_public_label(&counter.label) {
-                findings.push(Finding::LabelNotPublic {
-                    section: "byte_counters",
-                    index,
-                });
-            }
-            let (count, total) = (u128::from(counter.count), u128::from(counter.total_bytes));
-            if counter.count == 0
-                || counter.min_bytes > counter.max_bytes
-                || total < count * u128::from(counter.min_bytes)
-                || total > count * u128::from(counter.max_bytes)
-            {
+            check_entry(
+                findings,
+                "byte_counters",
+                index,
+                counter.phase,
+                text::is_public_label(&counter.label),
+            );
+            if !counter_balances(
+                counter.count,
+                counter.total_bytes,
+                counter.min_bytes,
+                counter.max_bytes,
+            ) {
                 findings.push(Finding::ByteCounterAccounting { index });
             }
         }
         for (position, counter) in self.work_counters.entries.iter().enumerate() {
             let index = narrow(position);
-            if counter.phase >= phases {
-                findings.push(Finding::PhaseReference {
-                    section: "work_counters",
-                    index,
-                });
-            }
-            if !text::is_public_label(&counter.label) {
-                findings.push(Finding::LabelNotPublic {
-                    section: "work_counters",
-                    index,
-                });
-            }
-            let (count, total) = (u128::from(counter.count), u128::from(counter.total_units));
-            if counter.count == 0
-                || counter.min_units > counter.max_units
-                || total < count * u128::from(counter.min_units)
-                || total > count * u128::from(counter.max_units)
-            {
+            check_entry(
+                findings,
+                "work_counters",
+                index,
+                counter.phase,
+                text::is_public_label(&counter.label),
+            );
+            if !counter_balances(
+                counter.count,
+                counter.total_units,
+                counter.min_units,
+                counter.max_units,
+            ) {
                 findings.push(Finding::WorkCounterAccounting { index });
             }
         }
@@ -1192,6 +1199,29 @@ mod tests {
             }]
         );
         assert_eq!(Finding::RootShape.severity(), Severity::Malformed);
+    }
+
+    #[test]
+    fn malformed_parents_preserve_child_totals_and_sibling_finding_order() {
+        let mut nodes = sample_record().phase_tree.nodes;
+        // The transform still belongs to commit, now listed after its child.
+        nodes.swap(1, 2);
+        nodes[1].parent = Some(2);
+        let mut orphan = nodes[1].clone();
+        orphan.parent = Some(u32::MAX);
+        nodes.extend([orphan.clone(), orphan]);
+
+        let mut findings = Vec::new();
+        node_findings(&nodes, &mut findings);
+        assert_eq!(
+            findings,
+            [
+                Finding::ParentOrder { index: 1 },
+                Finding::ParentOrder { index: 5 },
+                Finding::ParentOrder { index: 6 },
+                Finding::DuplicateSibling { index: 6 },
+            ]
+        );
     }
 
     #[test]

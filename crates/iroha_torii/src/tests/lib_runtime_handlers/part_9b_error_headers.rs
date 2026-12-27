@@ -51,6 +51,31 @@ fn accept_transaction_nts_unhealthy_sets_header_code() {
             .contains("Network time service is unhealthy")
     );
 }
+/// Exercise the same response conversion used for both signed-query routes.
+#[test]
+fn stored_query_decode_status_distinguishes_client_data_and_local_capacity() {
+    use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
+    let status = |validation| super::Error::Query(validation).into_response().status();
+    assert_eq!(
+        status(ValidationFail::InternalError(
+            "stored query row failed to decode".into()
+        )),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        status(ValidationFail::QueryFailed(
+            QueryExecutionFail::CapacityLimit
+        )),
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        status(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
+            "invalid query payload".into()
+        ))),
+        axum::http::StatusCode::BAD_REQUEST
+    );
+}
+
 #[test]
 fn query_conversion_error_does_not_infer_a_reject_code_header() {
     use iroha_data_model::query::error::QueryExecutionFail;

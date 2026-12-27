@@ -492,7 +492,9 @@ fn signed_private_snapshot_query_projects_local_refusal_only_at_transport_bounda
     assert!(
         matches!(
             error,
-            SnapshotQueryError::Execution(QueryExecutionFail::GasBudgetExceeded)
+            // The enclosing decode scope refused memory. The transport
+            // reports capacity even when the query still has gas.
+            SnapshotQueryError::Execution(QueryExecutionFail::CapacityLimit)
         ),
         "local refusal did not reach the operational query boundary: {error:?}"
     );

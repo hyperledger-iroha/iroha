@@ -11,7 +11,9 @@
 //!   cargo test -p mochi-ui --features gui --bin mochi design_previews -- --ignored --nocapture
 //! ```
 //!
-//! Each view is written as a binary PPM image; the generation is stopped afterwards.
+//! Set `MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS` to the same 1–600 second budget accepted by
+//! `--localnet-timeout`. Real previews use the desktop default when it is unset.
+//! Each view is written as a binary PPM image. Cleanup verifies that zero validators remain.
 //! `proof_design_previews` renders the Proofs view the same way from committed reports and
 //! synthetic catalogs. It needs only `MOCHI_PREVIEW_OUT` and starts nothing.
 //! `live_walkthrough_with_a_real_generation` uses the same variables and writes to `live/`: it
@@ -276,15 +278,24 @@ fn wait_until(
     false
 }
 
-/// Stops the genuine validators even when an assertion fails midway.
-struct StopOnDrop(Option<(DeveloperWorkspace, ManagedNetwork)>);
+fn preview_timeout(value: Option<&std::ffi::OsStr>) -> UiResult<Duration> {
+    Ok(value
+        .map(crate::options::parse_localnet_timeout)
+        .transpose()?
+        .unwrap_or(DEFAULT_LOCALNET_STARTUP_TIMEOUT))
+}
 
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        if let Some((workspace, network)) = self.0.take() {
-            let _ = workspace.stop(&network);
-        }
-    }
+#[test]
+fn preview_timeout_uses_desktop_defaults_and_bounds() {
+    assert_eq!(
+        preview_timeout(None).unwrap(),
+        DEFAULT_LOCALNET_STARTUP_TIMEOUT
+    );
+    assert_eq!(
+        preview_timeout(Some("600".as_ref())).unwrap(),
+        Duration::from_secs(600)
+    );
+    assert!(preview_timeout(Some("601".as_ref())).is_err());
 }
 
 /// Retain the live walkthrough's diagnostics and attempt authenticated cleanup from launch onward.
@@ -569,8 +580,13 @@ fn design_previews_with_a_real_generation() {
         &project,
         InstalledRuntime::from_directory(Path::new(&runtime)).unwrap(),
     )
+    .unwrap()
+    .with_localnet_startup_timeout(
+        preview_timeout(std::env::var_os("MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS").as_deref()).unwrap(),
+    )
     .unwrap();
     let mut desktop = Desktop::model(project.clone());
+    desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
     let mut light = Renderer::new(Theme::Light);
     desktop.brand = brand::Brand::load(&light.context);
@@ -587,8 +603,11 @@ fn design_previews_with_a_real_generation() {
     assert!(desktop.busy, "Quickstart dispatched");
     light.capture(&mut desktop, &out.join("02-quickstart-working.ppm"));
     assert!(
-        wait_until(&mut desktop, Duration::from_secs(120), |desktop| !desktop
-            .busy),
+        wait_until(
+            &mut desktop,
+            workspace.localnet_startup_timeout() + Duration::from_secs(90),
+            |desktop| !desktop.busy
+        ),
         "localnet creation finished"
     );
     light.capture(&mut desktop, &out.join("03-quickstart-outcome.ppm"));
@@ -874,6 +893,10 @@ fn live_walkthrough_with_a_real_generation() {
         &project,
         InstalledRuntime::from_directory(Path::new(&runtime)).unwrap(),
     )
+    .unwrap()
+    .with_localnet_startup_timeout(
+        preview_timeout(std::env::var_os("MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS").as_deref()).unwrap(),
+    )
     .unwrap();
     eprintln!("MOCHI_LIVE_STORE={}", workspace.state_root().display());
     let mut cleanup = LiveWalkthroughCleanup {
@@ -883,6 +906,7 @@ fn live_walkthrough_with_a_real_generation() {
         stopped: false,
     };
     let mut desktop = Desktop::model(project.clone());
+    desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
     let mut light = Renderer::new(Theme::Light);
     desktop.brand = brand::Brand::load(&light.context);
@@ -894,8 +918,11 @@ fn live_walkthrough_with_a_real_generation() {
     std::thread::sleep(Duration::from_secs(3));
     light.capture(&mut desktop, &out.join("01-quickstart-elapsed.ppm"));
     assert!(
-        wait_until(&mut desktop, Duration::from_secs(180), |desktop| !desktop
-            .busy),
+        wait_until(
+            &mut desktop,
+            workspace.localnet_startup_timeout() + Duration::from_secs(90),
+            |desktop| !desktop.busy
+        ),
         "localnet creation finished"
     );
     eprintln!("LIVE quickstart outcome after {:?}", started.elapsed());
@@ -1174,21 +1201,35 @@ fn live_mint_walkthrough_with_a_real_generation() {
         &project,
         InstalledRuntime::from_directory(Path::new(&runtime)).unwrap(),
     )
+    .unwrap()
+    .with_localnet_startup_timeout(
+        preview_timeout(std::env::var_os("MOCHI_PREVIEW_STARTUP_TIMEOUT_SECS").as_deref()).unwrap(),
+    )
     .unwrap();
     let mut desktop = Desktop::model(project.clone());
+    desktop.localnet_startup_timeout = workspace.localnet_startup_timeout();
     desktop.install_opened(inspect_workspace(workspace.clone()).unwrap());
     let mut light = Renderer::new(Theme::Light);
     desktop.brand = brand::Brand::load(&light.context);
+    let mut cleanup = LiveWalkthroughCleanup {
+        temporary: Some(temporary),
+        workspace: workspace.clone(),
+        network: None,
+        stopped: false,
+    };
     desktop.quickstart();
     assert!(
-        wait_until(&mut desktop, Duration::from_secs(180), |desktop| !desktop
-            .busy),
+        wait_until(
+            &mut desktop,
+            workspace.localnet_startup_timeout() + Duration::from_secs(90),
+            |desktop| !desktop.busy
+        ),
         "localnet creation finished"
     );
     assert!(desktop.error.is_none(), "{:?}", desktop.error);
     assert!(desktop.ready(), "Quickstart selects the Ready localnet");
     let network = workspace.network(Some("local")).unwrap();
-    let _stop = StopOnDrop(Some((workspace.clone(), network.clone())));
+    cleanup.network = Some(network.clone());
     assert!(
         wait_until(&mut desktop, Duration::from_secs(60), |desktop| {
             desktop.ledger.is_some() || desktop.ledger_error.is_some()
@@ -1333,4 +1374,8 @@ fn live_mint_walkthrough_with_a_real_generation() {
             .as_deref(),
         Some("Coffee already exists in coffee.universal: mint more from Mint.")
     );
+    cleanup
+        .stop()
+        .expect("mint walkthrough must stop all validators");
+    drop(cleanup.temporary.take());
 }

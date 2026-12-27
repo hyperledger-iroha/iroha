@@ -1145,7 +1145,9 @@ impl Flow {
                 self.expression(key)?;
                 self.expression(value)?;
             }
-            TypedStatement::Prove(clause) => self.specification(clause),
+            TypedStatement::Prove(clause) | TypedStatement::Ghost { value: clause, .. } => {
+                self.specification(clause)
+            }
             TypedStatement::Break | TypedStatement::Continue => {
                 self.exits.push(LoopExit {
                     pending: std::mem::take(&mut self.pending),

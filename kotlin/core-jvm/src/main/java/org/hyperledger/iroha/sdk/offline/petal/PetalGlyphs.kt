@@ -103,7 +103,7 @@ object PetalGlyphs {
     }
 
     /** Distance from point `(px, py)` to the segment `(ax, ay)`–`(bx, by)`. */
-    private fun segmentDistance(px: Double, py: Double, ax: Double, ay: Double, bx: Double, by: Double): Double {
+    internal fun segmentDistance(px: Double, py: Double, ax: Double, ay: Double, bx: Double, by: Double): Double {
         val dx = bx - ax
         val dy = by - ay
         val lengthSq = dx * dx + dy * dy

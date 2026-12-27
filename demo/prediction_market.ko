@@ -14,11 +14,21 @@ seiyaku PredictionMarket {
     kotoage fn main() authorize(MarketUser) {
         let caller = context::authority();
         let asset = AssetDefinitionId::parse("61CtjvNd9T3THAR65GsMVHr82Bjc");
-        let pool = AccountId::parse("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE");
-        let alice = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
-        let bob = AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76");
-        let oracle_yes = AccountId::parse("sorauﾛ1Q3KヱaﾀﾈKﾈPﾈJKﾋﾒuﾓｱSyｳGtﾂJvTﾎfRｽpAJﾋﾍ4ﾎヱLL35TY");
-        let oracle_no = AccountId::parse("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D");
+        let pool = AccountId::parse(
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+        );
+        let alice = AccountId::parse(
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        );
+        let bob = AccountId::parse(
+            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+        );
+        let oracle_yes = AccountId::parse(
+            "soraQｹｵﾂﾈoGｿAKPLﾀ5PRﾌｽtﾜsﾋtSRBNkhcrｹXzBﾄｽﾌﾍﾇﾋﾚMﾗｲﾋﾑﾉEｱbZｲYﾒﾊe1ﾉE12ES9",
+        );
+        let oracle_no = AccountId::parse(
+            "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+        );
         let quantity stake = 10;
         let quantity payout = 20;
         if caller == oracle_yes {

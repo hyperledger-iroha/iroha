@@ -4,7 +4,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.List;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /** Tests for {@link DirectoryPendingTransactionQueue}. */
 public final class DirectoryPendingTransactionQueueTests {
@@ -78,7 +80,7 @@ public final class DirectoryPendingTransactionQueueTests {
         new SignedTransaction(
             randomBytes(32),
             randomBytes(64),
-            randomBytes(32),
+            AuthorityWitness.single(SigningAlgorithm.ED25519, randomBytes(32)),
             "schema.v2",
             "alias-dir",
             bundle);
@@ -96,7 +98,12 @@ public final class DirectoryPendingTransactionQueueTests {
     final byte[] payload = randomBytes(32);
     final byte[] signature = randomBytes(64);
     final byte[] publicKey = randomBytes(32);
-    return new SignedTransaction(payload, signature, publicKey, "schema.v1", nextAlias());
+    return new SignedTransaction(
+        payload,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        "schema.v1",
+        nextAlias());
   }
 
   private static byte[] randomBytes(final int length) {
@@ -108,7 +115,7 @@ public final class DirectoryPendingTransactionQueueTests {
   private static boolean payloadEquals(final SignedTransaction expected, final SignedTransaction actual) {
     return java.util.Arrays.equals(expected.encodedPayload(), actual.encodedPayload())
         && java.util.Arrays.equals(expected.signature(), actual.signature())
-        && java.util.Arrays.equals(expected.publicKey(), actual.publicKey())
+        && expected.authorityWitness().equals(actual.authorityWitness())
         && expected.schemaName().equals(actual.schemaName())
         && expected.keyAlias().equals(actual.keyAlias())
         && expected.exportedKeyBundle().equals(actual.exportedKeyBundle());

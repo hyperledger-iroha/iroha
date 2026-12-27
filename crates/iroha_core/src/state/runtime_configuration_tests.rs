@@ -167,7 +167,7 @@ fn execution_pool_handle_preserves_original_identity_and_reservations() {
 }
 
 #[test]
-fn pipeline_execution_pool_is_shared_while_query_and_consensus_caches_stay_isolated() {
+fn pipeline_and_trigger_caches_share_the_state_execution_pool() {
     run_runtime_configuration_test(|| {
         let mut state = State::new_for_testing(
             World::new(),
@@ -180,24 +180,18 @@ fn pipeline_execution_pool_is_shared_while_query_and_consensus_caches_stay_isola
         state.set_pipeline(pipeline);
         let prepared = state.pipeline_ivm_prepared_cache.read().clone();
         let trigger = state.trigger_ivm_cache.lock().prepared_contract_cache();
-        let query = state
-            .contract_query_ivm_cache
-            .lock()
-            .prepared_contract_cache();
         assert_eq!(
             prepared.execution_budget().limit_bytes(),
             retained_bytes + 137
         );
         let held = prepared.execution_budget().try_reserve_bytes(137).unwrap();
         assert!(held.belongs_to(trigger.execution_budget()));
-        assert!(held.belongs_to(query.execution_budget()));
         assert!(matches!(
-            query.execution_budget().try_reserve_bytes(1),
+            trigger.execution_budget().try_reserve_bytes(1),
             Err(iroha_allocation::AllocationRefusal::Capacity { .. })
         ));
         drop(held);
         assert_eq!(trigger.execution_budget().reserved_bytes(), retained_bytes);
-        assert_eq!(query.execution_budget().reserved_bytes(), retained_bytes);
     });
 }
 
@@ -223,15 +217,7 @@ fn pipeline_reload_keeps_borrowed_execution_pool_across_shrink_and_growth() {
         assert!(held.belongs_to(&state.ivm_execution_budget()));
         let fresh_cache = state.pipeline_ivm_prepared_cache.read().clone();
         let trigger = state.trigger_ivm_cache.lock().prepared_contract_cache();
-        let query = state
-            .contract_query_ivm_cache
-            .lock()
-            .prepared_contract_cache();
-        for budget in [
-            fresh_cache.execution_budget(),
-            trigger.execution_budget(),
-            query.execution_budget(),
-        ] {
+        for budget in [fresh_cache.execution_budget(), trigger.execution_budget()] {
             assert!(held.belongs_to(budget));
             assert_eq!(budget.limit_bytes(), retained_bytes + 80);
             assert_eq!(budget.reserved_bytes(), retained_bytes + 120);
@@ -832,15 +818,7 @@ fn restore_adopts_original_startup_pool_before_runtime_configuration() {
         initial_custody_test_support::reclaim_to(&budget, retained_bytes + 120);
         let prepared = restored.pipeline_ivm_prepared_cache.read().clone();
         let trigger = restored.trigger_ivm_cache.lock().prepared_contract_cache();
-        let query = restored
-            .contract_query_ivm_cache
-            .lock()
-            .prepared_contract_cache();
-        for owner in [
-            prepared.execution_budget(),
-            trigger.execution_budget(),
-            query.execution_budget(),
-        ] {
+        for owner in [prepared.execution_budget(), trigger.execution_budget()] {
             assert!(held.belongs_to(owner));
             assert_eq!(owner.reserved_bytes(), retained_bytes + 120);
             assert_eq!(owner.limit_bytes(), restore_peak + 137);

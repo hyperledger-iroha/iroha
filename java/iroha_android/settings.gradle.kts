@@ -17,8 +17,8 @@ includeBuild("../norito_java") {
     }
 }
 
-// Java facades and Java consumers call the canonical Kotlin core-jvm and
-// client-android implementations; no Java duplicate is maintained.
+// Resolve the Java facades' SDK dependencies to the local Kotlin implementations.
+// The separate norito-java build above still supplies the Java codec.
 includeBuild("../../kotlin") {
     name = "iroha_kotlin_sdk"
     dependencySubstitution {

@@ -148,6 +148,39 @@ fn maximum_program_has_exact_bounded_snapshot_and_output_capacity() {
 }
 
 #[test]
+fn diagnostic_trace_is_returned_only_on_success_and_never_by_the_production_backend() {
+    let program = program(vec![
+        HiddenRamFheInstruction::LoadInput(0, 0),
+        HiddenRamFheInstruction::Output(0),
+    ]);
+    let (commitment, mut request) = fixture(&program);
+    assert!(matches!(
+        evaluate_programmed_with_trace(&SECRET, &commitment, &request, &program),
+        Err(RamLfeError::InsecureBfvProfile)
+    ));
+
+    let mut trace = None;
+    let input = std::mem::replace(&mut request.normalized_input, vec![0xff]);
+    assert!(
+        evaluate_bfv_programmed_inner(&SECRET, &commitment, &request, &program, Some(&mut trace))
+            .is_err()
+    );
+    assert!(trace.is_none());
+
+    request.normalized_input = input;
+    let response =
+        evaluate_bfv_programmed_inner(&SECRET, &commitment, &request, &program, Some(&mut trace))
+            .unwrap();
+    let trace = trace.expect("successful diagnostic request returns its trace");
+    assert_eq!(trace.step_count(), 2);
+    assert_eq!(trace.output_count(), 1);
+    assert_eq!(
+        response,
+        evaluate_bfv_programmed(&SECRET, &commitment, &request, &program).unwrap()
+    );
+}
+
+#[test]
 fn unused_malformed_input_and_oversized_associated_data_reject_before_execution() {
     let program = program(vec![
         HiddenRamFheInstruction::LoadInput(0, 0),

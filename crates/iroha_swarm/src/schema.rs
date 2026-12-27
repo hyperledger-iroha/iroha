@@ -1,8 +1,8 @@
 //! Docker Compose schema.
 use crate::{
-    CONTAINER_DATA_DIR, CONTAINER_SECRETS_DIR, GenesisArtifactSettings, ImageSettings,
-    PeerSettings, PreparedDataDirSource, PreparedRuntimeConfig, PreparedRuntimeSource,
-    base64_standard, path, peer,
+    CONTAINER_DATA_DIR, CONTAINER_SECRETS_DIR, CONTAINER_STATE_DIR, GenesisArtifactSettings,
+    ImageSettings, PeerSettings, PreparedDataDirSource, PreparedRuntimeConfig,
+    PreparedRuntimeSource, base64_standard, path, peer,
 };
 use norito::json::{self, Map, Value};
 use std::fmt::Write as _;
@@ -776,6 +776,10 @@ fn prepared_service_configs(runtime: &PreparedRuntimeConfig) -> Vec<Value> {
         .collect()
 }
 fn compose_path_literal(content: &str) -> String {
+    // Host paths come from Path::display. Compose uses slash separators.
+    // On Unix a backslash can be part of the filename itself.
+    #[cfg(windows)]
+    let content = content.replace('\\', "/");
     // Compose interpolates every scalar, including file and bind source paths.
     // Doubling the sigil preserves a literal path component.
     content.replace('$', "$$")
@@ -846,17 +850,20 @@ fn load_signed_genesis_and_run(runtime: Option<&PreparedRuntimeConfig>) -> Strin
             }
             // A `data_dir` validator runs like the generated localnet `start.sh` runs it: from
             // its node data directory, so node defaults that name relative paths stay in it,
-            // creating owner-only state, and asserting fresh keys only before its safety
-            // records exist.
+            // creating owner-only state, and asserting fresh keys only by consuming the
+            // first-boot token the bundle generator armed (Sumeragi §7.4).
             let (enter_data_dir, fresh_key) = runtime.data_dir.as_ref().map_or_else(
                 || (String::new(), ""),
                 |data_dir| {
+                    // Validated portable paths; Compose needs the shell's `$` doubled.
+                    let decision = crate::first_boot::start_decision(
+                        CONTAINER_STATE_DIR,
+                        &data_dir.records_dir,
+                        &data_dir.installation_log,
+                    )
+                    .replace('$', "$$");
                     (
-                        format!(
-                            "umask 077 && cd {CONTAINER_DATA_DIR} && FRESH_KEY= && \
-                             if [ ! -d {} ]; then FRESH_KEY=--sumeragi-assert-fresh-key; fi && ",
-                            data_dir.records_dir
-                        ),
+                        format!("umask 077 && cd {CONTAINER_DATA_DIR} && {decision}"),
                         " $$FRESH_KEY",
                     )
                 },
@@ -1270,6 +1277,18 @@ impl<'a> DockerCompose<'a> {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
+    #[test]
+    fn compose_paths_preserve_literal_names_and_use_portable_separators() {
+        let source = std::path::Path::new("..")
+            .join("$bundle")
+            .join("peer0.private");
+        assert_eq!(
+            compose_path_literal(&source.display().to_string()),
+            "../$$bundle/peer0.private"
+        );
+        #[cfg(unix)]
+        assert_eq!(compose_path_literal(r"./a\b"), r"./a\b");
+    }
     impl<'a> From<PeerEnv<'a>> for iroha_config::base::env::MockEnv {
         fn from(env: PeerEnv<'a>) -> Self {
             mock_env_from_value(peer_env_to_value(&env))

@@ -583,7 +583,7 @@ mod tests {
         at_unix: i64,
         valid_until_unix: i64,
         snapshot_file: NamedTempFile,
-        _directory: tempfile::TempDir,
+        _directory: crate::tests::PrivateTestDir,
     }
     #[test]
     fn load_guard_entry_validates_snapshot() {

@@ -35,7 +35,7 @@ fn definition(name: &str, policy: AssetBalancePolicy, domain: Option<&str>) -> A
 
 #[test]
 fn registration_scope_must_equal_the_definition_home() {
-    let bpng = DataSpaceId::new(5);
+    let bank = DataSpaceId::new(5);
     let cbsi = DataSpaceId::new(6);
     let sbd = definition("sbd", AssetBalancePolicy::DataspaceRestricted, None);
     let mut world = World::default();
@@ -48,8 +48,8 @@ fn registration_scope_must_equal_the_definition_home() {
             dataspace_catalog: DataSpaceCatalog::new(vec![
                 DataSpaceMetadata::default(),
                 DataSpaceMetadata {
-                    id: bpng,
-                    alias: "bpng".to_owned(),
+                    id: bank,
+                    alias: "bank".to_owned(),
                     description: None,
                     fault_tolerance: 1,
                 },
@@ -65,7 +65,7 @@ fn registration_scope_must_equal_the_definition_home() {
                 core::num::NonZeroU32::new(3).unwrap(),
                 [
                     (0, "core", DataSpaceId::UNIVERSAL, LaneVisibility::Public),
-                    (1, "bpng", bpng, LaneVisibility::Public),
+                    (1, "bank", bank, LaneVisibility::Public),
                     (2, "cbsi", cbsi, LaneVisibility::Restricted),
                 ]
                 .into_iter()
@@ -87,7 +87,7 @@ fn registration_scope_must_equal_the_definition_home() {
     let kina = definition(
         "kina",
         AssetBalancePolicy::DataspaceRestricted,
-        Some("cash.bpng"),
+        Some("cash.bank"),
     );
     let points = definition(
         "points",
@@ -99,18 +99,18 @@ fn registration_scope_must_equal_the_definition_home() {
     for (definition, scope, accepted) in [
         // Directly homed restricted definition: only its home bucket.
         (&sbd, dataspace(cbsi), true),
-        (&sbd, dataspace(bpng), false),
+        (&sbd, dataspace(bank), false),
         (&sbd, dataspace(DataSpaceId::UNIVERSAL), false),
         (&sbd, AssetBalanceScope::Global, false),
-        // Domain-homed restricted definition (Kina in bpng) is unaffected.
-        (&kina, dataspace(bpng), true),
+        // Domain-homed restricted definition (Kina in bank) is unaffected.
+        (&kina, dataspace(bank), true),
         (&kina, dataspace(cbsi), false),
         // A universal-homed restricted definition has no single wallet home.
-        (&points, dataspace(bpng), false),
+        (&points, dataspace(bank), false),
         (&points, dataspace(DataSpaceId::UNIVERSAL), false),
         // Global definitions register the global scope only.
         (&xor, AssetBalanceScope::Global, true),
-        (&xor, dataspace(bpng), false),
+        (&xor, dataspace(bank), false),
     ] {
         assert_eq!(
             registration_scope_matches_home(&view, definition, scope),

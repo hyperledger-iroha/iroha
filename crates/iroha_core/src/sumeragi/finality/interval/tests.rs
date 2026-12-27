@@ -57,6 +57,162 @@ fn with_chain_of(height: u64, check: fn(&CertifiedTestChain)) {
 }
 
 #[test]
+fn finite_interval_projects_paid_transfer_targets_gaps_and_checkpoints() {
+    // QueryWireScope requires the exact same registry installation throughout a
+    // read. Other chains in this harness reinstall it even for identical defaults.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::finality::interval::tests::finite_interval_projects_paid_transfer_targets_gaps_and_checkpoints",
+    ) {
+        return;
+    }
+    with_paid_transfer_chain(check_paid_transfer_projections);
+}
+
+#[test]
+fn finite_interval_replays_paid_transfer_checkpoint_after_quorum_replacement() {
+    // This projection count also requires an uninterrupted registry installation.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::finality::interval::tests::finite_interval_replays_paid_transfer_checkpoint_after_quorum_replacement",
+    ) {
+        return;
+    }
+    with_paid_transfer_chain(check_paid_transfer_quorum_replacement);
+}
+
+#[inline(never)]
+fn with_paid_transfer_chain(check: fn(&CertifiedTestChain)) {
+    use crate::sumeragi::test_chain::native_payment::{
+        PaymentKind, asset, fee_asset, payment_chain, recipient,
+    };
+    use iroha_data_model::{
+        asset::AssetId,
+        isi::transfer::Transfer,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+    let (mut chain, signer) = payment_chain(PaymentKind::Applied, 3);
+    for created_ms in [10_100, 10_200, 10_300] {
+        let payer = chain.genesis_account().clone();
+        let mut tx = TransactionBuilder::new(
+            chain.network_id(),
+            payer.clone(),
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    fee_asset(),
+                    1_u32.into(),
+                )],
+                None,
+            ),
+        );
+        tx.set_creation_time(std::time::Duration::from_millis(created_ms));
+        let transfer =
+            Transfer::asset_quantity(AssetId::of(asset("cash"), payer), 1_u32, recipient());
+        let signed = tx.with_instructions([transfer]).sign(signer.private_key());
+        assert_eq!(chain.commit(vec![signed]), [true]);
+    }
+    check(&chain);
+}
+
+#[inline(never)]
+fn check_paid_transfer_projections(chain: &CertifiedTestChain) {
+    use super::super::interval_budget::cost_observation;
+    let view = chain.state().view();
+    let source = NativeFinalityProofSource::new(
+        view.chain_id(),
+        view.network_id(),
+        view.block_hashes(),
+        view.kura(),
+    );
+    let cache_budget = chain.state().ivm_execution_budget();
+    let frames = AllocationBudget::new(cache_budget.limit_bytes());
+    let owner = test_budget(frames.clone());
+    let cancelled = AtomicBool::new(false);
+    let walk = || {
+        let checkpoints = FinalityPrefixCheckpoints::new();
+        let resumable = source.with_checkpoints(&checkpoints, &cache_budget);
+        let first = build_proof_interval(&resumable, &owner, &limits(2, 2), &cancelled).unwrap();
+        drop(first);
+        assert_eq!(checkpoints.heights(), [2]);
+        let (result, counts) = relation_counts::measure(|| {
+            build_proof_interval(&resumable, &owner, &limits(4, 4), &cancelled)
+        });
+        let proof = result.unwrap();
+        assert_eq!(counts.qcs, [3, 4]);
+        assert_eq!(checkpoints.heights(), [2, 4]);
+        (proof, counts)
+    };
+    let ((projected, checked), projected_cost) = cost_observation::measure(walk);
+    // Recheck H2, then check the requested H4 before its gap at H3.
+    assert_eq!(checked.projected_queries, [2, 4, 3]);
+    let inherited = DecodeBudgetContext::new(codec_limits());
+    let ((reference, ordinary), ordinary_cost) = inherited.with(|| cost_observation::measure(walk));
+    assert!(ordinary.projected_queries.is_empty());
+    assert_eq!(checked.frames, ordinary.frames);
+    assert_eq!(projected_cost, ordinary_cost);
+    assert_eq!(projected.proof(0).unwrap(), reference.proof(0).unwrap());
+    let replayed = build_proof_interval(&source, &owner, &limits(4, 4), &cancelled).unwrap();
+    assert_eq!(projected.proof(0).unwrap(), replayed.proof(0).unwrap());
+    drop((projected, reference, replayed));
+    assert_eq!(frames.reserved_bytes(), 0);
+}
+
+#[inline(never)]
+fn check_paid_transfer_quorum_replacement(chain: &CertifiedTestChain) {
+    use super::super::interval_budget::cost_observation;
+    let view = chain.state().view();
+    let source = NativeFinalityProofSource::new(
+        view.chain_id(),
+        view.network_id(),
+        view.block_hashes(),
+        view.kura(),
+    );
+    let cache_budget = chain.state().ivm_execution_budget();
+    let frames = AllocationBudget::new(cache_budget.limit_bytes());
+    let owner = test_budget(frames.clone());
+    let cancelled = AtomicBool::new(false);
+    // Each reader needs its own original H2 checkpoint. The first replay
+    // must not retire the stale entry before the second reader checks it.
+    let seed = || {
+        let checkpoints = FinalityPrefixCheckpoints::new();
+        let resumable = source.with_checkpoints(&checkpoints, &cache_budget);
+        drop(build_proof_interval(&resumable, &owner, &limits(2, 2), &cancelled).unwrap());
+        assert_eq!(checkpoints.heights(), [2]);
+        checkpoints
+    };
+    let projected = seed();
+    let inherited = DecodeBudgetContext::new(codec_limits());
+    let ordinary = inherited.with(seed);
+    let initial_debit = inherited.consumed_allocated_bytes();
+    replace_commit_quorum(chain, 2);
+
+    let replay = |checkpoints: &FinalityPrefixCheckpoints| {
+        let resumable = source.with_checkpoints(checkpoints, &cache_budget);
+        let (result, counts) = relation_counts::measure(|| {
+            build_proof_interval(&resumable, &owner, &limits(4, 4), &cancelled)
+        });
+        let proof = result.unwrap();
+        assert_eq!(counts.qcs, [2, 3, 4], "the new H2 quorum must be verified");
+        assert_eq!(checkpoints.heights(), [4]);
+        (proof, counts)
+    };
+    let ((actual, checked), cost) = cost_observation::measure(|| replay(&projected));
+    let ((reference, original), reference_cost) =
+        inherited.with(|| cost_observation::measure(|| replay(&ordinary)));
+    // The stale H2 fails its stored-frame comparison before C1. After a
+    // fresh genesis check, the target still precedes both gap frames.
+    assert_eq!(checked.projected_queries, [4, 2, 3]);
+    assert!(original.projected_queries.is_empty());
+    assert!(inherited.consumed_allocated_bytes() > initial_debit);
+    assert_eq!(checked.frames, original.frames);
+    assert_eq!(cost, reference_cost);
+    assert_eq!(actual.proof(0).unwrap(), reference.proof(0).unwrap());
+    let cold = build_proof_interval(&source, &owner, &limits(4, 4), &cancelled).unwrap();
+    assert_eq!(actual.proof(0).unwrap(), cold.proof(0).unwrap());
+    drop((actual, reference, cold));
+    assert_eq!(frames.reserved_bytes(), 0);
+}
+
+#[test]
 fn finite_interval_resumes_retained_prefix_with_identical_proofs() {
     with_chain_of(8, check_resumed_prefix);
 }
@@ -490,6 +646,30 @@ fn report_proof_cost(chain: &CertifiedTestChain) {
 fn finite_interval_discards_prefix_whose_retained_frame_changed() {
     with_chain_of(6, check_changed_retained_frame);
 }
+
+// Keep the header, execution, availability and stored length fixed. Only
+// the exact quorum signing the same block and result changes.
+fn replace_commit_quorum(chain: &CertifiedTestChain, height: u64) {
+    let committed = chain.committed(height);
+    let original = committed.block().commit_certificate().unwrap().commit_qc();
+    let other = chain.commit_qc(
+        height,
+        committed.core_hash(),
+        committed.result(),
+        Signers::LastThree,
+    );
+    let replacement = norito::encode_canonical(&other).unwrap();
+    assert_eq!(replacement.len(), original.len());
+    assert_ne!(replacement.as_slice(), original);
+    chain
+        .kura()
+        .corrupt_commit_certificate_for_testing(
+            NonZeroUsize::new(usize::try_from(height).unwrap()).unwrap(),
+            Some(replacement),
+        )
+        .unwrap();
+}
+
 #[inline(never)]
 fn check_changed_retained_frame(chain: &CertifiedTestChain) {
     let view = chain.state().view();
@@ -506,21 +686,7 @@ fn check_changed_retained_frame(chain: &CertifiedTestChain) {
     let cancelled = AtomicBool::new(false);
     drop(build_proof_interval(&source, &owner, &limits(3, 4), &cancelled).unwrap());
     assert_eq!(checkpoints.heights(), [4]);
-    // Another genuine quorum of the same block changes its certificate-inclusive frame.
-    let committed = chain.committed(4);
-    let other = chain.commit_qc(
-        4,
-        committed.core_hash(),
-        committed.result(),
-        Signers::LastThree,
-    );
-    chain
-        .kura()
-        .corrupt_commit_certificate_for_testing(
-            std::num::NonZeroUsize::new(4).unwrap(),
-            Some(norito::encode_canonical(&other).unwrap()),
-        )
-        .unwrap();
+    replace_commit_quorum(chain, 4);
     let (proofs, counts) = relation_counts::measure(|| {
         build_proof_interval(&source, &owner, &limits(5, 6), &cancelled)
     });

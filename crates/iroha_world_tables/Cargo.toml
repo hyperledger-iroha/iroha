@@ -1,0 +1,24 @@
+[package]
+name = "iroha_world_tables"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+publish = false
+description = "Canonical snapshot restoration and acquisition for ordinary model-owned World tables"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iroha_crypto = { workspace = true, default-features = false, features = ["json"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api"] }
+iroha_model_base = { workspace = true }
+iroha_primitives = { workspace = true }
+mv = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }

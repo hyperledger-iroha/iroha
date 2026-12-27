@@ -32,6 +32,7 @@ fn retained_record(h: &H) -> SafetyRecord {
             block_hash: lock.block_hash,
             result: lock.result,
         }),
+        first_prepare: None,
         prepare_signature: Some(
             h.signers[0]
                 .sign(&crate::preimage::vote_preimage(
@@ -424,7 +425,7 @@ fn restart_matching_proposal_high_pqc_preserves_certified_execution() {
             );
             assert_eq!(
                 h.durable().unwrap().proposal_signature,
-                Some(published[0].sig)
+                Some(published[0].sig.clone())
             );
         }
     }

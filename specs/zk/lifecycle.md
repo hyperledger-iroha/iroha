@@ -69,8 +69,12 @@ payload, payload hash, chain, authority, single instruction, key id, and record 
 
 ### IVM execution proofs
 
-`IvmProved` admission is closed until the complete native STARK execution
-relation and State-owned finalized anchor are implemented. The former
+No profile of this release admits `IvmProved`: queue admission refuses it
+(`PRTRY:PROVED_EXECUTION_UNAVAILABLE`), and a block that carries one commits
+`NotPermitted("zk_proof: IvmProved requires the complete native STARK execution
+relation")` after the binding checks. Admission stays closed until the complete
+native STARK execution relation and State-owned finalized anchor are
+implemented. The former
 four-commitment Halo2/STARK binding circuits and Torii proof job endpoint are
 retired; deterministic replay of a supplied payload does not prove private
 execution. The canonical `IvmExecutionStatementV1` value and normalized

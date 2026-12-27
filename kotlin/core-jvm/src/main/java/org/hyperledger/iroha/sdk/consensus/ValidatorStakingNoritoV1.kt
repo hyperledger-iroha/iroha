@@ -3,7 +3,9 @@
 
 package org.hyperledger.iroha.sdk.consensus
 
+import java.math.BigDecimal
 import java.math.BigInteger
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.decodeCompactPublicKeyPayload
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.NetworkId
@@ -14,6 +16,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoHeader
 /** Typed consumer view of the first-release validator and staking Norito records. */
 object ValidatorStakingNoritoV1 {
     private const val FLAGS = NoritoHeader.COMPACT_LEN
+    private const val XOR_SCALE = 9L
 
     /** Immutable raw payload for cryptographic values with a separately defined codec. */
     class Bytes(value: ByteArray) {
@@ -24,6 +27,9 @@ object ValidatorStakingNoritoV1 {
         override fun equals(other: Any?): Boolean = other is Bytes && value.contentEquals(other.value)
 
         override fun hashCode(): Int = value.contentHashCode()
+
+        /** Rust treats an all-zero identity as absent. */
+        internal val isAbsent: Boolean get() = value.all { it == 0.toByte() }
     }
 
     /** A decoded record re-encodes its exact typed fields with canonical compact lengths. */
@@ -57,7 +63,7 @@ object ValidatorStakingNoritoV1 {
         protected fun variant(index: Int): Pair<Long, ByteArray> = decodeVariant(fields[index])
     }
 
-    /** Ordered BLS roster under one network-bound signing generation. */
+    /** Ordered, single-suite roster under one network-bound signing generation. */
     class ValidatorGeneration private constructor(payload: ByteArray) : Record(payload, 3) {
         val networkId: NetworkId = network(0)
         val generation: Long = u64(1)
@@ -69,9 +75,15 @@ object ValidatorStakingNoritoV1 {
                 (validatorValues.size - 1) % 3 == 0) {
                 "validator generation requires a network and exact 3f + 1 roster"
             }
+            val suite = validatorValues.first().algorithm
+            val width = when (suite) {
+                SigningAlgorithm.BLS_NORMAL -> 48
+                SigningAlgorithm.ML_DSA -> 1_952
+                else -> throw IllegalArgumentException("unsupported validator suite")
+            }
             require(validatorValues.all {
-                it.algorithm == SigningAlgorithm.BLS_NORMAL && it.publicKey.bytes().size == 48
-            }) { "validator generation requires BLS-normal identities" }
+                it.algorithm == suite && it.publicKey.bytes().size == width
+            }) { "validator generation requires one voting suite" }
             for (index in 1 until validatorValues.size) {
                 require(compareBytes(validatorValues[index - 1].publicKey.bytes(),
                     validatorValues[index].publicKey.bytes()) < 0) {
@@ -96,6 +108,13 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
+    /** Signed policy. Only the installed threshold suite carries a transcript. */
+    sealed interface BeaconBinding {
+        data object Bootstrap : BeaconBinding
+        class Installed(val beacon: InstalledBeacon) : BeaconBinding
+        data object PqV1 : BeaconBinding
+    }
+
     /** Authorization of one scheduling epoch under a separately retained generation. */
     class EpochAuthorization private constructor(payload: ByteArray) : Record(payload, 11) {
         val version: Int = u16(0)
@@ -105,28 +124,51 @@ object ValidatorStakingNoritoV1 {
         val lastHeight: Long = u64(4)
         val authorityGeneration: Long = u64(5)
         val authorityId: Bytes = fixed(6, 32)
-        val beacon: InstalledBeacon?
+        val beacon: BeaconBinding
         val previousAuthorizationId: Bytes = fixed(8, 32)
         val transitionId: Bytes = fixed(9, 32)
         val decision: Decision
 
         init {
-            require(version == 1 && firstHeight != 0L && unsigned(lastHeight) >= unsigned(firstHeight)) {
+            require(firstHeight != 0L && unsigned(lastHeight) >= unsigned(firstHeight)) {
                 "invalid epoch authorization interval"
             }
             val binding = variant(7)
             beacon = when (binding.first) {
                 0L -> {
                     require(fields[7].size == 4) { "bootstrap beacon must be a unit variant" }
-                    null
+                    BeaconBinding.Bootstrap
                 }
-                1L -> InstalledBeacon.decode(binding.second)
+                1L -> BeaconBinding.Installed(InstalledBeacon.decode(binding.second))
+                2L -> {
+                    require(fields[7].size == 4) { "PQ beacon must be a unit variant" }
+                    BeaconBinding.PqV1
+                }
                 else -> throw IllegalArgumentException("unknown beacon epoch binding")
             }
             val disposition = variant(10)
             require(fields[10].size == 4) { "epoch decision must be a unit variant" }
             decision = Decision.entries.firstOrNull { it.tag == disposition.first }
                 ?: throw IllegalArgumentException("unknown epoch decision")
+            require(version == 1 || (version == 2 && unsigned(epoch) >= BigInteger.valueOf(3) &&
+                decision == Decision.ACTIVATE && beacon is BeaconBinding.Installed)) {
+                "invalid voting upgrade"
+            }
+            require(when (val policy = beacon) {
+                BeaconBinding.Bootstrap -> decision == Decision.GENESIS
+                is BeaconBinding.Installed -> decision != Decision.GENESIS &&
+                    !policy.beacon.sessionId.isAbsent && !policy.beacon.transcriptHash.isAbsent
+                BeaconBinding.PqV1 -> true
+            }) { "incompatible beacon decision" }
+            require(!authorityId.isAbsent) { "epoch authorization names no authority" }
+            require(if (decision == Decision.GENESIS) {
+                epoch == 0L && authorityGeneration == 0L && firstHeight == 1L &&
+                    previousAuthorizationId.isAbsent && transitionId.isAbsent
+            } else {
+                // Only plain retention names no frozen attempt.
+                epoch != 0L && firstHeight != 1L && !previousAuthorizationId.isAbsent &&
+                    transitionId.isAbsent == (decision == Decision.RETAIN)
+            }) { "epoch authorization contradicts its decision" }
         }
 
         enum class Decision(val tag: Long) {
@@ -176,7 +218,13 @@ object ValidatorStakingNoritoV1 {
         val validator: Bytes = raw(1)
         val x25519PublicKey: Bytes = fixed(2, 32)
         val mlkem768PublicKey: Bytes = decodeByteVector(fields[3])
-        val signature: Bytes = raw(4)
+        val signature: Bytes = decodeSignature(fields[4], expectedBytes = 96)
+
+        init {
+            require(PeerId.decode(fields[1]).algorithm == SigningAlgorithm.BLS_NORMAL) {
+                "DKG recipient requires a BLS-normal validator"
+            }
+        }
 
         companion object {
             fun decode(payload: ByteArray): DkgRecipientKey = DkgRecipientKey(payload)
@@ -193,7 +241,7 @@ object ValidatorStakingNoritoV1 {
         val ephemeralX25519PublicKey: Bytes = fixed(5, 32)
         val mlkem768Ciphertext: Bytes = decodeByteVector(fields[6])
         val encryptedShare: Bytes = decodeByteVector(fields[7])
-        val signature: Bytes = raw(8)
+        val signature: Bytes = decodeSignature(fields[8], expectedBytes = 96)
 
         companion object {
             fun decode(payload: ByteArray): DkgEncryptedShare = DkgEncryptedShare(payload)
@@ -207,7 +255,7 @@ object ValidatorStakingNoritoV1 {
         val dealerCommitmentHash: Bytes = fixed(2, 32)
         val encryptedShareHash: Bytes = fixed(3, 32)
         val acceptedHeight: Long = u64(4)
-        val signature: Bytes = raw(5)
+        val signature: Bytes = decodeSignature(fields[5], expectedBytes = 96)
 
         companion object {
             fun decode(payload: ByteArray): DkgShareAcceptance = DkgShareAcceptance(payload)
@@ -222,7 +270,7 @@ object ValidatorStakingNoritoV1 {
         }
         val coefficientCommitments: List<Bytes> get() = coefficientValues.toList()
         val constantTermProof: DkgConstantProof = DkgConstantProof.decode(fields[2])
-        val signature: Bytes = raw(3)
+        val signature: Bytes = decodeSignature(fields[3], expectedBytes = 96)
 
         companion object {
             fun decode(payload: ByteArray): DkgDealerCommitment = DkgDealerCommitment(payload)
@@ -286,7 +334,7 @@ object ValidatorStakingNoritoV1 {
                 !definition.contentEquals(RETIRED_SYNTHETIC_XOR)) {
                 "invalid or retired synthetic XOR asset definition"
             }
-            require(assetScale == 9L && minSelfBond.mantissa.signum() > 0 &&
+            require(assetScale == XOR_SCALE && minSelfBond.mantissa.signum() > 0 &&
                 minNominationBond.mantissa.signum() > 0 &&
                 minSelfBond.scale <= assetScale && minNominationBond.scale <= assetScale &&
                 maxValidators in 4L..31L && (maxValidators - 1) % 3 == 0L &&
@@ -303,23 +351,26 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Original BLS identity and possession proof. Decoding checks shape, not the pairing. */
+    /** Original voting key and possession proof. The native verifier authenticates these bytes. */
     class CommitteeMember private constructor(payload: ByteArray) : Record(payload, 2) {
         val validator: Bytes = raw(0)
-        val blsPublicKey: Bytes
+        val algorithm: SigningAlgorithm
+        val publicKey: Bytes
         val proofOfPossession: Bytes = decodeByteVector(fields[1])
 
         init {
             // PeerId wraps PublicKey's sequence of algorithm byte followed by compressed key.
-            val key = decodeVector(decodeFields(fields[0], 1).single(), 49) {
+            val key = decodeVector(decodeFields(fields[0], 1).single(), 1_953) {
                 require(it.size == 1) { "non-canonical public-key byte" }
                 it.single()
             }
-            require(key.size == 49 && key[0] == 2.toByte() &&
-                proofOfPossession.bytes().size == 96) {
-                "committee member requires a 48-byte BLS-normal key and 96-byte possession proof"
+            val proofSize = proofOfPossession.bytes().size
+            algorithm = when {
+                key.size == 49 && key[0] == 2.toByte() && proofSize == 96 -> SigningAlgorithm.BLS_NORMAL
+                key.size == 1_953 && key[0] == 4.toByte() && proofSize == 3_309 -> SigningAlgorithm.ML_DSA
+                else -> throw IllegalArgumentException("unsupported committee key or possession proof")
             }
-            blsPublicKey = Bytes(key.drop(1).toByteArray())
+            publicKey = Bytes(key.drop(1).toByteArray())
         }
 
         companion object {
@@ -350,7 +401,9 @@ object ValidatorStakingNoritoV1 {
             val selection = unsigned(selectionHeight)
             val first = unsigned(firstHeight)
             val last = unsigned(lastHeight)
-            require(version == 1 && fields[1].any { it != 0.toByte() } &&
+            val upgrade = version == 2 && selectionEpoch != 0L &&
+                members.firstOrNull()?.algorithm == SigningAlgorithm.ML_DSA
+            require((version == 1 || upgrade) && fields[1].any { it != 0.toByte() } &&
                 selectionAnchor.bytes().any { it != 0.toByte() } && selectionHeight != 0L &&
                 authorityGeneration != 0L && selected.add(BigInteger.valueOf(2)) == unsigned(targetEpoch) &&
                 first > selection.add(BigInteger.ONE) && last >= first &&
@@ -364,8 +417,8 @@ object ValidatorStakingNoritoV1 {
                 "invalid frozen committee geometry"
             }
             for (index in 1 until members.size) {
-                require(compareBytes(members[index - 1].blsPublicKey.bytes(),
-                    members[index].blsPublicKey.bytes()) < 0) {
+                require(members[index].algorithm == members[0].algorithm &&
+                    compareBytes(members[index - 1].publicKey.bytes(), members[index].publicKey.bytes()) < 0) {
                     "committee keys must be strictly ordered and unique"
                 }
             }
@@ -396,33 +449,94 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
+    /** ML-DSA-65 readiness envelope. Only the native verifier authenticates its signature. */
+    class PqSeatReadiness private constructor(payload: ByteArray) : Record(payload, 2) {
+        val validatorIndex: Long = u32(0)
+        val signature: Bytes
+
+        init {
+            require(validatorIndex in 0L..30L && fields[1].size == 8 + 3_309) {
+                "invalid PQ seat or signature width"
+            }
+            signature = decodeByteVector(fields[1])
+            require(signature.bytes().any { it != 0.toByte() }) { "empty PQ readiness signature" }
+        }
+
+        companion object {
+            fun decode(payload: ByteArray): PqSeatReadiness = PqSeatReadiness(payload)
+        }
+    }
+
     /** Atomic preparation, readiness and certified outcome record. */
-    class CommitteeTransition private constructor(payload: ByteArray) : Record(payload, 4) {
+    class CommitteeTransition private constructor(payload: ByteArray) : Record(payload, 5) {
         val preparation: CommitteePreparation = CommitteePreparation.decode(fields[0])
         val credentials: CommitteeCredentials? = option(1, CommitteeCredentials::decode)
         private val readinessValues: List<SeatReadiness> = vector(2, 31, SeatReadiness::decode)
         val readiness: List<SeatReadiness> get() = readinessValues.toList()
-        val outcome: EpochAuthorization? = option(3, EpochAuthorization::decode)
+        private val pqValues: List<PqSeatReadiness> = vector(3, 31, PqSeatReadiness::decode)
+        val pqReadiness: List<PqSeatReadiness> get() = pqValues.toList()
+        val outcome: EpochAuthorization? = option(4, EpochAuthorization::decode)
+
+        init {
+            if (pqValues.isNotEmpty() || outcome?.beacon == BeaconBinding.PqV1) validatePqShape()
+        }
+
+        private fun validatePqShape() {
+            val members = preparation.committee
+            require(credentials == null && readinessValues.isEmpty() && preparation.version == 1 &&
+                members.first().algorithm == SigningAlgorithm.ML_DSA) {
+                "mixed PQ and threshold readiness"
+            }
+            pqValues.forEachIndexed { index, seat ->
+                require(seat.validatorIndex < members.size &&
+                    (index == 0 || pqValues[index - 1].validatorIndex < seat.validatorIndex)) {
+                    "invalid PQ seat order or membership"
+                }
+            }
+            val terminal = outcome ?: return
+            require(terminal.beacon == BeaconBinding.PqV1 && terminal.networkId == preparation.networkId &&
+                terminal.epoch == preparation.targetEpoch && terminal.firstHeight == preparation.firstHeight &&
+                terminal.lastHeight == preparation.lastHeight &&
+                terminal.previousAuthorizationId == preparation.preparingAuthorizationId) {
+                "mismatched PQ outcome"
+            }
+            require(when (terminal.decision) {
+                EpochAuthorization.Decision.ACTIVATE -> pqValues.size == members.size &&
+                    terminal.authorityGeneration == preparation.authorityGeneration
+                EpochAuthorization.Decision.RETAIN_AND_CANCEL ->
+                    terminal.authorityGeneration == preparation.authorityGeneration - 1
+                else -> false
+            }) { "invalid PQ activation or cancellation" }
+        }
 
         companion object {
             fun decode(payload: ByteArray): CommitteeTransition = CommitteeTransition(payload)
         }
     }
 
-    /** Exact asset balance bucket, including its dataspace scope. */
+    private fun requireCanonicalAccount(payload: ByteArray) {
+        val accountId = AccountIdCodec.decodePayload(payload, FLAGS)
+        require(AccountIdCodec.encodePayload(accountId, FLAGS).contentEquals(payload)) {
+            "staking account is not canonical"
+        }
+    }
+
+    /** Exact asset balance bucket, including its data space scope. */
     class AssetId private constructor(payload: ByteArray) : Record(payload, 3) {
         val account: Bytes = raw(0)
         val definition: Bytes = decodeFixedByteArray(fields[1], 16)
         val scopeDataspace: Long?
 
         init {
+            requireCanonicalAccount(fields[0])
             val scope = variant(2)
             scopeDataspace = when (scope.first) {
                 0L -> {
                     require(fields[2].size == 4) { "global asset scope must be a unit variant" }
                     null
                 }
-                1L -> decodeUInt(scope.second, 64)
+                // DataSpaceId is a one-field Norito newtype inside the scope variant.
+                1L -> decodeUInt(decodeFields(scope.second, 1)[0], 64)
                 else -> throw IllegalArgumentException("unknown asset balance scope")
             }
         }
@@ -596,7 +710,7 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Signed exact source, destination, quantity and retained-state staking plan. */
+    /** Signed global XOR transfer with at most nine decimal places and its custody precondition. */
     class MonetaryPlan private constructor(payload: ByteArray) : Record(payload, 6) {
         val networkScope: NetworkId?
         val validUntilHeight: Long = u64(1)
@@ -615,12 +729,20 @@ object ValidatorStakingNoritoV1 {
                 1L -> NetworkId.fromBytes(scope.second)
                 else -> throw IllegalArgumentException("unknown staking monetary scope")
             }
-            require(validUntilHeight != 0L && amount.mantissa.signum() > 0) {
+            require(validUntilHeight != 0L && precondition.activationHeight != 0L &&
+                amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE) {
                 "invalid staking monetary plan"
             }
+            if (precondition is MonetaryPrecondition.Slash) {
+                val exposure = precondition.slash.slashableExposure
+                require(BigDecimal(exposure.mantissa, exposure.scale.toInt()) >=
+                    BigDecimal(amount.mantissa, amount.scale.toInt())) {
+                    "slash exceeds retained exposure"
+                }
+            }
             require(sourceAsset.definition == destinationAsset.definition &&
-                sourceAsset.scopeDataspace == destinationAsset.scopeDataspace) {
-                "staking transfer changes asset definition or scope"
+                sourceAsset.scopeDataspace == null && destinationAsset.scopeDataspace == null) {
+                "staking transfer requires global balances of the same asset definition"
             }
         }
 
@@ -629,7 +751,7 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Independently accrued fee reward payment bound to its custody and receipt sequence.
+    /** Fee reward payment bound to its custody and the original beneficiary's claim sequence.
      * Native execution authenticates beneficiary ownership and the signing recipient.
      */
     class FeeRewardClaim private constructor(payload: ByteArray) : Record(payload, 7) {
@@ -642,8 +764,9 @@ object ValidatorStakingNoritoV1 {
         val expectedClaimSequence: Long = u64(6)
 
         init {
+            requireCanonicalAccount(fields[1])
             require(lifecycleSeal.bytes().any { it.toInt() != 0 } &&
-                beneficiaryId.bytes().isNotEmpty() && amount.mantissa.signum() > 0 &&
+                amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE &&
                 sourceAsset.scopeDataspace == null && destinationAsset.scopeDataspace == null &&
                 sourceAsset.definition == destinationAsset.definition) {
                 "invalid fee reward claim custody or amount"
@@ -689,10 +812,11 @@ object ValidatorStakingNoritoV1 {
         val laneId: Long = decodeUInt(decodeFields(fields[0], 1)[0], 32)
         val validator: Bytes = raw(1)
         val peerId: Bytes = raw(2)
-        val peerSignature: Bytes = raw(3)
+        val peerSignature: Bytes = decodeSignature(fields[3])
 
         init {
-            require(peerSignature.bytes().isNotEmpty()) { "replacement peer consent is required" }
+            requireCanonicalAccount(fields[1])
+            PeerId.decode(fields[2])
         }
 
         companion object {
@@ -744,6 +868,22 @@ object ValidatorStakingNoritoV1 {
         val value = decoder.readUInt(bits)
         require(decoder.remaining() == 0) { "integer field contains trailing bytes" }
         return value
+    }
+
+    // Signature and SignatureOf both carry a ConstVec<u8>. Retain the signed field verbatim.
+    private fun decodeSignature(payload: ByteArray, expectedBytes: Int? = null): Bytes {
+        val decoder = NoritoDecoder(payload, FLAGS)
+        val count = decoder.readCount()
+        require(count > 0 && count * 2 == decoder.remaining().toLong() &&
+            (expectedBytes == null || count == expectedBytes.toLong())) { "invalid staking signature length" }
+        var payloadBits = 0
+        repeat(count.toInt()) {
+            require(decoder.readLength(true) == 1L) { "non-canonical signature byte" }
+            payloadBits = payloadBits or decoder.readByte()
+        }
+        require(payloadBits != 0) { "staking signature payload is all zero" }
+        require(decoder.remaining() == 0) { "staking signature contains trailing bytes" }
+        return Bytes(payload)
     }
 
     private fun decodeByteVector(payload: ByteArray): Bytes {

@@ -431,6 +431,7 @@ impl Fixture {
             self.receipt_policy.binding.clone(),
             self.account_policy.binding.clone(),
             account(3),
+            key(3).public_key().clone(),
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .unwrap()

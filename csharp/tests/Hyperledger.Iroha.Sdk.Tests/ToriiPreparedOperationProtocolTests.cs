@@ -313,7 +313,7 @@ public sealed partial class ToriiClientTests
         var vector = PreparedTransactionSignatureVector(name);
         var original = vector.GetProperty("response");
         var result = JsonNode.Parse(original.GetRawText())!.AsObject();
-        var fields = PreparedFixturePayloadFields(original);
+        var fields = PreparedFixturePayloadFields(original, out var witness);
         var metadata = ReadPreparedFixtureMetadata(fields[7]);
         if (binding is not null)
         {
@@ -350,6 +350,7 @@ public sealed partial class ToriiClientTests
         wire.WriteField(signature.ToArray());
         wire.WriteField(payload);
         wire.WriteField([0]);
+        wire.WriteField(witness);
         var wireBytes = wire.ToArray();
         var entrypoint = new CanonicalNoritoWriter();
         entrypoint.WriteUInt32LittleEndian(0);
@@ -362,7 +363,10 @@ public sealed partial class ToriiClientTests
         return result;
     }
 
-    private static byte[][] PreparedFixturePayloadFields(JsonElement response)
+    private static byte[][] PreparedFixturePayloadFields(JsonElement response) =>
+        PreparedFixturePayloadFields(response, out _);
+
+    private static byte[][] PreparedFixturePayloadFields(JsonElement response, out byte[] witness)
     {
         var wire = Convert.FromHexString(response.GetProperty("signed_transaction_wire_hex").GetString()!);
         Assert.Equal(1, wire[0]);
@@ -370,6 +374,8 @@ public sealed partial class ToriiClientTests
         _ = reader.ReadField("signature");
         var payload = reader.ReadField("payload");
         Assert.Equal(new byte[] { 0 }, reader.ReadField("multisig").ToArray());
+        witness = reader.ReadField("authority_witness").ToArray();
+        Assert.NotEmpty(witness);
         reader.RequireEnd();
         var payloadReader = new CanonicalNoritoReader(payload, "fixture payload", nameof(response));
         var fields = new byte[9][];

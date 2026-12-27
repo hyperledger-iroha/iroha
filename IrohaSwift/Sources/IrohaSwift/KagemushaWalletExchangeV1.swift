@@ -91,8 +91,10 @@ public final class KagemushaWalletExchangeCallV1: @unchecked Sendable {
       return result.bytes
     }
   }
-  /// Exact native signed CloseLoads frame for ledger submission; this is not closure confirmation.
-  /// Reuse requestId for exact retries; use a fresh id after a preissued Load and a new complete consumer.
+  /// Exact signed CloseLoads frame for ledger submission. Confirmation requires ledger finality.
+  /// Reuse requestId for exact retries. While a later operation is pending, only a signed
+  /// closure without a Send can be replayed. A preissued Load and new complete consumer
+  /// require a fresh id after pending work resolves.
   public func closeLoads(requestId: Data) throws -> Data {
     return try task.withUse {
       let result = try setup(.init(selector: 19, identity: requestId))

@@ -3,15 +3,22 @@
 //! certified prefix, authenticates the complete snapshot and proves both raw Vec originals.
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    account::AccountId, isi::InstructionBox, sumeragi_finality::WorldStateSnapshotV1,
+    account::AccountId,
+    isi::InstructionBox,
+    sumeragi_finality::{
+        MAX_WORLD_STATE_SNAPSHOT_BYTES_V1, MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1,
+        WorldStateSnapshotV1,
+    },
 };
 use iroha_executor_data_model::isi::multisig::MultisigProposalId;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
 
 mod path;
 pub use path::MULTISIG_EXECUTION_EVIDENCE_PATH_V1;
-/// Reader ceiling for the full snapshot and two immutable stored records.
-pub const MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1: usize = 16 * 1024 * 1024;
+/// A complete bounded World snapshot plus room for up to three 64 KiB records,
+/// their selectors, and canonical framing. Both publisher and reader use this ceiling.
+pub const MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1: usize =
+    MAX_WORLD_STATE_SNAPSHOT_BYTES_V1 + 1024 * 1024;
 /// Reader ceiling for each original multisig record.
 pub const MULTISIG_EXECUTION_RECORD_MAX_BYTES_V1: usize = 64 * 1024;
 
@@ -69,6 +76,13 @@ pub fn decode_unverified_multisig_execution_evidence_v1(
         bytes,
         norito::canonical_decode_limits(MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1),
     )?;
+    if value.world_snapshot.entries.len() > MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1
+        || norito::canonical_frame_len(&value.world_snapshot)? > MAX_WORLD_STATE_SNAPSHOT_BYTES_V1
+    {
+        return Err(norito::Error::Message(
+            "multisig execution World snapshot exceeds reader bound".into(),
+        ));
+    }
     if value.height < 2
         || std::iter::once(&value.terminal_execution)
             .chain(value.approval_outcome.as_ref())
@@ -290,6 +304,50 @@ mod tests {
             norito::json::to_json(&borrowed).unwrap(),
             norito::json::to_json(&data).unwrap()
         );
+    }
+    #[test]
+    fn complete_world_above_sixteen_mib_round_trips_with_bounded_records() {
+        use iroha_data_model::sumeragi_finality::{
+            WorldStateElementKindV1, WorldStateSnapshotEntryV1,
+        };
+        let mut data = unverified_data();
+        let value_hash = Hash::new(b"format-only value");
+        data.world_snapshot.entries = (0..166_000u32)
+            .map(|i| {
+                let mut key = [0; 32];
+                key[..4].copy_from_slice(&i.to_be_bytes());
+                key[31] = 1;
+                WorldStateSnapshotEntryV1 {
+                    field_id: "world.smart_contract_state".into(),
+                    kind: WorldStateElementKindV1::Table,
+                    key_hash: Some(Hash::prehashed(key)),
+                    value_hash,
+                }
+            })
+            .collect();
+        let bytes = norito::encode_canonical(&data).unwrap();
+        assert!(bytes.len() > 16 * 1024 * 1024);
+        assert_eq!(
+            decode_unverified_multisig_execution_evidence_v1(&bytes).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn enclosing_evidence_cannot_expand_the_world_snapshot_limit() {
+        use iroha_data_model::sumeragi_finality::{
+            WorldStateElementKindV1, WorldStateSnapshotEntryV1,
+        };
+        let mut data = unverified_data();
+        data.world_snapshot.entries.push(WorldStateSnapshotEntryV1 {
+            field_id: "x".repeat(MAX_WORLD_STATE_SNAPSHOT_BYTES_V1),
+            kind: WorldStateElementKindV1::Cell,
+            key_hash: None,
+            value_hash: Hash::new(b"format-only value"),
+        });
+        let bytes = norito::encode_canonical(&data).unwrap();
+        assert!(bytes.len() < MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1);
+        assert!(decode_unverified_multisig_execution_evidence_v1(&bytes).is_err());
     }
     #[test]
     fn native_reader_refuses_empty_genesis_and_oversized_original_records() {

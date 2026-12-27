@@ -358,7 +358,7 @@ fn execution_under_policy(
     policy: &GatewayPolicyRecordV1,
     execution: &Execution,
 ) -> Result<(), Error> {
-    if !policy.policy.operators.contains(&execution.authority) {
+    if !policy.policy.operators.contains_key(&execution.authority) {
         return Err(Error::CorruptHistory);
     }
     after_execution(execution, &policy.execution)?;
@@ -809,7 +809,7 @@ pub fn prepare_delta(
     {
         return Err(Error::Conflict);
     }
-    if !policy.operators.contains(&execution.authority) {
+    if !policy.operators.contains_key(&execution.authority) {
         return Err(Error::BindingMismatch);
     }
     after_current(tx.world(), current, execution)?;

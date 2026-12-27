@@ -1,7 +1,7 @@
 # Copyright 2026 Hyperledger Iroha Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Golden camera captures in ``fixtures/petal/petal_captures_v5.json``.
+"""Golden camera captures in ``fixtures/petal/petal_captures_v6.json``.
 
 Every conforming decoder must read the lanes named in ``must_decode``, the turn
 lanes named in ``must_turn`` and the kana lanes named in ``must_kana``, must
@@ -132,7 +132,7 @@ def read_kana_lanes(test: unittest.TestCase, name: str, image, frame, entry: dic
     elapsed = time.perf_counter() - started
     names = ""
     packets = []
-    for k, (lane, result) in enumerate(zip(KANA_LANES, results)):
+    for k, (lane, result) in enumerate(zip(KANA_LANES, results, strict=True)):
         if result is None:
             continue
         if expected:
@@ -185,7 +185,7 @@ def merged_letters(test: unittest.TestCase, name: str, results, entry: dict) -> 
     """Checks merged field lanes against the recorded data and returns their sector
     digits."""
     recorded = truth(entry)
-    for lane, result in zip(DECODE_ORDER[1:], results):
+    for lane, result in zip(DECODE_ORDER[1:], results, strict=True):
         if result is not None:
             test.assertEqual(result.data, recorded[lane], f"{name}: merged lane {lane.letter}")
     return letters(results)
@@ -197,8 +197,8 @@ class CaptureTest(unittest.TestCase):
         cls.doc = captures_fixture()
 
     def test_the_fixture_carries_its_captures_tracks_merges_and_negatives(self) -> None:
-        self.assertEqual(self.doc["fixture_version"], 5)
-        self.assertEqual(self.doc["format"], "petal-captures-v5")
+        self.assertEqual(self.doc["fixture_version"], 6)
+        self.assertEqual(self.doc["format"], "petal-captures-v6")
         self.assertEqual([c["name"] for c in self.doc["captures"]], CAPTURE_NAMES)
         self.assertEqual([t["name"] for t in self.doc["tracks"]], TRACK_NAMES)
         self.assertEqual([m["name"] for m in self.doc["merges"]], ["noisy-480p"])
@@ -262,9 +262,8 @@ class CaptureTest(unittest.TestCase):
 
     def test_the_golden_turn_lanes_cover_the_cameras_the_spec_names(self) -> None:
         turned = {c["name"]: c["reference_turned"] for c in self.doc["captures"]}
-        # the sharp cameras, the mirrored, covered and cut-off captures and the sharp upright
-        # phone read every turn lane; the older upright phone three, the over-exposed capture
-        # one; the soft, blurred, veiled and distorted none
+        # The older upright phone recovers all four turn lanes. Spare parity
+        # also helps the overexposed and veiled captures.
         for name in (
             "clean-512",
             "modern-720p-rotated",
@@ -275,32 +274,41 @@ class CaptureTest(unittest.TestCase):
             "upright-720p",
         ):
             self.assertEqual(turned[name], "0123", name)
-        self.assertEqual(turned["upright-legacy-720p"], "123")
-        self.assertEqual(turned["overexposed-540p"], "1")
+        self.assertEqual(turned["upright-legacy-720p"], "0123")
+        self.assertEqual(turned["overexposed-540p"], "0123")
+        self.assertEqual(turned["veiled-720p"], "2")
+        self.assertEqual(turned["upright-soft-720p"], "012")
         for name in (
             "legacy-540p-tilted",
             "soft-480p-blur1.9",
             "small-480p",
-            "veiled-720p",
             "barrel-480p",
-            "upright-soft-720p",
             "upright-480p",
         ):
             self.assertEqual(turned[name], "", name)
         for pair in self.doc["tracks"]:
             self.assertEqual(pair["reference_turned"], "0123", pair["name"])
         by_name = {c["name"]: c for c in self.doc["captures"]}
-        # the shadow band reads its turn lanes with 3 to 9 corrections, exactly as the
+        image = luma_of(by_name["upright-soft-720p"])
+        results = read_turns(image, decode_frame(image))
+        self.assertEqual(
+            [(r.corrected, r.erasures) if r else None for r in results],
+            [(12, 7), (17, 9), (21, 9), None],
+        )
+        # the shadow band reads its turn lanes with 1 to 8 corrections, exactly as the
         # reference reads them
         image = luma_of(by_name["shadow-band-540p"])
         results = read_turns(image, decode_frame(image))
         self.assertEqual(
-            [(r.corrected, r.erasures) for r in results], [(5, 0), (6, 0), (3, 0), (9, 0)]
+            [(r.corrected, r.erasures) for r in results], [(7, 0), (5, 0), (1, 0), (8, 0)]
         )
-        # the over-exposed capture reads one with 10 corrections of its 11, as the reference
+        # Sector one needs the centered scores in addition to the extra parity.
         image = luma_of(by_name["overexposed-540p"])
         results = read_turns(image, decode_frame(image))
-        self.assertEqual([(r.corrected, r.erasures) for r in results if r is not None], [(10, 0)])
+        self.assertEqual(
+            [(r.corrected, r.erasures) for r in results if r is not None],
+            [(23, 9), (23, 9), (10, 0), (14, 0)],
+        )
 
     def test_the_golden_kana_lanes_cover_the_cameras_the_spec_names(self) -> None:
         kana = {c["name"]: c["reference_kana"] for c in self.doc["captures"]}
@@ -310,8 +318,9 @@ class CaptureTest(unittest.TestCase):
         for name in ("upright-720p", "upright-legacy-720p", "upright-soft-720p"):
             self.assertEqual(kana[name], "P0K0P1K1", name)
         self.assertEqual(kana["upright-480p"], "P0P1K1")
+        self.assertEqual(kana["soft-480p-blur1.9"], "P0P1")
         self.assertEqual((kana["clean-512"], kana["veiled-720p"]), ("P0K0P1K1", "P0K0P1K1"))
-        self.assertEqual((kana["modern-720p-rotated"], kana["cut-corner-720p"]), ("P1K1", "P0K0"))
+        self.assertEqual((kana["modern-720p-rotated"], kana["cut-corner-720p"]), ("P0P1K1", "P0K0"))
         must = {c["name"]: c["must_kana"] for c in self.doc["captures"] if c["must_kana"]}
         self.assertEqual(
             must,
@@ -321,15 +330,18 @@ class CaptureTest(unittest.TestCase):
                 "upright-soft-720p": "P0P1",
             },
         )
-        for pair in self.doc["tracks"]:
-            self.assertEqual(pair["reference_kana"], "", pair["name"])
+        self.assertEqual(
+            {p["name"]: p["reference_kana"] for p in self.doc["tracks"]},
+            {"steady-hand-540p": "P0P1K1", "thumb-arrives-540p": "P1"},
+        )
         by_name = {c["name"]: c for c in self.doc["captures"]}
         # every lane is read under the square's own frame, with the corrections and erasures
         # the reference reads it with
         for name, expected in (
             ("upright-legacy-720p", [(0, 0), (15, 0), (0, 0), (10, 0)]),
             ("upright-480p", [(12, 8), None, (0, 0), (0, 0)]),
-            ("overexposed-540p", [None, None, (12, 8), None]),
+            ("overexposed-540p", [None, None, (12, 8), (28, 23)]),
+            ("soft-480p-blur1.9", [(12, 8), None, (15, 13), None]),
         ):
             capture = by_name[name]
             image = luma_of(capture)

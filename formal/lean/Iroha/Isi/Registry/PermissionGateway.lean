@@ -2,7 +2,9 @@ import Iroha.Core.Tx
 
 /-! Same-World gateway policy and mutation history consulted by the two scoped SoraFS gateway
 permissions. Public-key identities, canonical frame lengths/decodes and domain-separated hash
-computations are parameters. Time, version, row ordering and administrator separation are checked. -/
+computations are parameters. Time, version, row ordering and administrator separation are checked.
+Each operator and observer carries its controller, which must bind to its account before any of
+its keys is read (`specs/account_id_commitment.md` section 6.2). -/
 namespace Iroha.Isi.Registry.Permissions.Gateway
 
 structure Execution where
@@ -44,8 +46,11 @@ structure Policy where
   pending : UInt32
   tokens : UInt32
   ttl : UInt64
-  operators : List AccountId
-  observers : List AccountId
+  /-- Each operator with its carried controller (an identity of the controller value), in
+  account order. -/
+  operators : List (AccountId × Nat)
+  /-- Each observer with its carried controller, as `operators`. -/
+  observers : List (AccountId × Nat)
   start : UInt64
   stop : UInt64
   age : UInt64
@@ -89,8 +94,10 @@ structure Frame where
 All suffixes are retained, including malformed and unexpected descendants. -/
 structure Store where
   rows : Nat → List (String × Frame)
-  /-- Public keys extracted from the account controller's single key or multisig members. -/
-  keys : AccountId → List Nat
+  /-- `AccountId::is_bound_to` of an account and a carried controller. -/
+  binds : AccountId → Nat → Bool
+  /-- Public keys of a carried controller: its single key or its multisig members. -/
+  keys : Nat → List Nat
   deriveId : Nat → String → Nat
   policyBytes : Policy → Option Nat
   policyDigest : Policy → Option Nat
@@ -105,10 +112,11 @@ def Policy.valid (p : Policy) (s : Store) : Bool :=
   p.name.toList.all (fun c => ('a' ≤ c && c ≤ 'z') || c.isDigit || ['.','-','_',':'].contains c) &&
   s.deriveId p.network p.name == p.gateway &&
   !p.operators.isEmpty && p.operators.length ≤ 16 && !p.observers.isEmpty && p.observers.length ≤ 16 &&
-  p.operators.all (fun a => !p.observers.contains a) &&
   p.start != 0 && p.stop > p.start && p.stop.toNat < 2^64-1 && p.age != 0 && p.age ≤ 300000 &&
   (s.policyBytes p).any (· ≤ 16384) && s.policyDigest p == some p.digest &&
-  (p.operators.flatMap s.keys).all (fun key => !(p.observers.flatMap s.keys).contains key)
+  (p.operators ++ p.observers).all (fun (a,c) => s.binds a c) &&
+  p.operators.all (fun o => !(p.observers.map Prod.fst).contains o.1) &&
+  (p.operators.flatMap (s.keys ·.2)).all (fun key => !(p.observers.flatMap (s.keys ·.2)).contains key)
 
 def frame (rows : List (String × Frame)) (key : String) : Option Frame :=
   (rows.find? (·.1 == key)).map Prod.snd
@@ -142,7 +150,7 @@ def policyRecord (s : Store) (network id : Nat) (rev : UInt64) : Option PolicyRe
   return p
 
 def underPolicy (s : Store) (network id : Nat) (p : PolicyRecord) (e : Execution) : Option Unit := do
-  guard (p.policy.operators.contains e.authority && follows e p.execution)
+  guard ((p.policy.operators.map Prod.fst).contains e.authority && follows e p.execution)
   let .policyHead h ← read (s.rows id) "policy/head" | none
   guard (h.revision ≥ p.policy.revision)
   if h.revision > p.policy.revision then

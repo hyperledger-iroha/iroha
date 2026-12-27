@@ -249,6 +249,14 @@ allocator pressure, a busy State publication) remains a retryable `429`.
 Connection-level pre-authentication capacity and rate gates run before
 credential validation.
 
+Public SoraCloud routes reserved for ordered mailbox writes return HTTP 501
+with `ordered_mailbox_disabled` until Core supports deterministic re-execution.
+The gateway neither runs the handler locally nor issues a success receipt.
+An overlapping hosted HTTP route cannot claim the reserved operation.
+Hosted HTTP GET and HEAD may select another connected healthy replica of the
+same active revision before dispatch. A write keeps its selected assignment,
+and an ambiguous response never triggers a second execution.
+
 Every typed `POST /v1/soracloud/*` operation has its own sealed route-local
 canonical-account boundary. Torii bounds the exact body and authenticates its
 method, path, exact runtime `NetworkId`, freshness nonce, and account signer
@@ -444,6 +452,29 @@ to the universal route; a scoped balance belongs to its explicit data space,
 independently of its definition's home. One selected authoritative execution
 returns the complete authorized collection. GET and POST/query share these
 rules, and subsequent reads recheck permission revocation.
+
+## Signed transaction submission
+
+`POST /v1/pipeline/transactions` distinguishes validation, queue admission and
+finality. These are the single-transaction outcomes most relevant to clients.
+The [OpenAPI responses](../../crates/iroha_torii/assets/openapi/torii.json)
+list the complete operation-specific header values. The shared request size,
+content negotiation, authentication and proxy rules also apply.
+
+| HTTP status | Meaning | Example `X-Iroha-Reject-Code` when present |
+| --- | --- | --- |
+| 202 | Accepted for processing. The default response carries a signed admission receipt. `Prefer: return=minimal` requests an empty body. | — |
+| 400 | Invalid transaction payload, signature, lifetime, chain binding or limits. A transaction signature failure is distinct from HTTP API-token authentication (401). | `PRTRY:TX_SIGNATURE_INVALID` |
+| 403 | The authority is unregistered or a governance or lane policy denies admission. | `PRTRY:UNREGISTERED_AUTHORITY` |
+| 409 | Already queued or committed. Check the existing transaction by hash. | `PRTRY:ALREADY_ENQUEUED` |
+| 422 | The transaction cannot cover the Nexus fee admission bound. | `PRTRY:NEXUS_FEE_ADMISSION_REJECTED` |
+| 429 | Queue capacity, latency budget or per-authority limit reached. | `PRTRY:QUEUE_FULL` |
+| 503 | Admission worker or authoritative route unavailable, or the dispatch outcome is unknown. | `transaction_dispatch_outcome_unknown` |
+
+Acceptance does not establish commitment. If dispatch is inconclusive, use
+the returned identity to reconcile [transaction status](#transaction-status-privacy)
+before considering another submission. An absent status alone does not prove
+that admission failed. A retry delay does not authorize automatic replay.
 
 ## Transaction status privacy
 

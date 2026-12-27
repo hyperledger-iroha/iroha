@@ -5,7 +5,7 @@ summary: SFM-1 local HTTP Routing V1 service, authority model, security bounds, 
 
 # Sora Network Indexer Plan
 
-> **Status (July 2026):** The canonical SFM-1 authority join and cache are
+> The canonical SFM-1 authority join and cache are
 > implemented in `sorafs_orchestrator`; Torii supplies one immutable finalized
 > state view and serves the delegated-routing API. `GET /routing/v1/providers/{cid}` and
 > `GET /routing/v1/peers/{peer_id}` expose the vendor-neutral HTTP Routing V1
@@ -29,8 +29,31 @@ lookup derives a bounded snapshot from three existing authorities:
 3. Each assigned provider must have a current `ProviderAdvertV1` in Torii's
    admission-bound advert cache. Normal ingestion already verifies the advert
    signature and council admission envelope and persists replay high-water
-   marks. The routing handler prunes expired or no-longer-admitted adverts
-   before projection.
+   marks. The routing handler rechecks the matching candidates under one
+   certified admission view. It omits expired, absent or revoked admissions.
+   It also omits verified grants that name a superseded council policy or a
+   former owner after a governed transfer or removal.
+   Failure to authenticate the evidence or exhaustion of the shared read
+   budget returns an uncached error without a partial peer list.
+
+Each completion anchor must match the certified chain at its precise height.
+A ticket-bound supplemental order removes the failed original for that manifest,
+even after the order expires. The spare becomes eligible only on completion.
+A finally failed repair does not remove the provider by itself: the loss counts
+once an authorized replacement order records it. Until then a client can still
+be sent to that provider. It verifies every chunk and moves on to another copy.
+Independent pins for the same CID retain their own grants. An answer carries
+the latest exclusive retention deadline for each CID and provider pair. A peer
+lookup uses the provider's latest live grant across content.
+
+Torii authenticates the current block from Kura on cache hits and after
+encoding. It checks the tip and the matching advert fingerprints again
+after the worker returns. If a block or an advert arrived in between, the
+handler computes the answer again, at most three times within the request
+deadline. After that it returns `503` with a reason that names the state change.
+Exhausted query capacity has its own `503` reason. The earliest of pin
+retention, advert expiry and admission expiry bounds a response, even on an idle
+chain.
 
 This join prevents a valid advert from claiming content it was never assigned
 and prevents a historical assignment from reviving a retired pin. The routing
@@ -39,15 +62,36 @@ independent checkpoint. Durable anti-replay state remains in the existing
 provider-advert cache, whose loader rejects corrupt, oversized, non-canonical,
 unadmitted, and symlink-backed checkpoints.
 
-The join result is cached by the exact finalized height and raw block hash.
+A lookup needs two steps against one immutable certified view. The first lookup
+after a block scans the registry without decoding any order and keeps an index:
+the live pins of each CID that have a completed order, the orders of each live
+pin, and the pins that each provider completed. Pending, retired and expired
+pins take no room in it. The join itself then decodes and checks every order of
+only the pins that this CID or provider names.
+
+An inconsistent record refuses its own pin. Other pins of the same CID still
+grant their routes, and other content is unaffected. When no pin of the
+requested CID grants a route and at least one is inconsistent, the answer is
+`503`, not an empty list.
+
+The index is cached by the exact finalized height and raw block hash.
+Each lookup authenticates its own view before it takes the cache lock, so
+lookups at an unchanged tip do not wait for each other's disk reads.
 Concurrent callers for one identity share a single rebuild. An older identity
 is rejected without evicting the current entry, and a different hash at the
 same height is treated as finalized-view equivocation. A newer identity
 atomically replaces the preceding entry even when its bounded rebuild fails;
-there is no last-known-good authority fallback. The projection is canonical
-Norito and is byte-identical across replicas regardless of source-record input
-order. Cache metrics expose only fixed outcome labels for hit, rebuild,
-failure, eviction, stale rejection, and fork rejection.
+there is no last-known-good authority fallback. The index is sorted, so the
+order of the registry scan does not affect it. Cache metrics expose only fixed
+outcome labels for hit, rebuild, failure, eviction, stale rejection, and fork
+rejection.
+
+The scan covers the whole registry once for each new block that a lookup asks
+about. An unoptimized build took 54 ms for 65,536 live pins, 230 ms for 262,144
+and 943 ms for 1,000,000 (`measure_index_and_lookup_cost`). An optimized build has
+not been measured. Near the registry limit these scans are the main cost of routing.
+TODO: derive the index of a block from that of its parent and the block's own
+registry changes.
 
 ## HTTP Routing V1 contract
 
@@ -75,9 +119,9 @@ for the content and peer GET operations:
   record per line. JSON is capped at 100 records and NDJSON at 1,024 records.
 - Every success is deterministically ordered by normalized peer ID, with
   sorted/deduplicated addresses and protocols. Responses include
-  `Last-Modified`, `Vary: Accept`, public CORS headers, and positive/negative
-  cache TTLs bounded by advert expiry. Errors are `no-store` and never reflect
-  request identifiers or filter payloads into logs.
+  `Last-Modified`, `Vary: Accept` and public CORS headers. All responses
+  carry `Cache-Control: no-store`, including empty results and errors.
+  Errors omit request identifiers and filter payloads from logs.
 
 Peer IDs are derived from the admitted advert's Ed25519 public key using the
 canonical libp2p public-key protobuf and identity multihash. Reuse of one peer
@@ -86,10 +130,14 @@ closed rather than merging ownership.
 
 ## Resource and corruption bounds
 
-The first-release handler rejects authority snapshots above 65,536 manifests
-or orders, more than 262,144 aggregate provider assignment references,
-individual replication-order payloads above 1 MiB, aggregate replication-order
-payloads above 64 MiB, or a canonical authority projection above 16 MiB.
+The index holds at most 8,388,608 rows of up to 72 bytes. A live pin uses one
+row, one row for each of its orders and one for each completed copy, so the
+default registry limit of 1,000,000 pins fits with three copies each. Above the
+limit every lookup returns `503`. One lookup joins at most 1,024 pins, those
+with the latest retention first. Only pins with a completed order count, so
+pinning popular content again cannot hide the existing copies. One pin may have
+at most 4,096 orders with 16 MiB of payload together, and one payload at most
+1 MiB.
 Adverts with more than 32 endpoints, path identifiers above 256 bytes, raw
 queries above 2 KiB, and filter/Accept fan-out above their fixed limits are also
 rejected. Replication payloads are decoded under Norito allocation/depth
@@ -116,7 +164,9 @@ Focused tests cover:
   equivocation;
 - concurrent single-flight rebuilding, monotonic stale rejection, same-height
   fork rejection, newer failure replacement without fallback, bounded
-  eviction, and byte-identical projections across replicas and input orders;
+  eviction, and identical indexes for any scan order;
+- history that takes no index space, inconsistent records that refuse only
+  their own pin, and lookups that read only the orders they need;
 - expired/missing/unassigned adverts, unsafe endpoints, deterministic ordering,
   result caps, JSON/NDJSON negotiation, cache headers, and payload-safe errors.
 

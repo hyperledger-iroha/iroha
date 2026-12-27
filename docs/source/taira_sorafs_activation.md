@@ -1,7 +1,7 @@
 # Taira SoraFS activation status
 
 The owner authorized the one-time repair on 2026-11-07, with signatures from all
-four validators and preservation of all BPNG accounts and data. The canonical
+four validators and preservation of all application accounts and data. The canonical
 implementation contract is [`taira_repair_v1.md`](../../specs/sorafs/taira_repair_v1.md).
 
 The repair publishes a new immutable kernel, interface and implementation and
@@ -11,7 +11,7 @@ powers. The original lifecycle carrier was rejected and removed.
 
 The SORA Cars package and gateway DNS/TLS are prepared. Implementation and local
 checks alone do not establish deployment: the signed release must replay the
-retained Taira history, preserve BPNG state, pass native client proof verification,
+retained Taira history, preserve application state, pass native client proof verification,
 and ingest and retrieve the published content through all three providers.
 
 Operator tooling lives under `iroha sorafs toolkit repair`: draft the exact change

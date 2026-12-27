@@ -167,6 +167,17 @@ def test_pipeline_bridge_root_cannot_be_its_source_or_output_namespace(tmp_path,
 
 
 if os.name=='nt':
+    def test_pipeline_refuses_cancellation_without_a_drive_before_entry(tmp_path, native_entry):
+        case = Pipeline(tmp_path, native_entry)
+        _add_original_bridge(case, tmp_path / 'native-bridge-parent' / 'bridge')
+        index = case.command.index('--cancel-request') + 1
+        marker = Path(case.command[index])
+        case.command[index] = str(marker)[len(marker.drive):]
+        result = case.run()
+        assert result.returncode == 2 and result.stdout == ''
+        assert 'normalized absolute spelling' in result.stderr
+        case.fixture.assert_no_entry()
+
     def test_pipeline_retains_registry_source_entry_and_bridge_until_descendant_release(tmp_path,native_entry):
         import errno
         import time
@@ -180,13 +191,19 @@ if os.name=='nt':
             with original.open('r+b'):pass
         child=subprocess.Popen(case.command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=case.environment)
         release=case.fixture.invocation.artifact_root/'entry-leaf-release'
+        entered=case.fixture.invocation.artifact_root/'entry-observed'
         ready=case.fixture.invocation.artifact_root/'entry-leaf-ready'
         try:
-            deadline=time.monotonic()+20
-            while not ready.exists():
-                assert child.poll() is None,'pipeline stopped before the real descendant handshake'
-                assert time.monotonic()<deadline,'owned descendant never became ready'
-                time.sleep(0.01)
+            # Admission repeats the full Git census before launching the native
+            # entry. Give it a separate budget from the descendant handshake.
+            for marker,seconds in ((entered,120),(ready,20)):
+                deadline=time.monotonic()+seconds
+                while not marker.is_file():
+                    if child.poll() is not None:
+                        _,stderr=child.communicate()
+                        pytest.fail(f'pipeline stopped before {marker.name}: {stderr.decode(errors="replace")}')
+                    assert time.monotonic()<deadline,f'pipeline timed out waiting for {marker.name}'
+                    time.sleep(0.01)
             assert child.poll() is None
             for original in originals:
                 with pytest.raises(OSError) as failure:

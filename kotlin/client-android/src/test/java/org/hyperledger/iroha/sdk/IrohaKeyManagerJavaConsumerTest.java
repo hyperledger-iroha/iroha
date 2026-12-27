@@ -95,7 +95,7 @@ class IrohaKeyManagerJavaConsumerTest {
         RecordingProvider tee = provider(KeyProviderMetadata.trustedEnvironment("tee"),
                 KeyGenerationOutcome.Route.HARDWARE);
         IrohaKeyManager manager = IrohaKeyManager.fromProviders(
-                Arrays.asList(tee, new SoftwareKeyProvider()));
+                Arrays.asList(tee, new SoftwareKeyProvider(SigningAlgorithm.ED25519)), SigningAlgorithm.ED25519);
         assertFalse(manager.hasStrongBoxProvider());
         assertThrows(KeyManagementException.class,
                 () -> manager.generateOrLoad("strict", KeySecurityPreference.STRONGBOX_REQUIRED));
@@ -109,7 +109,7 @@ class IrohaKeyManagerJavaConsumerTest {
             RecordingProvider capabilityOnly = provider(KeyProviderMetadata.strongBox("claims", false),
                     KeyGenerationOutcome.Route.SOFTWARE);
             capabilityOnly.present = existing;
-            IrohaKeyManager manager = IrohaKeyManager.fromProviders(Collections.singletonList(capabilityOnly));
+            IrohaKeyManager manager = IrohaKeyManager.fromProviders(Collections.singletonList(capabilityOnly), SigningAlgorithm.ED25519);
             assertThrows(KeyManagementException.class,
                     () -> manager.generateOrLoad("strict", KeySecurityPreference.STRONGBOX_REQUIRED));
             assertThrows(KeyManagementException.class,
@@ -121,7 +121,7 @@ class IrohaKeyManagerJavaConsumerTest {
     void rejectsNonEd25519MaterialReturnedByAProvider() throws Exception {
         RecordingProvider invalid = new RecordingProvider(KeyProviderMetadata.trustedEnvironment("invalid"),
                 KeyGenerationOutcome.Route.HARDWARE, KeyPairGenerator.getInstance("EC").generateKeyPair());
-        IrohaKeyManager manager = IrohaKeyManager.fromProviders(Arrays.asList(new SoftwareKeyProvider(), invalid));
+        IrohaKeyManager manager = IrohaKeyManager.fromProviders(Arrays.asList(new SoftwareKeyProvider(SigningAlgorithm.ED25519), invalid), SigningAlgorithm.ED25519);
         assertThrows(KeyManagementException.class,
                 () -> manager.generateOrLoad("invalid", KeySecurityPreference.HARDWARE_PREFERRED));
         assertEquals(1, invalid.generations);
@@ -201,7 +201,7 @@ class IrohaKeyManagerJavaConsumerTest {
         RecordingProvider tee = provider(KeyProviderMetadata.trustedEnvironment("tee"),
                 KeyGenerationOutcome.Route.HARDWARE);
         IrohaKeyManager manager = IrohaKeyManager.fromProviders(
-                Arrays.asList(tee, new SoftwareKeyProvider(), strongBox));
+                Arrays.asList(tee, new SoftwareKeyProvider(SigningAlgorithm.ED25519), strongBox), SigningAlgorithm.ED25519);
         assertTrue(manager.hasStrongBoxProvider());
         assertTrue(manager.hasHardwareBackedProvider());
         assertSame(strongBox.pair, manager.generateOrLoad("wallet", preference));
@@ -216,7 +216,7 @@ class IrohaKeyManagerJavaConsumerTest {
 
     private static RecordingProvider provider(KeyProviderMetadata metadata, KeyGenerationOutcome.Route route)
             throws Exception {
-        return new RecordingProvider(metadata, route, new SoftwareKeyProvider().generateEphemeral());
+        return new RecordingProvider(metadata, route, new SoftwareKeyProvider(SigningAlgorithm.ED25519).generateEphemeral());
     }
 
     /** Test evidence is explicit per key; provider capability alone must not satisfy strict policies. */

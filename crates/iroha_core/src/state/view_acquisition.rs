@@ -203,20 +203,10 @@ impl State {
 }
 
 impl World {
-    /// Retain raw auth sources without manufacturing a universal catalog allocation.
-    /// The enclosing stable auth view supplies its independently validated borrowed catalog.
-    pub(super) fn try_authorization_view_retaining(
-        &self,
-        releases: &mut WorldReadReleases,
-    ) -> Result<WorldView<'_>, StateViewError> {
-        let catalog = DataSpaceCatalog::new(Vec::new()).map_err(runtime_catalog_invalid)?;
-        with_world_overlay_fields!(build_world_view_from_fields, self, releases, catalog)
-    }
-
     /// Synchronous callers retain the same reader notices through their outer fences.
     pub(super) fn view_retaining(&self, releases: &mut WorldReadReleases) -> WorldView<'_> {
         loop {
-            match self.try_view_retaining(releases) {
+            match self.try_view_retaining(releases, DataSpaceCatalog::default()) {
                 Ok(view) => return view,
                 Err(StateViewError::Busy(_)) => std::thread::yield_now(),
                 Err(error) => panic!("original World reader refused: {error}"),
@@ -225,11 +215,14 @@ impl World {
     }
 
     /// Pin the complete existing World inventory without waiting or dispatching callbacks.
+    /// Pass the initial catalog by value so ordinary and authorization reads share
+    /// one expansion of the field acquisitions and their partial cleanup paths.
     pub(super) fn try_view_retaining(
         &self,
         releases: &mut WorldReadReleases,
+        catalog: DataSpaceCatalog,
     ) -> Result<WorldView<'_>, StateViewError> {
-        build_world_view!(self, releases)
+        with_world_overlay_fields!(build_world_view_from_fields, self, releases, catalog)
     }
 }
 

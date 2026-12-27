@@ -509,11 +509,15 @@ pub(super) fn run<C: RunContext>(
     command: &Command,
     definition: &DataspaceDefinition,
     trust: DeploymentTrustV1,
+    parent: Option<&finality::ParentTransport>,
 ) -> Result<()> {
-    let (args, apply, status) = match command {
-        Command::Plan(args) => (args, false, false),
-        Command::Apply(args) => (args, true, false),
-        Command::Status(args) => (args, false, true),
+    let (args, apply, status, catalog_ttl_ms) = match command {
+        Command::Plan(args) => (args, false, false, None),
+        Command::Apply {
+            args,
+            catalog_ttl_ms,
+        } => (args, true, false, *catalog_ttl_ms),
+        Command::Status(args) => (args, false, true, None),
         Command::ExportProfile(_) | Command::VerifyAuthority(_) => {
             eyre::bail!("local authority tooling has no deployment definition")
         }
@@ -576,6 +580,11 @@ pub(super) fn run<C: RunContext>(
         },
     )?;
     let previous = retained_plan(&journal, &binding, !apply && !status)?;
+    // A resumed apply can only confirm the signed lifetime. Reject conflicts under
+    // the operation lock before opening or updating the preflight proof cache.
+    if let Some(plan) = &previous {
+        check_retained_catalog_ttl(&journal, plan, catalog_ttl_ms)?;
+    }
     let mut preflight_proofs = if status {
         None
     } else {
@@ -596,8 +605,8 @@ pub(super) fn run<C: RunContext>(
             "dataspace has no saved plan; run dataspace plan first",
         )?;
         require_operation_budget(deadline, "planning dataspace")?;
-        let client = context
-            .client_from_config()?
+        let client = trust
+            .parent_client(context, parent)?
             .with_request_deadline(deadline);
         let baseline = client.get_lane_lifecycle_status()?;
         let parameters = client.get_parameters()?;
@@ -671,7 +680,9 @@ pub(super) fn run<C: RunContext>(
         &plan,
         preflight_proofs.as_mut(),
         SavedRunOptions {
+            parent,
             apply,
+            catalog_ttl_ms,
             deadline,
             verification_origins: &verification_origins,
             runtime_update: runtime_update.as_ref(),

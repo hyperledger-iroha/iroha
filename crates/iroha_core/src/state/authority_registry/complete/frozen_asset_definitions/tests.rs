@@ -1,4 +1,4 @@
-//! Actual seven-original histories, semantic precedence and retained encoding custody.
+//! Actual nine-original histories, semantic precedence and retained encoding custody.
 use super::*;
 use crate::{
     kura::Kura,
@@ -496,7 +496,7 @@ fn all_existing_context_group_policy_and_count_defects_reject_both_images() {
 }
 
 #[test]
-fn replace_preserves_actual_rewound_seven_owner_modes_and_predecessors() {
+fn replace_preserves_actual_rewound_nine_owner_modes_and_predecessors() {
     let state = state(initial(false));
     // Genuine native tip changes create the old pair before replacement.
     {
@@ -558,6 +558,8 @@ fn replace_preserves_actual_rewound_seven_owner_modes_and_predecessors() {
     freeze(&mut block);
     let original = Original::retain(&block).unwrap();
     for mode in [
+        original.homes.mode(),
+        original.incarnations.mode(),
         original.rows.mode(),
         original.domains.mode(),
         original.contexts.mode(),
@@ -597,7 +599,7 @@ fn replace_preserves_actual_rewound_seven_owner_modes_and_predecessors() {
 
 #[test]
 fn each_foreign_released_partial_and_mixed_mode_original_refuses() {
-    for source in 0..7 {
+    for source in 0..9 {
         for mixed in [false, true] {
             let state = state(initial(false));
             let foreign = self::state(initial(false));
@@ -622,13 +624,15 @@ fn each_foreign_released_partial_and_mixed_mode_original_refuses() {
                 4 => replace!(asset_definitions_by_owner),
                 5 => replace!(confidential_policy_transition_index),
                 6 => replace!(confidential_policy_transition_counts),
+                7 => replace!(asset_definition_direct_homes),
+                8 => replace!(axt_asset_incarnations),
                 _ => unreachable!(),
             }
             freeze(&mut block);
             assert!(capture(&block, limits(), 0).unwrap().is_none());
         }
     }
-    for source in 0..7 {
+    for source in 0..9 {
         let state = state(initial(false));
         let mut block = state.block(header());
         freeze(&mut block);
@@ -646,6 +650,8 @@ fn each_foreign_released_partial_and_mixed_mode_original_refuses() {
                 .world
                 .confidential_policy_transition_counts
                 .release_writers(),
+            7 => block.world.asset_definition_direct_homes.release_writers(),
+            8 => block.world.axt_asset_incarnations.release_writers(),
             _ => unreachable!(),
         }
         assert!(capture(&block, limits(), 0).unwrap().is_none());
@@ -714,7 +720,7 @@ fn original_asset_pool_work_row_payload_retry_and_last_owner_refund() {
 }
 #[test]
 fn later_equal_or_changed_publications_cannot_refresh_any_frozen_asset_original() {
-    for source in 0..7 {
+    for source in 0..9 {
         for changed_value in [false, true] {
             let state = state(initial(false));
             let mut block = state.block(header());
@@ -732,6 +738,9 @@ fn later_equal_or_changed_publications_cannot_refresh_any_frozen_asset_original(
                     target.commit();
                 }};
             }
+            let incarnation =
+                AxtAssetIncarnationV1::try_from_bytes(iroha_crypto::Hash::new([99]).into())
+                    .unwrap();
             match source {
                 0 => publish!(
                     asset_definitions,
@@ -760,6 +769,15 @@ fn later_equal_or_changed_publications_cannot_refresh_any_frozen_asset_original(
                     ()
                 ),
                 6 => publish!(confidential_policy_transition_counts, 99, 1),
+                7 => publish!(
+                    asset_definition_direct_homes,
+                    fixture::id(99),
+                    AssetDefinitionDirectHomeV1 {
+                        incarnation,
+                        dataspace_id: iroha_model_base::topology::DataSpaceId::new(7),
+                    }
+                ),
+                8 => publish!(axt_asset_incarnations, fixture::id(99), incarnation),
                 _ => unreachable!(),
             }
             assert_eq!(original.rows.publication_identity(), identity);

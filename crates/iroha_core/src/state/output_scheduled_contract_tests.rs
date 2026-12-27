@@ -146,9 +146,6 @@ seiyaku ScheduledFixture {
     {
         let (mut setup, _recording) = output_fixture_setup(&state);
         let mut transaction = setup.transaction_for_callback_testing();
-        Register::account(Account::new(address.subject_id()))
-            .execute(&ALICE_ID, &mut transaction)
-            .unwrap();
         let artifact = ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
         transaction.world.contract_code.insert(artifact, program);
         transaction.world.contract_manifests.insert(
@@ -157,9 +154,13 @@ seiyaku ScheduledFixture {
                 .try_signed(signing.context(), signing.max_frame_bytes(), &ALICE_KEYPAIR)
                 .unwrap(),
         );
+        // The active binding materializes its controllerless protocol account.
         transaction
             .world
             .bind_active_contract_subject_for_testing(address.clone(), code_hash);
+        let subject = address.subject_id();
+        assert!(transaction.world.account(&subject).is_ok());
+        assert!(transaction.world.account_controller(&subject).is_none());
         let mut permissions = transaction
             .world
             .account_permissions

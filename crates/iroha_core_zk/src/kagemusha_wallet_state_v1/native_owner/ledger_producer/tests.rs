@@ -3,8 +3,8 @@
 //! provider with test hardware. Proof acceptance and execution rows remain synthetic: these
 //! tests cover custody and claim binding, not execution by a ledger or a payout.
 use super::super::ledger_outcome::tests::{
-    advance, boundary, bytes, certify, genesis, ledger_wallet, original, other_quorum, rejected,
-    restart, signed_action, successor_epoch_block,
+    advance, boundary, bytes, certify, forged_witness_wire, genesis, ledger_wallet, original,
+    other_quorum, rejected, restart, signed_action, successor_epoch_block,
 };
 use super::*;
 use crate::kagemusha_wallet_state_v1::tests::{Wallet, fixture};
@@ -43,8 +43,7 @@ fn envelope(native: &NativeFinalityFixture, claim: &Claim, offset: u64) -> Signe
 }
 
 fn outcome(w: &mut Wallet, claim: &Claim, signed: &SignedTransaction) -> LedgerAttemptOutcomeV1 {
-    let (_, manifest) = w.sync_manifest().unwrap();
-    w.unload_outcome(&manifest, &claim.digest, signed).unwrap()
+    w.unload_outcome(&claim.digest, signed).unwrap()
 }
 
 fn ingest(
@@ -54,7 +53,7 @@ fn ingest(
     signed: &SignedTransaction,
     offered: &[u8],
 ) -> Result<LedgerAttemptIngestV1, Error> {
-    let (root, manifest) = w.sync_manifest().unwrap();
+    let (root, manifest) = w.sync_manifest()?;
     w.ingest_unload_original(
         root,
         manifest,
@@ -117,11 +116,245 @@ fn one_original_confirms_a_relayed_unload_with_one_publication_and_survives_rest
         confirmed(2, commit.commit_hash)
     );
     // The same envelope can never be reread under another claim.
-    let (_, manifest) = w.sync_manifest().unwrap();
     assert!(matches!(
-        w.unload_outcome(&manifest, &[93; 32], &signed),
+        w.unload_outcome(&[93; 32], &signed),
         Err(Error::OperationConflict)
     ));
+}
+
+#[test]
+fn pending_successor_recovers_only_exact_retained_unload_verdicts() {
+    use crate::kagemusha_wallet_state_v1::tests::{bootstrap, frozen};
+    let mut native = NativeFinalityFixture::start("unload-pending-successor");
+    let claim = claim();
+    let declined = envelope(&native, &claim, 0);
+    let applied = envelope(&native, &claim, 1);
+    let block = certify(
+        &mut native,
+        &[declined.clone(), applied.clone()],
+        vec![rejected(), Ok(vec![])],
+    );
+    let mut w = ledger_wallet(&native);
+    let unknown = envelope(&native, &claim, 0);
+    let refused = bytes(&original(&block, 0));
+    let accepted = bytes(&original(&block, 1));
+    let LedgerAttemptIngestV1::Outcome(rejection @ LedgerAttemptOutcomeV1::Rejected(_)) =
+        ingest(&mut w, &native, &claim, &declined, &refused).unwrap()
+    else {
+        panic!("retained rejection")
+    };
+    let older = w.custody.checkpoint.clone();
+    let LedgerAttemptIngestV1::Outcome(confirmation @ LedgerAttemptOutcomeV1::Confirmed(_)) =
+        ingest(&mut w, &native, &claim, &applied, &accepted).unwrap()
+    else {
+        panic!("retained confirmation")
+    };
+
+    // Synthetic execution rows and custody, genuine native certificates and
+    // membership. No new Send is signed or exposed during recovery.
+    let payment: KagemushaWalletPaymentV1 = fixture("KagemushaWalletPaymentV1");
+    let pending = frozen(Some(&bootstrap()), payment.send.statement.effect)
+        .capsule
+        .head_marker_state();
+    w.custody.select_pending_payout_head(pending, false);
+    w.custody.refuse_payment_export = true;
+    let mut w = restart(w);
+    let status = w.status().unwrap();
+    let checkpoint = w.custody.checkpoint.clone();
+    let records = w.archive.records.lock().unwrap().clone();
+    let signatures = w.custody.signatures;
+    let publications = w.custody.publication_calls;
+    for (attempt, expected) in [(&declined, rejection), (&applied, confirmation)] {
+        let wire = attempt.encode_wire_v1().unwrap();
+        let exact =
+            signed_unload(&wire, &native.network_id(), &claim.scheme, &claim.original).unwrap();
+        for _ in 0..2 {
+            assert_eq!(w.unload_outcome(&claim.digest, &exact).unwrap(), expected);
+        }
+    }
+    assert!(matches!(
+        w.unload_outcome(&claim.digest, &unknown),
+        Err(Error::Pending)
+    ));
+    assert!(matches!(
+        w.unload_outcome(&[93; 32], &applied),
+        Err(Error::OperationConflict)
+    ));
+    assert!(matches!(
+        ingest(&mut w, &native, &claim, &applied, &accepted),
+        Err(Error::Pending)
+    ));
+    let address =
+        crate::kagemusha_wallet_advance_v1::kagemusha_wallet_archive_object_digest_v1(&accepted);
+    w.archive.hide_object(address);
+    assert!(matches!(
+        w.unload_outcome(&claim.digest, &applied),
+        Err(Error::WitnessLost(_))
+    ));
+    w.archive.reveal_object(address);
+    // A conflict is definitive only on an unchanged selection. A movement
+    // between the two checkpoint reads invalidates that conclusion too.
+    w.custody
+        .replace_second_payout_checkpoint(older.clone().unwrap());
+    assert!(matches!(
+        w.unload_outcome(&[93; 32], &applied),
+        Err(Error::WitnessLost("Unload pending source changed"))
+    ));
+    assert!(matches!(
+        w.unload_outcome(&[93; 32], &applied),
+        Err(Error::OperationConflict)
+    ));
+    // The older genuine checkpoint even contains the original rejection.
+    w.custody
+        .replace_second_payout_checkpoint(older.clone().unwrap());
+    assert!(matches!(
+        w.unload_outcome(&claim.digest, &declined),
+        Err(Error::WitnessLost("Unload pending source changed"))
+    ));
+    w.custody.checkpoint = older;
+    assert!(matches!(
+        w.unload_outcome(&claim.digest, &declined),
+        Err(Error::WitnessLost(_))
+    ));
+    w.custody.checkpoint = checkpoint.clone();
+    assert_eq!(w.status().unwrap(), status);
+    assert_eq!(
+        w.unload_outcome(&claim.digest, &applied).unwrap(),
+        confirmation
+    );
+    w.custody
+        .select_pending_payout_head(bootstrap().capsule.head_marker_state(), false);
+    assert!(matches!(
+        w.unload_outcome(&claim.digest, &applied),
+        Err(Error::Pending)
+    ));
+    for change_sequence in [true, false] {
+        let mut changed = pending;
+        let KagemushaWalletMarkerStateV1::Head {
+            sequence,
+            predecessor_capsule_digest,
+            ..
+        } = &mut changed
+        else {
+            panic!("selected successor")
+        };
+        if change_sequence {
+            *sequence += 1;
+        } else {
+            *predecessor_capsule_digest = [91; 32];
+        }
+        w.custody.select_pending_payout_head(changed, false);
+        assert!(matches!(
+            w.unload_outcome(&claim.digest, &applied),
+            Err(Error::WitnessLost("Unload pending checkpoint"))
+        ));
+    }
+    w.custody.select_pending_payout_head(pending, true);
+    assert!(matches!(
+        w.unload_outcome(&claim.digest, &applied),
+        Err(Error::WitnessLost("Unload pending source changed"))
+    ));
+    assert_eq!(w.custody.checkpoint, checkpoint);
+    assert_eq!(*w.archive.records.lock().unwrap(), records);
+    assert_eq!(w.custody.signatures, signatures);
+    assert_eq!(w.custody.publication_calls, publications);
+}
+
+#[test]
+fn pending_successor_recovers_only_exact_retained_unload_verdicts_after_publication_error() {
+    check_interrupted_unload("unload-rejection-publication", rejected());
+    check_interrupted_unload("unload-confirmation-publication", Ok(vec![]));
+}
+
+fn check_interrupted_unload(
+    network: &str,
+    execution: iroha_data_model::transaction::TransactionResultInner,
+) {
+    use crate::kagemusha_wallet_state_v1::tests::{bootstrap, frozen};
+
+    let mut native = NativeFinalityFixture::start(network);
+    let claim = claim();
+    let signed = envelope(&native, &claim, 0);
+    let wire = signed.encode_wire_v1().unwrap();
+    let other = envelope(&native, &claim, 1);
+    assert_ne!(signed.hash_as_entrypoint(), other.hash_as_entrypoint());
+    let applied = execution.is_ok();
+    let block = certify(&mut native, std::slice::from_ref(&signed), vec![execution]);
+    let offered = bytes(&original(&block, 0));
+    let address =
+        crate::kagemusha_wallet_advance_v1::kagemusha_wallet_archive_object_digest_v1(&offered);
+    let commit = LedgerCommitV1 {
+        height: block.height(),
+        commit_hash: block.core_hash().0,
+    };
+    let expected = if applied {
+        LedgerAttemptOutcomeV1::Confirmed(commit)
+    } else {
+        LedgerAttemptOutcomeV1::Rejected(commit)
+    };
+    let payment: KagemushaWalletPaymentV1 = fixture("KagemushaWalletPaymentV1");
+    let pending = frozen(Some(&bootstrap()), payment.send.statement.effect)
+        .capsule
+        .head_marker_state();
+
+    // The certified original reaches archive storage on either side of
+    // checkpoint selection. Only a selected row can establish the outcome.
+    for selected in [false, true] {
+        let mut w = ledger_wallet(&native);
+        let (root, before) = w.sync_manifest().unwrap();
+        let publications = w.custody.publication_calls;
+        let signatures = w.custody.signatures;
+        w.custody.fail_publication = Some(selected);
+        let error = ingest(&mut w, &native, &claim, &signed, &offered).unwrap_err();
+        let Error::Provider(ProviderError::Invalid { field }) = error else {
+            panic!("expected the fixture's checkpoint publication error, got {error:?}");
+        };
+        assert_eq!(
+            field,
+            if selected {
+                "test publication after commit"
+            } else {
+                "test publication before commit"
+            }
+        );
+        let mut w = restart(w);
+        let (recovered, after) = w.manifest().unwrap();
+        assert_eq!(recovered != root, selected);
+        assert_eq!(after.claims, before.claims);
+        assert_eq!(after.credits, before.credits);
+        assert_eq!(after.outgoing, before.outgoing);
+        assert_eq!(after.indexed, before.indexed);
+
+        // Model an interrupted successor before the client polls its original
+        // signed attempt. A different envelope over that claim has no verdict.
+        w.custody.select_pending_payout_head(pending, false);
+        w.custody.refuse_payment_export = true;
+        let status = w.status().unwrap();
+        assert!(matches!(&status, SlotStatus::Pending(_)));
+        let checkpoint = w.custody.checkpoint.clone();
+        let records = w.archive.records.lock().unwrap().clone();
+        assert_eq!(records.get(&ArchiveKey::Object(address)), Some(&offered));
+        for _ in 0..2 {
+            w = restart(w);
+            let exact =
+                signed_unload(&wire, &native.network_id(), &claim.scheme, &claim.original).unwrap();
+            let result = w.unload_outcome(&claim.digest, &exact);
+            if selected {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(matches!(result, Err(Error::Pending)));
+            }
+            assert!(matches!(
+                w.unload_outcome(&claim.digest, &other),
+                Err(Error::Pending)
+            ));
+            assert_eq!(w.status().unwrap(), status);
+            assert_eq!(w.custody.checkpoint, checkpoint);
+            assert_eq!(*w.archive.records.lock().unwrap(), records);
+            assert_eq!(w.custody.signatures, signatures);
+            assert_eq!(w.custody.publication_calls, publications + 1);
+        }
+    }
 }
 
 #[test]
@@ -611,4 +844,29 @@ fn first_load_uses_real_provider_archive_and_checkpoint_on_disk() {
     );
     wallet.close_archive_call(true).unwrap();
     assert_eq!(wallet.manifest().unwrap().0, selected);
+}
+
+/// An Unload envelope signed by another key and carrying that key as its witness names a
+/// submitter it does not bind: no original is read from it.
+#[test]
+fn signed_unload_reads_no_original_from_a_witness_that_does_not_bind_the_submitter() {
+    let native = NativeFinalityFixture::start("unload-forged-witness");
+    let claim = claim();
+    let attacker = KeyPair::from_seed(vec![80; 32], Algorithm::Ed25519);
+    let forged = forged_witness_wire(
+        &native,
+        &relayer(),
+        &attacker,
+        claim.scheme,
+        KagemushaWalletLedgerActionV1::Unload(claim.original.clone()),
+    );
+    let network = native.network_id();
+    assert!(matches!(
+        signed_unload_relay_original(&forged, &network),
+        Err(Error::Invalid("Unload single account key"))
+    ));
+    assert!(matches!(
+        signed_unload(&forged, &network, &claim.scheme, &claim.original),
+        Err(Error::Invalid("Unload single account key"))
+    ));
 }

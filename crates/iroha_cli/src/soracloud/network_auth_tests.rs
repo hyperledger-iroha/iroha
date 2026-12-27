@@ -1,11 +1,18 @@
 // Exact-network Soracloud HTTP authentication regressions included by the parent test module.
 use base64::Engine as _;
 
+/// A request without signatures. These tests fail before any draft is read.
+impl SignedMutation for Value {
+    fn provenances(&self) -> Vec<&ManifestProvenance> {
+        Vec::new()
+    }
+}
+
 #[test]
 fn post_torii_mutation_rejects_invalid_url() {
     install_mock_protected_read_signer();
     let payload = norito::json!({ "noop": true });
-    let err = post_torii_soracloud_mutation("not-a-url", "v1/soracloud/deploy", &payload, None, 5)
+    let err = post_torii_soracloud_mutation("not-a-url", endpoints::DEPLOY, &payload, None, 5)
         .expect_err("invalid URL must fail");
     assert!(err.to_string().contains("invalid --torii-url"));
 }
@@ -46,6 +53,14 @@ fn build_soracloud_mutation_auth_headers_adds_single_sig_freshness_headers() {
     assert!(header_map.contains_key(HEADER_IROHA_TIMESTAMP_MS));
     assert!(header_map.contains_key(HEADER_IROHA_NONCE));
     assert!(!header_map.contains_key(HEADER_IROHA_WITNESS));
+    assert_eq!(
+        header_map.get(HEADER_IROHA_PUBLIC_KEY),
+        Some(
+            &canonical_request_public_key_header_value(config.key_pair.public_key())
+                .expect("fixture key has a canonical header value")
+        ),
+        "a single-key account names its signing key"
+    );
     let signature = Signature::try_from_bytes(
         &base64::engine::general_purpose::STANDARD
             .decode(
@@ -267,9 +282,24 @@ fn soracloud_invocation_guard_restores_config_and_witness_together() {
     );
     SORACLOUD_INVOCATION_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
 }
-#[test]
-fn build_soracloud_mutation_auth_headers_uses_witness_file_when_configured() {
-    let config = crate::fallback_config();
+/// A 1-of-1 policy of `key`, the policy a witness of these fixtures carries.
+fn witness_fixture_policy(
+    key: &iroha_crypto::PublicKey,
+) -> iroha::data_model::account::MultisigPolicy {
+    iroha::data_model::account::MultisigPolicy::new(
+        1,
+        vec![iroha::data_model::account::MultisigMember::new(key.clone(), 1).expect("member")],
+    )
+    .expect("1-of-1 policy")
+}
+/// A Soracloud witness file of `config`'s account signed by member 0, and
+/// the headers built from it.
+fn witness_file_headers(
+    config: &ClientConfig,
+    policy: iroha::data_model::account::MultisigPolicy,
+    member: u16,
+    name: &str,
+) -> Result<SoracloudMutationAuth> {
     let endpoint =
         reqwest::Url::parse("http://127.0.0.1:8080/v1/soracloud/deploy").expect("endpoint");
     let body = br#"{"noop":true}"#;
@@ -286,10 +316,77 @@ fn build_soracloud_mutation_auth_headers_uses_witness_file_when_configured() {
         )
         .expect("bounded canonical witness request hash"),
         signatures: vec![CanonicalRequestSignatureWitnessV1 {
-            signer: config.key_pair.public_key().clone(),
+            member,
             signature: Signature::try_new(config.key_pair.private_key(), b"fixture witness")
                 .expect("fixture witness signature"),
         }],
+        policy,
+    };
+    let dir = temp_dir(name);
+    let witness_path = dir.join("witness.json");
+    fs::write(
+        &witness_path,
+        json::to_vec(&witness).expect("encode witness json"),
+    )
+    .expect("write witness file");
+    build_soracloud_mutation_auth_headers(config, Some(&witness_path), &endpoint, body)
+}
+#[test]
+fn build_soracloud_mutation_auth_headers_names_the_policy_members_as_response_signers() {
+    let mut config = crate::fallback_config();
+    let policy = witness_fixture_policy(config.key_pair.public_key());
+    config.account = AccountId::new_multisig(policy.clone());
+    // A policy that does not bind the account is refused.
+    let foreign = witness_fixture_policy(soracloud_fixture_key_pair(0x3F).public_key());
+    let error = witness_file_headers(&config, foreign, 0, "witness_foreign_policy")
+        .expect_err("a foreign policy must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("does not bind the subject account")
+    );
+    // An entry outside the policy is refused.
+    let error = witness_file_headers(&config, policy.clone(), 1, "witness_outside_member")
+        .expect_err("a member outside the policy must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("outside the subject account policy")
+    );
+    // A bound policy names member 0's key.
+    let headers =
+        witness_file_headers(&config, policy, 0, "witness_bound_policy").expect("headers");
+    assert_eq!(
+        headers.expected_response_signers,
+        vec![config.key_pair.public_key().clone()]
+    );
+}
+#[test]
+fn build_soracloud_mutation_auth_headers_uses_witness_file_when_configured() {
+    let mut config = crate::fallback_config();
+    let policy = witness_fixture_policy(config.key_pair.public_key());
+    config.account = AccountId::new_multisig(policy.clone());
+    let endpoint =
+        reqwest::Url::parse("http://127.0.0.1:8080/v1/soracloud/deploy").expect("endpoint");
+    let body = br#"{"noop":true}"#;
+    let witness = CanonicalRequestWitnessV1 {
+        schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+        subject_account: config.account.clone(),
+        timestamp_ms: 42,
+        nonce: "fixture-witness".to_owned(),
+        canonical_request_hash: canonical_network_request_hash(
+            &config.network_id,
+            &reqwest::Method::POST,
+            &endpoint,
+            body,
+        )
+        .expect("bounded canonical witness request hash"),
+        signatures: vec![CanonicalRequestSignatureWitnessV1 {
+            member: 0,
+            signature: Signature::try_new(config.key_pair.private_key(), b"fixture witness")
+                .expect("fixture witness signature"),
+        }],
+        policy,
     };
     let dir = temp_dir("witness_headers");
     let witness_path = dir.join("witness.json");
@@ -311,6 +408,7 @@ fn build_soracloud_mutation_auth_headers_uses_witness_file_when_configured() {
     assert!(!header_map.contains_key(HEADER_IROHA_SIGNATURE));
     assert!(!header_map.contains_key(HEADER_IROHA_TIMESTAMP_MS));
     assert!(!header_map.contains_key(HEADER_IROHA_NONCE));
+    assert!(!header_map.contains_key(HEADER_IROHA_PUBLIC_KEY));
 }
 
 #[test]
@@ -332,6 +430,7 @@ fn build_soracloud_mutation_auth_headers_rejects_empty_witness_signer_set() {
         )
         .expect("bounded canonical witness request hash"),
         signatures: Vec::new(),
+        policy: witness_fixture_policy(config.key_pair.public_key()),
     };
     let dir = temp_dir("empty_witness_signers");
     let witness_path = dir.join("witness.json");
@@ -394,7 +493,7 @@ fn post_torii_mutation_does_not_follow_signed_body_redirects() {
     });
     let error = post_torii_soracloud_mutation(
         &format!("http://{address}"),
-        "v1/soracloud/deploy",
+        endpoints::DEPLOY,
         &norito::json!({ "noop": true }),
         None,
         1,

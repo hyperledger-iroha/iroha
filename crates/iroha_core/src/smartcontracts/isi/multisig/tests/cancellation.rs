@@ -46,11 +46,10 @@ fn multisig_cancel_requires_quorum_and_prunes_target_proposal() {
         &signer2_id,
         "register signer2",
     );
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-        quorum: NonZeroU16::new(2).unwrap(),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    };
+    let spec = spec(
+        BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
+        2,
+    );
     let multisig_id = register_multisig_account(
         &mut state_transaction,
         &owner_id,

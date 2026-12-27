@@ -258,7 +258,6 @@ pub use provider_attestation_journal::{
     MusubiProviderAttestationSignerErrorV1, MusubiProviderAttestationSignerQualificationV1,
     MusubiProviderAttestationSignerV1, approve_musubi_provider_attestation_v1,
     musubi_provider_attestation_approval_id_v1,
-    musubi_provider_attestation_controller_policy_digest_v1,
     musubi_provider_attestation_inventory_handoff_id_v1,
     validate_musubi_provider_attestation_inventory_binding_v1,
 };
@@ -475,8 +474,6 @@ const GC_EVICTION_AUDIT_LINK_BINDING_DOMAIN_V1: &[u8] =
     b"sorafs.node.gc.eviction_audit_link.binding.v1";
 const GC_STORAGE_MANIFEST_IDENTITY_DOMAIN_V1: &[u8] =
     b"sorafs.node.gc.storage_manifest.identity.v1";
-const GC_STORAGE_MANIFEST_SET_DOMAIN_V1: &[u8] = b"sorafs.node.gc.manifest_set.identity.v1";
-const GC_STORAGE_CHUNK_REFCOUNTS_DOMAIN_V1: &[u8] = b"sorafs.node.gc.chunk_refcounts.identity.v1";
 static LOCAL_CHECKPOINT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 const EVIDENCE_VIEWER_AUDIT_CYCLE_ID_DOMAIN_V1: &[u8] =
     b"sorafs.node.moderation.evidence_viewer_audit.cycle_id.v1";
@@ -502,8 +499,8 @@ use crate::{
     potr::PotrTracker,
     scheduler::{SchedulerAdmissionError, StorageSchedulerConfig, StorageSchedulersRuntime},
     store::{
-        AdmittedPayloadReadLeaseV1, ChunkFileRecord, ChunkRefcountEntry, ChunkRoleMetadata,
-        StorageBackend, StorageError, StoredManifest,
+        AdmittedPayloadReadLeaseV1, ChunkFileRecord, ChunkRoleMetadata, StorageBackend,
+        StorageError, StoredManifest,
     },
     telemetry::{TelemetryAccumulator, TelemetryError},
 };
@@ -1393,8 +1390,7 @@ fn reconciliation_divergence_count(
     manifests: &[Arc<StoredManifest>],
 ) -> u32 {
     let mut divergence_count = 0_u32;
-    let manifest_count = storage.manifest_count();
-    let index_count = storage.index_manifest_count();
+    let (manifest_count, index_count) = storage.manifest_and_index_counts();
     if manifest_count != index_count {
         divergence_count = divergence_count.saturating_add(1);
         iroha_logger::warn!(
@@ -3606,7 +3602,7 @@ impl Default for GovernanceOutboxRuntime {
         }
     }
 }
-include!("lib/gc_storage_identity.rs");
+include!("lib/gc_storage_counters.rs");
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 struct GcEvictionIntentV1 {
     version: u8,
@@ -3618,8 +3614,7 @@ struct GcEvictionIntentV1 {
     audit_timestamp_unix: u64,
     reason: String,
     expected_freed_bytes: u64,
-    storage_before: GcStorageIdentityV1,
-    storage_after: GcStorageIdentityV1,
+    counters_before: GcStorageCountersV1,
     reserved_outbox_slots: u8,
     binding_digest: [u8; 32],
 }
@@ -3652,12 +3647,6 @@ struct GcEvictionAuditLinkV1 {
     outbox_payload_digest: [u8; 32],
     binding_digest: [u8; 32],
 }
-#[derive(Debug)]
-struct GcStorageSnapshot {
-    identity: GcStorageIdentityV1,
-    manifests: Vec<Arc<StoredManifest>>,
-    chunk_refcounts: Vec<ChunkRefcountEntry>,
-}
 fn gc_manifest_identity_digest(manifest: &StoredManifest) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(GC_STORAGE_MANIFEST_IDENTITY_DOMAIN_V1);
@@ -3685,176 +3674,6 @@ fn gc_manifest_identity_digest(manifest: &StoredManifest) -> [u8; 32] {
     }
     *hasher.finalize().as_bytes()
 }
-fn gc_manifest_set_digest(manifests: &[Arc<StoredManifest>]) -> [u8; 32] {
-    let mut identities = manifests
-        .iter()
-        .map(|manifest| {
-            (
-                manifest.manifest_id().to_owned(),
-                gc_manifest_identity_digest(manifest),
-            )
-        })
-        .collect::<Vec<_>>();
-    identities.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(GC_STORAGE_MANIFEST_SET_DOMAIN_V1);
-    hasher.update(
-        &u64::try_from(identities.len())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
-    for (manifest_id, digest) in identities {
-        hash_length_prefixed(&mut hasher, manifest_id.as_bytes());
-        hasher.update(&digest);
-    }
-    *hasher.finalize().as_bytes()
-}
-fn gc_chunk_refcounts_digest(refcounts: &[ChunkRefcountEntry]) -> [u8; 32] {
-    let mut refcounts = refcounts.to_vec();
-    refcounts.sort_by_key(|entry| entry.digest);
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(GC_STORAGE_CHUNK_REFCOUNTS_DOMAIN_V1);
-    hasher.update(
-        &u64::try_from(refcounts.len())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes(),
-    );
-    for entry in refcounts {
-        hasher.update(&entry.digest);
-        hasher.update(&entry.count.to_le_bytes());
-    }
-    *hasher.finalize().as_bytes()
-}
-fn gc_storage_identity_from_parts(
-    manifests: &[Arc<StoredManifest>],
-    chunk_refcounts: &[ChunkRefcountEntry],
-    total_bytes: u64,
-    gc_counters: (u64, u64),
-) -> Result<GcStorageIdentityV1, GovernancePublishError> {
-    Ok(GcStorageIdentityV1 {
-        total_bytes,
-        manifest_count: u64::try_from(manifests.len())
-            .map_err(|_| GovernancePublishError::other("storage manifest count exceeds u64"))?,
-        gc_freed_bytes_total: gc_counters.0,
-        gc_evictions_total: gc_counters.1,
-        manifest_set_digest: gc_manifest_set_digest(manifests),
-        chunk_refcounts_digest: gc_chunk_refcounts_digest(chunk_refcounts),
-    })
-}
-fn gc_storage_snapshot_once_unchecked(
-    storage: &StorageBackend,
-) -> Result<GcStorageSnapshot, GovernancePublishError> {
-    let manifests = storage.manifests();
-    let chunk_refcounts = storage.chunk_refcount_snapshot();
-    let total_bytes = storage.total_bytes();
-    let gc_counters = storage.gc_counters();
-    let identity =
-        gc_storage_identity_from_parts(&manifests, &chunk_refcounts, total_bytes, gc_counters)?;
-    Ok(GcStorageSnapshot {
-        identity,
-        manifests,
-        chunk_refcounts,
-    })
-}
-fn gc_storage_snapshot_once(
-    storage: &StorageBackend,
-) -> Result<GcStorageSnapshot, GovernancePublishError> {
-    storage
-        .ensure_durability_healthy()
-        .map_err(|err| GovernancePublishError::other(err.to_string()))?;
-    gc_storage_snapshot_once_unchecked(storage)
-}
-fn gc_storage_snapshot(
-    storage: &StorageBackend,
-) -> Result<GcStorageSnapshot, GovernancePublishError> {
-    let first = gc_storage_snapshot_once(storage)?;
-    let second = gc_storage_snapshot_once(storage)?;
-    if first.identity != second.identity {
-        return Err(GovernancePublishError::other(
-            "storage generation changed while capturing a GC eviction intent",
-        ));
-    }
-    Ok(second)
-}
-fn gc_storage_snapshot_unchecked(
-    storage: &StorageBackend,
-) -> Result<GcStorageSnapshot, GovernancePublishError> {
-    let first = gc_storage_snapshot_once_unchecked(storage)?;
-    let second = gc_storage_snapshot_once_unchecked(storage)?;
-    if first.identity != second.identity {
-        return Err(GovernancePublishError::other(
-            "storage generation changed while inspecting a failed GC eviction",
-        ));
-    }
-    Ok(second)
-}
-fn gc_expected_post_storage_identity(
-    snapshot: &GcStorageSnapshot,
-    target: &StoredManifest,
-) -> Result<GcStorageIdentityV1, GovernancePublishError> {
-    let manifests = snapshot
-        .manifests
-        .iter()
-        .filter(|manifest| manifest.manifest_id() != target.manifest_id())
-        .cloned()
-        .collect::<Vec<_>>();
-    if manifests.len().checked_add(1) != Some(snapshot.manifests.len()) {
-        return Err(GovernancePublishError::other(
-            "GC target is not uniquely present in the storage generation",
-        ));
-    }
-    let mut refcounts = snapshot
-        .chunk_refcounts
-        .iter()
-        .map(|entry| (entry.digest, entry.count))
-        .collect::<BTreeMap<_, _>>();
-    if refcounts.len() != snapshot.chunk_refcounts.len() {
-        return Err(GovernancePublishError::other(
-            "storage chunk refcount snapshot contains duplicate digests",
-        ));
-    }
-    for index in 0..target.chunk_count() {
-        let chunk = target.chunk(index).ok_or_else(|| {
-            GovernancePublishError::other("GC target chunk metadata is incomplete")
-        })?;
-        let count = refcounts.get_mut(&chunk.digest).ok_or_else(|| {
-            GovernancePublishError::other("GC target chunk lacks a storage refcount")
-        })?;
-        *count = count
-            .checked_sub(1)
-            .ok_or_else(|| GovernancePublishError::other("GC target chunk refcount underflow"))?;
-        if *count == 0 {
-            refcounts.remove(&chunk.digest);
-        }
-    }
-    let refcounts = refcounts
-        .into_iter()
-        .map(|(digest, count)| ChunkRefcountEntry { digest, count })
-        .collect::<Vec<_>>();
-    let total_bytes = snapshot
-        .identity
-        .total_bytes
-        .checked_sub(target.content_length())
-        .ok_or_else(|| {
-            GovernancePublishError::other("GC target exceeds accounted storage bytes")
-        })?;
-    let freed_bytes_total = snapshot
-        .identity
-        .gc_freed_bytes_total
-        .checked_add(target.content_length())
-        .ok_or_else(|| GovernancePublishError::other("GC freed-byte counter overflow"))?;
-    let evictions_total = snapshot
-        .identity
-        .gc_evictions_total
-        .checked_add(1)
-        .ok_or_else(|| GovernancePublishError::other("GC eviction counter overflow"))?;
-    gc_storage_identity_from_parts(
-        &manifests,
-        &refcounts,
-        total_bytes,
-        (freed_bytes_total, evictions_total),
-    )
-}
 fn gc_eviction_payload(intent: &GcEvictionIntentV1) -> GcAuditPayloadV1 {
     GcAuditPayloadV1 {
         version: GC_AUDIT_PAYLOAD_VERSION_V1,
@@ -3869,11 +3688,8 @@ fn gc_eviction_payload(intent: &GcEvictionIntentV1) -> GcAuditPayloadV1 {
 fn gc_eviction_intent_binding_digest(
     intent: &GcEvictionIntentV1,
 ) -> Result<[u8; 32], GovernancePublishError> {
-    let storage_before = norito::to_bytes(&intent.storage_before).map_err(|err| {
-        GovernancePublishError::other(format!("encode GC pre-eviction identity: {err}"))
-    })?;
-    let storage_after = norito::to_bytes(&intent.storage_after).map_err(|err| {
-        GovernancePublishError::other(format!("encode GC post-eviction identity: {err}"))
+    let counters_before = norito::to_bytes(&intent.counters_before).map_err(|err| {
+        GovernancePublishError::other(format!("encode GC eviction counters: {err}"))
     })?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(GC_EVICTION_INTENT_BINDING_DOMAIN_V1);
@@ -3886,8 +3702,7 @@ fn gc_eviction_intent_binding_digest(
     hasher.update(&intent.audit_timestamp_unix.to_le_bytes());
     hash_length_prefixed(&mut hasher, intent.reason.as_bytes());
     hasher.update(&intent.expected_freed_bytes.to_le_bytes());
-    hash_length_prefixed(&mut hasher, &storage_before);
-    hash_length_prefixed(&mut hasher, &storage_after);
+    hash_length_prefixed(&mut hasher, &counters_before);
     hasher.update(&[intent.reserved_outbox_slots]);
     Ok(*hasher.finalize().as_bytes())
 }
@@ -3909,36 +3724,9 @@ fn validate_gc_eviction_intent(intent: &GcEvictionIntentV1) -> Result<(), Govern
     gc_eviction_payload(intent)
         .validate()
         .map_err(|err| GovernancePublishError::other(err.to_string()))?;
-    if intent.storage_before.manifest_count
-        != intent
-            .storage_after
-            .manifest_count
-            .checked_add(1)
-            .ok_or_else(|| GovernancePublishError::other("GC manifest generation count overflow"))?
-        || intent.storage_before.total_bytes
-            != intent
-                .storage_after
-                .total_bytes
-                .checked_add(intent.expected_freed_bytes)
-                .ok_or_else(|| GovernancePublishError::other("GC byte generation overflow"))?
-        || intent.storage_after.gc_freed_bytes_total
-            != intent
-                .storage_before
-                .gc_freed_bytes_total
-                .checked_add(intent.expected_freed_bytes)
-                .ok_or_else(|| GovernancePublishError::other("GC freed-byte counter overflow"))?
-        || intent.storage_after.gc_evictions_total
-            != intent
-                .storage_before
-                .gc_evictions_total
-                .checked_add(1)
-                .ok_or_else(|| GovernancePublishError::other("GC counter overflow"))?
-        || intent.storage_before.manifest_set_digest == intent.storage_after.manifest_set_digest
-    {
-        return Err(GovernancePublishError::other(
-            "GC eviction intent storage generations do not encode one exact eviction",
-        ));
-    }
+    intent
+        .counters_before
+        .after_eviction(intent.expected_freed_bytes)?;
     if intent.binding_digest != gc_eviction_intent_binding_digest(intent)? {
         return Err(GovernancePublishError::other(
             "GC eviction intent binding digest mismatch",
@@ -5110,6 +4898,9 @@ pub enum ReconciliationError {
     /// Local provider identity is required to bind the published report.
     #[error("SoraFS provider identity is unavailable for reconciliation")]
     ProviderBindingUnavailable,
+    /// The stored inventory could not be summarized.
+    #[error("SoraFS storage reconciliation failed: {0}")]
+    Storage(String),
     /// Failed to encode reconciliation snapshot data.
     #[error(transparent)]
     Norito(#[from] norito::Error),
@@ -7479,6 +7270,16 @@ impl NodeHandle {
             .gc_mutation_lock
             .lock()
             .map_err(|_| GovernancePublishError::other("GC mutation lock poisoned"))?;
+        self.settle_pending_gc_evictions(&gc_guard, storage)?;
+        self.validate_gc_eviction_links_against_storage(storage)
+    }
+    /// Settle an eviction whose outcome could not be recorded, for example because the disk
+    /// was full. Until then its intent blocks every other eviction.
+    fn settle_pending_gc_evictions(
+        &self,
+        gc_guard: &std::sync::MutexGuard<'_, ()>,
+        storage: &StorageBackend,
+    ) -> Result<(), GovernancePublishError> {
         let drain_guard = self
             .governance_outbox_drain_lock
             .lock()
@@ -7493,14 +7294,14 @@ impl NodeHandle {
             .collect::<Vec<_>>();
         for intent in &intents {
             self.settle_gc_eviction_intent_against_storage(
-                &gc_guard,
+                gc_guard,
                 &drain_guard,
                 storage,
                 intent,
                 false,
             )?;
         }
-        self.validate_gc_eviction_links_against_storage(storage)
+        Ok(())
     }
     fn enqueue_sequenced_governance_outbox(
         &self,
@@ -13016,28 +12817,22 @@ impl NodeHandle {
         audit_timestamp_unix: u64,
         reason: &str,
     ) -> Result<GcEvictionIntentV1, GovernancePublishError> {
-        let snapshot = gc_storage_snapshot(storage)?;
-        let authoritative_target = snapshot
-            .manifests
-            .iter()
-            .find(|manifest| manifest.manifest_id() == target.manifest_id())
-            .ok_or_else(|| {
-                GovernancePublishError::other(format!(
-                    "GC target {} disappeared before intent preparation",
-                    target.manifest_id()
-                ))
-            })?;
-        if gc_manifest_identity_digest(authoritative_target) != gc_manifest_identity_digest(target)
-        {
+        storage
+            .ensure_durability_healthy()
+            .map_err(|err| GovernancePublishError::other(err.to_string()))?;
+        let authoritative_target = storage.manifest(target.manifest_id()).ok_or_else(|| {
+            GovernancePublishError::other(format!(
+                "GC target {} disappeared before intent preparation",
+                target.manifest_id()
+            ))
+        })?;
+        let manifest_identity_digest = gc_manifest_identity_digest(&authoritative_target);
+        if manifest_identity_digest != gc_manifest_identity_digest(target) {
             return Err(GovernancePublishError::other(format!(
                 "GC target {} changed canonical storage identity before intent preparation",
                 target.manifest_id()
             )));
         }
-        // Physical chunks belong to this manifest directory, even when their digests
-        // repeat here or in another manifest. The exact post-state calculation below
-        // checks and decrements every logical reference while retaining other copies.
-        let storage_after = gc_expected_post_storage_identity(&snapshot, authoritative_target)?;
         let checkpoint_guard = self.auxiliary_checkpoint_lock.lock().map_err(|_| {
             GovernancePublishError::other("auxiliary checkpoint transaction lock poisoned")
         })?;
@@ -13062,13 +12857,12 @@ impl NodeHandle {
             sequence,
             manifest_id: authoritative_target.manifest_id().to_owned(),
             manifest_digest: *authoritative_target.manifest_digest(),
-            manifest_identity_digest: gc_manifest_identity_digest(authoritative_target),
+            manifest_identity_digest,
             provider_id,
             audit_timestamp_unix,
             reason: reason.to_owned(),
             expected_freed_bytes: authoritative_target.content_length(),
-            storage_before: snapshot.identity,
-            storage_after,
+            counters_before: GcStorageCountersV1::of(storage),
             reserved_outbox_slots: GC_EVICTION_RESERVED_OUTBOX_SLOTS,
             binding_digest: [0; 32],
         };
@@ -13206,7 +13000,10 @@ impl NodeHandle {
             occurred_at_unix: intent.audit_timestamp_unix,
             freed_bytes: intent.expected_freed_bytes,
             reason: intent.reason.clone(),
-            storage_gc_evictions_total: intent.storage_after.gc_evictions_total,
+            storage_gc_evictions_total: intent
+                .counters_before
+                .after_eviction(intent.expected_freed_bytes)?
+                .evictions_total,
             payload_digest,
             outbox_payload_digest,
             binding_digest: [0; 32],
@@ -13267,23 +13064,23 @@ impl NodeHandle {
             }
             GovernancePublishError::other(message)
         };
-        let snapshot = gc_storage_snapshot(storage).map_err(|err| {
+        storage.ensure_durability_healthy().map_err(|err| {
             reconciliation_error(format!(
-                "cannot classify storage generation for GC intent {}: {err}",
+                "cannot classify the outcome of GC intent {}: {err}",
                 intent.sequence
             ))
         })?;
-        let target = snapshot
-            .manifests
-            .iter()
-            .find(|manifest| manifest.manifest_id() == intent.manifest_id);
-        let disposition = if snapshot.identity == intent.storage_before {
-            let target = target.ok_or_else(|| {
+        // The GC mutation lock excludes every other eviction, and nothing else advances
+        // these counters. They alone tell the two outcomes apart: an ingest meanwhile
+        // changes neither, even if it stores the evicted manifest again.
+        let counters = GcStorageCountersV1::of(storage);
+        let disposition = if counters == intent.counters_before {
+            let target = storage.manifest(&intent.manifest_id).ok_or_else(|| {
                 reconciliation_error(
                     "pre-domain GC generation is missing its intended manifest".to_owned(),
                 )
             })?;
-            if gc_manifest_identity_digest(target) != intent.manifest_identity_digest
+            if gc_manifest_identity_digest(&target) != intent.manifest_identity_digest
                 || target.manifest_digest() != &intent.manifest_digest
             {
                 return Err(reconciliation_error(
@@ -13291,16 +13088,15 @@ impl NodeHandle {
                 ));
             }
             GcIntentDisposition::DiscardedPreDomain
-        } else if snapshot.identity == intent.storage_after {
-            if target.is_some() {
-                return Err(reconciliation_error(
-                    "post-domain GC generation still contains the evicted manifest".to_owned(),
-                ));
-            }
+        } else if counters
+            == intent
+                .counters_before
+                .after_eviction(intent.expected_freed_bytes)?
+        {
             GcIntentDisposition::FinalizedCommitted
         } else {
             return Err(reconciliation_error(format!(
-                "storage generation drift prevents deterministic reconciliation of GC intent {}",
+                "storage counters do not differ from GC intent {} by one exact eviction",
                 intent.sequence
             )));
         };
@@ -13406,43 +13202,11 @@ impl NodeHandle {
             audit_timestamp_unix,
             reason,
         )?;
-        let before_eviction = gc_storage_snapshot(storage).map_err(|err| {
-            let message = format!(
-                "cannot revalidate storage generation for GC intent {}: {err}",
-                intent.sequence
-            );
-            self.mark_durability_unhealthy(message.clone());
-            GovernancePublishError::other(message)
-        })?;
-        if before_eviction.identity != intent.storage_before
-            || before_eviction
-                .manifests
-                .iter()
-                .find(|manifest| manifest.manifest_id() == intent.manifest_id)
-                .is_none_or(|manifest| {
-                    gc_manifest_identity_digest(manifest) != intent.manifest_identity_digest
-                })
-        {
-            let message = format!(
-                "storage generation changed after preparing GC intent {}",
-                intent.sequence
-            );
-            self.mark_durability_unhealthy(message.clone());
-            return Err(GovernancePublishError::other(message));
-        }
         let freed_bytes = match storage.evict_manifest(&intent.manifest_id) {
             Ok(freed_bytes) => freed_bytes,
             Err(storage_error) => {
-                let current = gc_storage_snapshot_unchecked(storage);
                 if storage.ensure_durability_healthy().is_ok()
-                    && current.as_ref().is_ok_and(|snapshot| {
-                        snapshot.identity == intent.storage_before
-                            && snapshot.manifests.iter().any(|manifest| {
-                                manifest.manifest_id() == intent.manifest_id
-                                    && gc_manifest_identity_digest(manifest)
-                                        == intent.manifest_identity_digest
-                            })
-                    })
+                    && GcStorageCountersV1::of(storage) == intent.counters_before
                 {
                     self.settle_gc_eviction_intent_against_storage(
                         gc_guard,
@@ -13620,6 +13384,16 @@ impl NodeHandle {
                 return report;
             }
         };
+        if let Err(err) = self.settle_pending_gc_evictions(&gc_guard, storage) {
+            report.errors = report.errors.saturating_add(1);
+            iroha_logger::error!(%err, "GC sweep skipped: an earlier eviction is unsettled");
+            global_or_default().inc_sorafs_gc_runs(RESULT_ERROR);
+            return report;
+        }
+        if let Err(err) = storage.reclaim_expired_publisher_sources(now_unix) {
+            report.errors = report.errors.saturating_add(1);
+            iroha_logger::warn!(%err, "GC could not reclaim expired publisher staging sessions");
+        }
         let grace_secs = self.gc_config.retention_grace_secs();
         let max_deletions = self.gc_config.max_deletions_per_run() as usize;
         if max_deletions == 0 {
@@ -13854,8 +13628,9 @@ impl NodeHandle {
         };
         let retention_snapshot_hash = reconciliation::hash_snapshot(&retention_snapshot)?;
         let (gc_freed_bytes_total, gc_evictions_total) = storage.gc_counters();
-        let mut chunk_refcounts = storage.chunk_refcount_snapshot();
-        chunk_refcounts.sort_by_key(|left| left.digest);
+        let chunk_refcounts = storage
+            .chunk_refcount_snapshot()
+            .map_err(|error| ReconciliationError::Storage(error.to_string()))?;
         let gc_snapshot = reconciliation::GcReconciliationSnapshot {
             version: reconciliation::RECONCILIATION_SNAPSHOT_VERSION_V1,
             gc_freed_bytes_total,
@@ -14298,23 +14073,17 @@ impl NodeHandle {
         }
         Ok(authority_update)
     }
-    /// Record a provider PoR proof response bound to its admitted provider key.
-    #[cfg(test)]
-    pub(crate) fn record_por_proof(
-        &self,
-        proof: &PorProofV1,
-        admitted_provider_key: &[u8],
-    ) -> Result<(), PorTrackerError> {
-        self.record_por_proof_with_authority_update(proof, admitted_provider_key)
-            .map(drop)
-            .map_err(PorMutationFailureV1::into_tracker_error)
-    }
-    /// Durably record a proof and return its exact bounded status update.
+    /// Verify every sampled byte against the approved pin supplied by trusted
+    /// ingress before admitting a proof to the durable lifecycle.
     pub fn record_por_proof_with_authority_update(
         &self,
         proof: &PorProofV1,
         admitted_provider_key: &[u8],
+        evidence: &por::witness::ScheduledPorEvidenceV1,
     ) -> Result<PorStatusAuthorityUpdateV1, PorMutationFailureV1> {
+        evidence.verify(proof).map_err(|error| {
+            PorMutationFailureV1::new(error, PorMutationDispositionV1::NoMutation)
+        })?;
         let replay_archive = self
             .por_finalized_replay_archive
             .as_ref()
@@ -14350,6 +14119,11 @@ impl NodeHandle {
         })?;
         self.ensure_durability_healthy()
             .map_err(PorTrackerError::RuntimeCheckpoint)
+            .map_err(|error| {
+                PorMutationFailureV1::new(error, PorMutationDispositionV1::NoMutation)
+            })?;
+        self.por
+            .validate_receipt_time(proof, evidence.received_at)
             .map_err(|error| {
                 PorMutationFailureV1::new(error, PorMutationDispositionV1::NoMutation)
             })?;
@@ -15368,6 +15142,28 @@ impl NodeHandle {
         };
         self.ingest_manifest_with_layout(manifest, plan, reader, stripe_layout, chunk_roles)
     }
+    /// Ingest verified remote payload bytes with a final live-authority check before publication.
+    ///
+    /// The callback runs after complete integrity verification and metadata preparation, under
+    /// the storage publication lock. It must release external state views before returning and
+    /// must not reenter this storage backend. Refusal leaves no admitted manifest or reservation.
+    pub fn ingest_manifest_guarded<R: Read>(
+        &self,
+        manifest: &ManifestV1,
+        plan: &CarBuildPlan,
+        reader: &mut R,
+        before_publish: &mut impl FnMut(&mut R) -> Result<(), StorageError>,
+    ) -> Result<String, NodeStorageError> {
+        let storage = self.storage_backend()?;
+        let layout = Self::derive_layout_and_roles(plan)
+            .map_or((None, None), |(layout, roles)| (Some(layout), Some(roles)));
+        let result = self.schedulers.try_with_pin(|| {
+            storage.ingest_manifest_guarded(manifest, plan, reader, layout, before_publish)
+        })??;
+        self.schedulers
+            .update_storage_bytes(storage.total_bytes(), self.config.max_capacity_bytes().0);
+        Ok(result)
+    }
     /// Admit complete publisher-staged bytes under the native worker's independently finalized
     /// authorization and exact current assignment revision. The authority callback must check
     /// live native state on every invocation, including buffered reads and EOF. This shares the
@@ -15459,9 +15255,11 @@ impl NodeHandle {
                 Err(ProviderIngestLocalStorageErrorV1::Permanent)
             }
             Ok(Err(error @ ProviderIngestLocalStorageErrorV1::Quarantined)) => Err(error),
-            Ok(Err(ProviderIngestLocalStorageErrorV1::Retryable)) => {
-                Err(ProviderIngestLocalStorageErrorV1::Retryable)
-            }
+            Ok(Err(
+                error @ (ProviderIngestLocalStorageErrorV1::Retryable
+                | ProviderIngestLocalStorageErrorV1::SourceInterrupted
+                | ProviderIngestLocalStorageErrorV1::Full),
+            )) => Err(error),
             Err(AdmittedPayloadReadLeaseErrorV1::Disabled) => {
                 Err(ProviderIngestLocalStorageErrorV1::Permanent)
             }

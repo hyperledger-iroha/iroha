@@ -66,7 +66,7 @@ fn chain() -> CertifiedTestChain {
 }
 
 #[test]
-fn native_worker_binding_leaf_refusal_keeps_original_bank_and_reuses_controls_after_rollback() {
+fn native_worker_binding_control_refusal_keeps_original_bank_after_rollback() {
     publication_tests::with_worker_from(
         chain,
         ConsensusMode::Permissioned,
@@ -93,10 +93,18 @@ fn native_worker_binding_leaf_refusal_keeps_original_bank_and_reuses_controls_af
             let observer = Observer::occupy_after_capture();
             let Err(PublicationError::Deferred(reason)) = worker.run_execution(&block, hash, false)
             else {
-                panic!("actual native UID leaf capacity must defer before any balance publication");
+                panic!(
+                    "actual native UID decoder capacity must defer before any balance publication"
+                );
             };
+            // The binding's account is a 50-byte ID that retains no allocation:
+            // the decoder controls, requested together, are refused.
+            let controls: usize = norito::core::PreparedDecodeWorkspace::allocation_layouts()
+                .iter()
+                .map(std::alloc::Layout::size)
+                .sum();
             assert!(
-                matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. }) if *requested_bytes == owner.try_signatory().unwrap().retained_allocation_layout().size())
+                matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. }) if *requested_bytes == controls)
             );
             assert_eq!(observer.snapshot(), (1, false));
             assert!(
@@ -129,16 +137,16 @@ fn native_worker_binding_leaf_refusal_keeps_original_bank_and_reuses_controls_af
                     .as_ref(),
                 &iroha_primitives::numeric::Quantity::from(10_u32)
             );
-            observer.release_and_refuse_replacement();
+            observer.release();
             let retry = worker.run_execution(&block, hash, false);
             assert!(
                 matches!(retry, Ok(Some(_))),
-                "same native source must resume the original binding controls: {retry:?}"
+                "same native source must resume the original binding bank: {retry:?}"
             );
             assert_eq!(
                 observer.snapshot(),
                 (2, false),
-                "original binding control allocations cannot be replaced after actual World rollback"
+                "the original captured binding source cannot be replaced after actual World rollback"
             );
             // Successful finishing moves the original decoder and bank into Live.
             assert!(worker.signature_decode.is_none());
@@ -224,11 +232,12 @@ fn native_worker_binding_rollback_cannot_repeatedly_dispatch_without_external_re
             scheduler.execute(976, hash, block, false);
             let mut next = scheduler.next(0).expect("initial actual execution job");
             let observer = Observer::occupy_after_capture();
-            let expected_leaf = owner
-                .try_signatory()
-                .unwrap()
-                .retained_allocation_layout()
-                .size();
+            // The binding's account retains no allocation: the decoder
+            // controls, requested together, are the first refusal.
+            let expected_leaf: usize = norito::core::PreparedDecodeWorkspace::allocation_layouts()
+                .iter()
+                .map(std::alloc::Layout::size)
+                .sum();
             let mut observations = Vec::new();
             let mut immediate_refusals = std::collections::BTreeSet::new();
             let mut original_body = None;

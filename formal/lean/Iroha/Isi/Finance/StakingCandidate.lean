@@ -23,8 +23,9 @@ def registrationFields (x : Registration) :=
 
 def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err ConsensusKey := do
   let peer := x.registration.peer
-  check (s.blsBatchLimit > 0)
-  check (s.blsNormal peer && s.verifyPop peer x.pop) .verification
+  let suite ← get (s.schedule.suite peer) .malformed
+  check (suite != .bls || s.blsBatchLimit > 0)
+  check (s.schedule.possession peer x.pop) .verification
   let expected := if s.genesis then s.height else sat64 (s.height+s.keyLead)
   check (s.height <= atHeight && atHeight == expected)
   let role := roleFor x.registration.key.1
@@ -32,7 +33,7 @@ def preparePeer (s : State) (x : Candidate) (atHeight : Nat) : Except Err Consen
   check ((s.indexByPk peer).all (· == id))
   check ((s.consensusKeys id).all (·.publicKey == peer))
   check (atHeight >= sat64 (s.height+s.keyLead) || (s.genesis && atHeight == s.height))
-  check (s.allowedBls && s.verifyPop peer x.pop) .verification
+  check (s.allowedSuites.contains suite && s.schedule.possession peer x.pop) .verification
   return ⟨id,peer,none,atHeight,false,some x.pop,atHeight > s.height,none⟩
 
 def candidateAdmission (s : State) (x : Candidate) : Except Err CandidateAdmission := do
@@ -40,9 +41,9 @@ def candidateAdmission (s : State) (x : Candidate) : Except Err CandidateAdmissi
   let _ ← get (← policy s)
   let registered := s.peers.contains r.peer
   let ready ← if registered || s.genesis then pure s.height else bounded (s.height+s.keyLead)
-  let h ← if bootstrap s then pure s.height else eligibleHeight s r.key.1 ready
+  let h ← scheduledEligibility s r ready
   check (h == x.activation)
-  check (s.verifyPop r.peer x.pop) .verification
+  check (s.schedule.possession r.peer x.pop) .verification
   check (s.verifyRegistration r.peer s.network (registrationFields r) h x.signature) .verification
   if registered then
     peerRegistered s r.key.1 r.peer h
@@ -79,9 +80,39 @@ theorem registerCandidate_conservation (a x) {w v : World State}
     (h : (registerCandidate a x).run w = .ok ((),v)) : v.ledger.supply = w.ledger.supply :=
   (registerCandidate_within ..).supply_eq rfl rfl rfl h
 
+/-- Consent to a specific registration cannot by itself authorize a foreign
+signing suite. Successful admission also requires an open order for that epoch. -/
+theorem registerCandidate_foreign_suite {w v : World State} {a x epoch incumbent candidate}
+    (accepted : (registerCandidate a x).run w = .ok ((),v))
+    (global : x.registration.key.1 = 0) (later : bootstrap w.fam = false)
+    (current : w.fam.schedule.current w.fam.network = .ok (epoch,incumbent))
+    (key : w.fam.schedule.suite x.registration.peer = some candidate) (other : candidate ≠ incumbent) :
+    ∃ order, w.fam.schedule.votingUpgrade = .ok (some order) ∧ order.valid = true ∧
+      order.network = epoch.network ∧ epoch.index ≤ order.selectionEpoch ∧
+      incumbent = .bls ∧ candidate = .mlDsa := by
+  obtain ⟨_, _, _, _, admission, _⟩ := (registerCandidate_ok ..).mp accepted
+  have hs : ∃ ready h, scheduledEligibility w.fam x.registration ready = .ok h := by
+    simp only [candidateAdmission, exceptBindOk] at admission
+    obtain ⟨_, _, _, _, rest⟩ := admission
+    split at rest <;> simp only [exceptBindOk] at rest <;>
+      obtain ⟨ready, _, h, scheduled, _⟩ := rest <;> exact ⟨ready, h, scheduled⟩
+  obtain ⟨_, _, scheduled⟩ := hs
+  simp only [scheduledEligibility, later, Bool.false_eq_true, ↓reduceIte, eligibleHeight,
+    global, bne_self_eq_false, exceptBindOk] at scheduled
+  obtain ⟨_, _, _, _, _, _, _, admitted, _⟩ := scheduled
+  exact foreign_suite_requires_order current key other admitted
+
 isi "iroha.staking.register_public_lane_candidate" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RegisterPublicLaneCandidate",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_eligibility_height(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
+    "crates/iroha_crypto/src/consensus_signatures.rs::pub fn consensus_pop_verify(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_peer_identity_with_pop(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_consensus_key_record(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn commit_peer_identity_with_pop(",
@@ -93,5 +124,6 @@ isi "iroha.staking.register_public_lane_candidate" where
   effects := [registerCandidate_within]
   authority := [registerCandidate_authority]
   conservation := [registerCandidate_conservation]
+  property := [registerCandidate_foreign_suite]
 
 end Iroha.Isi.Finance.Staking

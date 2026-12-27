@@ -1,5 +1,6 @@
 //! Type checking, nominal value resolution, and deterministic effect analysis.
 use super::ast::*;
+use crate::policy::{is_reserved_source_declaration, is_reserved_source_type_declaration};
 use crate::source::{MAX_NESTING_DEPTH, SourceId, SourceRange};
 use indexmap::{IndexMap, IndexSet};
 use iroha_data_model::events::data::prelude::{
@@ -41,11 +42,10 @@ use iroha_primitives::{
     json::Json,
     numeric::{MAX_MANTISSA_BYTES, Numeric, NumericError, RoundingMode},
 };
-use kotodama_surface::builtins::{Builtin, BuiltinMode, BuiltinSurface, PointerConstructor};
-use kotodama_surface::source_policy::{
-    V1_ROUNDING_PATHS, V1_SOURCE_TYPE_NAMES, is_reserved_source_declaration,
-    is_reserved_source_type_declaration,
+use kotodama_surface::builtins::{
+    Builtin, BuiltinAccess, BuiltinMode, BuiltinSurface, PointerConstructor,
 };
+use kotodama_surface::source_policy::{V1_ROUNDING_PATHS, V1_SOURCE_TYPE_NAMES};
 use norito::json::{self, native::Number as JsonNumber};
 use std::{
     cell::{Cell, RefCell},
@@ -141,14 +141,30 @@ pub(crate) const RESULT_OR_ERR_INTRINSIC: &str = "__kotodama_result_or_err";
 struct FunctionEffects {
     host_side_effects: bool,
     emits_instructions: bool,
+    // The view policy groups events, ledger writes and opaque host effects.
+    // An explicit effect bound distinguishes them.
+    writes_ledger: bool,
+    emits_event: bool,
+    other_host: bool,
     mutates_durable_state: bool,
+    // Views may use these operations. Specification helpers may not, since
+    // list handles can alias caller inputs and entry checks must be pure.
+    mutates_list: bool,
+    calls_contract: bool,
+    explicitly_rejects: bool,
 }
 impl FunctionEffects {
     fn merge_from(&mut self, other: Self) -> bool {
         let merged = Self {
             host_side_effects: self.host_side_effects || other.host_side_effects,
             emits_instructions: self.emits_instructions || other.emits_instructions,
+            writes_ledger: self.writes_ledger || other.writes_ledger,
+            emits_event: self.emits_event || other.emits_event,
+            other_host: self.other_host || other.other_host,
             mutates_durable_state: self.mutates_durable_state || other.mutates_durable_state,
+            mutates_list: self.mutates_list || other.mutates_list,
+            calls_contract: self.calls_contract || other.calls_contract,
+            explicitly_rejects: self.explicitly_rejects || other.explicitly_rejects,
         };
         let changed = *self != merged;
         *self = merged;
@@ -156,6 +172,19 @@ impl FunctionEffects {
     }
     fn forbids_view(self) -> bool {
         self.host_side_effects || self.emits_instructions || self.mutates_durable_state
+    }
+    fn specification_violation(self) -> Option<&'static str> {
+        if self.forbids_view() {
+            Some(describe_view_violation(self))
+        } else if self.mutates_list {
+            Some("list mutation")
+        } else if self.calls_contract {
+            Some("a call to another seiyaku")
+        } else if self.explicitly_rejects {
+            Some("an explicit rejection")
+        } else {
+            None
+        }
     }
 }
 #[derive(Clone, Default)]
@@ -220,6 +249,7 @@ pub(crate) struct TestTargetEnvironment {
     /// Qualified source aliases bound to canonical imported nominal types.
     pub(crate) types: BTreeMap<String, Type>,
     pub(crate) structs: HashMap<String, Vec<(String, Type)>>,
+    pub(crate) asset_units: HashMap<String, String>,
     pub(crate) states: IndexMap<String, Type>,
     pub(crate) consts: IndexMap<String, TypedExpr>,
     pub(crate) variant_codes: HashMap<String, u32>,
@@ -678,6 +708,8 @@ pub struct TypedStateDecl {
 #[derive(Default)]
 pub struct SemanticContext {
     structs: RefCell<HashMap<String, Vec<(String, Type)>>>,
+    /// Canonical nominal struct name to validated asset definition literal.
+    asset_units: RefCell<HashMap<String, String>>,
     states: RefCell<IndexMap<String, Type>>,
     consts: RefCell<IndexMap<String, TypedExpr>>,
     function_returns: RefCell<HashMap<String, Type>>,
@@ -758,6 +790,7 @@ impl SemanticContext {
         self.standalone_test_module
             .swap(&other.standalone_test_module);
         self.structs.swap(&other.structs);
+        self.asset_units.swap(&other.asset_units);
         self.states.swap(&other.states);
         self.consts.swap(&other.consts);
         self.function_returns.swap(&other.function_returns);
@@ -938,6 +971,7 @@ impl SemanticContext {
         let resolution_plan = validate_struct_resolution_budget(self, &struct_names)
             .map_err(|failure| failure.error)?;
         install_canonical_struct_types(self, resolution_plan, program);
+        register_asset_units(self, program)?;
 
         let mut signatures = BTreeMap::new();
         for item in &program.items {
@@ -1090,6 +1124,7 @@ impl SemanticContext {
                 )
                 .collect(),
             structs: self.structs.borrow().clone(),
+            asset_units: self.asset_units.borrow().clone(),
             states,
             consts: self.consts.borrow().clone(),
             variant_codes: self.variant_codes.borrow().clone(),
@@ -1186,6 +1221,7 @@ impl SemanticContext {
             .replace(environment.functions.clone());
         self.external_states.replace(environment.states.clone());
         self.structs.replace(environment.structs.clone());
+        self.asset_units.replace(environment.asset_units.clone());
         self.consts.replace(environment.consts.clone());
         self.variant_codes
             .replace(environment.variant_codes.clone());
@@ -1410,6 +1446,14 @@ impl SemanticContext {
         vars: &HashMap<String, Type>,
     ) -> Result<Option<(crate::resolved::ResolvedValueTarget, Option<Type>)>, SemanticError> {
         use crate::resolved::{ResolvedTarget, ResolvedValueTarget};
+        if vars.contains_key(&specification::ghost_key(name))
+            && !specification::is_mathematical(self)
+        {
+            return Err(sem_err(
+                "E_SPEC_POSITION",
+                format!("ghost value `{name}` cannot be used by executable code"),
+            ));
+        }
         let Some(target) = self.expression_target(expression)? else {
             if !self.resolved_arenas.borrow().is_empty() {
                 return Err(SemanticError {
@@ -1968,6 +2012,7 @@ impl SemanticContext {
     }
     fn reset(&self) {
         self.structs.borrow_mut().clear();
+        self.asset_units.borrow_mut().clear();
         self.states.borrow_mut().clear();
         self.consts.borrow_mut().clear();
         self.function_returns.borrow_mut().clear();
@@ -2636,6 +2681,57 @@ fn install_canonical_struct_types(
     context.resolved_named_types.replace(resolved);
     context.resolved_named_type_resources.replace(resources);
 }
+/// Validate nominal amount declarations once the qualified type names are known.
+fn register_asset_units(context: &SemanticContext, program: &Program) -> Result<(), SemanticError> {
+    let types = context.resolved_named_types.borrow();
+    for item in &program.items {
+        let Item::Struct(definition) = item else {
+            continue;
+        };
+        let Some(id) = &definition.asset else {
+            continue;
+        };
+        let mark_declaration = || {
+            let source = context
+                .declaration_diagnostic(&definition.name)
+                .map(|d| d.primary);
+            context.capture_diagnostic(source, None);
+        };
+        let Some(Type::Struct { name, fields }) = types.get(&definition.name) else {
+            mark_declaration();
+            return Err(sem_err(
+                "K2002",
+                format!("unresolved asset struct `{}`", definition.name),
+            ));
+        };
+        if program.unit.kind != SourceUnitKind::Seiyaku
+            || !matches!(&fields[..], [(field, Type::Quantity)] if field == "value")
+        {
+            mark_declaration();
+            return Err(sem_err(
+                "K2003",
+                format!(
+                    "asset struct `{}` must belong to a seiyaku and contain exactly one `quantity value` field",
+                    definition.name
+                ),
+            ));
+        }
+        id_literals::validate(
+            PointerConstructor::AssetDefinition,
+            id,
+            iroha_data_model::account::address::chain_discriminant(),
+        )
+        .map_err(|invalid| {
+            mark_declaration();
+            sem_err("E_INVALID_ID_LITERAL", invalid.message)
+        })?;
+        context
+            .asset_units
+            .borrow_mut()
+            .insert(name.clone(), id.clone());
+    }
+    Ok(())
+}
 fn type_expr_mentions_name(ty: &TypeExpr, expected: &str) -> bool {
     let mut pending = vec![ty];
     while let Some(ty) = pending.pop() {
@@ -2861,8 +2957,13 @@ fn validate_linked_program_inline(
             .collect(),
     );
     let mut returns = HashMap::new();
+    let mut lemmas = HashSet::new();
     for item in &program.items {
         let TypedItem::Function(function) = item;
+        if function.modifiers.is_lemma {
+            specification::validate_lemma(function)?;
+            lemmas.insert(function.name.as_str());
+        }
         if returns
             .insert(
                 function.name.clone(),
@@ -2889,6 +2990,33 @@ fn validate_linked_program_inline(
         );
         let mut summary = FunctionSummary::from_body(&context, &function.body);
         summary.specification_calls = specification::called_functions(&context, function);
+        if let Some(lemma) = summary
+            .calls
+            .iter()
+            .find(|name| lemmas.contains(name.as_str()))
+        {
+            return Err(sem_err(
+                "E_SPEC_POSITION",
+                format!("executable code cannot call lemma `{lemma}`"),
+            ));
+        }
+        // During module analysis imports have signatures only. Here the linker
+        // must have supplied a body for every user function before inferring
+        // effects. A missing summary must never stand for an empty effect set.
+        if let Some(callee) = summary
+            .calls
+            .iter()
+            .chain(&summary.specification_calls)
+            .find(|name| !context.function_returns.borrow().contains_key(*name))
+        {
+            return Err(sem_err(
+                "K2002",
+                format!(
+                    "linked function `{}` calls unresolved function `{callee}`",
+                    function.name
+                ),
+            ));
+        }
         context
             .function_summaries
             .borrow_mut()
@@ -3105,13 +3233,15 @@ fn validate_production_projection_statement(
             validate_production_projection_expr(key, owner, retained, removed, zk_enabled)?;
             validate_production_projection_expr(value, owner, retained, removed, zk_enabled)
         }
-        TypedStatement::Prove(clause) => validate_production_projection_expr(
-            &clause.condition,
-            owner,
-            retained,
-            removed,
-            zk_enabled,
-        ),
+        TypedStatement::Prove(clause) | TypedStatement::Ghost { value: clause, .. } => {
+            validate_production_projection_expr(
+                &clause.condition,
+                owner,
+                retained,
+                removed,
+                zk_enabled,
+            )
+        }
         TypedStatement::Break | TypedStatement::Continue => Ok(()),
     }
 }
@@ -3808,6 +3938,7 @@ fn analyze_with_context(
         }
     };
     install_canonical_struct_types(context, resolution_plan, program);
+    register_asset_units(context, program)?;
     let events = declared_events(context)?;
 
     let mut fn_returns = fn_returns
@@ -4699,6 +4830,19 @@ fn capture_builtin_argument_help(
              in the seiyaku, for example `error enum VaultError { AmountMustBePositive = 1 }`, and \
              write `require(amount > 0, VaultError::AmountMustBePositive);`."
                 .to_owned(),
+        );
+        return;
+    }
+    if let Some(index) = asset_amount_index(builtin)
+        && let Some(Type::Struct { name, .. }) = argument_types.get(index)
+        && let Some(id) = context.asset_units.borrow().get(name)
+        && let Some(definition) = args.get(index - 1)
+    {
+        context.capture_help(
+            context.expression_source(definition),
+            format!(
+                "Use `AssetDefinitionId::parse(\"{id}\")` or an equivalent constant for `{name}`."
+            ),
         );
         return;
     }
@@ -5958,6 +6102,11 @@ fn analyze_function(
         source: None,
         name_source: None,
     };
+    if function.modifiers.is_lemma {
+        specification::validate_lemma(&function).inspect_err(|_| {
+            context.capture_diagnostic(function.body.tail_source(), None);
+        })?;
+    }
     summary.specification_calls = specification::called_functions(context, &function);
     context
         .function_summaries
@@ -6803,12 +6952,13 @@ fn recover_statement_failure(
     }
     Ok(())
 }
-fn validate_v1_bounded_for_shape(
+/// Return the immutable index whose sole write is the validated compiler-generated step.
+fn validate_v1_bounded_for_shape<'a>(
     context: &SemanticContext,
-    init: &Option<Box<Statement>>,
+    init: &'a Option<Box<Statement>>,
     cond: &Option<Expr>,
     step: &Option<Box<Statement>>,
-) -> Result<(), SemanticError> {
+) -> Result<&'a str, SemanticError> {
     let Some(init) = init.as_deref() else {
         return Err(SemanticError {
             code: "E_UNBOUNDED_LOOP",
@@ -6817,7 +6967,7 @@ fn validate_v1_bounded_for_shape(
         });
     };
     let Statement::Let {
-        mutable: true,
+        mutable: false,
         pat: Pattern::Name(variable),
         ty: None,
         value,
@@ -6900,7 +7050,7 @@ fn validate_v1_bounded_for_shape(
             message: "range loop control variables cannot be rewritten".into(),
         });
     }
-    Ok(())
+    Ok(variable)
 }
 fn analyze_statement(
     context: &SemanticContext,
@@ -7837,7 +7987,7 @@ fn analyze_statement_inner(
             invariants,
             body,
         } => {
-            validate_v1_bounded_for_shape(context, init, cond, step)?;
+            let index = validate_v1_bounded_for_shape(context, init, cond, step)?;
             let mut local = vars.clone();
             let mut local_mutable_bindings = mutable_bindings.clone();
             let init_t = if let Some(s) = init {
@@ -7884,11 +8034,15 @@ fn analyze_statement_inner(
             };
             let step_t = if let Some(s) = step {
                 let mut step_vars = loop_env.clone();
+                // Grant write access only while typing the canonical increment.
+                // The body (including nested blocks and loops) sees an immutable index.
+                let mut step_bindings = local_mutable_bindings.clone();
+                step_bindings.insert(index.to_owned());
                 let mut v = analyze_statement(
                     context,
                     s,
                     &mut step_vars,
-                    &mut local_mutable_bindings.clone(),
+                    &mut step_bindings,
                     expected_ret,
                     loop_depth + 1,
                 )?;
@@ -7966,6 +8120,23 @@ fn analyze_statement_inner(
                 body: body_t,
             }])
         }
+        Statement::Ghost { pat, value } => {
+            let Pattern::Name(name) = pat else {
+                return Err(sem_err(
+                    "E_SPEC_TYPE",
+                    "a ghost binding requires a single name".into(),
+                ));
+            };
+            ensure_new_local_binding(context, name, vars)?;
+            let value = specification::analyze_ghost(context, value, vars)?;
+            // Keep the value out of the runtime type environment. Only the proof
+            // scope exposes the source name, and ordinary lexical scope drops it.
+            vars.insert(specification::ghost_key(name), value.condition.ty.clone());
+            Ok(vec![TypedStatement::Ghost {
+                name: name.clone(),
+                value,
+            }])
+        }
         Statement::Prove(condition) => Ok(vec![TypedStatement::Prove(
             specification::analyze_prove(context, condition, vars)?,
         )]),
@@ -7973,17 +8144,11 @@ fn analyze_statement_inner(
 }
 fn query_helper_accepts_arg(builtin: Builtin, ty: &Type) -> bool {
     match builtin {
-        Builtin::QueryExecuteNorito
-        | Builtin::QueryGetContractManifest
-        | Builtin::ZkRootsGet
-        | Builtin::ZkVoteGetTally => is_blob_like(ty),
         Builtin::QueryGetAccount => matches!(ty, Type::AccountId),
         Builtin::QueryGetAsset => matches!(ty, Type::AssetId),
         Builtin::QueryGetAssetDefinition => matches!(ty, Type::AssetDefinitionId),
         Builtin::QueryGetDomain => matches!(ty, Type::DomainId),
         Builtin::QueryGetNft => matches!(ty, Type::NftId),
-        Builtin::QueryGetParameter => matches!(ty, Type::Name) || is_blob_like(ty),
-        Builtin::QueryGetContractInstance => matches!(ty, Type::Name) || is_blob_like(ty),
         _ => false,
     }
 }
@@ -8388,13 +8553,13 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         Builtin::QueryExecuteNorito => {
             M::Static("query_execute_norito expects (bytes) pointer to NoritoBytes QueryRequest")
         }
-        Builtin::QueryGetParameter => M::Static("query_get_parameter expects (Name|bytes)"),
+        Builtin::QueryGetParameter => M::SourceNameSuffix(" expects (Name)"),
         Builtin::QueryGetContractManifest => {
-            M::Static("query_get_contract_manifest expects (bytes) Norito Hash")
+            M::SourceNameSuffix(" expects (bytes) containing a canonical Norito ContractArtifactId")
         }
-        Builtin::QueryGetContractInstance => {
-            M::Static("query_get_contract_instance expects (Name|bytes)")
-        }
+        Builtin::QueryGetContractInstance => M::SourceNameSuffix(
+            " expects a Name alias or bytes containing a canonical Norito ContractAddress",
+        ),
         Builtin::ZkRootsGet => {
             M::Static("zk_roots_get expects (bytes) pointer to NoritoBytes RootsGetRequest")
         }
@@ -8492,7 +8657,7 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         }
         Builtin::AssetLockExpireWaterfall => M::SourceNameSuffix(" expects (bytes, int, int)"),
         Builtin::AccountRecoveryPropose => {
-            M::Static("ledger::account::recovery::propose expects (string, AccountId, int)")
+            M::Static("ledger::account::recovery::propose expects (string, bytes, int)")
         }
         Builtin::AccountRecoveryApprove
         | Builtin::AccountRecoveryCancel
@@ -9205,6 +9370,68 @@ fn validate_builtin_mode(context: &SemanticContext, builtin: Builtin) -> Result<
     Ok(())
 }
 
+/// Amount slot for calls accepting nominal quantities. The preceding slot
+/// always holds the asset definition in the canonical builtin signature.
+fn asset_amount_index(builtin: Builtin) -> Option<usize> {
+    match builtin {
+        Builtin::MintAsset | Builtin::BurnAsset => Some(2),
+        Builtin::TransferAsset => Some(3),
+        _ => None,
+    }
+}
+
+/// Check the unit before projecting the sole quantity field. The resulting
+/// expression is the same as an explicit `.value`, in the original argument slot.
+fn project_asset_amount(
+    context: &SemanticContext,
+    builtin: Builtin,
+    args: &mut [TypedExpr],
+) -> Result<(), SemanticError> {
+    let Some(index) = asset_amount_index(builtin) else {
+        return Ok(());
+    };
+    let Some(amount) = args.get(index) else {
+        return Ok(());
+    };
+    let Type::Struct { name, .. } = &amount.ty else {
+        return Ok(());
+    };
+    let units = context.asset_units.borrow();
+    let Some(id) = units.get(name) else {
+        return Ok(());
+    };
+    let definition = match args[index - 1].kind() {
+        ExprKind::Call { target, args } | ExprKind::NamedCall { target, args, .. }
+            if target.builtin()
+                == Some(Builtin::PointerConstructor(
+                    PointerConstructor::AssetDefinition,
+                )) =>
+        {
+            args.first().and_then(|literal| match literal.kind() {
+                ExprKind::String(raw) => Some(raw),
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    if definition != Some(id) {
+        return Err(sem_err(
+            "K2003",
+            format!(
+                "{} cannot use amount `{name}` without a matching literal or constant asset definition `{id}`",
+                builtin.source_name()
+            ),
+        ));
+    }
+    args[index] = typed_expr(
+        ExprKind::Member {
+            object: Box::new(amount.clone()),
+            field: "0".to_owned(),
+        },
+        Type::Quantity,
+    );
+    Ok(())
+}
 fn analyze_surface_builtin_call(
     context: &SemanticContext,
     builtin: Builtin,
@@ -9212,6 +9439,7 @@ fn analyze_surface_builtin_call(
     expected: Option<&Type>,
 ) -> Result<TypedExpr, SemanticError> {
     validate_builtin_mode(context, builtin)?;
+    project_asset_amount(context, builtin, &mut arg_typed)?;
     coerce_builtin_exact_numeric_literals(builtin, &mut arg_typed)?;
     crate::secret::validate_builtin_call(builtin, &arg_typed)?;
     match builtin {
@@ -10108,6 +10336,7 @@ fn typed_statement_diverges(statement: &TypedStatement) -> bool {
         | TypedStatement::For { .. }
         | TypedStatement::ForEachMap { .. }
         | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. }
         | TypedStatement::MapSet { .. } => false,
     }
 }
@@ -13116,6 +13345,11 @@ fn analyze_expr_expected_inner(
                     })
                 }
                 _ => {
+                    if context.function_modifiers.borrow().get(&name).is_some_and(|m| m.is_lemma)
+                        && !specification::is_mathematical(context)
+                    {
+                        return Err(sem_err("E_SPEC_POSITION", format!("lemma `{name}` may be used only in proof expressions, never in executable code or a public `requires`")));
+                    }
                     let local_runtime_entrypoint = context
                         .function_modifiers
                         .borrow()
@@ -14454,6 +14688,11 @@ pub enum TypedStatement {
     },
     /// Specification fact that must hold here; emits no code.
     Prove(TypedClause),
+    /// A pure value available only to later proof statements and loop invariants.
+    Ghost {
+        name: String,
+        value: TypedClause,
+    },
     /// Map set operation: `map[key] = value`.
     MapSet {
         map: TypedExpr,
@@ -14578,7 +14817,8 @@ fn statement_effects(context: &SemanticContext, statement: &TypedStatement) -> F
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => FunctionEffects::default(),
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => FunctionEffects::default(),
     }
 }
 
@@ -14591,12 +14831,29 @@ fn expr_effects(context: &SemanticContext, expression: &TypedExpr) -> FunctionEf
             let mut effects = FunctionEffects {
                 host_side_effects: name.intrinsic() == Some(CompilerIntrinsic::EmitEvent)
                     || matches!(name, CallTarget::Contract(method) if method.descriptor().kind == iroha_data_model::smart_contract::manifest::EntryPointKind::Kotoage),
+                mutates_list: matches!(
+                    name.intrinsic(),
+                    Some(
+                        CompilerIntrinsic::ListSet
+                            | CompilerIntrinsic::ListTrySet
+                            | CompilerIntrinsic::ListPush
+                            | CompilerIntrinsic::ListTryPush
+                            | CompilerIntrinsic::ListPop
+                    )
+                ),
+                calls_contract: matches!(name, CallTarget::Contract(_)),
+                emits_event: name.intrinsic() == Some(CompilerIntrinsic::EmitEvent),
+                explicitly_rejects: name.builtin() == Some(Builtin::Require)
+                    || name.intrinsic() == Some(CompilerIntrinsic::Expect),
                 ..FunctionEffects::default()
             };
             if let Some(builtin) = name.builtin() {
                 let builtin_effects = builtin.spec().effects;
                 effects.host_side_effects = builtin_effects.host_side_effects;
                 effects.emits_instructions = builtin_effects.emits_instructions;
+                effects.writes_ledger = builtin_effects.emits_instructions
+                    || builtin.access() == BuiltinAccess::LedgerWrite;
+                effects.other_host = builtin_effects.host_side_effects && !effects.writes_ledger;
                 effects.mutates_durable_state = builtin_effects.mutates_durable_state;
                 if builtin == Builtin::GetOrInsert {
                     effects.mutates_durable_state |= args
@@ -14763,7 +15020,8 @@ fn collect_state_accesses_statement(
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => {}
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => {}
         TypedStatement::If {
             cond,
             then_branch,
@@ -15049,7 +15307,8 @@ fn collect_calls_in_statement(
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => {}
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => {}
     }
 }
 fn collect_calls_in_expr(
@@ -15178,8 +15437,14 @@ fn ensure_new_local_binding(
     name: &str,
     vars: &HashMap<String, Type>,
 ) -> Result<(), SemanticError> {
+    if name == "prove" {
+        return Err(sem_err(
+            "E_RESERVED_DECLARATION",
+            "`prove` is reserved for proof statements".into(),
+        ));
+    }
     ensure_not_state_shadow(context, name)?;
-    if vars.contains_key(name) {
+    if vars.contains_key(name) || vars.contains_key(&specification::ghost_key(name)) {
         return Err(SemanticError {
             code: "K2001",
             message: format!("local binding `{name}` duplicates or shadows an existing binding"),
@@ -15802,7 +16067,7 @@ fn analyze_definite_init_statement(
                 }
             }
         }
-        TypedStatement::Prove(_) => DefiniteInitFlow {
+        TypedStatement::Prove(_) | TypedStatement::Ghost { .. } => DefiniteInitFlow {
             continuing: Some(incoming),
             ..DefiniteInitFlow::default()
         },
@@ -17496,6 +17761,30 @@ mod tests {
         assert_eq!(error.code, "K2002");
         assert!(error.message.contains("undefined variable index"));
     }
+    #[test]
+    fn range_index_writes_are_reserved_for_the_compiler_step() {
+        for body in [
+            "i = 0;",
+            "i += 1;",
+            "if i == 1 { i = 0; }",
+            "for j in range(2) { i -= j; }",
+            "let x = if i > 0 { i = 0; 1 } else { 0 };",
+        ] {
+            let error = analyze_error(&format!("fn f() {{ for i in range(3) {{ {body} }} }}"));
+            assert_eq!(error.code, "E_IMMUTABLE_ASSIGNMENT", "{body}");
+            assert!(error.message.contains("`i`"));
+        }
+        let program = parse(
+            "fn f() -> int { var total = 0; for i in range(3) { if i == 1 { continue; } for j in range(2) { total += i + j; } } total }",
+        )
+        .expect("bounded loops parse");
+        analyze(&program).expect("generated increments and outer local writes are valid");
+    }
+    #[test]
+    fn raw_analysis_rejects_a_function_named_prove_even_without_a_call() {
+        let error = analyze_error("fn prove(bool flag) {}");
+        assert_eq!(error.code, "E_RESERVED_DECLARATION");
+    }
     include!("semantic/tests/numeric_rounding_modes.rs");
     #[test]
     fn unknown_rounding_spellings_are_rejected() {
@@ -17818,7 +18107,7 @@ mod tests {
     #[test]
     fn public_parameters_reject_keyword_fields_before_abi_lowering() {
         let source = "seiyaku Boundary { view fn read(Name permission) authorize(anyone) -> Name { permission } }";
-        let diagnostics = crate::session::CompilerSession::c10()
+        let diagnostics = crate::session::CompilerSession::default()
             .check(crate::session::CompileRequest {
                 source,
                 source_name: Some("boundary.ko"),
@@ -18030,7 +18319,7 @@ mod tests {
     /// Check `source` and return the first semantic diagnostic's message, help
     /// and primary-span text.
     fn first_checked_diagnostic(source: &str) -> (String, Option<String>, Option<String>) {
-        let diagnostics = crate::session::CompilerSession::c10()
+        let diagnostics = crate::session::CompilerSession::default()
             .check(crate::session::CompileRequest {
                 source,
                 source_name: Some("probe.ko"),
@@ -18984,7 +19273,7 @@ mod tests {
         function.body.statements.push(Statement::For {
             line: 1,
             init: Some(Box::new(Statement::Let {
-                mutable: true,
+                mutable: false,
                 pat: Pattern::Name("i".to_owned()),
                 ty: None,
                 value: Expr::IntLiteral(BigInt::zero()),
@@ -19674,6 +19963,40 @@ mod tests {
                 format!("unknown function or builtin `{name}`")
             );
         }
+    }
+    #[test]
+    fn parameter_queries_require_a_name_while_instance_queries_also_accept_addresses() {
+        let program = parse(
+            r#"fn f(bytes address, bytes artifact) {
+                let _parameter = ledger::query::parameter(Name::parse("block.max_transactions"));
+                let _alias = ledger::query::seiyaku_instance(Name::parse("router::universal"));
+                let _address = ledger::query::seiyaku_instance(address);
+                let _manifest = ledger::query::seiyaku_manifest(artifact);
+            }"#,
+        )
+        .expect("parse typed queries");
+        analyze(&program).expect("typed query keys pass source analysis");
+
+        for (query, expected) in [
+            ("seiyaku_instance", "ContractAddress"),
+            ("seiyaku_manifest", "ContractArtifactId"),
+        ] {
+            let program = parse(&format!("fn f() {{ ledger::query::{query}(true); }}"))
+                .expect("parse invalid key");
+            let error = analyze(&program).expect_err("boolean keys are invalid");
+            assert_eq!(error.code, "K2003");
+            assert!(error.message.contains(expected), "{error:?}");
+        }
+
+        let program = parse(r#"fn f() { let _value = ledger::query::parameter(b"key"); }"#)
+            .expect("parse byte key");
+        let error = analyze(&program).expect_err("the host requires a Name TLV");
+        assert_eq!(error.code, "K2003");
+        assert!(
+            error
+                .message
+                .contains("ledger::query::parameter expects (Name)")
+        );
     }
     #[test]
     fn branded_feature_diagnostics_never_leak_compiler_internal_english_names() {

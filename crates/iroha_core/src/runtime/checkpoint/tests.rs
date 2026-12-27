@@ -369,10 +369,8 @@ fn boundary_readers_require_selected_lifecycle_storage_even_when_rows_exist() {
     }
 }
 
-/// A State that has committed nine blocks, each four seconds after the last, whose root has
-/// activated the lifecycle State and whose committee holds `keys`; with the hash of each block
-/// by height.
-fn chain(keys: &[KeyPair]) -> (crate::state::State, BTreeMap<u64, [u8; 32]>) {
+/// World-only history for the refusal cases. All nine hashes and all signers are present.
+fn world_only_chain(keys: &[KeyPair]) -> (crate::state::State, BTreeMap<u64, [u8; 32]>) {
     let mut state = blank_state();
     crate::runtime::activate_additions_for_testing(&state.world, RUNTIME_LIFECYCLE.module)
         .expect("activate the lifecycle addition");
@@ -444,11 +442,44 @@ fn boundary(height: u64, hashes: &BTreeMap<u64, [u8; 32]>) -> Option<UpgradeChec
 
 #[test]
 fn a_root_ratifies_its_anchor_once_and_raises_its_floor_above_it() {
-    let keys = keys();
-    let (state, hashes) = chain(&keys);
-    // The executing block is the tenth, committed thirty days after the ninth.
+    use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig, fixture_keys};
+
+    // A keyed predecessor needs the certified native tip and its published tree.
+    // A list of hashes alone cannot authenticate the parent of the next block.
+    let mut world = crate::state::World::new();
+    crate::runtime::activate_additions_for_testing(&world, RUNTIME_LIFECYCLE.module)
+        .expect("activate the lifecycle addition");
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    let mut config = TestChainConfig::new(world, 4_000);
+    config.clock_bootstrap_in_genesis = true;
+    let mut chain = CertifiedTestChain::start(config).expect("keyed genesis");
+    for height in 2..=9 {
+        chain.commit_at(height * 4_000, Vec::new());
+    }
+    let keys = fixture_keys();
+    let state = chain.state();
+    let hashes = (1..=9)
+        .map(|height| {
+            let hash = chain.committed(height).block_hash();
+            let bytes: &[u8; 32] = hash.as_ref();
+            (height, *bytes)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let tip = chain.committed(9).block_hash();
+    // This tests the instruction rules at three notice times on the same certified
+    // prefix. Keep the transactions in one private overlay. Publishing a World
+    // overlay alone cannot advance a keyed tree or create a certified successor.
+    let extending = |ms| {
+        iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(10).unwrap(),
+            Some(tip),
+            None,
+            ms,
+            0,
+        )
+    };
     let now = 30 * DAY_MS;
-    let mut block = state.block(header(10, now));
+    let mut block = state.block(extending(now));
     let mut stx = block.transaction();
     let network = stx.network_id;
     assert_eq!(committed_anchor(&stx.world), None);
@@ -527,15 +558,12 @@ fn a_root_ratifies_its_anchor_once_and_raises_its_floor_above_it() {
         [4, 6]
     );
     stx.apply();
-    block
-        .commit_world_overlay_for_testing()
-        .expect("commit the World overlay");
 
     // Once the first floor is in force the root raises the next, and a third supersedes the
     // first: State keeps the anchor, the floor in force and the floor waiting out its notice.
     let later = now + 2 * DAY_MS;
-    let mut block = state.block(header(10, later));
     let mut stx = block.transaction();
+    stx._curr_block = extending(later);
     let below = floor_at(5);
     assert!(raise_floor(&mut stx, below, floor_statements(&keys, &below)).is_err());
     raise_floor(&mut stx, second, floor_statements(&keys, &second)).expect("raise again");
@@ -545,13 +573,10 @@ fn a_root_ratifies_its_anchor_once_and_raises_its_floor_above_it() {
         boundary(8, &hashes)
     );
     stx.apply();
-    block
-        .commit_world_overlay_for_testing()
-        .expect("commit the World overlay");
 
     let last = later + 2 * DAY_MS;
-    let mut block = state.block(header(10, last));
     let mut stx = block.transaction();
+    stx._curr_block = extending(last);
     let third = floor_at(9);
     raise_floor(&mut stx, third, floor_statements(&keys, &third)).expect("raise a third time");
     assert_eq!(
@@ -564,4 +589,39 @@ fn a_root_ratifies_its_anchor_once_and_raises_its_floor_above_it() {
         "the superseded floor left State"
     );
     assert_eq!(committed_anchor(&stx.world), Some(anchor));
+}
+
+#[test]
+fn world_only_refuses_a_fully_signed_anchor() {
+    let keys = keys();
+    let (state, hashes) = world_only_chain(&keys);
+    let mut block = state.block(header(10, 30 * DAY_MS));
+    let mut stx = block.transaction();
+    let anchor = chain_anchor(&keys, stx.network_id, &hashes);
+    let reason = ratify_anchor(&mut stx, anchor).expect_err("World-only anchor");
+    assert!(reason.to_string().contains("keyed State"), "{reason}");
+    assert!(stx.world.runtime_boundaries.iter().next().is_none());
+}
+
+#[test]
+fn world_only_refuses_a_fully_signed_floor_with_committed_policy() {
+    let keys = keys();
+    let (state, hashes) = world_only_chain(&keys);
+    let mut block = state.block(header(10, 30 * DAY_MS));
+    let mut stx = block.transaction();
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy().to_custom_parameter().unwrap(),
+        ))
+        .expect("commit the checkpoint policy");
+    let floor = StartupFloorV1 {
+        network: stx.network_id,
+        height: 6,
+        block_hash: hashes[&6],
+        committed_ms: 24_000,
+    };
+    let reason = raise_floor(&mut stx, floor, floor_statements(&keys, &floor))
+        .expect_err("World-only floor");
+    assert!(reason.to_string().contains("keyed State"), "{reason}");
+    assert!(stx.world.runtime_boundaries.iter().next().is_none());
 }

@@ -2,7 +2,7 @@
 
 use crate::{
     query::{
-        provider_admission::read_finalized_provider_admission_v1,
+        provider_admission::{ProviderAdmissionErrorV1, read_finalized_provider_admission_v1},
         signer_finality::verify_signer_finality_v1,
     },
     smartcontracts::ValidSingularQuery,
@@ -21,10 +21,25 @@ use iroha_data_model::{
 use iroha_executor_data_model::permission::sorafs::CanOperateSorafsRepair;
 use mv::storage::StorageReadOnly;
 
-/// Payload-free refusal of an invalid, stale, revoked or unauthorized repair source request.
+/// Why the repair source cannot release this chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("native repair source authorization rejected")]
-pub struct RepairSourceAuthorizationErrorV1;
+pub enum RepairSourceAuthorizationErrorV1 {
+    /// A completed check refused the lease, assignment or provider.
+    #[error("native repair source authorization rejected")]
+    Rejected,
+    /// This node could not finish checking the source authority.
+    #[error("native repair source authorization unavailable")]
+    Deferred,
+}
+
+impl From<ProviderAdmissionErrorV1> for RepairSourceAuthorizationErrorV1 {
+    fn from(error: ProviderAdmissionErrorV1) -> Self {
+        match error {
+            ProviderAdmissionErrorV1::Deferred => Self::Deferred,
+            ProviderAdmissionErrorV1::Rejected => Self::Rejected,
+        }
+    }
+}
 
 /// Authorize one chunk at a fresh durable State cut, before and after source I/O.
 ///
@@ -40,7 +55,7 @@ pub fn authorize_repair_source_v1(
     request: &RepairSourceRequestV1,
     now_unix_ms: u64,
 ) -> Result<(), RepairSourceAuthorizationErrorV1> {
-    let rejected = RepairSourceAuthorizationErrorV1;
+    let rejected = RepairSourceAuthorizationErrorV1::Rejected;
     if now_unix_ms == 0 || !request.has_valid_shape() {
         return Err(rejected);
     }
@@ -62,8 +77,7 @@ pub fn authorize_repair_source_v1(
         view,
         ProviderId::new(request.source_provider),
         now_unix_ms / 1000,
-    )
-    .map_err(|_| rejected)?
+    )?
     .ok_or(rejected)?;
     Ok(())
 }
@@ -98,7 +112,7 @@ pub fn authorize_repair_lease_v1(
     request: &RepairLeaseExpectedV1<'_>,
     now_unix_ms: u64,
 ) -> Result<(), RepairSourceAuthorizationErrorV1> {
-    let rejected = RepairSourceAuthorizationErrorV1;
+    let rejected = RepairSourceAuthorizationErrorV1::Rejected;
     if now_unix_ms == 0
         || request.ticket_id.len() > 128
         || request.ticket_id.is_empty()
@@ -114,9 +128,9 @@ pub fn authorize_repair_lease_v1(
         return Err(rejected);
     }
     verify_signer_finality_v1(view, current_height, *current_hash.as_ref())
-        .map_err(|_| rejected)?;
+        .map_err(ProviderAdmissionErrorV1::from)?;
     verify_signer_finality_v1(view, request.floor.height, request.floor.block_hash)
-        .map_err(|_| rejected)?;
+        .map_err(ProviderAdmissionErrorV1::from)?;
     // A lagging local clock cannot revive a lease or pin that has already expired
     // at the authenticated consensus head. Keep the local lower-bound check too.
     let finalized_unix_ms = view.authenticated_query_ledger_time_ms().ok_or(rejected)?;
@@ -161,8 +175,7 @@ pub fn authorize_repair_lease_v1(
         view,
         ProviderId::new(request.target_provider),
         now_unix_ms / 1000,
-    )
-    .map_err(|_| rejected)?
+    )?
     .ok_or(rejected)?;
     let pin = world
         .pin_manifests()

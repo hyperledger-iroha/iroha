@@ -32,9 +32,7 @@ impl IVMHost for ExhaustAtTrap {
 
 #[test]
 fn actual_trap_and_local_refusal_capture_make_no_heap_request_at_exhausted_original_pool() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock();
     for local in [false, true] {
         let original = AllocationBudget::new(128 * 1024 * 1024);
         let mut vm = IVM::try_new_with_memory_budget(100, &original).unwrap();

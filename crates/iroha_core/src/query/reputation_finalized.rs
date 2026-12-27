@@ -2873,6 +2873,8 @@ impl ReputationFinalizedArchive {
             source,
         })?;
         create_direct_directory(&root)?;
+        // NativeArchive already retains and verifies the complete Windows ancestry.
+        #[cfg(not(windows))]
         verify_absolute_directory_ancestry(&root)?;
         let root_identity = direct_archive_directory_identity(&root).map_err(|source| {
             ReputationFinalizedArchiveError::Read {
@@ -5615,6 +5617,7 @@ impl ReputationFinalizedArchive {
                     source,
                 })?;
         }
+        #[cfg(not(windows))]
         verify_absolute_directory_ancestry(&self.root)?;
         verify_archive_directory_identity(&self.root, self.root_identity)
             .and_then(|()| verify_archive_directory_identity(&self.anchors, self.anchors_identity))
@@ -8035,6 +8038,7 @@ fn verify_existing_directory_ancestry(path: &Path) -> Result<(), ReputationFinal
     }
     Ok(())
 }
+#[cfg(not(windows))]
 fn verify_absolute_directory_ancestry(path: &Path) -> Result<(), ReputationFinalizedArchiveError> {
     validate_archive_root_path(path)?;
     let mut current = PathBuf::new();
@@ -9535,6 +9539,15 @@ mod tests {
     fn archive_root(directory: &tempfile::TempDir) -> PathBuf {
         fs::canonicalize(directory.path()).expect("canonicalize temporary archive root")
     }
+    #[cfg(windows)]
+    #[test]
+    fn native_finalized_archive_root_ordinary_and_verbatim_drive() {
+        native_archive::assert_drive_spellings(|root| {
+            let archive = ReputationFinalizedArchive::try_open(root, bounds()).unwrap();
+            archive.verify_storage_boundaries().unwrap();
+            archive.root_identity
+        });
+    }
     fn open_archive(
         directory: &tempfile::TempDir,
         bounds: ReputationFinalizedArchiveBounds,
@@ -10351,11 +10364,10 @@ iroha_data_model::sorafs::reputation::ReputationJournalPolicyOriginV1::Network(
         let original_path = checkpoints.join(checkpoint_file_name(original_digest));
         let replacement_path = checkpoints.join(checkpoint_file_name(persisted.checkpoint_digest));
         fs::remove_file(original_path).expect("remove original test checkpoint");
-        fs::write(
+        crate::query::finalized_archive_fs::create_test_artifact(
             &replacement_path,
-            norito::to_bytes(&persisted).expect("encode recommitted test checkpoint"),
-        )
-        .expect("write recommitted test checkpoint");
+            &norito::to_bytes(&persisted).expect("encode recommitted test checkpoint"),
+        );
         replacement_path
     }
     fn replace_test_checkpoint_with_recomputed_checkpoint_digest(
@@ -10373,11 +10385,10 @@ iroha_data_model::sorafs::reputation::ReputationJournalPolicyOriginV1::Network(
         let original_path = checkpoints.join(checkpoint_file_name(original_digest));
         let replacement_path = checkpoints.join(checkpoint_file_name(persisted.checkpoint_digest));
         fs::remove_file(original_path).expect("remove original test checkpoint");
-        fs::write(
+        crate::query::finalized_archive_fs::create_test_artifact(
             &replacement_path,
-            norito::to_bytes(&persisted).expect("encode recommitted test checkpoint"),
-        )
-        .expect("write recommitted test checkpoint");
+            &norito::to_bytes(&persisted).expect("encode recommitted test checkpoint"),
+        );
         replacement_path
     }
     fn archive_with_two_source_checkpoint() -> (
@@ -13305,15 +13316,15 @@ iroha_data_model::sorafs::reputation::ReputationJournalPolicyOriginV1::Network(
     #[test]
     fn startup_removes_direct_crash_staged_files() {
         let directory = tempdir().expect("create archive directory");
-        let staged_path = {
-            let archive = open_archive(&directory, bounds());
-            let path = archive.anchors.join(".staged-interrupted-anchor");
-            drop(archive);
-            path
-        };
-        fs::write(&staged_path, b"partial canonical artifact").expect("write staged crash file");
+        let archive = open_archive(&directory, bounds());
+        let anchors = archive.anchors.clone();
+        drop(archive);
+        let staged_path = anchors.join(format!("{STAGED_FILE_PREFIX}00000001-0000000000000001"));
+        let bytes = b"partial canonical artifact";
+        crate::query::finalized_archive_fs::create_test_artifact(&staged_path, bytes);
+        assert_eq!(fs::read(&staged_path).unwrap(), bytes);
         let reopened = open_archive(&directory, bounds());
-        assert!(!staged_path.exists());
+        assert!(!staged_path.try_exists().unwrap());
         assert!(matches!(
             reopened.health_generation(),
             Err(ReputationFinalizedArchiveError::ArchiveUnavailable { .. })
@@ -13492,13 +13503,33 @@ iroha_data_model::sorafs::reputation::ReputationJournalPolicyOriginV1::Network(
         ));
         let directory = tempdir().expect("create archive directory");
         let root = archive_root(&directory);
+        // Joining ".." to a verbatim Windows path removes the traversal before
+        // admission. Keep the spelling intact until the archive checks it.
+        let mut traversal = root.join("child").into_os_string();
+        for part in ["..", "archive"] {
+            traversal.push(std::path::MAIN_SEPARATOR_STR);
+            traversal.push(part);
+        }
         assert!(matches!(
-            ReputationFinalizedArchive::try_open(
-                root.join("child").join("..").join("archive"),
-                bounds(),
-            ),
+            ReputationFinalizedArchive::try_open(PathBuf::from(traversal), bounds()),
             Err(ReputationFinalizedArchiveError::InvalidStorage { .. })
         ));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        #[cfg(windows)]
+        {
+            let direct = directory.path().join("direct");
+            fs::create_dir(&direct).unwrap();
+            let junction = std::process::Command::new("cmd.exe")
+                .current_dir(directory.path())
+                .args(["/D", "/C", "mklink", "/J", "alias"])
+                .arg(&direct)
+                .output()
+                .unwrap();
+            assert!(junction.status.success(), "{junction:?}");
+            let archive = root.join("alias").join("archive");
+            assert!(ReputationFinalizedArchive::try_open(&archive, bounds()).is_err());
+            assert_eq!(fs::read_dir(&direct).unwrap().count(), 0);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

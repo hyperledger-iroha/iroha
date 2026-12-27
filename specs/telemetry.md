@@ -145,20 +145,44 @@ seed
 - Developer telemetry output resolves its parent once, requires the directory to be owned by the process user and not group/other-writable, refuses symlink final components, requires an owner-held mode-0600 single-link regular file, and holds an exclusive file lock for the worker lifetime. This prevents two nodes from interleaving or crash-tail recovery from truncating an unrelated file.
 - The bounded logger channel reserves capacity before formatting, normalizing, or redacting an event. When the channel is full the event is intentionally dropped without paying those allocations; downstream broadcast lag remains explicit in exporter diagnostics.
 
-Build-time instrumentation
-- `iroha_telemetry/event-exporter` compiles the WebSocket event sink and its durable integrity journal. The daemon's `telemetry` feature enables it; metrics/privacy-only consumers do not compile the exporter stack. `iroha_telemetry/dev-telemetry` is independent and compiles only the developer file sink plus the shared integrity primitives, without WebSocket or TLS dependencies.
-- `iroha_core/expensive-telemetry` (enables `iroha_telemetry/metric-instrumentation`) compiles the `#[metrics]` attribute into Prometheus counters and timing histograms.
-- Without it, `#[metrics(+"...")]` still parses but timing histograms are a no-op; runtime `telemetry_profile` still controls exposure.
+## Build features and runtime profiles
 
-Profile capability matrix
+The [daemon binary](../crates/irohad/bins/Cargo.toml) requires `daemon`, which
+includes `telemetry` and `expensive-telemetry`. Use the runtime profile to turn
+collection off on a stock node. A Torii build without its `telemetry` feature
+does not mount the status or metrics routes. In both builds the public version
+route is [`GET /v1/api/version`](torii/api_contract.md), independent of the
+profile. There is no `/version` alias.
 
-| Profile    | `/status` | `/metrics` | Developer routes (`/v1/sumeragi/*`, SSE) | Intended use |
-|------------|-----------|------------|------------------------------------------|--------------|
-| `disabled` | no        | no         | no                                       | Telemetry fully off |
-| `operator` | yes       | no         | no                                       | Production nodes that only need JSON status |
-| `extended` | yes       | yes        | no                                       | Operators scraping Prometheus |
-| `developer`| yes       | no         | yes                                      | Local debugging and dashboards |
-| `full`     | yes       | yes        | yes                                      | Combine operator + developer tooling |
+The table describes eligibility on a normally started daemon. Listener,
+authentication and rate limits still apply. The emergency fast path selects
+`disabled`. Keep `/status` unavailable when collection is disabled because its
+reply depends on a live telemetry snapshot. Use `/health` for liveness.
+
+| `telemetry_profile` | Collect metrics | `/status` | `/metrics` and costly probes | WebSocket export if configured | Developer outputs if built and configured |
+| --- | --- | --- | --- | --- | --- |
+| `disabled` | no | no | no | no | no |
+| `operator` (default) | yes | yes | no | yes | no |
+| `extended` | yes | yes | yes | yes | no |
+| `developer` | yes | yes | no | yes | yes |
+| `full` | yes | yes | yes | yes | yes |
+
+- [Torii](../crates/iroha_torii/src/lib.rs) checks each route separately.
+  For example, operator-authenticated `/v1/sumeragi/status` requires metrics
+  collection. It does not require developer outputs.
+- The [daemon](../crates/irohad/src/main.rs) starts the outbound WebSocket
+  exporter only with a configured `[telemetry]` collector. Its `telemetry`
+  feature includes `iroha_telemetry/event-exporter`. A metrics scrape never
+  starts an exporter. The developer file sink requires `dev-telemetry` and
+  `dev_telemetry.out_file`. Telegram alerts require `telegram-alerts` and
+  the credential pair. Startup rejects a configured sink that the build or
+  configured profile cannot run.
+- [Core's `expensive-telemetry`](../crates/iroha_core/Cargo.toml) enables
+  `iroha_telemetry/metric-instrumentation`. This compiles [`#[metrics]`](../crates/iroha_telemetry_derive/src/lib.rs)
+  calls for attempt and success counters and, for `+` entries, timing
+  histograms. Without instrumentation the attribute still parses and emits
+  the original body without those calls. Compiling the calls does not grant
+  access to `/metrics` or enable a sink.
 
 ## Platform-Specific Telemetry Profiles
 
@@ -487,7 +511,6 @@ Torii integration
 
 Pipeline metrics
 - pipeline_stage_ms: Histogram of per-stage durations with label `stage` in {"access","overlays","dag","schedule","apply","layers_prep","layers_exec","layers_merge"}.
-- pipeline_dag_vertices, pipeline_dag_edges, pipeline_conflict_rate_bps: Latest validated block DAG shape and conflict rate in basis points.
 - pipeline_access_set_source_total{source=manifest_hints|entrypoint_hints|prepass_merge|conservative_fallback}: Cumulative access-set derivation counts by source.
 - pipeline_overlay_count, pipeline_overlay_instructions, pipeline_overlay_bytes: Overlay stats for latest block.
 - pipeline_peak_layer_width, pipeline_layer_avg_width, pipeline_layer_median_width: Layer width summary.
@@ -556,6 +579,21 @@ and the `sumeragi_tx_queue_saturated` flags (aggregate, `_by_count`, `_by_bytes`
 `_by_age`). Correlate them with instance progress and P2P transport pressure.
 Signed availability and quorum validity are protocol checks, not metric verdicts.
 
+Global work measures the global chain's load (`sumeragi_lanes.md` §0, §8). Every
+global validator executes every merged transaction, so lanes add no execution
+capacity and the lane count is not a capacity measure. The telemetry actor reads
+the series from committed blocks only, once per block:
+
+| Series | Meaning |
+| --- | --- |
+| `sumeragi_global_work_inputs_total{lane}` | Inputs executed by committed global blocks, by the lane that carried them (`0`: the blocks' own). |
+| `sumeragi_global_work_merged_frames_total{lane}` | Lane blocks merged, stale and no-effect frames included. |
+| `sumeragi_global_work_block_inputs` | Inputs executed by the latest committed global block. |
+| `sumeragi_global_work_input_slots` | Input slots of one global block at the committed height: the per-block execution ceiling. |
+
+`sumeragi_global_work_block_inputs / sumeragi_global_work_input_slots` near 1 means the
+global chain is saturated by inputs; more lanes do not relieve it.
+
 Example PromQL
 - P50/P90 stage latency (ms):
   - histogram_quantile(0.5, sum(rate(pipeline_stage_ms_bucket[5m])) by (le,stage))
@@ -570,6 +608,8 @@ Example PromQL
 - Commit latency P95 by instance:
   `histogram_quantile(0.95, sum by (le,lane) (rate(sumeragi_commit_latency_ms_bucket[5m])))`
 - Driver drops: `sum by (lane,queue) (rate(sumeragi_dropped_total[5m]))`
+- Global inputs per second by carrying lane:
+  `sum by (lane) (rate(sumeragi_global_work_inputs_total[5m]))`
 
 Alert expressions and their expected pending/firing behavior are maintained in
 `dashboards/alerts/sumeragi_rules.yml` and its promtool test, alongside the

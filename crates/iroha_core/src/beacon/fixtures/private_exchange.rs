@@ -1,7 +1,7 @@
 //! Allocating fixture reference for deterministic primitive tests; never compiled in production.
 
 use iroha_crypto::{
-    Algorithm, KeyPair, Signature,
+    KeyPair, Signature,
     hybrid::{HybridKemCiphertext, HybridPublicKey, HybridSecretKey},
     threshold_bls::{
         BeaconPurpose, DasRenPrivateShare, open_das_ren_private_share, seal_das_ren_private_share,
@@ -61,7 +61,7 @@ pub(super) fn sign_global_threshold_beacon_dkg_dealer_commitment_v1(
 /// Sign one fresh encryption key for an exact target seat and attempt.
 ///
 /// # Errors
-/// Rejects a non-BLS validator, invalid seat or signing failure.
+/// Rejects an unsupported validator, invalid seat or signing failure.
 pub(super) fn sign_global_threshold_beacon_dkg_recipient_key_v1(
     session: &GlobalThresholdBeaconDkgSessionV1,
     recipient_index: u16,
@@ -70,7 +70,7 @@ pub(super) fn sign_global_threshold_beacon_dkg_recipient_key_v1(
 ) -> Result<GlobalThresholdBeaconDkgRecipientKeyV1, GlobalThresholdBeaconError> {
     if recipient_index == 0
         || recipient_index > session.committee_size
-        || validator.public_key().algorithm() != Algorithm::BlsNormal
+        || crate::beacon::dkg_identity_algorithm(validator.public_key()).is_none()
     {
         return Err(GlobalThresholdBeaconError::InvalidDkgRecipientKey);
     }

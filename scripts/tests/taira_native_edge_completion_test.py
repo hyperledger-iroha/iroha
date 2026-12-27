@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,6 +29,77 @@ SPEC = importlib.util.spec_from_file_location("taira_native_edge_completion", MO
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+NATIVE_LINUX = MODULE.native_target() and os.geteuid() > 0 and os.getegid() > 0
+
+
+def _ovh_hosts(native):
+    endpoint = dict(host_identity_sha256="f" * 64, known_host_line_sha256="1" * 64,
+                    hostname="51.161.218.175", port=2222)
+    platform = dict(os="linux", arch="x86_64", kvm_api_version=0)
+    return dict(schema="iroha.taira.public-reset.host-pair.v1", provider="ovh",
+                native_edge=dict(native, endpoint=dict(endpoint, user="edge"), platform=platform.copy(),
+                                 capture_public_key="edge-public-key"),
+                validator_guest=dict(endpoint=dict(endpoint, user="root"), platform=platform.copy(),
+                                     owner_uid=0, owner_gid=0, capture_public_key="validator-public-key",
+                                     guard_sha256="7" * 64, custody_root="/var/lib/taira/.public-reset-control-v1"))
+
+
+def test_ovh_custody_requires_one_pinned_server_and_distinct_owners():
+    hosts = _ovh_hosts(dict(owner_uid=101, owner_gid=103, custody_root="/home/edge", guard_sha256="8" * 64))
+    assert MODULE.ovh_native_edge(hosts) == hosts["native_edge"]
+    for key, value in (("hostname", "other.invalid"), ("port", 23), ("known_host_line_sha256", "2" * 64),
+                       ("host_identity_sha256", "3" * 64), ("user", "root"), ("user", "ubuntu"),
+                       ("user", "a" * 33), ("user", "-owner")):
+        mismatch = copy.deepcopy(hosts)
+        mismatch["native_edge"]["endpoint"][key] = value
+        with pytest.raises(RuntimeError, match="ovh_host_binding|ovh_custodian_separation"):
+            MODULE.ovh_native_edge(mismatch)
+    for key, value in (("hostname", "other.invalid"), ("port", 22)):
+        mismatch = copy.deepcopy(hosts)
+        for role in ("native_edge", "validator_guest"):
+            mismatch[role]["endpoint"][key] = value
+        with pytest.raises(RuntimeError, match="ovh_host_binding"):
+            MODULE.ovh_native_edge(mismatch)
+    for key in ("owner_uid", "owner_gid", "custody_root", "guard_sha256", "capture_public_key"):
+        shared = copy.deepcopy(hosts)
+        shared["native_edge"][key] = shared["validator_guest"][key]
+        with pytest.raises(RuntimeError, match="ovh_custodian_separation"):
+            MODULE.ovh_native_edge(shared)
+    for role in ("native_edge", "validator_guest"):
+        bad_platform = copy.deepcopy(hosts)
+        bad_platform[role]["platform"]["arch"] = "aarch64"
+        with pytest.raises(RuntimeError, match="ovh_host_binding"):
+            MODULE.ovh_native_edge(bad_platform)
+    with pytest.raises(RuntimeError, match="ovh_host_binding"):
+        MODULE.ovh_native_edge(dict(hosts, provider="other"))
+
+
+def test_running_linux_executable_requires_opened_image_and_retained_inode(tmp_path, monkeypatch):
+    image = tmp_path.resolve() / "image"
+    other = image.with_name("other")
+    image.write_bytes(b"image")
+    other.write_bytes(b"image")
+    # Use real regular-file descriptors while projecting the kernel-owned
+    # procfs link. This test also runs on development hosts without procfs.
+    link = "/proc/42/exe"
+    machine = SimpleNamespace(machine="x86_64")
+    linux = SimpleNamespace(**vars(os))
+    linux.uname = lambda: machine
+    linux.open = lambda path, flags: os.open(image if path == link else path, flags)
+    linux.stat = lambda path, **kw: os.stat(image if path == link else path, **kw)
+    linux.readlink = lambda path: str(image) if path == link else os.readlink(path)
+    monkeypatch.setattr(MODULE, "os", linux)
+    monkeypatch.setattr(MODULE, "sys", SimpleNamespace(platform="linux"))
+    with image.open("rb") as running, other.open("rb") as wrong:
+        assert MODULE.kernel_executable_path(42, running.fileno()) == str(image)
+        with pytest.raises(RuntimeError, match="native_process_image_changed"):
+            MODULE.kernel_executable_path(42, wrong.fileno())
+        linux.readlink = lambda path: str(other)
+        with pytest.raises(RuntimeError, match="native_process_image_changed"):
+            MODULE.kernel_executable_path(42, running.fileno())
+        machine.machine = "aarch64"
+        with pytest.raises(RuntimeError, match="native_linux_process_required"):
+            MODULE.kernel_executable_path(42, running.fileno())
 
 
 def test_retained_private_file_accepts_inherited_group_and_pins_it(tmp_path, monkeypatch):
@@ -86,7 +158,7 @@ def _plan(request, root):
     # The prior native publisher, rather than this fixture renderer, determines
     # the renderer source identity retained by completion.
     reference["sha256"] = request["renderer_source_sha256"]
-    return dict(schema=OWNER.PLAN_SCHEMA, provider="macstadium-dublin", host_kind=request["host_kind"],
+    return dict(schema=OWNER.PLAN_SCHEMA, provider="ovh", host_kind=request["host_kind"],
         deployment_reference=reference, native=request["native"], master=request["master"],
         renderer_source=reference, candidate=dict(path=str(candidate), sha256=request["candidate_sha256"],
         owner_uid=os.geteuid()), destination=request["destination"], operation_id=request["operation_id"],
@@ -503,8 +575,8 @@ def native_admission(native_apply):
     admits only authority derivation so real parent executable/FD/lock/fence
     checks can be fault-tested independently of the Rust signature gate.
     """
-    if sys.platform != "darwin":
-        pytest.skip("the maintained completion corridor admits native Darwin only")
+    if not NATIVE_LINUX:
+        pytest.skip("native parent admission requires a non-root Linux x86_64 edge owner")
     request, root, _ = native_apply
     result = OWNER.remote_apply(request)
     assert result["exit_code"] == 0, result
@@ -540,11 +612,11 @@ int main(int argc, char **argv) {
 }
 ''')
     compiler = shutil.which("cc")
-    assert compiler is not None, "native Darwin admission fixture requires the installed C compiler"
+    assert compiler is not None, "native Linux admission fixture requires the installed C compiler"
     subprocess.run([compiler, str(parent_source), "-o", str(executable)],
                    capture_output=True, check=True, timeout=30)
     executable.chmod(0o700)
-    parent = dict(pid=0, uid=os.geteuid(), started="Sun Oct 4 01:02:03 2026",
+    parent = dict(pid=0, uid=os.geteuid(), start_ticks=0, boot_id="",
                   executable=retained(executable, executable=True))
     guard = dict(schema="iroha.taira.public-reset.host-guard.v1", host_slug="native-edge",
         service_root=str(root / "service"), state_root=str(custody), trusted_key_sha256="b" * 64,
@@ -554,12 +626,10 @@ int main(int argc, char **argv) {
     bindings = dict(operation_id="c" * 32, authorization_sha256="a" * 64, authorization_nonce="d" * 32,
         host_pair_sha256="e" * 64, host_identity_sha256="f" * 64, custody_root=str(custody))
     inventory = dict(deployment_id="fixture", authorization_nonce=bindings["authorization_nonce"],
-        revision=dict(commit="1" * 40), next_genesis_hash="hash:fixture", hosts=dict(provider="macstadium-dublin",
-        native_edge=dict(owner_uid=os.geteuid(), owner_gid=os.getegid(), custody_root=str(custody),
-            endpoint=dict(host_identity_sha256=bindings["host_identity_sha256"]),
+        revision=dict(commit="1" * 40), next_genesis_hash="hash:fixture", hosts=_ovh_hosts(
+        dict(owner_uid=os.geteuid(), owner_gid=os.getegid(), custody_root=str(custody),
             guard_sha256=guard_reference["reference"]["sha256"], dispatcher_path=str(executable),
-            dispatcher_sha256=guard["dispatcher_sha256"]),
-        validator_guest=dict(endpoint=dict(host_identity_sha256="2" * 64), custody_root="/private/guest")))
+            dispatcher_sha256=guard["dispatcher_sha256"])))
     inventory_reference = retained(operation / "inventory.json", inventory)
     bindings["inventory_sha256"] = inventory_reference["reference"]["sha256"]
     claims = dict(inventory_sha256=bindings["inventory_sha256"], authorization_nonce=bindings["authorization_nonce"],
@@ -624,9 +694,11 @@ print(json.dumps(result))
             admitted = copy.deepcopy(packet)
             if admitted["parent"]["pid"] == 0:
                 admitted["parent"]["pid"] = process.pid
-            started = subprocess.run(["/bin/ps", "-p", str(process.pid), "-o", "lstart="],
-                capture_output=True, check=True, timeout=10).stdout.decode()
-            admitted["parent"]["started"] = " ".join(started.split())
+            process_stat = Path(f"/proc/{process.pid}/stat").read_bytes()
+            if not admitted["parent"]["start_ticks"]:
+                admitted["parent"]["start_ticks"] = int(process_stat.rsplit(b") ", 1)[1].split()[19])
+            if not admitted["parent"]["boot_id"]:
+                admitted["parent"]["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             _write_public(packet_path, admitted)
             stdout, stderr = process.communicate(b"ready\n", timeout=30)
             assert process.returncode == 0, stderr.decode()
@@ -646,8 +718,9 @@ print(json.dumps(result))
                 phase=dict(kind=("candidate_frontier", "native_edge_ready", "deployment_proven")[index], value=None),
                 deployment_id=inventory["deployment_id"], inventory_sha256=bindings["inventory_sha256"],
                 authorization_sha256=bindings["authorization_sha256"], authorization_nonce=bindings["authorization_nonce"],
-                host_pair_sha256=bindings["host_pair_sha256"], guest_host_identity_sha256="2" * 64,
-                native_edge_host_identity_sha256=bindings["host_identity_sha256"], guest_custody_root="/private/guest",
+                host_pair_sha256=bindings["host_pair_sha256"], guest_host_identity_sha256=bindings["host_identity_sha256"],
+                native_edge_host_identity_sha256=bindings["host_identity_sha256"],
+                guest_custody_root=inventory["hosts"]["validator_guest"]["custody_root"],
                 native_edge_custody_root=str(custody), source_commit=inventory["revision"]["commit"],
                 next_genesis_hash=inventory["next_genesis_hash"], evidence_sha256="4" * 64,
                 predecessor_sha256=references[-1]["reference"]["sha256"] if references else None,
@@ -698,7 +771,7 @@ def test_unmodified_anchor_refuses_self_rooted_c_parent_before_any_selected_file
 
 @pytest.mark.parametrize("fault", ["unheld_lock", "wrong_parent", "changed_closure", "unknown_fence_field",
     "omitted_fence_value", "proof_exists", "third_checkpoint", "unit_enum_without_null", "foreign_lock", "unheld_host_lock", "foreign_host_lock",
-    "changed_host_lock", "host_lock_wrong_path"])
+    "changed_host_lock", "host_lock_wrong_path", "wrong_ticks", "wrong_boot", "foreign_image"])
 def test_actual_admission_refuses_owner_and_proof_faults_before_effects(native_admission, fault):
     fixture, packet = native_admission, native_admission["packet"]
     if fault == "unheld_lock":
@@ -715,6 +788,12 @@ def test_actual_admission_refuses_owner_and_proof_faults_before_effects(native_a
         packet["host_lock"]["file"]["path"] = str(fixture["root"] / "wrong-host-operation.lock")
     elif fault == "wrong_parent":
         packet["parent"]["pid"] += 1
+    elif fault == "wrong_ticks":
+        packet["parent"]["start_ticks"] = 2**64 - 1
+    elif fault == "wrong_boot":
+        packet["parent"]["boot_id"] = "00000000-0000-0000-0000-000000000000"
+    elif fault == "foreign_image":
+        packet["parent"]["executable"]["fd"] = packet["plan"]["fd"]
     elif fault == "changed_closure":
         packet["helper_source_closure_sha256"] = "0" * 64
     elif fault == "unknown_fence_field":
@@ -740,6 +819,7 @@ def test_actual_admission_refuses_owner_and_proof_faults_before_effects(native_a
         fixture["absent_refresh"]()
     result = fixture["run"]()
     expected = dict(unheld_lock="native_lock_not_held", wrong_parent="native_parent_changed",
+        wrong_ticks="native_parent_changed", wrong_boot="native_parent_changed", foreign_image="native_process_image_changed",
         changed_closure="helper_closure_changed", unknown_fence_field="proof_fence_fields",
         omitted_fence_value="proof_fence_fields", proof_exists="rollback_after_global_proof",
         third_checkpoint="rollback_after_global_proof", unit_enum_without_null="checkpoint_binding",

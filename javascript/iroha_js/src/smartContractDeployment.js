@@ -1,6 +1,11 @@
 import { Buffer } from "buffer";
 import { blake3 } from "@noble/hashes/blake3.js";
 
+import {
+  AccountIdLayoutError,
+  accountIdBindsSingleKey,
+  singleKeyAccountCurve,
+} from "./accountId.js";
 import { AccountAddress } from "./address.js";
 import {
   CONTRACT_ADDRESS_HRP,
@@ -13,9 +18,14 @@ import {
   buildRegisterSmartContractCodeInstruction,
   buildUploadSmartContractCodeChunkInstruction,
 } from "./instructionBuilders.js";
+import { CurveId } from "./curveRegistry.js";
 import { computeIvmArtifactHashes } from "./ivmArtifact.js";
 import { verifyCompiledContractArtifact } from "./kotodamaCompiler/normalize.js";
 import { networkIdBytes } from "./networkId.js";
+import {
+  EXPECTED_DATA_MODEL_VERSION,
+  validateSignedTransactionSchemaHash,
+} from "./toriiCompatibility.js";
 
 const TEXT_DEPLOYMENT_OPTIONS = "deployment options.";
 const TEXT_CHAIN_DISCRIMINANT = "chainDiscriminant";
@@ -34,9 +44,6 @@ const CONTRACT_ADDRESS_DOMAIN = Buffer.from(
 const CONTRACT_ADDRESS_HASH_BYTES = 20;
 const HASH_LITERAL_PATTERN = /^hash:([0-9A-F]{64})#[0-9A-F]{4}$/u;
 const CURRENT_IVM_ABI_VERSION = 1;
-const CURRENT_DATA_MODEL_VERSION = 4;
-const CURRENT_SIGNED_TRANSACTION_SCHEMA_HASH_HEX =
-  "7ab5ff9c572efb316deac478f19209c5";
 const BROWSER_DEPLOYMENT_OPTION_KEYS = Object.freeze([
   "artifactBytes",
   "manifest",
@@ -45,6 +52,7 @@ const BROWSER_DEPLOYMENT_OPTION_KEYS = Object.freeze([
   "networkId",
   TEXT_CHAIN_DISCRIMINANT,
   "authority",
+  "signerPublicKey",
   "contractAlias",
   "leaseExpiryMs",
   "ttlMs",
@@ -138,25 +146,17 @@ function validateNodeCapabilities(value) {
       `node capabilities abi_version must be ${CURRENT_IVM_ABI_VERSION}`,
     );
   }
-  if (capabilities.data_model_version !== CURRENT_DATA_MODEL_VERSION) {
+  if (capabilities.data_model_version !== EXPECTED_DATA_MODEL_VERSION) {
     throw new Error(
-      `node capabilities data_model_version must be ${CURRENT_DATA_MODEL_VERSION}`,
-    );
-  }
-  const signedSchema = capabilities.signed_transaction_schema_hash_hex;
-  if (
-    typeof signedSchema !== "string" ||
-    !/^[0-9a-f]{32}$/u.test(signedSchema) ||
-    signedSchema !== CURRENT_SIGNED_TRANSACTION_SCHEMA_HASH_HEX
-  ) {
-    throw new Error(
-      "node capabilities signed_transaction_schema_hash_hex does not match this client",
+      `node capabilities data_model_version must be ${EXPECTED_DATA_MODEL_VERSION}`,
     );
   }
   return Object.freeze({
     abiVersion: capabilities.abi_version,
     dataModelVersion: capabilities.data_model_version,
-    signedTransactionSchemaHashHex: signedSchema,
+    signedTransactionSchemaHashHex: validateSignedTransactionSchemaHash(
+      capabilities.signed_transaction_schema_hash_hex,
+    ),
   });
 }
 
@@ -224,6 +224,14 @@ function u64Be(value) {
   return output;
 }
 
+/**
+ * The deployment authority's exact canonical I105 literal and account bytes.
+ *
+ * Browser deployment signs with one Ed25519 key, so the authority must be a
+ * single-key Ed25519 account. Only the account's class and curve are read
+ * here: the signing key is the caller's `signerPublicKey`, bound to the
+ * authority by {@link bindDeploymentSignerKey}, never a key read out of the ID.
+ */
 function authorityDetails(authority, expectedDiscriminant) {
   const literal = requireExactString(authority, "authority");
   let parsed;
@@ -238,22 +246,49 @@ function authorityDetails(authority, expectedDiscriminant) {
   if (parsed.address.toI105(Number(expectedDiscriminant)) !== literal) {
     throw new TypeError("authority must use its exact canonical I105 literal");
   }
-  const controller = parsed.address.controllerInfo();
-  if (
-    !controller ||
-    controller.tag !== 0 ||
-    controller.curve !== 1 ||
-    controller.publicKey?.length !== 32
-  ) {
+  const canonicalBytes = Buffer.from(parsed.address.canonicalBytes());
+  // Class and curve come from the account-ID owner (spec section 6.7).
+  let curve = null;
+  try {
+    curve = singleKeyAccountCurve(canonicalBytes);
+  } catch (error) {
+    if (!(error instanceof AccountIdLayoutError)) throw error;
+  }
+  if (curve !== CurveId.ED25519) {
     throw new TypeError(
       "browser deployment requires a single-key Ed25519 I105 authority",
     );
   }
-  return Object.freeze({
-    literal,
-    canonicalBytes: Buffer.from(parsed.address.canonicalBytes()),
-    signingPublicKey: Buffer.from(controller.publicKey),
-  });
+  return Object.freeze({ literal, canonicalBytes });
+}
+
+/**
+ * Bind the caller's Ed25519 deployment key to the authority
+ * (`specs/account_id_commitment.md` section 6.2): the account of the key must
+ * be the authority, byte for byte (`AccountId::new(key) == authority`). This
+ * runs before any callback. Every deployment transaction, the manifest
+ * signature and the manifest provenance signer then use exactly this key.
+ */
+function bindDeploymentSignerKey(authority, signerPublicKey) {
+  if (signerPublicKey === undefined) {
+    throw new TypeError(TEXT_DEPLOYMENT_OPTIONS + "signerPublicKey is required");
+  }
+  const key = copyBytes(
+    signerPublicKey,
+    TEXT_DEPLOYMENT_OPTIONS + "signerPublicKey",
+  );
+  if (key.length !== 32) {
+    throw new TypeError(
+      TEXT_DEPLOYMENT_OPTIONS +
+        "signerPublicKey must be a 32-byte Ed25519 public key",
+    );
+  }
+  if (!accountIdBindsSingleKey(authority.canonicalBytes, CurveId.ED25519, key)) {
+    throw new TypeError(
+      TEXT_DEPLOYMENT_OPTIONS + "signerPublicKey does not match the authority",
+    );
+  }
+  return Object.freeze({ ...authority, signingPublicKey: key });
 }
 
 /** Derive the exact current V1 Bech32m contract address locally. */
@@ -437,7 +472,10 @@ export async function deploySmartContractBrowser(options) {
     U16_MAX,
     TEXT_CHAIN_DISCRIMINANT,
   );
-  const authority = authorityDetails(source.authority, chainDiscriminant);
+  const authority = bindDeploymentSignerKey(
+    authorityDetails(source.authority, chainDiscriminant),
+    source.signerPublicKey,
+  );
   const contractAlias = normalizeContractAlias(source.contractAlias);
   const nodeCapabilities = validateNodeCapabilities(
     await source.readNodeCapabilities(

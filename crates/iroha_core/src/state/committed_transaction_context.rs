@@ -4,7 +4,6 @@ use iroha_crypto::Hash;
 use iroha_data_model::transaction::TransactionEntrypoint;
 
 use super::StateTransaction;
-use crate::tx::AcceptedTransaction;
 
 /// Bind immutable replay identities without upgrading a sealed reveal to `External` provenance.
 pub fn seed_committed_transaction_context(
@@ -22,8 +21,7 @@ pub fn seed_committed_transaction_context(
         }
     };
     state_transaction.tx_call_hash = Some(Hash::from(entrypoint.execution_call_hash()));
-    state_transaction.current_tx_hash =
-        Some(AcceptedTransaction::prepare_signed_metadata(transaction).signed_hash);
+    state_transaction.current_tx_hash = Some(transaction.hash());
     let governance_ballot_binding =
         crate::state::standalone_governance_ballot_instruction_v1(transaction.instructions())
             .expect("committed governance ballot carrier must be exact");

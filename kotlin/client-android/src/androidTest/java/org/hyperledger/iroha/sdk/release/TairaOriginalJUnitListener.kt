@@ -31,16 +31,15 @@ class TairaOriginalJUnitListener : RunListener() {
         startedAt = TairaQualificationEvidence.timestamp()
         evidence = TairaQualificationEvidence.start(TairaQualificationArguments.read())
         // Direct process facts distinguish actual ARMv7 execution from an install request.
-        // Keep the exact retained run.json schema and original-file inventory unchanged.
         val processObservation = JsonEncoder.encode(mapOf(
-            "schema" to "bpng.taira-android-sdk-process-observation.v1",
+            "schema" to "iroha.taira-android-sdk-process-observation.v1",
             "runId" to evidence.arguments.runId,
             "sdkInt" to Build.VERSION.SDK_INT,
             "supportedAbis" to Build.SUPPORTED_ABIS.toList(),
             "is64Bit" to Process.is64Bit(),
         ))
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
-            putString("bpngSdkProcessObservationV1", processObservation)
+            putString("irohaSdkProcessObservationV1", processObservation)
         })
     }
 
@@ -119,7 +118,7 @@ class TairaOriginalJUnitListener : RunListener() {
         evidence.retainCasesManifest()
         evidence.write("junit.xml", xml.toByteArray(StandardCharsets.UTF_8))
         evidence.writeJson("run.json", mapOf(
-            "schema" to "bpng.taira-android-sdk-original-run.v1",
+            "schema" to "iroha.taira-android-sdk-original-run.v1",
             "runId" to evidence.arguments.runId,
             "kind" to evidence.arguments.kind,
             "expectedBridgeAbiVersion" to evidence.arguments.expectedBridgeAbiVersion,

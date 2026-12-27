@@ -76,7 +76,7 @@ fn dump_baseline_streaming_snapshot() {
     };
     let ticket = StreamingTicket {
         ticket_id: demo_hash(0x44),
-        owner: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
+        owner: "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".into(),
         dsid: 7,
         lane_id: 5,
         settlement_bucket: 2_048,

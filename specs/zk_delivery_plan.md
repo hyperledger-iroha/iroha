@@ -148,10 +148,12 @@ proof bytes for compatibility. Move still-used utility importers before deleting
 drivers. Each caller adopts the canonical owner with its capability; aggregate
 deletion never becomes a prerequisite for a consumer.
 
-M.1–M.3 cover the whole IVM invocation: all 90 currently inventoried opcodes and
-every final ABI syscall, typed state/memory/calls/gas/faults, cryptographic precompiles,
-parallel/vector behavior, continuations/recursion and private-trace masking. Include
-every trap and numeric fault. Bind actual initialized inputs, current code/manifest,
+M.1–M.3 cover all 58 opcodes admitted by `wide::is_valid_opcode` and every final
+ABI syscall. Prove the whole invocation, including typed state, memory, calls, gas,
+every trap and numeric fault, cryptographic precompiles, continuations, recursion
+and private-trace masking. Compare scalar execution with accelerated hosts,
+including vectorized and parallel implementations, under the seeded minima in M.3.
+Bind actual initialized inputs, current code/manifest,
 entrypoint, finalized context, complete reads, returns/effects/events/gas.
 `VRF_EPOCH_SEED` needs authenticated point/range/absence reads, fallback and conflict
 checks; a header field is insufficient. Later triggers require proof of their actual
@@ -299,6 +301,38 @@ signed RS16 layout, transport/frame/sync/storage/proposer limits. Retain the
 maximum envelope, including signatures/context/framing. No payload can evade admission
 through a hash-only proof reference. Redesign an oversized envelope or explicitly
 document a parameter change rather than silently relaxing a limit.
+
+For a direct transaction-authority submission, each effective policy must reserve
+`max_action_bytes + 10,205 + 11,884 × max_signatures` transaction bytes. The
+X.509 request and raw proof count toward the action. Its signed attachment and
+executable add 317 bytes to the fixed context. Private settlement uses its own
+projected continuation frame and the same signer allowance. Admission counts raw
+attachment bytes separately, so each effective policy must also keep its largest
+permitted proof attachment (`max_proof_bytes_per_action` by default) within
+`max_decompressed_bytes`. An explicit
+account binding that repeats the transaction authority consumes additional
+frame space outside this minimum reservation.
+
+The X.509 ownership projection hashes the fixed-width wallet account commitment.
+The transaction witness carries the multisig policy. The signed transport tests
+cover the largest supported signer encoding with proof-sized bytes.
+For an offline native proof with the maximum certificate, CRL and disclosure
+shape and sixteen ML-DSA-87 signers, run
+`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers -- --ignored --nocapture`.
+It derives the ordered intent before proving and verifies the decoded attachment
+against that intent. Consensus activation, resource qualification and network
+finality have separate gates. The four-validator policy test funds the local
+HTTP read of full transaction details with the same finite 24 MiB query phase
+as the X.509 network test. This leaves the signed byte limits unchanged.
+
+At the default action cap and 16 signers the transaction cap must be at least
+9,900,189 bytes. Check current,
+pending and snapshot undo policies at their original heights. A previously
+rejected proposal can also change its committed error message. Before adopting
+the change on a running root, follow the [governed upgrade rules](live_runtime_upgrades.md)
+and [check replay](../crates/irohad/README.md) from a certified point covering
+the affected history, including rejected results. A snapshot after those blocks
+cannot establish that replay matches.
 
 All proof bytes travel in the canonical signed transaction and `SignedBlockWire`
 availability path. X.4 exercises maximum proofs via direct/prepared and Kotodama
@@ -584,10 +618,11 @@ Deliverable: Implement and cost the genuine exact modular RNS-BGV starting candi
 
 Acceptance: Compare F257 sparse-slot representation with a measured alternative/batching modulus, including equality exponentiation, broadcasts/key switching, scalar-subalgebra input proof, masking and unused-output zeroing. Use independent arithmetic/decryption vectors. No depth-16/+10 heuristic, exact-lift BFV, plaintext fallback or unmeasured flooding constants establish security. Verify secret erasure on success, error and unwind. Derive and measure physical noise/work bounds for the proved normalizing lowering under one fixed public schedule per class profile padded to the class maximum; logical rank bounds ciphertext multiplication depth, not physical noise, and instruction-by-instruction evaluation of the existing candidates does not hold the maximum shape.
 
-The C.3 production parameter screen requires 128 classical bits under both
-BDGL16 and ADPS16 across the ciphertext and switching-key exposures. Review
-the exact parameters against MATZOV as well. The q4 affine proposal, coverage
-limits and construction assumptions are recorded in the
+The C.3 production parameter screen requires 128 bits under BDGL16 classical,
+ADPS16 classical and ADPS16 quantum across all ciphertext and switching-key
+exposures. Missing costs prevent selection. Review the exact parameters
+against MATZOV as well. The larger rings, coverage limits and construction
+assumptions are recorded in the
 [parameter decision](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
 
 ### C.4 Threshold key and share protocol
@@ -916,21 +951,21 @@ Acceptance: Four-peer effects, restart/current-genesis replay, inclusion/absence
 
 ### M.1 Complete IVM semantic and proof coverage inventory
 
-Deliverable: Inventory all 90 currently listed opcodes, every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations.
+Deliverable: Inventory all 58 opcodes admitted by the single IVM instruction predicate (wide::is_valid_opcode), every current and added abi_syscall_list entry, ABI_V1_SYSCALL_METADATA/syscall_name, VmTrapKind and NumericFault against whole-invocation relation obligations.
 
-Acceptance: Default syscall exclusions are empty. Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, vector/parallel/precompile/continuation/recursion and private masking. Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open.
+Acceptance: Default syscall exclusions are empty. Include typed values, initialization, ordering/pointers, calls/copyback, fault/gas/padding, precompile/continuation/recursion and private masking. Distinguish prepare rejection, interpreter/syscall traps and host invariants; unknown/unmapped semantics keep completion open.
 
 ### M.2 Complete native IVM proved-invocation ISI
 
 Deliverable: Prove complete invocation semantics from signed intent, active code/manifest/entrypoint, initialized arguments, finalized context, all read dependencies and exact returns/effects/events/gas; replace the separate IvmProved executable with one canonical native ISI.
 
-Acceptance: Recheck reads against current State before effects. VRF_EPOCH_SEED proves authenticated point/range/absence reads, fallback and conflicts. Cover terminal/faulting outcomes, remove SM feature/local-config semantic switches, and require fresh actual-invocation proofs for later triggers. No re-execution, attestation, different zkVM or stored old-anchor proof substitutes.
+Acceptance: Recheck reads against current State before effects. VRF_EPOCH_SEED proves authenticated point/range/absence reads, fallback and conflicts. Cover terminal/faulting outcomes, remove SM feature/local-config semantic switches, and require fresh actual-invocation proofs for later triggers. No re-execution, attestation, different zkVM or stored old-anchor proof substitutes. Test each execution and authorization requirement on the canonical instruction. Record metered work even on refusal and enforce the signed gas limit. Preserve exact top-level authorization for queued effects. Require per-path authorization from descendants of the root invocation for durable writes. Reject writes to activation receipts or native reserve State and check live permissions and bindings before the first effect. Enforce effect-group limits before effects and retain the work already metered. Persist the envelope of an AXT-only result and charge validation fees for completed AXT effects when applicable. Require a signed monetary plan for staking. Refuse SCCP outbound records and X.509-attached effects.
 
 ### M.3 Full IVM differential and real-proof corpus
 
 Deliverable: Preserve r6's seeded minimums and measure scalar/memory/calls/crypto/storage/AXT representation before optimizing it.
 
-Acceptance: One million programs EACH for scalar/control, memory, calls, faults and whole invocation; at least 1,000 actual proofs per class;10,000 host comparisons per syscall plus an actual proof of each;100,000 random/edge precompile inputs and one million vector/parallel programs. Zero divergences, field/constraint mutations, hardware parity and operation-v1 four-peer invocation/restart; do not delete semantics to fit budgets.
+Acceptance: One million programs EACH for scalar/control, memory, calls, faults and whole invocation; at least 1,000 actual proofs per class;10,000 host comparisons per syscall plus an actual proof of each;100,000 random/edge precompile inputs and one million program comparisons across scalar and accelerated hosts. Zero divergences, field/constraint mutations, hardware parity and operation-v1 four-peer invocation/restart; do not delete semantics to fit budgets.
 
 ### R.0 RAM-LFE roles leakage classes and policy
 
@@ -1093,6 +1128,20 @@ Acceptance: Test all private action/asset boundaries, nullifier/range/ownership 
 Deliverable: Complete the full settlement flow with in-relation authorization, balanced effects, source/custody binding, unlinkability, chosen encryption and native/SDK final-result recovery. Ship operation-v1 with genuine maximum proofs, direct witness/constraint mutations, all supported SDKs, four-peer effects and current-genesis restart/replay.
 
 Acceptance: Distinguish the settlement hybrid audit wrap from note encryption. Test participant/amount/source substitutions, atomic failure, durability/replay and native four-peer recovery; measure actual proof-through-settlement latency and retain current targets without treating local elapsed time as consensus validity.
+
+The APZ1 profile binds four randomized quotient blocks with stride 18,294 and
+138 quartic-field mask coefficients per internal boundary. Its native proof
+wire remains 2,527,280 bytes. The candidate single-proof classical
+programmable-oracle bound and the remaining review and qualification work are
+recorded in [the private-note proof profile](private_settlement.md#private-note-proof-profile).
+Joint real/simulated transcript indistinguishability, including adaptive oracle
+queries, unopened Merkle frontiers and the reconstructed FRI terminal, has not
+been established. Fixed-opening agreement and verifier acceptance do not
+establish end-to-end zero knowledge.
+
+IPS1 and PQS1 use the same quotient geometry under their own mask domains.
+Their proof framing is unchanged. The shared driver refuses unmasked note profiles. Independent review and network
+qualification of the rotated profiles remain open.
 
 ### F.5 Canonical crypto primitives and dependency replacement
 

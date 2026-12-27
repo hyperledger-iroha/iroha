@@ -1596,7 +1596,7 @@ impl SoracloudFheGovernedMaterialV1 {
                             .to_string(),
                     }
                 })?;
-                iroha_crypto::fhe_bfv::validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_and_digest_v1(
+                iroha_crypto::fhe_bfv::validate_bfv_full_bootstrap_release_audit_integrity_v1(
                     &params,
                     material,
                     artifacts,

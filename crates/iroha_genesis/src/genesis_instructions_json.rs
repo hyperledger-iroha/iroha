@@ -1,8 +1,12 @@
 //! Canonical structured JSON projection for genesis instruction lists.
+//!
+//! Use decimal strings for fractional quantities. JSON integers are exact up
+//! to the parser's integer limits, but floating-point numbers lose precision
+//! before an instruction can validate the authored amount.
 
 use super::*;
 use iroha_data_model::{
-    account::{NewAccount, OpaqueAccountId},
+    account::{AccountController, NewAccount, OpaqueAccountId},
     asset::definition::NewAssetDefinition,
     domain::NewDomain,
     isi::{
@@ -192,8 +196,15 @@ fn try_decode_register(inner: Value) -> Result<Option<InstructionBox>, json::Err
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => norito::json::value::from_value(value)?,
             };
+            // The revealed controller a multisig registration carries
+            // (`specs/account_id_commitment.md` section 7.3); the handler checks it.
+            let controller: Option<AccountController> = match fields.remove("controller") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(norito::json::value::from_value(value)?),
+            };
             ensure_no_extra_fields(&fields)?;
             let new_account = NewAccount::new(id)
+                .with_controller(controller)
                 .with_metadata(metadata)
                 .with_label(label)
                 .with_uaid(uaid)
@@ -802,10 +813,10 @@ fn parse_account_alias(
         }
     };
     let dataspace = match fields.remove("dataspace") {
-        Some(value) => iroha_model_base::topology::DataSpaceId::new(u64::from(parse_u32(
+        Some(value) => iroha_model_base::topology::DataSpaceId::new(parse_u64(
             value,
             "account alias dataspace",
-        )?)),
+        )?),
         None => return Err(json::Error::Message(format!("missing {label}.dataspace"))),
     };
     ensure_no_extra_fields(&fields)?;
@@ -820,18 +831,14 @@ fn parse_numeric(value: Value) -> Result<Numeric, json::Error> {
         Value::String(s) => s
             .parse::<Numeric>()
             .map_err(|err| json::Error::Message(err.to_string())),
-        Value::Number(number) => {
-            let repr = match number {
-                Number::I64(v) => v.to_string(),
-                Number::U64(v) => v.to_string(),
-                Number::U128(v) => v.to_string(),
-                Number::F64(v) => v.to_string(),
-            };
-            repr.parse::<Numeric>()
-                .map_err(|err| json::Error::Message(err.to_string()))
-        }
+        Value::Number(Number::I64(v)) => Ok(Numeric::from(v)),
+        Value::Number(Number::U64(v)) => Ok(Numeric::from(v)),
+        Value::Number(Number::U128(v)) => Ok(Numeric::new(v, 0)),
+        Value::Number(Number::F64(_)) => Err(json::Error::Message(
+            "floating-point genesis quantities are inexact; use a decimal string".to_owned(),
+        )),
         other => Err(json::Error::Message(format!(
-            "expected numeric value as string or number, found {other:?}"
+            "expected a decimal string or integer, found {other:?}"
         ))),
     }
 }

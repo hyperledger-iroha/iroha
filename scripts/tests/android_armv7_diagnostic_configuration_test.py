@@ -71,7 +71,7 @@ class AndroidArmv7DiagnosticConfigurationTests(unittest.TestCase):
             "CARGO_HOME": str(self.cache), "CARGO_INCREMENTAL": "0",
             "CARGO_NET_OFFLINE": "true", "CARGO_TARGET_DIR": str(self.target),
             "HOME": str(self.account), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
-            runner.WALLET_RUNTIME_AUTHORITY_INPUT: "bpng-taira-v7",
+            runner.WALLET_RUNTIME_AUTHORITY_INPUT: "boi-taira-v1",
             runner.WALLET_RUNTIME_TRUST_INPUT: "3" * 64,
             "NORITO_SKIP_BINDINGS_SYNC": "1", "PATH": "/usr/bin:/bin",
             "RUSTC": str(self.tools / "rustc"), "RUSTDOC": str(self.tools / "rustdoc"),

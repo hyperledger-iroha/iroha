@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.offline.wallet
 
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 import java.util.concurrent.atomic.AtomicLong
 
 /** Opaque single-use native exchange. No caller clock or decoder is available. */
@@ -36,7 +37,7 @@ internal class KagemushaWalletSetupInputV1(
     init {
         val limits = when (selector) {
             0, 4, 6, 15, 18, 19, 20, 24, 27, 38, 43, 47, 48, 49, 50, 51, 52, 57, 58 -> intArrayOf(0, 0, 0)
-            53 -> intArrayOf(256 * 1024, 0, 0)
+            53 -> intArrayOf(ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES, 0, 0)
             39 -> intArrayOf(10_034, 10_034, 0)
             40 -> intArrayOf(10_034, 10_034, 0)
             44 -> intArrayOf(10_034, 0, 0)
@@ -44,11 +45,12 @@ internal class KagemushaWalletSetupInputV1(
             23 -> intArrayOf(36 * 1024 * 1024, 0, 0)
             25 -> intArrayOf(32 * 1024 * 1024, 1024, 16 * 1024 * 1024)
             26 -> intArrayOf(21_092, 16_384, 0)
+            60 -> intArrayOf(10_034, 10_034, 16_384)
             45 -> intArrayOf(16_384, 0, 0)
             29, 37, 46 -> intArrayOf(65_536, 0, 0)
             33 -> intArrayOf(16_384, 65_536, 0)
-            34 -> intArrayOf(16_384, 65_536, 1_327_104)
-            36 -> intArrayOf(65_536, 1_327_104, 0)
+            34 -> intArrayOf(16_384, 65_536, ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES)
+            36 -> intArrayOf(65_536, ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES, 0)
             2 -> intArrayOf(0, 1_024, 512)
             in 8..10, in 12..14, in 16..17, 42, 55, 56 -> intArrayOf(10_034, 0, 0)
             5 -> intArrayOf(512, 512, 0)
@@ -74,6 +76,7 @@ internal class KagemushaWalletSetupInputV1(
         require(selector !in listOf(42, 44, 56) || a.isNotEmpty()) { "bound Credited original" }
         require((selector !in 8..14 && selector !in 16..17 && selector !in 21..23) || a.isNotEmpty()) { "Credited original" }
         require(selector !in listOf(5, 25, 26, 33, 34, 36) || (a.isNotEmpty() && b.isNotEmpty())) { "paired setup originals" }
+        require(selector != 60 || (a.isNotEmpty() && b.isNotEmpty() && c.isNotEmpty())) { "held fee originals" }
         require(selector != 25 || c.isNotEmpty()) { "selected State schema original" }
         require(selector != 34 || c.isNotEmpty()) { "ledger finality original" }
     }

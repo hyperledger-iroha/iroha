@@ -36,9 +36,12 @@ import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.numeric.NumericV1;
-import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.junit.Test;
 
 public final class NexusAppClientTest {
@@ -56,9 +59,9 @@ public final class NexusAppClientTest {
       NetworkId.parse(
           "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
   private static final String ACCOUNT_ID =
-      "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+      "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
   private static final String DESTINATION_ACCOUNT_ID =
-      "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+      "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
 
   @Test
   public void transferInputRequiresCanonicalQuantityStrings() {
@@ -117,7 +120,9 @@ public final class NexusAppClientTest {
     assertEquals("Applied", finalStatus.get("kind"));
     assertEquals(receipt.transactionHashHex(), torii.submittedHash);
     assertEquals(receipt.transactionHashHex(), SignedTransactionHasher.hashHex(receipt.signedTransaction()));
-    assertArrayEquals(PUBLIC_KEY, receipt.signedTransaction().publicKey());
+    assertArrayEquals(
+        PUBLIC_KEY,
+        ((AuthorityWitness.Single) receipt.signedTransaction().authorityWitness()).key());
     assertArrayEquals(connect.signature, receipt.signedTransaction().signature());
     assertNotNull(connect.lastSignable);
     assertTrue(connect.lastSignable.payloadBytes().length > 0);
@@ -155,7 +160,11 @@ public final class NexusAppClientTest {
 
   @Test
   public void buildTransferDraftMatchesSharedFixturePayload() throws Exception {
-    final Map<String, Object> fixture = loadNexusFixture();
+    checkSharedTransfer(loadNexusFixture(), "ed25519");
+    checkSharedTransfer(loadFixture("fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json"), "ml-dsa");
+  }
+
+  private static void checkSharedTransfer(final Map<String, Object> fixture, final String algorithm) throws Exception {
     final Map<String, Object> transfer = asMap(fixture.get("transfer_input"));
     final Map<String, Object> expected = asMap(fixture.get("expected"));
     final Map<String, Object> connect = asMap(fixture.get("connect"));
@@ -178,7 +187,7 @@ public final class NexusAppClientTest {
         }) {
       assertEquals(
           account,
-          AccountAddress.parseEncodedIgnoringCurveSupport(account, chainDiscriminant)
+          AccountAddress.parseEncoded(account, chainDiscriminant)
               .toI105(chainDiscriminant));
     }
     @SuppressWarnings("unchecked")
@@ -207,9 +216,9 @@ public final class NexusAppClientTest {
                 authority,
                 signingPublicKey,
                 Collections.emptyMap()),
-            null,
+            new SignatureConnect(hexToBytes(string(expected, "wallet_signature_hex")), algorithm),
             new NoritoJavaCodecAdapter(chainDiscriminant),
-            null);
+            new FakeToriiClient());
 
     final NexusTransferDraft draft = client.buildTransferDraft(fixtureInput);
     final byte[] fixtureSignature = hexToBytes(string(expected, "wallet_signature_hex"));
@@ -217,18 +226,34 @@ public final class NexusAppClientTest {
         SignedTransaction.builder()
             .setEncodedPayload(draft.signable().payloadBytes())
             .setSignature(fixtureSignature)
-            .setPublicKey(signingPublicKey)
+            .setAuthorityWitness(
+                AuthorityWitness.single(
+                    SigningAlgorithm.fromAlgorithmName(algorithm), signingPublicKey))
             .setSchemaName(new NoritoJavaCodecAdapter(chainDiscriminant).schemaName())
             .build();
 
     assertEquals(string(expected, "payload_hash_hex"), draft.signable().payloadHashHex());
     assertArrayEquals(hexToBytes(string(expected, "payload_bytes_hex")), draft.signable().payloadBytes());
-    assertTrue(
-        verifyPayloadSignature(
-            signingPublicKey, draft.signable().payloadBytes(), fixtureSignature));
-    assertEquals(
-        string(expected, "signed_transaction_hash_hex"), SignedTransactionHasher.hashHex(signed));
-    assertEquals(Arrays.asList("Submitted", "Applied"), expected.get("status_sequence"));
+    assertEquals(algorithm, draft.signable().signatureAlgorithm());
+    final NexusWalletSignature response = client.requestSignature(new NexusConnectSession("s1", "sora://wallet/connect"), draft.signable());
+    final NexusTransferReceipt receipt = client.finalizeAndSubmit(draft.signable(), response, new NexusFinalizeOptions(false, null));
+    assertEquals(string(expected, "signed_transaction_hash_hex"), SignedTransactionHasher.hashHex(signed));
+    assertEquals(receipt.transactionHashHex(), SignedTransactionHasher.hashHex(signed));
+    if ("ml-dsa".equals(algorithm)) {
+      final Map<String, Object> other = asMap(loadNexusFixture().get("expected"));
+      final NexusSignableTransaction substituted = new NexusSignableTransaction(
+          hexToBytes(string(other, "payload_bytes_hex")), string(other, "payload_hash_hex"),
+          authority, signingPublicKey, algorithm);
+      assertEquals("approval_account_mismatch", expectNexusError(() ->
+          client.requestSignature(new NexusConnectSession("s1", "sora://wallet/connect"), substituted)).code());
+      assertArrayEquals(hexToBytes(string(expected, "signed_transaction_versioned_hex")),
+          SignedTransactionEncoder.encodeVersioned(receipt.signedTransaction()));
+      assertEquals("unsupported_signature_algorithm", expectNexusError(() -> client.finalizeAndSubmit(
+          draft.signable(), new NexusWalletSignature(fixtureSignature, "ed25519"), new NexusFinalizeOptions(false, null))).code());
+    } else {
+      assertTrue(verifyPayloadSignature(signingPublicKey, draft.signable().payloadBytes(), fixtureSignature));
+      assertEquals(Arrays.asList("Submitted", "Applied"), expected.get("status_sequence"));
+    }
   }
 
   @Test
@@ -244,7 +269,7 @@ public final class NexusAppClientTest {
     final byte[] signingPublicKey =
         hexToBytes(string(approval, "signing_public_key_hex"));
     final String wrongChainDestination =
-        AccountAddress.parseEncodedIgnoringCurveSupport(destination, fixtureChain)
+        AccountAddress.parseEncoded(destination, fixtureChain)
             .toI105(fixtureChain + 1);
     final NexusAppClient client =
         new NexusAppClient(
@@ -284,7 +309,7 @@ public final class NexusAppClientTest {
     assertEquals("invalid_account_id", scopeError.code());
 
     final String wrongChainAuthority =
-        AccountAddress.parseEncodedIgnoringCurveSupport(authority, fixtureChain)
+        AccountAddress.parseEncoded(authority, fixtureChain)
             .toI105(fixtureChain + 1);
     final NexusAppClient approvalClient =
         new NexusAppClient(
@@ -306,7 +331,7 @@ public final class NexusAppClientTest {
   }
 
   @Test
-  public void finalizeAndSubmitAcceptsExactZeroSignatureAlgorithmAlias() {
+  public void finalizeAndSubmitAcceptsExplicitEd25519SignatureAlgorithm() {
     final FakeToriiClient torii = new FakeToriiClient();
     final NexusAppClient client =
         new NexusAppClient(
@@ -322,19 +347,21 @@ public final class NexusAppClientTest {
             draft.signable().payloadHashHex(),
             draft.signable().authority(),
             draft.signable().signingPublicKey(),
-            "0");
+            "ed25519");
     final byte[] walletSignature = signPayload(signable.payloadBytes());
 
     final NexusTransferReceipt receipt =
         client.finalizeAndSubmit(
             signable,
-            new NexusWalletSignature(walletSignature, "0"),
+            new NexusWalletSignature(walletSignature, "ed25519"),
             new NexusFinalizeOptions(false, null));
 
     assertEquals(receipt.transactionHashHex(), torii.submittedHash);
     assertEquals(receipt.transactionHashHex(), SignedTransactionHasher.hashHex(receipt.signedTransaction()));
     assertArrayEquals(walletSignature, receipt.signedTransaction().signature());
-    assertArrayEquals(PUBLIC_KEY, receipt.signedTransaction().publicKey());
+    assertArrayEquals(
+        PUBLIC_KEY,
+        ((AuthorityWitness.Single) receipt.signedTransaction().authorityWitness()).key());
   }
 
   @Test
@@ -355,6 +382,7 @@ public final class NexusAppClientTest {
           "\ted25519",
           "ed25519\n",
           "ed25519\u00A0",
+          "0",
           "0 ",
           " 0",
           "\t0",
@@ -385,6 +413,7 @@ public final class NexusAppClientTest {
         new String[] {
           "ed25519 ",
           " ed25519",
+          "0",
           "0 ",
           " 0",
           "00",
@@ -403,7 +432,7 @@ public final class NexusAppClientTest {
                           draft.signable().authority(),
                           draft.signable().signingPublicKey(),
                           algorithm),
-                      new NexusWalletSignature(WALLET_SIGNATURE)));
+                      new NexusWalletSignature(WALLET_SIGNATURE, "ed25519")));
 
       assertEquals("unsupported_signature_algorithm", signableError.code());
     }
@@ -421,13 +450,10 @@ public final class NexusAppClientTest {
             ACCOUNT_ID,
             PUBLIC_KEY,
             Collections.emptyMap());
-    final NexusSignableTransaction signable =
-        new NexusSignableTransaction(
-            new byte[] {0x01, 0x02, 0x03},
-            "0".repeat(64),
-            ACCOUNT_ID,
-            PUBLIC_KEY,
-            NexusAppClient.SIGNATURE_ALGORITHM_ED25519);
+    final NexusSignableTransaction signable = new NexusAppClient(
+        new NexusAppConfig(TEST_NETWORK_ID, "test-chain", AccountAddress.DEFAULT_I105_DISCRIMINANT,
+            null, null, null, ACCOUNT_ID, PUBLIC_KEY, Collections.emptyMap()))
+        .buildTransferDraft(sampleInput()).signable();
 
     for (final String algorithm :
         new String[] {"ed25519 ", " 0", "ED25519", "ed\u200B25519"}) {
@@ -466,6 +492,36 @@ public final class NexusAppClientTest {
 
       assertEquals("unsupported_signature_algorithm", error.code());
       assertNotNull(connect.lastSignable);
+    }
+  }
+
+  @Test
+  public void awaitApprovalBindsEachSingleControllerToItsSuppliedKey() throws Exception {
+    final Map<String, Object> fixture = loadFixture("fixtures/account/multisig_wire_v1.json");
+    final NexusConnectSession session = new NexusConnectSession("session-1", "sora://wallet/connect");
+    final NexusAppConfig config = new NexusAppConfig(TEST_NETWORK_ID, "test-chain", 753);
+    for (final Object item : (Iterable<?>) fixture.get("positive")) {
+      final Map<String, Object> entry = asMap(item);
+      final String account = string(entry, "i105");
+      if (entry.get("policy") != null) {
+        if ("weighted-two".equals(entry.get("name"))) {
+          final NexusAppClient client = new NexusAppClient(config,
+              new ApprovalConnect(new NexusApprovedAccount(account, new byte[32])), null, null);
+          assertEquals("missing_signing_public_key", expectNexusError(() -> client.awaitApproval(session)).code());
+        }
+        continue;
+      }
+      final byte[] key = hexToBytes(string(entry, "public_key_hex"));
+      final NexusAppClient client = new NexusAppClient(config,
+          new ApprovalConnect(new NexusApprovedAccount(account, key)), null, null);
+      assertArrayEquals(string(entry, "name"), key, client.awaitApproval(session).signingPublicKey());
+      if ("ml-dsa".equals(entry.get("name"))) {
+        final byte[] replacement = key.clone();
+        replacement[0] ^= 1;
+        final NexusAppClient wrongKey = new NexusAppClient(config,
+            new ApprovalConnect(new NexusApprovedAccount(account, replacement)), null, null);
+        assertEquals("approval_account_mismatch", expectNexusError(() -> wrongKey.awaitApproval(session)).code());
+      }
     }
   }
 
@@ -623,7 +679,7 @@ public final class NexusAppClientTest {
 
     final NexusAppError error =
         expectNexusError(
-            () -> client.finalizeAndSubmit(draft.signable(), new NexusWalletSignature(filled(0x07, 63))));
+            () -> client.finalizeAndSubmit(draft.signable(), new NexusWalletSignature(filled(0x07, 63), "ed25519")));
 
     assertEquals("invalid_signature", error.code());
   }
@@ -639,7 +695,7 @@ public final class NexusAppClientTest {
             new FakeToriiClient());
     final NexusTransferDraft draft = draftClient.buildTransferDraft(sampleInput());
     final NexusWalletSignature signature =
-        new NexusWalletSignature(signPayload(draft.signable().payloadBytes()));
+        new NexusWalletSignature(signPayload(draft.signable().payloadBytes()), "ed25519");
 
     final NexusAppClient mismatchClient =
         new NexusAppClient(
@@ -708,7 +764,7 @@ public final class NexusAppClientTest {
         expectNexusError(
             () ->
                 client.finalizeAndSubmit(
-                    tamperedSignable, new NexusWalletSignature(signature)));
+                    tamperedSignable, new NexusWalletSignature(signature, "ed25519")));
 
     assertEquals("invalid_signature", error.code());
     assertEquals(null, torii.submittedHash);
@@ -727,7 +783,7 @@ public final class NexusAppClientTest {
 
     final NexusAppError error =
         expectNexusError(
-            () -> client.finalizeAndSubmit(draft.signable(), new NexusWalletSignature(filled(0x07, 64))));
+            () -> client.finalizeAndSubmit(draft.signable(), new NexusWalletSignature(filled(0x07, 64), "ed25519")));
 
     assertEquals("invalid_signature", error.code());
   }
@@ -745,18 +801,22 @@ public final class NexusAppClientTest {
         .build();
   }
 
-  @SuppressWarnings("unchecked")
   private static Map<String, Object> loadNexusFixture() throws Exception {
+    return loadFixture("fixtures/sdk/nexus_connect_transfer_v1.json");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> loadFixture(final String path) throws Exception {
     Path cursor = Paths.get("").toAbsolutePath();
     while (cursor != null) {
-      final Path candidate = cursor.resolve("fixtures/sdk/nexus_connect_transfer_v1.json");
+      final Path candidate = cursor.resolve(path);
       if (Files.isRegularFile(candidate)) {
         return (Map<String, Object>)
             JsonParser.parse(new String(Files.readAllBytes(candidate), StandardCharsets.UTF_8));
       }
       cursor = cursor.getParent();
     }
-    throw new AssertionError("fixtures/sdk/nexus_connect_transfer_v1.json was not found");
+    throw new AssertionError(path + " was not found");
   }
 
   @SuppressWarnings("unchecked")
@@ -879,7 +939,7 @@ public final class NexusAppClientTest {
       lastSignable = signable;
       assertEquals(NexusAppClient.SIGNATURE_ALGORITHM_ED25519, signable.signatureAlgorithm());
       signature = signPayload(signable.payloadBytes());
-      return new NexusWalletSignature(signature);
+      return new NexusWalletSignature(signature, "ed25519");
     }
   }
 

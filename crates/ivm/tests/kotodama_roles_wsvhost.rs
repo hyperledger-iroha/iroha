@@ -6,7 +6,8 @@ use ivm::{
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
-const TEST_ACCOUNT_LITERAL: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+const TEST_ACCOUNT_LITERAL: &str =
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const TEST_ASSET_LITERAL: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 fn make_vm_with_wsv() -> (IVM, AccountId) {
     let alice: AccountId =
@@ -23,7 +24,7 @@ fn make_vm_with_wsv() -> (IVM, AccountId) {
 #[test]
 fn kotodama_roles_roundtrip_on_wsvhost() {
     let (mut vm, alice) = make_vm_with_wsv();
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     // 1) Create role `minter` with permission mint_asset:rose#wonder
     let src_create = r#"
         seiyaku CreateRole { permission ManageRoles;

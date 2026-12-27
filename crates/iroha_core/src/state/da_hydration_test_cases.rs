@@ -66,6 +66,14 @@ state_test! { sync block_query_consumers_reject_kura_body_not_committed_by_wsv
         block_hashes.commit_for_tests();
     }
     assert!(matches!(state.block_by_height(nonzero!(1_usize)), Err(crate::execution_attempt::ExecutionAttemptError::Rejected(CanonicalHistoryError::BlockHashMismatch { .. }))));
+    let endpoint = iroha_allocation::AllocationBudget::new(1024 * 1024);
+    assert!(matches!(
+        state.block_by_height_in(nonzero!(1_usize), &endpoint),
+        Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+            CanonicalHistoryError::BlockHashMismatch { height: 1, expected_hash, actual_hash }
+        )) if expected_hash == expected && actual_hash == actual
+    ));
+    assert!(state.block_by_height_in(nonzero!(2_usize), &endpoint).unwrap().is_none());
     assert!(state.block_by_hash(actual).expect("uncommitted hash is absent").is_none());
     let view = state.view();
     assert!(matches!(view.block_by_height(nonzero!(1_usize)), Err(crate::execution_attempt::ExecutionAttemptError::Rejected(CanonicalHistoryError::BlockHashMismatch { .. }))));

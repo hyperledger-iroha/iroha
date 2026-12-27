@@ -638,6 +638,46 @@ pub(crate) mod tests {
         );
         assert_ne!(output.ownership_challenge_digest, [0; 32]);
     }
+
+    #[test]
+    fn public_linkability_scopes_survive_fresh_session_and_crl_changes() {
+        let fixture = fixture();
+        let statement = &fixture.statement;
+        let chain = fixture
+            .witness
+            .certificate_chain_der
+            .iter()
+            .map(|der| parse_certificate_v1(der).unwrap())
+            .collect::<Vec<_>>();
+        let nullifier =
+            |s| derive_certificate_nullifier_v1(s, chain[1].spki_der, chain[0].serial).unwrap();
+        let key = |s| derive_subject_public_key_digest_v1(s, &chain).unwrap();
+        let mut session = statement.clone();
+        session.wallet_challenge = PrivacyChallengeV1::new([0x69; 32]);
+        assert_ne!(
+            derive_ownership_challenge_digest_v1(&session).unwrap(),
+            derive_ownership_challenge_digest_v1(statement).unwrap()
+        );
+        assert_eq!(nullifier(&session), statement.certificate_nullifier);
+        assert_eq!(key(&session), statement.subject_public_key_digest);
+
+        // Compare the projection functions alone. A changed record would
+        // also need fresh authoritative State and a new ownership signature.
+        let mut revision = statement.clone();
+        revision.crl_record_digest.0[0] ^= 1;
+        assert_eq!(nullifier(&revision), statement.certificate_nullifier);
+        assert_eq!(key(&revision), statement.subject_public_key_digest);
+        let mut policy_revision = statement.clone();
+        policy_revision.certificate_policy_record_digest.0[0] ^= 1;
+        assert_eq!(nullifier(&policy_revision), statement.certificate_nullifier);
+        assert_ne!(key(&policy_revision), statement.subject_public_key_digest);
+
+        let mut policy = statement.clone();
+        policy.certificate_policy_id = PrivacyPolicyIdV1::new([0x53; 32]);
+        assert_ne!(nullifier(&policy), statement.certificate_nullifier);
+        assert_ne!(key(&policy), statement.subject_public_key_digest);
+    }
+
     #[test]
     fn native_reference_and_der_air_produce_identical_rfc5280_outputs() {
         let fixture = fixture_with_revoked_serials(&[9, 300]);

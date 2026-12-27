@@ -1,4 +1,327 @@
 #[test]
+fn direct_global_transfer_matches_metered_routing_and_rechecks_world() {
+    let (sender, key) = gen_account_in("wonderland");
+    let (receiver, _) = gen_account_in("wonderland");
+    let (home, private_lane, catalog, lanes, router) = routed_dataspace_fixture("paynet");
+    let domain = DomainId::try_new("cash", "paynet").unwrap();
+    let id = AssetDefinitionId::derive_from_components(domain.clone(), "usd".parse().unwrap());
+    let mut state = state_with_asset_definitions(
+        vec![
+            AssetDefinition::numeric(id.clone(), "usd", AssetBalancePolicy::Global, None)
+                .build(&sender),
+        ],
+        catalog.clone(),
+        lanes,
+    );
+    for account in [&sender, &receiver] {
+        let (id, value) = Account::new(account.clone())
+            .build(account)
+            .into_key_value();
+        state.world.accounts.insert(id, value);
+    }
+    let transfer = |scope| {
+        sample_transaction(
+            &sender,
+            key.private_key(),
+            vec![
+                Transfer::asset_quantity(
+                    AssetId::with_scope(id.clone(), sender.clone(), scope),
+                    1_u32,
+                    receiver.clone(),
+                )
+                .into(),
+            ],
+        )
+    };
+    for scope in [
+        AssetBalanceScope::Global,
+        AssetBalanceScope::Dataspace(DataSpaceId::UNIVERSAL),
+        AssetBalanceScope::Dataspace(home),
+    ] {
+        let tx = transfer(scope);
+        let view = state.view();
+        let payload = tx.external().unwrap().payload();
+        let route = |input: &dyn TransactionRoutingView| {
+            let plan = router.try_route_plan_with_view(input, &view).unwrap();
+            let native = native_execution_target(input, &catalog, view.world(), 0).unwrap();
+            (plan, native.dataspace, native.global)
+        };
+        assert_eq!(router.try_route_plan_without_state(&tx).unwrap(), None);
+        let actual = route(&tx);
+        assert_eq!(route(payload), actual);
+        assert!(direct_global_transfer_target(&tx, view.world(), Some(0)).is_some());
+        assert!(direct_global_transfer_target(payload, view.world(), Some(0)).is_some());
+        {
+            let _flags = norito::core::DecodeFlagsGuard::enter(0);
+            assert!(direct_global_transfer_target(&tx, view.world(), Some(0)).is_none());
+        }
+        let full = norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32),
+            || {
+                assert!(direct_global_transfer_target(&tx, view.world(), Some(0)).is_none());
+                route(&tx)
+            },
+        );
+        assert_eq!(actual, full);
+        assert_eq!(
+            actual,
+            (
+                RoutingPlan::single(RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)),
+                Some(DataSpaceId::UNIVERSAL),
+                true,
+            ),
+        );
+    }
+    let tx = transfer(AssetBalanceScope::Global);
+    add_unlabeled_account_with_alias(
+        &mut state,
+        &receiver,
+        account_alias("shop@paynet", &catalog),
+    );
+    assert!(direct_global_transfer_target(&tx, state.view().world(), Some(0)).is_none());
+    scope_account_to_dataspace(&mut state, &receiver, home);
+    assert!(direct_global_transfer_target(&tx, state.view().world(), Some(0)).is_some());
+    // An account policy cannot supply a missing global coordinator lane.
+    let policy = LaneRoutingPolicy {
+        default_lane: private_lane,
+        default_dataspace: home,
+        rules: vec![LaneRoutingRule {
+            lane: private_lane,
+            dataspace: Some(home),
+            matcher: LaneRoutingMatcher {
+                account: Some(sender.to_string()),
+                instruction: None,
+                description: None,
+            },
+        }],
+    };
+    assert!(matches!(
+        evaluate_policy_plan_with_catalog_and_world_at(
+            &policy,
+            &catalog_with_lane_dataspaces(&[(private_lane, home)]),
+            &catalog,
+            &tx,
+            state.view().world(),
+            0,
+        ),
+        Err(RoutingResolveError::NoLaneForDataspace { dataspace_id })
+            if dataspace_id == DataSpaceId::UNIVERSAL
+    ));
+    state.world.asset_definitions.insert(
+        id.clone(),
+        AssetDefinition::numeric(
+            id,
+            "usd",
+            AssetBalancePolicy::DataspaceRestricted,
+            Some(domain),
+        )
+        .build(&sender),
+    );
+    assert!(direct_global_transfer_target(&tx, state.view().world(), Some(0)).is_none());
+}
+
+#[test]
+fn direct_global_transfer_preserves_original_policy_and_alias_refusals() {
+    let (sender, key) = gen_account_in("wonderland");
+    let (receiver, receiver_key) = gen_account_in("wonderland");
+    let (_, _, catalog, lanes, router) = routed_dataspace_fixture("paynet");
+    let id = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("cash", "paynet").unwrap(),
+        "usd".parse().unwrap(),
+    );
+    let mut state = state_with_asset_definitions(vec![], catalog.clone(), lanes);
+    let input: InstructionBox = Transfer::asset_quantity(
+        AssetId::of(id.clone(), sender.clone()),
+        1_u32,
+        receiver.clone(),
+    )
+    .into();
+    let tx = sample_transaction(&sender, key.private_key(), vec![input.clone()]);
+    assert!(direct_global_transfer_target(&tx, state.view().world(), Some(0)).is_none());
+    state.world.asset_definitions.insert(
+        id.clone(),
+        AssetDefinition::numeric(id, "usd", AssetBalancePolicy::Global, None).build(&sender),
+    );
+    let delegated = sample_transaction(&receiver, receiver_key.private_key(), vec![input.clone()]);
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        AMX_POLICY_METADATA_KEY.parse().unwrap(),
+        iroha_primitives::json::Json::new(AMX_POLICY_REJECT_CROSS_DATASPACE),
+    );
+    let strict =
+        sample_transaction_with_metadata(&sender, key.private_key(), vec![input.clone()], metadata);
+    let multi = sample_transaction(&sender, key.private_key(), vec![input.clone(), input]);
+    {
+        let view = state.view();
+        assert!(direct_global_transfer_target(&tx, view.world(), Some(0)).is_some());
+        for other in [&strict, &multi, &delegated] {
+            assert!(direct_global_transfer_target(other, view.world(), Some(0)).is_none());
+        }
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32);
+        norito::with_decode_limits_scope(budget, || {
+            assert!(matches!(
+                router.try_route_plan_with_view(&strict, &view),
+                Err(RoutingResolveError::Deferred(_))
+            ));
+            assert!(matches!(
+                native_execution_target(&strict, &catalog, view.world(), 0),
+                Err(RoutingResolveError::Deferred(_))
+            ));
+        });
+    }
+    let alias = account_alias("payer@paynet", &catalog);
+    let (id, value) = Account::new(sender.clone())
+        .with_label(Some(alias.clone()))
+        .build(&sender)
+        .into_key_value();
+    state.world.accounts.insert(id, value);
+    // A label with no directory must read its original SNS record even though
+    // no account placement can change this asset's global coordinator.
+    let selector = crate::sns::selector_for_account_alias(&alias, &catalog).unwrap();
+    let address = AccountAddress::from_account_id(&sender).unwrap();
+    let record = NameRecordV1::new(
+        selector.clone(),
+        sender,
+        vec![NameControllerV1::account(&address)],
+        0,
+        0,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        Metadata::default(),
+    );
+    state
+        .world
+        .smart_contract_state_mut_for_testing()
+        .insert(crate::sns::record_storage_key(&selector), record.encode());
+    let view = state.view();
+    assert!(direct_global_transfer_target(&tx, view.world(), Some(0)).is_none());
+    assert!(direct_global_transfer_target(&tx, view.world(), None).is_some());
+    let completed = router.try_route_plan_with_view(&tx, &view).unwrap();
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+        || {
+            assert!(matches!(
+                router.try_route_plan_with_view(&tx, &view),
+                Err(RoutingResolveError::Deferred(_))
+            ));
+            assert!(matches!(
+                native_execution_target(&tx, &catalog, view.world(), 0),
+                Err(RoutingResolveError::Deferred(_))
+            ));
+        },
+    );
+    assert_eq!(
+        router.try_route_plan_with_view(&tx, &view).unwrap(),
+        completed
+    );
+}
+
+#[test]
+fn direct_transfer_routing_matches_view_scopes_and_first_conflict() {
+    let (sender, _) = gen_account_in("wonderland");
+    let (receiver, _) = gen_account_in("wonderland");
+    let home = DataSpaceId::new(7);
+    let other = DataSpaceId::new(8);
+    let domain = DomainId::try_new("cash", "home").unwrap();
+    let id = |name: &str| {
+        AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+    };
+    let global = id("global");
+    let restricted = id("restricted");
+    let absent =
+        AssetDefinitionId::parse_address_literal(&id("absent").canonical_address()).unwrap();
+    let mut state = state_with_asset_definitions(
+        vec![
+            AssetDefinition::numeric(global.clone(), "global", AssetBalancePolicy::Global, None)
+                .build(&sender),
+            AssetDefinition::numeric(
+                restricted.clone(),
+                "restricted",
+                AssetBalancePolicy::DataspaceRestricted,
+                Some(domain),
+            )
+            .build(&sender),
+        ],
+        dataspace_catalog(&[(home, "home"), (other, "other")]),
+        catalog_with_lane_dataspaces(&[
+            (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+            (LaneId::new(2), home),
+            (LaneId::new(3), other),
+        ]),
+    );
+    for (account, space) in [(&sender, home), (&receiver, other)] {
+        let (id, value) = Account::new(account.clone())
+            .build(account)
+            .into_key_value();
+        state.world.accounts.insert(id, value);
+        scope_account_to_dataspace(&mut state, account, space);
+    }
+    let view = state.view();
+    let catalog = Some(&view.nexus().dataspace_catalog);
+    let now = Some(state_view_ledger_time_ms(&view));
+    let overlay = FxCorridorRoutingOverlay::default();
+    // The StateView implementation independently resolves the collapsed scope,
+    // concrete scopes and coordinator. Compare the partially merged prefix on
+    // rejection too, including a conflict with an earlier instruction.
+    for definition in [global, restricted, absent] {
+        for scope in [
+            AssetBalanceScope::Global,
+            AssetBalanceScope::Dataspace(DataSpaceId::UNIVERSAL),
+            AssetBalanceScope::Dataspace(home),
+            AssetBalanceScope::Dataspace(other),
+        ] {
+            let instruction = InstructionBox::from(Transfer::asset_quantity(
+                AssetId::with_scope(definition.clone(), sender.clone(), scope),
+                1_u32,
+                receiver.clone(),
+            ));
+            for (prefix, strict) in [
+                (None, false),
+                (None, true),
+                (Some(other), true),
+                (Some(DataSpaceId::UNIVERSAL), false),
+            ] {
+                let mut expected = TransactionDataspaceTarget::default();
+                merge_transaction_target_dataspace(&mut expected, prefix, strict).unwrap();
+                let mut actual = expected.clone();
+                let reference = merge_top_level_instruction_dataspace_target(
+                    &mut expected,
+                    &*instruction,
+                    1,
+                    &[],
+                    catalog,
+                    Some(&view),
+                    strict,
+                );
+                let result = merge_top_level_instruction_dataspace_target_with_world(
+                    &mut actual,
+                    &*instruction,
+                    1,
+                    &[],
+                    (catalog, view.world(), now),
+                    strict,
+                    &overlay,
+                );
+                match (result, reference) {
+                    (Ok(()), Ok(())) => {}
+                    (Err(error), Err(expected)) => assert_completed_routing_error_eq(
+                        &error,
+                        &expected,
+                        format_args!("{definition} {scope:?} {prefix:?} {strict}"),
+                    ),
+                    outcomes => panic!("different transfer routing outcomes: {outcomes:?}"),
+                }
+                assert_eq!(actual.dataspace_id, expected.dataspace_id);
+                assert_eq!(actual.participants, expected.participants);
+                assert_eq!(actual.has_universal_target, expected.has_universal_target);
+                assert_eq!(actual.coordinator_route, expected.coordinator_route);
+            }
+        }
+    }
+}
+
+#[test]
 fn opaque_asset_transfer_with_universal_and_private_account_scope_uses_default_route() {
     let (sender_id, sender_keypair) = gen_account_in("wonderland");
     let (receiver_id, _) = gen_account_in("wonderland");

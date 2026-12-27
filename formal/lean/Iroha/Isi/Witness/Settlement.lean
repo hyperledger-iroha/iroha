@@ -43,6 +43,9 @@ def bilateral : World Bilateral.Full := ⟨ledger, authz, ⟨fun _ => none, Witn
 /-! ### Atomic settlement: account 1 sends 3 units of asset 0 to account 2 -/
 
 def atomicCtx : Atomic.Context where
+  direct := some 7
+  link := fun _ => some none
+  original := fun _ => none
   encoding := ⟨fun _ => none, fun _ => some 99⟩
   controls := fun _ => some [1]
   receipt := fun _ => 0
@@ -53,7 +56,7 @@ def atomicCtx : Atomic.Context where
 def intent : Atomic.Intent := ⟨1, ⟨A, 1⟩, [⟨⟨A, x, .global⟩, B, 3⟩], [], ⟨10, by decide⟩, 0⟩
 
 def atomicWorld : World Atomic.Full :=
-  ⟨ledger, ⟨fun _ => [], fun _ => [], fun _ => none⟩, ⟨1, fun _ => none, Witness.Escrow.native Witness.Escrow.unit⟩⟩
+  ⟨ledger, ⟨fun _ => [], fun _ => [], fun _ => none⟩, ⟨1, fun _ => none, Witness.Escrow.native Witness.Escrow.unit, fun _ => none⟩⟩
 
 theorem atomic_succeeds : (Atomic.exec atomicCtx A intent).succeeds atomicWorld = true := by
   decide +kernel

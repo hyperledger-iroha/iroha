@@ -92,7 +92,6 @@ fn runtime_values() -> Vec<Value> {
         change_set: ChangeSetId([0x32; 32]),
         predecessor: SelectionId([0x33; 32]),
         successor: SelectionId([0x34; 32]),
-        committee: [0x35; 32],
         tested_checkpoint: 10,
         valid_from: 11,
         valid_until: 20,
@@ -181,6 +180,7 @@ fn staking_values() -> Vec<Value> {
         };
     let pending = PublicLaneUnbonding {
         request_id,
+        lots: [(1, 7_u64.into())].into(),
         amount: 7_u64.into(),
         release_at_ms: 1_234_567,
         slashable_through_height: 18,
@@ -200,7 +200,7 @@ fn staking_values() -> Vec<Value> {
                 PublicLaneMonetaryPreconditionV1::Bond(PublicLaneMonetaryBondV1 {
                     activation_height: 1,
                     peer_id: iroha_model_base::peer::PeerId::new(
-                        validator.expect_single_signatory().clone(),
+                        keypair(0x51).public_key().clone(),
                     ),
                 }),
             ),

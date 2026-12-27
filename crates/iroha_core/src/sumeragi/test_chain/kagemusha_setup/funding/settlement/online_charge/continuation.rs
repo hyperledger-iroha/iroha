@@ -147,13 +147,7 @@ fn actual_charged_load_then_unload_exports_same_chain_native_absorption() {
     );
 
     let output = selected("KAGEMUSHA_EXECUTED_CHARGE_CONTINUATION_OUTPUT");
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    directory.create(&output).unwrap();
+    let directory = create_export_directory(&output);
     let mut records = vec![
         bounded_original(&output, "charged-load-receipt.norito", &receipt.to_canonical_bytes().unwrap(),
             iroha_data_model::isi::kagemusha_wallet::load_finality::KAGEMUSHA_WALLET_LOAD_RECEIPT_MAX_BYTES_V1),
@@ -185,5 +179,5 @@ fn actual_charged_load_then_unload_exports_same_chain_native_absorption() {
         "scope":"One actual ordinary Core chain: initial Load100, charged Load100+3, then genuine pending Unload100 split95+5. Full balances and permanent payout/issuance rows survive fresh signed retries and two fresh-State certified replays. Genuine native finality and counted Load event are exported for the same retained wallet. Test-signed committee, not four live peers; no transport, disk/power-loss, native Unload acknowledgement, physical or release qualification.",
         "originals":records,
     })).unwrap());
-    File::open(&output).unwrap().sync_all().unwrap();
+    sync_export_directory(directory);
 }

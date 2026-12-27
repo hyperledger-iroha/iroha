@@ -136,9 +136,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         // before any argument is copied, a runtime is checked out, an attachment is opened or
         // the host context changes. The charge above does not depend on cache warmth, and the
         // caller's engine projects the refusal onto its own `PermissionDenied` fault.
-        // TODO(owner decision, `specs/runtime/ivm_baseline_and_c10_profiles.md` "Open owner
-        // questions"): permitting mixed-profile calls needs a gas escrow and refund, cycle
-        // ownership across the two engines and profile-preserving fault propagation.
         if prepared.profile_id() != vm.profile_id() {
             return Err(meter(
                 boundary_gas,
@@ -312,9 +309,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.nested_contract_ancestors[self.nested_contract_call_depth] =
             Some(caller.contract_address);
         self.nested_contract_call_depth += 1;
-        // The child draws from the gas the parent granted it (`child_limit`) and, as the anchor
-        // did, from the parent's shared baseline cycle allowance when one is active. Without an
-        // active allowance this is an ordinary run.
+        // The child draws from the gas granted by the parent.
         let run_result = vm.run_child(&mut child, self);
         self.nested_contract_call_depth -= 1;
         self.nested_contract_ancestors[self.nested_contract_call_depth] = None;

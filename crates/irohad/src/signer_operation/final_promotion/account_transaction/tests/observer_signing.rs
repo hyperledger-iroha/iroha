@@ -7,7 +7,10 @@ fn observer_factory_from_account_workflow_retains_exact_payload_and_native_floor
     let receipt = f.receipt_check(None);
     let prepared = f.prepare(receipt);
     let observer = prepared
-        .observer_transactions(FeePaymentIntent::authority(Vec::new(), None))
+        .observer_transactions(
+            key(3).public_key().clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
         .unwrap();
     let check = f.begin_account_check(&prepared);
     let instruction = check.instruction().clone();
@@ -119,12 +122,36 @@ fn observer_rejects_instruction_purpose_authority_and_fee_substitution_before_ke
 #[test]
 fn observer_rejects_protected_keys_provider_substitution_and_wrong_message() {
     let f = Fixture::new();
-    for observer in [account(2), account(4)] {
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key(3).public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    let secp256k1_key =
+        iroha_crypto::KeyPair::try_from_seed(vec![3; 32], iroha_crypto::Algorithm::Secp256k1)
+            .unwrap()
+            .public_key()
+            .clone();
+    let secp256k1 = AccountId::new(secp256k1_key.clone());
+    // Each observer is offered the key that binds it (a member key for the multisig), so each
+    // refusal is the protected-key, class or algorithm rule rather than the key binding.
+    for (observer, observer_key) in [
+        (account(2), key(2).public_key().clone()),
+        (account(4), key(4).public_key().clone()),
+        (multisig, key(3).public_key().clone()),
+        (secp256k1, secp256k1_key),
+    ] {
         assert!(matches!(
             FinalPromotionObserverTransactionsV1::new(
                 f.receipt_policy.binding.clone(),
                 f.account_policy.binding.clone(),
                 observer,
+                observer_key,
                 FeePaymentIntent::authority(Vec::new(), None),
             ),
             Err(ObserverError::Binding)
@@ -139,6 +166,7 @@ fn observer_rejects_protected_keys_provider_substitution_and_wrong_message() {
             f.receipt_policy.binding.clone(),
             wrong_deployment,
             account(3),
+            key(3).public_key().clone(),
             FeePaymentIntent::authority(Vec::new(), None),
         ),
         Err(ObserverError::Binding)
@@ -295,7 +323,8 @@ fn observer_binding_refusal_retries_original_pool_signed_payload_and_deadline_on
     pending.signed_transaction().verify_signature().unwrap();
     let exact = TransactionBuilder::from_payload(expected)
         .unwrap()
-        .build_with_signature(original_signature.unwrap());
+        .try_build_with_signature(original_signature.unwrap(), key(3).public_key())
+        .unwrap();
     assert_eq!(pending.signed_transaction(), &exact);
     assert!(pool.reserved_bytes() > baseline);
     drop(pending);
@@ -345,4 +374,64 @@ fn observer_binding_capacity_expiry_is_local_unavailability_without_resigning() 
     assert_eq!(signer_calls, 1);
     assert_eq!(waits, 1);
     assert_eq!(Some(pool.reserved_bytes()), before_retry);
+}
+
+#[test]
+fn observer_key_that_does_not_bind_the_observer_is_refused_at_new_without_a_provider_call() {
+    let f = Fixture::new();
+    let secp256k1 =
+        iroha_crypto::KeyPair::try_from_seed(vec![3; 32], iroha_crypto::Algorithm::Secp256k1)
+            .unwrap()
+            .public_key()
+            .clone();
+    // An unrelated key, both protected custody keys, and a key from the same seed under another
+    // algorithm: none is the observer's key, so none binds `account(3)`.
+    for forged in [
+        key(9).public_key().clone(),
+        key(2).public_key().clone(),
+        key(4).public_key().clone(),
+        secp256k1,
+    ] {
+        let prepared = f.prepare_receipt_check(None, Duration::from_secs(60));
+        let payload = f.observer_payload(prepared.instruction().clone().into());
+        let mut calls = 0;
+        let result = FinalPromotionObserverTransactionsV1::new(
+            f.receipt_policy.binding.clone(),
+            f.account_policy.binding.clone(),
+            account(3),
+            forged,
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .and_then(|observer| {
+            observer
+                .sign_receipt_with(prepared, payload, |request| {
+                    calls += 1;
+                    Signature::try_new(key(3).private_key(), request.signing_message())
+                        .map_err(|_| ObserverError::Provider)
+                })
+                .map(drop)
+        });
+        assert!(matches!(result, Err(ObserverError::Binding)));
+        assert_eq!(calls, 0);
+    }
+    // The account workflow's factory passes the key through to the same binding for the
+    // retained observer: a forged key is a binding failure, before any provider is reached.
+    let mut f = f;
+    let receipt = f.receipt_check(None);
+    let prepared = f.prepare(receipt);
+    for forged in [key(9), key(2), key(4)] {
+        assert!(matches!(
+            prepared.observer_transactions(
+                forged.public_key().clone(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            ),
+            Err(Error::Binding)
+        ));
+    }
+    prepared
+        .observer_transactions(
+            key(3).public_key().clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .unwrap();
 }

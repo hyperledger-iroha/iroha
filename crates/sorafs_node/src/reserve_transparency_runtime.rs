@@ -832,8 +832,10 @@ mod tests {
         )
     }
     fn test_account() -> AccountId {
-        AccountId::parse_encoded("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-            .expect("test account id")
+        AccountId::parse_encoded(
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+        )
+        .expect("test account id")
     }
     fn finalized_event(
         sequence: u64,

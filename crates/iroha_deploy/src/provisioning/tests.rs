@@ -131,6 +131,7 @@ impl Fixture {
             faucet: Some(FaucetPolicy {
                 torii_root: "https://parent.example/".into(),
                 issuer: AccountId::new(authority.public_key().clone()),
+                issuer_public_key: authority.public_key().clone(),
                 asset_definition_id: iroha_wallet::operations::XOR_ASSET_DEFINITION
                     .parse()
                     .unwrap(),
@@ -365,6 +366,7 @@ fn genuine_private_genesis_owner_is_imported_into_only_its_bound_parent_wallet()
         parent_network_id: fixture.parent.network_id(),
         dataspace_id: DataSpaceId::from_hash(&selector.name_hash()),
         dataspace_alias: "acme".into(),
+        child_admin_policy: None,
     };
     let ports = crate::managed::LocalnetPorts::reserve().unwrap();
     let prepared = crate::sora_network::prepare_private_root(

@@ -91,3 +91,10 @@ def test_ci_gate_uses_explicit_reviewed_values_and_executes_inspected_config_ide
     assert '"$image_id" -euc' in step
     assert 'require_release_cuda_source_inputs' in step
     assert 'IVM_CUDA_TRUSTED_KEY_SHA256' not in step
+
+
+def test_cpu_source_cannot_qualify_cuda_image(inputs, monkeypatch):
+    monkeypatch.setattr(gate.custody, "require_release_cuda_source_inputs", lambda *_: None)
+    with pytest.raises(gate.custody.ReleaseArtifactError, match="approved source bundle"):
+        gate.verify(*inputs)
+    assert not inputs[-1].exists()

@@ -24,7 +24,7 @@ use iroha_data_model::{
         SumeragiCommitCertificateV1,
         certified_result::{
             CertifiedResultError, CertifiedResultScope, CertifiedResultV1, MAX_HISTORY_SIZE,
-            SccpFinalityHeaderV1, X_LEN, body_digest, result_of_preimage,
+            SccpFinalityHeaderV1, X_LEN, body_digest,
         },
     },
 };
@@ -36,7 +36,8 @@ use iroha_sccp::{
     v1::{
         control::{ControlLeafV1, control_leaf},
         finality::{
-            CertificateError, QcFixedV1, check_signers, signers_from_bitmap,
+            CertificateError, MAX_RESULT_PREIMAGE_BYTES, QcFixedV1, check_signers,
+            result_of_preimage, rotation_cause, signers_from_bitmap,
             verify_certificate_with_scratch,
         },
         hashes::{history_leaf, message_id, node, payload_hash, transfer_leaf},
@@ -420,6 +421,13 @@ fn project_original(
     control: SccpNativeReadControl<'_>,
 ) -> Result<SccpCertificateV1> {
     deadline_check(control)?;
+    // Native consensus can carry a larger epoch transition. Enforce the external
+    // V1 limit before deriving the SCCP projection's scratch admission from it.
+    if raw.result_preimage.len() > MAX_RESULT_PREIMAGE_BYTES {
+        return Err(SccpNativeReadError::Invalid(
+            "original result exceeds the SCCP V1 preimage bound",
+        ));
+    }
     raw.validate_shape()
         .map_err(|_| SccpNativeReadError::Invalid("original certificate component extent"))?;
     let decode_bytes = raw
@@ -502,13 +510,16 @@ fn project_original(
             signers,
         };
         deadline_check(control)?;
-        let data = SccpCertificateV1 {
-            height: height.get(),
-            qc: fixed.encode(),
-            aggregate_signature: qc.agg_sig.0,
-            header: *x.as_bytes(),
-            committee: copy_slice(&generation.keys)?,
-        };
+        let data =
+            SccpCertificateV1 {
+                height: height.get(),
+                qc: fixed.encode(),
+                aggregate_signature: qc.agg_sig.bls().copied().ok_or(
+                    SccpNativeReadError::Invalid("SCCP V1 requires a BLS commit certificate"),
+                )?,
+                header: *x.as_bytes(),
+                committee: copy_slice(&generation.keys)?,
+            };
         data.check_shape()
             .map_err(|_| SccpNativeReadError::Invalid("native certificate shape"))?;
         deadline_check(control)?;
@@ -677,6 +688,9 @@ pub fn committee_rotations(
             || x.next_committee_root() != next.committee_root
             || x.validity_ms() != end.successor_validity_ms
             || x.timestamp_ms() != end.end_timestamp_ms
+            || next.start_timestamp_ms != x.timestamp_ms()
+            || next.validity_ms != x.validity_ms()
+            || next.cause != rotation_cause(x.committee_root(), x.next_committee_root())
         {
             return Err(SccpNativeReadError::Invalid(
                 "generation end has no matching original rotation",
@@ -1156,5 +1170,7 @@ mod tests;
 mod certificate_producer_tests;
 #[cfg(test)]
 mod control_producer_tests;
+#[cfg(test)]
+mod exposure_fixture;
 #[cfg(test)]
 mod message_producer_tests;

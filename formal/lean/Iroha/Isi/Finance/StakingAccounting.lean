@@ -50,13 +50,18 @@ theorem custody_debit_exact (s k asset q held reserve)
   unfold heldFor reservedFor
   omega
 
-theorem scheduled_amounts (s l x c) (h : prepareUnbond s l x = .ok c) :
+theorem scheduled_amounts (s l a x c) (h : prepareUnbond s l a x = .ok c) :
     ∃ sh, shareAt s x.key = .ok sh ∧
       sh.bonded = c.share.bonded + x.amount ∧
-      (x.id,⟨x.id,x.amount,x.atMs,c.throughHeight,c.liabilityRelease⟩) ∈ c.share.pending := by
-  simp only [prepareUnbond,bindOK,Pure.pure,Except.pure,Except.ok.injEq] at h
-  obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,sh,hs,_,_,_,_,_,_,_,_,_,_,_,_,_,_,b,hb,rfl⟩ := h
-  refine ⟨sh,hs,(minus _ _ _ hb).symm,?_⟩
-  simp [List.mem_mergeSort]
+      (x.id,⟨x.id,x.amount,x.atMs,c.throughHeight,c.liabilityRelease,(takeLots sh.lots x.amount).1⟩) ∈ c.share.pending := by
+  by_cases nom : (x.key.2.1 != x.key.2.2) = true
+  · simp only [prepareUnbond,if_pos nom,bindOK,Pure.pure,Except.pure,Except.ok.injEq] at h
+    obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,sh,hs,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,b,hb,_,_,_,_,rfl⟩ := h
+    refine ⟨sh,hs,(minus _ _ _ hb).symm,?_⟩
+    simp [List.mem_mergeSort]
+  · simp only [prepareUnbond,if_neg nom,bindOK,Pure.pure,Except.pure,Except.ok.injEq] at h
+    obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,sh,hs,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,b,hb,_,_,_,_,rfl⟩ := h
+    refine ⟨sh,hs,(minus _ _ _ hb).symm,?_⟩
+    simp [List.mem_mergeSort]
 
 end Iroha.Isi.Finance.Staking

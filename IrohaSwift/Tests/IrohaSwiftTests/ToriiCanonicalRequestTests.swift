@@ -30,7 +30,7 @@ final class ToriiCanonicalRequestTests: XCTestCase {
 
     func testHeadersProduceVerifiableSignature() throws {
         let seed = Data(repeating: 7, count: 32)
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let url = URL(string: "https://example.com/v1/accounts/\(accountId)/assets?limit=5")!
         let body = Data("{\"account_id\":\"\(accountId)\"}".utf8)
         let timestampMs: UInt64 = 1_717_171_717_000
@@ -110,7 +110,7 @@ final class ToriiCanonicalRequestTests: XCTestCase {
             method: "POST",
             url: url,
             body: body,
-            accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             privateKey: seed,
             networkId: TestNetworkIds.canonical,
             timestampMs: timestampMs,

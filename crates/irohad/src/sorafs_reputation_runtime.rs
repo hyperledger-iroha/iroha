@@ -4,7 +4,10 @@
 //! never fabricates ledger pages, signatures, DAG acknowledgements, or native
 //! journal transactions: those operations remain behind deployment-injected,
 //! identity-pinned runtime adapters.
-use crate::sorafs_reputation_finalized_query::ReputationFinalizedArchiveRetentionControlV1;
+use crate::{
+    sorafs_reputation_finalized_query::ReputationFinalizedArchiveRetentionControlV1,
+    sorafs_service_supervision::{retry_pause, stopped_until_shutdown},
+};
 use eyre::{Result, WrapErr, bail};
 use iroha_config::parameters::{actual::SorafsReputationRuntime, is_production_runtime_handle};
 use iroha_data_model::{
@@ -47,6 +50,7 @@ use std::{
     time::{Duration, Instant},
 };
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const SERVICE: &str = "committed reputation";
 const MIN_RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONCILIATION_TIMEOUT_POLL_MULTIPLIER: u32 = 3;
 const RECONCILIATION_FRESHNESS_GRACE_POLLS: u32 = 2;
@@ -525,31 +529,37 @@ pub(crate) fn start_deferred(
     let task = tokio::task::spawn(async move {
         let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failures = 0_u32;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
                     match activation_probe() {
                         Ok(false) => {
+                            failures = 0;
                             iroha_logger::debug!(
                                 "committed SoraFS reputation runtime is awaiting finalized archive activation"
                             );
                             continue;
                         }
                         Err(error) => {
+                            failures = failures.saturating_add(1);
+                            interval.reset_after(retry_pause(poll_interval, failures));
                             iroha_logger::error!(
                                 ?error,
-                                "committed SoraFS reputation archive activation failed closed"
+                                failures,
+                                "committed SoraFS reputation archive activation failed, retrying later"
                             );
-                            shutdown_signal.send();
-                            return;
+                            continue;
                         }
                         Ok(true) => {}
                     }
                     let Some(dependencies) = dependencies.take() else {
-                        iroha_logger::error!(
-                            "deferred committed SoraFS reputation dependencies were already consumed"
-                        );
-                        shutdown_signal.send();
+                        stopped_until_shutdown(
+                            SERVICE,
+                            "the deferred dependencies were already consumed",
+                            &shutdown_signal,
+                        )
+                        .await;
                         return;
                     };
                     let active = match assemble_active(
@@ -560,20 +570,17 @@ pub(crate) fn start_deferred(
                     ) {
                         Ok(active) => active,
                         Err(error) => {
-                            iroha_logger::error!(
-                                ?error,
-                                "deferred committed SoraFS reputation runtime assembly failed"
-                            );
-                            shutdown_signal.send();
+                            stopped_until_shutdown(
+                                SERVICE,
+                                format!("assembly failed: {error:#}"),
+                                &shutdown_signal,
+                            )
+                            .await;
                             return;
                         }
                     };
                     if let Err(error) = activation_handle.install_active(active.clone()) {
-                        iroha_logger::error!(
-                            %error,
-                            "deferred committed SoraFS reputation runtime activation was duplicated"
-                        );
-                        shutdown_signal.send();
+                        stopped_until_shutdown(SERVICE, error, &shutdown_signal).await;
                         return;
                     }
                     record_status_metrics(&activation_handle);
@@ -2129,6 +2136,49 @@ mod tests {
         ));
         shutdown.send();
     }
+    #[tokio::test]
+    async fn a_failing_activation_probe_is_repeated_and_never_ends_the_node() {
+        let temp = TempDir::new().expect("tempdir");
+        let network_id = network_id("reputation-runtime-probe");
+        let trust_policy = trust_policy();
+        let mut config = config(
+            temp.path().join("deferred-state"),
+            &network_id,
+            trust_policy.as_ref(),
+        );
+        config.poll_interval = Duration::from_millis(100);
+        let dependencies = dependencies(
+            &config,
+            &network_id,
+            trust_policy.as_ref(),
+            &config.finalized_query_handle,
+        );
+        let shutdown = ShutdownSignal::new();
+        let probes = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&probes);
+        let activation_probe: ReputationRuntimeActivationProbeV1 = Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Err(eyre::eyre!("archive temporarily unreadable"))
+        });
+        let (_handle, _child) = start_deferred(
+            &config,
+            &network_id,
+            trust_policy.as_ref(),
+            dependencies,
+            activation_probe,
+            shutdown.clone(),
+        )
+        .expect("deferred runtime identity preflight");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while probes.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the probe is repeated");
+        assert!(!shutdown.is_sent());
+        shutdown.send();
+    }
     #[test]
     fn daemon_owned_query_qualification_matches_worker_policy() {
         let temp = TempDir::new().expect("tempdir");
@@ -2927,11 +2977,9 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let network_id = network_id("reputation-runtime-test");
         let trust_policy = trust_policy();
-        let config = config(
-            temp.path().to_path_buf(),
-            &network_id,
-            trust_policy.as_ref(),
-        );
+        let state_dir = temp.path().canonicalize().unwrap().join("reputation");
+        iroha_fs::PrivateDirectory::open_or_create(&state_dir).unwrap();
+        let config = config(state_dir, &network_id, trust_policy.as_ref());
         let runtime_dependencies = dependencies(
             &config,
             &network_id,

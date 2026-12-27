@@ -233,12 +233,19 @@ impl MainNativeDeepPointsV1 {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(in super::super) fn evaluate_v1(
         &self,
         native: &[F],
         mask: &[F],
     ) -> Result<[E; 2], ZkX509StarkErrorV1> {
         self.validate_column_v1(native, mask)?;
+        Ok(self.evaluate_validated_v1(native, mask))
+    }
+
+    // Both paths borrow these exact immutable slices from validation through
+    // evaluation. Never transfer this precondition to regenerated source rows.
+    fn evaluate_validated_v1(&self, native: &[F], mask: &[F]) -> [E; 2] {
         // Use the same exact widened field reduction as composition. Splitting
         // the cyclic shift avoids copying a second weight table:
         // L_i(omega*z) = L_(i-1 mod N)(z), including subgroup points.
@@ -255,7 +262,7 @@ impl MainNativeDeepPointsV1 {
             let mask_value = main_composition_mix::mix_residues_v1(mask, powers);
             *value = value.add(mask_value.mul(self.vanishing));
         }
-        Ok(values)
+        values
     }
 }
 
@@ -334,7 +341,7 @@ impl MainNativeDeepQuotientV1 {
         columns
             .par_iter()
             .try_for_each(|(native, mask, values, _)| {
-                if points.evaluate_v1(native, mask)? != *values {
+                if points.evaluate_validated_v1(native, mask) != *values {
                     return Err(ZkX509StarkErrorV1::ConstraintOpening);
                 }
                 Ok(())

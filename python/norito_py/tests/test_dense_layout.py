@@ -22,6 +22,7 @@ from norito.compression import compress_zstd, decompress_zstd
 from norito.crc64 import crc64
 from norito.errors import DecodeError, NoritoError, UnsupportedVersionError
 from norito.header import COMPACT_LEN, NoritoHeader
+from norito.varint import VarintError, append_varint, decode_varint, encode_varint, iter_varints
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -201,6 +202,25 @@ class DenseLayoutTests(unittest.TestCase):
             retagged = frame[:5] + bytes([wrong.value]) + frame[6:]
             with self.subTest(layout=layout), self.assertRaises(NoritoError):
                 decode(retagged, adapter)
+
+    def test_shared_varints_enforce_u64_and_preserve_offsets(self):
+        values = [0, 127, 128, 1 << 63, (1 << 64) - 1]
+        encoded = bytearray()
+        for value in values:
+            append_varint(encoded, value)
+        self.assertEqual(encoded, b"".join(map(encode_varint, values)))
+        self.assertEqual(list(iter_varints(bytes(encoded))), values)
+        self.assertEqual(decode_varint(bytes(encoded), 2), (128, 4))
+        for value in (-1, 1 << 64):
+            with self.assertRaises(VarintError):
+                encode_varint(value)
+        for payload in (b"\x80\x00", b"\x80" * 9 + b"\x02", b"\xff" * 10):
+            for layout in (CURRENT, DENSE):
+                reader = NoritoDecoder(b"\x00" + payload, 0, layout=layout)
+                self.assertEqual(reader.read_length(compact=True), 0)
+                with self.assertRaises(DecodeError):
+                    reader.read_length(compact=True)
+                self.assertEqual(reader.offset, 1)
 
     def test_dense_varints_are_shortest_and_bounded(self):
         for payload in (b"\x80\x00", b"\x81\x00\x01", b"\x80", b"\x80" * 9 + b"\x02", b"\xff" * 10):

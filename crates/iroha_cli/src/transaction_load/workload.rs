@@ -230,18 +230,18 @@ fn validate_pool(authorities: &[&AccountId], records: &[Record]) -> Result<()> {
     Ok(())
 }
 
-fn preflight_accounts(
+async fn preflight_accounts(
     authorities: &[&AccountId],
     records: &[Record],
     parameters: &Parameters,
     recorder: &dyn Recorder,
-    mut read: impl FnMut(usize, &AccountId) -> Result<Account>,
+    mut read: impl AsyncFnMut(usize, &AccountId) -> Result<Account>,
 ) -> Result<Baselines> {
     validate_pool(authorities, records)?;
     validate_value_limit(parameters)?;
     let mut baselines = Vec::with_capacity(authorities.len());
     for (index, authority) in authorities.iter().enumerate() {
-        let baseline = read(index, authority)?;
+        let baseline = read(index, authority).await?;
         require_baseline(&baseline, authority)?;
         let (expected, count) = expected_account(&baseline, records, index)?;
         let expected_frame = checked_account(&expected, MAX_ACCOUNT_FRAME_BYTES)?;
@@ -254,12 +254,12 @@ fn preflight_accounts(
     Ok(Baselines(baselines))
 }
 
-fn verify_accounts(
+async fn verify_accounts(
     authorities: &[&AccountId],
     records: &[Record],
     baselines: &Baselines,
     recorder: &dyn Recorder,
-    mut read: impl FnMut(usize, &AccountId) -> Result<Account>,
+    mut read: impl AsyncFnMut(usize, &AccountId) -> Result<Account>,
 ) -> Result<()> {
     validate_pool(authorities, records)?;
     if records
@@ -278,7 +278,7 @@ fn verify_accounts(
             bail!("workload baseline authority changed before verification");
         }
         let (expected, count) = expected_account(baseline, records, index)?;
-        let observed = read(index, authority)?;
+        let observed = read(index, authority).await?;
         let digest = verify_account(&expected, &observed)?;
         recorder.record(norito::json!({"event": "workload_account_postcondition",
             "authority": (authority.to_string()), "account_index": index,
@@ -288,7 +288,7 @@ fn verify_accounts(
     Ok(())
 }
 
-pub(super) fn preflight(
+pub(super) async fn preflight(
     backend: &SdkBackend,
     records: &[Record],
     recorder: &dyn Recorder,
@@ -296,8 +296,9 @@ pub(super) fn preflight(
     if backend.clients.len() != backend.accounts.len() || backend.clients.is_empty() {
         bail!("workload clients do not match the fixed account pool");
     }
-    let parameters = backend.clients[0]
+    let parameters = backend.accounts[0]
         .query_single(FindParameters)
+        .await
         .map_err(|_| eyre!("workload parameter preflight failed; remote details omitted"))?;
     let authorities: Vec<_> = backend
         .accounts
@@ -309,17 +310,19 @@ pub(super) fn preflight(
         records,
         &parameters,
         recorder,
-        |index, authority| {
-            backend.clients[index]
+        async |index, authority| {
+            backend.accounts[index]
                 .query_single(FindAccountById::new(authority.clone()))
+                .await
                 .map_err(|_| {
                     eyre!("workload account preflight read failed; remote details omitted")
                 })
         },
     )
+    .await
 }
 
-pub(super) fn verify(
+pub(super) async fn verify(
     backend: &SdkBackend,
     records: &[Record],
     baselines: &Baselines,
@@ -341,14 +344,16 @@ pub(super) fn verify(
         records,
         baselines,
         recorder,
-        |index, authority| {
-            backend.clients[index]
+        async |index, authority| {
+            backend.accounts[index]
                 .query_single(FindAccountById::new(authority.clone()))
+                .await
                 .map_err(|_| {
                     eyre!("workload account postcondition read failed; remote details omitted")
                 })
         },
     )
+    .await
     // These reads prove useful effects. Which lanes carried them is observed by the scaling
     // gate from the nodes' committed lane frontiers, not by this collector.
 }

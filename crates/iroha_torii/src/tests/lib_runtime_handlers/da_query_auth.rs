@@ -152,7 +152,7 @@ mod da_query_auth {
             router,
             request(path, &body, headers),
             StatusCode::FORBIDDEN,
-            "query_validation_failed",
+            "canonical_account_not_registered",
             "account is not registered",
         )
         .await;

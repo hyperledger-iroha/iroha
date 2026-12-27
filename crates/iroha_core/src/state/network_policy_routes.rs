@@ -305,7 +305,9 @@ struct SourceRow {
 /// Fixed backing remains charged while output/transaction owners coexist with these rows.
 /// No row owns a String, Vec, reconstructed World, or second authority snapshot.
 pub(super) struct CapturedNetworkPolicyRoutes {
-    carrier: HashOf<BlockHeader>,
+    // Retain the exact consensus preimage once. Both admission and execution
+    // check it for each input without serializing the same header again.
+    carrier: BlockHeader,
     rows: ChargedBuffer<SourceRow>,
     candidate_testing: Option<AuthenticatedParliamentCandidateTestingV1>,
     invalid_context: Option<&'static str>,
@@ -327,7 +329,7 @@ impl CapturedNetworkPolicyRoutes {
                 }
             })?;
         Ok(Self {
-            carrier: source.hash(),
+            carrier: source.header(),
             rows,
             candidate_testing: None,
             invalid_context: None,
@@ -360,7 +362,7 @@ impl CapturedNetworkPolicyRoutes {
         state: &StateBlock<'_>,
         source: &SignedBlock,
     ) -> Result<(), ExecutionAttemptError<&'static str>> {
-        if self.carrier != source.hash()
+        if self.carrier != source.header()
             || state._curr_block != source.header()
             || !self.rows.as_slice().is_empty()
         {
@@ -485,7 +487,7 @@ impl CapturedNetworkPolicyRoutes {
         if let Some(error) = self.invalid_context {
             return Err(error);
         }
-        if source.hash() != self.carrier
+        if source.header() != self.carrier
             || source.network_entrypoint_count() != self.rows.as_slice().len()
         {
             return Err("physical policy owner belongs to another carrier");
@@ -513,9 +515,9 @@ impl CapturedNetworkPolicyRoutes {
         }
         let candidate_testing = self.candidate_testing.filter(|selection| {
             matches!(row.route.projection, PolicyProjection::Genesis(_))
-                && selection.network_id() == NetworkId::from_genesis_hash(self.carrier)
                 && selection.source_position().0 == index
                 && selection.source_entrypoint_hash() == row.entrypoint
+                && selection.network_id() == NetworkId::from_genesis_hash(self.carrier.hash())
         });
         let route = CapturedNetworkPolicyRoute {
             native: row.route.native,

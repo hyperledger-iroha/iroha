@@ -42,16 +42,8 @@ impl Snapshot {
         phase: SnapshotPhase,
         budget: &AllocationBudget,
     ) -> Result<Self, crate::beacon::GlobalThresholdBeaconSessionError> {
-        crate::beacon::validate_dkg_session(&session)?;
+        let algorithm = input_algorithm(&session, roster)?;
         let n = usize::from(session.committee_size);
-        if n != roster.len()
-            || roster
-                .iter()
-                .any(|peer| peer.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal)
-            || crate::beacon::global_threshold_beacon_roster_hash_v1(roster) != session.roster_hash
-        {
-            return Err(crate::beacon::GlobalThresholdBeaconError::InvalidDkgSession.into());
-        }
         let (rows, first) = match phase {
             SnapshotPhase::SinglePublication { seat } => {
                 if seat == 0 || usize::from(seat) > n {
@@ -90,10 +82,12 @@ impl Snapshot {
             PreparedRecipient::new(roster[first + index].public_key(), budget)
         })?;
         let dealers = Rows::new(rows, budget, |_| {
-            PreparedDealer::new(session.threshold, budget)
+            PreparedDealer::new(session.threshold, algorithm, budget)
         })?;
-        let edges = Rows::new(edges, budget, |_| Edge::new(budget))?;
-        let acceptances = Rows::new(acceptance_count, budget, |_| Acceptance::new(budget))?;
+        let edges = Rows::new(edges, budget, |_| Edge::new(algorithm, budget))?;
+        let acceptances = Rows::new(acceptance_count, budget, |_| {
+            Acceptance::new(algorithm, budget)
+        })?;
         let ledger = Ledger::new(entries, budget)?;
         Ok(Self {
             session,

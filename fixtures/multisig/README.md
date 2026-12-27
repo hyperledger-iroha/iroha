@@ -23,7 +23,10 @@ Consumers:
 - Java `InstructionBatchHashJavaConsumerTest` calls the canonical Kotlin public
   encoder, decoder and hash operation with the same fixture.
 
-The duplicate Java implementation's older hash does not define canonical bytes.
-Its remaining assertions and capabilities must migrate into Kotlin-owned
-consumers before that implementation is removed. This fixture does not qualify
+- The duplicate Java implementation's `NoritoCodecAdapterTests` compares the nested
+  frame and the hash and rejects the extra prefix.
+
+The duplicate Java implementation does not define canonical bytes. Its remaining
+assertions and capabilities must migrate into Kotlin-owned consumers before that
+implementation is removed. This fixture does not qualify
 native account validation, JNI, Android devices or release artifacts.

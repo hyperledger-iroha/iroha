@@ -1264,7 +1264,8 @@ mod tests {
             ticket_id: RepairTicketId("REP-351".into()),
             provider_id: provider_id(),
             manifest_digest: manifest_digest(),
-            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            auditor_account:
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".into(),
             proposed_penalty: proposed_penalty
                 .parse()
                 .expect("canonical XOR proposed penalty"),
@@ -1346,7 +1347,8 @@ mod tests {
         let report = RepairReportV1 {
             version: REPAIR_REPORT_VERSION_V1,
             ticket_id: RepairTicketId("REP-351".into()),
-            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            auditor_account:
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".into(),
             submitted_at_unix: 1_704_361_600,
             evidence: sample_evidence(),
             notes: Some("auto-generated from PoR pipeline".into()),
@@ -1363,7 +1365,9 @@ mod tests {
         let in_progress = RepairTaskStateV1::InProgress(InProgressRepairStateV1 {
             queued_at_unix: 1,
             started_at_unix: 2,
-            repair_agent: Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into()),
+            repair_agent: Some(
+                "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8".into(),
+            ),
         });
         assert!(in_progress.validate().is_ok());
         let completed = RepairTaskStateV1::Completed(CompletedRepairStateV1 {
@@ -1381,7 +1385,8 @@ mod tests {
             ticket_id: RepairTicketId("REP-351".into()),
             manifest_digest: manifest_digest(),
             provider_id: provider_id(),
-            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            auditor_account:
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".into(),
             state: RepairTaskStateV1::Queued(QueuedRepairStateV1 {
                 queued_at_unix: 1,
                 sla_deadline_unix: Some(2),
@@ -1511,7 +1516,8 @@ mod tests {
             ticket_id: RepairTicketId("REP-351".into()),
             provider_id: provider_id(),
             manifest_digest: manifest_digest(),
-            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            auditor_account:
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".into(),
             proposed_penalty: too_precise,
             submitted_at_unix: 1_704_361_600,
             rationale: "Repeated PoR failures beyond SLA".into(),
@@ -1639,7 +1645,7 @@ mod tests {
     }
     #[test]
     fn repair_audit_event_roundtrips() {
-        let actor = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+        let actor = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
         let payload = RepairTaskEventV1 {
             version: REPAIR_TASK_EVENT_VERSION_V1,
             ticket_id: RepairTicketId("REP-600".into()),

@@ -8,7 +8,7 @@ namespace Hyperledger.Iroha.Petal;
 /// </summary>
 /// <remarks>
 /// Frame output is bit-identical to the Rust reference encoder (pinned by
-/// <c>fixtures/petal/petal_stream_v5.json</c>), turn and kana lanes included. The
+/// <c>fixtures/petal/petal_stream_v6.json</c>), turn and kana lanes included. The
 /// frame counter wraps at 65536 on a beacon frame, so atom ids repeat cleanly.
 /// </remarks>
 public sealed class PetalStreamEncoder
@@ -49,6 +49,14 @@ public sealed class PetalStreamEncoder
     /// <summary>Frames needed to send every source atom once (no losses, no repair).</summary>
     public int SystematicFrames { get; }
 
+    /// <summary>
+    /// Recommended recovery cards for a finite export. For automatic playback, add
+    /// <see cref="SystematicFrames"/>. Allow four atoms per frame from one sector
+    /// plus 16 repair equations, rounded up to a full beacon cycle.
+    /// A live display should continue advancing its counter.
+    /// </summary>
+    public int RecommendedLoopFrames => ((source.Length + 16 + 63) / 64) * 16;
+
     /// <summary>The data bytes of every lane of <paramref name="frame"/>, turn and kana lanes included.</summary>
     /// <param name="frame">Frame counter.</param>
     /// <returns>
@@ -61,20 +69,19 @@ public sealed class PetalStreamEncoder
         foreach (var lane in PetalLanes.Fields)
         {
             var data = NewLane(lane, frame);
-            WriteAtoms(data.AsSpan(PetalLanes.LaneHeaderLength), PetalStream.LaneFirstId(lane, frame), PetalLanes.FieldAtoms);
-            fields[PetalLanes.Sector(lane)] = data;
+            var sector = PetalLanes.Sector(lane);
+            var carriesBeacon = sector == PetalStream.FieldBeaconSector(frame);
+            var count = carriesBeacon ? PetalLanes.FieldAtoms - 1 : PetalLanes.FieldAtoms;
+            WriteAtoms(data.AsSpan(PetalLanes.LaneHeaderLength), PetalStream.LaneFirstId(lane, frame), count);
+            if (carriesBeacon)
+                WriteBeacon(data, (byte)sector);
+            fields[sector] = data;
         }
 
         var d = NewLane(PetalLane.D, frame);
         if (PetalStream.IsBeaconFrame(frame))
         {
-            var body = d.AsSpan(PetalLanes.LaneHeaderLength);
-            body[0] = PetalStream.FormatVersion;
-            body[1] = Meta.Kind;
-            body[2] = (byte)(Meta.Length >> 16);
-            body[3] = (byte)(Meta.Length >> 8);
-            body[4] = (byte)Meta.Length;
-            BinaryPrimitives.WriteUInt32BigEndian(body[5..PetalStream.BeaconBodyLength], Meta.Crc);
+            WriteBeacon(d, PetalLayout.Sectors);
         }
         else
         {
@@ -137,6 +144,19 @@ public sealed class PetalStreamEncoder
         data[1] = (byte)(frame >> 8);
         data[2] = (byte)frame;
         return data;
+    }
+
+    private void WriteBeacon(Span<byte> data, byte laneId)
+    {
+        var body = data[^PetalLanes.AtomLength..];
+        body[0] = PetalStream.FormatVersion;
+        body[1] = Meta.Kind;
+        body[2] = (byte)(Meta.Length >> 16);
+        body[3] = (byte)(Meta.Length >> 8);
+        body[4] = (byte)Meta.Length;
+        BinaryPrimitives.WriteUInt32BigEndian(body[5..9], Meta.Crc);
+        BinaryPrimitives.WriteUInt32BigEndian(body[9..13], PetalStream.BeaconCheck(data, laneId));
+        body[13..].Clear();
     }
 
     /// <summary>Writes <paramref name="count"/> consecutive atoms from <paramref name="firstId"/> to the start of <paramref name="target"/>.</summary>

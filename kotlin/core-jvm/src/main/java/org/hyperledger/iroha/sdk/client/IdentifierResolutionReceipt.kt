@@ -25,8 +25,10 @@ class IdentifierResolutionReceipt(
     val expiresAtMs: Long? get() = payload.execution.expiresAtMs
     val backend: String get() = payload.execution.backend
 
-    /** Verifies only the resolver signature for the independently intended network.
-     * Separate phone attestor and ledger admission are performed by Torii/Core. */
+    /**
+     * Verifies the ML-DSA-87 resolver signature for an independently selected active
+     * policy and network. Torii and Core check the opening, phone attestor and ledger state.
+     */
     fun verifyResolverAttestation(policy: IdentifierPolicySummary, intendedNetworkId: NetworkId): Boolean =
         IdentifierReceiptVerifier.verifyResolverSignature(this, policy, intendedNetworkId)
 }

@@ -29,7 +29,7 @@ use std::{
     },
 };
 
-const CHILD_INPUT_MAX: u64 = 32 * 1024 * 1024;
+pub(super) const CHILD_INPUT_MAX: u64 = 32 * 1024 * 1024;
 pub(super) const CHILD_REPORT_MAX: usize = 512 * 1024;
 pub(super) const CHILD_LOG_MAX: usize = 1024 * 1024;
 const ARTIFACT_FILE_MAX: usize = 32 * 1024 * 1024 + 28;
@@ -186,6 +186,7 @@ pub(super) struct ChildReport {
     pub(super) evidence: Option<iroha_data_model::query::CommittedTransaction>,
     pub(super) openings: u64,
     pub(super) stages: u64,
+    pub(super) preflights: u64,
     pub(super) reservations: u64,
     pub(super) reconciliations: u64,
 }
@@ -306,11 +307,13 @@ struct WorkflowCustodySnapshot {
 fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustodySnapshot> {
     let folder = "journals";
     let directory = root.open_child(folder)?;
-    let mut names = directory.entries(4)?;
+    // Two journals (preparation and settlement) and three journal-less leases: the proof
+    // worker, the phase worker and the settlement's carrier choice.
+    let mut names = directory.entries(5)?;
     names.sort();
     let mut result = Vec::new();
     let mut worker_round = None;
-    let mut phase_binding = None;
+    let mut settlement_binding = None;
     let mut settlement = None;
     let mut lease_rows = Vec::new();
     let mut drivers = std::collections::BTreeSet::new();
@@ -356,8 +359,11 @@ fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustod
                         .and_then(|round| round.round_id);
                 } else {
                     let network: iroha_data_model::NetworkId = journal.identity.network.parse()?;
-                    phase_binding =
-                        Some((*network.as_bytes(), journal.identity.request_context_digest));
+                    settlement_binding = Some((
+                        *network.as_bytes(),
+                        journal.identity.request_context_digest,
+                        WorkflowId::from_bytes(id),
+                    ));
                     settlement = Some(WorkflowId::from_bytes(id));
                 }
                 // Recovery may reconcile observations but may not open or dispatch effects.
@@ -377,7 +383,7 @@ fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustod
     }
     {
         for (name, role) in
-            require_original_worker_leases(worker_round, phase_binding, &lease_rows)?
+            require_original_worker_leases(worker_round, settlement_binding, &lease_rows)?
         {
             // Pin the storage-owned lease identity. Lock contents are not application state.
             result.push((
@@ -393,9 +399,11 @@ fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustod
         settlement,
     })
 }
+/// `settlement` is the network, prepared request digest and workflow identity of the one
+/// original settlement journal. Every journal-less row must be one of the leases these derive.
 fn require_original_worker_leases(
     round: Option<Digest32>,
-    phase: Option<(Digest32, Digest32)>,
+    settlement: Option<(Digest32, Digest32, WorkflowId)>,
     leases: &[String],
 ) -> Result<Vec<(String, &'static str)>> {
     let mut expected = std::collections::BTreeMap::new();
@@ -408,7 +416,7 @@ fn require_original_worker_leases(
             "proof-worker-lease",
         );
     }
-    if let Some((network, request)) = phase {
+    if let Some((network, request, workflow)) = settlement {
         expected.insert(
             hex::encode(iroha::workflow::domain_digest(
                 b"iroha:private-settlement:global-phase-worker:v1\0",
@@ -416,10 +424,19 @@ fn require_original_worker_leases(
             )),
             "phase-worker-lease",
         );
+        // The SDK takes this lease for every run, abort and journaled recovery of the
+        // settlement, before it first stores the settlement journal.
+        expected.insert(
+            hex::encode(iroha::workflow::domain_digest(
+                b"iroha:private-settlement:carrier-choice:v1\0",
+                &[workflow.as_bytes()],
+            )),
+            "carrier-choice-lease",
+        );
     }
     ensure!(
         leases.iter().eq(expected.keys()),
-        "worker leases do not bind the original preparation round and prepared request"
+        "worker leases do not bind the original preparation round, prepared request and settlement workflow"
     );
     Ok(expected.into_iter().collect())
 }
@@ -550,17 +567,32 @@ fn journal_effect_digest(journal: &WorkflowJournalV1) -> Result<Hash> {
 }
 
 fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
+    Ok(configured_client(
+        &input.pins,
+        &input.intent,
+        input.account_chain_discriminant,
+        &input.endpoint,
+    )?
+    .account_client()?)
+}
+
+pub(super) fn configured_client(
+    pins: &Pins,
+    intent: &PrivateSettlementProofIntentV1,
+    account_chain_discriminant: u16,
+    endpoint: &str,
+) -> Result<SdkClient> {
     use iroha_config_base::{
         read::ConfigReader,
         toml::{TomlSource, Writer as TomlWriter},
     };
     let mut table = toml::Table::new();
     TomlWriter::new(&mut table)
-        .write("chain", input.pins.chain.clone())
-        .write("network_id", input.intent.network_id.to_string())
+        .write("chain", pins.chain.clone())
+        .write("network_id", intent.network_id.to_string())
         .write(
             ["account", "chain_discriminant"],
-            i64::from(input.account_chain_discriminant),
+            i64::from(account_chain_discriminant),
         )
         .write(
             ["account", "public_key"],
@@ -570,7 +602,7 @@ fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
             ["account", "private_key"],
             iroha_crypto::ExposedPrivateKey(ALICE_KEYPAIR.private_key().clone()).to_string(),
         )
-        .write("torii_url", input.endpoint.clone())
+        .write("torii_url", endpoint.to_owned())
         .write("torii_request_timeout_ms", 300_000_i64)
         .write(["transaction", "status_timeout_ms"], 300_000_i64)
         .write(["transaction", "time_to_live_ms"], 600_000_i64);
@@ -581,15 +613,23 @@ fn client(input: &ChildInput) -> Result<iroha::client::AccountClient> {
         .map_err(|error| eyre!("cold SDK client configuration: {error:?}"))?
         .parse()
         .map_err(|error| eyre!("cold SDK client configuration values: {error:?}"))?;
-    Ok(SdkClient::builder(config).build()?.account_client()?)
+    Ok(SdkClient::builder(config).build()?)
 }
 pub(super) fn verifier(input: &ChildInput) -> Result<SumeragiFinalityVerifier> {
+    pinned_verifier(&input.pins, &input.intent, &input.original_genesis)
+}
+
+pub(super) fn pinned_verifier(
+    pins: &Pins,
+    intent: &PrivateSettlementProofIntentV1,
+    genesis: &[u8],
+) -> Result<SumeragiFinalityVerifier> {
     ensure!(
-        input.intent.network_id == input.pins.network,
+        intent.network_id == pins.network,
         "caller intent substituted original network pin"
     );
-    let pins = input.pins.selected();
-    let authenticated = authenticate_signed_genesis_v1(&input.original_genesis, &pins)?;
+    let pins = pins.selected();
+    let authenticated = authenticate_signed_genesis_v1(genesis, &pins)?;
     Ok(SumeragiFinalityVerifier::new(
         authenticated.block(),
         &pins.chain_id,
@@ -597,13 +637,21 @@ pub(super) fn verifier(input: &ChildInput) -> Result<SumeragiFinalityVerifier> {
     )?)
 }
 fn options(input: &ChildInput) -> Result<PrivateSettlementRunOptions> {
+    // A call made before any audit approval waits for the audit threshold only for a short
+    // window, then returns the Prepare round pending.
+    let window = if input.mode == Mode::Unaudited {
+        prepared_operation::UNAUDITED_WINDOW
+    } else {
+        FINALITY_TIMEOUT
+    };
     Ok(PrivateSettlementRunOptions {
         workflow: iroha::workflow::WorkflowRunOptions {
-            observation_timeout: remaining(input)?.min(FINALITY_TIMEOUT),
+            observation_timeout: remaining(input)?.min(window),
             poll_interval: POLL_INTERVAL,
             retransmit_identical_bytes: false,
             retry_rejected_step: false,
         },
+        prepare_audit_poll_interval: None,
         max_finality_proof_reads: input.mode.finality_read_allowance(),
     })
 }
@@ -667,7 +715,6 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
         input.schema,
         input.minimum_context_time_ms,
         endpoints,
-        PrivateSettlementCapsulePaddingV1::KiB16,
         input.intent.expiry_height + SIDECAR_RETENTION_BLOCKS,
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         32 * 1024 * 1024,
@@ -691,6 +738,7 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
     ensure!(
         wallet.openings.load(Ordering::SeqCst) == 0
             && wallet.stages.load(Ordering::SeqCst) == 0
+            && wallet.preflights.load(Ordering::SeqCst) == 0
             && wallet.reservations_called.load(Ordering::SeqCst) == 0,
         "cold readonly recovery cannot reopen wallet secrets or acquire notes"
     );
@@ -720,8 +768,16 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
             );
             None
         } else if input.mode == Mode::Unaudited {
+            // No approval arrives within the short window: the SDK asks for no Prepare vote and
+            // returns the Prepare round pending without a cause; the parent checks the step
+            // from the journal.
             ensure!(
-                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(iroha::client::PrivateSettlementError::Workflow(error))) if error.step_index == Some(1) && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+                matches!(
+                    &result,
+                    Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(
+                        error
+                    )) if prepared_operation::prepare_round_pending(error)
+                ),
                 "unaudited original must stop at Prepare: {result:?}"
             );
             None
@@ -798,6 +854,12 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
     drop(operation);
     drop(account);
     drop(runtime);
+    // After the child's last operation, one atomic load and no I/O: neither preparation nor
+    // recovery may invoke a local withdrawal (CX1ay section 5). The count is not reported.
+    ensure!(
+        wallet.withdrawals.load(Ordering::SeqCst) == 0,
+        "cold preparation or recovery invoked a local wallet withdrawal"
+    );
     Ok(ChildReport {
         pid: std::process::id(),
         binding: input.binding()?,
@@ -809,6 +871,7 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
         evidence,
         openings: wallet.openings.load(Ordering::SeqCst) as u64,
         stages: wallet.stages.load(Ordering::SeqCst) as u64,
+        preflights: wallet.preflights.load(Ordering::SeqCst) as u64,
         reservations: wallet.reservations_called.load(Ordering::SeqCst) as u64,
         reconciliations: wallet.reconciliations.load(Ordering::SeqCst) as u64,
     })
@@ -834,7 +897,12 @@ fn validate_report(report: &ChildReport, input: &ChildInput, pid: u32) -> Result
         "local wallet consumption must follow a successful verified receipt"
     );
     if input.mode.requires_unchanged_effects() {
-        ensure!(report.openings == 0 && report.stages == 0 && report.reservations == 0);
+        ensure!(
+            report.openings == 0
+                && report.stages == 0
+                && report.preflights == 0
+                && report.reservations == 0
+        );
     }
     if matches!(input.mode, Mode::ReadOnly | Mode::RecoverCached) {
         ensure!(
@@ -863,9 +931,9 @@ async fn read_log(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> 
     );
     Ok(bytes)
 }
-fn require_exact_terminal(stdout: &[u8]) -> Result<()> {
+fn require_exact_terminal(stdout: &[u8], filter: &str) -> Result<()> {
     let text = std::str::from_utf8(stdout)?;
-    let expected = format!("test {} ... ok", test_filter()?);
+    let expected = format!("test {filter} ... ok");
     ensure!(
         text.lines()
             .filter(|line| *line == "running 1 test")
@@ -881,27 +949,80 @@ fn require_exact_terminal(stdout: &[u8]) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn spawn(
+// Never forward either stream or a child error chain. Accept only a single
+// complete marker with a closed vocabulary, even from a failed child.
+fn wallet_failure_marker(stderr: &[u8]) -> Option<&str> {
+    let mut markers = std::str::from_utf8(stderr)
+        .ok()?
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with("APS_N16_FAILURE_V1"));
+    let line = markers.next()?.strip_suffix('\n')?;
+    let (phase, category) = line
+        .strip_prefix("APS_N16_FAILURE_V1 phase=")?
+        .split_once(" category=")?;
+    (markers.next().is_none()
+        && matches!(
+            phase,
+            "input"
+                | "initialization"
+                | "finality_read"
+                | "finality_decode"
+                | "finality_verify"
+                | "read_limit"
+                | "context_read"
+                | "context_verify"
+                | "wallet"
+        )
+        && (matches!(category, "timeout" | "connection" | "admission" | "other")
+            || (phase == "context_read"
+                && matches!(category, "http_429" | "http_503" | "http_other"))))
+    .then_some(line)
+}
+
+#[test]
+fn wallet_failure_diagnostics_reject_untrusted_or_ambiguous_output() {
+    let marker = "APS_N16_FAILURE_V1 phase=finality_read category=connection";
+    let stderr = format!("private canary\n{marker}\nmore private text\n");
+    assert_eq!(wallet_failure_marker(stderr.as_bytes()), Some(marker));
+    for category in ["http_429", "http_503", "http_other"] {
+        let line = format!("APS_N16_FAILURE_V1 phase=context_read category={category}");
+        assert_eq!(
+            wallet_failure_marker(format!("{line}\n").as_bytes()),
+            Some(line.as_str())
+        );
+        assert_eq!(
+            wallet_failure_marker(format!("{line} private\n").as_bytes()),
+            None
+        );
+    }
+    for invalid in [
+        marker.to_owned(),
+        format!("{marker}\n{marker}\n"),
+        format!("{marker} secret\n"),
+        format!("{marker}\nAPS_N16_FAILURE_V1"),
+        format!("{}\n", marker.replace("connection", "secret")),
+        format!("{}\n", marker.replace("connection", "http_503")),
+        format!("{}\n", marker.replace("finality_read", "secret")),
+        format!("prefix {marker}\n"),
+    ] {
+        assert_eq!(wallet_failure_marker(invalid.as_bytes()), None);
+    }
+    assert_eq!(wallet_failure_marker(&[255]), None);
+}
+
+// Only the exact ignored test selected by its module may report success.
+pub(super) fn run_child(
     runtime: &tokio::runtime::Runtime,
-    input: &ChildInput,
+    filter: &str,
+    original: &[u8],
     deadline: Instant,
-) -> Result<CompletedChild> {
-    input.mode.validate()?;
-    remaining(input)?;
-    let original = zeroize::Zeroizing::new(norito::encode_canonical(input)?);
-    ensure!(original.len() as u64 <= CHILD_INPUT_MAX);
-    let root = iroha_fs::PrivateDirectory::open_exact(&input.custody_path)?;
-    let report_name = input.report_name();
-    ensure!(
-        root.read_optional(&report_name, CHILD_REPORT_MAX)?
-            .is_none(),
-        "stale child report already exists"
-    );
-    let (pid, stdout, stderr) = runtime.block_on(async {
+) -> Result<(u32, Vec<u8>, Vec<u8>)> {
+    ensure!(!original.is_empty() && original.len() as u64 <= CHILD_INPUT_MAX);
+    runtime.block_on(async {
         use tokio::io::AsyncWriteExt as _;
         let mut command = iroha_fs::ProcessCommand::new(std::env::current_exe()?)?;
         command
-            .arg(test_filter()?)
+            .arg(filter)
             .arg("--exact")
             .arg("--ignored")
             .arg("--test-threads=1")
@@ -929,16 +1050,12 @@ pub(super) fn spawn(
                 .take()
                 .ok_or_else(|| eyre!("child stdin unavailable"))?;
             let send_and_wait = async {
-                stdin.write_all(&original).await?;
+                stdin.write_all(original).await?;
                 stdin.shutdown().await?;
                 drop(stdin);
-                let status = child.wait().await?;
-                ensure!(status.success(), "fresh cold SDK child failed: {status}");
-                Ok::<_, eyre::Report>(())
+                Ok::<_, eyre::Report>(child.wait().await?)
             };
-            let ((), stdout, stderr) =
-                tokio::try_join!(send_and_wait, read_log(stdout), read_log(stderr))?;
-            Ok::<_, eyre::Report>((stdout, stderr))
+            tokio::try_join!(send_and_wait, read_log(stdout), read_log(stderr))
         })
         .await;
         if !matches!(outcome, Ok(Ok(_))) {
@@ -949,10 +1066,33 @@ pub(super) fn spawn(
                 .await
                 .wrap_err("cold child cleanup did not reap original process")??;
         }
-        let (stdout, stderr) = outcome.wrap_err("original cold SDK deadline elapsed")??;
-        require_exact_terminal(&stdout)?;
+        let (status, stdout, stderr) = outcome.wrap_err("original cold SDK deadline elapsed")??;
+        ensure!(
+            status.success(),
+            "fresh cold SDK child failed: {status} {}",
+            wallet_failure_marker(&stderr).unwrap_or("no diagnostic")
+        );
+        require_exact_terminal(&stdout, filter)?;
         Ok::<_, eyre::Report>((pid, stdout, stderr))
-    })?;
+    })
+}
+pub(super) fn spawn(
+    runtime: &tokio::runtime::Runtime,
+    input: &ChildInput,
+    deadline: Instant,
+) -> Result<CompletedChild> {
+    input.mode.validate()?;
+    remaining(input)?;
+    let original = zeroize::Zeroizing::new(norito::encode_canonical(input)?);
+    ensure!(original.len() as u64 <= CHILD_INPUT_MAX);
+    let root = iroha_fs::PrivateDirectory::open_exact(&input.custody_path)?;
+    let report_name = input.report_name();
+    ensure!(
+        root.read_optional(&report_name, CHILD_REPORT_MAX)?
+            .is_none(),
+        "stale child report already exists"
+    );
+    let (pid, stdout, stderr) = run_child(runtime, &test_filter()?, &original, deadline)?;
     ensure!(
         Instant::now() < deadline,
         "child report missed original deadline"
@@ -1108,6 +1248,7 @@ fn cold_child_rejects_substituted_signed_genesis_before_wallet_and_binds_reports
                 evidence: None,
                 openings: 0,
                 stages: 0,
+                preflights: 0,
                 reservations: 0,
                 reconciliations: 0,
             };
@@ -1162,9 +1303,21 @@ fn cold_child_terminal_and_logs_are_exact_and_bounded() {
         "running 1 test\ntest {} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 5 filtered out; finished in 0.01s\n",
         test_filter().unwrap()
     );
-    assert!(require_exact_terminal(terminal.as_bytes()).is_ok());
-    assert!(require_exact_terminal(b"running 0 tests\ntest result: ok. 0 passed;").is_err());
-    assert!(require_exact_terminal(format!("{terminal}{terminal}").as_bytes()).is_err());
+    assert!(require_exact_terminal(terminal.as_bytes(), &test_filter().unwrap()).is_ok());
+    assert!(
+        require_exact_terminal(
+            b"running 0 tests\ntest result: ok. 0 passed;",
+            &test_filter().unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        require_exact_terminal(
+            format!("{terminal}{terminal}").as_bytes(),
+            &test_filter().unwrap()
+        )
+        .is_err()
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1181,7 +1334,7 @@ fn cold_child_terminal_and_logs_are_exact_and_bounded() {
 }
 
 #[test]
-fn cold_snapshot_accepts_only_the_original_round_and_phase_worker_leases() {
+fn cold_snapshot_accepts_only_the_original_round_phase_and_carrier_choice_leases() {
     let original = [7; 32];
     let name = hex::encode(iroha::workflow::domain_digest(
         b"iroha:private-settlement:proof-worker:v1\0",
@@ -1196,22 +1349,50 @@ fn cold_snapshot_accepts_only_the_original_round_and_phase_worker_leases() {
         require_original_worker_leases(Some(original), None, &[name.clone(), name.clone()])
             .is_err()
     );
-    let phase = ([9; 32], [10; 32]);
+    let workflow = WorkflowId::from_bytes([12; 32]);
+    let settlement = ([9; 32], [10; 32], workflow);
     let phase_name = hex::encode(iroha::workflow::domain_digest(
         b"iroha:private-settlement:global-phase-worker:v1\0",
-        &[&phase.0, &phase.1],
+        &[&settlement.0, &settlement.1],
     ));
-    let mut leases = vec![name, phase_name];
+    let choice_name = hex::encode(iroha::workflow::domain_digest(
+        b"iroha:private-settlement:carrier-choice:v1\0",
+        &[workflow.as_bytes()],
+    ));
+    let mut leases = vec![name.clone(), phase_name.clone(), choice_name.clone()];
     leases.sort();
-    assert!(require_original_worker_leases(Some(original), Some(phase), &leases).is_ok());
+    let accepted = require_original_worker_leases(Some(original), Some(settlement), &leases)
+        .expect("the three leases of one original preparation and settlement");
+    assert_eq!(accepted.len(), 3);
+    assert!(
+        accepted
+            .iter()
+            .any(|(lease, role)| *lease == choice_name && *role == "carrier-choice-lease")
+    );
     assert!(require_original_worker_leases(Some(original), None, &leases).is_err());
-    assert!(require_original_worker_leases(None, Some(phase), &leases).is_err());
+    assert!(require_original_worker_leases(None, Some(settlement), &leases).is_err());
+    for changed in [
+        ([11; 32], settlement.1, settlement.2),
+        (settlement.0, [11; 32], settlement.2),
+        (settlement.0, settlement.1, WorkflowId::from_bytes([11; 32])),
+    ] {
+        assert!(require_original_worker_leases(Some(original), Some(changed), &leases).is_err());
+    }
+    // A settlement journal without its carrier-choice or phase lease, or with a repeated
+    // lease row, is not a normal checkpoint.
+    let mut without_choice = vec![name.clone(), phase_name.clone()];
+    without_choice.sort();
     assert!(
-        require_original_worker_leases(Some(original), Some(([11; 32], phase.1)), &leases).is_err()
+        require_original_worker_leases(Some(original), Some(settlement), &without_choice).is_err()
     );
+    let mut without_phase = vec![name.clone(), choice_name.clone()];
+    without_phase.sort();
     assert!(
-        require_original_worker_leases(Some(original), Some((phase.0, [11; 32])), &leases).is_err()
+        require_original_worker_leases(Some(original), Some(settlement), &without_phase).is_err()
     );
+    let mut repeated = vec![name, phase_name, choice_name.clone(), choice_name];
+    repeated.sort();
+    assert!(require_original_worker_leases(Some(original), Some(settlement), &repeated).is_err());
 }
 
 #[test]

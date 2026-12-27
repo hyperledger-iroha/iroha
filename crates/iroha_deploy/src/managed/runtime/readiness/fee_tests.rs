@@ -64,6 +64,7 @@ fn all_generated_profiles_select_their_original_bounded_asset_without_services_o
                 .name_hash(),
         ),
         dataspace_alias: alias.into(),
+        child_admin_policy: None,
     };
     let ports = LocalnetPorts::reserve().unwrap();
     let prepared = crate::sora_network::prepare_private_root(

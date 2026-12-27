@@ -32,22 +32,9 @@ where
     if bytes.len() > maximum {
         return Err(Error::CapacityLimit.into());
     }
-    let elements = maximum.checked_mul(8).ok_or(Error::CapacityLimit)?;
-    let decode = norito::DecodeLimits::new(elements, maximum, elements, graph.next_limit()?, 64);
-    let (result, usage) = norito::core::with_decode_limits_measured(decode, || {
-        norito::decode_canonical_for_admission(bytes, decode)
-    });
-    let value = result.map_err(|error| -> QueryAttemptError {
-        match error.into_local_refusal() {
-            Ok(original) => {
-                crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-            }
-            Err(error) if error.error().is_decode_resource_limit() => Error::CapacityLimit.into(),
-            Err(_) => Error::Conversion("invalid canonical native relationship row".into()).into(),
-        }
-    })?;
-    graph.record_decoded(usage.total_allocated_bytes())?;
-    Ok(Some(value))
+    graph
+        .decode_native_row(bytes, "asset_relationship")
+        .map(Some)
 }
 
 fn watermark(state: &impl StateReadOnly) -> Result<(u64, u64), Error> {
@@ -81,8 +68,11 @@ pub(super) fn collect_asset_fi(
         .world()
         .account(&query.account_id)
         .map_err(|error| Error::Conversion(error.to_string()))?;
+    // The relationship retains up to three individually bounded native records.
+    let row_bytes = composite_row_bytes(limits)?;
+    let row_maximum = usize::try_from(row_bytes).map_err(|_| Error::CapacityLimit)?;
     let (mut graph, slot_bytes) =
-        RetainedDecodeBudget::new::<AssetFiRelationshipViewV1>(1, limits.max_source_item_bytes())?;
+        RetainedDecodeBudget::new::<AssetFiRelationshipViewV1>(1, row_bytes)?;
     let mut rows = ExactOwnedRows::new(1, slot_bytes)?;
     let mut execution_stats = QueryExecutionStats::default();
     let fi: Option<AssetFiV1> = point(
@@ -150,7 +140,7 @@ pub(super) fn collect_asset_fi(
         ledger_time_ms,
         as_of_height,
     };
-    drop(encode_bounded_frame(&row, maximum)?);
+    drop(encode_bounded_frame(&row, row_maximum)?);
     rows.push(row)?;
     Ok((rows.finish()?, execution_stats))
 }

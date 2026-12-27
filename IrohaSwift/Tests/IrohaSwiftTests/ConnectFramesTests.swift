@@ -29,7 +29,7 @@ final class ConnectFramesTests: XCTestCase {
 
     func testOpenFrameRoundTrip() throws {
         try requireConnectCodec()
-        let appPublicKey = Data(repeating: 0x11, count: 32)
+        let appPublicKey = Data(repeating: 0x11, count: 1184)
         let nonce = Data(repeating: 0x33, count: 16)
         let sessionID = try ConnectCrypto.deriveSessionID(
             networkID: TestNetworkIds.canonical,

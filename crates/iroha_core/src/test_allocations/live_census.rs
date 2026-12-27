@@ -192,19 +192,22 @@ pub fn live_allocations_during<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
+    // Call the actual counting allocator so optimized builds cannot elide
+    // unused allocation/deallocation pairs under the global allocation rules.
+    use super::super::ALLOCATOR;
+    use std::alloc::{GlobalAlloc as _, Layout};
 
     #[test]
     fn live_census_distinguishes_peak_retained_and_cumulative_bytes() {
         let layout = Layout::from_size_align(37, 1).unwrap();
         let (retained, stats) = live_allocations_during(16, || unsafe {
-            let first = alloc(layout);
-            let second = alloc_zeroed(layout);
+            let first = ALLOCATOR.alloc(layout);
+            let second = ALLOCATOR.alloc_zeroed(layout);
             assert!(!first.is_null() && !second.is_null());
-            dealloc(first, layout);
-            let third = alloc(layout);
+            ALLOCATOR.dealloc(first, layout);
+            let third = ALLOCATOR.alloc(layout);
             assert!(!third.is_null());
-            dealloc(third, layout);
+            ALLOCATOR.dealloc(third, layout);
             second
         });
         assert_eq!(stats.events, 3);
@@ -214,7 +217,7 @@ mod tests {
         assert_eq!(stats.peak_live_bytes, 74);
         assert_eq!(stats.peak_with_realloc_overlap_bytes, 74);
         assert!(!stats.incomplete);
-        unsafe { dealloc(retained, layout) };
+        unsafe { ALLOCATOR.dealloc(retained, layout) };
     }
 
     #[test]
@@ -222,11 +225,11 @@ mod tests {
         let original = Layout::from_size_align(19, 1).unwrap();
         let grown = Layout::from_size_align(37, 1).unwrap();
         let ((), stats) = live_allocations_during(16, || unsafe {
-            let pointer = alloc(original);
+            let pointer = ALLOCATOR.alloc(original);
             assert!(!pointer.is_null());
-            let replacement = realloc(pointer, original, grown.size());
+            let replacement = ALLOCATOR.realloc(pointer, original, grown.size());
             assert!(!replacement.is_null());
-            dealloc(replacement, grown);
+            ALLOCATOR.dealloc(replacement, grown);
         });
         assert_eq!(stats.events, 2);
         assert_eq!(stats.cumulative_bytes, 56);
@@ -240,19 +243,19 @@ mod tests {
     fn live_census_failed_reallocation_preserves_original_and_excludes_preexisting() {
         let original = Layout::from_size_align(19, 1).unwrap();
         let grown = Layout::from_size_align(37, 1).unwrap();
-        let preexisting = unsafe { alloc(original) };
+        let preexisting = unsafe { ALLOCATOR.alloc(original) };
         assert!(!preexisting.is_null());
         let ((), stats) = live_allocations_during(16, || unsafe {
-            let preexisting = realloc(preexisting, original, grown.size());
+            let preexisting = ALLOCATOR.realloc(preexisting, original, grown.size());
             assert!(!preexisting.is_null());
-            dealloc(preexisting, grown);
-            let pointer = alloc(original);
+            ALLOCATOR.dealloc(preexisting, grown);
+            let pointer = ALLOCATOR.alloc(original);
             assert!(!pointer.is_null());
             let (replacement, refused) = super::super::refuse_one_layout_during(grown, || {
-                realloc(pointer, original, grown.size())
+                ALLOCATOR.realloc(pointer, original, grown.size())
             });
             assert!(refused && replacement.is_null());
-            dealloc(pointer, original);
+            ALLOCATOR.dealloc(pointer, original);
         });
         assert_eq!(stats.events, 1);
         assert_eq!(stats.cumulative_bytes, 19);
@@ -265,11 +268,11 @@ mod tests {
     fn live_census_capacity_exhaustion_is_explicit_and_does_not_grow() {
         let layout = Layout::from_size_align(19, 1).unwrap();
         let ((), stats) = live_allocations_during(1, || unsafe {
-            let first = alloc(layout);
-            let second = alloc(layout);
+            let first = ALLOCATOR.alloc(layout);
+            let second = ALLOCATOR.alloc(layout);
             assert!(!first.is_null() && !second.is_null());
-            dealloc(first, layout);
-            dealloc(second, layout);
+            ALLOCATOR.dealloc(first, layout);
+            ALLOCATOR.dealloc(second, layout);
         });
         assert!(stats.incomplete);
         assert_eq!(stats.retained_bytes, 0);
@@ -300,9 +303,9 @@ mod tests {
                 }
                 let layout = Layout::from_size_align(37, 1).unwrap();
                 unsafe {
-                    let pointer = alloc(layout);
+                    let pointer = ALLOCATOR.alloc(layout);
                     assert!(!pointer.is_null());
-                    dealloc(pointer, layout);
+                    ALLOCATOR.dealloc(pointer, layout);
                 }
                 done.store(true, Ordering::Release);
             });

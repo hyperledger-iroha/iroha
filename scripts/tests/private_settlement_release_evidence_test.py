@@ -228,8 +228,9 @@ def fixture_formal_transcript() -> bytes:
         else:
             if outcome != "action_property_violation":
                 raise AssertionError(f"unsupported formal fixture outcome: {outcome}")
+            validator = MODULE._load_formal_tlc_report_validator()
             result_body = (
-                "Error: Action property APSDurabilityTemporal is violated.\n"
+                f"{validator.action_property_violation_marker(name)}\n"
                 "Error: The behavior up to this point is:\n"
                 "1 states generated, 1 distinct states found, 0 states left on queue.\n"
                 "The depth of the complete state graph search is 1.\n"
@@ -495,7 +496,7 @@ class PrivateSettlementReleaseEvidenceTests(unittest.TestCase):
                 "run": seed,
                 "validators_per_dataspace": 4,
                 "quorum": "3-of-4",
-                "mandatory_signed_rs16_da": True,
+                "mandatory_signed_rs16_da_rbc": True,
                 "authenticated_private_settlement_route_control": True,
                 **payload,
             }
@@ -759,7 +760,7 @@ class PrivateSettlementReleaseEvidenceTests(unittest.TestCase):
                         "seeds": [0, 1],
                         "validators_per_dataspace": 4,
                         "quorum": "3-of-4",
-                        "mandatory_signed_rs16_da": True,
+                        "mandatory_signed_rs16_da_rbc": True,
                         "max_unavailable_per_committee": 1,
                         "partial_visibility_observations": 0,
                         "partial_spendable_observations": 0,
@@ -1254,7 +1255,7 @@ class PrivateSettlementReleaseEvidenceTests(unittest.TestCase):
                 "real_network_participants": list(MODULE.REQUIRED_PARTICIPANTS),
                 "validators_per_dataspace": 4,
                 "quorum": "3-of-4",
-                "mandatory_signed_rs16_da": True,
+                "mandatory_signed_rs16_da_rbc": True,
                 "max_unavailable_per_committee": 1,
                 "loss_percentages": list(MODULE.REQUIRED_LOSS_PERCENTAGES),
                 "crash_boundaries": list(MODULE.REQUIRED_CRASH_BOUNDARIES),
@@ -1529,7 +1530,7 @@ class PrivateSettlementReleaseEvidenceTests(unittest.TestCase):
             )
             report_path = root / artifact["path"]
             report = json.loads(report_path.read_text(encoding="utf-8"))
-            report["configurations"][2]["mandatory_signed_rs16_da"] = False
+            report["configurations"][2]["mandatory_signed_rs16_da_rbc"] = False
             payload = (json.dumps(report, sort_keys=True) + "\n").encode()
             report_path.write_bytes(payload)
             artifact["bytes"] = len(payload)
@@ -3086,7 +3087,7 @@ class ConfigurationProfileConsensusTests(unittest.TestCase):
                         "participants": participants,
                         "validators_per_dataspace": 4,
                         "quorum": "3-of-4",
-                        "mandatory_signed_rs16_da": True,
+                        "mandatory_signed_rs16_da_rbc": True,
                         "path": relative.as_posix(),
                         "sha256": digest,
                         "bytes": len(payload),
@@ -3126,10 +3127,10 @@ class ConfigurationProfileConsensusTests(unittest.TestCase):
             ].update(signed_rs16_da_bypass_permitted=False),
             "missing availability": lambda configuration: configuration[
                 "consensus"
-            ].pop("mandatory_signed_rs16_da"),
+            ].pop("mandatory_signed_rs16_da_rbc"),
             "optional availability": lambda configuration: configuration[
                 "consensus"
-            ].update(mandatory_signed_rs16_da=False),
+            ].update(mandatory_signed_rs16_da_rbc=False),
             "unauthenticated route control": lambda configuration: configuration[
                 "consensus"
             ].update(authenticated_private_settlement_route_control=False),

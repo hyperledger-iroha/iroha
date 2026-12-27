@@ -20,6 +20,7 @@ import org.hyperledger.iroha.sdk.client.ZkRootsResponse;
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest;
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys;
 
 /** Original Java assertions against canonical Kotlin confidential owners. */
 public final class ZkAssetMerklePathJavaConsumerTest {
@@ -185,7 +186,7 @@ public final class ZkAssetMerklePathJavaConsumerTest {
                     "alice@universal",
                     ZkAssetMerklePathJavaConsumerTest::sign,
                     Long.valueOf(1_700_000_000_000L),
-                    "reused-provider-nonce")));
+                    "reused-provider-nonce", TestEd25519Keys.rawPublicKey(KEY_PAIR.getPublic()))));
   }
 
   @Test
@@ -337,7 +338,7 @@ public final class ZkAssetMerklePathJavaConsumerTest {
 
   private static ToriiCanonicalRequestAuth canonicalAuth() {
     return new ToriiCanonicalRequestAuth(
-        "alice@universal", ZkAssetMerklePathJavaConsumerTest::sign);
+        "alice@universal", ZkAssetMerklePathJavaConsumerTest::sign, TestEd25519Keys.rawPublicKey(KEY_PAIR.getPublic()));
   }
 
   private static KeyPair generateKeyPair() {

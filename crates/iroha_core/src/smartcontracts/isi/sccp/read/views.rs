@@ -394,30 +394,26 @@ pub fn controls_page(
 // Light clients
 // ---------------------------------------------------------------------------------------------
 
-/// The last source time the newest profile version of `network` the running release compiles
-/// verifies. The chain verifies under the version active at its height
+/// The last source time the newest profile version of `network`'s source chain that the running
+/// release compiles verifies. The chain verifies under the version active at its height
 /// ([`super::light_client_profiles`]), which may be older until the Parliament activates the
 /// newer one (§4.13.2).
 #[must_use]
 pub fn compiled_supported_until_ms(network: SccpNetworkV1) -> Option<u64> {
-    SccpChainProfilesV1::latest().supported_until_ms(network)
+    SccpChainProfilesV1::latest().supported_until_ms(network.source_chain())
 }
 
 /// The newest compiled source-chain profiles of the running release, in network order
 /// (`GET /v1/sccp/capabilities`).
 #[must_use]
 pub fn compiled_profiles() -> Vec<SccpChainProfileViewV1> {
-    [
-        SccpNetworkV1::EthereumMainnet,
-        SccpNetworkV1::BscMainnet,
-        SccpNetworkV1::TonMainnet,
-    ]
-    .into_iter()
-    .map(|network| SccpChainProfileViewV1 {
-        network,
-        supported_until_ms: compiled_supported_until_ms(network),
-    })
-    .collect()
+    iroha_data_model::sccp::registry::SCCP_SOURCE_CHAINS_V1
+        .into_iter()
+        .map(|network| SccpChainProfileViewV1 {
+            network,
+            supported_until_ms: compiled_supported_until_ms(network),
+        })
+        .collect()
 }
 
 /// Lowest checkpoint height of the stride bucket of `height`, if indexed.
@@ -622,11 +618,8 @@ pub fn governance_proposal(
         return Err(not_found());
     };
     let content = ProposalContentId::new(content_id);
-    let latest_attempt =
-        crate::governance::parliament::canonical_governance_attempt_ids_v1(content)
-            .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
-            .last()
-            .map(|attempt| *attempt.attempt());
+    let latest_attempt = super::native::governance_metadata::latest_attempt(world, content)
+        .expect("test-only owned attempt view");
     let mut activation_diff = Vec::with_capacity(sccp.proposal.actions.len() * 2);
     let stop = std::sync::atomic::AtomicBool::new(false);
     let control = super::native::SccpNativeReadControl {
@@ -655,7 +648,11 @@ pub fn governance_proposal(
         admissible: super::super::governance::preflight_attempt_in(world, &sccp.proposal).is_ok(),
         latest_attempt,
         attempts: super::native::governance_metadata::diagnostics::attempts(world, content)
-            .map(super::native::governance_metadata::diagnostics::attempt_view)
+            .map(|row| {
+                super::native::governance_metadata::diagnostics::attempt_view(
+                    row.expect("test-only owned attempt view"),
+                )
+            })
             .collect(),
         parameters_before: super::native::governance_metadata::diagnostics::parameters_before(
             world,
@@ -1552,7 +1549,12 @@ mod tests {
                 .iter()
                 .map(|profile| profile.network)
                 .collect::<Vec<_>>(),
-            [ETH, SccpNetworkV1::BscMainnet, SccpNetworkV1::TonMainnet]
+            [
+                ETH,
+                SccpNetworkV1::BscMainnet,
+                SccpNetworkV1::TonMainnet,
+                SccpNetworkV1::TonTestnet
+            ]
         );
         assert_eq!(compiled_supported_until_ms(SccpNetworkV1::SoraTaira), None);
         // Once the next block runs a version this release does not compile, the light client is

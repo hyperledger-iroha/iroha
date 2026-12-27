@@ -23,7 +23,9 @@
 
 use iroha_data_model::{
     bridge::SccpNetworkV1,
-    sccp::light_client::{SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcConsensusSetV1},
+    sccp::light_client::{
+        SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcConsensusSetV1, SccpLcHeadV1,
+    },
 };
 use iroha_sccp::{
     TonBlockIdExtV1, TonBlockSignaturesV1, TonOrdinaryBlockSignaturesV1,
@@ -43,9 +45,12 @@ use super::{
     AdvanceBudgetV1, BuildError, FRESHNESS_MARGIN_MS, SourceChainBuilder, SourceEventRefV1,
     SourceEvidenceV1, TairaLightClientView, fit_advance,
 };
-use crate::ton::{
-    AccountId, BlockIdExt, LiteClient, LiteClientError,
-    schema::{BlockLink, ShardBlockProof, SignatureSet},
+use crate::{
+    SourceSelection,
+    ton::{
+        AccountId, BlockIdExt, LiteClient,
+        schema::{BlockLink, ShardBlockProof, SignatureSet},
+    },
 };
 
 mod wallet_state;
@@ -54,10 +59,6 @@ mod wallet_state;
 pub const HEADER_MODE: u32 = 1 | 16 | 32;
 /// Config parameters every epoch needs: election timings, catchain and current validators.
 pub const EPOCH_CONFIG_PARAMS: [i32; 3] = [15, 28, 34];
-
-fn lite(error: &LiteClientError) -> BuildError {
-    BuildError::Unavailable(format!("liteserver: {error}"))
-}
 
 fn canonical(bytes: &[u8], what: &str) -> Result<Vec<u8>, BuildError> {
     ton_canonical_boc_v1(bytes)
@@ -129,9 +130,8 @@ pub fn signatures(set: &SignatureSet) -> TonBlockSignaturesV1 {
     }
 }
 
-/// The Taira time from which the stored epoch of key block `seqno` no longer signs:
-/// `(utime_until + stake_held_for) · 1000` less the profile's margin (§4.13.3). `None` when the
-/// light client does not store it.
+/// The selected profile's exclusive deadline for key block `seqno` (§4.13.3).
+/// Returns `None` when the light client has no matching set.
 #[must_use]
 pub fn epoch_stale_from_ms(
     profile: &TonChainProfileV1,
@@ -139,14 +139,12 @@ pub fn epoch_stale_from_ms(
     seqno: u32,
 ) -> Option<u64> {
     let set = sets.iter().find(|set| set.set_id == u64::from(seqno))?;
-    let SccpLcSetDataV1::Ton(epoch) = SccpLcSetDataV1::from_frame(&set.set_bytes).ok()? else {
+    let frame = SccpLcSetDataV1::from_frame(&set.set_bytes).ok()?;
+    frame.expect_network(profile.network()).ok()?;
+    let (SccpLcSetDataV1::Ton(epoch) | SccpLcSetDataV1::TonTestnet(epoch)) = frame else {
         return None;
     };
-    Some(
-        (u64::from(epoch.validators.valid_until) + u64::from(epoch.stake_held_for))
-            .saturating_mul(1_000)
-            .saturating_sub(profile.freshness_margin_ms),
-    )
+    Some(profile.stale_from_ms(epoch.validators.valid_until, epoch.stake_held_for))
 }
 
 fn epoch_fresh_with_margin(
@@ -266,14 +264,14 @@ fn masterchain_anchor<S: TonSource + ?Sized>(
     let newest = u32::try_from(newest_key_block)
         .map_err(|_| BuildError::Inconsistent("key block seqno overflows".into()))?;
     if target.seqno > newest {
-        return Err(BuildError::Unavailable(format!(
+        return Err(BuildError::NotServed(format!(
             "masterchain block {} lies in the epoch of key block {epoch}, which the TON light \
              client does not store yet; advance it first",
             target.seqno
         )));
     }
     if !epoch_fresh_with_margin(profile, sets, newest, now_ms) {
-        return Err(BuildError::Unavailable(format!(
+        return Err(BuildError::NotServed(format!(
             "the newest stored TON epoch (key block {newest}) is stale or about to be; the light \
              client needs an advance or a re-initialization"
         )));
@@ -284,7 +282,7 @@ fn masterchain_anchor<S: TonSource + ?Sized>(
     let fresh = source.masterchain_block(fresh_seqno)?;
     let fresh_header = source.header_proof(fresh)?;
     if key_block_fields(&fresh_header)? != (fresh_seqno, false, newest) {
-        return Err(BuildError::Unavailable(format!(
+        return Err(BuildError::NotServed(format!(
             "masterchain block {fresh_seqno} is not an ordinary block of the epoch of key block \
              {newest}"
         )));
@@ -318,6 +316,11 @@ pub fn build_evidence<S: TonSource + ?Sized>(
     now_ms: u64,
 ) -> Result<SourceEvidenceV1, BuildError> {
     let light_client = taira.light_client()?;
+    if light_client.params.network != profile.network() {
+        return Err(BuildError::Inconsistent(
+            "TON proof and light client select different networks".into(),
+        ));
+    }
     let sets = taira.sets()?;
     let burn = source.burn(minter, lt, hash)?;
     let header = source.header_proof(burn.masterchain)?;
@@ -330,7 +333,7 @@ pub fn build_evidence<S: TonSource + ?Sized>(
         &sets,
         now_ms,
     )?;
-    let proof = SccpSourceProofV1::Ton(TonSourceProofV1 {
+    let proof = TonSourceProofV1 {
         masterchain,
         shard_blocks: burn.shard_blocks,
         event_block_proof: burn.event_block_proof,
@@ -338,7 +341,12 @@ pub fn build_evidence<S: TonSource + ?Sized>(
         transaction_lt: lt,
         message_index,
         minter,
-    })
+    };
+    let proof = match profile.network() {
+        SccpNetworkV1::TonMainnet => SccpSourceProofV1::Ton(proof),
+        SccpNetworkV1::TonTestnet => SccpSourceProofV1::TonTestnet(proof),
+        _ => return Err(BuildError::Inconsistent("expected TON profile".into())),
+    }
     .to_bytes()
     .map_err(|error| BuildError::Inconsistent(format!("proof frame: {error}")))?;
     Ok(SourceEvidenceV1 {
@@ -369,25 +377,55 @@ impl TonBuilder {
         self.profile = profile;
     }
 
-    /// Moves the liteclient to its next liteserver, for a caller whose build failed on the data
-    /// it was served or whose verification rejected what was built.
-    pub fn rotate_endpoints(&self) {
-        self.lite.rotate_preferred();
+    /// Push the forward key-block links from the newest key block that `head` stores to the
+    /// liteserver's last block, at most `max_hops`, onto `hops` as each is finished.
+    fn collect_hops(
+        &self,
+        head: &SccpLcHeadV1,
+        max_hops: usize,
+        hops: &mut Vec<TonKeyBlockHopV1>,
+    ) -> Result<(), BuildError> {
+        let mut from = self.lookup(
+            u32::try_from(head.latest_set_id)
+                .map_err(|_| BuildError::Inconsistent("key block seqno overflows".into()))?,
+        )?;
+        while hops.len() < max_hops {
+            let proof = self.lite.get_block_proof(from, None)?;
+            let mut advanced = false;
+            for step in &proof.steps {
+                let BlockLink::Forward(link) = step else {
+                    continue;
+                };
+                if !link.to_key_block || hops.len() == max_hops {
+                    continue;
+                }
+                hops.push(TonKeyBlockHopV1 {
+                    block: TonSignedBlockV1 {
+                        block_id: block_id(&link.to),
+                        header_proof: self.header(link.to)?,
+                        signatures: signatures(&link.signatures),
+                    },
+                    config_proof: self.config_proof(link.to)?,
+                });
+                from = link.to;
+                advanced = true;
+            }
+            if proof.complete || !advanced {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn header(&self, id: BlockIdExt) -> Result<Vec<u8>, BuildError> {
-        let header = self
-            .lite
-            .get_block_header(id, HEADER_MODE)
-            .map_err(|error| lite(&error))?;
+        let header = self.lite.get_block_header(id, HEADER_MODE)?;
         canonical(&header.header_proof, "block header")
     }
 
     fn config_proof(&self, id: BlockIdExt) -> Result<Vec<u8>, BuildError> {
         let config = self
             .lite
-            .get_config_params(0, id, EPOCH_CONFIG_PARAMS.to_vec())
-            .map_err(|error| lite(&error))?;
+            .get_config_params(0, id, EPOCH_CONFIG_PARAMS.to_vec())?;
         canonical(&config.config_proof, "config")
     }
 
@@ -398,8 +436,7 @@ impl TonBuilder {
             .lookup_block(
                 crate::ton::BlockId::masterchain(seqno),
                 crate::ton::LookupKey::Seqno,
-            )
-            .map_err(|error| lite(&error))?
+            )?
             .id)
     }
 
@@ -409,11 +446,7 @@ impl TonBuilder {
     ///
     /// Any liteserver failure or malformed answer.
     pub fn newest_key_block(&self) -> Result<u32, BuildError> {
-        let last = self
-            .lite
-            .get_masterchain_info()
-            .map_err(|error| lite(&error))?
-            .last;
+        let last = self.lite.get_masterchain_info()?.last;
         // The last block is a key block or names the newest one in `prev_key_block_seqno`.
         let (seqno, key_block, previous) = key_block_fields(&self.header(last)?)?;
         Ok(if key_block { seqno } else { previous })
@@ -441,11 +474,16 @@ impl TonBuilder {
     /// Any liteserver failure or malformed answer.
     pub fn bootstrap_at(&self, key_seqno: u32) -> Result<SccpLcBootstrapV1, BuildError> {
         let key = self.lookup(key_seqno)?;
-        SccpLcBootstrapDataV1::Ton(TonLcBootstrapV1 {
+        let bootstrap = TonLcBootstrapV1 {
             block_id: block_id(&key),
             header_proof: self.header(key)?,
             config_proof: self.config_proof(key)?,
-        })
+        };
+        match self.network() {
+            SccpNetworkV1::TonMainnet => SccpLcBootstrapDataV1::Ton(bootstrap),
+            SccpNetworkV1::TonTestnet => SccpLcBootstrapDataV1::TonTestnet(bootstrap),
+            _ => return Err(BuildError::Inconsistent("expected TON profile".into())),
+        }
         .to_bootstrap()
         .map_err(|error| BuildError::Inconsistent(format!("bootstrap frame: {error}")))
     }
@@ -467,18 +505,12 @@ impl TonBuilder {
             workchain: 0,
             address: minter,
         };
-        let list = self
-            .lite
-            .get_transactions(1, account, lt, hash)
-            .map_err(|error| lite(&error))?;
+        let list = self.lite.get_transactions(1, account, lt, hash)?;
         let block = *list
             .ids
             .first()
-            .ok_or_else(|| BuildError::Unavailable("the transaction is not served".into()))?;
-        let transaction = self
-            .lite
-            .get_one_transaction(block, account, lt)
-            .map_err(|error| lite(&error))?;
+            .ok_or_else(|| BuildError::NotServed("the transaction".into()))?;
+        let transaction = self.lite.get_one_transaction(block, account, lt)?;
         iroha_sccp::ton_sccp_transfer_payload_v1(
             &transaction.transaction,
             minter,
@@ -507,8 +539,7 @@ impl TonSource for TonBuilder {
     ) -> Result<TonBlockSignaturesV1, BuildError> {
         let target = lite_block_id(&target);
         self.lite
-            .get_block_proof(lite_block_id(&key), Some(target))
-            .map_err(|error| lite(&error))?
+            .get_block_proof(lite_block_id(&key), Some(target))?
             .steps
             .into_iter()
             .rev()
@@ -517,7 +548,7 @@ impl TonSource for TonBuilder {
                 _ => None,
             })
             .ok_or_else(|| {
-                BuildError::Unavailable(format!(
+                BuildError::NotServed(format!(
                     "the liteserver links key block {} forward to no signatures of block {}",
                     key.seqno, target.seqno
                 ))
@@ -530,10 +561,7 @@ impl TonSource for TonBuilder {
         target: TonBlockIdExtV1,
     ) -> Result<Vec<u8>, BuildError> {
         let (from, to) = (lite_block_id(&fresh), lite_block_id(&target));
-        let proof = self
-            .lite
-            .get_block_proof(from, Some(to))
-            .map_err(|error| lite(&error))?;
+        let proof = self.lite.get_block_proof(from, Some(to))?;
         let link = proof
             .steps
             .iter()
@@ -542,7 +570,7 @@ impl TonSource for TonBuilder {
                 _ => None,
             })
             .ok_or_else(|| {
-                BuildError::Unavailable(format!(
+                BuildError::NotServed(format!(
                     "the liteserver links masterchain block {} back to block {} in more than \
                      one step",
                     fresh.seqno, target.seqno
@@ -556,23 +584,14 @@ impl TonSource for TonBuilder {
             workchain: 0,
             address: minter,
         };
-        let list = self
-            .lite
-            .get_transactions(1, account, lt, hash)
-            .map_err(|error| lite(&error))?;
+        let list = self.lite.get_transactions(1, account, lt, hash)?;
         let event_block = *list
             .ids
             .first()
-            .ok_or_else(|| BuildError::Unavailable("the transaction is not served".into()))?;
-        let transaction = self
-            .lite
-            .get_one_transaction(event_block, account, lt)
-            .map_err(|error| lite(&error))?;
+            .ok_or_else(|| BuildError::NotServed("the transaction".into()))?;
+        let transaction = self.lite.get_one_transaction(event_block, account, lt)?;
         let transaction_bytes = canonical_transaction(&transaction.transaction, hash)?;
-        let walk = self
-            .lite
-            .get_shard_block_proof(event_block)
-            .map_err(|error| lite(&error))?;
+        let walk = self.lite.get_shard_block_proof(event_block)?;
         let shard_blocks = shard_links(&walk, &event_block, &transaction.proof)?;
         Ok(TonBurnV1 {
             masterchain: block_id(&walk.masterchain_id),
@@ -624,17 +643,24 @@ pub fn shard_links(
         .collect()
 }
 
+/// One selection per liteserver.
+impl SourceSelection for TonBuilder {
+    fn selections(&self) -> usize {
+        self.lite.servers().selections()
+    }
+
+    fn selection(&self) -> usize {
+        self.lite.servers().selection()
+    }
+
+    fn select(&self, index: usize) {
+        self.lite.servers().select(index);
+    }
+}
+
 impl SourceChainBuilder for TonBuilder {
-    fn source_attempts(&self) -> usize {
-        self.lite.servers().len()
-    }
-
-    fn rotate_endpoints(&self) {
-        TonBuilder::rotate_endpoints(self);
-    }
-
     fn network(&self) -> SccpNetworkV1 {
-        SccpNetworkV1::TonMainnet
+        self.lite.network().source_chain()
     }
 
     /// The bootstrap of the newest key block.
@@ -642,55 +668,30 @@ impl SourceChainBuilder for TonBuilder {
         self.bootstrap_at(self.newest_key_block()?)
     }
 
-    /// The forward key-block links from the newest stored key block `latest_set_id` to the
-    /// liteserver's last block, stepped to `budget`.
+    /// The forward key-block links from the newest stored key block to the liteserver's last
+    /// block, stepped to `budget`. Each hop verifies on its own after the ones before it, so under
+    /// a `partial` budget a liteserver that fails midway yields the finished ones.
     fn advance(
         &self,
-        latest_set_id: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        let known = self.lookup(
-            u32::try_from(latest_set_id)
-                .map_err(|_| BuildError::Inconsistent("key block seqno overflows".into()))?,
-        )?;
-        let max_hops = budget.max_items;
         let mut hops = Vec::new();
-        let mut from = known;
-        while hops.len() < max_hops {
-            let proof = self
-                .lite
-                .get_block_proof(from, None)
-                .map_err(|error| lite(&error))?;
-            let mut advanced = false;
-            for step in &proof.steps {
-                let BlockLink::Forward(link) = step else {
-                    continue;
-                };
-                if !link.to_key_block || hops.len() == max_hops {
-                    continue;
-                }
-                hops.push(TonKeyBlockHopV1 {
-                    block: TonSignedBlockV1 {
-                        block_id: block_id(&link.to),
-                        header_proof: self.header(link.to)?,
-                        signatures: signatures(&link.signatures),
-                    },
-                    config_proof: self.config_proof(link.to)?,
-                });
-                from = link.to;
-                advanced = true;
-            }
-            if proof.complete || !advanced {
-                break;
-            }
+        let ended = self.collect_hops(head, budget.max_items, &mut hops);
+        if hops.is_empty() || !budget.partial {
+            ended?;
         }
         if hops.is_empty() {
-            return Err(BuildError::Unavailable(
-                "no key block follows the stored epoch yet".into(),
+            return Err(BuildError::UpToDate(
+                "no key block after the newest stored one".into(),
             ));
         }
         fit_advance(hops, budget, |hops| {
-            SccpLcAdvanceV1::Ton(TonLcAdvanceV1 { hops })
+            let advance = TonLcAdvanceV1 { hops };
+            match self.network() {
+                SccpNetworkV1::TonTestnet => SccpLcAdvanceV1::TonTestnet(advance),
+                _ => SccpLcAdvanceV1::Ton(advance),
+            }
         })
     }
 
@@ -733,11 +734,13 @@ mod tests {
     };
 
     #[test]
-    fn rotating_moves_the_liteclient_to_its_next_liteserver() {
+    fn the_selections_are_the_liteservers() {
         const KEY: &str = "n4VDnSCUuSpjnCyUk9e3QOOd6o0ItSWYbTnW3Wnn8wk=";
-        let servers =
-            LiteServerSet::parse(&[&format!("127.0.0.1:1:{KEY}"), &format!("127.0.0.1:2:{KEY}")])
-                .expect("loopback liteservers");
+        let servers = LiteServerSet::parse(
+            SccpNetworkV1::TonMainnet,
+            &[&format!("127.0.0.1:1:{KEY}"), &format!("127.0.0.1:2:{KEY}")],
+        )
+        .expect("loopback liteservers");
         let mut builder = TonBuilder::new(
             iroha_sccp::light_client::profile::SccpChainProfilesV1::latest().ton,
             LiteClient::new(
@@ -750,12 +753,12 @@ mod tests {
         selected.supported_until_ms = 1;
         builder.set_profile(selected);
         assert_eq!(builder.profile, selected);
-        assert_eq!(builder.source_attempts(), 2);
-        assert_eq!(builder.lite.servers().preferred(), 0);
-        builder.rotate_endpoints();
-        assert_eq!(builder.lite.servers().preferred(), 1);
-        builder.rotate_endpoints();
-        assert_eq!(builder.lite.servers().preferred(), 0);
+        assert_eq!(builder.selections(), 2);
+        for (index, server) in [(1, 1), (2, 0), (3, 1)] {
+            builder.select(index);
+            assert_eq!(builder.selection(), server);
+            assert_eq!(builder.lite.servers().preferred(), server);
+        }
     }
 
     fn id(workchain: i32, seqno: u32) -> BlockIdExt {

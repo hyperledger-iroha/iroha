@@ -8,7 +8,7 @@ its last pose (:func:`~iroha_petal.decode.track_frame`), which skips the finder
 search; a full :func:`~iroha_petal.decode.decode_frame` runs when tracking fails
 or the last pose is older than :data:`TRACK_WINDOW_MS`.
 
-A camera sees each shown frame two to four times, and noise, display banding or
+A camera can capture a recovery card several times, and noise, display banding or
 hand shake can cost every one of those captures a field lane. When a capture
 reads some lane but not every field lane, the session keeps its
 :class:`~iroha_petal.decode.FieldEvidence` under the shown frame its decoded
@@ -32,17 +32,12 @@ The katakana bands above and below the square are read the same way
 :data:`KANA_BACKOFF` captures after tries that read no kana lane (a camera that
 does not see the bands, or too blurred for their glyphs and polarity).
 
-The bands go first. A capture whose bands read a kana lane tries the turn lanes
-too only when it has time to spare: when the work it has done (finding or
-following the code, a merge, the bands) and what the session's last turn try
-took fit together in :data:`CAPTURE_BUDGET_MS`, a 30 fps camera's frame time
-(before the first turn try, twice the work done stands in for it). Otherwise the
-turn lanes of that shown frame wait for its next capture. On a slow phone core a
-turn try costs five tracked decodes and a band try one, so reading both on one
-capture overran the time a frame is shown at 12 fps and the session missed the
-next shown frames; a fast decoder reads both at once, which matters when its
-camera gives it few frames a second. A band try that reads nothing (bands out of
-view, too blurred, or a torn capture) leaves the turn lanes to the same capture.
+The bands go first. If no band reads, the session tries the turns on the
+same capture. A tracked camera uses 90% of its shorter recent interval
+above the :data:`CAPTURE_BUDGET_MS` baseline. Three steady intervals allow
+up to 95% minus their spread, capped at 180 ms. An occasional turn read
+can span two intervals if the next capture's base work still fits.
+Verified payloads need no more band or turn reads.
 
 The session times its work on the monotonic clock (:func:`time.perf_counter`); a
 ``work_cost`` given to :class:`ScanSession` puts a model's costs in place of the
@@ -95,6 +90,8 @@ __all__ = [
     "Work",
     "ScanLimits",
     "ScanStats",
+    "STALL_MS",
+    "ScanPhase",
     "ScanOutcome",
     "ScanSession",
 ]
@@ -114,9 +111,7 @@ TURN_BACKOFF = 8
 KANA_MEMORY = MERGE_WINDOW * KANA_BANDS
 #: Most captures passed over after tries that read no kana lane.
 KANA_BACKOFF = 8
-#: The time a capture's work may take in milliseconds, turn lanes included, for a capture
-#: whose bands read a lane to try the turn lanes too: a 30 fps camera's frame time, so a
-#: decoder that keeps to it misses no camera frame.
+#: Baseline for optional turn reads after a band succeeds, in milliseconds.
 CAPTURE_BUDGET_MS = 1000 / 30
 
 
@@ -199,6 +194,20 @@ class ScanStats:
     spare_turns: int = 0
 
 
+#: Delay before guiding a user to reframe when rank stops advancing.
+STALL_MS = 1_500
+
+
+class ScanPhase(Enum):
+    """What the scanner needs after processing a capture."""
+
+    SEARCHING = "searching"
+    SYNCHRONIZING = "synchronizing"
+    RECEIVING = "receiving"
+    STALLED = "stalled"
+    COMPLETE = "complete"
+
+
 @dataclass(frozen=True)
 class ScanOutcome:
     """The result of offering one camera frame."""
@@ -221,6 +230,19 @@ class ScanOutcome:
     turned: str = ""
     #: Kana lanes read from this capture, as their names (``P0``, ``K0``, ``P1``, ``K1``).
     kana: str = ""
+    #: State after this capture, including time since the last rank increase.
+    phase: ScanPhase = ScanPhase.SEARCHING
+
+    @property
+    def guidance(self) -> str:
+        """A brief framing prompt. Applications can localize it using the phase."""
+        return {
+            ScanPhase.SEARCHING: "Fit all four blossoms in view.",
+            ScanPhase.SYNCHRONIZING: "Hold the card steady and in focus.",
+            ScanPhase.RECEIVING: "Keep the card in view.",
+            ScanPhase.STALLED: "Adjust the angle to avoid glare and bring the whole card into focus.",
+            ScanPhase.COMPLETE: "Transfer verified.",
+        }[self.phase]
 
 
 @dataclass
@@ -272,11 +294,16 @@ class ScanSession:
         self._work_cost = work_cost if work_cost is not None else _measured
         #: What the last turn try cost, in milliseconds.
         self._turn_cost_ms: Optional[float] = None
+        self._last_capture_ms: Optional[int] = None
+        self._last_gap_ms = 0
+        self._older_gap_ms = 0
+        self._tried_turns = False
         self._assembler = StreamAssembler(self._limits.assembler)
         self._stats = ScanStats()
         self._started_ms: Optional[int] = None
         self._progress_ms = 0
         self._last_rank = 0
+        self._capture_accepted = True
         self._last_pose: Optional[Tuple[DecodedFrame, int]] = None
         self._held: Deque[_Held] = deque()
         #: The turn lanes tried, oldest first: ``(header, sector)``.
@@ -309,11 +336,12 @@ class ScanSession:
         """Drop all partial state, including the pose used for tracking, held captures, the
         turn lanes and bands tried and any back-off."""
         self._assembler.reset()
-        self._started_ms = None
-        self._last_rank = 0
         self._last_pose = None
-        self._held.clear()
-        self._forget_turns()
+        self._last_capture_ms = None
+        self._last_gap_ms = 0
+        self._older_gap_ms = 0
+        self._tried_turns = False
+        self._forget_stream()
 
     def _forget_turns(self) -> None:
         """Forget the turn lanes and bands tried and any back-off."""
@@ -323,6 +351,17 @@ class ScanSession:
         self._kana_tried.clear()
         self._kana_misses = 0
         self._kana_wait = 0
+
+    def _capture_budget(self, now_ms: int) -> float:
+        """Record a gap. Allow a smaller jitter reserve only for steady captures."""
+        gap = 0 if self._last_capture_ms is None else now_ms - self._last_capture_ms
+        gap = min(200, gap) if 0 < gap <= TRACK_WINDOW_MS else 0
+        shorter = min(self._last_gap_ms, gap)
+        shortest = min(shorter, self._older_gap_ms)
+        spread = max(self._last_gap_ms, self._older_gap_ms, gap) - shortest
+        self._last_capture_ms = now_ms
+        self._older_gap_ms, self._last_gap_ms = self._last_gap_ms, gap
+        return max(CAPTURE_BUDGET_MS, 0.9 * shorter, min(180.0, 0.95 * shortest - spread))
 
     def push(self, image: Luma, now_ms: int) -> ScanOutcome:
         """Offer one camera luma plane captured at monotonic time ``now_ms``.
@@ -338,6 +377,8 @@ class ScanSession:
             or max(now_ms - start, 0) > self._limits.absolute_timeout_ms
         ):
             self.reset()
+        tracked_budget = self._capture_budget(now_ms)
+        turns_before = self._stats.turn_tries
         self._stats = replace(self._stats, frames=self._stats.frames + 1)
         push_started = time.perf_counter()
         error: Optional[DecodeErrorKind] = None
@@ -366,26 +407,36 @@ class ScanSession:
             spent = self._cost(Work(WorkKind.TRACK if followed else WorkKind.SEARCH), push_started)
             merges = self._stats.merges
             part_started = time.perf_counter()
-            merged = self._merge(image, frame)
+            if self._capture_accepted:
+                merged = self._merge(image, frame)
             if self._stats.merges > merges:
                 spent += self._cost(Work(WorkKind.MERGE), part_started)
-            kana_tries = self._stats.kana_tries
-            part_started = time.perf_counter()
-            kana = self._kana(image, frame)
-            bands = self._stats.kana_tries - kana_tries
-            if bands > 0:
-                spent += self._cost(Work(WorkKind.BANDS, bands), part_started)
-            # a capture whose bands read a lane tries the turn lanes only with time to spare
-            # (see the module docs)
-            turn_cost = self._turn_cost_ms if self._turn_cost_ms is not None else 2 * spent
-            if not kana:
-                turned = self._turn(image, frame)
-            elif spent + turn_cost <= CAPTURE_BUDGET_MS:
-                turn_tries = self._stats.turn_tries
-                turned = self._turn(image, frame)
-                if self._stats.turn_tries > turn_tries:
-                    self._stats = replace(self._stats, spare_turns=self._stats.spare_turns + 1)
-        if error not in (DecodeErrorKind.NO_FINDERS, DecodeErrorKind.UNSUPPORTED_IMAGE):
+            # A rejected identity can share the active stream's short tag.
+            if self._capture_accepted and not self._assembler.progress().complete:
+                kana_tries = self._stats.kana_tries
+                part_started = time.perf_counter()
+                kana = self._kana(image, frame)
+                bands = self._stats.kana_tries - kana_tries
+                if bands > 0:
+                    spent += self._cost(Work(WorkKind.BANDS, bands), part_started)
+                budget = tracked_budget if followed else CAPTURE_BUDGET_MS
+                turn_cost = self._turn_cost_ms if self._turn_cost_ms is not None else 2 * spent
+                # Reserve another capture's base work. Never borrow twice in a row.
+                fits_pair = (
+                    budget > CAPTURE_BUDGET_MS
+                    and not self._tried_turns
+                    and spent + turn_cost <= 1.5 * budget
+                    and 2 * spent + turn_cost <= 2 * budget
+                )
+                if not self._assembler.progress().complete and (
+                    not kana or spent + turn_cost <= budget or fits_pair
+                ):
+                    turned = self._turn(image, frame)
+                    if kana and self._stats.turn_tries > turns_before:
+                        self._stats = replace(self._stats, spare_turns=self._stats.spare_turns + 1)
+        self._tried_turns = self._stats.turn_tries > turns_before
+        located = error not in (DecodeErrorKind.NO_FINDERS, DecodeErrorKind.UNSUPPORTED_IMAGE)
+        if located:
             self._stats = replace(self._stats, located=self._stats.located + 1)
         progress = self._assembler.progress()
         if progress.rank > self._last_rank or (
@@ -395,7 +446,16 @@ class ScanSession:
             if self._started_ms is None:
                 self._started_ms = now_ms
         self._last_rank = progress.rank
+        if progress.complete:
+            phase = ScanPhase.COMPLETE
+        elif progress.meta is None:
+            phase = ScanPhase.SYNCHRONIZING if located else ScanPhase.SEARCHING
+        elif now_ms - self._progress_ms >= STALL_MS:
+            phase = ScanPhase.STALLED
+        else:
+            phase = ScanPhase.RECEIVING
         return ScanOutcome(
+            phase=phase,
             error=error,
             lanes=lanes,
             merged=merged,
@@ -429,13 +489,21 @@ class ScanSession:
             readable=stats.readable + (1 if lanes else 0),
         )
         previous_meta = self._assembler.progress().meta
-        frame.feed(self._assembler)
+        self._capture_accepted = frame._try_feed(self._assembler)
         # Tags are only eight bits: held evidence, done flags and the turn lanes tried belong
         # to the full stream identity. Captures that preceded the first beacon remain useful.
         if previous_meta is not None and self._assembler.progress().meta != previous_meta:
-            self._held.clear()
-            self._forget_turns()
+            self._forget_stream()
         return lanes
+
+    def _forget_stream(self) -> None:
+        """Drop evidence and deadlines belonging to a replaced stream."""
+        self._started_ms = None
+        self._progress_ms = 0
+        self._last_rank = 0
+        self._capture_accepted = True
+        self._held.clear()
+        self._forget_turns()
 
     def _turn(self, image: Luma, frame: DecodedFrame) -> str:
         """Tries the turn lanes on top of the field lanes this capture decoded, except those
@@ -550,6 +618,7 @@ class ScanSession:
         self._stats = replace(self._stats, merges=self._stats.merges + 1)
         results = merge_fields(list(held.evidence), tuple(done))
         merged = ""
+        packets = []
         for sector, (lane, result) in enumerate(zip(FIELD_LANES, results)):
             if result is None:
                 continue
@@ -558,9 +627,13 @@ class ScanSession:
             if packet is None or packet.header != shown:
                 continue
             done[sector] = True
-            self._assembler.push_atoms(packet)
+            packets.append(packet)
             self._stats = replace(self._stats, merged_lanes=self._stats.merged_lanes + 1)
             merged += lane.letter
+        previous_meta = self._assembler.progress().meta
+        self._capture_accepted = self._assembler._push_packets(None, packets)
+        if previous_meta is not None and self._assembler.progress().meta != previous_meta:
+            self._forget_stream()
         if all(done):
             held.evidence.clear()
         return merged

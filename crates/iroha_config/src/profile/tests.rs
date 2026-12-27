@@ -77,13 +77,39 @@ fn every_compiled_profile_loads_with_its_identity() {
 }
 
 #[test]
-fn shipping_gossip_profiles_and_execution_overlay_carry_the_default_frame() {
-    let expected = i64::try_from(defaults::network::MAX_PLAINTEXT_FRAME_BYTES.get())
-        .expect("default plaintext frame bound fits the TOML integer");
+fn compiled_validator_key_policy_matches_genesis_and_runtime_defaults() {
+    let genesis =
+        norito::json::to_value(&iroha_data_model::parameter::system::SumeragiParameters::default())
+            .expect("serialize public genesis parameters");
+    let algorithms = defaults::sumeragi::key_allowed_algorithms();
     assert_eq!(
-        i64::try_from(defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get())
-            .expect("default gossip frame bound fits the TOML integer"),
-        expected
+        genesis.as_object().unwrap().get("key_allowed_algorithms"),
+        Some(&norito::json::to_value(&algorithms).unwrap()),
+    );
+    let expected = algorithms
+        .iter()
+        .map(|algorithm| toml::Value::String(algorithm.as_static_str().to_owned()))
+        .collect::<Vec<_>>();
+    for id in ProfileId::ALL {
+        let profile = Profile::compiled(id).unwrap();
+        assert_eq!(
+            value_at(profile.static_config(), "sumeragi.keys.allowed_algorithms")
+                .as_array()
+                .unwrap(),
+            &expected,
+            "{id} must admit the exact committed consensus policy"
+        );
+    }
+}
+
+#[test]
+fn shipping_gossip_profiles_and_execution_overlay_carry_the_default_frame() {
+    let expected = i64::try_from(defaults::network::MAX_FRAME_BYTES_TX_GOSSIP.get())
+        .expect("default gossip frame bound fits the TOML integer");
+    assert_eq!(expected, 17 * 1024 * 1024);
+    assert!(
+        defaults::network::MAX_FRAME_BYTES_TX_GOSSIP
+            <= defaults::network::MAX_PLAINTEXT_FRAME_BYTES
     );
     for id in [ProfileId::SoraNexusV1, ProfileId::SoraNexusV1Qual] {
         let profile = Profile::compiled(id).unwrap();
@@ -161,12 +187,6 @@ fn sora_nexus_v1_carries_the_deployed_taira_shape() {
             .collect::<Vec<_>>(),
         ["keys"],
         "the profile binds only the consensus key policy; block limits are chain parameters"
-    );
-    assert_eq!(
-        value_at(profile.static_config(), "sumeragi.keys.allowed_algorithms")
-            .as_array()
-            .unwrap(),
-        &[toml::Value::String("bls_normal".to_owned())]
     );
     assert!(
         profile
@@ -308,10 +328,10 @@ fn protocol_custody_account_is_keyless_and_profile_scoped() {
     assert_ne!(sora, protocol_custody_account(ProfileId::IrohaDevV1));
     assert_eq!(
         sora,
-        AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            PROTOCOL_CUSTODY_ACCOUNT_DOMAIN,
-            &[b"sora-nexus-v1"],
-        ))
+        AccountId::protocol(
+            iroha_data_model::account::protocol_domains::PROFILE_PROTOCOL_CUSTODY,
+            &[b"sora-nexus-v1"]
+        )
     );
     assert_ne!(sora, defaults::governance::bond_escrow_account_id());
     let _default = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
@@ -319,7 +339,7 @@ fn protocol_custody_account_is_keyless_and_profile_scoped() {
     );
     assert_ne!(
         sora,
-        AccountId::parse_encoded(defaults::pipeline::GAS_TECH_ACCOUNT_ID).unwrap()
+        AccountId::parse_encoded(&defaults::pipeline::gas_tech_account()).unwrap()
     );
 }
 
@@ -340,10 +360,10 @@ fn keyless_role_accounts_are_distinct_and_profile_scoped() {
     );
     assert_eq!(
         keyless_role_account(ProfileId::SoraNexusV1, KeylessRole::BondEscrow),
-        AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            KEYLESS_ROLE_ACCOUNT_DOMAIN,
-            &[b"sora-nexus-v1", b"gov.bond_escrow_account"],
-        ))
+        AccountId::protocol(
+            iroha_data_model::account::protocol_domains::PROFILE_KEYLESS_ROLE,
+            &[b"sora-nexus-v1", b"gov.bond_escrow_account"]
+        )
     );
     assert!(
         KeylessRole::ALL
@@ -417,22 +437,6 @@ fn sora_nexus_v1_policy_matches_defaults_taira() {
     // `iroha3d_taira` guards `TAIRA_INROU_{START,STOP}_GRACE_MS_V1`.
     expect("soracloud_runtime.inrou.start_grace_ms", 30_000);
     expect("soracloud_runtime.inrou.stop_grace_ms", 10_000);
-    expect(
-        "soracloud_runtime.egress.rate_per_minute",
-        u64::from(taira::INROU_EGRESS_RATE_PER_MINUTE),
-    );
-    expect(
-        "soracloud_runtime.egress.max_bytes_per_minute",
-        taira::INROU_EGRESS_MAX_BYTES_PER_MINUTE,
-    );
-    assert_eq!(
-        value_at(policy, "soracloud_runtime.egress.default_allow").as_bool(),
-        Some(false)
-    );
-    assert_eq!(
-        value_at(policy, "soracloud_runtime.egress.allowed_hosts").as_array(),
-        Some(&Vec::new())
-    );
     expect(
         "nexus.storage.local_budget_bytes",
         taira::NEXUS_STORAGE_BUDGET_BYTES,
@@ -601,19 +605,23 @@ fn digests_are_stable_across_loads_and_formatting() {
 fn digests_are_pinned() {
     let profile = sora();
     // The first-release profile admits complete 17 MiB transaction-gossip frames.
+    // The validator policy admits homogeneous BLS-normal and ML-DSA-65 rosters.
     // Pipeline fee and ZK validity policies belong to committed parameters.
     // The signed staking recipe binds 21-day unbonding and 10000-bps maximum slashing.
     // The root fee policy is part of the signed genesis recipe (`[genesis_recipe.root_fees]`),
     // with sponsor-vault custody and an explicit, empty fee-exemption set.
+    // The profile binds the account commitments for custody and keyless roles.
     assert_eq!(
         profile.consensus_digest(4).unwrap().to_string(),
-        "83ac8c1633eac71099af70e34acef54a2d9dd63458fd9fea2771978c9c29a14b"
+        "d037c271f2063a250f65ff6632f4e8c3489f0147a066678429eb18242604da77"
     );
     // The retired Torii KAGEMUSHA command policy is absent from this canonical input.
     // Native proof-backend selection above does not change this separate policy input.
+    // The Soracloud host egress policy is absent too: a service manifest and its prepaid
+    // lease decide what a guest may send.
     assert_eq!(
         profile.policy_digest().unwrap().to_string(),
-        "cd24824ed35812f798b8c01ed965b23fdfd535795a4c402de87d0d4fd41e47a7"
+        "323cdfc87e86f7c5deddbb24321f3bfd82d354139edcf176a9b54a2433feb4f7"
     );
 }
 

@@ -20,12 +20,15 @@ const SUITES = Object.freeze([
   ["sorafsOrchestrator.parity", "registerSorafsOrchestratorParityTests"],
   ["sorafsPdpValidation", "registerSorafsPdpValidationTests"],
 ]);
-// The first nine entries are the existing ABI33 checker's exact Node inventory.
+// These entries are the native ABI checker's exact Node inventory.
 // A source contract control must keep this projection bound to that sole owner.
 const ABI_SYMBOLS = Object.freeze([
+  "parliamentWalletCancelV1", "parliamentWalletDisclosureV1", "parliamentWalletFinishV1",
+  "parliamentWalletStartBallotV1", "parliamentWalletStartRegistrationV1",
   "connectNoritoBridgeAbiVersion", "inspectSorafsOrderbookSubmissionForDiscriminantV1",
   "privateSettlementVerifyAuditApprovalResponseV1", "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
-  "privateSettlementVerifyCommitteeProofResponseV1", "sorafsValidateAppealFinanceCancelAssetLockJson",
+  "privateSettlementVerifyCommitteeProofResponseV1", "privateSettlementVerifyRetainedCapsuleResponseV1",
+  "privateSettlementVerifyRetainedProofResponseV1", "sorafsValidateAppealFinanceCancelAssetLockJson",
   "validationFeeCurrentPolicyProofRequestV1", "validationFeeVerifyCurrentPolicyProofV1",
   "verifySorafsOrderbookSubmissionReceiptV1",
 ]);
@@ -107,7 +110,7 @@ function symbols(binding) {
   for (const name of [...ABI_SYMBOLS, ...SORAFS_SYMBOLS])
     demand(typeof Object.getOwnPropertyDescriptor(binding, name)?.value === "function", `missing native capability ${name}`);
   const version = binding.connectNoritoBridgeAbiVersion();
-  demand(version === 33 && Number.isSafeInteger(version), "same-binding ABI is not 33");
+  demand(version === 34 && Number.isSafeInteger(version), "same-binding ABI is not 34");
   return Object.freeze({ bridgeAbiVersion: version, requiredSymbols: ABI_SYMBOLS, sorafsSymbols: SORAFS_SYMBOLS });
 }
 

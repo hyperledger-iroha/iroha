@@ -112,17 +112,14 @@ mod tests {
         HashOf::from_untyped_unchecked(Hash::prehashed(seed))
     }
     fn checked_account_id() -> AccountId {
-        let key_pair =
-            KeyPair::try_random().expect("ministry fixture key generation should succeed");
+        let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("ministry fixture key generation should succeed");
         AccountId::new(key_pair.public_key().clone())
     }
     #[test]
-    fn checked_account_id_preserves_default_algorithm() {
+    fn checked_account_id_uses_an_admitted_algorithm() {
         let account_id = checked_account_id();
-        assert_eq!(
-            account_id.expect_single_signatory().algorithm(),
-            Algorithm::default()
-        );
+        assert_eq!(account_id.single_key_algorithm(), Ok(Algorithm::Ed25519));
     }
     #[test]
     fn submit_agenda_proposal_persists_submission_record() {

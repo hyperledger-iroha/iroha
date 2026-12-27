@@ -12,7 +12,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 public sealed class ToriiSubmitValidationTests
 {
     private const string SponsorAccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string ProgramName = "wallet_fx";
     private const ulong GasLimit = 700;
 

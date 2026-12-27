@@ -338,7 +338,8 @@
         "X-Iroha-Signature",
         "X-Iroha-Timestamp-Ms",
         "X-Iroha-Nonce",
-        "X-Iroha-Witness"
+        "X-Iroha-Witness",
+        "X-Iroha-Public-Key"
       ]
     },
     {

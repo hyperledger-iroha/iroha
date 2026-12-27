@@ -174,7 +174,7 @@ pub fn lifecycle_preflight<'a>(
         return Err("lifecycle witness requires 1..=4096 consecutive cuts".into());
     }
     let block = parameters.block();
-    let output_support_error = super::lifecycle_support::selected_output_support(
+    let output_support_error = super::lifecycle_support::lifecycle_output_support(
         &super::release_catalog()
             .map_err(|error| error.to_string())?
             .lifecycle,
@@ -498,11 +498,16 @@ mod tests {
             report.worst_case_witness_bytes,
             report.sdk_witness_max_bytes
         );
+        let catalog = super::super::release_catalog().unwrap();
+        let world = crate::state::World::new();
+        let mut block = world.block();
+        *block.runtime_selection.get_mut() = catalog.lifecycle.clone();
         assert_eq!(
             report.output_support_error,
-            super::super::lifecycle_support::lifecycle_output_support(
+            super::super::lifecycle_support::selected_output_support(
+                &block,
                 parameters.block().execution_output(),
-                parameters.block().fastpq_source()
+                parameters.block().fastpq_source(),
             )
             .err()
         );

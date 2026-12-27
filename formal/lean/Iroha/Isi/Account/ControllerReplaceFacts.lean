@@ -8,6 +8,7 @@ open Iroha.Isi.Account.Alias (put)
 /-- Tables of the identity change that the membership stage frames. -/
 structure Kept (m v : World State) : Prop where
   owners : v.fam.owners = m.fam.owners
+  refs : v.fam.refs = m.fam.refs
   retained : v.fam.retained = m.fam.retained
   sellers : v.fam.sellers = m.fam.sellers
   buyers : v.fam.buyers = m.fam.buyers
@@ -20,7 +21,7 @@ structure Kept (m v : World State) : Prop where
 theorem settled_kept {c who old new r target} {m v : World State}
     (h : MembersSettled c who old new r target m v) : Kept m v := by
   obtain ⟨n,hn,rfl⟩ := h
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,(Members.finish_within c.members who old new r target).supply_eq rfl rfl rfl hn⟩
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,(Members.finish_within c.members who old new r target).supply_eq rfl rfl rfl hn⟩
 
 theorem single_form (c : Members.Codec) (who old active : AccountId) (prior : Option Native.Record) (k : Nat) :
     Members.finish c who old active prior (.single k) = (do
@@ -108,6 +109,15 @@ theorem replaced_objects {c who old target} {w v : World State} (h : Replaced c 
   obtain ⟨_,r,_,x,hx,hs⟩ := h
   rw [(settled_kept hs).owners]
   exact objects_moved hx exact ne k i
+
+/-- Authorship of citizen referenda moves with the identity. -/
+theorem replaced_referenda {c who old target} {w v : World State} (h : Replaced c who old target w v) :
+    w.fam.refs.referenda.Follow old (c.members.account target) v.fam.refs.referenda := by
+  have ne := replaced_distinct h
+  obtain ⟨_,r,_,x,hx,hs⟩ := h
+  obtain ⟨he,clear⟩ := rekey_referenda hx
+  rw [(settled_kept hs).refs,he]
+  exact References.referenda_follow _ ne clear
 
 /-- Rows that name the account and are neither checked nor migrated. After a change to a single
 key the named account no longer exists. -/

@@ -58,6 +58,5 @@ Canonical Rust admission tests and the `pytests/scripts/test_release_*`,
 `test_pipeline_preparation`, `test_shell_preparation`, `test_native_supervision`
 and `test_bridge_cli_supervision` suites cover these boundaries. The real native
 producer/consumer corridor still requires independently trusted artifacts and
-matching runtime checks. No maintained runner supplies a complete authenticated
-BPNG release environment. Darwin original-image launch and Unix recursive Cargo
+matching runtime checks. Darwin original-image launch and Unix recursive Cargo
 selection remain unresolved. See the [platform completion record](../../specs/windows_intel_completion_goals.md).

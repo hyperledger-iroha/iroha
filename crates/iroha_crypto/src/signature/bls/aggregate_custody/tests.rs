@@ -291,8 +291,8 @@ fn aggregate_public_adapter_uses_stack_and_same_relation() {
 
 #[test]
 fn aggregate_scratch_and_stack_adapter_cross_the_eight_term_pairing_flush() {
-    // blst folds each full buffer of eight Miller-loop terms into its accumulator; a
-    // ninth term starts a second batch that commit folds in.
+    // With seven groups the signature triggers a flush. With eight, only the
+    // signature goes into the next buffer.
     let fixture = fixture();
     let refs: Vec<_> = fixture.keys.iter().collect();
     let messages: Vec<[u8; 2]> = (0..10_u8).map(|group| [b'g', group]).collect();
@@ -300,7 +300,7 @@ fn aggregate_scratch_and_stack_adapter_cross_the_eight_term_pairing_flush() {
     let members: Vec<[&BlsNormalPopVerifiedKey; 1]> =
         signers.iter().map(|[index]| [refs[*index]]).collect();
     let mut scratch = BlsNormalAggregateScratch::new(|_| Ok::<_, ()>(())).unwrap();
-    for count in [8, 9, 10] {
+    for count in [7, 8, 9, 10] {
         let signing: Vec<(&[usize], &[u8])> = (0..count)
             .map(|group| (&signers[group][..], &messages[group][..]))
             .collect();

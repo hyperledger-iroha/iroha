@@ -61,16 +61,16 @@ pub(super) fn seed_provider_attested_location(
         version: MUSUBI_REGISTRY_VERSION_V1,
         binding: binding.clone(),
     };
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+    let attestation = {
+        let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
             public_key: provider_keypair.public_key().clone(),
             signature: SignatureOf::try_from_hash(
                 provider_keypair.private_key(),
                 payload.signing_hash(),
             )
             .expect("sign provider bundle attestation"),
-        }],
-        payload,
+        }];
+        MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None)
     };
     attestation
         .verify(&binding)

@@ -2,6 +2,7 @@
 //! Ordinary Frozen/Detached owners never enter this state machine.
 
 use super::*;
+use iroha_world_tables::ResumeTable;
 use mv::{BlockResumption as _, BlockSuspension as _};
 
 impl<B: OriginalPublicationBlock> BlockField<B> {
@@ -31,13 +32,16 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
         };
         self.phase = Some(Phase::Resuming(install(original)));
     }
-    pub(crate) fn try_resume(
-        &mut self,
-    ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
+    fn resumption_slot_mut(&mut self) -> &mut B::Resumption {
         let Some(Phase::Resuming(slot)) = self.phase.as_mut() else {
             panic!("original resumption slot required");
         };
-        slot.try_resume()
+        slot
+    }
+    pub(crate) fn try_resume(
+        &mut self,
+    ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
+        self.resumption_slot_mut().try_resume()
     }
     /// Call only after every sibling has successfully reacquired its original pair.
     pub(crate) fn finish_resumption(&mut self) {
@@ -72,6 +76,17 @@ impl<B: OriginalPublicationBlock> BlockField<B> {
         ));
         drop(self.resumption_cleanup.take());
         drop(std::mem::take(&mut self.suspension_cleanup));
+    }
+}
+
+impl<B: OriginalPublicationBlock> BlockField<B>
+where
+    B::Resumption: ResumeTable,
+{
+    pub(in crate::state) fn try_resume_table(
+        &mut self,
+    ) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
+        self.resumption_slot_mut().try_resume_table()
     }
 }
 

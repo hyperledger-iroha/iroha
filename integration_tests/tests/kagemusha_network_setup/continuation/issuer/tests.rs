@@ -61,7 +61,7 @@ fn issuer_command_is_closed_and_selects_one_of_four_existing_peers() -> Result<(
     let command = norito::json!({
         "schema": "iroha.kagemusha.real-network-command.v1", "phase": "issuer",
         "setup_sha256": (hash(b"setup")), "previous_sha256": (hash(b"registered")),
-        "peer_index": 1, "configuration": {"path": "/private/issuer.toml", "sha256": (hash(b"config"))}
+        "peer_index": 1, "configuration": {"path": (absolute_fixture_path("/private/issuer.toml")), "sha256": (hash(b"config"))}
     });
     require_command(&command)?;
     for changed in [
@@ -76,11 +76,11 @@ fn issuer_command_is_closed_and_selects_one_of_four_existing_peers() -> Result<(
         ),
         (
             "configuration",
-            norito::json!({"path":"/private/issuer.toml", "sha256":"00"}),
+            norito::json!({"path":(absolute_fixture_path("/private/issuer.toml")), "sha256":"00"}),
         ),
         (
             "configuration",
-            norito::json!({"path":"/private/issuer.toml", "sha256":(hash(b"config")), "body":"never copied"}),
+            norito::json!({"path":(absolute_fixture_path("/private/issuer.toml")), "sha256":(hash(b"config")), "body":"never copied"}),
         ),
     ] {
         let mut value = command.clone();
@@ -135,6 +135,8 @@ fn issuer_layer_cannot_change_topology_storage_or_registered_selection() -> Resu
 fn issuer_configuration_requires_exact_private_original_and_rechecks_its_pin() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
+    #[cfg(windows)]
+    let root = root.join("private");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -142,7 +144,19 @@ fn issuer_configuration_requires_exact_private_original_and_rechecks_its_pin() -
     }
     let selected = scheme();
     let bytes = configuration(&selected, [11; 32]).into_bytes();
+    #[cfg(not(windows))]
     publish(&root, "issuer.toml", &bytes)?;
+    #[cfg(windows)]
+    {
+        let directory = PrivateDirectory::open_or_create(&root)?;
+        directory.write_atomic("issuer.toml", &bytes, iroha_fs::PublishMode::CreateNew)?;
+        let inherited = root.join("inherited.toml");
+        fs::write(&inherited, &bytes)?;
+        ensure!(
+            read_layer(&inherited, &hash(&bytes), &selected, [11; 32]).is_err(),
+            "inherited configuration DACL"
+        );
+    }
     let path = root.join("issuer.toml");
     let layer = read_layer(&path, &hash(&bytes), &selected, [11; 32])?;
     ensure!(

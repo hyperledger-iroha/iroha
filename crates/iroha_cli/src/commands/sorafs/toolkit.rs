@@ -178,6 +178,27 @@ struct CompileSummary {
     source_path: Option<String>,
 }
 
+impl CompileSummary {
+    fn from_artifact(path: &Path, artifact: &[u8], source_path: Option<String>) -> Result<Self> {
+        // The SoraFS build uses CompilerSession::default() for both files and stdin.
+        let parsed = ivm::ProgramMetadata::parse(artifact)
+            .wrap_err("compiler produced an invalid IVM artifact")?;
+        Ok(Self {
+            bytecode_path: path.display().to_string(),
+            bytecode_len: artifact.len() as u64,
+            bytecode_blake3_hex: encode(blake3::hash(artifact).as_bytes()),
+            abi_version: u64::from(parsed.metadata.abi_version),
+            source_kind: if source_path.is_some() {
+                "file"
+            } else {
+                "stdin"
+            }
+            .to_owned(),
+            source_path,
+        })
+    }
+}
+
 impl CompileArgs {
     fn compile(&self, mut stdin: impl Read) -> Result<CompileSummary> {
         let (source, source_name, source_path) = if self.source == Path::new("-") {
@@ -280,25 +301,7 @@ impl CompileArgs {
             })
         }
         .map_err(|error| eyre!(error))?;
-        let profile = ivm::IvmProfileId::declared(&output.artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        let abi_version = ivm::ProgramMetadata::parse_for_profile(&output.artifact, profile)
-            .wrap_err("compiler produced an invalid IVM artifact")?
-            .metadata
-            .abi_version;
-        Ok(CompileSummary {
-            bytecode_path: self.bytecode_out.display().to_string(),
-            bytecode_len: output.artifact.len() as u64,
-            bytecode_blake3_hex: encode(blake3::hash(&output.artifact).as_bytes()),
-            abi_version: u64::from(abi_version),
-            source_kind: if source_path.is_some() {
-                "file"
-            } else {
-                "stdin"
-            }
-            .to_owned(),
-            source_path,
-        })
+        CompileSummary::from_artifact(&self.bytecode_out, &output.artifact, source_path)
     }
 }
 
@@ -940,6 +943,21 @@ mod tests {
     use tempfile::TempDir;
 
     const SOURCE: &str = include_str!("../../../../kotodama_lang/src/samples/kotodama_swap.ko");
+
+    #[test]
+    fn compile_summary_rejects_a_different_host_profile() {
+        use kotodama_lang::compiler::{Compiler, CompilerOptions};
+
+        let policy = ivm::SyscallPolicy::AbiV1RuntimeLifecycle;
+        let artifact = Compiler::new_with_options(CompilerOptions {
+            host_policy: policy,
+            ..CompilerOptions::default()
+        })
+        .compile_source("seiyaku Named { view fn read() authorize(anyone) -> int { 1 } }")
+        .unwrap();
+        ivm::verify_contract_artifact_for_policy(&artifact, policy).expect("valid named contract");
+        assert!(CompileSummary::from_artifact(Path::new("named.to"), &artifact, None).is_err());
+    }
 
     #[test]
     fn compile_file_publishes_exact_artifact_and_matching_summaries() {

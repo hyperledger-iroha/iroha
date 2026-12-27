@@ -33,6 +33,7 @@
 mod credential;
 mod disclosure;
 mod job;
+pub mod local;
 mod prepare;
 
 use iroha_data_model::governance::anonymous_ballot::{

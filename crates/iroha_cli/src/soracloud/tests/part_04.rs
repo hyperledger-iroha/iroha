@@ -359,19 +359,16 @@ fn sign_soracloud_payload_returns_verifiable_signature() {
 #[test]
 fn signed_request_builders_serialize_without_inline_signing_fields() {
     let key_pair = soracloud_fixture_key_pair(0x20);
-    let authority = AccountId::new(key_pair.public_key().clone());
     let config_set = signed_service_config_set_request(
         "web_portal",
         "runtime",
         norito::json!({"workers": 2}),
-        &authority,
         &key_pair,
     )
     .expect("signed service config set request");
     assert_request_has_no_inline_signing_fields(&config_set);
-    let config_delete =
-        signed_service_config_delete_request("web_portal", "runtime", &authority, &key_pair)
-            .expect("signed service config delete request");
+    let config_delete = signed_service_config_delete_request("web_portal", "runtime", &key_pair)
+        .expect("signed service config delete request");
     assert_request_has_no_inline_signing_fields(&config_delete);
     let secret = SecretEnvelopeV1 {
         schema_version: iroha::data_model::soracloud::prelude::SECRET_ENVELOPE_VERSION_V1,
@@ -384,12 +381,11 @@ fn signed_request_builders_serialize_without_inline_signing_fields() {
         aad_digest: None,
     };
     let secret_set =
-        signed_service_secret_set_request("web_portal", "api_token", secret, &authority, &key_pair)
+        signed_service_secret_set_request("web_portal", "api_token", secret, &key_pair)
             .expect("signed service secret set request");
     assert_request_has_no_inline_signing_fields(&secret_set);
-    let secret_delete =
-        signed_service_secret_delete_request("web_portal", "api_token", &authority, &key_pair)
-            .expect("signed service secret delete request");
+    let secret_delete = signed_service_secret_delete_request("web_portal", "api_token", &key_pair)
+        .expect("signed service secret delete request");
     assert_request_has_no_inline_signing_fields(&secret_delete);
     let app = signed_app_infra_request(
         MutationMode::Deploy,
@@ -532,6 +528,16 @@ fn normalize_public_service_base_url_uses_route_prefix() {
     let base_url = normalize_public_service_base_url(&bundle).expect("public base url");
     assert_eq!(base_url.as_str(), "https://solswap-indexer.taira.sora.org/");
 }
+fn current_revision() -> SoraServiceExactCurrentRevisionPreconditionV1 {
+    SoraServiceExactCurrentRevisionPreconditionV1 {
+        service_version: "1.1.0".to_owned(),
+        service_manifest_hash: Hash::new(b"current service"),
+        container_manifest_hash: Hash::new(b"current container"),
+        process_generation: 4,
+        config_generation: 2,
+        secret_generation: 3,
+    }
+}
 macro_rules! signed_request_signature_case {
     ($name:ident, $seed:expr, $builder:expr, $encoder:ident, $expectation:literal) => {
         #[test]
@@ -547,20 +553,20 @@ macro_rules! signed_request_signature_case {
 signed_request_signature_case!(
     signed_rollback_request_uses_verifiable_signature,
     0x24,
-    |authority, key_pair| signed_rollback_request("web_portal", "1.0.0", Some(authority), key_pair),
+    |_, key_pair| signed_rollback_request("web_portal", "1.0.0", current_revision(), key_pair),
     encode_rollback_signature_payload,
     "signed rollback request"
 );
 signed_request_signature_case!(
     signed_rollout_request_uses_verifiable_signature,
     0x25,
-    |authority, key_pair| signed_rollout_request(
+    |_, key_pair| signed_rollout_request(
         "web_portal",
         "web_portal:rollout:2",
+        7,
         true,
         Some(100),
         Hash::new(b"governance"),
-        Some(authority),
         key_pair,
     ),
     encode_rollout_signature_payload,
@@ -569,7 +575,6 @@ signed_request_signature_case!(
 #[test]
 fn signed_rollout_request_rejects_branch_target_mismatches() {
     let key_pair = soracloud_fixture_key_pair(0x26);
-    let authority = AccountId::new(key_pair.public_key().clone());
     for (healthy, promote_to_percent, expected) in [
         (true, None, "require --promote-to-percent"),
         (false, Some(25), "forbid --promote-to-percent"),
@@ -577,10 +582,10 @@ fn signed_rollout_request_rejects_branch_target_mismatches() {
         let error = signed_rollout_request(
             "web_portal",
             "web_portal:rollout:2",
+            7,
             healthy,
             promote_to_percent,
             Hash::new(b"governance"),
-            Some(&authority),
             &key_pair,
         )
         .expect_err("rollout branch/target mismatch must fail before submission");
@@ -1314,7 +1319,7 @@ fn soracloud_cli_output_graph_rejects_unknown_fields() {
         AppMutationOutput,
         AppServiceMutationOutput,
         ServiceWorkspaceScriptOutput,
-        ServiceWorkspaceMutationScriptOutput,
+        ServiceWorkspaceReleaseOutput,
         ServiceMutationOutput,
         ServiceLocalPlanOutput,
         ServiceWorkspaceScriptsOutput,
@@ -1329,7 +1334,6 @@ fn soracloud_cli_output_graph_rejects_unknown_fields() {
         AppLocalWorkspaceScriptsOutput,
         AppLocalDevOutput,
         AppBuildAndSyncOutput,
-        AppReleaseWorkspaceScriptOutput,
         AppLocalFrontendPlanOutput,
         AppLocalServicePlanOutput,
         AppLocalServiceWorkspaceScriptsOutput,
@@ -1457,11 +1461,13 @@ signature_payload_layout_case!(
     payload = RollbackPayload {
         service_name: "web_portal".to_owned(),
         target_version: "1.0.0".to_owned(),
+        precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(current_revision()),
     },
     encode_rollback_signature_payload,
     (
         payload.service_name.as_str(),
-        payload.target_version.as_str()
+        payload.target_version.as_str(),
+        payload.precondition.clone(),
     )
 );
 signature_payload_layout_case!(
@@ -1469,6 +1475,7 @@ signature_payload_layout_case!(
     payload = RolloutAdvancePayload {
         service_name: "web_portal".to_owned(),
         rollout_handle: "web_portal:rollout:2".to_owned(),
+        expected_updated_sequence: 7,
         healthy: true,
         promote_to_percent: Some(100),
         governance_tx_hash: Hash::new(b"governance"),
@@ -1477,6 +1484,7 @@ signature_payload_layout_case!(
     (
         payload.service_name.as_str(),
         payload.rollout_handle.as_str(),
+        payload.expected_updated_sequence,
         payload.healthy,
         payload.promote_to_percent,
         payload.governance_tx_hash,
@@ -1487,6 +1495,7 @@ fn rollout_advance_payload_rejects_unknown_fields() {
     let payload = RolloutAdvancePayload {
         service_name: "web_portal".to_owned(),
         rollout_handle: "web_portal:rollout:2".to_owned(),
+        expected_updated_sequence: 7,
         healthy: true,
         promote_to_percent: Some(100),
         governance_tx_hash: Hash::new(b"governance"),
@@ -1560,17 +1569,19 @@ fn rollback_payload_and_signed_request_wrappers_reject_unknown_fields() {
     }
 
     let key_pair = soracloud_fixture_key_pair(0x44);
-    let authority = AccountId::new(key_pair.public_key().clone());
     assert_unknown_rejected!(
         RollbackPayload {
             service_name: "web_portal".to_owned(),
             target_version: "1.0.0".to_owned(),
+            precondition: SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+                current_revision(),
+            ),
         },
         RollbackPayload,
         "rollback payload"
     );
     assert_unknown_rejected!(
-        signed_rollback_request("web_portal", "1.0.0", Some(&authority), &key_pair,)
+        signed_rollback_request("web_portal", "1.0.0", current_revision(), &key_pair)
             .expect("signed rollback request"),
         SignedRollbackRequest,
         "signed rollback request"
@@ -1579,10 +1590,10 @@ fn rollback_payload_and_signed_request_wrappers_reject_unknown_fields() {
         signed_rollout_request(
             "web_portal",
             "web_portal:rollout:2",
+            7,
             true,
             Some(100),
             Hash::new(b"governance"),
-            Some(&authority),
             &key_pair,
         )
         .expect("signed rollout request"),
@@ -1843,9 +1854,11 @@ fn agent_cli_accepts_only_committed_block_lease_flags() {
     }
     for operation in ["deploy", "lease-renew"] {
         let mut arguments = vec!["agent", operation, "--lease-blocks", "80"];
-        if operation == "lease-renew" {
-            arguments.extend(["--apartment-name", "ops_agent"]);
-        }
+        arguments.extend(if operation == "lease-renew" {
+            ["--apartment-name", "ops_agent"]
+        } else {
+            ["--manifest", "agent.json"]
+        });
         let parsed = AgentParser::try_parse_from(&arguments).expect("committed block lease flag");
         match parsed.command {
             AgentCommand::Deploy(args) => assert_eq!(args.lease_blocks, 80),
@@ -2628,6 +2641,17 @@ fn build_soracloud_mutation_auth_headers_rejects_witness_account_mismatch() {
         )
         .expect("bounded canonical witness request hash"),
         signatures: Vec::new(),
+        policy: iroha::data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha::data_model::account::MultisigMember::new(
+                    config.key_pair.public_key().clone(),
+                    1,
+                )
+                .expect("member"),
+            ],
+        )
+        .expect("policy"),
     };
     let dir = temp_dir("witness_account_mismatch");
     let witness_path = dir.join("witness.json");
@@ -2653,6 +2677,17 @@ fn build_soracloud_mutation_auth_headers_rejects_witness_hash_mismatch() {
         nonce: "fixture-witness".to_owned(),
         canonical_request_hash: Hash::new(b"wrong-hash"),
         signatures: Vec::new(),
+        policy: iroha::data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha::data_model::account::MultisigMember::new(
+                    config.key_pair.public_key().clone(),
+                    1,
+                )
+                .expect("member"),
+            ],
+        )
+        .expect("policy"),
     };
     let dir = temp_dir("witness_hash_mismatch");
     let witness_path = dir.join("witness.json");
@@ -2677,7 +2712,7 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
     write_json(&service_path, &service).expect("write service manifest");
     let key_pair = soracloud_fixture_key_pair(0x3E);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let err = DeployArgs {
+    let err = ServiceReleaseArgs {
         container: container_path,
         service: service_path,
         bundle_file: dir.join("service.tgz"),
@@ -2685,8 +2720,11 @@ fn deploy_requires_torii_url_after_local_simulator_removal() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: None,
         api_token: None,
+        api_token_file: None,
         timeout_secs: 10,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2703,6 +2741,7 @@ fn deploy_returns_manifest_backed_service_projection() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        Some(&key_pair),
         "/v1/soracloud/deploy",
         &deploy_response,
         &status_payload,
@@ -2710,8 +2749,9 @@ fn deploy_returns_manifest_backed_service_projection() {
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let inrou_preseed_receipt = qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy");
-    let output = DeployArgs {
+    let inrou_preseed_receipt =
+        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy", None);
+    let output = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -2719,8 +2759,11 @@ fn deploy_returns_manifest_backed_service_projection() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2756,6 +2799,14 @@ fn deploy_returns_manifest_backed_service_projection() {
             .and_then(norito::json::Value::as_str),
         Some("1.0.0")
     );
+    assert_eq!(
+        output
+            .response
+            .get("deployment_status")
+            .and_then(Value::as_str),
+        Some("revision_unconfirmed"),
+        "a status without a health report leaves the submitted deployment unconfirmed"
+    );
     let deploy_request = server
         .requests()
         .into_iter()
@@ -2788,7 +2839,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     let bundle_file = prepare_http_service_bundle(&dir, "deploy-missing-guest");
     let key_pair = soracloud_fixture_key_pair(0x7A);
     let inrou_preseed_receipt =
-        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-missing-guest");
+        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-missing-guest", None);
     fs::remove_file(dir.join("http-service/inrou/aarch64/rootfs.ext4"))
         .expect("remove one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -2796,6 +2847,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2803,7 +2855,7 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let error = DeployArgs {
+    let error = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -2811,8 +2863,11 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2824,6 +2879,99 @@ fn deploy_guest_publication_failure_never_signs_or_submits_a_service_mutation() 
     assert!(
         server.requests().is_empty(),
         "guest-image preflight must fail before bundle pin, registration, signing, or mutation"
+    );
+}
+#[test]
+fn a_bundle_that_no_host_can_unpack_is_refused() {
+    let packed = |path, mode| pack_test_inrou_bundle(path, mode, b"service");
+    let check = |payload: &[u8]| validate_inrou_bundle_archive(payload, "/app/server.mjs");
+    check(&packed("app/server.mjs", 0o755)).expect("a packed bundle is accepted");
+
+    // `tar czf` records a time and an operating system that a canonical archive leaves out.
+    let mut foreign = packed("app/server.mjs", 0o755);
+    foreign[4] = 1;
+    let mut truncated = packed("app/server.mjs", 0o755);
+    truncated.truncate(truncated.len() - 1);
+    for (payload, reason) in [
+        (b"not an archive".to_vec(), "bundle-pack"),
+        (foreign, "bundle-pack"),
+        (truncated, "bundle-pack"),
+        (
+            packed("app/other.mjs", 0o755),
+            "does not contain the entrypoint `/app/server.mjs`",
+        ),
+        (packed("app/server.mjs", 0o644), "is not executable"),
+        (packed("inrou/x86_64/vmlinux", 0o644), "contains `inrou`"),
+    ] {
+        let error = format!("{:#}", check(&payload).expect_err(reason));
+        assert!(error.contains(reason), "{error}");
+    }
+}
+#[test]
+fn deploy_of_a_bundle_without_its_entrypoint_pins_nothing() {
+    let (dir, _) = service_fixture("deploy_broken_bundle", InitTemplate::HttpService);
+    let bundle_file = prepare_http_service_bundle(&dir, "deploy-broken-bundle");
+    let key_pair = soracloud_fixture_key_pair(0x7C);
+    let inrou_preseed_receipt =
+        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-broken-bundle", None);
+    fs::write(
+        &bundle_file,
+        pack_test_inrou_bundle("app/other.mjs", 0o755, b"service"),
+    )
+    .expect("replace the bundle");
+    SyncManifestsArgs {
+        app_manifest: None,
+        container: Some(dir.join("container_manifest.json")),
+        service: Some(dir.join("service_manifest.json")),
+        bundle_file: Some(bundle_file.clone()),
+    }
+    .run()
+    .expect("sync the manifests with the replaced bundle");
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
+    let status_payload = mock_control_plane_status_payload(&["echo_console"]);
+    let server = mock_bundle_mutation_server(
+        &dir,
+        None,
+        "/v1/soracloud/deploy",
+        &draft_response,
+        &status_payload,
+        "encode pin register response",
+        "encode deploy response",
+    );
+    install_mock_submission_config(&authority, &key_pair);
+    let error = ServiceReleaseArgs {
+        container: dir.join("container_manifest.json"),
+        service: dir.join("service_manifest.json"),
+        bundle_file,
+        sorafs_retention_epoch: test_sorafs_retention_epoch(),
+        initial_configs: None,
+        initial_secrets: None,
+        inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
+        torii_url: Some(server.base_url.clone()),
+        api_token: None,
+        api_token_file: None,
+        timeout_secs: 5,
+    }
+    .run(MutationMode::Deploy, &authority, &key_pair)
+    .expect_err("no host could start this bundle");
+    let error = format!("{error:#}");
+    assert!(error.contains("would start on no host"), "{error}");
+    assert!(
+        error.contains("does not contain the entrypoint `/app/server.mjs`"),
+        "{error}"
+    );
+    // Torii reads effective account permissions through a signed POST.
+    let requests = server.requests();
+    assert!(
+        matches!(requests.as_slice(), [status, permissions]
+            if status.method == "GET" && status.path == "/v1/soracloud/status"
+                && permissions.method == "POST"
+                && permissions.path.starts_with("/v1/accounts/")
+                && permissions.path.ends_with(MOCK_PERMISSIONS_ROUTE)),
+        "only status and permission reads may precede bundle rejection"
     );
 }
 #[test]
@@ -2849,6 +2997,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2856,7 +3005,7 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let error = DeployArgs {
+    let error = ServiceReleaseArgs {
         container: container_path,
         service: service_path,
         bundle_file,
@@ -2864,8 +3013,11 @@ fn deploy_nonportable_inrou_entrypoint_fails_before_any_upload() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: None,
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)
@@ -2884,8 +3036,13 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     let (dir, _) = service_fixture("deploy_empty_guest_image", InitTemplate::HttpService);
     let bundle_file = prepare_http_service_bundle(&dir, "deploy-empty-guest-image");
     let key_pair = soracloud_fixture_key_pair(0x7C);
-    let inrou_preseed_receipt =
-        qualify_test_inrou_service(&dir, &bundle_file, &key_pair, "deploy-empty-guest-image");
+    let inrou_preseed_receipt = qualify_test_inrou_service(
+        &dir,
+        &bundle_file,
+        &key_pair,
+        "deploy-empty-guest-image",
+        None,
+    );
     fs::write(dir.join("http-service/inrou/aarch64/rootfs.ext4"), b"")
         .expect("truncate one required guest-image member");
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -2893,6 +3050,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
     let status_payload = mock_control_plane_status_payload(&["echo_console"]);
     let server = mock_bundle_mutation_server(
         &dir,
+        None,
         "/v1/soracloud/deploy",
         &draft_response,
         &status_payload,
@@ -2900,7 +3058,7 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
         "encode deploy response",
     );
     install_mock_submission_config(&authority, &key_pair);
-    let error = DeployArgs {
+    let error = ServiceReleaseArgs {
         container: dir.join("container_manifest.json"),
         service: dir.join("service_manifest.json"),
         bundle_file,
@@ -2908,8 +3066,11 @@ fn deploy_empty_inrou_guest_image_fails_before_any_upload() {
         initial_configs: None,
         initial_secrets: None,
         inrou_preseed_receipt: Some(inrou_preseed_receipt),
+        receipt_out: None,
+        inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &key_pair)

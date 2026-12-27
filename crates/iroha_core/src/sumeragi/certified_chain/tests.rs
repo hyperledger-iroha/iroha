@@ -595,12 +595,14 @@ fn genesis_payload_is_bound_to_its_signed_header_before_authority_is_read() {
             signature
                 .signature()
                 .verify_hash(
-                    block
+                    &block
                         .external_transactions()
                         .next()
                         .unwrap()
-                        .authority()
-                        .try_signatory()
+                        .bound_authority_witness()
+                        .unwrap()
+                        .view()
+                        .single_public_key()
                         .unwrap(),
                     block.hash(),
                 )

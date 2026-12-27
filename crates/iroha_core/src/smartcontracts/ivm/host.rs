@@ -7,7 +7,7 @@
 //! uniformly and prevents direct world state mutations from the VM.
 //!
 //! Helper syscalls that do not touch WSV are forwarded to the IVM default host.
-use ivm::error::VmTrap;
+use ivm::error::{VmTrap, trap_unless_deferred};
 use ivm_abi::error::VmDeferral;
 /// Physical durable state writes staged by this host.
 type DurableStateOverlay = BTreeMap<StatePath, Option<Vec<u8>>>;
@@ -46,12 +46,16 @@ mod contract_calls;
 pub(crate) mod contract_event;
 mod controlled_asset_locks;
 mod controlled_waterfall;
+mod decode_refusal;
 mod fi_link_revision;
+mod instruction_bridge;
 mod linked_fi;
 mod native_events;
 #[cfg(test)]
 #[path = "host/native_fi_waterfall_tests.rs"]
 mod native_fi_waterfall_tests;
+mod point_state;
+pub use point_state::ExpectedPointState;
 mod prepared_verifying_key_memo;
 mod same_uid;
 mod tlv_transport;
@@ -61,6 +65,7 @@ use super::cache::PreparedContractCache;
 #[cfg(feature = "telemetry")]
 use crate::telemetry::StateTelemetry;
 use crate::{
+    execution_attempt::QueryAllocationScope,
     executor::{ContractEntrypointAuthorizationSnapshot, ContractRuntimeExecutionContext},
     smartcontracts::isi::{
         query::{
@@ -161,7 +166,9 @@ use ivm::{
         QUERY_PAGE_CAPACITY_V1, QuantityV1, QueryPageV1,
     },
     host::{IVMHost, quote_tlv_payload_len_at},
-    is_type_allowed_for_policy, pointer_abi,
+    is_type_allowed_for_policy,
+    limits::MAX_NESTED_CONTRACT_CALL_DEPTH,
+    pointer_abi,
 };
 use ivm_abi::axt::{self, ProofBlob, TouchManifest};
 use mv::storage::StorageReadOnly;
@@ -283,14 +290,6 @@ struct CachedProofEntry {
     manifest_root: Option<[u8; 32]>,
     valid: bool,
     status: &'static str,
-}
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AxtProofAdmission {
-    // TODO: Admit this path only after the exact source roots and transaction
-    // set are authenticated by an authoritative finalized/QC-backed source-state anchor.
-    StandaloneUnanchored,
-    #[cfg(test)]
-    AuthenticatedHandle,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AxtIssuerKeyBinding {
@@ -921,6 +920,9 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     pipa_r_config: iroha_config::parameters::actual::PipaR,
     crypto: NativeOnly<Arc<iroha_config::parameters::actual::Crypto>>,
     queued: Vec<QueuedEffect>,
+    // Exclusive upper bound on queued asset definition changes. Ordinary
+    // transfers with only committed definitions do no queue traversal.
+    asset_definition_queue_end: usize,
     carrier: Option<generic_carrier::CarrierContext<'run>>,
     carrier_queue_backing: Option<generic_carrier::QueueBacking>,
     // The Vec is destroyed before its original-pool backing allowance.
@@ -967,13 +969,17 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
     // Access log for durable-state reads/writes (prepass).
     state_access_log: ivm::host::AccessLog,
+    // Installed only by the consuming, local verification entrypoint.
+    point_state: Option<Box<point_state::Comparison>>,
     // Per-call undo records. Each journal stores only keys first touched while
     // it is active, so nesting does not clone the complete durable overlay.
     nested_contract_call_journals: Vec<NestedContractCallJournal>,
     // Active atomic cross-transaction (AXT) envelope state.
     axt_state: Option<Arc<axt::HostAxtState>>,
+    // Retain the exact leaf that staged the first spend across nested calls.
+    axt_spend_authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
     // Completed AXT envelopes awaiting export into WSV/block artifacts.
-    completed_axt: Vec<axt::HostAxtState>,
+    completed_axt: Vec<CompletedAxt>,
     // Snapshots of streaming session capabilities advertised by the VM.
     transport_caps_snapshot: Option<TransportCapabilityResolutionSnapshot>,
     negotiated_caps_snapshot: Option<CapabilityFlags>,
@@ -989,6 +995,9 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     prepared_verifying_keys: BTreeMap<[u8; 32], PreparedVerifyingKey>,
     // Registry snapshot of public inputs exposed via SYSCALL_GET_PUBLIC_INPUT.
     public_inputs: BTreeMap<Name, PublicInputRecord>,
+    // This node's refusal to read the committed public-input registry. While set, a registry
+    // lookup defers instead of answering from a map other nodes do not hold.
+    public_inputs_refusal: Option<ivm::ExecutionDeferral>,
     // Chain id bytes for domain-tag binding.
     chain_id_bytes: Vec<u8>,
     // Exact genesis-derived security domain for AXT issuer authentication.
@@ -1047,8 +1056,6 @@ pub enum CoreHostStateError {
 /// Marker query slot for hosts that do not run queries.
 #[derive(Default, Copy, Clone)]
 pub struct NoQueryState;
-/// Deterministic maximum number of active `CALL_CONTRACT` child frames.
-const MAX_NESTED_CONTRACT_CALL_DEPTH: usize = 32;
 /// Slot storing a live queryable state reference for a host run.
 pub struct QueryStateSlot<QRef> {
     state: Option<QRef>,
@@ -1376,9 +1383,12 @@ fn execute_query_on_state_with_count_mode<R: StateReadOnly>(
     .with_count_mode(count_mode);
     let validated = ValidQueryRequest::validate_for_ivm(request, &mut validator, limits)
         .map_err(map_query_validation_error)?;
-    let (response, execution_stats) = validated
+    let scope = QueryAllocationScope::enter();
+    let mut result = validated
         .execute_ephemeral_with_stats(state.query_handle(), state, authority, budget)
-        .map_err(map_query_execution_error)?;
+        .map_err(crate::smartcontracts::isi::query::QueryAttemptError::into_execution);
+    scope.finish(&mut result);
+    let (response, execution_stats) = result.map_err(map_query_execution_error)?;
     Ok(QueryExecutionResult {
         response,
         processed_items: execution_stats.processed_items(),
@@ -1426,12 +1436,12 @@ fn execute_account_balance_query_on_state<R: StateReadOnly>(
         QueryLimits::from_pipeline(state.pipeline()),
     )
     .map_err(map_query_validation_error)?;
-    let (response, execution_stats) = match validated.execute_ephemeral_with_stats(
-        state.query_handle(),
-        state,
-        authority,
-        budget,
-    ) {
+    let scope = QueryAllocationScope::enter();
+    let mut result = validated
+        .execute_ephemeral_with_stats(state.query_handle(), state, authority, budget)
+        .map_err(crate::smartcontracts::isi::query::QueryAttemptError::into_execution);
+    scope.finish(&mut result);
+    let (response, execution_stats) = match result {
         Ok(result) => result,
         Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
             QueryExecutionFail::Find(iroha_data_model::query::error::FindError::Asset(missing)),
@@ -1488,7 +1498,12 @@ fn execute_optional_singular_query_on_state<R: StateReadOnly>(
         }
         Err(error) => return Err(map_query_validation_error(error)),
     };
-    match validated.execute_ephemeral_with_stats(state.query_handle(), state, authority, budget) {
+    let scope = QueryAllocationScope::enter();
+    let mut result = validated
+        .execute_ephemeral_with_stats(state.query_handle(), state, authority, budget)
+        .map_err(crate::smartcontracts::isi::query::QueryAttemptError::into_execution);
+    scope.finish(&mut result);
+    match result {
         Ok((QueryResponse::Singular(output), execution_stats)) => {
             Ok((Some(output), execution_stats))
         }
@@ -1543,11 +1558,8 @@ impl CoreQueryAccountFilter {
             None => norito::core::DecodeBudgetContext::new(limits),
         };
         let account = context
-            .with(|| norito::decode_canonical_with_limits(tlv.payload, limits))
-            .map_err(|error| match error {
-                norito::Error::AllocationFailed { .. } => unavailable(),
-                _ => ivm::VMError::Trap(VmTrap::DecodeError),
-            })?;
+            .with(|| decode_canonical_norito(tlv.payload))
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         drop(context);
         Ok(Self {
             account: Some(account),
@@ -1603,6 +1615,25 @@ impl<'tx, 'state> QueryStateRef<'_, 'tx, 'state>
 where
     'state: 'tx,
 {
+    /// Cached code retains its authenticated metadata. The invoking State supplies
+    /// the live host restrictions, ZK availability and committed trace ceiling.
+    fn ensure_nested_contract_policy(
+        &self,
+        contract: &ivm::PreparedContract,
+    ) -> Result<(), ivm::VMError> {
+        use crate::executor::validate_prepared_ivm_execution_policy;
+
+        self.ensure_host_profile(contract.profile_id())?;
+        let metadata = contract.metadata();
+        match *self {
+            Self::View(view) => validate_prepared_ivm_execution_policy(view, metadata),
+            Self::QueryView(view) => validate_prepared_ivm_execution_policy(view, metadata),
+            Self::Block(block) => validate_prepared_ivm_execution_policy(block, metadata),
+            Self::Transaction(tx) => validate_prepared_ivm_execution_policy(tx, metadata),
+        }
+        .map_err(|_| ivm::VMError::Trap(VmTrap::PermissionDenied))
+    }
+
     fn execute_query(
         self,
         authority: &AccountId,
@@ -1709,6 +1740,12 @@ pub struct SubscriptionContext {
 }
 /// Helpers for accessing subscription data through a query-state reference.
 pub trait QueryStateRefOps {
+    /// Check the exact carried finality, native receipts and transfer proof.
+    /// This query does not consume an issuer nonce or authorize an invocation.
+    ///
+    /// # Errors
+    /// Returns a trap for inconsistent proofs or the original resource deferral.
+    fn check_axt_source_proof(&self, spend: &AxtAnchoredSpendV1) -> Result<(), ivm::VMError>;
     /// Borrow the committed selection that fixes the grammar of opaque native payloads.
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1;
     /// Return the committed current privacy bounds for original attachment materialization.
@@ -1862,7 +1899,10 @@ pub trait QueryStateRefOps {
         }
     }
     /// Resolve a warm prepared contract under this query source's original execution root.
-    /// State-free readers retain the baseline-only contract.
+    /// State-free readers are limited to the ordinary host policy.
+    ///
+    /// # Errors
+    /// State-backed readers reject a cached contract disallowed by the current execution policy.
     fn prepare_contract_cache_hit(
         &self,
         cache: &PreparedContractCache,
@@ -1874,7 +1914,8 @@ pub trait QueryStateRefOps {
     ///
     /// # Errors
     /// Returns a VM error if the deployed artifact is absent or cannot be read,
-    /// authenticated or prepared within the cache owner's resources.
+    /// authenticated or prepared within the cache owner's resources, or if the invoking
+    /// State's execution policy disallows it.
     fn prepare_contract_cache_miss(
         &self,
         cache: &PreparedContractCache,
@@ -2444,6 +2485,19 @@ fn visit_storage_positions(
     Ok(std::ops::ControlFlow::Continue(()))
 }
 impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
+    fn check_axt_source_proof(&self, spend: &AxtAnchoredSpendV1) -> Result<(), ivm::VMError> {
+        use crate::state::{FinalizedAxtSourceTransferErrorV1, State};
+        match *self {
+            Self::View(state) => State::check_axt_source_proof_v1(state, spend),
+            Self::QueryView(state) => State::check_axt_source_proof_v1(state, spend),
+            Self::Block(state) => State::check_axt_source_proof_v1(state, spend),
+            Self::Transaction(state) => State::check_axt_source_proof_v1(state, spend),
+        }
+        .map_err(|error| match error {
+            FinalizedAxtSourceTransferErrorV1::Deferred(original) => original.into_vm_error(),
+            _ => ivm::VMError::Trap(VmTrap::PermissionDenied),
+        })
+    }
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
         match *self {
             Self::View(state) => state.world().runtime_selection(),
@@ -2782,7 +2836,7 @@ impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
             QueryStateRef::Transaction(tx) => cache.get_in_world(tx.world(), code_hash),
         };
         if let Some(contract) = prepared.as_ref() {
-            self.ensure_host_profile(contract.profile_id())?;
+            self.ensure_nested_contract_policy(contract)?;
         }
         Ok(prepared)
     }
@@ -2816,7 +2870,7 @@ impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
         let contract = prepared
             .map_err(|error| error.into_vm_error(|_| ivm::VMError::Trap(VmTrap::PermissionDenied)))?
             .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))??;
-        self.ensure_host_profile(contract.profile_id())?;
+        self.ensure_nested_contract_policy(&contract)?;
         Ok(contract)
     }
     fn subscription_context_for_trigger(
@@ -3085,6 +3139,67 @@ impl AmxBudgetViolation {
         })
     }
 }
+/// A completed envelope and the immutable deployment that staged its spends.
+/// Kept outside the wire so a caller cannot supply its own authorization snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct CompletedAxt {
+    state: axt::HostAxtState,
+    pub(crate) authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
+}
+
+#[cfg(test)]
+impl CompletedAxt {
+    /// Exercise proof lookup on a live transaction snapshot, including a
+    /// second lookup after the exact same claim has entered the cache.
+    pub(crate) fn check_inline_proof_for_test(&self, tx: &StateTransaction<'_, '_>) {
+        let leaf = self.authorization.as_deref().unwrap();
+        let mut host: CoreHostImpl<'_, '_, QueryStateSlot<_>> =
+            CoreHostImpl::new(leaf.authority.clone());
+        host.set_query_state(tx);
+        host.bind_contract_runtime_context(leaf.contract_address.subject_id(), leaf.clone());
+        host.hydrate_axt_state(tx).unwrap();
+        host.axt_state = Some(Arc::new(self.state.clone()));
+        host.axt_spend_authorization = self.authorization.clone();
+        let spend = &self.state.spends()[0];
+        let dsid = spend.draft.intent.asset_dsid;
+        let policy = host.policy_entry_for(dsid).unwrap();
+        let model = spend.draft.proof.as_ref().unwrap();
+        let proof = ProofBlob {
+            payload: model.payload.clone(),
+            expiry_slot: model.expiry_slot,
+        };
+        for _ in 0..2 {
+            host.check_staged_axt_proof(dsid, &proof).unwrap();
+            host.validate_axt_proof(dsid, &proof, policy).unwrap();
+            assert!(host.axt_state.as_ref().unwrap().proofs().is_empty());
+        }
+        let mut mismatched = proof;
+        mismatched.expiry_slot = None;
+        assert!(host.check_staged_axt_proof(dsid, &mismatched).is_err());
+    }
+
+    /// Materialize the same staged state as a successful signed-spend syscall sequence.
+    pub(crate) fn from_signed_spends_for_test(
+        spends: &[AxtAnchoredSpendV1],
+        authorization: &ContractEntrypointAuthorizationSnapshot,
+    ) -> Self {
+        let descriptor = axt::AxtDescriptor {
+            dsids: vec![spends[0].draft.intent.asset_dsid],
+            touches: Vec::new(),
+        };
+        let binding = axt::compute_binding(&descriptor).unwrap();
+        let mut state = axt::HostAxtState::new(descriptor, binding);
+        for spend in spends {
+            state.record_spend(spend.clone()).unwrap();
+        }
+        state.validate_commit().unwrap();
+        Self {
+            state,
+            authorization: Some(Arc::new(authorization.clone())),
+        }
+    }
+}
+
 /// Execution artifacts extracted from a host run that can be applied to state later.
 pub(crate) struct HostExecutionArtifacts {
     queued: Vec<QueuedEffect>,
@@ -3093,7 +3208,7 @@ pub(crate) struct HostExecutionArtifacts {
     x509_queue_backing: Option<x509_attachment::X509QueueBacking>,
     entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     confidential_gas_delta: u64,
-    completed_axt: Vec<axt::HostAxtState>,
+    completed_axt: Vec<CompletedAxt>,
     durable_state_overlay: DurableStateOverlay,
     durable_state_authorizations:
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
@@ -3214,6 +3329,8 @@ struct NestedContractCallHostSnapshot {
     journal_depth: usize,
     durable_read_paths_complete: bool,
     axt_state: Option<Arc<axt::HostAxtState>>,
+    // Retain the exact leaf that staged the first spend across nested calls.
+    axt_spend_authorization: Option<Arc<ContractEntrypointAuthorizationSnapshot>>,
     completed_axt_len: usize,
     zk_verified_ballot: Arc<VecDeque<[u8; 32]>>,
     zk_verified_tally: Arc<VecDeque<[u8; 32]>>,
@@ -3441,22 +3558,57 @@ impl HostExecutionArtifacts {
     /// silently discard an AXT envelope or derive different persistence metadata.
     pub(crate) fn record_completed_axt_states(
         tx: &mut StateTransaction<'_, '_>,
-        completed_axt: Vec<axt::HostAxtState>,
+        completed_axt: Vec<CompletedAxt>,
+        root: Option<&ContractEntrypointAuthorizationSnapshot>,
+        authority: &AccountId,
     ) -> Result<(), ValidationFail> {
         if completed_axt.is_empty() {
             return Ok(());
         }
+        // Recheck after queued instructions. A revoked caller or a new binding
+        // must refuse the entire set before recording even a proof-only envelope.
+        let mut projected = Default::default();
+        for envelope in &completed_axt {
+            if envelope.state.spends().is_empty() {
+                continue;
+            }
+            let Some((root, leaf)) = root.zip(envelope.authorization.as_deref()) else {
+                return Err(ValidationFail::NotPermitted(
+                    "AXT remote spend lacks its deployed contract invocation".into(),
+                ));
+            };
+            if !root.is_root() || &root.authority != authority || !leaf.descends_from(root) {
+                return Err(ValidationFail::NotPermitted(
+                    "AXT remote spend does not belong to the signed invocation".into(),
+                ));
+            }
+            for spend in envelope.state.spends() {
+                tx.check_axt_source_selector_v1(&spend.authorization.anchor)
+                    .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?;
+                tx.verify_current_axt_spend_authority_v1(
+                    spend,
+                    AxtBinding::new(envelope.state.binding()),
+                    &leaf.authority,
+                    leaf,
+                    &mut projected,
+                )
+                .map_err(|error| tx.attempt_error_to_validation_fail(error))?;
+            }
+        }
         let lane = tx.current_lane_id.unwrap_or_else(|| LaneId::new(0));
         let commit_height = tx.block_height();
-        for state in completed_axt {
-            tx.record_axt_envelope(CoreHostImpl::<NoQueryState>::materialize_axt_record(
-                &state,
-                lane,
-                commit_height,
-            ))
-            .map_err(ValidationFail::InstructionFailed)?;
-        }
-        Ok(())
+        let records = completed_axt
+            .iter()
+            .map(|envelope| {
+                CoreHostImpl::<NoQueryState>::materialize_axt_record(
+                    &envelope.state,
+                    lane,
+                    commit_height,
+                )
+            })
+            .collect();
+        tx.record_axt_invocation_v1(records, projected)
+            .map_err(|error| tx.attempt_error_to_validation_fail(error))
     }
     pub(crate) fn apply_to_transaction(
         self,
@@ -3483,6 +3635,10 @@ impl HostExecutionArtifacts {
             return self.apply_carrier(tx, authority);
         }
         let has_contract_effect = lifecycle_completion.is_some()
+            || self
+                .completed_axt
+                .iter()
+                .any(|record| record.authorization.is_some())
             || self.queued.iter().any(|queued| {
                 queued.contract_runtime_context.is_some()
                     || queued.entrypoint_authorization.is_some()
@@ -3510,6 +3666,11 @@ impl HostExecutionArtifacts {
                 .queued
                 .iter()
                 .filter_map(|queued| queued.entrypoint_authorization.as_ref())
+                .chain(
+                    self.completed_axt
+                        .iter()
+                        .filter_map(|record| record.authorization.as_deref()),
+                )
                 .chain(
                     self.durable_state_authorizations
                         .values()
@@ -3669,7 +3830,12 @@ impl HostExecutionArtifacts {
             &self.durable_state_authorizations,
         )
         .map_err(|error| tx.attempt_error_to_validation_fail(error))?;
-        Self::record_completed_axt_states(tx, self.completed_axt)?;
+        Self::record_completed_axt_states(
+            tx,
+            self.completed_axt,
+            self.entrypoint_authorization.as_ref(),
+            authority,
+        )?;
         if !self.durable_state_overlay.is_empty() {
             for (path, value) in self.durable_state_overlay {
                 if let Some(authorization) = self
@@ -3717,7 +3883,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Ok(Vec::new());
         }
         let tlv = Self::decode_pointer_tlv(vm, ptr, PointerType::NoritoBytes)?;
-        decode_canonical_norito(tlv.payload).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
+        decode_canonical_norito(tlv.payload).map_err(trap_unless_deferred(VmTrap::DecodeError))
     }
     fn soracloud_operation_for_syscall(number: u32) -> Option<SoracloudHostOperationV1> {
         match number {
@@ -3784,7 +3950,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let tlv =
             Self::decode_pointer_tlv(vm, vm.public_register(10)?, PointerType::SoracloudRequest)?;
         let request: SoracloudHostRequestEnvelopeV1 = decode_canonical_norito(tlv.payload)
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         request
             .validate()
             .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
@@ -3843,6 +4009,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             pipa_r_config: iroha_config::parameters::actual::PipaR::default(),
             crypto,
             queued: Vec::new(),
+            asset_definition_queue_end: 0,
             carrier: None,
             carrier_queue_backing: None,
             x509_queue_backing: None,
@@ -3869,8 +4036,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay: BTreeMap::new(),
             durable_state_authorizations: BTreeMap::new(),
             state_access_log: ivm::host::AccessLog::default(),
+            point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
+            axt_spend_authorization: None,
             completed_axt: Vec::new(),
             transport_caps_snapshot: None,
             negotiated_caps_snapshot: None,
@@ -3881,6 +4050,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             vrf_epoch_seeds: VrfEpochSeedSource::default(),
             prepared_verifying_keys: BTreeMap::new(),
             public_inputs: BTreeMap::new(),
+            public_inputs_refusal: None,
             chain_id_bytes: Vec::new(),
             network_id: None,
             axt_policy: NativeOnly::construct(
@@ -3986,6 +4156,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             pipa_r_config: iroha_config::parameters::actual::PipaR::default(),
             crypto: NativeOnly::present(crypto),
             queued: Vec::new(),
+            asset_definition_queue_end: 0,
             carrier: None,
             carrier_queue_backing: None,
             x509_queue_backing: None,
@@ -4010,8 +4181,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay: BTreeMap::new(),
             durable_state_authorizations: BTreeMap::new(),
             state_access_log: ivm::host::AccessLog::default(),
+            point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
+            axt_spend_authorization: None,
             completed_axt: Vec::new(),
             transport_caps_snapshot: None,
             negotiated_caps_snapshot: None,
@@ -4022,6 +4195,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             vrf_epoch_seeds: VrfEpochSeedSource::default(),
             prepared_verifying_keys: BTreeMap::new(),
             public_inputs: BTreeMap::new(),
+            public_inputs_refusal: None,
             chain_id_bytes: Vec::new(),
             network_id: None,
             axt_policy: NativeOnly::present(Arc::new(ivm_abi::axt::AllowAllAxtPolicy)),
@@ -4073,6 +4247,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             pipa_r_config: iroha_config::parameters::actual::PipaR::default(),
             crypto: NativeOnly::present(crypto),
             queued: Vec::new(),
+            asset_definition_queue_end: 0,
             carrier: None,
             carrier_queue_backing: None,
             x509_queue_backing: None,
@@ -4097,8 +4272,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay: BTreeMap::new(),
             durable_state_authorizations: BTreeMap::new(),
             state_access_log: ivm::host::AccessLog::default(),
+            point_state: None,
             nested_contract_call_journals: Vec::new(),
             axt_state: None,
+            axt_spend_authorization: None,
             completed_axt: Vec::new(),
             transport_caps_snapshot: None,
             negotiated_caps_snapshot: None,
@@ -4109,6 +4286,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             vrf_epoch_seeds: VrfEpochSeedSource::default(),
             prepared_verifying_keys: BTreeMap::new(),
             public_inputs: BTreeMap::new(),
+            public_inputs_refusal: None,
             chain_id_bytes: Vec::new(),
             network_id: None,
             axt_policy: NativeOnly::present(Arc::new(ivm_abi::axt::AllowAllAxtPolicy)),
@@ -4266,6 +4444,52 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         });
         self.current_entrypoint_authorization = Some(authorization);
     }
+    /// Reference-harness binding of a deployed runtime context without a ledger lookup.
+    ///
+    /// Production execution binds through
+    /// [`Self::bind_authorized_deployed_contract_runtime_context`], which first resolves the
+    /// live identity, alias, subject, lifecycle and permission. Differential harnesses that run
+    /// generated artifacts use this hook to install the same in-memory context for an
+    /// `Anyone` entrypoint at lifecycle revision zero. Every state, output and event syscall
+    /// then executes the unchanged production handlers.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn bind_contract_runtime_context_for_reference(
+        &mut self,
+        contract_subject: AccountId,
+        contract_address: ContractAddress,
+        entrypoint: &str,
+        code_hash: Hash,
+    ) {
+        let identity = crate::smartcontracts::code::BoundContractIdentity {
+            lifecycle_revision: 0,
+            contract_address,
+            contract_alias: None,
+            contract_alias_binding: None,
+            code_hash,
+        };
+        let authorization = ContractEntrypointAuthorizationSnapshot::new(
+            self.authority.clone(),
+            entrypoint.to_owned(),
+            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
+            &identity,
+        );
+        self.bind_contract_runtime_context(contract_subject, authorization);
+    }
+    /// Reference-harness view of the contract emissions retained by the last run, in queue order.
+    ///
+    /// The queue is left intact. Callers inspect it only after a successful protected return.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn contract_emissions_for_reference(
+        &self,
+    ) -> Vec<iroha_data_model::smart_contract::event::ContractEmissionV1> {
+        self.queued
+            .iter()
+            .filter_map(|effect| match &effect.payload {
+                QueuedEffectPayload::Emission(emission) => Some(emission.value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
     fn clear_contract_runtime_binding(&mut self) {
         self.execution_class = HostExecutionClass::Generic;
         self.current_contract_runtime_context = None;
@@ -4288,6 +4512,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             contract.profile_id(),
             state.height() as u64,
         )?;
+        crate::executor::validate_prepared_ivm_execution_policy(state, contract.metadata())?;
         let identity =
             crate::smartcontracts::code::fetch_bound_contract_identity(state, contract_address)?
                 .ok_or_else(|| {
@@ -4326,8 +4551,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// under a stale authorization snapshot.
     ///
     /// # Errors
-    /// Returns an error if the live identity, alias, subject, or code binding is absent or changed;
-    /// if the selector is not a transaction-capable entrypoint; if its lifecycle is unavailable;
+    /// Returns an error if the active execution policy disallows the contract, if the live
+    /// identity, alias, subject, or code binding is absent or changed,
+    /// if the selector is not a transaction-capable entrypoint, if its lifecycle is unavailable,
     /// or if the host authority lacks its state-derived permission. Resource refusal
     /// remains a local deferred attempt and never authorizes a partial binding.
     pub fn bind_authorized_deployed_contract_runtime_context(
@@ -4371,8 +4597,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// Rejection clears any previously bound runtime provenance.
     ///
     /// # Errors
-    /// Returns an error if the live identity, alias, subject, or code binding is absent or changed;
-    /// if the selector is not a read-only view; if the lifecycle blocks views; or if the host
+    /// Returns an error if the active execution policy disallows the contract, if the live
+    /// identity, alias, subject, or code binding is absent or changed,
+    /// if the selector is not a read-only view, if the lifecycle blocks views, or if the host
     /// authority lacks its state-derived permission. Resource refusal remains a local
     /// deferred attempt and never authorizes a partial binding.
     pub fn bind_authorized_deployed_contract_view_runtime_context(
@@ -4623,6 +4850,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// mixed-policy envelope to commit.
     fn abort_active_axt_envelope_for_policy_change(&mut self) {
         self.axt_state = None;
+        self.axt_spend_authorization = None;
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Refresh the active AXT policy snapshot without rebuilding the host.
@@ -5057,11 +5285,21 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// Replace the public input map used by `SYSCALL_GET_PUBLIC_INPUT`.
     pub fn set_public_inputs(&mut self, inputs: BTreeMap<Name, Vec<u8>>) {
         self.public_inputs = Self::public_inputs_from_tlvs(inputs);
+        self.public_inputs_refusal = None;
     }
     /// Refresh the public input registry from on-chain parameters when present.
+    ///
+    /// A local refusal to decode the committed registry is kept, and every later registry
+    /// lookup by `SYSCALL_GET_PUBLIC_INPUT` defers with it: an empty or stale map would give
+    /// this node an answer the other nodes do not give.
     pub fn set_public_inputs_from_parameters(&mut self, params: &Parameters) {
-        if let Some(map) = Self::public_inputs_from_parameters(params) {
-            self.public_inputs = map;
+        match Self::public_inputs_from_parameters(params) {
+            Ok(Some(map)) => {
+                self.public_inputs = map;
+                self.public_inputs_refusal = None;
+            }
+            Ok(None) => self.public_inputs_refusal = None,
+            Err(refusal) => self.public_inputs_refusal = Some(refusal.reason()),
         }
     }
     fn public_inputs_from_tlvs(
@@ -5084,23 +5322,42 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         map
     }
+    /// Read the committed public-input registry; `Ok(None)` when no registry is committed.
+    ///
+    /// A registry that does not decode is an empty registry on every node.
+    ///
+    /// # Errors
+    /// Returns this node's allocator or decode-budget refusal, which is not a reading.
     fn public_inputs_from_parameters(
         params: &Parameters,
-    ) -> Option<BTreeMap<Name, PublicInputRecord>> {
+    ) -> Result<
+        Option<BTreeMap<Name, PublicInputRecord>>,
+        crate::execution_attempt::ExecutionDeferred,
+    > {
         let id = ivm_metadata::public_inputs_id();
-        let custom = params.custom().get(&id)?;
+        let Some(custom) = params.custom().get(&id) else {
+            return Ok(None);
+        };
         let entries = match custom
             .payload()
             .try_into_any_norito::<Vec<PublicInputDescriptor>>()
         {
             Ok(entries) => entries,
-            Err(error) => {
-                iroha_logger::warn!(
-                    ?error,
-                    "Failed to decode ivm_public_inputs custom parameter payload"
-                );
-                return Some(BTreeMap::new());
-            }
+            Err(error) => match crate::execution_attempt::norito_decode_attempt_error(
+                error,
+                std::convert::identity,
+            ) {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(refusal) => {
+                    return Err(refusal);
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                    iroha_logger::warn!(
+                        ?error,
+                        "Failed to decode ivm_public_inputs custom parameter payload"
+                    );
+                    return Ok(Some(BTreeMap::new()));
+                }
+            },
         };
         let mut map = BTreeMap::new();
         for entry in entries {
@@ -5123,7 +5380,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 }
             }
         }
-        Some(map)
+        Ok(Some(map))
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Install validated confidential-tree snapshots for state-read syscalls.
@@ -5473,27 +5730,34 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         vk_rec: &VerifyingKeyRecord,
         backend_label: &str,
         env: &iroha_data_model::zk::OpenVerifyEnvelope,
-    ) -> Result<(), u64> {
+    ) -> Result<(), crate::zk::VerificationAttemptError<u64>> {
         let proof_len_bytes = env.proof_bytes.len();
         let proof_limit = u32::try_from(proof_len_bytes).unwrap_or(u32::MAX);
         if vk_rec.max_proof_bytes > 0 && proof_limit > vk_rec.max_proof_bytes {
-            return Err(ivm::host::ERR_PROOF_LEN);
+            return Err(ivm::host::ERR_PROOF_LEN.into());
         }
         if crate::zk::is_stark_fri_v1_backend(backend_label) {
             if proof_len_bytes > self.stark_config.max_proof_bytes {
-                return Err(ivm::host::ERR_PROOF_LEN);
+                return Err(ivm::host::ERR_PROOF_LEN.into());
             }
             let open: iroha_data_model::zk::StarkFriOpenProofV1 =
-                decode_canonical_norito(&env.proof_bytes).map_err(|_| ivm::host::ERR_DECODE)?;
+                decode_canonical_norito(&env.proof_bytes).map_err(|error| match error {
+                    ivm::VMError::Deferred(VmDeferral::DecodeDeferred(original)) => {
+                        crate::zk::VerificationAttemptError::Deferred(
+                            crate::zk::VerificationRefusal::from_decode_refusal(original),
+                        )
+                    }
+                    _ => ivm::host::ERR_DECODE.into(),
+                })?;
             if open.envelope_bytes.len() > self.stark_config.max_proof_bytes {
-                return Err(ivm::host::ERR_PROOF_LEN);
+                return Err(ivm::host::ERR_PROOF_LEN.into());
             }
         } else if env.backend == BackendTag::NativePipaRPasta {
             if proof_len_bytes > self.pipa_r_config.max_proof_bytes {
-                return Err(ivm::host::ERR_PROOF_LEN);
+                return Err(ivm::host::ERR_PROOF_LEN.into());
             }
         } else {
-            return Err(ivm::host::ERR_BACKEND);
+            return Err(ivm::host::ERR_BACKEND.into());
         }
         Ok(())
     }
@@ -5521,7 +5785,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             iroha_data_model::zk::OpenVerifyEnvelope,
             PreparedVerifyingKey,
         ),
-        u64,
+        crate::zk::VerificationAttemptError<u64>,
     > {
         self.validate_envelope_header(&env, payload_len)?;
         let max_proof_bytes = match env.backend {
@@ -5539,23 +5803,23 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let expected_env_backend = crate::zk::verifier_backend_registry_tag_v1(backend_label)
             .ok_or(ivm::host::ERR_BACKEND)?;
         if env.backend != expected_env_backend {
-            return Err(ivm::host::ERR_BACKEND);
+            return Err(ivm::host::ERR_BACKEND.into());
         }
         if let Some(expected_namespace) = namespace
             && vk_rec.namespace != expected_namespace
         {
-            return Err(ivm::host::ERR_NAMESPACE);
+            return Err(ivm::host::ERR_NAMESPACE.into());
         }
         if !Self::circuit_id_matches(backend_label, &vk_rec.circuit_id, &env.circuit_id) {
-            return Err(ivm::host::ERR_VK_MISMATCH);
+            return Err(ivm::host::ERR_VK_MISMATCH.into());
         }
         vk_rec.key.as_ref().ok_or(ivm::host::ERR_VK_MISSING)?;
         let current_manifest = self.current_manifest_id.as_deref().unwrap_or("core");
         if vk_rec.owner_manifest_id.as_deref().unwrap_or("core") != current_manifest {
-            return Err(ivm::host::ERR_NAMESPACE);
+            return Err(ivm::host::ERR_NAMESPACE.into());
         }
         if !Self::curve_is_allowed(backend_label, &vk_rec.curve) {
-            return Err(ivm::host::ERR_CURVE);
+            return Err(ivm::host::ERR_CURVE.into());
         }
         if !crate::zk::is_stark_fri_v1_backend(backend_label) {
             let Some(_fixed_k) = prepared
@@ -5563,12 +5827,12 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .as_ref()
                 .and_then(crate::zk::PreparedVerifyingKeyMaterialV1::ipa_k)
             else {
-                return Err(ivm::host::ERR_DECODE);
+                return Err(ivm::host::ERR_DECODE.into());
             };
         }
         let schema_hash: [u8; 32] = Hash::new(&env.public_inputs).into();
         if schema_hash != vk_rec.public_inputs_schema_hash {
-            return Err(ivm::host::ERR_VK_MISMATCH);
+            return Err(ivm::host::ERR_VK_MISMATCH.into());
         }
         self.validate_proof_len(vk_rec, backend_label, &env)?;
         Ok((env, prepared))
@@ -5591,6 +5855,12 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .expect("test fixture decode must complete locally")
         })?;
         self.enforce_zk_envelope_value_impl(env, payload.len(), Some(namespace))
+            .map_err(|error| match error {
+                crate::zk::VerificationAttemptError::Rejected(status) => status,
+                crate::zk::VerificationAttemptError::Deferred(original) => {
+                    panic!("test fixture envelope must complete locally: {original:?}")
+                }
+            })
     }
     fn enforce_zk_envelope_value(
         &self,
@@ -5602,7 +5872,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             iroha_data_model::zk::OpenVerifyEnvelope,
             PreparedVerifyingKey,
         ),
-        u64,
+        crate::zk::VerificationAttemptError<u64>,
     > {
         self.enforce_zk_envelope_value_impl(env, payload_len, Some(namespace))
     }
@@ -5615,7 +5885,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             iroha_data_model::zk::OpenVerifyEnvelope,
             PreparedVerifyingKey,
         ),
-        u64,
+        crate::zk::VerificationAttemptError<u64>,
     > {
         self.enforce_zk_envelope_value_impl(env, payload_len, None)
     }
@@ -5899,6 +6169,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     }
     fn drain_queued_effects(&mut self) -> Vec<QueuedEffect> {
         self.flush_pending_fastpq_batch();
+        self.asset_definition_queue_end = 0;
         mem::take(&mut self.queued)
     }
     fn drain_queued_effects_with_fallback(
@@ -5956,7 +6227,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// Extract completed AXT states for test overlays that compare proof replay with
     /// raw execution using the same lane and height materialization.
     #[cfg(any(test, feature = "iroha-core-tests"))]
-    pub(crate) fn drain_completed_axt_states(&mut self) -> Vec<axt::HostAxtState> {
+    pub(crate) fn drain_completed_axt_states(&mut self) -> Vec<CompletedAxt> {
         mem::take(&mut self.completed_axt)
     }
     /// Test helper: seed the ballot verification latch with a known envelope hash.
@@ -6138,9 +6409,12 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         let attachment_rollback = self.rollback_attachment_root();
         self.queued.clear();
+        self.asset_definition_queue_end = 0;
         self.durable_state_overlay.clear();
         self.durable_state_authorizations.clear();
         self.completed_axt.clear();
+        self.axt_state = None;
+        self.axt_spend_authorization = None;
         self.fastpq_batch_entries = None;
         self.state_access_log.write_keys.clear();
         self.state_access_log.state_writes.clear();
@@ -6196,6 +6470,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             durable_state_overlay,
             durable_state_authorizations,
         })
+    }
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    /// Number of effects queued for [`Self::apply_queued`]: queued instructions and other
+    /// queued payloads, plus one for an unflushed nonempty transfer batch. Read-only; durable
+    /// state overlay writes are not counted.
+    #[must_use]
+    pub fn queued_effect_count(&self) -> usize {
+        self.queued.len()
+            + usize::from(
+                self.fastpq_batch_entries
+                    .as_ref()
+                    .is_some_and(|entries| !entries.is_empty()),
+            )
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Apply queued ISIs via the executor, returning the executed instructions.
@@ -6374,31 +6661,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .strip_prefix(prefix)
                 .is_some_and(|suffix| suffix.starts_with('/'))
     }
-    fn durable_state_key_present(&self, key: &StatePath) -> Result<bool, ivm::VMError> {
-        if let Some(scoped_path) = self.scoped_durable_state_path(key)? {
-            if let Some(entry) = self.durable_state_overlay.get(&scoped_path) {
-                return Ok(entry.is_some());
-            }
-            return Ok(self.durable_state_base_or_live_contains(&scoped_path));
-        }
+    fn durable_state_key_present(&self, key: &StatePath) -> bool {
         if let Some(entry) = self.durable_state_overlay.get(key) {
-            return Ok(entry.is_some());
+            return entry.is_some();
         }
-        Ok(self.durable_state_base_or_live_contains(key))
+        self.durable_state_base_or_live_contains(key)
     }
     fn durable_state_value_payload_len(stored: &[u8]) -> Result<usize, ivm::VMError> {
         durable_state_payload_len(stored)
     }
     fn durable_state_value_len(&self, key: &StatePath) -> Result<Option<usize>, ivm::VMError> {
-        if let Some(scoped_path) = self.scoped_durable_state_path(key)? {
-            if let Some(entry) = self.durable_state_overlay.get(&scoped_path) {
-                return entry
-                    .as_deref()
-                    .map(Self::durable_state_value_payload_len)
-                    .transpose();
-            }
-            return self.durable_state_base_or_live_value_len(&scoped_path);
-        }
         if let Some(entry) = self.durable_state_overlay.get(key) {
             return entry
                 .as_deref()
@@ -6701,7 +6973,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         Ok((total, scan_work_gas))
     }
     fn decode_name_payload(payload: &[u8]) -> Result<Name, ivm::VMError> {
-        decode_canonical_norito(payload).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
+        decode_canonical_norito(payload).map_err(trap_unless_deferred(VmTrap::DecodeError))
     }
     fn decode_durable_state_path_payload(
         &self,
@@ -6723,7 +6995,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
         }
         let path: StatePath = decode_canonical_norito(tlv.payload)
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         ivm::host::validate_state_path(&path)?;
         Ok((path, path_len))
     }
@@ -6802,7 +7074,20 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         T: for<'__frame> norito::NoritoDeserialize<'__frame> + norito::NoritoSerialize,
     {
         let tlv = Self::decode_pointer_tlv(vm, ptr, expected)?;
-        decode_canonical_norito(tlv.payload).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
+        decode_canonical_norito(tlv.payload).map_err(trap_unless_deferred(VmTrap::DecodeError))
+    }
+    /// Decode the replacement controller of `ACCOUNT_RECOVERY_PROPOSE` (r11).
+    ///
+    /// An account ID commits to its controller without embedding it, so the ABI passes the
+    /// controller itself as `&NoritoBytes(AccountController)` (`specs/account_id_commitment.md`
+    /// §6.6). A pointer of another type, including the former `&AccountId`, is `NoritoInvalid`;
+    /// a payload that is not exactly one canonical controller is `DecodeError`. The recovery
+    /// handler validates the controller's policy and derives the replacement account ID.
+    fn decode_recovery_controller(
+        vm: &dyn ivm::host::SyscallContext,
+        ptr: u64,
+    ) -> Result<iroha_data_model::account::AccountController, ivm::VMError> {
+        Self::decode_tlv_typed(vm, ptr, PointerType::NoritoBytes)
     }
     fn decode_quantity(
         vm: &dyn ivm::host::SyscallContext,
@@ -6857,7 +7142,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         T: for<'__frame> norito::NoritoDeserialize<'__frame> + norito::NoritoSerialize,
     {
         let tlv = Self::decode_pointer_tlv(vm, ptr, expected)?;
-        decode_canonical_norito(tlv.payload).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
+        decode_canonical_norito(tlv.payload).map_err(trap_unless_deferred(VmTrap::DecodeError))
     }
     fn decode_contract_instance_lookup(
         vm: &dyn ivm::host::SyscallContext,
@@ -6867,10 +7152,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         match tlv.type_id {
             PointerType::NoritoBytes => decode_canonical_norito::<ContractAddress>(tlv.payload)
                 .map(ContractInstanceLookup::Address)
-                .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid)),
+                .map_err(trap_unless_deferred(VmTrap::NoritoInvalid)),
             PointerType::Name => {
                 let alias_name = decode_canonical_norito::<Name>(tlv.payload)
-                    .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
                 let alias = alias_name
                     .as_ref()
                     .parse::<ContractAlias>()
@@ -6901,7 +7186,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         ptr: u64,
     ) -> Result<Json, ivm::VMError> {
         let tlv = Self::decode_pointer_tlv(vm, ptr, PointerType::Json)?;
-        decode_canonical_norito(tlv.payload).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
+        decode_canonical_norito(tlv.payload).map_err(trap_unless_deferred(VmTrap::DecodeError))
     }
     fn permission_from_name(name: &Name) -> Permission {
         Permission::new(name.as_ref().to_string(), Json::new(()))
@@ -6911,7 +7196,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Ok(Permission::new(name.to_string(), Json::new(())));
         }
         if let Some(map) = value.as_object() {
-            if let Ok(permission) = json::from_value::<Permission>(value.clone()) {
+            if let Some(permission) =
+                decode_refusal::json_reading(json::from_value::<Permission>(value.clone()))?
+            {
                 return Ok(permission);
             }
             let name = map
@@ -6926,11 +7213,13 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     fn permission_from_json(value: &Json) -> Result<Permission, ivm::VMError> {
         let value: json::Value = value
             .try_into_any_norito::<json::Value>()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::DecodeError))?;
         Self::permission_from_value(&value)
     }
     fn permissions_from_value(value: &json::Value) -> Result<Permissions, ivm::VMError> {
-        if let Ok(perms) = json::from_value::<Permissions>(value.clone()) {
+        if let Some(perms) =
+            decode_refusal::json_reading(json::from_value::<Permissions>(value.clone()))?
+        {
             return Ok(perms);
         }
         let array = value.as_array().map_or_else(
@@ -6960,7 +7249,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     fn permissions_from_json(value: &Json) -> Result<Permissions, ivm::VMError> {
         let value: json::Value = value
             .try_into_any_norito::<json::Value>()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::DecodeError))?;
         Self::permissions_from_value(&value)
     }
     fn public_key_from_value(value: &json::Value) -> Result<PublicKey, ivm::VMError> {
@@ -6980,12 +7269,13 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         Err(ivm::VMError::Trap(VmTrap::DecodeError))
     }
     fn public_key_from_json(value: &Json) -> Result<PublicKey, ivm::VMError> {
-        if let Ok(key) = value.try_into_any_norito::<PublicKey>() {
+        if let Some(key) = decode_refusal::norito_reading(value.try_into_any_norito::<PublicKey>())?
+        {
             return Ok(key);
         }
         let value: json::Value = value
             .try_into_any_norito::<json::Value>()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::DecodeError))?;
         Self::public_key_from_value(&value)
     }
     fn peer_id_from_value(value: &json::Value) -> Result<PeerId, ivm::VMError> {
@@ -7018,16 +7308,20 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         Err(ivm::VMError::Trap(VmTrap::DecodeError))
     }
     fn register_peer_from_json(value: &Json) -> Result<RegisterPeerWithPop, ivm::VMError> {
-        if let Ok(request) = value.try_into_any_norito::<RegisterPeerWithPop>() {
+        if let Some(request) =
+            decode_refusal::norito_reading(value.try_into_any_norito::<RegisterPeerWithPop>())?
+        {
             return Ok(request);
         }
         let value: json::Value = value
             .try_into_any_norito::<json::Value>()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::DecodeError))?;
         Self::register_peer_from_value(&value)
     }
     fn register_peer_from_value(value: &json::Value) -> Result<RegisterPeerWithPop, ivm::VMError> {
-        if let Ok(request) = json::from_value::<RegisterPeerWithPop>(value.clone()) {
+        if let Some(request) =
+            decode_refusal::json_reading(json::from_value::<RegisterPeerWithPop>(value.clone()))?
+        {
             return Ok(request);
         }
         let map = value
@@ -7062,18 +7356,18 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .get("pop")
             .ok_or(ivm::VMError::Trap(VmTrap::DecodeError))?;
         let pop: Vec<u8> = json::from_value(pop_value.clone())
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(decode_refusal::json_failure(VmTrap::DecodeError))?;
         let mut request = RegisterPeerWithPop::new(peer_id, pop);
         if let Some(value) = map.get("activation_at") {
             request.activation_at = Some(
                 json::from_value(value.clone())
-                    .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?,
+                    .map_err(decode_refusal::json_failure(VmTrap::DecodeError))?,
             );
         }
         if let Some(value) = map.get("expiry_at") {
             request.expiry_at = Some(
                 json::from_value(value.clone())
-                    .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?,
+                    .map_err(decode_refusal::json_failure(VmTrap::DecodeError))?,
             );
         }
         Ok(request)
@@ -7099,7 +7393,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     where
         T: for<'__frame> norito::NoritoDeserialize<'__frame> + norito::NoritoSerialize,
     {
-        decode_canonical_norito(payload).map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))
+        decode_canonical_norito(payload).map_err(trap_unless_deferred(VmTrap::NoritoInvalid))
     }
     fn expect_tlv(
         vm: &dyn ivm::host::SyscallContext,
@@ -7365,19 +7659,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         dsid: DataSpaceId,
         proof: &ProofBlob,
         policy: AxtPolicyEntry,
-        admission: AxtProofAdmission,
     ) -> Result<(), ivm::VMError> {
         self.clear_axt_reject();
-        if admission == AxtProofAdmission::StandaloneUnanchored {
-            self.note_axt_proof_cache_event(AXT_PROOF_CACHE_REJECT);
-            self.record_axt_reject(
-                AxtRejectReason::Proof,
-                Some(dsid),
-                Some(policy.target_lane),
-                "standalone FASTPQ proof admission is unavailable until AXT_VERIFY_DS_PROOF binds the source roots and transaction set to an authoritative finalized source-state anchor",
-            );
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
-        }
+        // Inline sources have already been authenticated against this
+        // execution view, including the complete proof, before any cache hit.
+        let inline = self.axt_state.as_ref().is_some_and(|state| {
+            state
+                .spends()
+                .iter()
+                .any(|spend| spend.draft.intent.asset_dsid == dsid)
+        });
         let current_slot = Some(policy.current_slot);
         let expected_manifest = Some(policy.manifest_root);
         self.reset_axt_proof_cache_for_slot(current_slot);
@@ -7442,20 +7733,20 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        if !self.try_reserve_output(1, proof.payload.len().saturating_add(128)) {
+        if !inline && !self.try_reserve_output(1, proof.payload.len().saturating_add(128)) {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         // Keep the recorded proof expiry as provided; skew is only applied to cache/slot checks.
-        let proof_for_state = ProofBlob {
-            payload: proof.payload.clone(),
-            expiry_slot: proof.expiry_slot,
-        };
+        let proof_for_state = (!inline).then(|| proof.clone());
         // Decode and enforce the generic-consumer semantic profile before the
         // proof cache lookup. Otherwise a proof cached by an older or more
         // specialized verification path could turn an opaque carrier into a
         // contract-observable authorization success.
         let envelope =
             decode_canonical_norito::<ModelAxtProofEnvelope>(&proof.payload).map_err(|err| {
+                if let ivm::VMError::Deferred(_) = err {
+                    return err;
+                }
                 self.record_axt_reject(
                     AxtRejectReason::Proof,
                     Some(dsid),
@@ -7535,8 +7826,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             self.note_axt_proof_cache_event(event);
         }
         if cache_hit_valid {
-            let state = Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
-            state.record_proof(dsid, Some(proof_for_state.clone()), None)?;
+            if let Some(proof) = proof_for_state {
+                let state =
+                    Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
+                state.record_proof(dsid, Some(proof), None)?;
+            }
             return Ok(());
         }
         if cache_hit_invalid {
@@ -7551,9 +7845,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        self.verify_fastpq_envelope_binding(dsid, &envelope, proof.expiry_slot, policy)?;
-        let state = Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
-        state.record_proof(dsid, Some(proof_for_state), None)?;
+        if let Some(proof) = proof_for_state {
+            self.verify_fastpq_envelope_binding(dsid, &envelope, proof.expiry_slot, policy)?;
+            let state = Arc::make_mut(self.axt_state.as_mut().expect("axt_state checked above"));
+            state.record_proof(dsid, Some(proof), None)?;
+        }
         self.cache_proof_entry(
             dsid,
             digest,
@@ -7633,6 +7929,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             journal_depth,
             durable_read_paths_complete: self.state_access_log.durable_read_paths_complete,
             axt_state: self.axt_state.clone(),
+            axt_spend_authorization: self.axt_spend_authorization.clone(),
             completed_axt_len: self.completed_axt.len(),
             zk_verified_ballot: self.zk_verified_ballot.clone(),
             zk_verified_tally: self.zk_verified_tally.clone(),
@@ -7667,6 +7964,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             journal_depth,
             durable_read_paths_complete,
             axt_state,
+            axt_spend_authorization,
             completed_axt_len,
             zk_verified_ballot,
             zk_verified_tally,
@@ -7707,6 +8005,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             }
             return Ok(());
         }
+        if let Some(check) = &mut self.point_state {
+            check.invalidate();
+        }
         if !self.default.rollback_forwarded_call(default) {
             return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
                 ivm::error::ExecutionDeferral::LocalInvariantViolation,
@@ -7745,6 +8046,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         } = journal;
         self.nft_seq = nft_seq;
         self.queued.truncate(queued_len);
+        self.asset_definition_queue_end = self.asset_definition_queue_end.min(queued_len);
         for (key, original) in durable_state_originals {
             match original.overlay {
                 OriginalMapEntry::Present(value) => {
@@ -7779,6 +8081,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             self.state_access_log.durable_read_paths_complete = durable_read_paths_complete;
         }
         self.axt_state = axt_state;
+        self.axt_spend_authorization = axt_spend_authorization;
         self.completed_axt.truncate(completed_axt_len);
         native_assign!(self.zk_verified_ballot, zk_verified_ballot);
         native_assign!(self.zk_verified_tally, zk_verified_tally);
@@ -8215,8 +8518,20 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             start_ms: subscription_state.next_charge_ms,
             period_ms: None,
         };
+        use crate::smartcontracts::isi::triggers::{
+            BILLING_DEFERRED_AT_MS, TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, progress,
+        };
+
+        // A renewal is a new registration. The callback cannot carry forward
+        // reserved lifecycle fields or grant itself another progress allowance.
         let mut next_trigger_metadata = context.trigger_metadata.clone();
-        for key in ["__registered_block_height", "__registered_at_ms"] {
+        for key in [
+            TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY,
+            "__registered_at_ms",
+            BILLING_DEFERRED_AT_MS,
+            progress::DECLARATION_KEY,
+            progress::REMAINING_KEY,
+        ] {
             let key = key
                 .parse::<Name>()
                 .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
@@ -8245,7 +8560,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .ok_or(ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
         let delta: SubscriptionUsageDelta = args
             .try_into_any_norito()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))?;
         let (mut subscription_state, plan) = {
             let Some(state_ref) = self.query_state.get() else {
                 return Err(ivm::VMError::Trap(VmTrap::NotImplemented {
@@ -8315,7 +8630,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .ok_or(ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
         let trigger_ref: SubscriptionTriggerRef = trigger_ref_json
             .try_into_any_norito()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))?;
         let subscription_nft_id = trigger_ref.subscription_nft_id;
         let (subscription_state, nft_owner) =
             Self::subscription_state_and_owner(state, &subscription_nft_id)?;
@@ -8377,7 +8692,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .ok_or(ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
         let subscription_state = value
             .try_into_any_norito::<SubscriptionState>()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+            .map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))?;
         let owner = entry.value().owned_by.clone();
         Ok((subscription_state, owner))
     }
@@ -8398,7 +8713,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .ok_or(ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
         value
             .try_into_any_norito::<SubscriptionPlan>()
-            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))
+            .map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))
     }
     fn parse_account_alias<S: StateReadOnly>(
         state: &S,
@@ -8761,8 +9076,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             metrics.projection_decodes = metrics.projection_decodes.saturating_add(1);
             metrics.projection_payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         }
-        let decoded: Option<T> = decode_canonical_norito(payload)
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+        let decoded: Option<T> =
+            decode_canonical_norito(payload).map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         let prepared = decoded.map(prepare).transpose()?;
         if prepared
             .as_ref()
@@ -8815,8 +9130,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             metrics.projection_decodes = metrics.projection_decodes.saturating_add(1);
             metrics.projection_payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         }
-        let decoded: QueryPageV1<T> = decode_canonical_norito(payload)
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+        let decoded: QueryPageV1<T> =
+            decode_canonical_norito(payload).map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         let (items, next_offset) = decoded.into_parts();
         let elements = items
             .into_iter()
@@ -9371,63 +9686,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         )
         .map_err(|_| ivm::VMError::Trap(VmTrap::PermissionDenied))
     }
-    /// Queue the exact kernel operation under the original authenticated contract frame.
-    /// Effect application retains its ordinary gas/output ownership and immutable authorization.
-    fn queue_runtime_obligation(
-        &mut self,
-        vm: &mut dyn ivm::host::SyscallContext,
-        operation_tag: u64,
-    ) -> Result<u64, ivm::VMError> {
-        use iroha_data_model::isi::runtime_obligation::{
-            CompleteRuntimeObligationV1, RegisterContractRuntimeObligationV1,
-        };
-        let instruction = self.decode_opaque_instruction(vm)?;
-        let context = self
-            .current_contract_runtime_context
-            .as_ref()
-            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-        if self.current_entrypoint_authorization.is_none() {
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
-        }
-        let permitted = match operation_tag {
-            ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION => instruction
-                .as_any()
-                .is::<RegisterContractRuntimeObligationV1>(),
-            ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION => instruction
-                .as_any()
-                .downcast_ref::<CompleteRuntimeObligationV1>()
-                .is_some_and(|complete| complete.owner == context.contract_subject),
-            _ => false,
-        };
-        if !permitted {
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
-        }
-        let gas = self.queue_instruction_after_preflight(vm, instruction)?;
-        // Output admission may retain an original local refusal without enqueueing the effect.
-        // Publish the queue-success return only after that same admission has succeeded.
-        self.ensure_output_budget()?;
-        vm.write_register(10, 0)?;
-        Ok(gas)
-    }
-    fn decode_opaque_instruction(
-        &self,
-        vm: &dyn ivm::host::SyscallContext,
-    ) -> Result<InstructionBox, ivm::VMError> {
-        let pointer = vm.public_register(10)?;
-        let tlv = Self::decode_pointer_tlv(vm, pointer, PointerType::NoritoBytes)?;
-        let value = decode_canonical_norito(tlv.payload)
-            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
-        if crate::runtime::ironwood::admission::instruction_requires_ironwood(&value) {
-            let query_state = self.query_state.get();
-            let state = query_state
-                .as_ref()
-                .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-            if !crate::runtime::ironwood::enabled(state.runtime_selection()) {
-                return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
-            }
-        }
-        Ok(value)
-    }
     /// Return the authority recorded on ledger effects emitted by the active frame.
     ///
     /// A contract or proved-contract frame must always retain
@@ -9447,8 +9705,47 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.enqueue_priced_instruction(instr);
         Ok(gas)
     }
+    fn transfer_balance_policy(
+        &self,
+        asset_def: &AssetDefinitionId,
+    ) -> Result<AssetBalancePolicy, ivm::VMError> {
+        let state = self
+            .query_state
+            .get()
+            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+        // Effects execute in order. A failed nested call truncates this same
+        // queue, so discarded registrations cannot affect later transfers.
+        for instruction in self
+            .queued
+            .iter()
+            .take(self.asset_definition_queue_end)
+            .rev()
+            .filter_map(QueuedEffect::instruction)
+        {
+            let any = instruction.as_any();
+            if let Some(RegisterBox::AssetDefinition(register)) = any.downcast_ref::<RegisterBox>()
+                && &register.object.id == asset_def
+            {
+                return Ok(register.object.balance_scope_policy);
+            }
+            if let Some(UnregisterBox::AssetDefinition(unregister)) =
+                any.downcast_ref::<UnregisterBox>()
+                && &unregister.object == asset_def
+            {
+                return Err(ivm::VMError::Trap(VmTrap::DecodeError));
+            }
+        }
+        state.asset_balance_policy(asset_def)
+    }
     /// Publish an effect only after its caller has obtained the complete gas quote.
     fn enqueue_priced_instruction(&mut self, instr: InstructionBox) {
+        let is_definition_change = matches!(
+            instr.as_any().downcast_ref::<RegisterBox>(),
+            Some(RegisterBox::AssetDefinition(_))
+        ) || matches!(
+            instr.as_any().downcast_ref::<UnregisterBox>(),
+            Some(UnregisterBox::AssetDefinition(_))
+        );
         let queued = QueuedEffect {
             payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(instr),
             authority: self.effect_authority(),
@@ -9457,6 +9754,14 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         };
         if self.try_reserve_serialized_output(queued.instruction().expect("instruction effect"), 1)
         {
+            if is_definition_change {
+                self.asset_definition_queue_end = self.queued.len() + 1;
+            }
+            if let Some(check) = &mut self.point_state
+                && let Some(instruction) = queued.instruction()
+            {
+                check.instruction(instruction);
+            }
             self.queued.push(queued);
         }
     }
@@ -9478,10 +9783,15 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         action: impl FnOnce(&mut Self) -> Result<u64, ivm::VMError>,
     ) -> Result<u64, ivm::VMError> {
         let prior = std::mem::take(&mut self.queued);
+        let prior_end = std::mem::take(&mut self.asset_definition_queue_end);
         let outcome = action(self);
         let staged = std::mem::replace(&mut self.queued, prior);
+        let staged_end = std::mem::replace(&mut self.asset_definition_queue_end, prior_end);
         let gas = outcome?;
         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+        if staged_end != 0 {
+            self.asset_definition_queue_end = self.queued.len() + staged_end;
+        }
         self.queued.extend(staged);
         Ok(gas)
     }
@@ -9589,7 +9899,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         let tlv = Self::expect_tlv(vm, vm.public_register(10)?, PointerType::NoritoBytes)?;
         let batch: TransferAssetBatch = decode_canonical_norito(tlv.payload)
-            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
         if batch.entries().is_empty() {
             return Err(ivm::VMError::Trap(VmTrap::DecodeError));
         }
@@ -9643,6 +9953,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         self.axt_state = Some(Arc::new(axt::HostAxtState::new(descriptor, binding)));
+        self.axt_spend_authorization = None;
         Ok(gas)
     }
     fn handle_axt_touch(
@@ -9727,6 +10038,37 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         Ok(gas)
     }
+    /// A generic proof pointer cannot establish finality. Require its exact
+    /// signed uses in the current invocation, even on a proof-cache hit.
+    fn check_staged_axt_proof(
+        &self,
+        dsid: DataSpaceId,
+        proof: &ProofBlob,
+    ) -> Result<(), ivm::VMError> {
+        let denied = || ivm::VMError::Trap(VmTrap::PermissionDenied);
+        let state = self.axt_state.as_ref().ok_or_else(denied)?;
+        let leaf = self.axt_spend_authorization.as_deref().ok_or_else(denied)?;
+        if Some(leaf) != self.current_entrypoint_authorization.as_ref() {
+            return Err(denied());
+        }
+        let view = self.query_state.get().ok_or_else(denied)?;
+        crate::block::valid::check_axt_spend_claims(state.spends())?;
+        let mut found = false;
+        for spend in state.spends() {
+            if spend.draft.intent.asset_dsid == dsid
+                && spend.draft.proof.as_ref().is_some_and(|staged| {
+                    staged.expiry_slot == proof.expiry_slot && staged.payload == proof.payload
+                })
+            {
+                view.check_axt_source_proof(spend)?;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(denied());
+        }
+        Ok(())
+    }
     fn handle_axt_verify_ds_proof(
         &mut self,
         vm: &mut dyn ivm::host::SyscallContext,
@@ -9787,7 +10129,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let proof_tlv = Self::expect_tlv(vm, proof_ptr, PointerType::ProofBlob)?;
         let gas = Self::axt_verify_gas(proof_tlv.payload.len());
         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-        let proof: ProofBlob = decode_canonical_norito(proof_tlv.payload).map_err(|_err| {
+        let proof: ProofBlob = decode_canonical_norito(proof_tlv.payload).map_err(|err| {
+            if let ivm::VMError::Deferred(_) = err {
+                return err;
+            }
             self.record_axt_reject_detail(
                 AxtRejectReason::Proof,
                 Some(dsid),
@@ -9799,19 +10144,26 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             ivm::VMError::Trap(VmTrap::NoritoInvalid)
         })?;
         axt::validate_proof_blob(&proof)?;
-        self.validate_axt_proof(
-            dsid,
-            &proof,
-            policy,
-            AxtProofAdmission::StandaloneUnanchored,
-        )?;
+        if let Err(error) = self.check_staged_axt_proof(dsid, &proof) {
+            if !matches!(error, ivm::VMError::Deferred(_)) {
+                self.note_axt_proof_cache_event(AXT_PROOF_CACHE_REJECT);
+                self.record_axt_reject(
+                    AxtRejectReason::Proof,
+                    Some(dsid),
+                    Some(policy.target_lane),
+                    "proof requires the exact staged spend and its authoritative finalized source-state anchor",
+                );
+            }
+            return Err(error);
+        }
+        self.validate_axt_proof(dsid, &proof, policy)?;
         Ok(gas)
     }
     fn handle_axt_stage_anchored_spend(
         &mut self,
         vm: &dyn ivm::host::SyscallContext,
     ) -> Result<u64, ivm::VMError> {
-        const MAX_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
+        use crate::state::MAX_AXT_SPEND_FRAME_BYTES_V1;
 
         self.clear_axt_reject();
         let Some(state_view) = self.axt_state.as_ref() else {
@@ -9826,7 +10178,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let tlv = Self::expect_tlv(vm, vm.public_register(10)?, PointerType::AxtAnchoredSpendV1)?;
         // The canonical proof is capped at 2 MiB; this larger envelope ceiling
         // leaves room for signed source metadata while bounding decode work.
-        if tlv.payload.len() > MAX_SPEND_FRAME_BYTES_V1 {
+        if tlv.payload.len() > MAX_AXT_SPEND_FRAME_BYTES_V1 {
             return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
         }
         let gas = Self::axt_gas(tlv.payload.len());
@@ -9845,14 +10197,39 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             );
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
-        // This is only a producer for the signed wire. State remains the sole
-        // owner of finalized-source, issuer-key, nonce, budget and effect
-        // admission, and currently rejects every nonempty spend before effects.
-        if !self.try_reserve_output(1, tlv.payload.len().saturating_add(128)) {
+        // A nested call may leave an open envelope in its caller. Bind all
+        // spends to the first staging invocation, including its parent chain.
+        let first = state_view.spends().is_empty();
+        let leaf = self.current_entrypoint_authorization.as_ref();
+        if !first && self.axt_spend_authorization.as_deref() != leaf {
+            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+        }
+        let mut output_bytes = tlv.payload.len().saturating_add(128);
+        if first && let Some(leaf) = leaf {
+            let Some(context) = self.current_contract_runtime_context.as_ref() else {
+                return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+            };
+            if context.contract_address != leaf.contract_address
+                || context.entrypoint != leaf.entrypoint
+                || context.contract_subject != leaf.contract_address.subject_id()
+            {
+                return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+            }
+            crate::executor::add_clone_bytes(
+                &mut output_bytes,
+                std::mem::size_of::<ContractEntrypointAuthorizationSnapshot>(),
+            )?;
+            crate::executor::add_clone_bytes(&mut output_bytes, leaf.queued_clone_bytes()?)?;
+        }
+        if !self.try_reserve_output(1, output_bytes) {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
             .record_spend(spend)?;
+        if first {
+            self.axt_spend_authorization =
+                self.current_entrypoint_authorization.clone().map(Arc::new);
+        }
         Ok(gas)
     }
     fn handle_axt_commit(
@@ -9936,8 +10313,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             self.axt_state = Some(state);
             return Err(error);
         }
+        if !state.spends().is_empty()
+            && (self.axt_spend_authorization.is_none()
+                || self.axt_spend_authorization.as_deref()
+                    != self.current_entrypoint_authorization.as_ref())
+        {
+            self.axt_state = Some(state);
+            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+        }
         let state = Arc::try_unwrap(state).unwrap_or_else(|state| (*state).clone());
-        self.completed_axt.push(state);
+        self.completed_axt.push(CompletedAxt {
+            state,
+            authorization: self.axt_spend_authorization.take(),
+        });
         Ok(gas)
     }
     fn materialize_axt_record(
@@ -10185,7 +10573,7 @@ impl<QS> CoreHostImpl<'_, '_, QS> {
         let value = map
             .remove(key)
             .ok_or(ivm::VMError::Trap(VmTrap::DecodeError))?;
-        json::from_value(value).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))
+        json::from_value(value).map_err(decode_refusal::json_failure(VmTrap::DecodeError))
     }
     fn decode_trigger_filter(value: json::Value) -> Result<EventFilterBox, ivm::VMError> {
         use iroha_data_model::events::{
@@ -10193,28 +10581,43 @@ impl<QS> CoreHostImpl<'_, '_, QS> {
             pipeline::PipelineEventFilterBox, time::TimeEventFilter,
             trigger_completed::TriggerCompletedEventFilter,
         };
-        if let Ok(filter) = json::from_value::<EventFilterBox>(value.clone()) {
+        if let Some(filter) =
+            decode_refusal::json_reading(json::from_value::<EventFilterBox>(value.clone()))?
+        {
             return Ok(filter);
         }
-        if let Ok(filter) = json::from_value::<DataEventFilter>(value.clone()) {
+        if let Some(filter) =
+            decode_refusal::json_reading(json::from_value::<DataEventFilter>(value.clone()))?
+        {
             return Ok(EventFilterBox::Data(filter));
         }
-        if let Ok(filter) = json::from_value::<PipelineEventFilterBox>(value.clone()) {
+        if let Some(filter) =
+            decode_refusal::json_reading(json::from_value::<PipelineEventFilterBox>(value.clone()))?
+        {
             return Ok(EventFilterBox::Pipeline(filter));
         }
-        if let Ok(filter) = json::from_value::<TimeEventFilter>(value.clone()) {
+        if let Some(filter) =
+            decode_refusal::json_reading(json::from_value::<TimeEventFilter>(value.clone()))?
+        {
             return Ok(EventFilterBox::Time(filter));
         }
-        if let Ok(filter) = json::from_value::<ExecuteTriggerEventFilter>(value.clone()) {
+        if let Some(filter) = decode_refusal::json_reading(json::from_value::<
+            ExecuteTriggerEventFilter,
+        >(value.clone()))?
+        {
             return Ok(EventFilterBox::ExecuteTrigger(filter));
         }
-        if let Ok(filter) = json::from_value::<TriggerCompletedEventFilter>(value) {
+        if let Some(filter) =
+            decode_refusal::json_reading(json::from_value::<TriggerCompletedEventFilter>(value))?
+        {
             return Ok(EventFilterBox::TriggerCompleted(filter));
         }
         Err(ivm::VMError::Trap(VmTrap::DecodeError))
     }
     fn decode_trigger_action_spec(value: json::Value) -> Result<Action, ivm::VMError> {
-        if let Ok(action) = json::from_value::<Action>(value.clone()) {
+        if let Some(action) =
+            decode_refusal::json_reading(json::from_value::<Action>(value.clone()))?
+        {
             return Ok(action);
         }
         let mut map = match value {
@@ -10228,9 +10631,8 @@ impl<QS> CoreHostImpl<'_, '_, QS> {
             .remove("filter")
             .ok_or(ivm::VMError::Trap(VmTrap::DecodeError))?;
         let metadata = match map.remove("metadata") {
-            Some(value) => {
-                json::from_value(value).map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?
-            }
+            Some(value) => json::from_value(value)
+                .map_err(decode_refusal::json_failure(VmTrap::DecodeError))?,
             None => Metadata::default(),
         };
         let filter = Self::decode_trigger_filter(filter_value)?;
@@ -10642,7 +11044,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     let payload: Json = Self::decode_tlv_json(vm, ptr)?;
                     let value: json::Value = payload
                         .try_into_any_norito::<json::Value>()
-                        .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+                        .map_err(decode_refusal::norito_failure(VmTrap::DecodeError))?;
                     let peer_id = Self::peer_id_from_value(&value)?;
                     let isi = Unregister::peer(peer_id);
                     let instr = InstructionBox::from(UnregisterBox::from(isi));
@@ -10797,16 +11199,10 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                             PointerType::DataSpaceId,
                         )?),
                     };
-                    let scope = {
-                        let state_ref = self
-                            .query_state
-                            .get()
-                            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-                        transfer_scope_for_policy(
-                            state_ref.asset_balance_policy(&asset_def)?,
-                            dataspace,
-                        )?
-                    };
+                    let scope = transfer_scope_for_policy(
+                        self.transfer_balance_policy(&asset_def)?,
+                        dataspace,
+                    )?;
                     let asset_id = AssetId::with_scope(asset_def, from, scope);
                     let isi = Transfer::asset_quantity(asset_id, amount, to);
                     let instr = InstructionBox::from(TransferBox::from(isi));
@@ -10898,17 +11294,14 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         .get()
                         .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?
                         .parse_account_alias(alias_literal)?;
-                    let replacement: AccountId = Self::decode_tlv_typed(
-                        vm,
-                        vm.public_register(11)?,
-                        PointerType::AccountId,
-                    )?;
+                    let new_controller =
+                        Self::decode_recovery_controller(vm, vm.public_register(11)?)?;
                     let request_generation = std::num::NonZeroU64::new(vm.public_register(12)?)
                         .ok_or(ivm::VMError::Trap(VmTrap::DecodeError))?;
                     let instruction =
                         iroha_data_model::isi::account_recovery::ProposeAccountRecovery {
                             alias,
-                            new_controller: replacement.controller().clone(),
+                            new_controller,
                             request_generation,
                         };
                     self.queue_instruction_after_preflight(vm, InstructionBox::from(instruction))
@@ -11162,12 +11555,14 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 ivm::syscalls::SYSCALL_CREATE_TRIGGER => {
                     let ptr = vm.public_register(10)?;
                     let spec: Json = Self::decode_tlv_json(vm, ptr)?;
-                    let trigger = if let Ok(trigger) = spec.try_into_any_norito::<Trigger>() {
+                    let trigger = if let Some(trigger) =
+                        decode_refusal::norito_reading(spec.try_into_any_norito::<Trigger>())?
+                    {
                         trigger
                     } else {
                         let value: json::Value = spec
                             .try_into_any_norito::<json::Value>()
-                            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+                            .map_err(decode_refusal::norito_failure(VmTrap::DecodeError))?;
                         let mut map = match value {
                             json::Value::Object(map) => map,
                             _ => return Err(ivm::VMError::Trap(VmTrap::DecodeError)),
@@ -11226,10 +11621,13 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         // A contract-registered trigger is an opaque deferred executable: it may
                         // not carry the signed-only outbound SCCP record (specs/sccp.md §4.4).
                         // Applying the queue re-checks every effect, including multisig approvals.
+                        // A local refusal while scanning defers the call; nothing is queued.
                         if crate::deferred_authority::trigger_executable_derives_sccp_outbound_record(
                             trigger.action().executable(),
                             selection,
-                        ) {
+                        )
+                        .map_err(crate::execution_attempt::ExecutionDeferred::into_vm_error)?
+                        {
                             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
                         }
                     }
@@ -11265,7 +11663,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     }
                     let request: scode::RegisterSmartContractCode =
                         decode_canonical_norito(tlv.payload)
-                            .map_err(|_| ivm::VMError::Trap(VmTrap::DecodeError))?;
+                            .map_err(trap_unless_deferred(VmTrap::DecodeError))?;
                     let instr = InstructionBox::from(request);
                     Ok(self.queue_instruction(instr)?)
                 }
@@ -11384,65 +11782,8 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     self.enqueue_priced_instruction(instr);
                     Ok(gas)
                 }
-                // Accept one of the operation-tagged instruction bridges used by Kotodama.
                 ivm::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION => {
-                    let operation_tag = vm.public_register(11)?;
-                    // Only this explicit named profile gives the new tags any meaning. The
-                    // frozen baseline keeps its original decode and rejection precedence.
-                    if vm.quote().syscall_policy() == ivm::SyscallPolicy::AbiV1RuntimeLifecycle
-                        && matches!(operation_tag,
-                            ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION
-                            | ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION)
-                    {
-                        return self.queue_runtime_obligation(vm, operation_tag);
-                    }
-                    if operation_tag == ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509 {
-                        return self.queue_x509_attachment(vm);
-                    }
-                    let ib = self.decode_opaque_instruction(vm)?;
-                    self.ensure_instruction_queue_allowed(&ib)?;
-                    let any_ref = ib.as_any();
-                    match operation_tag {
-                        ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {
-                            let sb = any_ref
-                                .downcast_ref::<DMZk::SubmitBallot>()
-                                .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-                            let mut proof = sb.ballot_proof.clone();
-                            let pending_hash = if proof.envelope_hash.is_none() {
-                                self.zk_last_env_hash_ballot.front().copied()
-                            } else {
-                                None
-                            };
-                            if let Some(hash) = pending_hash {
-                                proof.envelope_hash = Some(hash);
-                            }
-                            let instruction = InstructionBox::from(DMZk::SubmitBallot {
-                                election_id: sb.election_id.clone(),
-                                ciphertext: sb.ciphertext.clone(),
-                                ballot_proof: proof,
-                                nullifier: sb.nullifier,
-                            });
-                            let gas =
-                                crate::gas::meter_instruction(&instruction, &self.confidential_gas)
-                                    .map_err(|cause| {
-                                        ivm::VMError::Deferred(VmDeferral::VerificationDeferred(
-                                            cause,
-                                        ))
-                                    })?;
-                            ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-                            if pending_hash.is_some() {
-                                let consumed_hash =
-                                    Arc::make_mut(&mut self.zk_last_env_hash_ballot).pop_front();
-                                debug_assert_eq!(consumed_hash, pending_hash);
-                            }
-                            self.enqueue_priced_instruction(instruction);
-                            Ok(gas)
-                        }
-                        // ABI v1 also handles `2=PresentX509` above. Contracts record no SCCP
-                        // messages (specs/sccp.md §4.4): an encoded `RecordSccpMessage` fails
-                        // under every tag, like every other instruction type.
-                        _ => Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
-                    }
+                    self.queue_tagged_instruction(vm)
                 }
                 ivm::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY
                 | ivm::syscalls::SYSCALL_QUERY_EXECUTE_NORITO => {
@@ -11591,6 +11932,11 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         let ptr = vm.alloc_encoded_host_tlv(&out)?;
                         vm.write_register(10, ptr)?;
                         return Ok(gas);
+                    }
+                    if let Some(reason) = self.public_inputs_refusal {
+                        return Err(ivm::VMError::Deferred(VmDeferral::ExecutionDeferred(
+                            reason,
+                        )));
                     }
                     let Some(record) = self.public_inputs.get(&name) else {
                         return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
@@ -11772,10 +12118,15 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                             .enforce_zk_envelope_any_namespace_value(env, payload.len())
                         {
                             Ok(v) => v,
-                            Err(code) => {
+                            Err(crate::zk::VerificationAttemptError::Rejected(code)) => {
                                 first_error.get_or_insert(code);
                                 statuses.push(status);
                                 continue;
+                            }
+                            Err(crate::zk::VerificationAttemptError::Deferred(original)) => {
+                                return Err(ivm::VMError::Deferred(
+                                    VmDeferral::VerificationDeferred(original),
+                                ));
                             }
                         };
                         let Some(vk_box) = prepared.record.key.as_ref() else {
@@ -11849,7 +12200,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     let input_len = req_tlv.payload.len();
                     let req: ivm::zk_verify::RootsGetRequest =
                         decode_canonical_norito(req_tlv.payload)
-                            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+                            .map_err(trap_unless_deferred(VmTrap::NoritoInvalid))?;
                     let resp = self.roots_get_response(&req)?;
                     let body = Self::encode_norito_payload(&resp)?;
                     let gas = Self::state_query_gas(input_len.saturating_add(body.len()));
@@ -11873,7 +12224,7 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     let input_len = req_tlv.payload.len();
                     let req: ivm::zk_verify::VoteGetTallyRequest =
                         decode_canonical_norito(req_tlv.payload)
-                            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+                            .map_err(trap_unless_deferred(VmTrap::NoritoInvalid))?;
                     let resp = self.vote_get_tally_response(&req)?;
                     let body = Self::encode_norito_payload(&resp)?;
                     let gas = Self::state_query_gas(input_len.saturating_add(body.len()));
@@ -11934,12 +12285,18 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                             let stored = stored.clone();
                             self.log_state_read_key(path.as_ref());
                             Self::load_state_value(vm, &stored)?;
+                            if let Some(check) = &mut self.point_state {
+                                check.get(&key, Some(&stored));
+                            }
                             return Ok(gas);
                         }
                         let gas = ivm::host::state_path_gas(path_len);
                         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
                         self.log_state_read_key(path.as_ref());
                         vm.write_register(10, 0)?;
+                        if let Some(check) = &mut self.point_state {
+                            check.get(&key, None);
+                        }
                         return Ok(gas);
                     }
                     if let Some(len) = self.durable_state_base_or_live_value_len(&key)? {
@@ -11956,12 +12313,18 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         let stored = stored.into_owned();
                         self.log_state_read_key(path.as_ref());
                         Self::load_state_value(vm, &stored)?;
+                        if let Some(check) = &mut self.point_state {
+                            check.get(&key, Some(&stored));
+                        }
                         Ok(gas)
                     } else {
                         let gas = ivm::host::state_path_gas(path_len);
                         ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
                         self.log_state_read_key(path.as_ref());
                         vm.write_register(10, 0)?;
+                        if let Some(check) = &mut self.point_state {
+                            check.get(&key, None);
+                        }
                         Ok(gas)
                     }
                 }
@@ -11987,6 +12350,9 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         return Ok(gas);
                     }
                     let stored = val_tlv.payload.to_vec();
+                    if let Some(check) = &mut self.point_state {
+                        check.set(&key, &stored);
+                    }
                     self.stage_durable_state_update(key, Some(stored));
                     self.log_state_write_key(path.as_ref());
                     Ok(gas)
@@ -12008,6 +12374,9 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     if !self.try_reserve_durable_state_update(&key, 0) {
                         return Ok(gas);
                     }
+                    if let Some(check) = &mut self.point_state {
+                        check.delete(&key);
+                    }
                     self.stage_durable_state_update(key, None);
                     self.log_state_write_key(path.as_ref());
                     Ok(gas)
@@ -12017,9 +12386,14 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     let (path, path_len) =
                         self.decode_durable_state_path(vm, vm.public_register(10)?)?;
                     Self::ensure_contract_state_read_allowed(&path)?;
-                    let present = self.durable_state_key_present(&path)?;
+                    let scoped = self.scoped_durable_state_path(&path)?;
+                    let key = scoped.as_ref().unwrap_or(&path);
+                    let present = self.durable_state_key_present(key);
                     self.log_state_read_key(path.as_ref());
                     vm.write_register(10, u64::from(present))?;
+                    if let Some(check) = &mut self.point_state {
+                        check.has(key, present);
+                    }
                     Ok(ivm::host::state_path_gas(path_len))
                 }
                 ivm::syscalls::SYSCALL_STATE_LEN => {
@@ -12027,19 +12401,17 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                         self.decode_durable_state_path(vm, vm.public_register(10)?)?;
                     Self::ensure_contract_state_read_allowed(&path)?;
                     let gas = ivm::host::state_path_gas(path_len);
-                    if let Some(len) = self.durable_state_value_len(&path)? {
-                        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-                        self.log_state_read_key(path.as_ref());
-                        vm.write_register(10, u64::try_from(len).unwrap_or(u64::MAX))?;
-                        vm.write_register(11, 1)?;
-                        Ok(gas)
-                    } else {
-                        ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-                        self.log_state_read_key(path.as_ref());
-                        vm.write_register(10, 0)?;
-                        vm.write_register(11, 0)?;
-                        Ok(gas)
+                    let scoped = self.scoped_durable_state_path(&path)?;
+                    let key = scoped.as_ref().unwrap_or(&path);
+                    let length = self.durable_state_value_len(key)?;
+                    ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
+                    self.log_state_read_key(path.as_ref());
+                    vm.write_register(10, u64::try_from(length.unwrap_or(0)).unwrap_or(u64::MAX))?;
+                    vm.write_register(11, u64::from(length.is_some()))?;
+                    if let Some(check) = &mut self.point_state {
+                        check.len(key, length);
                     }
+                    Ok(gas)
                 }
                 ivm::syscalls::SYSCALL_STATE_COUNT => {
                     let (prefix, path_len) =
@@ -12232,6 +12604,20 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                 )),
             }
         })();
+        if let Some(check) = &mut self.point_state
+            && (result.is_err()
+                || matches!(
+                    number,
+                    ivm::syscalls::SYSCALL_STATE_SCAN
+                        | ivm::syscalls::SYSCALL_STATE_COUNT
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_BEGIN
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_END
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1_BATCH_APPLY
+                        | ivm::syscalls::SYSCALL_TRANSFER_V1
+                ))
+        {
+            check.invalidate();
+        }
         self.ensure_output_budget()?;
         result
     }
@@ -13161,8 +13547,11 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             "a contract runtime context must never fall back to untyped durable state"
         );
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("IVM host fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("IVM host fixture key generation should succeed")
     }
     fn checked_public_key() -> PublicKey {
         checked_keypair().public_key().clone()
@@ -13171,8 +13560,11 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         PeerId::new(checked_public_key())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     #[test]
     fn strict_policy_accepts_domain_in_abi_current() {
@@ -13342,8 +13734,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             norito::decode_from_bytes(tlv.payload).expect("decode wrapped raw state value");
         assert_eq!(decoded, expected);
     }
-    #[test]
-    fn axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order() {
+    fn signed_axt_fixture() -> (axt::AxtDescriptor, Vec<AxtAnchoredSpendV1>) {
         let descriptor_fixture: norito::json::Value =
             norito::json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -13371,6 +13762,11 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             spend.draft.handle.axt_binding == AxtBinding::new(binding)
                 && spend.issuer_payload_v1().is_ok()
         }));
+        (descriptor, spends)
+    }
+    #[test]
+    fn axt_stage_anchored_spend_preserves_exact_signed_wire_in_call_order() {
+        let (descriptor, spends) = signed_axt_fixture();
         let mut host = CoreHost::new(ALICE_ID.clone());
         let mut vm = IVM::new(1_000_000);
         begin_axt_envelope(&mut host, &mut vm, &descriptor);
@@ -13389,6 +13785,107 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let materialized = CoreHost::materialize_axt_record(active, LaneId::new(0), 1);
         assert_eq!(materialized.spends, spends);
         assert!(host.completed_axt.is_empty());
+    }
+    #[test]
+    fn axt_spends_keep_the_original_contract_through_nested_rollback_and_apply() {
+        let (descriptor, spends) = signed_axt_fixture();
+        let sender = ALICE_ID.clone();
+        let address = ContractAddress::derive(
+            &spends[0].authorization.anchor.network_id,
+            &sender,
+            14,
+            DataSpaceId::UNIVERSAL,
+        )
+        .unwrap();
+        let root = ContractEntrypointAuthorizationSnapshot::new(
+            sender.clone(),
+            "pay".to_owned(),
+            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
+            &crate::smartcontracts::code::BoundContractIdentity {
+                lifecycle_revision: 1,
+                contract_address: address.clone(),
+                contract_alias: None,
+                contract_alias_binding: None,
+                code_hash: Hash::new(b"AXT issuer contract"),
+            },
+        );
+        let mut host = CoreHost::new(sender.clone());
+        let mut vm = IVM::new(1_000_000);
+        host.bind_contract_runtime_context(address.subject_id(), root.clone());
+        begin_axt_envelope(&mut host, &mut vm, &descriptor);
+        for spec in &descriptor.touches {
+            Arc::make_mut(host.axt_state.as_mut().unwrap())
+                .record_touch(
+                    spec.dsid,
+                    axt::TouchManifest {
+                        read: vec![],
+                        write: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        let stage = |host: &mut CoreHost, vm: &mut IVM, spend: &AxtAnchoredSpendV1| {
+            let ptr = store_tlv(vm, PointerType::AxtAnchoredSpendV1, &norito_blob(spend));
+            vm.set_register(10, ptr);
+            host.syscall(ivm_sys::SYSCALL_AXT_STAGE_ANCHORED_SPEND, vm)
+        };
+        stage(&mut host, &mut vm, &spends[0]).unwrap();
+        let snapshot = host.snapshot_nested_contract_call();
+        let mut other = root.clone();
+        other.entrypoint = "other".to_owned();
+        host.bind_contract_runtime_context(address.subject_id(), other.clone());
+        assert!(stage(&mut host, &mut vm, &spends[1]).is_err());
+        assert_eq!(host.axt_state.as_ref().unwrap().spends(), &spends[..1]);
+        begin_axt_envelope(&mut host, &mut vm, &descriptor);
+        assert!(host.axt_spend_authorization.is_none());
+        host.finish_nested_contract_call(
+            snapshot,
+            NestedContractCallOutcome::RollbackPreservingReads,
+        )
+        .unwrap();
+        assert_eq!(host.axt_spend_authorization.as_deref(), Some(&root));
+        stage(&mut host, &mut vm, &spends[1]).unwrap();
+        host.bind_contract_runtime_context(address.subject_id(), other.clone());
+        assert!(host.syscall(ivm_sys::SYSCALL_AXT_COMMIT, &mut vm).is_err());
+        assert!(host.completed_axt.is_empty());
+        assert_eq!(host.axt_state.as_ref().unwrap().spends(), spends);
+        host.bind_contract_runtime_context(address.subject_id(), root.clone());
+        host.syscall(ivm_sys::SYSCALL_AXT_COMMIT, &mut vm).unwrap();
+        assert!(host.axt_spend_authorization.is_none());
+        let completed = host.drain_completed_axt_states();
+        assert_eq!(completed[0].authorization.as_deref(), Some(&root));
+
+        let state = State::new_for_testing(
+            World::new(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(
+            iroha_primitives::nonzero!(1_u64),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        for candidate in [None, Some(&other), Some(&root)] {
+            // Even the genuine caller cannot use an uncommitted source.
+            assert!(
+                HostExecutionArtifacts::record_completed_axt_states(
+                    &mut tx,
+                    completed.clone(),
+                    candidate,
+                    &sender,
+                )
+                .is_err()
+            );
+        }
+        let record = CoreHost::materialize_axt_record(&completed[0].state, LaneId::new(0), 1);
+        let mut empty = record.clone();
+        empty.spends.clear();
+        assert!(tx.record_axt_envelopes([empty, record]).is_err());
+        tx.apply();
+        assert!(block.axt_envelopes().is_empty());
     }
     #[test]
     fn axt_verify_ds_proof_rejects_unanchored_fastpq_without_state_or_cache_mutation() {
@@ -13428,6 +13925,21 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof_bytes = norito_blob(&proof);
         let proof_ptr = store_tlv(&mut vm, PointerType::ProofBlob, &proof_bytes);
         vm.set_register(11, proof_ptr);
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(exhausted, || {
+            host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm)
+        })
+        .expect_err("the local decode budget cannot admit this proof");
+        assert!(matches!(
+            refused,
+            VMError::Deferred(VmDeferral::DecodeDeferred(_))
+        ));
+        assert_eq!(refused.metered_gas(), None);
+        assert_eq!((vm.register(10), vm.register(11)), (ds_ptr, proof_ptr));
+        assert!(host.take_axt_reject_for_tests().is_none());
+        assert_eq!(host.axt_state.as_ref().unwrap().proofs(), &proofs_before);
+        assert_eq!(host.axt_proof_cache.as_ref(), cache_before.as_ref());
         assert!(
             matches!(
                 host.syscall(ivm::syscalls::SYSCALL_VERIFY_DS_PROOF, &mut vm),
@@ -13524,7 +14036,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         };
 
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
         let reject = host.take_axt_reject_for_tests().expect("reject context");
@@ -13550,13 +14062,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let live_proof = proof_blob_for(dsid, manifest_root, b"outer-expiry-alias", 20);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(
-            host.validate_axt_proof(
-                dsid,
-                &live_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            )
-            .is_ok(),
+            host.validate_axt_proof(dsid, &live_proof, policy).is_ok(),
             "an authenticated handle proof must populate the cache"
         );
         assert!(host.axt_proof_cache.contains_key(&dsid));
@@ -13567,12 +14073,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         };
         assert!(
             matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &expired_alias,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
+                host.validate_axt_proof(dsid, &expired_alias, policy),
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             ),
             "an expired outer expiry must not alias a cached live payload"
@@ -13590,12 +14091,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         };
         assert!(
             matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &extended_alias,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
+                host.validate_axt_proof(dsid, &extended_alias, policy),
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             ),
             "a longer outer expiry must not alias a cached proof payload"
@@ -13607,13 +14103,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
             "an unauthenticated longer expiry must not evict the valid cache entry"
         );
         assert!(
-            host.validate_axt_proof(
-                dsid,
-                &live_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            )
-            .is_ok(),
+            host.validate_axt_proof(dsid, &live_proof, policy).is_ok(),
             "the original live proof must remain reusable after alias rejection"
         );
         assert_eq!(
@@ -13679,7 +14169,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"raw-expiry", 11);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let recorded = host
@@ -13710,7 +14200,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"cache-slot", 30);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let entry = host.axt_proof_cache.get(&dsid).expect("cache populated");
@@ -13722,15 +14212,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         }
         let policy = host.policy_entry_for(dsid).expect("updated policy entry");
         assert!(
-            matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &proof,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
-                Ok(())
-            ),
+            matches!(host.validate_axt_proof(dsid, &proof, policy), Ok(())),
             "slot change should re-verify and refresh cache"
         );
         let entry = host
@@ -13745,15 +14227,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let new_proof = proof_blob_for(dsid, new_manifest_root, b"cache-rotated-root", 30);
         let policy = host.policy_entry_for(dsid).expect("rotated policy entry");
         assert!(
-            matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &new_proof,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
-                Ok(())
-            ),
+            matches!(host.validate_axt_proof(dsid, &new_proof, policy), Ok(())),
             "manifest rotation must invalidate prior cache entry"
         );
         let entry = host
@@ -13828,7 +14302,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"telemetry-cache", 30);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let snapshot = telemetry.axt_proof_cache_status_snapshot();
@@ -13852,12 +14326,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let rotated_proof = proof_blob_for(dsid, rotated_root, b"telemetry-cache-rotated", 40);
         let policy = host.policy_entry_for(dsid).expect("rotated policy entry");
         assert!(matches!(
-            host.validate_axt_proof(
-                dsid,
-                &rotated_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            ),
+            host.validate_axt_proof(dsid, &rotated_proof, policy),
             Ok(())
         ));
         let refreshed_snapshot = telemetry.axt_proof_cache_status_snapshot();
@@ -13894,12 +14363,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(
             matches!(
-                host.validate_axt_proof(
-                    dsid,
-                    &expired_proof,
-                    policy,
-                    AxtProofAdmission::AuthenticatedHandle,
-                ),
+                host.validate_axt_proof(dsid, &expired_proof, policy),
                 Err(VMError::Trap(VmTrap::PermissionDenied))
             ),
             "expired proof must be rejected"
@@ -13907,12 +14371,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         assert!(host.axt_proof_cache.is_empty());
         let live_proof = proof_blob_for(dsid, manifest_root, b"live-proof", 50);
         assert!(matches!(
-            host.validate_axt_proof(
-                dsid,
-                &live_proof,
-                policy,
-                AxtProofAdmission::AuthenticatedHandle,
-            ),
+            host.validate_axt_proof(dsid, &live_proof, policy),
             Ok(())
         ));
         assert!(host.axt_proof_cache.contains_key(&dsid));
@@ -14052,7 +14511,7 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         let proof = proof_blob_for(dsid, manifest_root, b"cache-snapshot", 30);
         let policy = host.policy_entry_for(dsid).expect("policy entry");
         assert!(matches!(
-            host.validate_axt_proof(dsid, &proof, policy, AxtProofAdmission::AuthenticatedHandle,),
+            host.validate_axt_proof(dsid, &proof, policy),
             Ok(())
         ));
         let snapshot = host.axt_proof_cache_snapshot();
@@ -15766,6 +16225,42 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         assert_eq!(host.queued, vec![expected]);
     }
     #[test]
+    fn recovery_controller_decoder_takes_canonical_norito_controller_bytes() {
+        let mut vm = IVM::new(10_000);
+        let controller = iroha_data_model::account::AccountController::single(checked_public_key());
+        let controller_ptr =
+            store_tlv(&mut vm, PointerType::NoritoBytes, &norito_blob(&controller));
+        assert_eq!(
+            CoreHost::decode_recovery_controller(&vm, controller_ptr)
+                .expect("decode canonical controller bytes"),
+            controller
+        );
+        // The former `&AccountId(replacement)` argument and an unnormalized `Blob` carrier are
+        // refused by pointer type before any payload decoding.
+        let account_ptr = store_tlv(
+            &mut vm,
+            PointerType::AccountId,
+            &norito_blob(&fixture_account("carol")),
+        );
+        let blob_ptr = store_tlv(&mut vm, PointerType::Blob, &norito_blob(&controller));
+        for pointer in [account_ptr, blob_ptr] {
+            assert!(matches!(
+                CoreHost::decode_recovery_controller(&vm, pointer),
+                Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+            ));
+        }
+        // `NoritoBytes` that are not one canonical controller fail decoding.
+        let foreign_ptr = store_tlv(
+            &mut vm,
+            PointerType::NoritoBytes,
+            &norito_blob(&Numeric::new(125_u32, 2)),
+        );
+        assert!(matches!(
+            CoreHost::decode_recovery_controller(&vm, foreign_ptr),
+            Err(ivm::VMError::Trap(VmTrap::DecodeError))
+        ));
+    }
+    #[test]
     fn quantity_decoder_requires_nominal_canonical_payloads() {
         let mut vm = IVM::new(10_000);
         let canonical: Quantity = "1.25".parse().expect("canonical quantity");
@@ -16198,6 +16693,72 @@ mod return_resource_tests;
 mod setup_snapshot_tests;
 
 #[cfg(test)]
+mod proof_decode_deferral_tests {
+    use super::*;
+    use iroha_test_samples::ALICE_ID;
+
+    /// A STARK proof whose bytes this node cannot decode for lack of capacity
+    /// defers the invocation. Before this rule the guest received `ERR_DECODE`.
+    #[test]
+    fn stark_proof_length_check_defers_local_decode_refusal_instead_of_err_decode() {
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        host.set_stark_config(&iroha_config::parameters::actual::Stark {
+            enabled: true,
+            max_envelope_bytes: 1 << 16,
+            max_proof_bytes: 1 << 16,
+        });
+        let open = iroha_data_model::zk::StarkFriOpenProofV1 {
+            version: 1,
+            public_inputs: vec![vec![[7; 32]]],
+            envelope_bytes: vec![1, 2, 3],
+        };
+        let envelope = iroha_data_model::zk::OpenVerifyEnvelope {
+            backend: BackendTag::Stark,
+            circuit_id: crate::zk::IVM_EXECUTION_V1_CIRCUIT_ID.to_owned(),
+            vk_hash: [1; 32],
+            public_inputs: vec![1],
+            proof_bytes: norito::to_bytes(&open).expect("encode STARK proof"),
+            aux: Vec::new(),
+        };
+        let record = VerifyingKeyRecord::new(
+            1,
+            &envelope.circuit_id,
+            BackendTag::Stark,
+            "goldilocks",
+            [1; 32],
+            [2; 32],
+        );
+        let label = iroha_data_model::zk::ZK_BACKEND_STARK_FRI_V1;
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(exhausted, || {
+            host.validate_proof_len(&record, label, &envelope)
+        });
+        match refused {
+            Err(error @ crate::zk::VerificationAttemptError::Deferred(_)) => {
+                assert!(error.local_refusal().is_some(), "keeps the decoder owner");
+            }
+            Err(crate::zk::VerificationAttemptError::Rejected(code)) => {
+                panic!("local decoder capacity became guest-visible status {code}")
+            }
+            Ok(()) => panic!("an exhausted decoder cannot decode the proof"),
+        }
+        assert!(matches!(
+            host.validate_proof_len(&record, label, &envelope),
+            Ok(())
+        ));
+        let mut malformed = envelope.clone();
+        malformed.proof_bytes.truncate(3);
+        assert!(matches!(
+            host.validate_proof_len(&record, label, &malformed),
+            Err(crate::zk::VerificationAttemptError::Rejected(
+                ivm::host::ERR_DECODE
+            ))
+        ));
+    }
+}
+
+#[cfg(test)]
 mod native_pipa_r_admission_tests {
     use super::*;
     use iroha_test_samples::ALICE_ID;
@@ -16240,10 +16801,12 @@ mod native_pipa_r_admission_tests {
             Ok(())
         ));
         envelope.proof_bytes.push(3);
-        assert_eq!(
+        assert!(matches!(
             host.validate_proof_len(&record, "pipa-r/pasta", &envelope),
-            Err(ivm::host::ERR_PROOF_LEN)
-        );
+            Err(crate::zk::VerificationAttemptError::Rejected(
+                ivm::host::ERR_PROOF_LEN
+            ))
+        ));
         assert!(CoreHost::curve_is_allowed("pipa-r/pasta", "vesta"));
         for curve in ["pallas", "pasta", "Vesta", "vesta "] {
             assert!(!CoreHost::curve_is_allowed("pipa-r/pasta", curve));

@@ -1,9 +1,9 @@
 # Account off-chain signing keys
 
-An account's controller (its single transaction key, or the members of its multisig policy)
-signs only transactions. Everything else the account signs off chain is signed by a separate
-**signing key** that the account registers on chain. A dApp that asks a wallet to sign
-arbitrary bytes therefore never obtains a signature that can authorize a transaction.
+An account can register a separate **signing key** for Torii canonical requests and
+Connect raw requests. The controller still authorizes transactions and structured
+operations. Signed queries and Connect approvals require the single-key controller.
+A wallet signs dApp-chosen bytes only with the signing key over the off-chain envelope.
 
 ## Why
 
@@ -34,6 +34,9 @@ authenticates off chain with its controller exactly as before.
 - only the account itself (the transaction authority) changes its signing key, and only while it
   is registered;
 - `Some(key)` installs or rotates, `None` revokes; every change raises `generation` by one;
+- for a single-key account, installation checks the candidate against the account commitment.
+  For multisig, it checks every member in the controller record. Installation fails if the
+  record is absent.
 - a key that is a member of the account's controller, controls a registered account, or is
   reserved (active or retired, for any account) is refused, so a key is a signing key once.
 
@@ -46,7 +49,7 @@ or `404 account_signing_key_not_found`.
 
 ## The off-chain envelope
 
-Every off-chain signature covers (`iroha_data_model::account::signing_key`):
+Each signature made with a registered signing key covers (`iroha_data_model::account::signing_key`):
 
 ```text
 "iroha:offchain:v1\0"            18 bytes

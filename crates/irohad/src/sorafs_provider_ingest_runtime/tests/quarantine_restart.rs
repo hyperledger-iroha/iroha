@@ -298,7 +298,8 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
     let temp = tempfile::tempdir().expect("provider-ingest crash tempdir");
     let root = temp.path().canonicalize().expect("canonical crash tempdir");
     let storage_dir = root.join("storage");
-    std::fs::create_dir(&storage_dir).expect("create storage directory");
+    iroha_fs::PrivateDirectory::open_or_create(&storage_dir)
+        .expect("create private storage directory");
     let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
         Hash::prehashed([0xA7; 32]),
     ));
@@ -535,10 +536,11 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
             ),
         ),
         Duration::from_secs(1),
+        ShutdownSignal::new(),
     ));
     assert!(
         matches!(
-            current_staged_publisher_assignment_v1(&storage.state, &authorization, None),
+            provider_ingest_authority_callback_v1(&storage.state, &authorization, provider_ingest_unix_now_v1),
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
         ),
         "historical authorization cannot admit staging without current durable native finality"
@@ -562,10 +564,17 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
             )),
         )
         .expect("build restarted provider-ingest runtime");
-    let outcome = runtime.tick().await.expect("recover interrupted ingest");
+    let started = runtime
+        .tick_with_shutdown(&AtomicBool::new(false))
+        .await
+        .expect("recover interrupted ingest");
+    let ended = runtime
+        .finish_transfers()
+        .await
+        .expect("the recovered job reaches a durable state");
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(outcome.source_jobs_claimed, 1);
-    assert_eq!(outcome.manifests_stored, 0);
+    assert_eq!(started.source_jobs_claimed, 1);
+    assert_eq!(started.manifests_stored + ended.manifests_stored, 0);
     let terminal = node
         .finalized_provider_ingest_status_page(None, 1)
         .expect("post-recovery status page")

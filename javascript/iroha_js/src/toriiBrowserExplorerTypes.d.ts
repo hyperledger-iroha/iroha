@@ -1,6 +1,11 @@
+/** One block row in Torii's own JSON form. */
 export interface ToriiBrowserExplorerBlock {
   hash: string;
   height: number;
+  /**
+   * RFC 3339 UTC time, or "" when Torii does not know it because it cannot read the block's
+   * body. The transaction counts are then unknown too, although they read zero.
+   */
   created_at: string;
   prev_block_hash: string | null;
   transactions_hash: string | null;
@@ -66,4 +71,12 @@ export interface ToriiBrowserExplorerAssetDefinition {
   readonly total_quantity: string;
   readonly locked_quantity: string | null;
   readonly circulating_quantity: string | null;
+}
+
+/** Complete Explorer asset row returned by the asset collection and detail endpoint. */
+export interface ToriiBrowserExplorerAsset {
+  readonly id: string;
+  readonly definition_id: string;
+  readonly account_id: string;
+  readonly value: string;
 }

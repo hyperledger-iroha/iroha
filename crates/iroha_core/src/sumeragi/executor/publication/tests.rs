@@ -282,12 +282,12 @@ fn terminal_state_publication_preserves_the_diagnostic_on_first_return_and_retry
         blocks.append(&block, &qc).unwrap();
 
         let diagnostic = "original checkpoint integrity failure";
-        let first = worker.commit_with(&block, &qc, |_| {
+        let first = worker.commit_with(&block, &qc, |_, _| {
             crate::state::StatePublicationOutcome::RecoveryRequired(
                 TransactionsBlockError::CheckpointIntegrity(diagnostic.to_owned()),
             )
         });
-        let retry = worker.commit_with(&block, &qc, |_| {
+        let retry = worker.commit_with(&block, &qc, |_, _| {
             panic!("a recovering worker must not publish the overlay again")
         });
         for result in [first, retry] {

@@ -20,6 +20,7 @@ import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 class ConfidentialAssetToriiClientTest {
     private val networkId = NetworkId.parse(
@@ -425,7 +426,7 @@ class ConfidentialAssetToriiClientTest {
         ?.firstOrNull()
 
     private fun canonicalAuth(nonce: String): ToriiCanonicalRequestAuth =
-        ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_000L, nonce)
+        ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_000L, nonce, TestEd25519Keys.rawPublicKey(keyPair.public))
 
     private fun assertCanonicalSignature(
         request: TransportRequest,

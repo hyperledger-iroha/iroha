@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import inspect
 import io
+import json
 import os
 import stat
 import struct
@@ -252,7 +253,10 @@ def test_atomic_private_settlement_has_purpose_separated_commands_and_errors() -
         range(1, 10)
     )
     assert [int(command) for command in worker.PrivacyWalletWorkerCommandV1][9:11] == [10, 11]
-    assert [int(command) for command in worker.PrivacyWalletWorkerCommandV1][11:] == [12, 13, 14, 15]
+    assert [int(command) for command in worker.PrivacyWalletWorkerCommandV1][11:] == [12, 13, 14, 15, 16, 17, 19]
+    assert worker.PrivacyWalletWorkerCommandV1.OPEN_ROLE_VAULT == 16
+    assert worker.PrivacyWalletWorkerCommandV1.ROLE_VAULT_STATUS == 17
+    assert worker.PrivacyWalletWorkerCommandV1.BUILD_PUBLIC_SETUP == 19
     assert worker.PrivacyWalletWorkerCommandV1.IMPORT_PRIVATE_SETTLEMENT == 6
     assert worker.PrivacyWalletWorkerCommandV1.INSPECT_PRIVATE_SETTLEMENT == 7
     assert worker.PrivacyWalletWorkerCommandV1.CANCEL_PRIVATE_SETTLEMENT == 8
@@ -689,3 +693,477 @@ def test_ironwood_pipe_seed_rejects_immutable_or_malformed_seed_before_io(monkey
         with pytest.raises(ValueError):
             owner.import_ironwood_deposit_seed(seed, bound, b"{}", ttl_millis=120_000, chain_discriminant=73)
     assert process.stdin.buffer == AUTH_KEY, "only the initial authentication handshake was written"
+
+
+OPEN = worker.PrivacyWalletWorkerCommandV1.OPEN_ROLE_VAULT
+STATUS = worker.PrivacyWalletWorkerCommandV1.ROLE_VAULT_STATUS
+SETUP = worker.PrivacyWalletWorkerCommandV1.BUILD_PUBLIC_SETUP
+NETWORK = b"\x11" * 32
+
+
+def vault_request(tmp_path, **changes):
+    return {"vault_dir": tmp_path.resolve() / "vault", "network_id": NETWORK, "create": False,
+            "chain_discriminant": 369, "wallet_ids": ("bank_a", "psp"),
+            "vault_key": bytearray(range(32)), **changes}
+
+
+def vault_response(kind, sequence, **fields):
+    return response_frame(kind, sequence, json.dumps(fields, separators=(",", ":"), sort_keys=True).encode())
+
+
+def vault_profiles():
+    fields = ["parameter_id", "parameter_digest", "verifier_digest", "statement_schema_digest", "engine_manifest_digest"]
+    return {"network_id": NETWORK.hex(), "profiles": [
+        {"protocol": PROTOCOL, **{key: "a5" * 32 for key in fields}},
+    ]}
+
+
+def vault_status():
+    from iroha_python.address import AccountAddress
+    from iroha_python.privacy_catalog import PRIVACY_PROTOCOL_IDS_V1
+
+    # Public Ed25519 test vectors from RFC 8032.
+    keys = ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    wallets = []
+    for role, key in zip(("bank_a", "psp"), keys):
+        address = AccountAddress.from_account(public_key=bytes.fromhex(key), algorithm="ed25519")
+        wallets.append({"wallet_id": role, "role": role, "purpose": "transaction_signing",
+                        "account_id": address.to_i105(369)})
+    return {"network_id": NETWORK.hex(), "wallets": wallets, "pending_actions": [],
+            "protocols": [{"protocol_id": name, "ready": False} for name in PRIVACY_PROTOCOL_IDS_V1]}
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_role_vault_probe_raw_key_and_fresh_status(monkeypatch, tmp_path, create):
+    profiles, status = vault_profiles(), vault_status()
+    replies = (vault_response(STATUS, 1, ok=False, error="privacy_vault_locked")
+               + vault_response(OPEN, 2, ok=True, result=profiles)
+               + vault_response(STATUS, 3, ok=True, result=status)
+               + vault_response(STATUS, 4, ok=False, error="privacy_vault_io_or_authentication_failed"))
+    owner, process = controller(monkeypatch, tmp_path, replies)
+    with pytest.raises(worker.PrivacyWalletRoleVaultLockedV1):
+        owner.role_vault_status()
+    assert not owner.closed
+    request = vault_request(tmp_path, create=create)
+    key = bytes(request["vault_key"])
+    assert owner.open_role_vault(**request) == profiles
+    assert not any(request["vault_key"])
+    assert owner.role_vault_status() == status
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.role_vault_status()
+    assert owner.closed and process.killed
+    public = json.dumps({"vault_dir": str(request["vault_dir"]), "wallet_ids": ["bank_a", "psp"],
+                         "create": create, "network_id": NETWORK.hex(), "chain_discriminant": 369},
+                        sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    assert written_frames(process) == [(STATUS, 1, b"{}"), (OPEN, 2, public + key),
+                                       (STATUS, 3, b"{}"), (STATUS, 4, b"{}")]
+    assert not request["vault_dir"].exists()
+
+
+@pytest.mark.parametrize("changes", [
+    {"vault_dir": "relative"}, {"vault_dir": "/vault/../other"}, {"network_id": b"\x10" * 32},
+    {"network_id": b"\x11"}, {"chain_discriminant": True}, {"chain_discriminant": 65536}, {"create": 1},
+    {"wallet_ids": []}, {"wallet_ids": ["a", "a"]}, {"wallet_ids": ["b", "a"]},
+    {"wallet_ids": ["A"]}, {"wallet_ids": ["a/b"]}, {"wallet_ids": ["a" * 65]},
+    {"wallet_ids": [f"a{i:02d}" for i in range(65)]}, {"vault_key": bytes(range(32))},
+    {"vault_key": bytearray(32)}, {"vault_key": bytearray(range(31))},
+])
+def test_role_vault_invalid_input_never_sent(monkeypatch, tmp_path, changes):
+    owner, process = controller(monkeypatch, tmp_path, b"")
+    request = vault_request(tmp_path, **changes)
+    with pytest.raises((TypeError, ValueError)):
+        owner.open_role_vault(**request)
+    assert not owner.closed and not written_frames(process)
+    if type(request["vault_key"]) is bytearray:
+        assert not any(request["vault_key"])
+
+
+@pytest.mark.parametrize("response", [
+    b'{"ok":false,"error":"sensitive"}', b'{"ok":false,"error":"privacy_vault_locked"}',
+    b'{"ok":true,"result":{},"ok":false}', b'{"ok":true,"result":null}', b"malformed",
+    b"\xff\x00\x01" + put_text("sensitive"),
+])
+def test_role_vault_bad_open_reply_aborts_and_erases(monkeypatch, tmp_path, response):
+    owner, process = controller(monkeypatch, tmp_path, response_frame(OPEN, 1, response))
+    request = vault_request(tmp_path)
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1) as error:
+        owner.open_role_vault(**request)
+    assert "sensitive" not in str(error.value)
+    assert not isinstance(error.value, worker.PrivacyWalletRoleVaultLockedV1)
+    assert owner.closed and process.killed and not any(request["vault_key"])
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda result: result.update(network_id="ff" * 32),
+    lambda result: result["profiles"].append(result["profiles"][0]),
+    lambda result: result["profiles"][0].update(parameter_id="bad"),
+    lambda result: result["profiles"][0].update(protocol="foreign"),
+    lambda result: result.update(extra="sensitive"),
+])
+def test_role_vault_rejects_substituted_profile(monkeypatch, tmp_path, mutate):
+    result = vault_profiles()
+    mutate(result)
+    owner, _ = controller(monkeypatch, tmp_path, vault_response(OPEN, 1, ok=True, result=result))
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.open_role_vault(**vault_request(tmp_path))
+    assert owner.closed
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda status: status.update(network_id="ff" * 32),
+    lambda status: status["wallets"].reverse(),
+    lambda status: status["wallets"][0].update(account_id=status["wallets"][1]["account_id"]),
+    lambda status: status["wallets"][0].update(account_id="not an account"),
+    lambda status: status["protocols"][0].update(ready=True),
+    lambda status: status["protocols"].pop(),
+    lambda status: status.update(pending_actions=[{}]),
+])
+def test_role_vault_status_must_match_opened_inventory(monkeypatch, tmp_path, mutate):
+    status = vault_status()
+    mutate(status)
+    owner, _ = controller(monkeypatch, tmp_path,
+                          vault_response(OPEN, 1, ok=True, result=vault_profiles()) +
+                          vault_response(STATUS, 2, ok=True, result=status))
+    owner.open_role_vault(**vault_request(tmp_path))
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.role_vault_status()
+    assert owner.closed
+
+
+ORCHARD_PARAMS = {"pool_id_hex": "bd" * 32, "asset": "selected-asset", "reserve_account": "selected-reserve"}
+ORCHARD_WIRE = b"\xab\xcd\x00\xef"
+
+
+@pytest.fixture
+def orchard_builder(monkeypatch):
+    """Stand in for the separate native builder, never the authenticated worker exchange."""
+    import iroha_python
+    from unittest.mock import Mock
+
+    instruction = Mock()
+    instruction.to_norito_bytes.return_value = ORCHARD_WIRE
+    builder = Mock(return_value=instruction)
+    monkeypatch.setattr(iroha_python.Instruction, "bootstrap_privacy_orchard_pool", builder, raising=False)
+    return builder
+
+
+def test_orchard_setup_binds_open_vault_and_returns_only_local_instruction(monkeypatch, tmp_path, orchard_builder):
+    status = vault_status()
+    result = {"network_id_hex": NETWORK.hex(), "instruction_hex": ORCHARD_WIRE.hex()}
+    owner, process = controller(monkeypatch, tmp_path,
+                                vault_response(OPEN, 1, ok=True, result=vault_profiles()) +
+                                vault_response(SETUP, 2, ok=True, result=result) +
+                                vault_response(STATUS, 3, ok=True, result=status))
+    with owner:
+        owner.open_role_vault(**vault_request(tmp_path))
+        instruction = owner.build_orchard_pool(network_id=NETWORK, **ORCHARD_PARAMS)
+        assert instruction is orchard_builder.return_value
+        orchard_builder.assert_called_once_with(**ORCHARD_PARAMS, chain_discriminant=369)
+        instruction.to_norito_bytes.assert_called_once_with()
+        assert owner.role_vault_status() == status
+        assert all(row["ready"] is False for row in status["protocols"])
+    public = json.dumps({
+        "network_id_hex": NETWORK.hex(), "protocol": "orchard-halo2-actions-v1",
+        "public_params": ORCHARD_PARAMS, "setup_step": "bootstrap_pool",
+    }, separators=(",", ":"), sort_keys=True).encode()
+    assert written_frames(process)[1:] == [(SETUP, 2, public), (STATUS, 3, b"{}")]
+
+
+def test_orchard_setup_requires_open_matching_vault_before_build_or_exchange(monkeypatch, tmp_path, orchard_builder):
+    owner, process = controller(monkeypatch, tmp_path, vault_response(OPEN, 1, ok=True, result=vault_profiles()))
+    with owner:
+        with pytest.raises(worker.PrivacyWalletRoleVaultLockedV1):
+            owner.build_orchard_pool(network_id=NETWORK, **ORCHARD_PARAMS)
+        assert not written_frames(process)
+        owner.open_role_vault(**vault_request(tmp_path))
+        for network in (b"\x13" * 32, NETWORK[:-1], bytearray(NETWORK)):
+            with pytest.raises((TypeError, ValueError)):
+                owner.build_orchard_pool(network_id=network, **ORCHARD_PARAMS)
+        with pytest.raises(TypeError):
+            owner.build_orchard_pool(network_id=NETWORK, **{**ORCHARD_PARAMS, "reserve_account": None})
+        orchard_builder.assert_not_called()
+        orchard_builder.side_effect = ValueError("invalid Orchard pool, asset or reserve account")
+        with pytest.raises(ValueError):
+            owner.build_orchard_pool(network_id=NETWORK, **{**ORCHARD_PARAMS, "pool_id_hex": "bad"})
+        assert len(written_frames(process)) == 1
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.build_orchard_pool(network_id=NETWORK, **ORCHARD_PARAMS)
+    assert orchard_builder.call_count == 1
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda result: result.update(network_id_hex="13" * 32),
+    lambda result: result.update(instruction_hex=ORCHARD_WIRE.hex().upper()),
+    lambda result: result.update(instruction_hex=ORCHARD_WIRE.hex() + "00"),
+    lambda result: result.update(instruction_hex="00" * len(ORCHARD_WIRE)),
+    lambda result: result.update(instruction_hex=list(ORCHARD_WIRE)),
+    lambda result: result.pop("instruction_hex"),
+    lambda result: result.pop("network_id_hex"),
+    lambda result: result.update(extra="sensitive"),
+])
+def test_orchard_setup_rejects_any_response_substitution(monkeypatch, tmp_path, orchard_builder, mutate):
+    result = {"network_id_hex": NETWORK.hex(), "instruction_hex": ORCHARD_WIRE.hex()}
+    mutate(result)
+    owner, process = controller(monkeypatch, tmp_path,
+                                vault_response(OPEN, 1, ok=True, result=vault_profiles()) +
+                                vault_response(SETUP, 2, ok=True, result=result))
+    owner.open_role_vault(**vault_request(tmp_path, chain_discriminant=753))
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1) as error:
+        owner.build_orchard_pool(network_id=NETWORK, **ORCHARD_PARAMS)
+    orchard_builder.assert_called_once_with(**ORCHARD_PARAMS, chain_discriminant=753)
+    assert "sensitive" not in str(error.value)
+    assert owner.closed and process.killed
+
+
+SETUP_WIRE = b"\x12\xab\x00\xcd"
+ISSUER_PARAMS = {
+    # Public P-256 generator, compressed SEC1.
+    "issuer_public_key_hex": "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "issuer_id_hex": "ab" * 32,
+}
+NOTE_PARAMS = {"pool_id_hex": "bd" * 32, "asset": "selected-asset",
+               "initial_note_commitments_hex": ["12" * 32, "34" * 32]}
+
+
+def setup_request(**changes):
+    return {"network_id": NETWORK, "protocol": "vega-existing-credential-zk-v1",
+            "setup_step": "register_issuer", "public_params": dict(ISSUER_PARAMS), **changes}
+
+
+@pytest.fixture
+def setup_builder(monkeypatch):
+    """Leave controller framing and authentication intact, replacing only the native constructor."""
+    import iroha_python
+    from unittest.mock import Mock
+
+    builder = Mock()
+    builder.return_value.to_norito_bytes.return_value = SETUP_WIRE
+    monkeypatch.setattr(iroha_python.Instruction, "privacy_public_setup_v1", builder, raising=False)
+    return builder
+
+
+@pytest.mark.parametrize(("protocol", "step", "params"), [
+    ("vega-existing-credential-zk-v1", "register_issuer", ISSUER_PARAMS),
+    ("iroha-zk-ams-v1", "bootstrap_registry", {
+        **ISSUER_PARAMS, "registry_id_hex": "cd" * 32, "policy_id_hex": "ef" * 32,
+        "policy_digest_hex": "1a" * 32, "initial_registry_root_hex": "2b" * 32,
+    }),
+    ("zk-ace-pq-authorization-v1", "register_policy", {
+        "asset": "selected-asset", "policy_id_hex": "ab" * 32, "policy_digest_hex": "cd" * 32,
+        "identity_commitment_hex": "12" * 48,
+        "source_allowlist": ["soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"],
+    }),
+    ("iroha-bootle-lantern-anoncred-v1", "register_issuer_policy", {
+        "issuer_id_hex": "ab" * 32, "policy_id_hex": "cd" * 32, "issuer_parameter_id_hex": "ef" * 32,
+        "first_column_blocks": [[row * 67 + col + 1 for col in range(64)] for row in range(8)],
+        "required_disclosure_bitmap": 18, "allowed_values": [[], ["01" * 8, "02" * 8], [], [], [], [], [], []],
+    }),
+    ("iroha-zk-x509-stark-p256-v1", "register_trust_anchor", {
+        "trust_anchor_id_hex": "ab" * 32, "trust_store_digest_hex": "cd" * 32, "ca_membership_root_hex": "ef" * 32,
+    }),
+    ("iroha-zk-x509-stark-p256-v1", "register_policy", {
+        "trust_anchor_id_hex": "ab" * 32, "policy_id_hex": "1a" * 32, "policy_digest_hex": "2b" * 32,
+        "required_key_usage": {"digital_signature": True, "content_commitment": False,
+                               "key_encipherment": False, "key_agreement": True},
+        "required_extended_key_usages": ["client_authentication", "wallet_identity"],
+        "required_disclosed_attribute_indices": [0, 2, 3],
+    }),
+    ("iroha-zk-x509-stark-p256-v1", "register_crl", {
+        "trust_anchor_id_hex": "ab" * 32, "certificate_policy_id_hex": "1a" * 32,
+        "crl_number": 2**64 - 1, "crl_der_digest_hex": "3c" * 32, "issuer_spki_digest_hex": "4d" * 32,
+        "this_update_unix_seconds": 1_700_000_000, "next_update_unix_seconds": 1_700_000_600,
+    }),
+    ("monero-fcmp-plus-plus-v1", "bootstrap_pool", {
+        "pool_id_hex": "bd" * 32, "asset": "selected-asset",
+        "initial_outputs": [{"output_key_hex": "12" * 32, "linking_tag_generator_hex": "34" * 32,
+                             "amount_commitment_hex": "56" * 32}],
+    }),
+    ("iroha-ivm-private-note-stark-v1", "bootstrap_pool", {
+        **NOTE_PARAMS, "reserve_account": "selected-reserve", "program_id_hex": "ac" * 32,
+    }),
+    ("pq-masp-stark-v1", "bootstrap_pool", NOTE_PARAMS),
+    ("orchard-halo2-actions-v1", "bootstrap_pool", ORCHARD_PARAMS),
+])
+def test_public_setup_binds_one_snapshot_to_sdk_and_command_19(
+    monkeypatch, tmp_path, setup_builder, protocol, step, params,
+):
+    result = {"network_id_hex": NETWORK.hex(), "instruction_hex": SETUP_WIRE.hex()}
+    owner, process = controller(monkeypatch, tmp_path,
+                                vault_response(OPEN, 1, ok=True, result=vault_profiles()) +
+                                vault_response(SETUP, 2, ok=True, result=result))
+    selected = json.loads(json.dumps(params))
+
+    def build(**kwargs):
+        assert len(written_frames(process)) == 1
+        # A change to caller-owned data during native validation cannot enter the worker frame.
+        if "initial_outputs" in selected:
+            selected["initial_outputs"][0]["output_key_hex"] = "99" * 32
+        elif "initial_note_commitments_hex" in selected:
+            selected["initial_note_commitments_hex"].reverse()
+        elif "first_column_blocks" in selected:
+            selected["first_column_blocks"][0][0] = 0
+        elif "required_key_usage" in selected:
+            selected["required_key_usage"]["digital_signature"] = False
+        elif "source_allowlist" in selected:
+            selected["source_allowlist"].clear()
+        else:
+            selected.clear()
+        return setup_builder.return_value
+
+    setup_builder.side_effect = build
+    with owner:
+        owner.open_role_vault(**vault_request(tmp_path, chain_discriminant=753))
+        instruction = owner.build_public_setup(
+            network_id=NETWORK, protocol=protocol, setup_step=step, public_params=selected,
+        )
+        assert instruction is setup_builder.return_value
+        instruction.to_norito_bytes.assert_called_once_with()
+    setup_builder.assert_called_once_with(
+        protocol=protocol, setup_step=step, chain_discriminant=753,
+        public_params_json=json.dumps(params, separators=(",", ":"), sort_keys=True, ensure_ascii=False),
+    )
+    public = json.dumps({"network_id_hex": NETWORK.hex(), "protocol": protocol,
+                         "setup_step": step, "public_params": params},
+                        separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()
+    assert written_frames(process)[1:] == [(19, 2, public)]
+
+
+def test_public_setup_checks_vault_network_and_json_before_sdk_or_exchange(monkeypatch, tmp_path, setup_builder):
+    owner, process = controller(monkeypatch, tmp_path, vault_response(OPEN, 1, ok=True, result=vault_profiles()))
+    with owner:
+        with pytest.raises(worker.PrivacyWalletRoleVaultLockedV1):
+            owner.build_public_setup(**setup_request())
+        assert not written_frames(process)
+        owner.open_role_vault(**vault_request(tmp_path))
+        for changes in [
+            {"network_id": b"\x13" * 32}, {"network_id": NETWORK[:-1]}, {"network_id": bytearray(NETWORK)},
+            {"protocol": None}, {"setup_step": False}, {"public_params": []},
+            {"public_params": {"issuer_id_hex": b"bytes"}}, {"public_params": {"value": float("nan")}},
+            {"public_params": {"value": "é" * 8192}},
+        ]:
+            with pytest.raises((TypeError, ValueError)):
+                owner.build_public_setup(**setup_request(**changes))
+        assert not owner.closed and len(written_frames(process)) == 1
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.build_public_setup(**setup_request())
+    setup_builder.assert_not_called()
+
+
+def test_public_setup_sdk_refusal_or_invalid_local_wire_never_sent(monkeypatch, tmp_path, setup_builder):
+    owner, process = controller(monkeypatch, tmp_path, vault_response(OPEN, 1, ok=True, result=vault_profiles()))
+    with owner:
+        owner.open_role_vault(**vault_request(tmp_path))
+        setup_builder.side_effect = ValueError("invalid privacy public setup selection")
+        with pytest.raises(ValueError):
+            owner.build_public_setup(**setup_request(public_params={**ISSUER_PARAMS, "epoch": 2}))
+        setup_builder.assert_called_once()
+        setup_builder.side_effect = None
+        for wire in (b"", bytearray(SETUP_WIRE), SETUP_WIRE.hex()):
+            setup_builder.return_value.to_norito_bytes.return_value = wire
+            with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+                owner.build_public_setup(**setup_request())
+        assert not owner.closed and len(written_frames(process)) == 1
+
+
+@pytest.mark.parametrize("response", [
+    b"malformed", b'{"ok":false,"error":"sensitive"}', b'{"ok":true,"result":null}',
+    b'{"ok":false,"ok":true,"result":{"instruction_hex":"12ab00cd","network_id_hex":"' + NETWORK.hex().encode() + b'"}}',
+    *[json.dumps({"ok": True, "result": result}).encode() for result in [
+        {"network_id_hex": "13" * 32, "instruction_hex": SETUP_WIRE.hex()},
+        {"network_id_hex": NETWORK.hex(), "instruction_hex": ORCHARD_WIRE.hex()},
+        {"network_id_hex": NETWORK.hex(), "instruction_hex": SETUP_WIRE.hex().upper()},
+        {"network_id_hex": NETWORK.hex(), "instruction_hex": SETUP_WIRE.hex() + "00"},
+        {"network_id_hex": NETWORK.hex(), "instruction_hex": list(SETUP_WIRE)},
+        {"network_id_hex": NETWORK.hex(), "instruction_hex": SETUP_WIRE.hex(), "extra": "sensitive"},
+        {"instruction_hex": SETUP_WIRE.hex()},
+        {"network_id_hex": NETWORK.hex()},
+    ]],
+])
+def test_public_setup_aborts_on_malformed_or_substituted_reply(monkeypatch, tmp_path, setup_builder, response):
+    owner, process = controller(monkeypatch, tmp_path,
+                                vault_response(OPEN, 1, ok=True, result=vault_profiles()) +
+                                response_frame(SETUP, 2, response))
+    owner.open_role_vault(**vault_request(tmp_path))
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1) as error:
+        owner.build_public_setup(**setup_request())
+    setup_builder.assert_called_once_with(
+        protocol="vega-existing-credential-zk-v1", setup_step="register_issuer", chain_discriminant=369,
+        public_params_json=json.dumps(ISSUER_PARAMS, separators=(",", ":"), sort_keys=True),
+    )
+    assert "sensitive" not in str(error.value)
+    assert owner.closed and process.killed
+
+
+def test_role_vault_erases_key_and_frame_on_pipe_failure(monkeypatch, tmp_path):
+    owner, process = controller(monkeypatch, tmp_path, b"")
+    sent = []
+
+    def write(frame):
+        sent.append(frame)
+        raise BrokenPipeError
+
+    process.stdin.write = write
+    request = vault_request(tmp_path)
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.open_role_vault(**request)
+    assert not any(request["vault_key"]) and len(sent) == 1
+    assert type(sent[0]) is bytearray and not any(sent[0])
+
+
+def test_short_writes_complete_launch_and_both_frame_types(monkeypatch, tmp_path):
+    tails = []
+    write = CapturePipe.write
+
+    def fragment(pipe, data):
+        if isinstance(data, memoryview):
+            tails.append(data)
+        return write(pipe, memoryview(data)[:7])
+
+    monkeypatch.setattr(CapturePipe, "write", fragment)
+    replies = (vault_response(STATUS, 1, ok=False, error="privacy_vault_locked")
+               + vault_response(OPEN, 2, ok=True, result=vault_profiles()))
+    owner, process = controller(monkeypatch, tmp_path, replies)
+    with pytest.raises(worker.PrivacyWalletRoleVaultLockedV1):
+        owner.role_vault_status()
+    assert owner.open_role_vault(**vault_request(tmp_path)) == vault_profiles()
+    probe, opened = written_frames(process)
+    assert probe == (STATUS, 1, b"{}")
+    assert opened[:2] == (OPEN, 2) and opened[2][-32:] == bytes(range(32))
+    owner.close()
+    mutable = [tail for tail in tails if not tail.readonly]
+    assert len(mutable) > 4 and all(not any(tail) for tail in mutable)
+
+
+def test_stalled_launch_write_aborts_and_erases_authentication(monkeypatch, tmp_path):
+    process = FakeProcess(b"")
+    writes = []
+
+    def stall(data):
+        writes.append(data)
+        return 8 if len(writes) == 1 else 0
+
+    process.stdin.write = stall
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda *args, **kwargs: process)
+    path, digest = executable(tmp_path)
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1, match="authentication"):
+        worker.PrivacyWalletWorkerControllerV1(path, expected_worker_sha256=digest)
+    assert process.killed and len(writes) == 2 and all(not any(data) for data in writes)
+
+
+@pytest.mark.parametrize("count", [0, None, True, -1, 2**32])
+def test_incomplete_frame_never_waits_for_reply(monkeypatch, tmp_path, count):
+    owner, process = controller(monkeypatch, tmp_path, vault_response(OPEN, 1, ok=True, result=vault_profiles()))
+    writes = []
+
+    def stall(data):
+        writes.append(data)
+        return 7 if len(writes) == 1 else count
+
+    process.stdin.write = stall
+    request = vault_request(tmp_path)
+    with pytest.raises(worker.PrivacyWalletWorkerErrorV1):
+        owner.open_role_vault(**request)
+    assert owner.closed and process.killed and process.stdout.tell() == 0
+    assert len(writes) == 2 and all(not any(data) for data in writes)
+    assert not any(request["vault_key"])

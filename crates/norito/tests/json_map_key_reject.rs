@@ -285,7 +285,7 @@ fn numeric_map_keys_roundtrip_for_deterministic_values() {
 
 #[test]
 fn object_key_scalars_roundtrip_with_canonical_quoted_text() {
-    use norito::json::{JsonObjectKey, JsonObjectKeyOwned};
+    use norito::json::JsonObjectKeyOwned;
     use std::{
         fmt::Debug,
         num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize},
@@ -293,12 +293,24 @@ fn object_key_scalars_roundtrip_with_canonical_quoted_text() {
 
     fn check<K>(key: K, expected_key: &str)
     where
-        K: JsonObjectKey + JsonObjectKeyOwned + Clone + Debug + Eq + Ord,
+        K: JsonObjectKeyOwned + JsonDeserialize + json::JsonSerialize + Clone + Debug + Ord,
     {
+        assert_eq!(json::from_json::<K>(expected_key).unwrap(), key);
+        let number = json::parse_value(expected_key).unwrap();
+        assert_eq!(json::from_value::<K>(number).unwrap(), key);
+        assert_eq!(json::to_json(&key).unwrap(), expected_key);
+        assert_eq!(
+            json::to_json_bounded(&key, expected_key.len()).unwrap(),
+            expected_key
+        );
         let map = std::collections::BTreeMap::from([(key.clone(), 7_u8)]);
         let expected = format!(r#"{{"{expected_key}":7}}"#);
         let encoded = json::to_json(&map).expect("serialize typed object key");
         assert_eq!(encoded, expected);
+        assert_eq!(
+            json::to_json_bounded(&map, expected.len()).unwrap(),
+            expected
+        );
         assert_eq!(
             json::from_json::<std::collections::BTreeMap<K, u8>>(&encoded)
                 .expect("decode typed object key"),
@@ -331,6 +343,46 @@ fn object_key_scalars_roundtrip_with_canonical_quoted_text() {
         NonZeroUsize::new(usize::MAX).unwrap(),
         &usize::MAX.to_string(),
     );
+}
+
+#[test]
+fn typed_map_errors_follow_key_then_value_then_duplicate_order() {
+    fn check<M: JsonDeserialize>() {
+        let duplicate = r#"{"1":true,"\u0030\u0031":false}"#;
+        assert!(matches!(
+            json::from_json::<M>(duplicate),
+            Err(json::Error::DuplicateField { field }) if field == "01"
+        ));
+        let invalid = r#"{"01":true,"1":7}"#;
+        assert!(matches!(
+            json::from_json::<M>(invalid),
+            Err(json::Error::ExpectedBool { .. })
+        ));
+        assert!(matches!(
+            M::json_from_value(&json::parse_value(invalid).unwrap()),
+            Err(json::Error::Message(message)) if message == "expected bool"
+        ));
+        assert!(matches!(
+            json::from_json::<M>(r#"{"256":7}"#),
+            Err(json::Error::Message(message)) if message == "u8 overflow"
+        ));
+    }
+    check::<HashMap<u8, bool>>();
+    check::<std::collections::BTreeMap<u8, bool>>();
+}
+
+#[test]
+fn duplicate_set_element_leaves_the_following_delimiter_unread() {
+    fn check<S: JsonDeserialize>() {
+        let mut parser = json::Parser::new("[1,1,2]");
+        assert!(matches!(
+            S::json_deserialize(&mut parser),
+            Err(json::Error::Message(message)) if message == "duplicate element in set"
+        ));
+        assert_eq!(parser.position(), 4);
+    }
+    check::<std::collections::HashSet<u8>>();
+    check::<std::collections::BTreeSet<u8>>();
 }
 
 #[derive(Debug, PartialEq, Eq, norito::JsonSerialize, norito::JsonDeserialize)]
@@ -379,6 +431,38 @@ fn string_object_keys_preserve_canonical_escaping_and_bytes() {
         json::from_json::<std::collections::BTreeMap<String, u8>>(&encoded).unwrap(),
         map
     );
+}
+
+#[test]
+fn fixed_hex_reports_the_first_bad_byte_in_each_key_format() {
+    use norito::json::{JsonKeyCodec, JsonObjectKeyOwned};
+
+    for (text, ordinary, stored) in [
+        (
+            "0",
+            "expected 2 byte hex string, got length 1",
+            "expected 4 hex digits, got 1",
+        ),
+        (
+            "0xzz",
+            "invalid hex digit `x` at position 1",
+            "invalid hex digit `x`",
+        ),
+        (
+            "00ZZ",
+            "invalid hex digit `Z` at position 2",
+            "invalid hex digit `Z`",
+        ),
+    ] {
+        assert!(matches!(
+            <[u8; 2]>::from_json_key_text(text),
+            Err(json::Error::Message(message)) if message == ordinary
+        ));
+        assert!(matches!(
+            <[u8; 2]>::decode_json_key(text),
+            Err(json::Error::Message(message)) if message == stored
+        ));
+    }
 }
 
 #[test]

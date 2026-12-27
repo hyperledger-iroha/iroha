@@ -126,12 +126,16 @@ pub fn kagemusha_enrollment_permit_scope_digest_v1(
     Ok(hash.finalize().into())
 }
 
-/// Bind the exact seven original canonical frames in this fixed order: E1, Scheme, app
-/// policy, enrollment policy, Enrollment certificate, existing `AccountId`, asset scope.
+/// Bind the exact eight original canonical frames in this fixed order: E1, Scheme, app
+/// policy, enrollment policy, Enrollment certificate, existing `AccountId`, that account's
+/// `PublicKey`, asset scope. The key frame immediately follows the account frame, so the key
+/// the wallet presents as an additional original is bound into the digest
+/// (`specs/account_id_commitment.md` section 6.5). Its tag is 7 and the asset scope's 8.
 /// No DER root, Play token, private key or bearer credential is carried here.
 /// # Errors
-/// Rejects missing or oversized originals. This does not decode or authenticate a frame.
-pub fn kagemusha_enrollment_permit_originals_digest_v1(originals: [&[u8]; 7]) -> Result<[u8; 32]> {
+/// Rejects missing or oversized originals. This does not decode or authenticate a frame:
+/// the caller binds the key to the account before it computes this digest.
+pub fn kagemusha_enrollment_permit_originals_digest_v1(originals: [&[u8]; 8]) -> Result<[u8; 32]> {
     let bounds = [
         1024,
         KAGEMUSHA_WALLET_SCHEME_MAX_BYTES_V1,
@@ -140,10 +144,11 @@ pub fn kagemusha_enrollment_permit_originals_digest_v1(originals: [&[u8]; 7]) ->
         KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1,
         4096,
         1024,
+        1024,
     ];
     let mut hash = Sha256::new();
     hash.update(ORIGINALS_DOMAIN);
-    for (tag, (original, bound)) in (1u8..=7).zip(originals.into_iter().zip(bounds)) {
+    for (tag, (original, bound)) in (1u8..=8).zip(originals.into_iter().zip(bounds)) {
         if original.is_empty() || original.len() > bound {
             return Err(invalid("permit.original_bound"));
         }
@@ -186,7 +191,7 @@ pub struct KagemushaEnrollmentPermitBodyV1 {
     pub client_nonce: [u8; 32],
     /// Fresh unpredictable Native dispatch nonce; never restored as a live capability.
     pub native_dispatch_nonce: [u8; 32],
-    /// Exact seven original frames, in the fixed order above.
+    /// Exact eight original frames, in the fixed order above.
     pub originals_digest: [u8; 32],
     /// Exact rooted current Enrollment-role certificate digest.
     pub enrollment_certificate: [u8; 32],

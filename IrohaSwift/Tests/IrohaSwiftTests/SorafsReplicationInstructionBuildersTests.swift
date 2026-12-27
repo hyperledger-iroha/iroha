@@ -6,7 +6,7 @@ final class SorafsReplicationInstructionBuildersTests: XCTestCase {
     private let orderId = String(repeating: "2b", count: 32)
     private let providerId = String(repeating: "10", count: 32)
     private let providerOwner =
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     private let policyId = String(repeating: "21", count: 32)
     private let predecessorDigest = String(repeating: "32", count: 32)
     private let policyDigest = String(repeating: "43", count: 32)

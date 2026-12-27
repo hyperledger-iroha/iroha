@@ -144,7 +144,7 @@ def validate_case(case: dict, child, path: Path, mode: str) -> dict:
     if value.get("read_mode") != expected_read:
         raise ValueError("charged diagnostic read mode differs")
     records = read_dump(path, value.get("trace"), phase=3 if case["expected_charge"] else 1)
-    match = matcher.compare(records, corpus.grammar(case, mode == "accel"))
+    match = matcher.compare(records, corpus.grammar(case))
     for actual, modeled in (("arena_allocations", "allocations_observed"), ("arena_peak_requested_bytes", "peak_requested_bytes"),
                             ("arena_peak_block_bytes", "peak_block_bytes")):
         if type(worker.get(actual)) is not int or worker[actual] != match[modeled]:

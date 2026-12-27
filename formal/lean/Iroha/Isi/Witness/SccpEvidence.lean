@@ -3,6 +3,7 @@ import Iroha.Isi.Governance.SccpInit
 import Iroha.Isi.Governance.SccpForgery
 import Iroha.Isi.Governance.SccpLight
 import Iroha.Isi.Governance.SccpPanel
+import Iroha.Isi.Runtime.Foundation
 
 /-! Success witnesses of the SCCP instructions that move no value: initialization, forged-mint
 proofs, forgery evidence, light-client advances and equivocation reports, and the fast-pause panel. -/
@@ -28,6 +29,21 @@ def base : State Unit where
   pendingIn := fun _ => 0
   pendingOut := fun _ => 0
   refunds := fun _ => 0
+  refundShortfall := fun _ => none
+  cutoff := fun _ => none
+  finality := fun _ _ => ⟨50, 13, 100⟩
+  pinned := fun _ => some ⟨50, 13, 100⟩
+  sourceHead := fun _ _ => some ⟨51, 14, 101⟩
+  checkpoint := fun _ _ _ => some ⟨50, 13, 100⟩
+  exposure := fun _ => true
+  latestDeadline := fun _ => 0
+  clock := 1000
+  grace := 60
+  unlock := fun _ => none
+  released := fun _ => 0
+  pendingFace := fun _ => 0
+  client := fun _ => ⟨1, some false, 0⟩
+  frozenAt := fun _ => 0
   recon := fun _ => none
   forgedMints := fun _ => false
   leaves := 0
@@ -40,16 +56,104 @@ def base : State Unit where
   selfClaim := false
   pol := ()
 
-/-- The signed genesis block initializes SCCP with route 1 and its escrow account 100. -/
+/-- Opaque selection symbols match `Runtime.Foundation.recipes`. Each expected route and
+asset pair has a distinct fixture account in this network. -/
+def origin : EscrowContext where
+  network := 100
+  selection := 0
+  sccp := some 2
+  combined := some 5
+  deriveAccount := fun root route asset =>
+    ⟨root + (if route = "taira_eth_xor" ∧ asset = "xor" then 1
+      else if route = "taira_bsc_xor" ∧ asset = "xor" then 2
+      else if route = "taira_ton_xor" ∧ asset = "xor" then 4
+      else if route = "taira_ton_testnet_xor" ∧ asset = "xor" then 6
+      else if route = "taira_ton_testnet_kusd" ∧ asset = "kusd" then 7
+      else 0)⟩
+
+def genesisWorld (c : EscrowContext) : World (GState Unit) :=
+  ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none, c⟩⟩
+
+def xorRoutes : List (Nat × AccountId) := [(1, ⟨101⟩), (2, ⟨102⟩), (4, ⟨104⟩), (6, ⟨106⟩)]
+def allRoutes : List (Nat × AccountId) := xorRoutes ++ [(7, ⟨107⟩)]
+
+/-- The baseline signed genesis installs exactly the four original XOR registrations. -/
 theorem initialize_succeeds :
-    (Initialize.exec [(1, ⟨100⟩)] ⟨true, 1, 100, 0⟩ 5).succeeds
-      ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none⟩⟩
-      = true := by decide +kernel
+    (Initialize.exec ⟨true, 1, 100, 0⟩ 5).succeeds (genesisWorld origin) = true := by
+  decide +kernel
 witness "iroha.instruction.v1::sccp::InitializeSccpV1" := initialize_succeeds
 
-/-- Revision 0 of route 1 is quarantined; its reconciliation window is open until 2000. -/
+private def initializeProg : Prog (GState Unit) Unit := Initialize.exec ⟨true, 1, 100, 0⟩ 5
+
+/-- Compare the actual account event sequence and route table with the expected inventory. -/
+def initializes (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
+  let w := genesisWorld c
+  match initializeProg.run w with
+  | .error _ => false
+  | .ok (_, w') =>
+    decide (initializeProg.trace w = nets.map fun n => LedgerEvent.account n.2 true) &&
+    w'.fam.base.routes.length == nets.length &&
+    nets.all fun n => (w'.fam.base.routes.get n.1).any fun r =>
+      r.escrow == n.2 && r.stranded == 0 && r.revs.isEmpty
+
+/-- Exactly the release recipes containing the SCCP risk implementation (symbol 2)
+select the extended inventory. -/
+theorem release_inventory :
+    ∀ r ∈ Iroha.Isi.Runtime.Foundation.recipes,
+      Initialize.founded { origin with selection := r.identity } = some (r.impls.contains 2) := by
+  decide
+
+/-- Either SCCP selection includes KUSD. The first match skips the second lookup. -/
+theorem sccp_foundations_initialize :
+    initializes { origin with selection := 2 } allRoutes = true ∧
+    initializes { origin with selection := 5 } allRoutes = true ∧
+    initializes { origin with selection := 2, combined := none } allRoutes = true := by
+  decide +kernel
+
+/-- A missing required lookup cannot silently supply the baseline. -/
+theorem unresolved_catalog_refused :
+    initializeProg.succeeds (genesisWorld { origin with sccp := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with selection := 5, sccp := none }) = false ∧
+    initializeProg.succeeds (genesisWorld { origin with combined := none }) = false := by decide +kernel
+
+/-- Both staking recipes and AXT receipts use the baseline inventory. Partial, reordered
+and foreign-root registrations differ from the inventory installed by the instruction. -/
+theorem exact_inventory :
+    initializes origin xorRoutes = true ∧
+    initializes { origin with selection := 8 } xorRoutes = true ∧
+    initializes { origin with selection := 8 } allRoutes = false ∧
+    initializes { origin with selection := 7 } xorRoutes = true ∧
+    initializes { origin with selection := 6 } xorRoutes = true ∧
+    initializes { origin with selection := 6 } allRoutes = false ∧
+    initializes origin allRoutes = false ∧
+    initializes origin [] = false ∧
+    initializes origin [(1, ⟨101⟩)] = false ∧
+    initializes origin xorRoutes.reverse = false ∧
+    initializes { origin with selection := 2 } xorRoutes = false ∧
+    initializes { origin with network := 200 } xorRoutes = false := by decide +kernel
+
+/-- Even the selected inventory cannot overwrite a registered route or account. -/
+theorem occupied_registration_refused :
+    let w := genesisWorld origin
+    initializeProg.succeeds { w with ledger.account := fun a => decide (a = ⟨106⟩) } = false ∧
+    initializeProg.succeeds { w with fam.base.routes := [(6, ⟨⟨106⟩, 0, []⟩)] } = false := by
+  decide +kernel
+
+/-- An occupied KUSD escrow conflicts with both SCCP foundations but leaves the four
+original registrations alone. -/
+theorem signed_inventory :
+    let occupied := fun selection => { genesisWorld { origin with selection } with
+      ledger := { emptyLedger with account := fun a => a == ⟨107⟩ } }
+    initializeProg.succeeds (occupied 0) = true ∧
+    initializeProg.succeeds (occupied 2) = false ∧
+    initializeProg.succeeds (occupied 5) = false := by decide +kernel
+
+/-- Revision 0 is quarantined. Local time has passed the earliest closure at 2000,
+but the rate is still open and proof 6 is exactly at the finalized source cut. -/
 def quarantined : State Unit :=
   { base with
+    now := 2001
+    cutoff := fun _ => some 50
     params := some ⟨true, 1, 100, 0⟩
     routes := [(1, ⟨⟨100⟩, 0, [(0, ⟨.bidirectional, 20, 1000, 0, false, false, true, false, 9⟩)]⟩)]
     recon := fun k => if k = (1, 0) then some ⟨2000, 0, none, 0⟩ else none
@@ -61,6 +165,10 @@ theorem forgedMint_succeeds :
     (ProveForgedMint.exec (some ⟨78, 3, 5, true⟩) 1 0 6).succeeds
       ⟨emptyLedger, noAuthz, quarantined⟩ = true := by decide +kernel
 witness "iroha.instruction.v1::sccp::ProveSccpForgedMintV1" := forgedMint_succeeds
+
+example : (ProveForgedMint.exec (some ⟨78, 3, 5, true⟩) 1 0 6).succeeds
+    ⟨emptyLedger, noAuthz, { quarantined with cutoff := fun _ => some 49 }⟩ = false := by
+  decide +kernel
 
 /-! ## Forgery evidence -/
 
@@ -93,6 +201,7 @@ def lightState : Light.State where
   clients := fun n => if n = 1 then some ⟨10, 1, 5, 8, none, 0⟩ else none
   sets := fun _ => none
   checkpoints := fun _ => none
+  pinned := fun _ => false
   strides := fun _ => none
   work := 0
   workLimit := 100
@@ -108,6 +217,11 @@ theorem advance_succeeds :
   decide +kernel
 witness "iroha.instruction.v1::sccp::AdvanceSccpLightClientV1" := advance_succeeds
 
+example : (Light.Advance.exec verifier alice 1 7 none).succeeds
+    ⟨emptyLedger, noAuthz, { lightState with
+      pinned := fun k => k == (1, 11)
+      checkpoints := fun _ => some 112 }⟩ = false := by decide +kernel
+
 /-- Anybody freezes client 1 with a verified conflicting pair. -/
 theorem equivocation_succeeds :
     (Light.ReportEquivocation.exec verifier alice 1 7 8).succeeds ⟨emptyLedger, noAuthz, lightState⟩ = true := by
@@ -118,31 +232,68 @@ witness "iroha.instruction.v1::sccp::ReportSccpLightClientEquivocationV1" := equ
 
 def drawn : List AccountId := (List.range 10).map (fun i => ⟨21 + i⟩)
 
+def panelLedger : Ledger := { emptyLedger with account := drawn.contains }
+
 /-- Ten drawn members, all seats held (acceptance open until 500), five seats per role. -/
 def panelState : Panel.State where
   height := 100
   now := 400
   chain := 9
   params := some ⟨5, 100, 10⟩
-  panel := some ⟨1, 500, drawn, [], 7, 8⟩
+  panel := some ⟨1, 300, 500, drawn, [], 7, 8⟩
   rounds := fun _ => none
   armed := some (.accept 1)
   live := fun _ => true
   head := fun _ => 4
   suspendedUntil := fun _ => none
   pauseUntil := fun _ => none
-  eligible := fun _ => true
+  minimumBond := 100
+  citizen := fun a => some ⟨a, 100⟩
+  slash := fun _ => .absent
+  suspension := fun _ => .absent
   observed := true
 
 theorem acceptSeat_succeeds :
-    (Panel.Accept.exec ⟨21⟩ 1).succeeds ⟨emptyLedger, noAuthz, panelState⟩ = true := by decide +kernel
+    (Panel.Accept.exec ⟨21⟩ 1).succeeds ⟨panelLedger, noAuthz, panelState⟩ = true := by decide +kernel
 witness "iroha.instruction.v1::sccp::AcceptSccpPausePanelSeatV1" := acceptSeat_succeeds
 
-/-- A primary member endorses the pause of network 1 at governance head 4. -/
+def armedPanel : Panel.State := { panelState with armed := some (.endorse 1 7 4 5 9) }
+
+/-- A primary member with exactly the required bond endorses at governance head 4. -/
 theorem endorse_succeeds :
     (Panel.Endorse.exec ⟨21⟩ ⟨1, 7, 4, 5, 9⟩).succeeds
-      ⟨emptyLedger, noAuthz, { panelState with armed := some (.endorse 1 7 4 5 9) }⟩ = true := by
+      ⟨panelLedger, noAuthz, armedPanel⟩ = true := by
   decide +kernel
 witness "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1" := endorse_succeeds
+
+private def endorses (s : Panel.State) (l : Ledger := panelLedger) : Bool :=
+  (Panel.Endorse.exec ⟨21⟩ ⟨1, 7, 4, 5, 9⟩).succeeds ⟨l, noAuthz, s⟩
+
+theorem endorsement_checks_current_observation :
+    endorses armedPanel emptyLedger = false ∧
+    endorses { armedPanel with citizen := fun _ => none } = false ∧
+    endorses { armedPanel with citizen := fun _ => some ⟨⟨22⟩, 100⟩ } = false ∧
+    endorses { armedPanel with citizen := fun a => some ⟨a, 99⟩ } = false ∧
+    endorses { armedPanel with now := 299 } = false ∧
+    endorses { armedPanel with observed := false } = false := by decide +kernel
+
+theorem endorsement_checks_exclusive_deadlines :
+    endorses { armedPanel with slash := fun _ => .malformed } = false ∧
+    endorses { armedPanel with suspension := fun _ => .imposed 0 } = false ∧
+    endorses { armedPanel with slash := fun _ => .imposed 401 } = false ∧
+    endorses { armedPanel with suspension := fun _ => .imposed 401 } = false ∧
+    endorses { armedPanel with slash := fun _ => .imposed 400,
+                               suspension := fun _ => .imposed 400 } = true := by decide +kernel
+
+/-- Once acceptance closes, the second accepted reserve takes the vacancy when the first
+reserve is suspended. The suspended reserve cannot displace a second member. -/
+theorem replacement_skips_suspended_reserve :
+    let q : Panel.Standing := ⟨1, 300, 500, drawn ++ [⟨31⟩, ⟨32⟩], [⟨31⟩, ⟨32⟩], 7, 8⟩
+    let s := { armedPanel with
+      now := 500
+      panel := some q
+      suspension := fun a => if a = ⟨31⟩ then .imposed 501 else .absent }
+    let l := { panelLedger with account := q.drawn.contains }
+    Panel.owners ⟨l, noAuthz, s⟩ q 5 = [11, 1, 2, 3, 4, 5, 6, 7, 8, 9] := by decide +kernel
 
 end Iroha.Isi.Witness.SccpEvidence

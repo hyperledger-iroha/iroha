@@ -12,6 +12,7 @@ pub(super) fn enroll(device: &HostDevice, f: &Fixture) -> [Vec<u8>; 4] {
             .begin(
                 &[11; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .unwrap(),
@@ -21,7 +22,9 @@ pub(super) fn enroll(device: &HostDevice, f: &Fixture) -> [Vec<u8>; 4] {
         .accept_permit(&permit(f, &dispatch).encode_canonical().unwrap())
         .unwrap();
     assert!(matches!(
-        owner.authorize(&sign(f, &challenge)).unwrap(),
+        owner
+            .authorize(&f.account_public_key(), &sign(f, &challenge))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     let RequestPreparationV1::AccountChallenge(challenge) =
@@ -29,7 +32,12 @@ pub(super) fn enroll(device: &HostDevice, f: &Fixture) -> [Vec<u8>; 4] {
     else {
         panic!("fresh E5 challenge")
     };
-    let request = RequestV1::decode(&owner.retain_request(&sign(f, &challenge)).unwrap()).unwrap();
+    let request = RequestV1::decode(
+        &owner
+            .retain_request(&f.account_public_key(), &sign(f, &challenge))
+            .unwrap(),
+    )
+    .unwrap();
     owner
         .accept_credential(&controlled_result(f, &request).encode().unwrap())
         .unwrap();
@@ -146,6 +154,7 @@ fn fresh_permitted_enrollment_binds_lease_and_reopens_exact_originals() {
         .begin(
             &[11; 32],
             &norito::encode_canonical(&f.account).unwrap(),
+            &f.account_public_key(),
             &norito::encode_canonical(&f.asset).unwrap(),
         )
         .unwrap();

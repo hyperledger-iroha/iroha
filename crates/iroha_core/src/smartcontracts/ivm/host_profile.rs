@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Check new work or a read-only invocation at its authoritative height.
-/// Baseline ABI V1 retains its original admission rules.
+/// The ordinary ABI V1 interface is available before any named policy is activated.
 pub(crate) fn ensure_at_height(
     world: &impl WorldReadOnly,
     profile: ivm::IvmProfileId,
@@ -54,7 +54,7 @@ pub(crate) fn ensure_in_transaction(
 /// A broad capture currently retains every selected host profile. Consequently a closed named
 /// profile also refuses an otherwise unrelated new obligation retaining it. This conservative
 /// rule prevents a new registration from manufacturing a completion exemption after closure;
-/// captures that do not retain this named profile and the baseline profile stay unchanged.
+/// captures that do not retain this named profile and the ordinary profile stay unchanged.
 /// The caller retains the original typed restriction rejection without formatting it away.
 pub(crate) fn ensure_new_capture(
     world: &impl WorldReadOnly,
@@ -62,7 +62,7 @@ pub(crate) fn ensure_new_capture(
     height: u64,
 ) -> Result<(), InstructionExecutionError> {
     for id in &capture.host_profiles {
-        // The implicit baseline keeps its original rule: only explicitly selected profiles
+        // Only explicitly selected profiles
         // are admitted as new work here.
         let named = ivm::IvmProfileId::IMPLEMENTED
             .into_iter()
@@ -101,8 +101,7 @@ fn captured_step(transaction: &StateTransaction<'_, '_>, profile: DefinitionId) 
         })
 }
 
-/// The profile is the exact compiled identity of the prepared object or VM, engine included: a
-/// named policy alone would let C10's own ABI V1 surface pass as the implicit baseline.
+/// Check the prepared object's exact host policy against the effective restrictions.
 fn ensure(
     world: &impl WorldReadOnly,
     profile: ivm::IvmProfileId,
@@ -210,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn named_restrictions_use_the_effective_height_and_leave_baseline_unchanged() {
+    fn named_restrictions_use_the_effective_height_and_leave_ordinary_unchanged() {
         let state = state();
         let header = BlockHeader::new(std::num::NonZeroU64::new(5).unwrap(), None, None, 1_000, 0);
         let mut block = state.block(header);
@@ -225,8 +224,7 @@ mod tests {
             assert!(ensure_at_height(transaction.world(), NAMED, 5).is_err());
             assert!(ensure_in_transaction(&transaction, NAMED).is_err());
             assert!(
-                ensure_at_height(transaction.world(), ivm::IvmProfileId::BASELINE_ABI_V1, 5)
-                    .is_ok()
+                ensure_at_height(transaction.world(), ivm::IvmProfileId::C10_ABI_V1, 5).is_ok()
             );
         }
         restrict(&mut transaction, RestrictionV1::Deprecated(5));
@@ -235,19 +233,18 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_sharing_the_interface_policy_is_not_the_implicit_baseline() {
-        // C10's own ABI V1 surface shares `SyscallPolicy::AbiV1` with the frozen baseline but is
-        // a profile of its own: a root that selects no definition for it refuses it.
+    fn ordinary_abi_is_available_independently_of_the_governed_service() {
         let world = crate::state::World::new();
-        let c10 = ivm::IvmProfileId::C10_ABI_V1;
-        assert_eq!(c10.policy(), ivm::IvmProfileId::BASELINE_ABI_V1.policy());
-        assert!(ensure_at_height(&world.view(), c10, 5).is_err());
-        assert!(ensure_at_height(&world.view(), ivm::IvmProfileId::BASELINE_ABI_V1, 5).is_ok());
+        let ordinary = ivm::IvmProfileId::C10_ABI_V1;
+        assert!(!crate::runtime::catalog::ivm_c10::selected(
+            world.view().runtime_selection()
+        ));
+        assert!(ensure_at_height(&world.view(), ordinary, 5).is_ok());
         let state = state();
         let header = BlockHeader::new(std::num::NonZeroU64::new(5).unwrap(), None, None, 1_000, 0);
         let mut block = state.block(header);
         let transaction = block.transaction();
-        assert!(ensure_in_transaction(&transaction, c10).is_err());
+        assert!(ensure_in_transaction(&transaction, ordinary).is_ok());
         assert!(ensure_in_transaction(&transaction, NAMED).is_ok());
     }
 
@@ -285,13 +282,13 @@ mod tests {
         restrict(&mut transaction, RestrictionV1::Deprecated(5));
         assert!(ensure_new_capture(transaction.world(), &capture, 5).is_ok());
         let named = profile(transaction.world());
-        let baseline = *capture
+        let ordinary = *capture
             .host_profiles
             .iter()
             .find(|id| **id != named)
             .unwrap();
         transaction.world.runtime_selection.get_mut().restrictions = vec![RestrictionEntryV1 {
-            definition: baseline,
+            definition: ordinary,
             restriction: RestrictionV1::Disabled(5),
         }];
         assert!(ensure_new_capture(transaction.world(), &capture, 5).is_ok());

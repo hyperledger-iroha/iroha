@@ -61,7 +61,7 @@
 //! Public refresh APIs are mode-gated as `RefreshOnlyV1`, while
 //! governed `FullBootstrapV1` material is admitted and executed through explicit artifact-aware
 //! entry points so encrypted-zero refresh masks cannot be mixed into full-bootstrap jobs.
-use crate::{Algorithm, Hash, PrivateKey, PublicKey, SignatureOf};
+use crate::{Algorithm, Hash, LocalCodecRefusal, PrivateKey, PublicKey, SignatureOf};
 use blake2::{Blake2b, digest::consts::U32};
 use digest::Digest as _;
 use fastpq_isi::{GoldilocksDigestDomainV1, hash_bytes_384_v1};
@@ -421,7 +421,7 @@ pub const BFV_BOOTSTRAP_REFRESH_ROUND_SEED_DERIVATION_DOMAIN: &[u8] =
 pub const BFV_BOUNDED_NOISE_BOOTSTRAP_REFRESH_ROUND_SEED_DERIVATION_DOMAIN: &[u8] =
     b"iroha.crypto.fhe.bfv.bootstrap_refresh_round.bounded_noise.v1";
 const IDENTIFIER_KEYGEN_DOMAIN: &[u8] = b"iroha.crypto.fhe.bfv.identifier.keygen.v1";
-#[cfg(any(test, feature = "bfv-test-fixtures"))]
+#[cfg(any(test, feature = "bfv-test-fixtures", feature = "rand"))]
 const IDENTIFIER_SLOT_ENCRYPT_DOMAIN: &[u8] = b"iroha.crypto.fhe.bfv.identifier.slot.v1";
 const BFV_PARAMETER_DIGEST_DOMAIN: &[u8] = b"iroha.crypto.fhe.bfv.parameter_digest.v1";
 const BFV_PUBLIC_KEY_DIGEST_DOMAIN: &[u8] = b"iroha.crypto.fhe.bfv.public_key_digest.v1";
@@ -5520,7 +5520,7 @@ impl BfvEvaluationKeyBundle {
         self.validate(params)?;
         validate_evaluation_key_bundle_digest_refresh_material_v1(self)?;
         let bytes = norito::encode_canonical(self)
-            .map_err(|err| invalid!("evaluation key encoding failed: {err}"))?;
+            .map_err(|err| digest_encoding_error("evaluation key encoding failed", &err))?;
         Ok(Hash::new_from_chunks(&[
             BFV_EVALUATION_KEY_DIGEST_DOMAIN,
             bytes.as_slice(),
@@ -6069,6 +6069,13 @@ pub fn registered_bfv_centered_scale_round_source_chain_digest(
         bytes.as_slice(),
     ]))
 }
+/// Keep a digest encoding this node did not finish apart from a value without one.
+fn digest_encoding_error(context: &str, err: &norito::Error) -> BfvError {
+    LocalCodecRefusal::of_encode(err).map_or_else(
+        || invalid!("{context}: {err}"),
+        BfvError::EncodingUnfinished,
+    )
+}
 /// Return the stable digest for a registered BFV parameter set.
 ///
 /// # Errors
@@ -6076,7 +6083,7 @@ pub fn registered_bfv_centered_scale_round_source_chain_digest(
 pub fn registered_bfv_parameter_digest(params: &BfvParameters) -> Result<Hash, BfvError> {
     validate_registered_bfv_parameters(params)?;
     let bytes = norito::encode_canonical(params)
-        .map_err(|err| invalid!("parameter encoding failed: {err}"))?;
+        .map_err(|err| digest_encoding_error("parameter encoding failed", &err))?;
     Ok(Hash::new_from_chunks(&[
         BFV_PARAMETER_DIGEST_DOMAIN,
         bytes.as_slice(),
@@ -6098,7 +6105,7 @@ pub fn bfv_public_key_digest(
         public_key: public_key.clone(),
     };
     let bytes = norito::encode_canonical(&material)
-        .map_err(|err| invalid!("public key digest encoding failed: {err}"))?;
+        .map_err(|err| digest_encoding_error("public key digest encoding failed", &err))?;
     Ok(Hash::new_from_chunks(&[
         BFV_PUBLIC_KEY_DIGEST_DOMAIN,
         bytes.as_slice(),
@@ -7882,6 +7889,9 @@ pub enum BfvError {
     /// Eight-party decryption has no sound public verifier for the secret-share and decryption-share relations.
     #[error("BFV eight-party decryption share relation proof verifier is unavailable")]
     EightPartyShareRelationProofUnavailable,
+    /// This process did not finish encoding digest material. It says nothing about the material.
+    #[error("BFV digest encoding did not finish: {0}")]
+    EncodingUnfinished(LocalCodecRefusal),
     /// The parameter set is invalid.
     #[error("invalid BFV parameters: {0}")]
     InvalidParameters(String),
@@ -18800,11 +18810,63 @@ pub fn validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_r
         || bfv_full_bootstrap_release_audit_package_digest_v1(package),
     )
 }
+/// Verify the reviewer, external review markers, artifacts and pinned digest.
+/// This checks the package's integrity only. Production callers must also
+/// require [profile qualification](require_ram_lfe_bfv_production_qualification_v1).
+///
+/// # Errors
+/// Rejects missing, mismatched, self-generated or noncanonical audit evidence.
+pub fn validate_bfv_full_bootstrap_release_audit_integrity_v1(
+    params: &BfvParameters,
+    material: &BfvFullBootstrapCircuitMaterialV1,
+    artifacts: &BfvFullBootstrapCircuitArtifactBundleV1,
+    package: &BfvFullBootstrapReleaseAuditPackageV1,
+    expected_package_digest: Hash,
+    reviewer_id: &str,
+    reviewer_public_key: &PublicKey,
+) -> Result<(), BfvError> {
+    validate_release_audit_integrity_with_digest_source(
+        params,
+        material,
+        artifacts,
+        package,
+        expected_package_digest,
+        reviewer_id,
+        reviewer_public_key,
+        || bfv_full_bootstrap_release_audit_package_digest_v1(package),
+    )
+}
 #[expect(
     clippy::too_many_arguments,
     reason = "validation must bind artifacts, reviewer identity, and the caller-pinned digest source in one path"
 )]
 fn validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_reviewer_with_digest_source_v1(
+    params: &BfvParameters,
+    material: &BfvFullBootstrapCircuitMaterialV1,
+    artifacts: &BfvFullBootstrapCircuitArtifactBundleV1,
+    package: &BfvFullBootstrapReleaseAuditPackageV1,
+    expected_package_digest: Hash,
+    reviewer_id: &str,
+    reviewer_public_key: &PublicKey,
+    package_digest_source: impl FnOnce() -> Result<Hash, BfvError>,
+) -> Result<(), BfvError> {
+    validate_release_audit_integrity_with_digest_source(
+        params,
+        material,
+        artifacts,
+        package,
+        expected_package_digest,
+        reviewer_id,
+        reviewer_public_key,
+        package_digest_source,
+    )?;
+    require_ram_lfe_bfv_production_qualification_v1()
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validation must bind artifacts, reviewer identity, and the caller-pinned digest source in one path"
+)]
+fn validate_release_audit_integrity_with_digest_source(
     params: &BfvParameters,
     material: &BfvFullBootstrapCircuitMaterialV1,
     artifacts: &BfvFullBootstrapCircuitArtifactBundleV1,
@@ -18846,7 +18908,7 @@ fn validate_bfv_full_bootstrap_release_audit_package_for_artifacts_trusted_revie
         actual_package_digest != expected_package_digest,
         "BFV full-bootstrap release audit package digest mismatch"
     );
-    require_ram_lfe_bfv_production_qualification_v1()
+    Ok(())
 }
 fn validate_bfv_full_bootstrap_release_audit_caller_pinned_package_digest_preflight_v1(
     expected_package_digest: &Hash,
@@ -33525,7 +33587,7 @@ pub(crate) fn derive_identifier_key_material_from_seed(
 /// # Errors
 /// Returns [`BfvError`] when the input does not fit the configured envelope or the deterministic
 /// encryption seed is invalid.
-#[cfg(any(test, feature = "bfv-test-fixtures"))]
+#[cfg(any(test, feature = "bfv-test-fixtures", feature = "rand"))]
 pub(crate) fn encrypt_identifier_from_seed(
     public_parameters: &BfvIdentifierPublicParameters,
     input: &[u8],
@@ -33984,7 +34046,13 @@ fn validate_galois_automorphism_power(
         }
     })
 }
-pub(crate) fn validate_ciphertext(
+/// Check the parameter set, degree and coefficient ranges of both ciphertext polynomials.
+/// An evaluated ciphertext may be zero. Fresh inputs require an additional nonzero
+/// check, and structural validation alone establishes no encryption relation.
+///
+/// # Errors
+/// Rejects invalid parameters, wrong polynomial lengths and out-of-range coefficients.
+pub fn validate_ciphertext(
     params: &BfvParameters,
     ciphertext: &BfvCiphertext,
 ) -> Result<(), BfvError> {
@@ -33992,7 +34060,7 @@ pub(crate) fn validate_ciphertext(
     validate_poly(params, &ciphertext.c0, "ciphertext c0")?;
     validate_poly(params, &ciphertext.c1, "ciphertext c1")
 }
-fn validate_ciphertext_not_all_zero(
+pub(crate) fn validate_ciphertext_not_all_zero(
     label: &str,
     ciphertext: &BfvCiphertext,
 ) -> Result<(), BfvError> {
@@ -37429,7 +37497,7 @@ fn derive_rng(domain: &[u8], seed: &[u8]) -> ChaCha20Rng {
     // TODO: adopt a clearing RNG owner; rand_chacha exposes no zeroize support.
     ChaCha20Rng::from_seed(*material)
 }
-#[cfg(any(test, feature = "bfv-test-fixtures"))]
+#[cfg(any(test, feature = "bfv-test-fixtures", feature = "rand"))]
 fn encode_identifier_slots(
     public_parameters: &BfvIdentifierPublicParameters,
     input: &[u8],
@@ -37515,7 +37583,7 @@ fn decrypt_identifier_slot(
     }
     Ok(plaintext[0])
 }
-#[cfg(any(test, feature = "bfv-test-fixtures"))]
+#[cfg(any(test, feature = "bfv-test-fixtures", feature = "rand"))]
 fn derive_identifier_slot_seed(seed: &[u8], index: usize) -> Result<[u8; Hash::LENGTH], BfvError> {
     let index = u64::try_from(index).map_err(|_| {
         BfvError::InvalidIdentifierEncoding(
@@ -39191,6 +39259,7 @@ mod first_release_hard_cut_tests {
 }
 mod eight_party_decryption;
 mod secret_key;
+mod taira;
 pub use eight_party_decryption::{
     BFV_EIGHT_PARTY_DECRYPTION_PARTICIPANTS_V1, BfvEightPartyDecryptionContributionPayloadV1,
     BfvEightPartyDecryptionMemberV1, BfvEightPartyDecryptionStatementV1,
@@ -39199,6 +39268,11 @@ pub use eight_party_decryption::{
     decode_bfv_eight_party_decryption_statement_bytes_v1,
     validate_bfv_eight_party_decryption_authentication_v1,
     validate_bfv_eight_party_decryption_statement_v1, verify_bfv_eight_party_decryption_v1,
+};
+pub use taira::{
+    TAIRA_PUBLIC_TEST_REFRESH_SEED_V1, TairaBfvFullBootstrapAuditV1,
+    taira_public_test_ciphertext_v1, taira_public_test_keypair_v1,
+    taira_public_test_refresh_key_v1,
 };
 
 #[cfg(test)]

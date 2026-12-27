@@ -13,7 +13,7 @@
 use super::*;
 use iroha_config::parameters::{
     actual::{self, DataDir, NodeSecretFile},
-    defaults::data_dir as layout,
+    defaults::{data_dir as layout, network as network_defaults},
 };
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::block::BlockHeader;
@@ -38,14 +38,12 @@ pub(super) const RANS_TABLE_RELATIVE_PATH: &str = "codec/rans/tables/rans_seed0.
 pub(super) const NEXUS_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 /// Queue capacity for developer workloads.
 const QUEUE_CAPACITY: i64 = 20_000;
-/// Smaller queue for throughput presets, which measure finality rather than backlog.
+/// Queue count for the 10k log throughput presets.
 const PERF_QUEUE_CAPACITY: i64 = 4_096;
 /// Queue time to live.
 const QUEUE_TTL_MS: i64 = 600_000;
 /// Loopback sources that bypass Torii pre-authorization and API rate limits.
 const LOOPBACK_CIDRS: [&str; 2] = ["127.0.0.0/8", "::1/128"];
-/// Transaction gossip cadence for one-second (or faster) blocks.
-const FAST_TX_GOSSIP_MS: i64 = 100;
 /// Logger filter for throughput presets, which would otherwise log every transaction.
 const PERF_LOGGER_FILTER: &str = "info,iroha_torii::routing=warn";
 /// Ed25519 signature batch size for throughput presets.
@@ -80,10 +78,19 @@ pub(super) fn sorafs_storage_dir(root: &Path, index: usize) -> PathBuf {
 }
 
 /// Safety-record directory of a node, relative to its data directory: the default sibling of
-/// the Kura store the layout derives. `start.sh` asserts fresh keys exactly while it is absent.
+/// the Kura store the layout derives.
 pub(super) fn records_dir_in_data_dir() -> PathBuf {
     let kura = derived_state_path(&DataDir::new(PathBuf::new()), &["kura", "store_dir"]);
     actual::Sumeragi::default_records_dir(&kura)
+        .expect("the derived Kura store has a final path component")
+}
+
+/// Key installation log of a node, relative to its data directory: the default sibling of the
+/// Kura store the layout derives. With the records it is the history `start.sh` checks before it
+/// consumes a first-boot token.
+pub(super) fn installation_log_in_data_dir() -> PathBuf {
+    let kura = derived_state_path(&DataDir::new(PathBuf::new()), &["kura", "store_dir"]);
+    actual::Sumeragi::default_installation_log(&kura)
         .expect("the derived Kura store has a final path component")
 }
 
@@ -115,9 +122,10 @@ pub(super) fn storage_workers_per_peer(host_cpus: usize) -> i64 {
 }
 
 impl Layout<'_> {
-    /// Create every validator's node data directory in the staging directory and write its
-    /// validator, `SoraNet` transport and streaming keys as the fixed owner-only files of
-    /// `secrets/`, each one canonical private multihash and a newline.
+    /// Create every validator's node data directory in the staging directory, arm its
+    /// first-boot token in `state/` and write its validator, `SoraNet` transport and streaming
+    /// keys as the fixed owner-only files of `secrets/`, each one canonical private multihash
+    /// and a newline.
     pub(super) fn prepare_nodes(&self, out_dir: &Path) -> Result<()> {
         for (index, peer) in self.peers.iter().enumerate() {
             let data_dir = peer_data_dir(out_dir, index);
@@ -126,6 +134,8 @@ impl Layout<'_> {
                     format!("failed to create peer directory {}", directory.display())
                 })?;
             }
+            // The only authority for the validator's one `--sumeragi-assert-fresh-key` start.
+            crate::first_boot::arm(&data_dir.state_dir())?;
             for (file, private_key) in [
                 (NodeSecretFile::Validator, &peer.private_key),
                 (NodeSecretFile::Transport, &peer.transport_private_key),
@@ -317,25 +327,36 @@ impl Layout<'_> {
                 )])),
             )])),
         );
-        let queue_capacity = if opts.perf_profile.is_some() {
-            PERF_QUEUE_CAPACITY
-        } else {
-            QUEUE_CAPACITY
+        let queue_capacity = match opts.perf_profile {
+            Some(profile) if profile.is_transfer() => {
+                i64::from(iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_CAPACITY)
+            }
+            Some(_) => PERF_QUEUE_CAPACITY,
+            None => QUEUE_CAPACITY,
         };
-        config.insert(
-            "queue".into(),
-            Value::Table(Table::from_iter([
-                ("capacity".to_owned(), Value::Integer(queue_capacity)),
-                (
-                    "capacity_per_user".to_owned(),
-                    Value::Integer(queue_capacity),
-                ),
-                (
-                    "transaction_time_to_live_ms".to_owned(),
-                    Value::Integer(QUEUE_TTL_MS),
-                ),
-            ])),
-        );
+        let mut queue = Table::from_iter([
+            ("capacity".to_owned(), Value::Integer(queue_capacity)),
+            (
+                "capacity_per_user".to_owned(),
+                Value::Integer(queue_capacity),
+            ),
+            (
+                "transaction_time_to_live_ms".to_owned(),
+                Value::Integer(QUEUE_TTL_MS),
+            ),
+        ]);
+        if opts
+            .perf_profile
+            .is_some_and(LocalnetPerfProfile::is_transfer)
+        {
+            queue.insert(
+                "max_retained_bytes".to_owned(),
+                Value::Integer(i64::from(
+                    iroha_config::parameters::defaults::queue::TRANSFER_BENCHMARK_RETAINED_BYTES,
+                )),
+            );
+        }
+        config.insert("queue".into(), Value::Table(queue));
         if let Some(workers) = self.storage_workers {
             config.insert(
                 "concurrency".into(),
@@ -400,15 +421,35 @@ impl Layout<'_> {
                 Value::String(request.public_host.addr_literal(peer.p2p_port)),
             ),
         ]);
-        if request.block_cadence_ms <= DEFAULT_BLOCK_CADENCE_MS {
-            for key in [
-                "transaction_gossip_period_ms",
-                "transaction_gossip_public_target_reshuffle_ms",
-                "transaction_gossip_restricted_target_reshuffle_ms",
+        if request.block_cadence_ms <= DEFAULT_BLOCK_CADENCE_MS
+            || request.opts.perf_profile.is_some()
+        {
+            let horizon = network_defaults::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS;
+            let (period, resend_ticks) =
+                request.opts.perf_profile.map_or((horizon, 1), |profile| {
+                    if profile.is_transfer() {
+                        network_defaults::benchmark_paid_transfer_gossip(
+                            request.block_cadence_ms,
+                            profile.inputs(),
+                        )
+                    } else {
+                        network_defaults::benchmark_transaction_gossip(
+                            request.block_cadence_ms,
+                            profile.inputs(),
+                        )
+                    }
+                });
+            for (key, value) in [
+                ("transaction_gossip_period_ms", period),
+                ("transaction_gossip_resend_ticks", u64::from(resend_ticks)),
+                ("transaction_gossip_public_target_reshuffle_ms", horizon),
+                ("transaction_gossip_restricted_target_reshuffle_ms", horizon),
             ] {
-                network.insert(key.into(), Value::Integer(FAST_TX_GOSSIP_MS));
+                network.insert(
+                    key.into(),
+                    Value::Integer(i64::try_from(value).expect("bounded localnet gossip setting")),
+                );
             }
-            network.insert("transaction_gossip_resend_ticks".into(), Value::Integer(1));
         }
         if self.all_loopback() {
             let pow = Table::from_iter([

@@ -1,7 +1,6 @@
 //! Source-bound destinations for the actual pin records and their nested allocations.
 
 use super::{CanonicalParts, DaPinIntent, DaPinIntentBundle, Funded, Storage};
-use crate::account::prepared_decode::{AccountDecodeError, ControllerCustody};
 use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, ChargedBuffer, ChargedBufferError,
     ChargedShared, PendingBufferCharge, RetainedBufferError, SharedFromChargeError,
@@ -38,9 +37,6 @@ pub enum DaPinIntentCustodyError {
     /// The canonical failure inside the enclosing logical classification.
     #[error(transparent)]
     Codec(#[from] norito::Error),
-    /// Intrinsically invalid account-controller geometry.
-    #[error(transparent)]
-    Controller(#[from] crate::account::MultisigPolicyError),
     /// Intrinsically invalid signature bytes or changed prepared geometry.
     #[error(transparent)]
     Signature(PreparedCryptoDecodeError),
@@ -58,16 +54,6 @@ pub enum DaPinIntentCustodyError {
     Invariant(&'static str),
 }
 use DaPinIntentCustodyError as Error;
-impl From<AccountDecodeError> for Error {
-    fn from(e: AccountDecodeError) -> Self {
-        match e {
-            AccountDecodeError::Codec(e) => Self::Codec(e),
-            AccountDecodeError::Multisig(e) => Self::Controller(e),
-            AccountDecodeError::Allocation(e) => Self::Buffer(e),
-            AccountDecodeError::Invariant(e) => Self::Invariant(e),
-        }
-    }
-}
 impl From<PublicKeyDecodeAdmissionError> for Error {
     fn from(e: PublicKeyDecodeAdmissionError) -> Self {
         match e {
@@ -178,8 +164,6 @@ impl<T> Slot<T> {
 pub(super) struct IntentCustody {
     alias: Option<AllocationCharge>,
     scope_alias: Option<AllocationCharge>,
-    owner: ControllerCustody,
-    scope_owner: ControllerCustody,
     ingest_witnesses: WitnessCustody,
     scope_witnesses: WitnessCustody,
 }
@@ -187,8 +171,6 @@ impl IntentCustody {
     pub(super) fn belongs_to(&self, pool: &AllocationBudget) -> bool {
         self.alias.as_ref().is_none_or(|a| a.belongs_to(pool))
             && self.scope_alias.as_ref().is_none_or(|a| a.belongs_to(pool))
-            && self.owner.belongs_to(pool)
-            && self.scope_owner.belongs_to(pool)
             && self.ingest_witnesses.belongs_to(pool)
             && self.scope_witnesses.belongs_to(pool)
     }

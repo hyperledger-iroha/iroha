@@ -61,8 +61,8 @@ def test_pending_snapshot_filter_lowercases_relay_on_bash_3(
     tmp_path: Path,
     relay_args: tuple[str, ...],
 ) -> None:
-    (tmp_path / "relay-abcd-epoch-7-100.to").write_bytes(b"uptime")
-    (tmp_path / "relay-abcd-epoch-7-101.to").write_bytes(b"measurement")
+    (tmp_path / "relay-abcd-epoch-7-100.to").write_bytes(b'snapshot_reason"uptime"')
+    (tmp_path / "relay-abcd-epoch-7-101.to").write_bytes(b'snapshot_reason"measurement"')
 
     result = subprocess.run(
         [

@@ -1,11 +1,11 @@
-//! Cache identities bind the profile that prepared an object: no key, lookup or eviction of one
-//! profile reaches the object of another, whatever the code hash.
+//! Cache lookups may use another profile's authenticated header to diagnose a
+//! mismatch. Only the requested profile can supply a result.
 
 use super::*;
-use ivm::{IvmEngine, IvmProfileId};
+use ivm::IvmProfileId;
 use ivm_abi::error::VmTrap;
 
-const BASELINE: IvmProfileId = IvmProfileId::BASELINE_ABI_V1;
+const INTERFACE: IvmProfileId = IvmProfileId::C10_ABI_V1;
 const NAMED: IvmProfileId = IvmProfileId::C10_RUNTIME_LIFECYCLE;
 const GAS: u64 = 10_000;
 const HEAP: u64 = ivm::Memory::HEAP_MAX_SIZE;
@@ -23,35 +23,31 @@ fn is_mismatch(error: &ivm::VMError, requested: IvmProfileId, bound: IvmProfileI
 }
 
 #[test]
-fn keys_of_one_code_hash_differ_by_profile_and_engine_scope() {
+fn keys_of_one_code_hash_differ_by_host_profile() {
     let hash = Hash::new(b"one artifact");
-    let baseline = SummaryKey::for_profile(BASELINE, hash);
+    let interface = SummaryKey::for_profile(INTERFACE, hash);
     let named = SummaryKey::for_profile(NAMED, hash);
-    assert_ne!(baseline, named);
+    assert_ne!(interface, named);
     assert_eq!(
-        baseline,
+        interface,
         SummaryKey::new(hash),
-        "tests address baseline keys"
+        "tests address interface keys"
     );
-    assert_eq!(baseline, SummaryKey::for_profile(BASELINE, hash));
-    let c10 = SummaryKey::for_profile(IvmProfileId::C10_ABI_V1, hash);
+    assert_eq!(interface, SummaryKey::for_profile(INTERFACE, hash));
     let carrier = SummaryKey::for_profile(IvmProfileId::C10_GENERIC_CARRIER, hash);
-    let keys = [baseline, named, c10, carrier];
+    let keys = [interface, named, carrier];
     assert_eq!(SummaryKey::every_profile(hash).collect::<Vec<_>>(), keys);
-    assert_eq!(baseline.profile.engine(), IvmEngine::Baseline);
-    assert_eq!(named.profile.engine(), IvmEngine::C10);
-    assert_eq!(baseline.same_engine_foreign().count(), 0);
     assert_eq!(
-        named.same_engine_foreign().collect::<Vec<_>>(),
-        [c10, carrier]
+        named.other_profiles().collect::<Vec<_>>(),
+        [interface, carrier]
     );
     assert_eq!(
-        c10.same_engine_foreign().collect::<Vec<_>>(),
+        interface.other_profiles().collect::<Vec<_>>(),
         [named, carrier]
     );
     assert_eq!(
-        carrier.same_engine_foreign().collect::<Vec<_>>(),
-        [named, c10]
+        carrier.other_profiles().collect::<Vec<_>>(),
+        [interface, named]
     );
     let runtimes = keys.map(|key| RuntimeKey::for_profile(key.profile, hash, 1, 2));
     assert_eq!(runtimes[0], RuntimeKey::new(hash, 1, 2));
@@ -59,48 +55,8 @@ fn keys_of_one_code_hash_differ_by_profile_and_engine_scope() {
     assert_eq!(std::collections::BTreeSet::from(runtimes).len(), keys.len());
     assert_eq!(
         generic_program_profile(),
-        BASELINE,
+        INTERFACE,
         "contract-less programs exist only under the interface profile"
-    );
-}
-
-#[test]
-fn baseline_engine_keys_are_disjoint_from_every_c10_key() {
-    let hash = Hash::new(b"one artifact");
-    let baseline_engine = SummaryKey::for_profile(IvmProfileId::BASELINE_ABI_V1, hash);
-    assert_eq!(baseline_engine.profile.engine(), IvmEngine::Baseline);
-    assert_eq!(
-        baseline_engine,
-        SummaryKey::new(hash),
-        "ABI V1 keys name the baseline engine"
-    );
-    for profile in [
-        IvmProfileId::C10_ABI_V1,
-        IvmProfileId::C10_RUNTIME_LIFECYCLE,
-        IvmProfileId::C10_GENERIC_CARRIER,
-    ] {
-        let key = SummaryKey::for_profile(profile, hash);
-        assert_eq!(key.profile.engine(), IvmEngine::C10);
-        assert_ne!(
-            key, baseline_engine,
-            "no C10 profile key names a baseline entry"
-        );
-        assert!(
-            key.same_engine_foreign()
-                .all(|other| other.profile.engine() == IvmEngine::C10),
-            "same-engine mismatch reporting never consults another engine's entries"
-        );
-    }
-    assert_eq!(
-        baseline_engine.same_engine_foreign().count(),
-        0,
-        "no other implemented profile binds the baseline engine in this release"
-    );
-    let runtime = RuntimeKey::for_profile(IvmProfileId::C10_RUNTIME_LIFECYCLE, hash, 1, 2);
-    assert_ne!(runtime, RuntimeKey::new(hash, 1, 2));
-    assert_eq!(
-        runtime.summary_key(),
-        SummaryKey::for_profile(IvmProfileId::C10_RUNTIME_LIFECYCLE, hash)
     );
 }
 
@@ -111,13 +67,13 @@ fn a_prepared_contract_is_resident_and_served_only_under_its_own_profile() {
     let hash = ivm::contract_code_hash(&bytes);
     let cache = PreparedContractCache::with_capacity(4);
     let prepared = cache
-        .get_or_prepare_for_profile(hash, &bytes, BASELINE)
+        .get_or_prepare_for_profile(hash, &bytes, INTERFACE)
         .expect("prepare under the interface profile");
-    assert_eq!(prepared.profile_id(), BASELINE);
+    assert_eq!(prepared.profile_id(), INTERFACE);
     cache.with_store(|store| {
         assert_eq!(
             store.entries.keys().copied().collect::<Vec<_>>(),
-            [SummaryKey::for_profile(BASELINE, hash)]
+            [SummaryKey::for_profile(INTERFACE, hash)]
         );
     });
 
@@ -126,8 +82,7 @@ fn a_prepared_contract_is_resident_and_served_only_under_its_own_profile() {
     assert!(cache.get_for_profile(hash, NAMED).is_none());
     assert_eq!(cache.stats(), before);
 
-    // The named policy runs the other engine, whose header check refuses the baseline bytes;
-    // the warm refusal is the one a cold cache reports from the bytes themselves.
+    // Refusal under another policy must agree with cold admission.
     let warm = cache
         .get_or_prepare_for_profile(hash, &bytes, NAMED)
         .expect_err("the resident object belongs to another profile");
@@ -143,8 +98,8 @@ fn a_prepared_contract_is_resident_and_served_only_under_its_own_profile() {
 
     // The entry still serves exactly its own profile.
     let again = cache
-        .get_for_profile(hash, BASELINE)
-        .expect("the baseline entry is resident");
+        .get_for_profile(hash, INTERFACE)
+        .expect("the interface entry is resident");
     assert_eq!(again.code_hash(), hash);
     assert_eq!(again.profile_id(), prepared.profile_id());
 }
@@ -156,9 +111,9 @@ fn an_entry_filed_under_a_foreign_profile_key_is_never_served() {
     let hash = ivm::contract_code_hash(&bytes);
     let cache = PreparedContractCache::with_capacity(4);
     let prepared = cache
-        .get_or_prepare_for_profile(hash, &bytes, BASELINE)
+        .get_or_prepare_for_profile(hash, &bytes, INTERFACE)
         .expect("prepare under the interface profile");
-    // Simulate a defect that files the baseline object under the named profile's key.
+    // Simulate a defect that files the interface object under the named profile's key.
     let forged = SummaryKey::for_profile(NAMED, hash);
     cache.with_store(|store| {
         store.entries.insert(forged, prepared.clone());
@@ -170,8 +125,8 @@ fn an_entry_filed_under_a_foreign_profile_key_is_never_served() {
     let refusal = cache
         .get_or_prepare_for_profile(hash, &bytes, NAMED)
         .expect_err("a forged residency is not a preparation");
-    assert!(is_mismatch(&refusal, NAMED, BASELINE), "{refusal:?}");
-    assert!(cache.get_for_profile(hash, BASELINE).is_some());
+    assert!(is_mismatch(&refusal, NAMED, INTERFACE), "{refusal:?}");
+    assert!(cache.get_for_profile(hash, INTERFACE).is_some());
 }
 
 #[test]
@@ -181,41 +136,36 @@ fn summaries_analyses_and_runtimes_are_keyed_by_the_summary_profile() {
     let hash = ivm::contract_code_hash(&bytes);
     let mut cache = IvmCache::with_capacity(4);
     let summary = cache
-        .summarize_program_with_hash_for_profile(hash, &bytes, BASELINE)
+        .summarize_program_with_hash_for_profile(hash, &bytes, INTERFACE)
         .expect("summarize under the interface profile");
-    assert_eq!(summary.profile().id(), BASELINE);
-    assert_eq!(
-        summary.profile().id(),
-        summary.prepared_contract().profile_id()
-    );
-    let baseline = SummaryKey::for_profile(BASELINE, hash);
+    assert_eq!(summary.prepared_contract().profile_id(), INTERFACE);
+    assert_eq!(summary.abi_hash, Hash::prehashed(INTERFACE.abi_hash()));
+    let interface = SummaryKey::for_profile(INTERFACE, hash);
     let named = SummaryKey::for_profile(NAMED, hash);
     cache.with_local(|local| {
-        assert!(local.summaries.contains_key(&baseline));
+        assert!(local.summaries.contains_key(&interface));
         assert!(!local.summaries.contains_key(&named));
     });
 
-    // The exact profile hits; the named policy, which runs the other engine, finds nothing,
-    // and a summary filed under a foreign key is refused by its own profile.
+    // Mismatches fail identically for an authentic entry under another policy
+    // and a summary accidentally filed under the requested key.
     assert!(
         cache
-            .cached_program_summary_for_profile(hash, BASELINE)
+            .cached_program_summary_for_profile(hash, INTERFACE)
             .expect("own profile")
             .is_some()
     );
-    assert!(
-        cache
-            .cached_program_summary_for_profile(hash, NAMED)
-            .expect("another engine's summary is not consulted")
-            .is_none()
-    );
+    let refusal = cache
+        .cached_program_summary_for_profile(hash, NAMED)
+        .expect_err("the resident summary declares another ABI hash");
+    assert!(is_mismatch(&refusal, NAMED, INTERFACE), "{refusal:?}");
     cache.with_local(|local| {
         local.summaries.insert(named, summary.clone());
     });
     let refusal = cache
         .cached_program_summary_for_profile(hash, NAMED)
         .expect_err("a forged summary is not served");
-    assert!(is_mismatch(&refusal, NAMED, BASELINE), "{refusal:?}");
+    assert!(is_mismatch(&refusal, NAMED, INTERFACE), "{refusal:?}");
     cache.with_local(|local| {
         local.summaries.remove(&named);
     });
@@ -226,7 +176,7 @@ fn summaries_analyses_and_runtimes_are_keyed_by_the_summary_profile() {
     cache.with_local(|local| {
         assert_eq!(
             local.analyses.keys().copied().collect::<Vec<_>>(),
-            [baseline]
+            [interface]
         );
     });
 
@@ -240,7 +190,12 @@ fn summaries_analyses_and_runtimes_are_keyed_by_the_summary_profile() {
         let keys: Vec<_> = local.runtime_templates.keys().copied().collect();
         assert_eq!(
             keys,
-            [RuntimeKey::for_profile(baseline.profile, hash, stack, HEAP)]
+            [RuntimeKey::for_profile(
+                interface.profile,
+                hash,
+                stack,
+                HEAP
+            )]
         );
         assert!(
             !local
@@ -259,7 +214,7 @@ fn summaries_analyses_and_runtimes_are_keyed_by_the_summary_profile() {
             store
                 .nested_runtimes
                 .keys()
-                .all(|key| key.profile == baseline.profile && key.summary_key() == baseline)
+                .all(|key| key.profile == interface.profile && key.summary_key() == interface)
         );
     });
 }
@@ -273,11 +228,11 @@ fn generic_programs_are_summarized_and_run_under_the_interface_profile() {
         .summarize_generic_program(&program)
         .expect("valid generic program");
     let interface = super::super::profile::ResolvedIvmProfile::interface_default();
-    assert_eq!(summary.profile(), interface);
+    assert_eq!(summary.profile, interface.id());
     assert_eq!(summary.abi_hash, Hash::prehashed(interface.abi()));
     assert_eq!(
         summary.meta_hash,
-        Hash::new(summary.metadata.encode_for_profile(interface.id(), 0)),
+        Hash::new(summary.metadata.encode_for_profile(interface.id())),
         "the metadata hash is that of the interface profile's header"
     );
     let key = SummaryKey::for_profile(interface.id(), summary.code_hash);
@@ -296,7 +251,6 @@ fn generic_programs_are_summarized_and_run_under_the_interface_profile() {
         .checkout_generic_runtime(&summary, GAS, HEAP)
         .expect("check out a generic runtime");
     assert_eq!(lease.profile_id(), interface.id());
-    assert_eq!(lease.engine(), IvmEngine::Baseline);
     drop(lease);
     // A named profile requires a self-describing contract: a generic program is refused.
     assert!(

@@ -252,6 +252,40 @@ def test_current_rust_contract_artifact_has_complete_unique_owner() -> None:
         assert "--rustc" not in command
 
 
+def test_connect_session_and_relay_fixtures_share_one_external_staging_owner() -> None:
+    outputs = {
+        "fixtures/connect/session_vectors.json",
+        "fixtures/connect/relay_frames_v1.json",
+    }
+    manifest = tomllib.loads(
+        (ROOT / "generated-files.toml").read_text(encoding="utf-8")
+    )
+    owners = [
+        entry for entry in manifest["generated"] if outputs.intersection(entry["outputs"])
+    ]
+    assert len(owners) == 1
+    owner = owners[0]
+    assert owner["name"] == "connect-session-and-relay-v1-fixtures"
+    assert owner["kind"] == "file"
+    assert sorted(owner["outputs"]) == sorted(outputs)
+    assert "xtask/src/nexus/connect_vectors.rs" in owner["generator_sources"]
+    assert {
+        "crates/iroha_torii_shared/src/connect.rs",
+        "crates/iroha_torii_shared/src/connect_sdk.rs",
+        "crates/soranet_pq/src/**/*.rs",
+    }.issubset(owner["inputs"])
+
+    command = (
+        "cargo run --locked --offline -p xtask --features dev-tools --bin xtask -- "
+        "nexus-connect-fixture --session-vectors "
+    )
+    assert owner["generator"] == (
+        command + '--write --output-root "${IROHA_CONNECT_VECTOR_STAGE:?'
+        'set an existing absolute external staging root}"'
+    )
+    assert owner["check"] == command + '--check --output-root "$PWD"'
+
+
 def test_nexus_connect_transfer_fixture_has_closed_unique_staging_owner() -> None:
     output = "fixtures/sdk/nexus_connect_transfer_v1.json"
     manifest = tomllib.loads(

@@ -23,8 +23,8 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 use toml::Table;
-#[path = "unregister_peer/retained_asset.rs"]
-mod retained_asset;
+#[path = "../support/retained_state.rs"]
+mod retained_state;
 
 // The default genesis already registers domain.universal and its xor definition.
 fn observer_asset_setup(
@@ -380,15 +380,17 @@ async fn network_stable_after_peer_registry_and_trust_removal() -> Result<()> {
     let chain = network.chain_id();
     let unregistered_asset = run_blocking_with_timeout(
         move || {
-            retained_asset::replay_asset(
+            use iroha_core::state::WorldReadOnly as _;
+            let state = retained_state::replay(
                 &config_path,
                 &store,
                 &genesis,
                 &chain,
                 &voters,
-                &asset,
                 isolated_height,
-            )
+            )?;
+            let view = state.try_view_once()?;
+            Ok(view.world().asset(&asset)?.value().as_ref().clone())
         },
         sync_timeout,
         "isolated observer authenticated retained replay",

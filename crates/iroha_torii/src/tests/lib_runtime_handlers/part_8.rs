@@ -1520,7 +1520,7 @@ async fn sorafs_por_proof_route_requires_fresh_path_bound_operator_signature() {
             axum::routing::post(handler_post_sorafs_capacity_por_verdict).layer(operator_layer),
         )
         .with_state(app.clone());
-    let body = br#"{"proof_b64":"not-base64%%"}"#.to_vec();
+    let body = br#"{"proof_b64":"not-base64%%","witnesses_b64":""}"#.to_vec();
     let remote =
         axum::extract::ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_999));
     let unsigned = axum::http::Request::builder()
@@ -1844,10 +1844,12 @@ async fn torii_proxy_network_message_dispatch_resolves_pending_response() {
     let message =
         iroha_p2p::peer::message::PeerMessage::new(responder_peer, payload, payload_bytes);
     let (requests, _request_rx) = tokio::sync::mpsc::channel(1);
+    let (hosted, _hosted_rx) = tokio::sync::mpsc::channel(1);
+    let queues = super::proxy_network_workers::WorkQueues { requests, hosted };
     super::proxy_network_workers::dispatch(
         &app,
         &iroha_core::IrohaNetwork::closed_for_tests(),
-        &requests,
+        &queues,
         message,
     )
     .await;

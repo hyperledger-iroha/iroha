@@ -38,21 +38,22 @@ Taira has no account able to propose, so its one owner-authorized route is the
    `NETWORK_HEX` is the exact 32-byte marked network identity in lowercase hex.
    The emitter uses `activation_change_set_for_selection` and the authenticated
    current/projected predecessor; it neither signs nor submits. Keep its stderr
-   preflight report and emitted JSON. The proposal transaction is exactly `ProposeRuntimeUpgradeProposal { action:
-   RuntimeUpgradeActionV1::Schedule(change_set), provenance }`, under an authority
-   holding `CanProposeRuntimeChangeSet`. Supply the committed provenance policy's
-   endorsements. The CLI `iroha runtime upgrade propose --file <change_set.json>
+   preflight report and emitted JSON. The authority needs
+   `CanProposeRuntimeChangeSet`. The action is `RuntimeUpgradeActionV1::Schedule(change_set)`.
+   Without endorsements the CLI submits `ProposeRuntimeUpgradeProposal { action }`.
+   Where the endorsed proposal is active, supply the committed policy's endorsements
+   for `ProposeEndorsedRuntimeUpgradeProposal { action, provenance }`.
+   The CLI `iroha ops runtime upgrade propose --file <change_set.json>
    [--endorsement <file>...]` constructs this transaction; its HTTP counterpart only
    drafts it. The current Parliament prerequisites below are incomplete; submission
    alone leaves a `Proposed` governance record and does not schedule the change set.
 4. After scheduling, every current validator supplies its exact signed
-   `AttestRuntimeSupportV1 { attestation }`. The deployed-target CLI signs with
-   an explicitly selected runtime-only validator key file, not a node signing endpoint:
-   `iroha runtime upgrade attest --id <change-set-id> --validator-key-file
-   <private-runtime-path> --release <qualified-release-digest> --tested-checkpoint
-   <tested-height>`. Run each validator owner’s selected credentials locally; never
-   copy private keys into a runbook or evidence bundle. Check
-   network, current committee digest, successor, validity at H and release evidence.
+   `AttestRuntimeSupportV1 { attestation }`. With each validator's configured
+   endpoint, `iroha ops runtime upgrade attest --id <change-set-id>` relays the
+   instruction signed by that node. The node checks release support and keeps
+   its own key. Verify network, signer membership, successor, validity at H
+   and release evidence. Recheck support after any roster change. Each key
+   on the activation roster needs a valid statement before block H starts.
    Wait for certified `Activated(H)` and the exact successor selection. Three of
    four attestations are insufficient. A lapse is not activation.
 5. Select a new nonzero pool ID and a dedicated reserve account, already registered
@@ -222,9 +223,14 @@ capacity shortfall stops the unsupported node with `UnsupportedRuntime`; it neve
 rewrites a governed activation into a different ledger result or changes admission
 before activation. Operators must check capacity before signing support.
 
-The Python SDK accepts two exact `(services ID, implementation ID)` pairs generated
-from this final catalog in `scheduled_lifecycle_supported_pairs.rs`. It recomputes
-both IDs from certified witness descriptors and checks pair membership, exact
+The Python SDK pins the services profile, lifecycle implementation and Norito
+hash of the full ordered binding table in `scheduled_lifecycle_supported_pairs.rs`.
+The table covers Time and combined roots, their Parliament and Spartan cuts,
+and the C10, kernel lifecycle and contract bridge steps before and after Parliament.
+The generator checks both C10 activation orders and the keyed and scoped
+transitions against the compiled catalog. The separate Taira reconstruction tests must still match
+both certified selection IDs before a deployment can use that history.
+The verifier recomputes the IDs from certified witness descriptors and checks pair membership, exact
 service closure, uniform active bindings, selected profile equality and certified
 selection/continuation branches. A native module name alone is insufficient.
 Catalog derivation and SDK tests cover both activation orders with realistic

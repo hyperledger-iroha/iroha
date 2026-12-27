@@ -47,16 +47,19 @@ fn external_host_vm_omits_exactly_the_unused_default_host_graph() {
 #[test]
 fn external_host_vm_original_credit_refusal_allocates_no_shell_or_replacement_pool() {
     let budget = AllocationBudget::new(0);
-    let mut result = None;
-    let allocations = crate::test_allocations::allocations_during(|| {
-        result = Some(IVM::try_new_for_external_host_with_memory_budget(
-            100, &budget,
+    for construct in [
+        IVM::try_new_for_external_host_with_memory_budget,
+        IVM::try_new_with_memory_budget,
+    ] {
+        let mut result = None;
+        let allocations = crate::test_allocations::allocations_during(|| {
+            result = Some(construct(100, &budget));
+        });
+        assert_eq!(allocations, 0);
+        assert!(matches!(
+            result.unwrap(),
+            Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
         ));
-    });
-    assert_eq!(allocations, 0);
-    assert!(matches!(
-        result.unwrap(),
-        Err(VMError::Deferred(VmDeferral::AllocationDeferred(_)))
-    ));
-    assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 }

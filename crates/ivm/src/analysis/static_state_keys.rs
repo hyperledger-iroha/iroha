@@ -202,11 +202,10 @@ pub(super) struct KeyScratch {
 }
 impl KeyScratch {
     pub(super) fn new(
-        engine: crate::IvmEngine,
         decoded: impl Iterator<Item = DecodedOp> + Clone,
         budget: &AllocationBudget,
     ) -> Result<Self, VMError> {
-        let sites = decoded.filter(move |op| state_syscall(engine, op).is_some());
+        let sites = decoded.filter(|op| state_syscall(op).is_some());
         let count = sites.clone().count();
         let plan = ExecutionMemoryPlan::array::<Site>(count)
             .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
@@ -385,8 +384,8 @@ impl KeyScratch {
         Ok((read_keys, write_keys))
     }
 }
-fn state_syscall(engine: crate::IvmEngine, op: &DecodedOp) -> Option<u32> {
-    let number = engine.syscall_number(op.inst)?;
+fn state_syscall(op: &DecodedOp) -> Option<u32> {
+    let number = crate::instruction::wide::decoded_syscall_number(op.inst)?;
     matches!(
         crate::syscalls::syscall_access(number),
         crate::syscalls::SyscallAccess::StateRead | crate::syscalls::SyscallAccess::StateWrite

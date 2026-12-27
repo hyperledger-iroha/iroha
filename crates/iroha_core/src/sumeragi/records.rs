@@ -6,13 +6,16 @@
 //!   the exact `SafetyRecord::encode` bytes, replaced atomically (ordered staged data, rename,
 //!   durable directory sync);
 //! - `<records_dir>/store_id`: the random 128-bit store id, written the same way;
+//! - `<records_dir>/<H(key) hex>.contradicted`: an empty directory whose presence refuses
+//!   signing with that key across the global instance and every lane (§7.4 rule 6);
 //! - the installation log, a separate append-only file **outside** `records_dir` (in the node's
 //!   key store): one length-prefixed Norito entry per key installation and per `(instance, key)`
 //!   ever started, each with its store id, fsynced on append. A torn or corrupt tail (a crash
 //!   during an append) is ignored and cut off before the next append; the store-id check then
 //!   sees a mismatch, which is always safe (every key counts as imported).
 //!
-//! Record files and the store-id file are never backed up or restored (§7.4 rule 1). The
+//! Record files and the store-id file are never backed up or restored (§7.4 rule 1); after an
+//! uncertain restoration [`quarantine_record_store`] renames them aside (§7.4 rule 5). The
 //! provenance rules themselves (store-id check, installation event, never over an existing
 //! record) are the driver's [`install_records`]; [`install`] runs them over this store with
 //! random store ids and the operator's one-shot [`FreshKeyAssertion`].
@@ -24,7 +27,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -51,6 +54,19 @@ const RECORD_EXTENSION: &str = "record";
 const TEMP_SUFFIX: &str = "tmp";
 /// Largest encoded installation-log entry (a key entry is about 100 bytes).
 const MAX_LOG_ENTRY_BYTES: usize = 4096;
+/// Infix of a quarantined records directory: `<records_dir name>.quarantined-<k>`.
+const QUARANTINE_INFIX: &str = "quarantined";
+
+/// The same refusal at the file store and at native node startup.
+pub(in crate::sumeragi) const CONTRADICTED_KEY: &str = concat!(
+    "A verified signature contradicts this key's safety record. ",
+    "Restart with --sumeragi-storage-restored to quarantine the records or replace the signing key."
+);
+
+/// The active signing key has a durable SR46 refusal.
+#[derive(Debug, thiserror::Error)]
+#[error("{CONTRADICTED_KEY}")]
+pub(in crate::sumeragi) struct ContradictedKey;
 
 /// One step of a durable file operation, reported to the [`Faults`] hook before it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,7 +125,14 @@ impl Faults for NoFaults {
 /// The injected or I/O failure.
 pub fn sync_dir(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
     faults.before(FsStep::SyncDir, dir)?;
-    File::open(dir)?.sync_all()
+    #[cfg(windows)]
+    {
+        iroha_fs::OwnerDirectory::open(dir)?.sync()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
 }
 
 /// Create `dir` and its missing ancestors; every directory created is made durable in its
@@ -141,6 +164,25 @@ pub fn create_dir_durable(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
 /// # Errors
 /// The injected or I/O failure at the step that failed.
 pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if cfg!(windows) {
+        use iroha_fs::{AtomicWriteStep, OwnerDirectory, PublishMode};
+
+        // CREATE_NEW and the no-delete-sharing original pin keep the staged
+        // bytes on the retained volume through the native handle rename.
+        let owner = OwnerDirectory::open(dir)?;
+        return owner.write_atomic_observed(name, bytes, PublishMode::Replace, 1, |step, path| {
+            let step = match step {
+                AtomicWriteStep::CreateTemp => FsStep::CreateTemp,
+                AtomicWriteStep::WriteHead => FsStep::WriteTemp,
+                AtomicWriteStep::WriteTail => FsStep::WriteTempRest,
+                AtomicWriteStep::SyncFile => FsStep::SyncFile,
+                AtomicWriteStep::Publish => FsStep::Rename,
+                AtomicWriteStep::Published => return owner.revalidate(),
+                AtomicWriteStep::SyncDirectory => FsStep::SyncDir,
+            };
+            faults.before(step, path)
+        });
+    }
     let temp = dir.join(format!("{name}.{TEMP_SUFFIX}"));
     let target = dir.join(name);
     faults.before(FsStep::CreateTemp, &temp)?;
@@ -369,6 +411,43 @@ impl FileRecordStore {
         self.instance_dir(instance).join(Self::record_name(key))
     }
 
+    /// A pending record write for any instance must leave the refusal intact.
+    fn contradiction_path(&self, key: &PublicKey) -> PathBuf {
+        self.records_dir
+            .join(Self::record_name(key))
+            .with_extension("contradicted")
+    }
+
+    /// Record an SR46 contradiction before announcing the halt. The directory entry alone
+    /// carries the refusal, so even a crash just after creation leaves no partial data to parse.
+    /// A retry must sync its parent again even when the previous creation is already visible.
+    pub(in crate::sumeragi) fn mark_contradiction(&self, key: &PublicKey) -> io::Result<()> {
+        let _installation = self.installation.lock();
+        self.durable_dir(&self.records_dir)?;
+        let path = self.contradiction_path(key);
+        self.faults.before(FsStep::CreateDir, &path)?;
+        if let Err(error) = fs::create_dir(&path)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        sync_dir(&*self.faults, &self.records_dir)
+    }
+
+    /// Refuse the active key before installation. Retired keys never sign and retain their
+    /// markers. Any entry, even a dangling symlink or malformed marker, blocks this key.
+    pub(in crate::sumeragi) fn check_signing_key(&self, key: &PublicKey) -> io::Result<()> {
+        let _installation = self.installation.lock();
+        match fs::symlink_metadata(self.contradiction_path(key)) {
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, ContradictedKey)),
+            // A missing store would also give NotFound. Only its marker may be missing.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::metadata(&self.records_dir).map(|_| ())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Make `dir` exist with a durable entry in its parent, once per process (a directory made
     /// by a crashed run may not be durable yet).
     fn durable_dir(&self, dir: &Path) -> io::Result<()> {
@@ -396,7 +475,14 @@ impl FileRecordStore {
 impl RecordStore for FileRecordStore {
     fn load(&self, instance: &Hash32, key: &PublicKey) -> io::Result<RecordState> {
         match fs::read(self.record_path(instance, key)) {
-            Ok(bytes) => Ok(RecordState::Present(bytes)),
+            Ok(bytes) => {
+                // The writer syncs the file before rename, but a crash or failed
+                // final directory sync may leave its replacement merely visible.
+                // Only a confirmed entry may seed retransmission after restart.
+                #[cfg(not(all(test, sumeragi_core_mutation = "HC1010")))]
+                sync_dir(&*self.faults, &self.instance_dir(instance))?;
+                Ok(RecordState::Present(bytes))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RecordState::Absent),
             Err(error) => Err(error),
         }
@@ -537,9 +623,9 @@ pub fn install<R: RecordStore + ?Sized>(
     )
 }
 
-/// Record that `key` was generated on this node and never exported (§7.4 rule 3), so every
-/// instance it starts later gets its initial record automatically. The store-id check runs
-/// first, so a stale log is never made to look current.
+/// Record that `key` was generated on this node and never exported (§7.4 rule 3).
+/// Lane records additionally require proof of a later activation under rule 2.
+/// Check the store id first so a stale log is never made to look current.
 ///
 /// # Errors
 /// A store failure.
@@ -557,6 +643,156 @@ pub fn register_generated_key<R: RecordStore + ?Sized>(
         generated: true,
         store_id,
     })
+}
+
+/// Quarantine the record store after an uncertain restoration (§7.4 rule 5, the operator's
+/// one-shot `--sumeragi-storage-restored`, a node-local safety action): durably rename
+/// `records_dir` to its first free sibling `<name>.quarantined-<k>` (`k = 1, 2, ...`), which is
+/// never read again, and keep the installation log.
+///
+/// The next [`FileRecordStore::open`] creates an empty store without a store id while the log
+/// has entries, so the store-id check marks every logged key imported (a key generated here
+/// included) and every logged `(I, K)` is `Absent` and never re-created: every key anchors
+/// through R2 before it signs, whatever the restored records said. Lost records are always
+/// safe, restored ones are not. The rename is atomic: a crash leaves either the old store (the
+/// operator passes the flag again) or the quarantined one, and a repetition quarantines the
+/// store the previous start created, which is just as safe. The caller holds the store
+/// exclusively (the node has not opened it).
+///
+/// Returns the quarantine path, or `None` when `records_dir` does not exist.
+///
+/// # Errors
+/// Refuses a non-directory record store or a record path that overlaps the installation log
+/// or another store (Kura and the retained body store). Propagates filesystem failures.
+pub fn quarantine_record_store(
+    records_dir: &Path,
+    log_path: &Path,
+    other_stores: &[&Path],
+) -> io::Result<Option<PathBuf>> {
+    quarantine_record_store_with_faults(&NoFaults, records_dir, log_path, other_stores)
+}
+
+/// Resolve through symlinks even when a suffix is missing. Every component traversed by a
+/// protected path must survive the rename, including intermediate symlink targets.
+fn resolved_quarantine_path(path: &Path, records: Option<&Path>) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let mut pending = std::path::absolute(path)?;
+    // Limit recursive symlink expansion just as a filesystem lookup does.
+    'resolve: for _ in 0..=40 {
+        let mut resolved = PathBuf::new();
+        let mut components = pending.components();
+        while let Some(component) = components.next() {
+            if component == Component::ParentDir {
+                resolved.pop();
+                continue;
+            }
+            resolved.push(component.as_os_str());
+            if let Component::Normal(_) = component {
+                match fs::symlink_metadata(&resolved) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        let target = fs::read_link(&resolved)?;
+                        resolved.pop();
+                        pending = resolved.join(target).join(components.as_path());
+                        continue 'resolve;
+                    }
+                    Ok(_) => resolved = fs::canonicalize(&resolved)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                if records == Some(resolved.as_path()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "protected storage path {} traverses the records directory",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        return Ok(resolved);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "too many symbolic links in storage path",
+    ))
+}
+
+fn quarantine_record_store_with_faults(
+    faults: &dyn Faults,
+    records_dir: &Path,
+    log_path: &Path,
+    other_stores: &[&Path],
+) -> io::Result<Option<PathBuf>> {
+    let name = records_dir.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the sumeragi records directory has no final component",
+        )
+    })?;
+    let parent = records_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Reconstruct the final entry without a trailing slash so lstat also checks a symlink
+    // configured as `alias/` rather than following it.
+    let source = parent.join(name);
+    let resolved_records = resolved_quarantine_path(&source, None)?;
+    let mut protected = Vec::new();
+    for path in std::iter::once(log_path).chain(other_stores.iter().copied()) {
+        let resolved = resolved_quarantine_path(path, Some(&resolved_records))?;
+        if resolved.starts_with(&resolved_records) || resolved_records.starts_with(&resolved) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "sumeragi records directory {} overlaps protected path {}",
+                    records_dir.display(),
+                    path.display()
+                ),
+            ));
+        }
+        protected.push(resolved);
+    }
+    match fs::symlink_metadata(&source) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sumeragi records path must be a directory",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A previous rename may be visible even though the parent's sync failed.
+            match fs::metadata(parent) {
+                Ok(_) => sync_dir(faults, parent)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    let mut k = 1u64;
+    let target = loop {
+        let mut candidate = name.to_os_string();
+        candidate.push(format!(".{QUARANTINE_INFIX}-{k}"));
+        let resolved = resolved_records.with_file_name(&candidate);
+        let candidate = parent.join(&candidate);
+        if !protected.iter().any(|path| path.starts_with(&resolved)) {
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break candidate,
+                Err(error) => return Err(error),
+            }
+        }
+        k = k
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("no free name"))?;
+    };
+    faults.before(FsStep::Rename, &target)?;
+    fs::rename(&source, &target)?;
+    sync_dir(faults, parent)?;
+    Ok(Some(target))
 }
 
 #[cfg(test)]
@@ -902,6 +1138,82 @@ mod tests {
         assert!(!dir.join("record").exists());
     }
 
+    #[test]
+    fn restart_retries_directory_sync_before_returning_visible_record() {
+        struct RefusePublication;
+        impl Faults for RefusePublication {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                if matches!(step, FsStep::SyncDir)
+                    && path.file_name() == Some(std::ffi::OsStr::new(&hex::encode(I.0)))
+                {
+                    return Err(eio());
+                }
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let k = key(4);
+        let original = node.open();
+        original.write(&I, &k, &record(I, &k, 1)).unwrap();
+        let replacement = record(I, &k, 2);
+        let refuse = || node.open_faulty(Arc::new(RefusePublication));
+        assert!(refuse().write(&I, &k, &replacement).is_err());
+        assert_eq!(fs::read(original.record_path(&I, &k)).unwrap(), replacement);
+        assert!(
+            refuse().load(&I, &k).is_err(),
+            "restart must confirm the visible safety record directory"
+        );
+        assert_eq!(
+            node.open().load(&I, &k).unwrap(),
+            RecordState::Present(replacement)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_atomic_record_refuses_redirected_staging_and_retries_every_step() {
+        struct Redirect {
+            target: PathBuf,
+            steps: Mutex<Vec<FsStep>>,
+        }
+        impl Faults for Redirect {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                let mut steps = self.steps.lock();
+                if steps.is_empty() && step == FsStep::CreateTemp {
+                    std::os::windows::fs::symlink_file(&self.target, path).unwrap();
+                }
+                steps.push(step);
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let dir = node.dir.path();
+        let target = dir.join("unrelated");
+        fs::write(&target, b"original").unwrap();
+        let faults = Redirect {
+            target,
+            steps: Mutex::default(),
+        };
+        let error = write_atomic(&faults, dir, "record", b"replacement").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(*faults.steps.lock(), [FsStep::CreateTemp]);
+        assert!(!dir.join("record").exists());
+        write_atomic(&faults, dir, "record", b"replacement").unwrap();
+        assert_eq!(
+            &faults.steps.lock()[1..],
+            &[
+                FsStep::CreateTemp,
+                FsStep::WriteTemp,
+                FsStep::WriteTempRest,
+                FsStep::SyncFile,
+                FsStep::Rename,
+                FsStep::SyncDir,
+            ]
+        );
+        assert_eq!(fs::read(dir.join("record")).unwrap(), b"replacement");
+        assert_eq!(fs::read(faults.target).unwrap(), b"original");
+    }
+
     /// `ENOSPC` and `EIO` at any step of a record write fail the write without leaving a
     /// partial record; the retry (the persistence worker's) succeeds.
     #[test]
@@ -1200,6 +1512,355 @@ mod tests {
         assert!(got[1].2, "retired flag passed through");
         assert_ne!(fresh_store_id(), fresh_store_id());
         assert!(FreshKeyAssertion::from_operator_flag(false).is_none());
+    }
+
+    /// A node whose generated key `a` and asserted key `b` signed at `I` up to height 7.
+    fn signed_node(crypto: &FakeCrypto, a: &PublicKey, b: &PublicKey) -> Node {
+        let node = Node::new();
+        let store = node.open();
+        register_generated_key(&store, a).unwrap();
+        let assertion = FreshKeyAssertion::from_operator_flag(true);
+        let got = install(
+            &store,
+            crypto,
+            &I,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            &[(a.clone(), false), (b.clone(), false)],
+            1,
+            assertion.as_ref(),
+        )
+        .unwrap();
+        assert!(
+            got.iter()
+                .all(|(_, s, _)| matches!(s, RecordState::Present(_)))
+        );
+        store.write(&I, a, &record(I, a, 7)).unwrap();
+        store.write(&I, b, &record(I, b, 7)).unwrap();
+        node
+    }
+
+    /// After a quarantine every key, the generated one included, is `Absent` at every instance:
+    /// at the started one (never re-created, rule 4) and at a new one (marked imported).
+    fn assert_every_key_anchors(node: &Node, a: &PublicKey, b: &PublicKey) {
+        let crypto = FakeCrypto::new();
+        let store = node.open();
+        for instance in [I, J] {
+            let got = install(
+                &store,
+                &crypto,
+                &instance,
+                iroha_sumeragi::testing::TEST_EPOCH.id,
+                &[(a.clone(), false), (b.clone(), false)],
+                1,
+                None,
+            )
+            .unwrap();
+            assert!(
+                got.iter().all(|(_, s, _)| *s == RecordState::Absent),
+                "{instance:?}: {got:?}"
+            );
+        }
+        assert_eq!(
+            generated(&store, a),
+            Some(false),
+            "the generated key is imported"
+        );
+        assert!(
+            started(&store, &I, a) && started(&store, &I, b),
+            "the log is kept"
+        );
+    }
+
+    fn assert_contradicted(store: &FileRecordStore, key: &PublicKey) {
+        let error = store.check_signing_key(key).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.get_ref().unwrap().is::<ContradictedKey>());
+        assert_eq!(error.to_string(), CONTRADICTED_KEY);
+    }
+
+    #[test]
+    fn contradiction_follows_only_the_signing_key_until_quarantine() {
+        let (a, b) = (key(1), key(2));
+        let node = signed_node(&FakeCrypto::new(), &a, &b);
+        let log = fs::read(node.log()).unwrap();
+        let marker = {
+            let store = node.open();
+            store.check_signing_key(&a).unwrap();
+            store.mark_contradiction(&a).unwrap();
+            // A late persistence completion for either instance cannot clear the refusal.
+            for instance in [I, J] {
+                store
+                    .write(&instance, &a, &record(instance, &a, 8))
+                    .unwrap();
+            }
+            store.contradiction_path(&a)
+        };
+        assert_eq!(marker.parent(), Some(node.records().as_path()));
+        assert!(marker.is_dir());
+        let restarted = node.open();
+        assert_contradicted(&restarted, &a);
+        restarted.check_signing_key(&b).unwrap();
+        restarted.check_signing_key(&key(3)).unwrap();
+        assert_contradicted(&restarted, &a);
+        drop(restarted);
+
+        let aside = quarantine_record_store(&node.records(), &node.log(), &[])
+            .unwrap()
+            .unwrap();
+        assert!(aside.join(marker.file_name().unwrap()).is_dir());
+        assert_eq!(fs::read(node.log()).unwrap(), log);
+        node.open().check_signing_key(&a).unwrap();
+        assert_every_key_anchors(&node, &a, &b);
+    }
+
+    /// A process crash before mkdir leaves the previous image. Once the entry is visible,
+    /// even a crash before the parent sync causes a refusal if that entry survives.
+    #[test]
+    fn contradiction_crash_matrix_refuses_every_surviving_marker() {
+        let a = key(1);
+        // Sync the store's parent, create the marker, sync the store.
+        for at in 0..=3 {
+            let node = Node::new();
+            let result = node.open_faulty(CrashAt::crash(at)).mark_contradiction(&a);
+            assert_eq!(result.is_ok(), at == 3, "crash at {at}");
+            let restarted = node.open();
+            if at < 2 {
+                restarted.check_signing_key(&a).unwrap();
+            } else {
+                assert_contradicted(&restarted, &a);
+            }
+        }
+    }
+
+    #[test]
+    fn contradiction_retries_the_parent_sync_for_a_visible_marker() {
+        let node = Node::new();
+        let a = key(1);
+        let failed_sync = CrashAt::transient(2, eio);
+        let store = node.open_faulty(failed_sync.clone());
+        assert_eq!(
+            store.mark_contradiction(&a).unwrap_err().raw_os_error(),
+            Some(5)
+        );
+        assert_contradicted(&store, &a);
+        store.mark_contradiction(&a).unwrap();
+        assert_eq!(failed_sync.steps(), 5, "retry mkdir and sync the store");
+        assert_contradicted(&node.open(), &a);
+    }
+
+    #[test]
+    fn contradiction_check_refuses_malformed_entries_and_missing_store() {
+        let node = Node::new();
+        let a = key(1);
+        let store = node.open();
+        fs::write(store.contradiction_path(&a), b"unexpected").unwrap();
+        assert_contradicted(&store, &a);
+        #[cfg(unix)]
+        {
+            let b = key(2);
+            std::os::unix::fs::symlink("absent", store.contradiction_path(&b)).unwrap();
+            assert_contradicted(&store, &b);
+        }
+        fs::remove_dir_all(node.records()).unwrap();
+        assert_eq!(
+            store.check_signing_key(&a).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn quarantine_turns_restored_records_into_lost_ones() {
+        let crypto = FakeCrypto::new();
+        let (a, b) = (key(1), key(2));
+        let node = signed_node(&crypto, &a, &b);
+        let before = record(I, &a, 7);
+        // An unflagged restart trusts the intact store id and the restored height-7 record.
+        let unchanged = install(
+            &node.open(),
+            &crypto,
+            &I,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            &[(a.clone(), false)],
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unchanged[0].1, RecordState::Present(before.clone()));
+        assert_eq!(
+            unchanged.get(1),
+            Some(&(b.clone(), RecordState::Present(record(I, &b, 7)), true))
+        );
+        let quarantined = quarantine_record_store(&node.records(), &node.log(), &[])
+            .unwrap()
+            .expect("the store exists");
+        assert_eq!(quarantined, node.dir.path().join("records.quarantined-1"));
+        assert!(!node.records().exists());
+        assert!(node.log().is_file(), "the installation log stays");
+        // Even the omitted generated key has lost its record. Reconciliation
+        // demotes it and keeps its R2 slot without consulting quarantined bytes.
+        let recovered = install(
+            &node.open(),
+            &crypto,
+            &I,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            &[(b.clone(), false)],
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered,
+            vec![
+                (b.clone(), RecordState::Absent, false),
+                (a.clone(), RecordState::Absent, true)
+            ]
+        );
+        assert_every_key_anchors(&node, &a, &b);
+        // The quarantined store is never read or changed.
+        let aside = quarantined
+            .join(hex::encode(I.0))
+            .join(FileRecordStore::record_name(&a));
+        assert_eq!(fs::read(aside).unwrap(), before);
+        assert!(quarantined.join(STORE_ID_FILE).is_file());
+    }
+
+    #[test]
+    fn quarantine_repeats_safely_and_skips_an_absent_store() {
+        let crypto = FakeCrypto::new();
+        let (a, b) = (key(1), key(2));
+        let node = signed_node(&crypto, &a, &b);
+        let first = quarantine_record_store(&node.records(), &node.log(), &[]).unwrap();
+        // Repeated before any start: nothing is left to quarantine.
+        assert_eq!(
+            quarantine_record_store(&node.records(), &node.log(), &[]).unwrap(),
+            None
+        );
+        assert_every_key_anchors(&node, &a, &b);
+        // Repeated after a start: the store that start created goes aside too.
+        let second = quarantine_record_store(&node.records(), &node.log(), &[])
+            .unwrap()
+            .expect("the started store exists");
+        assert_eq!(second, node.dir.path().join("records.quarantined-2"));
+        assert!(first.is_some_and(|first| first.join(STORE_ID_FILE).is_file()));
+        assert_every_key_anchors(&node, &a, &b);
+    }
+
+    /// A crash at every step, then a restart without the flag (the operator did not see the
+    /// quarantine complete): either the old store is intact and nothing changed, or the
+    /// quarantine is visible and every key anchors through R2. A crash after the quarantine and
+    /// before the re-anchoring start behaves like the completed quarantine.
+    #[test]
+    fn crash_matrix_quarantine_then_restart() {
+        let crypto = FakeCrypto::new();
+        let (a, b) = (key(1), key(2));
+        let probe = CrashAt::crash(usize::MAX);
+        {
+            let node = signed_node(&crypto, &a, &b);
+            quarantine_record_store_with_faults(&*probe, &node.records(), &node.log(), &[])
+                .unwrap();
+        }
+        assert_eq!(probe.steps(), 2, "the rename and the parent sync");
+        for at in 0..=probe.steps() {
+            let node = signed_node(&crypto, &a, &b);
+            let crash = CrashAt::crash(at);
+            let result =
+                quarantine_record_store_with_faults(&*crash, &node.records(), &node.log(), &[]);
+            assert_eq!(result.is_ok(), at == probe.steps(), "crash at {at}");
+            if node.records().exists() {
+                assert_eq!(at, 0, "only a crash before the rename keeps the store");
+                assert_eq!(assert_whole(&node.open(), &I, &a), Some(7));
+            } else {
+                assert!(node.dir.path().join("records.quarantined-1").is_dir());
+                assert_every_key_anchors(&node, &a, &b);
+            }
+        }
+    }
+
+    #[test]
+    fn quarantine_refuses_a_log_inside_the_records_dir() {
+        let node = Node::new();
+        let inside = node.records().join("installation.log");
+        let error = quarantine_record_store(&node.records(), &inside, &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(node.records().is_dir(), "nothing is renamed");
+        assert_eq!(
+            quarantine_record_store(Path::new("/"), &node.log(), &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn quarantine_retries_a_failed_parent_sync_even_when_records_are_absent() {
+        let node = Node::new();
+        let quarantine = |faults: &dyn Faults| {
+            quarantine_record_store_with_faults(faults, &node.records(), &node.log(), &[])
+        };
+        assert!(quarantine(&*CrashAt::crash(1)).is_err());
+        assert!(!node.records().exists());
+        let failed_sync = CrashAt::transient(0, eio);
+        assert_eq!(
+            quarantine(&*failed_sync).unwrap_err().raw_os_error(),
+            Some(5)
+        );
+        assert_eq!(quarantine(&*failed_sync).unwrap(), None);
+        assert_eq!(failed_sync.steps(), 2);
+    }
+
+    #[test]
+    fn quarantine_reserves_missing_protected_paths_and_rejects_a_regular_file() {
+        let node = Node::new();
+        let root = node.dir.path();
+        let missing_log = root.join("records.quarantined-1/keys/log");
+        assert_eq!(
+            quarantine_record_store(&node.records(), &missing_log, &[]).unwrap(),
+            Some(root.join("records.quarantined-2"))
+        );
+        let missing_store = root.join("absent/records");
+        assert_eq!(
+            quarantine_record_store(&missing_store, &node.log(), &[]).unwrap(),
+            None
+        );
+        assert!(!root.join("absent").exists());
+        fs::write(node.records(), b"unrelated").unwrap();
+        let error = quarantine_record_store(&node.records(), &node.log(), &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(node.records()).unwrap(), b"unrelated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_refuses_an_aliased_log_or_record_directory() {
+        use std::os::unix::fs::symlink;
+        let node = Node::new();
+        let alias = node.dir.path().join("alias");
+        symlink(node.records(), &alias).unwrap();
+        for (records, log) in [
+            (node.records(), alias.join("absent/log")),
+            (alias.join(""), node.log()),
+        ] {
+            let error = quarantine_record_store(&records, &log, &[]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let log = node.records().join("log");
+        fs::write(&log, b"installation").unwrap();
+        symlink(&log, node.log()).unwrap();
+        let error = quarantine_record_store(&node.records(), &node.log(), &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(node.log()).unwrap(), b"installation");
+        // The log itself can live outside records while its configured alias traverses a
+        // link inside them. Its pathname must remain usable after quarantine.
+        fs::remove_file(node.log()).unwrap();
+        let retained = node.dir.path().join("retained");
+        fs::write(&retained, b"retained").unwrap();
+        let intermediate = node.records().join("log-alias");
+        symlink(&retained, &intermediate).unwrap();
+        symlink(&intermediate, node.log()).unwrap();
+        let error = quarantine_record_store(&node.records(), &node.log(), &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(node.log()).unwrap(), b"retained");
+        assert!(alias.is_symlink());
     }
 
     #[test]

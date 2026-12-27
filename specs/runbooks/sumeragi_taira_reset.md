@@ -1,5 +1,11 @@
 # Sumeragi Taira reset runbook
 
+**Scope** — A fresh network with signed reset authorization. To continue
+commissioned Taira's ledger across the account ID cutover, preserve the
+original signed genesis, NPoS elections, signatures and history through a
+[governed handoff](../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
+A replacement genesis creates a separate network.
+
 Operator obligations of Sumeragi for a Taira reset: a fresh genesis with the current consensus
 parameters, the validators' consensus keys and their safety-record provenance
 (`specs/sumeragi.md` §7.4), key rotation (§7.4 **Keys**, §10.4) and governance-owned deployment
@@ -10,13 +16,32 @@ canaries — is owned by the same-revision `iroha taira public-reset preflight` 
 `iroha taira public-reset apply` workflow (`skills/sora-taira-testnet/SKILL.md`). This runbook
 states what that reset must satisfy for consensus; it does not replace it.
 
-The compiled public-reset/build/transfer corridor described here currently requires the
-MacStadium Dublin AArch64 Linux guest and its independently admitted native Mac edge. It does
-not support an OVH x86_64 target. Reconcile the actual serving deployment and operator's
-retained completion records before selecting this corridor or proposing a new reset; an
-already completed reset is not a reason to execute these commands again. A different host or
-architecture requires its own reviewed operator authority and supported current workflow,
-not changed provider labels, target hashes or copied signatures.
+Taira runs four validator units and the nginx edge on **one OVH Linux x86_64
+host**. The signed inventory uses `provider = "ovh"`. Both routes log in as
+`ubuntu@51.161.218.175` on port 2222 and pin the same Ed25519 host key.
+The endpoint user names the effective account selected by non-interactive
+`sudo`. Use `root` for validator administration and a separate named,
+unprivileged account for nginx. The edge has its own guard, dispatcher,
+capture key and operation journal. It checks the four signed Torii loopback
+sockets and the running build identity.
+
+Reconcile the serving deployment and signed completion records first. A
+changed SSH key needs independent verification against the OVH console or
+another trusted operator record. Keep the existing pin until it is verified.
+[Transfer](../../docs/source/taira_release_transfer.md) authenticates the
+controller and payload separately. Public reset also binds the compiled CLI
+revision to the signed release. A new controller signature cannot bless a
+different release's CLI.
+
+Check the target network identity before applying the authorization. Never
+repeat a completed reset.
+
+For [Taira](../account_id_commitment.md#92-owner-decision-and-taira),
+[`make deploy-taira`](../../docs/source/taira_release.md#deploy-taira) preserves
+compatible networks. Occupied seats stop on incompatibility. A separately
+authorized new genesis must preserve the complete current State and retain
+the original history under its original identity. The deployment controller
+cannot perform that cutover.
 
 ## 1. Deployment policy and optional fault diagnostics
 
@@ -87,9 +112,9 @@ the checked identity files and `nexus-amx-context.v1.bin`. Validators select the
 identity with `genesis.expected_hash_file`.
 
 Review the complete catalog before authorization: lanes 0–2 are universal/Public; lane 3 is
-dpn/Restricted, 4 is is2/Restricted, 5 is bpng/Public, 6 is cbsi/Restricted and 7 is
+dpn/Restricted, 4 is is2/Restricted, 5 is public/Public, 6 is cbsi/Restricted and 7 is
 is/Restricted. Participant dataspace identities come from the full canonical SNS alias hashes;
-BPNG is `8648377547929788715`. BPNG routes by its target dataspace. The four restricted
+The public test data space is `3023328293465740382` and routes by target data space. The four restricted
 participants retain their explicit account routes and Parliament manifests. No autoscale
 range may consume a participant lane.
 
@@ -98,7 +123,7 @@ this generated bundle. The retained template has separate privacy-bootstrap cons
 contains old application assets; it is not the Phase A reset input. A separately selected
 privacy/NEVO release needs its own reviewed current template and authority before use. Preserve
 the Phase A restricted-home asset guard: create no assets in restricted participant dataspaces.
-Register fresh BPNG application assets later through their actual owner and retain the resulting
+Register application assets through their actual owner and retain the resulting
 IDs and finality; neither this runbook nor a past chain supplies those IDs.
 
 Use `iroha taira public-reset prepare-public-inputs` to export the six public artifacts,
@@ -159,14 +184,25 @@ the chain never commits. The only recovery before any block commits is to stop e
 validator, delete its `records_dir` and `installation_log` (nothing was signed) and repeat the
 first boot with the assertion.
 
-Generated `kagami localnet` and `kagami sora-network` start scripts pass the assertion only when a peer's
-safety-record directory does not exist yet: `nodes/peer<i>/state/kura-sumeragi-records` in a
-developer localnet, whose peers derive it from `data_dir`, and `state/peer<i>/sumeragi-records` in
-a Sora network bundle. The Compose launcher that `kagami docker` renders for a developer
-localnet applies the same rule to the mounted node data directory, and refuses a public chain
-identity. That inference is for disposable
-networks only: a production launcher must not derive the assertion from a missing directory,
-because a lost record store looks the same.
+Missing history never authorizes the assertion: a lost record store looks the same as a new
+one, and its key may already have signed. Generated `kagami localnet` and `kagami sora-network`
+bundles therefore write an empty one-shot token `sumeragi-first-boot` into every validator's
+state directory (`nodes/peer<i>/state/` in a developer localnet, `state/peer<i>/` in a Sora
+network bundle), and their start scripts pass the assertion only by consuming it: the token
+must be an empty regular file, and neither the safety-record directory nor the installation log
+may exist (`nodes/peer<i>/state/kura-sumeragi-records` and
+`kura-sumeragi-installation.log`, or `state/peer<i>/sumeragi-records` and
+`sumeragi-installation.log`). The script removes the token and syncs before it starts the
+daemon; a token beside history refuses and stays for investigation. A start with history and
+without a token runs without the assertion. A start without history and without a token (the
+state directory was lost, or the daemon died before it wrote its installation log) refuses and
+names the two choices: create the empty one-shot marker `sumeragi-reanchor` in the same state
+directory to start once without the assertion, so the same key re-anchors through probes
+(§7.4 R2; `2f + 1` other validators must be running), or rotate the key (§7). The Compose
+launcher that `kagami docker` renders for a developer localnet applies the same rule to the
+mounted node data directory (`/var/lib/iroha/state/sumeragi-first-boot`), and Kagami refuses a
+public chain identity there. A restored image taken before the first boot carries the token:
+after a restoration, remove it before the start (§6).
 
 ### Taira validator units: the first-boot step
 
@@ -236,8 +272,46 @@ active beacon provider nor admits an arbitrary configuration filename.
 
 - Back up the configuration, the consensus key pair and the installation log together (the
   key store). Optionally back up the Kura store.
-- Never back up, restore or copy `records_dir` (record files and `store_id`). A rolled-back
-  record would let a key sign again below its real history (§7.4 rule 1).
+- Never back up, restore or copy `records_dir` (record files and `store_id`). Volume, VM and
+  filesystem snapshots and disk clones that contain it are backups. A rolled-back record would
+  let a key sign again below its real history (§7.4 rule 1), and the node cannot see it at
+  startup.
+- After an uncertain restoration (any of the above, or any doubt), start the node once with
+  `--sumeragi-storage-restored`, then remove the flag. Before the record store opens, the node
+  renames `records_dir` aside to `<records_dir>.quarantined-<k>` (never read again) and keeps
+  the installation log, so every key anchors through probes and abstains through `t' + 2` (§7.4
+  R2, rule 5). The flag is safe to repeat: after a crash during the start, pass it again. It
+  conflicts with `--sumeragi-assert-fresh-key`. Restore at most `f` validators of a committee at
+  a time, because anchoring needs `2f + 1` replies from the others. An image taken before the
+  first boot also restores the first-boot token. Remove the restored token before starting (§5).
+- For a managed Taira validator, stop the unit and confirm that no other process holds the key.
+  Use the authenticated unit and script from the same release. Verify that the installed launcher
+  recognizes `sumeragi-storage-restored` before proceeding. Resolve any unfinished first-boot
+  publication while stopped. With the restored record directory in place, run as root on the
+  validator host, substituting its actual role.
+
+  ```sh
+  python3 scripts/taira_validator_unit.py --role taira-validator-1 --arm-storage-restored
+  ```
+
+  Confirm success before starting. The empty owner-only marker lives inside `sumeragi-records`.
+  The initial and beacon launchers pass `--sumeragi-storage-restored` until the daemon moves
+  that directory and marker together. A pre-quarantine crash retains the request. Leave the
+  installation log in place. If the record directory is already absent, verify the loss and
+  use the ordinary missing-record recovery below. Never assert freshness during recovery.
+- Verify quarantine, probe anchoring and resumed participation before recovering another node.
+  This maintenance procedure runs outside a public reset or rollback. Preserve the quarantined
+  directory as untrusted evidence. Perform a normal restart before a retained-ledger update.
+  Before another reset, archive the quarantine outside the managed role directory while
+  stopped and restart normally. The restore flag and quarantine
+  directories are outside the signed predecessor and reset admission rules in §5.
+- If the node halts with `SafetyRecordInconsistent` and logs the local fault
+  `RecordContradicted`, it verified one of its own signatures that its record does not cover
+  (SR46). Its storage was rolled back or the key signs on another machine. Stop every other
+  machine that holds the key. If this node's storage was restored, restart it once with
+  `--sumeragi-storage-restored`. If the key may be running elsewhere, or the cause is unknown,
+  rotate the key (§7). The check is opportunistic. A restored node that never sees such a
+  signature is not detected, so a restoration always needs the flag.
 - Restoring a key store from a backup is safe: when the restored installation log is older than
   the record store, its newest store id no longer matches `records_dir/store_id` and the node
   marks every key imported. Missing records are then `Absent`; the key probes (§6.11) and anchors

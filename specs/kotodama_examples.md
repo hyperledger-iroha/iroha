@@ -19,12 +19,9 @@ koto build examples/hello/hello.ko \
   --manifest-out target/examples/hello.manifest.json
 ```
 
-ABI v1 is unconditional. Source cannot select an ABI or execution feature. Gas,
-supplied by the caller, budgets execution. The default `abi-v1` profile builds for
-the frozen baseline engine, whose execution header carries a positive cycle
-ceiling (1,000,000 by default); the C10 profiles (`iroha.ivm.c10.v1` and
-`iroha.ivm.runtime_lifecycle.v1`) build for the C10 engine, whose ordinary
-artifacts carry a zero cycle bound.
+Kotodama targets IVM ABI v1. All host profiles use the same instruction set and
+48-byte execution header. The caller supplies gas. Ordinary artifacts always
+record a zero cycle bound.
 
 ZK contracts are checked, built, and documented with `--zk`. The flag selects a
 compiler capability; the source still cannot override execution-header metadata.
@@ -122,8 +119,8 @@ seiyaku TransferDemo {
     permission AssetTransferRole;
     kotoage fn transfer() authorize(AssetTransferRole) {
         ledger::asset::transfer(
-            source: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-            destination: AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"),
+            source: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
+            destination: AccountId::parse("soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"),
             asset_definition: AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM"),
             amount: 10,
         );

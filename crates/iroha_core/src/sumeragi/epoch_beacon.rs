@@ -73,9 +73,10 @@ fn owns_global_control(
     Ok(false)
 }
 
-/// Whether this authenticated root requests mandatory native control work at the given height.
+/// Whether this root requests a native beacon control at this height.
+/// The PQ rule has both an ordered freeze and an opening.
 ///
-/// True exactly at the `NPoS` pre-boundary height of a root that owns global control. No
+/// The installed threshold rule runs at the NPoS pre-boundary height. No
 /// governance state takes part: a pending Parliament slot never makes a pulse mandatory and
 /// never blocks a block that carries none.
 pub fn required(
@@ -87,8 +88,17 @@ pub fn required(
     if !owns_global_control(scope, world, current)? {
         return Ok(false);
     }
+    let pq = current.authorization.beacon == BeaconEpochBindingV1::PqV1;
+    if pq
+        && (world.active_global_beacon_key_session().is_some()
+            || world.global_beacon_key_sessions().iter().next().is_some()
+            || world.global_beacon_pulses().iter().next().is_some())
+    {
+        return Err("PQ consensus cannot carry threshold beacon state".into());
+    }
     let native = current.mode == ConsensusMode::Npos
-        && height.checked_add(1) == Some(current.authorization.last_height);
+        && (height.checked_add(1) == Some(current.authorization.last_height)
+            || (pq && height.checked_add(2) == Some(current.authorization.last_height)));
     #[cfg(all(test, sumeragi_core_mutation = "HC224"))]
     {
         Ok(native
@@ -103,7 +113,8 @@ pub fn required(
     }
 }
 
-/// Verify presence/absence and actual threshold proof at the immutable committed cut.
+/// Verify the threshold result field at the immutable committed cut.
+/// This alone cannot admit a PQ control or authorize a schedule step.
 /// This function consumes no node-local certificate signer subset or aggregator state.
 #[expect(
     clippy::large_types_passed_by_value,
@@ -152,6 +163,18 @@ pub fn capture(
         return Err("native beacon witness is outside its exact committed prestate".into());
     }
     let demanded = required(scope, world, current, height)?;
+    if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+        // Only the threshold result field is captured here. The native source
+        // checks original PQ frames before execution, and pristine schedule
+        // admission requires its lease even when this field is empty.
+        if supplied.is_some() {
+            return Err("unexpected threshold pulse under PQ beacon policy".into());
+        }
+        return Ok(VerifiedEpochPulse {
+            pulse: None,
+            link: None,
+        });
+    }
     let Some(pulse) = supplied else {
         return if demanded {
             Err("mandatory native beacon control witness is absent".into())

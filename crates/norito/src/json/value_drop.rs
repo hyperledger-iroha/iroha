@@ -52,22 +52,7 @@ pub fn drop_json_value_iteratively(mut pending: Value) {
         }
     }
 }
-pub(super) struct IterativeValueDropGuard(Option<Value>);
-impl IterativeValueDropGuard {
-    pub(super) fn new(value: Value) -> Self {
-        Self(Some(value))
-    }
-    pub(super) fn take(&mut self) -> Value {
-        self.0.take().expect("iterative JSON value guard is empty")
-    }
-}
-impl Drop for IterativeValueDropGuard {
-    fn drop(&mut self) {
-        if let Some(value) = self.0.take() {
-            drop_json_value_iteratively(value);
-        }
-    }
-}
+
 pub(super) enum ValueParseFrame {
     Array {
         values: Vec<Value>,
@@ -75,21 +60,11 @@ pub(super) enum ValueParseFrame {
     },
     Object {
         values: Map,
-        key: Option<String>,
+        key: String,
         child_depth: usize,
     },
 }
 impl ValueParseFrame {
-    fn drop_values(self) {
-        match self {
-            Self::Array { values, .. } => {
-                drop_json_value_iteratively(Value::Array(values));
-            }
-            Self::Object { values, .. } => {
-                drop_json_value_iteratively(Value::Object(values));
-            }
-        }
-    }
     pub(super) fn finish(self) -> Value {
         match self {
             Self::Array { values, .. } => Value::Array(values),
@@ -97,30 +72,26 @@ impl ValueParseFrame {
         }
     }
 }
+// Keep the current subtree under the same cleanup guard as its parents.
+// Value::take moves it to a parent or caller and leaves a harmless Null.
 pub(super) struct ValueParseState {
     pub(super) frames: Vec<ValueParseFrame>,
-    pub(super) completed: Option<Value>,
+    pub(super) completed: Value,
 }
 impl ValueParseState {
     pub(super) fn with_frame_capacity(frames: usize) -> Result<Self, Error> {
         Ok(Self {
             frames: try_decode_vec_with_capacity(frames)?,
-            completed: None,
+            completed: Value::Null,
         })
     }
-    pub(super) fn take_completed(&mut self) -> Value {
-        self.completed
-            .take()
-            .expect("iterative JSON parser has no completed value")
-    }
 }
+
 impl Drop for ValueParseState {
     fn drop(&mut self) {
-        if let Some(value) = self.completed.take() {
-            drop_json_value_iteratively(value);
-        }
+        drop_json_value_iteratively(self.completed.take());
         for frame in self.frames.drain(..) {
-            frame.drop_values();
+            drop_json_value_iteratively(frame.finish());
         }
     }
 }

@@ -230,6 +230,23 @@ def test_cardinality_refuses_before_set_enumeration(originals, monkeypatch):
     with pytest.raises(ArchiveError, match="inventory"): source.qualification_projection(changed, catalog=raw)
 
 
+def test_copied_tree_refuses_without_descriptor_support_before_open(copied, projection, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("unsupported tree reached filesystem")
+    # Exercise the native refusal on Windows and the same missing capability on POSIX.
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_DIRECTORY", raising=False)
+        patch.setattr(tree_owner, "_open_release_output_parent", forbidden)
+        with pytest.raises(ArchiveError, match="requires POSIX descriptor-relative support"):
+            custody.OriginalQualificationTree(copied, projection)
+    assert (copied / source.PAYLOAD).is_file()
+
+
+requires_posix_tree = pytest.mark.skipif(
+    os.name != "posix", reason="physical tree custody requires POSIX directory descriptors")
+
+
+@requires_posix_tree
 def test_original_tree_keeps_same_owner_and_closes_without_removing_inputs(copied, projection):
     owner = custody.OriginalQualificationTree(copied, projection)
     with owner:
@@ -245,6 +262,7 @@ def test_original_tree_keeps_same_owner_and_closes_without_removing_inputs(copie
     with pytest.raises(ArchiveError): owner.__enter__()
 
 
+@requires_posix_tree
 @pytest.mark.parametrize("change", ("missing", "source_extra", "metadata_extra", "empty_directory", "mode", "symlink", "hardlink", "fifo", "fixture_bytes"))
 def test_live_copied_core_cannot_substitute_implementation_selectors_or_physical_inputs(copied, projection, change):
     leaf = copied / source.PAYLOAD
@@ -263,6 +281,7 @@ def test_live_copied_core_cannot_substitute_implementation_selectors_or_physical
     assert owner._parent is None and owner._closed and owner._failed
 
 
+@requires_posix_tree
 def test_retained_core_cannot_follow_a_recreated_root(copied, projection):
     owner = custody.OriginalQualificationTree(copied, projection).__enter__()
     try:
@@ -294,6 +313,9 @@ def test_shared_physical_kernel_bounds_immutable_expectations_before_open(tmp_pa
     if kind == "long_name": members = (replace(members[0], path="x" * 1025),)
     def forbidden(*_args, **_kwargs): raise AssertionError("invalid expectations reached filesystem")
     monkeypatch.setattr(os, "open", forbidden)
+    # The platform check precedes member validation in the physical owner.
+    # Exercise the bounds directly even when descriptor custody is unavailable.
+    with pytest.raises(ArchiveError): tree_owner._validate_members(members)
     with pytest.raises(ArchiveError): tree_owner.OriginalTree(tmp_path, members)
 
 
@@ -302,6 +324,9 @@ def test_shared_kernel_exact_capacity_and_one_below(tmp_path, monkeypatch, limit
     members = (tree_owner.TreeMember("x", b"bytes", 0o644),)
     exact = 1 if limit == "MAX_TREE_FILES" else len(b"bytes")
     monkeypatch.setattr(tree_owner, limit, exact)
-    owner = tree_owner.OriginalTree(tmp_path, members); owner.close()
+    tree_owner._validate_members(members)
+    if os.name == "posix":
+        owner = tree_owner.OriginalTree(tmp_path, members); owner.close()
     monkeypatch.setattr(tree_owner, limit, exact - 1)
+    with pytest.raises(ArchiveError): tree_owner._validate_members(members)
     with pytest.raises(ArchiveError): tree_owner.OriginalTree(tmp_path, members)

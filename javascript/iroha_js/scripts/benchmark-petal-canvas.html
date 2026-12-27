@@ -1,0 +1,150 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Petal Canvas benchmark</title>
+<style>
+  body { background: black; color: white; display: flex; flex-wrap: wrap; gap: 1rem; }
+  canvas { max-width: 100%; max-height: 94vh; object-fit: contain; }
+</style>
+<canvas width="768" height="1251"></canvas>
+<pre role="status">Measuring the first pass…</pre>
+<script type="module">
+  import {
+    PetalCameraScanner, PetalLuma, PetalScanSession, PetalStreamEncoder, PetalStreamPlayer, PetalXorshift32,
+  } from "../src/petal.js";
+
+  const canvas = document.querySelector("canvas");
+  const result = document.querySelector("pre");
+  const params = new URLSearchParams(location.search);
+  const live = params.has("live");
+  const context = canvas.getContext("2d", { willReadFrequently: !live });
+  const rng = new PetalXorshift32(2);
+  const payload = Uint8Array.from({ length: 12182 }, () => rng.nextByte());
+  const encoder = new PetalStreamEncoder(payload, 2);
+  const matches = (completed) => completed?.payload.length === payload.length &&
+    completed.payload.every((value, i) => value === payload[i]);
+  const count = encoder.systematicFrames();
+  const captures = [];
+  let started;
+  const elapsed = () => performance.now() - started;
+  const median = (key) => {
+    const samples = captures.map((capture) => capture[key]).sort((a, b) => a - b);
+    return Number(samples[Math.floor(samples.length / 2)].toFixed(2));
+  };
+
+  // Read every displayed card back from Canvas. Decode after playback so the
+  // scanner cannot delay a sender sharing the same browser thread.
+  const player = new PetalStreamPlayer({
+    context,
+    encoder,
+    requestAnimationFrame: (draw) => requestAnimationFrame((now) => {
+      started = performance.now();
+      draw(now);
+    }),
+    onFrame(frame) {
+      const submitted = elapsed();
+      if (frame >= count) {
+        player.stop();
+        result.textContent = "Reading captured frames…";
+        requestAnimationFrame(report);
+        return;
+      }
+      const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+      const readback = elapsed();
+      captures.push({ started, submitted, readback, image: PetalLuma.fromImageData(pixels) });
+    },
+  });
+
+  function report() {
+    const session = new PetalScanSession();
+    let completed = null;
+    let firstCompleteCaptureMs;
+    let decodeToCompleteMs;
+    const start = performance.now();
+    for (const capture of captures) {
+      const outcome = session.push(capture.image, capture.started);
+      if (outcome.completed && !completed) {
+        completed = outcome.completed;
+        firstCompleteCaptureMs = Math.round(capture.started - captures[0].started);
+        decodeToCompleteMs = Math.round(performance.now() - start);
+      }
+    }
+    const decodeMs = Math.round(performance.now() - start);
+    const stats = session.stats();
+    result.textContent = JSON.stringify({
+      payloadBytes: payload.length, verified: matches(completed), firstCompleteCaptureMs, decodeToCompleteMs,
+      expectedFrames: count,
+      displayed: captures.length, skipped: count - captures.length,
+      medianSubmitMs: median("submitted"), medianThroughReadbackMs: median("readback"),
+      decodeMs, readable: stats.readable, fields: stats.fieldLanes,
+      turns: stats.turnLanes, kana: stats.kanaLanes,
+    }, null, 2);
+  }
+
+  // Exercise the real video callback, resampling and scanner paths while the
+  // sender is playing. No device permission is needed for a canvas stream.
+  function loopback() {
+    if (!canvas.captureStream) {
+      result.textContent = "This browser lacks canvas.captureStream().";
+      return;
+    }
+    const captureFps = Number(params.get("captureFps") ?? 60);
+    if (!Number.isFinite(captureFps) || captureFps < 1 || captureFps > 60) {
+      result.textContent = "Choose a captureFps value between 1 and 60.";
+      return;
+    }
+    const stream = canvas.captureStream(captureFps);
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    // Exercise the paint-based fallback even on a browser with video callbacks.
+    if (params.has("raf")) video.requestVideoFrameCallback = undefined;
+    let displayed = 0;
+    let stats;
+    let firstCaptureMs;
+    let scanMs = 0;
+    class TimedScanner extends PetalCameraScanner {
+      scanFrame() {
+        const before = performance.now();
+        const outcome = super.scanFrame();
+        scanMs += performance.now() - before;
+        return outcome;
+      }
+    }
+    const sender = new PetalStreamPlayer({ context, encoder, onFrame: () => { displayed += 1; } });
+    const scanner = new TimedScanner({
+      video, stream,
+      onProgress: (_, counters) => {
+        firstCaptureMs ??= Math.round(performance.now() - start);
+        stats = counters;
+      },
+      onComplete: (completed) => queueMicrotask(() => finish(completed)),
+      onError: (error) => finish(null, error),
+    });
+    const start = performance.now();
+    const timeoutSeconds = Math.max(10, Math.ceil(2 * count / captureFps));
+    const timer = setTimeout(() => finish(null, `Timed out after ${timeoutSeconds} seconds`), timeoutSeconds * 1000);
+    let finished = false;
+    function finish(completed, error) {
+      if (finished) return;
+      finished = true;
+      const elapsedMs = Math.round(performance.now() - start);
+      clearTimeout(timer);
+      sender.stop();
+      scanner.stop();
+      for (const track of stream.getTracks()) track.stop();
+      video.srcObject = null;
+      result.textContent = JSON.stringify({
+        payloadBytes: payload.length, verified: matches(completed), captureFps, elapsedMs,
+        polling: !video.requestVideoFrameCallback, firstCaptureMs, scanMs: Math.round(scanMs),
+        displayed, skipped: sender.frame + 1 - displayed, captured: stats?.frames,
+        readable: stats?.readable, fields: stats?.fieldLanes, turns: stats?.turnLanes,
+        kana: stats?.kanaLanes, error: error && String(error),
+      }, null, 2);
+    }
+    scanner.start().catch((error) => finish(null, error));
+    sender.start();
+  }
+
+  if (live) loopback();
+  else player.start();
+</script>

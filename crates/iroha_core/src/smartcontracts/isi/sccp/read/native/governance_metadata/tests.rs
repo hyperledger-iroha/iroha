@@ -217,11 +217,19 @@ fn original_pool_release_is_required_for_retry_and_cancellation_keeps_source_int
 
 #[test]
 fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
-    use crate::governance::parliament::{ParliamentAttemptStateV1, parliament_attempt_policy_v1};
+    use crate::{
+        governance::parliament_anonymous::{
+            AnonymousAttemptOriginV1, AnonymousParliamentAttemptStateV1,
+        },
+        smartcontracts::isi::parliament_anonymous::anonymous_pipeline_v1,
+    };
     use iroha_data_model::{
-        governance::types::{
-            GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceExpectedHeadPresentV1,
-            GovernanceExpectedHeadV1, GovernanceStageV1,
+        governance::{
+            anonymous_ballot::{
+                FrozenParliamentAttemptPolicyV1, ParliamentBallotPurposeV1,
+                ParliamentCandidateTestingPolicyV1,
+            },
+            types::{GovernanceExpectedHeadPresentV1, GovernanceExpectedHeadV1},
         },
         sccp::{
             governance::{
@@ -280,31 +288,37 @@ fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
         proposal: Box::new(body),
     });
     let content = ProposalContentId::new(kind.fingerprint());
-    let (risk_tier, required) = parliament_attempt_policy_v1(&kind);
+    let (risk_tier, required) = anonymous_pipeline_v1(&kind);
     let frozen = GovernanceExpectedHeadV1::Present(GovernanceExpectedHeadPresentV1 {
         subject_id: kind.governed_subject_id_v1().unwrap(),
         version: 77,
         head_root: [0x35; 32],
     });
-    let attempt = GovernanceAttemptV1 {
-        id: GovernanceAttemptId::derive_v1(content, 0),
-        proposal_content_id: content,
-        sequence: 0,
-        risk_tier,
-        stage: GovernanceStageV1::Qualification,
-        status: GovernanceAttemptStatusV1::Active,
-    };
-    let original = ParliamentAttemptStateV1::try_new(
-        attempt,
-        1,
-        1,
-        3,
-        kind.effect_preimage_hash_v1(),
-        frozen,
-        required,
+    let attempt = AnonymousGovernanceAttemptV1::new_v1(content, 0, risk_tier);
+    let policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &required,
+        &Default::default(),
+        Some(&Default::default()),
+        1_000,
+        20,
     )
     .unwrap();
-    stx.world.parliament_attempts.insert(attempt.id, original);
+    // An isolated diagnostic fixture cannot establish launch authority.
+    let original = AnonymousParliamentAttemptStateV1::try_new(
+        ParliamentBallotPurposeV1::CandidateTesting(
+            ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+        ),
+        attempt,
+        policy,
+        kind.clone(),
+        frozen,
+        AnonymousAttemptOriginV1 {
+            created_at_ms: 17_000,
+            randomness_redraws_before_attempt: 0,
+        },
+    )
+    .unwrap();
+    crate::state::parliament_anonymous_tables::store_attempt(&mut stx.world, attempt.id, original);
     stx.world.governance_proposals.insert(
         *content.as_bytes(),
         GovernanceProposalRecord {
@@ -320,6 +334,11 @@ fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
     let stop = AtomicBool::new(false);
     let detail = proposal(&stx, *content.as_bytes(), &pool, control(&stop)).unwrap();
     assert_eq!(detail.data().attempts.len(), 1);
+    assert_eq!(detail.data().latest_attempt, Some(attempt));
+    assert_eq!(
+        proposals(&stx, &pool, control(&stop)).unwrap().data().0[0].latest_attempt,
+        Some(attempt)
+    );
     assert_eq!(detail.data().attempts[0].attempt, attempt);
     assert_eq!(detail.data().attempts[0].expected_head, frozen);
     assert_eq!(detail.data().attempts[0].terminal_height, None);
@@ -367,9 +386,12 @@ fn proposal_diagnostics_preserve_frozen_heads_and_ordered_activation_intents() {
     let ready = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
     assert_eq!(ready.data().active_attempts.len(), 1);
     assert_eq!(ready.data().active_attempts[0].attempt, attempt);
-    assert!(!ready.data().active_attempts[0].due_available);
+    assert!(ready.data().active_attempts[0].due_available);
     assert_eq!(ready.data().active_attempts[0].next_due_height, None);
-    assert_eq!(ready.data().active_attempts[0].next_due_timestamp_ms, None);
+    assert_eq!(
+        ready.data().active_attempts[0].next_due_timestamp_ms,
+        Some(17_000)
+    );
     drop((detail, ready));
     assert_eq!(pool.reserved_bytes(), 0);
 }
@@ -379,6 +401,7 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
     use iroha_sccp::api::SccpGovernanceReadinessV1;
     let mut state = blank_state();
     state.gov.rules_committee_size = 19;
+    state.gov.citizenship_bond_amount = 5_u64.into();
     let mut block = state.block(header(40));
     let mut stx = block.transaction();
     let pool = AllocationBudget::new(4096);
@@ -417,7 +440,38 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
     stx.world
         .global_beacon_active_session
         .insert(crate::state::GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, [7; 32]);
+    for (index, bond) in [(1, 4_u64), (2, 5), (3, 6)] {
+        let owner = authority(index);
+        stx.world.citizens.insert(
+            owner.clone(),
+            crate::state::CitizenshipRecord::new(owner, bond.into(), 1),
+        );
+    }
     let missing = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
+    // No qualified observation follows from the node's configured five-unit floor.
+    assert_eq!(missing.data().eligible_citizens, None);
+    assert_eq!(
+        diagnostics::initial_electorate(stx.world(), control(&stop)).unwrap(),
+        Some(0)
+    );
+    let mut lifecycle = iroha_data_model::parameter::ParliamentLifecycleParametersV1::default();
+    lifecycle.sortition.minimum_citizenship_bond = 6_u64.into();
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            lifecycle.to_custom_parameter().unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(
+        diagnostics::initial_electorate(stx.world(), control(&stop)).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        readiness(&stx, &stx.gov, &pool, control(&stop))
+            .unwrap()
+            .data()
+            .eligible_citizens,
+        None
+    );
     assert_eq!(missing.data().active_beacon_session, Some([7; 32]));
     assert!(!missing.data().beacon_matches_current_roster);
     drop(missing);

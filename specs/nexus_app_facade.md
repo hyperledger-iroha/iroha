@@ -35,6 +35,14 @@ Every SDK exposes the same facade methods with native naming conventions:
 - `transferWithWallet(session, input)` runs draft, signature request,
   finalization, submission, and status wait as one call.
 
+In Rust, `NexusFinalizeOptions::wait` defaults to submission without polling.
+A requested wait requires a positive poll interval and a positive timeout that
+fits a monotonic deadline. The facade checks these before requesting a wallet
+signature or submitting. Every receipt must match the signed transaction.
+When a wait was requested, the receipt must include a status. Any supplied
+status must agree with its final response and show global, state-resolved
+`Applied` for that transaction at a positive block height.
+
 The transfer facade requires one authoritative route. Torii rejects a transfer
 that resolves to multiple routes before accepting it; the facade does not claim
 atomic multi-dataspace ownership or silently rewrite an explicit admission intent.

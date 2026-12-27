@@ -494,11 +494,13 @@ fn specification_carries_the_exact_descriptor() {
 
 #[test]
 fn plaintext_semantics_hash_is_pinned_and_domain_separated() {
+    use sha3::{Digest as _, Sha3_384};
+    let digest = |bytes: &[u8]| -> [u8; 48] { Sha3_384::digest(bytes).into() };
     let hash = ram_lfe_v1_plaintext_semantics_hash();
     assert_eq!(
         hash,
-        Hash::new(
-            [
+        digest(
+            &[
                 PLAINTEXT_SEMANTICS_DOMAIN,
                 RAM_LFE_V1_PLAINTEXT_SEMANTICS_DESCRIPTOR.as_bytes()
             ]
@@ -507,11 +509,11 @@ fn plaintext_semantics_hash_is_pinned_and_domain_separated() {
     );
     assert_ne!(
         hash,
-        Hash::new(RAM_LFE_V1_PLAINTEXT_SEMANTICS_DESCRIPTOR.as_bytes())
+        digest(RAM_LFE_V1_PLAINTEXT_SEMANTICS_DESCRIPTOR.as_bytes())
     );
     assert_eq!(
         hex::encode(hash.as_ref()),
-        "9e9e03d525dbe2b636182afacf550dbc2b9df921d86de2334ccd5f3d6ae26cc5"
+        "f5a46f5ae5cc363fe48a458ff6d8ebaefb80f38df721626c61b03638c5fa91c0b7a08b0d830ef0b109ad50a8c349f24b"
     );
 }
 

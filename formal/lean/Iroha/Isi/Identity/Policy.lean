@@ -15,7 +15,8 @@ def Policy.phoneOk (p : Policy) (s : State) : Bool :=
     match p.attestor, s.programs.get p.program with
     | some k, some g => g.backend.production && g.commitmentBackend.production &&
         g.id == p.program && g.owner == p.owner && g.backend == .hkdf &&
-        g.commitmentBackend == g.backend && !g.proofMode && k != g.resolver && k != g.opener && g.valid
+        g.commitmentBackend == g.backend && !g.proofMode && k != g.resolver && k != g.opener &&
+        (g.valid && k.mlDsa87)
     | _, _ => false
 
 /-- `ensure_policy_authorized`. -/
@@ -56,31 +57,34 @@ owner's signed program. -/
 theorem Policy.phone_pinned {p : Policy} {s : State} (hp : p.isPhone s = true)
     (h : p.phoneOk s = true) : p.phoneRetail = true ∧ p.e164 = true ∧ ∃ k g,
       p.attestor = some k ∧ s.programs.get p.program = some g ∧ g.owner = p.owner ∧
-      g.backend = .hkdf ∧ g.proofMode = false ∧ k ≠ g.resolver ∧ k ≠ g.opener := by
+      g.backend = .hkdf ∧ g.proofMode = false ∧ k ≠ g.resolver ∧ k ≠ g.opener ∧
+      k.mlDsa87 = true ∧ g.resolver.mlDsa87 = true ∧ g.opener.mlDsa87 = true := by
   unfold phoneOk at h
   simp only [hp, Bool.not_true, Bool.false_eq_true, if_false, Bool.and_eq_true] at h
   obtain ⟨⟨⟨h1, h2⟩, _⟩, h4⟩ := h
   split at h4
   · rename_i k g hk hg
     simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, Bool.not_eq_true'] at h4
-    exact ⟨h1, h2, k, g, hk, hg, h4.1.1.1.1.1.1.2, h4.1.1.1.1.1.2, h4.1.1.1.2, h4.1.1.2, h4.1.2⟩
+    exact ⟨h1, h2, k, g, hk, hg, h4.1.1.1.1.1.1.2, h4.1.1.1.1.1.2, h4.1.1.1.2,
+      h4.1.1.2, h4.1.2, h4.2.2, Program.admitted_keys h4.2.1⟩
   · cases h4
 
 /-- Registration needs no permission. In particular any account that first registered the program
 `phone_retail` with its own keys becomes the owner, resolver, opener and attestor of `phone#retail`. -/
-theorem RegisterPolicy.permissionless (a : AccountId) (p : Policy) (g : Program) (k : Nat) (w : W)
+theorem RegisterPolicy.permissionless (a : AccountId) (p : Policy) (g : Program) (k : AttestationKey) (w : W)
     (ho : p.owner = a) (hf : w.fam.policies.get p.id = none) (hr : p.phoneRetail = true)
     (he : p.e164 = true) (hp : p.program = w.fam.phoneProgram) (hk : p.attestor = some k)
     (hg : w.fam.programs.get p.program = some g) (hi : g.id = p.program) (hgo : g.owner = a)
-    (hv : g.valid = true) (hb : g.backend = .hkdf) (h1 : k ≠ g.resolver) (h2 : k ≠ g.opener) :
+    (hv : g.valid = true) (hb : g.backend = .hkdf) (h1 : k ≠ g.resolver) (h2 : k ≠ g.opener)
+    (ha : k.mlDsa87 = true) :
     (RegisterPolicy.exec a p).run w =
       .ok ((), { w with fam := { w.fam with policies := w.fam.policies.put p.id p } }) := by
   have hv' := hv
-  simp only [Program.valid, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hv'
+  simp only [Program.valid, Program.header, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hv'
   have hc : g.commitmentBackend = .hkdf := hv'.1.1.symm.trans hb
   have hok : p.phoneOk w.fam = true := by
     unfold Policy.phoneOk
-    simp [Policy.isPhone, hr, he, hp, hk, hi, hgo, ho, hv, hb, hc, h1, h2, hv'.1.2, Backend.production,
+    simp [Policy.isPhone, hr, he, hp, hk, hi, hgo, ho, hv, hb, hc, h1, h2, ha, hv'.1.2, Backend.production,
       show w.fam.programs.get w.fam.phoneProgram = some g from hp ▸ hg]
   refine (ok_iff ..).2 ⟨?_, rfl⟩
   intro x hx
@@ -96,12 +100,12 @@ theorem RegisterPolicy.permissionless (a : AccountId) (p : Policy) (g : Program)
 def ActivatePolicy.exec (a : AccountId) (id : Nat) : Prog State Unit := do
   let w ← view
   let p ← expect (w.fam.policies.get id) .notFound
-  checkAll [(a == p.owner, .unauthorized), (!p.active, .policy)]
+  checkAll [(a == p.owner, .unauthorized), (!p.active, .policy), (p.phoneOk w.fam, .policy)]
   setFam { w.fam with policies := w.fam.policies.put id { p with active := true } }
 
 theorem ActivatePolicy.ok_iff (a : AccountId) (id : Nat) (w w' : W) :
     (ActivatePolicy.exec a id).run w = .ok ((), w') ↔ ∃ p, w.fam.policies.get id = some p ∧
-      Guards.hold [(a == p.owner, .unauthorized), (!p.active, .policy)] ∧
+      Guards.hold [(a == p.owner, .unauthorized), (!p.active, .policy), (p.phoneOk w.fam, .policy)] ∧
       w' = { w with fam := { w.fam with
         policies := w.fam.policies.put id { p with active := true } } } := by
   isi_ok [ActivatePolicy.exec, checkAll_ok]

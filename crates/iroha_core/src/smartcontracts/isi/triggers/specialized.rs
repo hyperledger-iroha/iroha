@@ -631,14 +631,17 @@ mod tests {
     use iroha_primitives::const_vec::ConstVec;
     #[cfg(feature = "json")]
     use std::num::{NonZeroU32, NonZeroU64};
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     #[cfg(feature = "json")]
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("specialized trigger fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("specialized trigger fixture key generation should succeed")
     }
     #[cfg(feature = "json")]
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[cfg(feature = "json")]
     #[test]

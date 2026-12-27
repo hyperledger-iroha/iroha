@@ -16,9 +16,9 @@ use iroha_data_model::{
     },
     runtime::{
         definition::{
-            BindingV1, DefinitionDescriptorV1 as Descriptor, DefinitionId, EntrypointV1,
-            ImplementationCodeV1, InterfaceDescriptorV1, MigrationDescriptorV1, ResourceLimitsV1,
-            RootSelectionV1, SchemaV1, StorageShapeV1,
+            BindingV1, DefinitionDescriptorV1 as Descriptor, DefinitionId, DefinitionIds,
+            EntrypointV1, ImplementationCodeV1, InterfaceDescriptorV1, MigrationDescriptorV1,
+            ResourceLimitsV1, RootSelectionV1, SchemaV1, StorageShapeV1,
         },
         lifecycle::{ChangeSetV1, RestrictionKindV1, RootScopeV1, SelectionTransitionV1},
     },
@@ -163,7 +163,7 @@ pub(super) fn build_catalog(catalog: &mut ReleaseCatalog) -> Result<IronwoodCata
         }))?;
         interfaces.insert(wire_id.into(), interface);
     }
-    let mut interface_ids: Vec<_> = interfaces.values().copied().collect();
+    let mut interface_ids: DefinitionIds = interfaces.values().copied().collect();
     interface_ids.sort_unstable();
     for ids in [&mut bundle.reads, &mut bundle.writes, &mut bundle.scans] {
         for id in ids.iter_mut() {
@@ -208,8 +208,8 @@ pub(super) fn build_catalog(catalog: &mut ReleaseCatalog) -> Result<IronwoodCata
         })
         .collect();
     selection.check_closure(&catalog.definitions)?;
-    let mut from: Vec<_> = replacements.keys().copied().collect();
-    let mut to: Vec<_> = replacements.values().copied().collect();
+    let mut from: DefinitionIds = replacements.keys().copied().collect();
+    let mut to: DefinitionIds = replacements.values().copied().collect();
     from.sort_unstable();
     to.sort_unstable();
     let migration = catalog.publish(Descriptor::Migration(MigrationDescriptorV1 {
@@ -1041,6 +1041,22 @@ pub fn taira_time_ironwood_change_set(
         publish.push(descriptor);
     }
     selection_change_set(network, height, qualification, previous, &next, publish)
+}
+
+/// The selection the certified Time and Ironwood activation left on Taira: the compiled
+/// composition on the repair kernel. The change set leaves no restriction behind, so the
+/// selection does not depend on the height or qualification it was scheduled with.
+///
+/// # Errors
+/// The compiled repair or composition cannot be constructed.
+pub fn taira_time_ironwood_selection(network: NetworkId) -> Result<RootSelectionV1, CatalogError> {
+    let (repaired, published) = taira_repaired_chain(network)?;
+    Ok(
+        taira_time_ironwood_change_set(network, 2, [1; 32], &repaired, &published)?
+            .apply(&repaired, &published)
+            .map_err(|error| CatalogError::Parameters(error.to_string()))?
+            .selection,
+    )
 }
 
 /// Derive a compiled service-only release (including Time) from the CURRENT selection.

@@ -58,7 +58,7 @@ release goal.
 | F10 | Open | Product privacy integration — product/Core owners | Anonymous Parliament ballots (frozen credential root, nullifier and qualified PQ membership proof; public votes and tally) and complete Kaigi privacy semantics, with durable authority, restart and resource qualification. |
 | F11 | Active; private protocol unresolved | Standalone elections — protocol and product owners | An anonymous credential-authorized, choice-preserving, dropout-resilient election protocol with only the final accepted aggregate disclosed. Establish its complete opening, soundness and privacy arguments before production admission. |
 | F12 | Active; final regeneration after interfaces settle | Canonical APIs and SDK/native packages — SDK/release owners | Canonical Kotlin-owned JVM/Android delivery and maintained SDK consumers; qualify actual installed native execution, retained package/runtime custody, source-bound fixtures and final artifact delivery. |
-| F13 | Active; final runs after implementation | Formal/runtime/hardware qualification — validation owners | Required formal bounds, current-Native four-validator scenarios, larger-network resilience/scaling, full-proof hardware parity and fault quarantine, and unchanged-candidate resource evidence. Network scaling must compare authenticated lane activation, throughput and commit latency against the single-lane baseline. |
+| F13 | Active; final runs after implementation | Formal/runtime/hardware qualification — validation owners | Required formal bounds, current-Native four-validator scenarios, larger-network resilience/scaling, full-proof hardware parity and fault quarantine, and unchanged-candidate resource evidence. Network scaling compares authenticated lane activation, throughput and commit latency against the single-lane baseline and the computed global ceiling (lanes add no execution capacity, `sumeragi_lanes.md` §0). |
 | F14 | Queued after F01–F13 | Audit, candidate sealing and promotion — release/operators/reviewers | Resolve audit findings; qualify one exact-source candidate; collect genuine signed release/promotion evidence, authenticated publication/readback and rollback qualification. Code line-count gates are retired. |
 
 Work on independent owners proceeds concurrently. Shared Core/State/Queue/Kura
@@ -79,8 +79,12 @@ or a proof engine before its complete authoritative production consumer exists.
   fixed and elastic lane node tests, simulator coverage of a lane next to the
   global instance and a four-peer network soak with elastic scale-out/in under
   load and restarts.
-- Scaling: five fixed-workload one-/four-lane pairs, at least 1.5x throughput
-  and at most 1.25x p95 latency, with complete resource maxima through drain.
+- Scaling: five one-/four-lane pairs at one offered load above the computed
+  global ceiling (block input slots per block cadence): each variant's median
+  committed throughput within 10 % of the ceiling, four-lane throughput at
+  least 0.9x and p95 latency at most 1.25x the one-lane baseline, every lane
+  carrying load, with complete resource maxima through drain
+  (`scripts/sumeragi_scaling_gate.py`).
 - Release: locked workspace builds/tests, strict Clippy, formatting, codec
   guards, script suites, double fixture/OpenAPI regeneration, five-target native
   reproducibility/install smokes, provenance, SBOMs and dependency scans.

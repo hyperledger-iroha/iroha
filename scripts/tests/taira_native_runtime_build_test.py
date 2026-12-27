@@ -323,7 +323,9 @@ class NativeRuntimeBuildTests(unittest.TestCase):
         self.assertTrue((self.output / "bin/iroha").exists())
 
     def test_unsafe_existing_lane_is_not_chmodded_or_replaced(self):
-        self.target.mkdir(mode=0o755)
+        self.target.mkdir(mode=0o700)
+        # A private runner umask would otherwise turn the fixture into a valid lane.
+        self.target.chmod(0o755)
         identity = release.file_identity(self.target.lstat())
         with self.assertRaisesRegex(release.ReleaseArtifactError, "owner-held 0700"):
             self.run_runtime()

@@ -812,11 +812,9 @@ mod tests {
                 DomainId::try_new("reserve", "universal").expect("reserve domain"),
                 "xor".parse().expect("reserve asset"),
             ),
-            custody_account: iroha_data_model::account::AccountId::new(
-                iroha_crypto::derive_non_signing_ed25519_public_key(
-                    b"iroha:sorafs:client-reserve-custody-test:v1",
-                    &[],
-                ),
+            custody_account: iroha_data_model::account::AccountId::protocol(
+                iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+                &[b"reserve"],
             ),
             treasury_account: client.account.clone(),
             operations_authority: client.account.clone(),

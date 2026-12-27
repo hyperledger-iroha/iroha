@@ -1,6 +1,8 @@
 //! Private original-pool SCCP source facts reconstructed from authenticated deltas.
 //! No decoded World value initializes these stores. A store is local to one scan and
 //! remains provisional until that scan reaches its exact captured native tip.
+mod taira;
+
 use super::*;
 use crate::smartcontracts::isi::sccp::committee_storage::CommitteeStorage;
 use crate::state::sccp_forgery_custody::{ForgeryStorageError, OffenceStorage};
@@ -8,6 +10,7 @@ use concread::bptree::{
     AllocationDemand, ClonePlanning, NodeCloning, NodeFunding, PlanningError, Prepaid,
 };
 use iroha_allocation::{AllocationCharge, AllocationReservation};
+use iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1;
 use mv::storage::{AdmittedBlockError, AdmittedStorageError, AdmittedStoragePolicy, Storage};
 use std::alloc::Layout;
 
@@ -91,6 +94,52 @@ impl Facts {
     pub(super) fn chunk(&self, index: u64) -> Option<[u8; 32]> {
         self.chunks.view().get(&index).copied()
     }
+    /// Only after the archived carrier and the original delta were authenticated.
+    /// This path excludes every Submit. It cannot import an offence key or
+    /// interpret a current generation as a predecessor record.
+    pub(super) fn apply_taira(
+        &mut self,
+        entry: delta::Entry<'_>,
+        budget: &AllocationBudget,
+        origin: &TairaOriginV1,
+    ) -> Result<(), Error> {
+        match entry.name {
+            b"sccp_committee_generations" => {
+                self.apply_generation(entry, |bytes| taira::generation(origin, bytes, budget))
+            }
+            b"sccp_forgery_offences" => Err(invalid("unexpected archived SCCP offence")),
+            _ => self.apply(entry, budget),
+        }
+    }
+
+    fn apply_generation(
+        &mut self,
+        entry: delta::Entry<'_>,
+        read: impl FnOnce(&[u8]) -> Result<RetainedSccpGeneration, Error>,
+    ) -> Result<(), Error> {
+        let key: u64 = delta::fixed(entry.key.ok_or_else(|| invalid("generation key missing"))?)?;
+        if let Some(bytes) = entry.value {
+            let owner = read(bytes)?;
+            if key != owner.generation {
+                return Err(invalid("original generation key differs"));
+            }
+            self.generations
+                .try_with_admitted_block(|block| {
+                    block
+                        .try_insert_admitted(key, owner)
+                        .map_err(|(_, error)| error)
+                })
+                .map_err(block)?;
+        } else {
+            self.generations
+                .try_with_admitted_block(|block| {
+                    block.try_remove_admitted(key).map_err(|(_, error)| error)
+                })
+                .map_err(block)?;
+        }
+        Ok(())
+    }
+
     /// One atomic private edit. The caller advances its delta cursor only after success.
     /// Offences were already installed from the verified Submit in Network order; their
     /// raw delta entries are checked separately, never decoded into authority here.
@@ -107,28 +156,10 @@ impl Facts {
             b"sccp_forgery_max_generation" => self.maximum = delta::fixed(value()?)?,
             b"sccp_anchor_open" => self.open = anchors(value()?, budget)?,
             b"sccp_committee_generations" => {
-                let key: u64 =
-                    delta::fixed(entry.key.ok_or_else(|| invalid("generation key missing"))?)?;
-                if let Some(bytes) = entry.value {
-                    let owner = RetainedSccpGeneration::decode_canonical(bytes, budget)
-                        .map_err(generation_error)?;
-                    if key != owner.generation {
-                        return Err(invalid("original generation key differs"));
-                    }
-                    self.generations
-                        .try_with_admitted_block(|block| {
-                            block
-                                .try_insert_admitted(key, owner)
-                                .map_err(|(_, error)| error)
-                        })
-                        .map_err(block)?;
-                } else {
-                    self.generations
-                        .try_with_admitted_block(|block| {
-                            block.try_remove_admitted(key).map_err(|(_, error)| error)
-                        })
-                        .map_err(block)?;
-                }
+                self.apply_generation(entry, |bytes| {
+                    RetainedSccpGeneration::decode_canonical(bytes, budget)
+                        .map_err(generation_error)
+                })?;
             }
             b"sccp_anchor_chunks" => {
                 let key: u64 =

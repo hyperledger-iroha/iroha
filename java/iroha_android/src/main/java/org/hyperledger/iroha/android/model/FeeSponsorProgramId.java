@@ -22,7 +22,7 @@ public final class FeeSponsorProgramId {
     this.sponsor = AccountIdLiteral.requireCanonicalI105Address(sponsor, "sponsor");
     try {
       this.sponsorIdentity =
-          AccountAddress.parseEncodedIgnoringCurveSupport(this.sponsor, null).canonicalBytes();
+          AccountAddress.parseEncoded(this.sponsor, null).canonicalBytes();
     } catch (final AccountAddress.AccountAddressException error) {
       throw new IllegalStateException("validated sponsor account could not be parsed", error);
     }

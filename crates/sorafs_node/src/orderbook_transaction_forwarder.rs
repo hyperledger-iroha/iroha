@@ -296,9 +296,9 @@ pub fn validate_orderbook_reconciliation_material_v1(
 /// Validate retained material against one coherent finalized policy/book snapshot.
 ///
 /// Governed matcher authority selection and revision CAS remain private implementation details of
-/// this forwarder. Provider-signed settlement receipts are relayable, so their outer transaction
-/// authority is retained for audit/idempotency but is not compared with the custody release
-/// authority.
+/// this forwarder. This context retains the outer receipt signer for audit and idempotency.
+/// The finalized channel and selected runtime determine who can authorize settlement.
+/// The custody release authority remains a separate binding.
 #[must_use]
 pub fn validate_orderbook_finalized_context_v1(
     delivery: &OrderbookTransactionPendingV1,
@@ -694,9 +694,9 @@ impl OrderbookTransactionForwarder {
     }
     /// Validate and durably accept one unsigned operation for an explicit signer.
     ///
-    /// Match and maintenance still require the active governed matcher. Settlement receipts accept
-    /// any explicitly configured relayer account; the canonical provider signature remains the
-    /// delivery authorization and ledger execution uses the channel's immutable custody authority.
+    /// Match and maintenance require the active governed matcher. For settlement, this queue
+    /// retains the explicitly supplied transaction signer. Under the reliability selection
+    /// the signer must be the channel buyer who verified the delivered bytes.
     pub fn enqueue_unsigned_operation_with_authority(
         &self,
         authority: AccountId,
@@ -716,10 +716,10 @@ impl OrderbookTransactionForwarder {
     }
     /// Validate and durably accept one exact canonical signed transaction.
     ///
-    /// Match and maintenance signatures must use the exact governed matcher. A settlement receipt
-    /// may be wrapped by any valid transaction signer because the canonical receipt carries the
-    /// provider authorization. Every signed transaction must bind the exact active network retained
-    /// in the finalized context.
+    /// Match and maintenance signatures must use the exact governed matcher. Under the
+    /// reliability selection, forward the buyer's exact signed transaction containing the
+    /// provider-signed receipt. Every signed transaction must bind the exact active network
+    /// retained in the finalized context. Queue acceptance alone does not imply settlement.
     pub fn enqueue_signed_transaction(
         &self,
         signed_transaction_bytes: &[u8],

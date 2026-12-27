@@ -1,10 +1,10 @@
 //! Keep live Kaigi relay routes bound to their registered HPKE keys.
 
 use super::{
-    AccountId, Error, IndexedKaigiDependency, KAIGI_DEPENDENCY_ACTIVE_CALL, StateTransaction,
-    relay_error, validate_indexed_kaigi_dependency,
+    AccountId, Error, IndexedKaigiDependency, KAIGI_DEPENDENCY_ACTIVE_CALL, RouteRelays,
+    StateTransaction, relay_error, validate_indexed_kaigi_dependency,
 };
-use mv::storage::StorageReadOnly;
+use crate::state::range_bounds::index_members;
 
 /// Reject changing a relay's route while a live call's usable manifest names its exact ID.
 ///
@@ -21,36 +21,40 @@ pub(super) fn ensure_no_active_manifest_reference(
     relay_id: &AccountId,
     operation: &str,
 ) -> Result<(), Error> {
-    let Some(dependencies) = state_transaction
-        .world
-        .kaigi_account_dependencies
-        .get(relay_id)
-    else {
-        return Ok(());
-    };
     let now_ms = state_transaction.block_unix_timestamp_ms();
-    for dependency in dependencies {
-        if dependency.0 != KAIGI_DEPENDENCY_ACTIVE_CALL {
+    for dependency in index_members(
+        &state_transaction.world.kaigi_account_dependencies,
+        relay_id,
+    ) {
+        if dependency.0 < KAIGI_DEPENDENCY_ACTIVE_CALL {
             continue;
         }
-        let IndexedKaigiDependency::ActiveCall(record) =
+        let indexed =
             validate_indexed_kaigi_dependency(&state_transaction.world, relay_id, dependency)
                 .map_err(|error| {
                     state_transaction
                         .world
                         .attempt_error_to_instruction_error(error)
-                })?
-        else {
-            return Err(Error::InvariantViolation(
-                "Kaigi active-call dependency changed kind during relay preflight".into(),
-            ));
+                })?;
+        let (call, route) = match &indexed {
+            IndexedKaigiDependency::ActiveCall(record) => (
+                &record.id,
+                record.relay_manifest.as_ref().map(RouteRelays::from),
+            ),
+            IndexedKaigiDependency::TypedCall(call) => {
+                (&call.id, call.relay_route.as_ref().map(RouteRelays::from))
+            }
+            IndexedKaigiDependency::RelayRegistration | IndexedKaigiDependency::RelayFeedback => {
+                return Err(Error::InvariantViolation(
+                    "Kaigi active-call dependency changed kind during relay preflight".into(),
+                ));
+            }
         };
-        if record.relay_manifest.as_ref().is_some_and(|manifest| {
-            manifest.expiry_ms > now_ms && manifest.hops.iter().any(|hop| &hop.relay_id == relay_id)
+        if route.is_some_and(|route| {
+            route.expiry_ms > now_ms && route.hops.iter().any(|hop| hop.relay_id == relay_id)
         }) {
             return Err(relay_error(format!(
-                "cannot {operation} relay {relay_id}: active Kaigi {} manifest still references its registered HPKE key",
-                record.id
+                "cannot {operation} relay {relay_id}: active Kaigi {call} manifest still references its registered HPKE key"
             )));
         }
     }
@@ -67,10 +71,17 @@ mod tests {
         with_state_transaction, with_state_transaction_at,
     };
     use super::*;
-    use crate::smartcontracts::isi::Execute;
+    use crate::{smartcontracts::isi::Execute, state::WorldReadOnly};
     use iroha_data_model::{
-        isi::kaigi::{CreateKaigi, EndKaigi, RegisterKaigiRelay, UnregisterKaigiRelay},
-        kaigi::{KaigiId, KaigiRecord, KaigiStatus, NewKaigi},
+        HasMetadata,
+        isi::kaigi::{
+            CreateKaigi, EndKaigi, RegisterKaigiRelay, ReportKaigiRelayHealth,
+            SetKaigiRelayManifest, UnregisterKaigiRelay,
+        },
+        kaigi::{
+            KAIGI_RELAY_LEASE_MS_V1, KaigiId, KaigiRecord, KaigiRelayHealthStatus, KaigiStatus,
+            NewKaigi, kaigi_relay_lease_key,
+        },
         prelude::{Account, Domain, Register},
     };
     use iroha_model_base::name::Name;
@@ -226,11 +237,144 @@ mod tests {
             .execute(&relay, stx)
             .expect("an expired manifest no longer blocks retirement");
             assert!(load_relay_registration(stx, &domain, &relay).is_none());
+            stx.world.take_external_events();
+            let error = ReportKaigiRelayHealth {
+                call_id: call.clone(),
+                relay_id: relay.clone(),
+                status: KaigiRelayHealthStatus::Degraded,
+                reported_at_ms: expiry_ms - 1,
+                notes: None,
+            }
+            .execute(&host, stx)
+            .expect_err("a retired relay must not regain feedback through an expired manifest");
+            assert_smart_contract_error(error, "expiry");
+            assert!(
+                super::super::load_relay_feedback(stx, &relay)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !stx.world
+                    .domain(&domain)
+                    .unwrap()
+                    .metadata()
+                    .contains(&kaigi_relay_lease_key(&relay).unwrap())
+            );
+            assert!(stx.world.take_external_events().is_empty());
             // The retained call keeps its self-contained historical manifest.
             assert_eq!(
                 load_call_record(stx, &call).relay_manifest.as_ref(),
                 Some(&manifest)
             );
+        });
+    }
+
+    #[test]
+    fn operator_lease_bounds_new_and_renewed_routes_and_report_end_ordering() {
+        let (domain, host, _) = sample_ids();
+        let call = KaigiId::new(domain.clone(), "lease-limit".parse().unwrap());
+        let mut manifest = sample_manifest();
+        let relay = manifest.hops[0].relay_id.clone();
+        with_state_transaction_at(20, |stx| {
+            Register::domain(Domain::new(domain.clone()))
+                .execute(&ALICE_ID, stx)
+                .unwrap();
+            Register::account(Account::new(host.clone()))
+                .execute(&ALICE_ID, stx)
+                .unwrap();
+            register_manifest_relays(stx, &domain, &manifest);
+            // A hop registered twenty milliseconds earlier determines the route deadline.
+            let lease = kaigi_relay_lease_key(&relay).unwrap();
+            stx.world
+                .domain_mut(&domain)
+                .unwrap()
+                .metadata_mut()
+                .insert(lease.clone(), KAIGI_RELAY_LEASE_MS_V1);
+            let mut template = NewKaigi::with_defaults(call.clone(), host.clone());
+            manifest.expiry_ms = KAIGI_RELAY_LEASE_MS_V1 + 1;
+            template.relay_manifest = Some(manifest.clone());
+            let error = CreateKaigi {
+                call: template.clone(),
+                commitment: None,
+                nullifier: None,
+                roster_root: None,
+                proof: None,
+            }
+            .execute(&host, stx)
+            .expect_err("the host cannot outlast the shortest lease");
+            assert_smart_contract_error(error, "operator's lease");
+            manifest.expiry_ms -= 1;
+            template.relay_manifest = Some(manifest.clone());
+            store_kaigi_record_for_testing(stx, &KaigiRecord::from_new(&template, 0)).unwrap();
+            super::super::ensure_manifest_relays_registered(stx, &manifest)
+                .expect("exact lease expiry");
+            manifest.expiry_ms += 1;
+            let update = SetKaigiRelayManifest {
+                call_id: call.clone(),
+                relay_manifest: Some(manifest.clone()),
+            };
+            let error = update
+                .clone()
+                .execute(&host, stx)
+                .expect_err("renewal still requires the operator");
+            assert_smart_contract_error(error, "operator's lease");
+            let registration = load_relay_registration(stx, &domain, &relay).unwrap();
+            RegisterKaigiRelay {
+                relay: registration,
+            }
+            .execute(&relay, stx)
+            .expect("renew the unchanged descriptor");
+            assert_eq!(
+                stx.world
+                    .domain(&domain)
+                    .unwrap()
+                    .metadata()
+                    .get(&lease)
+                    .unwrap()
+                    .try_into_any_norito::<u64>()
+                    .unwrap(),
+                KAIGI_RELAY_LEASE_MS_V1 + 20
+            );
+            update.execute(&host, stx).unwrap();
+            ReportKaigiRelayHealth {
+                call_id: call.clone(),
+                relay_id: relay.clone(),
+                status: KaigiRelayHealthStatus::Healthy,
+                reported_at_ms: 15,
+                notes: None,
+            }
+            .execute(&host, stx)
+            .unwrap();
+            SetKaigiRelayManifest {
+                call_id: call.clone(),
+                relay_manifest: None,
+            }
+            .execute(&host, stx)
+            .unwrap();
+            stx.world.take_external_events();
+            let end = EndKaigi {
+                call_id: call.clone(),
+                ended_at_ms: Some(10),
+                commitment: None,
+                nullifier: None,
+                roster_root: None,
+                proof: None,
+            };
+            let error = end
+                .clone()
+                .execute(&host, stx)
+                .expect_err("backdating before removed route's report");
+            assert_smart_contract_error(error, "current block time");
+            assert!(stx.world.take_external_events().is_empty());
+            EndKaigi {
+                ended_at_ms: None,
+                ..end
+            }
+            .execute(&host, stx)
+            .unwrap();
+            assert_eq!(load_call_record(stx, &call).ended_at_ms, Some(20));
+            super::super::collect_kaigi_account_dependencies_at(&stx.world, Some(20))
+                .expect("the retained report is consistent with the finalized end");
         });
     }
 
@@ -267,15 +411,14 @@ mod tests {
                 &Name::from_str("a-missing-call").expect("missing call name"),
             )
             .expect("missing call metadata key");
+            let missing = (
+                KAIGI_DEPENDENCY_ACTIVE_CALL,
+                domain.clone(),
+                missing_call_key,
+            );
             stx.world
                 .kaigi_account_dependencies
-                .get_mut(&relay)
-                .expect("relay dependency bucket")
-                .insert((
-                    KAIGI_DEPENDENCY_ACTIVE_CALL,
-                    domain.clone(),
-                    missing_call_key,
-                ));
+                .insert((relay.clone(), missing), ());
             let registration =
                 load_relay_registration(stx, &domain, &relay).expect("relay registration");
             let mut rotated = registration.clone();

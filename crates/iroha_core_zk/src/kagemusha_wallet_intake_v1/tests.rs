@@ -76,6 +76,144 @@ fn existing_account(seed: u8, algorithm: Algorithm) -> (KeyPair, AccountId, Vec<
     (key, owner, original)
 }
 
+/// The 32 raw bytes of an Ed25519 key pair's public key, as a native export carries them.
+fn key_bytes(key: &KeyPair) -> [u8; 32] {
+    key.public_key().to_bytes().1.try_into().unwrap()
+}
+
+fn multisig_account(seeds: &[u8]) -> AccountId {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let members = seeds
+        .iter()
+        .map(|seed| {
+            let key = KeyPair::from_seed(vec![*seed; 32], Algorithm::Ed25519);
+            MultisigMember::new(key.public_key().clone(), 1).unwrap()
+        })
+        .collect();
+    AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap())
+}
+
+/// The section 6.5 checks run in their order: class, clear curve, canonical Ed25519 key,
+/// binding. Each refusal below also fails every later check, so the reported step pins the
+/// order, and a forged key (valid Ed25519, another account's) is refused by the binding.
+#[test]
+fn account_key_checks_run_in_the_section_6_5_order() {
+    let (key, owner, _) = existing_account(3, Algorithm::Ed25519);
+    let (forged, _, _) = existing_account(5, Algorithm::Ed25519);
+    let (secp_key, secp, _) = existing_account(9, Algorithm::Secp256k1);
+    let multisig = multisig_account(&[3]);
+    // Not canonical Ed25519: the identity point, small order.
+    let mut small_order = [0; 32];
+    small_order[0] = 1;
+    // A multisig account is refused by its class, even with a member's key.
+    assert_eq!(
+        bind_account_key_bytes(&multisig, &key_bytes(&key)).unwrap_err(),
+        AccountKeyRefusalV1::Class
+    );
+    assert_eq!(
+        bind_account_public_key(&multisig, key.public_key()).unwrap_err(),
+        AccountKeyRefusalV1::Class
+    );
+    // A single-key account of another curve is refused by its curve before any key is read.
+    assert_eq!(
+        bind_account_key_bytes(&secp, &small_order).unwrap_err(),
+        AccountKeyRefusalV1::Curve
+    );
+    assert_eq!(
+        bind_account_public_key(&secp, secp_key.public_key()).unwrap_err(),
+        AccountKeyRefusalV1::Curve
+    );
+    // An Ed25519 account: a key that is not canonical Ed25519, then a forged key.
+    assert_eq!(
+        bind_account_key_bytes(&owner, &small_order).unwrap_err(),
+        AccountKeyRefusalV1::Key
+    );
+    assert_eq!(
+        bind_account_public_key(&owner, secp_key.public_key()).unwrap_err(),
+        AccountKeyRefusalV1::Key
+    );
+    assert_eq!(
+        bind_account_key_bytes(&owner, &key_bytes(&forged)).unwrap_err(),
+        AccountKeyRefusalV1::Binding
+    );
+    assert_eq!(
+        bind_account_public_key(&owner, forged.public_key()).unwrap_err(),
+        AccountKeyRefusalV1::Binding
+    );
+    // The account's own key is admitted by both forms.
+    assert_eq!(
+        bind_account_key_bytes(&owner, &key_bytes(&key)).unwrap(),
+        *key.public_key()
+    );
+    assert!(core::ptr::eq(
+        bind_account_public_key(&owner, key.public_key()).unwrap(),
+        key.public_key()
+    ));
+}
+
+/// Authorization refuses a forged key, and a key other than the retained one, with the
+/// existing error and before any signature is read; the retained key alone is not trusted.
+#[test]
+fn account_authorization_refuses_forged_and_unretained_keys_before_the_signature() {
+    let (key, owner, _) = existing_account(13, Algorithm::Ed25519);
+    let (forged, _, _) = existing_account(15, Algorithm::Ed25519);
+    let message = [17; 32];
+    let signature = Signature::try_new(key.private_key(), &message).unwrap();
+    let forged_signature = Signature::try_new(forged.private_key(), &message).unwrap();
+    authorize_account(
+        &owner,
+        key.public_key(),
+        &key_bytes(&key),
+        &message,
+        signature.payload(),
+    )
+    .unwrap();
+    let refused = |retained: &KeyPair, supplied: &KeyPair, signature: &[u8]| {
+        authorize_account(
+            &owner,
+            retained.public_key(),
+            &key_bytes(supplied),
+            &message,
+            signature,
+        )
+    };
+    for (retained, supplied, signature) in [
+        // The forged key signs, but does not bind the account.
+        (&forged, &forged, forged_signature.payload()),
+        (&key, &forged, forged_signature.payload()),
+        // The account's key, but not the one begin retained (a retained key that does
+        // not bind cannot come from begin; it is still not trusted alone).
+        (&forged, &key, signature.payload()),
+    ] {
+        assert!(matches!(
+            refused(retained, supplied, signature),
+            Err(Error::Authority("existing single Ed25519 account"))
+        ));
+    }
+    // A malformed signature is reported only after the key: the key error wins.
+    assert!(matches!(
+        refused(&key, &forged, &[]),
+        Err(Error::Authority("existing single Ed25519 account"))
+    ));
+    assert!(matches!(
+        refused(&key, &key, &[]),
+        Err(Error::Authority("original account authorization bound"))
+    ));
+    // A non-canonical key is refused as a key, not as a signature.
+    let mut small_order = [0; 32];
+    small_order[0] = 1;
+    assert!(matches!(
+        authorize_account(
+            &owner,
+            key.public_key(),
+            &small_order,
+            &message,
+            signature.payload()
+        ),
+        Err(Error::Authority("existing single Ed25519 account"))
+    ));
+}
+
 #[test]
 fn account_original_must_be_exact_existing_ed25519_owner() {
     let (_, owner, original) = existing_account(7, Algorithm::Ed25519);
@@ -117,7 +255,9 @@ fn native_open_authorization_binds_every_exact_original_and_source_role() {
         [&credential, &certificate, &account_original, &[7, 8]],
     );
     let signature = Signature::try_new(key.private_key(), &message).unwrap();
-    authorize_account(&owner, &message, signature.payload()).unwrap();
+    let retained = key.public_key();
+    let key_bytes = key_bytes(&key);
+    authorize_account(&owner, retained, &key_bytes, &message, signature.payload()).unwrap();
     for changed in [
         open_message(
             &nonce,
@@ -184,7 +324,9 @@ fn native_open_authorization_binds_every_exact_original_and_source_role() {
         ),
     ] {
         assert_ne!(changed, message);
-        assert!(authorize_account(&owner, &changed, signature.payload()).is_err());
+        assert!(
+            authorize_account(&owner, retained, &key_bytes, &changed, signature.payload()).is_err()
+        );
     }
     let (_, other, foreign_original) = existing_account(53, Algorithm::Ed25519);
     let other_message = open_message(
@@ -195,8 +337,19 @@ fn native_open_authorization_binds_every_exact_original_and_source_role() {
         [&credential, &certificate, &foreign_original, &[7, 8]],
     );
     assert_ne!(other_message, message);
-    assert!(authorize_account(&other, &message, signature.payload()).is_err());
-    assert!(authorize_account(&owner, &other_message, signature.payload()).is_err());
+    assert!(
+        authorize_account(&other, retained, &key_bytes, &message, signature.payload()).is_err()
+    );
+    assert!(
+        authorize_account(
+            &owner,
+            retained,
+            &key_bytes,
+            &other_message,
+            signature.payload()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -205,17 +358,25 @@ fn account_authorization_rejects_wrong_length_mutations_and_non_ed_owner() {
     let message = [61; 32];
     let signature = Signature::try_new(key.private_key(), &message).unwrap();
     assert_eq!(signature.payload().len(), 64);
-    authorize_account(&owner, &message, signature.payload()).unwrap();
-    assert!(authorize_account(&owner, &message, &signature.payload()[..63]).is_err());
+    let retained = key.public_key();
+    let bytes = key_bytes(&key);
+    let check = |account: &AccountId, message: &[u8], signature: &[u8]| {
+        authorize_account(account, retained, &bytes, message, signature)
+    };
+    check(&owner, &message, signature.payload()).unwrap();
+    assert!(check(&owner, &message, &signature.payload()[..63]).is_err());
     let mut trailing = signature.payload().to_vec();
     trailing.push(0);
-    assert!(authorize_account(&owner, &message, &trailing).is_err());
-    assert!(authorize_account(&owner, &message[..31], signature.payload()).is_err());
+    assert!(check(&owner, &message, &trailing).is_err());
+    assert!(check(&owner, &message[..31], signature.payload()).is_err());
     let mut changed = signature.payload().to_vec();
     changed[0] ^= 1;
-    assert!(authorize_account(&owner, &message, &changed).is_err());
+    assert!(check(&owner, &message, &changed).is_err());
     let (_, secp, _) = existing_account(67, Algorithm::Secp256k1);
-    assert!(authorize_account(&secp, &message, signature.payload()).is_err());
+    assert!(matches!(
+        check(&secp, &message, signature.payload()),
+        Err(Error::Authority("existing single Ed25519 account"))
+    ));
 }
 
 #[test]
@@ -255,17 +416,41 @@ fn account_refusal_and_retry_reuse_exact_original_challenge() {
         [&[1, 2], &[3, 4], &account_original, &[5, 6]],
     );
     let signature = Signature::try_new(key.private_key(), &challenge).unwrap();
+    let retained = key.public_key();
+    let bytes = key_bytes(&key);
     let owner = Box::new((account, challenge.clone()));
     let address = std::ptr::from_ref(owner.as_ref());
     let Err((owner, Error::Authority(_))) = retain_checked(owner, |data| {
-        authorize_account(&data.0, &data.1, &signature.payload()[..63])
+        authorize_account(
+            &data.0,
+            retained,
+            &bytes,
+            &data.1,
+            &signature.payload()[..63],
+        )
     }) else {
         panic!("invalid original signature must retain owner");
     };
     assert_eq!(std::ptr::from_ref(owner.as_ref()), address);
     assert_eq!(owner.1, challenge);
+    // A forged key is refused with the same owner retained.
+    let (forged, _, _) = existing_account(72, Algorithm::Ed25519);
+    let Err((owner, Error::Authority("existing single Ed25519 account"))) =
+        retain_checked(owner, |data| {
+            authorize_account(
+                &data.0,
+                retained,
+                &key_bytes(&forged),
+                &data.1,
+                signature.payload(),
+            )
+        })
+    else {
+        panic!("forged account key must retain owner");
+    };
+    assert_eq!(std::ptr::from_ref(owner.as_ref()), address);
     let Ok((owner, ())) = retain_checked(owner, |data| {
-        authorize_account(&data.0, &data.1, signature.payload())
+        authorize_account(&data.0, retained, &bytes, &data.1, signature.payload())
     }) else {
         panic!("same original challenge/signature must verify");
     };

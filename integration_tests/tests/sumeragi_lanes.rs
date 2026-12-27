@@ -1,7 +1,7 @@
 //! Lanes on real peers (`specs/sumeragi_lanes.md`): four validators run the global chain and a
 //! fixed lane over P2P. A transaction routed to the lane is carried by a certified lane block,
 //! merged by the global chain and committed on every peer, before and after the whole cluster
-//! restarts.
+//! restarts. The certified lane frames on every peer's disk survive that restart unchanged.
 use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
@@ -14,8 +14,8 @@ use iroha::data_model::{
     isi::{Log, Register, SetParameter},
     parameter::{Parameter, system::SumeragiParameters},
     sumeragi_lanes::{
-        SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy, SumeragiLaneRoute,
-        SumeragiLaneStatus,
+        SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy, SumeragiLaneRecord,
+        SumeragiLaneRoute, SumeragiLaneStatus,
     },
 };
 use iroha_data_model::level::Level;
@@ -32,6 +32,10 @@ mod soak;
 /// Independent native committees, stalled-lane isolation and retained-history restart.
 #[path = "sumeragi_lanes_disjoint.rs"]
 mod disjoint;
+
+/// Certified lane frames on the disks of stopped validators.
+#[path = "sumeragi_lanes_frames.rs"]
+mod frames;
 
 const TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 const LANE: LaneId = LaneId::new(2);
@@ -71,47 +75,105 @@ fn lane_policy(topology: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
     }
 }
 
-fn builder() -> NetworkBuilder {
+/// Keep the disposable network local, including every subsequent validator boot.
+fn lane_network_builder() -> NetworkBuilder {
     NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(iroha_data_model::isi::SetParameter::new(
-            iroha_data_model::parameter::Parameter::Custom({
-                let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-                fees.fee_sink_account_id = iroha_test_samples::ALICE_ID.clone();
-                fees.base_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_byte_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_instruction_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_gas_unit_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.into_custom_parameter()
-                    .expect("explicit signed fixture fee policy")
-            }),
-        ))
         .with_config_layer(|layer| {
             layer
                 .write(
                     ["nexus", "storage", "local_budget_bytes"],
                     TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES,
                 )
-                // Isolate consensus from fee funding: keep the fee asset, quote zero charges.
-
-
-
-                ;
+                // These networks have no cross-chain duties or external RPC dependencies.
+                .write(["sccp", "keeper", "enabled"], false);
         })
-        .with_genesis_post_topology_isi_from(|topology| {
-            vec![
-                SetParameter::new(Parameter::Custom(
-                    lane_policy(topology).into_custom_parameter(),
-                ))
-                .into(),
-            ]
-        })
+}
+
+/// Fixed and elastic lifecycle fixtures isolate consensus from payer funding.
+/// Disjoint paid recovery uses the original signed fee schedule instead.
+fn zero_fee_lane_network_builder() -> NetworkBuilder {
+    lane_network_builder().with_genesis_instruction(iroha_data_model::isi::SetParameter::new(
+        iroha_data_model::parameter::Parameter::Custom({
+            let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+            fees.fee_sink_account_id = iroha_test_samples::ALICE_ID.clone();
+            fees.base_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.per_byte_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.per_instruction_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.per_gas_unit_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.into_custom_parameter()
+                .expect("explicit signed fixture fee policy")
+        }),
+    ))
+}
+
+fn builder() -> NetworkBuilder {
+    zero_fee_lane_network_builder().with_genesis_post_topology_isi_from(|topology| {
+        vec![
+            SetParameter::new(Parameter::Custom(
+                lane_policy(topology).into_custom_parameter(),
+            ))
+            .into(),
+        ]
+    })
 }
 
 fn start(name: &str) -> Result<Option<(SerializedNetwork, Runtime)>> {
     init_instruction_registry();
     sandbox::start_network_blocking_or_skip(builder(), name)
+}
+
+/// Joining the harness alone cannot establish that this boot exited cleanly.
+async fn stop_lane_peer(peer: &NetworkPeer) -> Result<()> {
+    use eyre::{ensure, eyre};
+    use iroha_test_network::PeerLifecycleEvent;
+
+    let mut events = peer.events();
+    let pid = peer
+        .process_id()
+        .await
+        .filter(|_| peer.is_running())
+        .ok_or_else(|| eyre!("seat {} already stopped", peer.id()))?;
+    #[cfg(unix)]
+    let broker = peer.disposable_broker_shutdown_evidence().await?;
+    peer.shutdown().await;
+    #[cfg(unix)]
+    peer.verify_disposable_broker_shutdown(&broker, pid)?;
+
+    let mut exited = false;
+    loop {
+        use tokio::sync::broadcast::error::TryRecvError;
+        match events.try_recv() {
+            Ok(PeerLifecycleEvent::Terminated { status }) => {
+                ensure!(!exited && status.success(), "seat {pid} exit {status}");
+                exited = true;
+            }
+            Ok(PeerLifecycleEvent::ServerStarted | PeerLifecycleEvent::BlockApplied { .. }) => {}
+            Ok(PeerLifecycleEvent::Spawned | PeerLifecycleEvent::Killed) => {
+                bail!("seat {pid} was replaced or killed");
+            }
+            Err(TryRecvError::Lagged(_)) => bail!("seat {pid} lost lifecycle events"),
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+    ensure!(
+        exited && !peer.is_running() && peer.process_id().await.is_none(),
+        "seat {pid} lacks a clean shutdown"
+    );
+    Ok(())
+}
+
+/// A live process without a ready server has not finished replay. Bound this
+/// wait with the network's startup deadline, without submitting recovery work.
+async fn restart_peer(network: &Network, peer: &NetworkPeer) -> Result<()> {
+    let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+    tokio::time::timeout(
+        network.peer_startup_timeout(),
+        peer.start_checked(layers.iter(), None),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("peer {} timed out during restart", peer.id()))?
 }
 
 fn running_peer(network: &Network) -> Result<&NetworkPeer> {
@@ -199,10 +261,89 @@ fn register_account_everywhere(network: &Network) -> Result<()> {
     wait_for_committed(network, height, Duration::from_secs(60))
 }
 
-/// Submit a `Log` transaction (routed to lane 2) and wait until every peer merged a lane block
-/// beyond `merged`.
-fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result<u64> {
-    running_peer(network)?.client().submit(
+/// A Global rescue can share a block with a merge that drops the same input.
+/// Check the actual trailing input and the certified range of this incarnation.
+fn require_merged_input(
+    peer: &NetworkPeer,
+    record: &iroha_data_model::sumeragi_lanes::SumeragiLaneRecord,
+    hash: iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
+) -> Result<()> {
+    use std::num::NonZeroU64;
+
+    use eyre::{ensure, eyre};
+    use iroha_data_model::{block::ExternalExecutionContext, transaction::TransactionEntrypoint};
+
+    let height = NonZeroU64::new(record.merged_at).ok_or_else(|| eyre!("no merge height"))?;
+    let reader =
+        iroha::blocking::AccountClient::from_client(peer.client().account_client().clone())?;
+    let mut stream = reader.blocks().subscribe(height)?;
+    let block = stream
+        .recv(Some(Duration::from_secs(60)))?
+        .ok_or_else(|| eyre!("missing merge carrier at {height}"))?;
+    stream.close()?;
+    ensure!(
+        block.header().height() == height
+            && record.dataspace == DataSpaceId::UNIVERSAL
+            && block
+                .lane_merge()
+                .is_some_and(|section| section.merges.iter().any(|range| {
+                    range.lane == record.lane
+                        && range.incarnation == record.incarnation
+                        && range.to == record.merged.height
+                        && range.tip_hash == record.merged.block_hash
+                        && range.tip_result == record.merged.result
+                })),
+        "merge carrier at {height} does not certify the observed frontier"
+    );
+    let mut found = false;
+    for (index, input) in block.network_entrypoints().enumerate() {
+        if !matches!(input, TransactionEntrypoint::External(tx) if tx.hash() == hash) {
+            continue;
+        }
+        let expected = ExternalExecutionContext::new(input.hash(), record.lane, record.dataspace);
+        ensure!(
+            !found
+                && block.network_entrypoint_count() - index <= block.merged_entrypoint_count()
+                && block
+                    .execution_context()
+                    .and_then(|ctx| ctx.external.get(index))
+                    == Some(&expected)
+                && block
+                    .network_output_at(u32::try_from(index)?)
+                    .is_some_and(|(_, output)| output.result.0.is_ok()),
+            "expected a single successful merged input at {height}"
+        );
+        found = true;
+    }
+    ensure!(
+        found,
+        "original input absent from merge carrier at {height}"
+    );
+    Ok(())
+}
+
+type InputHash = iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>;
+
+/// One input merged from lane 2.
+struct LaneWork {
+    input: InputHash,
+    /// Every peer's committed lane record, in peer order; each frontier covers `input`.
+    records: Vec<SumeragiLaneRecord>,
+}
+
+impl LaneWork {
+    /// The lowest merged lane height among the peers.
+    fn merged(&self) -> u64 {
+        let heights = self.records.iter().map(|record| record.merged.height);
+        heights.min().unwrap_or_default()
+    }
+}
+
+/// Submit a `Log` transaction (routed to lane 2) and wait until every peer merged the lane block
+/// that carries it, beyond `merged`.
+fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result<LaneWork> {
+    let source = running_peer(network)?;
+    let input = source.client().submit(
         Log::new(Level::INFO, message.to_owned()),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
@@ -213,8 +354,14 @@ fn log_through_the_lane(network: &Network, message: &str, merged: u64) -> Result
             .iter()
             .map(|status| status.record.merged.height)
             .collect::<Vec<_>>();
-        if frontiers.iter().all(|height| *height > merged) {
-            return Ok(frontiers.into_iter().min().unwrap_or(merged));
+        // `source` is the first peer: its frontier ends the merge that carries the input.
+        if frontiers
+            .iter()
+            .all(|height| *height > merged && *height >= frontiers[0])
+        {
+            require_merged_input(source, &statuses[0].record, input)?;
+            let records = statuses.into_iter().map(|status| status.record).collect();
+            return Ok(LaneWork { input, records });
         }
         if Instant::now() >= deadline {
             bail!("lane {LANE} did not merge past {merged}: frontiers {frontiers:?}");
@@ -238,21 +385,23 @@ fn a_fixed_lane_carries_transactions_over_p2p_across_a_restart() -> Result<()> {
         register_account_everywhere(&network)?;
         register_account_everywhere(&network)?;
         wait_for_lane_instances(&network, Duration::from_secs(60))?;
-        let merged = log_through_the_lane(&network, "through the lane", 0)?;
+        let first = log_through_the_lane(&network, "through the lane", 0)?;
         // The whole cluster restarts: replay merges from the lane stores on disk, the lane
         // instances resume, and the lane keeps carrying transactions.
         let height = committed_height(&network)?;
+        let before = frames::stop_and_inspect(&network, &rt, &first)?;
         for peer in network.peers() {
-            rt.block_on(peer.shutdown());
-        }
-        for peer in network.peers() {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            rt.block_on(peer.start_checked(layers.iter(), None))?;
+            rt.block_on(restart_peer(&network, peer))?;
         }
         wait_for_committed(&network, height, Duration::from_secs(60))?;
         wait_for_lane_instances(&network, Duration::from_secs(60))?;
-        log_through_the_lane(&network, "through the lane after the restart", merged)?;
-        Ok(())
+        let second = log_through_the_lane(
+            &network,
+            "through the lane after the restart",
+            first.merged(),
+        )?;
+        let after = frames::stop_and_inspect(&network, &rt, &second)?;
+        frames::require_restart_appended(&before, &after, second.input)
     })();
     rt.block_on(async { network.shutdown().await });
     result

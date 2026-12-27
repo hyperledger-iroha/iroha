@@ -108,7 +108,9 @@ impl ExecutableInventory {
 
 fn hash_file(file: &mut File) -> Result<String> {
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(64 * 1024)?;
+    buffer.resize(64 * 1024, 0_u8);
     loop {
         let read = file.read(&mut buffer).wrap_err("hash executable")?;
         if read == 0 {

@@ -207,7 +207,7 @@ use iroha_data_model::privacy::{
     ZK_AMS_MAX_RING_SIZE_V1, ZK_AMS_RING_SIZES_V1 as ZK_AMS_MODEL_RING_SIZES_V1, ZkAmsLimitsV1,
     validate_privacy_compiled_profile_catalog_archive_v1,
 };
-use iroha_schema::{FloatMode, IntMode, IntoSchema, MetaMapEntry, Metadata};
+use iroha_schema::{FloatMode, IntMode, IntoSchema, MetaMap, Metadata};
 use iroha_zkp_halo2::vega::{
     MAX_ZK_AMS_ADMISSION_RELATION_PROOF_BYTES_V1, ZK_AMS_ADMISSION_PUBLIC_INPUTS_V1,
     ZK_AMS_PHC_CANONICAL_PAYLOAD_BYTES_V1, zk_ams_admission_relation_dimensions_v1,
@@ -2850,36 +2850,36 @@ fn append_digest_field_v1(hash: &mut Sha256, field: &[u8]) {
 ///
 /// # Errors
 ///
-/// Returns a typed error if the generated schema has duplicate stable type
-/// identifiers or contains a reference to a type omitted from its own map.
+/// Returns a typed error for conflicting definitions of a stable type identifier
+/// or a reference to a type omitted from its own schema map.
 pub fn canonical_schema_digest_v1<T: IntoSchema>() -> Result<[u8; 32], CanonicalSchemaDigestErrorV1>
 {
     canonical_schema_map_digest_v1::<T>(T::schema())
 }
 fn canonical_schema_map_digest_v1<T: IntoSchema>(
-    schema: iroha_schema::MetaMap,
+    schema: MetaMap,
 ) -> Result<[u8; 32], CanonicalSchemaDigestErrorV1> {
-    let mut type_names = BTreeMap::new();
-    for (rust_type_id, entry) in schema.iter() {
-        type_names.insert(*rust_type_id, entry.type_id.clone());
-    }
+    use std::collections::btree_map::Entry;
+
     // `iroha_schema` deliberately gives representation aliases such as
     // `String` and `Box<str>` the same stable wire identifier. Rust `TypeId`
     // still makes them separate map entries. Collapse aliases only after their
     // complete canonical metadata agrees; a reused identifier with a different
     // name or representation is an ambiguous consensus schema and must fail.
-    let mut entries = BTreeMap::<String, CanonicalSchemaEntryV1>::new();
+    let mut entries = BTreeMap::new();
     for (_, entry) in schema.iter() {
-        let canonical = CanonicalSchemaEntryV1 {
-            type_name: entry.type_name.clone(),
-            metadata: canonical_schema_metadata_v1(entry, &type_names)?,
-        };
-        if let Some(existing) = entries.get(&entry.type_id) {
-            if existing != &canonical {
+        let canonical = (
+            entry.type_name.as_str(),
+            canonical_schema_metadata_v1(&schema, &entry.metadata)?,
+        );
+        match entries.entry(entry.type_id.as_str()) {
+            Entry::Vacant(slot) => {
+                slot.insert(canonical);
+            }
+            Entry::Occupied(slot) if slot.get() != &canonical => {
                 return Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId);
             }
-        } else {
-            entries.insert(entry.type_id.clone(), canonical);
+            Entry::Occupied(_) => {}
         }
     }
     let mut hash = Sha256::new();
@@ -2887,37 +2887,39 @@ fn canonical_schema_map_digest_v1<T: IntoSchema>(
     append_digest_field_v1(&mut hash, CANONICAL_SCHEMA_DIGEST_DOMAIN_V1);
     append_digest_field_v1(&mut hash, T::id().as_bytes());
     append_digest_count_v1(&mut hash, entries.len());
-    for (stable_id, entry) in entries {
+    for (stable_id, (type_name, metadata)) in entries {
         append_digest_field_v1(&mut hash, stable_id.as_bytes());
-        append_digest_field_v1(&mut hash, entry.type_name.as_bytes());
-        append_digest_field_v1(&mut hash, &entry.metadata);
+        append_digest_field_v1(&mut hash, type_name.as_bytes());
+        append_digest_field_v1(&mut hash, &metadata);
     }
     Ok(hash.finalize().into())
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CanonicalSchemaEntryV1 {
-    type_name: String,
-    metadata: Vec<u8>,
-}
+
 fn canonical_schema_metadata_v1(
-    entry: &MetaMapEntry,
-    type_names: &BTreeMap<core::any::TypeId, String>,
+    schema: &MetaMap,
+    metadata: &Metadata,
 ) -> Result<Vec<u8>, CanonicalSchemaDigestErrorV1> {
+    let reference = |id| {
+        schema
+            .get_entry(id)
+            .map(|entry| entry.type_id.as_bytes())
+            .ok_or(CanonicalSchemaDigestErrorV1::MissingTypeReference)
+    };
     let mut bytes = Vec::new();
-    match &entry.metadata {
+    match metadata {
         Metadata::Struct(fields) => {
             append_schema_field_v1(&mut bytes, b"struct");
             append_schema_count_v1(&mut bytes, fields.declarations.len());
             for field in &fields.declarations {
                 append_schema_field_v1(&mut bytes, field.name.as_bytes());
-                append_schema_type_reference_v1(&mut bytes, field.ty, type_names)?;
+                append_schema_field_v1(&mut bytes, reference(field.ty)?);
             }
         }
         Metadata::Tuple(fields) => {
             append_schema_field_v1(&mut bytes, b"tuple");
             append_schema_count_v1(&mut bytes, fields.types.len());
             for field_type in &fields.types {
-                append_schema_type_reference_v1(&mut bytes, *field_type, type_names)?;
+                append_schema_field_v1(&mut bytes, reference(*field_type)?);
             }
         }
         Metadata::Enum(enum_meta) => {
@@ -2929,7 +2931,7 @@ fn canonical_schema_metadata_v1(
                 match variant.ty {
                     Some(variant_type) => {
                         append_schema_field_v1(&mut bytes, b"some");
-                        append_schema_type_reference_v1(&mut bytes, variant_type, type_names)?;
+                        append_schema_field_v1(&mut bytes, reference(variant_type)?);
                     }
                     None => append_schema_field_v1(&mut bytes, b"none"),
                 }
@@ -2959,35 +2961,35 @@ fn canonical_schema_metadata_v1(
         Metadata::Bool => append_schema_field_v1(&mut bytes, b"bool"),
         Metadata::FixedPoint(fixed) => {
             append_schema_field_v1(&mut bytes, b"fixed-point");
-            append_schema_type_reference_v1(&mut bytes, fixed.base, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(fixed.base)?);
             append_schema_field_v1(&mut bytes, &fixed.decimal_places.to_be_bytes());
         }
         Metadata::Array(array) => {
             append_schema_field_v1(&mut bytes, b"array");
-            append_schema_type_reference_v1(&mut bytes, array.ty, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(array.ty)?);
             append_schema_field_v1(&mut bytes, &array.len.to_be_bytes());
         }
         Metadata::Vec(vector) => {
             append_schema_field_v1(&mut bytes, b"vec");
-            append_schema_type_reference_v1(&mut bytes, vector.ty, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(vector.ty)?);
         }
         Metadata::Map(map) => {
             append_schema_field_v1(&mut bytes, b"map");
-            append_schema_type_reference_v1(&mut bytes, map.key, type_names)?;
-            append_schema_type_reference_v1(&mut bytes, map.value, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(map.key)?);
+            append_schema_field_v1(&mut bytes, reference(map.value)?);
         }
         Metadata::Option(option_type) => {
             append_schema_field_v1(&mut bytes, b"option");
-            append_schema_type_reference_v1(&mut bytes, *option_type, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(*option_type)?);
         }
         Metadata::Result(result) => {
             append_schema_field_v1(&mut bytes, b"result");
-            append_schema_type_reference_v1(&mut bytes, result.ok, type_names)?;
-            append_schema_type_reference_v1(&mut bytes, result.err, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(result.ok)?);
+            append_schema_field_v1(&mut bytes, reference(result.err)?);
         }
         Metadata::Bitmap(bitmap) => {
             append_schema_field_v1(&mut bytes, b"bitmap");
-            append_schema_type_reference_v1(&mut bytes, bitmap.repr, type_names)?;
+            append_schema_field_v1(&mut bytes, reference(bitmap.repr)?);
             append_schema_count_v1(&mut bytes, bitmap.masks.len());
             for mask in &bitmap.masks {
                 append_schema_field_v1(&mut bytes, mask.name.as_bytes());
@@ -2997,17 +2999,7 @@ fn canonical_schema_metadata_v1(
     }
     Ok(bytes)
 }
-fn append_schema_type_reference_v1(
-    bytes: &mut Vec<u8>,
-    rust_type_id: core::any::TypeId,
-    type_names: &BTreeMap<core::any::TypeId, String>,
-) -> Result<(), CanonicalSchemaDigestErrorV1> {
-    let stable_id = type_names
-        .get(&rust_type_id)
-        .ok_or(CanonicalSchemaDigestErrorV1::MissingTypeReference)?;
-    append_schema_field_v1(bytes, stable_id.as_bytes());
-    Ok(())
-}
+
 fn append_schema_field_v1(bytes: &mut Vec<u8>, field: &[u8]) {
     bytes.extend_from_slice(&usize_to_u64_v1(field.len()).to_be_bytes());
     bytes.extend_from_slice(field);

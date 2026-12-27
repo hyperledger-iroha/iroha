@@ -27,7 +27,8 @@ export function createSimulatedWallet({ onChange = () => undefined } = {}) {
       const query = new URLSearchParams({
         sid: randomToken(),
         network_id: preview.networkId.literal,
-        app_pk: randomToken(),
+        // Match the size of a registered ML-KEM-768 launch URI in the offline QR preview.
+        app_pk: randomToken(1184),
         nonce: randomToken(16),
         node: preview.node,
         v: "1",
@@ -74,7 +75,7 @@ export function createSimulatedWallet({ onChange = () => undefined } = {}) {
           resolve({
             accountId,
             signingPublicKey: new Uint8Array(32),
-            walletPublicKey: new Uint8Array(32),
+            walletCiphertext: new Uint8Array(1088),
             signature: new Uint8Array(64),
           });
         },

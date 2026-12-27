@@ -687,12 +687,13 @@ pub struct ToriiHostedHttpProxyRequestV1 {
     pub method: String,
     /// Raw query string without the leading `?`.
     pub query_string: Option<String>,
-    /// End-to-end application headers preserved after ingress removes platform and hop-by-hop
-    /// metadata.
+    /// Sanitized application headers and Torii's own `x-iroha-inrou-target-v1` commitment.
+    /// The receiving peer verifies and removes the commitment before guest dispatch.
     pub headers: Vec<ToriiProxyHeaderV1>,
     /// Raw request body bytes.
     pub body: Vec<u8>,
-    /// Original client IP address when known, used for deterministic canary selection.
+    /// Client address that the ingress node determined. The application receives it in
+    /// `x-forwarded-for`.
     pub remote_ip: Option<String>,
 }
 /// Canonical first-release Torii request body forwarded over the P2P control plane.

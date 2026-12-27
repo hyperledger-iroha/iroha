@@ -1,0 +1,22 @@
+[package]
+name = "iroha_aigis"
+description = "Portable Aigis-Sig2 signatures with PQMagic's SM3 transcript"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = ["crypto", "simd"]
+crypto = ["dep:sm3", "dep:zeroize"]
+simd = ["dep:sm3-neon"]
+
+[dependencies]
+sm3 = { version = "0.5.0", features = ["zeroize"], optional = true }
+zeroize = { workspace = true, features = ["derive"], optional = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sm3-neon = { path = "../sm3_neon", optional = true }
+
+[lints]
+workspace = true

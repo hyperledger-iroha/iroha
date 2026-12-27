@@ -211,6 +211,41 @@ async fn fetch_manifest_to_dir_persists_the_validated_artifact_and_projections()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn strict_proof_never_submits_the_storage_ticket_to_torii() {
+    let (client, requests, _) = attach(|_| Ok(response()), Duration::ZERO, Duration::ZERO);
+    for options in [
+        SorafsGatewayFetchOptions {
+            transport_policy: Some(super::TransportPolicy::SoranetStrict),
+            ..Default::default()
+        },
+        SorafsGatewayFetchOptions {
+            write_mode_hint: Some(super::WriteModeHint::UploadPqOnly),
+            ..Default::default()
+        },
+    ] {
+        let gateway = SorafsGatewayFetchConfig {
+            manifest_id_hex: "ab".repeat(32),
+            chunker_handle: "sorafs.sf1@1.0.0".to_owned(),
+            manifest_envelope_b64: None,
+            client_id: None,
+            expected_manifest_cid_hex: None,
+            blinded_cid_b64: None,
+            salt_epoch: None,
+            expected_cache_version: None,
+        };
+        let error = StorageClient::new(&client)
+            .prove_da_availability(&ticket(), gateway, [], options, DaProofConfig::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<sorafs_orchestrator::OrchestratorError>(),
+            Some(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired)
+        ));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn proof_manifest_timeout_cancels_before_gateway_work() {
     struct UnusedProviders;
     impl IntoIterator for UnusedProviders {

@@ -1,4 +1,4 @@
-//! Complete original integrated arithmetic parity and balanced cost.
+//! Integrated arithmetic parity and balanced cost, plus ordered value-execution row checks.
 
 use super::*;
 
@@ -156,6 +156,7 @@ fn arithmetic_convolution_complete_integrated_rows_and_challenge_refusals_match_
         let expected = zeroize::Zeroizing::new(evaluate_v1(&row, false).unwrap());
         let actual = zeroize::Zeroizing::new(evaluate_v1(&row, true).unwrap());
         assert_eq!(actual.len(), P256_ARITHMETIC_AGGREGATE_CONSTRAINT_COUNT_V1);
+        assert_eq!(actual.capacity(), actual.len());
         assert_eq!(*actual, *expected, "seed={seed}");
         if seed < 4 {
             let extend =
@@ -166,16 +167,21 @@ fn arithmetic_convolution_complete_integrated_rows_and_challenge_refusals_match_
             let next_aux = row.next_aux.map(extend);
             let fixed = row.fixed.map(extend);
             let (scalar, copy) = challenges_v1();
+            let actual = evaluate_p256_arithmetic_aggregate_residues_over_field_v1(
+                &current,
+                &next,
+                &current_aux,
+                &next_aux,
+                &fixed,
+                scalar,
+                copy,
+            );
             assert_eq!(
-                evaluate_p256_arithmetic_aggregate_residues_over_field_v1(
-                    &current,
-                    &next,
-                    &current_aux,
-                    &next_aux,
-                    &fixed,
-                    scalar,
-                    copy
-                ),
+                actual.as_ref().unwrap().capacity(),
+                P256_ARITHMETIC_AGGREGATE_CONSTRAINT_COUNT_V1
+            );
+            assert_eq!(
+                actual,
                 original_integrated_v1(
                     &current,
                     &next,
@@ -221,6 +227,116 @@ fn arithmetic_convolution_complete_integrated_rows_and_challenge_refusals_match_
             expected
         );
     }
+}
+
+// Compare each contiguous section against its standalone collector on arbitrary
+// openings, including non-Boolean selector values and non-base extension points.
+fn check_value_execution_row_v1<A: PolynomialAirFieldV1 + Eq + core::fmt::Debug>(
+    seed: u64,
+    lift: impl Fn(F) -> A + Copy,
+    challenges: &P256ValueExecutionAggregateChallengesV1,
+) {
+    let current = values_v1(seed).map(lift);
+    let next = values_v1(seed + 1).map(lift);
+    let aux = values_v1(seed + 2).map(lift);
+    let next_aux = values_v1(seed + 3).map(lift);
+    let fixed = values_v1(seed + 4).map(lift);
+    let actual = evaluate_p256_value_execution_aggregate_residues_over_field_v1(
+        &current, &next, &aux, &next_aux, &fixed, challenges,
+    )
+    .unwrap();
+    assert_eq!(
+        actual.len(),
+        P256_VALUE_EXECUTION_AGGREGATE_CONSTRAINT_COUNT_V1
+    );
+    assert_eq!(actual.capacity(), actual.len());
+    let bus = super::super::p256_value_bus::evaluate_p256_value_bus_stark_residues_over_field_v1(
+        &current,
+        &next,
+        aux[..VALUE_WRITER_AUX].try_into().unwrap(),
+        next_aux[..VALUE_WRITER_AUX].try_into().unwrap(),
+        fixed[..VALUE_WRITER_FIXED].try_into().unwrap(),
+        challenges.value,
+    )
+    .unwrap();
+    let sources = p256_value_bus_opened_values_v1(&current);
+    let writer = super::super::p256_cross_trace_bus::evaluate_zk_x509_p256_cross_trace_writer_row_constraints_v1(
+        decode_writer_fixed_v1(&fixed[VALUE_WRITER_FIXED..VALUE_ARITHMETIC_COPY_FIXED]).unwrap(),
+        sources,
+        &decode_writer_aux_v1(&aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX]).unwrap(),
+        &decode_writer_aux_v1(&next_aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX]).unwrap(),
+        challenges.cross,
+    );
+    let events = fixed[VALUE_ARITHMETIC_COPY_FIXED..VALUE_ARITHMETIC_COPY_BOUNDARY_FIXED]
+        .chunks_exact(ARITHMETIC_COPY_EVENT_FIXED_WIDTH)
+        .map(decode_arithmetic_copy_event_v1)
+        .collect::<Vec<_>>();
+    let copy = evaluate_compact_arithmetic_copy_residues_v1(
+        &events,
+        &sources,
+        decode_boundary_v1(&fixed[VALUE_ARITHMETIC_COPY_BOUNDARY_FIXED..]),
+        &aux[VALUE_ARITHMETIC_COPY_AUX..],
+        &next_aux[VALUE_ARITHMETIC_COPY_AUX..],
+        challenges.arithmetic_copy,
+    )
+    .unwrap();
+    let (prefix, tail) = actual.split_at(P256_VALUE_BUS_STARK_CONSTRAINT_COUNT_V1);
+    let (middle, suffix) = tail.split_at(P256_CROSS_TRACE_WRITER_CONSTRAINT_COUNT_V1);
+    assert_eq!(prefix, bus.as_slice());
+    assert_eq!(middle, writer.as_slice());
+    assert_eq!(suffix, copy.as_slice());
+}
+
+#[test]
+fn value_execution_collects_one_exact_row_in_native_and_fp4_order() {
+    let phase = super::tests::main_post_base_v1(71);
+    let challenges = P256ValueExecutionAggregateChallengesV1 {
+        value: phase.p256_value(),
+        cross: phase.p256_cross(),
+        arithmetic_copy: phase.p256_arithmetic_copy(),
+    };
+    for seed in 0..8 {
+        check_value_execution_row_v1(seed, core::convert::identity, &challenges);
+        check_value_execution_row_v1(
+            seed,
+            |x| E::from_coefficients([x, x.add(F::ONE), F(2), F(3)]).unwrap(),
+            &challenges,
+        );
+    }
+    let mut malformed = challenges;
+    malformed.arithmetic_copy.lanes[0].terms[0] = F::ZERO;
+    let mut current = values_v1(4);
+    let evaluate = |row: &[F; P256_VALUE_BUS_STARK_BASE_WIDTH_V1],
+                    c: &P256ValueExecutionAggregateChallengesV1| {
+        evaluate_p256_value_execution_aggregate_residues_over_field_v1(
+            row,
+            &values_v1(5),
+            &values_v1(6),
+            &values_v1(7),
+            &values_v1(8),
+            c,
+        )
+    };
+    assert_eq!(
+        evaluate(&current, &malformed),
+        Err(P256AggregateAdapterErrorV1::Challenge)
+    );
+    let mut invalid_value = challenges;
+    invalid_value.value.lanes[0].terms[0] = F::ZERO;
+    assert_eq!(
+        evaluate(&current, &invalid_value),
+        Err(P256AggregateAdapterErrorV1::Constraint)
+    );
+    current[0] = F(GOLDILOCKS_MODULUS_V1);
+    assert_eq!(
+        evaluate(&current, &malformed),
+        Err(P256AggregateAdapterErrorV1::Constraint)
+    );
+    malformed.cross.lanes[0].terms[0] = F::ZERO;
+    assert_eq!(
+        evaluate(&current, &malformed),
+        Err(P256AggregateAdapterErrorV1::Challenge)
+    );
 }
 
 #[test]

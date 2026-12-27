@@ -28,7 +28,7 @@ Rollback is authorised when any of the following hold and the duty officer and N
 - **No healthy SoraNet relays:** `sorafs_orchestrator_fetch_failures_total{reason="no_healthy_providers"}` > 10 over 5 minutes in two regions. Detection: Grafana `dashboards/grafana/sorafs_fetch_observability.json` panel “Failure Reasons”. Escalation: Networking TL + relay on-call.
 - **PQ deficit brownout:** `sorafs_orchestrator_pq_deficit_ratio` or `sorafs_orchestrator_brownouts_total` trips the SNNet-5b alert (`dashboards/grafana/soranet_pq_ratchet.json`). Detection: Alertmanager route `snnet-pq-brownout`. Mitigation requires falling back to `direct-only` until PQ supply recovers.
 - **Telemetry redaction/compliance request:** Governance or compliance demands direct mode (for example, regulator prohibits anonymous relays for a jurisdiction). Detection: `specs/sorafs/direct_mode_pack.md` checklist, ticket prefix `SNNET-DIR-***`.
-- **Guard directory mismatch:** `sorafs_cli guard-directory verify` reports an
+- **Guard directory mismatch:** `iroha app sorafs guard-directory verify` reports an
   `expected-snapshot-digest` mismatch or authentication failure. This indicates
   that the downloaded artefact does not match the exact snapshot approved
   through the independent governance channel, or is outside its validity
@@ -39,7 +39,7 @@ Rollback is authorised when any of the following hold and the duty officer and N
 - **Snapshot evidence:** Before rolling back, export the guard directory and copy the guard cache used for the GA run. Set `GUARD_CACHE` to the file referenced by `--guard-cache` (for example, `/var/lib/sorafs/guards.norito`):
 
   ```bash
-  sorafs_cli guard-directory fetch \
+  iroha app sorafs guard-directory fetch \
     --url "$SNAPSHOT_URL" \
     --output artifacts/rollback/guard_directory_pre_rollback.norito \
     --expected-snapshot-digest "$SNAPSHOT_DIGEST"
@@ -88,7 +88,7 @@ Rollback is authorised when any of the following hold and the duty officer and N
 
 ## 8. Attachments
 
-- Guard directory snapshot + verification log (`artifacts/rollback/guard_directory_pre_rollback.norito` + `sorafs_cli guard-directory verify --path ... --expected-snapshot-digest ...` stdout).
+- Guard directory snapshot + verification log (`artifacts/rollback/guard_directory_pre_rollback.norito` + `iroha app sorafs guard-directory verify --path ... --expected-snapshot-digest ...` stdout).
 - Guard cache dump (`artifacts/rollback/guard_cache_pre_rollback.norito`), retained as its mandatory authenticated version-8 envelope. Preserve the runtime key separately as secret configuration; never copy it into the incident bundle.
 - `scoreboard.json`, `summary.json`, and `adoption_report.json` emitted during the rollback.
 - Grafana JSON exports from `dashboards/grafana/sorafs_fetch_observability.json` and `dashboards/grafana/soranet_pq_ratchet.json`.

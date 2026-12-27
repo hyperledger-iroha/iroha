@@ -21,8 +21,10 @@ directly.
 ## Prerequisites
 
 - Android Studio with AGP 9.4.1 support (the canonical SDK uses Gradle 9.8.2).
-- Android SDK Platform 35.
+- Android SDK Platform 37.
 - JDK 21+ on your PATH or via `JAVA_HOME`.
+- For app assembly, configure the [Kotlin SDK native build](../../kotlin/README.md#step-2-build-native-libraries-for-client-android),
+  including the external artifact directory and both public wallet runtime inputs.
 
 ## Building
 
@@ -43,13 +45,15 @@ composite build. Run both local unit suites with:
 Native account tests require `IROHA_NATIVE_LIBRARY_PATH` to point to the rebuilt
 host bridge directory. These local JVM tests do not qualify physical devices.
 The signed POS fixture is shared at `fixtures/sdk/pos/manifest_v1.json`; display
-fields come exclusively from its signed payload. Offline transaction previews
+fields come exclusively from its signed payload, which is verified under the
+operator key the envelope carries once that key's account is the operator. Offline transaction previews
 derive the authority from the actual signer and use an explicit synthetic
 network identity; the samples never submit those previews.
 
-From the repository root, `scripts/check_android_samples.sh` builds both apps
-and the canonical AAR, and runs the SDK unit suites including its Java consumer
-checks.
+From the repository root, `scripts/check_android_samples.sh` builds both debug
+apps and the Kotlin `client-android` debug AAR, runs `:client-android:testDebugUnitTest`
+and generates both sample manifests. Run the two sample unit suites separately
+with the command above.
 
 ## Sample Manifests
 

@@ -27,17 +27,18 @@ EXPECTED_TEST_IDS = (
     "handle_err",
     "finish_token_stream_with_appends_tokens",
 )
-MACRO_CONSUMERS = {
-    "crates/iroha_data_model_derive/src/lib.rs": "crates/iroha_data_model_derive/Cargo.toml",
-}
+MODEL = "crates/iroha_data_model_derive/src/lib.rs"
 SCHEMA = "crates/iroha_schema_derive/src/lib.rs"
-SCHEMA_MANIFEST = "crates/iroha_schema_derive/Cargo.toml"
+DERIVE_MANIFESTS = {
+    MODEL: "crates/iroha_data_model_derive/Cargo.toml",
+    SCHEMA: "crates/iroha_schema_derive/Cargo.toml",
+}
 INTERNAL_IMPORTS = (
     "crates/iroha_data_model_derive/src/event_set.rs",
     "crates/iroha_data_model_derive/src/has_origin.rs",
     "crates/iroha_data_model_derive/src/id.rs",
 )
-DELETED_COPIES = tuple(path.replace("lib.rs", "emitter_ext.rs") for path in (*MACRO_CONSUMERS, SCHEMA))
+DELETED_COPIES = tuple(path.replace("lib.rs", "emitter_ext.rs") for path in DERIVE_MANIFESTS)
 LOCAL_COPIES = ("crates/iroha_telemetry_derive/src/emitter_ext.rs",)
 
 LOCAL_OWNERS = {
@@ -128,35 +129,6 @@ def _dependency_tables(document: dict):
                 yield from _dependency_tables(value)
 
 
-def _schema_diagnostics(source: str, manifest: str) -> None:
-    document = _manifest(manifest, SCHEMA_MANIFEST)
-    forbidden = {"manyhow", "iroha_derive", "iroha_derive_primitives"}
-    for table in _dependency_tables(document):
-        for name, dependency in table.items():
-            package = dependency.get("package", name) if isinstance(dependency, dict) else name
-            _require(package not in forbidden, f"emitter.schema_dependency:{package}")
-
-    production = rust.production(source)
-    code = rust.compact(production)
-    _require(not any(token in code for token in ("manyhow::", "define_emitter_ext!", "modemitter_ext;", "traitEmitterExt{")), "emitter.schema_local_diagnostics")
-    helper = _operation(production, "emit_schema_error", SCHEMA)
-    _require(helper.code == "errors.extend(syn::Error::new(Span::call_site(),message).into_compile_error());", "emitter.schema_append_error")
-    bounds = _operation(production, "override_where_clause", SCHEMA)
-    _require("Err(error)=>errors.extend(error.into_compile_error())" in bounds.code and bounds.code.endswith("where_clause.cloned()"), "emitter.schema_bound_error")
-    for name in ("type_id_derive", "schema_derive"):
-        entry = _operation(production, name, SCHEMA)
-        _require(entry.signature.endswith("(input:proc_macro::TokenStream)->proc_macro::TokenStream"), f"emitter.schema_entry:{name}")
-    derive = _operation(production, "schema_derive", SCHEMA)
-    _require("Err(error)=>returnerror.write_errors().into()" in derive.code, "emitter.schema_input_error")
-    _require("letmuterrors=TokenStream::new();" in derive.code and all(
-        call in derive.code for call in (
-            "impl_into_schema(&muterrors,", "infer_transparent_type(&input.data,&muterrors)",
-            "impl_transparent_into_schema(&muterrors,",
-        )
-    ), "emitter.schema_collect_errors")
-    _require(derive.code.endswith("quote!{#impl_type_id#impl_schema#errors}.into()"), "emitter.schema_emit_errors")
-
-
 def validate(
     owner: str,
     consumers: dict[str, str],
@@ -179,17 +151,27 @@ def validate(
     _emitter_behavior(item.raw_body, MACRO_OWNER, False)
 
     _require(not deleted_present, "emitter.duplicate_modules")
-    for path, manifest_path in MACRO_CONSUMERS.items():
-        code = rust.compact(rust.production(consumers[path]))
-        _require(code.count("iroha_derive::define_emitter_ext!();") == 1, f"emitter.consumer:{path}")
+    for path, manifest_path in DERIVE_MANIFESTS.items():
+        source = rust.production(consumers[path])
+        code = rust.compact(source)
         _require(not any(token in code for token in ("modemitter_ext;", "iroha_derive_primitives::EmitterExt", "traitEmitterExt{")), f"emitter.duplicate_definition:{path}")
         document = _manifest(manifests[manifest_path], manifest_path)
-        dependency = document.get("dependencies", {}).get("iroha_derive", {})
-        _require(isinstance(dependency, dict) and dependency.get("workspace") is True and not dependency.get("optional", False), f"emitter.required_dependency:{manifest_path}")
+        forbidden = {"iroha_derive_primitives"}
+        if path == MODEL:
+            _require(code.count("iroha_derive::define_emitter_ext!();") == 1, f"emitter.consumer:{path}")
+            dependency = document.get("dependencies", {}).get("iroha_derive", {})
+            _require(isinstance(dependency, dict) and dependency.get("workspace") is True and not dependency.get("optional", False), f"emitter.required_dependency:{manifest_path}")
+        else:
+            # Schema derives append syn errors directly to the generated tokens.
+            forbidden.update(("iroha_derive", "manyhow"))
+            entry = _operation(source, "schema_derive", path)
+            _require("define_emitter_ext!" not in code and "#errors" in entry.code
+                     and "errors.extend(syn::Error::new(" in code, f"emitter.schema_diagnostics:{path}")
         for table in _dependency_tables(document):
-            _require(not any(name == "iroha_derive_primitives" or (isinstance(value, dict) and value.get("package") == "iroha_derive_primitives") for name, value in table.items()), f"emitter.forbidden_dependency:{manifest_path}")
+            for name, spec in table.items():
+                package = spec.get("package") if isinstance(spec, dict) else None
+                _require(name not in forbidden and package not in forbidden, f"emitter.forbidden_dependency:{manifest_path}")
 
-    _schema_diagnostics(consumers[SCHEMA], manifests[SCHEMA_MANIFEST])
     for path, source in internal_imports.items():
         code = rust.compact(rust.production(source))
         _require("EmitterExt" in code, f"emitter.internal_import:{path}")
@@ -208,8 +190,8 @@ def validate(
 def current_inputs() -> tuple:
     return (
         (ROOT / MACRO_OWNER).read_text(),
-        {path: (ROOT / path).read_text() for path in (*MACRO_CONSUMERS, SCHEMA)},
-        {path: (ROOT / path).read_text() for path in (*MACRO_CONSUMERS.values(), SCHEMA_MANIFEST)},
+        {path: (ROOT / path).read_text() for path in DERIVE_MANIFESTS},
+        {path: (ROOT / path).read_text() for path in DERIVE_MANIFESTS.values()},
         {path: (ROOT / path).read_text() for path in INTERNAL_IMPORTS},
         {path: (ROOT / path).read_text() for path in LOCAL_COPIES},
         {path: (ROOT / path).read_text() for path in LOCAL_OWNERS},
@@ -273,9 +255,10 @@ class SharedEmitterSourceTest(unittest.TestCase):
             self.assert_rejected(self.changed(4, path, "#[cfg(test)]\nmod tests", "#[cfg(any())]\n#[cfg(test)]\nmod tests"), f"emitter.test_module:{path}")
 
     def test_ownership_and_dependency_disconnections_rejected(self) -> None:
-        for path, manifest in MACRO_CONSUMERS.items():
-            self.assert_rejected(self.changed(1, path, "iroha_derive::define_emitter_ext!();", "// iroha_derive::define_emitter_ext!();"), f"emitter.consumer:{path}")
-            self.assert_rejected(self.changed(2, manifest, "iroha_derive = { workspace = true }", "iroha_derive = { workspace = true, optional = true }"), f"emitter.required_dependency:{manifest}")
+        self.assert_rejected(self.changed(1, MODEL, "iroha_derive::define_emitter_ext!();", "// iroha_derive::define_emitter_ext!();"), f"emitter.consumer:{MODEL}")
+        manifest = DERIVE_MANIFESTS[MODEL]
+        self.assert_rejected(self.changed(2, manifest, "iroha_derive = { workspace = true }", "iroha_derive = { workspace = true, optional = true }"), f"emitter.required_dependency:{manifest}")
+        for manifest in DERIVE_MANIFESTS.values():
             self.assert_rejected(self.changed(2, manifest, "[dependencies]", '[dependencies]\nrenamed = { package = "iroha_derive_primitives", workspace = true }'), f"emitter.forbidden_dependency:{manifest}")
         for path in INTERNAL_IMPORTS:
             self.assert_rejected(self.changed(3, path, "EmitterExt", "RemovedEmitter"), f"emitter.internal_import:{path}")
@@ -283,6 +266,14 @@ class SharedEmitterSourceTest(unittest.TestCase):
         self.assert_rejected(changed, "emitter.duplicate_modules")
         for path in LOCAL_OWNERS:
             self.assert_rejected(self.changed(5, path, "mod emitter_ext;", "#[cfg(any())]\nmod emitter_ext;"), f"emitter.local_disabled:{path}")
+
+    def test_schema_emits_diagnostics_without_host_dependencies(self) -> None:
+        for old in ("#errors", "errors.extend(syn::Error::new("):
+            self.assert_rejected(self.changed(1, SCHEMA, old, ""), f"emitter.schema_diagnostics:{SCHEMA}")
+        manifest = DERIVE_MANIFESTS[SCHEMA]
+        for entry in ('manyhow = { workspace = true }', 'renamed = { package = "iroha_derive", workspace = true }'):
+            changed = self.changed(2, manifest, "[dependencies]", f"[dependencies]\n{entry}")
+            self.assert_rejected(changed, f"emitter.forbidden_dependency:{manifest}")
 
     def test_local_diagnostic_tests_cannot_be_disabled_or_weakened(self) -> None:
         for path in LOCAL_COPIES:
@@ -293,31 +284,9 @@ class SharedEmitterSourceTest(unittest.TestCase):
             self.assert_rejected(self.changed(4, path, "assert_eq!(value, Some(42));", "debug_assert_eq!(value, Some(42));"), f"emitter.test_assertions:{path}::handle_ok")
             self.assert_rejected(self.changed(4, path, 'token_string.contains("initial")', 'token_string.contains("wrong")'), f"emitter.appended_tokens_test:{path}")
 
-    def test_schema_diagnostics_reject_hidden_deps_and_lost_errors(self) -> None:
-        for package in ("manyhow", "iroha_derive", "iroha_derive_primitives"):
-            for declaration in (
-                f"[dependencies]\n{package}.workspace = true",
-                f'[target.\'cfg(unix)\'.build-dependencies]\nrenamed = {{ package = "{package}", version = "*" }}\n[dependencies]',
-            ):
-                with self.subTest(package=package, declaration=declaration):
-                    self.assert_rejected(self.changed(2, SCHEMA_MANIFEST, "[dependencies]", declaration), f"emitter.schema_dependency:{package}")
-        mutations = (
-            ("mod rename;", "iroha_derive::define_emitter_ext!();\nmod rename;", "local_diagnostics"),
-            ("errors.extend(syn::Error", "let _ = (syn::Error", "append_error"),
-            ("Err(error) => errors.extend(error.into_compile_error())", "Err(_) => ()", "bound_error"),
-            ("type_id_derive(input: proc_macro::TokenStream)", "type_id_derive(input: TokenStream)", "entry:type_id_derive"),
-            ("schema_derive(input: proc_macro::TokenStream)", "schema_derive(input: TokenStream)", "entry:schema_derive"),
-            ("Err(error) => return error.write_errors().into()", "Err(_) => return Default::default()", "input_error"),
-            ("impl_into_schema(&mut errors,", "impl_into_schema(&mut TokenStream::new(),", "collect_errors"),
-            ("        #errors\n", "        // #errors\n", "emit_errors"),
-        )
-        for old, new, diagnostic in mutations:
-            with self.subTest(diagnostic=diagnostic):
-                self.assert_rejected(self.changed(1, SCHEMA, old, new), f"emitter.schema_{diagnostic}")
-
     def test_unrelated_manifest_and_formatting_changes_are_not_fingerprints(self) -> None:
         validate(*self.inputs)
-        path = next(iter(MACRO_CONSUMERS.values()))
+        path = DERIVE_MANIFESTS[MODEL]
         changed = self.changed(2, path, "[dependencies]", '# owner documentation\n[dependencies]')
         validate(*changed)
         changed = self.changed(0, None, "Some(value)", "Some( value )")

@@ -320,6 +320,46 @@ fn wallet_snapshot_keeps_observed_original_identity_for_live_runtime_reads() {
     assert!(matches!(source.open(digest), Err(OriginalError::Inventory)));
 }
 
+#[cfg(windows)]
+fn replace_original_under_pinned_root(source: &CatalogReader, root: &Path) {
+    use std::io::Write as _;
+
+    // The admitted reader pins every directory against deletion and rename.
+    let identity = source.metadata.identity().unwrap();
+    let error = std::fs::rename(root, root.with_file_name("retained-bundle"))
+        .expect_err("a retained NTFS root must exclude replacement");
+    assert_eq!(error.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+    assert_eq!(
+        PrivateDirectory::open_exact(root)
+            .unwrap()
+            .identity()
+            .unwrap(),
+        identity
+    );
+    source.metadata.revalidate().unwrap();
+
+    // Change custody where NTFS permits it. Replace a captured original by a
+    // separately sealed file, preserving its exact path, framing and bytes.
+    let row = &source.transport.originals()[0];
+    let wallet = PrivateDirectory::open_exact(root.join("wallet-originals")).unwrap();
+    let name = hex::encode(row.original.sha256);
+    let path = wallet.path().join(&name);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(BlobV1::of(&bytes), row.stored);
+    let original = wallet
+        .open_retained_read_only(&name, bytes.len())
+        .unwrap()
+        .identity()
+        .unwrap();
+    std::fs::rename(&path, root.join("retained-original")).unwrap();
+    let mut replacement = wallet.create_retained_private(&name, bytes.len()).unwrap();
+    replacement.write_all(&bytes).unwrap();
+    let sealed = replacement.seal_read_only().unwrap();
+    assert_ne!(sealed.identity().unwrap(), original);
+    drop(sealed);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
 #[test]
 fn wallet_snapshot_closes_metadata_ancestry_on_body_failure() {
     let (_temp, root, inventory, _) = wallet_data_fixture();
@@ -331,6 +371,9 @@ fn wallet_snapshot_closes_metadata_ancestry_on_body_failure() {
     )
     .unwrap();
     let result = source.with_snapshot::<(), OriginalError>(|_| {
+        #[cfg(windows)]
+        replace_original_under_pinned_root(&source, &root);
+        #[cfg(not(windows))]
         std::fs::rename(&root, root.with_file_name("retained-bundle")).unwrap();
         Err(OriginalError::Unavailable)
     });
@@ -466,8 +509,13 @@ fn admitted_reader_reuse_requires_the_same_transport_and_root_object() {
     );
     reuse_at(&source, &root).unwrap();
     // A root replaced at the same path is refused, whatever it contains.
-    std::fs::rename(&root, root.with_file_name("retained-bundle")).unwrap();
-    PrivateDirectory::open_or_create(&root).unwrap();
+    #[cfg(windows)]
+    replace_original_under_pinned_root(&source, &root);
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&root, root.with_file_name("retained-bundle")).unwrap();
+        PrivateDirectory::open_or_create(&root).unwrap();
+    }
     assert!(
         source
             .reuse(&PrivateDirectory::open_exact(&root).unwrap(), &transport)

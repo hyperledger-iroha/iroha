@@ -718,7 +718,8 @@ mod tests {
         #[command(subcommand)]
         command: Command,
     }
-    const SAMPLE_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    const SAMPLE_ACCOUNT_ID: &str =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     fn checked_alias_key_fixture() -> KeyPair {
         KeyPair::try_random().expect("generate checked alias fixture key")
     }

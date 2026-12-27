@@ -162,7 +162,6 @@ pub const CONTRACT_LIFECYCLE_CONTROL_VERSION_V1: u16 = 1;
 pub const CONTRACT_ADDRESS_HRP: &str = "irohac";
 const CONTRACT_ADDRESS_VERSION_V1: u8 = 1;
 const CONTRACT_ADDRESS_TAG_V1: &[u8] = b"iroha:contract-address:v1";
-const CONTRACT_SUBJECT_HASH_TO_POINT_TAG_V1: &[u8] = b"iroha:contract-subject:hash-to-point:v1:";
 const CONTRACT_ADDRESS_HASH_LEN: usize = 20;
 const CONTRACT_ADDRESS_PAYLOAD_LEN_V1: usize = 1 + 8 + CONTRACT_ADDRESS_HASH_LEN;
 /// Exact ASCII byte length of a canonical V1 Bech32m contract address.
@@ -831,85 +830,17 @@ impl ContractAddress {
         bytes.copy_from_slice(&payload[1..9]);
         Ok(DataSpaceId::new(u64::from_be_bytes(bytes)))
     }
-    /// Derive the canonical, non-signable contract subject identifier used for contract-owned
-    /// authority.
-    ///
-    /// The first-release algorithm hashes the canonical contract address directly into a valid
-    /// Ed25519 public point. It deliberately does not derive a scalar/private key: knowing the
-    /// public contract address therefore does not reveal signing material for the subject account.
-    /// The domain and retry counter encoding are consensus-critical ABI V1 constants.
-    ///
-    /// This owning path retains the ordinary cached public-key parser, including its key,
-    /// rejection and cache allocations. [`Self::try_subject_key_bytes`] derives without those
-    /// allocations; constructing a retained public key or account then requires separate funding.
+    /// The contract subject identifier used for contract-owned authority: the
+    /// protocol account of [`crate::account::protocol_domains::CONTRACT_SUBJECT`]
+    /// over the UTF-8 bytes of the canonical Bech32m literal ([`Self::as_str`])
+    /// (`specs/account_id_commitment.md` section 6.10). A protocol account has
+    /// no controller, so no key signs for the subject.
     #[must_use]
     pub fn subject_id(&self) -> AccountId {
-        let public_key = match self.try_subject_candidate(
-            |_| Ok::<(), core::convert::Infallible>(()),
-            |candidate| {
-                iroha_crypto::PublicKey::from_bytes(iroha_crypto::Algorithm::Ed25519, candidate)
-                    .ok()
-            },
-        ) {
-            Ok(public_key) => public_key,
-            Err(never) => match never {},
-        };
-        AccountId::new(public_key)
-    }
-    /// Derive the subject's Ed25519 public-key bytes with caller-admitted work for every attempt.
-    ///
-    /// Before each hash and strict point check, `admit_attempt` receives the exact number of
-    /// bytes to hash (the V1 tag, the stored address spelling, and the four-byte big-endian
-    /// counter). The caller must admit that hash work and one strict Ed25519 candidate check.
-    /// No attempt is made after admission fails. A retry starts again at counter zero; a local
-    /// work refusal does not make the contract address invalid or impose a consensus limit.
-    ///
-    /// The derivation itself allocates no heap storage and never accesses the key parse cache.
-    /// The callback is responsible for its own resources. Constructing a retained public key or
-    /// [`AccountId`] from the returned bytes is a separate allocation requiring its own funding.
-    ///
-    /// # Errors
-    /// Returns the callback's original error on work refusal, without producing subject bytes.
-    ///
-    /// # Panics
-    /// Panics if all candidates exhaust the V1 `u32` retry counter, as does [`Self::subject_id`].
-    pub fn try_subject_key_bytes<E>(
-        &self,
-        admit_attempt: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<[u8; 32], E> {
-        self.try_subject_candidate(admit_attempt, |candidate| {
-            iroha_crypto::ed25519_public_key_is_valid(candidate).then_some(*candidate)
-        })
-    }
-    // One V1 hash/counter algorithm for the owning and bytes-only paths. Keep the candidate
-    // acceptor private: both public consumers use the same strict Ed25519 key relation.
-    fn try_subject_candidate<T, E>(
-        &self,
-        mut admit_attempt: impl FnMut(usize) -> Result<(), E>,
-        mut accept_candidate: impl FnMut(&[u8; 32]) -> Option<T>,
-    ) -> Result<T, E> {
-        let address_bytes = self.as_ref().as_bytes();
-        // ContractAddress admits only the fixed V1 Bech32 payload and HRP.
-        let hashed_len = CONTRACT_SUBJECT_HASH_TO_POINT_TAG_V1.len()
-            + address_bytes.len()
-            + core::mem::size_of::<u32>();
-        let mut counter = 0_u32;
-        loop {
-            admit_attempt(hashed_len)?;
-            let counter_bytes = counter.to_be_bytes();
-            let candidate: [u8; 32] = iroha_crypto::Hash::new_from_chunks(&[
-                CONTRACT_SUBJECT_HASH_TO_POINT_TAG_V1,
-                address_bytes,
-                &counter_bytes,
-            ])
-            .into();
-            if let Some(accepted) = accept_candidate(&candidate) {
-                return Ok(accepted);
-            }
-            counter = counter
-                .checked_add(1)
-                .expect("contract subject hash-to-point retry counter exhausted");
-        }
+        AccountId::protocol(
+            crate::account::protocol_domains::CONTRACT_SUBJECT,
+            &[self.as_str().as_bytes()],
+        )
     }
     /// Borrow the canonical encoded literal.
     #[must_use]
@@ -1100,7 +1031,7 @@ mod contract_address_tests {
         .expect("derive pinned contract address");
         assert_eq!(
             address.as_str(),
-            "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp"
+            "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72"
         );
     }
     #[test]
@@ -1158,15 +1089,22 @@ mod contract_address_tests {
         assert_ne!(first.subject_id(), second.subject_id());
     }
     #[test]
-    fn contract_address_subject_consensus_vector() {
+    fn contract_address_subject_is_the_protocol_account_of_the_literal() {
         let address: ContractAddress =
             "irohac1qyqqqqqqqqqqqqpze5aq5vfxha4qlvu4q80e0ff4yesw50c37z96q"
                 .parse()
                 .expect("pinned contract address");
+        let domain = crate::account::protocol_domains::CONTRACT_SUBJECT;
+        assert_eq!(domain.as_bytes(), b"iroha:contract-subject:v1");
+        let subject = address.subject_id();
         assert_eq!(
-            hex::encode(address.subject_id().expect_single_signatory().to_bytes().1),
-            "c19d0326bf14cb44e4e11d5c561f5f69367c305e2bc3ee29086b49aa07df3a55"
+            subject,
+            AccountId::from_id_bytes(crate::account::AccountIdBytes::protocol(
+                domain,
+                &[b"irohac1qyqqqqqqqqqqqqpze5aq5vfxha4qlvu4q80e0ff4yesw50c37z96q"],
+            ))
         );
+        assert_eq!(subject.class(), crate::account::AccountClass::Protocol);
     }
     #[test]
     fn contract_address_parser_rejects_invalid_literals() {
@@ -1763,11 +1701,9 @@ pub mod manifest {
         Eq,
         PartialOrd,
         Ord,
-        DeriveFast,
         DeriveJsonSer,
         DeriveJsonDe,
     )]
-    #[norito(no_fast_from_json)]
     #[norito(tag = "kind", content = "value", deny_unknown_fields)]
     pub enum EntrypointAuthorizationV1 {
         /// Any caller may enter; ledger operations still require their own authority.
@@ -1788,11 +1724,9 @@ pub mod manifest {
         Eq,
         PartialOrd,
         Ord,
-        DeriveFast,
         DeriveJsonSer,
         DeriveJsonDe,
     )]
-    #[norito(no_fast_from_json)]
     #[norito(tag = "kind", content = "value", deny_unknown_fields)]
     pub enum ContractPermissionScopeV1 {
         /// An instance-local token bound to the canonical deployed contract address.
@@ -2307,11 +2241,9 @@ pub mod manifest {
         Eq,
         PartialOrd,
         Ord,
-        DeriveFast,
         DeriveJsonSer,
         DeriveJsonDe,
     )]
-    #[norito(no_fast_from_json)]
     #[norito(tag = "kind", content = "value")]
     pub enum EntryPointKind {
         /// Transaction dispatcher entrypoint (`kotoage`/`言挙げ fn`).

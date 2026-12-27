@@ -43,6 +43,7 @@ def _auth(captured: List[bytes] | None = None) -> ToriiCanonicalRequestAuth:
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="subscription-command-test",
+        public_key=bytes(32),
     )
 
 

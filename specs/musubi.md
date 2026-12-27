@@ -1034,9 +1034,15 @@ submission transport at every location-generation crash boundary.
 Before a release transaction may be sent, the publisher must durably append a
 compact exact-signed intent. The envelope retains every non-derived payload and
 authorization field (creation time, non-zero lifetime, nonce, fee intent,
-primary signature, and the optional canonical multisig proof) and reconstructs
+primary signature, the optional canonical multisig proof, and the transaction's
+authority witness) and reconstructs
 the exact `NetworkId`, publisher, sole `PublishMusubiReleaseV1` instruction, empty metadata,
-and absent attachments from the immutable operation request. The intent binds
+and absent attachments from the immutable operation request. The witness must
+bind the publisher before any of its keys is decoded; the transaction is
+rebuilt from the carried witness itself, never with a controller read from the
+publisher's ID and never by decoding a member the bundle does not name, and must
+verify as admission verifies it (`specs/account_id_commitment.md` sections 5.3
+and 6.2). The intent binds
 both the payload-only transaction hash and a domain-separated digest of the
 complete fixed-V1 signed wire. The registry's authoritative status identifies
 the payload transaction hash; the authorization-inclusive wire digest is a
@@ -1133,19 +1139,31 @@ loading. Service and provider URLs are credential-free HTTPS bases with
 redirects and ambient proxies disabled. The delegation file is a bounded,
 canonical Norito `MusubiNamespaceDelegationV1` whose delegate must be the
 configured publisher; it is public authorization material, not a signing key.
+The delegation, the seed-ingress receipt and the provider-bundle attestation
+each carry the approving account's multisig policy after their approvals,
+outside the signed payload, and only when that account is multisig
+(`specs/account_id_commitment.md` section 6.2). Verification binds the policy
+to the account, and requires every approval key to be a member of it, before it
+checks any signature.
 
 Every private request uses a fixed route and a short-lived, domain-separated,
 bounded controller-approval set over the exact `NetworkId`, publisher, operation id,
 operation kind, typed request digest, and validity window. Approvals are
 strictly key-ordered and distinct; a single controller requires its one exact
 key, while a multisig controller requires valid member signatures meeting its
-weighted threshold. A decoded multisig policy is reconstructed through its V1
+weighted threshold. The authorization carries the publisher's multisig policy
+after its approvals, outside the signed payload, and only for a multisig
+publisher (`specs/account_id_commitment.md` section 6.2); the verifier binds it
+to the publisher and requires every approval key to be a member before it
+checks any signature. A decoded multisig policy is reconstructed through its V1
 validator before quorum calculation, so malformed versions, members, weights,
 ordering, or thresholds cannot become publication authority. The verifier
 rejects a zero trusted time or any requested future-clock allowance above the
 fixed 30-second V1 maximum; a caller cannot widen that protocol bound. The
 client constructs every payload field and an injected qualified signing
-provider returns only approvals, which the client verifies before building a
+provider returns only approvals and states the publisher's policy, which the
+client binds to the publisher when it is constructed and attaches to every
+authorization; the client verifies each authorization before building a
 request. Any deployment-owned provider must implement that same boundary. The client owns the authorization timestamp,
 maintains a non-regressing clock
 floor shared by its clones, resamples after the external signer returns, and
@@ -1226,9 +1244,11 @@ signing is aborted and never cached. The injected production clock must retain
 a rollback-resistant time floor across service restarts; the core also rejects
 regression within one process. Service construction also requires the
 signing provider's broker and seed backend's provider identity to equal the
-public deployment configuration, and rejects a multisig broker when its
-highest-weight subset within the 64-approval receipt bound cannot meet the
-controller threshold.
+public deployment configuration. It binds the multisig policy that the signing
+provider reports for the broker (none for a single-key broker) to that broker,
+and every receipt carries it. It rejects a policy that does not bind, and a
+multisig broker when its highest-weight subset within the 64-approval receipt
+bound cannot meet the controller threshold.
 
 Stock `irohad` opens no listener for these routes. An injecting launcher supplies
 a one-shot deployment factory. After trusted startup replay and SoraFS node
@@ -1690,11 +1710,15 @@ new scanner and rescans the current finalized head.
 The provider-attestation foundation is also implemented as an inert library
 boundary. `MusubiProviderAttestationSignerV1` can approve only an opaque request
 and exposes no transaction, queue, or registry API. Its signing helper
-requires a production runtime handle, exact provider-owner authority, a
-non-zero deployment-adapter revision and independently governed adapter-policy
-digest, a domain-separated controller-policy digest over that exact `AccountId`
-controller, and the governed signer policy and current eligibility both before
-and after a bounded signing call. It rejects substituted payloads or approval
+requires a production runtime handle, a qualified completion-signer
+`AccountId` equal byte for byte to the completion evidence's signer (the
+identity commits to its controller, so no separate controller digest is
+carried), a non-zero deployment-adapter revision and independently governed
+adapter-policy digest, and the governed signer policy and current eligibility
+both before and after a bounded signing call. The native dedicated-key adapter's
+adapter-policy digest is a domain-separated hash of its completion-signing
+`AccountId`, so a change of completion signer changes the pinned digest. It
+rejects substituted payloads or approval
 quorums. The adapter-policy digest is a separate binding, but semantic
 independence does not require its bytes to differ from another policy digest.
 An unchanged qualified signer must return the same canonical,

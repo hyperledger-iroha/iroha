@@ -32,6 +32,8 @@ Options:
   --manifest-out <path>          Builder manifest output path.
   --zstd <path>                  Required exact zstd executable.
   --trusted-zstd-sha256 <hex>    Reviewed SHA256 of the exact zstd executable.
+  --trusted-zstd-dylib-sha256 <hex>
+                                Reviewed ../lib/libzstd.1.dylib for macOS zstd.
   -h, --help                     Show this help.
 
 The builder emits unsigned deterministic artifacts. Aggregate signing occurs
@@ -72,6 +74,7 @@ trusted_prebuilt_provenance_sha256=""
 artifacts_dir="dist"
 manifest_out=""
 trusted_zstd_sha256=""
+trusted_zstd_dylib_sha256=""
 zstd_path=""
 
 while (($#)); do
@@ -119,6 +122,11 @@ while (($#)); do
     --trusted-zstd-sha256)
       require_value "$1" "${2-}"
       trusted_zstd_sha256="$2"
+      shift 2
+      ;;
+    --trusted-zstd-dylib-sha256)
+      require_value "$1" "${2-}"
+      trusted_zstd_dylib_sha256="$2"
       shift 2
       ;;
     --zstd)
@@ -178,6 +186,10 @@ if [[ ! "$trusted_zstd_sha256" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 if [[ "$zstd_path" != /* ]]; then
   printf 'zstd must be an explicit absolute executable path\n' >&2
+  exit 1
+fi
+if [[ -n "$trusted_zstd_dylib_sha256" && ! "$trusted_zstd_dylib_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+  printf '%s\n' '--trusted-zstd-dylib-sha256 must be 64 lowercase hex' >&2
   exit 1
 fi
 
@@ -483,6 +495,9 @@ archive_command=(
   --trusted-zstd-sha256 "$trusted_zstd_sha256"
   --file-list-json "$tree_inventory"
 )
+if [[ -n "$trusted_zstd_dylib_sha256" ]]; then
+  archive_command+=(--trusted-zstd-dylib-sha256 "$trusted_zstd_dylib_sha256")
+fi
 for relative in "${fixed_files[@]}"; do
   archive_command+=(--file "$relative")
 done
@@ -513,6 +528,7 @@ archive_sha="$(
   "$archive_path" \
   "$archive_sha" \
   "$trusted_zstd_sha256" \
+  "$trusted_zstd_dylib_sha256" \
   "$prebuilt_provenance_sha256" \
   "$signer_support" <<'MANIFEST_PY'
 import sys
@@ -539,6 +555,7 @@ from release_artifact_contract import (
     archive_path_raw,
     archive_sha,
     zstd_sha,
+    zstd_dylib_sha,
     prebuilt_provenance_sha256,
     signer_support,
 ) = sys.argv[2:]
@@ -573,6 +590,7 @@ manifest = {
     },
     "compressor": {
         "sha256": zstd_sha,
+        "dylib_sha256": zstd_dylib_sha or None,
         "arguments": ["-19", "--long=31", "--threads=1", "--no-progress"],
     },
     "artifacts": [

@@ -27,7 +27,7 @@ theorem cleanup_writes {ctx a key w w'} (h : Cleaned ctx a key w w') : Writes w.
   unfold withCustody; split <;> rfl
 
 theorem funded_writes {ctx a q w w'} (h : Funded ctx a q w w') : Writes w.fam w'.fam := by
-  obtain ⟨_,_,_,_,_,_,_,hs,rfl⟩ := h
+  obtain ⟨_,_,_,_,_,_,hs,rfl⟩ := h
   simp only [withCustody_fam] at hs ⊢
   exact .storeRow .refl hs
 

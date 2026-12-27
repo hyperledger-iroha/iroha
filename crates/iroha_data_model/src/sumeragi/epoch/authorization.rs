@@ -15,7 +15,7 @@ use super::{
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize, NetworkId};
 use iroha_model_base::peer::PeerId;
 
-/// Sole first-release scheduling authorization layout version.
+/// Ordinary scheduling authorization layout version.
 const AUTHORIZATION_VERSION_V1: u16 = 1;
 const AUTHORIZATION_DOMAIN_V1: &[u8] = b"iroha:validator-epoch-authorization:v1";
 
@@ -47,8 +47,8 @@ pub struct InstalledBeaconEpochBindingV1 {
 
 /// Exact beacon authority bound to one scheduling epoch.
 ///
-/// JSON uses a closed `kind`/`value` envelope with `bootstrap` and `installed`
-/// tags; only `bootstrap` has a null value.
+/// JSON uses a closed `kind`/`value` envelope. Only the installed threshold
+/// session carries a non-null value.
 #[derive(
     Debug,
     Clone,
@@ -72,6 +72,8 @@ pub enum BeaconEpochBindingV1 {
     Bootstrap,
     /// Complete binding to an authenticated installed threshold-beacon transcript.
     Installed(InstalledBeaconEpochBindingV1),
+    /// Hash-committed PQ beacon selected in signed genesis and fixed for all epochs.
+    PqV1,
 }
 
 /// Decision certified by the incumbent boundary quorum for the next scheduling epoch.
@@ -125,7 +127,7 @@ pub enum ValidatorEpochDecisionV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::sumeragi::epoch::ValidatorEpochAuthorizationV1")]
 pub struct ValidatorEpochAuthorizationV1 {
-    /// Sole first-release layout version.
+    /// Ordinary version 1, or version 2 only for activation of a voting upgrade.
     pub version: u16,
     /// Exact genesis-derived network identity.
     pub network_id: NetworkId,
@@ -135,12 +137,12 @@ pub struct ValidatorEpochAuthorizationV1 {
     pub first_height: u64,
     /// Last governed height, inclusive.
     pub last_height: u64,
-    /// Validator generation whose ordered BLS roster is authorized.
+    /// Validator generation whose ordered validator roster is authorized.
     pub authority_generation: u64,
     /// Exact [`ValidatorGenerationV1`] identity of that network, generation and roster.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub authority_id: [u8; 32],
-    /// Exact installed beacon authority, or the explicit genesis bootstrap state.
+    /// The exact beacon policy and any installed threshold-session binding.
     pub beacon: BeaconEpochBindingV1,
     /// Previous authorization identity; zero only for genesis.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
@@ -221,7 +223,12 @@ impl ValidatorEpochAuthorizationV1 {
     /// # Errors
     /// Rejects invalid versions, empty identities or intervals, and contradictory decisions.
     pub fn validate(&self) -> Result<(), ValidatorEpochAuthorizationErrorV1> {
-        if self.version != AUTHORIZATION_VERSION_V1 {
+        if self.version != AUTHORIZATION_VERSION_V1
+            && !(self.version == super::VOTING_UPGRADE_VERSION
+                && self.decision == ValidatorEpochDecisionV1::Activate
+                && self.beacon != BeaconEpochBindingV1::PqV1
+                && self.epoch >= 3)
+        {
             return Err(ValidatorEpochAuthorizationErrorV1::UnsupportedVersion {
                 actual: self.version,
             });
@@ -244,6 +251,7 @@ impl ValidatorEpochAuthorizationV1 {
                     return Err(invalid("epoch_authorization.beacon"));
                 }
             }
+            BeaconEpochBindingV1::PqV1 => {}
         }
         match self.decision {
             ValidatorEpochDecisionV1::Genesis => {
@@ -252,7 +260,7 @@ impl ValidatorEpochAuthorizationV1 {
                     || self.first_height != 1
                     || self.previous_authorization_id != [0; 32]
                     || self.transition_id != [0; 32]
-                    || self.beacon != BeaconEpochBindingV1::Bootstrap
+                    || matches!(self.beacon, BeaconEpochBindingV1::Installed(_))
                 {
                     return Err(invalid("epoch_authorization.genesis"));
                 }
@@ -317,6 +325,10 @@ impl ValidatorEpochAuthorizationV1 {
         self.validate()?;
         if self.network_id != network_id
             || self.authority_generation != generation
+            || (self.beacon == BeaconEpochBindingV1::PqV1
+                && validators.clone().any(|peer| {
+                    peer.public_key().try_algorithm() != Ok(iroha_crypto::Algorithm::MlDsa)
+                }))
             || self.authority_id != generation_id_from_roster(network_id, generation, validators)?
         {
             return Err(invalid("epoch_authorization.generation"));
@@ -345,6 +357,13 @@ impl ValidatorEpochAuthorizationV1 {
             || self.previous_authorization_id != previous.authorization_id()?
         {
             return Err(invalid("epoch_authorization.predecessor"));
+        }
+        // Even an otherwise valid complete activation cannot change the
+        // beacon selected by signed genesis in either direction.
+        if (self.beacon == BeaconEpochBindingV1::PqV1)
+            != (previous.beacon == BeaconEpochBindingV1::PqV1)
+        {
+            return Err(invalid("epoch_authorization.beacon"));
         }
         match self.decision {
             ValidatorEpochDecisionV1::Genesis => {
@@ -395,6 +414,10 @@ impl ValidatorEpochAuthorizationV1 {
                 hasher.update([1]);
                 hasher.update(binding.session_id);
                 hasher.update(binding.transcript_hash);
+            }
+            BeaconEpochBindingV1::PqV1 => {
+                hasher.update([2]);
+                hasher.update([0; 64]);
             }
         }
         hasher.update(self.previous_authorization_id);

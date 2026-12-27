@@ -501,6 +501,44 @@ fn original_map_and_undo_survive_both_busy_writers_abort_and_publication_without
 }
 
 #[test]
+fn acquired_stale_map_releases_only_on_recovery_or_terminal_cleanup() {
+    for recover in [true, false] {
+        let target = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut candidate = target.block();
+        candidate.insert(1, 11);
+        let journal = detach(candidate);
+        let original = std::ptr::from_ref(journal.blocks.get(&1).unwrap());
+        let mut slot = journal.publication_slot(&target);
+        let result = slot.try_prepare(|_, target| {
+            // Only change the underlying tree after checking the pair identity.
+            let mut writer = target.blocks.write();
+            writer.insert(1, 22);
+            writer.commit();
+            Ok::<_, ()>(())
+        });
+        assert_eq!(result, Err(PublicationPreparationError::Changed));
+        assert!(target.blocks.try_acquire_writer().is_none());
+        assert!(target.revert.try_acquire_writer().is_none());
+        if recover {
+            let recovered = slot.recover_original();
+            assert_eq!(
+                std::ptr::from_ref(recovered.blocks.get(&1).unwrap()),
+                original
+            );
+            assert_eq!(recovered.get_before_block(&1), Some(&10));
+        } else {
+            slot.release_writers();
+            slot.release_writers();
+        }
+        assert!(target.blocks.try_acquire_writer().is_some());
+        assert!(target.revert.try_acquire_writer().is_some());
+        assert!(!target.blocks.is_poisoned());
+        drop(slot);
+        assert_eq!(values(&target), [(1, 22)]);
+    }
+}
+
+#[test]
 fn changed_raw_map_generation_refuses_original_owner_before_any_installation() {
     let release_budget = iroha_allocation::AllocationBudget::new(
         iroha_allocation::release::ReleaseRegistration::allocation_layout().size(),

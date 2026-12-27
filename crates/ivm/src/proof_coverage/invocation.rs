@@ -221,7 +221,7 @@ pub const INVOCATION_OBLIGATIONS: &[InvocationObligation] = &[
 
 /// Current production admission of proof-carrying IVM execution.
 ///
-/// `IvmProved` verification rejects unconditionally until the complete native
-/// relation, finalized State anchor and local private prover exist. Tests
-/// check this statement against the rejecting verifier's source.
+/// The queue refuses `IvmProved`. A block carrying one records the fixed
+/// execution refusal once the binding checks succeed. Proved invocation
+/// requires a native execution relation, finalized State anchor and local prover.
 pub const PRODUCTION_ADMISSION: &str = "closed";

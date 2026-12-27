@@ -125,13 +125,13 @@ impl Execute for BindRetailIdentityV1 {
                 "retail identity binding requires the exact physical dataspace lane",
             ));
         }
-        let policy =
-            retail_state::policy_for_exact(stx.world(), &body.asset_definition_id, dataspace)
-                .map_err(retail_reject)?
-                .ok_or_else(|| {
-                    retail_reject("retail identity binding has no exact active policy")
-                })?;
-        retail_state::activation_for_exact(stx.world(), &policy).map_err(retail_reject)?;
+        let policy = retail_state::policy_for_exact_in_transaction(
+            stx.world(),
+            &body.asset_definition_id,
+            dataspace,
+        )?
+        .ok_or_else(|| retail_reject("retail identity binding has no exact active policy"))?;
+        retail_state::activation_for_exact_in_transaction(stx.world(), &policy)?;
         if &policy.identity_issuer != authority {
             return Err(retail_reject(
                 "retail identity binding requires the policy's exact issuer account authority",
@@ -178,11 +178,13 @@ impl Execute for RetailMonetaryMovementV1 {
                 "retail monetary movement requires its exact lane, positive amount and nonzero operation digest",
             ));
         }
-        let policy =
-            retail_state::policy_for_exact(stx.world(), &self.asset_definition_id, dataspace)
-                .map_err(retail_reject)?
-                .ok_or_else(|| retail_reject("retail monetary movement has no exact policy"))?;
-        retail_state::activation_for_exact(stx.world(), &policy).map_err(retail_reject)?;
+        let policy = retail_state::policy_for_exact_in_transaction(
+            stx.world(),
+            &self.asset_definition_id,
+            dataspace,
+        )?
+        .ok_or_else(|| retail_reject("retail monetary movement has no exact policy"))?;
+        retail_state::activation_for_exact_in_transaction(stx.world(), &policy)?;
         if retail_state::monetary_operation_exists(
             stx.world(),
             &self.asset_definition_id,
@@ -304,7 +306,7 @@ mod tests {
         RetailDailyLimitPolicyV1,
         KeyPair,
     ) {
-        let domain_id = DomainId::try_new("retail", "bpng").expect("test domain");
+        let domain_id = DomainId::try_new("retail", "bank").expect("test domain");
         let definition_id = AssetDefinitionId::derive_from_components(
             domain_id.clone(),
             "kina".parse().expect("asset name"),
@@ -355,14 +357,14 @@ mod tests {
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
                 id: DataSpaceId::new(7),
-                alias: "bpng".to_owned(),
+                alias: "bank".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
         ])
         .expect("test catalog");
         stx.nexus.dataspace_catalog = catalog.clone();
-        stx.world.dataspace_catalog = catalog;
+        *stx.world.dataspace_catalog = catalog;
         // This global-root fixture activates a public home; unknown data spaces
         // are restricted and cannot substitute a public lane in the catalog.
         stx.nexus.lane_catalog = LaneCatalog::new(
@@ -371,7 +373,7 @@ mod tests {
                 LaneConfig::default(),
                 LaneConfig {
                     id: iroha_model_base::topology::LaneId::new(1),
-                    alias: "bpng".to_owned(),
+                    alias: "bank".to_owned(),
                     dataspace_id: DataSpaceId::new(7),
                     ..LaneConfig::default()
                 },
@@ -398,7 +400,7 @@ mod tests {
             policy.asset_definition_id.clone(),
             "Kina".to_owned(),
             AssetBalancePolicy::DataspaceRestricted,
-            Some(DomainId::try_new("retail", "bpng").expect("test domain")),
+            Some(DomainId::try_new("retail", "bank").expect("test domain")),
         );
         assert!(wrong_precision.execute(&ALICE_ID, &mut stx).is_err());
         assert!(
@@ -500,6 +502,95 @@ mod tests {
             .execute(&ALICE_ID, &mut stx)
             .expect("issuer binding");
         assert!(instruction.execute(&ALICE_ID, &mut stx).is_err());
+    }
+
+    #[test]
+    fn sccp_shared_policy_refusal_defers_binding_movement_and_reserve_before_writes() {
+        let _pin = crossbeam_epoch::pin();
+        let (state, definition, policy, issuer) = fixture();
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+        let pool = block
+            .world
+            .sccp_committee_generations
+            .allocation_budget()
+            .clone();
+        block.world.policy_decode_controls =
+            Some(crate::execution_attempt::PolicyDecodeControls::try_new(&pool).unwrap());
+        {
+            let mut stx = block.transaction();
+            set_physical_lane(&mut stx);
+            ActivateRetailDailyLimitV1 {
+                definition,
+                policy: policy.clone(),
+            }
+            .execute(&ALICE_ID, &mut stx)
+            .expect("fresh owner activation");
+            stx.apply();
+        }
+        let id = &policy.asset_definition_id;
+        let reserve = AssetId::with_scope(
+            id.clone(),
+            policy.reserve_account.clone(),
+            AssetBalanceScope::Dataspace(policy.physical_dataspace),
+        );
+        let identity = retail_state::identity_key(id, policy.physical_dataspace, &BOB_ID);
+        for selected in 0..3 {
+            let mut stx = block.transaction();
+            set_physical_lane(&mut stx);
+            let baseline = pool.reserved_bytes();
+            let held = pool
+                .try_reserve_bytes(pool.limit_bytes() - baseline)
+                .unwrap();
+            let result = match selected {
+                0 => {
+                    let body = RetailIdentityAttestationBodyV1 {
+                        domain: RETAIL_IDENTITY_ATTESTATION_DOMAIN_V1.to_owned(),
+                        asset_definition_id: id.clone(),
+                        physical_dataspace: policy.physical_dataspace,
+                        policy_revision: policy.revision,
+                        account_id: BOB_ID.clone(),
+                        identity: RetailIdentityCommitmentV1 { digest: [0xA1; 32] },
+                        uniqueness_evidence_digest: [0xB1; 32],
+                    };
+                    BindRetailIdentityV1 {
+                        attestation: iroha_data_model::asset::RetailIdentityAttestationV1 {
+                            signature: SignatureOf::try_new(issuer.private_key(), &body).unwrap(),
+                            body,
+                        },
+                    }
+                    .execute(&ALICE_ID, &mut stx)
+                }
+                1 => RetailMonetaryMovementV1 {
+                    asset_definition_id: id.clone(),
+                    purpose: RetailMonetaryPurposeV1::MintToReserve,
+                    retail_account: None,
+                    amount: Quantity::one(),
+                    operation_digest: [1; 32],
+                }
+                .execute(&ALICE_ID, &mut stx),
+                _ => crate::smartcontracts::isi::asset::isi::execute_retail_reserve_mint(
+                    &mut stx,
+                    &ALICE_ID,
+                    &reserve,
+                    Quantity::one(),
+                ),
+            };
+            assert!(result.is_err());
+            let reason = stx
+                .borrow_execution_deferral()
+                .expect("unfunded policy must defer");
+            assert!(reason.allocation_refusal().is_some());
+            drop(reason);
+            drop(held);
+            assert_eq!(pool.reserved_bytes(), baseline);
+            assert!(stx.world.smart_contract_state.get(&identity).is_none());
+            assert!(!retail_state::monetary_operation_exists(
+                stx.world(),
+                id,
+                &[1; 32]
+            ));
+            assert!(stx.world.assets.get(&reserve).is_none());
+        }
     }
 
     #[test]

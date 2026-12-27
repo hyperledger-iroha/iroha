@@ -38,21 +38,27 @@ fn point_and_scan_capabilities_read_the_original_overlay_with_distinct_rights() 
     let mut tx = block.transaction_without_telemetry(Default::default(), 0);
     tx.tx_sequences.insert(keys[1].clone(), 20);
     let point = Source::<PointOnly, _, _> {
-        storage: &tx.tx_sequences,
+        storage: tx.tx_sequences.journal_mut(),
+        reads: &RowBudget(Cell::new(Some(2))),
         access: PhantomData,
     };
-    assert_eq!(point.get(&keys[1]), Some(&20));
-    assert_eq!(point.get(&account(4)), None);
+    assert_eq!(point.get(&keys[1]).unwrap(), Some(&20));
+    assert_eq!(point.get(&account(4)).unwrap(), None);
+    assert!(point.get(&keys[1]).is_err());
     let scan = Source::<ScanOnly, _, _> {
-        storage: &tx.tx_sequences,
+        storage: tx.tx_sequences.journal_mut(),
+        reads: &RowBudget(Cell::new(Some(3))),
         access: PhantomData,
     };
     assert_eq!(
-        scan.scan_after(Some(&keys[0]), 1).collect::<Vec<_>>(),
+        scan.scan_after(Some(&keys[0]), 1)
+            .unwrap()
+            .collect::<Vec<_>>(),
         vec![(&keys[1], &20)],
     );
-    assert_eq!(scan.scan_after(None, 0).count(), 0);
-    assert_eq!(scan.scan_after(Some(&keys[2]), 2).count(), 0);
+    assert_eq!(scan.scan_after(None, 0).unwrap().count(), 0);
+    assert_eq!(scan.scan_after(Some(&keys[2]), 2).unwrap().count(), 0);
+    assert!(scan.scan_after(None, 1).is_err());
 }
 
 #[test]
@@ -129,6 +135,79 @@ static POINT_PROGRAM: TableMigration<PointOnly, AccountId, u64, Hash, bool> =
     SEQUENCE_TABLES.migration(no_stage, no_barrier, no_drain, no_stale);
 static SCAN_PROGRAM: TableMigration<ScanOnly, AccountId, u64, Hash, bool> =
     SEQUENCE_TABLES.migration(no_stage, no_barrier, no_drain, no_stale);
+
+#[test]
+fn callback_cannot_hide_an_overrun_or_claim_early_completion() {
+    let world = World::default();
+    let mut block = world.block();
+    block.tx_sequences.insert(account(1), 1);
+    block.tx_sequences.insert(account(2), 2);
+    let key = Hash::new([1]);
+    let program = SEQUENCE_TABLES.migration::<PointAndScan>(
+        |mut storage, _, _| {
+            storage.successor.insert(Hash::new([1]), true)?;
+            assert!(storage.successor.insert(Hash::new([2]), true).is_err());
+            Ok(StageOutcome {
+                rows: 1,
+                done: false,
+                cursor: vec![1],
+            })
+        },
+        |mut storage, _| {
+            storage.successor.insert(Hash::new([1]), true)?;
+            storage.successor.insert(Hash::new([2]), true)?;
+            assert!(storage.successor.remove(Hash::new([1])).is_err());
+            Ok(())
+        },
+        |mut source, _| {
+            source.remove(account(1))?;
+            assert!(source.remove(account(2)).is_err());
+            Ok(DrainOutcome {
+                rows: 1,
+                empty: false,
+            })
+        },
+        no_stale,
+    );
+    {
+        let mut child = block.transaction_without_telemetry(Default::default(), 0);
+        assert!(program.stage(&mut child, &[], 1).is_err());
+        assert_eq!(child.viral_bonus_paid.len(), 1);
+        assert!(program.drain(&mut child, 1).is_err());
+        assert_eq!(child.tx_sequences.len(), 1);
+    }
+    assert!(program.barrier(&mut block, &[], true).is_err());
+    assert!(block.viral_bonus_paid.get(&key).is_none());
+    assert_eq!(block.tx_sequences.len(), 2);
+
+    let untruthful = SEQUENCE_TABLES.migration::<PointAndScan>(
+        |mut storage, _, _| {
+            storage.successor.insert(Hash::new([1]), true)?;
+            Ok(StageOutcome {
+                rows: 1,
+                done: true,
+                cursor: vec![1],
+            })
+        },
+        no_barrier,
+        |mut source, _| {
+            source.remove(account(1))?;
+            Ok(DrainOutcome {
+                rows: 1,
+                empty: true,
+            })
+        },
+        no_stale,
+    );
+    {
+        let mut child = block.transaction_without_telemetry(Default::default(), 0);
+        assert!(untruthful.stage(&mut child, &[], 1).is_err());
+        assert!(untruthful.drain(&mut child, 1).is_err());
+    }
+    assert!(untruthful.barrier(&mut block, &[], true).is_err());
+    assert!(block.viral_bonus_paid.is_empty());
+    assert_eq!(block.tx_sequences.len(), 2);
+}
 
 #[test]
 fn access_rights_change_only_new_migration_identity_and_preserve_existing_descriptors() {

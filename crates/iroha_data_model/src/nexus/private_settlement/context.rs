@@ -3,7 +3,10 @@
 //! These data-only records replace the Core-owned wire records at first-release migration.
 //! They carry no restricted asset opening, witness, auditor keys or proof-generation authority.
 
-use super::{PrivateSettlementPoolGovernanceLifecycleV1, PrivateSettlementRouteV1};
+use super::{
+    PrivateSettlementPaddingKeyV1, PrivateSettlementPoolGovernanceLifecycleV1,
+    PrivateSettlementRouteV1,
+};
 use crate::privacy::{PrivacyCommitmentV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1};
 use iroha_crypto::Hash;
 
@@ -288,6 +291,7 @@ macro_rules! private_settlement_json_key {
 }
 private_settlement_json_key!(
     PrivateSettlementPoolKeyV1,
+    PrivateSettlementPaddingKeyV1,
     PrivateSettlementNullifierKeyV1,
     PrivateSettlementOutputKeyV1,
 );

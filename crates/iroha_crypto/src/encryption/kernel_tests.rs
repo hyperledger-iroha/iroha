@@ -33,6 +33,71 @@ fn reference(nonce: &[u8], plaintext: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn transport_records_interoperate_with_the_portable_cipher_in_both_directions() {
+    use crate::test_allocations::without_allocations;
+
+    let sender = SymmetricEncryptor::<ChaCha20Poly1305>::new_for_transport(&KEY).unwrap();
+    let receiver = sender.clone();
+    let portable = encryptor();
+    let mut counter = 0u64;
+    for size in [0, 1, 15, 16, 17, 63, 64, 65, 255, 256, 257, 4096, 262_144] {
+        let plain = message(size);
+        for aad_size in [0, 15, 16, 17, 137, 548] {
+            let aad = message(aad_size);
+            counter += 1;
+            let mut nonce = NONCE;
+            nonce[..8].copy_from_slice(&counter.to_le_bytes());
+            let expected = portable.encrypt(&nonce[..], &aad, &plain).unwrap();
+            let mut envelope = vec![0_u8; 12 + size + 16];
+            envelope[12..12 + size].copy_from_slice(&plain);
+            without_allocations(|| {
+                sender
+                    .seal_envelope((&nonce).into(), &aad, &mut envelope)
+                    .unwrap();
+            });
+            assert_eq!(envelope[..12], nonce);
+            assert_eq!(envelope[12..], expected);
+            assert_eq!(portable.decrypt_easy(&aad[..], &envelope).unwrap(), plain);
+            without_allocations(|| {
+                assert_eq!(
+                    receiver.decrypt_easy_in_place(&aad, &mut envelope).unwrap(),
+                    plain
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn transport_rejects_wrong_key_length_and_mutated_records() {
+    type Transport = SymmetricEncryptor<ChaCha20Poly1305>;
+    for len in [0, 16, 31, 33, 64] {
+        assert!(matches!(
+            Transport::new_for_transport(&vec![0x36; len]),
+            Err(Error::InvalidKeyLength)
+        ));
+    }
+    let transport = Transport::new_for_transport(&KEY).unwrap();
+    let plain = message(4097);
+    let mut original = NONCE.to_vec();
+    original.extend_from_slice(&reference(&NONCE, &plain));
+    for offset in [0, 11, 12, 12 + plain.len() - 1, original.len() - 1] {
+        let mut corrupted = original.clone();
+        corrupted[offset] ^= 1;
+        assert!(matches!(
+            transport.decrypt_easy_in_place(AAD, &mut corrupted),
+            Err(Error::Decryption(_))
+        ));
+        #[cfg(feature = "p2p-accel")]
+        assert!(corrupted[12..12 + plain.len()].iter().all(|&b| b == 0));
+    }
+    assert!(matches!(
+        transport.decrypt_easy_in_place(b"other", &mut original),
+        Err(Error::Decryption(_))
+    ));
+}
+
+#[test]
 fn cipher_kernels_seal_and_open_exactly_the_library_aead() {
     let cipher = ChaCha20Poly1305::new_from_slice(&KEY).unwrap();
     let nonce = nonce_from_slice::<ChaCha20Poly1305>(&NONCE).unwrap();

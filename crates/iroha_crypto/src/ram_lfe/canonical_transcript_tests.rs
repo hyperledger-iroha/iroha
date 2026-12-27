@@ -58,7 +58,7 @@ struct OwnedPolicyCommitment {
 
 #[test]
 fn policy_and_prf_ignore_ambient_layout_and_keep_borrowed_frame_identity() {
-    let secret = b"canonical-prf-secret";
+    let secret = &[0x53; 32];
     let commitment = policy_commitment(secret, b"phone#retail".to_vec()).unwrap();
     let request = ClientRequest {
         normalized_input: b"+15551234567".to_vec(),

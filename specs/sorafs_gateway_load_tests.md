@@ -110,14 +110,17 @@ capped at `10000` so impossible basis-point rates cannot satisfy promotion.
 
 D1 represents the production denial contract, not a process-local list:
 `451 Unavailable For Legal Reasons` with
-`error=gateway_compliance_denied`, a decision `source` of `baseline` or
-`legal_safety_hold`, and the promoted catalog's 64-character lowercase
-`catalog_digest_hex`. Accepted appeals override baseline entries, while
+the typed JSON envelope `code="gateway_compliance_denied"`, a human-readable
+`message`, and `details` containing exactly `layer="gateway_compliance"`,
+`reject_code="baseline"` or `"legal_safety_hold"`,
+`field="catalog_digest_hex"`, and the promoted catalog's 64-character lowercase
+digest in `actual`. Accepted appeals override baseline entries, while
 legal/safety holds retain precedence. If no fresh promoted catalog can be
 evaluated, or the compliance controller encounters invalid, conflicting, or
 unavailable durable state, the production gateway fails closed with
-`503 gateway_compliance_unavailable`. Both responses use
-`Cache-Control: private, no-store, max-age=0`. The deterministic D1 fixture
+`503 gateway_compliance_unavailable`. The HTTP boundary adds matching
+`Retry-After` and `details.retry_after_seconds` to that unavailable response.
+Both responses use `Cache-Control: private, no-store, max-age=0`. The deterministic D1 fixture
 pins the `451` status and canonical error code; it does not substitute for live
 staging evidence of catalog binding or the `503` failure path.
 

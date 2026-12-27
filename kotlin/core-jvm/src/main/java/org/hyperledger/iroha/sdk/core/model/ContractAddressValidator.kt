@@ -1,20 +1,18 @@
 package org.hyperledger.iroha.sdk.core.model
 
 import org.hyperledger.iroha.sdk.address.AccountAddress
-import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
-import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.address.AccountIdBytes
 
 private const val BECH32M_CHECKSUM = 0x2BC830A3
 private const val CONTRACT_ADDRESS_VERSION_V1 = 1
 private const val CONTRACT_ADDRESS_PAYLOAD_BYTES_V1 = 29
 private const val CONTRACT_ADDRESS_HRP = "irohac"
-private const val CONTRACT_SUBJECT_COUNTER_MAX = 0xFFFF_FFFFL
 private const val CHECKSUM_WORDS = 6
 private const val MAX_BECH32_LENGTH = 90
 private const val MAX_HRP_LENGTH = 83
 private const val BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-private val CONTRACT_SUBJECT_HASH_TO_POINT_TAG_V1 =
-    "iroha:contract-subject:hash-to-point:v1:".toByteArray(Charsets.UTF_8)
+/** The data model's `protocol_domains` constant for contract subjects. */
+private val CONTRACT_SUBJECT_PROTOCOL_DOMAIN_V1 = "iroha:contract-subject:v1".toByteArray(Charsets.UTF_8)
 private val BECH32_GENERATORS = intArrayOf(
     0x3B6A57B2,
     0x26508E6D,
@@ -68,10 +66,10 @@ fun requireCanonicalV1ContractAddress(value: String): String {
 }
 
 /**
- * Derive the canonical non-signable account subject for an ABI V1 contract address.
- *
- * The domain separator, big-endian retry counter, marked Blake2b-256 hash, and
- * prime-order Ed25519 admission rule are consensus-visible. This helper is the
+ * Derive the canonical non-signable account subject for an ABI V1 contract address: the
+ * protocol account `AccountId::protocol(b"iroha:contract-subject:v1", [address text])` of
+ * `specs/account_id_commitment.md` sections 3 and 6.10, whose one field is the UTF-8 bytes of the
+ * canonical Bech32m literal. A protocol ID can never authorize a signed object. This helper is the
  * client-side parity surface for Rust `ContractAddress::subject_id()`.
  */
 @JvmOverloads
@@ -80,26 +78,9 @@ fun contractSubjectAccountIdV1(
     networkDiscriminant: Int = AccountAddress.DEFAULT_I105_DISCRIMINANT,
 ): String {
     val canonicalAddress = requireCanonicalV1ContractAddress(contractAddress)
-    val addressBytes = canonicalAddress.toByteArray(Charsets.UTF_8)
-    var counter = 0L
-    while (counter <= CONTRACT_SUBJECT_COUNTER_MAX) {
-        val counterBytes = byteArrayOf(
-            ((counter ushr 24) and 0xFF).toByte(),
-            ((counter ushr 16) and 0xFF).toByte(),
-            ((counter ushr 8) and 0xFF).toByte(),
-            (counter and 0xFF).toByte(),
-        )
-        val candidate = IrohaHash.prehash(
-            CONTRACT_SUBJECT_HASH_TO_POINT_TAG_V1 + addressBytes + counterBytes,
-        )
-        if (Ed25519PublicKeyAdmission.isValid(candidate)) {
-            return AccountAddress
-                .fromAccount(candidate, "ed25519")
-                .toI105(networkDiscriminant)
-        }
-        counter += 1
-    }
-    throw IllegalArgumentException("contract subject hash-to-point retry counter exhausted")
+    return AccountIdBytes
+        .protocol(CONTRACT_SUBJECT_PROTOCOL_DOMAIN_V1, listOf(canonicalAddress.toByteArray(Charsets.UTF_8)))
+        .toI105(networkDiscriminant)
 }
 
 private fun bech32Polymod(hrp: String, data: IntArray): Int {

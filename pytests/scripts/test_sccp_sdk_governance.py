@@ -132,12 +132,12 @@ def test_subject_tags_and_coordinate_owners_match_current_norito_model(
     subjects = _sdk_subjects(source, language)
     assert subjects == list(variants), (language, "closed subjects in Rust declaration order")
     if language == "swift":
-        body = _one(r"private func subject\((.*?)\n    private func network\(", source)
+        body = _one(r"private func subject\((.*?)\n    private func ", source)
         assert "Self.subjects.firstIndex(of: tag)" in body
         null = re.findall(r'if tag == "([a-z_]+)"\s*\{\s*guard item\["key"\] == \.null', body)
         assert re.search(
-            r'return index \* (\d+)\s*\}\s*return index \* \1 '
-            r'\+ \(try network\(item\["key"\]',
+            r'return index \* (Self\.networks\.count)\s*\}\s*return index \* \1 '
+            r'\+ \(try network\(item\["key"\], "[^"]*"\)\)\s*\}',
             body,
         )
     else:
@@ -182,22 +182,22 @@ def test_coordinate_order_matches_rust_external_network_order(language: str) -> 
     if language == "swift":
         actual = _tags(_one(r"private static let networks\s*=\s*\[(.*?)\]", source))
         assert "Self.networks.firstIndex(of: tag)" in source
-        stride = int(_one(r'return index \* (\d+) \+ \(try network\(item\["key"\]', source))
-        assert stride >= len(expected)
+        assert (
+            "return Self.subjects.firstIndex(of: shape.subject)! * Self.networks.count + net"
+            in {line.strip() for line in source.splitlines()}
+        )
         assert "guard baseSubjects == Set(touched).sorted() else" in source
     else:
         actual = _tags(
             _one(r"private val SCCP_EXTERNAL_NETWORKS\s*=\s*listOf\((.*?)\)", source)
         )
-        stride = int(
-            _one(
-                r"SCCP_SUBJECTS\.indexOf\(subject\) \* (\d+) "
-                r"\+ if \(network == null\) 0 else "
-                r"SCCP_EXTERNAL_NETWORKS\.indexOf\(network\) \+ 1",
-                source,
-            )
+        assert re.search(
+            r"SCCP_SUBJECTS\.indexOf\(subject\) \* \(SCCP_EXTERNAL_NETWORKS\.size \+ 1\) "
+            r"\+ if \(network == null\) 0 else SCCP_EXTERNAL_NETWORKS\.indexOf\(network\) \+ 1$",
+            source,
+            re.MULTILINE,
         )
-        assert stride > len(expected)
+        assert "subjects.add(sccpSubjectOrder(subject, network))" in source
         assert "val subjects = sortedSetOf<Int>()" in source
         assert "require(actualSubjects == subjects.toList())" in source
     assert actual == expected, (language, "external network declaration order")

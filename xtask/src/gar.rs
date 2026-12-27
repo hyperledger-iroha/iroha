@@ -460,12 +460,14 @@ mod tests {
         let acks_dir = temp.path().join("acks");
         fs::create_dir_all(&receipts_dir)?;
         fs::create_dir_all(&acks_dir)?;
-        let operator =
-            AccountId::parse_encoded("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-                .unwrap();
-        let other_operator =
-            AccountId::parse_encoded("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76")
-                .unwrap();
+        let operator = AccountId::parse_encoded(
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        )
+        .unwrap();
+        let other_operator = AccountId::parse_encoded(
+            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+        )
+        .unwrap();
         let first = GarEnforcementReceiptV1 {
             receipt_id: *b"0123456789abcdef",
             gar_name: "docs.sora".to_string(),

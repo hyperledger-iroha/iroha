@@ -132,7 +132,7 @@ All events bubble and cross shadow roots.
 | Event | `detail` |
 | --- | --- |
 | `iroha-connect-state` | `{ status }` plus, while `awaiting`, `walletUri` and `launchUri`; while `connected`, `accountId`. |
-| `iroha-connect-approved` | `{ accountId, signingPublicKey, walletPublicKey, sid, toriiUrl }` |
+| `iroha-connect-approved` | `{ accountId, signingPublicKey, walletCiphertext, sid, toriiUrl }` |
 | `iroha-connect-disconnected` | `{ reason, initiator }` where `initiator` is `app` or `remote`. |
 | `iroha-connect-error` | `{ code, message, error }`; `code` is `rejected`, `closed`, `network`, `config` or `failed`. |
 

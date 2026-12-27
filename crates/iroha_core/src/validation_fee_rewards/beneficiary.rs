@@ -78,6 +78,30 @@ pub(super) fn owner_in_world(
     }
     Ok(Some(value))
 }
+/// Refuse new stake from an identity whose rewards another account recovered.
+///
+/// Recovery binds the old identity to its successor permanently, so earnings on
+/// such stake would belong to the successor and its signer could never claim them.
+/// Accounts without a recovery record, and the current owner, are unaffected.
+pub fn ensure_current_owner(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+) -> Result<(), ExecutionAttemptError<Error>> {
+    let Some(binding) = crate::validation_fee::retained_payout_custody_binding(world)
+        .map_err(|error| error.map_rejection(fail))?
+    else {
+        return Ok(());
+    };
+    let original = root_in_world(world, &binding, account)?;
+    match owner_in_world(world, &binding, &original)? {
+        Some(owner) if owner.account_id != *account => Err(fail(format!(
+            "account {account} cannot stake: its reward identity was recovered by {}",
+            owner.account_id
+        ))
+        .into()),
+        _ => Ok(()),
+    }
+}
 /// A superseded revision stays hot until its successor's original block is
 /// compacted. Claims made before recovery are archived no later than that block.
 pub(super) fn retirement_height(
@@ -127,9 +151,7 @@ pub(super) fn ensure(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     account: &AccountId,
 ) -> Result<AccountId, Error> {
-    ensure_reward_identity(account)?;
     let original = root(stx, binding, account)?;
-    ensure_reward_identity(&original)?;
     if owner(stx, binding, &original)?.is_none() {
         if original != *account {
             return Err(fail("reward alias has no authorized owner"));
@@ -170,7 +192,6 @@ pub fn rekey_beneficiary(
     if let Some(binding) = crate::validation_fee::retained_payout_custody_binding(&stx.world)
         .map_err(|error| string_attempt_instruction_error(stx, error))?
     {
-        ensure_reward_identity(new)?;
         if read::<Alias>(stx, &alias_key(&binding, new).map_err(fail)?)?.is_some() {
             return Err(fail(
                 "new account is already a retained reward beneficiary identity",

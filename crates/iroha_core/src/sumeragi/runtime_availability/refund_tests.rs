@@ -227,9 +227,31 @@ fn original_namespace_error_control(cancelled: bool) {
     ));
     retain_completed_original_scan(&provider, record.lane, record.incarnation);
     let path = chain.kura().store_root().join("native-contexts");
-    let retained = chain.kura().store_root().join("original-native-contexts");
-    std::fs::rename(&path, &retained).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    let other = "other-native-contexts";
+    let retained = chain.kura().store_root().join(other);
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&path, &retained).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // NTFS protects the live namespace against displacement. Compare that same
+        // retained descriptor to a genuinely different directory on the next poll.
+        assert_eq!(
+            std::fs::rename(&path, &retained)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        std::fs::create_dir(&retained).unwrap();
+        provider
+            .scan
+            .lock()
+            .as_mut()
+            .unwrap()
+            .expect_substituted_namespace_for_test(other);
+    }
     let mut watch = HistoryRefundWatch::arm(&provider, record.lane, record.incarnation);
     let (lane, incarnation) = if cancelled {
         (LaneId::new(99), [99; 32])
@@ -243,8 +265,13 @@ fn original_namespace_error_control(cancelled: bool) {
     assert!(provider.scan.lock().is_none());
     drop(watch);
     assert_eq!(budget.reserved_bytes(), baseline);
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(retained, path).unwrap();
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(retained, path).unwrap();
+    }
+    #[cfg(windows)]
+    std::fs::remove_dir(&retained).unwrap();
     let owner = provider
         .historical_record(record.lane, record.incarnation)
         .unwrap()
@@ -338,29 +365,28 @@ fn original_history_scan_refused_retry_refunds_after_scan_unlock() {
             1,
             hex::encode(chain.genesis().hash().as_ref()),
         ));
-    let retained = path.with_extension("original-refund-retry");
-    std::fs::rename(&path, &retained).unwrap();
-    std::fs::write(
+    let retained = super::tests::retry_with_history_replacement(
         &path,
         b"a new pathname does not replace the original refused descriptor",
-    )
-    .unwrap();
-    budget.set_limit_bytes(limit);
-    let mut watch = HistoryRefundWatch::arm(&provider, record.lane, record.incarnation);
-    let owner = provider
-        .historical_record(record.lane, record.incarnation)
-        .unwrap()
-        .unwrap();
-    watch.assert_woke_after_scan_cleanup();
-    assert!(owner.belongs_to(&budget));
-    assert_eq!(
-        owner.config(),
-        &super::super::lanes::lane_height_config(&record).unwrap()
+        || {
+            budget.set_limit_bytes(limit);
+            let mut watch = HistoryRefundWatch::arm(&provider, record.lane, record.incarnation);
+            let owner = provider
+                .historical_record(record.lane, record.incarnation)
+                .unwrap()
+                .unwrap();
+            watch.assert_woke_after_scan_cleanup();
+            assert!(owner.belongs_to(&budget));
+            assert_eq!(
+                owner.config(),
+                &super::super::lanes::lane_height_config(&record).unwrap()
+            );
+            assert!(provider.scan.lock().is_none());
+            drop(owner);
+            drop(watch);
+            assert_eq!(budget.reserved_bytes(), baseline);
+        },
     );
-    assert!(provider.scan.lock().is_none());
-    drop(owner);
-    drop(watch);
-    assert_eq!(budget.reserved_bytes(), baseline);
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(retained, path).unwrap();
 }

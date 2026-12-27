@@ -13,53 +13,15 @@ use iroha_model_base::name::Name;
 use iroha_test_samples::{ALICE_ID, BOB_ID};
 use ivm::IVM;
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
-use kotodama_lang::compiler::{CompilerMode, CompilerOptions};
 use mv::storage::StorageReadOnly;
 use std::sync::Arc;
-fn pointer_abi_test_compiler() -> KotodamaCompiler {
-    KotodamaCompiler::new_with_options(CompilerOptions {
-        mode: CompilerMode::Production,
-        ..CompilerOptions::default()
-    })
-}
-fn select_kotodama_entrypoint(vm: &mut IVM, program: &[u8], name: &str) {
-    let metadata = ivm::ProgramMetadata::parse_for_profile(
-        program,
-        ivm::IvmProfileId::declared(program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("parse Kotodama V1 artifact");
-    let entrypoint = metadata
-        .contract_interface
-        .as_ref()
-        .expect("Kotodama V1 artifact must embed CNTR")
-        .entrypoints
-        .iter()
-        .find(|entrypoint| entrypoint.name == name)
-        .unwrap_or_else(|| panic!("missing Kotodama V1 entrypoint `{name}`"));
-    let entrypoint_pc = u64::try_from(metadata.prefix_len()).expect("program prefix fits u64")
-        + entrypoint.entry_pc;
-    vm.set_program_counter(entrypoint_pc)
-        .unwrap_or_else(|error| panic!("select Kotodama V1 entrypoint `{name}`: {error:?}"));
-}
 fn prepare_kotodama_arguments(
-    program: &[u8],
+    contract: &ivm::PreparedContract,
     entrypoint_name: &str,
     payload: &Json,
 ) -> ivm::PreparedArgumentRecord {
-    let metadata = ivm::ProgramMetadata::parse_for_profile(
-        program,
-        ivm::IvmProfileId::declared(program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("parse Kotodama V1 artifact");
-    let schema = metadata
-        .contract_interface
-        .as_ref()
-        .expect("Kotodama V1 artifact must embed CNTR")
-        .entrypoints
-        .iter()
-        .find(|entrypoint| entrypoint.name == entrypoint_name)
+    let schema = contract
+        .entrypoint_descriptor(entrypoint_name)
         .unwrap_or_else(|| panic!("missing Kotodama V1 entrypoint `{entrypoint_name}`"))
         .argument_schema
         .as_ref()
@@ -137,13 +99,8 @@ fn kotodama_pointer_abi_asset_ops_end_to_end() {
     let mut host = CoreHostImpl::new(from.clone());
     host.set_query_state(&query_view);
     let mut vm = IVM::new(50_000_000);
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load program");
-    select_kotodama_entrypoint(&mut vm, &program, "execute");
+    vm.load_program(&program).expect("load program");
+    vm.select_entrypoint("execute").expect("select execute");
     vm.run_with_host(&mut host).expect("run VM");
     // Drain queued ISIs
     let queued = host
@@ -251,7 +208,7 @@ fn kotodama_state_loaded_pointers_drive_transfer_asset() {
         }}
     "#
     );
-    let program = pointer_abi_test_compiler()
+    let program = KotodamaCompiler::new()
         .compile_source(&src)
         .expect("compile pointer state transfer");
     let authority = ALICE_ID.clone();
@@ -262,13 +219,8 @@ fn kotodama_state_loaded_pointers_drive_transfer_asset() {
     host.set_local_contract_debug_execution();
     host.set_query_state(&query_view);
     let mut vm = IVM::new(50_000_000);
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load program");
-    select_kotodama_entrypoint(&mut vm, &program, "main");
+    vm.load_program(&program).expect("load program");
+    vm.select_entrypoint("main").expect("select main");
     vm.run_with_host(&mut host)
         .expect("state-loaded pointers should be accepted by transfer_asset");
     let account_domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -363,21 +315,15 @@ fn kotodama_name_keyed_state_loaded_pointers_survive_cross_call() {
     "#
     );
     let authority = ALICE_ID.clone();
-    let write_program = pointer_abi_test_compiler()
+    let write_program = KotodamaCompiler::new()
         .compile_source(&write_src)
         .expect("compile writer");
     let mut write_vm = IVM::new(50_000_000);
     let mut write_host = CoreHost::new(authority.clone());
     write_host.set_local_contract_debug_execution();
     write_vm.set_host(write_host);
-    write_vm
-        .load_program_for_profile(
-            &write_program,
-            ivm::IvmProfileId::declared(&write_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load writer");
-    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
+    write_vm.load_program(&write_program).expect("load writer");
+    write_vm.select_entrypoint("main").expect("select main");
     write_vm.run().expect("writer run");
     let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
     assert_eq!(overlay.len(), 1, "expected one durable state write");
@@ -393,7 +339,7 @@ fn kotodama_name_keyed_state_loaded_pointers_survive_cross_call() {
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query_handle);
     let view = state.view();
-    let read_program = pointer_abi_test_compiler()
+    let read_program = KotodamaCompiler::new()
         .compile_source(&read_src)
         .expect("compile reader");
     let mut read_vm = IVM::new(50_000_000);
@@ -401,14 +347,8 @@ fn kotodama_name_keyed_state_loaded_pointers_survive_cross_call() {
     read_host.set_local_contract_debug_execution();
     read_host.set_durable_state_snapshot_from_world(&view.world);
     read_host.set_query_state(&view);
-    read_vm
-        .load_program_for_profile(
-            &read_program,
-            ivm::IvmProfileId::declared(&read_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load reader");
-    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
+    read_vm.load_program(&read_program).expect("load reader");
+    read_vm.select_entrypoint("main").expect("select main");
     read_vm
         .run_with_host(&mut read_host)
         .expect("name-keyed state-loaded pointers should survive cross-call");
@@ -456,21 +396,15 @@ fn kotodama_mixed_name_keyed_state_loaded_pointers_survive_cross_call() {
         }}
     "#
     );
-    let write_program = pointer_abi_test_compiler()
+    let write_program = KotodamaCompiler::new()
         .compile_source(&write_src)
         .expect("compile writer");
     let mut write_vm = IVM::new(50_000_000);
     let mut write_host = CoreHost::new(authority.clone());
     write_host.set_local_contract_debug_execution();
     write_vm.set_host(write_host);
-    write_vm
-        .load_program_for_profile(
-            &write_program,
-            ivm::IvmProfileId::declared(&write_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load writer");
-    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
+    write_vm.load_program(&write_program).expect("load writer");
+    write_vm.select_entrypoint("main").expect("select main");
     write_vm.run().expect("writer run");
     let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
     assert_eq!(overlay.len(), 2, "expected two durable state writes");
@@ -486,7 +420,7 @@ fn kotodama_mixed_name_keyed_state_loaded_pointers_survive_cross_call() {
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query_handle);
     let view = state.view();
-    let read_program = pointer_abi_test_compiler()
+    let read_program = KotodamaCompiler::new()
         .compile_source(&read_src)
         .expect("compile reader");
     let mut read_vm = IVM::new(50_000_000);
@@ -494,14 +428,8 @@ fn kotodama_mixed_name_keyed_state_loaded_pointers_survive_cross_call() {
     read_host.set_local_contract_debug_execution();
     read_host.set_durable_state_snapshot_from_world(&view.world);
     read_host.set_query_state(&view);
-    read_vm
-        .load_program_for_profile(
-            &read_program,
-            ivm::IvmProfileId::declared(&read_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load reader");
-    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
+    read_vm.load_program(&read_program).expect("load reader");
+    read_vm.select_entrypoint("main").expect("select main");
     read_vm
         .run_with_host(&mut read_host)
         .expect("mixed state-loaded pointers should survive cross-call");
@@ -551,21 +479,15 @@ fn kotodama_event_to_state_loaded_transfer_asset_survives_cross_call() {
         }}
     "#
     );
-    let write_program = pointer_abi_test_compiler()
+    let write_program = KotodamaCompiler::new()
         .compile_source(&write_src)
         .expect("compile writer");
     let mut write_vm = IVM::new(50_000_000);
     let mut write_host = CoreHost::new(authority.clone());
     write_host.set_local_contract_debug_execution();
     write_vm.set_host(write_host);
-    write_vm
-        .load_program_for_profile(
-            &write_program,
-            ivm::IvmProfileId::declared(&write_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load writer");
-    select_kotodama_entrypoint(&mut write_vm, &write_program, "main");
+    write_vm.load_program(&write_program).expect("load writer");
+    write_vm.select_entrypoint("main").expect("select main");
     write_vm.run().expect("writer run");
     let overlay = CoreHost::with_host(&mut write_vm, CoreHost::drain_durable_state_overlay);
     assert_eq!(overlay.len(), 2, "expected two durable state writes");
@@ -581,7 +503,7 @@ fn kotodama_event_to_state_loaded_transfer_asset_survives_cross_call() {
     let query_handle = LiveQueryStore::start_test();
     let state = State::new_for_testing(world, kura, query_handle);
     let view = state.view();
-    let read_program = pointer_abi_test_compiler()
+    let read_program = KotodamaCompiler::new()
         .compile_source(&read_src)
         .expect("compile reader");
     let mut read_vm = IVM::new(50_000_000);
@@ -589,14 +511,8 @@ fn kotodama_event_to_state_loaded_transfer_asset_survives_cross_call() {
     read_host.set_local_contract_debug_execution();
     read_host.set_durable_state_snapshot_from_world(&view.world);
     read_host.set_query_state(&view);
-    read_vm
-        .load_program_for_profile(
-            &read_program,
-            ivm::IvmProfileId::declared(&read_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load reader");
-    select_kotodama_entrypoint(&mut read_vm, &read_program, "main");
+    read_vm.load_program(&read_program).expect("load reader");
+    read_vm.select_entrypoint("main").expect("select main");
     read_vm
         .run_with_host(&mut read_host)
         .expect("event-fed state-loaded transfer_asset should survive cross-call");
@@ -648,34 +564,10 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
           }
         }
     "#;
-    let program = pointer_abi_test_compiler()
+    let program = KotodamaCompiler::new()
         .compile_source(source)
         .expect("compile dlmm_pool");
-    let artifact = ivm::ProgramMetadata::parse_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("parse contract artifact");
-    let contract_interface = artifact
-        .contract_interface
-        .as_ref()
-        .expect("contract interface");
-    let prefix_len = (artifact.code_offset - artifact.header_len) as u64;
-    let init_pool_pc = prefix_len
-        + contract_interface
-            .entrypoints
-            .iter()
-            .find(|entry| entry.name == "init_pool")
-            .expect("init_pool entrypoint")
-            .entry_pc;
-    let seed_bin_pc = prefix_len
-        + contract_interface
-            .entrypoints
-            .iter()
-            .find(|entry| entry.name == "seed_bin")
-            .expect("seed_bin entrypoint")
-            .entry_pc;
+    let contract = ivm::prepare_contract(program.into()).expect("prepare dlmm_pool");
     let authority = ALICE_ID.clone();
     let authority_literal = authority.to_string();
     let accounts = Arc::new(vec![authority.clone()]);
@@ -687,7 +579,7 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
         "bin_step": "1",
         "active_bin": "0"
     }));
-    let init_arguments = prepare_kotodama_arguments(&program, "init_pool", &init_args);
+    let init_arguments = prepare_kotodama_arguments(&contract, "init_pool", &init_args);
     let mut init_vm = IVM::new(50_000_000);
     let mut init_host = CoreHost::with_accounts_and_argument_record(
         authority.clone(),
@@ -695,17 +587,10 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
         Some(init_arguments.clone()),
     );
     init_host.set_local_contract_debug_execution();
+    init_vm.load_prepared(&contract).expect("load dlmm_pool");
     init_vm
-        .load_program_for_profile(
-            &program,
-            ivm::IvmProfileId::declared(&program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load dlmm_pool");
-    init_vm
-        .set_program_counter(init_pool_pc)
-        .expect("set init_pool pc");
-    init_vm.set_register(1, init_vm.memory.code_len());
+        .select_entrypoint("init_pool")
+        .expect("select init_pool");
     init_vm.set_host(init_host);
     init_arguments
         .precharge_vm(&mut init_vm)
@@ -736,7 +621,7 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
         "base_amount": "1000",
         "quote_amount": "1000"
     }));
-    let seed_arguments = prepare_kotodama_arguments(&program, "seed_bin", &seed_args);
+    let seed_arguments = prepare_kotodama_arguments(&contract, "seed_bin", &seed_args);
     let mut seed_vm = IVM::new(50_000_000);
     let mut seed_host = CoreHostImpl::with_accounts_and_argument_record(
         authority.clone(),
@@ -746,17 +631,10 @@ fn dlmm_pool_seed_bin_entrypoint_survives_cross_call() {
     seed_host.set_local_contract_debug_execution();
     seed_host.set_durable_state_snapshot_from_world(&view.world);
     seed_host.set_query_state(&view);
+    seed_vm.load_prepared(&contract).expect("load dlmm_pool");
     seed_vm
-        .load_program_for_profile(
-            &program,
-            ivm::IvmProfileId::declared(&program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect("load dlmm_pool");
-    seed_vm
-        .set_program_counter(seed_bin_pc)
-        .expect("set seed_bin pc");
-    seed_vm.set_register(1, seed_vm.memory.code_len());
+        .select_entrypoint("seed_bin")
+        .expect("select seed_bin");
     seed_arguments
         .precharge_vm(&mut seed_vm)
         .expect("precharge seed_bin arguments");

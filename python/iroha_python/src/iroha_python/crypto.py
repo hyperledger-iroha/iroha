@@ -59,8 +59,9 @@ def _require_network_id(value: Any, context: str = "network_id") -> NetworkId:
 
 ED25519_ALGORITHM: Final[str] = "ed25519"
 SECP256K1_ALGORITHM: Final[str] = "secp256k1"
-MlDsa87KeyPair = _crypto.MlDsa87KeyPair
 ML_DSA_ALGORITHM: Final[str] = "ml-dsa"
+ML_DSA_87_ALGORITHM: Final[str] = "ml-dsa-87"
+AIGIS_SIG2_SM3_ALGORITHM: Final[str] = "aigis-sig2-sm3"
 GOST_3410_2012_256_PARAMSET_A_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-a"
 GOST_3410_2012_256_PARAMSET_B_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-b"
 GOST_3410_2012_256_PARAMSET_C_ALGORITHM: Final[str] = "gost3410-2012-256-paramset-c"
@@ -69,7 +70,7 @@ GOST_3410_2012_512_PARAMSET_B_ALGORITHM: Final[str] = "gost3410-2012-512-paramse
 BLS_NORMAL_ALGORITHM: Final[str] = "bls_normal"
 BLS_SMALL_ALGORITHM: Final[str] = "bls_small"
 SM2_ALGORITHM: Final[str] = "sm2"
-PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 33
+PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 34
 PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES: Final[int] = 256 * 1024
 PRIVACY_EXACT12_CAPABILITY_MANIFEST_ARCHIVE_MAX_BYTES_V1: Final[int] = 256 * 1024
 PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1: Final[Mapping[str, int]] = MappingProxyType(
@@ -124,8 +125,9 @@ SM2_DEFAULT_DISTINGUISHED_ID: Final[str] = _crypto.sm2_default_distid()
 __all__ = [
     "ED25519_ALGORITHM",
     "SECP256K1_ALGORITHM",
-    "MlDsa87KeyPair",
     "ML_DSA_ALGORITHM",
+    "ML_DSA_87_ALGORITHM",
+    "AIGIS_SIG2_SM3_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_A_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_B_ALGORITHM",
     "GOST_3410_2012_256_PARAMSET_C_ALGORITHM",
@@ -238,6 +240,7 @@ __all__ = [
     "signed_transaction_envelope_from_versioned_v1",
     "account_faucet_claim_hash_v1",
     "verify_prepared_transaction_context_v1",
+    "ram_lfe_statement_commitments_v1",
     "verify_account_onboarding_receipt_v1",
     "inspect_privacy_exact12_action_driver_transaction_context_v1",
     "privacy_vega_device_authentication_digest_v1",
@@ -257,6 +260,8 @@ __all__ = [
     "verify_ironwood_world_replay_v1",
     "StateProofSchemaV1",
     "verify_state_rows_v1",
+    "orchard_bootstrap_rows_v1",
+    "verify_orchard_bootstrap_rows_v1",
     "verify_ironwood_state_rows_v1",
     "verify_ironwood_payment_effect_from_rows_v1",
     "ironwood_pool_bootstrap_instruction_json_v1",
@@ -385,6 +390,35 @@ if TYPE_CHECKING:
 
         @classmethod
         def from_json(cls, payload: str, *, chain_discriminant: int) -> Instruction: ...
+
+        @classmethod
+        def register_ram_lfe_program_policy(
+            cls, policy_json: str, *, chain_discriminant: int
+        ) -> Instruction: ...
+
+        @classmethod
+        def activate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
+
+        @classmethod
+        def deactivate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
+
+        @staticmethod
+        def register_identifier_policy(
+            policy_id: str, owner: str, normalization: str, program_id: str,
+            *, chain_discriminant: int, phone_retail_attestor_public_key: Optional[str] = None,
+            note: Optional[str] = None,
+        ) -> Instruction: ...
+
+        @classmethod
+        def activate_identifier_policy(cls, policy_id: str) -> Instruction: ...
+
+        @classmethod
+        def claim_identifier(
+            cls, account: str, receipt_json: str, *, network_id: NetworkId, chain_discriminant: int
+        ) -> Instruction: ...
+
+        @classmethod
+        def revoke_identifier(cls, policy_id: str, opaque_id: str) -> Instruction: ...
 
         @classmethod
         def ensure_alias(
@@ -1411,13 +1445,13 @@ class CryptoKeyPair:
         return verify(self.algorithm, self.public_key, message, signature)
 
     @classmethod
-    def generate(cls, algorithm: str) -> CryptoKeyPair:
+    def generate(cls, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
         """Generate a random key pair for ``algorithm``."""
 
         return generate_keypair(algorithm)
 
     @classmethod
-    def from_seed(cls, seed: bytes, algorithm: str) -> CryptoKeyPair:
+    def from_seed(cls, seed: bytes, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
         """Derive a key pair for ``algorithm`` from ``seed``."""
 
         return derive_keypair_from_seed(seed, algorithm)
@@ -1722,15 +1756,15 @@ def _generic_keypair(algorithm: str, private: bytes, public: bytes) -> CryptoKey
     return CryptoKeyPair._from_native_result(algorithm, private, public)
 
 
-def generate_keypair(algorithm: str) -> CryptoKeyPair:
-    """Generate a random key pair for any supported signature algorithm."""
+def generate_keypair(algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
+    """Generate a random signing key pair. The default is ML-DSA-65."""
 
     normalized = normalize_crypto_algorithm(algorithm)
     private, public = _crypto.generate_keypair(normalized)
     return _generic_keypair(normalized, private, public)
 
 
-def derive_keypair_from_seed(seed: bytes, algorithm: str) -> CryptoKeyPair:
+def derive_keypair_from_seed(seed: bytes, algorithm: str = ML_DSA_ALGORITHM) -> CryptoKeyPair:
     """Derive a key pair for any supported signature algorithm from ``seed``."""
 
     normalized = normalize_crypto_algorithm(algorithm)
@@ -1918,7 +1952,7 @@ def ed25519_public_key_account_id(
 ) -> str:
     """Return the canonical domainless I105 account id for ``public_key``."""
 
-    address = AccountAddress.from_account(public_key=public_key)
+    address = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     return address.to_i105(discriminant)
 
 
@@ -2833,6 +2867,45 @@ def verify_prepared_transaction_context_v1(
     return result
 
 
+def ram_lfe_statement_commitments_v1(
+    *,
+    policy_frame: bytes,
+    context_frame: bytes,
+    receipt_frame: bytes,
+    opening_frame: bytes,
+    beneficiary: str,
+    requester: str,
+    associated_data: bytes,
+    input_ciphertext: bytes,
+    expires_at_ms: int,
+    now_ms: int,
+    chain_discriminant: int,
+    max_payload_bytes: int,
+) -> tuple[bytes, bytes]:
+    """Return two 48-byte commitments after checking V1 public statement bindings.
+
+    Supply the policy from authenticated State and the execution context, beneficiary,
+    associated data, ciphertext and expiry from the original request. The requester
+    must be the authenticated account asking to open the output. Set max_payload_bytes
+    to bound all byte inputs and both UTF-8 account strings together. A matching pair
+    of statements cannot prove execution, opening correctness or replay freshness.
+    """
+    return _crypto.ram_lfe_statement_commitments_v1(
+        policy_frame=policy_frame,
+        context_frame=context_frame,
+        receipt_frame=receipt_frame,
+        opening_frame=opening_frame,
+        beneficiary=beneficiary,
+        requester=requester,
+        associated_data=associated_data,
+        input_ciphertext=input_ciphertext,
+        expires_at_ms=expires_at_ms,
+        now_ms=now_ms,
+        chain_discriminant=chain_discriminant,
+        max_payload_bytes=max_payload_bytes,
+    )
+
+
 def verify_account_onboarding_receipt_v1(
     receipt_json: str,
     network_id: NetworkId,
@@ -3249,6 +3322,82 @@ def verify_state_rows_v1(
     return _crypto.verify_state_rows_v1(
         proof, expected, schema, checkpoint_hex, proof_frames_hex, network_id_hex, height,
     )
+
+
+def _orchard_selection(chain_discriminant: int, pool_id_hex: str, asset_definition_id: str,
+                       reserve_account: str) -> None:
+    _require_chain_discriminant(chain_discriminant)
+    if not any(_decode_exact_lower_hex(pool_id_hex, "pool_id_hex", expected_bytes=32)):
+        raise ValueError("Orchard pool ID must be nonzero")
+    if (type(asset_definition_id) is not str or not 1 <= len(asset_definition_id) <= 512
+            or type(reserve_account) is not str or not 1 <= len(reserve_account) <= 1024):
+        raise ValueError("expected a bounded asset and reserve account")
+
+
+def orchard_bootstrap_rows_v1(*, chain_discriminant: int, pool_id_hex: str, asset_definition_id: str,
+                              reserve_account: str) -> list[dict[str, str]]:
+    """Derive the four exact State selectors for an independently selected Global Orchard pool."""
+    _orchard_selection(chain_discriminant, pool_id_hex, asset_definition_id, reserve_account)
+    request = json.loads(_crypto.orchard_bootstrap_rows_request_v1(
+        chain_discriminant, pool_id_hex, asset_definition_id, reserve_account,
+    ))
+    if type(request) is not dict or set(request) != {"rows"}:
+        raise ValueError("invalid native Orchard State request")
+    rows = request["rows"]
+    _validate_state_row_selectors(rows)
+    if [row["table"] for row in rows] != [
+        "world.privacy_commitments", "world.privacy_commitments",
+        "world.privacy_root_heads", "world.privacy_roots",
+    ] or any(not row["key_hex"] for row in rows):
+        raise ValueError("unexpected native Orchard State selectors")
+    return rows
+
+
+def verify_orchard_bootstrap_rows_v1(
+    proof: bytes, *, schema: StateProofSchemaV1, checkpoint_hex: str, proof_frames_hex: list[str],
+    network_id_hex: str, height: int, admission_height: int, chain_discriminant: int,
+    pool_id_hex: str, asset_definition_id: str, reserve_account: str,
+) -> dict[str, Any]:
+    """Verify an unadvanced Orchard bootstrap at one certified Global height.
+
+    Select the checkpoint, schema, admission height and public pool parameters independently.
+    A successful read does not attribute the bootstrap to any transaction.
+    """
+    _orchard_selection(chain_discriminant, pool_id_hex, asset_definition_id, reserve_account)
+    if (type(height) is not int or type(admission_height) is not int
+            or not 2 <= admission_height <= height < 2**64):
+        raise ValueError("expected ordered non-genesis admission and observation heights")
+    if type(proof) is not bytes or not 0 < len(proof) <= 32 * 1024 * 1024:
+        raise ValueError("expected an Orchard State proof of at most 32 MiB")
+    if type(schema) is not StateProofSchemaV1:
+        raise TypeError("expected a native State proof schema")
+    if _decode_exact_lower_hex(network_id_hex, "network_id_hex", expected_bytes=32)[-1] & 1 == 0:
+        raise ValueError("expected a marked network identity")
+    limit = 2 * 16 * 1024 * 1024
+    if (type(checkpoint_hex) is not str or not 0 < len(checkpoint_hex) <= limit
+            or type(proof_frames_hex) is not list or not 1 <= len(proof_frames_hex) <= 64
+            or any(type(frame) is not str or not frame for frame in proof_frames_hex)
+            or sum(map(len, proof_frames_hex)) > limit):
+        raise ValueError("Orchard finality page or checkpoint outside native bounds")
+    if any(len(frame) % 2 or not re.fullmatch("[0-9a-f]+", frame)
+           for frame in (checkpoint_hex, *proof_frames_hex)):
+        raise ValueError("expected canonical finality frames")
+    result = json.loads(_crypto.verify_orchard_bootstrap_rows_v1(
+        proof, schema, checkpoint_hex, proof_frames_hex, network_id_hex, height, admission_height,
+        chain_discriminant, pool_id_hex, asset_definition_id, reserve_account,
+    ))
+    expected = dict(network_id_hex=network_id_hex, height=height, admission_height=admission_height,
+                    chain_discriminant=chain_discriminant, pool_id_hex=pool_id_hex,
+                    asset_definition_id=asset_definition_id, reserve_account=reserve_account,
+                    public_balance_scope="Global", epoch=1, leaf_count=0)
+    hashes = {"root_hex", "bootstrap_digest_hex", "schema_hash_hex", "block_hash_hex"}
+    if (type(result) is not dict or set(result) != set(expected) | hashes
+            or any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items())):
+        raise ValueError("native Orchard result differs from the selected bootstrap")
+    for name in hashes:
+        if not any(_decode_exact_lower_hex(result[name], name, expected_bytes=32)):
+            raise ValueError("empty Orchard State identity")
+    return result
 
 
 def _require_ironwood_row_proofs(*frames: bytes) -> None:

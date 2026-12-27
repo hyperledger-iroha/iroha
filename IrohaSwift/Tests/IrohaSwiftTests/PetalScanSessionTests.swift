@@ -171,7 +171,7 @@ final class PetalScanSessionTests: XCTestCase {
     }
 
     func testTriesThatReadNothingBackOff() throws {
-        let encoder = try PetalStreamEncoder(payload: Support.payload(3_000, seed: 3), kind: 2)
+        let encoder = try PetalStreamEncoder(payload: Support.payload(20_000, seed: 3), kind: 2)
         var session = PetalScanSession()
         var triedAt: [UInt16] = []
         for frame in UInt16(1)...30 {
@@ -238,11 +238,9 @@ final class PetalScanSessionTests: XCTestCase {
         XCTAssertTrue(session.kanaTried.isEmpty)
     }
 
-    func testASlowDecoderLeavesTheTurnLanesToTheNextCapture() throws {
-        let encoder = try PetalStreamEncoder(payload: Support.payload(3_000, seed: 3), kind: 2)
-        // a Pixel 6 held to its Cortex-A55 cores (the reference simulator's model): the bands
-        // take the first capture's spare time
-        var session = costed { work in
+    /// Work measured on the reference phone's Cortex-A55 cores.
+    private func slowDecoder() -> PetalScanSession {
+        costed { work in
             switch work {
             case .search: 105
             case .track: 14.5
@@ -251,6 +249,111 @@ final class PetalScanSessionTests: XCTestCase {
             case .turns: 75
             }
         }
+    }
+
+    func testSlowCapturesUseTwoIntervalsAndReturnToTheFastBudgetImmediately() throws {
+        let encoder = try PetalStreamEncoder(payload: Support.payload(12_182, seed: 3), kind: 2)
+        let cards = try (1...6).map { try upright(encoder, UInt16($0)) }
+        var session = slowDecoder()
+        for (i, now) in [0, 200, 400, 600, 633, 833].enumerated() {
+            let result = session.push(cards[i], nowMilliseconds: UInt64(now))
+            XCTAssertEqual(result.kana, "P0K0P1K1")
+            XCTAssertEqual(result.turned, i == 2 || i == 3 ? "0123" : "", "capture \(i)")
+        }
+        XCTAssertEqual(session.stats.spareTurns, 2)
+        session.reset()
+        // At a 100 ms interval, a 44.5 ms base read and 75 ms turn read
+        // fit the paired budget only when the other capture skips turns.
+        for (i, card) in cards.enumerated() {
+            let result = session.push(card, nowMilliseconds: 933 + UInt64(i) * 100)
+            XCTAssertEqual(result.kana, "P0K0P1K1")
+            XCTAssertEqual(result.turned, i == 2 || i == 4 ? "0123" : "", "capture \(i)")
+        }
+        XCTAssertEqual(session.stats.spareTurns, 4)
+        XCTAssertEqual(session.stats.turnTries, 16)
+    }
+
+    func testThreeSteadyIntervalsIncreaseTheBudgetWithinTheSameCap() {
+        var session = PetalScanSession()
+        let baseline = PetalScanSession.captureBudgetMilliseconds
+        func budget(_ at: UInt64) -> Double { session.observeCapture(at: at, tracked: true) }
+        XCTAssertEqual(budget(0), baseline)
+        XCTAssertEqual(budget(100), baseline)
+        XCTAssertEqual(budget(200), 90)
+        XCTAssertEqual(budget(300), 95)
+        XCTAssertEqual(budget(402), 93)
+        XCTAssertEqual(budget(502), 93)
+        XCTAssertEqual(budget(612), 90)
+        XCTAssertEqual(session.observeCapture(at: 712, tracked: false), baseline)
+        XCTAssertEqual(budget(812), 90)
+        XCTAssertEqual(budget(912), 95)
+        XCTAssertEqual(budget(912), baseline)
+        XCTAssertEqual(budget(900), baseline)
+        XCTAssertEqual(budget(1501), baseline)
+        XCTAssertEqual(budget(1801), baseline)
+        XCTAssertEqual(budget(2101), 180)
+        XCTAssertEqual(budget(2401), 180)
+        session.reset()
+        XCTAssertEqual(budget(2501), baseline)
+        XCTAssertEqual(budget(2601), baseline)
+        XCTAssertEqual(budget(2701), 90)
+    }
+
+    func testSteadyTenHzCamerasCanAffordTheLongerParityRead() throws {
+        let encoder = try PetalStreamEncoder(payload: Support.payload(12_182, seed: 3), kind: 2)
+        let cards = try (1...5).map { try upright(encoder, UInt16($0)) }
+        var session = costed { work in
+            switch work {
+            case .search: 105
+            case .track: 14.5
+            case .merge: 10
+            case .bands(let count): 16.5 * Double(count)
+            case .turns: 90
+            }
+        }
+        // Repeating the first card measures the turn cost. The longer read fits
+        // after three steady intervals and only if the previous capture skipped it.
+        let times: [UInt64] = [0, 33, 133, 233, 333, 433]
+        let reads = times.enumerated().map { i, now in
+            session.push(cards[max(0, i - 1)], nowMilliseconds: now).turned
+        }
+        XCTAssertEqual(reads, ["", "0123", "", "", "0123", ""])
+        XCTAssertEqual(session.stats.spareTurns, 1)
+    }
+
+    func testTurnAllowanceResetsOnPausesAndCountsActualAttempts() throws {
+        let encoder = try PetalStreamEncoder(payload: Support.payload(12_182, seed: 3), kind: 2)
+        let cards = try (1...7).map { try upright(encoder, UInt16($0)) }
+        var session = slowDecoder()
+        for (i, now) in [0, 100, 200, 300, 900, 1000, 1100].enumerated() {
+            if i == 2 { session.turnWait = 1 }
+            let result = session.push(cards[i], nowMilliseconds: UInt64(now))
+            XCTAssertEqual(result.kana, "P0K0P1K1")
+            XCTAssertEqual(result.turned, i == 3 || i == 6 ? "0123" : "", "capture \(i)")
+        }
+        XCTAssertEqual(session.stats.spareTurns, 2)
+    }
+
+    func testVerifiedPayloadSkipsRemainingOptionalWork() throws {
+        for size in [128, 400] {
+            let data = Support.payload(size, seed: 3)
+            let encoder = try PetalStreamEncoder(payload: data, kind: 2)
+            var session = costed { _ in 0 }
+            let card = try upright(encoder, 0)
+            let result = session.push(card, nowMilliseconds: 0)
+            XCTAssertEqual(result.completed?.payload, Data(data))
+            XCTAssertEqual(result.kana, size == 128 ? "" : "P0K0P1K1")
+            XCTAssertEqual(session.stats.kanaTries, size == 128 ? 0 : 2)
+            XCTAssertEqual(session.held.count, 1)
+            XCTAssertNil(session.push(card, nowMilliseconds: 100).completed)
+            XCTAssertEqual(session.stats.turnTries, 0)
+            XCTAssertEqual(session.stats.spareTurns, 0)
+        }
+    }
+
+    func testASlowDecoderLeavesTheTurnLanesToTheNextCapture() throws {
+        let encoder = try PetalStreamEncoder(payload: Support.payload(3_000, seed: 3), kind: 2)
+        var session = slowDecoder()
         let shown = try upright(encoder, 1)
         let first = session.push(shown, nowMilliseconds: 0)
         XCTAssertEqual(first.kana, "P0K0P1K1")
@@ -290,7 +393,7 @@ final class PetalScanSessionTests: XCTestCase {
     }
 
     func testBandTriesThatReadNothingBackOff() throws {
-        let encoder = try PetalStreamEncoder(payload: Support.payload(3_000, seed: 3), kind: 2)
+        let encoder = try PetalStreamEncoder(payload: Support.payload(20_000, seed: 3), kind: 2)
         var session = PetalScanSession()
         var triedAt: [UInt16] = []
         // bare squares: every field lane reads, no band is in view
@@ -309,7 +412,7 @@ final class PetalScanSessionTests: XCTestCase {
     }
 
     func testTheSessionRemembersTheTurnLanesOfSixShownFrames() throws {
-        let encoder = try PetalStreamEncoder(payload: Support.payload(3_000, seed: 3), kind: 2)
+        let encoder = try PetalStreamEncoder(payload: Support.payload(20_000, seed: 3), kind: 2)
         var session = PetalScanSession()
         for frame in UInt16(1)...7 {
             let outcome = session.push(try turnedFrame(encoder, frame, degrees: 12), nowMilliseconds: UInt64(frame) * 83)
@@ -360,21 +463,20 @@ final class PetalScanSessionTests: XCTestCase {
         XCTAssertNotNil(session.push(try cameraFrame(encoder, 0), nowMilliseconds: 0).progress.meta)
         let second = session.push(try cameraFrame(encoder, 1), nowMilliseconds: 900)
         XCTAssertNotNil(second.progress.meta)
-        // the beacon frame's 20 atoms and frame 1's 21, each with 16 more from the turn lanes
+        // Frame 0's 19 atoms and frame 1's 20 each gain 16 from the turn lanes.
         XCTAssertEqual(second.turned, "0123")
-        XCTAssertEqual(second.progress.rank, (20 + 16) + (21 + 16))
+        XCTAssertEqual(second.progress.rank, (19 + 16) + (20 + 16))
         let third = session.push(try cameraFrame(encoder, 2), nowMilliseconds: 1_800)
         XCTAssertNotNil(third.progress.meta, "steady progress keeps the idle timer alive")
-        // 2.5 s after the start the stream is dropped before the frame is read;
-        // frame 3 carries no beacon, so its atoms wait for the next one.
+        // The absolute timeout drops the old atoms. Frame 3 immediately reacquires a field beacon.
         let fourth = session.push(try cameraFrame(encoder, 3), nowMilliseconds: 2_500)
         XCTAssertEqual(fourth.lanes, "D0123")
-        XCTAssertNil(fourth.progress.meta)
-        XCTAssertEqual(fourth.progress.rank, 0)
+        XCTAssertEqual(fourth.progress.meta, encoder.meta)
+        XCTAssertEqual(fourth.progress.rank, 20 + 16)
         XCTAssertEqual(fourth.turned, "0123", "a reset forgets the turn lanes tried")
         let fifth = session.push(try cameraFrame(encoder, 4), nowMilliseconds: 2_600)
         XCTAssertEqual(fifth.progress.meta, encoder.meta)
-        XCTAssertEqual(fifth.progress.rank, (21 + 16) + (20 + 16), "buffered atoms of frame 3 join the restarted stream")
+        XCTAssertEqual(fifth.progress.rank, (20 + 16) + (19 + 16))
     }
 
     func testLocatedCountsCodesThatWereSeenButCouldNotBeRead() throws {
@@ -396,12 +498,39 @@ final class PetalScanSessionTests: XCTestCase {
         var session = PetalScanSession()
         let outcome = session.push(try PetalLuma(width: 512, height: 512, pixels: pixels), nowMilliseconds: 0)
         XCTAssertEqual(outcome.error, .noOrientation)
+        XCTAssertEqual(outcome.phase, .synchronizing)
         XCTAssertEqual(session.stats.located, 1)
         XCTAssertEqual(session.stats.readable, 0)
         // a frame with no code at all is not "located"
         _ = session.push(try PetalLuma(width: 320, height: 240), nowMilliseconds: 100)
         XCTAssertEqual(session.stats.located, 1)
         XCTAssertEqual(session.stats.frames, 2)
+    }
+
+    func testScanFeedbackFollowsRankAndResetsTimersOnStreamChange() throws {
+        let first = try PetalStreamEncoder(payload: Support.payload(4_000, seed: 3), kind: 1)
+        let next = try PetalStreamEncoder(payload: Support.payload(5_000, seed: 3), kind: 2)
+        var session = PetalScanSession(limits: PetalScanLimits(absoluteTimeoutMilliseconds: 2_000))
+        let blank = try PetalLuma(width: 320, height: 240)
+        let image = try cameraFrame(first, 1)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 0).phase, .searching)
+        let lock = session.push(image, nowMilliseconds: 10)
+        XCTAssertEqual(lock.phase, .receiving)
+        XCTAssertEqual(lock.progress.sourceAtoms, first.meta.sourceAtoms)
+        XCTAssertEqual(session.push(image, nowMilliseconds: 1_509).phase, .receiving)
+        let stalled = session.push(image, nowMilliseconds: 1_510)
+        XCTAssertEqual(stalled.phase, .stalled)
+        XCTAssertTrue(stalled.phase.guidance.contains("angle"))
+        XCTAssertEqual(session.push(try cameraFrame(first, 2), nowMilliseconds: 1_550).phase, .receiving)
+        _ = session.push(try cameraFrame(next, 0), nowMilliseconds: 1_600)
+        let switched = session.push(try cameraFrame(next, 1), nowMilliseconds: 1_650)
+        XCTAssertEqual(switched.progress.meta, next.meta)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 3_149).phase, .receiving)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 3_150).phase, .stalled)
+        session.reset()
+        let small = try PetalStreamEncoder(payload: Support.payload(100, seed: 3), kind: 3)
+        XCTAssertEqual(session.push(try cameraFrame(small, 0), nowMilliseconds: 3_200).phase, .complete)
+        XCTAssertEqual(session.push(blank, nowMilliseconds: 4_800).phase, .complete)
     }
 
     func testUnreadableFramesDoNotDisturbProgress() throws {

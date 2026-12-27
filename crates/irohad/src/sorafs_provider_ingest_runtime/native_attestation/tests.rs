@@ -6,17 +6,17 @@ use std::sync::OnceLock;
 
 fn fixture() -> (
     tempfile::TempDir,
+    iroha_fs::PrivateDirectory,
     NetworkId,
     Arc<NativeResolverV1>,
     SorafsProviderAttestationJournal,
 ) {
-    let root = tempfile::tempdir().unwrap();
-    // Provider-attestation custody opens its root only as an owner-private directory.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let temp = tempfile::tempdir().unwrap();
+    // TempDir may inherit access entries. Create the journal root privately from birth.
+    let root = iroha_fs::PrivateDirectory::open_or_create(
+        temp.path().canonicalize().unwrap().join("attestation"),
+    )
+    .unwrap();
     let key = KeyPair::try_from_seed(vec![0x35; 32], Algorithm::Ed25519).unwrap();
     let authority = AccountId::new(key.public_key().clone());
     let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
@@ -30,6 +30,7 @@ fn fixture() -> (
         key: Arc::new(key),
         completion_signer: authority.clone(),
         state: Arc::new(OnceLock::new()),
+        shutdown: Arc::new(OnceLock::new()),
     });
     let policy = MusubiProviderAttestationJournalPolicyV1::default();
     let journal = SorafsProviderAttestationJournal {
@@ -41,7 +42,7 @@ fn fixture() -> (
         approval_signer: SorafsProviderAttestationRuntimeBinding {
             handle: NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1.to_owned(),
             revision: 1,
-            policy_digest: musubi_provider_attestation_controller_policy_digest_v1(&authority)
+            policy_digest: native_provider_attestation_approval_policy_digest_v1(&authority)
                 .unwrap(),
         },
         inventory: SorafsProviderAttestationRuntimeBinding {
@@ -58,12 +59,12 @@ fn fixture() -> (
         checkpoint_max_bytes: policy.checkpoint_max_bytes,
         max_cas_retries: policy.max_cas_retries,
     };
-    (root, network, resolver, journal)
+    (temp, root, network, resolver, journal)
 }
 
 #[test]
 fn native_selection_ordinary_open_never_initializes_and_exposes_no_current_authority() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     assert!(NativeAttestationV1::open(root.path(), network, resolver.clone(), &journal).is_err());
     assert!(!root.path().join("provider-attestation-native").exists());
     NativeMusubiProviderAttestationCustodyV1::initialize(
@@ -97,7 +98,7 @@ fn native_selection_ordinary_open_never_initializes_and_exposes_no_current_autho
 
 #[test]
 fn every_native_binding_is_exact_before_history_is_opened() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     for field in 0..3 {
         for mutation in 0..3 {
             let mut changed = journal.clone();
@@ -124,8 +125,67 @@ fn every_native_binding_is_exact_before_history_is_opened() {
 }
 
 #[test]
+fn approval_pin_of_another_completion_signer_is_refused_before_history_is_opened() {
+    let (_temp, root, network, resolver, journal) = fixture();
+    NativeMusubiProviderAttestationCustodyV1::initialize(
+        root.path(),
+        network,
+        resolver.provider,
+        provider_attestation_journal_policy(&journal).unwrap(),
+    )
+    .unwrap();
+    let original =
+        std::fs::read(root.path().join("provider-attestation-native/journal.nrt")).unwrap();
+    // The pin names the trusted approver (`specs/account_id_commitment.md` section 6.2): a pin
+    // written for another completion signer, or for a 1-of-1 multisig account over the same
+    // key, does not qualify this adapter.
+    let other = AccountId::new(
+        KeyPair::try_from_seed(vec![0x36; 32], Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    let same_key_multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    resolver.key.public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for approver in [other, same_key_multisig] {
+        assert_ne!(approver, resolver.completion_signer);
+        let mut pinned_elsewhere = journal.clone();
+        pinned_elsewhere.approval_signer.policy_digest =
+            native_provider_attestation_approval_policy_digest_v1(&approver).unwrap();
+        assert_ne!(
+            pinned_elsewhere.approval_signer.policy_digest,
+            journal.approval_signer.policy_digest
+        );
+        let error =
+            NativeAttestationV1::open(root.path(), network, resolver.clone(), &pinned_elsewhere)
+                .err()
+                .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "native provider-attestation qualification binding rejected"
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.path().join("provider-attestation-native/journal.nrt")).unwrap(),
+        original
+    );
+    NativeAttestationV1::open(root.path(), network, resolver, &journal).unwrap();
+}
+
+#[test]
 fn wrong_current_scope_refuses_existing_original_without_repair() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     let policy = provider_attestation_journal_policy(&journal).unwrap();
     NativeMusubiProviderAttestationCustodyV1::initialize(
         root.path(),
@@ -161,7 +221,7 @@ fn wrong_current_scope_refuses_existing_original_without_repair() {
 
 #[test]
 fn dedicated_signer_request_bindings_refuse_before_unbound_state_is_read() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     NativeMusubiProviderAttestationCustodyV1::initialize(
         root.path(),
         network,
@@ -239,4 +299,60 @@ fn source_capacity_refusal_remains_retryable_instead_of_rejecting_the_signer() {
         map_execution_attempt(&ExecutionAttemptError::Rejected(())),
         MusubiProviderAttestationSignerErrorV1::Rejected,
     );
+}
+
+struct ScriptedStep {
+    outcomes: std::collections::VecDeque<
+        Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1>,
+    >,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl AttestationStep for ScriptedStep {
+    async fn step(&mut self) -> Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.outcomes.pop_front().unwrap_or(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_refused_attestation_step_stops_attesting_but_not_the_node() {
+    use ProviderIngestCompletedMusubiAttestationDriveErrorV1 as DriveError;
+    for refusal in [
+        DriveError::BindingRejected,
+        DriveError::CapacityBlocked,
+        DriveError::ApprovalBlocked,
+        DriveError::IntegrityRejected,
+    ] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown = ShutdownSignal::new();
+        let task = tokio::spawn(supervise(
+            ScriptedStep {
+                outcomes: [
+                    Ok(()),
+                    Err(DriveError::EffectUnavailable),
+                    Err(refusal),
+                    Ok(()),
+                ]
+                .into(),
+                calls: Arc::clone(&calls),
+            },
+            Duration::from_millis(1),
+            shutdown.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a temporary failure is retried");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(!task.is_finished(), "a returning child ends the whole node");
+        shutdown.send();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("shutdown is observed")
+            .expect("the child does not panic");
+    }
 }

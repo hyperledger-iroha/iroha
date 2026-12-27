@@ -2,7 +2,7 @@
 
 use iroha_data_model::{
     bridge::SccpNetworkV1,
-    governance::types::{GovernanceAttemptV1, GovernanceExpectedHeadV1},
+    governance::{anonymous_ballot::AnonymousGovernanceAttemptV1, types::GovernanceExpectedHeadV1},
     sccp::registry::SccpRouteActivationV1,
 };
 use norito::codec::{Decode, Encode};
@@ -24,7 +24,7 @@ use norito::codec::{Decode, Encode};
 #[norito_schema(name = "iroha_sccp::api::SccpGovernanceAttemptViewV1")]
 pub struct SccpGovernanceAttemptViewV1 {
     /// Canonical id, retry sequence, risk, stage and status.
-    pub attempt: GovernanceAttemptV1,
+    pub attempt: AnonymousGovernanceAttemptV1,
     /// Compare-and-set head frozen when this attempt was created.
     pub expected_head: GovernanceExpectedHeadV1,
     /// Committed terminal outcome height, if one exists.
@@ -127,7 +127,7 @@ pub struct SccpGovernanceBodySizesV1 {
 #[norito_schema(name = "iroha_sccp::api::SccpGovernanceActiveAttemptV1")]
 pub struct SccpGovernanceActiveAttemptV1 {
     /// Original attempt id, proposal, stage and status.
-    pub attempt: GovernanceAttemptV1,
+    pub attempt: AnonymousGovernanceAttemptV1,
     /// Whether Parliament supplied its complete next-due observation.
     pub due_available: bool,
     /// Next due height, when supplied by Parliament.

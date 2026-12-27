@@ -2,7 +2,7 @@
 mod tests {
     use super::*;
     use iroha_data_model::privacy::{AnonymousPgcLimitsV1, PRIVACY_PGC_BOOTSTRAP_INITIAL_EPOCH_V1};
-    use iroha_schema::{Declaration, MetaMap, NamedFieldsMeta, TypeId};
+    use iroha_schema::TypeId;
     #[test]
     fn ironwood_profile_is_distinct_fixed_and_locally_validated() {
         let old =
@@ -77,113 +77,47 @@ mod tests {
         fn(&mut PrivacyCompiledProfileSnapshotV1),
     );
 
-    struct SchemaOrderAb;
-    impl TypeId for SchemaOrderAb {
-        fn id() -> String {
-            "privacy-test::CanonicalSchema".to_owned()
-        }
+    // Schema fixtures deliberately reuse stable names across different Rust types.
+    macro_rules! schema_record {
+        ($ty:ident, $name:literal, $($field:ident: $field_ty:ty),+ $(,)?) => {
+            struct $ty;
+
+            impl TypeId for $ty {
+                fn id() -> String {
+                    concat!("privacy-test::", $name).to_owned()
+                }
+            }
+
+            impl IntoSchema for $ty {
+                fn type_name() -> String {
+                    $name.to_owned()
+                }
+                fn update_schema_map(map: &mut MetaMap) {
+                    $(<$field_ty as IntoSchema>::update_schema_map(map);)+
+                    map.insert::<Self>(Metadata::named_fields(&[
+                        $((stringify!($field), core::any::TypeId::of::<$field_ty>())),+
+                    ]));
+                }
+            }
+        };
     }
-    impl IntoSchema for SchemaOrderAb {
-        fn type_name() -> String {
-            "CanonicalSchema".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            u32::update_schema_map(map);
-            u64::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "alpha".to_owned(),
-                        ty: core::any::TypeId::of::<u32>(),
-                    },
-                    Declaration {
-                        name: "beta".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                ],
-            }));
-        }
-    }
-    struct SchemaOrderBa;
-    impl TypeId for SchemaOrderBa {
-        fn id() -> String {
-            "privacy-test::CanonicalSchema".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaOrderBa {
-        fn type_name() -> String {
-            "CanonicalSchema".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            u32::update_schema_map(map);
-            u64::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "beta".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                    Declaration {
-                        name: "alpha".to_owned(),
-                        ty: core::any::TypeId::of::<u32>(),
-                    },
-                ],
-            }));
-        }
-    }
-    struct SchemaRetyped;
-    impl TypeId for SchemaRetyped {
-        fn id() -> String {
-            "privacy-test::CanonicalSchema".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaRetyped {
-        fn type_name() -> String {
-            "CanonicalSchema".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            u64::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "alpha".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                    Declaration {
-                        name: "beta".to_owned(),
-                        ty: core::any::TypeId::of::<u64>(),
-                    },
-                ],
-            }));
-        }
-    }
-    struct SchemaEquivalentAliases;
-    impl TypeId for SchemaEquivalentAliases {
-        fn id() -> String {
-            "privacy-test::EquivalentAliases".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaEquivalentAliases {
-        fn type_name() -> String {
-            "EquivalentAliases".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            String::update_schema_map(map);
-            Box::<str>::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "owned".to_owned(),
-                        ty: core::any::TypeId::of::<String>(),
-                    },
-                    Declaration {
-                        name: "boxed".to_owned(),
-                        ty: core::any::TypeId::of::<Box<str>>(),
-                    },
-                ],
-            }));
-        }
-    }
+
+    schema_record!(SchemaOrderAb, "CanonicalSchema", alpha: u32, beta: u64);
+    schema_record!(SchemaOrderBa, "CanonicalSchema", beta: u64, alpha: u32);
+    schema_record!(SchemaRetyped, "CanonicalSchema", alpha: u64, beta: u64);
+    schema_record!(
+        SchemaEquivalentAliases,
+        "EquivalentAliases",
+        owned: String,
+        boxed: Box<str>,
+    );
+    schema_record!(
+        SchemaConflictingAliases,
+        "ConflictingAliases",
+        left: SchemaConflictLeft,
+        right: SchemaConflictRight,
+    );
+
     struct SchemaConflictLeft;
     impl TypeId for SchemaConflictLeft {
         fn id() -> String {
@@ -198,6 +132,7 @@ mod tests {
             map.insert::<Self>(Metadata::Int(IntMode::FixedWidth));
         }
     }
+
     struct SchemaConflictRight;
     impl TypeId for SchemaConflictRight {
         fn id() -> String {
@@ -212,33 +147,7 @@ mod tests {
             map.insert::<Self>(Metadata::Bool);
         }
     }
-    struct SchemaConflictingAliases;
-    impl TypeId for SchemaConflictingAliases {
-        fn id() -> String {
-            "privacy-test::ConflictingAliases".to_owned()
-        }
-    }
-    impl IntoSchema for SchemaConflictingAliases {
-        fn type_name() -> String {
-            "ConflictingAliases".to_owned()
-        }
-        fn update_schema_map(map: &mut MetaMap) {
-            SchemaConflictLeft::update_schema_map(map);
-            SchemaConflictRight::update_schema_map(map);
-            map.insert::<Self>(Metadata::Struct(NamedFieldsMeta {
-                declarations: vec![
-                    Declaration {
-                        name: "left".to_owned(),
-                        ty: core::any::TypeId::of::<SchemaConflictLeft>(),
-                    },
-                    Declaration {
-                        name: "right".to_owned(),
-                        ty: core::any::TypeId::of::<SchemaConflictRight>(),
-                    },
-                ],
-            }));
-        }
-    }
+
     fn verange_profile() -> PrivacyCompiledProfileSnapshotV1 {
         compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
             .expect("fixed VeRange parameters derive")
@@ -647,18 +556,18 @@ mod tests {
             // commitments, and the exact native geometry/relation descriptors.
             let expected_bindings = match protocol_id {
                 PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1 => (
-                    "b478a8c1078d3efadff53e63dcf0ef5bdf95a845c444ff3e92d4905af6741f4c".to_owned(),
-                    "9d3fe012eca91ef629a997e056e9c4629044170671fb8aec0de7c9e88600b5f8".to_owned(),
-                    "63c757dfdc0c152bcf6df12babda20f06f0031edac34d077d20df65a14096f40".to_owned(),
+                    "224be1fd3a377b5c2cde176f616c4a25a46cef354dfadb0fb4160e6e8c5c65fe".to_owned(),
+                    "792a014c47a149d5f9ac3107998c62eb04d381f28d9d5b4b02c0916accbb587d".to_owned(),
+                    "c34f7fd7f1699d123d7aac44a1f4558cc731d6b4860ffd4f23f0eff5096dd54f".to_owned(),
                     "59aac0b35adf82940e87293f55f304ab52904896a19bc5a5989aca24eb9c4bc9".to_owned(),
-                    "2d5512ecb7ca57e22d3baeaa25d499127f96d4754e58c6ad88dba9adb12ad58c".to_owned(),
+                    "8387ff6f2ef175be2e6d33dee19601e46c630a0f42c5ecc505018a0cf875096e".to_owned(),
                 ),
                 PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => (
-                    "78f6257fb6fca9e9832eda4b7274212bf6460e992ad77f3e192f697443bfd259".to_owned(),
-                    "f91aa59d47f9ac85d911f5623bc12e8fd1880467ce87273d0b24daa63f48d985".to_owned(),
-                    "4c9ae12d41666ab38876127149162194434b1f0c96b98cc0278d7a30ac823a4c".to_owned(),
+                    "97c5ea266948627bce332456b8deffb3bbf573a8a30cb29e4b43b9cd1a3de9ca".to_owned(),
+                    "c877c315acea091a654e2bb42826ff944edf6bdee777041ae7030385a55b3d13".to_owned(),
+                    "6d821e69547bbb5372b2403e3bb20a0698aaebf7aaaf4684511a969bddb74997".to_owned(),
                     "a6314323ab707a3766599aed2d109b3ada63acec793ff2a729c749cd951a332d".to_owned(),
-                    "1b51df05a07f772481f333f011c46b41bcad9598926e76e019c93efdd5957be5".to_owned(),
+                    "a980f8a6e6590e2124bcd1eadda7b78f5f353eaec03dae205006579315f2bb31".to_owned(),
                 ),
                 _ => unreachable!("the test covers only IVM private note and PQ-MASP"),
             };
@@ -1253,15 +1162,13 @@ mod tests {
                 hex::encode(first.engine_manifest_digest.as_bytes()),
             ),
             (
-                // Deployed baseline evidence supplied by Claude on 2026-10-31: Taira
-                // a660d601 (local tree cade8d5a) matches 89b71821 privacy sources and
-                // Cargo.lock by blob OID: Orchard 0.16.0 / Halo2 0.4.1. Earlier goldens
-                // predated those dependency upgrades; these values freeze deployed identities.
+                // The verifier and engine manifest bind the reserve account's
+                // commitment schema. The parameters and statement are unchanged.
                 "d53bdf99bb4a112d018efccfd949579d1bd917b5fef086b918594033b29eee43".to_owned(),
                 "2c2d3d4f1901a1067a5653b1e3770c9e99b05dd1ebbdddb1e69cc321174ff02a".to_owned(),
-                "0c1d3ba20ea6ae8f3c49474342d3db39d9bc13edb7f1d849be220ae1312d6688".to_owned(),
+                "ffbd6495ec0241b1a442334a2638d79ad3150789713988bd76747d06f88a9809".to_owned(),
                 "2141dd88d579b2460cfb0f79f230bfb2f71663364d8700c8e7e6b3e8f57c5a2a".to_owned(),
-                "9f981ac374079e1411925f2795cc10c76b71b27dc52536fa56a1a5634754ac91".to_owned(),
+                "5c12a884e7c02e6441576b0d08e6560d3b8524f491237eddf8854a12302a4ae1".to_owned(),
             ),
             "every consensus-critical Orchard profile binding is a pinned KAT"
         );
@@ -1328,6 +1235,10 @@ mod tests {
         let original = canonical_schema_digest_v1::<SchemaOrderAb>().expect("schema");
         let reordered = canonical_schema_digest_v1::<SchemaOrderBa>().expect("schema");
         let retyped = canonical_schema_digest_v1::<SchemaRetyped>().expect("schema");
+        assert_eq!(
+            hex::encode(original),
+            "71448d4bb67ec602d1e1546a1aa0793478b5dc21877ecc10ef9f311e5d66d3d2"
+        );
         assert_ne!(original, reordered);
         assert_ne!(original, retyped);
         assert_ne!(reordered, retyped);
@@ -1341,6 +1252,12 @@ mod tests {
         let equivalent =
             canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases");
         assert_ne!(equivalent, [0; 32]);
+        let mut aliases = String::schema();
+        Box::<str>::update_schema_map(&mut aliases);
+        assert_eq!(
+            canonical_schema_map_digest_v1::<String>(aliases).unwrap(),
+            canonical_schema_digest_v1::<String>().unwrap()
+        );
         assert_eq!(
             canonical_schema_digest_v1::<SchemaEquivalentAliases>().expect("equivalent aliases"),
             equivalent
@@ -1350,6 +1267,39 @@ mod tests {
             Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId)
         );
     }
+    #[test]
+    fn structural_schema_digest_requires_the_referenced_alias() {
+        let mut schema = SchemaEquivalentAliases::schema();
+        assert!(schema.remove::<Box<str>>());
+        assert!(schema.contains_key::<String>());
+        assert_eq!(
+            canonical_schema_map_digest_v1::<SchemaEquivalentAliases>(schema),
+            Err(CanonicalSchemaDigestErrorV1::MissingTypeReference)
+        );
+    }
+
+    #[test]
+    fn structural_schema_digest_rejects_same_shape_with_a_conflicting_name() {
+        struct RenamedString;
+        impl TypeId for RenamedString {
+            fn id() -> String {
+                String::id()
+            }
+        }
+        impl IntoSchema for RenamedString {
+            fn type_name() -> String {
+                "RenamedString".to_owned()
+            }
+            fn update_schema_map(map: &mut MetaMap) {
+                map.register_transparent::<Self, String>();
+            }
+        }
+        assert_eq!(
+            canonical_schema_digest_v1::<RenamedString>(),
+            Err(CanonicalSchemaDigestErrorV1::ConflictingStableTypeId)
+        );
+    }
+
     #[test]
     fn verange_profile_is_deterministic_and_uses_effective_global_cap() {
         let first =
@@ -1852,6 +1802,19 @@ mod tests {
         let valid = profile.snapshot();
         validate_compiled_privacy_profile_against_profile_v1(&valid, &profile)
             .expect("exact compiled profile");
+        // Even an exact snapshot must reselect the consensus implementation.
+        assert_eq!(
+            validate_compiled_privacy_profile_v1(&valid),
+            Err(CompiledPrivacyProfileValidationErrorV1::Profile(
+                CompiledPrivacyProfileErrorV1::JointSecurityReductionIncomplete { protocol_id }
+            ))
+        );
+        assert_eq!(
+            compiled_privacy_profile_snapshot_result_v1(protocol_id),
+            PrivacyCompiledProfileResultV1::Unavailable(
+                PrivacyCompiledProfileUnavailableReasonV1::JointSecurityReductionIncomplete
+            )
+        );
         let mutations: [ProfileMutation; 8] = [
             (
                 CompiledPrivacyProfileValidationErrorV1::ProofSystemMismatch,
@@ -1939,5 +1902,49 @@ mod tests {
             mutate(&mut changed);
             assert!(validate_compiled_privacy_profile_v1(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn account_bootstrap_schemas_bind_the_reserve_commitment() {
+        use iroha_data_model::{account::AccountId, privacy::PrivacyIronwoodPoolBootstrapV1};
+        use iroha_schema::{ArrayMeta, Metadata};
+
+        // A reserve carries the committed identity. Its controller and signing
+        // algorithm are part of the authority witness, outside the bootstrap.
+        fn check<T: IntoSchema>(reserve_digest: Option<&str>) {
+            let mut map = T::schema();
+            assert!(map.get::<iroha_crypto::Algorithm>().is_none());
+            assert!(map.get::<iroha_crypto::PublicKey>().is_none());
+            let Some(expected) = reserve_digest else {
+                assert!(map.get::<AccountId>().is_none());
+                return;
+            };
+            let byte = core::any::TypeId::of::<u8>();
+            assert!(matches!(map.get::<AccountId>(), Some(Metadata::Vec(meta)) if meta.ty == byte));
+            let digest = canonical_schema_digest_v1::<T>().expect("bootstrap schema");
+            assert_eq!(hex::encode(digest), expected, "{}", T::id());
+
+            // A fixed array with the same payload length would lose the vector
+            // framing. The verifier and manifest must distinguish those schemas.
+            assert!(map.remove::<AccountId>());
+            assert!(map.insert::<AccountId>(Metadata::Array(ArrayMeta { ty: byte, len: 50 })));
+            assert_ne!(
+                canonical_schema_map_digest_v1::<T>(map).expect("altered schema"),
+                digest
+            );
+        }
+
+        check::<PrivacyOrchardPoolBootstrapV1>(Some(
+            "a851d60cdce196662c7bc60215264c18df39901aee08a37eed74d50f663cbce1",
+        ));
+        check::<PrivacyIronwoodPoolBootstrapV1>(Some(
+            "9f9df9afb63774096967e5114b13f88754b3d708d570edb37715cbaf636446e3",
+        ));
+        check::<PrivacyIvmPrivateNotePoolBootstrapV1>(Some(
+            "6353172373834262b99e6164d56a60a2d107e0029cf34f71c52f5b03b7c25d84",
+        ));
+        check::<PrivacyPqMaspPoolBootstrapV1>(None);
+        check::<PrivacyFcmpPoolBootstrapV1>(None);
+        check::<PrivacyPgcAccountBootstrapV1>(None);
     }
 }

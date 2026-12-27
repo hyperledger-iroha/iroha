@@ -268,9 +268,8 @@ pub fn authenticate_successor_context(
             .map_err(|error| error.map_rejection(ScheduleError::Epoch))?
     };
     #[cfg(not(all(test, sumeragi_core_mutation = "HC139")))]
-    let instance = crate::sumeragi::certified_chain::CertifiedChain::new(state)
-        .map_err(|error| error.map_rejection(ScheduleError::from))?
-        .instance();
+    let instance = crate::sumeragi::certified_chain::authenticated_instance(state)
+        .map_err(|error| error.map_rejection(ScheduleError::from))?;
     compare_successor_context(state, header, expected, &parent, instance)
 }
 
@@ -493,6 +492,17 @@ impl StateBlock<'_> {
                 return Err(ScheduleError::Malformed.into());
             }
             let current = &schedule.ready(height)?.epoch;
+            let pq = current.authorization.beacon
+                == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1;
+            let lease = successor.and_then(|original| original.pq_beacon.as_ref());
+            if pq != lease.is_some()
+                || lease.is_some_and(|lease| !lease.matches(height, expected_context))
+            {
+                return Err(ScheduleError::Epoch(
+                    "native PQ control lacks its verified source and original parent".into(),
+                )
+                .into());
+            }
             let pulse = epoch_beacon::capture(
                 root_scope,
                 &self.world,
@@ -507,30 +517,43 @@ impl StateBlock<'_> {
                 == iroha_data_model::parameter::system::ConsensusMode::Npos
                 && height == current.authorization.last_height
             {
-                let parameters = self
-                    .world
-                    .sumeragi_npos_parameters()
-                    .map_err(|error| error.map_rejection(ScheduleError::Epoch))?
-                    .ok_or_else(|| {
-                        ScheduleError::Epoch("boundary lacks signed NPoS policy".into())
+                let frozen = if let Some(lease) = lease {
+                    let selected = lease.take_boundary().ok_or_else(|| {
+                        ScheduleError::Epoch("missing original funded PQ election".into())
                     })?;
-                let policy =
-                    iroha_data_model::nexus::ValidatorElectionPolicyV1::from_npos_parameters(
-                        &parameters,
+                    if selected.current() != current || selected.boundary().height != height {
+                        return Err(ScheduleError::Epoch(
+                            "PQ election differs from original schedule".into(),
+                        )
+                        .into());
+                    }
+                    selected
+                } else {
+                    let parameters = self
+                        .world
+                        .sumeragi_npos_parameters()
+                        .map_err(|error| error.map_rejection(ScheduleError::Epoch))?
+                        .ok_or_else(|| {
+                            ScheduleError::Epoch("boundary lacks signed NPoS policy".into())
+                        })?;
+                    let policy =
+                        iroha_data_model::nexus::ValidatorElectionPolicyV1::from_npos_parameters(
+                            &parameters,
+                        )
+                        .map_err(ScheduleError::Epoch)?;
+                    epoch_election::freeze_boundary(
+                        &self.world,
+                        self.block_hashes(),
+                        current,
+                        &policy,
+                        height,
+                        budget,
                     )
-                    .map_err(ScheduleError::Epoch)?;
-                let frozen = epoch_election::freeze_boundary(
-                    &self.world,
-                    self.block_hashes(),
-                    current,
-                    &policy,
-                    height,
-                    budget,
-                )
-                .map_err(boundary_capture_attempt_error)?
-                .ok_or_else(|| {
-                    ScheduleError::Epoch("required native boundary was not captured".into())
-                })?;
+                    .map_err(boundary_capture_attempt_error)?
+                    .ok_or_else(|| {
+                        ScheduleError::Epoch("required native boundary was not captured".into())
+                    })?
+                };
                 CapturedExecution::Boundary(frozen)
             } else if let Some(original) = successor {
                 // The bank was prepared after certified lane expansion against this exact
@@ -608,7 +631,7 @@ impl StateBlock<'_> {
                 validate_executed_genesis(&self.world, &source.current)?;
                 params
             } else {
-                crate::resource_coherence::validate_final_policy(&self.world, source.height)
+                crate::resource_coherence::validate_block_policy(&self.world, source.height)
                     .map_err(|error| {
                         error.map_rejection(|error| ScheduleError::Epoch(error.to_string()))
                     })?;
@@ -646,7 +669,7 @@ impl StateBlock<'_> {
 }
 
 /// Retain local boundary refusal evidence before projecting deterministic schedule failures.
-pub(super) fn boundary_capture_attempt_error(
+pub(crate) fn boundary_capture_attempt_error(
     error: impl Into<
         crate::execution_attempt::ExecutionAttemptError<epoch_election::BoundaryCaptureError>,
     >,
@@ -686,8 +709,18 @@ pub fn validate_executed_genesis(
         world.parameters().sumeragi().block_cadence_ms().get(),
     )
     .map_err(|error| ScheduleError::Epoch(error.to_string()))?;
-    crate::smartcontracts::isi::sccp::keepalive::clock_parameters(world)
-        .map_err(|error| ScheduleError::Epoch(error.into()))?;
+    // Genesis is a consensus decision. Preserve the policy's exact invariant and
+    // keep a local refusal attached to the original decode attempt.
+    crate::smartcontracts::isi::sccp::keepalive::checked_clock_parameters(world).map_err(
+        |error| {
+            error.map_rejection(|cause| match cause {
+                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                    reason,
+                ) => ScheduleError::Epoch(reason.into()),
+                other => ScheduleError::Epoch(other.to_string()),
+            })
+        },
+    )?;
     crate::resource_coherence::validate_final_policy(world, 1)
         .map_err(|error| error.map_rejection(|error| ScheduleError::Epoch(error.to_string())))?;
     crate::executor::root_fees::validate_committed(world).map_err(|error| {

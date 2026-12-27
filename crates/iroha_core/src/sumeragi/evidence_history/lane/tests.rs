@@ -282,6 +282,7 @@ fn anchored_chain_with_config(
             source.0.write().push(CommittedLaneBlock {
                 block_hash: hash,
                 result: Hash32(parent.result),
+                payload_len: 0,
                 batch: None,
             });
         }
@@ -604,13 +605,15 @@ fn retained_lane_evidence_read_preserves_original_capture_across_open_failure_an
     let expected_tip = chain.state().view().native_execution_tip().unwrap();
     let mut reader = LaneEvidenceRead::new(capture, scope, 3);
     let path = chain.kura().store_root().join("native-contexts");
-    let held = path.with_extension("original-held");
-    std::fs::rename(&path, &held).unwrap();
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&path);
     let error = reader.poll(&proof).unwrap_err();
-    assert!(
-        matches!(error, NativeEvidenceError::Source(ref error) if error.io_kind() == io::ErrorKind::NotFound)
-    );
-    std::fs::rename(&held, &path).unwrap();
+    let expected = if cfg!(windows) {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::NotFound
+    };
+    assert!(matches!(error, NativeEvidenceError::Source(ref error) if error.io_kind() == expected));
+    unavailable.restore();
     budget.set_limit_bytes(baseline);
     let error = reader.poll(&proof).unwrap_err();
     assert!(
@@ -769,6 +772,53 @@ fn state_admission_cache_retains_lane_jobs_until_retry_and_refunds_original_pool
     );
 }
 
+#[test]
+fn empty_successor_releases_obsolete_lane_admission_after_publication() {
+    use crate::sumeragi::evidence::{EvidenceAdmissionError, admission::prepare_admissions};
+
+    let (mut chain, _guard) = anchored_chain(7);
+    let mut reader =
+        LaneProofRead::new(capture(&chain), 7).unwrap_or_else(|_| panic!("covered native subject"));
+    reader.poll().unwrap();
+    let proof =
+        iroha_data_model::block::consensus::Evidence::from_native(&vote_pair(&reader, 7)).unwrap();
+    drop(reader);
+    let state = chain.state();
+    let generation = state.state_view_generation();
+    let carrier = state.view().native_execution_tip().unwrap().height() + 1;
+    let baseline = state.evidence_preparation_budget().reserved_bytes();
+    let history = state.ivm_execution_budget();
+    let limit = history.limit_bytes();
+    history.set_limit_bytes(history.reserved_bytes());
+    assert!(matches!(
+        prepare_admissions(state, generation, carrier, &[proof]),
+        Err(EvidenceAdmissionError::Source(
+            crate::execution_attempt::ExecutionAttemptError::Deferred(_)
+        ))
+    ));
+    history.set_limit_bytes(limit);
+    let retained = state.evidence_preparation_budget().reserved_bytes();
+    assert!(retained > baseline);
+    drop(prepare_admissions(state, generation, carrier, &[]).unwrap());
+    assert_eq!(
+        state.evidence_preparation_budget().reserved_bytes(),
+        retained
+    );
+
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let published = state.state_view_generation();
+    assert_ne!(generation, published);
+    assert!(prepare_admissions(state, generation, carrier, &[]).is_err());
+    let next = prepare_admissions(state, published, carrier + 1, &[]).unwrap();
+    assert!(next.as_slice().is_empty());
+    assert_eq!(
+        state.evidence_preparation_budget().reserved_bytes(),
+        baseline,
+        "HC999 empty successor must refund obsolete evidence custody"
+    );
+}
+
 // Keep complete StateView temporaries and the typed original refusal off the enclosing
 // lifecycle test frame, preserving its default-stack execution boundary.
 #[inline(never)]
@@ -867,7 +917,10 @@ fn native_lane_admission_and_restore_keep_original_carrier_clock_through_penalty
                 .and_then(|effects| effects.parent_service_commit_qc.clone());
             proposal.set_npos_consensus_effects(Some(NposConsensusEffects {
                 parent_service_commit_qc,
-                evidence_admissions: vec![proof.clone()],
+                evidence_admissions:
+                    iroha_data_model::consensus::NposEvidenceAdmissions::from_untrusted(vec![
+                        proof.clone(),
+                    ]),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::default(),
             }));
         },
@@ -958,14 +1011,181 @@ fn native_lane_admission_and_restore_keep_original_carrier_clock_through_penalty
         &chain.state().ivm_execution_budget(),
     )
     .unwrap();
-    let mut records = chain.state().world.consensus_evidence.block();
-    records.insert(key, forged);
-    records.commit();
+    chain
+        .state()
+        .world
+        .consensus_evidence
+        .try_with_admitted_replacement(|records| {
+            records
+                .try_insert_admitted(key, forged)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     assert!(evidence::validate_persisted_records(chain.state()).is_err());
-    let mut records = chain.state().world.consensus_evidence.block();
-    records.insert(key, current);
-    records.commit();
+    chain
+        .state()
+        .world
+        .consensus_evidence
+        .try_with_admitted_replacement(|records| {
+            records
+                .try_insert_admitted(key, current)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     evidence::validate_persisted_records(chain.state()).unwrap();
+}
+
+#[test]
+fn lane_replay_fences_cover_alternate_signed_proofs_of_the_same_vote_slot() {
+    use crate::sumeragi::evidence::{self, EvidenceAdmissionError, admission::prepare_admissions};
+    use iroha_data_model::{
+        block::consensus::{Evidence as Proof, EvidencePenaltyStatus},
+        parameter::system::SumeragiNposParameters,
+    };
+    let (mut chain, _guard) = anchored_chain_with_policy(
+        7,
+        SumeragiNposParameters {
+            slashing_delay_blocks: 2,
+            ..Default::default()
+        },
+    );
+    let mut reader = LaneProofRead::new(capture(&chain), 7)
+        .unwrap_or_else(|_| panic!("original merged coverage"));
+    reader.poll().unwrap();
+    let scope = reader.scope;
+    let native = vote_pair(&reader, 7);
+    let other_slot = vote_pair(&reader, 6);
+    let proof = Proof::from_native(&native).unwrap();
+    let key = evidence::evidence_key(&proof);
+    let alternate = {
+        // Keep the same instance, epoch, height, view, vote kind and signer.
+        // Sign a third value so this is a different valid proof of the same offence.
+        let mut alternate = native.clone();
+        let Evidence::VoteEquivocation(_, vote) = &mut alternate else {
+            unreachable!()
+        };
+        vote.block_hash = Hash32([74; 32]);
+        vote.sig = KeyPairSigner::new(&keys()[2])
+            .unwrap()
+            .sign(&vote.preimage())
+            .unwrap();
+        let original = reader.verify(&native).unwrap().into_attribution();
+        assert!(
+            reader
+                .verify(&alternate)
+                .unwrap()
+                .matches_attribution(original.get())
+        );
+        Proof::from_native(&alternate).unwrap()
+    };
+    drop(reader);
+    assert_ne!(key, evidence::evidence_key(&alternate));
+    let state = Arc::clone(chain.state());
+    let carrier = chain.height() + 1;
+    let mut batch = [proof, alternate.clone()];
+    batch.sort_unstable_by_key(evidence::evidence_key);
+    assert!(matches!(
+        prepare_admissions(&state, state.state_view_generation(), carrier, &batch),
+        Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer")
+    ));
+    for candidate in &batch {
+        assert!(
+            evidence::observe_lane(
+                &state,
+                scope.lane,
+                scope.incarnation,
+                &candidate.decode_native().unwrap(),
+            )
+            .unwrap()
+        );
+    }
+    let budget = state.evidence_preparation_budget();
+    let both = budget.reserved_bytes();
+    let selection =
+        evidence::pending_evidence_admissions(&state, carrier, state.state_view_generation())
+            .unwrap();
+    assert_eq!(selection.as_slice(), &batch[..1]);
+    drop(selection);
+    assert_eq!(
+        budget.reserved_bytes(),
+        both,
+        "a same-batch conflict is not committed"
+    );
+    let [first, alternate] = batch;
+    let key = evidence::evidence_key(&first);
+    let native = first.decode_native().unwrap();
+    chain.commit(Vec::new());
+    for expected in [
+        EvidencePenaltyStatus::Pending,
+        EvidencePenaltyStatus::Applied {
+            height: carrier + 2,
+        },
+    ] {
+        if expected.is_terminal() {
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+        }
+        evidence::validate_persisted_records(&state).unwrap();
+        assert_eq!(
+            state
+                .view()
+                .world()
+                .consensus_evidence()
+                .get(&key)
+                .unwrap()
+                .penalty_status,
+            expected
+        );
+        assert!(!evidence::observe_lane(&state, scope.lane, scope.incarnation, &native).unwrap());
+        assert!(matches!(
+            prepare_admissions(
+                &state, state.state_view_generation(), chain.height() + 1,
+                std::slice::from_ref(&alternate),
+            ),
+            Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer")
+        ));
+        // The pending alternate survived a competing proposal. After application
+        // it can also arrive anew, and must be checked against the terminal fence.
+        assert_eq!(
+            evidence::observe_lane(
+                &state,
+                scope.lane,
+                scope.incarnation,
+                &alternate.decode_native().unwrap(),
+            )
+            .unwrap(),
+            expected.is_terminal()
+        );
+        let queued = budget.reserved_bytes();
+        // Publication now also retains the committed proof. Only the pending
+        // alternate's bytes may be released by proposal selection.
+        let base = queued.checked_sub(alternate.native_frame().len()).unwrap();
+        let generation = state.state_view_generation();
+        assert!(
+            evidence::pending_evidence_admissions(
+                &state,
+                chain.height() + 1,
+                generation.wrapping_add(2),
+            )
+            .is_err()
+        );
+        assert_eq!(budget.reserved_bytes(), queued);
+        for _ in 0..2 {
+            let selection =
+                evidence::pending_evidence_admissions(&state, chain.height() + 1, generation)
+                    .unwrap();
+            assert!(selection.as_slice().is_empty());
+            drop(selection);
+            assert_eq!(
+                budget.reserved_bytes(),
+                base,
+                "HC991 a committed lane signer replay must release the original pending frame"
+            );
+        }
+    }
+    // Local observation only deduplicates exact canonical frames. A report from a
+    // different slot must still reach the independent history and signer checks.
+    assert!(evidence::observe_lane(&state, scope.lane, scope.incarnation, &other_slot).unwrap());
 }
 
 // These two view-only phases must return before nested native history reads start.
@@ -1140,19 +1360,17 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
     // creation record. Only the scripted remote peer equivocates; production
     // node configuration and signing paths have no fault controls.
     let crypto = BlsCrypto::new();
-    context
-        .authority
-        .visit_members(|key, proof| {
-            let key = iroha_crypto::PublicKey::from_bytes(Algorithm::BlsNormal, key)
-                .expect("original lane member key");
-            crypto.admit(&key, proof).expect("original lane member PoP");
-            Ok(())
-        })
-        .expect("authenticated original lane committee");
+    crate::sumeragi::runtime_availability::admit_lane_authority(
+        &crypto,
+        &context.authority,
+        &context.budget,
+    )
+    .expect("authenticated original lane committee");
     let config = context.authority.config().clone();
     let genesis = context.authority.genesis();
     assert_eq!(genesis.height, 0);
     let (mut kernel, _) = Kernel::start(KernelStart {
+        body_custody: crate::sumeragi::driver::custody::BodyCustody::unbounded(),
         allocation_budget: context.budget.clone(),
         local: LocalParams::default(),
         init: Init {
@@ -1206,13 +1424,13 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
     };
     let first = signed_vote(71);
     let second = signed_vote(72);
-    assert!(deliver(&mut kernel, &from, first).is_empty());
-    let mut bad_signature = second;
+    assert!(deliver(&mut kernel, &from, first.clone()).is_empty());
+    let mut bad_signature = second.clone();
     bad_signature.sig.0[0] ^= 1;
-    let mut foreign_epoch = second;
+    let mut foreign_epoch = second.clone();
     foreign_epoch.epoch.epoch += 1;
     foreign_epoch.sig = signer.sign(&foreign_epoch.preimage()).unwrap();
-    let mut foreign_instance = second;
+    let mut foreign_instance = second.clone();
     foreign_instance.instance.0[0] ^= 1;
     foreign_instance.sig = signer.sign(&foreign_instance.preimage()).unwrap();
     for invalid in [bad_signature, foreign_epoch, foreign_instance] {
@@ -1221,14 +1439,17 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
             "unauthenticated or foreign votes cannot become slash evidence"
         );
     }
-    let mut reports = deliver(&mut kernel, &from, second);
+    let mut reports = deliver(&mut kernel, &from, second.clone());
     assert_eq!(
         reports.len(),
         1,
         "the actual detector reports the conflicting slot"
     );
     let report = reports.pop().unwrap();
-    assert_eq!(report, Evidence::VoteEquivocation(first, second));
+    assert_eq!(
+        report,
+        Evidence::VoteEquivocation(first.clone(), second.clone())
+    );
     for replay in [first, second] {
         assert!(
             deliver(&mut kernel, &from, replay).is_empty(),
@@ -1520,6 +1741,7 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
     assert_eq!(initial.custody, (escrow_asset.clone(), principal.clone()));
     assert_eq!(initial.reserve, principal);
     assert_eq!(initial.share.bonded, principal);
+    assert_eq!(initial.share.lots, [(1, principal.clone())].into());
     assert_eq!(initial.escrow_balance, principal);
     assert_eq!(initial.sink_balance, Quantity::zero());
     assert_eq!(initial.staker_balance, Quantity::from(10_000_u64));
@@ -1542,6 +1764,8 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(validator_key.public_key())
+                .expect("signer witness"),
             created_at_ms,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),
@@ -1596,7 +1820,7 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
             policy.per_instruction_fee
         );
         assert_eq!(receipt.schedule.per_gas_unit_fee, policy.per_gas_unit_fee);
-        let payload_bytes = norito::canonical_frame_len(signed.payload()).unwrap();
+        let payload_bytes = iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap();
         assert_eq!(receipt.schedule.tx_bytes_len, payload_bytes as u64);
         assert_eq!(receipt.schedule.instruction_count, 1);
         assert_eq!(
@@ -1671,9 +1895,11 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
     let schedule_fee = actual_fee(&chain, &schedule);
     let scheduled = snapshot(&state);
     assert_eq!(scheduled.share.bonded, Quantity::zero());
+    assert!(scheduled.share.lots.is_empty());
     assert_eq!(scheduled.share.pending_unbonds.len(), 1);
     let pending = scheduled.share.pending_unbonds.get(&request_id).unwrap();
     assert_eq!(pending.amount, principal);
+    assert_eq!(pending.lots, initial.share.lots);
     assert_eq!(pending.release_at_ms, release_at_ms);
     let mut expected_scheduled = initial;
     expected_scheduled.share = scheduled.share.clone();
@@ -1743,12 +1969,13 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
     let mut expected_custody = scheduled;
     expected_custody.custody.1 = remainder.clone();
     expected_custody.reserve = remainder.clone();
-    expected_custody
+    let pending = expected_custody
         .share
         .pending_unbonds
         .get_mut(&request_id)
-        .unwrap()
-        .amount = remainder.clone();
+        .unwrap();
+    pending.amount = remainder.clone();
+    pending.lots = [(1, remainder.clone())].into();
     expected_custody.escrow_balance = remainder.clone();
     expected_custody.sink_balance = penalty;
     assert_eq!(
@@ -2140,7 +2367,7 @@ fn local_proposer_keeps_earlier_selection_and_effects_when_later_report_retries(
     };
     let mut high = prepared + (1 << 24);
     assert_eq!(
-        derive(high).unwrap().evidence_admissions,
+        derive(high).unwrap().evidence_admissions.as_slice(),
         [root.clone(), lane.clone()]
     );
     // Find the smallest original preparation pool that admits any report. Each
@@ -2163,10 +2390,14 @@ fn local_proposer_keeps_earlier_selection_and_effects_when_later_report_retries(
         "HC914 a retryable later report must not abort the proposal effects"
     );
     assert!(effects.penalty_actions.is_empty());
+    assert!(effects.evidence_admissions.admitted_to(preparation));
+    drop(effects);
     assert_eq!(preparation.reserved_bytes(), prepared);
     assert_eq!(pool.reserved_bytes(), base);
     let effects = derive(limit).expect("restored original capacity admits both reports");
-    assert_eq!(effects.evidence_admissions, [root, lane]);
+    assert_eq!(effects.evidence_admissions.as_slice(), [root, lane]);
+    assert!(effects.evidence_admissions.admitted_to(preparation));
+    drop(effects);
     assert_eq!(preparation.reserved_bytes(), prepared);
     assert_eq!(pool.reserved_bytes(), base);
     assert_eq!(state.view().world().consensus_evidence().iter().count(), 0);
@@ -2278,7 +2509,7 @@ fn original_lane_observer_late_policy_refusal_retains_observation_and_retries() 
         );
     });
     // Admission encodes the canonical evidence after the first policy read. Its
-    // exact bounded pair frames consume this same cumulative decoder allowance.
+    // exact bounded pair frames and final wire share this cumulative decoder allowance.
     // Fund that complete prefix so the intended refusal is the later prune read,
     // never an earlier canonicalization refusal accepted under the wrong label.
     let before_prune = || {
@@ -2291,8 +2522,13 @@ fn original_lane_observer_late_policy_refusal_retains_observation_and_retries() 
                 .is_some()
         );
         assert_eq!(
-            iroha_data_model::block::consensus::Evidence::from_native(&native).unwrap(),
-            original
+            iroha_data_model::block::consensus::Evidence::from_native_in(
+                &native,
+                state.evidence_preparation_budget(),
+            )
+            .unwrap()
+            .as_slice(),
+            original.native_frame()
         );
     };
     let prefix_bytes = norito::with_decode_limits_scope(limits(ceiling), || {

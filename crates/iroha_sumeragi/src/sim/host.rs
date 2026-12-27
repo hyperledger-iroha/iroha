@@ -111,6 +111,15 @@ pub enum Op {
         /// Execution budget hint.
         exec_budget_ms: u32,
     },
+    /// The lock-superseded release (§7.4 body durability) of named bodies; may fail like a write.
+    Release {
+        /// Operation id.
+        op: u64,
+        /// Their height.
+        height: u64,
+        /// Their block hashes.
+        hashes: Vec<Hash32>,
+    },
     /// Quarantine the transactions of a rejected block (no completion).
     Reject {
         /// `AvailableBody` hash.
@@ -126,8 +135,8 @@ pub enum Op {
 /// The completion of an [`Op`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Done {
-    /// A `WriteRecord`, `WriteBody` or `Append` completed: durable (`ok`) or failed (nothing
-    /// was written).
+    /// A `WriteRecord`, `WriteBody`, `Release` or `Append` completed: durable (`ok`) or failed
+    /// (nothing was written).
     Written {
         /// Operation id.
         op: u64,
@@ -185,8 +194,8 @@ pub struct Backlog {
 
 /// The O-MEM bounds of a [`Backlog`]. None of them grows with time: held effects and
 /// executor operations are capped, records are at most one queued per key (a newer record
-/// supersedes a queued one), bodies are those of unapplied heights within the per-height
-/// payload bound of §8.4, and serving keeps at most two requests per peer and the node's
+/// supersedes a queued one), bodies are those of unapplied heights within the body store's
+/// total capacity (§7.4), and serving keeps at most two requests per peer and the node's
 /// own body fetches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BacklogBound {
@@ -198,8 +207,8 @@ pub struct BacklogBound {
     pub records: usize,
     /// Lowest height a queued body may have (lower heights are applied and pruned).
     pub min_body_height: u64,
-    /// Payload bytes of the queued bodies of one height.
-    pub body_bytes_per_height: u64,
+    /// Payload bytes of all queued bodies together.
+    pub body_bytes: u64,
     /// Queued executor operations other than `Execute`s.
     pub exec_ops: usize,
     /// Queued serving requests.
@@ -215,14 +224,14 @@ impl BacklogBound {
     pub const EXEC_OPS: usize = 128;
 
     /// The bounds of a replica with `keys` keys among `peers` peers, applied up to `applied`,
-    /// whose instance allows `per_height` payload bytes of bodies per height.
-    pub fn new(keys: usize, peers: usize, applied: u64, per_height: u64) -> Self {
+    /// whose body store holds at most `capacity` payload bytes.
+    pub fn new(keys: usize, peers: usize, applied: u64, capacity: u64) -> Self {
         Self {
             held: Self::HELD,
             held_bytes: Self::HELD_BYTES,
             records: keys.max(1),
             min_body_height: applied,
-            body_bytes_per_height: per_height,
+            body_bytes: capacity,
             exec_ops: Self::EXEC_OPS,
             serve: peers.saturating_mul(2).saturating_add(8),
         }
@@ -244,12 +253,24 @@ impl Backlog {
                 self.records, bound.records
             ));
         }
-        if let Some((height, bytes)) = self.bodies.iter().find(|(height, bytes)| {
-            **height < bound.min_body_height || **bytes > bound.body_bytes_per_height
-        }) {
+        if let Some((height, bytes)) = self
+            .bodies
+            .iter()
+            .find(|(height, _)| **height < bound.min_body_height)
+        {
             return Some(format!(
-                "{bytes} queued body bytes at height {height} (applied {}, limit {})",
-                bound.min_body_height, bound.body_bytes_per_height
+                "{bytes} queued body bytes at height {height} (applied {})",
+                bound.min_body_height
+            ));
+        }
+        let total = self
+            .bodies
+            .values()
+            .fold(0_u64, |total, bytes| total.saturating_add(*bytes));
+        if total > bound.body_bytes {
+            return Some(format!(
+                "{total} queued body bytes (limit {})",
+                bound.body_bytes
             ));
         }
         if self.exec_ops > bound.exec_ops {
@@ -280,6 +301,11 @@ pub struct Start {
     pub now: Millis,
     /// One FIFO for all ingress, ticks behind queued messages (the ML12 fault, F29 control).
     pub fifo_ingress: bool,
+    /// Capacity of the body-store device in payload bytes (`None`: unbounded); a host that
+    /// owns its I/O admits bodies within it (`Profile::body_capacity`).
+    pub body_capacity: Option<u64>,
+    /// The durable bodies of unapplied heights the restarted host finds in its body store.
+    pub stored_bodies: Vec<crate::availability::AvailableBody>,
 }
 
 /// A node implementation hosted by the simulated world for one replica (§13.5). The world
@@ -362,6 +388,14 @@ pub struct FakeHost {
 
 impl Host for FakeHost {
     fn start(&mut self, start: Start) -> Result<Vec<Action>, Box<dyn std::error::Error>> {
+        let stored: Vec<_> = start
+            .stored_bodies
+            .iter()
+            .map(|body| {
+                let len = u64::try_from(body.payload().as_slice().len()).unwrap_or(u64::MAX);
+                (body.header().height, body.hash(&*start.crypto), len)
+            })
+            .collect();
         let (core, actions) = Core::new(
             start.local,
             start.init,
@@ -369,6 +403,7 @@ impl Host for FakeHost {
             start.crypto,
             start.budget,
             start.now,
+            &stored,
         )?;
         self.core = Some(core);
         self.lanes.fifo = start.fifo_ingress;
@@ -452,7 +487,8 @@ mod tests {
     };
 
     /// The O-MEM bounds of a host's queues: each bound is checked, bodies of applied heights
-    /// count as a violation, and the fake driver reports no backlog.
+    /// count as a violation, queued bodies are bounded in total across heights, and the fake
+    /// driver reports no backlog.
     #[test]
     fn backlog_bounds() {
         let bound = BacklogBound::new(1, 4, 10, 1_000);
@@ -485,6 +521,11 @@ mod tests {
             },
             Backlog {
                 bodies: BTreeMap::from([(12, 1_001)]),
+                ..ok.clone()
+            },
+            // The capacity bounds the total of all unapplied heights, not each height.
+            Backlog {
+                bodies: BTreeMap::from([(11, 600), (12, 600)]),
                 ..ok.clone()
             },
             Backlog {
@@ -559,6 +600,8 @@ mod tests {
     struct ProbeState {
         /// Operations to perform at the next poll.
         ops: Vec<Op>,
+        /// Optional retry to issue on a failed write.
+        retry: Option<Op>,
         /// Completions received.
         done: Vec<Done>,
         /// Local events received (builder answers).
@@ -625,7 +668,81 @@ mod tests {
             std::mem::take(&mut self.state.borrow_mut().ops)
         }
         fn complete(&mut self, _now: Millis, done: Done) {
-            self.state.borrow_mut().done.push(done);
+            let mut state = self.state.borrow_mut();
+            if matches!(done, Done::Written { ok: false, .. })
+                && let Some(retry) = state.retry.take()
+            {
+                state.ops.push(retry);
+            }
+            state.done.push(done);
+        }
+    }
+
+    /// A failed lock-superseded release (§7.4 body durability) preserves the body. Kill the retry
+    /// on each side of durability and compare the restarted store with the uninterrupted write.
+    #[test]
+    fn owned_release_waits_for_durability() {
+        use crate::sim::scenario::IoKill;
+
+        for kill in [None, Some(true), Some(false)] {
+            let mut sc = Scenario::base("release", 0, 4);
+            sc.workload = None;
+            sc.prebuilt = 1;
+            // SR46 requires the certifiers to hold this history. The three peers
+            // certify it while the restarted machine 0 still owns only the body.
+            sc.prebuilt_holders = vec![1, 2, 3];
+            sc.io_kill = kill.map(|before_durable| IoKill {
+                machine: 0,
+                nth: 2,
+                before_durable,
+                down: 5,
+            });
+            let mut world = World::new(sc);
+            world.crash(0);
+            let (block, qc) = world.replicas[1].store[0].clone();
+            let hash = qc.block_hash;
+            world.replicas[0].bodies.insert(hash, block);
+            let release = Op::Release {
+                op: 1,
+                height: 1,
+                hashes: vec![hash],
+            };
+            let state = std::rc::Rc::new(std::cell::RefCell::new(ProbeState {
+                ops: vec![release.clone()],
+                retry: Some(release),
+                ..ProbeState::default()
+            }));
+            world.replicas[0].host = Box::new(Probe {
+                inner: FakeHost::default(),
+                state: std::rc::Rc::clone(&state),
+            });
+            let profile = &mut world.machines[0].profile;
+            profile.write_min = 10;
+            profile.write_max = 10;
+            profile.write_fail_ppm = 1_000_000;
+            world.restart(0); // The first write samples the failing device on submission.
+            world.machines[0].profile.write_fail_ppm = 0;
+            world.run_until(19);
+            assert!(world.failure.is_none(), "{:?}", world.failure);
+            assert!(world.replicas[0].bodies.contains_key(&hash));
+            assert_eq!(world.stats.released_bodies, 0);
+            assert_eq!(state.borrow().done, [Done::Written { op: 1, ok: false }]);
+            world.run_until(25);
+            assert!(world.failure.is_none(), "{:?}", world.failure);
+            assert_eq!(world.stats.crashes, 1 + u64::from(kill.is_some()));
+            assert!(world.machines[0].up);
+            assert_eq!(world.io_completions[0], 2);
+            let lost = kill == Some(true);
+            assert_eq!(world.replicas[0].bodies.contains_key(&hash), lost);
+            assert_eq!(world.stats.released_bodies, u64::from(!lost));
+            if kill.is_some() {
+                assert_eq!(state.borrow().done.len(), 1, "no completion across a kill");
+            } else {
+                assert_eq!(
+                    state.borrow().done[1..],
+                    [Done::Written { op: 1, ok: true }]
+                );
+            }
         }
     }
 
@@ -922,6 +1039,8 @@ mod tests {
             now: 0,
             budget: world.replicas[0].budget.clone(),
             fifo_ingress: false,
+            body_capacity: None,
+            stored_bodies: Vec::new(),
         };
         let mut host = FakeHost::default();
         let error = host.start(start).unwrap_err();

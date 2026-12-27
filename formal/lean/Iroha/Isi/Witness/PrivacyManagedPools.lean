@@ -20,7 +20,7 @@ def route : Pools.Route :=
 
 def state : State :=
   ⟨⟨ctx, policy, storage, fun _ => none, fun _ => none, fun _ => []⟩, budget, route, fun _ => none,
-    fun _ => [], fun _ => [], fun _ => [], fun _ => [], fun _ => none, 100⟩
+    fun _ => [], fun _ => [], fun _ => [], fun _ => [], fun _ => none⟩
 
 def world : World State :=
   ⟨⟨fun d => if d = ⟨3⟩ then some ⟨none⟩ else none, fun _ => none, fun _ => 0, fun a => a == ⟨2⟩⟩, govAuthz,

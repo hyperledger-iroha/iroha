@@ -31,8 +31,9 @@ enum class TransactionRejectionCode(val wireName: String) {
     LIMIT_CHECK("limit_check"),
     VALIDATION("validation"),
     INSTRUCTION_EXECUTION("instruction_execution"),
-    IVM_EXECUTION("ivm_execution"),
+    IVM_FAULT("ivm_fault"),
     TRIGGER_EXECUTION("trigger_execution"),
+    ANONYMOUS_BALLOT("anonymous_ballot"),
 }
 
 /** Kinds of data events reported with category `Data` (besides proof events). */

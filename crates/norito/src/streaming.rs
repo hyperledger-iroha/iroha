@@ -1920,15 +1920,12 @@ pub mod crypto {
         // `from_prk` panics only if length < hash_len; 32 bytes meets Sha3-256 requirements.
         SimpleHkdf::<Sha3_256>::from_prk(prk).expect("prk length must equal digest output")
     }
-    fn suite_nonce_len(suite: &EncryptionSuite) -> usize {
+    /// Return the nonce length required by the selected encryption suite.
+    pub fn nonce_len_for_suite(suite: &EncryptionSuite) -> usize {
         match suite {
             EncryptionSuite::X25519ChaCha20Poly1305(_) => 12,
             EncryptionSuite::Kyber768XChaCha20Poly1305(_) => 24,
         }
-    }
-    /// Return the nonce length required by the selected encryption suite.
-    pub fn nonce_len_for_suite(suite: &EncryptionSuite) -> usize {
-        suite_nonce_len(suite)
     }
     fn chunk_associated_data(segment_number: u64, chunk_id: u16, chunk_root: &Hash) -> [u8; 42] {
         let mut ad = [0u8; 42];
@@ -1991,35 +1988,58 @@ pub mod crypto {
         suite: &EncryptionSuite,
     ) -> Result<Vec<u8>, CryptoError> {
         let hk = hkdf_from_prk(nonce_salt);
-        let nonce_len = suite_nonce_len(suite);
-        let mut nonce = vec![0u8; nonce_len];
+        let mut nonce = vec![0u8; nonce_len_for_suite(suite)];
         let suffix = chunk_id.to_le_bytes();
         hkdf_expand_with_label(&hk, NONCE_LABEL, &suffix, &mut nonce)?;
         Ok(nonce)
     }
-    #[inline]
-    fn chacha_key_from_bytes(bytes: &[u8; 32]) -> chacha20poly1305::Key {
-        (*bytes).into()
-    }
-    #[inline]
-    fn chacha_nonce_from_slice(bytes: &[u8]) -> Result<chacha20poly1305::Nonce, CryptoError> {
-        let arr: [u8; 12] = bytes
+    fn nonce_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], CryptoError> {
+        bytes
             .try_into()
             .map_err(|_| CryptoError::InvalidNonceLength {
-                expected: 12,
+                expected: N,
                 found: bytes.len(),
-            })?;
-        Ok(arr.into())
+            })
     }
-    #[inline]
-    fn xchacha_nonce_from_slice(bytes: &[u8]) -> Result<chacha20poly1305::XNonce, CryptoError> {
-        let arr: [u8; 24] = bytes
-            .try_into()
-            .map_err(|_| CryptoError::InvalidNonceLength {
-                expected: 24,
-                found: bytes.len(),
-            })?;
-        Ok(arr.into())
+    /// Encrypt `msg` with the suite's AEAD and append its tag.
+    fn seal(
+        suite: &EncryptionSuite,
+        key: &[u8; 32],
+        nonce: &[u8],
+        aad: &[u8],
+        msg: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let key = (*key).into();
+        let payload = Payload { msg, aad };
+        match suite {
+            EncryptionSuite::X25519ChaCha20Poly1305(_) => {
+                ChaCha20Poly1305::new(&key).encrypt(&nonce_array::<12>(nonce)?.into(), payload)
+            }
+            EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
+                XChaCha20Poly1305::new(&key).encrypt(&nonce_array::<24>(nonce)?.into(), payload)
+            }
+        }
+        .map_err(|_| CryptoError::AeadFailure)
+    }
+    /// Authenticate and decrypt the output of [`seal`].
+    fn open(
+        suite: &EncryptionSuite,
+        key: &[u8; 32],
+        nonce: &[u8],
+        aad: &[u8],
+        msg: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let key = (*key).into();
+        let payload = Payload { msg, aad };
+        match suite {
+            EncryptionSuite::X25519ChaCha20Poly1305(_) => {
+                ChaCha20Poly1305::new(&key).decrypt(&nonce_array::<12>(nonce)?.into(), payload)
+            }
+            EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
+                XChaCha20Poly1305::new(&key).decrypt(&nonce_array::<24>(nonce)?.into(), payload)
+            }
+        }
+        .map_err(|_| CryptoError::AeadFailure)
     }
     /// Encrypt a chunk payload for the selected suite.
     pub fn encrypt_chunk(
@@ -2032,36 +2052,7 @@ pub mod crypto {
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         let ad = chunk_associated_data(segment_number, chunk_id, chunk_root);
-        match suite {
-            EncryptionSuite::X25519ChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(content_key);
-                let nonce = chacha_nonce_from_slice(nonce)?;
-                let cipher = ChaCha20Poly1305::new(&key);
-                cipher
-                    .encrypt(
-                        &nonce,
-                        Payload {
-                            msg: plaintext,
-                            aad: &ad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)
-            }
-            EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(content_key);
-                let nonce = xchacha_nonce_from_slice(nonce)?;
-                let cipher = XChaCha20Poly1305::new(&key);
-                cipher
-                    .encrypt(
-                        &nonce,
-                        Payload {
-                            msg: plaintext,
-                            aad: &ad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)
-            }
-        }
+        seal(suite, content_key, nonce, &ad, plaintext)
     }
     /// Decrypt a chunk payload for the selected suite.
     pub fn decrypt_chunk(
@@ -2074,36 +2065,7 @@ pub mod crypto {
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         let ad = chunk_associated_data(segment_number, chunk_id, chunk_root);
-        match suite {
-            EncryptionSuite::X25519ChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(content_key);
-                let nonce = chacha_nonce_from_slice(nonce)?;
-                let cipher = ChaCha20Poly1305::new(&key);
-                cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &ad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)
-            }
-            EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(content_key);
-                let nonce = xchacha_nonce_from_slice(nonce)?;
-                let cipher = XChaCha20Poly1305::new(&key);
-                cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &ad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)
-            }
-        }
+        open(suite, content_key, nonce, &ad, ciphertext)
     }
     /// Wrap a 32-byte Group Content Key (GCK) using the negotiated transport send key and explicit
     /// nonce.
@@ -2120,36 +2082,7 @@ pub mod crypto {
     ) -> Result<Vec<u8>, CryptoError> {
         validate_group_content_key(gck_plaintext)?;
         let aad = gck_associated_data(content_key_id, valid_from_segment);
-        let ciphertext = match suite {
-            EncryptionSuite::X25519ChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(transport_send_key);
-                let nonce = chacha_nonce_from_slice(nonce)?;
-                let cipher = ChaCha20Poly1305::new(&key);
-                cipher
-                    .encrypt(
-                        &nonce,
-                        Payload {
-                            msg: gck_plaintext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)?
-            }
-            EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(transport_send_key);
-                let nonce = xchacha_nonce_from_slice(nonce)?;
-                let cipher = XChaCha20Poly1305::new(&key);
-                cipher
-                    .encrypt(
-                        &nonce,
-                        Payload {
-                            msg: gck_plaintext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)?
-            }
-        };
+        let ciphertext = seal(suite, transport_send_key, nonce, &aad, gck_plaintext)?;
         let mut out = Vec::with_capacity(nonce.len() + ciphertext.len());
         out.extend_from_slice(nonce);
         out.extend_from_slice(&ciphertext);
@@ -2165,36 +2098,7 @@ pub mod crypto {
         valid_from_segment: u64,
     ) -> Result<Vec<u8>, CryptoError> {
         let aad = gck_associated_data(content_key_id, valid_from_segment);
-        let plaintext = match suite {
-            EncryptionSuite::X25519ChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(transport_recv_key);
-                let nonce = chacha_nonce_from_slice(nonce)?;
-                let cipher = ChaCha20Poly1305::new(&key);
-                cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)
-            }
-            EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
-                let key = chacha_key_from_bytes(transport_recv_key);
-                let nonce = xchacha_nonce_from_slice(nonce)?;
-                let cipher = XChaCha20Poly1305::new(&key);
-                cipher
-                    .decrypt(
-                        &nonce,
-                        Payload {
-                            msg: ciphertext,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| CryptoError::AeadFailure)
-            }
-        }?;
+        let plaintext = open(suite, transport_recv_key, nonce, &aad, ciphertext)?;
         validate_group_content_key(plaintext.as_slice())?;
         Ok(plaintext)
     }
@@ -2241,34 +2145,50 @@ pub mod crypto {
             valid_from_segment: u64,
         ) -> Vec<u8> {
             let aad = gck_associated_data(content_key_id, valid_from_segment);
-            match suite {
-                EncryptionSuite::X25519ChaCha20Poly1305(_) => {
-                    let key = chacha_key_from_bytes(transport_key);
-                    let nonce = chacha_nonce_from_slice(nonce).expect("valid chacha nonce");
-                    let cipher = ChaCha20Poly1305::new(&key);
-                    cipher
-                        .encrypt(
-                            &nonce,
-                            Payload {
-                                msg: gck_plaintext,
-                                aad: &aad,
-                            },
-                        )
-                        .expect("manual gck encrypt")
-                }
-                EncryptionSuite::Kyber768XChaCha20Poly1305(_) => {
-                    let key = chacha_key_from_bytes(transport_key);
-                    let nonce = xchacha_nonce_from_slice(nonce).expect("valid xchacha nonce");
-                    let cipher = XChaCha20Poly1305::new(&key);
-                    cipher
-                        .encrypt(
-                            &nonce,
-                            Payload {
-                                msg: gck_plaintext,
-                                aad: &aad,
-                            },
-                        )
-                        .expect("manual gck encrypt")
+            seal(suite, transport_key, nonce, &aad, gck_plaintext).expect("manual gck encrypt")
+        }
+        #[test]
+        fn every_aead_operation_checks_the_nonce_length_of_its_suite() {
+            let key = [7u8; 32];
+            let root = sample_hash(9);
+            for (suite, expected, other) in
+                [(sample_suite(), 12, 24), (sample_suite_xchacha(), 24, 12)]
+            {
+                assert_eq!(nonce_len_for_suite(&suite), expected);
+                for found in [0, expected - 1, expected + 1, other] {
+                    let nonce = vec![3u8; found];
+                    for (operation, result) in [
+                        (
+                            "encrypt_chunk",
+                            encrypt_chunk(&suite, &key, &nonce, 1, 2, &root, b"payload"),
+                        ),
+                        // Too short to hold a tag, so the nonce is checked before the ciphertext.
+                        (
+                            "decrypt_chunk",
+                            decrypt_chunk(&suite, &key, &nonce, 1, 2, &root, b"short"),
+                        ),
+                        ("wrap_gck", wrap_gck(&suite, &key, &nonce, &key, 1, 2)),
+                        (
+                            "unwrap_gck",
+                            unwrap_gck(&suite, &key, &nonce, b"short", 1, 2),
+                        ),
+                    ] {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(CryptoError::InvalidNonceLength { expected: e, found: f })
+                                    if (e, f) == (expected, found)
+                            ),
+                            "{operation} with a {found}-byte nonce"
+                        );
+                    }
+                    assert!(
+                        matches!(
+                            wrap_gck(&suite, &key, &nonce, &key[..31], 1, 2),
+                            Err(CryptoError::InvalidGroupContentKeyLength { .. })
+                        ),
+                        "the group key is checked before the nonce"
+                    );
                 }
             }
         }
@@ -2691,7 +2611,7 @@ pub mod chunk {
         hasher.update(&segment_number.to_le_bytes());
         hasher.update(&chunk_id.to_le_bytes());
         hasher.update(ciphertext);
-        finalize_hash(hasher)
+        hasher.finalize().into()
     }
     /// Compute chunk commitments for a slice of chunk payloads.
     pub fn chunk_commitments(segment_number: u64, chunks: &[(u16, &[u8])]) -> Vec<Hash> {
@@ -2775,17 +2695,13 @@ pub mod chunk {
         chunk_root: &Hash,
         chunk_ids: &[u16],
     ) -> Result<Hash, ChunkError> {
-        if !is_strictly_ascending(chunk_ids) {
-            return Err(ChunkError::UnsortedChunkIds);
-        }
-        let mut hasher = domain_hasher(STORAGE_DOMAIN);
-        hasher.update(&segment_number.to_le_bytes());
-        hasher.update(&content_key_id.to_le_bytes());
-        hasher.update(chunk_root);
-        for id in chunk_ids {
-            hasher.update(&id.to_le_bytes());
-        }
-        Ok(finalize_hash(hasher))
+        chunk_set_commitment(
+            STORAGE_DOMAIN,
+            segment_number,
+            content_key_id,
+            chunk_root,
+            chunk_ids,
+        )
     }
     /// Compute the data availability proof root helper per spec (`nsc_da`).
     pub fn data_availability_root(
@@ -2794,17 +2710,33 @@ pub mod chunk {
         chunk_root: &Hash,
         chunk_ids: &[u16],
     ) -> Result<Hash, ChunkError> {
+        chunk_set_commitment(
+            DA_DOMAIN,
+            segment_number,
+            content_key_id,
+            chunk_root,
+            chunk_ids,
+        )
+    }
+    /// Commit to a strictly ascending chunk set of one segment under `domain`.
+    fn chunk_set_commitment(
+        domain: &[u8],
+        segment_number: u64,
+        content_key_id: u64,
+        chunk_root: &Hash,
+        chunk_ids: &[u16],
+    ) -> Result<Hash, ChunkError> {
         if !is_strictly_ascending(chunk_ids) {
             return Err(ChunkError::UnsortedChunkIds);
         }
-        let mut hasher = domain_hasher(DA_DOMAIN);
+        let mut hasher = domain_hasher(domain);
         hasher.update(&segment_number.to_le_bytes());
         hasher.update(&content_key_id.to_le_bytes());
         hasher.update(chunk_root);
         for id in chunk_ids {
             hasher.update(&id.to_le_bytes());
         }
-        Ok(finalize_hash(hasher))
+        Ok(hasher.finalize().into())
     }
     fn next_parent_level(level: &[Hash]) -> Vec<Hash> {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
@@ -2819,13 +2751,7 @@ pub mod chunk {
         let mut hasher = domain_hasher(NODE_DOMAIN);
         hasher.update(left);
         hasher.update(right);
-        finalize_hash(hasher)
-    }
-    fn finalize_hash(hasher: blake3::Hasher) -> Hash {
-        let digest = hasher.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(digest.as_bytes());
-        out
+        hasher.finalize().into()
     }
     fn domain_hasher(domain: &[u8]) -> blake3::Hasher {
         let mut hasher = blake3::Hasher::new();
@@ -3101,30 +3027,15 @@ pub mod chunk {
                     &chunk[FRAME_HEADER_LEN..]
                 };
                 let mut offset = 0;
-                let mut reconstructed = vec![0u8; aligned_dims.pixel_count()];
-                let mut prev_dc = 0i16;
-                if frame_type.reset_dc() {
-                    prev_dc = 0;
-                }
-                for block_idx in 0..expected_blocks {
-                    let coeffs =
-                        decode_block_rle(body, &mut offset, &mut prev_dc, block_idx as u32)?;
-                    let dequant = dequantize_coeffs(&coeffs, quantizer);
-                    let spatial = inverse_dct(&dequant);
-                    let predictor = predictor_block(
-                        previous_frame.as_deref(),
-                        aligned_dims,
-                        block_idx,
-                        frame_type,
-                    );
-                    write_reconstructed_block(
-                        &mut reconstructed,
-                        &spatial,
-                        &predictor,
-                        aligned_dims,
-                        block_idx,
-                    );
-                }
+                #[cfg_attr(not(feature = "streaming-neural-filter"), allow(unused_mut))]
+                let mut reconstructed = decode_plane(
+                    body,
+                    &mut offset,
+                    frame_type,
+                    quantizer,
+                    aligned_dims,
+                    previous_frame.as_deref(),
+                )?;
                 #[cfg(feature = "streaming-neural-filter")]
                 super::codec::apply_neural_filter(&mut reconstructed, aligned_dims);
                 let cropped =
@@ -3234,6 +3145,26 @@ pub mod chunk {
         raw.copy_from_slice(slice);
         Ok(u32::from_le_bytes(raw) as usize)
     }
+    /// Decode one plane of block-aligned samples, advancing `offset` past its blocks.
+    fn decode_plane(
+        payload: &[u8],
+        offset: &mut usize,
+        frame_type: FrameType,
+        quantizer: u8,
+        aligned: FrameDimensions,
+        previous: Option<&[u8]>,
+    ) -> Result<Vec<u8>, CodecError> {
+        let mut reconstructed = vec![0u8; aligned.pixel_count()];
+        let mut prev_dc = 0i16;
+        for block_idx in 0..aligned.block_count() {
+            let coeffs = decode_block_rle(payload, offset, &mut prev_dc, block_idx as u32)?;
+            let dequant = dequantize_coeffs(&coeffs, quantizer);
+            let spatial = inverse_dct(&dequant);
+            let predictor = predictor_block(previous, aligned, block_idx, frame_type);
+            write_reconstructed_block(&mut reconstructed, &spatial, &predictor, aligned, block_idx);
+        }
+        Ok(reconstructed)
+    }
     fn decode_chroma_plane(
         payload: &[u8],
         frame_type: FrameType,
@@ -3242,20 +3173,15 @@ pub mod chunk {
         previous: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
         let aligned = dimensions.align_to_block();
-        let expected_blocks = aligned.block_count();
         let mut offset = 0usize;
-        let mut reconstructed = vec![0u8; aligned.pixel_count()];
-        let mut prev_dc = 0i16;
-        if frame_type.reset_dc() {
-            prev_dc = 0;
-        }
-        for block_idx in 0..expected_blocks {
-            let coeffs = decode_block_rle(payload, &mut offset, &mut prev_dc, block_idx as u32)?;
-            let dequant = dequantize_coeffs(&coeffs, quantizer);
-            let spatial = inverse_dct(&dequant);
-            let predictor = predictor_block(previous, aligned, block_idx, frame_type);
-            write_reconstructed_block(&mut reconstructed, &spatial, &predictor, aligned, block_idx);
-        }
+        let reconstructed = decode_plane(
+            payload,
+            &mut offset,
+            frame_type,
+            quantizer,
+            aligned,
+            previous,
+        )?;
         if offset != payload.len() {
             return Err(CodecError::TrailingPlaneData);
         }
@@ -3274,7 +3200,7 @@ pub mod chunk {
             hasher.update(&(chunk.len() as u32).to_le_bytes());
             hasher.update(chunk);
         }
-        finalize_hash(hasher)
+        hasher.finalize().into()
     }
     #[cfg(test)]
     mod tests {
@@ -3670,7 +3596,8 @@ mod tests {
         };
         let ticket = StreamingTicket {
             ticket_id: demo_hash(0x44),
-            owner: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".to_owned(),
+            owner: "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
+                .to_owned(),
             dsid: 7,
             lane_id: 5,
             settlement_bucket: 2_048,

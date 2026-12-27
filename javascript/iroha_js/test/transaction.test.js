@@ -1,3 +1,4 @@
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import { test as baseTest } from "node:test";
 import assert from "node:assert/strict";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -30,12 +31,12 @@ const AUTHORITY_FEE_PAYMENT = Object.freeze({
 });
 const NEW_ACCOUNT_PRIVATE_KEY = Buffer.alloc(32, 0x22);
 const AUTHORITY_ID_RAW = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
 }).toI105();
 const AUTHORITY_ID = i105FromEd25519AccountId(AUTHORITY_ID_RAW);
 const AUTHORITY_ID_INPUT = i105FromEd25519AccountId(AUTHORITY_ID_RAW);
 const NEW_ACCOUNT_ID_RAW = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(NEW_ACCOUNT_PRIVATE_KEY)),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(NEW_ACCOUNT_PRIVATE_KEY)),
 }).toI105();
 const NEW_ACCOUNT_ID = i105FromEd25519AccountId(NEW_ACCOUNT_ID_RAW);
 const NEW_ACCOUNT_ID_INPUT = i105FromEd25519AccountId(NEW_ACCOUNT_ID_RAW);
@@ -62,9 +63,27 @@ class ToriiClient extends BaseToriiClient {
     });
   }
 }
+function acceptingTransport(fetchImpl, hashSignedTransaction) {
+  return new ToriiClient(BASE_URL, {
+    fetchImpl,
+    [TORII_TEST_NATIVE_BINDING]: { ...CANONICAL_SIGNED_TRANSACTION_NATIVE, hashSignedTransaction },
+  });
+}
+
+function acceptedSubmission(hash) {
+  return new Response(null, {
+    status: 202,
+    headers: {
+      "x-iroha-entrypoint-hash": hash,
+      "x-iroha-signed-transaction-hash": hash,
+    },
+  });
+}
+
 const NODE_CAPABILITIES = {
   abi_version: 1,
-  data_model_version: 4,
+  data_model_version: 5,
+  signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
   crypto: {
     sm: {
       enabled: false,
@@ -123,7 +142,7 @@ function i105FromEd25519AccountId(raw) {
   }
   const publicKeyHex = signatory.slice(6);
   const publicKey = Buffer.from(publicKeyHex, "hex");
-  return AccountAddress.fromAccount({ publicKey }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 }
 
 function encodeAssetIdForKnownAccount(assetDefinitionId, accountId) {
@@ -248,11 +267,7 @@ test("submitSignedTransaction submits payload and polls until exact Applied fina
   const txBytes = Buffer.from([0xaa]);
   const signedBytes = Buffer.from([0x01, 0xbb]);
   const hashBytes = Buffer.alloc(32, 0x11);
-  const submissionResponse = createResponse({
-    status: 202,
-    jsonData: { status: "Accepted" },
-    headers: { "content-type": "application/json" },
-  });
+  const submissionResponse = acceptedSubmission(hashBytes.toString("hex"));
   const statusQueue = [
     createResponse({
       status: 200,
@@ -287,7 +302,6 @@ test("submitSignedTransaction submits payload and polls until exact Applied fina
     }
     return statusQueue.shift() ?? statusQueue[statusQueue.length - 1];
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
   const binding = {
     hashSignedTransaction: () => hashBytes,
     signTransaction: (networkId, tx) => {
@@ -297,6 +311,7 @@ test("submitSignedTransaction submits payload and polls until exact Applied fina
     },
   };
 
+  const client = acceptingTransport(fetchImpl, binding.hashSignedTransaction);
   const result = await withTransactionApi(binding, (transaction) =>
     transaction.submitSignedTransaction(client, txBytes, {
       waitForCommit: true,
@@ -404,11 +419,7 @@ test("submitSignedTransaction times out without state-resolved Applied finality"
       });
     }
     if (url.endsWith("/v1/pipeline/transactions")) {
-      return createResponse({
-        status: 202,
-        jsonData: { status: "Accepted" },
-        headers: { "content-type": "application/json" },
-      });
+      return acceptedSubmission("43".repeat(32));
     }
     return createResponse({
       status: 200,
@@ -416,7 +427,7 @@ test("submitSignedTransaction times out without state-resolved Applied finality"
       headers: { "content-type": "application/json" },
     });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  const client = acceptingTransport(fetchImpl, binding.hashSignedTransaction);
 
   await withTransactionApi(binding, async (transaction) => {
     await assert.rejects(
@@ -440,11 +451,7 @@ test("submitSignedTransaction rejects a deceptive non-canonical status envelope"
     hashSignedTransaction: () => Buffer.alloc(32, 0x33),
     signTransaction: () => signedBytes,
   };
-  const submissionResponse = createResponse({
-    status: 202,
-    jsonData: { status: "Accepted" },
-    headers: { "content-type": "application/json" },
-  });
+  const submissionResponse = acceptedSubmission("33".repeat(32));
   const statusPayload = pipelineTransactionStatus(
     Buffer.alloc(32, 0x33),
     "not_rejected_yet",
@@ -467,7 +474,7 @@ test("submitSignedTransaction rejects a deceptive non-canonical status envelope"
       headers: { "content-type": "application/json" },
     });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  const client = acceptingTransport(fetchImpl, binding.hashSignedTransaction);
 
   await withTransactionApi(binding, async (transaction) => {
     await assert.rejects(
@@ -484,9 +491,9 @@ test("submitSignedTransaction rejects a deceptive non-canonical status envelope"
   });
 });
 
-test("resignSignedTransaction delegates to native binding", () => {
+test("resignSignedTransaction forwards an expanded ML-DSA-65 private key", () => {
   const input = Buffer.from([0xde]);
-  const key = Buffer.alloc(32, 0x11);
+  const key = Buffer.alloc(4032, 0x11);
   const output = Buffer.from([0xef]);
   withTransactionApi(
     {
@@ -901,6 +908,7 @@ test("buildRegisterAccountAndTransferTransaction expands registration and transf
     Register: {
       Account: {
         id: NEW_ACCOUNT_ID,
+        controller: null,
         label: null,
         uaid: null,
         opaque_ids: [],
@@ -922,7 +930,7 @@ test("buildRegisterAccountAndTransferTransaction expands registration and transf
 test("buildRegisterAccountAndTransferTransaction supports transfer arrays", () => {
   const captures = [];
   const secondAccountIdRaw = AccountAddress.fromAccount({
-    publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x33))),
+    algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x33))),
   }).toI105();
   const secondAccountId = i105FromEd25519AccountId(secondAccountIdRaw);
   withTransactionApi(
@@ -1348,7 +1356,7 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction expands definition,
 test("buildRegisterAssetDefinitionMintAndTransferTransaction supports transfer arrays", () => {
   const captures = [];
   const secondAccountIdRaw = AccountAddress.fromAccount({
-    publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x44))),
+    algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x44))),
   }).toI105();
   const secondAccountId = i105FromEd25519AccountId(secondAccountIdRaw);
   const secondAccountIdInput = i105FromEd25519AccountId(secondAccountIdRaw);

@@ -2,7 +2,8 @@
 //! envelopes and native BLS finality are genuine; inner monetary originals and execution
 //! rows are synthetic. These tests do not qualify suffix monetary proofs or World execution.
 use super::super::ledger_outcome::tests::{
-    bytes, certify, genesis, ledger_wallet, original, rejected, restart, signed_action, verified,
+    bytes, certify, forged_witness_wire, genesis, ledger_wallet, original, rejected, restart,
+    signed_action, verified,
 };
 use super::*;
 use crate::kagemusha_wallet_state_v1::tests::{Wallet, fixture};
@@ -657,4 +658,25 @@ fn confirmed_expired_stage_wires_survive_completion_and_ordinary_publication() {
     }
     assert_eq!(w.custody.publication_calls, publications);
     assert_eq!(w.custody.signatures, signatures);
+}
+
+/// A stage envelope signed by another key and carrying that key as its witness names a
+/// submitter it does not bind: no original is read from it.
+#[test]
+fn signed_stage_reads_no_original_from_a_witness_that_does_not_bind_the_submitter() {
+    let native = NativeFinalityFixture::start("suffix-forged-witness");
+    let mut w = ledger_wallet(&native);
+    let stage = stage(&mut w);
+    let attacker = KeyPair::from_seed(vec![88; 32], Algorithm::Ed25519);
+    let forged = forged_witness_wire(
+        &native,
+        &key(),
+        &attacker,
+        stage.selection.scheme_id,
+        action(stage.selection.wallet_id, stage.selection.authority),
+    );
+    assert!(matches!(
+        signed_stage(&forged, native.network_id().as_bytes(), &stage.instruction),
+        Err(Error::Invalid("suffix stage single account key"))
+    ));
 }

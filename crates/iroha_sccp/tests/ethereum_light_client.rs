@@ -54,7 +54,6 @@ use iroha_sccp::{
             SccpLcMemoryStateV1, SccpLcPurgeV1, SccpLcStateView, SccpLcSupersessionV1,
             checkpoint_prune_due, is_permanent_checkpoint,
         },
-        ton::{TonMasterchainAnchorV1, TonSourceProofV1},
     },
     test_support::{
         bsc::SyntheticParliaChainV1,
@@ -65,14 +64,15 @@ use iroha_sccp::{
             mpt_proof_from_rpc_json, receipt_from_rpc_json, receipt_root_and_proof,
             successful_receipt, transfer_log, update_from_beacon_json, voided_log,
         },
+        taira_account,
         ton::{BitsV1, CellArenaV1, SyntheticTonChainV1, SyntheticTonEventV1},
     },
     v1::{
-        constants::{CODEC_EVM_ADDRESS20, CODEC_TAIRA_ACCOUNT},
+        constants::CODEC_EVM_ADDRESS20,
         destination_abi::{TOPIC_TRANSFER_TO_TAIRA, TOPIC_VOIDED},
         evm_abi::{AbiError, TransferToTairaLogV1},
         hashes::{keccak256, to_hex},
-        network::account_codec,
+        network::{EXTERNAL_NETWORKS, account_codec},
         payload::{PayloadAccountV1, SccpTransferPayloadV1},
     },
 };
@@ -93,12 +93,6 @@ fn slot(offset: u64) -> u64 {
 
 fn params() -> SccpLightClientParamsV1 {
     SccpLightClientParamsV1::defaults_for(ETH).expect("external network")
-}
-
-fn taira_recipient() -> Vec<u8> {
-    let mut bytes = vec![0x02, 0x01, 0x20];
-    bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[1]]));
-    bytes
 }
 
 /// A light client bootstrapped at `slot(64)` of the synthetic chain.
@@ -137,7 +131,7 @@ fn inbound_payload(nonce: u64) -> SccpTransferPayloadV1 {
         1,
         1_000_000_000,
         vec![0x5e; 20],
-        taira_recipient(),
+        taira_account(1),
     )
     .expect("valid inbound payload")
 }
@@ -951,7 +945,34 @@ fn reinitializing_a_frozen_light_client_discards_forged_sets_and_checkpoints() {
     .expect("a frozen light client is re-initialized");
     assert_eq!(initial.purge, SccpLcPurgeV1::DiscardUnvetted);
     assert_eq!(initial.superseded_sets, []);
+    // Even a replacement cannot add an optional root to a permanent pin.
+    let mut pin = initial.checkpoints[0];
+    assert!(pin.data.state_root.take().is_some());
+    memory.record_checkpoints(ETH, &[pin]);
+    assert_eq!(
+        light_client::initialize_light_client(
+            &memory,
+            ETH,
+            SccpLcInitExpectationV1::Unusable,
+            &params(),
+            &bootstrap,
+            reinit_at,
+        ),
+        Err(SccpLcError::ConflictsWithStoredData(
+            SccpLcConflictV1::Checkpoint {
+                source_height: pin.data.source_height
+            }
+        ))
+    );
+    memory.remove_checkpoint(ETH, pin.data.source_height);
+    let mut existing_pin = initial.checkpoints[0];
+    existing_pin.recorded_at_taira_ms -= 1;
+    memory.record_checkpoints(ETH, &[existing_pin]);
     memory.install(ETH, &initial);
+    assert_eq!(
+        memory.checkpoint(ETH, existing_pin.data.source_height),
+        Some(existing_pin)
+    );
     // Neither the forged checkpoint nor the forged committee survives.
     assert_eq!(
         light_client::verify_proof(&memory, ETH, &fake_burn, reinit_at),
@@ -1012,6 +1033,19 @@ fn reinitializing_an_aged_light_client_keeps_its_checkpoints() {
     assert_eq!(light_client::is_aged(&memory, ETH, deadline), Ok(true));
     let bootstrap = chain.bootstrap_at_unix_ms(deadline);
     let bootstrap_height = chain.slot_at_unix_ms(deadline);
+    let mut changed = params();
+    changed.checkpoint_stride += 1;
+    assert_eq!(
+        light_client::initialize_light_client(
+            &memory,
+            ETH,
+            SccpLcInitExpectationV1::Unusable,
+            &changed,
+            &bootstrap,
+            deadline,
+        ),
+        Err(SccpLcError::CheckpointStrideChangeRequiresFreeze)
+    );
     // A kept record at the bootstrap height that describes another block blocks the action.
     let mut conflicting = memory.checkpoint(ETH, slot(160)).expect("recorded");
     conflicting.data.source_height = bootstrap_height;
@@ -1408,7 +1442,7 @@ fn external_sender(network: SccpNetworkV1) -> Vec<u8> {
     let domain = u8::try_from(network.domain_id()).expect("SCCP domains fit in a byte");
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[domain]]);
     match network {
-        SccpNetworkV1::TonMainnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let mut bytes = vec![0; 4];
             bytes.extend_from_slice(&body);
             bytes
@@ -1452,15 +1486,15 @@ fn void_normalized(kind: &str, first_nonce: u64, count: u64, message_id: &[u8; 3
 
 fn transfer_vector(network: SccpNetworkV1) -> Value {
     let sender = external_sender(network);
-    let payload = SccpTransferPayloadV1::inbound(
-        network,
-        7,
-        1,
-        1_000_000_000,
-        sender.clone(),
-        taira_recipient(),
-    )
-    .expect("valid inbound payload");
+    let recipient = if network.source_chain() == SccpNetworkV1::TonTestnet {
+        // These rows also pass through Core settlement, which opens the recipient's controller.
+        taira_account(20)
+    } else {
+        taira_account(1)
+    };
+    let payload =
+        SccpTransferPayloadV1::inbound(network, 7, 1, 1_000_000_000, sender.clone(), recipient)
+            .expect("valid inbound payload");
     let encoded = payload.encode().expect("encodes");
     let mut entries = vec![
         ("source_profile", text(network.profile_key())),
@@ -1468,13 +1502,7 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
         ("nonce", num(7)),
         ("amount", text("1000000000")),
         ("sender", account(&payload.sender)),
-        (
-            "recipient",
-            account(&PayloadAccountV1::new(
-                CODEC_TAIRA_ACCOUNT,
-                taira_recipient(),
-            )),
-        ),
+        ("recipient", account(&payload.recipient)),
         ("payload", hex(&encoded)),
         ("payload_hash", hex(&payload.payload_hash().expect("hash"))),
         ("message_id", hex(&payload.message_id(&TAIRA).expect("id"))),
@@ -1494,7 +1522,7 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
             entries.push(("log", log_value(&log)));
             entries.push(("normalized", transfer_normalized(&EMITTER, &payload)));
         }
-        SccpNetworkV1::TonMainnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let owner: [u8; 32] = sender[4..].try_into().expect("36-byte TON account");
             let body = ton_transfer_body(
                 &payload.message_id(&TAIRA).expect("id"),
@@ -1566,16 +1594,7 @@ fn native_transfer_event_fixture() -> Value {
         ),
         (
             "transfers",
-            Value::Array(
-                [
-                    SccpNetworkV1::EthereumMainnet,
-                    SccpNetworkV1::BscMainnet,
-                    SccpNetworkV1::TonMainnet,
-                ]
-                .into_iter()
-                .map(transfer_vector)
-                .collect(),
-            ),
+            Value::Array(EXTERNAL_NETWORKS.into_iter().map(transfer_vector).collect()),
         ),
         (
             "voids",
@@ -1687,7 +1706,7 @@ fn transfer_event_json(emitter: &[u8], event: &SccpNormalizedEventV1) -> Value {
 /// The TON verifier's normalized event of the TON transfer vector, emitted by a synthetic
 /// minter whose external-out body must equal the vector's `ext_out_body`.
 fn ton_verifier_normalized(vector: &Value) -> Value {
-    let ton = SccpNetworkV1::TonMainnet;
+    let ton = SccpNetworkV1::from_profile_key(vector["source_profile"].as_str().unwrap()).unwrap();
     let sender = vector.get("sender").expect("sender");
     let owner: [u8; 32] = field_bytes(sender, "bytes")[4..]
         .try_into()
@@ -1712,32 +1731,25 @@ fn ton_verifier_normalized(vector: &Value) -> Value {
     );
     let minter: [u8; 32] = field_bytes(vector, "minter").try_into().expect("32 bytes");
     let t0: u32 = 1_790_000_000;
-    let chain = SyntheticTonChainV1::new([0x54; 32]);
+    // A light client follows a chain, which the two testnet routes share.
+    let source = ton.source_chain();
+    let chain = match source {
+        SccpNetworkV1::TonMainnet => SyntheticTonChainV1::new([0x54; 32]),
+        SccpNetworkV1::TonTestnet => SyntheticTonChainV1::testnet([0x54; 32]),
+        _ => panic!("expected a TON profile"),
+    };
     let mut memory = SccpLcMemoryStateV1::new();
     let initial = light_client::initialize_light_client(
         &memory,
-        ton,
+        source,
         SccpLcInitExpectationV1::Absent,
-        &SccpLightClientParamsV1::defaults_for(ton).expect("external"),
+        &SccpLightClientParamsV1::defaults_for(source).expect("external"),
         &chain.bootstrap(100, 0, t0, t0 + 65_536),
         u64::from(t0) * 1_000 + 60_000,
     )
     .expect("bootstrap");
-    memory.install(ton, &initial);
-    let genesis = chain.genesis_shard();
-    let event_block = chain.shard_block(10, &genesis, &genesis, &minter, Some(&(500, event, true)));
-    let (anchor, _) = chain.master_block(150, 100, 0, t0 + 500, &event_block.link.block_id, &[], 4);
-    let proof = SccpSourceProofV1::Ton(TonSourceProofV1 {
-        masterchain: TonMasterchainAnchorV1::Signed(anchor),
-        shard_blocks: vec![event_block.link.clone()],
-        event_block_proof: event_block.link.header_proof,
-        transaction: event_block.transaction.expect("transaction"),
-        transaction_lt: 500,
-        message_index: 0,
-        minter,
-    })
-    .to_bytes()
-    .expect("bounded");
+    memory.install(source, &initial);
+    let proof = chain.signed_event_proof(minter, event, t0 + 500);
     let event = light_client::verify_proof(&memory, ton, &proof, u64::from(t0 + 2_000) * 1_000)
         .expect("the TON vector verifies")
         .event;
@@ -1875,10 +1887,9 @@ fn native_transfer_event_fixture_matches_the_verifier() {
         );
     }
     // TON transfers are proven from the minter's external-out body.
-    assert_eq!(
-        ton_verifier_normalized(&transfers[2]),
-        transfers[2].get("normalized").cloned().expect("normalized")
-    );
+    for vector in &transfers[2..] {
+        assert_eq!(ton_verifier_normalized(vector), vector["normalized"]);
+    }
     assert_eq!(
         transfers
             .iter()
@@ -1887,9 +1898,11 @@ fn native_transfer_event_fixture_matches_the_verifier() {
         [
             Some("ethereum-mainnet"),
             Some("bsc-mainnet"),
-            Some("ton-mainnet")
+            Some("ton-mainnet"),
+            Some("ton-testnet"),
+            Some("ton-testnet-kusd")
         ],
-        "one transfer vector per external source"
+        "one transfer vector per route"
     );
     assert_eq!(voids.len(), 2, "the EVM expired and frozen voids");
     assert!(

@@ -103,7 +103,7 @@ public sealed class PetalReedSolomon
     private static byte GfDiv(byte a, byte b) =>
         a == 0 ? (byte)0 : ExpTable[LogTable[a] + 255 - LogTable[b]];
 
-    private static byte GfInv(byte a) => ExpTable[255 - LogTable[a]];
+    internal static byte GfInv(byte a) => ExpTable[255 - LogTable[a]];
 
     /// <summary>Encodes <paramref name="data"/>, returning <c>data || parity</c>.</summary>
     /// <param name="data">Message bytes.</param>

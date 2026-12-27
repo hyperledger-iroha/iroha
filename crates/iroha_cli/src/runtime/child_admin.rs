@@ -104,7 +104,8 @@ pub enum PrepareAction {
     },
     /// Rotate the entire policy to exactly the next revision, keeping the replay cursor
     Rotate {
-        /// JSON ChildRuntimeAdminPolicyV1 with the explicit next roster, threshold and notice
+        /// JSON ChildRuntimeAdminPolicyV1 with the next roster, threshold, notices and
+        /// required positive notice.support_window_blocks
         #[arg(long, value_name = "PATH")]
         policy: PathBuf,
     },

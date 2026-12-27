@@ -643,6 +643,14 @@ enum NoritoLayoutCodec {
 }
 
 enum CompactNorito {
+    /// AssetBalanceScope::Dataspace carries a DataSpaceId record with one u64 field.
+    static func encodeAssetBalanceScope(_ dataspaceId: UInt64?) -> Data {
+        guard let dataspaceId else { return encodeUInt32(0) }
+        var id = CompactNoritoWriter()
+        id.writeField(encodeUInt64(dataspaceId))
+        return NoritoLayoutCodec.encodeEnum(tag: 1, fields: [id.data], layout: .compact)
+    }
+
     static func encodeString(_ value: String) -> Data {
         NoritoLayoutCodec.encodeString(value, layout: .compact)
     }
@@ -714,13 +722,11 @@ public enum CanonicalNorito {
         return writer.data
     }
 
-    /// Encode AccountId as controller-only, matching Rust `AccountId::NoritoSerialize`.
-    /// Rust writes only the controller field (no domain). Swift must do the same
-    /// so that receipt payloads, challenge preimages, and all other Norito structures
-    /// produce byte-identical output.
+    /// Encode AccountId as Rust `AccountId::NoritoSerialize` does: the `Vec<u8>` payload of
+    /// the 50 ID bytes, with no domain, so that receipt payloads, challenge preimages and all
+    /// other Norito structures produce byte-identical output.
     static func encodeAccountId(_ value: String) throws -> Data {
-        return try canonicalEncodedAccount(value).address
-            .noritoAccountControllerPayload()
+        return try AccountIdCodec.encode(canonicalEncodedAccount(value).address, layout: .fixed)
     }
 
     static func encodeBool(_ value: Bool) -> Data {
@@ -864,8 +870,7 @@ public enum CanonicalNorito {
     /// Encode a canonical I105 account literal as a bare Norito `AccountId`
     /// payload in `layout`.
     public static func encodeAccountId(_ value: String, layout: NoritoWireLayout) throws -> Data {
-        try canonicalEncodedAccount(value).address
-            .noritoAccountControllerPayload(layout: layout)
+        try AccountIdCodec.encode(canonicalEncodedAccount(value).address, layout: layout)
     }
 
     /// Encode a canonical asset-definition address as a bare compact-Norito
@@ -972,15 +977,6 @@ public enum CanonicalNorito {
         return entryWriter.data
     }
 
-    static func encodeAssetId(_ assetId: String) throws -> Data {
-        let parsed = try parsePublicAssetId(assetId)
-        var writer = CanonicalNoritoWriter()
-        writer.writeField(try encodeAccountId(parsed.accountId))
-        writer.writeField(try encodeAssetDefinitionAddress(parsed.assetDefinitionId))
-        writer.writeField(encodeAssetBalanceScopePayload(dataspaceId: parsed.dataspaceId))
-        return writer.data
-    }
-
     static func encodeAssetDefinitionId(name: String, domain: String) throws -> Data {
         var writer = CanonicalNoritoWriter()
         let domainPayload = try encodeDomainId(domain)
@@ -1025,7 +1021,7 @@ public enum CanonicalNorito {
         do {
             let chainDiscriminant = try AccountAddress
                 .inspectI105NetworkPrefix(trimmed).chainDiscriminant
-            let address = try AccountAddress.parseCanonicalI105(
+            let address = try AccountAddress.fromI105(
                 trimmed,
                 expectedPrefix: chainDiscriminant
             )
@@ -1118,28 +1114,6 @@ public enum CanonicalNorito {
         return UInt64(text)
     }
 
-    private static func encodeAssetDefinitionAddress(_ literal: String) throws -> Data {
-        guard let uuidBytes = AssetDefinitionAddress.decode(literal) else {
-            throw CanonicalNoritoError.invalidAssetId(literal)
-        }
-        var writer = CanonicalNoritoWriter()
-        writer.writeByteFields(uuidBytes)
-        return writer.data
-    }
-
-    private static func encodeAssetBalanceScopePayload(dataspaceId: UInt64?) -> Data {
-        var writer = CanonicalNoritoWriter()
-        guard let dataspaceId else {
-            writer.writeUInt32LE(0)
-            return writer.data
-        }
-        writer.writeUInt32LE(1)
-        var dataspaceWriter = CanonicalNoritoWriter()
-        dataspaceWriter.writeUInt64LE(dataspaceId)
-        writer.writeField(dataspaceWriter.data)
-        return writer.data
-    }
-
     private static func encodeVarint(_ value: UInt64) -> [UInt8] {
         var out: [UInt8] = []
         var value = value
@@ -1166,6 +1140,10 @@ public enum CanonicalNorito {
             return .blsSmall
         case 0xee:
             return .mlDsa
+        case 0x1212:
+            return .mlDsa87
+        case 0x300011:
+            return .aigisSig2Sm3
         case 0x1200:
             return .gost2012_256A
         case 0x1201:
@@ -1195,6 +1173,10 @@ public enum CanonicalNorito {
             return 0xeb
         case .mlDsa:
             return 0xee
+        case .mlDsa87:
+            return 0x1212
+        case .aigisSig2Sm3:
+            return 0x300011
         case .gost2012_256A:
             return 0x1200
         case .gost2012_256B:

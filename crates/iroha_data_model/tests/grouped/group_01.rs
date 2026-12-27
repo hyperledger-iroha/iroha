@@ -1,7 +1,7 @@
 //! Grouped Iroha data model integration tests.
 
-#[path = "../account_address_vectors.rs"]
-mod account_address_vectors;
+#[path = "../account_id_commitment_vectors.rs"]
+mod account_id_commitment_vectors;
 #[path = "../account_id_roundtrip.rs"]
 mod account_id_roundtrip;
 #[path = "../address_curve_registry.rs"]
@@ -28,6 +28,8 @@ mod consensus_roundtrip;
 mod da_ingest_roundtrip;
 #[path = "../data_model.rs"]
 mod data_model;
+#[path = "../fastpq_amx_formal.rs"]
+mod fastpq_amx_formal;
 #[path = "../find_roles_by_account_id.rs"]
 mod find_roles_by_account_id;
 #[path = "../id_json.rs"]
@@ -56,3 +58,5 @@ mod mintable_json;
 mod model_derive_repro;
 #[path = "../native_evidence_codec.rs"]
 mod native_evidence_codec;
+#[path = "../parliament_upgrade_formal.rs"]
+mod parliament_upgrade_formal;

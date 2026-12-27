@@ -209,7 +209,7 @@ fn det_l5_lost_vote_retransmitted() {
     qc_msg(&mut h, pqc.clone());
     let voter = h.others(1, &[])[0];
     let vote = h.vote(VoteKind::Prepare, voter, 0, &b);
-    let out = h.deliver(voter, WireMessage::Vote(vote));
+    let out = h.deliver(voter, WireMessage::Vote(vote.clone()));
     let answers = sent(&out)
         .into_iter()
         .filter(|(to, m)| {
@@ -278,6 +278,31 @@ fn det_l7_demotion_golden() {
             !h.round(0).in_set_a(silent),
             "demoted members never in set A"
         );
+        h.commit_heights(1);
+    }
+}
+
+#[test]
+fn det_l7b_idle_views_are_not_evidence() {
+    // n = 4 (f = 1): views 0 and 1 end in TCs, the block commits at view 2. Its header names
+    // two skipped leaders, more than f, so it is no evidence and nobody is demoted; the
+    // rotation stays the undemoted one.
+    let mut h = H::new(4, pick::set_b(0));
+    let first = (h.leader(0), h.leader(1));
+    h.enter_view(1);
+    h.enter_view(2);
+    let block = h.commit_with(2, b"B2");
+    assert_eq!(
+        block.header().skipped_leaders,
+        vec![h.key_at(first.0), h.key_at(first.1)]
+    );
+    h.commit_heights(1);
+    let perm = h.core.topo.permutation().to_vec();
+    let n = perm.len();
+    for _ in 0..(2 * n) {
+        let height = h.height();
+        assert!(h.core.topo.demoted().is_empty(), "height {height}");
+        assert_eq!(h.leader(0), perm[usize::try_from(height).unwrap() % n]);
         h.commit_heights(1);
     }
 }
@@ -1120,8 +1145,10 @@ fn det_l26_raise_only_on_slow_commit_or_exec() {
 
     // (h) A slow execution raises even when the committing view is fast (the slow block's
     // view failed; view 1's block is executed at once and commits at once): the height's
-    // longest execution counts, not its last (ML28).
-    let mut h = H::new(4, pick::set_a(0));
+    // longest execution counts, not its last (ML28). The proxy tail of view 0 leads neither
+    // view 0 nor view 1, so both proposals are signed by their leaders, not with this node's
+    // key (an own signature it never made would halt it, SR46).
+    let mut h = H::new(4, pick::proxy_tail(0));
     let a = h.block(0, b"A");
     prop(&mut h, 0, &a, None);
     h.now += half + 1;
@@ -1150,8 +1177,10 @@ fn det_l27_pending_execution_counts() {
     let half = LocalParams::default().t_base / 2; // T(0)/2
     let start = |h: &H| h.core.status().start_level;
 
-    // (a) Views 0 and 1 time out executing; view 2 commits EMPTY.
-    let mut h = H::new(4, pick::set_a(0));
+    // (a) Views 0 and 1 time out executing; view 2 commits EMPTY. The set-B member of view 0
+    // (which executes too, §5.1) leads none of views 0-2, so every proposal is signed by its
+    // leader, not with this node's key (an own signature it never made would halt it, SR46).
+    let mut h = H::new(4, pick::set_b(0));
     let a = h.block(0, b"A");
     prop(&mut h, 0, &a, None);
     assert_eq!(h.pending_exec.len(), 1, "Execute{{A}}");

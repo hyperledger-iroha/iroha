@@ -155,7 +155,7 @@ frame identity independently of its Rust module path.
 | `GET` | `/v1/sorafs/por/export` | Return a bounded Norito `PorStatusExportPageV1`; its opaque cursor binds the optional epoch range, coordinator generation, and last consumed index candidate. |
 | `GET` | `/v1/sorafs/por/report/{iso_week}` | Return a deterministic Norito `PorWeeklyReportV1`; when the cycle is currently prepared for governance publication, return those exact retained bytes. |
 | `GET` | `/v1/sorafs/por/ingestion/{manifest_digest_hex}?limit=N` | Return `limit`-bounded provider backlog and last verdict timestamps from `sorafs_node`, with total provider counts retained. |
-| `POST` | `/v1/sorafs/capacity/por-proof` | Record a provider `PorProofV1`; requires a fresh operator request signature whose Ed25519 key matches both the proof signer and the provider's current admitted advert key. |
+| `POST` | `/v1/sorafs/capacity/por-proof` | Submit [signed sample commitments and byte-bearing CAR witnesses](sorafs_por_plan.md#norito-payloads) against an approved finalized pin. The fresh operator request signature must match the proof signer and current admitted advert key. |
 | `POST` | `/v1/sorafs/capacity/por-verdict` | Record an auditor `AuditVerdictV1`; every unique signature must belong to the configured operator trust set, the authenticated request signer must be one of them, and `sorafs.por.auditor_signature_threshold` must be met. |
 
 A node with no installed authoritative projection, because PoR is disabled or a

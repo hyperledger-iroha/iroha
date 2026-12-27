@@ -179,7 +179,11 @@ pub fn validate_provider_ingest_https_evidence_v1(
         },
         grant,
     )?;
-    let admission = evidence.admission.entry(&source).ok_or(rejected)?;
+    let admission = evidence
+        .admission
+        .entry(&source)
+        .map_err(|_| ProviderIngestSourceFetchErrorV1::Unavailable)?
+        .ok_or(rejected)?;
     let cached = evidence
         .adverts
         .record_by_provider(&source)

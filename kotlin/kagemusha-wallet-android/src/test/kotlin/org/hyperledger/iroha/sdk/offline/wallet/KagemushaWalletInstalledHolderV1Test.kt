@@ -14,10 +14,12 @@ class KagemushaWalletInstalledHolderV1Test {
     @Test fun `runtime and enrollment bytes survive source and accessor mutation`() {
         val bytes = ByteArray(2) { 7 }
         val r = runtime(List(6) { bytes })
-        val e = KagemushaWalletOpenOriginalsV1(bytes, bytes, bytes, bytes)
-        bytes[0] = 0; r.frames()[0][1] = 0; e.frames()[0][1] = 0
+        val key = ByteArray(32) { 7 }
+        val e = KagemushaWalletOpenOriginalsV1(bytes, bytes, bytes, key, bytes)
+        bytes[0] = 0; key[0] = 0; r.frames()[0][1] = 0; e.frames()[0][1] = 0; e.frames()[3][1] = 0
         r.frames().take(6).forEach { assertContentEquals(byteArrayOf(7, 7), it) }
-        e.frames().forEach { assertContentEquals(byteArrayOf(7, 7), it) }
+        e.frames().filterIndexed { index, _ -> index != 3 }.forEach { assertContentEquals(byteArrayOf(7, 7), it) }
+        assertContentEquals(ByteArray(32) { 7 }, e.frames()[3])
         assertTrue(r.toString().contains("[REDACTED]"))
     }
     @Test fun `signed base without financial originals remains available for native authentication`() {
@@ -48,7 +50,10 @@ class KagemushaWalletInstalledHolderV1Test {
         val caps = intArrayOf(1024, 10_034, 4096, 1024)
         for (i in caps.indices) for (bad in listOf(byteArrayOf(), ByteArray(caps[i] + 1))) {
             val inputs = MutableList(4) { byteArrayOf(7) }; inputs[i] = bad
-            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(inputs[0], inputs[1], inputs[2], inputs[3]) }
+            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(inputs[0], inputs[1], inputs[2], ByteArray(32), inputs[3]) }
+        }
+        for (size in listOf(0, 31, 33)) assertFailsWith<IllegalArgumentException> {
+            KagemushaWalletOpenOriginalsV1(byteArrayOf(7), byteArrayOf(7), byteArrayOf(7), ByteArray(size), byteArrayOf(7))
         }
     }
 }

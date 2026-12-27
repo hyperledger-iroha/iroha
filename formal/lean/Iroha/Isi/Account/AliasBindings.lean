@@ -23,9 +23,7 @@ def Resolved.target (a : Resolved) : Target :=
 structure History where
   label : Label
   active : AccountId
-  signatory : Option Nat
   previous : List AccountId
-  keys : List Nat
   /-- True for a controller rekey, false for alias reassignment. -/
   provenance : List Bool
   deriving DecidableEq
@@ -113,15 +111,13 @@ def bindLabel (l : Ledger) (s : Bindings) (k : Label) (a : AccountId) : Bindings
   return refresh s a (l.account a)
 
 def reassigned (s : Bindings) (k : Label) (a : AccountId) : Check History := do
-  let some h := s.history k | return ⟨k, a, s.accountKey a, [], [], []⟩
+  let some h := s.history k | return ⟨k, a, [], []⟩
   check (h.label == k)
   check (h.provenance.length == h.previous.length)
   if h.active == a then return h
   return { h with
     active := a
-    signatory := s.accountKey a
     previous := h.previous ++ [h.active]
-    keys := h.keys ++ h.signatory.toList
     provenance := h.provenance ++ [false] }
 
 def replaceHistory (s : Bindings) (h : History) : Bindings :=

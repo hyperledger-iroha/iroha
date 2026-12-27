@@ -137,7 +137,7 @@ fn link_local_frame_is_smaller_than_the_relayable_admission_charge() {
         "admission charges the relayable frame exactly"
     );
     assert!(
-        link_len + RELAY_ORIGIN_SIGNATURE_BYTES <= charged,
+        link_len + origin_key.algorithm().signature_payload_len() <= charged,
         "a link-local frame omits the origin signature but stays within its charge"
     );
 }
@@ -349,6 +349,38 @@ fn best_effort_post_to_its_own_target_stays_link_local() {
 }
 
 #[test]
+fn low_post_and_broadcast_transfer_the_original_payload_to_a_recipient() {
+    let_test_network!(network, Vec<u8>);
+    let peer = test_peer(socket_addr!(127.0.0.1:47_015));
+    let mut direct = connect_link_test_peer(&mut network, &peer, 47_015, RelayRole::Disabled);
+    let data = vec![7_u8; 4096];
+    let original = data.as_ptr();
+    network.post_low(Post {
+        data,
+        peer_id: peer.id().clone(),
+        priority: Priority::Low,
+    });
+    let frame = direct.try_recv_any().expect("direct post");
+    assert_eq!(frame.payload.as_ptr(), original);
+    assert!(!frame.is_relay_signed());
+
+    let hub = test_peer(socket_addr!(127.0.0.1:47_016));
+    let mut relay = connect_link_test_peer(&mut network, &hub, 47_016, RelayRole::Hub);
+    let data = vec![9_u8; 4096];
+    let original = data.as_ptr();
+    network.broadcast_low(Broadcast {
+        data,
+        priority: Priority::Low,
+    });
+    let first = direct.try_recv_any().expect("direct broadcast");
+    let second = relay.try_recv_any().expect("hub broadcast");
+    assert!(first.payload.as_ptr() == original || second.payload.as_ptr() == original);
+    assert_eq!(first.payload, second.payload);
+    assert_eq!(first.origin_signature, second.origin_signature);
+    second.verify_origin_signature().unwrap();
+}
+
+#[test]
 fn broadcast_signs_once_only_when_a_relay_hub_receives_it() {
     for with_hub in [false, true] {
         let_test_network!(network, DummyMsg);
@@ -399,8 +431,8 @@ fn broadcast_signs_once_only_when_a_relay_hub_receives_it() {
     }
 }
 
-#[test]
-fn hub_routed_best_effort_post_is_signed_at_the_hub_hand_off() {
+#[tokio::test(start_paused = true)]
+async fn hub_routed_best_effort_post_is_signed_at_the_hub_hand_off() {
     let_test_network!(network, DummyMsg);
     network.relay_mode = iroha_config::parameters::actual::RelayMode::Spoke;
     let hub = random_peer_id();
@@ -432,6 +464,42 @@ fn hub_routed_best_effort_post_is_signed_at_the_hub_hand_off() {
     frame
         .verify_origin_signature()
         .expect("the hub relays the frame, so its hand-off signs it");
+
+    network.post_low(Post {
+        data: DummyMsg,
+        peer_id: target.clone(),
+        priority: Priority::Low,
+    });
+    let frame = hub_receivers.try_recv_any().expect("low post through hub");
+    assert!(matches!(&frame.target, RelayTarget::Direct(peer) if peer == &target));
+    frame.verify_origin_signature().unwrap();
+
+    // An assist peer may try a connected target first. Exhaust its bucket
+    // and verify the fallback is charged to the hub and signed for relay.
+    network.relay_mode = iroha_config::parameters::actual::RelayMode::Assist;
+    let (handle, mut direct) = test_wire_peer_handle::<DummyMsg>(4);
+    insert_dummy_ref_peer(
+        &mut network,
+        target.clone(),
+        socket_addr!(127.0.0.1:47_017),
+        47_017,
+        handle,
+    );
+    network.low_rate_per_sec = Some(1.0);
+    network.low_burst = Some(1.0);
+    assert!(network.low_allow(&target));
+    network.post_low(Post {
+        data: DummyMsg,
+        peer_id: target.clone(),
+        priority: Priority::Low,
+    });
+    assert!(direct.try_recv_any().is_err());
+    let fallback = hub_receivers
+        .try_recv_any()
+        .expect("throttled direct fallback");
+    assert!(matches!(&fallback.target, RelayTarget::Direct(peer) if peer == &target));
+    fallback.verify_origin_signature().unwrap();
+    assert!(!network.low_allow(&hub));
 }
 
 #[test]

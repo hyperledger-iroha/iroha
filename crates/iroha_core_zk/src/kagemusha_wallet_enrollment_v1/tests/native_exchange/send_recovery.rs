@@ -265,8 +265,12 @@ fn restore_recorded(root: &Path, f: &Fixture) -> (HostDevice, [Vec<u8>; 4]) {
         .expect("existing signed E6 original");
     let mut owner = HostEnrollment::new(provider, f.config.clone())
         .unwrap_or_else(|(_, error)| panic!("{error}"));
-    let dispatch =
-        PreKeyDispatchV1::decode(&owner.begin(&[11; 32], &frames[2], &frames[3]).unwrap()).unwrap();
+    let dispatch = PreKeyDispatchV1::decode(
+        &owner
+            .begin(&[11; 32], &frames[2], &f.account_public_key(), &frames[3])
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(dispatch.purpose, KagemushaEnrollmentPermitPurposeV1::Resume);
     assert!(dispatch.previous_permit.is_some());
     let retained = owner

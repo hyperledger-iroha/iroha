@@ -13,7 +13,10 @@ use super::{ArchiveDirectory, ArchiveFile, RecordName, open_named_record, verify
 use crate::query::native_context_archive::NativeContextArchiveError;
 use iroha_allocation::ChargedBuffer;
 use iroha_crypto::Hash;
-use std::io::{self, Read, Seek, Write};
+use std::{
+    cell::OnceCell,
+    io::{self, Read, Seek, Write},
+};
 
 /// Leading bytes of a packed record; canonical Norito records start with `NRT0` instead.
 pub(super) const MAGIC: [u8; 4] = *b"NCP1";
@@ -207,20 +210,31 @@ pub(super) fn shared_pieces(canonical: &[u8], layout: Layout) -> impl Iterator<I
         .map(|piece| &canonical[piece.start..piece.end])
 }
 
-/// Content-addressed name of a shared piece.
-pub(super) fn piece_name(bytes: &[u8], staged: bool) -> RecordName {
-    RecordName::shared(&Hash::new(bytes).into(), staged)
+/// Derive the published and staged names from one digest of the original piece.
+pub(super) fn piece_names(bytes: &[u8]) -> (RecordName, RecordName) {
+    let hash = Hash::new(bytes);
+    (
+        RecordName::shared(hash.as_ref(), false),
+        RecordName::shared(hash.as_ref(), true),
+    )
 }
 
 /// Stored bytes of one packed record, written and compared without assembling a copy.
 pub(super) struct Stored<'a> {
     canonical: &'a [u8],
     layout: Layout,
+    // The writer and readback compare against the same immutable original.
+    // Keep its digest local to this borrow and skip hashing for length-only measurements.
+    canonical_hash: OnceCell<Hash>,
 }
 
 impl<'a> Stored<'a> {
     pub(super) const fn new(canonical: &'a [u8], layout: Layout) -> Self {
-        Self { canonical, layout }
+        Self {
+            canonical,
+            layout,
+            canonical_hash: OnceCell::new(),
+        }
     }
 
     /// Length of the stored record, excluding its shared pieces.
@@ -244,7 +258,10 @@ impl<'a> Stored<'a> {
         let mut header = [0; HEADER_LEN];
         header[..4].copy_from_slice(&MAGIC);
         header[4..12].copy_from_slice(&(self.canonical.len() as u64).to_le_bytes());
-        header[12..44].copy_from_slice(Hash::new(self.canonical).as_ref());
+        let hash = self
+            .canonical_hash
+            .get_or_init(|| Hash::new(self.canonical));
+        header[12..44].copy_from_slice(hash.as_ref());
         header[44..].copy_from_slice(
             &u32::try_from(pieces)
                 .map_err(io::Error::other)?

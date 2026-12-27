@@ -90,12 +90,13 @@ def control (c : Char) : Bool := c.toNat < 32 || (127 ≤ c.toNat && c.toNat ≤
 def trim (x : String) : String :=
   String.ofList (((x.toList.dropWhile white).reverse.dropWhile white).reverse)
 
+/-- The native registration handler wraps field validation diagnostics in InvariantViolation. -/
 def human (i : Input) : Guards :=
-  [(!(trim i.name).isEmpty, .malformed), ((trim i.name).utf8ByteSize ≤ 128, .malformed),
-   (!(i.name.contains '#' || i.name.contains '@'), .malformed), (!i.name.toList.any control, .malformed)] ++
-  (i.description.elim [] fun x => [(!(trim x).isEmpty, .malformed), (x.utf8ByteSize ≤ 2048, .malformed),
-    (!x.toList.any control, .malformed)]) ++
-  [(i.alias.all (fun x => x.name.toLower == i.name.toLower), .malformed)]
+  [(!(trim i.name).isEmpty, .policy), ((trim i.name).utf8ByteSize ≤ 128, .policy),
+   (!(i.name.contains '#' || i.name.contains '@'), .policy), (!i.name.toList.any control, .policy)] ++
+  (i.description.elim [] fun x => [(!(trim x).isEmpty, .policy), (x.utf8ByteSize ≤ 2048, .policy),
+    (!x.toList.any control, .policy)]) ++
+  [(i.alias.all (fun x => x.name.toLower == i.name.toLower), .policy)]
 
 def checked (x : Except Err α) : Guards :=
   match x with | .error e => [(false, e)] | .ok _ => []
@@ -142,7 +143,7 @@ def aliasGuards (w : World State) (a : AccountId) (i : Input) (h : Option Nat) :
     (if w.fam.geometry.context.height == 1 then [] else
       checked route ++ [((value route none).isSome, .notFound),
        (alias.domain.isNone || domain.isSome, .malformed),
-       (hasAliasPermission w a exactScope || hasAliasPermission w a scopeArgs, .unauthorized)])
+       (hasAliasPermission w a exactScope || hasAliasPermission w a scopeArgs, .policy)])
 
 def directAuthority (w : World State) (a : AccountId) (i : Input) (id : Nat) : Guards :=
   let who := owner w.fam.dir id

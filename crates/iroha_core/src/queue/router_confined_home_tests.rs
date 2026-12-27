@@ -3,11 +3,11 @@
 #[test]
 fn direct_homed_kina_mint_with_explicit_universal_scope_is_refused() {
     let (alice_id, alice_keypair) = gen_account_in("wonderland");
-    let bpng = DataSpaceId::new(5);
-    let dataspace_catalog = dataspace_catalog(&[(bpng, "bpng")]);
+    let bank = DataSpaceId::new(5);
+    let dataspace_catalog = dataspace_catalog(&[(bank, "bank")]);
     let lane_catalog = catalog_with_lane_dataspaces(&[
         (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
-        (LaneId::new(5), bpng),
+        (LaneId::new(5), bank),
     ]);
     let router = default_router(dataspace_catalog.clone(), lane_catalog.clone());
     let kina = AssetDefinitionId::derive_from_components(
@@ -24,7 +24,7 @@ fn direct_homed_kina_mint_with_explicit_universal_scope_is_refused() {
                 None,
             )
             .build(&alice_id),
-            bpng,
+            bank,
             [],
         )
         .expect("direct-home fixture");
@@ -60,12 +60,15 @@ fn direct_homed_kina_mint_with_explicit_universal_scope_is_refused() {
             "{scope:?}"
         );
     }
-    for scope in [AssetBalanceScope::Dataspace(bpng), AssetBalanceScope::Global] {
+    for scope in [
+        AssetBalanceScope::Dataspace(bank),
+        AssetBalanceScope::Global,
+    ] {
         assert_eq!(
             router
                 .try_route_plan_with_view(&mint(scope), &view)
                 .expect("home bucket routes to the home lane"),
-            RoutingPlan::single(RoutingDecision::new(LaneId::new(5), bpng)),
+            RoutingPlan::single(RoutingDecision::new(LaneId::new(5), bank)),
             "{scope:?}"
         );
     }

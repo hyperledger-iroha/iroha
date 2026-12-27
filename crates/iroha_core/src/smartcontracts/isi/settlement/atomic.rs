@@ -8,6 +8,8 @@
 //! TODO: Complete composed native tests and network qualification before claiming
 //! matched-control execution results.
 
+mod returns;
+
 use super::*;
 use crate::smartcontracts::isi::escrow::{
     ConditionalEscrowOpening, ConditionalEscrowTerms, prepare_conditional_escrow_opening,
@@ -38,6 +40,7 @@ struct VerifiedAtomicIntent {
     batch: VerifiedSettlementNumericBatch,
     intent_hash: Hash,
     openings: Vec<ConditionalEscrowOpening>,
+    allowance: Option<returns::AllowanceWrite>,
 }
 
 fn validate_atomic_intent(
@@ -65,6 +68,7 @@ fn validate_atomic_intent(
             format!("atomic settlement canonical intent cannot be encoded: {error}").into(),
         )
     })?;
+    let allowance = returns::prepare(stx, authority, instruction, intent_hash)?;
     let consents =
         settlement_consent_sources(stx, authority, instruction.settlement_id(), intent_hash);
     // The caller's exact signed instruction authorizes its own balances. Every
@@ -140,6 +144,7 @@ fn validate_atomic_intent(
             escrow_fundings,
         },
         intent_hash,
+        allowance,
         openings,
     })
 }
@@ -198,6 +203,7 @@ impl Execute for SettleAtomic {
         let VerifiedAtomicIntent {
             batch,
             intent_hash,
+            allowance,
             openings,
         } = validate_atomic_intent(authority, stx, &self)?;
         // Construct all receipt material before the first balance mutation. The
@@ -231,6 +237,11 @@ impl Execute for SettleAtomic {
         // each escrow; any refusal discards this whole StateTransaction.
         for opening in openings {
             opening.record_funded(stx)?;
+        }
+        if let Some(write) = allowance {
+            stx.world
+                .smart_contract_state
+                .insert(write.key, write.value);
         }
         stx.world
             .settlement_receipts

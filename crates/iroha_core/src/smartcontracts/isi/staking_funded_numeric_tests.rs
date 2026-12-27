@@ -22,6 +22,7 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, Quantity::from(10_u64))].into(),
                     amount: Quantity::from(10_u64),
                     release_at_ms: 0,
                     slashable_through_height: if index == 1 { 1 } else { 2 },
@@ -36,14 +37,15 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: Default::default(),
             bonded: Quantity::zero(),
             pending_unbonds,
             metadata: Metadata::default(),
         },
     )];
-    let amount = Quantity::from(15_u64);
-    slash_pending_unbond_group(&mut shares, &validator, &validator, true, &amount, Some(2))
-        .unwrap();
+    let amount = QuantityAccumulator::from_quantity(&Quantity::from(15_u64));
+    let budget = AllocationBudget::new(1024);
+    slash_pending_unbonds(&mut shares[0].1, amount, Some(2), &budget).unwrap();
     let pending = &shares[0].1.pending_unbonds;
     assert!(!pending.contains_key(&requests[0]));
     assert_eq!(pending[&requests[1]].amount, Quantity::from(10_u64));
@@ -55,6 +57,7 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
     let [first, later] = ordered;
     let unbonding = |request_id| PublicLaneUnbonding {
         request_id,
+        lots: [(1, Quantity::from(10_u64))].into(),
         amount: Quantity::from(10_u64),
         release_at_ms: 0,
         slashable_through_height: 2,
@@ -66,6 +69,7 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: Default::default(),
             bonded: Quantity::zero(),
             pending_unbonds: [
                 (first, unbonding(first)),
@@ -77,13 +81,11 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
         },
     )];
     let later_before = satisfied[0].1.pending_unbonds[&later].clone();
-    slash_pending_unbond_group(
-        &mut satisfied,
-        &validator,
-        &validator,
-        true,
-        &Quantity::from(10_u64),
+    slash_pending_unbonds(
+        &mut satisfied[0].1,
+        QuantityAccumulator::from_quantity(&Quantity::from(10_u64)),
         Some(2),
+        &budget,
     )
     .unwrap();
     assert!(!satisfied[0].1.pending_unbonds.contains_key(&first));
@@ -96,11 +98,65 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
         .unwrap()
         .request_id = Hash::new(b"malformed");
     let before = shares.clone();
-    assert!(
-        slash_pending_unbond_group(&mut shares, &validator, &validator, true, &amount, Some(2))
-            .is_err()
-    );
+    assert!(slash_pending_unbonds(&mut shares[0].1, amount, Some(2), &budget).is_err());
     assert_eq!(shares, before);
+}
+
+#[test]
+fn slash_lots_spends_whole_lots_inline_and_defers_a_split_on_the_original_pool() {
+    let debit: Quantity = "18446744073709551616.25".parse().unwrap();
+    let split = QuantityAccumulator::from_quantity(&debit);
+    let layout = split.admission_layout().unwrap();
+    let pool = AllocationBudget::new(layout.size());
+    let occupied = pool.try_reserve_bytes(1).unwrap();
+    let retained = debit.checked_add(&Quantity::one()).unwrap();
+    let mut lots = [
+        (1, Quantity::from(2_u64)),
+        (2, Quantity::from(3_u64)),
+        (3, retained.clone()),
+    ]
+    .into();
+    let mut debt = split;
+    debt.try_add(&Quantity::from(5_u64)).unwrap();
+    assert_eq!(
+        allocations_during(|| {
+            slash_lots(&mut lots, &mut debt, Some(2), &pool).unwrap();
+        }),
+        0
+    );
+    assert_eq!(debt, split);
+    assert_eq!(lots.len(), 1);
+    assert_eq!(lots[&3], retained);
+
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(
+        matches!(slash_lots(&mut lots, &mut debt, Some(3), &pool),
+            Err(Attempt::Deferred(original)) if original.allocation_refusal() == Some(&expected)),
+        "HC909 split debit must defer on the original execution pool"
+    );
+    assert_eq!(lots[&3], retained);
+    assert_eq!(debt, split);
+    assert_eq!(pool.reserved_bytes(), 1);
+    drop(occupied);
+    let (result, refused) =
+        refuse_one_layout_during(layout, || slash_lots(&mut lots, &mut debt, Some(3), &pool));
+    assert!(refused);
+    let Err(Attempt::Deferred(original)) = result else {
+        panic!("physical refusal must defer the split before editing the lot");
+    };
+    assert!(original.allocation_refusal().is_none());
+    assert!(matches!(
+        original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+        Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+            if *requested_bytes == layout.size()
+    ));
+    assert_eq!(lots[&3], retained);
+    assert_eq!(debt, split);
+    assert_eq!(pool.reserved_bytes(), 0);
+    slash_lots(&mut lots, &mut debt, Some(3), &pool).unwrap();
+    assert!(debt.is_zero());
+    assert_eq!(lots[&3], Quantity::one());
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]
@@ -207,4 +263,55 @@ fn numeric_comparison_and_difference_need_no_allocator_scratch() {
         }),
         0
     );
+}
+
+#[test]
+fn slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit() {
+    let value: Quantity = "18446744073709551616.25".parse().unwrap();
+    let exposure = QuantityAccumulator::from_quantity(&value);
+    let layout = exposure.admission_layout().unwrap();
+    let pool = AllocationBudget::new(layout.size());
+    let occupied = pool.try_reserve_bytes(1).unwrap();
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(
+        matches!(funded_slash_exposure(exposure, &pool),
+            Err(Attempt::Deferred(original)) if original.allocation_refusal() == Some(&expected)),
+        "HC908 slash exposure must defer on the original execution pool"
+    );
+    drop(occupied);
+    let (result, refused) =
+        refuse_one_layout_during(layout, || funded_slash_exposure(exposure, &pool));
+    assert!(refused);
+    let Err(Attempt::Deferred(original)) = result else {
+        panic!("physical refusal must defer the exact slash");
+    };
+    assert!(original.allocation_refusal().is_none());
+    assert!(matches!(
+        original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+        Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+            if *requested_bytes == layout.size()
+    ));
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let funded = funded_slash_exposure(exposure, &pool).unwrap();
+    let validator = iroha_test_samples::ALICE_ID.clone();
+    let asset = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("stake", "universal").unwrap(),
+        "bond".parse().unwrap(),
+    );
+    let debit = VerifiedStakingSlashDebit::new(
+        LaneId::SINGLE,
+        validator.clone(),
+        Hash::new(b"exact slash exposure"),
+        AssetId::new(asset.clone(), validator),
+        AssetId::new(asset, iroha_test_samples::BOB_ID.clone()),
+        Quantity::one(),
+        funded,
+    );
+    assert_eq!(pool.reserved_bytes(), layout.size());
+    let (_, _, _, _, _, _, retained) = debit.into_parts();
+    assert!(retained.belongs_to(&pool));
+    assert_eq!(retained.get(), &value);
+    drop(retained);
+    assert_eq!(pool.reserved_bytes(), 0);
 }

@@ -1,0 +1,201 @@
+{
+  "schema": "iroha.citizen_and_court_instructions.v1",
+  "cases": [
+    {
+      "builder": "buildRegisterCitizenInstruction",
+      "options": {
+        "owner": "testQｹﾁiヱJ4Mjﾘbﾔｷbvﾜ7ｴtｷﾖ8ｾKｾﾇFpｶFﾁwFDﾜeｿｷﾍDｺXﾚpﾑXﾄGﾅNｴyXｦtｦﾋﾓﾚ5336S9",
+        "amount": "1000000"
+      },
+      "instruction": {
+        "RegisterCitizen": {
+          "owner": "testQｹﾁiヱJ4Mjﾘbﾔｷbvﾜ7ｴtｷﾖ8ｾKｾﾇFpｶFﾁwFDﾜeｿｷﾍDｺXﾚpﾑXﾄGﾅNｴyXｦtｦﾋﾓﾚ5336S9",
+          "amount": "1000000"
+        }
+      }
+    },
+    {
+      "builder": "buildUnregisterCitizenInstruction",
+      "options": {
+        "owner": "testQｹﾁiヱJ4Mjﾘbﾔｷbvﾜ7ｴtｷﾖ8ｾKｾﾇFpｶFﾁwFDﾜeｿｷﾍDｺXﾚpﾑXﾄGﾅNｴyXｦtｦﾋﾓﾚ5336S9"
+      },
+      "instruction": {
+        "UnregisterCitizen": {
+          "owner": "testQｹﾁiヱJ4Mjﾘbﾔｷbvﾜ7ｴtｷﾖ8ｾKｾﾇFpｶFﾁwFDﾜeｿｷﾍDｺXﾚpﾑXﾄGﾅNｴyXｦtｦﾋﾓﾚ5336S9"
+        }
+      }
+    },
+    {
+      "builder": "buildCreateCitizenReferendumInstruction",
+      "options": {
+        "referendumId": "park-lights-2026",
+        "title": "公園の灯り",
+        "question": "Keep them on?\nUntil midnight?",
+        "startHeight": 22650,
+        "endHeight": 26249
+      },
+      "instruction": {
+        "CreateCitizenReferendumV1": {
+          "referendum_id": "park-lights-2026",
+          "title": "公園の灯り",
+          "question": "Keep them on?\nUntil midnight?",
+          "details_digest": null,
+          "start_height": 22650,
+          "end_height": 26249
+        }
+      }
+    },
+    {
+      "builder": "buildCreateCitizenReferendumInstruction",
+      "options": {
+        "referendumId": "with-details",
+        "title": "Park hours",
+        "question": "Open the park at six?",
+        "detailsDigest": "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38",
+        "startHeight": 1,
+        "endHeight": 1
+      },
+      "instruction": {
+        "CreateCitizenReferendumV1": {
+          "referendum_id": "with-details",
+          "title": "Park hours",
+          "question": "Open the park at six?",
+          "details_digest": "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38",
+          "start_height": 1,
+          "end_height": 1
+        }
+      }
+    },
+    {
+      "builder": "buildOpenAssetEscrowInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+        "assetDefinitionId": "5kMMaGzKsKjCLtKhX8FDCL64TqFb",
+        "amount": "100.5",
+        "evidenceHashes": [
+          "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38"
+        ]
+      },
+      "instruction": {
+        "OpenAssetEscrow": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+          "asset_definition": "5kMMaGzKsKjCLtKhX8FDCL64TqFb",
+          "amount": "100.5",
+          "evidence_hashes": [
+            "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38"
+          ]
+        }
+      }
+    },
+    {
+      "builder": "buildAcceptAssetEscrowInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+      },
+      "instruction": {
+        "AcceptAssetEscrow": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+        }
+      }
+    },
+    {
+      "builder": "buildMarkEscrowPaymentSentInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+      },
+      "instruction": {
+        "MarkEscrowPaymentSent": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+        }
+      }
+    },
+    {
+      "builder": "buildReleaseAssetEscrowInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+      },
+      "instruction": {
+        "ReleaseAssetEscrow": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+        }
+      }
+    },
+    {
+      "builder": "buildCancelAssetEscrowInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+      },
+      "instruction": {
+        "CancelAssetEscrow": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+        }
+      }
+    },
+    {
+      "builder": "buildOpenEscrowDisputeInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C"
+      },
+      "instruction": {
+        "OpenEscrowDispute": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+          "evidence_hashes": []
+        }
+      }
+    },
+    {
+      "builder": "buildOpenEscrowDisputeInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+        "evidenceHashes": [
+          "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38"
+        ]
+      },
+      "instruction": {
+        "OpenEscrowDispute": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+          "evidence_hashes": [
+            "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38"
+          ]
+        }
+      }
+    },
+    {
+      "builder": "buildResolveEscrowDisputeInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+        "buyerAmount": "60",
+        "sellerAmount": "40.5",
+        "evidenceHashes": [
+          "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38"
+        ]
+      },
+      "instruction": {
+        "ResolveEscrowDispute": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+          "buyer_amount": "60",
+          "seller_amount": "40.5",
+          "evidence_hashes": [
+            "hash:3E2C08CE3771E0227F78B279DE6D510E5F338704F93AC5C50C4127ACFDD25619#6F38"
+          ]
+        }
+      }
+    },
+    {
+      "builder": "buildResolveEscrowDisputeInstruction",
+      "options": {
+        "escrowId": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+        "buyerAmount": "100.5",
+        "sellerAmount": "0"
+      },
+      "instruction": {
+        "ResolveEscrowDispute": {
+          "escrow_id": "hash:BA297C2C72D368DB3AAAF2E0EEE37854BC5612572DBE97E574309A7A34718611#0F9C",
+          "buyer_amount": "100.5",
+          "seller_amount": "0",
+          "evidence_hashes": []
+        }
+      }
+    }
+  ]
+}

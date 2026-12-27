@@ -54,6 +54,7 @@ export {
   BrowserTransactionCodecError,
   browserSignedTransactionHashHex,
   browserTransactionCodec,
+  browserTransactionIntentHashHex,
   browserTransactionPayloadHashHex,
   buildBrowserExecutableBatchPayload,
   buildBrowserInstructionTransactionPayload,

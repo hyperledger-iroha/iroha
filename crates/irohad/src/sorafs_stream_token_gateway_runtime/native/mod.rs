@@ -17,6 +17,7 @@ use iroha_core::{
         StreamTokenGatewayEligibilityTimeV1 as EligibilityTime,
         StreamTokenGatewayObservationErrorV1 as ObservationError,
         VerifiedStreamTokenGatewayCheckV1 as Verified, begin_stream_token_gateway_check_v1,
+        stream_token_gateway_expiry_due_v1,
     },
     queue::Queue,
     state::State,
@@ -154,20 +155,19 @@ impl NativeGateway {
     fn time(&self) -> Result<EligibilityTime, ObservationError> {
         eligibility_time(SystemTime::now(), self.uncertainty_ms)
     }
+    fn expected(&self, selector: Selector) -> Expected {
+        Expected {
+            network_id: *self.state.network_id_ref(),
+            qualification: self.qualification,
+            operator: self.transactions.operator().clone(),
+            observer: self.transactions.observer().clone(),
+            selector,
+        }
+    }
     fn prepare_check(&self, selector: Selector, deadline: Instant) -> Result<Prepared, Error> {
         self.check_deadline(deadline)?;
-        begin_stream_token_gateway_check_v1(
-            self.state.clone(),
-            Expected {
-                network_id: *self.state.network_id_ref(),
-                qualification: self.qualification,
-                operator: self.transactions.operator().clone(),
-                observer: self.transactions.observer().clone(),
-                selector,
-            },
-            deadline,
-        )
-        .map_err(observation_error)
+        begin_stream_token_gateway_check_v1(self.state.clone(), self.expected(selector), deadline)
+            .map_err(observation_error)
     }
     fn checked(&self, selector: Selector, deadline: Instant) -> Result<Verified, Error> {
         self.complete_prepared_check(self.prepare_check(selector, deadline)?)
@@ -219,21 +219,47 @@ impl StreamTokenGatewayAdmissionProviderV1 for NativeGateway {
         }
     }
     fn admit(&self, request: &Request, deadline: Instant) -> Result<AdmissionResult, Error> {
+        self.admit_for_delivery(request, deadline)
+            .map(|(admission, _)| admission)
+    }
+    fn admit_for_delivery(
+        &self,
+        request: &Request,
+        deadline: Instant,
+    ) -> Result<(AdmissionResult, Option<Box<Verified>>), Error> {
         request.validate()?;
-        // One bounded maintenance instruction makes progress through abandoned leases. A backlog
-        // can require a later request; it never extends this request's deadline or creates a grant.
-        self.mutate(
-            Action::Expire {
-                max_items: STREAM_TOKEN_GATEWAY_MAX_EXPIRY_ITEMS_V1,
-            },
-            deadline,
-        )?;
+        // Avoid a no-op consensus round when the expiry index is empty through the
+        // original operation deadline. A racing marker is still checked by native Admit.
+        self.check_deadline(deadline)?;
+        let horizon = self
+            .time()
+            .map_err(observation_error)?
+            .latest_unix_ms
+            .checked_add(
+                u64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .map_err(|_| Error::Unavailable)?,
+            )
+            .ok_or(Error::Unavailable)?;
+        if stream_token_gateway_expiry_due_v1(&self.state, self.qualification, horizon, deadline)
+            .map_err(observation_error)?
+        {
+            self.mutate(
+                Action::Expire {
+                    max_items: STREAM_TOKEN_GATEWAY_MAX_EXPIRY_ITEMS_V1,
+                },
+                deadline,
+            )?;
+        }
         self.mutate(Action::Admit(request.clone()), deadline)?;
         let proof = self.checked(Selector::Admission(request.clone()), deadline)?;
         match proof.readback() {
             VerifiedReadback::Admission(result) => {
                 result.validate_for_request(request, self.qualification)?;
-                Ok(*result)
+                Ok((*result, Some(Box::new(proof))))
             }
             _ => Err(Error::SubstitutedOutcome),
         }
@@ -245,7 +271,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for NativeGateway {
             _ => Err(Error::SubstitutedOutcome),
         }
     }
-    fn pending_for_background(
+    fn pending_for_reconciliation(
         &self,
         max_items: u32,
         deadline: Instant,
@@ -303,6 +329,23 @@ impl StreamTokenGatewayAdmissionProviderV1 for NativeGateway {
             original.transaction_hash,
             false,
         ))
+    }
+    fn acknowledge_for_serving(
+        &self,
+        request: &Request,
+        record: &Record,
+        deadline: Instant,
+    ) -> Result<Record, Error> {
+        use iroha_data_model::sorafs::reputation::StreamTokenValidationStatusV1;
+        record.validate_for_request(request, self.qualification)?;
+        if record.outcome.status != StreamTokenValidationStatusV1::Accepted {
+            return Err(Error::InvalidRequest);
+        }
+        self.mutate(Action::Acknowledge(*record), deadline)?;
+        // Core's Serving subject proves the exact original Acknowledge execution,
+        // Delivered disposition, live lease and current authority. Only standalone
+        // recovery/replay callers need Acknowledged's first-write classification.
+        self.confirm_serving(request, record, deadline)
     }
     fn release_lease(&self, record: &Record, deadline: Instant) -> Result<Ack, Error> {
         let submitted = self.mutate(Action::ReleaseLease(*record), deadline)?;

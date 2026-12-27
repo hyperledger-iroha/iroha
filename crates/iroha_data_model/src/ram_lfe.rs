@@ -9,33 +9,93 @@
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{NetworkId, account::AccountId, proof::ProofBox};
 use iroha_crypto::{
-    Algorithm, Hash, PolicyCommitment, PublicKey, RamLfeAssociatedDataHashV1, RamLfeBackend,
-    RamLfeError, RamLfeExecutionContextIdV1, RamLfeInitializedMemoryCommitmentV1,
-    RamLfeInputCiphertextCommitmentV1, RamLfeOpeningKeyCommitmentV1,
-    RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1, RamLfePolicyCommitmentV1,
-    RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeVerificationMode, Signature, SignatureOf,
+    Algorithm, BfvError, Hash, LocalCodecRefusal, PolicyCommitment, PrivateKey, PublicKey,
+    RAM_LFE_V1_MAX_OUTPUTS, RamLfeAssociatedDataHashV1, RamLfeBackend, RamLfeBgvAffineEvaluationV1,
+    RamLfeClassV1, RamLfeError, RamLfeExecutionContextIdV1, RamLfeInitializedMemoryCommitmentV1,
+    RamLfeInputCiphertextCommitmentV1, RamLfeOpeningKeyCommitmentV1, RamLfeOrderedOutputV1,
+    RamLfeOutputBlindingV1, RamLfeOutputCiphertextCommitmentV1, RamLfeOutputCommitmentV1,
+    RamLfePolicyCommitmentV1, RamLfePolicyV1, RamLfePrfKeyCommitmentV1, RamLfeVerificationMode,
+    Signature,
 };
 use iroha_model_base::name::Name;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use std::{fmt, str::FromStr, string::String, vec::Vec};
-pub(crate) fn signature_for_public_key_algorithm(
-    public_key: &PublicKey,
-    signature: &Signature,
-) -> Result<Signature, iroha_crypto::Error> {
-    let algorithm = public_key
-        .try_algorithm()
-        .map_err(|_| iroha_crypto::Error::BadSignature)?;
-    let signature = match algorithm {
-        Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(signature.payload())
-            .map_err(|_| iroha_crypto::Error::BadSignature)?,
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(signature.payload())
-            .map_err(|_| iroha_crypto::Error::BadSignature)?,
-        _ => Signature::try_from_bytes(signature.payload())
-            .map_err(|_| iroha_crypto::Error::BadSignature)?,
-    };
-    Ok(signature)
+
+mod attestation {
+    pub trait Sealed {}
+    impl Sealed for super::RamLfeExecutionReceiptPayload {}
+    impl Sealed for super::RamLfeOutputOpeningPayload {}
+    impl Sealed for crate::identifier::IdentifierResolutionReceiptPayload {}
+    impl Sealed for crate::identifier::PhoneRetailCanonicalityPayloadV1 {}
 }
+
+/// A signed RAM-LFE statement with a distinct application domain for each role.
+///
+/// Pure ML-DSA-87 signs the domain, a zero byte and the complete compact V1
+/// bare Norito payload. The FIPS 204 context is empty. Only the four protocol
+/// payloads can select an application domain.
+pub trait RamLfeAttestationPayload: attestation::Sealed + Encode {
+    /// Application domain for this role. Contains no zero bytes.
+    const ATTESTATION_CONTEXT: &'static [u8];
+
+    /// Return the entire message covered by the detached signature.
+    ///
+    /// # Errors
+    /// Returns an error if the statement cannot be encoded.
+    fn attestation_message(&self) -> Result<Vec<u8>, iroha_crypto::Error> {
+        let mut message = Self::ATTESTATION_CONTEXT.to_vec();
+        message.push(0);
+        // encode_adaptive_into always uses the compact V1 bare layout and
+        // restores the enclosing layout after encoding.
+        norito::codec::encode_adaptive_into(self, &mut message)
+            .map_err(|error| iroha_crypto::Error::Other(error.to_string()))?;
+        Ok(message)
+    }
+
+    /// Sign this statement with its ML-DSA-87 authority.
+    ///
+    /// # Errors
+    /// Returns an error for another key suite, failed encoding or failed signing.
+    fn sign_attestation(&self, private_key: &PrivateKey) -> Result<Signature, iroha_crypto::Error> {
+        if private_key.algorithm() != Algorithm::MlDsa87 {
+            return Err(iroha_crypto::Error::Signing(
+                "RAM-LFE attestations require ML-DSA-87".into(),
+            ));
+        }
+        Signature::try_new(private_key, &self.attestation_message()?)
+    }
+
+    /// Verify the statement with the pinned ML-DSA-87 key for its role.
+    ///
+    /// # Errors
+    /// Returns an error if the key, encoding, signature or context is invalid.
+    fn verify_attestation(
+        &self,
+        public_key: &PublicKey,
+        signature: &Signature,
+    ) -> Result<(), iroha_crypto::Error> {
+        iroha_crypto::ram_lfe::require_attestation_key(public_key)?;
+        signature.verify(public_key, &self.attestation_message()?)
+    }
+}
+
+impl RamLfeAttestationPayload for RamLfeExecutionReceiptPayload {
+    const ATTESTATION_CONTEXT: &'static [u8] = b"iroha.ram_lfe.execution.v1";
+}
+
+impl RamLfeAttestationPayload for RamLfeOutputOpeningPayload {
+    const ATTESTATION_CONTEXT: &'static [u8] = b"iroha.ram_lfe.opening.v1";
+}
+
+impl RamLfeAttestationPayload for crate::identifier::IdentifierResolutionReceiptPayload {
+    const ATTESTATION_CONTEXT: &'static [u8] = b"iroha.identifier.resolution.v1";
+}
+
+impl RamLfeAttestationPayload for crate::identifier::PhoneRetailCanonicalityPayloadV1 {
+    const ATTESTATION_CONTEXT: &'static [u8] = b"iroha.identifier.phone_retail_canonicality.v1";
+}
+
 /// Error returned while parsing [`RamLfeProgramId`] literals.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum RamLfeProgramIdParseError {
@@ -113,9 +173,9 @@ pub struct RamLfeProgramPolicy {
     pub verification_mode: RamLfeVerificationMode,
     /// Commitment to the hidden program metadata and resolver secret.
     pub commitment: PolicyCommitment,
-    /// Public key used to verify signed receipts.
+    /// ML-DSA-87 public key used to verify signed receipts.
     pub resolver_public_key: PublicKey,
-    /// Public key used to verify externally opened RAM-LFE output commitments.
+    /// ML-DSA-87 public key used to verify externally opened RAM-LFE output commitments.
     pub output_opening_public_key: PublicKey,
     /// Whether the program policy is active for new execution receipts.
     pub active: bool,
@@ -125,6 +185,15 @@ pub struct RamLfeProgramPolicy {
     pub note: Option<String>,
 }
 impl RamLfeProgramPolicy {
+    /// Check both authorities before admission, execution or restoration.
+    ///
+    /// # Errors
+    /// Returns an error if either authority lacks a valid ML-DSA-87 public key.
+    pub fn require_attestation_keys(&self) -> Result<(), iroha_crypto::Error> {
+        iroha_crypto::ram_lfe::require_attestation_key(&self.resolver_public_key)?;
+        iroha_crypto::ram_lfe::require_attestation_key(&self.output_opening_public_key)
+    }
+
     /// Construct a new inactive RAM-LFE program policy.
     #[must_use]
     pub fn new(
@@ -160,8 +229,137 @@ impl RamLfeProgramPolicy {
         self
     }
 }
+/// Why the published BFV parameters of a Taira policy gave no digests.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TairaBfvPolicyError {
+    /// The policy is refused. Every node reaches this verdict with this text.
+    #[error("{0}")]
+    Invalid(String),
+    /// This process did not finish decoding or encoding the parameters. It is no verdict on the
+    /// policy and must not be committed as one.
+    #[error("RAM-LFE codec work did not finish: {0}")]
+    Unfinished(LocalCodecRefusal),
+}
+impl TairaBfvPolicyError {
+    fn bfv(prefix: &str, error: &BfvError) -> Self {
+        match error {
+            BfvError::EncodingUnfinished(refusal) => Self::Unfinished(*refusal),
+            error => Self::Invalid(format!("{prefix}{error}")),
+        }
+    }
+    fn encode(error: &norito::Error) -> Self {
+        LocalCodecRefusal::of_encode(error)
+            .map_or_else(|| Self::Invalid(error.to_string()), Self::Unfinished)
+    }
+}
+/// Validate the Taira BFV policy and return its parameter and evaluation-key digests.
+/// An affine policy has no evaluation-key bundle, so the digest commits to
+/// that absence and the exact public key.
+///
+/// # Errors
+/// Rejects other chains, mismatched tags, proof policies and malformed public parameters, and
+/// reports codec work this process did not finish as [`TairaBfvPolicyError::Unfinished`].
+pub fn taira_bfv_parameter_digests(
+    policy: &RamLfeProgramPolicy,
+    chain_id: &iroha_model_base::chain::ChainId,
+) -> Result<(Hash, Hash), TairaBfvPolicyError> {
+    if !crate::is_taira_testnet(chain_id)
+        || policy.backend != policy.commitment.backend
+        || policy.verification_mode != RamLfeVerificationMode::Signed
+    {
+        return Err(TairaBfvPolicyError::Invalid(
+            "expected a signed Taira BFV policy with matching backend tags".to_owned(),
+        ));
+    }
+    let bytes = &policy.commitment.public_parameters;
+    match policy.backend {
+        RamLfeBackend::HkdfSha3_512PrfV1 => Err(TairaBfvPolicyError::Invalid(
+            "expected a BFV program policy".to_owned(),
+        )),
+        RamLfeBackend::BfvAffineV1 => {
+            const INVALID: &str = "invalid BFV public parameters: ";
+            let public: iroha_crypto::BfvIdentifierPublicParameters =
+                norito::decode_canonical(bytes).map_err(|err| {
+                    LocalCodecRefusal::of_decode(&err).map_or_else(
+                        || TairaBfvPolicyError::Invalid(format!("{INVALID}{err}")),
+                        TairaBfvPolicyError::Unfinished,
+                    )
+                })?;
+            public
+                .validate()
+                .map_err(|err| TairaBfvPolicyError::bfv(INVALID, &err))?;
+            let parameters = iroha_crypto::registered_bfv_parameter_digest(&public.parameters)
+                .map_err(|err| TairaBfvPolicyError::bfv("", &err))?;
+            let public_key =
+                iroha_crypto::bfv_public_key_digest(&public.parameters, &public.public_key)
+                    .map_err(|err| TairaBfvPolicyError::bfv("", &err))?;
+            Ok((
+                parameters,
+                Hash::new_from_chunks(&[
+                    b"iroha:ram-lfe:taira:v1:affine-no-evaluation-key\0",
+                    public_key.as_ref(),
+                ]),
+            ))
+        }
+        RamLfeBackend::BfvProgrammedV1 => {
+            let public =
+                iroha_crypto::decode_bfv_programmed_public_parameters(bytes).map_err(|err| {
+                    match err {
+                        RamLfeError::CodecUnfinished(refusal) => {
+                            TairaBfvPolicyError::Unfinished(refusal)
+                        }
+                        err => TairaBfvPolicyError::Invalid(format!(
+                            "invalid programmed BFV public parameters: {err}"
+                        )),
+                    }
+                })?;
+            if public.verification_mode != policy.verification_mode {
+                return Err(TairaBfvPolicyError::Invalid(
+                    "programmed BFV verification mode differs from the policy".to_owned(),
+                ));
+            }
+            if norito::encode_canonical(&public).map_err(|err| TairaBfvPolicyError::encode(&err))?
+                != *bytes
+            {
+                return Err(TairaBfvPolicyError::Invalid(
+                    "noncanonical programmed BFV public parameters".to_owned(),
+                ));
+            }
+            Ok((public.parameter_digest, public.evaluation_key_digest))
+        }
+    }
+}
+
+/// Compute the program, parameter and evaluation-key digests for a Taira BFV receipt.
+///
+/// The stateless receipt has no separate network field. Bind the exact genesis
+/// and the complete published commitment in its signed program digest. Callers
+/// must source the chain and network from state and check policy activation.
+///
+/// # Errors
+/// Returns an error outside Taira, for unsupported policies, or if the published
+/// BFV parameters are invalid or cannot be encoded.
+pub fn taira_bfv_execution_metadata(
+    policy: &RamLfeProgramPolicy,
+    chain_id: &iroha_model_base::chain::ChainId,
+    network_id: &NetworkId,
+) -> Result<(Hash, Hash, Hash), TairaBfvPolicyError> {
+    let (parameters, evaluation_key) = taira_bfv_parameter_digests(policy, chain_id)?;
+    policy
+        .require_attestation_keys()
+        .map_err(|err| TairaBfvPolicyError::Invalid(err.to_string()))?;
+    let commitment = norito::encode_canonical(&policy.commitment)
+        .map_err(|err| TairaBfvPolicyError::encode(&err))?;
+    let program = Hash::new_from_chunks(&[
+        b"iroha:ram-lfe:taira:v1:bfv-program\0",
+        network_id.as_bytes(),
+        &commitment,
+    ]);
+    Ok((program, parameters, evaluation_key))
+}
 // TODO(R.12): replace with `RamLfeReceiptV1`. This payload binds neither the
-// full policy, the network, the beneficiary, the initialized memory nor a replay nonce.
+// full policy, the beneficiary, the initialized memory nor a replay nonce.
+// Taira BFV commits to the network in the signed program digest.
 /// Canonical stateless RAM-LFE execution receipt payload.
 #[derive(
     Debug,
@@ -207,7 +405,8 @@ pub struct RamLfeExecutionReceiptPayload {
     pub expires_at_ms: Option<u64>,
 }
 impl RamLfeExecutionReceiptPayload {
-    /// Encode the canonical signed/proved payload bytes.
+    /// Encode the canonical payload frame for commitment and proof consumers.
+    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
     ///
     /// # Errors
     /// Returns the underlying Norito encoding error when serialization fails.
@@ -280,7 +479,7 @@ pub struct RamLfeOutputOpeningPayload {
 pub struct RamLfeOutputOpening {
     /// Canonical opening payload.
     pub payload: RamLfeOutputOpeningPayload,
-    /// Signature over the canonical opening payload bytes.
+    /// ML-DSA-87 signature over the opening's domain-separated message.
     pub signature: Signature,
 }
 impl RamLfeOutputOpening {
@@ -289,9 +488,7 @@ impl RamLfeOutputOpening {
     /// # Errors
     /// Returns an error when the signature is invalid for the opening payload.
     pub fn verify_signature(&self, public_key: &PublicKey) -> Result<(), iroha_crypto::Error> {
-        let signature = signature_for_public_key_algorithm(public_key, &self.signature)?;
-        SignatureOf::<RamLfeOutputOpeningPayload>::from_signature(signature)
-            .verify(public_key, &self.payload)
+        self.payload.verify_attestation(public_key, &self.signature)
     }
 }
 // TODO(R.6): remove the Signed branch with the obsolete Signed execution mode;
@@ -314,7 +511,7 @@ impl RamLfeOutputOpening {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::ram_lfe::RamLfeReceiptAttestation")]
 pub enum RamLfeReceiptAttestation {
-    /// Resolver signature over the canonical payload bytes.
+    /// ML-DSA-87 resolver signature over the domain-separated message.
     Signed(Signature),
     /// Proof payload over the canonical payload bytes.
     Proof(ProofBox),
@@ -361,7 +558,8 @@ pub struct RamLfeExecutionReceipt {
     pub attestation: RamLfeReceiptAttestation,
 }
 impl RamLfeExecutionReceipt {
-    /// Encode the canonical attested payload bytes.
+    /// Encode the canonical payload frame for commitment and proof consumers.
+    /// Use [`RamLfeAttestationPayload::attestation_message`] for signatures.
     ///
     /// # Errors
     /// Returns the underlying Norito encoding error when serialization fails.
@@ -371,21 +569,23 @@ impl RamLfeExecutionReceipt {
     /// Verify the signature over the payload.
     ///
     /// # Errors
+    /// Rejects a proof-mode statement even if a valid signature covers its bytes.
     /// Returns an error when the signature is missing or invalid.
     pub fn verify_signature(&self, public_key: &PublicKey) -> Result<(), iroha_crypto::Error> {
+        if self.payload.verification_mode != RamLfeVerificationMode::Signed {
+            return Err(iroha_crypto::Error::BadSignature);
+        }
         let signature = self
             .attestation
             .signature()
             .ok_or(iroha_crypto::Error::BadSignature)?;
-        let signature = signature_for_public_key_algorithm(public_key, signature)?;
-        SignatureOf::<RamLfeExecutionReceiptPayload>::from_signature(signature)
-            .verify(public_key, &self.payload)
+        self.payload.verify_attestation(public_key, signature)
     }
 }
 const RECEIPT_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.receipt";
 const OPENING_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.opening";
 
-/// Blake2b domains owned by the data model for the canonical V1 contract.
+/// SHA3-384 domains owned by the data model for the canonical V1 contract.
 ///
 /// They extend `iroha_crypto::RAM_LFE_V1_PUBLIC_DOMAINS`; no domain of either
 /// table is a prefix of another.
@@ -394,10 +594,15 @@ pub const RAM_LFE_V1_MODEL_DOMAINS: [&[u8]; 2] = [RECEIPT_DOMAIN, OPENING_DOMAIN
 fn canonical_commitment<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
-) -> Result<Hash, RamLfeError> {
+) -> Result<[u8; 48], RamLfeError> {
+    use sha3::{Digest as _, Sha3_384};
+
     let frame = norito::encode_canonical(value)
         .map_err(|error| RamLfeError::TranscriptEncoding(error.to_string()))?;
-    Ok(Hash::new_from_chunks(&[domain, &frame]))
+    let mut digest = Sha3_384::new();
+    digest.update(domain);
+    digest.update(&frame);
+    Ok(digest.finalize().into())
 }
 
 /// Consumer scope in which a receipt's replay nonce must be unused.
@@ -493,12 +698,12 @@ impl RamLfeExecutionContextV1 {
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_data_model::ram_lfe::RamLfeReceiptCommitmentV1")]
-pub struct RamLfeReceiptCommitmentV1(Hash);
+pub struct RamLfeReceiptCommitmentV1([u8; 48]);
 
 impl RamLfeReceiptCommitmentV1 {
-    /// Borrow the marked Iroha Blake2b digest.
+    /// Borrow the full, unmodified SHA3-384 digest.
     #[must_use]
-    pub const fn as_hash(&self) -> &Hash {
+    pub const fn as_hash(&self) -> &[u8; 48] {
         &self.0
     }
 }
@@ -518,13 +723,59 @@ impl RamLfeReceiptCommitmentV1 {
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_data_model::ram_lfe::RamLfeOpeningCommitmentV1")]
-pub struct RamLfeOpeningCommitmentV1(Hash);
+pub struct RamLfeOpeningCommitmentV1([u8; 48]);
 
 impl RamLfeOpeningCommitmentV1 {
-    /// Borrow the marked Iroha Blake2b digest.
+    /// Borrow the full, unmodified SHA3-384 digest.
     #[must_use]
-    pub const fn as_hash(&self) -> &Hash {
+    pub const fn as_hash(&self) -> &[u8; 48] {
         &self.0
+    }
+}
+
+/// Local expectations for one encrypted request, derived independently of its receipt.
+///
+/// The verifier gets the network and program from State, and the remaining
+/// request fields from the authenticated submission. This value has no wire
+/// representation. Reconstructing it from a prover's receipt defeats the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamLfeRequestV1 {
+    /// Network, program and exact scoped nonce of the request.
+    pub context: RamLfeExecutionContextV1,
+    /// Account entitled to request the opening.
+    pub beneficiary: AccountId,
+    /// Digest of the original associated data, including its length.
+    pub associated_data: RamLfeAssociatedDataHashV1,
+    /// Commitment to the complete submitted input ciphertext.
+    pub input_ciphertext: RamLfeInputCiphertextCommitmentV1,
+    /// Exclusive expiry chosen at submission, in milliseconds since the Unix epoch.
+    pub expires_at_ms: u64,
+}
+
+impl RamLfeRequestV1 {
+    /// Bind the original request bytes under the V1 associated-data and input domains.
+    ///
+    /// # Errors
+    /// Rejects an empty ciphertext, oversized associated data or absent expiry.
+    pub fn from_ciphertext(
+        context: RamLfeExecutionContextV1,
+        beneficiary: AccountId,
+        associated_data: &[u8],
+        input_ciphertext: &[u8],
+        expires_at_ms: u64,
+    ) -> Result<Self, RamLfeError> {
+        if expires_at_ms == 0 {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "RAM-LFE request requires a positive expiry",
+            ));
+        }
+        Ok(Self {
+            context,
+            beneficiary,
+            associated_data: RamLfeAssociatedDataHashV1::commit(associated_data)?,
+            input_ciphertext: RamLfeInputCiphertextCommitmentV1::commit(input_ciphertext)?,
+            expires_at_ms,
+        })
     }
 }
 
@@ -567,6 +818,82 @@ pub struct RamLfeReceiptV1 {
 }
 
 impl RamLfeReceiptV1 {
+    /// Assemble the statement for an encrypted affine evaluation of this request.
+    ///
+    /// The request supplies the beneficiary, context and expiry. The evaluation
+    /// supplies both ciphertext commitments and the initialized memory. A verifier
+    /// must still check execution evidence before using any of these values.
+    ///
+    /// # Errors
+    /// Rejects a different class, policy, context or input and an elapsed expiry.
+    pub fn from_affine_evaluation(
+        policy: &RamLfePolicyV1,
+        request: &RamLfeRequestV1,
+        evaluation: &RamLfeBgvAffineEvaluationV1,
+        now_ms: u64,
+    ) -> Result<Self, RamLfeError> {
+        if policy.function.class != RamLfeClassV1::Affine
+            || request.context.id()? != evaluation.context
+        {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "affine evaluation has another class or execution context",
+            ));
+        }
+        let receipt = Self {
+            policy: evaluation.policy,
+            network: request.context.network,
+            program_id: request.context.program_id.clone(),
+            beneficiary: request.beneficiary.clone(),
+            associated_data: evaluation.associated_data,
+            initialized_memory: evaluation.initialized_memory,
+            input_ciphertext: evaluation.input_ciphertext,
+            output_ciphertext: evaluation.output_ciphertext,
+            expires_at_ms: request.expires_at_ms,
+            replay: request.context.replay,
+        };
+        receipt.verify_request(policy, request, now_ms)?;
+        Ok(receipt)
+    }
+
+    /// Check the authoritative policy, original request and exclusive expiry.
+    ///
+    /// State must separately check nonce consumption and lifetime quotas. The
+    /// execution proof must establish the input, initialized memory and result.
+    ///
+    /// # Errors
+    /// Rejects an expired receipt or any substitution of a request field.
+    pub fn verify_request(
+        &self,
+        policy: &RamLfePolicyV1,
+        expected: &RamLfeRequestV1,
+        now_ms: u64,
+    ) -> Result<(), RamLfeError> {
+        self.verify_authority(
+            policy,
+            &expected.context.network,
+            &expected.context.program_id,
+        )?;
+        if self.replay != expected.context.replay {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "receipt uses another replay scope or nonce",
+            ));
+        }
+        if self.beneficiary != expected.beneficiary
+            || self.associated_data != expected.associated_data
+            || self.input_ciphertext != expected.input_ciphertext
+        {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "receipt differs from the submitted beneficiary or input",
+            ));
+        }
+        if self.expires_at_ms != expected.expires_at_ms || self.expires_at_ms <= now_ms {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "receipt expiry differs from the request or has elapsed",
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the receipt against the authoritative policy, network and program.
     ///
     /// All three come from committed State: the program the transaction names,
@@ -670,6 +997,47 @@ pub struct RamLfeOpeningV1 {
 }
 
 impl RamLfeOpeningV1 {
+    /// Check all 64 slots of a locally opened result against the hiding commitment.
+    ///
+    /// This checks the recipient's plaintext and blinding only. Verifiers still
+    /// need evidence tying the plaintext to the exact evaluated ciphertext.
+    ///
+    /// # Errors
+    /// Rejects a short vector, another slot order, changed values or wrong blinding.
+    pub fn verify_opened_output(
+        &self,
+        output: &RamLfeOrderedOutputV1,
+        blinding: &RamLfeOutputBlindingV1,
+    ) -> Result<(), RamLfeError> {
+        if output.scalars().len() != RAM_LFE_V1_MAX_OUTPUTS {
+            return Err(RamLfeError::InvalidCanonicalValue(
+                "an opening must bind all 64 output slots",
+            ));
+        }
+        if self.output != RamLfeOutputCommitmentV1::commit(output, blinding)? {
+            return Err(RamLfeError::CommitmentMismatch);
+        }
+        Ok(())
+    }
+
+    /// Bind a request by an authenticated beneficiary to a checked receipt and both keys.
+    ///
+    /// Call [`RamLfeReceiptV1::verify_request`] on the original request first.
+    /// An opening still needs a decryption proof and any application-specific
+    /// derivation proof before the output can be used.
+    ///
+    /// # Errors
+    /// Rejects an unauthorized requester, another receipt or another policy.
+    pub fn verify_request(
+        &self,
+        policy: &RamLfePolicyV1,
+        receipt: &RamLfeReceiptV1,
+        requester: &AccountId,
+    ) -> Result<(), RamLfeError> {
+        receipt.verify_opening_requester(requester)?;
+        self.verify_authority(policy, receipt)
+    }
+
     /// Build the opening statement for a receipt under its authoritative policy.
     ///
     /// The opening and PRF keys are taken from the policy, never from the opener.
@@ -722,11 +1090,12 @@ impl RamLfeOpeningV1 {
 /// Prelude exports for RAM-LFE program-policy consumers.
 pub mod prelude {
     pub use super::{
-        RamLfeExecutionContextV1, RamLfeExecutionReceipt, RamLfeExecutionReceiptPayload,
-        RamLfeOpeningCommitmentV1, RamLfeOpeningV1, RamLfeOutputOpening,
-        RamLfeOutputOpeningPayload, RamLfeProgramId, RamLfeProgramIdParseError,
-        RamLfeProgramPolicy, RamLfeReceiptAttestation, RamLfeReceiptCommitmentV1, RamLfeReceiptV1,
-        RamLfeReplayDomainV1, RamLfeReplayV1,
+        RamLfeAttestationPayload, RamLfeExecutionContextV1, RamLfeExecutionReceipt,
+        RamLfeExecutionReceiptPayload, RamLfeOpeningCommitmentV1, RamLfeOpeningV1,
+        RamLfeOutputOpening, RamLfeOutputOpeningPayload, RamLfeProgramId,
+        RamLfeProgramIdParseError, RamLfeProgramPolicy, RamLfeReceiptAttestation,
+        RamLfeReceiptCommitmentV1, RamLfeReceiptV1, RamLfeReplayDomainV1, RamLfeReplayV1,
+        RamLfeRequestV1,
     };
 }
 #[cfg(test)]
@@ -742,8 +1111,98 @@ mod tests {
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
     ];
+    /// Local codec work is reported apart from the completed refusals, whose committed texts stay
+    /// as they were.
+    #[test]
+    fn taira_bfv_digests_separate_unfinished_work_from_refusals() {
+        let chain =
+            iroha_model_base::chain::ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID);
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            Hash::new(b"taira"),
+        ));
+        let seed = [0x63; 32];
+        let (public, _, relinearization_key) =
+            iroha_crypto::taira_bfv_key_material(chain.as_str(), 63, &seed, b"policy").unwrap();
+        let programmed = iroha_crypto::try_bfv_programmed_public_parameters(
+            public.clone(),
+            iroha_crypto::BfvEvaluationKeyBundle {
+                relinearization_key,
+                rotation_keys: Vec::new(),
+                galois_keys: Vec::new(),
+                bootstrap_key: None,
+            },
+        )
+        .unwrap();
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let work = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: 0,
+            max_depth: 64,
+        };
+        let unfinished = TairaBfvPolicyError::Unfinished(LocalCodecRefusal::CallerLimit);
+        for (commitment, malformed) in [
+            (
+                iroha_crypto::bfv_affine_policy_commitment(
+                    &seed,
+                    &norito::encode_canonical(&public).unwrap(),
+                )
+                .unwrap(),
+                "invalid BFV public parameters: ",
+            ),
+            (
+                iroha_crypto::bfv_programmed_policy_commitment(
+                    &seed,
+                    &norito::encode_canonical(&programmed).unwrap(),
+                )
+                .unwrap(),
+                "invalid programmed BFV public parameters: policy transcript encoding failed: ",
+            ),
+        ] {
+            let signer = checked_random_keypair().public_key().clone();
+            let owner = AccountId::new(signer.clone());
+            let mut policy = RamLfeProgramPolicy::new(
+                "taira_bfv".parse().unwrap(),
+                owner,
+                commitment.backend,
+                RamLfeVerificationMode::Signed,
+                commitment,
+                signer,
+            );
+            taira_bfv_execution_metadata(&policy, &chain, &network).unwrap();
+            assert_eq!(
+                norito::core::with_decode_limits_scope(limits, || {
+                    taira_bfv_parameter_digests(&policy, &chain)
+                }),
+                Err(unfinished.clone())
+            );
+            let mut encoding = None;
+            let _ = norito::core::with_bounded_encode_work(work, || {
+                encoding = Some(taira_bfv_execution_metadata(&policy, &chain, &network));
+                Ok(())
+            });
+            assert_eq!(encoding, Some(Err(unfinished.clone())));
+            policy.commitment.public_parameters = vec![0xff];
+            let error = taira_bfv_parameter_digests(&policy, &chain).unwrap_err();
+            let detail = match policy.backend {
+                RamLfeBackend::BfvAffineV1 => {
+                    norito::decode_canonical::<iroha_crypto::BfvIdentifierPublicParameters>(&[0xff])
+                        .unwrap_err()
+                }
+                _ => norito::decode_from_bytes::<iroha_crypto::BfvProgrammedPublicParameters>(&[
+                    0xff,
+                ])
+                .unwrap_err(),
+            };
+            assert_eq!(
+                error,
+                TairaBfvPolicyError::Invalid(format!("{malformed}{detail}"))
+            );
+            assert_eq!(error.to_string(), format!("{malformed}{detail}"));
+        }
+    }
     fn checked_random_keypair() -> KeyPair {
-        KeyPair::try_random().expect("generate checked RAM-LFE fixture keypair")
+        checked_random_keypair_with_algorithm(Algorithm::MlDsa87)
     }
     fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm).unwrap_or_else(|err| {
@@ -779,13 +1238,14 @@ mod tests {
         signer: &KeyPair,
         payload: RamLfeExecutionReceiptPayload,
     ) -> RamLfeExecutionReceipt {
-        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+        let signature = payload
+            .sign_attestation(signer.private_key())
             .expect("sign checked RAM-LFE receipt fixture");
-        signature
-            .verify(signer.public_key(), &payload)
+        payload
+            .verify_attestation(signer.public_key(), &signature)
             .expect("checked RAM-LFE receipt fixture verifies");
         RamLfeExecutionReceipt {
-            attestation: RamLfeReceiptAttestation::Signed(signature.into()),
+            attestation: RamLfeReceiptAttestation::Signed(signature),
             payload,
         }
     }
@@ -805,16 +1265,92 @@ mod tests {
         signer: &KeyPair,
         payload: RamLfeOutputOpeningPayload,
     ) -> RamLfeOutputOpening {
-        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+        let signature = payload
+            .sign_attestation(signer.private_key())
             .expect("sign checked RAM-LFE output-opening fixture");
-        signature
-            .verify(signer.public_key(), &payload)
+        payload
+            .verify_attestation(signer.public_key(), &signature)
             .expect("checked RAM-LFE output-opening fixture verifies");
-        RamLfeOutputOpening {
-            signature: signature.into(),
-            payload,
+        RamLfeOutputOpening { signature, payload }
+    }
+    #[test]
+    fn attestation_message_pins_compact_layout_and_separates_all_roles() {
+        use crate::identifier::{
+            IdentifierResolutionReceiptPayload, PhoneRetailCanonicalityPayloadV1,
+        };
+        use norito::core::{WireLayout, WireLayoutGuard};
+
+        let domains = [
+            RamLfeExecutionReceiptPayload::ATTESTATION_CONTEXT,
+            RamLfeOutputOpeningPayload::ATTESTATION_CONTEXT,
+            IdentifierResolutionReceiptPayload::ATTESTATION_CONTEXT,
+            PhoneRetailCanonicalityPayloadV1::ATTESTATION_CONTEXT,
+        ];
+        for (index, domain) in domains.iter().enumerate() {
+            assert!(!domain.is_empty() && !domain.contains(&0));
+            assert!(!domains[..index].contains(domain));
+        }
+        let payload = receipt_payload();
+        let compact =
+            norito::codec::encode_bare_with_layout(&payload, WireLayout::Compact).unwrap();
+        let mut message = b"iroha.ram_lfe.execution.v1\0".to_vec();
+        message.extend_from_slice(&compact);
+        let signer = checked_random_keypair();
+        let signature = payload.sign_attestation(signer.private_key()).unwrap();
+        signature.verify(signer.public_key(), &message).unwrap();
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _ambient = WireLayoutGuard::enter(layout);
+            assert_eq!(payload.attestation_message().unwrap(), message);
+            payload
+                .verify_attestation(signer.public_key(), &signature)
+                .unwrap();
+            assert_eq!(norito::core::effective_layout(), layout);
+        }
+        let mut other_role = b"iroha.ram_lfe.opening.v1\0".to_vec();
+        other_role.extend_from_slice(&compact);
+        for wrong_message in [compact, other_role, Hash::new(&message).as_ref().to_vec()] {
+            let wrong = Signature::try_new(signer.private_key(), &wrong_message).unwrap();
+            assert!(
+                payload
+                    .verify_attestation(signer.public_key(), &wrong)
+                    .is_err()
+            );
         }
     }
+
+    #[test]
+    fn attestation_policy_rejects_valid_signatures_from_other_suites() {
+        let payload = receipt_payload();
+        let opening = opening_payload();
+        for suite in [Algorithm::Ed25519, Algorithm::MlDsa] {
+            let signer = checked_random_keypair_with_algorithm(suite);
+            assert!(payload.sign_attestation(signer.private_key()).is_err());
+            assert!(opening.sign_attestation(signer.private_key()).is_err());
+            let message = payload.attestation_message().unwrap();
+            let signature = Signature::try_new(signer.private_key(), &message).unwrap();
+            signature.verify(signer.public_key(), &message).unwrap();
+            let receipt = RamLfeExecutionReceipt {
+                payload: payload.clone(),
+                attestation: RamLfeReceiptAttestation::Signed(signature),
+            };
+            assert_eq!(
+                receipt.verify_signature(signer.public_key()),
+                Err(iroha_crypto::Error::BadSignature)
+            );
+            let message = opening.attestation_message().unwrap();
+            let signature = Signature::try_new(signer.private_key(), &message).unwrap();
+            signature.verify(signer.public_key(), &message).unwrap();
+            let signed = RamLfeOutputOpening {
+                signature,
+                payload: opening.clone(),
+            };
+            assert_eq!(
+                signed.verify_signature(signer.public_key()),
+                Err(iroha_crypto::Error::BadSignature)
+            );
+        }
+    }
+
     #[test]
     fn signed_receipt_verifies_only_signed_attestation() {
         let signer = checked_random_keypair();
@@ -862,6 +1398,11 @@ mod tests {
         receipt
             .verify_signature(wrong_signer.public_key())
             .expect_err("receipt signatures must reject unrelated verifier keys");
+        let mut proof_payload = payload.clone();
+        proof_payload.verification_mode = RamLfeVerificationMode::Proof;
+        signed_receipt(&signer, proof_payload)
+            .verify_signature(signer.public_key())
+            .expect_err("a signature cannot attest a proof-mode execution");
         let proof_receipt = RamLfeExecutionReceipt {
             payload,
             attestation: RamLfeReceiptAttestation::Proof(crate::proof::ProofBox::new(
@@ -877,7 +1418,9 @@ mod tests {
     fn signed_receipt_rejects_all_zero_signature_material() {
         let signer = checked_random_keypair();
         let mut receipt = signed_receipt(&signer, receipt_payload());
-        receipt.attestation = RamLfeReceiptAttestation::Signed(Signature::from_bytes(&[0u8; 64]));
+        receipt.attestation = RamLfeReceiptAttestation::Signed(Signature::from_bytes(
+            &[0u8; iroha_crypto::ML_DSA_87_SIGNATURE_BYTES],
+        ));
         assert_eq!(
             receipt
                 .verify_signature(signer.public_key())
@@ -887,7 +1430,7 @@ mod tests {
     }
     #[test]
     fn signed_receipt_rejects_short_signature_material() {
-        let signer = checked_ed25519_keypair(0x33);
+        let signer = checked_random_keypair();
         let mut receipt = signed_receipt(&signer, receipt_payload());
         receipt.attestation = RamLfeReceiptAttestation::Signed(Signature::from_bytes(&[0x44; 63]));
         assert_eq!(
@@ -904,15 +1447,19 @@ mod tests {
             ("small-order", SMALL_ORDER_ED25519_R),
             ("noncanonical", NONCANONICAL_ED25519_R),
         ] {
-            let mut receipt = signed_receipt(&signer, receipt_payload());
-            let signature = receipt
-                .attestation
-                .signature()
-                .expect("signed fixture carries a signature");
-            receipt.attestation = RamLfeReceiptAttestation::Signed(with_malformed_ed25519_r(
-                signature,
-                &replacement_r,
-            ));
+            let payload = receipt_payload();
+            let signature = Signature::try_new(
+                signer.private_key(),
+                &payload.attestation_message().unwrap(),
+            )
+            .unwrap();
+            let receipt = RamLfeExecutionReceipt {
+                payload,
+                attestation: RamLfeReceiptAttestation::Signed(with_malformed_ed25519_r(
+                    &signature,
+                    &replacement_r,
+                )),
+            };
             assert_eq!(
                 receipt.verify_signature(signer.public_key()).unwrap_err(),
                 iroha_crypto::Error::BadSignature,
@@ -922,7 +1469,7 @@ mod tests {
     }
     #[test]
     fn signed_receipt_rejects_malformed_mldsa_signature_lengths() {
-        let signer = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+        let signer = checked_random_keypair();
         let receipt = signed_receipt(&signer, receipt_payload());
         receipt
             .verify_signature(signer.public_key())
@@ -1034,7 +1581,7 @@ mod tests {
     fn output_opening_rejects_all_zero_signature_material() {
         let signer = checked_random_keypair();
         let mut opening = signed_opening(&signer, opening_payload());
-        opening.signature = Signature::from_bytes(&[0u8; 64]);
+        opening.signature = Signature::from_bytes(&[0u8; iroha_crypto::ML_DSA_87_SIGNATURE_BYTES]);
         assert_eq!(
             opening
                 .verify_signature(signer.public_key())
@@ -1044,7 +1591,7 @@ mod tests {
     }
     #[test]
     fn output_opening_rejects_short_signature_material() {
-        let signer = checked_ed25519_keypair(0x34);
+        let signer = checked_random_keypair();
         let mut opening = signed_opening(&signer, opening_payload());
         opening.signature = Signature::from_bytes(&[0x55; 63]);
         assert_eq!(
@@ -1061,8 +1608,16 @@ mod tests {
             ("small-order", SMALL_ORDER_ED25519_R),
             ("noncanonical", NONCANONICAL_ED25519_R),
         ] {
-            let mut opening = signed_opening(&signer, opening_payload());
-            opening.signature = with_malformed_ed25519_r(&opening.signature, &replacement_r);
+            let payload = opening_payload();
+            let signature = Signature::try_new(
+                signer.private_key(),
+                &payload.attestation_message().unwrap(),
+            )
+            .unwrap();
+            let opening = RamLfeOutputOpening {
+                payload,
+                signature: with_malformed_ed25519_r(&signature, &replacement_r),
+            };
             assert_eq!(
                 opening.verify_signature(signer.public_key()).unwrap_err(),
                 iroha_crypto::Error::BadSignature,
@@ -1072,7 +1627,7 @@ mod tests {
     }
     #[test]
     fn output_opening_rejects_malformed_mldsa_signature_lengths() {
-        let signer = checked_random_keypair_with_algorithm(Algorithm::MlDsa);
+        let signer = checked_random_keypair();
         let opening = signed_opening(&signer, opening_payload());
         opening
             .verify_signature(signer.public_key())

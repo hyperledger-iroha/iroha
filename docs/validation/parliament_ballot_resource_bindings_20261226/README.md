@@ -1,0 +1,82 @@
+# Parliament ballot resource source review
+
+[The delta](source-delta.json) binds 38 changed files and three additions
+to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
+It supplies no new executable, measurement, external review or release approval.
+The historical inventories and their timings keep their original identities.
+
+The [reconstruction tests](../../../scripts/tests/check_parliament_ballot_resource_accounting_test.py)
+check the old 200-package locked closure, the intermediate 201-package
+closure with the shared derive syntax crate, and the current 211-package
+closure. The last change includes the resolved JSON and URL dependencies
+and a Windows dependency edge bringing in the 0.52 target family. Package
+membership alone cannot establish which providers reached a binary.
+
+The framing review covers canonical compact lengths, nested ballot and stamp
+records, fixed proof sizes, bounded decoding, diagnostic owners and refusal
+paths. The [standalone model](../../../specs/parliament_ballot_b6_standalone_resources.md)
+accounts for inline AES schedules, separate scalar and vector product
+counts, the embedded CRT tables and selector work. The backend owns the
+selected value and sum buffers. The request model accounts for initial
+vector growth for small electorates and short body lists.
+
+For the largest modeled valid vote, the requested lengths sum to
+7,769,565 bytes. Rounded buddy requests total 9,276,096 bytes and
+the conditional placement bound is 12,994,048 bytes. These are
+source calculations. They assume the modeled sequence and allocator
+rules. They do not measure live memory, stack depth or elapsed time.
+
+Before staging or installing the allocator observer, the CLI rejects
+injected libraries for journal and cold runs. The plain site run alone
+uses the counter server thread. Its separate self-test must refuse a
+taken branch without crediting a hit. This changes the source identity
+and the observer controls while preserving the modeled request sequence.
+
+The supervisor checks the failed input named by the worker's staging
+report and requires an integer zero for its allocation count. The
+supplemental controls use absent paths and empty directories for both
+inputs. The CLI retrieves the envelope first. If context retrieval then
+fails, the caller drops its envelope before starting a worker. These
+controls precede admission and carry no debit. They change the reviewed
+supervisor source and leave the primary fixtures and timing series intact.
+
+The separate context and diagnostic inventories include Norito's
+`prepaid_validation_error`. The ordinary formatting closure was renamed.
+Prepaid validation still returns a fixed `InvalidValue` without calling
+that closure. The diagnostic allocation bounds are unchanged.
+
+The ballot module also re-exports a deployment-specific bootstrap
+authorization constant. It changes neither the compact envelope nor
+the signed registration fields. Bootstrap authority still requires
+the matching deployment and activated plan. Equal-scale quantities now
+compare borrowed mantissas directly. The other scales use the existing
+inline product comparison. Neither branch adds a diagnostic owner.
+
+The envelope, registration and diagnostic reviews also bind the shared
+sortition validator. It accepts a nonzero, scale-zero citizenship bond
+through `u128::MAX` inclusive. This path compares quantities and never
+uses the new whole-number addition, subtraction or limb-wise sum check.
+The decoded quantity, its lifetime and the policy refusal remain unchanged.
+
+For a single Ed25519 witness the unmetered compact root encoder can reuse
+a successful length for a 32-byte key. The cache retains a length only.
+The tag, key width and both field prefixes are fixed. Nested, metered and
+prepaid operations still run the encoder. The registration model charges
+the same encoded width on a cache hit or miss. The source reports change
+only in the reviewed file lists and digests.
+
+The Core gas table now reads the native transfer cost from the IVM
+constant, still 180. Registration uses separate rates. Its 160,429 bare
+instruction bytes cost five units each, plus 1,000 base units, 250,000
+proof units and 750,000 verification units. The total remains 1,803,145
+whether registration succeeds or fails. This accounts for the existing
+instruction charge and grants no approval for a new tariff.
+
+The [worker ledger](../../../scripts/parliament_ballot_worker_obligations.py)
+reconstructs commands and raw observations. The canonical shape sweep ends
+at stamp refusal. It cannot establish the full proof path for every
+shape. Vote counters cannot establish registration or scalar operation
+counts. Darwin allocation notifications follow acquisition. Native
+pre-admission, TLS, indirect calls, exceptional exits and complete stack
+and refusal coverage remain open. The [resource contract](../../../specs/parliament_ballot_resource_contract.md)
+specifies what each observation covers. Production remains unavailable.

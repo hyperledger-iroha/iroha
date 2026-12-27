@@ -370,7 +370,8 @@ fn sample_declaration() -> CapacityDeclarationV1 {
         metadata: vec![
             CapacityMetadataEntry {
                 key: "sorafs.owner_account_id".to_owned(),
-                value: "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".to_owned(),
+                value: "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+                    .to_owned(),
             },
             CapacityMetadataEntry {
                 key: "sorafs.storage_class".to_owned(),
@@ -446,6 +447,10 @@ fn instruction_output_is_config_free_and_exact_canonical_json() {
 #[test]
 fn instruction_help_lists_the_exact_operation_options_without_config() {
     let directory = tempdir().expect("empty working directory");
+    let command = format!(
+        "iroha{} app sorafs toolkit instruction",
+        std::env::consts::EXE_SUFFIX
+    );
     for (operation, required) in [
         ("capacity-declaration", "--summary"),
         ("replication-order", "--musubi-archive-id-hex"),
@@ -460,7 +465,7 @@ fn instruction_help_lists_the_exact_operation_options_without_config() {
         assert_eq!(output.status.code(), Some(0));
         assert!(output.stderr.is_empty());
         let help = String::from_utf8(output.stdout).expect("UTF-8 help");
-        assert!(help.contains("iroha app sorafs toolkit instruction"));
+        assert!(help.contains(&command), "{operation}: {help}");
         assert!(help.contains(required), "{operation}: {help}");
     }
 }

@@ -33,7 +33,8 @@ Pre-flight checklist:
 
 ### 1. Prepare the declaration bundle
 
-Create a human-readable spec that mirrors the canonical schema (see
+Create `specs/providers/acme.json` for the example below or substitute your own
+spec path. Mirror the canonical schema (see
 `crates/sorafs_car/tests/fixtures/capacity_cli/spec.json`). Each spec must include a
 deterministic `provider_id_hex`, `chunker_commitments`, stake pointer, per-lane
 caps, and SLA contact information. Generate the canonical payloads via the CLI
@@ -63,7 +64,7 @@ Before sending the payload to Torii, re-run the CLI regression to prove the
 validator is deterministic:
 
 ```bash
-cargo test -p sorafs_car --features cli --test sorafs_car_integration capacity_cli::capacity_declaration
+cargo test -p sorafs_car --features cli,dev-tools,da_harness --test sorafs_car_integration capacity_cli::capacity_declaration
 ```
 
 Attach the resulting `test-stdout.txt` to the onboarding packet. Reviewers use
@@ -107,13 +108,13 @@ dump so SRE can prove telemetry coverage.
 
 ### 5. Governance & treasury hand-off
 
-1. Governance creates a ballot referencing the payload hash and logs the vote
-   outcome in `fixtures/documentation/sorafs_capacity_marketplace_validation/<date>_onboarding_signoff.md`.
+1. Governance creates a ballot referencing the payload hash and records the
+   vote outcome in the signed onboarding packet for that change.
 2. Treasury annotates the nightly reconciliation output produced by
    `scripts/telemetry/capacity_reconcile.py --snapshot … --ledger …` with the provider ID
    so payout reviewers can trace the first rent accrual and Alertmanager gating.
-3. Support/SRE note the onboarding in `specs/sorafs/ops_log.md`, linking
-   to the packet path and Grafana capture.
+3. Support/SRE link the packet and Grafana capture in the operations log
+   for the deployment.
 
 ## Exit / Retirement Workflow
 

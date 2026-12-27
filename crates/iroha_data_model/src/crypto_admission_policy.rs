@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(
             policy
                 .allowed_curves()
-                .map(CurveId::algorithm)
+                .map(|curve| curve.try_algorithm().expect("policy uses assigned curves"))
                 .collect::<Vec<_>>(),
             Algorithm::ALL
         );

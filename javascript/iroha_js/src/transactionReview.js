@@ -18,6 +18,7 @@ import { NetworkId } from "./networkId.js";
 import { normalizeAccountId } from "./normalizers.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
 import { noritoDecodeInstruction } from "./norito.js";
+import { exactStakingInstructionJson } from "./noritoStakingCodecs.js";
 import { normalizeBondEntitlement, normalizeBondRecord } from "./bondRecords.js";
 
 export const TRANSACTION_REVIEW_SCHEMA = "iroha.connect-transaction-review.v1";
@@ -297,6 +298,10 @@ function describeInstruction(instruction, bonds) {
   const [key] = Object.keys(instruction ?? {});
   const body = instruction?.[key] ?? {};
   switch (key) {
+    case "SettleGameSessionV1":
+    case "SettleStockSessionV1":
+    case "ClaimGamePayoutV1":
+      throw new Error(`${key} requires verified wallet settlement review`);
     case "Transfer": {
       const asset = body.Asset;
       if (asset) {
@@ -469,7 +474,7 @@ export function reviewTransactionPayload(payloadBytes, expected) {
     return {
       index: index + 1,
       ...description,
-      json: sanitizeReviewText(JSON.stringify(decoded), MAX_JSON_CHARS),
+      json: sanitizeReviewText(exactStakingInstructionJson(decoded) ?? JSON.stringify(decoded), MAX_JSON_CHARS),
     };
   });
   const feeValue = payload.fee_payment?.value ?? {};

@@ -77,21 +77,21 @@
 //!
 //! * the vector commitment (`(2L - 1) * lb` bytes of node keys and `L * lb` of
 //!   seeds for the prover, `L * lb` of seeds for the verifier);
-//! * the column matrix, `n_Delta * W` bytes, and the working buffers of one
-//!   conversion, `(d_0 + 2) * W` bytes;
-//! * the lift: `lambda * W` bytes of lifted columns, the column matrix being freed
-//!   before the `ell * lb` bytes of `V` or `Q` are allocated;
+//! * the column matrix, `n_Delta * W` bytes, and the working buffers of the
+//!   conversions, `(d_0 + 2) * W` bytes, with `W` more for `u_i` on the prover's
+//!   side;
+//! * the `ell * lb` bytes of `V` or `Q`, allocated while the column matrix is
+//!   alive, and at most 24,576 bytes of partial sums for the lift;
 //! * `(tau - 1) * ell / 8` bytes of corrections, and `(n_Delta + n_mult) * lb`
 //!   bytes of gate labels.
 //!
 //! For a relation of `ell = 36,000` witness bits on the FAEST-256f row
 //! (`lambda = 256`, `tau = 33`, `n_Delta = 248`, `d_0 = 8`, `L = 6400`):
-//! `ell_hat = 36,080`, `W = 4510`, so the column matrix is 1,118,480 bytes, a
-//! conversion works in 45,100 bytes, the lifted columns are 1,154,560 bytes, `V` is
-//! 1,152,000 bytes, the corrections 144,000 bytes and the vector commitment
-//! 614,368 bytes. The peak is the lifted columns together with `V`, about 3.1 MB
-//! in all for the prover; the verifier, which has dropped its seeds by then,
-//! peaks at about 2.3 MB. On the FAEST-256s row
+//! `ell_hat = 36,080`, `W = 4510`, so the column matrix is 1,118,480 bytes, the
+//! conversions work in 45,100 bytes, `V` is 1,152,000 bytes, the corrections
+//! 144,000 bytes and the vector commitment 614,368 bytes. The peak is the column
+//! matrix together with `V`, about 3.1 MB in all for the prover; the verifier,
+//! which has dropped its seeds by then, peaks at about 2.3 MB. On the FAEST-256s row
 //! (`tau = 22`, `n_Delta = 250`, `d_0 = 12`, `L = 61,440`) `W = 4515` and the same
 //! buffers are within one percent of these, but the vector commitment holds
 //! 5,898,208 bytes.
@@ -111,13 +111,14 @@ use zeroize::Zeroizing;
 
 use self::bits::{bit, load_words, or_bits, read_bits, store_words, xor_into, xor_shifted_masked};
 pub use self::convert::{SMALL_VOLE_TWEAK, convert_to_vole, convert_to_vole_hidden};
+use self::convert::{Workspace, convert_hidden_in, convert_in};
 use crate::{
     bavc::{self, BavcError},
     crt::{CrtError, CrtTables},
     field::{FieldError, LambdaField},
     hash::{HashError, Namespace, h5_as},
     params::{IV_BYTES, ProofParams, SecurityLevel, VoleParams},
-    prg::{Prg, PrgError},
+    prg::{PrgError, prg},
     variant::Binding,
 };
 
@@ -497,7 +498,7 @@ impl<'t> Layout<'t> {
     ) -> Result<Zeroizing<Vec<u64>>, VoleError> {
         let high_bits = product("mask generator output", self.n_mask, self.w_grind)?;
         let mut high = Zeroizing::new(vec![0u8; high_bits.div_ceil(8)]);
-        Prg::new(root)?.fill_bits(iv, MASK_TWEAK, high_bits, &mut high)?;
+        prg(root, iv, MASK_TWEAK, high_bits, &mut high)?;
         let words = self.lambda_words();
         let mut values = Zeroizing::new(vec![0u64; self.n_mask * words]);
         for (mask, (value, low)) in values
@@ -559,31 +560,13 @@ impl<'t> Layout<'t> {
     }
 
     /// Lift rows `[0, ell)` of the column matrix: element `j` of the result is
-    /// `W_CRT * row_j`, `lambda / 8` bytes. The column matrix is freed before the
-    /// result is allocated.
-    fn lift(&self, columns: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, VoleError> {
-        let (lb, width) = (self.lb, self.width);
-        let lifted_len = product("lifted columns", self.level.bits(), width)?;
-        let rows_len = product("lifted rows", self.ell, lb)?;
-        // Lifted column `r` is the sum of the columns selected by row `r` of
-        // `W_CRT`; its bit `j` is bit `r` of `W_CRT * row_j`.
-        let mut lifted = Zeroizing::new(vec![0u8; lifted_len]);
+    /// `W_CRT * row_j`, `lambda / 8` bytes. The mask rows at the end of every column
+    /// are left out.
+    fn lift(&self, columns: &[u8]) -> Result<Zeroizing<Vec<u8>>, VoleError> {
+        let mut rows = Zeroizing::new(vec![0u8; product("lifted rows", self.ell, self.lb)?]);
         self.tables
             .w_crt()
-            .apply_to_byte_columns(&mut lifted, &columns, width)?;
-        drop(columns);
-        let mut rows = Zeroizing::new(vec![0u8; rows_len]);
-        for (position, column) in lifted.chunks_exact(width).enumerate() {
-            let (byte, shift) = (position / 8, position % 8);
-            // Eight rows per column byte; `rows` ends after `ell / 8` groups.
-            for (group, bits) in rows.chunks_exact_mut(8 * lb).zip(column.iter()) {
-                for (offset, row) in group.chunks_exact_mut(lb).enumerate() {
-                    if let Some(slot) = row.get_mut(byte) {
-                        *slot |= ((bits >> offset) & 1) << shift;
-                    }
-                }
-            }
-        }
+            .lift_byte_columns(&mut rows, columns, self.width)?;
         Ok(rows)
     }
 }
@@ -747,13 +730,14 @@ pub fn commit_as(
     let mut instance_u = Zeroizing::new(vec![0u8; layout.width]);
     let mut low = Zeroizing::new(vec![0u64; layout.n_mask * layout.delta_words()]);
     let mut shares = Zeroizing::new(vec![0u64; layout.n_mask * layout.delta_words()]);
+    let mut workspace = Workspace::new(layout.d0, layout.ell_hat)?;
     for (instance, shape) in layout.trees.iter().enumerate() {
         let seeds = tree.seeds(instance).ok_or(VoleError::InstanceOutOfRange {
             instance,
             tau: layout.trees.len(),
         })?;
         let block = layout.block(shape, &mut columns);
-        convert_to_vole(
+        convert_in(
             &layout.vole,
             instance,
             iv,
@@ -761,6 +745,7 @@ pub fn commit_as(
             layout.ell_hat,
             &mut instance_u,
             block,
+            &mut workspace,
         )?;
         // `ell` is a multiple of 8: the first `ell / 8` bytes are rows `[0, ell)`.
         let head = &instance_u[..ell_bytes];
@@ -774,6 +759,7 @@ pub fn commit_as(
         layout.fold_mask_values(shape, &instance_u, &mut low);
         layout.fold_mask_rows(shape, block, &mut shares);
     }
+    drop(workspace);
     let mask_values = layout.mask_values(root, iv, &low)?;
 
     // Gates: both labels are hashed; the difference of the two hashes and the
@@ -831,7 +817,8 @@ pub fn commit_as(
     {
         store_words(bytes, words);
     }
-    let v = layout.lift(columns)?;
+    let v = layout.lift(&columns)?;
+    drop(columns);
     Ok(Commitment {
         params: *params,
         tree,
@@ -1023,8 +1010,10 @@ pub fn reconstruct_as(
     let mut selector = vec![0u64; layout.delta_words()];
     load_words(&mut selector, challenge);
 
-    let mut columns = layout.new_columns()?;
+    // `Q` is public, so its columns are freed without an erasure.
+    let mut columns = core::mem::take(&mut *layout.new_columns()?);
     let mut shares = vec![0u64; layout.n_mask * layout.delta_words()];
+    let mut workspace = Workspace::new(layout.d0, layout.ell_hat)?;
     for ((instance, shape), &index) in layout.trees.iter().enumerate().zip(&hidden) {
         let seeds = opened
             .seeds(instance)
@@ -1033,7 +1022,7 @@ pub fn reconstruct_as(
                 tau: layout.trees.len(),
             })?;
         let block = layout.block(shape, &mut columns);
-        convert_to_vole_hidden(
+        convert_hidden_in(
             &layout.vole,
             instance,
             iv,
@@ -1041,6 +1030,7 @@ pub fn reconstruct_as(
             index,
             layout.ell_hat,
             block,
+            &mut workspace,
         )?;
         if instance > 0 {
             let correction = &corrections[(instance - 1) * ell_bytes..instance * ell_bytes];
@@ -1054,7 +1044,8 @@ pub fn reconstruct_as(
         layout.fold_mask_rows(shape, block, &mut shares);
     }
 
-    // The seeds are not needed any more.
+    // The seeds and the buffers of the conversion are not needed any more.
+    drop(workspace);
     let commitment = opened.commitment().to_vec();
     drop(opened);
 
@@ -1095,7 +1086,7 @@ pub fn reconstruct_as(
     // The results are public: they are moved out of the erasing wrappers, not
     // copied.
     let q_masks = core::mem::take(&mut *layout.mask_tags(&shares, &gates)?);
-    let q = core::mem::take(&mut *layout.lift(columns)?);
+    let q = core::mem::take(&mut *layout.lift(&columns)?);
     Ok(Reconstruction {
         commitment,
         hidden,
@@ -1111,6 +1102,7 @@ mod tests {
     use crate::{
         field::{BinaryField, Gf128, Gf192, Gf256},
         params::{FAEST_128F, FAEST_128S, FAEST_192F, FAEST_256F, FAEST_EM_192S},
+        prg::Prg,
     };
 
     const IV: [u8; 16] = [0x5a; 16];
@@ -1507,6 +1499,31 @@ mod tests {
     }
 
     #[test]
+    fn lift_matches_scalar_transpose_with_trailing_mask_bits() {
+        for set in [&FAEST_128F, &FAEST_192F, &FAEST_256F] {
+            let params = row(set, 520);
+            let tables = params.vole().crt_tables().expect("embedded");
+            let layout = Layout::new(&params, tables).expect("matching tables");
+            let width = layout.width;
+            let columns = (0..layout.n_delta * width)
+                .map(|i| u8::try_from((i * 109 + 3 * (i / width)) % 251).expect("byte"))
+                .collect::<Vec<_>>();
+            let mut lifted = vec![0u8; layout.level.bits() * width];
+            tables
+                .w_crt()
+                .apply_to_byte_columns(&mut lifted, &columns, width)
+                .expect("shape");
+            let rows = layout.lift(&columns).expect("valid");
+            assert_eq!(rows.len(), layout.ell * layout.lb);
+            for (i, row) in rows.chunks_exact(layout.lb).enumerate() {
+                for (j, column) in lifted.chunks_exact(width).enumerate() {
+                    assert_eq!(bit(row, j), bit(column, i), "row {i}, column {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn labels_tags_and_the_lift_are_the_table_products() {
         let params = row(&FAEST_128F, 136);
         let tables = params.vole().crt_tables().expect("embedded");
@@ -1531,9 +1548,7 @@ mod tests {
             }
         }
 
-        let lifted = layout
-            .lift(Zeroizing::new(columns.clone()))
-            .expect("valid call");
+        let lifted = layout.lift(&columns).expect("valid call");
         assert_eq!(lifted.len(), 136 * lb);
         let mut selector = [0u64; 2];
         let mut image = [0u64; 2];

@@ -488,7 +488,7 @@ impl HeldPublic {
             "retained public input metadata changed"
         );
         let mut offset = 0;
-        let mut buffer = vec![0u8; 65536];
+        let mut buffer = crate::zeroed_stream_buffer()?;
         let mut digest = Sha256::new();
         loop {
             let read = self.file.read_at(&mut buffer, offset)?;

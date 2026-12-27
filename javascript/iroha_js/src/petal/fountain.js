@@ -78,8 +78,7 @@ export function maskWords(k, crc, id) {
   return maskWordsUnchecked(k, requireU32(crc, "crc"), requireU32(id, "atom id"));
 }
 
-function maskWordsUnchecked(k, crc, id) {
-  const mask = new Uint32Array(maskLen(k));
+function maskWordsUnchecked(k, crc, id, mask = new Uint32Array(maskLen(k))) {
   if (id < k) {
     mask[Math.floor(id / 32)] = 2 ** (id % 32);
     return mask;
@@ -104,6 +103,48 @@ function maskWordsUnchecked(k, crc, id) {
     mask[Math.floor(bit / 32)] |= 2 ** (bit % 32);
   }
   return mask;
+}
+
+/**
+ * Encodes consecutive atoms from a padded, contiguous payload. Packing the
+ * source once avoids chasing a separate byte array for each selected atom.
+ * XOR is bytewise even when operating on native words, since both ends use
+ * the same byte order. The lane header may leave `out` unaligned.
+ */
+export function encodeAtomsInto(source, crc, firstId, count, out, offset) {
+  const k = source.byteLength / ATOM_LEN;
+  const end = firstId + count;
+  const direct = Math.min(k, end) - firstId;
+  if (direct > 0) {
+    out.set(new Uint8Array(source.buffer, source.byteOffset + firstId * ATOM_LEN, direct * ATOM_LEN), offset);
+    if (direct === count) return;
+    offset += direct * ATOM_LEN;
+  }
+  const mask = new Uint32Array(maskLen(k));
+  const atom = new Uint32Array(4);
+  const bytes = new Uint8Array(atom.buffer);
+  for (let id = Math.max(k, firstId); id < end; id += 1) {
+    maskWordsUnchecked(k, crc, id, mask);
+    let a = 0;
+    let b = 0;
+    let c = 0;
+    let d = 0;
+    for (let w = 0; w < mask.length; w += 1) {
+      for (let bits = mask[w]; bits !== 0; bits &= bits - 1) {
+        const at = (w * 32 + countTrailingZeros(bits)) * 4;
+        a ^= source[at];
+        b ^= source[at + 1];
+        c ^= source[at + 2];
+        d ^= source[at + 3];
+      }
+    }
+    atom[0] = a;
+    atom[1] = b;
+    atom[2] = c;
+    atom[3] = d;
+    out.set(bytes, offset);
+    offset += ATOM_LEN;
+  }
 }
 
 /** Encodes atom `id` from the 16-byte source atoms. */
@@ -181,10 +222,11 @@ export class PetalFountainDecoder {
     return this._add(words, Uint8Array.from(data));
   }
 
-  _add(mask, data) {
+  _add(mask, bytes) {
     if (mask.length !== maskLen(this._k)) {
       return false;
     }
+    const data = new Uint32Array(bytes.buffer);
     let word = 0;
     for (;;) {
       while (word < mask.length && mask[word] === 0) {
@@ -200,15 +242,20 @@ export class PetalFountainDecoder {
       const row = this._pivot[column];
       if (row >= 0) {
         const pivot = this._rows[row];
-        for (let w = word; w < mask.length; w += 1) {
+        for (let w = word; w < pivot.end; w += 1) {
           mask[w] ^= pivot.mask[w];
         }
-        for (let byte = 0; byte < ATOM_LEN; byte += 1) {
-          data[byte] ^= pivot.data[byte];
-        }
+        data[0] ^= pivot.data[0];
+        data[1] ^= pivot.data[1];
+        data[2] ^= pivot.data[2];
+        data[3] ^= pivot.data[3];
       } else {
+        // Systematic rows have only one nonzero word. Skip their zero tail
+        // both during future elimination and during back substitution.
+        let end = mask.length;
+        while (mask[end - 1] === 0) end -= 1;
         this._pivot[column] = this._rows.length;
-        this._rows.push({ mask, data });
+        this._rows.push({ mask, data, end });
         return true;
       }
     }
@@ -227,9 +274,9 @@ export class PetalFountainDecoder {
     const solution = new Array(k);
     for (let column = k - 1; column >= 0; column -= 1) {
       const row = this._rows[this._pivot[column]];
-      const value = Uint8Array.from(row.data);
+      const value = row.data.slice();
       const firstWord = column >>> 5;
-      for (let word = firstWord; word < row.mask.length; word += 1) {
+      for (let word = firstWord; word < row.end; word += 1) {
         let bits = row.mask[word];
         if (word === firstWord) {
           // keep only columns strictly above the pivot
@@ -240,13 +287,14 @@ export class PetalFountainDecoder {
           const bit = countTrailingZeros(bits);
           bits = (bits & (bits - 1)) >>> 0;
           const other = solution[word * 32 + bit];
-          for (let byte = 0; byte < ATOM_LEN; byte += 1) {
-            value[byte] ^= other[byte];
-          }
+          value[0] ^= other[0];
+          value[1] ^= other[1];
+          value[2] ^= other[2];
+          value[3] ^= other[3];
         }
       }
       solution[column] = value;
     }
-    return solution;
+    return solution.map((atom) => new Uint8Array(atom.buffer));
   }
 }

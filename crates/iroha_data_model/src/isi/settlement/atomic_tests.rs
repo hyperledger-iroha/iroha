@@ -844,3 +844,39 @@ fn atomic_settlement_requires_one_leg_and_a_participating_owner() {
         }
     }
 }
+
+#[test]
+fn native_payment_return_links_roundtrip_and_separate_full_and_partial_identities() {
+    use crate::isi::{NativePaymentPartialReturnLink, NativePaymentReturnLink};
+
+    let payment = instruction(1);
+    let link = NativePaymentReturnLink {
+        network: payment.network_id,
+        original_settlement_id: payment.settlement_id.clone(),
+        original_transaction: HashOf::from_untyped_unchecked(Hash::new(b"paid")),
+        original_intent_hash: payment.intent_hash().unwrap(),
+    };
+    let partial = NativePaymentPartialReturnLink {
+        original: link.clone(),
+        part: NonZeroU64::MIN,
+    };
+    let json = iroha_primitives::json::Json::new(partial.clone());
+    assert_eq!(
+        json.try_into_any::<NativePaymentPartialReturnLink>()
+            .unwrap(),
+        partial
+    );
+    let id = |number| {
+        link.settlement_id(account(2), NonZeroU64::new(number))
+            .unwrap()
+    };
+    assert_ne!(id(0), id(1));
+    assert_ne!(id(1), id(2));
+    assert_eq!(
+        id(1),
+        partial
+            .original
+            .settlement_id(account(2), Some(partial.part))
+            .unwrap()
+    );
+}

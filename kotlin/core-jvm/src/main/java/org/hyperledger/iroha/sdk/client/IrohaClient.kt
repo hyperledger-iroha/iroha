@@ -41,10 +41,10 @@ interface IrohaClient {
     /**
      * Submits a signed transaction to the node.
      *
-     * The signed bytes are dispatched at most once. A transport or ambiguous HTTP failure completes
-     * the future with [AmbiguousTransactionSubmissionException]; reconcile its transaction hash
-     * before constructing and signing any replacement. A non-canonical admission response completes
-     * the future with [TransactionSubmissionHttpException]; HTTP 202 is the sole success status.
+     * The signed bytes are dispatched at most once. An uncertain outcome, including a redirected
+     * reply or one from a conflicting URI, completes the future with [AmbiguousTransactionSubmissionException].
+     * Reconcile its transaction hash before constructing and signing any replacement.
+     * Other HTTP failures produce [TransactionSubmissionHttpException]. Only a matching HTTP 202 succeeds.
      */
     fun submitTransaction(transaction: SignedTransaction): CompletableFuture<ClientResponse>
 

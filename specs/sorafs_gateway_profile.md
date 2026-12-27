@@ -60,10 +60,12 @@ enforces the response/range byte ceiling. The token-bearing `/car` and
   own 16-byte nonce, which is included in the authenticated request digest and
   deterministic PoR sampling schedule.
 
-Clients MUST attach the Norito-signed manifest envelope (`manifest_signatures.json`)
-using `X-SoraFS-Manifest-Envelope` when requesting a full CAR to allow gateways to
-perform policy checks (the promoted governed-compliance catalog and PDP/PoR
-status).
+Torii authenticates the stored manifest before serving CAR ranges and chunks.
+To present a council approval, attach the exact approved Norito JSON bytes
+(`manifest_signatures.json`) as canonical base64 in one
+`X-SoraFS-Manifest-Envelope` header. The decoded limit is 48 KiB. The active
+pin must retain the digest of those bytes. An automatically approved pin
+without a council commitment cannot authenticate this header.
 
 V1 has one production gateway implementation: Torii backed by finalized ledger
 state. The former standalone `sorafs_gateway` process and its
@@ -120,8 +122,9 @@ All successful responses (2xx) MUST include:
   MUST compare it with the approved finalized native pin record; this header is
   not an independent trust anchor.
 
-Gateways MUST fail requests with `428 Precondition Required` when the manifest
-envelope is missing or does not match the locally cached admission record.
+Torii rejects duplicate, malformed or unapproved council envelopes on token-bearing
+requests with `428 Precondition Required`. Omitting the header relies on the
+validated local manifest and makes no council approval claim.
 
 ### 3.2. Range Support
 
@@ -202,17 +205,20 @@ Gateways MUST return deterministic error codes for refusal paths:
 | Condition                                            | Status | Body                                                     |
 |------------------------------------------------------|--------|----------------------------------------------------------|
 | Unsupported chunker profile                          | 406    | `{ "error": "unsupported_chunker", "handle": "..." }`    |
-| Manifest envelope missing/invalid                    | 428    | `{ "error": "manifest_envelope_required" }`              |
-| Manifest not admitted / admission registry unavailable | 412  | `{ "error": "provider_not_admitted" \| "admission_unavailable" }` |
-| Missing provider identifier for admission/capability | 428    | `{ "error": "provider_id_missing" }`                     |
+| Manifest envelope missing/invalid                    | 428    | `{ "code": "manifest_envelope_required", "message": "..." }` |
+| Manifest not admitted / admission registry unavailable | 412  | `{ "code": "provider_not_admitted" \| "admission_unavailable", "message": "..." }`; an unadmitted provider also carries `details.field="provider_id_hex"` and its hex ID in `details.actual` |
+| Missing provider identifier for admission/capability | 428    | `{ "code": "provider_id_missing", "message": "..." }` |
 | Downgrade attempt (missing headers)                  | 428    | `{ "error": "required_headers_missing" }`                |
-| Rate limit                                           | 429    | `{ "error": "rate_limited", "reason": "..." }`           |
-| Governed-compliance denial (provider/manifest/CID/URL) | 451  | `{ "error": "gateway_compliance_denied", "source": "baseline" \| "legal_safety_hold", "catalog_digest_hex": "<64-lower-hex>" }` |
-| Governed-compliance state unavailable, invalid, or stale | 503 | `{ "error": "gateway_compliance_unavailable", "message": "..." }` |
+| Rate limit / temporary ban                            | 429    | `{ "code": "rate_limited" \| "temporarily_banned", "message": "...", "details": { "retry_after_seconds": 1 } }`; delay matches `Retry-After` |
+| Governed-compliance denial (provider/manifest/CID/URL) | 451  | `{ "code": "gateway_compliance_denied", "message": "...", "details": { "layer": "gateway_compliance", "reject_code": "baseline" \| "legal_safety_hold", "field": "catalog_digest_hex", "actual": "<64-lower-hex>" } }` |
+| Governed-compliance state unavailable, invalid, or stale | 503 | `{ "code": "gateway_compliance_unavailable", "message": "...", "details": { "retry_after_seconds": 1 } }` |
+| Local payload quarantined pending verified repair    | 503    | `{ "code": "sorafs_payload_quarantined", "message": "manifest payload is quarantined pending verified repair", "details": { "retry_after_seconds": 1 } }` |
 | Internal errors                                      | 500    | `{ "error": "internal", "request_id": "..." }`           |
 
-Clients MUST treat any non-2xx response as a refusal and exclude the gateway
-from the multi-source schedule until an operator review occurs.
+Clients MUST treat any non-2xx response as a refusal of that request. A `429`
+applies the bounded `Retry-After` cooldown without counting as a provider-health
+failure. The retrieval scheduler applies its configured retry and failure limits
+to other failures and retains validated `451` policy evidence.
 
 Policy refusals disclose only the stable refusal category; they do not echo
 required policy labels or moderation slugs. The CDN-wide ceiling is charged to
@@ -223,15 +229,22 @@ the opaque `X-SoraFS-Client` telemetry label, and its inactive-subject table is
 hard-bounded.
 
 The `451` response is derived only from the currently promoted, threshold-
-approved compliance catalog. Its `source` records whether the effective denial
+approved compliance catalog. Its `details.reject_code` records whether the effective denial
 came from the baseline catalog or a legal/safety hold, and
-`catalog_digest_hex` binds the response to that catalog. Accepted appeals take
+`details.actual` binds the response to that catalog with
+`details.field="catalog_digest_hex"` and `details.layer="gateway_compliance"`.
+Clients require exactly the three top-level fields and four detail fields shown
+above; `message` is human-readable context, not policy authority. Accepted appeals take
 precedence over baseline policy but not legal/safety holds. There is no
 process-local denial-list fallback. If the controller cannot evaluate against
 a fresh serving catalog—including missing controller state, an expired or
 invalid catalog, persistence conflict, or failed clock evaluation—the gateway
 MUST fail closed with `503 gateway_compliance_unavailable`. Both `451` and
-`503` responses MUST include `Cache-Control: private, no-store, max-age=0`.
+compliance `503` responses MUST include `Cache-Control: private, no-store, max-age=0`.
+The HTTP boundary supplies matching `Retry-After` and
+`details.retry_after_seconds` for `429` and `503`; absent a producer delay, it
+uses one second. A retry hint never establishes that quarantined bytes are safe
+to serve.
 
 ### 5.1. Policy Matrix Surface (Fixtures)
 
@@ -243,7 +256,7 @@ exercise the canonical status matrix:
   headers (`B2`), `412` for admission failures (`B5`).
 - Governed-compliance enforcement: `451 gateway_compliance_denied` for a
   catalog-bound refusal (`D1`). Production responses also carry the decision
-  `source` and `catalog_digest_hex`.
+  source and catalog digest in `details.reject_code` and `details.actual`.
 
 Capability refusal fixtures (`fixtures/sorafs_gateway/capability_refusal`) mirror
 the same codes and are used by SDK and gateway self-certification suites to

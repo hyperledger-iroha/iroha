@@ -53,6 +53,11 @@ public sealed class ToriiIdentifierReceiptTests
         var receipt = ValidIdentifierResolveResponse();
         SetNestedString(receipt, "payload.execution.backend", backend);
         SetNestedString(receipt, "payload.execution.verification_mode", mode);
+        if (mode == "proof")
+        {
+            receipt["attestation"] = JsonNode.Parse("""{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""");
+        }
+
         var decoded = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(receipt.ToJsonString())!;
         Assert.Equal(backend, decoded.Backend);
         var roundTrip = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(JsonSerializer.Serialize(decoded))!;
@@ -138,7 +143,7 @@ public sealed class ToriiIdentifierReceiptTests
     [InlineData("payload.opaque_id", " opaque-1 ")]
     [InlineData("payload.receipt_hash", " receipt-1 ")]
     [InlineData("payload.uaid", " uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ")]
-    [InlineData("payload.account_id", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT ")]
+    [InlineData("payload.account_id", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK ")]
     [InlineData("payload.execution.backend", " bfv-programmed-v1 ")]
     [InlineData("attestation.signature", " ABCD ")]
     public void IdentifierResolveResponseRejectsPaddedReceiptFields(string field, string value)
@@ -284,7 +289,7 @@ public sealed class ToriiIdentifierReceiptTests
             "opaque_id" => valid with { OpaqueId = "opaque-2" },
             "receipt_hash" => valid with { ReceiptHash = "receipt-2" },
             "uaid" => valid with { Uaid = "uaid:1111111111111111111111111111111111111111111111111111111111111111" },
-            "account_id" => valid with { AccountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV" },
+            "account_id" => valid with { AccountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ" },
             "resolved_at_ms" => valid with { ResolvedAtMilliseconds = 1710000000001L },
             "expires_at_ms" => valid with { ExpiresAtMilliseconds = 1710003600001L },
             "backend" => valid with { Backend = "bfv-programmed-sha3-256-v2" },
@@ -299,17 +304,24 @@ public sealed class ToriiIdentifierReceiptTests
         Assert.Contains("must match", error.Message);
     }
 
-    [Fact]
-    public void IdentifierResolveResponseWriteRejectsSignaturePayloadHex()
+    [Theory]
+    [InlineData("proof", """{"kind":"signed","signature":"ABCD"}""", "verification_mode")]
+    [InlineData("signed", """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""", "verification_mode")]
+    [InlineData("signed", """{"kind":"signed","signature":"ABCD","algorithm":"other"}""", "unexpected fields")]
+    [InlineData("proof", """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID","extra":null}""", "unexpected fields")]
+    public void IdentifierReceiptRejectsConflictingOrExtraAttestationFields(
+        string mode, string attestation, string reason)
     {
         var valid = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(
             ValidIdentifierResolveResponse().ToJsonString())!;
-        var response = valid with { SignaturePayloadHex = "ABCD" };
+        var json = NestedIdentifierResolveResponse(attestation, NestedIdentifierPayloadJson(verificationMode: mode));
+        var readError = Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(json));
+        Assert.Contains(reason, readError.Message);
 
-        var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
-
-        Assert.Contains("signature_payload_hex", error.Message);
-        Assert.Contains("must be empty", error.Message);
+        var writeError = Assert.Throws<JsonException>(() =>
+            JsonSerializer.Serialize(valid with { SignaturePayload = JsonNode.Parse(json) }));
+        Assert.Contains(reason, writeError.Message);
     }
 
     [Fact]
@@ -322,6 +334,7 @@ public sealed class ToriiIdentifierReceiptTests
         var receipt = JsonNode.Parse(serialized)!.AsObject();
 
         Assert.False(receipt.ContainsKey("policy_id"));
+        Assert.False(receipt.ContainsKey("signature_payload_hex"));
         Assert.Equal("phone#retail", receipt["payload"]!["policy_id"]!.GetValue<string>());
         Assert.Equal("ABCD", receipt["attestation"]!["signature"]!.GetValue<string>());
     }
@@ -336,12 +349,11 @@ public sealed class ToriiIdentifierReceiptTests
         Assert.Equal("phone#retail", receipt.PolicyId);
         Assert.Equal("opaque-1", receipt.OpaqueId);
         Assert.Equal("receipt-1", receipt.ReceiptHash);
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", receipt.AccountId);
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", receipt.AccountId);
         Assert.Equal(1710000000000L, receipt.ResolvedAtMilliseconds);
         Assert.Equal(1710003600000L, receipt.ExpiresAtMilliseconds);
         Assert.Equal("bfv-programmed-v1", receipt.Backend);
         Assert.Equal("ABCD", receipt.Signature);
-        Assert.Equal(string.Empty, receipt.SignaturePayloadHex);
         Assert.Equal("signed", receipt.SignaturePayload!["attestation"]!["kind"]!.GetValue<string>());
     }
 
@@ -349,12 +361,13 @@ public sealed class ToriiIdentifierReceiptTests
     public void IdentifierResolveResponseDeserializesNestedProofReceiptEnvelope()
     {
         var receipt = JsonSerializer.Deserialize<ToriiIdentifierResolveResponse>(
-            NestedIdentifierResolveResponse("""{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}"""));
+            NestedIdentifierResolveResponse(
+                """{"kind":"proof","proof_backend":"pipa-r/pasta","proof_b64":"AQID"}""",
+                NestedIdentifierPayloadJson(verificationMode: "proof")));
 
         Assert.NotNull(receipt);
         Assert.Equal("phone#retail", receipt.PolicyId);
         Assert.Equal(string.Empty, receipt.Signature);
-        Assert.Equal(string.Empty, receipt.SignaturePayloadHex);
         Assert.Equal("proof", receipt.SignaturePayload!["attestation"]!["kind"]!.GetValue<string>());
     }
 
@@ -577,7 +590,7 @@ public sealed class ToriiIdentifierReceiptTests
 
     [Theory]
     [InlineData("policy_id", " phone#retail ")]
-    [InlineData("owner", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT ")]
+    [InlineData("owner", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK ")]
     [InlineData("normalization", " phone_e164 ")]
     [InlineData("resolver_public_key", " ed25519:0123456789abcdef ")]
     [InlineData("backend", " bfv-programmed-v1 ")]
@@ -684,7 +697,7 @@ public sealed class ToriiIdentifierReceiptTests
         return new JsonObject
         {
             ["policy_id"] = "phone#retail",
-            ["owner"] = "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+            ["owner"] = "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
             ["active"] = true,
             ["normalization"] = "phone_e164",
             ["program_id"] = "identifier_lookup_retail",
@@ -704,7 +717,7 @@ public sealed class ToriiIdentifierReceiptTests
         return """
             {
               "policy_id": "phone#retail",
-              "owner": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "owner": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "active": true,
               "normalization": "phone_e164",
               "program_id": "identifier_lookup_retail",
@@ -738,12 +751,13 @@ public sealed class ToriiIdentifierReceiptTests
         string executionExecutedAtJson = "1710000000000",
         string executionExpiresAtJson = "1710003600000",
         string openingOpenedAtJson = "1710000000000",
-        string openingExpiresAtJson = "1710003600000")
+        string openingExpiresAtJson = "1710003600000",
+        string verificationMode = "signed")
     {
         return $$"""
             {
                 "policy_id": "phone#retail",
-                "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                 "opaque_id": "opaque-1",
                 "receipt_hash": "receipt-1",
                 "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -751,7 +765,7 @@ public sealed class ToriiIdentifierReceiptTests
                   "program_id": "identifier_lookup_retail",
                   "program_digest": "program-digest",
                   "backend": "bfv-programmed-v1",
-                  "verification_mode": "signed",
+                  "verification_mode": {{JsonSerializer.Serialize(verificationMode)}},
                   "input_ciphertext_hash": "input-hash",
                   "output_ciphertext_hash": "output-hash",
                   "parameter_digest": "parameter-digest",
@@ -783,7 +797,7 @@ public sealed class ToriiIdentifierReceiptTests
         return """
             {
                 "policy_id": "phone#retail",
-                "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                 "opaque_id": "opaque-1",
                 "receipt_hash": "receipt-1",
                 "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

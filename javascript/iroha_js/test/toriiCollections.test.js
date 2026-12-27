@@ -236,7 +236,7 @@ for (const [name, makeClient] of CLIENTS) {
 
   test(`${name}: leaving the loop or aborting stops paging`, async () => {
     const { calls, fetchImpl } = recordingFetch((_call, index) =>
-      jsonResponse({ items: [{ id: `item${index}` }], next_cursor: `c${index}` }),
+      jsonResponse({ items: [{ id: `item${index}`, controller: { status: "absent" } }], next_cursor: `c${index}` }),
     );
     const client = makeClient(fetchImpl);
     for await (const item of client.accounts.iterate()) {
@@ -325,7 +325,7 @@ for (const [name, makeClient] of CLIENTS) {
 
   test(`${name}: wide integers stay exact in requests and responses`, async () => {
     const { calls, fetchImpl } = recordingFetch(() =>
-      new Response('{"items":[{"id":"a","nonce":18446744073709551615,"ratio":0.5,"q":"12345678901234567890"}],"next_cursor":null}', {
+      new Response('{"items":[{"id":"a","nonce":18446744073709551615,"ratio":0.5,"q":"12345678901234567890","controller":{"status":"too_large"}}],"next_cursor":null}', {
         status: 200,
         headers: { "content-type": "application/json" },
       }),
@@ -333,7 +333,9 @@ for (const [name, makeClient] of CLIENTS) {
     const client = makeClient(fetchImpl);
     const page = await client.accounts.list({ filter: field("nonce").eq(18_446_744_073_709_551_615n) });
     assert.equal(calls[0].body, '{"filter":{"op":"eq","args":["nonce",18446744073709551615]}}');
-    assert.deepEqual(page.items, [{ id: "a", nonce: 18_446_744_073_709_551_615n, ratio: 0.5, q: "12345678901234567890" }]);
+    assert.deepEqual(page.items, [{
+      id: "a", nonce: 18_446_744_073_709_551_615n, ratio: 0.5, q: "12345678901234567890", controller: { status: "too_large" },
+    }]);
     assert.equal(Object.getPrototypeOf(page.items[0]), Object.prototype);
   });
 
@@ -400,6 +402,7 @@ test("ToriiBrowserClient signs collection queries through its sign callback", as
     networkId: NETWORK_ID,
     canonicalRequestAuth: {
       accountId: ALIAS_ACCOUNT,
+      publicKey: new Uint8Array(32).fill(2),
       sign: async ({ body, method, path }) => {
         messages.push({ body, method, path });
         return Buffer.alloc(64, 1).toString("base64");
@@ -424,6 +427,27 @@ test("ListQuery instances can be reused across clients", async () => {
 });
 
 for (const [name, makeClient] of CLIENTS) {
+  test(`${name}: complete account rows require the three-state controller; projections pass`, async () => {
+    const recorded = { status: "recorded", record: { kind: "Single", payload: `ed0120${"AB".repeat(32)}` } };
+    for (const property of ["accounts", "explorerAccounts"]) {
+      for (const controller of [recorded, { status: "absent" }, { status: "too_large" }]) {
+        const row = { id: "a", controller };
+        const { fetchImpl } = recordingFetch(() => jsonResponse({ items: [row], next_cursor: null }));
+        assert.deepEqual((await makeClient(fetchImpl)[property].list()).items, [row]);
+      }
+      for (const row of [
+        { id: "a" }, { id: "a", controller: null }, { id: "a", controller: { status: "unknown" } },
+        { id: "a", controller: { status: "absent", record: recorded.record } },
+        { id: "a", controller: { ...recorded, extra: true } },
+      ]) {
+        const { fetchImpl } = recordingFetch(() => jsonResponse({ items: [row], next_cursor: null }));
+        await assert.rejects(makeClient(fetchImpl)[property].list(), /controller/u, `${property} ${JSON.stringify(row)}`);
+      }
+      const { fetchImpl } = recordingFetch(() => jsonResponse({ items: [{ id: "a" }], next_cursor: null }));
+      assert.deepEqual((await makeClient(fetchImpl)[property].list({ select: ["id"] })).items, [{ id: "a" }]);
+    }
+  });
+
   test(`${name}: Explorer pages retain wire rows and reject retired envelopes and oversized pages`, async () => {
     const row = { height: 9, created_at: "today", transactions_total: 2 };
     const { fetchImpl } = recordingFetch(() => jsonResponse({ items: [row], next_cursor: null }));

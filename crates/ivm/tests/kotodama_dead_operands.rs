@@ -9,7 +9,7 @@ use ivm::{
 use kotodama_lang::compiler::Compiler;
 
 fn compile(source: &str) -> Vec<u8> {
-    Compiler::new_c10()
+    Compiler::new()
         .compile_source(source)
         .expect("canonical typed compiler")
 }

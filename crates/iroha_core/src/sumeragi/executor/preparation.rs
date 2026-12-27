@@ -176,6 +176,9 @@ pub(super) fn validation_failure(
         BlockValidationError::NativeHistory(original) => {
             return Ok(super::parent_native_source_error(&original));
         }
+        BlockValidationError::PqBeaconPending => {
+            return Ok(PublicationError::Retryable(error.to_string()));
+        }
         BlockValidationError::NativeSourceChanged { .. } => {
             return Ok(if cfg!(all(test, sumeragi_core_mutation = "HC98")) {
                 PublicationError::RecoveryRequired(error.to_string())

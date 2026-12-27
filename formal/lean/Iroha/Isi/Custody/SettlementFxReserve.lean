@@ -30,15 +30,14 @@ theorem preflight_ok (m i a w v p) : (reservePreflight m i a).run w = .ok (p,v) 
 def admit : ReserveAction → AccountId → Prog Full Unit
   | .refund, _ => pure ()
   | .fund, a => do
+    -- The escrow account is a protocol account, which has no controller: no controller policy
+    -- is checked before it is registered.
     let w ← view
-    let allowed ← Iroha.Isi.Asset.readResult w.fam.numeric.admission.allowedAlgorithms
-    require (allowed.contains 0) .policy
     if !w.ledger.account a then ledger (.account a true)
 
 def Admitted (m : ReserveAction) (a : AccountId) (w v : World Full) : Prop :=
   match m with
-  | .fund => (∃ allowed, w.fam.numeric.admission.allowedAlgorithms = .ok allowed ∧ 0 ∈ allowed) ∧
-      v = {w with ledger := Escrow.withAccount w.ledger a}
+  | .fund => v = {w with ledger := Escrow.withAccount w.ledger a}
   | .refund => v = w
 
 theorem admit_ok (m a w v) {u : Unit} : (admit m a).run w = .ok (u,v) ↔ Admitted m a w v := by
@@ -47,10 +46,9 @@ theorem admit_ok (m a w v) {u : Unit} : (admit m a).run w = .ok (u,v) ↔ Admitt
   | refund => simp [admit,Admitted,eq_comm]
   | fund =>
     cases ha : w.ledger.account a <;>
-      isi_ok [admit,Admitted,Iroha.Isi.Asset.readResult_ok,Escrow.withAccount,ha,LedgerEvent.apply,Escrow.put]
+      isi_ok [admit,Admitted,Escrow.withAccount,ha,LedgerEvent.apply,Escrow.put]
     all_goals simp [LedgerEvent.apply]
-    all_goals exact ⟨fun ⟨xs,hx,hm,he⟩ => ⟨⟨xs,hx,hm⟩,he.symm⟩,
-      fun ⟨⟨xs,hx,hm⟩,he⟩ => ⟨xs,hx,hm,he.symm⟩⟩
+    all_goals exact eq_comm
 
 def mode : ReserveAction → Asset.Mode | .fund => .deposit | .refund => .refund
 

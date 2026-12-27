@@ -169,11 +169,10 @@ fn inner<S: Field>(a: &[S], b: &[S]) -> S {
         .sum()
 }
 
-fn begin<C: PastaCurve>(gens: &Gens<C>, t: &mut Transcript<C>, p: &C, kappa: &F<C>) -> C {
-    t.point(b"ipa/commitment", &p.to_affine());
+fn begin<C: PastaCurve>(t: &mut Transcript<C>, p: &Aff<C>, kappa: &F<C>) -> F<C> {
+    t.point(b"ipa/commitment", p);
     t.scalar(b"ipa/value", kappa);
-    let zeta: F<C> = t.endo_challenge(b"ipa/zeta");
-    C::from(gens.u) * zeta
+    t.endo_challenge(b"ipa/zeta")
 }
 
 /// Bind inherited claims in order. Both sides evaluate their weights in factored
@@ -225,7 +224,7 @@ pub fn prove<C: PastaCurve>(
         add_weighted_source(&mut x, us, power);
         folded_weight(us)
     });
-    let u_point = begin(gens, t, &p, &kappa);
+    let u_point = C::from(gens.u) * begin(t, &p.to_affine(), &kappa);
     let h = C::from(gens.h);
     // U as a base of the L/R sums: the value and blind terms are folded into
     // each sum instead of separate scalar multiplications.
@@ -380,6 +379,32 @@ pub(crate) fn decide_generator<C: PastaCurve>(
     Ok(())
 }
 
+/// Recover the Schnorr commitment from public responses and challenges.
+#[allow(clippy::too_many_arguments)]
+fn opening_commitment<C: PastaCurve>(
+    gens: &Gens<C>,
+    p: Aff<C>,
+    kappa: F<C>,
+    proof: &IpaProof<C>,
+    us: &[F<C>],
+    b_final: F<C>,
+    zeta: F<C>,
+    c: F<C>,
+) -> C {
+    debug_assert_eq!(us.len(), proof.lr.len());
+    let u_base = C::from(gens.u);
+    let mut folded = C::from(p) + u_base.mul_vartime(&(kappa * zeta));
+    // u*P + u²*L + R = u*(P + u*L) + R. Both multiplications use the
+    // same public endoscalar, whose two GLV components fit in 65 bits.
+    for (&u, &(l, r)) in us.iter().zip(&proof.lr) {
+        folded = (folded + C::from(l).mul_vartime(&u)).mul_vartime(&u) + C::from(r);
+    }
+    C::from(proof.g_final).mul_vartime(&proof.z1)
+        + u_base.mul_vartime(&(zeta * b_final * proof.z1))
+        + C::from(gens.h).mul_vartime(&proof.z2)
+        - folded.mul_vartime(&c)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify<C: PastaCurve, D: crate::generator_claim::GeneratorDecision<C>>(
     gens: &Gens<C>,
@@ -397,32 +422,33 @@ pub(crate) fn verify<C: PastaCurve, D: crate::generator_claim::GeneratorDecision
     if claims.iter().any(|claim| claim.us.len() != proof.lr.len()) {
         return Err("ipa: inherited claim dimension".into());
     }
+    if bool::from(C::from(proof.a).is_identity()) {
+        return Err("ipa: identity commitment".into());
+    }
     let (p, kappa) = fold_claims(t, p, kappa, claims, |us, _| folded_weight(us));
-    let u_point = begin(gens, t, &p, &kappa);
-    let mut folded = p + u_point * kappa;
+    let p = p.to_affine();
+    let zeta = begin(t, &p, &kappa);
     let mut us = Vec::with_capacity(proof.lr.len());
     for (l, r) in &proof.lr {
         t.point(b"ipa/L", l);
         t.point(b"ipa/R", r);
-        let u: F<C> = t.endo_challenge(b"ipa/u");
-        folded = folded * u + C::from(*l) * u.square() + C::from(*r);
-        us.push(u);
+        us.push(t.endo_challenge(b"ipa/u"));
     }
     let b_final = folded_weight(&us);
-    let decision = D::decide(gens, &us, proof.g_final)?;
     t.point(b"ipa/G", &proof.g_final);
     t.point(b"ipa/A", &proof.a);
     let c: F<C> = t.endo_challenge(b"ipa/c");
-    let lhs = (C::from(proof.g_final) + u_point * b_final) * proof.z1 + C::from(gens.h) * proof.z2;
-    let rhs = C::from(proof.a) + folded * c;
-    if lhs != rhs {
+    if opening_commitment(gens, p, kappa, proof, &us, b_final, zeta, c) != C::from(proof.a) {
         return Err("ipa: final opening".into());
     }
-    if bool::from(C::from(proof.a).is_identity()) {
-        return Err("ipa: identity commitment".into());
-    }
-    Ok(decision)
+    // This independent decision can require all n installed generators.
+    // Only pay for it after the logarithmic-size opening check passes.
+    D::decide(gens, &us, proof.g_final)
 }
+
+#[cfg(test)]
+#[path = "ipa_opening_tests.rs"]
+mod opening_tests;
 
 #[cfg(test)]
 mod generator_tests {

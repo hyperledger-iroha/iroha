@@ -1,6 +1,6 @@
 import Iroha.Isi.Amx.GlobalHandoff
 
-/-! What one participant instruction does to the escrow table and to the vote records. -/
+/-! How one participant instruction changes the logical escrow history and vote records. -/
 
 namespace Iroha.Isi.Amx
 variable {A : Type}
@@ -78,7 +78,7 @@ theorem Moves.same {W : Record → Prop} {f g : PState A} (hb : Books f)
 theorem register_moves {W : Record → Prop} {ctx : PCtx A} {d source : Nat} {w v : World (PState A)}
     (hb : Books w.fam) (h : (registerParticipant ctx d source).run w = .ok ((), v)) :
     Moves W w.fam v.fam := by
-  obtain ⟨s, t, _, _, hn, _, _, _, _, _, rfl⟩ := registerParticipant_ok.1 h
+  obtain ⟨s, t, _, _, hn, _, _, _, _, rfl⟩ := registerParticipant_ok.1 h
   exact .same hb (by simp [escrowsOf, hn, newParticipant]) rfl
 
 theorem handoff_moves {W : Record → Prop} {ctx : PCtx A} {d : Nat} {b : Block} {w v : World (PState A)}

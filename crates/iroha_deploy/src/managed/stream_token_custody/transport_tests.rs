@@ -11,6 +11,8 @@ use sorafs_manifest::signer::{
 use std::{collections::BTreeMap, io};
 const FINALITY_PATH: &str = "/v1/bridge/finality/1";
 
+/// The token-signer and attester keys come from their credential files: a role account carries
+/// no key (`specs/account_id_commitment.md` section 6.2).
 pub(super) fn policy(coordinator: &ManagedStreamTokenCustody) -> SignerCustodyPolicyV1 {
     let now = now_ms().unwrap();
     SignerCustodyPolicyV1 {
@@ -28,11 +30,11 @@ pub(super) fn policy(coordinator: &ManagedStreamTokenCustody) -> SignerCustodyPo
             algorithm: SignerKeyAlgorithmV1::Ed25519,
             public_key: coordinator
                 .authority
-                .provider_role(StreamTokenAuthorityRole::TokenSigner)
-                .unwrap()
-                .try_signatory()
-                .unwrap()
-                .clone(),
+                .provider_role_key(
+                    coordinator.authority.provider_id().unwrap(),
+                    StreamTokenAuthorityRole::TokenSigner,
+                )
+                .unwrap(),
             key_revision: 1,
             policy_revision: 1,
             policy_digest: [4; 32],
@@ -46,11 +48,11 @@ pub(super) fn policy(coordinator: &ManagedStreamTokenCustody) -> SignerCustodyPo
         },
         attester_public_key: coordinator
             .authority
-            .provider_role(StreamTokenAuthorityRole::CustodyAttester)
-            .unwrap()
-            .try_signatory()
-            .unwrap()
-            .clone(),
+            .provider_role_key(
+                coordinator.authority.provider_id().unwrap(),
+                StreamTokenAuthorityRole::CustodyAttester,
+            )
+            .unwrap(),
         active_from_unix_ms: now - 1_000,
         active_until_unix_ms: now + 300_000,
         max_validity_ms: 60_000,

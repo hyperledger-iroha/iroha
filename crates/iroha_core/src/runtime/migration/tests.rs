@@ -7,7 +7,6 @@ use iroha_data_model::{
     account::AccountId,
     runtime::lifecycle::{
         ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-        committee_digest,
     },
 };
 
@@ -94,7 +93,6 @@ fn world() -> World {
 
 /// Record `change` as scheduled and attested by every validator, so it activates at its height.
 fn schedule(world: &World, change: &ChangeSetV1) {
-    let committee = committee();
     let attestations = validators()
         .iter()
         .map(|pair| {
@@ -104,7 +102,6 @@ fn schedule(world: &World, change: &ChangeSetV1) {
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 0,
                 valid_until: u64::MAX,
@@ -116,6 +113,7 @@ fn schedule(world: &World, change: &ChangeSetV1) {
         })
         .collect::<Vec<_>>();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -164,7 +162,6 @@ fn run_block(world: &World, height: u64, writes: impl FnOnce(&mut crate::state::
 }
 
 fn run_stages_for_testing(world: &mut WorldBlock<'_>, height: u64) -> MigrationBoundaryResult<()> {
-    let config = iroha_config::parameters::actual::LaneConfig::default();
     let lane_map = std::collections::BTreeMap::new();
     let mut quantity_candidate =
         crate::state::fastpq_quantity_capture::QuantityCandidateArchive::default();
@@ -172,7 +169,6 @@ fn run_stages_for_testing(world: &mut WorldBlock<'_>, height: u64) -> MigrationB
         world,
         height,
         &mut MigrationContext {
-            lane_config: &config,
             current_slot: 0,
             lane_map: &lane_map,
             quantity_candidate: &mut quantity_candidate,
@@ -482,6 +478,46 @@ fn live_barrier_mirrors_the_stage_fault_sentinel_before_and_after_copy_completio
 }
 
 #[test]
+fn completed_copy_mirrors_inserts_beyond_the_cursor_even_for_an_empty_source() {
+    with_migration(|| {
+        let accounts = accounts();
+        for retained in [0, 2] {
+            let world = world();
+            let mut setup = world.block();
+            for key in &accounts[retained..] {
+                setup.tx_sequences.remove(key.clone());
+            }
+            setup.commit();
+            schedule_step(&world, MigrationStep::Start, 10);
+            // The final stage runs before this block's own writes. No later stage will
+            // visit this new key, so the same block's barrier must already cover it.
+            run_block(&world, 10, |block| {
+                block.tx_sequences.insert(accounts[3].clone(), 3);
+            });
+            let completed = record(&world);
+            assert_eq!(completed.status, MigrationStatusV1::Complete(10));
+            assert_eq!(completed.cursor.is_empty(), retained == 0);
+            let (old, new) = rows(&world);
+            assert_eq!(new, copied(&old));
+
+            run_block(&world, 11, |block| {
+                block.tx_sequences.remove(accounts[3].clone());
+                block.tx_sequences.insert(accounts[4].clone(), 4);
+            });
+            assert_eq!(record(&world), completed);
+            let cutover = schedule_step(&world, MigrationStep::CutOver, 12);
+            run_block(&world, 12, |_| {});
+            assert_eq!(
+                status_of(&world, &cutover),
+                ChangeSetStatusV1::Activated(12)
+            );
+            let (old, new) = rows(&world);
+            assert_eq!(new, copied(&old));
+        }
+    });
+}
+
+#[test]
 fn a_failing_stage_faults_the_migration_without_writing() {
     with_migration(|| {
         let world = world();
@@ -543,6 +579,156 @@ fn a_root_without_the_lifecycle_state_admits_no_migration() {
             "{reason}"
         );
     });
+}
+
+#[test]
+fn inactive_migration_cannot_authorize_retirement_or_leave_an_orphan_cursor() {
+    with_migration(|| {
+        let world = world();
+        let original = rows(&world);
+        let catalog = release_catalog().unwrap();
+        let migration = migration_id(&world);
+        let from = catalog.world_storage[FROM];
+        let selection = world.view().runtime_selection().clone();
+        for step in [MigrationStep::CutOver, MigrationStep::Retire] {
+            assert!(draft_step(&world.view(), network(), MODULE, step, 10, [0; 32]).is_err());
+        }
+        // A hand-authored change can still be closed over its published definitions.
+        // Even unanimous support cannot turn the identity exclusion into a drain.
+        for (height, retire) in [(10, true), (11, false)] {
+            let view = world.view();
+            let mut change = draft_step(
+                &view,
+                network(),
+                MODULE,
+                MigrationStep::Start,
+                height,
+                [0; 32],
+            )
+            .unwrap();
+            let mut successor = selection.clone();
+            change.transitions.clear();
+            if retire {
+                successor.installed_storage.retain(|id| *id != from);
+                change
+                    .transitions
+                    .push(SelectionTransitionV1::RetireStorage(from));
+            } else {
+                change
+                    .transitions
+                    .push(SelectionTransitionV1::Activate(migration));
+            }
+            change.transitions.extend([
+                SelectionTransitionV1::Restrict {
+                    definition: migration,
+                    restriction: RestrictionKindV1::Disabled,
+                },
+                SelectionTransitionV1::Deactivate(migration),
+            ]);
+            change.successor = successor.id().unwrap();
+            change
+                .apply(
+                    &selection,
+                    &PublishedDefinitions(view.runtime_definitions()),
+                )
+                .expect("the selection alone cannot authorize these migration effects");
+            drop(view);
+            schedule(&world, &change);
+            run_block(&world, height, |_| {});
+            assert_eq!(
+                status_of(&world, &change),
+                ChangeSetStatusV1::Lapsed(height)
+            );
+            assert_eq!(rows(&world), original);
+            let view = world.view();
+            assert_eq!(view.runtime_selection(), &selection);
+            assert!(view.runtime_definitions().get(&migration).is_none());
+            assert!(view.runtime_migrations().is_empty());
+        }
+    });
+}
+
+#[test]
+fn an_inactive_exclusion_cannot_replace_the_live_migration_cursor() {
+    use crate::runtime::catalog::migrations::MigrationAddition;
+    let second = MigrationAddition {
+        module: "iroha.test.migration.second",
+        ..SEQUENCES
+    };
+    let third = MigrationAddition {
+        module: "iroha.test.migration.third",
+        ..SEQUENCES
+    };
+    test_catalog::with_release(
+        &[MIGRATED, RUNTIME_LIFECYCLE],
+        &[SEQUENCES, second, third],
+        || {
+            let world = world();
+            schedule_step(&world, MigrationStep::Start, 10);
+            run_block(&world, 10, |_| {});
+            let first = migration_id(&world);
+            let mut current = first;
+            for (height, module) in [(11, second.module), (12, third.module)] {
+                let view = world.view();
+                let mut change = draft_step(
+                    &view,
+                    network(),
+                    module,
+                    MigrationStep::Start,
+                    height,
+                    [0; 32],
+                )
+                .unwrap();
+                let mut successor = view.runtime_selection().clone();
+                let (next, _) = release_catalog()
+                    .unwrap()
+                    .migration_definition(module, &successor)
+                    .unwrap();
+                let index = successor.active.binary_search(&current).unwrap();
+                successor.active[index] = next;
+                successor.active.sort_unstable();
+                change.successor = successor.id().unwrap();
+                // At height 12 the exclusion of the already replaced first migration
+                // precedes the deactivation of the one that actually owns the barrier.
+                for id in [Some(first), (current != first).then_some(current)]
+                    .into_iter()
+                    .flatten()
+                {
+                    change.transitions.extend([
+                        SelectionTransitionV1::Restrict {
+                            definition: id,
+                            restriction: RestrictionKindV1::Disabled,
+                        },
+                        SelectionTransitionV1::Deactivate(id),
+                    ]);
+                }
+                drop(view);
+                schedule(&world, &change);
+                run_block(&world, height, |_| {});
+                assert_eq!(
+                    status_of(&world, &change),
+                    ChangeSetStatusV1::Activated(height)
+                );
+                let view = world.view();
+                assert_eq!(view.runtime_selection(), &successor);
+                assert_eq!(
+                    view.runtime_migrations().get(&current).unwrap().status,
+                    MigrationStatusV1::Replaced(height)
+                );
+                assert_eq!(
+                    view.runtime_migrations().get(&first).unwrap().status,
+                    MigrationStatusV1::Replaced(11)
+                );
+                current = next;
+            }
+            let view = world.view();
+            let latest = view.runtime_migrations().get(&current).unwrap();
+            assert_eq!(latest.status, MigrationStatusV1::Complete(12));
+            assert_eq!((latest.started_at, latest.rows, latest.stages), (10, 5, 3));
+            let (old, new) = rows(&world);
+            assert_eq!(new, copied(&old));
+        },
+    );
 }
 
 #[test]
@@ -624,4 +810,185 @@ fn the_change_sets_of_a_migration_are_structurally_bound() {
             None
         );
     });
+}
+
+/// The universal release uses the native lifecycle engine and its real validator support checks.
+#[test]
+fn stock_replay_requires_staging_then_moves_every_owner_and_drains() {
+    use crate::runtime::{catalog::additions::STOCK_REPLAY, stock_replay};
+    use iroha_data_model::runtime::lifecycle::RootScopeV1;
+    let mut world = World::default();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    crate::runtime::activate_additions_for_testing(&world, RUNTIME_LIFECYCLE.module).unwrap();
+    let catalog = release_catalog().unwrap();
+    let source = catalog.world_storage["world.game_sessions"];
+    let target = catalog.world_storage["world.replay_game_sessions"];
+    let (id, _) = catalog
+        .migration_definition(stock_replay::MIGRATION, world.view().runtime_selection())
+        .unwrap();
+    let mut keys: Vec<_> = (0..5).map(|i| Hash::new([i])).collect();
+    keys.sort_unstable();
+    let mut block = world.block();
+    for &key in &keys {
+        block
+            .game_sessions
+            .insert(key, crate::state::original_session_for_test(key));
+    }
+    block.commit();
+    let status = || world.view().runtime_migrations().get(&id).unwrap().status;
+    let draft = |step, height| {
+        draft_step(
+            &world.view(),
+            network(),
+            stock_replay::MIGRATION,
+            step,
+            height,
+            [0x55; 32],
+        )
+        .unwrap()
+    };
+    let initial = world.view().runtime_selection().clone();
+    assert!(!initial.installed_storage.contains(&target));
+    assert!(
+        catalog
+            .activation(
+                STOCK_REPLAY.module,
+                &initial,
+                &catalog.definitions,
+                network(),
+                10,
+                [0; 32]
+            )
+            .is_err()
+    );
+    let start = draft(MigrationStep::Start, 10);
+    assert_eq!(start.root, RootScopeV1::Universal);
+    schedule(&world, &start);
+    run_block(&world, 10, |block| {
+        assert_eq!(block.replay_game_sessions.len(), 2);
+        let mut changed = block.game_sessions.get(&keys[0]).unwrap().clone();
+        changed.revision += 1;
+        block.game_sessions.insert(keys[0], changed);
+        block.game_sessions.remove(keys[1]);
+    });
+    assert_eq!(status_of(&world, &start), ChangeSetStatusV1::Activated(10));
+    {
+        let view = world.view();
+        assert!(!stock_replay::selected(view.runtime_selection()));
+        assert_eq!(view.replay_game_sessions().len(), 1);
+        assert_eq!(
+            view.replay_game_sessions().get(&keys[0]),
+            Some(&view.game_sessions().get(&keys[0]).unwrap().clone().into())
+        );
+        let mut partial = view.runtime_selection().clone();
+        partial.active.retain(|def| *def != id);
+        assert_eq!(catalog.unsupported(&partial), Some(target));
+    }
+    let early = draft(MigrationStep::CutOver, 11);
+    schedule(&world, &early);
+    run_block(&world, 11, |_| {});
+    assert_eq!(status_of(&world, &early), ChangeSetStatusV1::Lapsed(11));
+    assert_eq!(status(), MigrationStatusV1::Running);
+    run_block(&world, 12, |block| {
+        block
+            .game_sessions
+            .insert(keys[1], crate::state::original_session_for_test(keys[1]));
+    });
+    assert_eq!(status(), MigrationStatusV1::Complete(12));
+    assert_eq!(world.view().replay_game_sessions().len(), 5);
+    let cut = draft(MigrationStep::CutOver, 13);
+    {
+        let view = world.view();
+        assert_eq!(
+            catalog
+                .activation(
+                    STOCK_REPLAY.module,
+                    view.runtime_selection(),
+                    &PublishedDefinitions(view.runtime_definitions()),
+                    network(),
+                    13,
+                    [0x55; 32]
+                )
+                .unwrap(),
+            cut
+        );
+    }
+    schedule(&world, &cut);
+    run_block(&world, 13, |_| {});
+    assert_eq!(status_of(&world, &cut), ChangeSetStatusV1::Activated(13));
+    assert_eq!(status(), MigrationStatusV1::CutOver(13));
+    {
+        let view = world.view();
+        let selected = view.runtime_selection();
+        assert!(stock_replay::selected(selected));
+        assert!(catalog.supports_lifecycle_bindings(selected));
+        assert_eq!(catalog.unsupported(selected), None);
+        assert_eq!(selected.services_profile, initial.services_profile);
+        assert_eq!(selected.kernel, initial.kernel);
+        assert_eq!(selected.commitment_profile, initial.commitment_profile);
+        for (key, original) in view.game_sessions().iter() {
+            let row = view.replay_game_sessions().get(key).unwrap();
+            assert_eq!(
+                iroha_data_model::game::GameSessionRecordV1::try_from(row.clone()).unwrap(),
+                *original
+            );
+        }
+    }
+    let premature = draft(MigrationStep::Retire, 14);
+    schedule(&world, &premature);
+    run_block(&world, 14, |_| {});
+    assert_eq!(status_of(&world, &premature), ChangeSetStatusV1::Lapsed(14));
+    assert_eq!(world.view().game_sessions().len(), 3);
+    run_block(&world, 15, |_| {});
+    run_block(&world, 16, |_| {});
+    assert_eq!(status(), MigrationStatusV1::Drained(16));
+    let retire = draft(MigrationStep::Retire, 17);
+    schedule(&world, &retire);
+    run_block(&world, 17, |_| {});
+    assert_eq!(status_of(&world, &retire), ChangeSetStatusV1::Activated(17));
+    let view = world.view();
+    assert!(!view.runtime_selection().installed_storage.contains(&source));
+    assert!(view.runtime_selection().installed_storage.contains(&target));
+    assert!(view.runtime_definitions().get(&source).is_some());
+    assert_eq!(view.replay_game_sessions().len(), 5);
+    assert_eq!(catalog.unsupported(view.runtime_selection()), None);
+}
+
+#[test]
+fn stock_replay_invalid_second_row_rolls_back_the_entire_stage() {
+    use crate::runtime::stock_replay;
+    let world = World::default();
+    crate::runtime::activate_additions_for_testing(&world, RUNTIME_LIFECYCLE.module).unwrap();
+    let mut keys = [Hash::new([1]), Hash::new([2])];
+    keys.sort_unstable();
+    let mut block = world.block();
+    block
+        .game_sessions
+        .insert(keys[0], crate::state::original_session_for_test(keys[0]));
+    block
+        .game_sessions
+        .insert(keys[1], crate::state::original_session_for_test(keys[0]));
+    block.commit();
+    let start = draft_step(
+        &world.view(),
+        network(),
+        stock_replay::MIGRATION,
+        MigrationStep::Start,
+        10,
+        [0x55; 32],
+    )
+    .unwrap();
+    schedule(&world, &start);
+    run_block(&world, 10, |_| {});
+    let view = world.view();
+    let (id, _) = release_catalog()
+        .unwrap()
+        .migration_definition(stock_replay::MIGRATION, view.runtime_selection())
+        .unwrap();
+    let record = view.runtime_migrations().get(&id).unwrap();
+    assert_eq!(record.status, MigrationStatusV1::Faulted(10));
+    assert!(record.cursor.is_empty());
+    assert_eq!(record.rows, 0);
+    assert_eq!(view.game_sessions().len(), 2);
+    assert_eq!(view.replay_game_sessions().len(), 0);
 }

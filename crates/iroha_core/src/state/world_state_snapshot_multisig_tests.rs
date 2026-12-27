@@ -13,7 +13,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_data_model::{
-    account::{Account, AccountId},
+    account::{Account, AccountId, MultisigMember, MultisigPolicy},
     asset::{AssetBalancePolicy, AssetDefinition, AssetId},
     domain::Domain,
     isi::{Burn, InstructionBox, Mint, Register},
@@ -27,10 +27,7 @@ use iroha_executor_data_model::isi::multisig::{
 };
 use iroha_model_base::{domain::DomainId, state_path::StatePath};
 use iroha_primitives::numeric::Quantity;
-use std::{
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
-};
+use std::num::NonZeroU64;
 
 struct ExecutedMultisig {
     chain: CertifiedTestChain,
@@ -49,11 +46,6 @@ fn executed_multisig() -> ExecutedMultisig {
     let second = KeyPair::from_seed(vec![0x82; 32], Algorithm::Ed25519);
     let first_id = AccountId::new(first.public_key().clone());
     let second_id = AccountId::new(second.public_key().clone());
-    let anchor = AccountId::new(
-        KeyPair::from_seed(vec![0x83; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone(),
-    );
     let domain = DomainId::try_new("multisig_snapshot", "universal").unwrap();
     let definition =
         AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
@@ -72,14 +64,18 @@ fn executed_multisig() -> ExecutedMultisig {
         .into(),
     ];
     let mut chain = CertifiedTestChain::start(config).unwrap();
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(first_id, 1), (second_id, 1)]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    );
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(first.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(second.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let spec = MultisigSpec::new(policy, NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap());
     let register = chain.sign(
         &genesis_key,
-        [MultisigRegister::with_account(anchor, domain, spec).into()],
+        [MultisigRegister::from_spec(domain, spec).into()],
         2_000,
     );
     assert_eq!(chain.commit_at(2_000, vec![register]), [true]);
@@ -88,7 +84,7 @@ fn executed_multisig() -> ExecutedMultisig {
         .view()
         .world()
         .accounts_iter()
-        .find(|account| account.id().multisig_policy().is_some())
+        .find(|account| account.id().class() == iroha_data_model::account::AccountClass::Multisig)
         .unwrap()
         .id()
         .clone();
@@ -169,6 +165,27 @@ fn verified_tip(chain: &CertifiedTestChain) -> VerifiedSumeragiBlock {
 }
 
 #[test]
+fn multisig_cancellation_never_omits_a_target_on_a_local_refusal() {
+    use iroha_executor_data_model::isi::multisig::MultisigCancel;
+    let cancel = MultisigCancel::new(
+        iroha_test_samples::ALICE_ID.clone(),
+        "11".repeat(32).parse().unwrap(),
+        HashOf::new(&Vec::<InstructionBox>::new()),
+    );
+    let instruction = InstructionBox::from(cancel.clone());
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refused = norito::with_decode_limits_scope(limits, || multisig_cancellation(&instruction));
+    assert!(matches!(
+        refused,
+        Err(WorldStateSnapshotError::MultisigTerminalRead(_))
+    ));
+    assert_eq!(multisig_cancellation(&instruction).unwrap(), Some(cancel));
+    let ordinary =
+        iroha_data_model::isi::Log::new(iroha_logger::Level::INFO, "ordinary".to_owned());
+    assert!(multisig_cancellation(&ordinary.into()).unwrap().is_none());
+}
+
+#[test]
 fn native_multisig_records_are_authenticated_by_real_certified_execution() {
     let mut fixture = executed_multisig();
     let budget = AllocationBudget::new(32 * 1024 * 1024);
@@ -193,6 +210,40 @@ fn native_multisig_records_are_authenticated_by_real_certified_execution() {
                 authenticated
                     .verify_table_value("world.smart_contract_state", &fixture.keys[1], second)
                     .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    fixture
+        .chain
+        .state()
+        .with_native_multisig_execution_snapshot_v1(
+            &immediate,
+            &fixture.keys,
+            &budget,
+            |_, _, terminal, target| {
+                assert!(target.is_none());
+                let limits =
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+                let refused =
+                    norito::with_decode_limits_scope(limits, || multisig_terminal_record(terminal));
+                assert!(matches!(
+                    refused,
+                    Err(WorldStateSnapshotError::MultisigTerminalRead(_))
+                ));
+                assert!(matches!(
+                    multisig_terminal_record(&terminal[1..]),
+                    Err(WorldStateSnapshotError::MultisigTerminalDecode)
+                ));
+                assert_eq!(
+                    multisig_terminal_record(terminal)
+                        .unwrap()
+                        .terminal
+                        .proposal_id,
+                    fixture.proposal_id
+                );
                 Ok(())
             },
         )

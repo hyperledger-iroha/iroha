@@ -1,15 +1,27 @@
 // L3 component controls use admitted DATA generation fixtures, not forged cryptographic
 // authority. The existing native monetary-plan and lifecycle helpers remain unchanged.
+// Meet the global self-bond floor so admission reaches the SCCP custody checks.
+const SCCP_FIXTURE_BOND: u64 = 1_000;
+
 fn fixture_sccp_liability_generation(
     stx: &mut StateTransaction<'_, '_>,
     record: &PublicLaneValidatorRecord,
+) {
+    let number = if record.activation_height == 1 { 1 } else { 7 };
+    fixture_sccp_liability_generation_at(stx, record, number, record.activation_height);
+}
+
+fn fixture_sccp_liability_generation_at(
+    stx: &mut StateTransaction<'_, '_>,
+    record: &PublicLaneValidatorRecord,
+    number: u64,
+    start: u64,
 ) {
     use crate::smartcontracts::isi::sccp::{
         committee_storage::CommitteeFixtureStorage as _, test_support::sample_generation_at,
     };
     use iroha_data_model::sccp::generation::SccpGenerationMemberV1;
-    let number = if record.activation_height == 1 { 1 } else { 7 };
-    let mut generation = sample_generation_at(number, record.activation_height);
+    let mut generation = sample_generation_at(number, start);
     generation.members[0] = Some(SccpGenerationMemberV1 {
         lane_id: record.lane_id,
         validator: record.validator.clone(),
@@ -20,6 +32,126 @@ fn fixture_sccp_liability_generation(
         .sccp_committee_generations
         .insert(number, generation);
     *stx.world.sccp_committee_current.get_mut() = number;
+}
+
+fn fixture_lane_liability(
+    binding: iroha_data_model::sumeragi_lanes::SumeragiLaneStakeBinding,
+    created_at: u64,
+) -> iroha_data_model::sumeragi_lanes::SumeragiLaneCustody {
+    use iroha_data_model::sumeragi_lanes::{SumeragiLaneCustody, SumeragiLaneSignerCustody};
+    SumeragiLaneCustody {
+        lane: LaneId::new(7),
+        incarnation: [1; 32],
+        instance: [2; 32],
+        created_at,
+        merged: Default::default(),
+        signer_count: 4,
+        signers: vec![SumeragiLaneSignerCustody { signer: 1, binding }]
+            .try_into()
+            .unwrap(),
+        evidence_horizon: 7,
+        slashing_delay: 3,
+        retired_at: None,
+    }
+}
+
+#[test]
+fn deposit_at_capacity_preserves_original_generation_and_native_exposure() {
+    use iroha_data_model::sumeragi_lanes::SumeragiLaneStakeBinding;
+
+    let validator = stake_index_demand_account(64);
+    let cap = u64::try_from(PublicLaneStakeShare::MAX_LOTS).unwrap();
+    let through = cap - 1;
+    let record = PublicLaneValidatorRecord {
+        lane_id: LaneId::SINGLE,
+        validator: validator.clone(),
+        peer_id: validator_peer_id(&validator),
+        stake_account: validator.clone(),
+        total_stake: cap.into(),
+        self_stake: cap.into(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::Active,
+        activation_height: 1,
+        election_exit_height: None,
+        deactivation_height: None,
+    };
+    for (mature, cuts, lane_cut, merge) in [
+        (through, &[17][..], None, Some(18..=through)),
+        (through, &[through - 1], None, Some(1..=through - 1)),
+        (through, &[through], None, Some(1..=through)),
+        // The newest start stands alone. Earlier lane and SCCP assignments
+        // constrain how far the preceding run may extend.
+        (
+            through,
+            &[5, 30, through - 1],
+            Some(40),
+            Some(41..=through - 1),
+        ),
+        // A duplicate cut protects one gap. A distinct cut closes the last gap.
+        (4, &[1, 3], Some(3), Some(2..=3)),
+        (4, &[1, 3], Some(2), None),
+        (1, &[], None, None),
+    ] {
+        let mut policy = staking_fixture_npos_policy(cap);
+        policy.evidence_horizon_blocks = cap - mature;
+        let height = mature + 1 + policy.evidence_horizon_blocks() + policy.slashing_delay_blocks();
+        let escrow = AssetId::new(policy.xor_asset_definition_id.clone(), validator.clone());
+        let state = original_npos_staking_state(policy);
+        let mut block = state.block(block_header_with_height(cap));
+        let mut tx = block.transaction_for_callback_testing();
+        for &cut in cuts {
+            fixture_sccp_liability_generation_at(&mut tx, &record, cut, cut);
+        }
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+
+        let mut block = state.block(block_header_with_height(height));
+        let mut tx = block.transaction_for_callback_testing();
+        if let Some(cut) = lane_cut {
+            let binding = SumeragiLaneStakeBinding::from_record(&record, &escrow).unwrap();
+            tx.world
+                .sumeragi_lanes
+                .get_mut()
+                .custody
+                .push(fixture_lane_liability(binding, cut));
+        }
+        let (_, mut share) = stake_index_demand_row(LaneId::SINGLE, &validator, &validator);
+        share.bonded = cap.into();
+        share.lots = (1..=cap).map(|n| (n, Quantity::one())).collect();
+        let before = share.clone();
+        let result = delegation::deposit(&mut tx, &record, &mut share, &Quantity::one());
+        let Some(merge) = merge else {
+            assert!(
+                matches!(result, Err(Error::InvariantViolation(message)) if message.contains("lot capacity"))
+            );
+            assert_eq!(share, before);
+            continue;
+        };
+        result.unwrap();
+        share.bonded = (cap + 1).into();
+        share.validate_lots().unwrap();
+        for cut in cuts
+            .iter()
+            .copied()
+            .chain(lane_cut)
+            .chain(mature + 1..=height)
+        {
+            assert_eq!(
+                share_exposure(&share, Some(cut)).unwrap(),
+                share_exposure(&before, Some(cut)).unwrap(),
+                "liability changed at cut {cut}"
+            );
+        }
+        assert_eq!(
+            share.lots[merge.end()],
+            Quantity::from(merge.end() - merge.start() + 1)
+        );
+        assert_eq!(
+            share.lots.range(mature + 1..=cap).count(),
+            usize::try_from(cap - mature).unwrap()
+        );
+        assert_eq!(share.lots[&(height + 1)], Quantity::one());
+    }
 }
 
 #[test]
@@ -34,7 +166,7 @@ fn sccp_liable_unbond_keeps_exact_pending_request_and_both_balances() {
     // A signed candidate may fund a future tenure without joining the current
     // topology. The default one-block key lead fits before the H4 boundary.
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let candidate = signed_candidate(&stx, &validator, &peer_key, 500, lane_id);
+    let candidate = signed_candidate(&stx, &validator, &peer_key, SCCP_FIXTURE_BOND, lane_id);
     assert_eq!(candidate.activation_height, 9);
     candidate.execute(&validator, &mut stx).unwrap();
     stx.apply();
@@ -54,7 +186,7 @@ fn sccp_liable_unbond_keeps_exact_pending_request_and_both_balances() {
         validator: validator.clone(),
         staker: validator.clone(),
         request_id,
-        amount: Quantity::from(500_u64),
+        amount: Quantity::from(SCCP_FIXTURE_BOND),
         release_at_ms: stx.block_unix_timestamp_ms(),
     }
     .execute(&validator, &mut stx)
@@ -131,6 +263,16 @@ fn sccp_liable_unbond_keeps_exact_pending_request_and_both_balances() {
             preflight.activation_height,
             validator_before.activation_height
         );
+        let pending = &share_before.pending_unbonds[&request_id];
+        assert_eq!(
+            preflight.slashable_through_height,
+            pending.slashable_through_height
+        );
+        assert_eq!(
+            preflight.liability_release_height,
+            pending.liability_release_height
+        );
+        assert_eq!(preflight.release_at_ms, pending.release_at_ms);
         assert_eq!(
             preflight.release.unwrap(),
             Some(super::super::sccp::liability::ReleaseBlocker::LiabilityActive),
@@ -178,7 +320,7 @@ fn unbond_of_never_registered_validator_keeps_the_retained_custody_rejection_fir
     set_test_npos_penalty_windows(&mut stx, 1, 1);
     let lane_id = LaneId::SINGLE;
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    signed_candidate(&stx, &validator, &peer_key, 500, lane_id)
+    signed_candidate(&stx, &validator, &peer_key, SCCP_FIXTURE_BOND, lane_id)
         .execute(&validator, &mut stx)
         .unwrap();
     stx.apply();
@@ -196,7 +338,7 @@ fn unbond_of_never_registered_validator_keeps_the_retained_custody_rejection_fir
         validator: validator.clone(),
         staker: validator.clone(),
         request_id,
-        amount: Quantity::from(500_u64),
+        amount: Quantity::from(SCCP_FIXTURE_BOND),
         release_at_ms: stx.block_unix_timestamp_ms(),
     }
     .execute(&validator, &mut stx)
@@ -278,7 +420,7 @@ fn sccp_liable_zero_custody_registration_survives_pruning_and_replacement() {
     let asset = AssetId::new(asset_definition, validator.clone());
     let balance = stx.world.assets.get(&asset).unwrap().clone();
     let peer_key = checked_keypair_with_algorithm(Algorithm::BlsNormal);
-    let candidate = signed_candidate(&stx, &validator, &peer_key, 500, lane_id);
+    let candidate = signed_candidate(&stx, &validator, &peer_key, SCCP_FIXTURE_BOND, lane_id);
     assert_eq!(candidate.activation_height, 10);
     let error = candidate.execute(&validator, &mut stx).unwrap_err();
     assert!(
@@ -328,6 +470,32 @@ fn sccp_liability_does_not_refuse_exit_or_change_the_captured_registration() {
         sccp_liability_release(&stx, &record, None).unwrap(),
         Some(crate::smartcontracts::isi::sccp::liability::ReleaseBlocker::LiabilityActive)
     );
+    let replacement = iroha_data_model::account::AccountController::Single(
+        checked_keypair().public_key().clone(),
+    );
+    let next_account = replacement
+        .account_id()
+        .expect("valid replacement controller");
+    assert_ne!(next_account, validator);
+    let refusal = crate::smartcontracts::isi::multisig::replace_account_controller(
+        &validator,
+        &mut stx,
+        &validator,
+        replacement,
+        false,
+    )
+    .expect_err("SCCP still identifies the original validator");
+    assert!(
+        matches!(refusal, Error::InvariantViolation(message) if message.starts_with("SccpLiabilityActive:"))
+    );
+    assert!(stx.world.accounts.get(&next_account).is_none());
+    assert!(stx.world.accounts.get(&validator).is_some());
+    assert_eq!(
+        stx.world
+            .public_lane_validators
+            .get(&(lane_id, validator.clone())),
+        Some(&record)
+    );
     ExitPublicLaneValidator {
         lane_id,
         validator: validator.clone(),
@@ -348,6 +516,52 @@ fn sccp_liability_does_not_refuse_exit_or_change_the_captured_registration() {
     assert_eq!(exited.peer_id, record.peer_id);
     assert_eq!(exited.total_stake, Quantity::zero());
     assert!(stx.require_storage_admission().is_ok());
+}
+
+#[test]
+fn controller_replacement_preserves_live_lane_validator_and_pinned_escrow() {
+    use iroha_data_model::sumeragi_lanes::SumeragiLaneStakeBinding;
+    let state = setup_state();
+    let mut block = state.block(block_header_with_height(3));
+    let mut stx = block.transaction_for_callback_testing();
+    let (operator, nominator, escrow, asset) = prepare_accounts(&mut stx);
+    let key = (LaneId::new(42), operator.clone());
+    insert_validator_record_for_key(
+        &mut stx,
+        key.0,
+        key.0,
+        &operator,
+        PublicLaneValidatorStatus::Active,
+        Quantity::one(),
+    );
+    let custody = (AssetId::new(asset, escrow.clone()), Quantity::one());
+    let binding = SumeragiLaneStakeBinding::from_record(
+        stx.world.public_lane_validators.get(&key).unwrap(),
+        &custody.0,
+    )
+    .unwrap();
+    stx.world
+        .public_lane_stake_custody
+        .insert(key.clone(), custody.clone());
+    stx.world
+        .sumeragi_lanes
+        .get_mut()
+        .custody
+        .push(fixture_lane_liability(binding, 1));
+    for account in [&operator, &escrow] {
+        let refusal = ensure_rekey_preserves_liability(&mut stx, account).unwrap_err();
+        assert!(
+            matches!(refusal, Error::InvariantViolation(message) if message.contains("retained lane staking custody"))
+        );
+    }
+    ensure_rekey_preserves_liability(&mut stx, &nominator).unwrap();
+    assert_eq!(
+        stx.world.public_lane_stake_custody.get(&key),
+        Some(&custody)
+    );
+    stx.world.sumeragi_lanes.get_mut().custody.clear();
+    ensure_rekey_preserves_liability(&mut stx, &operator).unwrap();
+    ensure_rekey_preserves_liability(&mut stx, &escrow).unwrap();
 }
 
 #[test]

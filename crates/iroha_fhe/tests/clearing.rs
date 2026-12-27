@@ -13,6 +13,7 @@ use iroha_fhe::{key_switch, modular, ntt, polynomial, rns};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    hint::black_box,
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -101,7 +102,8 @@ fn secret_polynomial(degree: usize, seed: u64) -> Vec<u64> {
 
 #[test]
 fn the_probe_sees_cleared_and_uncleared_blocks() {
-    let plain = vec![7_u64; 32];
+    // The allocator must see genuinely initialized control buffers in optimized builds.
+    let plain = black_box(vec![7_u64; 32]);
     let ((), observation) = observe(32 * WORD, move || drop(plain));
     assert_eq!(
         observation,
@@ -111,7 +113,7 @@ fn the_probe_sees_cleared_and_uncleared_blocks() {
         },
         "a plain vector is released with its contents"
     );
-    let clearing = zeroize::Zeroizing::new(vec![7_u64; 32]);
+    let clearing = zeroize::Zeroizing::new(black_box(vec![7_u64; 32]));
     let ((), observation) = observe(32 * WORD, move || drop(clearing));
     assert_eq!(
         observation,
@@ -121,7 +123,7 @@ fn the_probe_sees_cleared_and_uncleared_blocks() {
         }
     );
     // Blocks of another size are not counted.
-    let other = vec![7_u64; 31];
+    let other = black_box(vec![7_u64; 31]);
     let ((), observation) = observe(32 * WORD, move || drop(other));
     assert_eq!(
         observation,

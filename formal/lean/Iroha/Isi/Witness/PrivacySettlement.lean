@@ -44,20 +44,22 @@ witness "iroha.private_settlement.rotate_pool_policy.v1" := rotate_succeeds
 /-! ## Abort -/
 
 def manifest : Manifest :=
-  ⟨1, 1, 55, 1, 5, gov, ⟨none, [], none⟩, 7, 2, 0,
+  ⟨1, 1, 55, 1, 5, gov, none, ⟨none, [], none⟩, 7, 2, 0,
     [⟨0, ⟨⟨1, 1, 3⟩, 4⟩, 2, 2, 2, 2, 2⟩, ⟨1, ⟨⟨2, 1, 3⟩, 4⟩, 2, 2, 2, 2, 2⟩]⟩
 
 def wire : Wire :=
   ⟨fun _ => some 7, fun _ => some 55, fun _ => some 66, fun _ => none, fun _ => 0, fun _ _ => none,
-    fun _ => true, fun _ _ => true, fun _ _ _ => true, fun _ _ _ _ => none⟩
+    fun _ => some .bls, fun _ _ => true, fun _ _ _ => true, fun _ _ _ => true, fun _ _ _ _ => none⟩
 
 def material : Material :=
-  ⟨wire, crypto, ⟨fun _ => none, fun _ => none, fun _ => none⟩, fun _ _ => some 77, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => none, fun _ => 0⟩
+  ⟨wire, crypto, ⟨fun _ => none, fun _ => none, fun _ => none⟩, fun _ _ => some 77, fun _ _ => none,
+    fun _ => none, fun _ _ => none, fun _ => none, fun _ => none, fun _ => 0,
+    fun _ _ => none, fun _ _ => 0, fun _ _ => 0, fun _ _ _ => ⟨0⟩⟩
 
 def carrier : CarrierState :=
   ⟨start, 1, none, policy, some ⟨66, 77, 100, 100, true, false⟩, [], fun _ => none, fun _ => none,
-    fun _ => none, fun _ => none, fun _ => none, fun _ => [], fun _ => [], fun _ => none, fun _ => none⟩
+    fun _ => none, fun _ => none, fun _ => none, fun _ => [], fun _ => [], fun _ => none,
+    fun _ p => p.isNone, fun _ => (0, []), fun _ => none, 0⟩
 
 theorem abort_succeeds :
     (abort material gov manifest .expired).succeeds ⟨emptyLedger, govAuthz, carrier⟩ = true := by

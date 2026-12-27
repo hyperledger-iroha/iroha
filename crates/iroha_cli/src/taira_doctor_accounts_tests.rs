@@ -25,6 +25,7 @@ mod doctor_account_tests {
             network_id: network(),
             network_prefix: DEFAULT_CHAIN_DISCRIMINANT,
             authority: iroha_test_samples::ALICE_ID.clone(),
+            authority_public_key: iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
             asset_definition_id: DEFAULT_GAS_ASSET_ID.parse().unwrap(),
             amount: Quantity::from(100_u32),
         };
@@ -315,6 +316,44 @@ mod doctor_account_tests {
         }));
     }
     #[test]
+    fn doctor_reports_missing_sccp_latency_even_when_both_predicates_are_true() {
+        for (latency, warn) in [(Value::Null, true), (Value::from(0_u64), true), (Value::from(1_u64), false)] {
+            let mut body = parliament_readiness();
+            let fields = body.as_object_mut().unwrap();
+            fields.insert("parliament_binding_ballot_available".into(), Value::from(true));
+            fields.insert("reconciliation_available".into(), Value::from(true));
+            fields.insert("attempt_latency_ms".into(), latency);
+            let (result, report, _) = run_parliament_response(MockResponse::json(200, &body));
+            result.unwrap();
+            assert_eq!(report["warnings"].as_array().unwrap().iter().any(|warning| {
+                warning.as_str().unwrap().starts_with("parliament_attempt_latency:")
+            }), warn);
+        }
+    }
+    #[test]
+    fn doctor_reports_a_measured_citizen_count_including_zero() {
+        for count in [0_u64, 16] {
+            let mut body = parliament_readiness();
+            body.as_object_mut()
+                .unwrap()
+                .insert("eligible_citizens".into(), Value::from(count));
+            let (result, report, _) = run_parliament_response(MockResponse::json(200, &body));
+            result.unwrap();
+            let check = doctor_check(&report, "parliament_eligible_citizens");
+            assert!(
+                check["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{count} citizens"))
+            );
+            assert!(!report["warnings"].as_array().unwrap().iter().any(|w| {
+                w.as_str()
+                    .unwrap()
+                    .starts_with("parliament_eligible_citizens")
+            }));
+        }
+    }
+    #[test]
     fn doctor_parliament_missing_or_mismatched_beacon_fails_the_command_and_report() {
         for (session, matches) in [
             (Value::Null, false),
@@ -576,7 +615,7 @@ mod doctor_account_tests {
     }
     #[test]
     fn doctor_parliament_warnings_name_every_unverifiable_requirement() {
-        let warnings = doctor_accounts::parliament_warnings().unwrap();
+        let warnings = doctor_accounts::parliament_warnings(None).unwrap();
         assert_eq!(warnings.len(), 3);
         for name in [
             "parliament_eligible_citizens",

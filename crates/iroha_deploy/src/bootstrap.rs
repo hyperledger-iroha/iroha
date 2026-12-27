@@ -371,6 +371,7 @@ fn native_metadata(
     }
     iroha::client::AccountFaucetPolicyV1::try_new(
         native.faucet.authority.clone(),
+        native.faucet.authority_public_key.clone(),
         native.faucet.asset_definition_id.clone(),
         native.faucet.amount.clone(),
     )
@@ -390,6 +391,7 @@ fn native_metadata(
         faucet: Some(FaucetPolicy {
             torii_root: root,
             issuer: native.faucet.authority.clone(),
+            issuer_public_key: native.faucet.authority_public_key.clone(),
             asset_definition_id: native.faucet.asset_definition_id.clone(),
             amount: native.faucet.amount.clone(),
             max_operation_fee: allowance.clone(),

@@ -74,6 +74,133 @@ fn assert_both_reject(
 }
 
 #[test]
+fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
+    use super::super::native_capture_fixture::{seal_native_source, with_native_capture_source};
+    use crate::exec_witness;
+
+    let check = |case: &str| {
+        with_native_capture_source(true, |_, mut block, _recording, mut source, _| {
+            seal_native_source(&mut block, &mut source).unwrap();
+            let inventory = block
+                .verified_fastpq_source_inventory_for_capture()
+                .unwrap();
+            let expected = bundles(source.fastpq_transcripts());
+            MAP_SEAL_PASSES.set(0);
+            let drain = |owner: &FastpqSourceInventoryV1| {
+                let witness = DrainedWitness::drain(owner).unwrap();
+                assert_eq!(witness.bundles, expected, "{case}");
+            };
+            match case {
+                "original" => drain(&inventory),
+                "equal inventory" => drain(&(*inventory).clone()),
+                "resynchronized" => {
+                    exec_witness::synchronize_fastpq_transcripts(source.fastpq_transcripts());
+                    drain(&inventory);
+                }
+                "overlay" => {
+                    let overlay = exec_witness::begin_exec_witness_overlay();
+                    exec_witness::synchronize_fastpq_transcripts(source.fastpq_transcripts());
+                    overlay.commit();
+                    drain(&inventory);
+                }
+                "nested" => {
+                    let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+                    drain(&inventory);
+                }
+                "decode limits" => {
+                    norito::with_decode_limits_scope(
+                        norito::canonical_decode_limits(1 << 20),
+                        || {
+                            drain(&inventory);
+                        },
+                    );
+                }
+                "encode meter" => {
+                    norito::core::with_bounded_encode_work(
+                        norito::core::EncodeWorkLimits {
+                            max_frame_bytes: 1 << 20,
+                            max_byte_visits: usize::MAX,
+                            max_operations: usize::MAX,
+                            max_depth: 128,
+                        },
+                        || {
+                            drain(&inventory);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                MAP_SEAL_PASSES.get(),
+                usize::from(case != "original"),
+                "{case}"
+            );
+        });
+    };
+    for case in [
+        "original",
+        "equal inventory",
+        "resynchronized",
+        "overlay",
+        "nested",
+        "decode limits",
+        "encode meter",
+    ] {
+        check(case);
+    }
+}
+
+#[test]
+fn checked_drain_moves_exact_bundles_and_rechecks_foreign_or_metered_views() {
+    use super::super::public_seal::BUNDLE_SEAL_PASSES as passes;
+    use crate::exec_witness;
+    use iroha_data_model::block::consensus::ExecKv;
+
+    let (inventory, mut transcripts) = fixture(2, 2, 2);
+    let first = &mut transcripts.values_mut().next().unwrap()[0].deltas[0];
+    first.from_smt_witness = TransferSmtWitness::new([2; 32], [3; 32], vec![1], vec![[4; 32]]);
+    let _guard = exec_witness::exec_witness_guard();
+    let drain = || {
+        exec_witness::start_block();
+        exec_witness::synchronize_fastpq_transcripts(&transcripts);
+        let mut capture = DrainedWitness::drain(&inventory).unwrap();
+        assert!(capture.ordinary.fastpq_transcripts.is_empty());
+        capture.ordinary.writes.push(ExecKv {
+            key: vec![7],
+            value: vec![3],
+        });
+        capture
+    };
+    passes.set(0);
+    let checked = drain();
+    let original = checked.bundles.as_ptr();
+    let actual = checked.finish(&inventory).unwrap();
+    assert_eq!(actual.fastpq_transcripts.as_ptr(), original);
+    assert_eq!(actual.fastpq_transcripts, bundles(&transcripts));
+    assert_eq!(passes.get(), 0);
+
+    let metered = drain();
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        assert_eq!(metered.finish(&inventory).unwrap(), actual);
+    });
+    assert_eq!(passes.get(), 1);
+    let mut other = inventory.clone();
+    assert_eq!(drain().finish(&other).unwrap(), actual);
+    assert_eq!(passes.get(), 2);
+    other.transcript_seal.digest = Hash::new(b"another source");
+    assert!(drain().finish(&other).is_err());
+    assert_eq!(passes.get(), 3);
+    let mut injected = drain();
+    injected.ordinary.fastpq_transcripts = bundles(&transcripts);
+    assert!(injected.finish(&inventory).is_err());
+    let mut replaced = actual;
+    replaced.fastpq_transcripts.reverse();
+    assert!(DrainedWitness::from(replaced).finish(&inventory).is_err());
+}
+
+#[test]
 fn exact_empty_single_and_multiple_owned_archives_accept_both_borrowed_views() {
     for (keys, occurrences, deltas) in [(0, 0, 0), (1, 1, 1), (2, 2, 2)] {
         let (inventory, transcripts) = fixture(keys, occurrences, deltas);

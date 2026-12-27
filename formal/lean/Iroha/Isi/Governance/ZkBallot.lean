@@ -1,4 +1,4 @@
-import Iroha.Isi.Governance.Ballots
+import Iroha.Isi.Governance.SignedBallot
 import Iroha.Isi.Governance.Closed
 
 /-!
@@ -135,11 +135,18 @@ theorem within (n : Names) (a : AccountId) (i : Input) :
 theorem never (n : Names) (a : AccountId) (i : Input) (w w' : World (Full P)) :
     (exec n a i).run w ≠ .ok ((), w') := by rw [refused]; simp
 
+/-- A transaction that signs this ballot is refused, and does not stop its block. -/
+theorem signed (n : Names) (a : AccountId) (i : Input) {w : World (Full P)} (ho : Owned w.fam.base) :
+    (exec n a i).run w = .error ((verdict (checks n a i w)).getD .closed) ∧
+      tail w.fam.base a (some (.zk i.rid)) ≠ .fault :=
+  ⟨refused n a i w, tail_known ho a rfl⟩
+
 isi "iroha.instruction.v1::governance::CastZkBallot" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CastZkBallot", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_qualified_standalone_zk_relation_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn consume_signed_standalone_governance_ballot_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_exact_governance_ballot_permission("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CastZkBallot", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_qualified_standalone_zk_relation_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn consume_signed_standalone_governance_ballot_v1(", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_exact_governance_ballot_permission(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(", "crates/iroha_core/src/state.rs::pub(crate) fn standalone_governance_ballot_instruction_v1(", "crates/iroha_core/src/executor_fastpq_rejection_tail.rs::fn check(", "crates/iroha_core/src/state/fastpq_governance_source.rs::pub(super) fn validate_retained<'a>("]
   model := exec
   refusal := [refused]
   effects := [within]
-  invariant := [never]
+  invariant := [never, signed]
 
 end Iroha.Isi.Governance.Public.CastZkBallot

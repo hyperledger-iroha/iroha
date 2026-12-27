@@ -18,43 +18,6 @@ mod ingress;
 pub use ingress::ParameterIngressAttemptError;
 pub use ingress::ParameterIngressError;
 
-/// Crypto and staking policy of a network whose signed genesis predates genesis-authored
-/// policy. Its node configuration supplies them (`nexus.legacy_genesis`), and the daemon
-/// installs them once, before any genesis or State work.
-static LEGACY_GENESIS_POLICIES: std::sync::OnceLock<LegacyGenesisPolicies> =
-    std::sync::OnceLock::new();
-
-/// The policies a pre-policy signed genesis committed through node configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LegacyGenesisPolicies {
-    /// Ordinary crypto admission policy.
-    pub crypto: CryptoAdmissionPolicyV1,
-    /// Public-lane staking monetary policy.
-    pub staking: PublicLaneStakingPolicy,
-}
-
-/// Install the configured policies of a pre-policy signed genesis for this process.
-///
-/// Committed parameters keep precedence: the policies stand in only while committed State
-/// holds none, which on such a network covers its whole history.
-///
-/// # Errors
-/// Refuses a different second installation.
-pub fn install_legacy_genesis_policies(
-    policies: LegacyGenesisPolicies,
-) -> Result<(), &'static str> {
-    if *LEGACY_GENESIS_POLICIES.get_or_init(|| policies.clone()) == policies {
-        Ok(())
-    } else {
-        Err("a different legacy genesis policy is already installed")
-    }
-}
-
-/// The installed pre-policy genesis policies, when this node runs such a network.
-pub fn legacy_genesis_policies() -> Option<&'static LegacyGenesisPolicies> {
-    LEGACY_GENESIS_POLICIES.get()
-}
-
 use iroha_config::parameters::actual::{Gas, GasLiquidity, GasRate, GasVolatility};
 use iroha_data_model::{
     account::{
@@ -205,12 +168,9 @@ impl StateParameters {
     }
 
     /// Borrow the policy from this exact parameters version, if genesis initialized it.
-    /// Absence is never an ordinary-admission default; a pre-policy genesis network
-    /// reads its installed configured policy instead.
+    /// Absence is never an ordinary-admission default.
     pub fn crypto_policy(&self) -> Option<&CryptoAdmissionPolicyV1> {
-        self.crypto
-            .as_ref()
-            .or_else(|| legacy_genesis_policies().map(|legacy| &legacy.crypto))
+        self.crypto.as_ref()
     }
 
     /// Require the explicit committed policy for ordinary admission or publication.
@@ -223,12 +183,9 @@ impl StateParameters {
     }
 
     /// Borrow this exact version's validated staking policy, if genesis initialized it.
-    /// No JSON decoder runs on this read path; a pre-policy genesis network reads its
-    /// installed configured policy instead.
+    /// No JSON decoder or node-local fallback runs on this read path.
     pub fn staking_policy(&self) -> Option<&PublicLaneStakingPolicy> {
-        self.staking
-            .as_ref()
-            .or_else(|| legacy_genesis_policies().map(|legacy| &legacy.staking))
+        self.staking.as_ref()
     }
 
     /// Require the initialized monetary policy without allocating a substitute.
@@ -523,8 +480,10 @@ fn canonical_asset(value: &str, field: &str) -> Result<AssetDefinitionId, String
 
 /// Decode a committed canonical receiver without consulting node address prefixes.
 pub fn receiver_id(value: &str) -> Result<AccountId, norito::Error> {
-    let decode = || AccountAddress::parse_encoded(value, None)?.to_account_id();
-    decode().map_err(receiver_error)
+    // AccountAddress charges I105 conversion scratch to the active scope.
+    AccountAddress::parse_encoded(value, None)
+        .and_then(|address| address.to_account_id())
+        .map_err(receiver_error)
 }
 
 fn receiver_error(error: AccountAddressError) -> norito::Error {
@@ -876,7 +835,7 @@ mod crypto_policy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_data_model::parameter::Parameter;
+    use iroha_data_model::{account::reserve_account_literal_decode, parameter::Parameter};
     use iroha_test_samples::ALICE_ID;
 
     fn parameter(name: &str, payload: Json) -> CustomParameter {
@@ -1119,13 +1078,30 @@ mod tests {
             .to_i105_for_discriminant(427)
             .unwrap();
         let custom = parameter(TECH_ACCOUNT, Json::new(literal.clone()));
-        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-        norito::with_decode_limits_scope(limits, || {
+        let limits = |bytes| {
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
+        };
+        norito::with_decode_limits_scope(limits(0), || {
             let original = receiver_id(&literal).unwrap_err();
             assert!(norito::core::decode_error_matches_active_limits(&original));
             let original = validate_parameter(&custom).unwrap_err();
             assert!(norito::core::decode_error_matches_active_limits(&original));
         });
+        let (reserved, usage) =
+            norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+                reserve_account_literal_decode(&literal)
+            });
+        reserved.unwrap();
+        let bytes = usage.total_allocated_bytes();
+        assert!(bytes > 0);
+        norito::with_decode_limits_scope(limits(bytes - 1), || {
+            let error = receiver_id(&literal).unwrap_err();
+            assert!(norito::core::decode_error_matches_active_limits(&error));
+        });
+        let (receiver, charged) =
+            norito::core::with_decode_limits_measured(limits(bytes), || receiver_id(&literal));
+        assert_eq!(receiver.unwrap(), *ALICE_ID);
+        assert_eq!(charged.total_allocated_bytes(), bytes);
         assert_eq!(receiver_id(&literal).unwrap(), *ALICE_ID);
         assert!(validate_parameter(&custom).unwrap());
         assert!(matches!(

@@ -1,5 +1,10 @@
+//! Taikai CAR archives, fixed-width DA commitments and publisher metadata.
 use crate::set_no_follow_flag;
-use crate::{CarWriter, ingest_single_file, verifier::CarVerifier};
+use crate::{
+    CarBuildPlan, CarWriter,
+    taikai_bundle::{MAX_TAIKAI_POLICY_DOCUMENT_BYTES, read_bounded_input},
+    verifier::{CarVerifier, VerifiedCanonicalCarV1},
+};
 use eyre::{Result, WrapErr, eyre};
 use iroha_data_model::{
     da::types::{BlobDigest, ExtraMetadata, StorageTicketId},
@@ -11,10 +16,12 @@ use iroha_data_model::{
 };
 use norito::json::{self, Map, Value};
 use output_fs::{ensure_parent_dir, validate_output_path, validate_output_writable};
+use sorafs_chunker::por::PorRootBuilder;
+use sorafs_manifest::da::{MAX_PAYLOAD_BYTES, validate_source_geometry};
 use std::{
     borrow::Cow,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -26,6 +33,10 @@ mod output_fs;
 use output_file::write_output_bytes;
 
 static STAGED_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Fixed DA width used for offline bundles when no DA policy was supplied.
+pub const DEFAULT_DA_CHUNK_SIZE: u32 = 262_144;
+/// Largest Taikai archive including SF-1 framing for a 64 MiB DA source.
+pub const MAX_TAIKAI_CAR_BYTES: usize = MAX_PAYLOAD_BYTES as usize + (1 << 20);
 /// Request describing a Taikai segment bundle operation.
 pub struct BundleRequest<'a> {
     pub payload_path: &'a Path,
@@ -34,6 +45,8 @@ pub struct BundleRequest<'a> {
     pub envelope_out: &'a Path,
     pub indexes_out: Option<&'a Path>,
     pub ingest_metadata_out: Option<&'a Path>,
+    /// Fixed DA source chunk width recorded in the DA manifest.
+    pub da_chunk_size: u32,
     pub manifest_hash: BlobDigest,
     pub storage_ticket: StorageTicketId,
     pub event_id: TaikaiEventId,
@@ -52,6 +65,8 @@ pub struct BundleRequest<'a> {
 /// Summary describing the bundle artifacts that were generated.
 #[derive(Debug, Clone)]
 pub struct BundleSummary {
+    /// DA source chunk width required to reproduce this envelope from its CAR.
+    pub da_chunk_size: u32,
     pub car_pointer: TaikaiCarPointer,
     pub chunk_root: BlobDigest,
     pub chunk_count: u32,
@@ -67,24 +82,10 @@ pub struct BundleSummary {
 pub struct VerifiedTaikaiCar {
     /// Canonical CAR CID, archive digest, and archive size.
     pub car_pointer: TaikaiCarPointer,
-    /// Merkle root of the reconstructed chunk set.
+    /// PoR root of the fixed-width DA source chunks.
     pub chunk_root: BlobDigest,
-    /// Number of chunks in the reconstructed chunk set.
+    /// Number of DA chunks, independent of the CAR section count.
     pub chunk_count: u32,
-}
-struct SegmentDetails<'a> {
-    event_id: &'a TaikaiEventId,
-    stream_id: &'a TaikaiStreamId,
-    rendition_id: &'a TaikaiRenditionId,
-    track: &'a TaikaiTrackMetadata,
-    segment_sequence: u64,
-    segment_start_pts: u64,
-    segment_duration: u32,
-    wallclock_unix_ms: u64,
-    ingest_latency_ms: Option<u32>,
-    live_edge_drift_ms: Option<i32>,
-    ingest_node_id: Option<&'a str>,
-    extra_metadata: Option<ExtraMetadata>,
 }
 /// Request describing how to regenerate Taikai bundle metadata from an existing CAR.
 pub struct RehydrateRequest<'a> {
@@ -93,6 +94,8 @@ pub struct RehydrateRequest<'a> {
     pub envelope_out: &'a Path,
     pub indexes_out: Option<&'a Path>,
     pub ingest_metadata_out: Option<&'a Path>,
+    /// Fixed DA source chunk width recorded in the DA manifest.
+    pub da_chunk_size: u32,
     pub manifest_hash: BlobDigest,
     pub storage_ticket: StorageTicketId,
     pub event_id: TaikaiEventId,
@@ -182,32 +185,87 @@ pub fn validate_track_metadata(track: &TaikaiTrackMetadata) -> Result<()> {
     }
     Ok(())
 }
-/// Reconstruct and canonically verify a single-file Taikai CAR.
-///
-/// The payload and its chunk plan are derived from the archive before the complete CAR encoding is
-/// reproduced byte-for-byte. Callers receive only commitments derived from that verified archive.
-pub fn verify_taikai_car(car_bytes: &[u8]) -> Result<VerifiedTaikaiCar> {
-    let verification = CarVerifier::verify_canonical_single_file_car(car_bytes)
-        .map_err(|err| eyre!("failed to verify canonical Taikai CAR: {err}"))?;
-    let chunk_count = verification
-        .chunk_store
-        .chunks()
-        .len()
-        .try_into()
-        .map_err(|_| eyre!("chunk count exceeds u32::MAX"))?;
-    let chunk_root = BlobDigest::new(*verification.chunk_store.por_tree().root());
-    let car_stats = verification.stats;
-    let car_digest = BlobDigest::from_hash(car_stats.car_archive_digest);
-    let cid_multibase = format!("b{}", encode_base32_lower(&car_stats.car_cid)?);
-    let car_pointer = TaikaiCarPointer::new(cid_multibase, car_digest, car_stats.car_size);
-    Ok(VerifiedTaikaiCar {
-        car_pointer,
-        chunk_root,
-        chunk_count,
-    })
+/// Reconstruct the DA source commitments from exactly the canonical raw payload.
+/// Memory use is bounded by one validated DA chunk, even for a large archive.
+fn da_commitments(mut payload: impl Read, length: u64, width: u32) -> Result<(BlobDigest, u32)> {
+    validate_source_geometry(length, width)?;
+    let count = u32::try_from(length.div_ceil(u64::from(width)))?;
+    let mut chunk = vec![0; usize::try_from(length.min(u64::from(width)))?];
+    let mut remaining = length;
+    let mut root = PorRootBuilder::default();
+    while remaining != 0 {
+        let size = remaining.min(u64::from(width));
+        let part = &mut chunk[..usize::try_from(size)?];
+        payload.read_exact(part)?;
+        root.push_chunk(part)
+            .ok_or_else(|| eyre!("invalid Taikai DA chunk"))?;
+        remaining -= size;
+    }
+    let digest = root
+        .finish()
+        .ok_or_else(|| eyre!("invalid Taikai DA root"))?;
+    Ok((BlobDigest::new(digest), count))
 }
+
+/// Verify the canonical SF-1 CAR and reproduce its DA commitments from the raw media.
+///
+/// # Errors
+/// Rejects malformed archives and invalid fixed-width DA source geometry.
+pub fn verify_taikai_car(car_bytes: &[u8], da_chunk_size: u32) -> Result<VerifiedTaikaiCar> {
+    verify_taikai_car_retained(car_bytes, da_chunk_size).map(|(summary, _)| summary)
+}
+
+/// Verify a Taikai CAR and retain the canonical payload reader for playback.
+///
+/// # Errors
+/// Rejects malformed archives and invalid fixed-width DA source geometry.
+pub fn verify_taikai_car_retained(
+    car_bytes: &[u8],
+    da_chunk_size: u32,
+) -> Result<(VerifiedTaikaiCar, VerifiedCanonicalCarV1<'_>)> {
+    let verified = CarVerifier::verify_canonical_single_file_car(car_bytes)
+        .map_err(|err| eyre!("failed to verify canonical Taikai CAR: {err}"))?;
+    let stats = verified.stats();
+    let (chunk_root, chunk_count) = da_commitments(
+        verified.payload_reader(),
+        stats.payload_bytes,
+        da_chunk_size,
+    )?;
+    let car_pointer = TaikaiCarPointer::new(
+        format!("b{}", encode_base32_lower(&stats.car_cid)?),
+        BlobDigest::from_hash(stats.car_archive_digest),
+        stats.car_size,
+    );
+    Ok((
+        VerifiedTaikaiCar {
+            car_pointer,
+            chunk_root,
+            chunk_count,
+        },
+        verified,
+    ))
+}
+
 /// Bundle a Taikai segment into deterministic CAR + Norito artifacts.
 pub fn bundle_segment(request: &BundleRequest<'_>) -> Result<BundleSummary> {
+    bundle_segment_inner(request, None)
+}
+
+/// Publish only if the reproduced envelope equals the one prepared for signing.
+///
+/// # Errors
+/// Rejects commitment or metadata drift before publishing any staged output.
+pub fn bundle_segment_with_envelope(
+    request: &BundleRequest<'_>,
+    envelope: &TaikaiSegmentEnvelopeV1,
+) -> Result<BundleSummary> {
+    bundle_segment_inner(request, Some(envelope))
+}
+
+fn bundle_segment_inner(
+    request: &BundleRequest<'_>,
+    expected: Option<&TaikaiSegmentEnvelopeV1>,
+) -> Result<BundleSummary> {
     validate_track_metadata(&request.track)?;
     if request.segment_duration == 0 {
         return Err(eyre!("segment duration must be greater than zero"));
@@ -233,12 +291,11 @@ pub fn bundle_segment(request: &BundleRequest<'_>) -> Result<BundleSummary> {
     let payload_cow: Cow<'_, [u8]> = if let Some(bytes) = request.payload_bytes {
         Cow::Borrowed(bytes)
     } else {
-        Cow::Owned(fs::read(request.payload_path).wrap_err_with(|| {
-            format!(
-                "failed to read payload `{}`",
-                request.payload_path.display()
-            )
-        })?)
+        Cow::Owned(read_bounded_input(
+            request.payload_path,
+            "Taikai payload",
+            MAX_PAYLOAD_BYTES,
+        )?)
     };
     if payload_cow.is_empty() {
         return Err(eyre!(
@@ -246,20 +303,14 @@ pub fn bundle_segment(request: &BundleRequest<'_>) -> Result<BundleSummary> {
             request.payload_path.display()
         ));
     }
-    let summary = ingest_single_file(payload_cow.as_ref()).map_err(|err| {
-        eyre!(
-            "failed to build CAR plan for `{}`: {err}",
-            request.payload_path.display()
-        )
-    })?;
-    let chunk_count: u32 = summary
-        .chunk_store
-        .chunks()
-        .len()
-        .try_into()
-        .map_err(|_| eyre!("chunk count exceeds u32::MAX"))?;
-    let chunk_root = BlobDigest::new(*summary.chunk_store.por_tree().root());
-    let writer = CarWriter::new(&summary.plan, payload_cow.as_ref())
+    let (chunk_root, chunk_count) = da_commitments(
+        payload_cow.as_ref(),
+        u64::try_from(payload_cow.len())?,
+        request.da_chunk_size,
+    )?;
+    let plan =
+        CarBuildPlan::single_file(payload_cow.as_ref()).wrap_err("failed to plan Taikai CAR")?;
+    let writer = CarWriter::new(&plan, payload_cow.as_ref())
         .map_err(|err| eyre!("failed to initialise CAR writer: {err}"))?;
     let (car_stage, mut car_file) = create_staged_output(request.car_out, "CAR archive")?;
     let car_stats = writer.write_to(&mut car_file).map_err(|err| {
@@ -287,7 +338,7 @@ pub fn bundle_segment(request: &BundleRequest<'_>) -> Result<BundleSummary> {
         .as_deref()
         .map(str::trim)
         .filter(|node_id| !node_id.is_empty());
-    let details = SegmentDetails {
+    let details = IngestMetadataParams {
         event_id: &request.event_id,
         stream_id: &request.stream_id,
         rendition_id: &request.rendition_id,
@@ -299,12 +350,17 @@ pub fn bundle_segment(request: &BundleRequest<'_>) -> Result<BundleSummary> {
         ingest_latency_ms: request.ingest_latency_ms,
         live_edge_drift_ms: request.live_edge_drift_ms,
         ingest_node_id,
-        extra_metadata: request.extra_metadata.clone(),
     };
-    let envelope = build_envelope(&details, ingest_pointer);
-    let ingest_metadata = build_ingest_metadata_from_details(&details)?;
+    let envelope = build_envelope(&details, ingest_pointer, request.extra_metadata.as_ref());
+    if expected.is_some_and(|expected| expected != &envelope) {
+        return Err(eyre!(
+            "Taikai bundle does not reproduce the prepared envelope"
+        ));
+    }
+    let ingest_metadata = build_ingest_metadata(&details)?;
     let (bundle_summary, prepared_outputs) = prepare_outputs(
         &envelope,
+        request.da_chunk_size,
         ingest_metadata,
         request.envelope_out,
         request.indexes_out,
@@ -318,8 +374,9 @@ pub fn bundle_segment(request: &BundleRequest<'_>) -> Result<BundleSummary> {
     Ok(bundle_summary)
 }
 fn build_envelope(
-    details: &SegmentDetails<'_>,
+    details: &IngestMetadataParams<'_>,
     ingest_pointer: TaikaiIngestPointer,
+    extra_metadata: Option<&ExtraMetadata>,
 ) -> TaikaiSegmentEnvelopeV1 {
     let mut envelope = TaikaiSegmentEnvelopeV1::new(
         details.event_id.clone(),
@@ -341,37 +398,36 @@ fn build_envelope(
     if let Some(node_id) = details.ingest_node_id {
         envelope.instrumentation.ingest_node_id = Some(node_id.to_owned());
     }
-    if let Some(extra) = &details.extra_metadata {
+    if let Some(extra) = extra_metadata {
         envelope.metadata = extra.clone();
     }
     envelope
 }
-fn build_ingest_metadata_from_details(details: &SegmentDetails<'_>) -> Result<Map> {
-    let params = IngestMetadataParams {
-        event_id: details.event_id,
-        stream_id: details.stream_id,
-        rendition_id: details.rendition_id,
-        track: details.track,
-        segment_sequence: details.segment_sequence,
-        segment_start_pts: details.segment_start_pts,
-        segment_duration: details.segment_duration,
-        wallclock_unix_ms: details.wallclock_unix_ms,
-        ingest_latency_ms: details.ingest_latency_ms,
-        live_edge_drift_ms: details.live_edge_drift_ms,
-        ingest_node_id: details.ingest_node_id,
-    };
-    build_ingest_metadata_inner(&params)
+/// Encode the exact bytes committed by the publisher and read by the anchor and viewer.
+///
+/// # Errors
+/// Rejects serialization errors and envelopes too large for the anchor spool.
+pub fn encode_segment_envelope(envelope: &TaikaiSegmentEnvelopeV1) -> Result<Vec<u8>> {
+    use crate::taikai_publication::TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES;
+
+    let bytes = norito::to_bytes(envelope).wrap_err("failed to encode Taikai envelope payload")?;
+    eyre::ensure!(
+        bytes.len() <= TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES,
+        "Taikai envelope exceeds {TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES} bytes including framing; reduce the segment metadata"
+    );
+    Ok(bytes)
 }
+
 fn prepare_outputs<'a>(
     envelope: &TaikaiSegmentEnvelopeV1,
+    da_chunk_size: u32,
     ingest_metadata: Map,
     envelope_out: &'a Path,
     indexes_out: Option<&'a Path>,
     ingest_metadata_out: Option<&'a Path>,
     car_out: &Path,
 ) -> Result<(BundleSummary, Vec<PreparedOutput<'a>>)> {
-    let envelope_bytes =
-        norito::to_bytes(envelope).wrap_err("failed to encode Taikai envelope payload")?;
+    let envelope_bytes = encode_segment_envelope(envelope)?;
     let mut prepared_outputs = vec![PreparedOutput {
         target: envelope_out,
         label: "envelope output",
@@ -404,6 +460,7 @@ fn prepare_outputs<'a>(
     };
     Ok((
         BundleSummary {
+            da_chunk_size,
             car_pointer: envelope.ingest.car.clone(),
             chunk_root: envelope.ingest.chunk_root,
             chunk_count: envelope.ingest.chunk_count,
@@ -458,9 +515,10 @@ pub fn rehydrate_from_car(request: &RehydrateRequest<'_>) -> Result<BundleSummar
         validate_output_writable(path)?;
     }
 
-    let car_bytes = fs::read(request.car_in)
-        .wrap_err_with(|| format!("failed to read CAR `{}`", request.car_in.display()))?;
-    let verified = verify_taikai_car(&car_bytes).wrap_err_with(|| {
+    let car_bytes =
+        read_bounded_input(request.car_in, "Taikai CAR", MAX_TAIKAI_CAR_BYTES as u64)
+            .wrap_err_with(|| format!("failed to read CAR `{}`", request.car_in.display()))?;
+    let verified = verify_taikai_car(&car_bytes, request.da_chunk_size).wrap_err_with(|| {
         format!(
             "failed to reconstruct canonical Taikai CAR `{}`",
             request.car_in.display()
@@ -478,7 +536,7 @@ pub fn rehydrate_from_car(request: &RehydrateRequest<'_>) -> Result<BundleSummar
         .as_deref()
         .map(str::trim)
         .filter(|node_id| !node_id.is_empty());
-    let details = SegmentDetails {
+    let details = IngestMetadataParams {
         event_id: &request.event_id,
         stream_id: &request.stream_id,
         rendition_id: &request.rendition_id,
@@ -490,12 +548,12 @@ pub fn rehydrate_from_car(request: &RehydrateRequest<'_>) -> Result<BundleSummar
         ingest_latency_ms: request.ingest_latency_ms,
         live_edge_drift_ms: request.live_edge_drift_ms,
         ingest_node_id,
-        extra_metadata: request.extra_metadata.clone(),
     };
-    let envelope = build_envelope(&details, ingest_pointer);
-    let ingest_metadata = build_ingest_metadata_from_details(&details)?;
+    let envelope = build_envelope(&details, ingest_pointer, request.extra_metadata.as_ref());
+    let ingest_metadata = build_ingest_metadata(&details)?;
     let (bundle_summary, prepared_outputs) = prepare_outputs(
         &envelope,
+        request.da_chunk_size,
         ingest_metadata,
         request.envelope_out,
         request.indexes_out,
@@ -517,9 +575,9 @@ pub fn rehydrate_from_car(request: &RehydrateRequest<'_>) -> Result<BundleSummar
 }
 /// Load the optional extra metadata JSON document used by publishers.
 pub fn load_extra_metadata(path: &Path) -> Result<ExtraMetadata> {
-    let contents = fs::read_to_string(path)
+    let contents = read_bounded_input(path, "Taikai metadata", MAX_TAIKAI_POLICY_DOCUMENT_BYTES)
         .wrap_err_with(|| format!("failed to read metadata JSON `{}`", path.display()))?;
-    json::from_str(&contents)
+    json::from_slice(&contents)
         .wrap_err_with(|| format!("failed to parse metadata JSON `{}`", path.display()))
 }
 /// Validate that named Taikai inputs and outputs neither alias nor nest within one another.
@@ -962,20 +1020,45 @@ fn unique_sibling_path(parent: &Path, kind: &str) -> PathBuf {
         std::process::id()
     ))
 }
-struct IngestMetadataParams<'a> {
-    event_id: &'a TaikaiEventId,
-    stream_id: &'a TaikaiStreamId,
-    rendition_id: &'a TaikaiRenditionId,
-    track: &'a TaikaiTrackMetadata,
-    segment_sequence: u64,
-    segment_start_pts: u64,
-    segment_duration: u32,
-    wallclock_unix_ms: u64,
-    ingest_latency_ms: Option<u32>,
-    live_edge_drift_ms: Option<i32>,
-    ingest_node_id: Option<&'a str>,
+/// Media fields shared by offline packaging and authenticated publishing.
+pub struct IngestMetadataParams<'a> {
+    /// Event name.
+    pub event_id: &'a TaikaiEventId,
+    /// Event-local feed.
+    pub stream_id: &'a TaikaiStreamId,
+    /// Stream-local quality or alternate track.
+    pub rendition_id: &'a TaikaiRenditionId,
+    /// Codec and track metadata.
+    pub track: &'a TaikaiTrackMetadata,
+    /// Per-rendition media sequence, independent of the DA request nonce.
+    pub segment_sequence: u64,
+    /// First presentation timestamp in microseconds.
+    pub segment_start_pts: u64,
+    /// Presentation duration in microseconds.
+    pub segment_duration: u32,
+    /// Encoder wall clock in milliseconds.
+    pub wallclock_unix_ms: u64,
+    /// Optional ingest latency measurement.
+    pub ingest_latency_ms: Option<u32>,
+    /// Optional signed live-edge drift.
+    pub live_edge_drift_ms: Option<i32>,
+    /// Optional sealing node identifier.
+    pub ingest_node_id: Option<&'a str>,
 }
-fn build_ingest_metadata_inner(params: &IngestMetadataParams<'_>) -> Result<Map> {
+/// Construct the canonical public metadata before signing a segment.
+///
+/// # Errors
+/// Rejects unsupported track metadata and invalid presentation intervals.
+pub fn build_ingest_metadata(params: &IngestMetadataParams<'_>) -> Result<Map> {
+    validate_track_metadata(params.track)?;
+    if params.segment_duration == 0
+        || params
+            .segment_start_pts
+            .checked_add(u64::from(params.segment_duration))
+            .is_none()
+    {
+        return Err(eyre!("invalid segment presentation interval"));
+    }
     let mut map = Map::new();
     map.insert(
         "taikai.event_id".into(),
@@ -1037,7 +1120,11 @@ fn build_ingest_metadata_inner(params: &IngestMetadataParams<'_>) -> Result<Map>
             Value::from(drift.to_string()),
         );
     }
-    if let Some(node_id) = params.ingest_node_id {
+    if let Some(node_id) = params
+        .ingest_node_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         map.insert(
             "taikai.instrumentation.ingest_node_id".into(),
             Value::from(node_id.to_owned()),
@@ -1120,7 +1207,7 @@ fn encode_base32_lower(data: &[u8]) -> Result<String> {
 }
 #[cfg(test)]
 mod tests {
-    use crate::verifier::ParsedCar;
+    use crate::{ingest_single_file, verifier::ParsedCar};
     use iroha_data_model::taikai::{TaikaiAudioLayout, TaikaiCodec, TaikaiResolution};
     use iroha_model_base::name::Name;
     use std::str::FromStr;
@@ -1157,6 +1244,7 @@ mod tests {
             envelope_out,
             indexes_out: None,
             ingest_metadata_out: None,
+            da_chunk_size: DEFAULT_DA_CHUNK_SIZE,
             manifest_hash: BlobDigest::new([1u8; 32]),
             storage_ticket: StorageTicketId::new([2u8; 32]),
             event_id: TaikaiEventId::new(Name::from_str("event").expect("name")),
@@ -1188,6 +1276,7 @@ mod tests {
             envelope_out,
             indexes_out: None,
             ingest_metadata_out: None,
+            da_chunk_size: DEFAULT_DA_CHUNK_SIZE,
             manifest_hash: BlobDigest::new([1u8; 32]),
             storage_ticket: StorageTicketId::new([2u8; 32]),
             event_id: TaikaiEventId::new(Name::from_str("event").expect("name")),
@@ -1224,6 +1313,7 @@ mod tests {
             envelope_out: &envelope_out,
             indexes_out: Some(&indexes_out),
             ingest_metadata_out: Some(&ingest_out),
+            da_chunk_size: DEFAULT_DA_CHUNK_SIZE,
             manifest_hash: BlobDigest::new([0u8; 32]),
             storage_ticket: StorageTicketId::new([1u8; 32]),
             event_id: TaikaiEventId::new(Name::from_str("event").expect("name")),
@@ -1265,6 +1355,24 @@ mod tests {
         assert!(summary.ingest_metadata_out.as_ref().unwrap().exists());
     }
     #[test]
+    fn oversized_envelope_does_not_replace_an_existing_bundle() {
+        let (_tmp, dir) = canonical_tempdir();
+        let payload = dir.join("fragment.m4s");
+        let car = dir.join("fragment.car");
+        let envelope = dir.join("fragment.to");
+        fs::write(&payload, b"source").unwrap();
+        fs::write(&car, b"prior CAR").unwrap();
+        fs::write(&envelope, b"prior envelope").unwrap();
+        let mut request = minimal_bundle_request(&payload, &car, &envelope);
+        request.ingest_node_id =
+            Some("x".repeat(crate::taikai_publication::TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES));
+        let err = bundle_segment(&request).unwrap_err();
+        assert!(err.to_string().contains("Taikai envelope exceeds"), "{err}");
+        assert_eq!(fs::read(car).unwrap(), b"prior CAR");
+        assert_eq!(fs::read(envelope).unwrap(), b"prior envelope");
+    }
+
+    #[test]
     fn verify_taikai_car_reconstructs_canonical_commitments() {
         let payload = b"taikai-verified-car-payload";
         let ingest = ingest_single_file(payload).expect("plan payload");
@@ -1277,7 +1385,8 @@ mod tests {
             .write_to(&mut car_bytes)
             .expect("write CAR");
 
-        let verified = verify_taikai_car(&car_bytes).expect("verify canonical Taikai CAR");
+        let verified = verify_taikai_car(&car_bytes, DEFAULT_DA_CHUNK_SIZE)
+            .expect("verify canonical Taikai CAR");
 
         assert_eq!(verified.chunk_count, expected_chunk_count);
         assert_eq!(verified.chunk_root, expected_chunk_root);
@@ -1295,6 +1404,45 @@ mod tests {
         );
     }
     #[test]
+    fn da_commitments_are_independent_of_car_sections() {
+        let (_tmp, dir) = canonical_tempdir();
+        let path = dir.join("example.m4s");
+        let car = dir.join("example.car");
+        let out = dir.join("example.to");
+        for (length, width) in [
+            (2048, 1024),
+            (2049, 1024),
+            (2_000_000, DEFAULT_DA_CHUNK_SIZE),
+        ] {
+            let payload = vec![0x72; length];
+            let mut request = minimal_bundle_request(&path, &car, &out);
+            request.payload_bytes = Some(&payload);
+            request.da_chunk_size = width;
+            let bundled = bundle_segment(&request).expect("bundle");
+            let bytes = fs::read(&car).unwrap();
+            let (verified, retained) = verify_taikai_car_retained(&bytes, width).unwrap();
+            assert_ne!(retained.stats().chunk_count, verified.chunk_count as usize);
+            assert_eq!(retained.payload_digest(), blake3::hash(&payload));
+            let mut da = crate::ChunkStore::with_profile(
+                crate::da_payload::chunk_profile_for_request(width),
+            );
+            da.ingest_bytes(&payload).unwrap();
+            assert_eq!(verified.chunk_count as usize, da.chunks().len());
+            assert_eq!(verified.chunk_root.as_bytes(), da.por_tree().root());
+            assert_eq!(bundled.chunk_root, verified.chunk_root);
+            assert_eq!(bundled.chunk_count, verified.chunk_count);
+            let original = fs::read(&out).unwrap();
+            let mut signed: TaikaiSegmentEnvelopeV1 = norito::decode_from_bytes(&original).unwrap();
+            bundle_segment_with_envelope(&request, &signed).unwrap();
+            signed.segment_sequence += 1;
+            assert!(bundle_segment_with_envelope(&request, &signed).is_err());
+            assert_eq!(original, fs::read(&out).unwrap());
+            assert_eq!(bytes, fs::read(&car).unwrap());
+            assert!(verify_taikai_car(&bytes, 0).is_err());
+        }
+    }
+
+    #[test]
     fn verify_taikai_car_rejects_noncanonical_container() {
         let payload = b"taikai-noncanonical-car-payload";
         let ingest = ingest_single_file(payload).expect("plan payload");
@@ -1306,7 +1454,8 @@ mod tests {
         car_bytes[crate::PRAGMA.len() + 1] ^= 1;
         ParsedCar::parse(&car_bytes).expect("mutated CAR remains structurally parseable");
 
-        let err = verify_taikai_car(&car_bytes).expect_err("reject non-canonical container");
+        let err = verify_taikai_car(&car_bytes, DEFAULT_DA_CHUNK_SIZE)
+            .expect_err("reject non-canonical container");
 
         assert!(
             err.to_string().contains("canonical Taikai CAR"),

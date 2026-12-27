@@ -114,15 +114,11 @@ fn service() -> (AccountService, Arc<Transport>) {
         transport,
     )
 }
-/// A temporary directory with the owner-only mode a retained `PrivateDirectory` requires.
-fn private_tempdir() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+/// Create the private parent through the same native owner used by the journal.
+fn private_tempdir() -> (tempfile::TempDir, iroha_fs::PrivateDirectory) {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = iroha_fs::PrivateDirectory::open_or_create(temp.path().join("parent")).unwrap();
+    (temp, parent)
 }
 fn key(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).unwrap()
@@ -242,10 +238,10 @@ fn configure_and_enroll_retain_one_canonical_instruction_and_exact_original_wire
     let now = current_unix_ms().unwrap();
     let configure = configure(&service.config, now);
     let enroll = enroll(&service.config, now);
-    let root = private_tempdir();
-    let parent = iroha_fs::PrivateDirectory::open(root.path()).unwrap();
-    let configured = root.path().join("configure");
-    let enrolled = root.path().join("enroll");
+    let (_temp, parent) = private_tempdir();
+    let root = parent.path().to_owned();
+    let configured = root.join("configure");
+    let enrolled = root.join("enroll");
     service
         .prepare_stream_token_custody_configure(&configure, &configured)
         .unwrap();
@@ -359,10 +355,10 @@ fn recovery_keeps_original_request_and_dispatches_each_purpose_at_most_once() {
     let now = current_unix_ms().unwrap();
     let configure = configure(&service.config, now);
     let mut enroll = enroll(&service.config, now);
-    let root = private_tempdir();
-    let parent = iroha_fs::PrivateDirectory::open(root.path()).unwrap();
-    let configured = root.path().join("configure");
-    let enrolled = root.path().join("enroll");
+    let (_temp, parent) = private_tempdir();
+    let root = parent.path().to_owned();
+    let configured = root.join("configure");
+    let enrolled = root.join("enroll");
     service
         .prepare_stream_token_custody_configure(&configure, &configured)
         .unwrap();

@@ -101,6 +101,7 @@ fn assert_absent(record: &MeasurementRecord, labels: &[&str]) {
 fn fixture() -> (AggregateStarkDomainsV1, JoinedTraceCommitmentPlanV1) {
     let parameters = AggregateStarkParametersV1 {
         proof_magic: *b"OBS1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: 2,
@@ -351,6 +352,39 @@ fn actual_joined_two_tile_commitment_preserves_roots_cuts_and_seven_node_census(
                 assert_eq!(replayed.commitment.root, expected.root());
                 assert_eq!(replayed.commitment.frontier, frontier);
                 assert_eq!(replayed.opened_rows, opened);
+                // Replay has its own parent. Its transforms still run in the
+                // original query scope and only absorption and binding belong here.
+                let (query_session, query_sink) = begin_observation(workers as u32);
+                let replay_parent = query_session.enter("query");
+                let observed = plan
+                    .commit_retained_replayed_v1(
+                        &domains,
+                        &queries,
+                        Some(&cut),
+                        |_, column| Ok(source(column)),
+                        evaluate,
+                        ContextV1::from_parent(Some(replay_parent.parent())),
+                    )
+                    .unwrap();
+                assert_eq!(observed.0, replayed);
+                assert!(observed.1.is_none());
+                replay_parent.complete();
+                let query_record = finish_observation(query_session, &query_sink);
+                assert_eq!(query_record.phase_tree.nodes.len(), 4);
+                for (label, calls) in [
+                    ("RowCommitmentRowAbsorption", 2),
+                    ("RowCommitmentRootBinding", 1),
+                ] {
+                    let nodes = &query_record.phase_tree.nodes;
+                    let node = nodes.iter().find(|node| node.label == label).unwrap();
+                    assert_eq!(node.parent, Some(1));
+                    assert_eq!(nodes[1].label, "query");
+                    assert_eq!(node.truncated, 0);
+                    assert_eq!(
+                        (node.calls, node.completed, node.interrupted),
+                        (calls, calls, 0)
+                    );
+                }
                 parent.complete();
                 let record = finish_observation(session, &sink);
                 assert_eq!(record.phase_tree.nodes.len(), 9);

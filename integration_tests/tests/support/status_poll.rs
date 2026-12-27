@@ -1,10 +1,10 @@
-//! Bounded diagnostic-only polling for payment acceptance fixtures.
+//! Bounded diagnostic-only polling for network fixtures.
 //!
-//! A status height schedules original proof reads; it never establishes a payment
-//! outcome. This owner receives no transaction, signer or submission callback.
+//! A status height schedules proof reads and never establishes a transaction
+//! outcome. Retries are limited to diagnostic requests.
 
 use eyre::{Report, Result, eyre};
-use iroha::{Error, StatusFailureReason};
+use iroha::{Error, StatusFailureReason, TransportErrorKind};
 use iroha_torii_shared::status::Status;
 use std::{future::Future, time::Duration};
 use tokio::time::Instant;
@@ -22,7 +22,7 @@ fn request_deadline(timeout: Duration) -> Result<Instant> {
     };
     Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| eyre!("AMX diagnostic request deadline cannot be represented"))
+        .ok_or_else(|| eyre!("diagnostic request deadline cannot be represented"))
 }
 
 pub async fn read_once<F, Fut>(timeout: Duration, read: F) -> Result<Status>
@@ -33,18 +33,32 @@ where
     read_until(request_deadline(timeout)?, read).await
 }
 
+/// Read a blocking fixture's diagnostic snapshot under one configured request deadline.
+/// Run the async GET on the network runtime so the deadline can also bound a pending read.
+pub(crate) fn read_client(
+    rt: &tokio::runtime::Runtime,
+    client: &iroha::blocking::Client,
+) -> Result<Status> {
+    let api = client.client();
+    rt.block_on(read_once(api.torii_request_timeout(), || async {
+        api.status().get().await.map_err(Into::into)
+    }))
+}
+
 fn deadline_error(last: Option<Report>) -> Report {
-    const MESSAGE: &str = "AMX diagnostic status observation deadline exhausted";
+    const MESSAGE: &str = "diagnostic status observation deadline exhausted";
     last.map_or_else(|| eyre!(MESSAGE), |error| error.wrap_err(MESSAGE))
 }
 
-/// Retry only a typed local State/worker admission refusal under one caller deadline.
+/// Retry typed local admission refusals and at most one lost diagnostic GET
+/// under the caller's original deadline. Only a successful read supplies a locator.
 pub async fn read_until<F, Fut>(deadline: Instant, mut read: F) -> Result<Status>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Status>>,
 {
     let mut last = None;
+    let mut first_transport_error = None;
     loop {
         if Instant::now() >= deadline {
             return Err(deadline_error(last));
@@ -70,6 +84,32 @@ where
                             ),
                         retry_after,
                     }) => POLL_INTERVAL.max(retry_after.unwrap_or_default()),
+                    // A retained client can lose its pooled connection across a
+                    // peer restart. The HTTP stack can close before a response
+                    // without exposing an OS error. Never match diagnostic text.
+                    Some(Error::Transport {
+                        operation: "diagnostic.status",
+                        kind:
+                            kind @ (TransportErrorKind::Other
+                            | TransportErrorKind::Io(
+                                std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::NotConnected
+                                | std::io::ErrorKind::UnexpectedEof,
+                            )),
+                        ..
+                    }) => {
+                        if let Some(first) = first_transport_error {
+                            let context = format!(
+                                "diagnostic status GET transport failed twice ({first:?}, {kind:?})"
+                            );
+                            return Err(error.wrap_err(context));
+                        }
+                        first_transport_error = Some(*kind);
+                        POLL_INTERVAL
+                    }
                     _ => return Err(error),
                 };
                 last = Some(error);
@@ -91,8 +131,8 @@ where
 }
 
 /// Observe unchanged diagnostic heights for a minimum interval under one phase bound.
-/// The final complete read round may straddle the observation threshold; it may
-/// not cross the caller's original phase deadline or turn unavailable reads into idle proof.
+/// Start a complete final round at or after the observation threshold so that even
+/// the first validator is sampled again. Every read shares the original deadline.
 pub async fn observe_idle_until<F, Fut>(
     deadline: Instant,
     minimum: Duration,
@@ -109,13 +149,14 @@ where
         if Instant::now() >= deadline {
             return Err(deadline_error(None));
         }
+        let final_round = Instant::now() >= observed_until;
         tokio::time::timeout_at(deadline, read_round(deadline))
             .await
             .map_err(|_| deadline_error(None))??;
         if Instant::now() >= deadline {
             return Err(deadline_error(None));
         }
-        if Instant::now() >= observed_until {
+        if final_round {
             return Ok(());
         }
         let wake = Instant::now()
@@ -131,6 +172,104 @@ where
 mod tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque, future};
+
+    #[test]
+    fn read_client_retries_only_the_status_get_and_preserves_terminal_errors() -> Result<()> {
+        use iroha::http::{HttpTransport, Response, TransportFuture, TransportRequest};
+        use iroha_crypto::{Hash, HashOf};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug, Default)]
+        struct Reads(AtomicUsize);
+        impl HttpTransport for Reads {
+            fn send_blocking(&self, _: TransportRequest) -> Result<Response<Vec<u8>>> {
+                panic!("the fixture runtime must drive each status request")
+            }
+
+            fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
+                Box::pin(async move {
+                    assert_eq!(request.method, iroha::http::Method::GET);
+                    assert_eq!(request.url.path(), "/status");
+                    assert!(request.body.is_empty());
+                    let response = Response::builder().header("content-type", "application/json");
+                    Ok(match self.0.fetch_add(1, Ordering::Relaxed) {
+                        0 => response
+                            .status(503)
+                            .header("x-iroha-reject-code", StatusFailureReason::StateBusy.code())
+                            .body(Vec::new())?,
+                        1 => response.status(200).body(norito::json::to_vec(&Status {
+                            blocks: 17,
+                            blocks_non_empty: 9,
+                            ..Status::default()
+                        })?)?,
+                        2 => response.status(401).body(b"api_token_required".to_vec())?,
+                        3 => response
+                            .status(503)
+                            .header(
+                                "x-iroha-reject-code",
+                                StatusFailureReason::MailboxUnavailable.code(),
+                            )
+                            .header("retry-after", "30")
+                            .body(Vec::new())?,
+                        _ => panic!("unexpected status retry"),
+                    })
+                })
+            }
+        }
+
+        let config = iroha::config::Config {
+            chain: "status-observation-test".into(),
+            network_id: iroha_data_model::NetworkId::from_genesis_hash(
+                HashOf::from_untyped_unchecked(Hash::prehashed([0xA5; Hash::LENGTH])),
+            ),
+            key_pair: iroha_test_samples::ALICE_KEYPAIR.clone(),
+            account: iroha_test_samples::ALICE_ID.clone(),
+            account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
+            http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
+            torii_api_url: "http://status-observation.invalid/".parse().unwrap(),
+            torii_request_timeout: Duration::from_secs(2),
+            basic_auth: None,
+            api_token: None,
+            transaction_add_nonce: false,
+            transaction_ttl: Duration::from_secs(5),
+            transaction_status_timeout: Duration::from_secs(10),
+            sorafs_alias_cache: iroha::config::AliasCache::default().into_policy(),
+            sorafs_anonymity_policy: iroha_service_model::soranet::AnonymityPolicy::default(),
+            sorafs_rollout_phase: iroha_service_model::soranet::RolloutPhase::default(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let reads = Arc::new(Reads::default());
+        let client = iroha::blocking::Client::with_http_transport(config, reads.clone())?;
+        let start = rt.block_on(async { Instant::now() });
+        let status = read_client(&rt, &client)?;
+        assert_eq!((status.blocks, status.blocks_non_empty), (17, 9));
+        let error = read_client(&rt, &client).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Http { status: 401, body, .. }) if body == b"api_token_required"
+        ));
+        assert_eq!(rt.block_on(async { Instant::now() }) - start, POLL_INTERVAL);
+        let error = read_client(&rt, &client).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::StatusUnavailable {
+                reason: Some(StatusFailureReason::MailboxUnavailable),
+                retry_after: Some(delay),
+            }) if *delay == Duration::from_secs(30)
+        ));
+        assert_eq!(
+            rt.block_on(async { Instant::now() }) - start,
+            POLL_INTERVAL + Duration::from_secs(2)
+        );
+        assert_eq!(reads.0.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
 
     fn busy(reason: StatusFailureReason, retry_after: Option<Duration>) -> Report {
         Error::StatusUnavailable {
@@ -186,7 +325,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_observation_allows_a_healthy_final_round_to_straddle_minimum() {
+    async fn idle_observation_resamples_every_peer_after_a_slow_round_crosses_the_minimum() {
         let start = Instant::now();
         let phase_deadline = start + Duration::from_secs(10);
         let rounds = Cell::new(0);
@@ -203,9 +342,26 @@ mod tests {
         })
         .await
         .expect("a healthy final round can finish after the minimum observation threshold");
-        assert_eq!(rounds.get(), 2);
-        assert_eq!(Instant::now() - start, Duration::from_millis(4_200));
+        assert_eq!(rounds.get(), 3);
+        assert_eq!(Instant::now() - start, Duration::from_millis(6_200));
         assert!(Instant::now() < phase_deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_observation_catches_late_progress_on_the_first_peer() {
+        let start = Instant::now();
+        let minimum = Duration::from_secs(3);
+        let error = observe_idle_until(start + Duration::from_secs(5), minimum, |_| async {
+            if start.elapsed() >= minimum {
+                return Err(eyre!("first validator advanced"));
+            }
+            // A second validator responds after the threshold.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "first validator advanced");
     }
 
     #[tokio::test(start_paused = true)]
@@ -337,6 +493,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn busy_then_lost_status_get_uses_only_the_fresh_height_within_one_deadline() {
+        for (retry_after, expected_wait) in [
+            (None, Duration::from_millis(200)),
+            (Some(Duration::from_millis(75)), Duration::from_millis(200)),
+            (Some(Duration::from_secs(2)), Duration::from_secs(2)),
+        ] {
+            let start = Instant::now();
+            let mut responses = [
+                Err(busy(StatusFailureReason::StateBusy, retry_after)),
+                Err(Error::Transport {
+                    operation: "diagnostic.status",
+                    kind: TransportErrorKind::Io(std::io::ErrorKind::ConnectionReset),
+                    details: "lost status connection".to_owned(),
+                }
+                .into()),
+                Ok(Status {
+                    blocks: 4,
+                    ..Status::default()
+                }),
+            ]
+            .into_iter();
+            let fresh = read_until(start + Duration::from_secs(3), || {
+                future::ready(responses.next().expect("no extra read"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(fresh.blocks, 4);
+            assert_eq!(responses.len(), 0);
+            assert_eq!(Instant::now() - start, expected_wait + POLL_INTERVAL);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_poll_retry_after_exhausts_original_deadline_without_extra_dispatch() {
         let start = Instant::now();
         let reads = Cell::new(0);
@@ -386,6 +575,77 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn lost_diagnostic_get_retries_once_without_renewing_the_phase() {
+        let lost = |kind| {
+            Report::new(Error::Transport {
+                operation: "diagnostic.status",
+                kind,
+                details: "connection closed before a status response".to_owned(),
+            })
+        };
+        for kind in [
+            TransportErrorKind::Other,
+            TransportErrorKind::Io(std::io::ErrorKind::BrokenPipe),
+            TransportErrorKind::Io(std::io::ErrorKind::ConnectionAborted),
+            TransportErrorKind::Io(std::io::ErrorKind::ConnectionRefused),
+            TransportErrorKind::Io(std::io::ErrorKind::ConnectionReset),
+            TransportErrorKind::Io(std::io::ErrorKind::NotConnected),
+            TransportErrorKind::Io(std::io::ErrorKind::UnexpectedEof),
+        ] {
+            let start = Instant::now();
+            let mut reads = [
+                Err(lost(kind)),
+                Ok(Status {
+                    blocks: 7,
+                    ..Status::default()
+                }),
+            ]
+            .into_iter();
+            let observed = read_until(start + Duration::from_secs(1), || {
+                future::ready(reads.next().expect("extra status read"))
+            })
+            .await
+            .unwrap();
+            assert_eq!(observed.blocks, 7);
+            assert_eq!(Instant::now() - start, POLL_INTERVAL);
+
+            let mut reads = [
+                Err(lost(kind)),
+                Err(busy(StatusFailureReason::StateBusy, None)),
+                Err(lost(kind)),
+            ]
+            .into_iter();
+            let error = read_until(Instant::now() + Duration::from_secs(1), || {
+                future::ready(
+                    reads
+                        .next()
+                        .expect("capacity cannot renew the transport retry"),
+                )
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(reads.len(), 0);
+            assert_eq!(
+                error.to_string(),
+                format!("diagnostic status GET transport failed twice ({kind:?}, {kind:?})")
+            );
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::Transport { kind: actual, .. }) if *actual == kind)
+            );
+
+            let mut original = Some(lost(kind));
+            let error = read_until(Instant::now() + POLL_INTERVAL, || {
+                future::ready(Err(original.take().expect("read after deadline")))
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<Error>(), Some(Error::Transport { kind: actual, .. }) if *actual == kind)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_poll_refuses_auth_integrity_proof_and_unclassified_errors_immediately() {
         let mut failures = [
             StatusFailureReason::Disabled,
@@ -403,6 +663,22 @@ mod tests {
         .into_iter()
         .map(|reason| busy(reason, Some(Duration::from_secs(1))))
         .collect::<Vec<_>>();
+        for (operation, kind) in [
+            ("sumeragi.finality", TransportErrorKind::Other),
+            (
+                "diagnostic.status",
+                TransportErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+            ),
+        ] {
+            failures.push(
+                Error::Transport {
+                    operation,
+                    kind,
+                    details: "connection reset".to_owned(),
+                }
+                .into(),
+            );
+        }
         failures.push(
             Error::StatusUnavailable {
                 reason: None,

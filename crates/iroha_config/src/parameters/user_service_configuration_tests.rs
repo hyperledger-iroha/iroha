@@ -421,6 +421,7 @@ hedging_feed_trust_policy_path = "/run/iroha/sorafs-hedging-policy.to"
 #[test]
 fn sorafs_moderation_screening_authority_config_is_digest_bound_and_fail_closed() {
     let mut table = base_table();
+    let bundle = super::absolute_fixture_path("etc/iroha/sorafs-screening-authority.to");
     let native_signer_bindings =
         native_signer_bindings_toml("moderation", [0x50, 0x51, 0x52, 0x53]);
     let sorafs: Table = toml::from_str(&format!(
@@ -428,7 +429,7 @@ fn sorafs_moderation_screening_authority_config_is_digest_bound_and_fail_closed(
 [storage]
 enabled = true
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 moderation_quarantine_key_provider_handle = "software://sorafs/moderation/quarantine/primary"
 moderation_quarantine_key_provider_revision = 7
@@ -445,7 +446,7 @@ moderation_quarantine_key_provider_policy_digest_hex = "{}"
     assert!(storage.moderation_screening_enabled);
     assert_eq!(
         storage.moderation_screening_authority_bundle_path,
-        Some(PathBuf::from("/etc/iroha/sorafs-screening-authority.to"))
+        Some(bundle.clone())
     );
     assert_eq!(
         storage.moderation_screening_authority_bundle_digest,
@@ -484,7 +485,7 @@ moderation_screening_enabled = true
 [storage]
 enabled = true
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 "#,
             "00".repeat(32)
@@ -494,7 +495,7 @@ moderation_screening_authority_bundle_digest_hex = "{}"
 [storage]
 enabled = false
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 "#,
             "11".repeat(32)
@@ -514,7 +515,7 @@ moderation_screening_authority_bundle_digest_hex = "{}"
 [storage]
 enabled = true
 moderation_screening_enabled = true
-moderation_screening_authority_bundle_path = "/etc/iroha/sorafs-screening-authority.to"
+moderation_screening_authority_bundle_path = {bundle:?}
 moderation_screening_authority_bundle_digest_hex = "{}"
 moderation_quarantine_key_provider_handle = "software://sorafs/moderation/quarantine/test"
 moderation_quarantine_key_provider_revision = 0
@@ -1138,9 +1139,9 @@ fn network_defaults_apply_transaction_gossip_target_caps() {
 fn execution_proof_transport_overlay_preserves_ordinary_defaults() {
     let default = load_root(base_table());
     assert_eq!(default.network.max_frame_bytes_health, 32_768);
-    assert_eq!(default.network.max_frame_bytes_connect, 131_072);
+    assert_eq!(default.network.max_frame_bytes_connect, 262_144);
     assert_eq!(default.network.max_frame_bytes_tx_gossip, 17 * 1024 * 1024);
-    assert_eq!(default.torii.connect.frame_max_bytes, 64_000);
+    assert_eq!(default.torii.connect.frame_max_bytes, 192 * 1024);
     let overlay: Table = toml::from_str(include_str!(
         "../../../../configs/soranexus/execution-proof-transport.toml"
     ))
@@ -1173,6 +1174,51 @@ fn execution_proof_transport_overlay_preserves_ordinary_defaults() {
         8 * 1024 * 1024
     );
     assert_eq!(configured.torii.connect.ws_max_sessions, 16);
+}
+/// A relaying Connect node's frame bound plus the relay overhead must fit the
+/// P2P Connect topic cap; a node that does not relay is not bound by it.
+#[test]
+fn connect_relay_frame_bound_must_fit_the_p2p_connect_cap() {
+    let configure = |frame_max_bytes: usize, relay_strategy: &str| {
+        let mut table = base_table();
+        let torii = table
+            .entry("torii")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .expect("torii table");
+        let connect = torii
+            .entry("connect")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .expect("connect table");
+        connect.insert(
+            "frame_max_bytes".into(),
+            Value::Integer(i64::try_from(frame_max_bytes).expect("fixture bound fits TOML")),
+        );
+        connect.insert(
+            "relay_strategy".into(),
+            Value::String(relay_strategy.to_owned()),
+        );
+        table
+    };
+    let cap = defaults::network::MAX_FRAME_BYTES_CONNECT.get();
+    let largest = cap - defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES;
+    let admitted = load_root(configure(largest, "broadcast"));
+    assert_eq!(admitted.torii.connect.frame_max_bytes, largest);
+    let error =
+        actual::Root::from_toml_source(TomlSource::inline(configure(largest + 1, "broadcast")))
+            .expect_err("a relayed frame at the bound would exceed the P2P Connect cap");
+    let report = format!("{error:?}");
+    assert!(
+        report.contains(&format!(
+            "torii.connect.frame_max_bytes ({}) plus the {} bytes a relayed Connect frame gains exceeds network.max_frame_bytes_connect ({cap})",
+            largest + 1,
+            defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES,
+        )),
+        "{report}",
+    );
+    let local = load_root(configure(largest + 1, "local_only"));
+    assert_eq!(local.torii.connect.frame_max_bytes, largest + 1);
 }
 #[test]
 fn trusted_peer_full_fanout_must_fit_the_effective_network_capacity() {
@@ -1691,6 +1737,7 @@ fn soracloud_runtime_defaults_apply() {
         runtime.prepared_runtime_cache_capacity => defaults::soracloud_runtime::PREPARED_RUNTIME_CACHE_CAPACITY,
         runtime.cache_budgets.bundle_bytes => defaults::soracloud_runtime::BUNDLE_CACHE_BUDGET_BYTES,
         inrou.enabled => defaults::soracloud_runtime::INROU_ENABLED,
+        inrou.live_preseed => defaults::soracloud_runtime::INROU_LIVE_PRESEED,
         inrou.guest_image_max_bytes => defaults::soracloud_runtime::INROU_GUEST_IMAGE_MAX_BYTES,
         inrou.max_cpu_millis => defaults::soracloud_runtime::INROU_MAX_CPU_MILLIS,
         inrou.max_memory_bytes => defaults::soracloud_runtime::INROU_MAX_MEMORY_BYTES,
@@ -1701,7 +1748,6 @@ fn soracloud_runtime_defaults_apply() {
         inrou.bundle_archive_max_file_bytes => defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_FILE_BYTES,
         inrou.bundle_archive_max_total_file_bytes => defaults::soracloud_runtime::INROU_BUNDLE_ARCHIVE_MAX_TOTAL_FILE_BYTES,
         inrou.start_grace => StdDuration::from_millis(defaults::soracloud_runtime::INROU_START_GRACE_MS),
-        runtime.egress.default_allow => defaults::soracloud_runtime::EGRESS_DEFAULT_ALLOW,
     );
     assert!(matches!(
         &runtime.submission.fee_payer,
@@ -1898,7 +1944,7 @@ fn production_soracloud_submission_table() -> Table {
         ),
     ])
 }
-fn production_soracloud_runtime_table(inrou_enabled: Option<bool>, bounded_egress: bool) -> Table {
+fn production_soracloud_runtime_table(inrou_enabled: Option<bool>) -> Table {
     use std::fmt::Write as _;
 
     let mut source = "production_mode = true\n".to_owned();
@@ -1921,17 +1967,6 @@ stop_grace_ms = 10000
             )
             .expect("writing to an owned string cannot fail");
     }
-    if bounded_egress {
-        source.push_str(
-            r"
-[egress]
-default_allow = false
-allowed_hosts = []
-rate_per_minute = 60
-max_bytes_per_minute = 1048576
-",
-        );
-    }
     let mut table = table_with_soracloud_runtime(&source);
     table
         .get_mut("soracloud_runtime")
@@ -1944,20 +1979,33 @@ max_bytes_per_minute = 1048576
     table
 }
 #[test]
-#[should_panic(expected = "egress.rate_per_minute")]
-fn soracloud_runtime_production_mode_requires_fail_closed_egress_limits() {
-    let _ = load_root(production_soracloud_runtime_table(None, false));
+fn soracloud_runtime_rejects_an_egress_table_that_no_code_enforces() {
+    let mut table = production_soracloud_runtime_table(None);
+    load_root(table.clone());
+    table
+        .get_mut("soracloud_runtime")
+        .and_then(Value::as_table_mut)
+        .expect("soracloud_runtime table")
+        .insert(
+            "egress".into(),
+            Value::Table(Table::from_iter([
+                ("default_allow".into(), Value::Boolean(false)),
+                ("allowed_hosts".into(), Value::Array(Vec::new())),
+                ("rate_per_minute".into(), Value::Integer(600)),
+                ("max_bytes_per_minute".into(), Value::Integer(104_857_600)),
+            ])),
+        );
+    let error = actual::Root::from_toml_source(TomlSource::inline(table))
+        .expect_err("configuration must not accept a control that no code enforces");
+    let report = format!("{error:?}");
+    assert!(report.contains("soracloud_runtime.egress"), "{report}");
 }
 #[test]
 fn soracloud_runtime_production_mode_accepts_bounded_posture() {
-    let actual = load_root(production_soracloud_runtime_table(None, true));
+    let actual = load_root(production_soracloud_runtime_table(None));
     let runtime = actual.soracloud_runtime;
     assert!(runtime.production_mode);
     assert!(!runtime.inrou.enabled);
-    assert_eq!(
-        runtime.egress.rate_per_minute.expect("rate quota").get(),
-        60
-    );
     let signer = runtime
         .submission
         .signer
@@ -1971,9 +2019,10 @@ fn soracloud_runtime_production_mode_accepts_bounded_posture() {
 }
 #[test]
 fn soracloud_runtime_first_release_accepts_exact_portable_vm_v1() {
-    let actual = load_root(production_soracloud_runtime_table(Some(true), true));
+    let actual = load_root(production_soracloud_runtime_table(Some(true)));
     let inrou = actual.soracloud_runtime.inrou;
     assert!(inrou.enabled);
+    assert!(!inrou.live_preseed);
     assert_eq!(inrou.portable_vm_uid.expect("PortableVM uid").get(), 70_000);
     assert_eq!(inrou.portable_vm_gid.expect("PortableVM gid").get(), 70_000);
     let trusted_guest = inrou
@@ -1986,12 +2035,37 @@ fn soracloud_runtime_first_release_accepts_exact_portable_vm_v1() {
     );
 }
 #[test]
+fn soracloud_runtime_live_preseed_requires_explicit_host_authority() {
+    let mut table = production_soracloud_runtime_table(Some(true));
+    table
+        .get_mut("soracloud_runtime")
+        .and_then(Value::as_table_mut)
+        .and_then(|runtime| runtime.get_mut("inrou"))
+        .and_then(Value::as_table_mut)
+        .expect("production Inrou table")
+        .insert("live_preseed".into(), Value::Boolean(true));
+    let result = actual::Root::from_toml_source(TomlSource::inline(table));
+    if cfg!(unix) {
+        assert!(
+            result
+                .expect("qualified Unix host")
+                .soracloud_runtime
+                .inrou
+                .live_preseed
+        );
+    } else {
+        assert!(result.is_err());
+    }
+    let disabled = table_with_soracloud_runtime("[inrou]\nlive_preseed = true\n");
+    assert!(actual::Root::from_toml_source(TomlSource::inline(disabled)).is_err());
+}
+#[test]
 fn soracloud_runtime_inrou_requires_the_complete_trusted_guest_artifact() {
     for field in [
         "trusted_guest_manifest_digest_hex",
         "trusted_guest_content_cid",
     ] {
-        let mut table = production_soracloud_runtime_table(Some(true), true);
+        let mut table = production_soracloud_runtime_table(Some(true));
         let removed = table
             .get_mut("soracloud_runtime")
             .and_then(Value::as_table_mut)
@@ -2013,7 +2087,7 @@ fn soracloud_runtime_inrou_host_limits_cover_exact_minimum_physical_cost() {
     let minimum_memory = SORA_INROU_MIN_MEMORY_BYTES_V1 + SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1;
     let minimum_storage = SORA_INROU_EPHEMERAL_STORAGE_ALIGNMENT_BYTES_V1;
 
-    let mut exact = production_soracloud_runtime_table(Some(true), true);
+    let mut exact = production_soracloud_runtime_table(Some(true));
     let inrou = exact
         .get_mut("soracloud_runtime")
         .and_then(Value::as_table_mut)
@@ -2048,7 +2122,7 @@ fn soracloud_runtime_inrou_host_limits_cover_exact_minimum_physical_cost() {
         ("max_memory_bytes", minimum_memory - 1),
         ("max_storage_bytes", minimum_storage - 1),
     ] {
-        let mut table = production_soracloud_runtime_table(Some(true), true);
+        let mut table = production_soracloud_runtime_table(Some(true));
         table
             .get_mut("soracloud_runtime")
             .and_then(Value::as_table_mut)
@@ -2238,7 +2312,7 @@ max_storage_bytes = 10737418240
 fn soracloud_runtime_accepts_all_four_canonical_inrou_slots() {
     for slot in 0..defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_SLOT_COUNT {
         let id = defaults::soracloud_runtime::INROU_PORTABLE_VM_ID_BASE + slot;
-        let mut table = production_soracloud_runtime_table(Some(true), true);
+        let mut table = production_soracloud_runtime_table(Some(true));
         let inrou = table
             .get_mut("soracloud_runtime")
             .and_then(Value::as_table_mut)
@@ -2349,20 +2423,14 @@ bundle_archive_max_file_bytes = 20000
 bundle_archive_max_total_file_bytes = 30000
 start_grace_ms = 7500
 stop_grace_ms = 9500
+ended_lease_retention_ms = 3600000
 
 [submission]
 fee_payer = "authority"
-
-[egress]
-default_allow = true
-allowed_hosts = ["cdn.sora.test", "api.sora.test"]
-rate_per_minute = 120
-max_bytes_per_minute = 262144
 "#,
     ));
     let runtime = &actual.soracloud_runtime;
     let inrou = &runtime.inrou;
-    let egress = &runtime.egress;
     assert!(
         runtime
             .state_dir
@@ -2385,9 +2453,7 @@ max_bytes_per_minute = 262144
         inrou.bundle_archive_max_total_file_bytes.get() => 30_000,
         inrou.start_grace => StdDuration::from_millis(7_500),
         inrou.stop_grace => StdDuration::from_millis(9_500),
-        egress.allowed_hosts => vec!["api.sora.test".to_string(), "cdn.sora.test".to_string()],
-        egress.rate_per_minute.expect("rate cap").get() => 120,
-        egress.max_bytes_per_minute.expect("byte cap").get() => 262_144,
+        inrou.ended_lease_retention => StdDuration::from_secs(3_600),
     );
     assert!(!inrou.enabled);
     assert_eq!(inrou.max_cpu_millis.get(), 5_000);
@@ -2399,18 +2465,12 @@ max_bytes_per_minute = 262144
         &runtime.submission.fee_payer,
         actual::SoracloudRuntimeFeePayer::Authority
     ));
-    assert!(egress.default_allow);
 }
 #[test]
 fn soracloud_runtime_rejects_noncanonical_runtime_aliases() {
     let cases = [
         "reconcile_interval_ms = 0\n",
         "[submission]\nfee_payer = \" authority \"\n",
-        "[egress]\nallowed_hosts = [\" cdn.sora.test\"]\n",
-        "[egress]\nallowed_hosts = [\"\"]\n",
-        "[egress]\nallowed_hosts = [\"cdn.sora.test\", \"cdn.sora.test\"]\n",
-        "[egress]\nrate_per_minute = 0\n",
-        "[egress]\nmax_bytes_per_minute = 0\n",
     ];
     for snippet in cases {
         assert!(

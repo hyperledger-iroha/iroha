@@ -149,7 +149,7 @@ impl StateTableDirectoryV1 {
                 }
             }
         }
-        tables.sort_by(|left, right| left.id.as_bytes().cmp(right.id.as_bytes()));
+        tables.sort_unstable_by(|left, right| left.id.as_bytes().cmp(right.id.as_bytes()));
         if let Some(pair) = tables.windows(2).find(|pair| pair[0].id == pair[1].id) {
             return Err(SchemaError::DuplicateTable(pair[0].id.clone()));
         }
@@ -176,16 +176,27 @@ impl StateTableDirectoryV1 {
     ///   shape ‖ le32(len(id)) ‖ id ‖ le32(len(key)) ‖ key ‖ le32(len(value)) ‖ value
     /// ```
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut bytes = SCHEMA_DOMAIN.to_vec();
-        push_len(&mut bytes, self.tables.len());
+        let mut bytes = Vec::new();
+        self.write_canonical(|part| bytes.extend_from_slice(part));
+        bytes
+    }
+
+    // Hash exactly the same directory bytes without staging a second directory.
+    fn write_canonical(&self, mut emit: impl FnMut(&[u8])) {
+        let length = |size| {
+            u32::try_from(size)
+                .expect("validated directory length")
+                .to_le_bytes()
+        };
+        emit(SCHEMA_DOMAIN);
+        emit(&length(self.tables.len()));
         for table in &self.tables {
-            bytes.push(table.shape.tag());
+            emit(&[table.shape.tag()]);
             for text in [&table.id, &table.key_schema, &table.value_schema] {
-                push_len(&mut bytes, text.len());
-                bytes.extend_from_slice(text.as_bytes());
+                emit(&length(text.len()));
+                emit(text.as_bytes());
             }
         }
-        bytes
     }
 
     /// Check one `(table, key)` position: the table is declared and a cell uses [`CELL_KEY`].
@@ -199,12 +210,6 @@ impl StateTableDirectoryV1 {
         }
         Ok(index)
     }
-}
-
-fn push_len(bytes: &mut Vec<u8>, length: usize) {
-    // `StateTableDirectoryV1::new` bounds every length by `u32`.
-    let length = u32::try_from(length).expect("schema lengths were validated");
-    bytes.extend_from_slice(&length.to_le_bytes());
 }
 
 /// A statement that is ill-formed before any commitment is consulted.
@@ -227,6 +232,36 @@ pub enum StatementError {
     EntryOrder,
 }
 
+/// Native directory construction preserves local allocation and codec refusals.
+#[derive(Debug, thiserror::Error)]
+pub enum NativeStateSchemaError {
+    /// A descriptor, order, identity or shape is invalid.
+    #[error(transparent)]
+    Invalid(#[from] FinalityError),
+    /// The canonical definition identity could not be encoded.
+    #[error(transparent)]
+    Codec(#[from] norito::core::DecodeAttemptError),
+    /// The allocator refused a checked directory or text layout.
+    #[error(transparent)]
+    Allocator(#[from] iroha_allocation::AllocatorRefusal),
+}
+
+fn native_vector<T>(length: usize) -> Result<Vec<T>, NativeStateSchemaError> {
+    let layout = std::alloc::Layout::array::<T>(length)
+        .map_err(|_| FinalityError(SchemaError::Length.to_string()))?;
+    let mut values = Vec::new();
+    values.try_reserve_exact(length).map_err(|original| {
+        iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout)
+    })?;
+    Ok(values)
+}
+
+fn native_text(text: &str) -> Result<String, NativeStateSchemaError> {
+    let mut bytes = native_vector(text.len())?;
+    bytes.extend_from_slice(text.as_bytes());
+    Ok(String::from_utf8(bytes).expect("copied UTF-8"))
+}
+
 /// Native codec and table-shape authority derived from an independently selected keyed profile.
 /// Initialization can occur once per immutable schema; lookup and verification read no ledger.
 #[derive(Clone, Debug)]
@@ -245,6 +280,23 @@ impl SelectedStateSchemaV1 {
         selection: &RootSelectionV1,
         definitions: &impl DefinitionLookup,
     ) -> Result<Self, FinalityError> {
+        Self::try_from_selection(selection, definitions).map_err(|error| match error {
+            NativeStateSchemaError::Invalid(error) => error,
+            other => FinalityError(other.to_string()),
+        })
+    }
+
+    /// Resolve the same native selection while retaining original local refusals.
+    /// The caller admits the descriptor array and all copied namespace and codec bytes.
+    /// Sorting and hashing require no second array or encoded directory.
+    ///
+    /// # Errors
+    /// Invalid selections have the same verdict as [`Self::from_selection`]. A refused
+    /// allocation or canonical encoding carries its original cause for a retry.
+    pub fn try_from_selection(
+        selection: &RootSelectionV1,
+        definitions: &impl DefinitionLookup,
+    ) -> Result<Self, NativeStateSchemaError> {
         if selection.commitment_profile != profile_id()
             || selection
                 .installed_storage
@@ -253,44 +305,51 @@ impl SelectedStateSchemaV1 {
         {
             return Err(FinalityError(
                 "expected the keyed commitment and a canonical installed storage list".into(),
-            ));
+            )
+            .into());
         }
-        let mut tables = Vec::with_capacity(selection.installed_storage.len());
+        let mut tables = native_vector(selection.installed_storage.len())?;
         for id in &selection.installed_storage {
             let definition = definitions
                 .definition(id)
                 .ok_or_else(|| FinalityError(format!("missing selected storage {id}")))?;
             let DefinitionDescriptorV1::Storage(storage) = definition else {
-                return Err(FinalityError(format!("selected {id} is not storage")));
+                return Err(FinalityError(format!("selected {id} is not storage")).into());
             };
-            if definition
-                .id()
-                .map_err(|error| FinalityError(error.to_string()))?
-                != *id
+            // The streaming identity writer uses the same definition domain and
+            // canonical Norito frame as DefinitionDescriptorV1::id. Validate first.
+            definition
+                .validate()
+                .map_err(|error| FinalityError(error.to_string()))?;
+            if crate::runtime::carrier::carrier_definition_id_v1(definition)? != *id
                 || !StateKeyV1::valid_table_id(&storage.namespace)
             {
-                return Err(FinalityError(format!("invalid selected storage {id}")));
+                return Err(FinalityError(format!("invalid selected storage {id}")).into());
             }
             let codec = |encoding: &SchemaV1| match encoding {
-                SchemaV1::Codec(name) => Ok(name.clone()),
+                SchemaV1::Codec(name) => native_text(name),
                 SchemaV1::Carrier(_) => Err(FinalityError(format!(
                     "no native State codec for {}",
                     storage.namespace
-                ))),
+                ))
+                .into()),
             };
             let value = codec(&storage.value)?;
+            let namespace = native_text(&storage.namespace)?;
             tables.push(match &storage.shape {
                 StorageShapeV1::Table { key } => {
-                    TableDescriptor::table(&storage.namespace, codec(key)?, value)
+                    TableDescriptor::table(namespace, codec(key)?, value)
                 }
-                StorageShapeV1::Cell => TableDescriptor::cell(&storage.namespace, value),
+                StorageShapeV1::Cell => TableDescriptor::cell(namespace, value),
             });
         }
         let directory =
             StateTableDirectoryV1::new(tables).map_err(|e| FinalityError(e.to_string()))?;
         let mut hash = blake3::Hasher::new_derive_key("iroha keyed State profile and schema v1");
         hash.update(&selection.commitment_profile.0);
-        hash.update(&directory.canonical_bytes());
+        directory.write_canonical(|part| {
+            hash.update(part);
+        });
         Ok(Self {
             digest: *hash.finalize().as_bytes(),
             directory,
@@ -383,6 +442,35 @@ pub(super) mod tests {
             },
             definitions,
         )
+    }
+
+    #[test]
+    fn streamed_native_directory_matches_the_original_canonical_frame() {
+        let (selection, definitions) = fixture();
+        let resolved = SelectedStateSchemaV1::try_from_selection(&selection, &definitions).unwrap();
+        let mut bytes = SCHEMA_DOMAIN.to_vec();
+        bytes.extend_from_slice(&2_u32.to_le_bytes());
+        for (shape, id, key) in [
+            (0, "world.assets", "norito:u8@0.0.2"),
+            (1, "world.epoch", ""),
+        ] {
+            bytes.push(shape);
+            for field in [id, key, "norito:u8@0.0.2"] {
+                bytes.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+                bytes.extend_from_slice(field.as_bytes());
+            }
+        }
+        assert_eq!(resolved.canonical_bytes(), bytes);
+        let mut hash = blake3::Hasher::new_derive_key("iroha keyed State profile and schema v1");
+        hash.update(&selection.commitment_profile.0);
+        hash.update(&bytes);
+        assert_eq!(resolved.digest(), *hash.finalize().as_bytes());
+        let mut changed = selection;
+        changed.installed_storage.reverse();
+        assert!(matches!(
+            SelectedStateSchemaV1::try_from_selection(&changed, &definitions),
+            Err(NativeStateSchemaError::Invalid(_))
+        ));
     }
 
     #[test]

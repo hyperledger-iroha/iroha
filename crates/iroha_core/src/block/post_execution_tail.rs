@@ -138,7 +138,8 @@ impl ValidBlock {
                 "settlement lost its complete frozen Network routes",
             ));
         }
-        let pruned = crate::tx::prune_expired_sealed_commitments(state);
+        let pruned = crate::tx::prune_expired_sealed_commitments(state)
+            .map_err(BlockValidationError::ExecutionDeferred)?;
         if pruned != 0 {
             iroha_logger::debug!(
                 count = pruned,

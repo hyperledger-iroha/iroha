@@ -737,12 +737,13 @@ fn musubi_mcp_dispatch_requires_a_fresh_exact_target_account_proof() {
         ExtraHeaderPolicy::CanonicalAccountAuthentication,
     )
     .expect_err("incomplete Musubi target proof must fail before route dispatch");
-    assert!(error.contains("complete account/signature/timestamp/nonce tuple"));
+    assert!(error.contains("complete account/signature/timestamp/nonce/public-key tuple"));
     let complete = norito::json!({
         "X-Iroha-Account": account_header,
         "X-Iroha-Signature": "AQ==",
         "X-Iroha-Timestamp-Ms": "1725000000000",
-        "X-Iroha-Nonce": "target-nonce"
+        "X-Iroha-Nonce": "target-nonce",
+        "X-Iroha-Public-Key": "AQ=="
     });
     apply_extra_headers_with_policy(
         &mut forwarded,
@@ -755,6 +756,7 @@ fn musubi_mcp_dispatch_requires_a_fresh_exact_target_account_proof() {
         crate::HEADER_SIGNATURE,
         crate::HEADER_TIMESTAMP_MS,
         crate::HEADER_NONCE,
+        crate::HEADER_PUBLIC_KEY,
     ] {
         assert!(forwarded.contains_key(name));
         assert!(forwarded.get(name).expect("target header").is_sensitive());
@@ -1490,7 +1492,7 @@ fn ws_ticket_rejects_retired_sid_and_node_aliases() {
 fn build_connect_session_create_body_derives_exact_network_sid() {
     let args = norito::json!({
         "network_id": "hash:4141414141414141414141414141414141414141414141414141414141414141#7023",
-        "app_pk": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+        "app_pk": (base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1u8; 1184])),
         "nonce": "AgICAgICAgICAgICAgICAg",
         "node": "https://node.example"
     });
@@ -1499,7 +1501,7 @@ fn build_connect_session_create_body_derives_exact_network_sid() {
     let payload = body.as_object().expect("object");
     assert_eq!(
         payload.get("sid").and_then(Value::as_str),
-        Some("NYWJG9y5e88ugmF2QZQP7dTCwL6UbSG2A8YNvPpX9LI")
+        Some("an_9_X59OKnreaacL7IYG0dIupQu_EgKKlPJYNga01s")
     );
     assert_eq!(
         payload.get("network_id").and_then(Value::as_str),
@@ -1530,7 +1532,7 @@ fn build_connect_session_create_body_rejects_retired_identity_inputs() {
     ] {
         let mut args = norito::json!({
             "network_id": "hash:4141414141414141414141414141414141414141414141414141414141414141#7023",
-            "app_pk": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+            "app_pk": (base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1u8; 1184])),
             "nonce": "AgICAgICAgICAgICAgICAg"
         });
         args.as_object_mut()
@@ -1549,7 +1551,7 @@ fn build_connect_session_create_body_rejects_missing_or_noncanonical_identity() 
     let valid = || {
         norito::json!({
             "network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
-            "app_pk": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+            "app_pk": (base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1u8; 1184])),
             "nonce": "AgICAgICAgICAgICAgICAg"
         })
     };

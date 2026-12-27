@@ -11,7 +11,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /**
  * File-backed queue that persists transactions as Base64-encoded records separated by newlines.

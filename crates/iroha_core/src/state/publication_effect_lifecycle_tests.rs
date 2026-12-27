@@ -5,6 +5,17 @@ use crate::sumeragi::test_chain::Signers;
 use iroha_executor_data_model::permission::parameter::CanSetParameters;
 use std::sync::mpsc;
 
+/// Bound on each wait for a publication response after the blocker is released.
+///
+/// Before the release a refused publication must return while the fences are
+/// held, so those waits keep their 5 s bound: that bound is the property under
+/// test. After the release the publication runs to completion and
+/// `worker.join()` waits for it anyway, so this bound only stops a hung
+/// publication from blocking the test forever. A publication that writes the
+/// durable cursor journal and appends to Kura can take well over 5 s on a
+/// loaded machine, so the bound is generous.
+const POST_RELEASE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug)]
 struct LifecycleAttempt {
     result: Result<HashOf<BlockHeader>, String>,
@@ -139,11 +150,11 @@ fn signed_lifecycle_index_refusal_precedes_geometry_and_replays_final_cursor_jou
                 if commands.send(()).is_err() {
                     break;
                 }
-                if let Ok(attempt) = response_rx.recv_timeout(Duration::from_secs(5)) {
+                if let Ok(attempt) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
                     attempts.push(attempt);
                 }
             }
-        } else if let Ok(attempt) = response_rx.recv_timeout(Duration::from_secs(5)) {
+        } else if let Ok(attempt) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
             attempts.push(attempt);
         }
         drop(commands);

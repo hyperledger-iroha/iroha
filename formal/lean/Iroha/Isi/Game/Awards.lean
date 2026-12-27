@@ -166,7 +166,7 @@ def itemAwardGuards (ctx : Ctx A) (l : Ledger) (t : NftTables) (s : Session) (wi
   [ (decide (s.items.length ≤ 32) && s.items.all (fun i => !i.claimed && i.recipient.isNone),
       .policy),
     (s.items.all (fun i => decide (itemSlot winners i < s.players.length)), .policy),
-    (s.admission.valid ctx.crypto.sizes, .policy),
+    (ctx.crypto.admitted s, .policy),
     (s.resources.all (fun r => r.releasedAt.isNone), .policy),
     (s.resources.all (fun r => (s.players[r.slot]?).map (·.account) == some r.owner), .policy) ] ++
   releaseGuards ctx l t s.id (itemReleases s winners)

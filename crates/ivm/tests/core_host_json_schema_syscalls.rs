@@ -148,7 +148,7 @@ fn unwrap_some_word(vm: &IVM) -> u64 {
 }
 fn checked_contract_authority_fixture() -> AccountId {
     AccountId::new(
-        KeyPair::try_random()
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .expect("generate checked JSON contract-authority fixture keypair")
             .public_key()
             .clone(),
@@ -158,9 +158,8 @@ fn checked_contract_authority_fixture() -> AccountId {
 fn contract_authority_fixture_uses_checked_ed25519_key_generation() {
     let authority = checked_contract_authority_fixture();
     let algorithm = authority
-        .expect_single_signatory()
-        .try_algorithm()
-        .expect("fixture authority public key has a valid algorithm");
+        .single_key_algorithm()
+        .expect("fixture authority is a single-key account with an assigned curve");
     assert_eq!(algorithm, Algorithm::Ed25519);
 }
 #[test]
@@ -649,7 +648,7 @@ fn json_set_i64_accepts_input_heap_and_literal_pointers() {
 }
 #[test]
 fn json_set_account_id_accepts_input_heap_and_literal_pointers() {
-    let owner_literal = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    let owner_literal = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     let expected_owner = AccountId::parse_encoded(owner_literal)
         .expect("valid canonical account id")
         .to_string();
@@ -775,7 +774,7 @@ fn json_object_builders_roundtrip_i64_and_account_id() {
     let p_owner_key = vm
         .alloc_input_tlv(&tlv(PointerType::Name, b"owner"))
         .unwrap();
-    let owner_literal = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    let owner_literal = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     let p_owner = vm
         .alloc_input_tlv(&tlv(PointerType::AccountId, owner_literal.as_bytes()))
         .unwrap();

@@ -121,9 +121,8 @@ function positiveQuantity(value, context, wholeOnly = false, maxScale = 2) {
 }
 
 function instructionJson(name, payload) {
-  // DataSpaceId is an unsigned 64-bit integer. BPNG's assigned value is above
-  // Number.MAX_SAFE_INTEGER, so builders return exact JSON text for the native
-  // instruction adapter instead of a lossy JavaScript object.
+  // A DataSpaceId can exceed Number.MAX_SAFE_INTEGER. Send exact JSON text
+  // to the native instruction adapter to preserve all 64 bits.
   return stringifyStrictLosslessIntegerJson({ [name]: payload }, name);
 }
 
@@ -215,7 +214,7 @@ export function buildBindRetailIdentityV1InstructionJson(options) {
   }
   exactObject(body.identity, ["digest"], "retail identity binding.attestation.body.identity");
   const signature = exactText(attestation.signature, "retail identity binding.attestation.signature");
-  if (!/^(?:[0-9A-F]{2})+$/u.test(signature)) {
+  if (!/^(?:[0-9A-F]{2})+$/.test(signature)) {
     throw new TypeError("retail identity signature must be canonical uppercase hex");
   }
   return instructionJson("BindRetailIdentityV1", {

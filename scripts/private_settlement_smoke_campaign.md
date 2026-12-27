@@ -9,6 +9,11 @@ The source-coupled protocol lives in
 `integration_tests/tests/nexus/atomic_private_settlement_localnet.rs` and
 `atomic_private_settlement_real_process_harness.rs` in the same directory.
 
+The selected test must emit exactly one `APS_N3_CADENCE_MS 4000` record
+before its completion line. This checks the configured correctness cadence.
+The separate one-second diagnostic cannot supply a correctness run or a
+registered benchmark sample.
+
 The source checkout must be clean at the exact signed commit. The driver checks
 `git verify-commit` and reuses `compute_workspace_source_manifest.py`'s canonical
 `release_source_identity`, including actual tracked bytes hidden by Git index
@@ -35,6 +40,15 @@ both commands below. This ten-run gate builds the same two release images with
 the registered configuration's single Cargo job and one codegen unit for both
 release code and build dependencies. Its retained commands bind those settings,
 and the registered session requires the exact executables that passed those runs.
+
+For the separate cold one-call campaign, select `--kind cold_one_call` for
+both commands and use fresh external directories. This runs
+`nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_cold_one_call`.
+Each run also retains the custody record and the 33 SDK child processes'
+bounded Norito reports and output streams. The validator checks original
+operation identities, zero-read cached calls and a single verified wallet
+consumption across the continuations and validator restarts. The registered
+release prerequisite still requires its own ten prepared smoke runs.
 
 ```sh
 python3 scripts/private_settlement_smoke_campaign.py run \
@@ -118,9 +132,27 @@ process IDs for every restart, and the final atomic financial deltas (three
 roots, six nullifiers, nine commitments/encrypted outputs, one replay marker and
 one receipt). It rejects intermediate partial application and rollback,
 including a mismatch between retained responses and continuous observer
-summaries. Replay and every restart must retain the exact finalized financial
-state and signed finality decision. Observation/file bounds are strict;
-exceeding them fails and retains the run instead of truncating observations.
+summaries. The replicated Prepare map must remain empty through `prepared`.
+The fresh workload spends each pool's activation notes at anchor epoch 1.
+Both public carriers must agree on the nonzero anchor, the single-key sponsor's
+explicit null `sponsor_policy` and a null `account_batch_digest` on every leg.
+Validation checks the leg's pool, asset and audit policy against the manifest
+and the order of encrypted outputs against their commitments. Rust verifies
+the proofs and the authenticated funding state.
+At `registered` and `commit-certified` every validator must report exactly
+25 rows (one bundle and eight resources per leg) and the sponsor's
+registration commitment. Each staged local leg holds two nullifiers and
+three output commitments. Three local Prepare
+voters per participant committee suffice. Response versions, peer indices,
+heights and counts must be integers in the raw evidence and its projection.
+The observer starts from the exact baseline response, includes a live preflight
+poll, and ends with the exact retry response. Its heights cannot regress.
+After a poll sees Register, the same replicated reservation must persist until
+financial finality. Fault and leakage replay apply the same reservation check.
+Finalized observations, replay and every restart must retain the original
+Finalize height. Replay and restart also retain the exact financial state and
+signed finality decision. Exceeding an observation or file bound fails the run
+and retains it for inspection without truncation.
 
 The Rust harness verifies contiguous native finality through `CertifiedPrefix`
 from the configured signed genesis, including exact-quorum BLS and original
@@ -144,7 +176,15 @@ Synthetic unit tests are in
 `scripts/tests/private_settlement_smoke_campaign_test.py`; they never start a
 network or create measured release evidence.
 
-The subsequent canonical release campaign keeps its Python execution session
+For the subsequent release benchmark, live acceptance and retained replay
+check the one-call journal intervals against the proof-through-receipt timer
+and the enclosing whole-millisecond native timer. Upload runs from proof
+completion through the last observed promotion and can overlap Prepare.
+Audit and committee observations run inside the availability-to-receipt
+window and can overlap across legs. Adding all stage durations double-counts
+concurrent work.
+
+The canonical release campaign keeps its Python execution session
 alive through physical worker, economic-verifier, capture and adapter shutdown.
 An owner-directed SIGINT/SIGTERM requests draining after the current registered
 job or retained network; it never signals a native child or starts a later job.

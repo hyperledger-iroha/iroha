@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Create, replace or reconcile one owned public nginx include natively.
 
-Requires an explicit approved MacStadium route, native identities, fresh nginx
-master metadata and an explicit publication kind. Replacement pins the prior
+Requires the pinned OVH Linux x86_64 SSH route with noninteractive sudo to the
+edge account, native identities, fresh nginx master metadata and an explicit
+publication kind. Replacement pins the prior
 unqualified owner journal and public inode; native exchange retains that inode
 for exact-own rollback. Existing private config/key bytes remain native.
 An owner-private atomic-chain host journal precedes publication and records every
@@ -62,20 +63,14 @@ def validate_plan(value: object) -> dict:
     checked.require(Path(directory["path"]).parent == Path(value["native"]["directory"]["path"]),
                     "scoped_include_directory")
     master = value["master"]
-    master_keys = {"pid", "uid", "started", "executable"}
-    if value["host_kind"] == "linux":
-        master_keys |= {"start_ticks", "boot_id"}
-    checked.require(isinstance(master, dict) and set(master) == master_keys
+    checked.require(isinstance(master, dict) and set(master) == {"pid", "uid", "executable", "start_ticks", "boot_id"}
                     and type(master["pid"]) is int and 1 < master["pid"] <= 2147483647
                     and type(master["uid"]) is int and master["uid"] == value["native"]["owner_uid"]
-                    and isinstance(master["started"], str) and re.fullmatch(r"[A-Za-z0-9: ]{20,32}", master["started"])
-                    is not None and master["executable"] == value["native"]["nginx"]["path"], "master_identity")
-    if value["host_kind"] == "linux":
-        checked.require(isinstance(master["start_ticks"], str)
-                        and re.fullmatch(r"[1-9][0-9]{0,19}", master["start_ticks"]) is not None
-                        and isinstance(master["boot_id"], str)
-                        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", master["boot_id"])
-                        is not None, "linux_master_start_identity")
+                    and master["executable"] == value["native"]["nginx"]["path"], "master_identity")
+    checked.require(type(master["start_ticks"]) is int and 0 < master["start_ticks"] < 2**64
+                    and isinstance(master["boot_id"], str)
+                    and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", master["boot_id"])
+                    is not None, "linux_master_start_identity")
     publication = value["publication"]
     checked.require(isinstance(publication, dict) and publication.get("kind") in {"create", "replace", "reconcile"},
                     "publication_kind")
@@ -115,13 +110,12 @@ def native_exchange(directory: int, first: str, second: str) -> None:
     """Atomically exchange two anchored names, retaining both original inodes."""
     import ctypes
     library = ctypes.CDLL(None, use_errno=True)
-    name = "renameatx_np" if sys.platform == "darwin" else "renameat2"
-    operation = getattr(library, name, None)
+    operation = getattr(library, "renameat2", None)
     if operation is None:
         raise RuntimeError("native_exchange_unavailable")
     operation.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     operation.restype = ctypes.c_int
-    # Darwin RENAME_SWAP and Linux RENAME_EXCHANGE are both exactly 2.
+    # Linux RENAME_EXCHANGE.
     if operation(directory, os.fsencode(first), directory, os.fsencode(second), 2) != 0:
         raise RuntimeError("native_exchange_failed")
 
@@ -130,13 +124,12 @@ def native_publish_no_replace(directory: int, source: str, destination: str) -> 
     """Publish a complete single-link journal without replacing any name."""
     import ctypes
     library = ctypes.CDLL(None, use_errno=True)
-    operation = getattr(library, "renameatx_np" if sys.platform == "darwin" else "renameat2", None)
+    operation = getattr(library, "renameat2", None)
     _owned_need(operation is not None, "native_publish_unavailable")
     operation.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     operation.restype = ctypes.c_int
-    # Darwin RENAME_EXCL=4; Linux RENAME_NOREPLACE=1.
-    _owned_need(operation(directory, os.fsencode(source), directory, os.fsencode(destination),
-                          4 if sys.platform == "darwin" else 1) == 0, "native_publish_failed")
+    # Linux RENAME_NOREPLACE.
+    _owned_need(operation(directory, os.fsencode(source), directory, os.fsencode(destination), 1) == 0, "native_publish_failed")
 
 
 def write_all_owned(opened: int, payload: bytes) -> None:
@@ -396,69 +389,58 @@ def append_owned_publication_record(context, request, reference, opened, rows, r
 
 
 def observe_master(expected: dict) -> dict:
-    """Observe only UID/start time and executable metadata, never command tokens."""
-    result = subprocess.run(["/bin/ps", "-p", str(expected["pid"]), "-o", "uid=", "-o", "lstart="],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=10)
-    fields = result.stdout.decode().split()
-    if result.returncode or len(fields) != 6:
+    """Read boot-scoped Linux process identity without argv or environment data."""
+    pid = expected["pid"]
+    if type(pid) is not int or not 1 < pid <= 2147483647:
         raise RuntimeError("master_identity_changed")
-    if sys.platform == "darwin":
-        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(expected["pid"]), "-d", "txt", "-Fn"],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
-        paths = {line[1:] for line in result.stdout.decode().splitlines() if line.startswith("n")}
-        if result.returncode or expected["executable"] not in paths:
-            raise RuntimeError("master_executable_changed")
-    elif os.readlink("/proc/" + str(expected["pid"]) + "/exe") != expected["executable"]:
+    process = Path("/proc") / str(pid)
+    # Field 22 is the start time in clock ticks. The parenthesized comm field
+    # may contain whitespace and closing parentheses.
+    metadata = (process / "stat").read_bytes()
+    if len(metadata) > 8192 or not metadata.startswith(f"{pid} (".encode()) or b") " not in metadata:
+        raise RuntimeError("master_identity_changed")
+    tail = metadata.rsplit(b") ", 1)[1].split()
+    if len(tail) < 20 or not tail[19].isdigit() or not 0 < int(tail[19]) < 2**64:
+        raise RuntimeError("master_identity_changed")
+    executable = os.readlink(process / "exe")
+    if executable != expected["executable"]:
         raise RuntimeError("master_executable_changed")
-    observed = dict(pid=expected["pid"], uid=int(fields[0]), started=" ".join(fields[1:]),
-                    executable=expected["executable"])
-    if sys.platform != "darwin":
-        process = Path("/proc") / str(expected["pid"])
-        # These are public native process identity records, never config bodies.
-        metadata = (process / "stat").read_bytes()
-        if len(metadata) > 8192 or b") " not in metadata:
-            raise RuntimeError("master_identity_changed")
-        tail = metadata.rsplit(b") ", 1)[1].split()
-        if len(tail) < 20 or not tail[19].isdigit():
-            raise RuntimeError("master_identity_changed")
-        observed.update(start_ticks=tail[19].decode(),
-                        boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-    return observed
+    return dict(pid=pid, uid=process.stat().st_uid, executable=executable, start_ticks=int(tail[19]),
+                boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
 
 
 def open_master_handle(expected: dict):
-    """Require a retained Linux process handle before admitting publication."""
-    if sys.platform == "darwin":
-        return None
+    """Retain the exact Linux process identity across publication and rollback."""
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise RuntimeError("master_handle_unavailable")
     try:
-        return os.pidfd_open(expected["pid"], 0)
-    except OSError as error:
+        handle = os.pidfd_open(expected["pid"], 0)
+    except OSError:
         raise RuntimeError("master_handle_unavailable") from None
+    try:
+        if observe_master(expected) != expected:
+            raise RuntimeError("master_identity_changed")
+        return handle
+    except BaseException:
+        os.close(handle)
+        raise
 
 
 def signal_master(expected: dict, retained) -> str:
-    """Signal only the adjacent revalidated approved positive nginx master."""
+    """Signal the revalidated nginx master through its retained pidfd only."""
     if type(expected.get("pid")) is not int or not 1 < expected["pid"] <= 2147483647:
         raise RuntimeError("master_signal_target")
     if observe_master(expected) != expected:
         raise RuntimeError("master_identity_changed")
+    if type(retained) is not int or retained < 0:
+        raise RuntimeError("master_handle_unavailable")
     try:
-        if retained is not None:
-            signal.pidfd_send_signal(retained, signal.SIGHUP, None, 0)
-            mode = "pidfd"
-        else:
-            if sys.platform != "darwin":
-                raise RuntimeError("master_handle_unavailable")
-            os.kill(expected["pid"], signal.SIGHUP)
-            mode = "adjacent_native_identity"
+        signal.pidfd_send_signal(retained, signal.SIGHUP, None, 0)
         if observe_master(expected) != expected:
             raise RuntimeError("reload_signal_ambiguous")
     except Exception:
         raise RuntimeError("reload_signal_ambiguous") from None
-    return mode
+    return "pidfd"
 
 
 def _owned_need(condition, code):
@@ -590,6 +572,7 @@ def decode_owned_publication_records(data, expected_operation, request, journal_
              and type(record["sequence"]) is int and record["sequence"] == ordinal
              and record["operation_id"] == expected_operation and record["qualified"] is False
              and record["phase"] in phases and record["host_kind"] == request["host_kind"]
+             and ("reload_signal_mode" not in record or record["reload_signal_mode"] == "pidfd")
              and record["destination_path"] == destination_path
              and record["destination_directory"] == destination["directory"]
              and record["native_executable"] == native["nginx"]
@@ -673,7 +656,7 @@ def inspect_owned_publication(request: dict) -> dict:
     # This validates the existing owner's sole canonical wire. These public
     # placeholder paths are never opened; the actual inherited native input
     # metadata and journal/publication references remain the authority.
-    validate_plan(dict(schema=PLAN_SCHEMA, provider="macstadium-dublin",
+    validate_plan(dict(schema=PLAN_SCHEMA, provider="ovh",
         host_kind=request["host_kind"], native=request["native"],
         deployment_reference=dict(path="/native-inspection/deployment.json", sha256="0" * 64),
         candidate=dict(path="/native-inspection/candidate.conf", owner_uid=request["native"]["owner_uid"],
@@ -1772,7 +1755,7 @@ def admit_receipt(receipt: object, exit_code: int, plan: dict, *, recovery_direc
         checked.require(name not in receipt or (type(receipt[name]) is int and -128 <= receipt[name] <= 255),
                         "apply_receipt_status")
     for name in {"reload_signal_mode", "rollback_reload_signal_mode"}:
-        checked.require(name not in receipt or receipt[name] in {"pidfd", "adjacent_native_identity"}, "apply_receipt_signal")
+        checked.require(name not in receipt or receipt[name] == "pidfd", "apply_receipt_signal")
     phases = {"prepared", "publishing", "published", "context_checking", "context_checked", "reload_requested",
               "awaiting_readiness", "rollback_requested", "rollback_source_removed", "rollback_reload_requested",
               "rolled_back_unqualified", "rollback_ambiguous", "refused_before_publication"}
@@ -1854,14 +1837,12 @@ def admit_receipt(receipt: object, exit_code: int, plan: dict, *, recovery_direc
 
 
 def apply(plan: dict) -> dict:
-    """Use only the pinned approved transport; never reuse a Linux installer."""
+    """Use the same pinned OVH login and non-root sudo role as the nginx check."""
     import taira_retry
 
     validate_plan(plan)
     deployment = json.loads(taira_retry.public_record(plan["deployment_reference"]["path"], plan["deployment_reference"]["sha256"]))
-    route = deployment["backing_ssh" if plan["host_kind"] == "macos" else "guest_ssh"]
-    checked.require(not any(word in json.dumps(route).lower() for word in ("vultr", "amazonaws", "aws.amazon")), "banned_provider")
-    argv = taira_retry.validate_ssh(route)
+    argv = checked.edge_route(deployment, taira_retry)
     candidate = taira_retry.public_record(plan["candidate"]["path"], plan["candidate"]["sha256"],
         owner=plan["candidate"]["owner_uid"], limit=checked.MAX_PUBLIC_BYTES)
     taira_retry.public_record(plan["renderer_source"]["path"], plan["renderer_source"]["sha256"], limit=checked.MAX_PUBLIC_BYTES)
@@ -1869,8 +1850,7 @@ def apply(plan: dict) -> dict:
         destination=plan["destination"], operation_id=plan["operation_id"], publication=plan["publication"],
         candidate_sha256=plan["candidate"]["sha256"], candidate_base64=base64.b64encode(candidate).decode(),
         renderer_source_sha256=plan["renderer_source"]["sha256"])
-    result = subprocess.run(argv, input=remote_program(request), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=300)
+    result = checked.run_edge_ssh(argv, remote_program(request), timeout=300)
     checked.require(len(result.stdout) <= 65536, "receipt_size_bound")
     receipt = json.loads(result.stdout)
     receipt = admit_receipt(receipt, result.returncode, plan)

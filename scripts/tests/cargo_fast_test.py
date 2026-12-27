@@ -34,6 +34,7 @@ CONTROLLED_ENV_VARS = (
     "CARGO_FAST_INNER_RUSTC_WRAPPER",
     "RUSTC_BOOTSTRAP",
     "CARGO_FAST_TEST_WORKSPACE_MANIFEST",
+    "CARGO_FAST_TEST_FORBID_LOCATE",
     "CARGO_INCREMENTAL",
     "CARGO_PROFILE_BENCH_BUILD_OVERRIDE_CODEGEN_UNITS",
     "CARGO_PROFILE_BENCH_CODEGEN_UNITS",
@@ -73,6 +74,7 @@ def hermetic_wrapper_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         "check_cargo_target_owner.py",
         "cargo_zigbuild_linux.sh",
         "zig_linux_gnu.py",
+        "rustc_incremental.sh",
         "rustc_parallel_frontend.sh",
     ):
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
@@ -118,6 +120,8 @@ def _run_wrapper(
         import json, os, pathlib, subprocess, sys
         args = sys.argv[1:]
         if "locate-project" in args:
+            if os.environ.get("CARGO_FAST_TEST_FORBID_LOCATE"):
+                raise SystemExit("redundant workspace lookup")
             manifest = args[args.index("--manifest-path") + 1]
             print(os.environ.get("CARGO_FAST_TEST_WORKSPACE_MANIFEST", manifest))
         elif "metadata" in args:
@@ -475,13 +479,17 @@ def test_target_slot_root_can_be_persisted_outside_the_checkout(tmp_path: Path) 
     assert environment["CARGO_TARGET_DIR"] == str(target_root / "routine")
 
 
-@pytest.mark.parametrize("equal_form", (False, True))
-def test_foreign_manifest_cannot_reuse_wrapper_target(tmp_path: Path, equal_form: bool) -> None:
+@pytest.mark.parametrize("selector", (
+    ("--manifest-path", "{}"), ("--manifest-path={}",),
+    ("-m", "{}"), ("-m={}",), ("-m{}",),
+    ("-vvm", "{}"), ("-qrm={}",), ("-vrm{}",),
+))
+def test_foreign_manifest_cannot_reuse_wrapper_target(tmp_path: Path, selector: tuple[str, ...]) -> None:
     frozen = tmp_path / "frozen"
     frozen.mkdir()
     manifest = frozen / "Cargo.toml"
     manifest.write_text("[workspace]\nmembers = []\n", encoding="utf-8")
-    flags = [f"--manifest-path={manifest}"] if equal_form else ["--manifest-path", str(manifest)]
+    flags = [arg.format(manifest) for arg in selector]
     result, captured, _ = _run_wrapper(
         tmp_path, "--no-sccache", "--print-env", "--", "check", *flags,
         "--target-dir", "target",
@@ -489,6 +497,41 @@ def test_foreign_manifest_cannot_reuse_wrapper_target(tmp_path: Path, equal_form
     assert result.returncode != 0
     assert "belongs to another source tree" in result.stderr
     assert not captured
+
+
+def test_short_manifest_preserves_prefix_values_and_forwarded_arguments(tmp_path: Path) -> None:
+    capture = tmp_path / "resolution.json"
+    manifest = REPO_ROOT / "member=one" / "Cargo.toml"
+    manifest.parent.mkdir()
+    manifest.write_text("[workspace]\n", encoding="utf-8")
+    arguments = ["+1.99.1", "--config", "net.offline=true", "test",
+                 "-pmodel", "-Fmemory", "-qm" + str(manifest), "--", "-m", "ignored"]
+    result, _, forwarded = _run_wrapper(
+        tmp_path, "--no-sccache", "--", *arguments,
+        extra_env={"CARGO_FAST_RESOLUTION_CAPTURE": str(capture)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert forwarded == arguments
+    query = json.loads(capture.read_text(encoding="utf-8"))
+    assert query[:3] == arguments[:3]
+    assert query[-2:] == ["--manifest-path", str(manifest)]
+
+
+@pytest.mark.parametrize("selectors", (
+    ("-m",), ("-vm=",), ("-qrm", "--offline"),
+    ("--manifest-path=Cargo.toml", "-m", "other/Cargo.toml"),
+    ("-vmother/Cargo.toml", "--manifest-path", "Cargo.toml"),
+    ("-mCargo.toml", "-m=Cargo.toml"),
+))
+def test_invalid_manifest_selector_stops_before_metadata(tmp_path: Path, selectors: tuple[str, ...]) -> None:
+    capture = tmp_path / "resolution.json"
+    result, captured, _ = _run_wrapper(
+        tmp_path, "--no-sccache", "--", "check", *selectors,
+        extra_env={"CARGO_FAST_RESOLUTION_CAPTURE": str(capture)},
+    )
+    assert result.returncode != 0
+    assert "manifest" in result.stderr
+    assert not captured and not capture.exists()
 
 
 @pytest.mark.parametrize("flags", (("-C", "elsewhere"), ("-Celsewhere",)))
@@ -569,6 +612,16 @@ def test_frozen_source_rejects_ancestor_target_and_symlink(tmp_path: Path) -> No
         assert result.returncode != 0
         assert "belongs to another source tree" in result.stderr
         assert sentinel.read_bytes() == b"unchanged warm artifact"
+
+
+def test_workspace_target_reuses_resolved_owner_after_checking_lane(tmp_path: Path) -> None:
+    target = REPO_ROOT / "target" / "cargo-fast" / "same-owner"
+    result, _, arguments = _run_wrapper(
+        tmp_path, "--no-sccache", "--target-dir", str(target), "--", "check", "--lib",
+        extra_env={"CARGO_FAST_TEST_FORBID_LOCATE": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert arguments == ["check", "--lib"]
 
 
 def test_nested_workspace_is_distinct_but_member_target_has_same_owner(tmp_path: Path) -> None:
@@ -705,9 +758,18 @@ def test_explicit_development_metadata_has_no_release_marker(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("exit_code", [0, 17])
 def test_cargo_timing_keeps_actual_result_and_arguments(tmp_path: Path, exit_code: int) -> None:
+    # A compiler SDK's Python launcher can add native search paths, as on macOS.
+    # The fake Cargo itself is a Python script, so model the extra launcher only
+    # when invoked as an inline timer.
+    launcher = f"""#!/bin/sh
+if [ "$1" = -c ]; then export CPATH=/timer/include SDKROOT=/timer/sdk; fi
+exec "{sys.executable}" "$@"
+"""
     result, environment, arguments = _run_wrapper(
         tmp_path, "--no-sccache", "--stable-local-metadata", "--", "check", "--lib",
-        extra_env={"CARGO_FAST_TIMINGS": "1", "CARGO_FAST_TEST_COMMAND_EXIT": str(exit_code)},
+        extra_env={"CARGO_FAST_TIMINGS": "1", "CARGO_FAST_TEST_COMMAND_EXIT": str(exit_code),
+                   "CPATH": "/caller/include", "SDKROOT": "/caller/sdk"},
+        binaries={"python3": launcher},
     )
     assert result.returncode == exit_code, result.stderr
     records = [json.loads(line.removeprefix("[cargo-fast-timings] "))
@@ -715,6 +777,19 @@ def test_cargo_timing_keeps_actual_result_and_arguments(tmp_path: Path, exit_cod
     assert len(records) == 1 and records[0]["cargo_seconds"] >= 0
     assert arguments == ["check", "--lib"]
     assert environment["VERGEN_GIT_SHA"] == "local-fast-build"
+    assert environment["CPATH"] == "/caller/include"
+    assert environment["SDKROOT"] == "/caller/sdk"
+
+
+def test_timed_build_uses_path_executable_even_with_a_shell_function(tmp_path: Path) -> None:
+    startup = tmp_path / "startup.sh"
+    startup.write_text("cargo() { return 72; }\n", encoding="utf-8")
+    result, _, arguments = _run_wrapper(
+        tmp_path, "--no-sccache", "--", "check", "--lib",
+        extra_env={"CARGO_FAST_TIMINGS": "1", "BASH_ENV": str(startup)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert arguments == ["check", "--lib"]
 
 
 @pytest.mark.parametrize("sealed", ["a" * 40, "", "local-fast-build"])
@@ -894,7 +969,7 @@ def test_incremental_never_dispatches_sccache(tmp_path: Path, inherited: bool) -
     )
     assert result.returncode == 0, result.stderr
     assert environment["CARGO_INCREMENTAL"] == "1"
-    assert environment["RUSTC_WRAPPER"] == ""
+    assert environment["RUSTC_WRAPPER"] == str(SCRIPT.with_name("rustc_incremental.sh"))
     assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
     assert arguments == ["check", "-p", "iroha_core"]
 
@@ -924,13 +999,79 @@ def test_incremental_suppresses_configured_sccache_fallback(tmp_path: Path, sele
     before = config.read_bytes()
     result, environment, arguments = _run_wrapper(
         tmp_path, *(("--incremental",) if selection != "inherited" else ()), "--", "check",
-        extra_env=extra, binaries={"sccache": "#!/bin/sh\nexit 99\n"},
+        extra_env=extra, binaries={"sccache": "#!/bin/sh\nexit 99\n", "rustc": "#!/bin/sh\nexit 0\n"},
     )
     assert result.returncode == 0, result.stderr
-    assert environment["RUSTC_WRAPPER"] == ""
+    assert environment["RUSTC_WRAPPER"] == str(SCRIPT.with_name("rustc_incremental.sh"))
     assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
     assert arguments == ["check"]
     assert config.read_bytes() == before
+
+
+def test_incremental_forwards_the_complete_workspace_compiler_command(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace wrapper"
+    _write_executable(workspace, '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 29\n')
+    args = ["compiler with spaces", "--crate-name", "probe", "", "--cfg=flag"]
+    result = subprocess.run([SCRIPT.with_name("rustc_incremental.sh"), workspace, *args],
+                            capture_output=True, text=True)
+    assert result.returncode == 29
+    assert result.stdout.splitlines() == args
+
+
+@pytest.mark.skipif(not shutil.which("cargo") or not shutil.which("rustup"),
+                    reason="real Cargo and Rustup required")
+def test_incremental_reuses_real_cargo_discovery_without_configured_sccache(tmp_path: Path) -> None:
+    shutil.copy2(Path(__file__).resolve().parents[2] / "rust-toolchain.toml", REPO_ROOT)
+    (REPO_ROOT / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname="warm_check"\nversion="0.1.0"\nedition="2024"\n'
+        '[lib]\npath="lib.rs"\n'
+    )
+    (REPO_ROOT / "lib.rs").write_text("//! Offline incremental build fixture.\n")
+    compiler = tmp_path / "compiler"
+    _write_executable(compiler, '#!/bin/sh\nprintf . >> "$0.calls"\nexec rustc "$@"\n')
+    cache = tmp_path / "sccache"
+    _write_executable(cache, '#!/bin/sh\ntouch "$0.called"\nexit 84\n')
+    env = {key: value for key, value in os.environ.items() if key not in CONTROLLED_ENV_VARS}
+    for key in ("RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"):
+        env.pop(key, None)
+    env.update(CARGO_HOME=str(tmp_path / "cargo-home"), CARGO_CACHE_RUSTC_INFO="1",
+               CARGO_NET_OFFLINE="true", RUSTC=str(compiler))
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=REPO_ROOT, env=env, check=True)
+    config = REPO_ROOT / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text(f"[build]\nrustc-wrapper = {json.dumps(str(cache))}\n")
+    command = [SCRIPT, "--stable-local-metadata", "--incremental", "--",
+               "check", "--lib", "--locked", "--offline", "--message-format=json"]
+    calls = tmp_path / "compiler.calls"
+    for warm in (False, True):
+        before = calls.read_bytes() if calls.exists() else b""
+        result = subprocess.run(command, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+        messages = (json.loads(line) for line in result.stdout.splitlines() if line.startswith("{"))
+        artifact, = [msg for msg in messages if msg["reason"] == "compiler-artifact"]
+        assert artifact["fresh"] is warm
+        assert not (tmp_path / "sccache.called").exists()
+        # Fresh artifacts alone do not rule out repeated rustc discovery.
+        assert (calls.read_bytes() == before) is warm
+
+    if sys.platform == "darwin":
+        # Cargo strips debug info from the optimized build script. A shell
+        # wrapper that lost the toolchain's library path breaks rust-objcopy
+        # but still returns a successful build.
+        (REPO_ROOT / "build.rs").write_text("fn main() {}\n")
+        del env["RUSTC"]
+        build = [SCRIPT, "--stable-local-metadata", "--incremental", "--",
+                 "build", "--lib", "--locked", "--offline", "--release"]
+        result = subprocess.run(build, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+        assert "rust-objcopy" not in result.stderr
+        # A configured workspace wrapper precedes the compiler in Cargo's
+        # argument list. Use a native interpreter to avoid a second /bin/sh.
+        workspace = tmp_path / "workspace-wrapper"
+        _write_executable(workspace, f"#!{sys.executable}\nimport os, sys\nos.execv(sys.argv[1], sys.argv[1:])\n")
+        env["RUSTC_WORKSPACE_WRAPPER"] = str(workspace)
+        result = subprocess.run(build, cwd=REPO_ROOT, env=env, check=True, capture_output=True, text=True)
+        assert "Compiling warm_check" in result.stderr
+        assert "rust-objcopy" not in result.stderr
+        assert not (tmp_path / "sccache.called").exists()
 
 
 @pytest.mark.parametrize("variable", ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"))
@@ -1129,7 +1270,8 @@ def test_gnu_documented_build_checks_routine_owner_and_dispatches_exact_driver(t
     assert environment["CARGO_TARGET_DIR"] == str(target)
     assert environment["CARGO_BUILD_JOBS"] == "6"
     assert environment["CARGO_INCREMENTAL"] == "1"
-    assert environment["RUSTC_WRAPPER"] == environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
+    assert environment["RUSTC_WRAPPER"] == str(SCRIPT.with_name("rustc_incremental.sh"))
+    assert environment["CARGO_BUILD_RUSTC_WRAPPER"] == ""
     assert environment["CARGO_PROFILE_DEV_DEBUG"] == environment["CARGO_PROFILE_TEST_DEBUG"] == "0"
     assert environment["VERGEN_GIT_SHA"] == "local-fast-build"
     assert environment["IROHA_ZIG_BINARY"] == str(tmp_path / "bin/zig")

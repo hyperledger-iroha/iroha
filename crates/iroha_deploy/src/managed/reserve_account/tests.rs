@@ -336,8 +336,10 @@ fn generated_registration_selects_exact_original_roles_and_accepts_policy_rotati
     let operator = coordinator.authority.reserve_operations_config().unwrap();
     assert_eq!(operator.account, selection.operations_authority);
     assert_eq!(
-        operator.account.try_signatory(),
-        Some(operator.key_pair.public_key())
+        operator
+            .account
+            .bind_signer_key(operator.key_pair.public_key()),
+        Ok(operator.key_pair.public_key())
     );
     let mut rotated = policy.clone();
     rotated.revision = 2;

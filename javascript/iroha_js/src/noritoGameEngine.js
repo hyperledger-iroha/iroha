@@ -1,5 +1,9 @@
 /** Shared exact Norito record, vector, and primitive engine for independent game catalogs. */
 import { Buffer } from "buffer";
+import { accountCurveWireTag } from "./accountId.js";
+import { isStructurallyValidPublicKey } from "./authorityWitness.js";
+import { CurveId, getCurveEntryById } from "./curveRegistry.js";
+import { encodeUnsignedLeb128 } from "./noritoValueCodecs.js";
 import {
   EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1,
   GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1,
@@ -7,6 +11,31 @@ import {
   gameValueMaximumBytesV1,
 } from "./noritoGameRegistry.js";
 import { GAME_RESOURCE_VALUE_NAMES_V1 } from "./noritoGameResourceEngine.js";
+
+// A gameplay key is an instruction field, never an account admission. Its ML-DSA-65
+// representation has a fixed length and does not require a host I105 parser.
+const mlDsa = getCurveEntryById(CurveId.MLDSA);
+const mlDsaTag = accountCurveWireTag(CurveId.MLDSA);
+const mlDsaPrefix = Buffer.concat([
+  encodeUnsignedLeb128(mlDsa.publicKeyMulticodec), encodeUnsignedLeb128(mlDsa.publicKeyLength),
+]).toString("hex");
+export const GAME_ML_DSA_SIGNATURE_BYTES = 3309;
+export function isMlDsaGameKey(key) {
+  return typeof key === "string" && key.startsWith(mlDsaPrefix);
+}
+
+function checkMlDsaGameKey(publicKey, context) {
+  if (!isStructurallyValidPublicKey(mlDsa.algorithm, publicKey)) {
+    throw new TypeError(`${context} requires a nonzero ML-DSA-65 key of exactly ${mlDsa.publicKeyLength} bytes`);
+  }
+}
+
+function gameSignature(value, context) {
+  if (typeof value !== "string" || ![64 * 2, GAME_ML_DSA_SIGNATURE_BYTES * 2].includes(value.length)) {
+    throw new TypeError(`${context} requires bounded Ed25519 or ML-DSA-65 signature bytes`);
+  }
+  return bytes(value, context, GAME_ML_DSA_SIGNATURE_BYTES);
+}
 
 const TEXT_ADMISSION_ACCOUNT = "admissionAccount";
 const TEXT_CLASSED_RACE_CLASS_V1 = "ClassedRaceClassV1";
@@ -67,7 +96,7 @@ export function createNoritoGameEngine(h, {
     switch (type) {
       case "admissionKey": {
         const encoded = encode("key", value, context);
-        if (decode("key", encoded, context) !== value) throw new TypeError(`${context} requires a canonical Ed25519 key`);
+        if (decode("key", encoded, context) !== value) throw new TypeError(`${context} requires a canonical gameplay key`);
         return encoded;
       }
       case TEXT_ADMISSION_ACCOUNT: case "admissionNft": {
@@ -113,11 +142,23 @@ export function createNoritoGameEngine(h, {
         return h.encodeU32Value(index, context);
       }
       case "key": {
+        if (isMlDsaGameKey(value)) {
+          const publicKey = bytes(value.slice(mlDsaPrefix.length), context, mlDsa.publicKeyLength, mlDsa.publicKeyLength);
+          checkMlDsaGameKey(publicKey, context);
+          return h.encodeConstVecU8Value(Buffer.concat([Buffer.of(mlDsaTag), publicKey]));
+        }
         const key = h.parsePublicKeyLiteral(value, context);
         if (key.curve !== 1) throw new TypeError(`${context} must use Ed25519`);
         return h.encodePublicKeyValue(key, context);
       }
+      case "gameSignature": return h.encodeConstVecU8Value(gameSignature(value, context));
       case "signature": return h.encodeConstVecU8Value(bytes(value, context, 64, 64));
+      case "checkpointReplay":
+        if (value instanceof Uint8Array) {
+          if (value.byteLength > 512 * 1024) throw new RangeError("checkpoint replay exceeds 512 KiB");
+          return h.encodeByteVecValue(Buffer.from(value), context);
+        }
+        return encode("opaque", value, context);
       case "admissionData": case "OpaqueBytes": case "opaque": case "proof": case "stark": {
         const maximum = type === "admissionData" ? 4096 : type === "proof" ? EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 : type === "stark" ? RACE_MAX_STARK_BYTES_V1 : 512 * 1024;
         if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Reflect.ownKeys(value).length !== value.length + 1 || type === "proof" && value.length === 0 || value.length > maximum) throw new TypeError(`${context} must be a bounded byte array`);
@@ -141,7 +182,7 @@ export function createNoritoGameEngine(h, {
         return h.encodeEnumTagValue(index);
       }
       case "optionalAccount": return h.encodeOptionValue(value, inner => encode("account", inner, context), context);
-      case "optionalSignature": return h.encodeOptionValue(value, inner => encode("signature", inner, context), context);
+      case "optionalSignature": return h.encodeOptionValue(value, inner => encode("gameSignature", inner, context), context);
       case "optionalGameFrontier": return h.encodeOptionValue(value, inner => encode("GameCommitmentSetV1", inner, context), context);
       case "optionalRaceState": return h.encodeOptionValue(value, inner => encode("RaceStateV1", inner, context), context);
       case "optionalU64": return h.encodeOptionValue(value, inner => encode("u64", inner, context), context);
@@ -203,11 +244,21 @@ export function createNoritoGameEngine(h, {
         return { kind: value, value: null };
       }
       case "key": {
+        const raw = h.decodeConstVecU8Value(payload, context);
+        if (raw[0] === mlDsaTag) {
+          checkMlDsaGameKey(raw.subarray(1), context);
+          return mlDsaPrefix + raw.subarray(1).toString("hex").toUpperCase();
+        }
         const key = h.decodePublicKeyValue(payload, context);
         if (key.curve !== 1) throw new TypeError(`${context} must use Ed25519`);
         return h.publicKeyLiteralFromParts(key.curve, key.publicKey, context);
       }
+      case "gameSignature":
+        value = h.decodeConstVecU8Value(payload, context).toString("hex").toUpperCase();
+        gameSignature(value, context);
+        return value;
       case "signature": value = h.decodeConstVecU8Value(payload, context).toString("hex").toUpperCase(); bytes(value, context, 64, 64); return value;
+      case "checkpointReplay": return decode("opaque", payload, context);
       case "admissionData": case "OpaqueBytes": case "opaque": case "proof": case "stark": {
         const maximum = type === "admissionData" ? 4096 : type === "proof" ? EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 : type === "stark" ? RACE_MAX_STARK_BYTES_V1 : 512 * 1024;
         const result = Array.from(h.decodeByteVecValue(payload, context, maximum));
@@ -229,7 +280,7 @@ export function createNoritoGameEngine(h, {
         return { kind, value: null };
       }
       case "optionalAccount": return h.decodeOptionValue(payload, inner => decode("account", inner, context), context);
-      case "optionalSignature": return h.decodeOptionValue(payload, inner => decode("signature", inner, context), context);
+      case "optionalSignature": return h.decodeOptionValue(payload, inner => decode("gameSignature", inner, context), context);
       case "optionalGameFrontier": return h.decodeOptionValue(payload, inner => decode("GameCommitmentSetV1", inner, context), context);
       case "optionalRaceState": return h.decodeOptionValue(payload, inner => decode("RaceStateV1", inner, context), context);
       case "optionalU64": return h.decodeOptionValue(payload, inner => decode("u64", inner, context), context);

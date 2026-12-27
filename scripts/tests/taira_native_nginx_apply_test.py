@@ -17,6 +17,8 @@ import tempfile
 
 import pytest
 
+from taira_native_nginx_check_test import assert_edge_launch, linux_child_prefix, linux_fixture
+
 MODULE_PATH = Path(__file__).resolve().parents[1] / "taira_native_nginx_apply.py"
 sys.path.insert(0, str(MODULE_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("taira_native_nginx_apply", MODULE_PATH)
@@ -38,6 +40,7 @@ def _identity(path: Path, directory=False):
 
 @pytest.fixture
 def native_apply(monkeypatch):
+    linux_fixture(monkeypatch)
     with tempfile.TemporaryDirectory(prefix=".nginx-apply-test-", dir=MODULE_PATH.parent) as temporary:
         root = Path(temporary).resolve()
         active = root / "conf.d"
@@ -67,10 +70,9 @@ assert "-s" not in sys.argv, "PID-file-derived reload is forbidden"
         nginx.chmod(0o700)
         awk = Path(shutil.which("awk")).resolve()
         candidate = b"upstream selected { server 127.0.0.1:10080; }\n"
-        master = dict(pid=1001, uid=os.geteuid(), started="Sun Oct 4 01:02:03 2026", executable=str(nginx))
-        if sys.platform != "darwin":
-            master.update(start_ticks="123456", boot_id="00000000-0000-0000-0000-000000000000")
-        request = dict(host_kind="macos" if sys.platform == "darwin" else "linux", operation_id="a" * 32,
+        master = dict(pid=1001, uid=os.geteuid(), executable=str(nginx),
+                      start_ticks=123456, boot_id="00000000-0000-0000-0000-000000000000")
+        request = dict(host_kind="linux", operation_id="a" * 32,
             publication=dict(kind="create"),
             master=master, candidate_base64=base64.b64encode(candidate).decode(),
             candidate_sha256=hashlib.sha256(candidate).hexdigest(), renderer_source_sha256="b" * 64,
@@ -88,7 +90,7 @@ assert "-s" not in sys.argv, "PID-file-derived reload is forbidden"
             count.write_text(str(number))
             if (root / "reject-all-reload").exists() or ((root / "reject-reload").exists() and number == 1):
                 raise RuntimeError("reload_signal_ambiguous")
-            return "adjacent_native_identity"
+            return "pidfd"
         monkeypatch.setattr(MODULE, "signal_master", reload_fixture)
         yield request, root, candidate
 
@@ -142,7 +144,7 @@ def test_failed_context_source_proof_or_reload_rolls_back_only_new_file(native_a
     assert not (root / "conf.d/new-scoped.conf").exists()
     assert result["configuration_published"] is False
     assert result["rollback_context_exit_code"] == 0
-    assert result["rollback_reload_signal_mode"] == "adjacent_native_identity"
+    assert result["rollback_reload_signal_mode"] == "pidfd"
     assert _journal(root)[-1]["phase"] == "rolled_back_unqualified"
     _clean(root)
 
@@ -190,7 +192,7 @@ def test_create_only_refuses_existing_destination_and_existing_operation_journal
 
 def test_changed_master_is_refused_before_publication(native_apply, monkeypatch):
     request, root, _ = native_apply
-    monkeypatch.setattr(MODULE, "observe_master", lambda expected: {**expected, "started": "different"})
+    monkeypatch.setattr(MODULE, "observe_master", lambda expected: {**expected, "start_ticks": 123457})
     result = MODULE.remote_apply(request)
     assert result["error_code"] == "master_identity_changed"
     assert not (root / "conf.d/new-scoped.conf").exists()
@@ -198,10 +200,18 @@ def test_changed_master_is_refused_before_publication(native_apply, monkeypatch)
     _clean(root)
 
 
+def test_apply_runs_as_the_approved_nonroot_sudo_user(native_apply, monkeypatch):
+    request, root, _ = native_apply
+    monkeypatch.setattr(MODULE, "observe_master", OBSERVE_MASTER)
+    monkeypatch.setattr(MODULE, "open_master_handle", OPEN_MASTER_HANDLE)
+    monkeypatch.setattr(MODULE, "signal_master", SIGNAL_MASTER)
+    assert_edge_launch(monkeypatch, root, request, MODULE.PLAN_SCHEMA, MODULE.apply)
+
+
 def test_closed_apply_plan_refuses_foreign_directory_overwrite_name_and_unbound_master(native_apply):
     request, root, _ = native_apply
     reference = dict(path=str(root / "public.json"), sha256="c" * 64)
-    plan = dict(schema=MODULE.PLAN_SCHEMA, provider="macstadium-dublin", host_kind=request["host_kind"],
+    plan = dict(schema=MODULE.PLAN_SCHEMA, provider="ovh", host_kind=request["host_kind"],
         deployment_reference=reference, native=request["native"], renderer_source=reference,
         candidate=dict(path=str(root / "public.conf"), sha256=request["candidate_sha256"], owner_uid=os.geteuid()),
         operation_id=request["operation_id"], destination=request["destination"], master=request["master"],
@@ -217,7 +227,7 @@ def test_closed_apply_plan_refuses_foreign_directory_overwrite_name_and_unbound_
 
 
 def test_linux_reload_uses_retained_process_handle_and_never_pidfile_or_kill(monkeypatch):
-    expected = dict(pid=1001, uid=501, started="Sun Oct 4 01:02:03 2026", executable="/native/nginx")
+    expected = dict(pid=1001, uid=501, start_ticks=123456, boot_id="00000000-0000-0000-0000-000000000000", executable="/native/nginx")
     monkeypatch.setattr(MODULE.sys, "platform", "linux")
     monkeypatch.setattr(MODULE, "observe_master", lambda value: value)
     signals = []
@@ -225,7 +235,7 @@ def test_linux_reload_uses_retained_process_handle_and_never_pidfile_or_kill(mon
     monkeypatch.setattr(MODULE.os, "kill", lambda *args: pytest.fail("numeric Linux PID signaling is forbidden"))
     assert SIGNAL_MASTER(expected, 41) == "pidfd"
     assert signals == [(41, signal.SIGHUP, None, 0)]
-    with pytest.raises(RuntimeError, match="reload_signal_ambiguous"):
+    with pytest.raises(RuntimeError, match="master_handle_unavailable"):
         SIGNAL_MASTER(expected, None)
     assert len(signals) == 1
 
@@ -239,33 +249,55 @@ def test_linux_missing_pidfd_refuses_before_publication(native_apply, monkeypatc
         OPEN_MASTER_HANDLE(request["master"])
 
 
-def test_mac_reload_adjacent_revalidation_refuses_changed_or_group_target(monkeypatch):
-    expected = dict(pid=1001, uid=501, started="Sun Oct 4 01:02:03 2026", executable="/native/nginx")
-    monkeypatch.setattr(MODULE.sys, "platform", "darwin")
-    kills = []
-    monkeypatch.setattr(MODULE.os, "kill", lambda *args: kills.append(args))
-    monkeypatch.setattr(MODULE, "observe_master", lambda value: value)
-    assert SIGNAL_MASTER(expected, None) == "adjacent_native_identity"
-    assert kills == [(1001, signal.SIGHUP)]
-    monkeypatch.setattr(MODULE, "observe_master", lambda value: {**value, "started": "changed"})
+def test_linux_master_revalidation_refuses_changed_or_group_target(monkeypatch):
+    expected = dict(pid=1001, uid=501, start_ticks=123456, executable="/native/nginx")
+    monkeypatch.setattr(MODULE, "observe_master", lambda value: {**value, "start_ticks": 123457})
+    monkeypatch.setattr(MODULE.signal, "pidfd_send_signal", lambda *_: pytest.fail("unexpected HUP"), raising=False)
     with pytest.raises(RuntimeError, match="master_identity_changed"):
-        SIGNAL_MASTER(expected, None)
+        SIGNAL_MASTER(expected, 41)
     for target in (0, 1, -1001, True, 2147483648):
         with pytest.raises(RuntimeError, match="master_signal_target"):
-            SIGNAL_MASTER({**expected, "pid": target}, None)
-    assert len(kills) == 1
+            SIGNAL_MASTER({**expected, "pid": target}, 41)
 
 
 def test_master_change_after_hup_remains_ambiguous(monkeypatch):
-    expected = dict(pid=1001, uid=501, started="Sun Oct 4 01:02:03 2026", executable="/native/nginx")
-    monkeypatch.setattr(MODULE.sys, "platform", "darwin")
-    observations = iter([expected, {**expected, "started": "changed"}])
+    expected = dict(pid=1001, uid=501, start_ticks=123456, executable="/native/nginx")
+    observations = iter([expected, {**expected, "start_ticks": 123457}])
     monkeypatch.setattr(MODULE, "observe_master", lambda value: next(observations))
-    kills = []
-    monkeypatch.setattr(MODULE.os, "kill", lambda *args: kills.append(args))
+    signals = []
+    monkeypatch.setattr(MODULE.signal, "pidfd_send_signal", lambda *args: signals.append(args), raising=False)
     with pytest.raises(RuntimeError, match="reload_signal_ambiguous"):
-        SIGNAL_MASTER(expected, None)
-    assert kills == [(1001, signal.SIGHUP)]
+        SIGNAL_MASTER(expected, 41)
+    assert signals == [(41, signal.SIGHUP, None, 0)]
+
+
+def test_procfs_observation_preserves_boot_and_start_ticks(monkeypatch):
+    from types import SimpleNamespace
+    boot = "09c0e92f-d606-4666-94ec-caf190fbe432"
+    expected = dict(pid=1001, uid=501, executable="/native/nginx", start_ticks=123456, boot_id=boot)
+    stat_line = b"1001 (nginx (master) worker) S " + b"0 " * 18 + b"123456 7 8 9"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", lambda path: stat_line)
+        patch.setattr(Path, "read_text", lambda path: boot + "\n")
+        patch.setattr(Path, "stat", lambda path: SimpleNamespace(st_uid=501))
+        patch.setattr(os, "readlink", lambda path: "/native/nginx")
+        observed = OBSERVE_MASTER(expected)
+        patch.setattr(os, "readlink", lambda path: "/wrong/executable")
+        with pytest.raises(RuntimeError, match="master_executable_changed"):
+            OBSERVE_MASTER(expected)
+    assert observed == expected
+
+
+def test_pidfd_closes_if_process_changed_during_open(monkeypatch):
+    expected = dict(pid=1001, uid=501, start_ticks=123456, executable="/native/nginx")
+    descriptor = os.open(os.devnull, os.O_RDONLY)
+    monkeypatch.setattr(os, "pidfd_open", lambda pid, flags: descriptor, raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", lambda *args: pytest.fail("unexpected HUP"), raising=False)
+    monkeypatch.setattr(MODULE, "observe_master", lambda value: {**value, "start_ticks": 123457})
+    with pytest.raises(RuntimeError, match="master_identity_changed"):
+        OPEN_MASTER_HANDLE(expected)
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
 
 
 @pytest.mark.parametrize("after_link", [False, True])
@@ -360,7 +392,7 @@ def test_local_owned_apply_runs_in_isolated_four_source_capsule_without_retry(na
     capsule = root / "capsule"
     capsule.mkdir(mode=0o700)
     for name in ("taira_native_nginx_check.py", "taira_native_nginx_apply.py",
-                 "taira_native_validator_forwarding.py", "taira_native_edge_completion.py"):
+                 "taira_native_validator_routes.py", "taira_native_edge_completion.py"):
         shutil.copyfile(MODULE_PATH.parent / name, capsule / name)
     public = capsule / "candidate.conf"
     public.write_bytes(candidate)
@@ -369,7 +401,7 @@ def test_local_owned_apply_runs_in_isolated_four_source_capsule_without_retry(na
     renderer.write_bytes(b"# maintained public renderer fixture\n")
     renderer.chmod(0o600)
     reference = dict(path=str(renderer), sha256=hashlib.sha256(renderer.read_bytes()).hexdigest())
-    plan = dict(schema=MODULE.PLAN_SCHEMA, provider="macstadium-dublin", host_kind=request["host_kind"],
+    plan = dict(schema=MODULE.PLAN_SCHEMA, provider="ovh", host_kind=request["host_kind"],
         deployment_reference=reference, native=request["native"], renderer_source=reference,
         candidate=dict(path=str(public), sha256=request["candidate_sha256"], owner_uid=os.geteuid()),
         operation_id=request["operation_id"], destination=request["destination"], master=request["master"],
@@ -385,13 +417,13 @@ for name in ("taira_native_nginx_check", "taira_native_nginx_apply"):
 owner=sys.modules["taira_native_nginx_apply"]
 owner.observe_master=lambda expected: expected
 owner.open_master_handle=lambda expected: None
-owner.signal_master=lambda expected, retained: "adjacent_native_identity"
+owner.signal_master=lambda expected, retained: "pidfd"
 assert "taira_retry" not in sys.modules
 result=owner.apply_owned_publication(json.loads((root/"plan.json").read_bytes()))
 assert "taira_retry" not in sys.modules
 print(json.dumps(result))
 '''
-    result = subprocess.run([sys.executable, "-I", "-c", runner, str(capsule)],
+    result = subprocess.run([sys.executable, "-I", "-c", linux_child_prefix() + runner, str(capsule)],
                             capture_output=True, timeout=30)
     assert result.returncode == 0, result.stderr.decode()
     receipt = json.loads(result.stdout)
@@ -562,9 +594,9 @@ def test_generated_remote_replacement_executes_the_same_owner_and_exchange(nativ
     program = program.replace("result = remote_apply(json.loads(",
         "observe_master = lambda expected: expected\n"
         "open_master_handle = lambda expected: None\n"
-        "signal_master = lambda expected, retained: 'adjacent_native_identity'\n"
+        "signal_master = lambda expected, retained: 'pidfd'\n"
         "result = remote_apply(json.loads(")
-    child = subprocess.run([sys.executable, "-I", "-"], input=program.encode(),
+    child = subprocess.run([sys.executable, "-I", "-"], input=(linux_child_prefix() + program).encode(),
                            capture_output=True, timeout=30)
     assert child.returncode == 0, child.stderr
     receipt = json.loads(child.stdout)
@@ -718,7 +750,7 @@ def _interrupted_local_plan(request, root):
     renderer.write_bytes(b'# maintained public renderer\n')
     renderer.chmod(0o600)
     request['renderer_source_sha256'] = hashlib.sha256(renderer.read_bytes()).hexdigest()
-    return dict(schema=MODULE.PLAN_SCHEMA, provider='macstadium-dublin', host_kind=request['host_kind'],
+    return dict(schema=MODULE.PLAN_SCHEMA, provider='ovh', host_kind=request['host_kind'],
         deployment_reference=dict(path=str(root/'bound-deployment.json'), sha256='0'*64),
         native=request['native'], candidate=dict(path=str(candidate), sha256=request['candidate_sha256'],
         owner_uid=os.geteuid()), renderer_source=dict(path=str(renderer), sha256=request['renderer_source_sha256']),
@@ -823,7 +855,7 @@ def test_interrupted_reconciliation_refuses_foreign_or_unbound_publication(nativ
     elif fault == 'changed_journal':
         Path(reference['path']).write_bytes(b'foreign record\n')
     elif fault == 'changed_original_plan':
-        plan['master']['started'] = 'Sun Oct 4 02:03:04 2026'
+        plan['master']['start_ticks'] += 1
     else:
         plan['operation_id'] = 'c'*32
     publication_before = destination.read_bytes(), _identity(destination)

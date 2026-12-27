@@ -67,7 +67,8 @@ def revealGuards (ctx : Ctx A) (s : Session) (a : InputReveal) : Guards :=
     ((s.players[a.slot]?).any (fun p => p.dnf.isNone) &&
       (s.commitments[a.slot]?).getD none == some (ctx.crypto.commitment s.network a.session a.epoch
         a.start a.slot a.payload a.salt), .verification),
-    (((s.reveals[a.slot]?).getD none).all (· == a.payload), .policy) ]
+    (((s.reveals[a.slot]?).getD none).all (· == a.payload), .policy),
+    (ctx.mayRelay s, .policy) ]
 
 def withReveal (s : Session) (a : InputReveal) : Session :=
   { s with reveals := s.reveals.set a.slot (some a.payload) }
@@ -133,7 +134,7 @@ theorem reveal_binding {ctx : Ctx A} {a : InputReveal} {w w' : World (State A)}
   rw [hp] at h6
   simpa using h6
 
-/-- Whoever knows an opening may relay it. -/
+/-- Any eligible account may relay a matching opening. -/
 theorem reveal_permissionless (ctx : Ctx A) (a : InputReveal) (w : World (State A)) {s t : Session}
     (hs : w.fam.sessions a.session = some s) (hg : Passed (revealGuards ctx s a))
     (ht : revealed ctx s a = some t) (hv : Savable ctx w.fam t) :
@@ -152,7 +153,11 @@ isi "iroha.instruction.v1::game::RevealGameInputsV1" where
 /-! ## Deadlines -/
 
 def deadlineGuards (ctx : Ctx A) (s : Session) : Guards :=
-  [(decide (s.deadline < ctx.height), .policy)]
+  [(decide (s.deadline < ctx.height), .policy), (ctx.mayRelay s, .policy)]
+
+def frontierCommitments (ctx : Ctx A) (s : Session) (x : Frontier) : List (Option Nat) :=
+  (x.commitments.zip s.players).map fun (h, p) =>
+    if s.profile = ctx.crypto.stockProfile ∧ p.dnf.isSome then none else some h
 
 def afterDeadline (ctx : Ctx A) (s : Session) : Option Session :=
   match s.phase with
@@ -161,7 +166,7 @@ def afterDeadline (ctx : Ctx A) (s : Session) : Option Session :=
     if s.checkpoint.any (·.body.terminal) then some { s with phase := .proof }
     else match s.pending with
       | some x => (ctx.deadline 15).map fun d =>
-        { s with commitments := x.commitments.map some, phase := .reveal, deadline := d }
+        { s with commitments := frontierCommitments ctx s x, phase := .reveal, deadline := d }
       | none => (ctx.deadline 15).map fun d => { s with phase := .commit, deadline := d }
   | .commit => (ctx.deadline 15).map fun d => { s with phase := .reveal, deadline := d }
   | .reveal => advanceBatch ctx s true
@@ -189,7 +194,8 @@ theorem advanceDeadline_expired {ctx : Ctx A} {id : Nat} {w w' : World (State A)
     (h : (advanceDeadline ctx id).run w = .ok ((), w')) :
     ∃ s, w.fam.sessions id = some s ∧ s.deadline < ctx.height := by
   obtain ⟨s, t, hs, hg, _⟩ := advanceDeadline_ok.1 h
-  exact ⟨s, hs, by simpa [deadlineGuards, passed_cons, Passed] using hg⟩
+  simp only [deadlineGuards, passed_cons, decide_eq_true_eq] at hg
+  exact ⟨s, hs, hg.1⟩
 
 theorem advanceDeadline_permissionless (ctx : Ctx A) (id : Nat) (w : World (State A))
     {s t : Session} (hs : w.fam.sessions id = some s) (hg : Passed (deadlineGuards ctx s))
@@ -199,6 +205,7 @@ theorem advanceDeadline_permissionless (ctx : Ctx A) (id : Nat) (w : World (Stat
 
 isi "iroha.instruction.v1::game::AdvanceGameDeadlineV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for AdvanceGameDeadlineV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn frontier_commitments",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch"]
   model := advanceDeadline
   characterization := [advanceDeadline_ok]

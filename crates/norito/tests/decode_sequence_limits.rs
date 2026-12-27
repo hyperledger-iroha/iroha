@@ -1,4 +1,5 @@
 //! Adversarial coverage for decode-scoped sequence allocation limits.
+use super::stream::stream_frames;
 use norito::{
     DecodeLimits, Error,
     codec::{Decode, Encode},
@@ -222,9 +223,7 @@ fn decode_error_does_not_borrow_a_wider_scope_or_global_archive_cap() {
         inflated[length_offset..length_offset + 8]
             .copy_from_slice(&(archive_limit + 1).to_le_bytes());
         let error = norito::decode_from_bytes::<Vec<u64>>(&inflated).unwrap_err();
-        assert!(
-            matches!(&error, Error::ArchiveLengthExceeded { length, limit } if *length == archive_limit + 1 && *limit == archive_limit)
-        );
+        assert!(matches!(&error, Error::LengthMismatch));
         assert!(!norito::core::decode_error_matches_active_limits(&error));
     });
 }
@@ -692,49 +691,85 @@ fn bounded_lazy_map_retains_limits_for_nested_values() {
     }
 }
 #[test]
-fn compressed_and_additional_collection_decoders_are_bounded() {
-    let values = vec![1_u16, 2, 3];
-    let compressed =
-        norito::to_compressed_bytes(&values, Some(norito::CompressionConfig::default()))
-            .expect("encode compressed vector");
-    let error = norito::decode_from_bytes_with_limits::<Vec<u16>>(&compressed, limits(2))
-        .expect_err("compressed decode must retain sequence budget");
-    assert_sequence_limit(error, 3, 2);
-    let btree = BTreeMap::from([(1_u8, 1_u8), (2, 2), (3, 3)]);
-    let heap = BinaryHeap::from([1_u8, 2, 3]);
-    let hash_set = HashSet::from([1_u8, 2, 3]);
-    let btree_set = BTreeSet::from([1_u8, 2, 3]);
-    let linked: LinkedList<u8> = [1_u8, 2, 3].into_iter().collect();
-    let btree_error = norito::decode_from_bytes_with_limits::<BTreeMap<u8, u8>>(
-        &norito::to_bytes(&btree).expect("encode BTreeMap"),
-        limits(2),
-    )
-    .expect_err("BTreeMap limit");
-    assert_sequence_limit(btree_error, 3, 2);
-    let heap_error = norito::decode_from_bytes_with_limits::<BinaryHeap<u8>>(
-        &norito::to_bytes(&heap).expect("encode heap"),
-        limits(2),
-    )
-    .expect_err("heap limit");
-    assert_sequence_limit(heap_error, 3, 2);
-    let hash_set_error = norito::decode_from_bytes_with_limits::<HashSet<u8>>(
-        &norito::to_bytes(&hash_set).expect("encode HashSet"),
-        limits(2),
-    )
-    .expect_err("HashSet limit");
-    assert_sequence_limit(hash_set_error, 3, 2);
-    let btree_set_error = norito::decode_from_bytes_with_limits::<BTreeSet<u8>>(
-        &norito::to_bytes(&btree_set).expect("encode BTreeSet"),
-        limits(2),
-    )
-    .expect_err("BTreeSet limit");
-    assert_sequence_limit(btree_set_error, 3, 2);
-    let linked_error = norito::decode_from_bytes_with_limits::<LinkedList<u8>>(
-        &norito::to_bytes(&linked).expect("encode LinkedList"),
-        limits(2),
-    )
-    .expect_err("LinkedList limit");
-    assert_sequence_limit(linked_error, 3, 2);
+fn stream_collectors_charge_owned_storage_before_reading_entries() {
+    use norito::core::{
+        DecodeFromSlice, Header, WireLayout, WireLayoutGuard, with_decode_limits_measured,
+    };
+
+    fn check<C>(value: C, field_bytes: u64, collect: impl Fn(&mut &[u8]) -> Result<C, Error>)
+    where
+        C: norito::NoritoSerialize + for<'de> DecodeFromSlice<'de> + PartialEq + std::fmt::Debug,
+    {
+        let frame = frame_with_flags(&value, WireLayout::Dense.code());
+        let payload = &frame[Header::SIZE..];
+        assert_eq!(payload[0], 1);
+
+        // Eight bytes cover the count and inline values, but no node or hash table.
+        let limits = DecodeLimits::new(1, 1, 1, 8, 8);
+        let error =
+            norito::with_decode_limits(limits, || C::decode_from_slice(payload)).unwrap_err();
+        let Error::TotalAllocationExceeded {
+            attempted: backing, ..
+        } = error
+        else {
+            panic!("unexpected slice refusal {error:?}");
+        };
+        // Streams have already charged the count when reserving the same storage.
+        let mut reader = frame.as_slice();
+        let error = norito::with_decode_limits(limits, || collect(&mut reader)).unwrap_err();
+        assert!(
+            matches!(error, Error::TotalAllocationExceeded { attempted, limit: 8 } if attempted == 1 + backing),
+            "{error:?}"
+        );
+        assert_eq!(reader, &payload[1..]);
+
+        let (decoded, usage) =
+            with_decode_limits_measured(unrestricted_limits(1), || collect(&mut frame.as_slice()));
+        assert_eq!(decoded.unwrap(), value);
+        // Each map field also needs a scratch buffer. Dense byte sequences need neither.
+        assert_eq!(
+            usage.total_allocated_bytes() as u64,
+            1 + backing + 2 * field_bytes
+        );
+    }
+
+    let _layout = WireLayoutGuard::enter(WireLayout::Dense);
+    check(LinkedList::from([1_u8]), 0, |r| {
+        norito::stream_linkedlist_collect_from_reader(r)
+    });
+    check(BTreeSet::from([1_u8]), 0, |r| {
+        norito::stream_btreeset_collect_from_reader(r)
+    });
+    check(HashSet::from([1_u8]), 0, |r| {
+        norito::stream_hashset_collect_from_reader(r)
+    });
+    check(BTreeMap::from([(1_u8, 2_u8)]), 2, |r| {
+        norito::stream_btreemap_collect_from_reader(r)
+    });
+    check(HashMap::from([(1_u8, 2_u8)]), 2, |r| {
+        norito::stream_hashmap_collect_from_reader(r)
+    });
+}
+
+#[test]
+fn collection_decoders_are_bounded() {
+    fn assert_bounded<T>(value: &T)
+    where
+        T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de> + std::fmt::Debug,
+    {
+        for frame in stream_frames(value) {
+            let error = norito::decode_from_bytes_with_limits::<T>(&frame, limits(2))
+                .expect_err("three elements exceed the sequence budget");
+            assert_sequence_limit(error, 3, 2);
+        }
+    }
+
+    assert_bounded(&vec![1_u16, 2, 3]);
+    assert_bounded(&BTreeMap::from([(1_u8, 1_u8), (2, 2), (3, 3)]));
+    assert_bounded(&BinaryHeap::from([1_u8, 2, 3]));
+    assert_bounded(&HashSet::from([1_u8, 2, 3]));
+    assert_bounded(&BTreeSet::from([1_u8, 2, 3]));
+    assert_bounded(&LinkedList::from([1_u8, 2, 3]));
 }
 #[test]
 fn concurrent_scopes_keep_independent_budgets() {

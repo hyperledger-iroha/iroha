@@ -58,7 +58,7 @@ pub const AGGREGATE_MAX_GROUP_BY: usize = 8;
 /// Maximum number of metrics in one aggregate.
 pub const AGGREGATE_MAX_METRICS: usize = 16;
 
-/// JSON members accepted in a list-query body, in canonical order.
+/// JSON members accepted in a list-query body, in diagnostic order.
 pub const LIST_QUERY_MEMBERS: [&str; 7] = [
     "filter",
     "sort",
@@ -79,22 +79,32 @@ pub const LIST_QUERY_PARAMETERS: [&str; 6] = [
 ];
 
 /// Filter, ordering, projection and page controls for one collection read.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Declaration order preserves the alphabetical JSON wire order. The public
+/// member and parameter lists above define the order used in diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Default, norito::derive::FastJsonWrite)]
 pub struct ListQuery {
-    /// Rows to keep.
-    pub filter: Option<FilterExpr>,
-    /// Ordering; the collection's default order applies when empty.
-    pub sort: Vec<SortKey>,
-    /// Fields to return per item; all fields when `None`.
-    pub select: Option<Vec<FieldPath>>,
     /// Grouped metrics instead of items.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<AggregateSpec>,
-    /// Rows per page; the server default applies when `None`.
-    pub limit: Option<u32>,
     /// Continuation token from a previous page's `next_cursor`.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    /// Rows to keep.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterExpr>,
     /// Whether to compute the exact number of matching rows.
+    #[norito(skip_serializing_if = "std::ops::Not::not")]
     pub include_total: bool,
+    /// Rows per page; the server default applies when `None`.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Fields to return per item; all fields when `None`.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub select: Option<Vec<FieldPath>>,
+    /// Ordering; the collection's default order applies when empty.
+    #[norito(skip_serializing_if = "Vec::is_empty")]
+    pub sort: Vec<SortKey>,
 }
 
 /// A rejected list-query control.
@@ -227,6 +237,12 @@ impl ListQuery {
                 .validate()
                 .map_err(|err| ListQueryError::new("filter", err.to_string()))?;
         }
+        self.validate_controls()
+    }
+
+    // Both filter parsers already check the entire tree, including membership
+    // uniqueness. Only programmatically constructed queries need that pass here.
+    fn validate_controls(&self) -> Result<(), ListQueryError> {
         validate_sort(&self.sort)?;
         if let Some(select) = &self.select {
             validate_select(select)?;
@@ -340,82 +356,62 @@ impl ListQuery {
         };
         let mut query = Self::default();
         for (key, value) in map {
-            match key.as_str() {
-                "filter" => {
-                    query.filter = match value {
-                        Value::Null => None,
-                        value => Some(
-                            filter_from_json_or_text(value)
-                                .map_err(|err| ListQueryError::new("filter", err.to_string()))?,
-                        ),
-                    };
+            match (key.as_str(), value) {
+                (name, Value::Null) if LIST_QUERY_MEMBERS.contains(&name) => {}
+                ("filter", value) => {
+                    query.filter = Some(
+                        filter_from_json_or_text(value)
+                            .map_err(|err| ListQueryError::new("filter", err.to_string()))?,
+                    );
                 }
-                "sort" => query.sort = sort_from_json(value)?,
-                "select" => {
-                    query.select = match value {
-                        Value::Null => None,
-                        Value::Array(fields) => Some(
-                            fields
-                                .into_iter()
-                                .map(|field| match field {
-                                    Value::String(field) => Ok(FieldPath(field)),
-                                    _ => Err(ListQueryError::new(
-                                        "select",
-                                        "`select` must be an array of field names",
-                                    )),
-                                })
-                                .collect::<Result<_, _>>()?,
-                        ),
-                        _ => {
-                            return Err(ListQueryError::new(
-                                "select",
-                                "`select` must be an array of field names such as [\"id\", \"quantity\"]",
-                            ));
-                        }
-                    };
+                ("sort", value) => query.sort = sort_from_json(value)?,
+                ("select", Value::Array(fields)) => {
+                    query.select = Some(
+                        fields
+                            .into_iter()
+                            .map(|field| match field {
+                                Value::String(field) => Ok(FieldPath(field)),
+                                _ => Err(ListQueryError::new(
+                                    "select",
+                                    "`select` must be an array of field names",
+                                )),
+                            })
+                            .collect::<Result<_, _>>()?,
+                    );
                 }
-                "aggregate" => {
-                    query.aggregate = match value {
-                        Value::Null => None,
-                        value => Some(
-                            json::from_value::<AggregateSpec>(value)
-                                .map_err(|err| ListQueryError::new("aggregate", err.to_string()))?,
-                        ),
-                    };
+                ("select", _) => {
+                    return Err(ListQueryError::new(
+                        "select",
+                        "`select` must be an array of field names such as [\"id\", \"quantity\"]",
+                    ));
                 }
-                "limit" => {
-                    query.limit = match value {
-                        Value::Null => None,
-                        value => Some(limit_from_u64(value.as_u64().ok_or_else(|| {
-                            ListQueryError::new("limit", "`limit` must be a positive integer")
-                        })?)?),
-                    };
+                ("aggregate", value) => {
+                    query.aggregate = Some(
+                        json::from_value(value)
+                            .map_err(|err| ListQueryError::new("aggregate", err.to_string()))?,
+                    );
                 }
-                "cursor" => {
-                    query.cursor = match value {
-                        Value::Null => None,
-                        Value::String(cursor) => Some(cursor),
-                        _ => {
-                            return Err(ListQueryError::new(
-                                "cursor",
-                                "`cursor` must be the string returned as `next_cursor`",
-                            ));
-                        }
-                    };
+                ("limit", value) => {
+                    let limit = value.as_u64().ok_or_else(|| {
+                        ListQueryError::new("limit", "`limit` must be a positive integer")
+                    })?;
+                    query.limit = Some(limit_from_u64(limit)?);
                 }
-                "include_total" => {
-                    query.include_total = match value {
-                        Value::Null => false,
-                        Value::Bool(flag) => flag,
-                        _ => {
-                            return Err(ListQueryError::new(
-                                "include_total",
-                                "`include_total` must be true or false",
-                            ));
-                        }
-                    };
+                ("cursor", Value::String(cursor)) => query.cursor = Some(cursor),
+                ("cursor", _) => {
+                    return Err(ListQueryError::new(
+                        "cursor",
+                        "`cursor` must be the string returned as `next_cursor`",
+                    ));
                 }
-                other => {
+                ("include_total", Value::Bool(flag)) => query.include_total = flag,
+                ("include_total", _) => {
+                    return Err(ListQueryError::new(
+                        "include_total",
+                        "`include_total` must be true or false",
+                    ));
+                }
+                (other, _) => {
                     return Err(ListQueryError::new(
                         "query",
                         format!(
@@ -426,7 +422,7 @@ impl ListQuery {
                 }
             }
         }
-        query.validate()?;
+        query.validate_controls()?;
         Ok(query)
     }
 
@@ -441,35 +437,19 @@ impl ListQuery {
         V: AsRef<str>,
     {
         let mut query = Self::default();
-        let mut seen: Vec<&'static str> = Vec::new();
+        let mut seen = [false; LIST_QUERY_PARAMETERS.len()];
         for (key, value) in pairs {
             let (key, value) = (key.as_ref(), value.as_ref());
-            let Some(parameter) = LIST_QUERY_PARAMETERS
-                .iter()
-                .copied()
-                .find(|candidate| *candidate == key)
-            else {
-                let hint = if key == "aggregate" {
-                    "; aggregates are only available through POST /query".to_owned()
-                } else {
-                    String::new()
-                };
-                return Err(ListQueryError::new(
-                    "query",
-                    format!(
-                        "unknown parameter `{key}`; expected one of: {}{hint}",
-                        LIST_QUERY_PARAMETERS.join(", ")
-                    ),
-                ));
-            };
-            if seen.contains(&parameter) {
-                return Err(ListQueryError::new(
-                    parameter,
-                    format!("`{parameter}` must appear at most once"),
-                ));
+            if let Some(index) = LIST_QUERY_PARAMETERS.iter().position(|&name| name == key) {
+                if seen[index] {
+                    return Err(ListQueryError::new(
+                        LIST_QUERY_PARAMETERS[index],
+                        format!("`{key}` must appear at most once"),
+                    ));
+                }
+                seen[index] = true;
             }
-            seen.push(parameter);
-            match parameter {
+            match key {
                 "filter" => {
                     query.filter = Some(
                         FilterExpr::parse(value)
@@ -497,21 +477,31 @@ impl ListQuery {
                     query.limit = Some(limit_from_u64(parsed)?);
                 }
                 "cursor" => query.cursor = Some(value.to_owned()),
+                "include_total" => {
+                    query.include_total = value.parse().map_err(|_| {
+                        ListQueryError::new(
+                            "include_total",
+                            format!("`include_total` must be `true` or `false`, got `{value}`"),
+                        )
+                    })?;
+                }
                 _ => {
-                    query.include_total = match value {
-                        "true" => true,
-                        "false" => false,
-                        other => {
-                            return Err(ListQueryError::new(
-                                "include_total",
-                                format!("`include_total` must be `true` or `false`, got `{other}`"),
-                            ));
-                        }
+                    let hint = if key == "aggregate" {
+                        "; aggregates are only available through POST /query"
+                    } else {
+                        ""
                     };
+                    return Err(ListQueryError::new(
+                        "query",
+                        format!(
+                            "unknown parameter `{key}`; expected one of: {}{hint}",
+                            LIST_QUERY_PARAMETERS.join(", ")
+                        ),
+                    ));
                 }
             }
         }
-        query.validate()?;
+        query.validate_controls()?;
         Ok(query)
     }
 
@@ -565,7 +555,6 @@ fn limit_from_u64(limit: u64) -> Result<u32, ListQueryError> {
 
 fn sort_from_json(value: Value) -> Result<Vec<SortKey>, ListQueryError> {
     match value {
-        Value::Null => Ok(Vec::new()),
         Value::Array(keys) => keys
             .into_iter()
             .map(|key| match key {
@@ -647,59 +636,6 @@ fn validate_cursor(cursor: &str) -> Result<(), ListQueryError> {
     Ok(())
 }
 
-impl FastJsonWrite for ListQuery {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_unbounded(self, out);
-    }
-
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('{')?;
-            let mut first = true;
-            let mut field =
-                |name: &str, value: &dyn JsonSerialize| -> Result<(), json::BoundedJsonError> {
-                    if !first {
-                        out.push(',')?;
-                    }
-                    first = false;
-                    name.json_serialize_to(out)?;
-                    out.push(':')?;
-                    value.json_serialize_to(out)
-                };
-            if let Some(value) = &self.aggregate {
-                field("aggregate", value)?;
-            }
-            if let Some(value) = &self.cursor {
-                field("cursor", value)?;
-            }
-            if let Some(value) = &self.filter {
-                field("filter", value)?;
-            }
-            if self.include_total {
-                field("include_total", &true)?;
-            }
-            if let Some(value) = self.limit {
-                field("limit", &value)?;
-            }
-            if let Some(value) = &self.select {
-                field("select", value)?;
-            }
-            if !self.sort.is_empty() {
-                field("sort", &self.sort)?;
-            }
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
 impl JsonDeserialize for ListQuery {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = Value::json_deserialize(parser)?;
@@ -752,9 +688,8 @@ impl<T: JsonSerialize> FastJsonWrite for Page<T> {
         &self,
         out: &mut dyn json::JsonWriteSink,
     ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"items\":")?;
+        json::write_json_container(out, '{', '}', |out| {
+            out.push_str("\"items\":")?;
             self.items.json_serialize_to(out)?;
             out.push_str(",\"next_cursor\":")?;
             self.next_cursor.json_serialize_to(out)?;
@@ -762,12 +697,8 @@ impl<T: JsonSerialize> FastJsonWrite for Page<T> {
                 out.push_str(",\"total\":")?;
                 total.json_serialize_to(out)?;
             }
-            out.push('}')?;
             Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
+        })
     }
 }
 
@@ -929,6 +860,38 @@ mod tests {
     }
 
     #[test]
+    fn null_resets_only_known_controls() {
+        let mut controls = Map::new();
+        for member in LIST_QUERY_MEMBERS {
+            controls.insert(member.into(), Value::Null);
+        }
+        assert_eq!(
+            ListQuery::from_json_value(Value::Object(controls)).unwrap(),
+            ListQuery::default()
+        );
+        let error = ListQuery::from_json_value(norito::json!({"unknown": null})).unwrap_err();
+        assert_eq!(error.parameter, "query");
+        assert!(error.message.contains("unknown member `unknown`"));
+    }
+
+    #[test]
+    fn constructed_and_decoded_queries_reject_duplicate_membership_values() {
+        let query = ListQuery::new().filter(field("id").is_in([1, 1]));
+        let expected = query.validate().unwrap_err();
+        assert_eq!(expected.parameter, "filter");
+        assert_eq!(
+            ListQuery::from_json_value(query.to_json_value()).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            ListQuery::from_query_pairs([("filter", "id in [1, 1]")])
+                .unwrap_err()
+                .parameter,
+            "filter"
+        );
+    }
+
+    #[test]
     fn json_body_rejects_unknown_and_malformed_members() {
         for (body, parameter, needle) in [
             (
@@ -1010,6 +973,11 @@ mod tests {
             ),
             (vec![("sort", "id:asc")], "sort", "`-field`"),
             (vec![("include_total", "1")], "include_total", "got `1`"),
+            (
+                vec![("include_total", "false"), ("include_total", "true")],
+                "include_total",
+                "at most once",
+            ),
             (vec![("select", "id,,name")], "select", "must not be empty"),
             (vec![("filter", "a = = 1")], "filter", "expected a literal"),
         ] {
@@ -1068,6 +1036,9 @@ mod tests {
 
 #[cfg(test)]
 mod vectors_tests;
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod service_depth_tests {

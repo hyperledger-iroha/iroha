@@ -15,6 +15,7 @@ impl Execute for StakeGameItemV1 {
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         let slot = validate_item_admission(
             &session,
             authority,
@@ -45,7 +46,7 @@ impl Execute for StakeGameItemV1 {
 }
 fn prepare_item_reservation(
     st: &StateTransaction<'_, '_>,
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     authority: &AccountId,
     slot: u8,
     nft_id: &iroha_data_model::nft::NftId,
@@ -83,17 +84,20 @@ fn prepare_item_reservation(
     let mut projected = session.clone();
     projected.item_stakes.push(item.clone());
     projected.item_stakes.sort_by_key(|item| item.slot);
-    GameAdmissionBodyV1::from_session(&projected)
-        .validate()
+    GameAdmissionBodyV1::from_replay_session(&projected)
+        .validate_for_manifest(&projected.manifest)
         .map_err(invalid)?;
     Ok((native, item))
 }
 fn validate_item_admission(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     authority: &AccountId,
     manifest_hash: &Hash,
     height: u64,
 ) -> Result<u8, Error> {
+    if session.profile_id == stock_replay_profile_id_v1() {
+        return Err(invalid("Stock does not accept NFT wagers"));
+    }
     let slot = session
         .participants
         .iter()
@@ -124,7 +128,7 @@ pub(super) fn same_staked_items(before: &[GameItemStakeV1], after: &[GameItemSta
         })
 }
 fn item_recipient(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     item: &GameItemStakeV1,
     winners: &[u8],
 ) -> Result<AccountId, Error> {
@@ -145,7 +149,7 @@ pub(super) struct PreparedGameItems {
 }
 pub(super) fn prepare_item_payouts(
     st: &StateTransaction<'_, '_>,
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     winners: &[u8],
 ) -> Result<PreparedGameItems, Error> {
     if session.item_stakes.len() > GAME_MAX_PARTICIPANTS_V1
@@ -176,8 +180,8 @@ pub(super) fn prepare_item_payouts(
             )
         })
         .collect::<Vec<_>>();
-    GameAdmissionBodyV1::from_session(session)
-        .validate()
+    GameAdmissionBodyV1::from_replay_session(session)
+        .validate_for_manifest(&session.manifest)
         .map_err(invalid)?;
     if session
         .resources
@@ -211,7 +215,7 @@ pub(super) fn prepare_item_payouts(
 }
 pub(super) fn apply_item_payouts(
     st: &mut StateTransaction<'_, '_>,
-    session: &mut GameSessionRecordV1,
+    session: &mut ReplayGameSessionV1,
     prepared: PreparedGameItems,
 ) {
     prepared.native.apply(st);
@@ -224,7 +228,7 @@ pub(super) fn apply_item_payouts(
     }
 }
 /// Cross-check retained item stakes against the exact shared native custody records.
-pub fn validate_restored_items(world: &World, session: &GameSessionRecordV1) -> Result<(), String> {
+pub fn validate_restored_items(world: &World, session: &ReplayGameSessionV1) -> Result<(), String> {
     let closed = matches!(session.phase, GamePhaseV1::Settled | GamePhaseV1::Cancelled);
     if session.item_stakes.len() > session.participants.len()
         || session
@@ -234,13 +238,13 @@ pub fn validate_restored_items(world: &World, session: &GameSessionRecordV1) -> 
     {
         return Err("game item stakes are not uniquely ordered by permanent slot".into());
     }
-    GameAdmissionBodyV1::from_session(session).validate()?;
+    GameAdmissionBodyV1::from_replay_session(session).validate_for_manifest(&session.manifest)?;
     if session.phase != GamePhaseV1::Lobby
         && session.roster_hash
             != game_roster_hash_v1(
                 &session.network_id,
                 &session.session_id,
-                &GameAdmissionBodyV1::from_session(session),
+                &GameAdmissionBodyV1::from_replay_session(session),
             )
     {
         return Err("game starting roster does not commit its exact admission".into());
@@ -303,7 +307,7 @@ mod tests {
 
     fn reserve_fixture_item(
         st: &mut StateTransaction<'_, '_>,
-        session: &mut GameSessionRecordV1,
+        session: &mut ReplayGameSessionV1,
         slot: u8,
     ) {
         let owner = session.participants[usize::from(slot)].account.clone();
@@ -437,7 +441,7 @@ mod tests {
         let empty = game_roster_hash_v1(
             &session.network_id,
             &session.session_id,
-            &GameAdmissionBodyV1::from_session(&session),
+            &GameAdmissionBodyV1::from_replay_session(&session),
         );
         assert_ne!(
             empty,
@@ -455,7 +459,7 @@ mod tests {
             recipient: None,
             claimed: false,
         });
-        let body = GameAdmissionBodyV1::from_session(&session);
+        let body = GameAdmissionBodyV1::from_replay_session(&session);
         let hash = game_roster_hash_v1(&session.network_id, &session.session_id, &body);
         assert_ne!(hash, empty);
         for mutation in 0..3 {
@@ -475,7 +479,7 @@ mod tests {
         session.item_stakes[0].recipient = Some(session.participants[1].account.clone());
         session.item_stakes[0].custody = session.participants[0].account.clone();
         // Custody is recomputed and cross-checked by native restoration, never an authorized free variable.
-        assert_eq!(GameAdmissionBodyV1::from_session(&session), body);
+        assert_eq!(GameAdmissionBodyV1::from_replay_session(&session), body);
     }
     #[test]
     fn sole_winner_receives_exact_items_ties_return_owners_and_all_reserves_release_atomically() {

@@ -44,10 +44,15 @@ async fn faucet_policy_discovery_is_unsigned_exact_and_read_only() {
         iroha_data_model::account::address::chain_discriminant()
     );
     assert_eq!(policy.authority, context.authority_id);
+    assert_eq!(
+        policy.bound_authority_public_key(),
+        Ok(&policy.authority_public_key),
+        "the advertised key binds the advertised authority"
+    );
     assert_eq!(policy.asset_definition_id, context.asset_definition_id);
     assert_eq!(policy.amount.to_string(), "25000");
     let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    assert_eq!(json.as_object().unwrap().len(), 6);
+    assert_eq!(json.as_object().unwrap().len(), 7);
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(!text.contains("private_key"));
     assert!(!text.contains("token"));

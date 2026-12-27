@@ -9,15 +9,11 @@ use iroha::{
     blocking::Client,
     client::{
         MultisigProposalEntry, MultisigProposalsQueryRequest, MultisigProposalsResolveRequest,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
     },
     config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
     crypto::{ExposedPrivateKey, KeyPair, Signature},
-    data_model::{
-        Level,
-        account::{MultisigMember, MultisigPolicy},
-        isi::AddSignatory,
-        prelude::*,
-    },
+    data_model::{Level, account::AccountClass, isi::AddSignatory, prelude::*},
     executor_data_model::isi::multisig::*,
 };
 use iroha_model_base::domain::DomainId;
@@ -28,7 +24,7 @@ use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR, gen_account_in,
 };
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
     MultisigAccountSelectorDto, MultisigCancelRequestDto, MultisigProposalsQueryRequestDto,
     MultisigProposalsResolveRequestDto, Uri, canonical_network_request_signature_message,
     signature_header_value,
@@ -37,7 +33,7 @@ use norito::json::Value as JsonValue;
 use reqwest::header::CONTENT_TYPE;
 use std::{
     collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -281,21 +277,27 @@ fn register_runtime_domain_and_transfer_to_bob(
     Ok(())
 }
 fn canonical_multisig_account_id(spec: &MultisigSpec) -> AccountId {
-    let members = spec
-        .signatories
-        .iter()
-        .map(|(account, weight)| {
-            let signatory = account
-                .controller()
-                .single_signatory()
-                .expect("multisig signatories must remain single-key accounts");
-            MultisigMember::new(signatory.clone(), u16::from(*weight))
-                .expect("multisig member should derive from valid spec")
+    spec.account_id()
+}
+/// The specification of the multisig account whose members are `members`' keys with their
+/// weights; its account is the commitment to that policy
+/// (`specs/account_id_commitment.md` section 7.3).
+fn multisig_spec<'a>(
+    members: impl IntoIterator<Item = (&'a KeyPair, u16)>,
+    quorum: u16,
+    transaction_ttl_ms: NonZeroU64,
+) -> MultisigSpec {
+    let members = members
+        .into_iter()
+        .map(|(key, weight)| {
+            iroha::data_model::account::MultisigMember::new(key.public_key().clone(), weight)
+                .expect("multisig member")
         })
         .collect();
-    let policy =
-        MultisigPolicy::new(spec.quorum.get(), members).expect("multisig policy should derive");
-    AccountId::new_multisig(policy)
+    MultisigSpec::new(
+        iroha::data_model::account::MultisigPolicy::new(quorum, members).expect("multisig policy"),
+        transaction_ttl_ms,
+    )
 }
 fn fund_runtime_signers(
     client: &Client,
@@ -363,12 +365,15 @@ fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
         &nonce,
     )?;
     let signature = Signature::try_new(key_pair.private_key(), &message)?;
-    let account_header = client.account_client().authority().to_canonical_hex()?;
+    let account_header =
+        canonical_request_account_header_value(client.account_client().authority())?;
+    let public_key_header = canonical_request_public_key_header_value(key_pair.public_key())?;
     let response_body = rt.block_on(async {
         let response = integration_tests::http::client()
             .post(endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(HEADER_ACCOUNT, account_header)
+            .header(HEADER_PUBLIC_KEY, public_key_header)
             .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
             .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
             .header(HEADER_NONCE, nonce)
@@ -641,8 +646,10 @@ fn multisig_expires() -> Result<()> {
     multisig_base(TestSuite::expires(), stringify!(multisig_expires))
 }
 #[test]
-fn nested_multisig_registration_is_rejected() -> Result<()> {
-    multisig_recursion_base(stringify!(nested_multisig_registration_is_rejected))
+fn multisig_registration_under_another_id_is_rejected() -> Result<()> {
+    misbound_multisig_registration_base(stringify!(
+        multisig_registration_under_another_id_is_rejected
+    ))
 }
 #[test]
 fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
@@ -655,18 +662,29 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
     let domain: DomainId = DomainId::try_new("multisig-cancel-terminal", "universal").unwrap();
     register_runtime_domain(&network, &test_client, &domain)
         .wrap_err("register multisig cancel test domain")?;
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(ALICE_ID.clone(), 1), (BOB_ID.clone(), 1)]),
-        NonZeroU16::new(2).unwrap(),
+    let spec = multisig_spec(
+        [(&*ALICE_KEYPAIR, 1), (&*BOB_KEYPAIR, 1)],
+        2,
         NonZeroU64::new(60_000).unwrap(),
     );
-    let multisig_seed_account_id = AccountId::new(KeyPair::random().public_key().clone());
     test_client
         .submit::<InstructionBox>(
-            MultisigRegister::with_account(multisig_seed_account_id, domain, spec.clone()).into(),
+            MultisigRegister::from_spec(domain, spec.clone()).into(),
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account for cancel test")?;
+    // A cancellation draft has no detached transaction signature. Torii quotes
+    // its fees from Bob's controller record, established by his first signed
+    // transaction. Authenticate him before starting the proposal's TTL.
+    let bob = alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client);
+    bob.submit(
+        Log::new(
+            Level::INFO,
+            "register cancellation signer's controller".to_owned(),
+        ),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .wrap_err("establish Bob's controller before quoting the cancellation draft")?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
     let proposal_key: Name = "cancel_marker".parse().unwrap();
     let instructions = vec![
@@ -703,7 +721,7 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         .clone();
     let propose_cancel = post_torii_app_json(
         &rt,
-        &alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client),
+        &bob,
         &BOB_KEYPAIR,
         &format!("{torii_base}/v1/multisig/cancel"),
         &MultisigCancelRequestDto {
@@ -746,18 +764,17 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         expected_cancel_proposal_id.to_string(),
         "cancel route must bind the original cancellation nonce"
     );
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit::<InstructionBox>(
-            MultisigPropose::new(
-                multisig_account_id.clone(),
-                proposal_nonce(2),
-                cancel_instructions,
-                None,
-            )
-            .into(),
-            FeePaymentIntent::authority(Vec::new(), None),
+    bob.submit::<InstructionBox>(
+        MultisigPropose::new(
+            multisig_account_id.clone(),
+            proposal_nonce(2),
+            cancel_instructions,
+            None,
         )
-        .wrap_err("submit cancel wrapper proposal for cancel route test")?;
+        .into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .wrap_err("submit cancel wrapper proposal for cancel route test")?;
     test_client
         .submit::<InstructionBox>(
             MultisigApprove::new(
@@ -830,9 +847,18 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let domain: DomainId = DomainId::try_new("multisig-cli-hash-list", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)
         .wrap_err("register multisig CLI test domain")?;
-    let signatories = core::iter::repeat_with(|| gen_account_in(domain.name()))
-        .take(8)
-        .collect::<BTreeMap<AccountId, KeyPair>>();
+    // I105 encodes a fixed-size policy commitment, so eight random members
+    // can fall on either side of the 128-byte role suffix limit. This policy
+    // renders as 133 bytes and its proposing member as 117 bytes.
+    let signatories = (0..8)
+        .map(|index| {
+            let key = KeyPair::try_from_seed(
+                format!("multisig-cli-hash-list-{index}").into_bytes(),
+                iroha::crypto::Algorithm::Ed25519,
+            )?;
+            Ok((iroha_test_samples::sample_account_of(key.public_key()), key))
+        })
+        .collect::<Result<BTreeMap<AccountId, KeyPair>>>()?;
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
         .submit_all(
             signatories
@@ -842,20 +868,14 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig CLI signatories")?;
-    let spec = MultisigSpec::new(
-        signatories
-            .keys()
-            .cloned()
-            .map(|account_id| (account_id, 1))
-            .collect(),
-        NonZeroU16::new(signatories.len().try_into().unwrap()).unwrap(),
+    let spec = multisig_spec(
+        signatories.values().map(|key| (key, 1)),
+        signatories.len().try_into().unwrap(),
         NonZeroU64::new(60_000).unwrap(),
     );
-    let multisig_seed_account_id = AccountId::new(KeyPair::random().public_key().clone());
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
         .submit::<InstructionBox>(
-            MultisigRegister::with_account(multisig_seed_account_id, domain.clone(), spec.clone())
-                .into(),
+            MultisigRegister::from_spec(domain.clone(), spec.clone()).into(),
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account for CLI hash listing test")?;
@@ -1083,17 +1103,13 @@ fn multisig_register_materializes_missing_signatory_account() -> Result<()> {
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let missing_signer = gen_account_in(domain.name());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
+    let spec = multisig_spec(
+        [(&existing_signer.1, 1), (&missing_signer.1, 1)],
+        2,
         NonZeroU64::MAX,
     );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
-        MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
+        MultisigRegister::from_spec(domain.clone(), spec).into(),
         FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
@@ -1129,18 +1145,14 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         find_account(&test_client, &missing_signer.0)?.is_none(),
         "precondition: missing signatory must not exist before multisig registration"
     );
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
+    let spec = multisig_spec(
+        [(&existing_signer.1, 1), (&missing_signer.1, 1)],
+        2,
         NonZeroU64::MAX,
     );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
         .submit::<InstructionBox>(
-            MultisigRegister::with_account(seed_account, domain.clone(), spec.clone()).into(),
+            MultisigRegister::from_spec(domain.clone(), spec.clone()).into(),
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account with one missing signatory")?;
@@ -1156,7 +1168,7 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         "materialized signatory should be marked as multisig-created"
     );
     assert!(
-        materialized.controller().single_signatory().is_some(),
+        materialized.id().class() == AccountClass::SingleKey,
         "materialized signatory must remain a single-key authority"
     );
     fund_runtime_signers(
@@ -1191,11 +1203,7 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         "proposal transaction authority subject must match materialized proposer"
     );
     assert!(
-        proposal_tx
-            .authority()
-            .controller()
-            .single_signatory()
-            .is_some(),
+        proposal_tx.authority().class() == AccountClass::SingleKey,
         "proposal transaction authority must stay single-key: {}",
         proposal_tx.authority()
     );
@@ -1218,11 +1226,7 @@ fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
         "approval transaction authority subject must match existing approver"
     );
     assert!(
-        approve_tx
-            .authority()
-            .controller()
-            .single_signatory()
-            .is_some(),
+        approve_tx.authority().class() == AccountClass::SingleKey,
         "approval transaction authority must stay single-key: {}",
         approve_tx.authority()
     );
@@ -1264,16 +1268,12 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account() -
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let missing_signer = gen_account_in(domain.name());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
+    let spec = multisig_spec(
+        [(&existing_signer.1, 1), (&missing_signer.1, 1)],
+        2,
         NonZeroU64::MAX,
     );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    let register = MultisigRegister::with_account(seed_account, domain.clone(), spec);
+    let register = MultisigRegister::from_spec(domain.clone(), spec);
     fund_runtime_signers(&test_client, [non_signatory.0.clone()])?;
     alt_client(non_signatory, &test_client)
         .submit::<InstructionBox>(
@@ -1316,17 +1316,13 @@ fn multisig_register_materializes_missing_signatory_account_after_executor_upgra
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let missing_signer = gen_account_in(domain.name());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
+    let spec = multisig_spec(
+        [(&existing_signer.1, 1), (&missing_signer.1, 1)],
+        2,
         NonZeroU64::MAX,
     );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
-        MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
+        MultisigRegister::from_spec(domain.clone(), spec).into(),
         FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
@@ -1370,16 +1366,12 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account_aft
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let missing_signer = gen_account_in(domain.name());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([
-            (existing_signer.0.clone(), 1),
-            (missing_signer.0.clone(), 1),
-        ]),
-        NonZeroU16::new(2).unwrap(),
+    let spec = multisig_spec(
+        [(&existing_signer.1, 1), (&missing_signer.1, 1)],
+        2,
         NonZeroU64::MAX,
     );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    let register = MultisigRegister::with_account(seed_account, domain.clone(), spec);
+    let register = MultisigRegister::from_spec(domain.clone(), spec);
     fund_runtime_signers(&test_client, [non_signatory.0.clone()])?;
     alt_client(non_signatory, &test_client)
         .submit::<InstructionBox>(
@@ -1415,14 +1407,9 @@ fn multisig_add_signatory_materializes_missing_account() -> Result<()> {
         Register::account(Account::new(existing_signer.0.clone())),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(existing_signer.0.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
+    let spec = multisig_spec([(&existing_signer.1, 1)], 1, NonZeroU64::MAX);
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
-        MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone()).into(),
+        MultisigRegister::from_spec(domain.clone(), spec.clone()).into(),
         FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
@@ -1488,14 +1475,9 @@ fn multisig_add_signatory_rejected_does_not_materialize_missing_account() -> Res
         Register::account(Account::new(existing_signer.0.clone())),
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
-    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(existing_signer.0.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::MAX,
-    );
+    let spec = multisig_spec([(&existing_signer.1, 1)], 1, NonZeroU64::MAX);
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
-        MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone()).into(),
+        MultisigRegister::from_spec(domain.clone(), spec.clone()).into(),
         FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
@@ -1570,7 +1552,6 @@ impl TestSuite {
 ///     - Every instruction validated against the multisig account: authorized
 /// 6. Execution or expiration records a terminal occurrence and removes its active entry;
 ///    a rejected approval rolls back and retains the active proposal.
-#[expect(clippy::cast_possible_truncation)]
 fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
     const N_SIGNATORIES: usize = 5;
     let TestSuite {
@@ -1613,31 +1594,22 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         )
         .wrap_err("fund multisig signatories for transaction fees")?;
     let mut signatories = residents;
-    let spec = MultisigSpec::new(
+    let spec = multisig_spec(
         signatories
-            .keys()
+            .values()
             .enumerate()
-            .map(|(weight, id)| (id.clone(), 1 + weight as u8))
-            .collect(),
+            .map(|(weight, key)| (key, 1 + u16::try_from(weight).unwrap())),
         // Quorum can be reached without the first signatory
         (1..=N_SIGNATORIES)
             .skip(1)
             .sum::<usize>()
             .try_into()
-            .ok()
-            .and_then(NonZeroU16::new)
             .unwrap(),
         transaction_ttl_ms_opt
             .and_then(NonZeroU64::new)
             .unwrap_or_else(|| NonZeroU64::new(60 * 60 * 1_000).unwrap()),
     );
-    let multisig_account_key = KeyPair::random();
-    let multisig_seed_account_id = AccountId::new(multisig_account_key.public_key().clone());
-    let register_multisig_account = MultisigRegister::with_account(
-        multisig_seed_account_id.clone(),
-        domain.clone(),
-        spec.clone(),
-    );
+    let register_multisig_account = MultisigRegister::from_spec(domain.clone(), spec.clone());
     alt_client(
         (CARPENTER_ID.clone(), CARPENTER_KEYPAIR.clone()),
         &test_client,
@@ -1657,7 +1629,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
             .wrap_err("fetch exact resident after multisig registration")?;
         assert_eq!(account.id(), &resident_id);
         assert!(
-            account.controller().single_signatory().is_some(),
+            account.id().class() == AccountClass::SingleKey,
             "resident account unexpectedly became multisig: {}",
             account.id()
         );
@@ -1690,7 +1662,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         .query_single(FindAccountById::new(proposer.0.clone()))?;
     assert_eq!(proposer_account.id(), &proposer.0);
     assert!(
-        proposer_account.controller().single_signatory().is_some(),
+        proposer_account.id().class() == AccountClass::SingleKey,
         "proposer account unexpectedly became multisig before proposal: {}",
         proposer_account.id()
     );
@@ -1719,11 +1691,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         "proposal transaction authority subject must match proposer"
     );
     assert!(
-        proposal_tx
-            .authority()
-            .controller()
-            .single_signatory()
-            .is_some(),
+        proposal_tx.authority().class() == AccountClass::SingleKey,
         "proposal transaction authority unexpectedly became multisig: {}",
         proposal_tx.authority()
     );
@@ -1873,16 +1841,11 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
 }
 /// # Scenario
 ///
-/// ```
-///         012345 <--- root multisig account
-///        /      \
-///       /        12345
-///      /        /     \
-///     /       12       345
-///    /       /  \     / | \
-///   0       1    2   3  4  5 <--- personal signatories
-/// ```
-fn multisig_recursion_base(context: &'static str) -> Result<()> {
+/// Six personal signatories register the multisig accounts `12` and `345`. A policy's members
+/// are keys, so neither can be a member of another policy; the registration of a policy over
+/// all six under the ID `12` (an ID that policy does not commit to) is refused
+/// (`specs/account_id_commitment.md` section 7.3).
+fn misbound_multisig_registration_base(context: &'static str) -> Result<()> {
     let builder = NetworkBuilder::new();
     let Some((network, _rt)) = start_network(builder, context) else {
         return Ok(());
@@ -1903,23 +1866,13 @@ fn multisig_recursion_base(context: &'static str) -> Result<()> {
     let mut sigs = signatories.clone();
     let sigs_345 = sigs.split_off(signatories.keys().nth(3).unwrap());
     let sigs_12 = sigs.split_off(signatories.keys().nth(1).unwrap());
-    let register_ms_account = |sigs: Vec<&AccountId>| -> Result<AccountId> {
-        let spec = MultisigSpec::new(
-            sigs.iter().copied().map(|id| (id.clone(), 1)).collect(),
-            sigs.len()
-                .try_into()
-                .ok()
-                .and_then(NonZeroU16::new)
-                .unwrap(),
+    let register_ms_account = |sigs: Vec<&KeyPair>| -> Result<AccountId> {
+        let spec = multisig_spec(
+            sigs.iter().copied().map(|key| (key, 1)),
+            sigs.len().try_into().unwrap(),
             NonZeroU64::MAX,
         );
-        let multisig_account_key = KeyPair::random();
-        let seed_account_id = AccountId::new(multisig_account_key.public_key().clone());
-        let register = MultisigRegister::with_account(
-            seed_account_id.clone(),
-            wonderland_domain.clone(),
-            spec.clone(),
-        );
+        let register = MultisigRegister::from_spec(wonderland_domain.clone(), spec.clone());
         test_client
             .submit::<InstructionBox>(
                 register.into(),
@@ -1928,29 +1881,23 @@ fn multisig_recursion_base(context: &'static str) -> Result<()> {
             .wrap_err("register multisig account in recursion setup")?;
         Ok(canonical_multisig_account_id(&spec))
     };
-    let msa_12 = register_ms_account(sigs_12.keys().collect())?;
-    let msa_345 = register_ms_account(sigs_345.keys().collect())?;
-    let spec_with_nested_signatory = MultisigSpec::new(
-        BTreeMap::from([(msa_12, 1), (msa_345, 1)]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::MAX,
-    );
-    let seed_account_id = AccountId::new(KeyPair::random().public_key().clone());
-    let register_nested = MultisigRegister::with_account(
-        seed_account_id,
-        wonderland_domain,
-        spec_with_nested_signatory,
-    );
+    let msa_12 = register_ms_account(sigs_12.values().collect())?;
+    register_ms_account(sigs_345.values().collect())?;
+    // Policy members are keys, so a multisig account cannot be a member. What remains to
+    // refuse is a registration naming an ID its policy does not commit to
+    // (`specs/account_id_commitment.md` section 7.3), here an existing multisig account.
+    let all_six = multisig_spec(signatories.values().map(|key| (key, 1)), 2, NonZeroU64::MAX);
+    let register_misbound = MultisigRegister::new(msa_12, wonderland_domain, all_six);
     let err = test_client
         .submit::<InstructionBox>(
-            register_nested.into(),
+            register_misbound.into(),
             iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
-        .expect_err("nested multisig signatories must be rejected");
+        .expect_err("a registration under an ID its policy does not commit to must be rejected");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("single-key account"),
-        "expected nested-signatory rejection to mention single-key requirement, got: {msg}"
+        msg.contains("does not bind to the account ID"),
+        "expected the misbound registration to be refused as a controller mismatch, got: {msg}"
     );
     Ok(())
 }
@@ -1961,13 +1908,13 @@ fn reserved_roles() {
         return;
     };
     let test_client = network.client();
-    let account_in_another_domain = gen_account_in("garden_of_live_flowers").0;
+    let (_, account_in_another_domain_key) = gen_account_in("garden_of_live_flowers");
     let register = {
         let other_domain = "garden_of_live_flowers";
         let role = format!(
             "MULTISIG_SIGNATORY/{}/{}",
             other_domain,
-            account_in_another_domain.expect_single_signatory()
+            account_in_another_domain_key.public_key()
         )
         .parse()
         .unwrap();

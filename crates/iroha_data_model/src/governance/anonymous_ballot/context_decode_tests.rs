@@ -238,9 +238,8 @@ fn binary_list_carrier_retains_the_original_inner_budget_refusal() {
     let value = SealedCredentialListBytesV1::from_list(&list).expect("published list");
     let bytes = enc(&value).expect("canonical carrier");
     let count = value.as_bytes().len();
-    // decode_vec_from_slice_with specializes Vec<u8>: read_seq_len_slice
-    // charges one count unit per byte, then try_decode_vec_with_capacity
-    // charges the owned raw bytes. It allocates no generic sequence spans.
+    // Vec<u8> charges one unit per byte for count metadata and one for
+    // owned storage. Raw bytes require no element spans.
     let carrier_charge = 2 * count;
     let unrestricted =
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);

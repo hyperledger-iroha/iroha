@@ -16,9 +16,12 @@ impl AvailabilitySchedule for FixedSchedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         assert_eq!(height, 10, "the retained source must never change height");
-        Ok(Some(self.config.clone()))
+        Ok(Some(self.config.clone().into()))
     }
 }
 
@@ -57,7 +60,7 @@ fn committed_read_returns_original_qc_backing_after_projection_refusal_and_retry
         .complete(&budget)
         .unwrap_or_else(|_| panic!("real original native certificate"));
     let original_bitmap = decoded.commit_qc.signers.as_bytes().as_ptr();
-    let original_signature = decoded.commit_qc.agg_sig;
+    let original_signature = decoded.commit_qc.agg_sig.clone();
 
     assert!(!decoded.commit_qc.signers.as_bytes().is_empty());
     assert_eq!(decoded.commit_qc.signers.count_ones(), 3);
@@ -248,7 +251,7 @@ fn committed_result_decode_refusal_keeps_original_read_slot_and_retries() {
     )
     .unwrap();
     let bitmap = decoded.commit_qc.signers.as_bytes().as_ptr();
-    let signature = decoded.commit_qc.agg_sig;
+    let signature = decoded.commit_qc.agg_sig.clone();
 
     let read = CommittedRead {
         height: 10,
@@ -318,9 +321,13 @@ fn committed_certificate_allocator_refusal_retains_original_slot_and_retries() {
         fn instance(&self) -> Hash32 {
             self.instance
         }
-        fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+        fn height_config(
+            &self,
+            height: u64,
+        ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>>
+        {
             assert_eq!(height, 2);
-            Ok(Some(self.config.clone()))
+            Ok(Some(self.config.clone().into()))
         }
     }
 

@@ -6,10 +6,12 @@ mod http_limits;
 #[path = "invalid_credentials.rs"]
 mod invalid_credentials;
 use std::{
+    io::{self, BufRead, BufReader},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -72,27 +74,17 @@ fn status_stub_retains_listener_until_its_owner_drops() {
 #[test]
 fn spawn_lite_smoke_renders_frames() {
     let _serial = crate::serial_guard();
-    let bin = monitor_bin();
-    let mut child = Command::new(bin)
-        .args([
+    let stdout = run_headless(
+        &[
             "--spawn-lite",
             "--peers",
             "2",
             "--interval",
             "200",
             "--no-theme",
-        ])
-        .env("TERM", "dumb")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn iroha_monitor --spawn-lite");
-    thread::sleep(Duration::from_millis(1200));
-    let _ = child.kill();
-    let output = child
-        .wait_with_output()
-        .expect("wait for iroha_monitor output");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+        ],
+        7,
+    );
     assert!(
         stdout.contains("[headless]"),
         "expected headless summary in stdout, got: {}",
@@ -107,65 +99,107 @@ fn spawn_lite_smoke_renders_frames() {
 #[test]
 fn headless_max_frames_triggers_auto_exit() {
     let _serial = crate::serial_guard();
-    let bin = monitor_bin();
-    let status = Command::new(bin)
-        .args([
+    run_headless(
+        &[
             "--spawn-lite",
             "--peers",
             "2",
             "--interval",
             "120",
-            "--no-theme",
             "--no-audio",
-            "--headless-max-frames",
-            "3",
-        ])
-        .env("TERM", "dumb")
-        .status()
-        .expect("spawn iroha_monitor --spawn-lite with auto-exit");
-    assert!(
-        status.success(),
-        "monitor should exit cleanly with capped frames"
+        ],
+        3,
     );
+}
+// Complete a bounded frame sequence even if process startup is slow. The
+// deadline only guards against a hung child. It never determines success.
+fn run_headless(args: &[&str], frames: usize) -> String {
+    let mut child = Command::new(monitor_bin())
+        .args(args)
+        .arg("--headless-max-frames")
+        .arg(frames.to_string())
+        // Capturing stdout must bypass the intro even if stdin is a real terminal.
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn iroha_monitor with auto-exit");
+    // Drain both pipes while the monitor runs. A full pipe would otherwise
+    // block the renderer before it could reach its automatic exit.
+    let out = child.stdout.take().expect("captured monitor stdout");
+    let err = child.stderr.take().expect("captured monitor stderr");
+    let (ready, first_output) = mpsc::channel();
+    let stdout = thread::spawn(move || {
+        let mut reader = BufReader::new(out);
+        if !reader
+            .fill_buf()
+            .expect("read first monitor frame")
+            .is_empty()
+        {
+            let _ = ready.send(());
+        }
+        io::read_to_string(reader).expect("read monitor frames")
+    });
+    let stderr = thread::spawn(move || io::read_to_string(err).expect("read monitor diagnostics"));
+    // Keep the frame deadline independent of cold process and HTTP client startup.
+    let mut deadline = Instant::now() + Duration::from_secs(30);
+    let mut started = false;
+    let mut timed_out = false;
+    while child.try_wait().expect("check monitor exit").is_none() {
+        if !started && first_output.try_recv().is_ok() {
+            started = true;
+            deadline = Instant::now() + Duration::from_secs(10);
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.wait().expect("reap monitor");
+    let stdout = stdout.join().expect("join monitor stdout");
+    let stderr = stderr.join().expect("join monitor stderr");
+    assert!(
+        !timed_out,
+        "monitor timed out during {} with {}/{} frames: {stderr}",
+        if started { "rendering" } else { "startup" },
+        stdout.matches("[headless]").count(),
+        frames
+    );
+    assert!(status.success(), "monitor exited with {status}: {stderr}");
+    assert_eq!(stdout.matches("[headless]").count(), frames);
+    assert!(
+        !stdout.contains('\x1b'),
+        "terminal controls leaked to stdout"
+    );
+    assert!(stderr.contains(&format!("automatic exit after {frames} headless frame(s)")));
+    assert!(
+        stderr.contains("falling back to headless output"),
+        "expected headless fallback notice in stderr: {stderr}"
+    );
+    stdout
 }
 #[test]
 fn attach_mode_with_stubs_runs_cleanly() {
     let _serial = crate::serial_guard();
-    let Some(stub1) = spawn_status_metrics_stub() else {
-        eprintln!("skipping attach_mode_with_stubs_runs_cleanly: no stub addr");
-        return;
-    };
-    let Some(stub2) = spawn_status_metrics_stub() else {
-        eprintln!("skipping attach_mode_with_stubs_runs_cleanly: no stub addr");
-        return;
-    };
-    let bin = monitor_bin();
-    let mut child = Command::new(bin)
-        .args([
+    let stub1 = spawn_status_metrics_stub().expect("first local telemetry stub");
+    let stub2 = spawn_status_metrics_stub().expect("second local telemetry stub");
+    let stdout = run_headless(
+        &[
             "--attach",
             &format!("http://{}", stub1.addr),
             &format!("http://{}", stub2.addr),
             "--interval",
             "250",
             "--no-theme",
-        ])
-        .env("TERM", "dumb")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn iroha_monitor --attach <stubs>");
-    thread::sleep(Duration::from_millis(1500));
-    let _ = child.kill();
-    let output = child
-        .wait_with_output()
-        .expect("wait for iroha_monitor output");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+        ],
+        8,
+    );
     assert!(stdout.contains("[headless]"));
-    assert!(stdout.contains("telemetry online"));
     assert!(
-        stderr.contains("falling back to headless output"),
-        "expected headless fallback notice in stderr: {stderr}"
+        stdout.contains("telemetry online"),
+        "expected telemetry in {stdout}"
     );
 }
 fn spawn_status_metrics_stub() -> Option<StatusStub> {

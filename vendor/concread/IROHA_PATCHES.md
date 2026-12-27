@@ -211,8 +211,10 @@ Detached map owners expose borrowed ordered iteration directly from their retain
 cursor. The full-tree iterator tracks its remaining length through both forward
 and reverse consumption and implements `ExactSizeIterator`; its old size hint
 incorrectly kept the original length after consumption. Range iteration retains
-its separate conservative upper-bound contract. These operations support native
-Storage undo ownership without cloning a separate standard-map read image.
+its separate conservative upper-bound contract. Full scans use `RangeFull` so
+the compiler can remove endpoint searches and owned key bounds for each storage
+type. These operations support native Storage undo ownership without cloning a
+separate standard-map read image.
 
 ### Closed prepaid current/undo insertion
 

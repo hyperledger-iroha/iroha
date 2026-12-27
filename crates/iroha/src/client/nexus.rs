@@ -85,6 +85,20 @@ fn encode_request(request: &PublicLanePreparationRequestV1) -> Result<Vec<u8>> {
             details: "preparation expiry offset must be positive".into(),
         });
     }
+    let deposit = match &request.operation {
+        PublicLanePreparationOperationV1::Registration(intent) => Some(&intent.amount),
+        PublicLanePreparationOperationV1::Bond(intent) => Some(&intent.amount),
+        PublicLanePreparationOperationV1::FinalizeUnbond(_)
+        | PublicLanePreparationOperationV1::ClaimRewards(_) => None,
+    };
+    if deposit.is_some_and(|amount| {
+        amount.is_zero() || amount.scale() > iroha_primitives::numeric::XOR_QUANTITY_SCALE
+    }) {
+        return Err(Error::InvalidRequest {
+            operation: PREPARE,
+            details: "staking deposit must be a positive whole number of XOR minor units".into(),
+        });
+    }
     // The canonical layout guard is strictly synchronous and ends before any
     // network await. Count and admit the complete frame before allocating output.
     let _canonical_flags =
@@ -443,6 +457,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
             "x-iroha-witness",
         ] {
             builder
@@ -488,6 +503,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
             "x-iroha-witness",
         ] {
             builder
@@ -537,6 +553,7 @@ mod tests {
             "x-iroha-signature",
             "x-iroha-timestamp-ms",
             "x-iroha-nonce",
+            "x-iroha-public-key",
             "x-iroha-witness",
         ] {
             assert!(!sent.headers.iter().any(|(key, _)| key == name));
@@ -560,6 +577,37 @@ mod tests {
             })
         ));
         assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn staking_preparation_refuses_subminor_deposits_before_transport() {
+        use iroha_data_model::nexus::{PublicLanePrepareBondV1, PublicLanePrepareRegistrationV1};
+
+        let (mut request, _) = fixture(super::super::test_network_id());
+        let validator = iroha_test_samples::ALICE_ID.clone();
+        for (text, valid) in [("0", false), ("0.000000001", true), ("1.0000000001", false)] {
+            let amount: Quantity = text.parse().unwrap();
+            request.operation = PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                validator: validator.clone(),
+                staker: iroha_test_samples::BOB_ID.clone(),
+                amount: amount.clone(),
+            });
+            assert_eq!(encode_request(&request).is_ok(), valid, "bond {text}");
+            request.operation =
+                PublicLanePreparationOperationV1::Registration(PublicLanePrepareRegistrationV1 {
+                    validator: validator.clone(),
+                    peer_id: iroha_model_base::peer::PeerId::new(
+                        iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
+                    ),
+                    amount,
+                    candidate: true,
+                });
+            assert_eq!(
+                encode_request(&request).is_ok(),
+                valid,
+                "registration {text}"
+            );
+        }
     }
 
     #[test]

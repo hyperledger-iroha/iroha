@@ -48,8 +48,8 @@ fn finalized_test_anchor(
         block_header_hash: iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"test block")),
         quorum_certificate_digest: Hash::new(b"test QC"),
         committee_digest: Hash::new(b"test committee"),
-        pre_state_root: Hash::prehashed(inputs.old_root),
-        post_state_root: Hash::prehashed(inputs.new_root),
+        pre_state_root: inputs.old_root.into(),
+        post_state_root: inputs.new_root.into(),
         transaction_set_digest: axt_ordered_transaction_set_digest_v1(transactions).unwrap(),
         da_manifest_digest: Hash::new(b"test DA manifest"),
     }
@@ -91,6 +91,31 @@ fn finalized_proof_fixture() -> &'static (
     })
 }
 
+// The small membership fixtures use the same synthetic values for both pairs
+// of roots. Derive the expected statement from the fixed original fixture, never
+// from the envelope being tested. Claimed receipt tests use distinct roots.
+fn verify_axt_proof_envelope_against_anchor_v1(
+    envelope: &AxtProofEnvelope,
+    expiry: Option<u64>,
+    anchor: &AxtFinalizedSpendAnchorV1,
+    transactions: &[TransactionEntrypoint],
+) -> Result<AxtVerifiedProof> {
+    let mut expected = compact::decode(&finalized_proof_fixture().0.proof)
+        .unwrap()
+        .statement;
+    expected.public_inputs.old_root = *anchor.pre_state_root.as_ref();
+    expected.public_inputs.new_root = *anchor.post_state_root.as_ref();
+    expected.public_inputs.tx_set_hash = anchor.transaction_set_digest.into();
+    verify_axt_proof_envelope_against_anchor_inner_v1(
+        envelope,
+        expiry,
+        anchor,
+        transactions,
+        None,
+        &expected,
+    )
+}
+
 #[test]
 fn anchored_axt_verifier_checks_exact_public_roots_and_ordered_wires_before_child_proof() {
     let (envelope, anchor, transactions) = finalized_proof_fixture();
@@ -129,14 +154,14 @@ fn anchored_axt_verifier_rejects_root_dataspace_da_and_public_set_substitution()
         (
             "old_root",
             AxtFinalizedSpendAnchorV1 {
-                pre_state_root: Hash::new(b"foreign WSV pre-root"),
+                pre_state_root: Hash::new(b"foreign WSV pre-root").into(),
                 ..*anchor
             },
         ),
         (
             "new_root",
             AxtFinalizedSpendAnchorV1 {
-                post_state_root: Hash::new(b"foreign WSV post-root"),
+                post_state_root: Hash::new(b"foreign WSV post-root").into(),
                 ..*anchor
             },
         ),
@@ -277,18 +302,21 @@ fn anchored_axt_verifier_enforces_its_witness_count_cap_before_hashing() {
 
 #[test]
 fn anchored_axt_public_inputs_compare_every_dataspace_and_digest_byte() {
-    let (_, anchor, _) = finalized_proof_fixture();
-    let inputs = PublicInputs {
-        dsid: dsid_bytes(anchor.dataspace_id.as_u64()),
-        old_root: anchor.pre_state_root.into(),
-        new_root: anchor.post_state_root.into(),
-        tx_set_hash: anchor.transaction_set_digest.into(),
-        ..PublicInputs::default()
-    };
-    assert!(require_finalized_public_inputs_v1(&inputs, anchor).is_ok());
+    let (envelope, anchor, _) = finalized_proof_fixture();
+    let inputs = compact::decode(&envelope.proof)
+        .unwrap()
+        .statement
+        .public_inputs;
+    assert!(require_finalized_public_inputs_v1(&inputs, anchor, &inputs).is_ok());
+    let mut changed = inputs;
+    changed.slot ^= 1;
+    assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
+    changed = inputs;
+    changed.perm_root[31] ^= 1;
+    assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
     let mut changed = inputs;
     changed.dsid[15] = 1;
-    assert!(require_finalized_public_inputs_v1(&changed, anchor).is_err());
+    assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
     for index in 0..32 {
         for field in [0, 1, 2] {
             let mut changed = inputs;
@@ -297,7 +325,7 @@ fn anchored_axt_public_inputs_compare_every_dataspace_and_digest_byte() {
                 1 => changed.new_root[index] ^= 1,
                 _ => changed.tx_set_hash[index] ^= 1,
             }
-            assert!(require_finalized_public_inputs_v1(&changed, anchor).is_err());
+            assert!(require_finalized_public_inputs_v1(&changed, anchor, &inputs).is_err());
         }
     }
 }
@@ -1501,42 +1529,62 @@ fn remote_spend_claim_rejects_alias_account_text() {
 #[test]
 fn canonical_remote_account_preserves_enclosing_parse_allocation_budget() {
     let literal = iroha_test_samples::ALICE_ID.canonical_i105().unwrap();
-    let unrestricted =
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32);
-    let (parsed, usage) = norito::core::with_decode_limits_measured(unrestricted, || {
-        AccountId::parse_encoded(&literal)
+    let limits = |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 32);
+    let (reserved, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+        iroha_data_model::account::reserve_account_literal_decode(&literal)
     });
-    let expected = parsed.expect("canonical account parses");
-    assert!(usage.total_allocated_bytes() > 0);
-    let exact_parse = norito::DecodeLimits::new(
-        usize::MAX,
-        usize::MAX,
-        usize::MAX,
-        usage.total_allocated_bytes(),
-        32,
-    );
-    assert!(
-        norito::core::with_decode_limits_scope(exact_parse, || AccountId::parse_encoded(&literal))
-            .is_ok()
-    );
-    let result = norito::core::with_decode_limits_scope(exact_parse, || {
-        canonical_remote_account(&literal, "from")
-    });
-    assert_eq!(
-        result.expect("exact inbound parse budget is sufficient"),
-        expected
-    );
-    let exhausted = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32);
-    let rejected = norito::core::with_decode_limits_scope(exhausted, || {
-        canonical_remote_account(&literal, "from")
-    });
-    assert!(
-        matches!(rejected, Err(Error::InvalidAxtBinding { details }) if details.contains("is not canonical I105"))
-    );
+    reserved.unwrap();
+    let exact = usage.total_allocated_bytes();
+    assert!(exact > 0);
+    // Both endpoints must spend the caller's single budget. A successful
+    // parse of the first account leaves no scratch for the second.
+    for available in [0, exact - 1, exact] {
+        let ((), usage) = norito::core::with_decode_limits_measured(limits(available), || {
+            if available == exact {
+                assert_eq!(
+                    canonical_remote_account(&literal, "from").unwrap(),
+                    *iroha_test_samples::ALICE_ID
+                );
+            }
+            let error = canonical_remote_account(&literal, "to").unwrap_err();
+            assert!(matches!(
+                error,
+                Error::TransferMetadataDecode { source }
+                    if norito::core::decode_error_matches_active_limits(&source)
+            ));
+        });
+        assert_eq!(
+            usage.total_allocated_bytes(),
+            if available == exact { exact } else { 0 }
+        );
+    }
     assert_eq!(
         canonical_remote_account(&literal, "from").unwrap(),
-        expected
+        *iroha_test_samples::ALICE_ID
     );
+}
+
+#[test]
+fn canonical_remote_account_accepts_only_literal_i105() {
+    let id = &*iroha_test_samples::ALICE_ID;
+    let literal = id.canonical_i105().unwrap();
+    let other_chain = iroha_data_model::account::address::chain_discriminant().wrapping_add(1);
+    let mut checksum = literal.clone();
+    let last = checksum.pop().unwrap();
+    checksum.push(if last == '1' { '2' } else { '1' });
+    let mut chars = literal.chars();
+    let first = u32::from(chars.next().unwrap());
+    for invalid in [
+        format!("\"{literal}\""),
+        format!("\\u{first:04x}{}", chars.as_str()),
+        checksum,
+        id.to_i105_for_discriminant(other_chain).unwrap(),
+    ] {
+        assert!(matches!(
+            canonical_remote_account(&invalid, "to"),
+            Err(Error::InvalidAxtBinding { .. })
+        ));
+    }
 }
 
 #[test]

@@ -34,6 +34,8 @@ structure State where
   clients : Nat → Option Client
   sets : Nat × Nat → Option CSet
   checkpoints : Nat × Nat → Option Nat
+  /-- Origin bit of a retained permanent Parliament checkpoint. -/
+  pinned : Nat × Nat → Bool
   /-- Lowest checkpoint height of a stride bucket. -/
   strides : Nat × Nat → Option Nat
   /-- Reserved verifier work of the transaction, and its remaining `[zk.sccp]` budget. -/
@@ -88,7 +90,9 @@ def checks (v : Verifier) (n frame : Nat) (expected : Option Nat) (w : World Sta
   let s := w.fam
   [((s.clients n).isSome, .notFound),
    ((s.clients n).all (fun c => expected.all (· == c.hash)), .policy)] ++ baseChecks s n (v.advanceWork frame) ++
-  [((v.advance s n frame).isSome, .verification)]
+  [((v.advance s n frame).isSome, .verification),
+   ((v.advance s n frame).all (fun d => d.checkpoints.all (fun x =>
+     !s.pinned (n, x.1) || s.checkpoints (n, x.1) == some x.2)), .policy)]
 
 def after (v : Verifier) (n frame : Nat) (s : State) : State :=
   match s.clients n, v.advance s n frame with
@@ -146,7 +150,8 @@ theorem bounded {v who n frame expected w w'} (h : (exec v who n frame expected)
   simpa [after, hcc, hd, hx] using h₂
 
 isi "iroha.instruction.v1::sccp::AdvanceSccpLightClientV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    AdvanceSccpLightClientV1 => |instruction, authority, state| light_clients::execute_advance(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub fn execute_advance(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn apply_delta(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub fn record_checkpoint(", "crates/iroha_sccp/src/light_client/mod.rs::fn usable_light_client<V: SccpLcStateView + ?Sized>("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    AdvanceSccpLightClientV1 => |instruction, authority, state| light_clients::execute_advance(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub fn execute_advance(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn apply_delta(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub fn record_checkpoint(", "crates/iroha_sccp/src/light_client/mod.rs::fn usable_light_client<V: SccpLcStateView + ?Sized>(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn index_checkpoint("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

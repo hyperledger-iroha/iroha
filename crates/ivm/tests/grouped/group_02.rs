@@ -64,3 +64,5 @@ mod default_host_input_publish_tlv;
 mod docs_consistency;
 #[path = "../drop_order.rs"]
 mod drop_order;
+#[path = "../json_admission.rs"]
+mod json_admission;

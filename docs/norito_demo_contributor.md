@@ -17,13 +17,13 @@ Norito bridge/Connect stack into Xcode projects, see the
    - `TORII_NODE_URL` — base REST URL (WebSocket URLs are derived from it).
    - `CONNECT_TOKEN_APP` / `CONNECT_TOKEN_WALLET` / `CONNECT_TOKEN_RELAY` — role and relay tokens returned by `/v1/connect/session`.
    - `CONNECT_NETWORK_ID` — exact canonical checksummed genesis-derived network identity.
-   - The app generates a fresh 32-byte app key and non-zero 16-byte nonce, derives
-     `sid = BLAKE2b-256("iroha-connect|sid|" || NetworkId_bytes || app_pk || nonce)`,
+   - The app generates a fresh ML-KEM-768 key pair and non-zero 16-byte nonce, derives
+     `sid = BLAKE2b-256("iroha-connect|sid|ml-kem-768|" || NetworkId_bytes || app_pk || nonce)`
+     using the 1,184-byte encapsulation key as `app_pk`,
      and rejects a Torii response that substitutes any launch identity field.
    - `CONNECT_ROLE` — default role pre-selected in the UI (`app` or `wallet`).
-   - Optional helpers for manual testing: `CONNECT_PEER_PUB_B64`, `CONNECT_SHARED_KEY_B64`,
-     `CONNECT_APPROVE_ACCOUNT_ID`, `CONNECT_APPROVE_PRIVATE_KEY_B64`,
-     `CONNECT_APPROVE_SIGNATURE_B64`.
+   - Optional approval inputs are `CONNECT_APPROVE_ACCOUNT_ID`,
+     `CONNECT_APPROVE_PRIVATE_KEY_B64`, and `CONNECT_APPROVE_SIGNATURE_B64`.
 
 ## Bootstrapping Torii + mock ledger
 

@@ -31,7 +31,7 @@ use super::{
     RamLfeInitialMemoryV1, RamLfeNormalFormV1, clearing::ClearingArray,
 };
 use iroha_fhe::bgv::{
-    BgvError, BgvProfile, BootstrapError, CiphertextShape, LocalBootstrapCiphertext,
+    BgvCandidate, BgvError, BgvProfile, BootstrapError, CiphertextShape, LocalBootstrapCiphertext,
     LocalBootstrapKey, LocalScalarCiphertext, Plaintext, PlaintextPrecision, PlanMetadataError,
     SlotEncoding, SlotLinearBudget, SlotLinearError, SlotLinearMap, SlotLinearPlan,
     cost::CostModel,
@@ -203,6 +203,9 @@ pub enum RamLfeBgvNonlinearErrorV1 {
     /// Canonical public lifting-program preparation failed.
     #[error(transparent)]
     PublicProgram(#[from] iroha_fhe::prime_power::PrimePowerError),
+    /// The supplied ring, roots, prime chains or decomposition differ from the class profile.
+    #[error("nonlinear evaluation requires the exact BGV review parameters for its class")]
+    UnreviewedParameters,
     /// The arithmetic requires 128 F257 scalar slots.
     #[error("nonlinear BGV evaluation requires 128 F257 slots")]
     UnsupportedProfile,
@@ -371,8 +374,27 @@ impl RamLfeBgvNonlinearPlanV1 {
     /// the level genuinely produced by the packed-input constructor. Refresh
     /// requires a physical bootstrap for the initial base and every target update.
     /// # Errors
-    /// Refuses invalid class geometry, levels, resource caps and canonical noise.
+    /// Refuses parameters outside the class review profile before planning,
+    /// then checks class geometry, levels, resource caps and canonical noise.
+    /// A parameter match alone does not guarantee a feasible schedule.
     pub fn new(
+        profile: &BgvProfile,
+        precision: PlaintextPrecision,
+        schedule: &RamLfeBgvNonlinearScheduleV1,
+        budget: RamLfeBgvNonlinearBudgetV1,
+    ) -> Result<Self, RamLfeBgvNonlinearErrorV1> {
+        let candidate = match schedule.layers.shape() {
+            RamLfeBgvNonlinearShapeV1::Bounded => BgvCandidate::BoundedF257,
+            RamLfeBgvNonlinearShapeV1::Refresh => BgvCandidate::RefreshF257,
+        };
+        let expected = candidate.review_parameters().map_err(BgvError::from)?;
+        if profile.parameters() != &expected {
+            return Err(RamLfeBgvNonlinearErrorV1::UnreviewedParameters);
+        }
+        Self::plan_arithmetic(profile, precision, schedule, budget)
+    }
+
+    fn plan_arithmetic(
         profile: &BgvProfile,
         precision: PlaintextPrecision,
         schedule: &RamLfeBgvNonlinearScheduleV1,
@@ -395,7 +417,11 @@ impl RamLfeBgvNonlinearPlanV1 {
             RamLfeBgvNonlinearShapeV1::Bounded => {
                 16 * shape.maximum_layer_payload_bytes() + shape.projection_payload_bytes()
             }
-            RamLfeBgvNonlinearShapeV1::Refresh => 1_962_112,
+            // The three unique maps at gate g retain 5g + 488 + 3(g mod 128)
+            // coordinates in total. Summing over g = 0..319 gives 463,904.
+            RamLfeBgvNonlinearShapeV1::Refresh => {
+                463_904 * size_of::<u16>() + shape.projection_payload_bytes()
+            }
         }
     }
     /// Exact retained support graphs, sharing only the identical bounded graph.

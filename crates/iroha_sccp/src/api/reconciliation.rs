@@ -85,6 +85,17 @@ pub struct SccpForgeryHoldRevisionV1 {
     /// Scalar window and payout state; proof history is never copied into a status query.
     #[norito(required)]
     pub reconciliation: Option<SccpReconciliationStateV1>,
+    /// Exact, optional priority refund total in Taira units. Absence is distinct from a row.
+    #[norito(
+        required,
+        with = "iroha_data_model::sccp::risk::pending_refund_json",
+        bounded_with = "iroha_data_model::sccp::risk::pending_refund_json::serialize_bounded"
+    )]
+    pub pending_refunds: Option<u128>,
+    /// Original accounting row, absent until the first admitted obligation or proof.
+    /// Preserve the complete preimage so readers can verify the selected World row.
+    #[norito(required)]
+    pub risk: Option<iroha_data_model::sccp::risk::SccpRiskV1>,
 }
 
 /// `GET /v1/sccp/forgery-hold`, ordered by network and revision.
@@ -134,6 +145,32 @@ mod tests {
                     forgery_floor: 3,
                     held: rho.is_none(),
                     quarantine: None,
+                    pending_refunds: rho.map(|_| u128::MAX),
+                    risk: Some(iroha_data_model::sccp::risk::SccpRiskV1 {
+                        rotation_client_revision: 2,
+                        proven_rotation: Some(
+                            iroha_data_model::sccp::deployment::SccpCommitteePinV1 {
+                                generation: 2,
+                                start_height: 77,
+                                committee_root: [0x11; 32],
+                                until_ms: 100_000,
+                            },
+                        ),
+                        proof_window: rho.map(|_| {
+                            iroha_data_model::sccp::risk::SccpProofWindowV1 {
+                                source: iroha_data_model::sccp::light_client::SccpLcPointV1 {
+                                    source_height: 12,
+                                    block_hash: [8; 32],
+                                    source_time_ms: 100,
+                                },
+                                light_client_revision: 2,
+                                start_lc: 200,
+                                window_ms: 300,
+                                refund_shortfall: None,
+                            }
+                        }),
+                        ..Default::default()
+                    }),
                     reconciliation: Some(SccpReconciliationStateV1 {
                         opened_at_ms: 10,
                         closes_at_ms: 20,

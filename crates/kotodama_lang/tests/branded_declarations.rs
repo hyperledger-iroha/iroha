@@ -105,7 +105,7 @@ fn english_words_remain_available_as_ordinary_identifiers() {
     }"#;
     let output = parse_source(source);
     assert!(output.is_ok(), "{:?}", output.diagnostics.diagnostics);
-    CompilerSession::c10()
+    CompilerSession::default()
         .check(CompileRequest {
             source,
             source_name: Some("ordinary-words.ko"),
@@ -114,7 +114,7 @@ fn english_words_remain_available_as_ordinary_identifiers() {
 }
 
 #[test]
-fn every_mixed_keyword_spelling_emits_identical_bytes_within_each_profile() {
+fn every_mixed_keyword_spelling_emits_identical_c10_bytes() {
     use kotodama_lang::compiler::CompilerOptions;
     let spellings = [
         ["seiyaku", "誓約"],
@@ -122,8 +122,9 @@ fn every_mixed_keyword_spelling_emits_identical_bytes_within_each_profile() {
         ["hajimari", "始まり"],
         ["kaizen", "改善"],
     ];
-    for options in [CompilerOptions::default(), CompilerOptions::c10()] {
-        let profile = options.target_profile().unwrap();
+    {
+        let options = CompilerOptions::default();
+        let profile = options.target_profile();
         let session = CompilerSession::new(options);
         let mut reference = None;
         for mask in 0..16usize {

@@ -27,6 +27,7 @@ import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 class PrivacyCapabilitiesV1Test {
     private val networkId = NetworkId.parse(
@@ -289,7 +290,7 @@ class PrivacyCapabilitiesV1Test {
         "alice@universal",
         RequestSigner.ed25519(keyPair.private),
         1_700_000_000_000L,
-        "privacy-capabilities-1",
+        "privacy-capabilities-1", TestEd25519Keys.rawPublicKey(keyPair.public),
     )
 
     private fun assertCanonicalSignature(

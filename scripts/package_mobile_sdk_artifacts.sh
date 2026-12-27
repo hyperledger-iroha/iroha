@@ -182,6 +182,10 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+if [[ -n "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]]; then
+  echo "[mobile-sdk-package] ERROR: release packaging refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG" >&2
+  exit 64
+fi
 if [[ -z "$ROOT_ARG" ]]; then
   ROOT_ARG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi

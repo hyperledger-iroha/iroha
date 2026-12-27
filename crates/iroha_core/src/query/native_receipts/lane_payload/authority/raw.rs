@@ -29,6 +29,20 @@ fn raw_bytes(bytes: &[u8]) -> Result<&[u8], LanePayloadError> {
     Ok(bytes)
 }
 
+// The core key stores the canonical bytes without the wire tag. Validate
+// both together here, before a credential can enter that representation.
+fn member_algorithm(tag: u8, width: usize) -> Result<Algorithm, LanePayloadError> {
+    match width {
+        iroha_crypto::bls::consensus::PUBLIC_KEY_LEN if tag == Algorithm::BlsNormal as u8 => {
+            Ok(Algorithm::BlsNormal)
+        }
+        iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES if tag == Algorithm::MlDsa as u8 => {
+            Ok(Algorithm::MlDsa)
+        }
+        _ => Err(LanePayloadError::Source),
+    }
+}
+
 pub(super) struct RawAuthority<'a> {
     values: [&'a [u8]; 13],
     members: &'a [u8],
@@ -121,7 +135,7 @@ impl<'a> RawAuthority<'a> {
         };
         let mut previous = [0; iroha_sumeragi::types::MAX_PUBLIC_KEY_LEN];
         let mut length: Option<usize> = None;
-        result.visit(|key, _| {
+        result.visit(|_, key, _| {
             if length.is_some_and(|length| {
                 length
                     .cmp(&key.len())
@@ -139,10 +153,11 @@ impl<'a> RawAuthority<'a> {
 
     pub(super) fn visit(
         &self,
-        mut visit: impl FnMut(&[u8], &'a [u8]) -> Result<(), LanePayloadError>,
+        mut visit: impl FnMut(Algorithm, &[u8], &'a [u8]) -> Result<(), LanePayloadError>,
     ) -> Result<(), LanePayloadError> {
         let _flags = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
         let mut bytes = self.members;
+        let mut suite = None;
         for _ in 0..self.count {
             let [peer, proof] = fields::<2>(field(&mut bytes)?)?;
             let [encoded] = fields::<1>(peer)?;
@@ -151,10 +166,15 @@ impl<'a> RawAuthority<'a> {
             let (&algorithm, key) = scratch[..length]
                 .split_first()
                 .ok_or(norito::Error::LengthMismatch)?;
-            if used != encoded.len() || algorithm != Algorithm::BlsNormal as u8 || key.is_empty() {
+            let algorithm = member_algorithm(algorithm, key.len())?;
+            if used != encoded.len()
+                || suite
+                    .replace(algorithm)
+                    .is_some_and(|seen| seen != algorithm)
+            {
                 return Err(LanePayloadError::Source);
             }
-            visit(key, raw_bytes(proof)?)?;
+            visit(algorithm, key, raw_bytes(proof)?)?;
         }
         if !bytes.is_empty() {
             return Err(norito::Error::LengthMismatch.into());
@@ -181,7 +201,7 @@ impl<'a> RawAuthority<'a> {
             .checked_add(array::<PublicKey>(self.count)?.size())
             .and_then(|n| n.checked_add(Layout::new::<EpochConfig>().size()))
             .ok_or(AllocationRefusal::DemandOverflow)?;
-        self.visit(|key, _| {
+        self.visit(|_, key, _| {
             bytes = bytes
                 .checked_add(array::<u8>(key.len())?.size())
                 .ok_or(AllocationRefusal::DemandOverflow)?;
@@ -225,5 +245,18 @@ impl SerializePayload for RawField<'_> {
     }
     fn encoded_len_exact(&self) -> Option<usize> {
         Some(self.0.len())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lane_wire_key_tag_must_match_the_exact_consensus_key_width() {
+    let bls = iroha_crypto::bls::consensus::PUBLIC_KEY_LEN;
+    let pq = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES;
+    for (suite, width, other) in [(Algorithm::BlsNormal, bls, pq), (Algorithm::MlDsa, pq, bls)] {
+        assert_eq!(member_algorithm(suite as u8, width).unwrap(), suite);
+        assert!(member_algorithm(suite as u8, other).is_err());
+        assert!(member_algorithm(suite as u8, width - 1).is_err());
+        assert!(member_algorithm(Algorithm::Ed25519 as u8, width).is_err());
     }
 }

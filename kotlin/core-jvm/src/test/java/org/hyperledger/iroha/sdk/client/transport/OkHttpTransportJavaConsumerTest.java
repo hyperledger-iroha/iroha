@@ -44,6 +44,7 @@ import org.hyperledger.iroha.sdk.client.HttpClientTransport;
 import org.hyperledger.iroha.sdk.client.HttpTransportExecutor;
 import org.hyperledger.iroha.sdk.client.RequestSigner;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -77,7 +78,7 @@ final class OkHttpTransportJavaConsumerTest {
       final KeyPair keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
       final Map<String, String> signed = CanonicalRequestSigner.buildHeaders(
           network(), method, uri, body, "alice@universal", RequestSigner.ed25519(keys.getPrivate()),
-          TIMESTAMP, NONCE);
+          TIMESTAMP, NONCE, TestEd25519Keys.rawPublicKey(keys.getPublic()));
       final Map<String, List<String>> headers = new LinkedHashMap<>();
       signed.forEach((name, value) -> headers.put(name, new ArrayList<>(Collections.singletonList(value))));
       headers.put("Content-Type", new ArrayList<>(Collections.singletonList("application/x-norito")));

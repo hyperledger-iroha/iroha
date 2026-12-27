@@ -303,7 +303,8 @@ fn validate_statement(
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => Ok(()),
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => Ok(()),
         TypedStatement::If {
             cond,
             then_branch,
@@ -641,7 +642,10 @@ fn statement_contains_secret(statement: &TypedStatement) -> bool {
         }
         TypedStatement::Return(value) => value.as_ref().is_some_and(expression_contains_secret),
         // Specifications mention no secret value: semantic analysis rejects them.
-        TypedStatement::Break | TypedStatement::Continue | TypedStatement::Prove(_) => false,
+        TypedStatement::Break
+        | TypedStatement::Continue
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => false,
         TypedStatement::If {
             cond,
             then_branch,

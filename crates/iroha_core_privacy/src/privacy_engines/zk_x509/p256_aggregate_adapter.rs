@@ -46,8 +46,7 @@ use super::{
         P256_ARITHMETIC_BASE_WIDTH_V1, P256_ARITHMETIC_ROWS_PER_OPERATION_V1,
         P256_ARITHMETIC_STARK_AUX_WIDTH_V1, P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1,
         P256_ARITHMETIC_STARK_FIXED_WIDTH_V1, P256ArithmeticStarkFixedProviderV1,
-        ZkX509P256AirErrorV1, ZkX509P256ArithmeticTopologyV1,
-        evaluate_p256_arithmetic_stark_residues_over_field_v1,
+        ZkX509P256AirErrorV1, ZkX509P256ArithmeticTopologyV1, arithmetic_residue_prefix_v1,
         p256_arithmetic_opened_operand_limbs_v1, p256_arithmetic_opened_scalar_source_bits_v1,
     },
     p256_cross_trace_bus::{
@@ -61,7 +60,7 @@ use super::{
         P256CrossTraceBoundaryFixedV1, P256CrossTraceBusErrorV1, P256CrossTraceChallengesV1,
         P256CrossTraceEndpointV1, P256CrossTraceEventFixedV1, P256CrossTraceSinkFixedV1,
         P256CrossTraceTagV1, P256CrossTraceWriterAuxRowV1, P256CrossTraceWriterSourceFixedV1,
-        evaluate_zk_x509_p256_cross_trace_writer_row_constraints_v1,
+        append_writer_row_residues_v1,
     },
     p256_ecdsa_air::P256EcdsaRoleV1,
     p256_external_binding_air::{
@@ -93,8 +92,8 @@ use super::{
         P256_VALUE_BUS_STARK_BASE_WIDTH_V1, P256_VALUE_BUS_STARK_CONSTRAINT_COUNT_V1,
         P256_VALUE_BUS_STARK_FIXED_WIDTH_V1, P256_VALUE_BUS_STARK_TRACE_SIZE_V1,
         P256ValueBusChallengesV1, P256ValueBusErrorV1, P256ValueBusStarkEndpointV1,
-        P256ValueBusStarkFixedProviderV1, evaluate_p256_value_bus_stark_residues_over_field_v1,
-        p256_value_bus_opened_values_v1,
+        P256ValueBusStarkFixedProviderV1, p256_value_bus_opened_values_v1,
+        value_bus_residue_prefix_v1,
     },
     p256_window_air::{
         P256_WINDOW_BASE_WIDTH_V1, P256_WINDOW_BATCH_STARK_TRACE_SIZE_V1,
@@ -801,6 +800,7 @@ fn build_compact_arithmetic_copy_aux_row_v1(
     }
     Ok(after)
 }
+#[cfg(test)]
 fn evaluate_compact_arithmetic_copy_residues_v1<A: PolynomialAirFieldV1>(
     events: &[P256ArithmeticCopyEventFixedV1<A>],
     sources: &[A],
@@ -809,6 +809,28 @@ fn evaluate_compact_arithmetic_copy_residues_v1<A: PolynomialAirFieldV1>(
     next: &[A],
     challenges: P256ArithmeticCopyChallengesV1,
 ) -> Result<Vec<A>, P256AggregateAdapterErrorV1> {
+    let mut residues = Vec::new();
+    append_compact_arithmetic_copy_residues_v1(
+        events,
+        sources,
+        boundary,
+        current,
+        next,
+        challenges,
+        &mut residues,
+    )?;
+    Ok(residues)
+}
+
+fn append_compact_arithmetic_copy_residues_v1<A: PolynomialAirFieldV1>(
+    events: &[P256ArithmeticCopyEventFixedV1<A>],
+    sources: &[A],
+    boundary: P256CrossTraceBoundaryFixedV1<A>,
+    current: &[A],
+    next: &[A],
+    challenges: P256ArithmeticCopyChallengesV1,
+    residues: &mut Vec<A>,
+) -> Result<(), P256AggregateAdapterErrorV1> {
     challenges.validate_v1()?;
     let width = compact_aux_width_v1(events.len());
     if events.len() != sources.len() || current.len() != width || next.len() != width {
@@ -830,8 +852,7 @@ fn evaluate_compact_arithmetic_copy_residues_v1<A: PolynomialAirFieldV1>(
     {
         return Err(P256AggregateAdapterErrorV1::Topology);
     }
-    let mut residues =
-        Vec::with_capacity(events.len() + P256_ARITHMETIC_COPY_LANES_V1 * (events.len() + 4));
+    residues.reserve_exact(events.len() + P256_ARITHMETIC_COPY_LANES_V1 * (events.len() + 4));
     for slot in 0..events.len() {
         residues.push(current[slot].sub(events[slot].active.mul(sources[slot])));
     }
@@ -852,7 +873,7 @@ fn evaluate_compact_arithmetic_copy_residues_v1<A: PolynomialAirFieldV1>(
         residues.push(boundary.last.mul(current[terminal].sub(after)));
         residues.push(next[terminal].sub(current[terminal]));
     }
-    Ok(residues)
+    Ok(())
 }
 fn value_arithmetic_copy_events_v1(
     packed_row: usize,
@@ -1784,26 +1805,29 @@ pub fn evaluate_p256_value_execution_aggregate_residues_over_field_v1<A: Polynom
         [..P256_VALUE_BUS_STARK_FIXED_WIDTH_V1]
         .try_into()
         .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
-    let mut residues = evaluate_p256_value_bus_stark_residues_over_field_v1(
-        current,
-        next,
-        current_value_aux,
-        next_value_aux,
-        value_fixed,
-        challenges.value,
-    )?;
+    // One allocation holds the native prefix, writer and arithmetic-copy equations.
+    let mut residues =
+        value_bus_residue_prefix_v1::<A, P256_VALUE_EXECUTION_AGGREGATE_CONSTRAINT_COUNT_V1>(
+            current,
+            next,
+            current_value_aux,
+            next_value_aux,
+            value_fixed,
+            challenges.value,
+        )?;
     let current_writer =
         decode_writer_aux_v1(&current_aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX])?;
     let next_writer = decode_writer_aux_v1(&next_aux[VALUE_WRITER_AUX..VALUE_ARITHMETIC_COPY_AUX])?;
     let writer_fixed =
         decode_writer_fixed_v1(&fixed[VALUE_WRITER_FIXED..VALUE_ARITHMETIC_COPY_FIXED])?;
-    residues.extend(evaluate_zk_x509_p256_cross_trace_writer_row_constraints_v1(
+    append_writer_row_residues_v1(
         writer_fixed,
         p256_value_bus_opened_values_v1(current),
         &current_writer,
         &next_writer,
         challenges.cross,
-    ));
+        &mut residues,
+    );
     let events: [P256ArithmeticCopyEventFixedV1<A>; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1] =
         core::array::from_fn(|slot| {
             let offset = VALUE_ARITHMETIC_COPY_FIXED + slot * ARITHMETIC_COPY_EVENT_FIXED_WIDTH;
@@ -1812,14 +1836,15 @@ pub fn evaluate_p256_value_execution_aggregate_residues_over_field_v1<A: Polynom
             )
         });
     let boundary = decode_boundary_v1(&fixed[VALUE_ARITHMETIC_COPY_BOUNDARY_FIXED..]);
-    residues.extend(evaluate_compact_arithmetic_copy_residues_v1(
+    append_compact_arithmetic_copy_residues_v1(
         &events,
         &p256_value_bus_opened_values_v1(current),
         boundary,
         &current_aux[VALUE_ARITHMETIC_COPY_AUX..],
         &next_aux[VALUE_ARITHMETIC_COPY_AUX..],
         challenges.arithmetic_copy,
-    )?);
+        &mut residues,
+    )?;
     if residues.len() != P256_VALUE_EXECUTION_AGGREGATE_CONSTRAINT_COUNT_V1 {
         return Err(P256AggregateAdapterErrorV1::Topology);
     }
@@ -1948,6 +1973,28 @@ fn evaluate_compact_scalar_residues_v1<A: PolynomialAirFieldV1>(
     next: &[A],
     challenges: P256ScalarBitBusChallengesV1,
 ) -> Result<Vec<A>, P256AggregateAdapterErrorV1> {
+    let mut residues = Vec::new();
+    append_compact_scalar_residues_v1(
+        events,
+        sources,
+        boundary,
+        current,
+        next,
+        challenges,
+        &mut residues,
+    )?;
+    Ok(residues)
+}
+
+fn append_compact_scalar_residues_v1<A: PolynomialAirFieldV1>(
+    events: &[P256ScalarSourceEventFixedV1<A>],
+    sources: &[A],
+    boundary: P256CrossTraceBoundaryFixedV1<A>,
+    current: &[A],
+    next: &[A],
+    challenges: P256ScalarBitBusChallengesV1,
+    residues: &mut Vec<A>,
+) -> Result<(), P256AggregateAdapterErrorV1> {
     challenges
         .validate_v1()
         .map_err(|_| P256AggregateAdapterErrorV1::Challenge)?;
@@ -1971,8 +2018,7 @@ fn evaluate_compact_scalar_residues_v1<A: PolynomialAirFieldV1>(
     {
         return Err(P256AggregateAdapterErrorV1::Topology);
     }
-    let mut residues =
-        Vec::with_capacity(events.len() + P256_SCALAR_BIT_BUS_LANES_V1 * (events.len() + 4));
+    residues.reserve_exact(events.len() + P256_SCALAR_BIT_BUS_LANES_V1 * (events.len() + 4));
     for slot in 0..events.len() {
         residues.push(current[slot].sub(events[slot].active.mul(sources[slot])));
     }
@@ -1990,7 +2036,7 @@ fn evaluate_compact_scalar_residues_v1<A: PolynomialAirFieldV1>(
         residues.push(boundary.last.mul(current[terminal].sub(after)));
         residues.push(next[terminal].sub(current[terminal]));
     }
-    Ok(residues)
+    Ok(())
 }
 fn arithmetic_scalar_events_v1(
     row: usize,
@@ -2693,12 +2739,12 @@ pub fn evaluate_p256_arithmetic_aggregate_residues_over_field_v1<A: PolynomialAi
         [..P256_ARITHMETIC_STARK_FIXED_WIDTH_V1]
         .try_into()
         .map_err(|_| P256AggregateAdapterErrorV1::Topology)?;
-    let mut residues = evaluate_p256_arithmetic_stark_residues_over_field_v1(
-        current,
-        next,
-        current_native,
-        next_native,
-        native_fixed,
+    // Append both auxiliary families to the exact registered row allocation.
+    let (mut residues, copy_sources) = arithmetic_residue_prefix_v1::<
+        A,
+        P256_ARITHMETIC_AGGREGATE_CONSTRAINT_COUNT_V1,
+    >(
+        current, next, current_native, next_native, native_fixed
     )?;
     let events: [P256ScalarSourceEventFixedV1<A>; 8] = core::array::from_fn(|slot| {
         let start = ARITHMETIC_SCALAR_FIXED + slot * SCALAR_EVENT_FIXED_WIDTH;
@@ -2708,28 +2754,29 @@ pub fn evaluate_p256_arithmetic_aggregate_residues_over_field_v1<A: PolynomialAi
         &fixed[ARITHMETIC_BOUNDARY_FIXED..ARITHMETIC_BOUNDARY_FIXED + CROSS_BOUNDARY_FIXED_WIDTH],
     );
     let sources = p256_arithmetic_opened_scalar_source_bits_v1(current, native_fixed);
-    residues.extend(evaluate_compact_scalar_residues_v1(
+    append_compact_scalar_residues_v1(
         &events,
         &sources,
         boundary,
         &current_aux[ARITHMETIC_SCALAR_AUX..ARITHMETIC_VALUE_COPY_AUX],
         &next_aux[ARITHMETIC_SCALAR_AUX..ARITHMETIC_VALUE_COPY_AUX],
         scalar_challenges,
-    )?);
+        &mut residues,
+    )?;
     let copy_events: [P256ArithmeticCopyEventFixedV1<A>; 3] = core::array::from_fn(|slot| {
         let start = ARITHMETIC_VALUE_COPY_FIXED + slot * ARITHMETIC_COPY_EVENT_FIXED_WIDTH;
         decode_arithmetic_copy_event_v1(&fixed[start..start + ARITHMETIC_COPY_EVENT_FIXED_WIDTH])
     });
     let copy_boundary = decode_boundary_v1(&fixed[ARITHMETIC_VALUE_COPY_BOUNDARY_FIXED..]);
-    let copy_sources = p256_arithmetic_opened_operand_limbs_v1(current, native_fixed);
-    residues.extend(evaluate_compact_arithmetic_copy_residues_v1(
+    append_compact_arithmetic_copy_residues_v1(
         &copy_events,
         &copy_sources,
         copy_boundary,
         &current_aux[ARITHMETIC_VALUE_COPY_AUX..],
         &next_aux[ARITHMETIC_VALUE_COPY_AUX..],
         arithmetic_copy_challenges,
-    )?);
+        &mut residues,
+    )?;
     if residues.len() != P256_ARITHMETIC_AGGREGATE_CONSTRAINT_COUNT_V1 {
         return Err(P256AggregateAdapterErrorV1::Topology);
     }

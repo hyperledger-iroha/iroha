@@ -28,7 +28,8 @@ use iroha_data_model::{
         SettlementId,
     },
     sumeragi_finality::{
-        SignedGenesisPinsV1, SumeragiFinalityVerifier, authenticate_signed_genesis_v1,
+        SignedGenesisPinsV1, SumeragiFinalityVerifier, VerifiedSumeragiBlock,
+        authenticate_signed_genesis_v1,
     },
     transaction::{FeeChargeKind, FeePaymentIntent},
 };
@@ -104,6 +105,25 @@ impl CustomerWorkload {
             "one ceremony height cannot credit the customer twice"
         );
         receipts.push(receipt);
+        Ok(())
+    }
+    /// Join the original SDK receipt to an independently verified single-input
+    /// successor. A different result for the same successful input cannot qualify.
+    pub(super) fn verify_original_payment(&self, block: &VerifiedSumeragiBlock) -> Result<()> {
+        let receipts = self
+            .receipts
+            .lock()
+            .map_err(|_| eyre!("customer receipt owner poisoned"))?;
+        let receipt = receipts
+            .iter()
+            .find(|receipt| receipt.settlement().block_height == block.height())
+            .ok_or_else(|| eyre!("missing customer payment at height {}", block.height()))?;
+        ensure!(
+            block.block().network_entrypoint_count() == 1
+                && receipt.context_id() == block.context_id(),
+            "paid successor must retain the sole original customer payment and certified result"
+        );
+        block.verify_committed_transaction(&receipt.network(), receipt.evidence())?;
         Ok(())
     }
     pub(super) fn credited_units(&self) -> Result<Quantity> {
@@ -218,4 +238,92 @@ pub async fn customer_payment_at_height(
     ensure!(!paid.fee_amount.is_zero() && paid.block_height == target_height.get());
     ensure!(paid.debit_source == iroha_data_model::nexus::FeeDebitSource::Account(owner.clone()));
     Ok(completed.receipt)
+}
+
+#[test]
+fn customer_successor_requires_the_original_receipt_alone_and_exact_certified_result() -> Result<()>
+{
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
+    use iroha_data_model::{
+        block::{BlockSignatures, builder::BlockBuilder},
+        isi::{InstructionBox, SettlementInstructionBox},
+        transaction::TransactionBuilder,
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+
+    // Synthetic outputs isolate the receipt join. The rotation scan independently
+    // requires a positive, authenticated Nexus burn for every real carrier.
+    crate::init_instruction_registry();
+    let native = NativeFinalityFixture::start("rotation-original-payment");
+    let network = native.network_id();
+    let workload = CustomerWorkload {
+        session: NativePaymentSession::new(
+            native.verifier(),
+            std::num::NonZeroUsize::new(64).unwrap(),
+        )?,
+        asset: crate::amx_harness::fee_asset(),
+        recipient: BOB_ID.clone(),
+        fee: FeePaymentIntent::authority(vec![], None),
+        directory: PathBuf::new(),
+        last_height: NonZeroU64::new(2).unwrap(),
+        receipts: Mutex::new(Vec::new()),
+    };
+    let payment = SettleAtomic::new(
+        network,
+        SettlementId::new(ALICE_ID.clone(), "rotation-customer-2".parse()?),
+        AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
+            source: AssetId::of(workload.asset.clone(), ALICE_ID.clone()),
+            recipient: workload.recipient.clone(),
+            quantity: Quantity::one(),
+        }])
+        .map_err(|error| eyre!(error))?,
+        AtomicSettlementEscrows::empty(),
+        workload.last_height,
+        Metadata::default(),
+    );
+    let header = native.next_header();
+    let mut tx = TransactionBuilder::new(network, ALICE_ID.clone(), workload.fee.clone())
+        .with_instructions([InstructionBox::from(SettlementInstructionBox::Atomic(
+            payment.clone(),
+        ))]);
+    tx.set_creation_time(Duration::from_millis(header.creation_time_ms - 1));
+    let tx = tx.sign(ALICE_KEYPAIR.private_key());
+    let certify = |extra: bool, world: &[u8]| -> Result<VerifiedSumeragiBlock> {
+        let mut builder = BlockBuilder::new(native.next_header());
+        builder.push_transaction(tx.clone());
+        if extra {
+            let other = native.block_with_submitted_work(native.next_header());
+            builder.push_transaction(other.external_transactions().next().unwrap().clone());
+        }
+        let mut block = builder.build(BlockSignatures::default());
+        let count = block.network_entrypoint_count();
+        NativeFinalityFixture::install_network_results(&mut block, vec![Ok(Vec::new()); count]);
+        let proof = native
+            .clone()
+            .certify_with_world_root(block, iroha_crypto::Hash::new(world));
+        Ok(native.verifier().verify(&proof)?)
+    };
+    let original = certify(false, b"original World")?;
+    assert!(workload.verify_original_payment(&original).is_err());
+    let record = |block: &VerifiedSumeragiBlock| -> Result<()> {
+        let receipt = VerifiedPaymentReceipt::verify(
+            block,
+            network,
+            tx.hash(),
+            &payment,
+            crate::amx_harness::proofs::evidence(block.block(), 0)?,
+        )?;
+        *workload.receipts.lock().unwrap() = vec![receipt];
+        Ok(())
+    };
+    record(&original)?;
+    workload.verify_original_payment(&original)?;
+    let different = certify(false, b"different World")?;
+    assert_eq!(different.header().hash(), original.header().hash());
+    assert_ne!(different.context_id(), original.context_id());
+    assert!(workload.verify_original_payment(&different).is_err());
+    let batched = certify(true, b"two inputs")?;
+    record(&batched)?;
+    assert!(workload.verify_original_payment(&batched).is_err());
+    Ok(())
 }

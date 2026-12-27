@@ -72,7 +72,7 @@ fn fee_fixture() -> (TransactionEntrypoint, NexusFeeReceipt) {
     let mut builder = TransactionBuilder::new(network, authority.clone(), intent);
     builder.set_creation_time(std::time::Duration::from_millis(123));
     let signed = builder.sign(key.private_key());
-    let tx_bytes_len = norito::canonical_frame_len(signed.payload()).unwrap() as u64;
+    let tx_bytes_len = crate::transaction::fee_metered_bytes(&signed).unwrap() as u64;
     let input = TransactionEntrypoint::External(signed);
     let receipt = NexusFeeReceipt {
         version: NexusFeeReceipt::VERSION,

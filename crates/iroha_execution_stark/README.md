@@ -64,9 +64,20 @@ Where the speed comes from, in order of effect:
    helper column, comparisons as one lookup of `(a - b) + 2^K * bit`. Fixed tables (a game's map)
    are a second LogUp argument with its own challenge: one column and two lookups per read, instead
    of one selector column per table row.
-4. **Engine.** Quotient split into a degree-3 group on a 2n domain and a degree-5 helper group on a
-   4n domain; coefficient-space DEEP batching; cache-tiled constraint evaluation; shared coset
-   powers and per-stage twiddles in the NTT; parallel everything.
+4. **Engine.** The prover evaluates the degree-3 constraints on a 2n domain and the degree-5
+   helpers on a 4n domain. On helper-only cosets it gathers just the referenced columns. It
+   computes lookup witnesses in column order, batches inverse hints, and combines equal main
+   polynomials before DEEP composition. It interpolates each distinct main column once and
+   extends columns with up to four constant runs differing from a common base by rotating a shared ramp.
+   Main and LogUp commitments reuse the hash state for leading constant columns. On AArch64 NEON,
+   pairs of Merkle leaves, interior nodes and consecutive grinding nonces use independent BLAKE2b-384 lanes.
+
+On Apple silicon, the default `metal` feature accelerates wide commitments. The prover dispatches
+a Goldilocks coset transform followed by BLAKE2b-384 row hashing, then reads the evaluations and
+digests back for quotient evaluation and Merkle openings. Narrow or highly repetitive matrices
+use the CPU. A build with `--no-default-features` uses the CPU for all shapes. A missing device,
+unavailable pipeline, allocation failure or failed command also selects the CPU path. The
+per-call phase timing report identifies the backend used for each trace commitment.
 
 ## Fixed tables
 

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -314,6 +315,6 @@ def test_inventory_tracks_current_split_modules_and_refuses_missing_package_sour
 
 
 def test_cli_requires_explicit_binaries_and_output():
-    result = subprocess.run(["python3.11", str(SCRIPT), "--help"], text=True, capture_output=True)
+    result = subprocess.run([sys.executable, str(SCRIPT), "--help"], text=True, capture_output=True)
     assert result.returncode == 0
     assert "--portable" in result.stdout and "--accel" in result.stdout and "--output-dir" in result.stdout

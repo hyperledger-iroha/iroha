@@ -23,10 +23,47 @@ It intentionally does not generate starter source under `frontend/`,
 
 ## Release flow
 
+Run `./doctor.sh` to check the workspace before preparing the release.
+
+Before publication, prepare the exact release with `iroha soracloud app preseed`.
+Use the same retention epoch and publisher throughout. Collect a signed
+`service preseed-host` receipt from every planned validator.
+
+The preseed output names the guest image artifact and prints the two
+`[soracloud_runtime.inrou]` keys that every planned host must set before its
+daemon starts. The artifact digest covers the publisher account and the retention
+epoch as well as the image files. To prepare an upgrade, pass `--torii-url` to the
+preseed command. The plan then keeps the deployed guest image, so hosts need no new
+settings, and it checks that the hosts can run every replica.
+
+The publishing scripts check `IROHA_CONFIG`, `IROHA_FEE_PAYER`, `TORII_URL` and
+`SORAFS_RETENTION_EPOCH` before they build anything. `IROHA_CONFIG` is the
+absolute path of the client configuration that signs the release. To charge a
+sponsor program, set `IROHA_FEE_PAYER=sponsor` with `IROHA_FEE_PROGRAM` and
+`IROHA_FEE_PROGRAM_REVISION`. The selected payer covers every SoraFS pin and the
+release transaction. If Torii requires an API token, set `API_TOKEN_FILE` to an
+owner-only file. The scripts never put the token on a command line.
+
+The example assumes three hosts and a new output file in an owner-only directory.
+
 ```bash
-./doctor.sh
-TORII_URL=http://127.0.0.1:8080 ./release.sh
+export IROHA_CONFIG="$HOME/private/client.toml" IROHA_FEE_PAYER=authority
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+./release.sh \
+  --inrou-host-receipt "$HOME/private/host-1.json" \
+  --inrou-host-receipt "$HOME/private/host-2.json" \
+  --inrou-host-receipt "$HOME/private/host-3.json" \
+  --receipt-out "$HOME/private/release.json"
+iroha --config "$IROHA_CONFIG" soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
 ```
+
+To upgrade a deployed app, give the app and every service a new version, prepare
+fresh qualifications, and run `iroha soracloud app upgrade` with the same options
+as `app release` and a new `--receipt-out` file.
+
+If readiness is pending, rerun only `soracloud wait` with the same account,
+network and receipt. This checks committed runtime health. Verify the public
+route separately if the initial release did not reach its live check.
 
 Root scripts require an absolute, non-symlinked `IROHA_BIN` plus its exact
 `IROHA_BIN_SHA256`. Supply an operator-qualified CLI built from the same

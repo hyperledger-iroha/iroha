@@ -169,12 +169,19 @@ pub(super) fn plan(
             share_keys,
         )
         .wrap_err("failed to compute original SCCP liable exposure")?;
-        if &exposure > original_slashable_exposure(index, offender.lane_id, &offender.validator)? {
+        if exposure
+            .cmp_quantity(original_slashable_exposure(
+                index,
+                offender.lane_id,
+                &offender.validator,
+            )?)
+            .is_gt()
+        {
             return Err(eyre!(
                 "SCCP exposure increased during ordered penalty planning"
             ));
         }
-        let amount = funded_actions::slash_amount(&exposure, max_slash_bps, actions.budget())?;
+        let amount = funded_actions::slash_amount(exposure, max_slash_bps, actions.budget())?;
         if amount.get().is_zero() {
             continue;
         }

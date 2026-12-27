@@ -224,11 +224,32 @@ fn original_policy_admission_preserves_real_pool_release_and_decoder_causes() {
     };
     assert_eq!(retained.reason(), ExecutionDeferral::AllocationUnavailable);
     assert!(retained.allocation_refusal().is_none());
-    let ExecutionAttemptError::Deferred(retained) =
+    // A checked-arithmetic overflow carries no live ceiling: every node reaches it from the
+    // same genesis bytes, so it is that genesis's completed rejection.
+    assert!(matches!(
         original_authentication_error(OriginalGenesisReadError::Validation(
             GenesisReadError::Json(norito::json::Error::DecodeResourceLimit),
-        ))
-    else {
+        )),
+        ExecutionAttemptError::Rejected(ChainReadError::ForeignGenesis)
+    ));
+    // A refusal by a decode budget that is still live where it is classified stays local.
+    let live = {
+        use iroha_data_model::prelude::{InstructionBox, Level, Log};
+        let mut literal = String::new();
+        norito::json::write_canonical_base64_json(
+            &InstructionBox::from(Log::new(Level::INFO, "a".repeat(48))),
+            &mut literal,
+        );
+        let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        norito::with_decode_limits_scope(zero, || {
+            let error = norito::json::from_str::<InstructionBox>(&literal)
+                .expect_err("the zero-allocation budget refuses the decode");
+            original_authentication_error(OriginalGenesisReadError::Validation(
+                GenesisReadError::Json(error),
+            ))
+        })
+    };
+    let ExecutionAttemptError::Deferred(retained) = live else {
         panic!("original decoder refusal cannot become a genesis rejection");
     };
     assert_eq!(retained.reason(), ExecutionDeferral::ActiveMemoryCapacity);

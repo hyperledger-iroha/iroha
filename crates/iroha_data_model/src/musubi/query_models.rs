@@ -204,13 +204,10 @@ impl MusubiFinalizedCursorV1 {
     ///
     /// # Errors
     ///
-    /// Returns an error if the snapshot or caller is invalid, the query hash is zero, or the last
+    /// Returns an error if the snapshot is invalid, the query hash is zero, or the last
     /// key is empty, overlong, or contains control characters.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.snapshot.validate()?;
-        if let Some(caller) = &self.caller {
-            validate_musubi_account_id_v1(caller)?;
-        }
         if self.query_hash.is_zero()
             || self.last_key.is_empty()
             || self.last_key.len() > MUSUBI_MAX_CURSOR_KEY_BYTES_V1

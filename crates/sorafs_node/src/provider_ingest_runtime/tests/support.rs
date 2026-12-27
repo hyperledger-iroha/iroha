@@ -59,8 +59,8 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
 };
+use tokio::time::Instant;
 const LOCAL_PROVIDER: [u8; 32] = [0x11; 32];
 const SOURCE_PROVIDER: [u8; 32] = [0x22; 32];
 const THIRD_PROVIDER: [u8; 32] = [0x33; 32];
@@ -90,9 +90,8 @@ fn validate_assignment(
     row: &ProviderIngestFinalizedAssignmentV1,
     cursor: ProviderIngestFinalizedCursorV1,
     provider_id: [u8; 32],
-    policy: ProviderIngestRuntimePolicyV1,
 ) -> Result<ValidatedAssignmentV1, ProviderIngestRuntimeErrorV1> {
-    super::validate_assignment(row, cursor, provider_id, &test_network_id(), policy)
+    super::validate_assignment(row, cursor, provider_id, &test_network_id())
 }
 fn account(seed: u8) -> AccountId {
     let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("key");
@@ -125,6 +124,22 @@ fn completion_signer_binding_rejects_test_handles_stale_revisions_and_key_mismat
         key.public_key().clone(),
     );
     assert!(qualification.matches_authority(&authority));
+    // Another single key, and a multisig account holding the key, are not the
+    // single-key authority of the qualified key.
+    let other =
+        KeyPair::try_from_seed(vec![0x74; 32], Algorithm::Ed25519).expect("other signer key");
+    assert!(!qualification.matches_authority(&AccountId::new(other.public_key().clone())));
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy"),
+    );
+    assert!(!qualification.matches_authority(&multisig));
     assert_eq!(qualification.validate(), Ok(()));
     assert_eq!(
         ProviderIngestCompletionSignerBindingV1::new(
@@ -560,14 +575,12 @@ fn completed_attestation_inventory_item(
     }
     let owner_key = KeyPair::try_from_seed(vec![8; 32], Algorithm::Ed25519)
         .expect("derive completed-attestation owner key");
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-            public_key: owner_key.public_key().clone(),
-            signature: SignatureOf::try_from_hash(owner_key.private_key(), payload.signing_hash())
-                .expect("sign completed-attestation inventory payload"),
-        }],
-        payload,
-    };
+    let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+        public_key: owner_key.public_key().clone(),
+        signature: SignatureOf::try_from_hash(owner_key.private_key(), payload.signing_hash())
+            .expect("sign completed-attestation inventory payload"),
+    }];
+    let attestation = MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
     MusubiProviderAttestationInventoryItemV1::new(attestation)
         .expect("construct completed-attestation inventory item")
 }

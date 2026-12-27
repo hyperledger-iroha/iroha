@@ -1,45 +1,16 @@
 //! The sole ordinary crypto parameter is an explicit public schema root.
 
-use super::{IntoSchema, find_missing_schema_references};
+use super::{IntoSchema, assert_exported};
 use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
 
 #[test]
 fn crypto_admission_policy_export_contains_the_exact_single_set_schema() {
     let expected = CryptoAdmissionPolicyV1::schema();
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "{}",
-            descriptor.type_name
-        );
-    }
-    assert!(find_missing_schema_references(&expected).is_empty());
+    assert_exported(&expected);
     let Some(iroha_schema::Metadata::Struct(fields)) = expected.get::<CryptoAdmissionPolicyV1>()
     else {
         panic!("ordinary crypto policy must be one named record");
     };
     assert_eq!(fields.declarations.len(), 1);
     assert_eq!(fields.declarations[0].name, "allowed_algorithms");
-}
-
-#[test]
-fn governed_enrollment_exports_its_own_schema_roots() {
-    use iroha_data_model::{
-        isi::mldsa87_transaction_key::SetMlDsa87TransactionKeyV1,
-        transaction::mldsa87_enrollment::MlDsa87TransactionKeyRecordV1,
-    };
-    let exported = crate::build_schemas();
-    assert_eq!(
-        exported.get::<SetMlDsa87TransactionKeyV1>(),
-        SetMlDsa87TransactionKeyV1::schema().get::<SetMlDsa87TransactionKeyV1>()
-    );
-    assert_eq!(
-        exported.get::<MlDsa87TransactionKeyRecordV1>(),
-        MlDsa87TransactionKeyRecordV1::schema().get::<MlDsa87TransactionKeyRecordV1>()
-    );
-    assert!(exported.get::<SetMlDsa87TransactionKeyV1>().is_some());
-    assert!(exported.get::<MlDsa87TransactionKeyRecordV1>().is_some());
 }

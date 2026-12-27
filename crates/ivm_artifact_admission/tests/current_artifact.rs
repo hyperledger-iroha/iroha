@@ -16,7 +16,7 @@ use ivm_artifact_admission::{
     ContractArtifactError, VerifiedContractArtifact, verify_contract_artifact_for_policy,
 };
 use std::ops::Range;
-/// Shared admission of the interface profile (ABI V1, the frozen baseline engine), under which
+/// Shared admission of the interface profile (ABI V1), under which
 /// every current artifact here is compiled.
 fn verify_contract_artifact(
     artifact: &[u8],
@@ -273,22 +273,38 @@ fn foreign_vm_modules_cannot_enter_native_ivm_admission() {
 }
 
 #[test]
-fn host_private_system_syscall_is_rejected() {
+fn host_private_and_unassigned_syscalls_are_rejected_by_number() {
     let fixture = current_fixture();
     let mut mutated = fixture.artifact;
-    // Canonical wide SYSTEM encoding for host-private syscall 0x00fe0000.
-    mutated[fixture.code_offset..fixture.code_offset + 4]
-        .copy_from_slice(&[0x00, 0x00, 0xfe, 0x62]);
-    let error = verify_contract_artifact(&mutated)
-        .expect_err("host-private SYSTEM syscall must fail shared admission");
-    assert!(error.to_string().contains("disallowed syscall 0xfe0000"));
+    for number in [0xfe0000, ivm_abi::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT] {
+        let word = ivm_abi::encoding::wide::encode_scall(number);
+        mutated[fixture.code_offset..fixture.code_offset + 4].copy_from_slice(&word.to_le_bytes());
+        let error = verify_contract_artifact(&mutated)
+            .expect_err("a production contract cannot use private syscall numbers");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("disallowed syscall 0x{number:06x}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn retired_system_opcode_is_rejected_even_for_a_public_syscall() {
+    let fixture = current_fixture();
+    let mut mutated = fixture.artifact;
+    let word = 0x6200_0000 | ivm_abi::syscalls::SYSCALL_ALLOC;
+    mutated[fixture.code_offset..fixture.code_offset + 4].copy_from_slice(&word.to_le_bytes());
+    let error = verify_contract_artifact(&mutated).expect_err("only SCALL may dispatch a syscall");
+    assert!(error.to_string().contains("invalid opcode 0x62"), "{error}");
 }
 
 #[test]
 fn stale_header_and_cntr_abi_hashes_are_rejected() {
     let fixture = current_fixture();
     let mut stale_header = fixture.artifact.clone();
-    stale_header[17] ^= 0x80;
+    stale_header[ivm_abi::metadata::HEADER_ABI_HASH_OFFSET] ^= 0x80;
     let stale_cntr = rewrite_interface(&fixture.artifact, |interface| {
         interface.abi_hash[0] ^= 0x80;
     });
@@ -377,9 +393,8 @@ fn unassigned_exact_json_getter_syscalls_are_rejected() {
             "reserved exact-number gap {number:#08x} must stay outside ABI V1"
         );
         let mut mutated = fixture.artifact.clone();
-        mutated[fixture.code_offset..fixture.code_offset + 4].copy_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_syscallx(number).to_le_bytes(),
-        );
+        mutated[fixture.code_offset..fixture.code_offset + 4]
+            .copy_from_slice(&ivm_abi::encoding::wide::encode_scall(number).to_le_bytes());
         let error = verify_contract_artifact(&mutated)
             .expect_err("reserved exact-number syscall must fail shared admission");
         assert!(

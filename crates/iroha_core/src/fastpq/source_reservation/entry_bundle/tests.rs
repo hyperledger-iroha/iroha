@@ -107,6 +107,48 @@ fn reference(hash: Hash, bundle: &[TransferTranscript]) -> SourceUsage {
 
 fn assert_consistent(tx: &EntryBundleReservationTransaction<'_>) {
     super::super::tests::assert_consistent(&tx.inner);
+    assert!(
+        tx.inner
+            .ledger
+            .owners
+            .values()
+            .all(|entry| entry.slots.len() <= 1),
+        "each complete bundle replaces one slot even across physical fragments"
+    );
+}
+
+#[test]
+fn recent_binding_cannot_resurrect_an_aborted_or_rebound_owner() {
+    let [a, b, c] = [1_u8, 2, 3].map(|i| Hash::new([i]));
+    let mut ledger = ledger();
+    let mut tx = ledger.transaction(context()).unwrap();
+    let owner = tx.open_entry(a).unwrap();
+    tx.commit();
+    let mut tx = ledger.transaction(context()).unwrap();
+    assert!(!tx.has_staged_entry(a));
+    assert!(tx.matches_existing_entry(a, &owner));
+    let saved = tx.checkpoint();
+    let old = tx.open_entry(b).unwrap();
+    assert!(tx.matches_existing_entry(b, &old));
+    assert!(tx.matches_existing_entry(a, &owner));
+    tx.rollback(&saved).unwrap();
+    assert!(!tx.matches_existing_entry(b, &old));
+    assert!(tx.existing_entry(b).unwrap().is_none());
+    let fresh = tx.open_entry(b).unwrap();
+    assert!(!tx.matches_existing_entry(b, &old));
+    assert!(tx.matches_existing_entry(b, &fresh));
+    tx.commit();
+    let mut tx = ledger.transaction(context()).unwrap();
+    tx.open_entry(c).unwrap();
+    drop(tx);
+    let mut expected = [a, b];
+    expected.sort_unstable();
+    assert!(ledger.entry_hashes().eq(expected));
+    let tx = ledger.transaction(context()).unwrap();
+    assert!(tx.existing_entry(c).unwrap().is_none());
+    assert!(tx.matches_existing_entry(a, &owner));
+    assert!(tx.matches_existing_entry(b, &fresh));
+    assert_consistent(&tx);
 }
 
 #[test]
@@ -187,14 +229,17 @@ fn physical_fee_fragments_reopen_the_same_entry_and_count_e_once() {
 
     let mut fee = ledger.transaction(context()).unwrap();
     let same = fee.open_entry(hash).unwrap();
-    assert_eq!(same.inner.binding.id, owner.inner.binding.id);
+    assert_eq!(
+        same.inner.binding.generation,
+        owner.inner.binding.generation
+    );
     assert_eq!(fee.owner_usage(&owner).unwrap(), first_usage);
     let final_usage = fee.replace_bundle(&same, &bundle).unwrap();
     assert_consistent(&fee);
     assert_eq!(final_usage.executed_entries, 1);
     assert_eq!(
-        fee.open_entry(hash).unwrap().inner.binding.id,
-        owner.inner.binding.id
+        fee.open_entry(hash).unwrap().inner.binding.generation,
+        owner.inner.binding.generation
     );
     fee.commit();
     assert_eq!(ledger.usage(), reference(hash, &bundle));
@@ -225,7 +270,17 @@ fn drop_restores_prior_fee_usage_and_discards_new_identity_bindings() {
         ))
     );
     let replacement = retry.open_entry(other).unwrap();
-    assert_ne!(replacement.inner.binding.id, discarded.inner.binding.id);
+    assert_eq!(replacement.inner.binding.row, discarded.inner.binding.row);
+    assert_ne!(
+        replacement.inner.binding.generation,
+        discarded.inner.binding.generation
+    );
+    assert_eq!(
+        retry.owner_usage(&discarded),
+        Err(ReservationError::Invariant(
+            ReservationInvariant::StaleOwner
+        ))
+    );
     assert_eq!(retry.usage().executed_entries, 2);
     retry.replace_bundle(&owner, &bundle).unwrap();
     assert_consistent(&retry);
@@ -247,7 +302,17 @@ fn savepoints_restore_whole_frames_and_prevent_identity_or_checkpoint_aba() {
     assert_eq!(tx.rollback(&(ancestor)).unwrap(), first);
     assert_consistent(&tx);
     let recreated = tx.open_entry(other).unwrap();
-    assert_ne!(recreated.inner.binding.id, discarded.inner.binding.id);
+    assert_eq!(recreated.inner.binding.row, discarded.inner.binding.row);
+    assert_ne!(
+        recreated.inner.binding.generation,
+        discarded.inner.binding.generation
+    );
+    assert_eq!(
+        tx.owner_usage(&discarded),
+        Err(ReservationError::Invariant(
+            ReservationInvariant::StaleOwner
+        ))
+    );
     tx.replace_bundle(&owner, &bundle).unwrap();
     let before = tx.usage();
     assert_eq!(
@@ -259,8 +324,8 @@ fn savepoints_restore_whole_frames_and_prevent_identity_or_checkpoint_aba() {
     assert_eq!(tx.usage(), before);
     assert_consistent(&tx);
     assert_eq!(
-        tx.open_entry(other).unwrap().inner.binding.id,
-        recreated.inner.binding.id
+        tx.open_entry(other).unwrap().inner.binding.generation,
+        recreated.inner.binding.generation
     );
 }
 
@@ -273,6 +338,16 @@ fn empty_entry_or_cleared_bundle_retains_e_and_recomputes_other_maximum() {
     let first = tx.open_entry(hash).unwrap();
     let second = tx.open_entry(other).unwrap();
     let empty = tx.replace_bundle(&first, &[]).unwrap();
+    // A measured empty contribution must still have its own identity. A new
+    // entry without a measurement has none, even though both have E = 1.
+    assert_eq!(
+        tx.inner.validate_owner(&first.inner).unwrap().slots.len(),
+        1
+    );
+    assert_eq!(
+        tx.inner.validate_owner(&second.inner).unwrap().slots.len(),
+        0
+    );
     assert_consistent(&tx);
     assert_eq!(
         empty,

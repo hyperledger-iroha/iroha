@@ -1,16 +1,43 @@
 //! Bounded native evaluation of the same nonproof predicates proved by Receive A.
 //! This creates no Q proof, checkpoint, source grant or acceptance capability.
 
-use super::super::Plan;
-use super::*;
+use std::sync::{Arc, Mutex};
+
+use ff::Field;
+use iroha_pasta::{Ep, Fp};
+use iroha_plonk::{
+    check::{CheckMode, check_circuit},
+    cs::{ConstraintSystem, InstanceType},
+    frontend::{Circuit, Error, Layouter, SimpleFloorPlanner, Value},
+};
+use iroha_plonk_gadgets::bytes::{
+    p_bytes_native,
+    tape::{BytesChip, BytesConfig},
+};
+use iroha_plonk_recursion::{
+    obligation::ledger::Variant,
+    verifier::{VerifierChip, VerifierConfig},
+};
+
 use crate::{
-    a_relation::receive::{authorization::ReceiveSignaturePredicateInputs, maps},
+    a_relation::{
+        SigmaBindingCells,
+        incoming_transport::IncomingTransportPlan,
+        native::{self, cells::Cells, receive::Plan, support::frame},
+        receive::{
+            ReceiveObjectInputs, ReceiveObjectSources, ReceiveObjects, ReceiveSignedObjects,
+            ReceiveStagePlan,
+            authorization::{
+                ReceiveAuthorizationObjects, ReceiveAuthorizationSources,
+                ReceiveSignaturePredicateInputs, ReceiveSignatureQProjection,
+            },
+            maps,
+        },
+    },
     operation_relation::map_effects::{MapState, MapTransition},
+    q_sigma::QSigmaPlan,
     q_signature::SignatureWitness,
 };
-use ff::Field;
-use iroha_plonk::check::{CheckMode, check_circuit};
-use std::sync::Mutex;
 
 /// Original nonproof Receive witnesses, before Q or any operation-wide mode is chosen.
 /// Fields are proposals only; the fixed actual A owners still bind every original.
@@ -87,25 +114,20 @@ impl Circuit<Fp> for Proposal {
             |mut region| {
                 let (old, pred_public) = cells.state(&mut chip, &mut region, &input.before)?;
                 let (new, next_public) = cells.state(&mut chip, &mut region, &input.after)?;
-                let fields = cells.words(&mut chip, &mut region, &input.statement)?;
-                let statement = StatementCells::constrain_with_verifier(
+                let statement = cells.statement(
                     &mut chip,
                     &mut region,
                     plan.operation().frame().variant(),
-                    &fields,
+                    &input.statement,
                 )?;
                 let values = input.objects.each_ref().map(|raw| cells.bytes(raw));
                 let valid = match self.group {
                     Group::Objects => {
-                        let fields =
-                            cells.words(&mut chip, &mut region, &input.incoming_statement)?;
-                        let lanes = chip.operation_lanes()?;
-                        let incoming_statement = IncomingStatementCells::constrain(
-                            &mut UintChip::new(lanes.glue, lanes.range),
-                            lanes.hash,
+                        let incoming_statement = cells.incoming_statement(
+                            &mut chip,
                             &mut region,
                             Variant::Send,
-                            &fields,
+                            &input.incoming_statement,
                         )?;
                         let transport_plan = IncomingTransportPlan::new(plan.operation())?;
                         let raw = cells.active(
@@ -124,7 +146,7 @@ impl Circuit<Fp> for Proposal {
                         )?;
                         let sigma_length = plan
                             .operation()
-                            .sigma_class(crate::q_sigma::QSigmaPlan::INCOMING)
+                            .sigma_class(QSigmaPlan::INCOMING)
                             .ok_or(Error::Synthesis)?
                             .verifier()
                             .proof_length();
@@ -149,21 +171,16 @@ impl Circuit<Fp> for Proposal {
                             sigma_length,
                         )?;
                         // Same exact framed original digest as the mandatory ProofDigest owner.
-                        let mut framed =
-                            super::super::frame(&input.objects[4]).map_err(|_| Error::Synthesis)?;
-                        framed.extend(
-                            super::super::frame(&input.objects[5]).map_err(|_| Error::Synthesis)?,
-                        );
-                        let digest = iroha_plonk_gadgets::bytes::p_bytes_native::<Fp>(
-                            u64::from_le_bytes(*b"kgwprf_1"),
-                            &framed,
-                        );
+                        let mut framed = frame(&input.objects[4]).map_err(|_| Error::Synthesis)?;
+                        framed.extend(frame(&input.objects[5]).map_err(|_| Error::Synthesis)?);
+                        let digest =
+                            p_bytes_native::<Fp>(u64::from_le_bytes(*b"kgwprf_1"), &framed);
                         let digest = chip.uint().glue().constant(&mut region, digest)?;
                         let objects = ReceiveObjects::decode(
                             &mut chip,
                             &mut bytes,
                             &mut region,
-                            self.plan.policy,
+                            self.plan.relation.policy,
                             ReceiveObjectSources {
                                 request: &values[0],
                                 payer: &values[1],
@@ -203,11 +220,10 @@ impl Circuit<Fp> for Proposal {
                                     quoted: [&values[7], &values[8]],
                                 },
                             )?;
-                            let schema =
-                                crate::a_relation::receive::ReceiveStagePlan::signature_schema_for(
-                                    plan.operation().frame().variant(),
-                                    self.plan.policy,
-                                )?;
+                            let schema = ReceiveStagePlan::signature_schema_for(
+                                plan.operation().frame().variant(),
+                                self.plan.relation.policy,
+                            )?;
                             // Genuine native ECDSA exports for the exact installed merged
                             // Q1 schema. No Q0 column, proof or proposed verdict is present.
                             let q1 = schema
@@ -219,7 +235,7 @@ impl Circuit<Fp> for Proposal {
                                     column
                                         .iter()
                                         .map(|value| {
-                                            cells.q_instance(
+                                            cells.declared_instance(
                                                 &mut chip,
                                                 &mut region,
                                                 *value,
@@ -241,7 +257,7 @@ impl Circuit<Fp> for Proposal {
                                     &mut chip,
                                     &mut region,
                                     ReceiveSignaturePredicateInputs {
-                                        policy: self.plan.policy,
+                                        policy: self.plan.relation.policy,
                                         own_statement: &statement,
                                         predecessor: MapState {
                                             state: &old,
@@ -306,10 +322,7 @@ impl Plan {
     /// # Errors
     /// Wrong source shape, malformed own input, substituted hard binding, invalid
     /// authenticated path, resource bound or failed native predicate assignment.
-    pub fn propose_nonproof(
-        &self,
-        input: PredicateInputs,
-    ) -> Result<[bool; 3], super::super::Error> {
+    pub fn propose_nonproof(&self, input: PredicateInputs) -> Result<[bool; 3], native::Error> {
         let mut values = Vec::with_capacity(3);
         let mut input = Some(input);
         for group in [Group::Objects, Group::Signatures, Group::Maps] {
@@ -317,9 +330,9 @@ impl Plan {
             // The last assignment consumes the caller's original buffers; earlier groups
             // keep the same bounded per-assignment copies and constraint order.
             let input = if matches!(group, Group::Maps) {
-                input.take().ok_or(super::super::Error::Input)?
+                input.take().ok_or(native::Error::Input)?
             } else {
-                input.as_ref().ok_or(super::super::Error::Input)?.clone()
+                input.as_ref().ok_or(native::Error::Input)?.clone()
             };
             let circuit = Proposal {
                 plan: self.clone(),
@@ -328,16 +341,16 @@ impl Plan {
                 observed: observed.clone(),
             };
             let report = check_circuit(&circuit, 16, &[], CheckMode::Strict)
-                .map_err(|_| super::super::Error::Input)?;
+                .map_err(|_| native::Error::Input)?;
             if !report.is_satisfied() {
-                return Err(super::super::Error::Input);
+                return Err(native::Error::Input);
             }
             let bits = observed
                 .lock()
-                .map_err(|_| super::super::Error::Input)?
-                .ok_or(super::super::Error::Input)?;
+                .map_err(|_| native::Error::Input)?
+                .ok_or(native::Error::Input)?;
             values.push(bits[0]);
         }
-        values.try_into().map_err(|_| super::super::Error::Input)
+        values.try_into().map_err(|_| native::Error::Input)
     }
 }

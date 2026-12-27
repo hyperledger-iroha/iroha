@@ -400,6 +400,23 @@ fn metrics_log_read_policy_is_validated_before_path_access() {
 }
 
 #[test]
+fn metrics_log_distinguishes_missing_paths_from_non_directory_ancestors() {
+    let temp = tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    let path = parent.join("nested").join("metrics.log");
+    assert!(
+        read_metrics_log(&path, log_test_limits())
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::write(&parent, []).unwrap();
+    assert!(matches!(
+        read_metrics_log(&path, log_test_limits()),
+        Err(MetricsLogError::Open { path: failed, .. }) if failed == path
+    ));
+}
+
+#[test]
 fn metrics_log_batch_enforces_exact_full_frame_and_record_limits() {
     let entries = log_test_entries();
     let frames: Vec<_> = entries
@@ -596,7 +613,8 @@ fn reward_config_retains_original_metrics_open_path_and_filesystem_cause() {
     let mut config = engine(500, 500, 0).config().clone();
     let requested = occupied.join("metrics.log");
     config.metrics_log_path = Some(requested.clone());
-    let error = RelayRewardEngine::new(config.clone()).unwrap_err();
+    let pin = config.budget_approval_id.unwrap();
+    let error = RelayRewardEngine::new(config.clone(), pin).unwrap_err();
     assert!(error.to_string().contains(&format!("{requested:?}")));
     let RewardConfigError::MetricsLog { path, source } = error else {
         panic!("expected original log-opening failure");
@@ -618,7 +636,7 @@ fn reward_config_retains_original_metrics_open_path_and_filesystem_cause() {
     assert_eq!(source.raw_os_error(), expected.raw_os_error());
 
     config.metrics_log_path = Some(temp.path().to_path_buf());
-    let error = RelayRewardEngine::new(config).unwrap_err();
+    let error = RelayRewardEngine::new(config, pin).unwrap_err();
     let RewardConfigError::MetricsLog { path, source } = error else {
         panic!("expected log file open failure");
     };

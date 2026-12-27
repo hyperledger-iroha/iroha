@@ -1,9 +1,10 @@
 //! Bounded staged preparation of the independent legs of one original round.
 //!
-//! Admission (context, wallet opening and reservation) and completion (validation, byte
-//! budget and durable publication) stay on the original native worker in leg order. Only
-//! proof construction, which reads nothing but its own admitted leg, overlaps. Every
-//! prover joins, thread-local destruction included, before any proof is used, and the
+//! Admission (the wallet reservation of a leg the caller already sized, or a reopened
+//! original) and completion (validation, byte budget and durable publication) stay on the
+//! original native worker in leg order. Only proof construction, which reads nothing but
+//! its own admitted leg, overlaps. Every prover joins, thread-local destruction included,
+//! before any proof is used, and the
 //! first leg in order that was absent, refused or panicked decides the result exactly as
 //! a leg-by-leg loop would: the legs before it are complete and durable, no later leg is.
 

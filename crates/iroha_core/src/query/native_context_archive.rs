@@ -1,7 +1,7 @@
 //! Original native context and execution writes retained under their exact carrier.
 //!
 //! Records are untrusted projections. Only the native certificate and its mandatory R proof
-//! authenticate them. The writer borrows the original sealed overlay, streams one prepaid
+//! authenticate them. The writer borrows the original sealed overlay, fills one prepaid
 //! record, and retains that exact allocation through publication retries. Readers never
 //! substitute current State or reconstruct missing historical values from a root.
 
@@ -480,7 +480,7 @@ impl NativeContextArchive {
                 "complete values differ from original R proof",
             ));
         }
-        // Stream only the original overlay. The buffer and final archive frame are
+        // Encode only the original overlay. The buffer and final archive frame are
         // admitted by this same original pool; no uncharged Vec clone is introduced.
         let sccp_delta = capture_sccp_delta(&overlay.world, &self.budget, self.maximum.get())?;
         crate::smartcontracts::isi::sccp::witness::require_exact_delta(
@@ -517,11 +517,7 @@ impl NativeContextArchive {
                 actual: length,
             });
         }
-        let mut bytes = ChargedBuffer::new(length, &self.budget)?;
-        norito::core::write_canonical_to_writer(projection, &mut BufferWriter(&mut bytes))?;
-        if bytes.as_slice().len() != length {
-            return Err(norito::Error::LengthMismatch.into());
-        }
+        let bytes = encode_prepaid_record(projection, ChargedBuffer::new(length, &self.budget)?)?;
         Ok(PreparedNativeContext {
             height: projection.carrier_height,
             carrier_hash: projection.carrier_hash,
@@ -542,7 +538,7 @@ impl NativeContextArchive {
     /// The caller must keep it in `PendingCommit` until publication and remaining notifications finish.
     ///
     /// # Errors
-    /// Foreign backing, changed canonical record, or a write/link/directory-sync failure.
+    /// Foreign backing, changed canonical record, or a write, promotion or sync failure.
     pub fn publish(
         &self,
         original: &PreparedNativeContext,
@@ -705,6 +701,41 @@ fn capture_sccp_delta(
         return Err(NativeContextArchiveError::Source(
             "SCCP delta changed during capture",
         ));
+    }
+    Ok(bytes)
+}
+
+/// Encode an immutable projection directly into its measured, admitted backing.
+/// All three projections borrow only the original sealed values. Norito patches
+/// nested lengths and checksums the finished payload, avoiding the non-seekable
+/// writer's repeated traversals. No second frame or additional pool credit is
+/// required. A metered operation retains every original writer charge.
+fn encode_prepaid_record(
+    projection: &impl norito::NoritoSerialize,
+    mut bytes: ChargedBuffer<u8>,
+) -> Result<ChargedBuffer<u8>, NativeContextArchiveError> {
+    let length = bytes.capacity();
+    if norito::core::unmetered_encode_root() {
+        // Keep the exact backing and its charge together. Initialize in chunks
+        // so the codec can safely backpatch even the widest child prefixes.
+        const ZERO: [u8; 4096] = [0; 4096];
+        while bytes.as_slice().len() < length {
+            let remaining = length - bytes.as_slice().len();
+            bytes.append(&ZERO[..remaining.min(ZERO.len())])?;
+        }
+        if let Ok(Some(used)) =
+            norito::core::try_canonical_frame_into_scratch(projection, bytes.as_mut_slice())
+            && used == length
+        {
+            return Ok(bytes);
+        }
+        // A scratch miss proves nothing. Reproduce the original writer's
+        // error and ordering, discarding any partial payload first.
+        bytes.truncate(0);
+    }
+    norito::core::write_canonical_to_writer(projection, &mut BufferWriter(&mut bytes))?;
+    if bytes.as_slice().len() != length {
+        return Err(norito::Error::LengthMismatch.into());
     }
     Ok(bytes)
 }
@@ -908,8 +939,7 @@ fn publish_record(
 /// Publish a content-addressed piece, or recheck one that an earlier record already published.
 #[cfg(any(unix, windows))]
 fn publish_shared_piece(directory: &ArchiveDirectory, bytes: &[u8]) -> io::Result<()> {
-    let target = packed::piece_name(bytes, false);
-    let staged = packed::piece_name(bytes, true);
+    let (target, staged) = packed::piece_names(bytes);
     match open_named_record(directory, &target) {
         Ok(file) => {
             verify_bytes(file, bytes)?;
@@ -1168,7 +1198,7 @@ fn accept_existing(
     context: bool,
 ) -> io::Result<()> {
     packed::verify_original(directory, &mut file, original, context)?;
-    directory.sync_all()?;
+    iroha_fs::sync_file(directory)?;
     remove_matching_stage(directory, staged, original, context)
 }
 /// Publish `stored`, the stored form of `original`, under `target`.
@@ -1180,7 +1210,7 @@ fn publish_stored(
     stored: &(impl packed::StoredContent + ?Sized),
     original: &[u8],
 ) -> io::Result<()> {
-    use rustix::fs::{AtFlags, Mode, OFlags};
+    use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt as _;
     let context = target.is_context();
     match open_named_record(directory, target) {
@@ -1200,37 +1230,69 @@ fn publish_stored(
     }
     // Only this unlinked stage may be rewritten after interruption. Its authoritative
     // original bytes remain held by PendingCommit or exact certified execution replay.
-    file.set_len(0)?;
-    file.rewind()?;
+    // A newly opened descriptor starts at byte zero. Only an interrupted
+    // nonempty stage needs truncation before the complete rewrite.
+    if metadata.len() != 0 {
+        file.set_len(0)?;
+    }
     stored.write_to(&mut file)?;
     if file.metadata()?.len() != stored.len() as u64 {
         return Err(io::Error::other("native context stored length differs"));
     }
-    file.sync_all()?;
+    // The directory sync after the rename makes the contents and the name durable together.
+    iroha_fs::sync_file_before_rename(&file)?;
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::StageSynced);
     // The path must still name the original open descriptor before publication.
     verify_named_file(directory, staged.as_str(), &file)?;
-    match rustix::fs::linkat(
+    // Where supported, one exclusive rename both publishes the synced inode
+    // and retires its private name. One directory barrier covers both changes.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    let promotion = rustix::fs::renameat_with(
         directory,
         staged.as_str(),
         directory,
         target.as_str(),
-        AtFlags::empty(),
-    ) {
-        Ok(()) => stored.verify(&mut open_named_record(directory, target)?)?,
-        Err(rustix::io::Errno::EXIST) => packed::verify_original(
-            directory,
-            &mut open_named_record(directory, target)?,
-            original,
-            context,
-        )?,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map(|()| true);
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    let promotion = rustix::fs::linkat(
+        directory,
+        staged.as_str(),
+        directory,
+        target.as_str(),
+        rustix::fs::AtFlags::empty(),
+    )
+    .map(|()| false);
+    let stage_retired = match promotion {
+        Ok(retired) => {
+            verify_named_file(directory, target.as_str(), &file)?;
+            if retired && file.metadata()?.nlink() != 1 {
+                return Err(io::Error::other(
+                    "promoted native context has foreign links",
+                ));
+            }
+            stored.verify(&mut open_named_record(directory, target)?)?;
+            retired
+        }
+        Err(rustix::io::Errno::EXIST) => {
+            packed::verify_original(
+                directory,
+                &mut open_named_record(directory, target)?,
+                original,
+                context,
+            )?;
+            false
+        }
         Err(error) => return Err(error.into()),
-    }
-    directory.sync_all()?;
+    };
+    iroha_fs::sync_file(directory)?;
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::CanonicalSynced);
-    remove_matching_stage(directory, staged, original, context)?;
+    if !stage_retired {
+        remove_matching_stage(directory, staged, original, context)?;
+    }
     #[cfg(test)]
     process_crash::observe(target, process_crash::Boundary::Complete);
     Ok(())
@@ -1277,7 +1339,7 @@ fn remove_matching_stage(
     packed::verify_original(directory, &mut file, original, context)?;
     verify_named_file(directory, name, &file)?;
     rustix::fs::unlinkat(directory, name, AtFlags::empty())?;
-    directory.sync_all()
+    iroha_fs::sync_file(directory)
 }
 #[cfg(not(any(unix, windows)))]
 fn open_directory(_store_root: &Path, _create: bool) -> io::Result<(File, File)> {

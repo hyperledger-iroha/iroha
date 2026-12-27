@@ -132,6 +132,56 @@ fn original_certificate_codec_and_selectors_grant_no_authority() {
 }
 
 #[test]
+fn compact_restart_requests_the_exact_out_of_window_selecting_proof() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_activation_chain(4, 7);
+    let mut native = root(&fixture);
+    native.verify(&proofs[0]).unwrap();
+    let genesis = native.export_checkpoint(&proofs[0]).unwrap();
+    let mut reader = SumeragiCommitVerifierV1::new(&native).unwrap();
+    reader.verify(&certificate(&fixture, &proofs[2])).unwrap();
+    assert_eq!(reader.checkpoint_selection_height(5), None);
+    assert_eq!(reader.checkpoint_selection_height(6), Some(3));
+    assert_eq!(reader.checkpoint_selection_height(7), Some(3));
+    assert_eq!(reader.checkpoint_selection_height(8), None);
+    assert!(
+        reader
+            .checkpoint_from_proofs(&genesis, &proofs[3..6])
+            .is_err()
+    );
+    let checkpoint = reader
+        .checkpoint_from_proofs(&genesis, &proofs[2..6])
+        .unwrap();
+    let mut restored = SumeragiFinalityVerifier::from_trusted_checkpoint(
+        &checkpoint,
+        &fixture.network_id(),
+        fixture.chain_id(),
+    )
+    .unwrap();
+    restored.verify(&proofs[6]).unwrap();
+}
+
+#[test]
+fn sparse_activation_requires_the_original_selection_even_after_restore() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_activation_chain(4, 7);
+    let native = root(&fixture);
+    let selection = certificate(&fixture, &proofs[2]);
+    let activation = certificate(&fixture, &proofs[5]);
+    let mut reader = SumeragiCommitVerifierV1::new(&native).unwrap();
+    let checkpoint = reader.verify_epoch_boundary(&selection).unwrap();
+    let mut restored =
+        SumeragiCommitVerifierV1::from_trusted_epoch_checkpoint(&checkpoint, &native).unwrap();
+    assert!(restored.verify(&activation).is_err());
+    assert!(restored.export_epoch_checkpoint(2).is_err());
+    restored.verify(&selection).unwrap();
+    restored.verify(&activation).unwrap();
+    reader.verify(&activation).unwrap();
+    assert_eq!(
+        reader.export_epoch_checkpoint(2).unwrap(),
+        restored.export_epoch_checkpoint(2).unwrap()
+    );
+}
+
+#[test]
 fn boundary_sync_requires_a_verified_boundary_and_is_atomic() {
     let (fixture, chain) = NativeFinalityFixture::short_npos_boundary_chain(4);
     let selected = root(&fixture);

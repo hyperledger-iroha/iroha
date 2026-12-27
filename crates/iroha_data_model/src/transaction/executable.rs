@@ -53,16 +53,15 @@ mod model {
         ContractCall(ContractInvocation),
         /// IVM smart contract bytecode (.to)
         Ivm(IvmBytecode),
-        /// IVM smart contract bytecode accompanied by a precomputed instruction overlay.
+        /// IVM bytecode with claimed outputs for a proof-carrying invocation.
         ///
-        /// This executable is intended for proof-carrying flows where the transaction
-        /// supplies a deterministic overlay (ISIs) together with a binding proof (via
-        /// [`SignedTransaction`](crate::transaction::SignedTransaction) attachments) that
-        /// binds the declared code, overlay, event and gas commitments.
-        ///
-        /// Nodes must deterministically replay the IVM execution and compare all
-        /// outputs. The binding proof alone does not establish execution correctness
-        /// or hide execution from validators.
+        /// No profile of this release admits this executable. Torii reports
+        /// the queue refusal as HTTP 400 with `PRTRY:PROVED_EXECUTION_UNAVAILABLE`.
+        /// A block can still carry the transaction. If its binding checks pass,
+        /// the executor rejects it because no registered proof relation verifies
+        /// the claimed outputs. It never runs the VM or applies those effects.
+        // TODO: Replace this carrier with the canonical proved-invocation
+        // instruction when the complete execution relation is available (M.2).
         IvmProved(IvmProved),
         /// Ordered, atomic mix of native instructions and deployed-contract calls.
         ///
@@ -97,20 +96,32 @@ mod model {
         /// Raw Kotodama bytecode blob.
         pub(super) Vec<u8>,
     );
-    /// Claimed IVM outputs checked by a binding proof and mandatory execution replay.
+    /// Claimed outputs of an IVM run.
+    ///
+    /// Structural checks on these fields do not establish that the bytecode
+    /// produced them. See [`Executable::IvmProved`] for admission behavior.
     #[derive(norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::transaction::executable::model::IvmProved")]
     #[derive(
-        derive_more::Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
+        derive_more::Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Decode,
+        Encode,
+        IntoSchema,
+        crate::DeriveJsonSerialize,
     )]
     pub struct IvmProved {
         /// Raw Kotodama bytecode blob.
         pub bytecode: IvmBytecode,
-        /// Precomputed ordered overlay to apply only after proof verification and replay agree.
+        /// Claimed ordered instruction overlay of the run.
         pub overlay: ConstVec<InstructionBox>,
-        /// Commitment to deterministic execution-side events materialized for this proved run.
+        /// Claimed commitment to the run's execution-side events.
         pub events_commitment: Hash,
-        /// Commitment to the gas policy and usage recomputed during validator replay.
+        /// Claimed commitment to the run's gas policy and usage.
         pub gas_policy_commitment: Hash,
     }
     /// Bounded canonical bytes for one schema-bound Kotodama argument record.
@@ -608,49 +619,6 @@ impl norito::json::JsonDeserialize for IvmBytecode {
             .decode(encoded.as_str())
             .map_err(|err| norito::json::Error::Message(err.to_string()))?;
         Ok(Self(bytes))
-    }
-}
-
-impl norito::json::FastJsonWrite for IvmProved {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        norito::json::write_json_string("bytecode", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.bytecode, out);
-        out.push(',');
-        norito::json::write_json_string("overlay", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.overlay, out);
-        out.push(',');
-        norito::json::write_json_string("events_commitment", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.events_commitment, out);
-        out.push(',');
-        norito::json::write_json_string("gas_policy_commitment", out);
-        out.push(':');
-        norito::json::JsonSerialize::json_serialize(&self.gas_policy_commitment, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"bytecode\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.bytecode, out)?;
-            out.push_str(",\"overlay\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.overlay, out)?;
-            out.push_str(",\"events_commitment\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.events_commitment, out)?;
-            out.push_str(",\"gas_policy_commitment\":")?;
-            norito::json::JsonSerialize::json_serialize_to(&self.gas_policy_commitment, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
     }
 }
 
@@ -1295,7 +1263,7 @@ mod tests {
 mod checked_container_cleanup_tests {
     //! Original owning writer refusal and nested-depth controls.
     use super::*;
-    use crate::checked_container_refusal_controls::audit;
+    use crate::checked_container_refusal_controls::{audit, audit_object};
 
     #[test]
     fn original_batch_item_checked_container_retains_bytes_errors_and_depth() {
@@ -1322,7 +1290,13 @@ mod checked_container_cleanup_tests {
         };
         let bytecode = value.bytecode.0.as_ptr();
         let overlay = value.overlay.as_ptr();
-        audit(&value);
+        audit_object!(
+            value,
+            bytecode,
+            overlay,
+            events_commitment,
+            gas_policy_commitment
+        );
         assert_eq!(value.bytecode.0.as_ptr(), bytecode);
         assert_eq!(value.overlay.as_ptr(), overlay);
     }

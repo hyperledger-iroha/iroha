@@ -377,14 +377,14 @@ mod tests {
 
     #[test]
     fn taira_tenant_catalog_ids_are_the_hash_derived_sns_ids() {
-        // Live Taira catalog ids of the four restricted tenant dataspaces and BPNG. A private
+        // Fresh Taira IDs cover four restricted data spaces and one public data space. A private
         // root may only claim `DataSpaceId::from_hash(selector.name_hash())`.
         for (alias, id) in [
             ("cbsi", 6_983_892_400_042_691_068_u64),
             ("dpn", 9_884_542_487_407_331_249),
             ("is2", 9_700_280_040_122_529_948),
             ("is", 6_647_857_470_246_403_404),
-            ("bpng", 8_648_377_547_929_788_715),
+            ("public", 3_023_328_293_465_740_382),
         ] {
             assert_eq!(
                 crate::sns::dataspace_id_for_alias(alias),

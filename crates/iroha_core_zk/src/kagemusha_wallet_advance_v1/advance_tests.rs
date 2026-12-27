@@ -1470,6 +1470,82 @@ fn wallet_advance_v1_completion_join_is_required_after_staging_and_before_existi
 }
 
 #[test]
+fn wallet_advance_v1_crash_matrix_staged_send_cannot_release_after_authority_loss() {
+    use crate::kagemusha_wallet_advance_v1::test_support::{BOOT_B, send_after_bootstrap};
+
+    for policy in [ANDROID, KagemushaWalletAnchorPolicyV1::Keychain] {
+        let (device, fixture, slot, bootstrap) = bootstrapped_device(policy, 0x68);
+        let mut provider = device.open();
+        let before = current(&mut provider, &slot);
+        let request = advance_request(&before, &send_after_bootstrap(&fixture, &bootstrap));
+        let competitor = advance_request(&before, &next_capsule(&fixture, &bootstrap));
+        let signed = device.platform.with(|state| {
+            state.model_irreversible_send = true;
+            state.sign_calls
+        });
+        // The owner rejects the join after both completion copies are durable (A8).
+        // This stops before A9 without depending on an implementation-specific I/O count.
+        let pending = KagemushaWalletAdvanceOutcomeV1::Pending {
+            operation_id: request.operation_id,
+        };
+        assert_eq!(
+            provider.advance(&slot, &RejectCompletionOwner(false), &request),
+            Ok(pending.clone())
+        );
+        assert_eq!(device.platform.with(|state| state.sign_calls), signed + 1);
+        let selected = current(&mut provider, &slot);
+        assert_eq!(selected.phase(), KagemushaWalletMarkerPhaseV1::Selected);
+        let expectation = KagemushaWalletCompletionExpectationV1::for_marker(&selected).unwrap();
+        let staged = |provider: &SimProviderV1| {
+            kagemusha_wallet_load_completion_v1::<_, KagemushaWalletCompletionRecordV1>(
+                provider.store(),
+                &slot,
+                &expectation,
+                &selected.marker().wallet_id,
+            )
+            .unwrap()
+            .expect("durable signed completion")
+            .frame()
+            .to_vec()
+        };
+        let exact = staged(&provider);
+        drop(provider);
+        device
+            .platform
+            .with(|state| state.model_irreversible_send = false);
+        device.power_loss(KagemushaWalletSimPowerLossV1::DropUnsynced, BOOT_B);
+        for _ in 0..2 {
+            let mut recovered = device.open();
+            assert!(matches!(
+                recovered.reconcile(&slot, &TestOwnerV1),
+                Ok(KagemushaWalletSlotStatusV1::Pending(_))
+            ));
+            assert_eq!(
+                recovered.pending_reason(&slot),
+                Some(KagemushaWalletProviderErrorV1::UNQUALIFIED_PAYMENT)
+            );
+            assert_eq!(
+                recovered.advance(&slot, &TestOwnerV1, &request),
+                Ok(pending.clone())
+            );
+            assert_eq!(
+                recovered.advance(&slot, &TestOwnerV1, &competitor),
+                Ok(KagemushaWalletAdvanceOutcomeV1::NotPerformed(
+                    KagemushaWalletNotPerformedV1::StaleHead
+                ))
+            );
+            let after = current(&mut recovered, &slot);
+            assert_eq!(after.phase(), KagemushaWalletMarkerPhaseV1::Selected);
+            assert_eq!(after.head(), selected.head());
+            assert_eq!(after.selected_generation(), selected.selected_generation());
+            assert_eq!(staged(&recovered), exact);
+            assert_eq!(device.platform.with(|state| state.sign_calls), signed + 1);
+        }
+        assert!(device.platform.with(|state| state.violations.is_empty()));
+    }
+}
+
+#[test]
 fn wallet_advance_v1_retained_retry_requires_completion_join_with_released_or_pending_head() {
     for pending in [false, true] {
         let (device, f, slot) = enrolled_device(ANDROID, 0x83);

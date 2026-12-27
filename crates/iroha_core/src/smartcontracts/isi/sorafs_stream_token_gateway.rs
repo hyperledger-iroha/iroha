@@ -87,8 +87,8 @@ fn apply(
     if let Action::Configure(policy) = &request.action {
         if policy
             .operators
-            .iter()
-            .chain(&policy.observers)
+            .keys()
+            .chain(policy.observers.keys())
             .any(|account| tx.world().accounts().get(account).is_none())
         {
             return Err(TransitionError::BindingMismatch);

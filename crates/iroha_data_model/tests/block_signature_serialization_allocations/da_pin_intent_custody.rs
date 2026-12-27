@@ -68,8 +68,9 @@ fn same_prepaid_alias_and_witness_backings_resume_after_physical_refusal() {
     original
         .serialize(&mut Encoder::for_buffer(&mut wire))
         .unwrap();
-    // A controller and a signer in each authorization use identical 33-byte Ed25519
-    // compact backings. Select each original allocation by its position in the walk.
+    // The signer of each authorization uses an identical 33-byte Ed25519 compact
+    // backing; the owners are 50-byte account IDs held inline, which allocate
+    // nothing. Select each original allocation by its position in the walk.
     for (layout, skip) in [
         (Layout::new::<SequenceSpan>(), 0),
         (Layout::new::<DaPinIntent>(), 0),
@@ -79,8 +80,6 @@ fn same_prepaid_alias_and_witness_backings_resume_after_physical_refusal() {
         (Layout::array::<u8>(953).unwrap(), 0),
         (Layout::array::<u8>(33).unwrap(), 0),
         (Layout::array::<u8>(33).unwrap(), 1),
-        (Layout::array::<u8>(33).unwrap(), 2),
-        (Layout::array::<u8>(33).unwrap(), 3),
     ] {
         let pool = AllocationBudget::new(1 << 20);
         let mut source = ChargedBuffer::new(wire.len(), &pool).unwrap();

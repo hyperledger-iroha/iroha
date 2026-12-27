@@ -595,16 +595,16 @@ pub mod tests {
             issued_at_ms: 500,
             expires_at_ms: 2_000,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+        let receipt = {
+            let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                 public_key: broker_key.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     broker_key.private_key(),
                     payload.signing_hash(),
                 )
                 .expect("sign staging receipt"),
-            }],
-            payload,
+            }];
+            MusubiSeedIngressReceiptV1::new(payload, approvals, None)
         };
         let archive = MusubiArchiveRecordV1 {
             archive_id: commitment.archive_id(),
@@ -1069,16 +1069,16 @@ pub mod tests {
             version: 1,
             binding,
         };
-        let attestation = MusubiProviderBundleVerificationAttestationV1 {
-            approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+        let attestation = {
+            let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
                 public_key: provider_key.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     provider_key.private_key(),
                     payload.signing_hash(),
                 )
                 .expect("sign provider attestation"),
-            }],
-            payload,
+            }];
+            MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None)
         };
         location.provider_attestation_set_digest =
             musubi_provider_bundle_attestation_set_digest_v1(

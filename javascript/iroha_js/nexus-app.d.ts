@@ -1,3 +1,4 @@
+import type { CryptoAlgorithm } from "./index.js";
 import type { Buffer } from "buffer";
 import type { NetworkId } from "./index.js";
 
@@ -53,6 +54,11 @@ export interface NexusConnectSession {
 
 export interface NexusApprovedAccount {
   accountId: string;
+  /**
+   * The wallet approval's signing key. It must control `accountId`
+   * (`AccountId::new(key) == accountId`, specs/account_id_commitment.md
+   * section 6.4); an approval that names no key or another key is refused.
+   */
   signingPublicKey: Buffer;
   session: NexusConnectSession;
 }
@@ -115,16 +121,17 @@ export interface NexusSignableTransaction {
   payloadHashHex: string;
   authority: string;
   signingPublicKey: Buffer | null;
-  signatureAlgorithm: "ed25519";
+  signatureAlgorithm: CryptoAlgorithm;
 }
 
 export interface NexusTransferDraft {
-  input: Record<string, unknown>;
+  /** Reusable transfer input with the creation time and lifetime used for encoding. */
+  input: NexusTransferInput & { creationTimeMs: number; ttlMs: number };
   signable: NexusSignableTransaction;
 }
 
 export interface NexusWalletSignature {
-  algorithm?: "ed25519" | "0" | 0;
+  algorithm?: CryptoAlgorithm;
   signature?: Buffer | Uint8Array | ArrayBuffer | string;
   bytes?: Buffer | Uint8Array | ArrayBuffer | string;
   payload?: Buffer | Uint8Array | ArrayBuffer | string;
@@ -242,13 +249,14 @@ export interface NexusTransactionCodec {
   /** Must return canonical version-1 single-signature Transfer::Asset bytes and their exact hash. */
   finalizeSignedTransaction(
     signable: NexusSignableTransaction,
-    signature: { algorithm: "ed25519"; signature: Buffer },
+    signature: { algorithm: CryptoAlgorithm; signature: Buffer },
     signingPublicKey: Buffer,
   ): NexusFinalizedTransactionResult;
 }
 
 export interface NexusToriiClient {
-  submitTransaction(payload: Buffer): Promise<unknown>;
+  /** Resolve with an acknowledgement or receipt. An optional accepted field must be true. */
+  submitTransaction(payload: Buffer, options?: { signal?: AbortSignal }): Promise<unknown>;
   /** Required when finalize options omit `wait` or set it to `true`. */
   waitForTransactionStatus?(
     hashHex: string,
@@ -299,7 +307,8 @@ export class NexusAppClient {
   requestSignature(
     session: NexusConnectSession,
     signable: NexusSignableTransaction,
-  ): Promise<{ algorithm: "ed25519"; signature: Buffer }>;
+    options?: { signal?: AbortSignal },
+  ): Promise<{ algorithm: CryptoAlgorithm; signature: Buffer }>;
   finalizeAndSubmit(
     signable: NexusSignableTransaction,
     signature: NexusWalletSignature | Buffer | Uint8Array | string,

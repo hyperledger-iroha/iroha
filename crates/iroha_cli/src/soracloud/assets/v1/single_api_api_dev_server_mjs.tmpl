@@ -13,8 +13,18 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+// The path and query of a request, or null when it names none. A client chooses this text and the
+// Host header, and neither may end the server.
+function requestUrl(req) {
+  return req.url.startsWith("/") ? new URL(`http://localhost${req.url}`) : null;
+}
+
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+  const url = requestUrl(req);
+  if (!url) {
+    sendJson(res, 400, { error: "invalid request target" });
+    return;
+  }
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/api/healthz") {
     sendJson(res, 200, {
       app: APP_NAME,

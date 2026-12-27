@@ -6,7 +6,7 @@ use crate::error::VmDeferral;
 const LIMIT: usize = 128 * 1024 * 1024;
 
 fn artifact() -> Vec<u8> {
-    kotodama_lang::compiler::Compiler::new_c10()
+    kotodama_lang::compiler::Compiler::new()
         .compile_source("seiyaku Funded { view fn main() authorize(anyone) -> bool { true } }")
         .unwrap()
 }
@@ -114,64 +114,61 @@ fn same_pool_preparation_and_template_keep_one_charge_until_final_borrower() {
 }
 
 #[test]
-fn both_profiles_scan_and_execute_the_single_prepared_word_stream() {
+fn scan_and_execute_the_single_prepared_word_stream() {
     use crate::analysis;
     use kotodama_lang::compiler::Compiler;
 
-    for (profile, compiler) in [
-        (IvmProfileId::BASELINE_ABI_V1, Compiler::new()),
-        (IvmProfileId::C10_ABI_V1, Compiler::new_c10()),
-    ] {
-        let bytes = compiler
-            .compile_source("誓約 Check { view fn answer() authorize(anyone) -> bool { true } }")
-            .unwrap();
-        let pool = AllocationBudget::new(LIMIT);
-        let contract =
-            crate::prepare_contract_with_memory_budget_for_profile(&bytes, &pool, profile).unwrap();
-        let scan = analysis::analyze_prepared(&contract).unwrap();
-        let raw = analysis::analyze_program_for_profile(&bytes, profile).unwrap();
-        assert_eq!(scan.instruction_count, raw.instruction_count);
-        assert_eq!(scan.registers.reads, raw.registers.reads);
-        assert_eq!(scan.registers.writes, raw.registers.writes);
-        assert!(
-            analysis::prepared_syscall_numbers(&contract)
-                .eq(analysis::program_syscall_numbers_for_profile(&bytes, profile).unwrap())
-        );
-        let mut vm = IVM::try_new_with_memory_budget(150_000, &pool).unwrap();
-        vm.load_prepared(&contract).unwrap();
-        assert!(vm.predecoded.is_none());
-        assert!(crate::cache_memory::SharedAllocation::ptr_eq(
-            &vm.prepared.as_ref().unwrap().ops,
-            &contract.prepared_program().ops,
-        ));
-        vm.select_entrypoint("answer").unwrap();
-        vm.run().unwrap();
-        assert_eq!(vm.public_call_result_word(0).unwrap(), 1);
-        assert_eq!(vm.remaining_gas(), 149_964);
-        assert_eq!(vm.get_cycle_count(), 9);
+    let profile = IvmProfileId::C10_ABI_V1;
+    let compiler = Compiler::new();
+    let bytes = compiler
+        .compile_source("誓約 Check { view fn answer() authorize(anyone) -> bool { true } }")
+        .unwrap();
+    let pool = AllocationBudget::new(LIMIT);
+    let contract =
+        crate::prepare_contract_with_memory_budget_for_profile(&bytes, &pool, profile).unwrap();
+    let scan = analysis::analyze_prepared(&contract).unwrap();
+    let raw = analysis::analyze_program_for_profile(&bytes, profile).unwrap();
+    assert_eq!(scan.instruction_count, raw.instruction_count);
+    assert_eq!(scan.registers.reads, raw.registers.reads);
+    assert_eq!(scan.registers.writes, raw.registers.writes);
+    assert!(
+        analysis::prepared_syscall_numbers(&contract)
+            .eq(analysis::program_syscall_numbers_for_profile(&bytes, profile).unwrap())
+    );
+    let mut vm = IVM::try_new_with_memory_budget(150_000, &pool).unwrap();
+    vm.load_prepared(&contract).unwrap();
+    assert!(vm.predecoded.is_none());
+    assert!(crate::cache_memory::SharedAllocation::ptr_eq(
+        &vm.prepared.as_ref().unwrap().ops,
+        &contract.prepared_program().ops,
+    ));
+    vm.select_entrypoint("answer").unwrap();
+    vm.run().unwrap();
+    assert_eq!(vm.public_call_result_word(0).unwrap(), 1);
+    assert_eq!(vm.remaining_gas(), 149_964);
+    assert_eq!(vm.get_cycle_count(), 9);
 
-        let mut limited = IVM::try_new_with_memory_budget(15, &pool).unwrap();
-        limited.load_prepared(&contract).unwrap();
-        limited.select_entrypoint("answer").unwrap();
-        let entry = limited.pc();
-        assert!(matches!(
-            limited.run(),
-            Err(VMError::Trap(VmTrap::OutOfGas))
-        ));
-        assert_eq!(limited.remaining_gas(), 0);
-        assert_eq!(limited.get_cycle_count(), 2);
-        // The entry thunk transfers to the function body, whose second word faults.
-        assert!(contract.is_instruction_boundary(limited.pc() - contract.instruction_entry_pc()));
-        let mut reference = IVM::new(15);
-        reference.load_program_for_profile(&bytes, profile).unwrap();
-        reference.select_entrypoint("answer").unwrap();
-        assert_eq!(reference.pc(), entry);
-        assert!(matches!(
-            reference.run(),
-            Err(VMError::Trap(VmTrap::OutOfGas))
-        ));
-        assert_eq!(limited.pc(), reference.pc());
-        drop((contract, vm, limited));
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
+    let mut limited = IVM::try_new_with_memory_budget(15, &pool).unwrap();
+    limited.load_prepared(&contract).unwrap();
+    limited.select_entrypoint("answer").unwrap();
+    let entry = limited.pc();
+    assert!(matches!(
+        limited.run(),
+        Err(VMError::Trap(VmTrap::OutOfGas))
+    ));
+    assert_eq!(limited.remaining_gas(), 0);
+    assert_eq!(limited.get_cycle_count(), 2);
+    // The entry thunk transfers to the function body, whose second word faults.
+    assert!(contract.is_instruction_boundary(limited.pc() - contract.instruction_entry_pc()));
+    let mut reference = IVM::new(15);
+    reference.load_program_for_profile(&bytes, profile).unwrap();
+    reference.select_entrypoint("answer").unwrap();
+    assert_eq!(reference.pc(), entry);
+    assert!(matches!(
+        reference.run(),
+        Err(VMError::Trap(VmTrap::OutOfGas))
+    ));
+    assert_eq!(limited.pc(), reference.pc());
+    drop((contract, vm, limited));
+    assert_eq!(pool.reserved_bytes(), 0);
 }

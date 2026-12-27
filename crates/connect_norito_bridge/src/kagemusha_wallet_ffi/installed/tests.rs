@@ -1,5 +1,17 @@
 //! Mandatory base and closed financial original bounds; DATA cannot install a runtime.
 use super::*;
+
+/// The temporary parent owns cleanup. Create the fixture with native private
+/// custody and reopen its exact path as a registration consumer would.
+pub(super) fn private_registration_root() -> (tempfile::TempDir, iroha_fs::PrivateDirectory) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("registration");
+    let created = iroha_fs::PrivateDirectory::open_or_create(&root).unwrap();
+    let reopened = iroha_fs::PrivateDirectory::open_exact(&root).unwrap();
+    assert_eq!(created.identity().unwrap(), reopened.identity().unwrap());
+    (temp, reopened)
+}
+
 fn base() -> RuntimeOriginals<'static> {
     RuntimeOriginals {
         app_manifest: b"app",

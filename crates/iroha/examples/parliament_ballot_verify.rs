@@ -1,36 +1,44 @@
 //! Verify a closed Parliament ballot against every certified block from the configured genesis.
 //!
-//! Run `cargo run --release -p iroha --example parliament_ballot_verify -- CLIENT.toml
-//! CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]`.
-//! The client configuration must independently pin the original network identity. The closed
+//! Run `parliament_ballot_verify [--json] [--save-finality DIR] CLIENT.toml CLOSED_BOARD.nrt
+//! SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]`. To replay without a
+//! client, replace `[--save-finality DIR] CLIENT.toml` with `--offline CHAIN_LABEL NETWORK_ID DIR`.
+//! Pin the original network and chain independently of the archive in both modes. The closed
 //! board and seal coordinates are claims checked against certified execution. Other scopes'
 //! supplied contexts and the underlying voter eligibility are independently authenticated inputs.
+//! `--json` emits a public receipt only after full verification. A handled submission
+//! absent from certified execution cannot contribute to the duplicate rejection count.
+//! For the disposable four-validator rehearsal only, insert `--governed CHANGE_SET_HEX
+//! DAEMON_SHA256 OPEN_BOARD.nrt` immediately after the offline proof directory. This checks
+//! signed genesis, scheduling, support and the signed proposal against the same history.
+//! The archived open board must match the canonical pre-cast record including the clock.
 
-use std::{fs::File, io::Read as _, num::NonZeroU64, path::Path};
+use std::{ffi::OsString, fs::File, io::Read as _, num::NonZeroU64, path::Path};
 
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use iroha::{
-    client::Client,
+    client::{Client, SUMERAGI_FINALITY_RESPONSE_MAX_BYTES},
     config::Config,
     data_model::{
         NetworkId,
         block::{consensus::SumeragiRootScope, decode_framed_signed_block},
         governance::{
             GovernanceAnchorV1,
-            anonymous_ballot::{
-                BALLOT_BOARD_RECORD_MAX_BYTES_V1, ParliamentBallotBoardRecordV1,
-                SealedCredentialListBytesV1, SealedCredentialListPublishedV1,
-            },
+            anonymous_ballot::{BALLOT_BOARD_RECORD_MAX_BYTES_V1, ParliamentBallotBoardRecordV1},
         },
         sumeragi_finality::{SumeragiFinalityProof, SumeragiFinalityVerifier},
     },
 };
+use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_model_base::chain::ChainId;
 use iroha_parliament_ballot::{
     board::BallotBoardV1,
-    corpus::ClosureAnchorsV1,
     finalized_interval::verify_finalized_ballot_interval_v1,
-    replay::{FullVerificationRequestV1, FullVerificationV1, ReplaySourceErrorV1},
+    replay::{FullVerificationV1, ReplaySourceErrorV1},
 };
+
+#[path = "parliament_ballot_verify/governed.rs"]
+mod governed;
 
 fn read_board(path: &Path) -> Result<ParliamentBallotBoardRecordV1> {
     let mut bytes = Vec::new();
@@ -44,33 +52,10 @@ fn read_board(path: &Path) -> Result<ParliamentBallotBoardRecordV1> {
     Ok(norito::decode_canonical(&bytes)?)
 }
 
-fn request(record: ParliamentBallotBoardRecordV1) -> Result<FullVerificationRequestV1> {
-    let board = BallotBoardV1::restore(record.clone())?;
-    let closure = record
-        .closure
-        .ok_or_else(|| eyre!("board has no closure record"))?;
-    let seal = SealedCredentialListPublishedV1 {
-        body_context: *board.context().body_context(),
-        body_instance_id: record.body_instance_id,
-        roster_root: record.roster_root,
-        list_digest: *board.context().list_digest(),
-        registration_mapping_digest: record.registration_mapping_digest,
-        sealed_list_bytes: SealedCredentialListBytesV1::from_list(&record.context.sealed_list()?)?,
-    };
-    Ok(FullVerificationRequestV1 {
-        context: board.context().clone(),
-        seal,
-        other_scopes: Vec::new(),
-        proposal_content_id: record.proposal_content_id,
-        anchors: ClosureAnchorsV1 {
-            opening: closure.opening_anchor,
-            casting_clock_height: closure.casting_clock_height,
-            casting_clock_timestamp_ms: closure.casting_clock_timestamp_ms,
-            closure: closure.closure_anchor,
-        },
-        closure_record: closure,
-        certified_result_root: None,
-    })
+fn closed_board(record: ParliamentBallotBoardRecordV1) -> Result<BallotBoardV1> {
+    let board = BallotBoardV1::restore(record)?;
+    ensure!(board.closure().is_some(), "board has no closure record");
+    Ok(board)
 }
 
 fn pinned_genesis(
@@ -88,18 +73,71 @@ fn pinned_genesis(
     Ok(verifier)
 }
 
-fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [config_path, board_path, height, position, other_boards @ ..] = args.as_slice() else {
-        bail!(
-            "usage: parliament_ballot_verify CLIENT.toml CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]"
-        );
+const USAGE: &str = "usage: parliament_ballot_verify [--json] ([--save-finality DIR] CLIENT.toml | --offline CHAIN_LABEL NETWORK_ID DIR [--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt]) CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION [OTHER_AUTHENTICATED_BOARD.nrt ...]";
+
+fn proof_name(height: u64) -> String {
+    format!("height-{height:05}.nrt")
+}
+
+// Archive only the public canonical proof. Files are untrusted until the entire replay succeeds.
+fn save_proof(dir: &PrivateDirectory, proof: &SumeragiFinalityProof) -> Result<()> {
+    let bytes = norito::encode_canonical(proof)?;
+    ensure!(
+        bytes.len() <= SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
+        "finality proof exceeds its wire bound"
+    );
+    dir.write_atomic(proof_name(proof.height()), &bytes, PublishMode::CreateNew)?;
+    dir.sync()?;
+    Ok(())
+}
+
+fn read_proof(dir: &Path, height: u64) -> Result<SumeragiFinalityProof, ReplaySourceErrorV1> {
+    let unavailable = |error: eyre::Report| ReplaySourceErrorV1::Unavailable {
+        reason: format!("reading certified height {height}: {error:#}"),
     };
-    let config = Config::load_file(config_path)?;
-    let chain_label = config.chain.to_string();
-    let mut builder = Client::builder(config).api_token(None);
-    builder.headers.clear();
-    let client = builder.build()?;
+    let bytes = iroha_fs::read_regular(
+        dir.join(proof_name(height)),
+        SUMERAGI_FINALITY_RESPONSE_MAX_BYTES,
+    )
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => ReplaySourceErrorV1::Missing { height },
+        _ => unavailable(error.into()),
+    })?;
+    let proof: SumeragiFinalityProof = norito::decode_canonical_for_admission(
+        &bytes,
+        norito::canonical_decode_limits(bytes.len()),
+    )
+    .map_err(|error| {
+        // The altered-proof control must distinguish payload damage from local
+        // resource refusals, file custody, and other failures at this height.
+        if matches!(error.error(), norito::Error::ChecksumMismatch) {
+            ReplaySourceErrorV1::Unavailable {
+                reason: format!("certified height {height}: canonical proof checksum mismatch"),
+            }
+        } else {
+            unavailable(error.into())
+        }
+    })?;
+    if proof.height() != height {
+        return Err(unavailable(eyre!("proof has height {}", proof.height())));
+    }
+    proof
+        .decode_checked(SumeragiRootScope::Global.into())
+        .map_err(|error| unavailable(error.into()))?;
+    Ok(proof)
+}
+
+fn verify(
+    network: &NetworkId,
+    chain_label: &str,
+    json: bool,
+    candidate: Option<governed::Pins>,
+    args: &[OsString],
+    mut fetch: impl FnMut(u64) -> Result<SumeragiFinalityProof, ReplaySourceErrorV1>,
+) -> Result<()> {
+    let [board_path, height, position, other_boards @ ..] = args else {
+        bail!(USAGE);
+    };
     let record = read_board(Path::new(board_path))?;
     let seal = GovernanceAnchorV1 {
         height: height
@@ -112,29 +150,67 @@ fn main() -> Result<()> {
             .parse()?,
         timestamp_ms: record.sealed_timestamp_ms,
     };
-    let mut request = request(record)?;
+    let board = closed_board(record)?;
+    let mut other_scopes = Vec::new();
     for path in other_boards {
         let other = BallotBoardV1::restore(read_board(Path::new(path))?)?;
-        request.other_scopes.push(other.context().clone());
+        other_scopes.push(other.context().clone());
     }
-    let proof = client.get_sumeragi_finality_proof(NonZeroU64::MIN, SumeragiRootScope::Global)?;
-    let verifier = pinned_genesis(client.network_id(), &chain_label, &proof)?;
-    let result = verify_finalized_ballot_interval_v1(verifier, &request, seal, |height| {
-        let height = NonZeroU64::new(height).ok_or(ReplaySourceErrorV1::Missing { height })?;
-        client
-            .get_sumeragi_finality_proof(height, SumeragiRootScope::Global)
-            .wrap_err_with(|| format!("retrieving certified height {height}"))
-            .map_err(|e| ReplaySourceErrorV1::Unavailable {
-                reason: format!("{e:#}"),
-            })
-    })?;
+    let genesis = fetch(1)?;
+    let verifier = pinned_genesis(network, chain_label, &genesis)?;
+    let prefix = candidate
+        .map(|pins| governed::check(pins, &genesis, &board, seal.height, chain_label, &mut fetch))
+        .transpose()?;
+    let result = verify_finalized_ballot_interval_v1(
+        verifier,
+        &board,
+        seal,
+        other_scopes,
+        None,
+        |height| {
+            let proof = fetch(height)?;
+            if height == seal.height
+                && prefix
+                    .as_ref()
+                    .is_some_and(|expected| proof.block_header.hash().as_ref() != expected)
+            {
+                return Err(ReplaySourceErrorV1::Unavailable {
+                    reason: "sealed history changed during activation replay".into(),
+                });
+            }
+            Ok(proof)
+        },
+    )?;
     match result {
         FullVerificationV1::IndependentFullVerification(report) => {
+            if json {
+                let receipt = norito::json!({
+                    "chain": chain_label,
+                    "network_id": (network.to_string()),
+                    "seal": (seal),
+                    "closure": (report.closure_record),
+                    "result_root": (hex::encode(report.result_root.as_bytes())),
+                    "blocks": (report.blocks),
+                    "ballots_verified": (report.ballots_verified),
+                    "other_scope_ballots": (report.other_scope_ballots),
+                    "accepted": (report.accepted),
+                    "rejected_duplicate": (report.rejected_duplicate),
+                    "rejected_outside_window": (report.rejected_outside_window),
+                });
+                println!("{}", norito::json::to_json(&receipt)?);
+                return Ok(());
+            }
             println!(
-                "Verified {} interval blocks and {} ballots. Accepted {}. Outcome {:?}. Result root {}.",
+                "Independent full verification covered {} blocks and {} ballots. Accepted {} of {} seats (Aye {}, Nay {}, Abstain {}). Rejected {} duplicates and {} outside the window. Outcome {:?}. Result root {}.",
                 report.blocks,
                 report.ballots_verified,
                 report.accepted,
+                report.closure_record.seats,
+                report.closure_record.aye,
+                report.closure_record.nay,
+                report.closure_record.abstain,
+                report.rejected_duplicate,
+                report.rejected_outside_window,
                 report.closure_record.outcome,
                 hex::encode(report.result_root.as_bytes())
             );
@@ -144,10 +220,199 @@ fn main() -> Result<()> {
     }
 }
 
+fn run(args: &[OsString]) -> Result<()> {
+    let (json, args) = match args {
+        [flag, args @ ..] if flag == "--json" => (true, args),
+        args => (false, args),
+    };
+    let Some((first, rest)) = args.split_first() else {
+        bail!(USAGE);
+    };
+    if first == "--offline" {
+        let [chain, network, dir, claim @ ..] = rest else {
+            bail!(USAGE);
+        };
+        let chain: ChainId = chain
+            .to_str()
+            .ok_or_else(|| eyre!("invalid chain label"))?
+            .parse()?;
+        let network: NetworkId = network
+            .to_str()
+            .ok_or_else(|| eyre!("invalid network id"))?
+            .parse()?;
+        let (pins, claim) = governed::parse(claim)?;
+        return verify(&network, chain.as_str(), json, pins, claim, |height| {
+            read_proof(Path::new(dir), height)
+        });
+    }
+    let (archive, config_path, claim) = if first == "--save-finality" {
+        let [dir, config, claim @ ..] = rest else {
+            bail!(USAGE);
+        };
+        (Some(dir), config, claim)
+    } else {
+        (None, first, rest)
+    };
+    ensure!(claim.len() >= 3, USAGE);
+    let config = Config::load_file(config_path)?;
+    let chain_label = config.chain.to_string();
+    let mut builder = Client::builder(config).api_token(None);
+    builder.headers.clear();
+    let client = builder.build()?;
+    let archive = archive.map(PrivateDirectory::open_or_create).transpose()?;
+    verify(
+        client.network_id(),
+        &chain_label,
+        json,
+        None,
+        claim,
+        |height| {
+            let height = NonZeroU64::new(height).ok_or(ReplaySourceErrorV1::Missing { height })?;
+            client
+                .get_sumeragi_finality_proof(height, SumeragiRootScope::Global)
+                .and_then(|proof| {
+                    if let Some(dir) = &archive {
+                        save_proof(dir, &proof)?;
+                    }
+                    Ok(proof)
+                })
+                .wrap_err_with(|| format!("retrieving certified height {height}"))
+                .map_err(|e| ReplaySourceErrorV1::Unavailable {
+                    reason: format!("{e:#}"),
+                })
+        },
+    )
+}
+
+fn main() -> Result<()> {
+    run(&std::env::args_os().skip(1).collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use iroha::data_model::testing::native_finality::NativeFinalityFixture;
+
+    #[test]
+    fn archive_replays_the_exact_genesis_and_successor_without_a_client() -> Result<()> {
+        let native = NativeFinalityFixture::new();
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?.join("proofs");
+        let archive = PrivateDirectory::open_or_create(&root)?;
+        save_proof(&archive, native.genesis_proof())?;
+        save_proof(&archive, native.latest())?;
+        assert!(save_proof(&archive, native.latest()).is_err());
+        assert_eq!(archive.entries(2)?.len(), 2);
+        assert_eq!(proof_name(1), "height-00001.nrt");
+        assert_eq!(proof_name(100_000), "height-100000.nrt");
+        let mut verifier = pinned_genesis(
+            &native.network_id(),
+            native.chain_id(),
+            &read_proof(&root, 1)?,
+        )?;
+        verifier.verify(&read_proof(&root, 2)?)?;
+        assert_eq!(verifier.authenticated_height(), Some(2));
+        assert!(matches!(
+            read_proof(&root, 3),
+            Err(ReplaySourceErrorV1::Missing { height: 3 })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_damaged_payload_reports_the_canonical_proof_checksum_failure() -> Result<()> {
+        let native = NativeFinalityFixture::new();
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join(proof_name(2));
+        let mismatch = || {
+            matches!(
+                read_proof(&root, 2),
+                Err(ReplaySourceErrorV1::Unavailable { reason })
+                    if reason == "certified height 2: canonical proof checksum mismatch"
+            )
+        };
+        assert!(!mismatch());
+        std::fs::write(&path, norito::encode_canonical(native.genesis_proof())?)?;
+        assert!(!mismatch());
+        let mut bytes = norito::encode_canonical(native.latest())?;
+        std::fs::write(&path, &bytes)?;
+        read_proof(&root, 2)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes)?;
+        assert!(mismatch());
+        File::create(&path)?.set_len(u64::try_from(SUMERAGI_FINALITY_RESPONSE_MAX_BYTES)? + 1)?;
+        assert!(!mismatch());
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_height_truncated_extended_and_oversized_files_are_unavailable() -> Result<()> {
+        let native = NativeFinalityFixture::new();
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join(proof_name(2));
+        let refused = || {
+            assert!(matches!(
+                read_proof(&root, 2),
+                Err(ReplaySourceErrorV1::Unavailable { .. })
+            ));
+        };
+        std::fs::write(&path, norito::encode_canonical(native.genesis_proof())?)?;
+        refused();
+        let mut bytes = norito::encode_canonical(native.latest())?;
+        std::fs::write(&path, &bytes[..bytes.len() - 1])?;
+        refused();
+        bytes.push(0);
+        std::fs::write(&path, &bytes)?;
+        refused();
+        File::create(&path)?.set_len(u64::try_from(SUMERAGI_FINALITY_RESPONSE_MAX_BYTES)? + 1)?;
+        refused();
+        Ok(())
+    }
+
+    #[test]
+    fn offline_requires_explicit_canonical_pins_and_a_closed_board() {
+        let native = NativeFinalityFixture::new();
+        let board = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/governance/anonymous_ballot_http_v1/board.nrt");
+        let mut args = [
+            "--offline".into(),
+            native.chain_id().into(),
+            native.network_id().to_string().into(),
+            "absent".into(),
+            board.into_os_string(),
+            "2".into(),
+            "0".into(),
+        ];
+        for count in 0..args.len() {
+            assert_eq!(run(&args[..count]).unwrap_err().to_string(), USAGE);
+        }
+        let mut json = vec![OsString::from("--json")];
+        json.extend_from_slice(&args);
+        assert!(
+            run(&json)
+                .unwrap_err()
+                .to_string()
+                .contains("no closure record")
+        );
+        assert!(
+            run(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("no closure record")
+        );
+        args[2] = "invalid".into();
+        assert_eq!(
+            run(&args).unwrap_err().to_string(),
+            "invalid".parse::<NetworkId>().unwrap_err().to_string()
+        );
+        args[1] = "".into();
+        assert_eq!(
+            run(&args).unwrap_err().to_string(),
+            "".parse::<ChainId>().unwrap_err().to_string()
+        );
+    }
 
     #[test]
     fn open_board_cannot_be_verified_as_closed() {
@@ -157,7 +422,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            request(board)
+            closed_board(board)
                 .unwrap_err()
                 .to_string()
                 .contains("no closure record")

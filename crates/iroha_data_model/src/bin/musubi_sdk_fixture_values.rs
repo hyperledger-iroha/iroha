@@ -203,14 +203,12 @@ fn signed_seed_receipt(
         issued_at_ms: 1_000,
         expires_at_ms: 2_000,
     };
-    let receipt = MusubiSeedIngressReceiptV1 {
-        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-            public_key: broker.public_key().clone(),
-            signature: SignatureOf::try_from_hash(broker.private_key(), payload.signing_hash())
-                .expect("sign SDK seed-ingress receipt"),
-        }],
-        payload,
-    };
+    let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+        public_key: broker.public_key().clone(),
+        signature: SignatureOf::try_from_hash(broker.private_key(), payload.signing_hash())
+            .expect("sign SDK seed-ingress receipt"),
+    }];
+    let receipt = MusubiSeedIngressReceiptV1::new(payload, approvals, None);
     receipt
         .verify(&receipt.payload.binding, 1_001)
         .expect("SDK seed-ingress receipt signature");
@@ -254,17 +252,12 @@ fn signed_provider_attestation(
         version: MUSUBI_REGISTRY_VERSION_V1,
         binding: binding.clone(),
     };
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-            public_key: owner_keypair.public_key().clone(),
-            signature: SignatureOf::try_from_hash(
-                owner_keypair.private_key(),
-                payload.signing_hash(),
-            )
+    let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+        public_key: owner_keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(owner_keypair.private_key(), payload.signing_hash())
             .expect("sign SDK provider attestation"),
-        }],
-        payload,
-    };
+    }];
+    let attestation = MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
     attestation
         .verify(&binding)
         .expect("SDK provider attestation signature");

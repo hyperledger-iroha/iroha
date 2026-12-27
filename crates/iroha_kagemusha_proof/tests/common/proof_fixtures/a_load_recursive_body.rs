@@ -47,6 +47,9 @@ impl Original {
                 );
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Keep the actual parent pinned through creation, linking and sync.
+                #[cfg(windows)]
+                let directory = iroha_fs::OwnerDirectory::open(path.parent().unwrap()).unwrap();
                 let pending = path.with_extension("pending");
                 match fs::symlink_metadata(&pending) {
                     Ok(metadata) => {
@@ -65,6 +68,10 @@ impl Original {
                 file.sync_all().unwrap();
                 fs::hard_link(&pending, path).unwrap();
                 fs::remove_file(pending).unwrap();
+                drop(file);
+                #[cfg(windows)]
+                directory.sync().unwrap();
+                #[cfg(not(windows))]
                 File::open(path.parent().unwrap())
                     .unwrap()
                     .sync_all()
@@ -208,7 +215,7 @@ pub fn authenticated_load(
         .into_retained();
     assert!(matches!(
         other.resume(detached),
-        Err(iroha_kagemusha_proof::a_relation::native::load::Error::Input)
+        Err(iroha_kagemusha_proof::a_relation::native::Error::Input)
     ));
     drop(other);
     let inputs = source.inputs;

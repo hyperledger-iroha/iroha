@@ -58,6 +58,13 @@ impl Execute for SetAssetFiV1 {
         }
         let old = asset_fi::fi(tx.world(), &value.asset_definition_id, &value.fi_account_id)?;
         next_revision(old.map(|old| old.revision), value.revision)?;
+        if !value.enabled {
+            super::asset_uid_enrollment::ensure_staking_custody_stays_enabled(
+                tx,
+                &value.asset_definition_id,
+                &value.fi_account_id,
+            )?;
+        }
         let bytes = asset_uid::encode(&value)?;
         tx.world.smart_contract_state.insert(
             asset_fi::fi_key(&value.asset_definition_id, &value.fi_account_id),

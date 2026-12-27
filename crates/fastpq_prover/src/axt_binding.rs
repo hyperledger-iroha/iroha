@@ -10,8 +10,9 @@ use iroha_data_model::{
     account::AccountId,
     asset::id::AssetDefinitionId,
     fastpq::{
-        FastpqOperationKind, FastpqPublicInputs, FastpqRolePermissionDelta, FastpqStateTransition,
-        FastpqTransitionBatch, TRANSFER_TRANSCRIPTS_METADATA_KEY,
+        FastpqOperationKind, FastpqPublicInputs, FastpqPublicTransferStatementV1,
+        FastpqRolePermissionDelta, FastpqStateTransition, FastpqTransitionBatch,
+        TRANSFER_TRANSCRIPTS_METADATA_KEY,
     },
     nexus::{
         AxtEffectBinding, AxtFastpqBinding, AxtFinalizedSpendAnchorV1, AxtProofEnvelope,
@@ -80,10 +81,9 @@ mod compact;
 /// fields but cannot build one from unverified values.
 ///
 /// The roots, transaction-set commitment and digests are the ones the envelope
-/// itself states. The anchored verifier has compared the data space, both roots
-/// and the transaction set with a finalized anchor; the unanchored verifiers
-/// have not, so their caller must compare these fields with its own
-/// authenticated state before relying on them.
+/// itself states. The anchored verifier compares the entire transfer statement
+/// with a caller-supplied reconstruction and binds the complete World roots
+/// through the receipt. The caller owns finality and source authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AxtVerifiedProof {
@@ -501,44 +501,6 @@ pub fn verify_axt_proof_envelope(envelope: &AxtProofEnvelope) -> Result<AxtVerif
     verify_axt_proof_envelope_inner(envelope, None, None)
 }
 
-/// Verify a transfer proof against an independently authenticated finalized anchor.
-///
-/// The caller must resolve the exact anchor from immutable finalized consensus
-/// state and authenticate its network, lane/incarnation, block, QC, committee,
-/// issuer signatures and spend nonce. It must also establish successful finalized
-/// execution and the exact transfer facts for the selected source transaction.
-/// Merely supplying an anchor does not authenticate it, and this function does not authorize a spend by itself.
-///
-/// Exact ordered canonical transaction wires must reproduce the anchor's set
-/// digest and contain the binding's execution-call identity exactly once. The
-/// proof's pre/post roots and transaction-set digest are then compared byte for
-/// byte with that anchor before cryptographic verification. No local transfer
-/// subtree root or sorted execution-identity digest is substituted. Only the
-/// witnessed transfer profile is admitted; opaque effect carriers cannot be used.
-///
-/// # Errors
-/// Rejects an invalid anchor, absent/non-positive expiry, excessive transaction
-/// witness, wrong transaction order/wires or execution membership, any mismatch
-/// in the public roots, dataspace, DA commitment or expiry, and invalid proofs.
-///
-/// TODO: export this entry point again once an admission path resolves the
-/// authoritative finalized anchor; until then it is compiled only for tests.
-#[cfg(test)]
-fn verify_axt_proof_envelope_against_anchor_v1(
-    envelope: &AxtProofEnvelope,
-    expiry_slot: Option<u64>,
-    authoritative_anchor: &AxtFinalizedSpendAnchorV1,
-    ordered_transactions: &[TransactionEntrypoint],
-) -> Result<AxtVerifiedProof> {
-    verify_axt_proof_envelope_against_anchor_inner_v1(
-        envelope,
-        expiry_slot,
-        authoritative_anchor,
-        ordered_transactions,
-        None,
-    )
-}
-
 /// Verify one exact proof-bound transfer and its caller-supplied source receipt claim.
 ///
 /// This verifies both the finalized-anchor claim and the full transfer
@@ -550,6 +512,12 @@ fn verify_axt_proof_envelope_against_anchor_v1(
 /// admission. This function does not verify issuer authority or authorize a
 /// remote spend by itself.
 ///
+/// The caller must independently reconstruct `expected_transfer` from the
+/// finalized transfer transcripts after verifying the complete quantity tape
+/// against the certified ordinary writes. Its inner balance roots are distinct
+/// from the complete World roots authenticated by the anchor and receipt.
+/// Never copy the expectation from the submitted proof.
+///
 /// # Errors
 /// Rejects malformed or inconsistent source claims, an occurrence absent from
 /// the proof-bound FASTPQ transcript, and every anchored proof error.
@@ -560,6 +528,7 @@ pub fn verify_axt_proof_envelope_against_anchor_and_claimed_source_v1(
     ordered_transactions: &[TransactionEntrypoint],
     claimed_receipt: &AxtSourceSuccessReceiptV1,
     claimed_occurrence: &AxtSourceTransferOccurrenceV1,
+    expected_transfer: &FastpqPublicTransferStatementV1,
 ) -> Result<AxtVerifiedProof> {
     claimed_occurrence
         .validate()
@@ -584,6 +553,7 @@ pub fn verify_axt_proof_envelope_against_anchor_and_claimed_source_v1(
         authoritative_anchor,
         ordered_transactions,
         Some(claimed_occurrence),
+        expected_transfer,
     )?;
     if verified.source_success_receipt_digest != Some(receipt_digest) {
         return Err(Error::InvalidAxtBinding {
@@ -599,6 +569,7 @@ fn verify_axt_proof_envelope_against_anchor_inner_v1(
     authoritative_anchor: &AxtFinalizedSpendAnchorV1,
     ordered_transactions: &[TransactionEntrypoint],
     claimed_occurrence: Option<&AxtSourceTransferOccurrenceV1>,
+    expected_transfer: &FastpqPublicTransferStatementV1,
 ) -> Result<AxtVerifiedProof> {
     enforce_axt_fastpq_payload_limit(&envelope.proof)?;
     if ordered_transactions.len() > iroha_data_model::nexus::MAX_AXT_FINALIZED_TRANSACTIONS_V1 {
@@ -664,21 +635,35 @@ fn verify_axt_proof_envelope_against_anchor_inner_v1(
         .expect("bounded finalized transaction set fits u32");
     verify_axt_proof_envelope_inner(
         envelope,
-        Some((authoritative_anchor, expiry_slot, source_position)),
+        Some(FinalizedTransfer {
+            anchor: authoritative_anchor,
+            expiry_slot,
+            source_position,
+            expected: expected_transfer,
+        }),
         claimed_occurrence,
     )
 }
 
+#[derive(Clone, Copy)]
+struct FinalizedTransfer<'a> {
+    anchor: &'a AxtFinalizedSpendAnchorV1,
+    expiry_slot: Option<u64>,
+    source_position: u32,
+    expected: &'a FastpqPublicTransferStatementV1,
+}
+
 fn verify_axt_proof_envelope_inner(
     envelope: &AxtProofEnvelope,
-    finalized: Option<(&AxtFinalizedSpendAnchorV1, Option<u64>, u32)>,
+    finalized: Option<FinalizedTransfer<'_>>,
     claimed_occurrence: Option<&AxtSourceTransferOccurrenceV1>,
 ) -> Result<AxtVerifiedProof> {
     compact::verify_envelope(envelope, finalized, claimed_occurrence)
 }
 fn require_finalized_public_inputs_v1(
-    inputs: &PublicInputs,
+    inputs: &FastpqPublicInputs,
     anchor: &AxtFinalizedSpendAnchorV1,
+    expected: &FastpqPublicInputs,
 ) -> Result<()> {
     if inputs.dsid != dsid_bytes(anchor.dataspace_id.as_u64()) {
         return Err(Error::InvalidAxtBinding {
@@ -686,12 +671,8 @@ fn require_finalized_public_inputs_v1(
         });
     }
     for (field, actual, expected) in [
-        ("old_root", &inputs.old_root, anchor.pre_state_root.as_ref()),
-        (
-            "new_root",
-            &inputs.new_root,
-            anchor.post_state_root.as_ref(),
-        ),
+        ("old_root", &inputs.old_root, &expected.old_root),
+        ("new_root", &inputs.new_root, &expected.new_root),
         (
             "tx_set_hash",
             &inputs.tx_set_hash,
@@ -705,6 +686,11 @@ fn require_finalized_public_inputs_v1(
                 ),
             });
         }
+    }
+    if inputs != expected {
+        return Err(Error::InvalidAxtBinding {
+            details: "FastPQ public inputs differ from the original transfer statement".into(),
+        });
     }
     Ok(())
 }
@@ -1400,8 +1386,10 @@ fn canonical_remote_account(value: &str, field: &str) -> Result<AccountId> {
             details: format!("remote-spend {field} account must use canonical I105 text"),
         });
     }
-    // The canonical parser validates the configured chain discriminant and literal
-    // under the caller's inherited inbound budget before returning the account.
+    // The inline AccountId parser does not charge its scratch. These literals
+    // come from committed claim metadata, so reserve against the caller's scope.
+    iroha_data_model::account::reserve_account_literal_decode(value)
+        .map_err(|source| Error::TransferMetadataDecode { source })?;
     AccountId::parse_encoded(value).map_err(|error| Error::InvalidAxtBinding {
         details: format!("remote-spend {field} account is not canonical I105: {error}"),
     })
@@ -1409,7 +1397,7 @@ fn canonical_remote_account(value: &str, field: &str) -> Result<AccountId> {
 
 /// Exact public metadata byte fields accepted by the offline compact relation.
 ///
-/// The type cannot carry the legacy batch seal or private transcript metadata.
+/// The public fields exclude the batch seal and private transcript metadata.
 #[derive(Clone, Copy)]
 pub struct AxtPublicMetadataBytes<'a> {
     /// Concrete execution parameter, exact-compared to the canonical binding.
@@ -1447,7 +1435,7 @@ pub struct AxtProofContextMirrors {
     pub(crate) expiry_slot: Option<u64>,
 }
 
-/// Check path-free prepared facts using the same AXT predicates as legacy replay.
+/// Check path-free prepared transfers against the public AXT predicates.
 ///
 /// The caller must first apply its public resource bounds. This validates the
 /// public relation, not source finality, permissions, or handle signatures.
@@ -1516,7 +1504,7 @@ pub fn validate_axt_public_transfer_facts<V>(
     .map(|_| ())
 }
 
-/// Parse the exact legacy public encodings and compare their outer mirrors.
+/// Check each compact AXT execution field against its proof envelope or blob mirror.
 pub fn validate_axt_public_metadata(
     binding: &AxtFastpqBinding,
     metadata: AxtPublicMetadataBytes<'_>,

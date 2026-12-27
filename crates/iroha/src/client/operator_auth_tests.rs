@@ -635,3 +635,287 @@ fn client_debug_reports_listener_token_provenance_without_secret() {
     assert!(configured.contains("<redacted>"));
     assert!(!configured.contains("sdk-debug-token-sentinel"));
 }
+
+/// The request and response recorded from Torii's own handler. The Torii test
+/// `protected_namespaces_draft_matches_the_shared_client_fixture` fails when the handler differs.
+fn protected_namespaces_golden() -> (norito::json::Value, norito::json::Value) {
+    let golden: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../fixtures/governance/protected_namespaces_draft_v1.json"
+    ))
+    .expect("protected-namespaces draft fixture");
+    (golden["request"].clone(), golden["response"].clone())
+}
+
+fn protected_namespaces_list() -> Vec<String> {
+    vec!["apps".to_owned(), "system".to_owned()]
+}
+
+/// Answer one draft call with `response` and return the client's result and the sent request.
+fn draft_protected_namespaces_against(
+    response: &norito::json::Value,
+    authority: Option<&iroha_data_model::account::AccountId>,
+) -> (
+    eyre::Result<super::ProtectedNamespacesDraftV1>,
+    crate::http_default::RequestSnapshot,
+) {
+    let body = norito::json::to_json(response).expect("encode draft response");
+    super::evidence_http_tests::capture_request(
+        super::evidence_http_tests::json_response(StatusCode::OK, &body),
+        |mock_transport| {
+            let client = client_with_base_url(base_url()).with_test_http_transport(mock_transport);
+            crate::blocking::Client::from_client(client)
+                .expect("blocking client")
+                .operator_client(checked_random_keypair())
+                .expect("operator client")
+                .draft_protected_namespaces(&protected_namespaces_list(), authority)
+        },
+    )
+}
+
+#[test]
+fn protected_namespaces_draft_is_operator_signed_and_returned_in_full() {
+    let (request, response) = protected_namespaces_golden();
+    let (draft, snapshot) = draft_protected_namespaces_against(&response, None);
+    let draft = draft.expect("the handler's own draft must be accepted");
+    assert!(draft.ok && !draft.submitted);
+    assert_eq!(draft.namespace_count, 2);
+    assert_eq!(draft.tx_instructions.len(), 1);
+    assert_eq!(draft.tx_instructions[0].wire_id, "iroha.set_parameter");
+    assert!(draft.signable_transaction_b64.is_none());
+    assert_eq!(
+        norito::json::to_value(&draft).expect("encode typed draft"),
+        response,
+        "the typed draft must keep every field the handler returned"
+    );
+
+    assert_eq!(snapshot.method, HttpMethod::POST);
+    assert_eq!(snapshot.url.path(), "/v1/gov/protected-namespaces");
+    assert_eq!(
+        norito::json::from_slice::<norito::json::Value>(&snapshot.body).expect("request JSON"),
+        request
+    );
+    for header in [
+        HEADER_OPERATOR_PUBLIC_KEY,
+        HEADER_OPERATOR_TIMESTAMP_MS,
+        HEADER_OPERATOR_NONCE,
+        HEADER_OPERATOR_SIGNATURE,
+    ] {
+        assert!(
+            snapshot
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(header)),
+            "missing operator header {header}"
+        );
+    }
+}
+
+#[test]
+fn protected_namespaces_draft_rejects_anything_but_the_requested_change() {
+    type Mutation = fn(&mut norito::json::Map);
+    let mutations: [(&str, Mutation); 10] = [
+        ("the retired applied response", |draft| {
+            draft.clear();
+            draft.insert("ok".into(), true.into());
+            draft.insert("applied".into(), 2_u64.into());
+        }),
+        ("an extra applied field", |draft| {
+            draft.insert("applied".into(), 2_u64.into());
+        }),
+        ("a missing signable field", |draft| {
+            draft.remove("signable_transaction_b64");
+        }),
+        ("a failed draft", |draft| {
+            draft.insert("ok".into(), false.into());
+        }),
+        ("a claimed submission", |draft| {
+            draft.insert("submitted".into(), true.into());
+        }),
+        ("another list length", |draft| {
+            draft.insert("namespace_count".into(), 1_u64.into());
+        }),
+        ("no instruction", |draft| {
+            draft.insert("tx_instructions".into(), Vec::new().into());
+        }),
+        ("a second instruction", |draft| {
+            let instructions = draft["tx_instructions"].as_array().expect("instructions");
+            let doubled = [instructions.clone(), instructions.clone()].concat();
+            draft.insert("tx_instructions".into(), doubled.into());
+        }),
+        ("another namespace in the instruction", |draft| {
+            let instruction = &draft["tx_instructions"].as_array().expect("instructions")[0];
+            let payload = instruction["payload_hex"].as_str().expect("payload");
+            // The payload carries the list as JSON text: `apps` becomes `appz`.
+            let altered = payload.replacen("61707073", "6170707a", 1);
+            assert_ne!(altered, payload);
+            let mut altered_instruction = norito::json::Map::new();
+            altered_instruction.insert("wire_id".into(), instruction["wire_id"].clone());
+            altered_instruction.insert("payload_hex".into(), altered.into());
+            draft.insert(
+                "tx_instructions".into(),
+                vec![norito::json::Value::from(altered_instruction)].into(),
+            );
+        }),
+        ("an unrequested signable transaction", |draft| {
+            draft.insert("signable_transaction_b64".into(), "AAAA".into());
+        }),
+    ];
+    for (case, mutate) in mutations {
+        let (_, response) = protected_namespaces_golden();
+        let norito::json::Value::Object(mut fields) = response else {
+            panic!("draft fixture must be an object");
+        };
+        mutate(&mut fields);
+        let (result, _) =
+            draft_protected_namespaces_against(&norito::json::Value::Object(fields), None);
+        assert!(result.is_err(), "{case} must be refused: {result:?}");
+    }
+}
+
+/// The JavaScript and Python clients compare a signable payload with this fixture case. Only here
+/// does the real transaction builder produce it.
+#[test]
+fn protected_namespaces_signable_fixture_is_the_transaction_builders_payload() {
+    use base64::Engine as _;
+    use iroha_data_model::{
+        account::AccountId,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+    };
+
+    let golden: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../fixtures/governance/protected_namespaces_draft_v1.json"
+    ))
+    .expect("protected-namespaces draft fixture");
+    let text = |key: &str| {
+        golden["signable"][key]
+            .as_str()
+            .expect("signable fixture text")
+            .to_owned()
+    };
+    let authority = AccountId::parse_encoded(&text("authority")).expect("fixture authority");
+    let network: iroha_data_model::NetworkId =
+        text("network_id").parse().expect("fixture network ID");
+    let created = golden["signable"]["creation_time_ms"]
+        .as_u64()
+        .expect("fixture creation time");
+    let draft: super::ProtectedNamespacesDraftV1 =
+        norito::json::from_value(golden["response"].clone()).expect("typed draft fixture");
+    let instruction =
+        super::decode_governance_proposal_instruction_draft(&draft.tx_instructions[0], "test")
+            .expect("fixture instruction");
+
+    let mut builder = TransactionBuilder::new(
+        network,
+        authority,
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([instruction]);
+    builder.set_creation_time(std::time::Duration::from_millis(created));
+    assert_eq!(
+        text("signable_transaction_b64"),
+        base64::engine::general_purpose::STANDARD.encode(builder.encode_payload())
+    );
+}
+
+#[test]
+fn protected_namespaces_signable_transaction_must_match_the_request_exactly() {
+    use base64::Engine as _;
+    use iroha_data_model::{
+        account::AccountId,
+        isi::InstructionBox,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+    };
+
+    let (_, golden) = protected_namespaces_golden();
+    let expected: super::ProtectedNamespacesDraftV1 =
+        norito::json::from_value(golden).expect("typed draft fixture");
+    let instruction: InstructionBox =
+        super::decode_governance_proposal_instruction_draft(&expected.tx_instructions[0], "test")
+            .expect("fixture instruction");
+    let network = client_with_base_url(base_url()).network_id;
+    let other_network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"another network")),
+    );
+    let authority = AccountId::new(checked_random_keypair().public_key().clone());
+    let other_authority = AccountId::new(checked_random_keypair().public_key().clone());
+    let no_limits = || FeePaymentIntent::authority(Vec::new(), None);
+    let build = |network, authority: &AccountId, fee, instructions: Vec<InstructionBox>| {
+        TransactionBuilder::new(network, authority.clone(), fee).with_instructions(instructions)
+    };
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert("note".parse().expect("metadata key"), "extra");
+
+    let respond = |builder: Option<TransactionBuilder>| {
+        let mut draft = expected.clone();
+        draft.signable_transaction_b64 = builder.map(|builder| {
+            base64::engine::general_purpose::STANDARD.encode(builder.encode_payload())
+        });
+        let response = norito::json::to_value(&draft).expect("encode draft");
+        draft_protected_namespaces_against(&response, Some(&authority))
+    };
+
+    let exact = build(network, &authority, no_limits(), vec![instruction.clone()]);
+    let (accepted, snapshot) = respond(Some(exact.clone()));
+    accepted.expect("the exact signable transaction must be accepted");
+    let sent: norito::json::Value = norito::json::from_slice(&snapshot.body).expect("request JSON");
+    assert!(
+        sent["authority"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "the request must name the authority: {sent:?}"
+    );
+
+    let (missing, _) = respond(None);
+    assert!(
+        missing
+            .expect_err("a missing signable transaction must be refused")
+            .to_string()
+            .contains("exactly when an authority is requested")
+    );
+    for (case, builder) in [
+        (
+            "another network",
+            build(
+                other_network,
+                &authority,
+                no_limits(),
+                vec![instruction.clone()],
+            ),
+        ),
+        (
+            "another authority",
+            build(
+                network,
+                &other_authority,
+                no_limits(),
+                vec![instruction.clone()],
+            ),
+        ),
+        (
+            "added fee terms",
+            build(
+                network,
+                &authority,
+                FeePaymentIntent::authority(Vec::new(), std::num::NonZeroU64::new(1)),
+                vec![instruction.clone()],
+            ),
+        ),
+        (
+            "a second instruction",
+            build(
+                network,
+                &authority,
+                no_limits(),
+                vec![instruction.clone(), instruction.clone()],
+            ),
+        ),
+        ("added metadata", exact.with_metadata(metadata)),
+    ] {
+        let (result, _) = respond(Some(builder));
+        let error = result.expect_err(case).to_string();
+        assert!(
+            error.contains("does not match the request in its network, authority, instructions"),
+            "{case} must be refused by the comparison: {error}"
+        );
+    }
+}

@@ -2,10 +2,8 @@
 use super::*;
 
 fn directory() -> (tempfile::TempDir, PathBuf) {
-    let temporary = tempfile::Builder::new()
-        .prefix(".portable-signer-journal-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let temporary =
+        crate::runtime_credential::credential_fixture_directory(".portable-signer-journal-");
     let private = PrivateDirectory::open_or_create(temporary.path().join("receipts")).unwrap();
     let path = private.path().to_owned();
     drop(private);
@@ -234,27 +232,36 @@ fn native_lock_control_substitution_never_becomes_missing_receipt_authority() {
     }
 }
 
+const CHILD_PATH: &str = "IROHA_PORTABLE_SIGNER_JOURNAL_LEASE_CHILD_PATH";
+
+#[test]
+#[ignore = "invoked by the pinned receipt parent with its live journal"]
+fn receipt_lease_child() {
+    let path = PathBuf::from(std::env::var_os(CHILD_PATH).expect("parent journal path"));
+    assert!(
+        path.join(LOCK_NAME).is_file(),
+        "missing parent journal lock"
+    );
+    assert!(SignerReceiptJournalV1::open_test(&path, SignerReceiptPurposeV1::StreamToken).is_err());
+}
+
 #[test]
 fn native_pinned_receipt_excludes_a_separate_process_until_its_last_owner_drops() {
-    const CHILD_PATH: &str = "IROHA_PORTABLE_SIGNER_JOURNAL_LEASE_CHILD_PATH";
-    const CHILD_TEST: &str = "signer_operation::journal::portable_tests::native_pinned_receipt_excludes_a_separate_process_until_its_last_owner_drops";
-    if let Some(path) = std::env::var_os(CHILD_PATH) {
-        assert!(
-            SignerReceiptJournalV1::open_test(
-                Path::new(&path),
-                SignerReceiptPurposeV1::StreamToken
-            )
-            .is_err()
-        );
-        return;
-    }
+    const CHILD_TEST: &str = "signer_operation::journal::portable_tests::receipt_lease_child";
     let (_temporary, path) = directory();
     let writer =
         SignerReceiptJournalV1::open_test(&path, SignerReceiptPurposeV1::StreamToken).unwrap();
     let pinned = writer.stage([7; 32], b"retained process lease").unwrap();
     drop(writer);
     let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", CHILD_TEST, "--nocapture", "--color", "never"])
+        .args([
+            "--ignored",
+            "--exact",
+            CHILD_TEST,
+            "--nocapture",
+            "--color",
+            "never",
+        ])
         .env(CHILD_PATH, &path)
         .output()
         .unwrap();

@@ -113,7 +113,7 @@ where
                 let raw = &value["--break-mask=".len()..];
                 mask_override = Some(parse_mask(raw)?);
             }
-            value if value.starts_with('-') => {
+            value if value != "-" && value.starts_with('-') => {
                 return Err(ParseError::Message(format!("unknown flag `{value}`")));
             }
             path => {
@@ -288,6 +288,12 @@ mod tests {
         );
         assert_eq!(config.profile.max_size, ChunkProfile::DEFAULT.max_size);
         assert_eq!(config.profile.break_mask, ChunkProfile::DEFAULT.break_mask);
+    }
+    #[test]
+    fn parse_cli_accepts_one_stdin_operand() {
+        assert_eq!(parse(&["--profile", "sf1", "-"]).unwrap().input, "-");
+        assert!(matches!(parse(&["-", "file"]), Err(ParseError::Message(_))));
+        assert!(matches!(parse(&["-x"]), Err(ParseError::Message(_))));
     }
     #[test]
     fn parse_cli_overrides_profile_and_params() {

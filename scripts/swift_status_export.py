@@ -1207,18 +1207,12 @@ def post_slack_notification(
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(argv if argv is not None else sys.argv[1:])
-    if raw_args:
-        first = raw_args[0]
-        if first in {"telemetry-override", "telemetry"}:
-            remainder = raw_args[1:]
-            if first == "telemetry":
-                if not remainder or remainder[0] != "override":
-                    raise SystemExit("usage: telemetry override <args>")
-                remainder = remainder[1:]
-            return _run_telemetry_override_command(remainder)
+    if raw_args and raw_args[0] == "telemetry-override":
+        return _run_telemetry_override_command(raw_args[1:])
 
     parser = argparse.ArgumentParser(
-        description="Generate Swift parity/CI weekly status exports from dashboard feeds."
+        description="Generate Swift parity/CI weekly status exports from dashboard feeds.",
+        epilog="Use %(prog)s telemetry-override --help to manage telemetry overrides.",
     )
     repo_root = Path(__file__).resolve().parents[1]
     default_parity = repo_root / "dashboards" / "data" / "mobile_parity.sample.json"

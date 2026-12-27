@@ -56,12 +56,20 @@ def test_local_build_and_test_profiles_reuse_incremental_dependencies() -> None:
 
 
 def test_real_cargo_reuses_a_dev_dependency_during_test_compilation(tmp_path: Path) -> None:
-    """Exercise Cargo freshness with the actual workspace's local profile settings."""
+    """Test the real profiles and the measurement dependency used by PLONK tests."""
     cargo = shutil.which("cargo")
     if cargo is None:
         pytest.skip("Cargo is required for the real profile reuse check")
     profiles = _manifest()["profile"]
-    source = '[workspace]\nresolver = "2"\nmembers = ["dependency", "consumer"]\n'
+    # The proof library reaches libc without defaults via its crypto dependencies.
+    # Its test-only measurement recorder must not unify extra features onto that
+    # transitive dependency and invalidate the entire proof graph.
+    recorder = MANIFEST.parent / "crates/iroha_measurement/Cargo.toml"
+    native = tomllib.loads(recorder.read_text(encoding="utf-8"))["target"]["cfg(unix)"]["dependencies"]["libc"]
+    options = native if isinstance(native, dict) else {}
+    defaults = json.dumps(options.get("default-features", True))
+    features = json.dumps(options.get("features", []))
+    source = '[workspace]\nresolver = "2"\nmembers = ["native", "dependency", "consumer"]\n'
     for name in ("dev", "test"):
         for suffix, settings in (
             ("", profiles[name]),
@@ -73,15 +81,22 @@ def test_real_cargo_reuses_a_dev_dependency_during_test_compilation(tmp_path: Pa
                               if not isinstance(value, dict))
     (tmp_path / "Cargo.toml").write_text(source)
     shutil.copyfile(MANIFEST.with_name("rust-toolchain.toml"), tmp_path / "rust-toolchain.toml")
-    for name in ("dependency", "consumer"):
+    for name in ("native", "dependency", "consumer"):
         directory = tmp_path / name
         (directory / "src").mkdir(parents=True)
         manifest = f'[package]\nname = "warm_{name}"\nversion = "0.0.0"\nedition = "2024"\n'
-        if name == "dependency":
+        if name == "native":
+            manifest += '[features]\ndefault = ["std"]\nstd = []\n'
+            rust = "//! A native dependency shared between proof code and its tests.\n"
+            filename = "lib.rs"
+        elif name == "dependency":
+            manifest += '[dependencies]\nwarm_native = { path = "../native", default-features = false }\n'
             rust = "//! A dependency for the profile reuse test.\npub fn answer() -> u32 { 42 }\n"
             filename = "lib.rs"
         else:
             manifest += '[dependencies]\nwarm_dependency = { path = "../dependency" }\n'
+            manifest += ('[dev-dependencies]\nwarm_native = { path = "../native", '
+                         f'default-features = {defaults}, features = {features} }}\n')
             rust = "//! A consumer for the profile reuse test.\nfn main() { assert_eq!(warm_dependency::answer(), 42); }\n"
             filename = "main.rs"
         (directory / "Cargo.toml").write_text(manifest)
@@ -101,6 +116,9 @@ def test_real_cargo_reuses_a_dev_dependency_during_test_compilation(tmp_path: Pa
         dependency, = [item for item in artifacts if item.get("reason") == "compiler-artifact"
                        and item["target"]["name"] == "warm_dependency"]
         assert dependency["fresh"] is fresh, result.stderr
+        native_unit, = [item for item in artifacts if item.get("reason") == "compiler-artifact"
+                        and item["target"]["name"] == "warm_native"]
+        assert native_unit["fresh"] is fresh and native_unit["features"] == [], result.stderr
     assert any((tmp_path / "target/debug/incremental").iterdir())
 
 

@@ -124,7 +124,7 @@ impl State {
         {
             pending_parliament_telemetry_events = Some(Vec::new());
         }
-        pending_public_lane_slash_observability = Some(Vec::new());
+        pending_public_lane_slash_observability = Some(SlashObservations::default());
         #[cfg(feature = "zk-preverify")]
         {
             zk_dedup = Some(iroha_core_zk::DedupCache::default());
@@ -185,7 +185,7 @@ impl State {
             let block = StateBlock::from_fields(StateBlockFields {
                 genesis_crypto_policy: None,
                 genesis_staking_policy: None,
-                genesis_child_runtime: None,
+                genesis_runtime_foundation: None,
                 local_storage_refusal: None,
                 _ivm_refunds: pipeline_ivm_prepared_cache
                     .as_ref()
@@ -203,7 +203,7 @@ impl State {
                 transactions: storage_transactions::TransactionsBlockField::new(transactions),
                 ordinary_carrier_membership_source: None,
                 network_policy_routes: None,
-                network_signatures_prechecked: false,
+                network_signatures: Vec::new(),
                 commit_topology: block_field::BlockField::new(commit_topology),
                 prev_commit_topology: block_field::BlockField::new(prev_commit_topology),
                 sumeragi_lane_state_seal: None,
@@ -234,6 +234,7 @@ impl State {
                 settlement_engine: settlement_engine.take().expect("prepared State input"),
                 chain_id: chain_id.take().expect("prepared State input"),
                 network_id: self.network_id,
+                prepared_transfer_digests: Default::default(),
                 fastpq_transcripts: fastpq_transcripts.take().expect("prepared State input"),
                 fastpq_quantity_candidate: fastpq_quantity_candidate
                     .take()

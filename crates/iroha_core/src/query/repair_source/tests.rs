@@ -183,6 +183,12 @@ fn source_requires_both_live_admissions_exact_lease_owner_and_unchanged_claims()
     let fixture = Fixture::new();
     let now = (NOW + 3) * 1000;
     fixture.authorize(&fixture.request, now).unwrap();
+    let zero = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+    assert_eq!(
+        norito::with_decode_limits_scope(zero, || fixture.authorize(&fixture.request, now)),
+        Err(RepairSourceAuthorizationErrorV1::Deferred)
+    );
+    fixture.authorize(&fixture.request, now).unwrap();
     assert!(
         authorize_repair_source_v1(
             &fixture.admission.state.view(),

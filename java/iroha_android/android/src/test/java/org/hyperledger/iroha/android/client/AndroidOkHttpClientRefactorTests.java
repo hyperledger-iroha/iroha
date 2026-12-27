@@ -43,7 +43,8 @@ import org.hyperledger.iroha.android.telemetry.TelemetryObserver;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 import org.hyperledger.iroha.android.telemetry.TelemetryRecord;
 import org.hyperledger.iroha.android.telemetry.TelemetrySink;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.android.testing.TestAccountIds;
 import org.junit.Test;
 
 public final class AndroidOkHttpClientRefactorTests {
@@ -215,7 +216,7 @@ public final class AndroidOkHttpClientRefactorTests {
                     java.util.Collections.emptyList(), 1L))
             .setNetworkId(
                 org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed & 0xffL))
-            .setAuthority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            .setAuthority(TestAccountIds.ed25519Authority(0x51))
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
             .setTimeToLiveMs(5_000L)
@@ -232,10 +233,12 @@ public final class AndroidOkHttpClientRefactorTests {
       throw new IllegalStateException("Failed to encode transaction payload", ex);
     }
     final byte[] signature = new byte[64];
-    final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 1));
-    Arrays.fill(publicKey, (byte) (seed + 2));
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        TestAccountIds.ed25519Witness(0x51),
+        codec.schemaName());
   }
 
   private static TelemetryOptions telemetryOptions() {

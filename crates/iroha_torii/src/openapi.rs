@@ -146,6 +146,7 @@ fn standard_security_requirements(authentication: AuthenticationPolicy) -> Optio
     let canonical_single_signature = norito::json!({
         "IrohaCanonicalAccount": [],
         "IrohaCanonicalNonce": [],
+        "IrohaCanonicalPublicKey": [],
         "IrohaCanonicalSignature": [],
         "IrohaCanonicalTimestampMs": []
     });

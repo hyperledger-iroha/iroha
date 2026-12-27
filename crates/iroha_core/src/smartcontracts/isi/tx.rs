@@ -1,5 +1,4 @@
 //! Implementations for transaction queries.
-use crate::smartcontracts::isi::query::json_predicate::predicate_value_at_path;
 use crate::{
     execution_attempt::ExecutionAttemptError,
     kura::{KaigiSignalCandidateIndexError, KaigiSignalCandidatePosition},
@@ -12,46 +11,12 @@ use iroha_data_model::{
     block::{BlockHeader, SignedBlock},
     kaigi::KaigiId,
     query::{
-        CommittedTransaction, CommittedTxFilters, dsl::CompoundPredicate,
-        error::QueryExecutionFail, json::PredicateJson,
+        CommittedTransaction, CommittedTxFilters, dsl::CompoundPredicate, error::QueryExecutionFail,
     },
     transaction::signed::TransactionEntrypoint,
 };
-use norito::json::Value;
 use norito::{Decode, Encode};
 use std::{collections::BTreeSet, num::NonZeroUsize, ops::ControlFlow};
-fn block_hash_from_value(value: &Value) -> Option<HashOf<BlockHeader>> {
-    norito::json::from_value(value.clone()).ok()
-}
-fn entrypoint_hash_from_value(value: &Value) -> Option<HashOf<TransactionEntrypoint>> {
-    norito::json::from_value(value.clone()).ok()
-}
-fn account_id_from_value(value: &Value) -> Option<AccountId> {
-    norito::json::from_value(value.clone())
-        .ok()
-        .or_else(|| AccountId::parse_encoded(value.as_str()?).ok())
-}
-fn timestamp_ms_from_value(value: &Value) -> Option<u64> {
-    norito::json::from_value(value.clone()).ok()
-}
-fn result_status_from_value(value: &Value) -> Option<bool> {
-    norito::json::from_value(value.clone()).ok()
-}
-fn transaction_block_hash_field(field: &str) -> bool {
-    matches!(field, "block_hash" | "block" | "block.hash")
-}
-fn transaction_entrypoint_hash_field(field: &str) -> bool {
-    matches!(field, "entrypoint_hash" | "entrypoint.hash")
-}
-fn transaction_authority_field(field: &str) -> bool {
-    matches!(field, "authority" | "authority_id")
-}
-fn transaction_timestamp_field(field: &str) -> bool {
-    matches!(field, "timestamp_ms" | "creation_time_ms")
-}
-fn transaction_result_status_field(field: &str) -> bool {
-    matches!(field, "result_ok" | "result.is_ok")
-}
 fn intersect_block_candidate_heights(
     selected: &mut Option<BTreeSet<NonZeroUsize>>,
     candidates: BTreeSet<NonZeroUsize>,
@@ -61,176 +26,6 @@ fn intersect_block_candidate_heights(
     } else {
         *selected = Some(candidates);
     }
-}
-fn entrypoint_hash_candidate_heights(
-    hash: Option<HashOf<TransactionEntrypoint>>,
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let Some(hash) = hash else {
-        return Some(BTreeSet::new());
-    };
-    state_ro.kura().get_block_heights_by_entrypoint_hash(hash)
-}
-fn entrypoint_hash_candidate_heights_from_values(
-    values: &[Value],
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let mut candidates = BTreeSet::new();
-    for hash in values.iter().filter_map(entrypoint_hash_from_value) {
-        let indexed = state_ro.kura().get_block_heights_by_entrypoint_hash(hash)?;
-        candidates.extend(indexed);
-    }
-    Some(candidates)
-}
-fn authority_candidate_heights(
-    authority: Option<AccountId>,
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let Some(authority) = authority else {
-        return Some(BTreeSet::new());
-    };
-    state_ro
-        .kura()
-        .get_block_heights_by_transaction_authority(&authority)
-}
-fn authority_candidate_heights_from_values(
-    values: &[Value],
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let mut candidates = BTreeSet::new();
-    for authority in values.iter().filter_map(account_id_from_value) {
-        let indexed = state_ro
-            .kura()
-            .get_block_heights_by_transaction_authority(&authority)?;
-        candidates.extend(indexed);
-    }
-    Some(candidates)
-}
-fn timestamp_candidate_heights(
-    timestamp_ms: Option<u64>,
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let Some(timestamp_ms) = timestamp_ms else {
-        return Some(BTreeSet::new());
-    };
-    state_ro
-        .kura()
-        .get_block_heights_by_transaction_timestamp_ms(timestamp_ms)
-}
-fn timestamp_candidate_heights_from_values(
-    values: &[Value],
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let mut candidates = BTreeSet::new();
-    for timestamp_ms in values.iter().filter_map(timestamp_ms_from_value) {
-        let indexed = state_ro
-            .kura()
-            .get_block_heights_by_transaction_timestamp_ms(timestamp_ms)?;
-        candidates.extend(indexed);
-    }
-    Some(candidates)
-}
-fn result_status_candidate_heights(
-    result_status: Option<bool>,
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let Some(result_status) = result_status else {
-        return Some(BTreeSet::new());
-    };
-    state_ro
-        .kura()
-        .get_block_heights_by_transaction_result_status(result_status)
-}
-fn result_status_candidate_heights_from_values(
-    values: &[Value],
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let mut candidates = BTreeSet::new();
-    for result_status in values.iter().filter_map(result_status_from_value) {
-        let indexed = state_ro
-            .kura()
-            .get_block_heights_by_transaction_result_status(result_status)?;
-        candidates.extend(indexed);
-    }
-    Some(candidates)
-}
-fn transaction_candidate_block_heights(
-    predicate: &PredicateJson,
-    state_ro: &impl StateReadOnly,
-) -> Option<BTreeSet<NonZeroUsize>> {
-    let mut best = None;
-    for cond in &predicate.equals {
-        if transaction_block_hash_field(&cond.field) {
-            intersect_block_candidate_heights(
-                &mut best,
-                block_hash_from_value(&cond.value)
-                    .and_then(|hash| state_ro.block_height_by_hash(hash))
-                    .into_iter()
-                    .collect(),
-            );
-        }
-        if transaction_entrypoint_hash_field(&cond.field)
-            && let Some(candidates) =
-                entrypoint_hash_candidate_heights(entrypoint_hash_from_value(&cond.value), state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-        if transaction_authority_field(&cond.field)
-            && let Some(candidates) =
-                authority_candidate_heights(account_id_from_value(&cond.value), state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-        if transaction_timestamp_field(&cond.field)
-            && let Some(candidates) =
-                timestamp_candidate_heights(timestamp_ms_from_value(&cond.value), state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-        if transaction_result_status_field(&cond.field)
-            && let Some(candidates) =
-                result_status_candidate_heights(result_status_from_value(&cond.value), state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-    }
-    for cond in &predicate.r#in {
-        if transaction_block_hash_field(&cond.field) {
-            intersect_block_candidate_heights(
-                &mut best,
-                cond.values
-                    .iter()
-                    .filter_map(block_hash_from_value)
-                    .filter_map(|hash| state_ro.block_height_by_hash(hash))
-                    .collect(),
-            );
-        }
-        if transaction_entrypoint_hash_field(&cond.field)
-            && let Some(candidates) =
-                entrypoint_hash_candidate_heights_from_values(&cond.values, state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-        if transaction_authority_field(&cond.field)
-            && let Some(candidates) =
-                authority_candidate_heights_from_values(&cond.values, state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-        if transaction_timestamp_field(&cond.field)
-            && let Some(candidates) =
-                timestamp_candidate_heights_from_values(&cond.values, state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-        if transaction_result_status_field(&cond.field)
-            && let Some(candidates) =
-                result_status_candidate_heights_from_values(&cond.values, state_ro)
-        {
-            intersect_block_candidate_heights(&mut best, candidates);
-        }
-    }
-    best
 }
 fn transaction_filter_candidate_block_heights(
     filters: &CommittedTxFilters,
@@ -315,26 +110,14 @@ fn transaction_filter_candidate_block_heights(
     }
     best
 }
+/// Select candidate blocks for an indexable conjunction. A missing plan
+/// leaves the caller responsible for bounding or rejecting the scan.
 fn transaction_query_plan(
     filter: &CompoundPredicate<CommittedTransaction>,
     state_ro: &impl StateReadOnly,
-) -> (Option<PredicateJson>, Option<BTreeSet<NonZeroUsize>>) {
-    let predicate_json = filter
-        .json_payload()
-        .and_then(|raw| norito::json::from_str::<PredicateJson>(raw).ok());
-    let mut candidate_heights = None;
-    if let Some(filters) = filter.committed_tx_filters()
-        && let Some(candidates) = transaction_filter_candidate_block_heights(&filters, state_ro)
-    {
-        intersect_block_candidate_heights(&mut candidate_heights, candidates);
-    }
-    if let Some(candidates) = predicate_json
-        .as_ref()
-        .and_then(|predicate| transaction_candidate_block_heights(predicate, state_ro))
-    {
-        intersect_block_candidate_heights(&mut candidate_heights, candidates);
-    }
-    (predicate_json, candidate_heights)
+) -> Option<BTreeSet<NonZeroUsize>> {
+    let filters = filter.committed_tx_filters()?;
+    transaction_filter_candidate_block_heights(&filters, state_ro)
 }
 fn reject_unbounded_emergency_fast_transaction_history(
     state_ro: &impl StateReadOnly,
@@ -347,96 +130,6 @@ fn reject_unbounded_emergency_fast_transaction_history(
         ));
     }
     Ok(())
-}
-fn transaction_field_equals(
-    tx: &CommittedTransaction,
-    field: &str,
-    expected: &Value,
-    tx_value: Option<&Value>,
-) -> bool {
-    if transaction_block_hash_field(field) {
-        return block_hash_from_value(expected).is_some_and(|hash| tx.block_hash == hash);
-    }
-    if transaction_entrypoint_hash_field(field) {
-        return entrypoint_hash_from_value(expected).is_some_and(|hash| tx.entrypoint_hash == hash);
-    }
-    if transaction_authority_field(field) {
-        return account_id_from_value(expected)
-            .is_some_and(|authority| tx.entrypoint.authority_opt() == Some(&authority));
-    }
-    if transaction_timestamp_field(field) {
-        return timestamp_ms_from_value(expected)
-            .is_some_and(|timestamp_ms| tx.entrypoint.creation_time_ms() == Some(timestamp_ms));
-    }
-    if transaction_result_status_field(field) {
-        return result_status_from_value(expected)
-            .is_some_and(|result_status| tx.result().is_ok() == result_status);
-    }
-    tx_value.and_then(|value| predicate_value_at_path(value, field)) == Some(expected)
-}
-fn transaction_field_in(
-    tx: &CommittedTransaction,
-    field: &str,
-    expected_values: &[Value],
-    tx_value: Option<&Value>,
-) -> bool {
-    expected_values
-        .iter()
-        .any(|expected| transaction_field_equals(tx, field, expected, tx_value))
-}
-fn transaction_field_exists(
-    tx: &CommittedTransaction,
-    field: &str,
-    tx_value: Option<&Value>,
-) -> bool {
-    if transaction_block_hash_field(field)
-        || transaction_entrypoint_hash_field(field)
-        || transaction_result_status_field(field)
-    {
-        return true;
-    }
-    if transaction_authority_field(field) {
-        return tx.entrypoint.authority_opt().is_some();
-    }
-    if transaction_timestamp_field(field) {
-        return tx.entrypoint.creation_time_ms().is_some();
-    }
-    tx_value
-        .and_then(|value| predicate_value_at_path(value, field))
-        .is_some_and(|actual| !actual.is_null())
-}
-fn transaction_predicate_json_applies(
-    predicate: &PredicateJson,
-    tx: &CommittedTransaction,
-) -> bool {
-    let tx_value = norito::json::to_value(tx).ok();
-    let tx_value = tx_value.as_ref();
-    for cond in &predicate.equals {
-        if !transaction_field_equals(tx, &cond.field, &cond.value, tx_value) {
-            return false;
-        }
-    }
-    for cond in &predicate.r#in {
-        if !transaction_field_in(tx, &cond.field, &cond.values, tx_value) {
-            return false;
-        }
-    }
-    for field in &predicate.exists {
-        if !transaction_field_exists(tx, field, tx_value) {
-            return false;
-        }
-    }
-    true
-}
-fn transaction_filter_applies(
-    filter: &CompoundPredicate<CommittedTransaction>,
-    predicate_json: Option<&PredicateJson>,
-    tx: &CommittedTransaction,
-) -> bool {
-    predicate_json.map_or_else(
-        || filter.applies(tx),
-        |predicate| transaction_predicate_json_applies(predicate, tx),
-    )
 }
 fn canonical_transaction_history_error(message: impl std::fmt::Display) -> QueryExecutionFail {
     QueryExecutionFail::Conversion(format!(
@@ -825,6 +518,9 @@ pub struct FinalizedExecutionCarrierReadAttempt<'state> {
     height: NonZeroUsize,
     expected_hash: HashOf<BlockHeader>,
     max_work: u64,
+    // A writer may win the post-I/O capture. Keep the verified result under
+    // its original charge until the current publication confirms membership.
+    unpublished: Option<FinalizedExecutionCarrier>,
     read: crate::sumeragi::certified_chain::NativeExecutionReadAttempt<'state>,
 }
 impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
@@ -833,12 +529,23 @@ impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
         kura: &'state crate::kura::Kura,
         hashes: crate::state::BlockHashesView<'state>,
         height: NonZeroUsize,
-        max_work: u64,
-        max_bytes: u64,
     ) -> Result<Self, crate::execution_attempt::ExecutionAttemptError<QueryExecutionFail>> {
         let expected_hash = hashes.get(height.get() - 1).copied().ok_or_else(|| {
             QueryExecutionFail::Conversion("canonical carrier height is unavailable".into())
         })?;
+        // Durable replay authenticates exactly this immutable prefix. Kura
+        // caps each frame. Each target row occupies at least one wire byte.
+        // Logical totals grant no physical credit and do not affect HTTP.
+        let end = u64::try_from(height.get())
+            .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?
+            .max(2);
+        let frame = crate::kura::STRICT_INIT_MAX_BLOCK_BYTES;
+        let max_work = end
+            .checked_add(frame)
+            .ok_or(QueryExecutionFail::GasBudgetExceeded)?;
+        let max_bytes = end
+            .checked_mul(frame)
+            .ok_or(QueryExecutionFail::GasBudgetExceeded)?;
         let limits = admit_finalized_execution_read(
             kura,
             &hashes,
@@ -863,6 +570,7 @@ impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
             height,
             expected_hash,
             max_work,
+            unpublished: None,
             read,
         })
     }
@@ -872,42 +580,58 @@ impl<'state> FinalizedExecutionCarrierReadAttempt<'state> {
         self.height
     }
 
+    /// Transfer a completed predecessor's verified prefix into a fresh
+    /// operation when State and the original journal binding agree. A
+    /// different State, gap, H1 or abandoned attempt must start from genesis.
+    pub fn inherit_prefix(&mut self, previous: Self) {
+        if previous.unpublished.is_none()
+            && std::ptr::eq(self.state, previous.state)
+            && self.hashes.get(previous.height.get() - 1).copied() == Some(previous.expected_hash)
+        {
+            self.read.inherit_prefix(previous.read);
+        }
+    }
+
     /// Continue this same immutable source and original pool, retaining local refusal.
+    /// Returns `None` after two authenticated source frames if more remain.
+    /// Yield to the scheduler and resume this operation without publishing anything.
     ///
     /// # Errors
     /// Preserves the original source, finite-limit, canonical/authority and local
     /// refusal classification. A removed or rebound State target is rejected.
-    /// Native completion consumes this operation; further calls reject the invalid
-    /// reentry without reporting the still-committed source as absent.
+    /// A busy State preserves the pending result and its release observation.
+    /// Returning the result consumes this operation. Reentry is rejected.
     pub fn advance(
         &mut self,
-    ) -> Result<
-        FinalizedExecutionCarrier,
-        crate::execution_attempt::ExecutionAttemptError<QueryExecutionFail>,
-    > {
-        if self.read.is_completed() {
+    ) -> Result<Option<FinalizedExecutionCarrier>, crate::state::FinalizedEventReadError> {
+        if self.read.is_completed() && self.unpublished.is_none() {
             return Err(QueryExecutionFail::Conversion(
                 "finalized carrier read attempt already completed".into(),
             )
             .into());
         }
         self.recheck_binding()?;
-        let verified = self
-            .read
-            .advance(&self.hashes)
-            .map_err(finalized_execution_read_error)?;
-        let carrier = finalized_execution_carrier_from_read(verified, self.max_work)?;
-        self.recheck_binding()?;
-        Ok(carrier)
+        if self.unpublished.is_none() {
+            self.advance_source()?;
+            self.recheck_binding()?;
+        }
+        Ok(self.unpublished.take())
     }
 
-    fn recheck_binding(
-        &self,
-    ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<QueryExecutionFail>> {
+    fn advance_source(&mut self) -> Result<(), crate::state::FinalizedEventReadError> {
+        self.unpublished = self
+            .read
+            .advance(&self.hashes)
+            .map_err(finalized_execution_read_error)?
+            .map(|verified| finalized_execution_carrier_from_read(verified, self.max_work))
+            .transpose()?;
+        Ok(())
+    }
+
+    fn recheck_binding(&self) -> Result<(), crate::state::FinalizedEventReadError> {
         if self
             .state
-            .block_hashes
-            .view()
+            .try_published_block_hashes()?
             .get(self.height.get() - 1)
             .copied()
             != Some(self.expected_hash)
@@ -1378,9 +1102,11 @@ fn kaigi_signal_index_error(error: KaigiSignalCandidateIndexError) -> QueryExecu
 /// Returns `Expired` when the anchored canonical prefix changed,
 /// `CursorMismatch` when the exclusive position is not an exact candidate for
 /// this call, or a fail-closed conversion/history error when the index or
-/// authenticated carrier evidence is unavailable.
+/// authenticated carrier evidence is unavailable. A refusal by the caller's
+/// frame or decoder owner returns `CapacityLimit` without advancing a cursor.
 pub fn indexed_kaigi_signal_candidates_page(
     state_ro: &impl StateReadOnly,
+    read_budget: &CanonicalHistoryReadBudget,
     call_id: &KaigiId,
     anchor: Option<KaigiSignalHistoryAnchor>,
     after: Option<KaigiSignalCandidatePosition>,
@@ -1414,9 +1140,9 @@ pub fn indexed_kaigi_signal_candidates_page(
         .get_kaigi_signal_candidate_locators(call_id, anchor_height, after, limit)
         .map_err(kaigi_signal_index_error)?;
     let mut candidates = Vec::new();
-    candidates
-        .try_reserve(locator_page.candidates.len())
-        .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+    crate::execution_attempt::query_reservation(
+        candidates.try_reserve(locator_page.candidates.len()),
+    )?;
     let locator_has_more = locator_page.has_more;
     let locator_count = locator_page.candidates.len();
     let mut processed_locators = 0_usize;
@@ -1429,19 +1155,25 @@ pub fn indexed_kaigi_signal_candidates_page(
                 .ok()
                 .and_then(NonZeroUsize::new)
                 .ok_or(QueryExecutionFail::CursorMismatch)?;
-            let loaded = (|| {
+            let loaded = read_budget.with(|| {
+                use crate::execution_attempt::ExecutionAttemptError;
                 let block = state_ro
                     .canonical_history()
+                    .with_read_budget(read_budget)
                     .executed_block(height, |source_blocks, wire_bytes| {
                         if work.try_charge(limits, wire_bytes, 0, source_blocks) {
                             Ok(())
                         } else {
-                            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                                ivm::error::ExecutionDeferral::CanonicalHistoryCapacity.into(),
+                            Err(ExecutionAttemptError::Rejected(
+                                QueryExecutionFail::GasBudgetExceeded,
                             ))
                         }
                     })
-                    .map_err(crate::smartcontracts::isi::query::query_transport_error)?;
+                    // A work cap can end a page. A refused physical read cannot.
+                    .map_err(|error| match error {
+                        ExecutionAttemptError::Rejected(error) => error,
+                        ExecutionAttemptError::Deferred(_) => QueryExecutionFail::CapacityLimit,
+                    })?;
                 if block.hash() != position.block_hash() {
                     return Err(QueryExecutionFail::Expired);
                 }
@@ -1462,7 +1194,7 @@ pub fn indexed_kaigi_signal_candidates_page(
                         |_| canonical_transaction_history_error("carrier timestamp exceeds u64"),
                     )?;
                 Ok((position.block_height(), timestamp, projection))
-            })();
+            });
             match loaded {
                 Ok(carrier) => cached_carrier = Some(carrier),
                 Err(QueryExecutionFail::GasBudgetExceeded) if !candidates.is_empty() => break,
@@ -1582,7 +1314,7 @@ pub(crate) fn visit_committed_transactions(
         before_project,
         |transaction, matches, visit, _block| visitor(transaction, matches, visit.next),
     )
-    .map_err(crate::smartcontracts::isi::query::query_transport_error)
+    .map_err(crate::smartcontracts::isi::query::history_transport_error)
 }
 /// Where a history walk authenticates its first block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1653,7 +1385,7 @@ fn walk_committed_transactions(
         &SignedBlock,
     ) -> Result<ControlFlow<()>, QueryExecutionFail>,
 ) -> Result<bool, ExecutionAttemptError<QueryExecutionFail>> {
-    let (predicate_json, candidate_heights) = transaction_query_plan(filter, state_ro);
+    let candidate_heights = transaction_query_plan(filter, state_ro);
     walk_committed_transaction_carriers(
         state_ro,
         (anchor, start, resume),
@@ -1671,8 +1403,7 @@ fn walk_committed_transactions(
                     projection.transaction_at(input_index, max_row_bytes, |bytes| {
                         before_project(0, bytes)
                     })?;
-                let matches =
-                    transaction_filter_applies(filter, predicate_json.as_ref(), &transaction);
+                let matches = filter.applies(&transaction);
                 let next_cursor = if index + 1 < transaction_count {
                     TransactionHistoryCursor {
                         height: height.get(),
@@ -2153,9 +1884,7 @@ pub fn committed_transactions_bounded_snapshot(
     let capacity = usize::try_from(max_projected_transactions).unwrap_or(usize::MAX);
     let mut retained_bytes = 0_u64;
     let mut transactions = Vec::new();
-    transactions
-        .try_reserve_exact(capacity)
-        .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+    crate::execution_attempt::query_reservation(transactions.try_reserve_exact(capacity))?;
     visit_committed_transactions_with_work_budget(
         state_ro,
         filter,
@@ -2193,7 +1922,7 @@ pub fn committed_transactions_indexed_snapshot(
     max_projected_transactions: u64,
     max_retained_bytes: u64,
 ) -> Result<Vec<CommittedTransaction>, QueryExecutionFail> {
-    if transaction_query_plan(filter, state_ro).1.is_none() {
+    if transaction_query_plan(filter, state_ro).is_none() {
         return Err(QueryExecutionFail::Conversion(
             "transaction aggregate/select queries require a positive indexed filter".into(),
         ));
@@ -2282,6 +2011,64 @@ pub(crate) mod tests {
         assert!(KaigiSignalHistoryAnchor::new(1, Some(tip)).is_some());
         assert!(KaigiSignalHistoryAnchor::new(0, Some(tip)).is_none());
         assert!(KaigiSignalHistoryAnchor::new(1, None).is_none());
+    }
+
+    #[test]
+    fn kaigi_signal_history_uses_the_request_pool_and_retries_the_same_indexed_input() {
+        use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+        use iroha_data_model::isi::Log;
+        let setup = TestChainConfig::new(crate::state::World::new(), 1_000);
+        let signer = setup.genesis_key.clone();
+        let mut chain = CertifiedTestChain::start(setup).unwrap();
+        let call = KaigiId::new(
+            iroha_model_base::domain::DomainId::try_new("kaigi", "universal").unwrap(),
+            "indexed".parse().unwrap(),
+        );
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            "kaigi_signal".parse().unwrap(),
+            Json::new(norito::json!({
+                "schema": "iroha-demo-kaigi-chain-signal/v1",
+                "callId": (call.to_string())
+            })),
+        );
+        let mut builder = TransactionBuilder::new(
+            chain.network_id(),
+            chain.genesis_account().clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(Duration::from_millis(1_001));
+        let signal = builder
+            .with_instructions([Log::new(
+                iroha_data_model::Level::INFO,
+                "indexed signal".to_owned(),
+            )])
+            .with_metadata(metadata)
+            .sign(signer.private_key());
+        let expected = signal.hash_as_entrypoint();
+        assert_eq!(chain.commit(vec![signal]), vec![true]);
+
+        let view = chain.state().view();
+        let execution = view.execution_budget();
+        let read_budget = history_page_read_budget();
+        let frames = read_budget.frames();
+        let limits = KaigiSignalCandidateWorkLimits::from_work_cap(1_000).unwrap();
+        let read =
+            || indexed_kaigi_signal_candidates_page(&view, &read_budget, &call, None, None, limits);
+        let blocked = frames.try_reserve_bytes(frames.limit_bytes()).unwrap();
+        assert!(matches!(read(), Err(QueryExecutionFail::CapacityLimit)));
+        assert!(execution.try_reserve_bytes(1).is_ok());
+        drop(blocked);
+
+        let old_limit = execution.limit_bytes();
+        execution.set_limit_bytes(0);
+        let page = read();
+        execution.set_limit_bytes(old_limit);
+        let page = page.unwrap();
+        assert_eq!(page.candidates().len(), 1);
+        assert_eq!(page.candidates()[0].position().entrypoint_hash(), expected);
+        assert!(!page.has_more());
+        assert_eq!(frames.reserved_bytes(), 0);
     }
 
     #[test]
@@ -2717,12 +2504,16 @@ pub(crate) mod tests {
     fn indexed_network_queries_read_only_selected_canonical_carriers() {
         let fixture = canonical_query_fixture();
         let state_view = fixture.state.view();
-        let by_block = execute_indexed_carrier_query(
-            &state_view,
-            &(CompoundPredicate::<CommittedTransaction>::build(|p| {
-                p.equals("block_hash", fixture.target_block_hash.to_string())
-            })),
+        let block_filter = CompoundPredicate::<CommittedTransaction>::build(|p| {
+            p.equals("block_hash", fixture.target_block_hash.to_string())
+        });
+        assert!(block_filter.json_payload().is_none());
+        assert_eq!(
+            transaction_query_plan(&block_filter, &state_view),
+            Some(BTreeSet::from([fixture.target_height]))
         );
+        assert!(transaction_query_plan(&CompoundPredicate::PASS, &state_view).is_none());
+        let by_block = execute_indexed_carrier_query(&state_view, &block_filter);
         assert_eq!(by_block.len(), 2);
         assert!(
             by_block
@@ -3311,7 +3102,7 @@ pub(crate) mod tests {
         )
         .expect_err("borrowed display history must reject a self-consistent changed output");
         assert_eq!(
-            crate::smartcontracts::isi::query::query_transport_error(borrowed_error),
+            crate::smartcontracts::isi::query::history_transport_error(borrowed_error),
             expected_error,
             "the borrowed path must retain the exact native execution commitment check"
         );

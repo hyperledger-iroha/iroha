@@ -10,16 +10,13 @@ use std::{
 #[test]
 #[ignore = "subprocess entry explicitly selected by parent controls"]
 fn original_child() {
-    let Ok(mode) = std::env::var("IROHA_BRIDGE_TEST_MODE") else {
-        return;
-    };
-    let release = std::env::var("IROHA_BRIDGE_TEST_RELEASE").unwrap();
-    if mode == "leaf" {
-        while !Path::new(&release).exists() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        return;
-    }
+    let mode =
+        std::env::var("IROHA_BRIDGE_TEST_MODE").expect("parent must select a bridge child mode");
+    assert!(
+        matches!(mode.as_str(), "root" | "leaf" | "wait"),
+        "parent must select a bridge child mode"
+    );
+    let release = std::env::var_os("IROHA_BRIDGE_TEST_RELEASE").unwrap();
     if mode == "root" {
         let mut leaf = std::process::Command::new(std::env::current_exe().unwrap());
         leaf.args([
@@ -40,9 +37,36 @@ fn original_child() {
     }
     if mode == "wait" {
         println!("original-child-running");
-        while !Path::new(&release).exists() {
-            std::thread::sleep(Duration::from_millis(5));
+    }
+    while !Path::new(&release).exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn original_child_requires_a_known_parent_mode() {
+    let executable = std::env::current_exe().unwrap();
+    for mode in [None, Some("invalid")] {
+        let mut command = std::process::Command::new(&executable);
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::original_child",
+                "--nocapture",
+            ])
+            .env_remove("IROHA_BRIDGE_TEST_MODE")
+            .env("IROHA_BRIDGE_TEST_RELEASE", &executable);
+        if let Some(mode) = mode {
+            command.env("IROHA_BRIDGE_TEST_MODE", mode);
         }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("parent must select a bridge child mode"),
+            "{output:?}"
+        );
     }
 }
 

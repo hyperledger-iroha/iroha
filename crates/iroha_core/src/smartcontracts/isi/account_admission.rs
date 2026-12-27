@@ -11,7 +11,7 @@ use iroha_data_model::query::error::FindError;
 use iroha_data_model::{
     IntoKeyValue,
     account::{
-        AccountAdmissionMode, AccountAdmissionPolicy,
+        AccountAdmissionMode, AccountAdmissionPolicy, AccountAlgorithmError, AccountClass,
         admission::{ImplicitAccountCreationFee, ImplicitAccountFeeDestination},
     },
     asset::{AssetDefinitionId, AssetId},
@@ -31,36 +31,6 @@ static IMPLICIT_CREATED_VIA_KEY: LazyLock<Name> = LazyLock::new(|| {
         .parse()
         .expect("implicit created_via metadata key must be a valid Name")
 });
-fn first_disallowed_algorithm(
-    controller: &AccountController,
-    allowed: &[iroha_crypto::Algorithm],
-) -> Result<Option<iroha_crypto::Algorithm>, AccountAdmissionError> {
-    match controller {
-        AccountController::Single(signatory) => Ok(algorithm_if_disallowed(
-            controller_algorithm(signatory)?,
-            allowed,
-        )),
-        AccountController::Multisig(policy) => {
-            for member in policy.members() {
-                if let Some(disallowed) =
-                    algorithm_if_disallowed(controller_algorithm(member.public_key())?, allowed)
-                {
-                    return Ok(Some(disallowed));
-                }
-            }
-            Ok(None)
-        }
-    }
-}
-fn controller_algorithm(
-    public_key: &iroha_crypto::PublicKey,
-) -> Result<iroha_crypto::Algorithm, AccountAdmissionError> {
-    public_key.try_algorithm().map_err(|err| {
-        AccountAdmissionError::InvalidPolicy(AccountAdmissionInvalidPolicy {
-            reason: format!("account controller public key is malformed: {err}"),
-        })
-    })
-}
 fn algorithm_if_disallowed(
     algorithm: iroha_crypto::Algorithm,
     allowed: &[iroha_crypto::Algorithm],
@@ -71,13 +41,84 @@ fn algorithm_if_disallowed(
         Some(algorithm)
     }
 }
-fn ensure_controller_allowed_for_implicit_admission(
-    controller: &AccountController,
+/// The clear-curve check of `specs/account_id_commitment.md` section 7.3: the curve
+/// byte of the single-key `account` is assigned to an algorithm, and that algorithm is
+/// in the committed `policy`. It reads no record.
+///
+/// # Errors
+///
+/// [`AccountAdmissionError::UnassignedCurve`] for a curve no algorithm has,
+/// [`AccountAdmissionError::AlgorithmNotAllowed`] for an algorithm outside `policy`, and
+/// [`AccountAdmissionError::InvalidAccountController`] for an ID that is not single key,
+/// which no caller passes.
+pub(crate) fn ensure_clear_curve_admitted(
+    account: &AccountId,
     policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
 ) -> Result<(), AccountAdmissionError> {
-    if let Some(disallowed) = first_disallowed_algorithm(controller, policy.allowed_algorithms())? {
+    let algorithm = match account.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::UnassignedCurve(curve)) => {
+            return Err(AccountAdmissionError::UnassignedCurve(curve));
+        }
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(AccountAdmissionError::InvalidAccountController(format!(
+                "account `{account}` is not a single-key account"
+            )));
+        }
+    };
+    if let Some(disallowed) = algorithm_if_disallowed(algorithm, policy.allowed_algorithms()) {
         return Err(AccountAdmissionError::AlgorithmNotAllowed(disallowed));
     }
+    Ok(())
+}
+/// Check that an implicitly created `destination` may be created
+/// (`specs/account_id_commitment.md` section 7.3), reading no record: a multisig or
+/// protocol ID is never created implicitly, and a single-key ID passes the clear-curve
+/// check. Implicit admission writes no controller record.
+fn ensure_controller_allowed_for_implicit_admission(
+    destination: &AccountId,
+    policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+) -> Result<(), AccountAdmissionError> {
+    match destination.class() {
+        AccountClass::Multisig => Err(AccountAdmissionError::MultisigRegistrationRequired),
+        AccountClass::Protocol => Err(AccountAdmissionError::ProtocolAccountNotCreated),
+        AccountClass::SingleKey => ensure_clear_curve_admitted(destination, policy),
+    }
+}
+/// Charge a multisig registration the limits and fees of implicit creation
+/// (`specs/account_id_commitment.md` section 7.3), in its order: the implicit-creation
+/// fee, paid by the registering `authority`, then the per-transaction creation count
+/// (`max_implicit_creations_per_tx`). Registration is permissionless, so these bound it.
+/// The initial genesis is fee-free and uncounted.
+///
+/// # Errors
+///
+/// [`AccountAdmissionError::QuotaExceeded`] and the fee refusals of implicit creation.
+pub(crate) fn apply_multisig_registration_limits(
+    authority: &AccountId,
+    account: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Result<(), InstructionExecutionError> {
+    if crate::executor::is_initial_genesis_context(state_transaction) {
+        return Ok(());
+    }
+    let policy = load_account_admission_policy(state_transaction)?;
+    if let Some(fee) = policy.implicit_creation_fee() {
+        apply_implicit_creation_fee(authority, account, fee, state_transaction)?;
+    }
+    // A refused count fails the instruction, and the transaction's rollback returns the fee.
+    let max_creations = policy.max_implicit_creations_per_tx();
+    if state_transaction.implicit_account_creations_in_tx >= max_creations {
+        return Err(
+            AccountAdmissionError::QuotaExceeded(AccountAdmissionQuotaExceeded {
+                scope: AccountAdmissionQuotaScope::Transaction,
+                created: state_transaction.implicit_account_creations_in_tx,
+                cap: max_creations,
+            })
+            .into(),
+        );
+    }
+    state_transaction.implicit_account_creations_in_tx += 1;
     Ok(())
 }
 
@@ -250,6 +291,7 @@ pub(super) fn ensure_receiving_account(
     if state_transaction.world.account(destination).is_ok() {
         return Ok(false);
     }
+    super::kaigi::ensure_receiving_id_was_not_given_up(state_transaction, destination)?;
     let policy = load_account_admission_policy(state_transaction)?;
     if policy.mode != AccountAdmissionMode::ImplicitReceive {
         return Err(AccountAdmissionError::ImplicitAccountCreationDisabled.into());
@@ -303,7 +345,7 @@ pub(super) fn ensure_receiving_account(
         })?;
     }
     ensure_controller_allowed_for_implicit_admission(
-        destination.controller(),
+        destination,
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -398,7 +440,7 @@ mod tests {
         state_transaction.tx_call_hash = Some(Hash::prehashed([byte; Hash::LENGTH]));
     }
     #[test]
-    fn implicit_admission_controller_checks_use_checked_algorithm_access() {
+    fn implicit_admission_controller_checks_read_no_record() {
         let ed25519 = fixture_keypair(0x41, Algorithm::Ed25519);
         let secp256k1 = fixture_keypair(0x42, Algorithm::Secp256k1);
         let allowed =
@@ -407,12 +449,12 @@ mod tests {
             ])
             .unwrap();
         ensure_controller_allowed_for_implicit_admission(
-            &AccountController::Single(ed25519.public_key().clone()),
+            &AccountId::new(ed25519.public_key().clone()),
             &allowed,
         )
         .expect("Ed25519 controller should be allowed");
         let err = ensure_controller_allowed_for_implicit_admission(
-            &AccountController::Single(secp256k1.public_key().clone()),
+            &AccountId::new(secp256k1.public_key().clone()),
             &allowed,
         )
         .expect_err("Secp256k1 controller should be rejected by committed policy");
@@ -420,6 +462,46 @@ mod tests {
             err,
             AccountAdmissionError::AlgorithmNotAllowed(Algorithm::Secp256k1)
         ));
+        // A multisig ID is never created implicitly, even when every member is allowed.
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(ed25519.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            ensure_controller_allowed_for_implicit_admission(&multisig, &allowed),
+            Err(AccountAdmissionError::MultisigRegistrationRequired)
+        );
+        // A wiped single-key ID names no algorithm: its curve is unassigned.
+        let mut wiped = AccountId::new(ed25519.public_key().clone());
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            ensure_controller_allowed_for_implicit_admission(&wiped, &allowed),
+            Err(AccountAdmissionError::UnassignedCurve(0))
+        );
+        assert_eq!(
+            ensure_clear_curve_admitted(&multisig, &allowed),
+            Err(AccountAdmissionError::InvalidAccountController(format!(
+                "account `{multisig}` is not a single-key account"
+            )))
+        );
+        // A protocol ID reports its class from its header byte.
+        let protocol = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+            &[b"implicit admission"],
+        );
+        assert_eq!(
+            ensure_controller_allowed_for_implicit_admission(&protocol, &allowed),
+            Err(AccountAdmissionError::ProtocolAccountNotCreated)
+        );
+        assert_eq!(
+            ensure_clear_curve_admitted(&protocol, &allowed),
+            Err(AccountAdmissionError::InvalidAccountController(format!(
+                "account `{protocol}` is not a single-key account"
+            )))
+        );
     }
     #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {

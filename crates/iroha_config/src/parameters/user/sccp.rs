@@ -120,8 +120,11 @@ pub struct SccpLightClientKeeper {
     /// enabled.
     #[config(default = "defaults::sccp::light_client_keeper::ENABLED")]
     pub enabled: bool,
-    /// Advance a light client once `now - head.last_progress_taira_ms` reaches this many
-    /// milliseconds. `0` (the default) means `ws_bound_ms / 4` of each light client.
+    /// Advance an Ethereum or BSC light client once its finalized source block, or its last
+    /// progress if that is earlier, is this many milliseconds old. `0` (the default) means
+    /// `ws_bound_ms / 4` of each light client, and one hour on BSC, whose validator set changes
+    /// in almost every epoch. The keeper looks for a new TON key block every hour whatever this
+    /// says.
     #[config(default = "ms(defaults::sccp::light_client_keeper::ADVANCE_AFTER_MS)")]
     pub advance_after_ms: DurationMs,
     /// How often each network's local light-client state is checked, in milliseconds (default
@@ -216,6 +219,9 @@ pub struct SccpLightClientKeeperEndpoints {
     /// TON liteservers as `<ipv4>:<port>:<base64 ed25519 public key>`.
     #[config(default)]
     pub ton_liteservers: Vec<String>,
+    /// TON testnet endpoints as `<ipv4>:<port>:<base64 Ed25519 public key>`.
+    #[config(default)]
+    pub ton_testnet_liteservers: Vec<String>,
 }
 
 impl SccpLightClientKeeperEndpoints {
@@ -243,6 +249,18 @@ impl SccpLightClientKeeperEndpoints {
                 &self.ton_liteservers,
                 "ton_liteservers",
                 || actual::compiled_ton_liteservers(defaults::sccp::endpoints::TON_LITESERVERS),
+                str::parse::<actual::SccpTonLiteserver>,
+                |server: &actual::SccpTonLiteserver| server.address,
+                emitter,
+            ),
+            ton_testnet_liteservers: parse_endpoint_list(
+                &self.ton_testnet_liteservers,
+                "ton_testnet_liteservers",
+                || {
+                    actual::compiled_ton_liteservers(
+                        defaults::sccp::endpoints::TON_TESTNET_LITESERVERS,
+                    )
+                },
                 str::parse::<actual::SccpTonLiteserver>,
                 |server: &actual::SccpTonLiteserver| server.address,
                 emitter,
@@ -531,6 +549,10 @@ mod tests {
             (
                 "ton_liteservers = [\"1.2.3.4:5\"]",
                 "endpoints.ton_liteservers[0]: a TON liteserver must be",
+            ),
+            (
+                "ton_testnet_liteservers = [\"1.2.3.4:5\"]",
+                "endpoints.ton_testnet_liteservers[0]: a TON liteserver must be",
             ),
         ] {
             let error =

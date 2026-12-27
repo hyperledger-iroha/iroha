@@ -111,6 +111,7 @@ fn funded_runtime_template_refusal_retry_and_final_owner_use_original_pool() {
 
     let budget = AllocationBudget::new(64 * 1024 * 1024);
     let mut vm = IVM::try_new_with_memory_budget(1_000, &budget).unwrap();
+    vm.attach_access_logs();
     vm.load_program(&program_with_imm(7)).unwrap();
     vm.memory.store_u64(Memory::STACK_START, 0x1234).unwrap();
     vm.memory.load_u64(Memory::STACK_START).unwrap();
@@ -320,6 +321,7 @@ fn prepaid_dirty_tracking_resets_warm_vm_after_budget_shrink_with_identical_gas(
     let program = program_with_imm(7);
     let budget = AllocationBudget::new(64 * 1024 * 1024);
     let mut vm = IVM::try_new_with_memory_budget(1_000, &budget).unwrap();
+    vm.attach_access_logs();
     vm.load_program(&program).unwrap();
     let template = vm.try_runtime_template().unwrap();
     let mut ordinary = quiet_vm(1_000);
@@ -390,6 +392,7 @@ fn prepaid_dirty_tracking_resets_warm_vm_after_budget_shrink_with_identical_gas(
 fn funded_write_log_refusal_preserves_guest_bytes_privacy_gas_and_retry_result() {
     let budget = AllocationBudget::new(64 * 1024 * 1024);
     let mut vm = IVM::try_new_with_memory_budget(1_000, &budget).unwrap();
+    vm.attach_access_logs();
     let mut local = quiet_vm(1_000);
     let program = program_with_imm(7);
     vm.load_program(&program).unwrap();
@@ -924,6 +927,7 @@ fn funded_vm_admits_image_at_construction_and_merkle_storage_at_first_request() 
     assert_eq!(shell_insufficient.reserved_bytes(), 0);
     let budget = AllocationBudget::new(total_bytes);
     let mut vm = IVM::try_new_with_memory_budget(gas_limit, &budget).unwrap();
+    vm.attach_access_logs();
     assert_eq!(budget.reserved_bytes(), total_bytes);
     assert_eq!(vm.remaining_gas(), gas_limit);
     assert_eq!(vm.memory.stack_limit(), stack_limit);
@@ -934,15 +938,29 @@ fn funded_vm_admits_image_at_construction_and_merkle_storage_at_first_request() 
         )))
     ));
     let code = crate::encoding::wide::encode_halt().to_le_bytes();
-    vm.load_code(&code).unwrap();
+    // Reconstructing the INPUT cursor needs the first four read-log slots.
+    // Refusal must leave the image uncommitted and release all new credit.
+    let read_bytes = 4 * std::mem::size_of::<crate::AccessRange>();
+    let loaded_bytes = total_bytes + read_bytes;
+    budget.set_limit_bytes(loaded_bytes - 1);
+    assert!(matches!(
+        vm.load_code(&code),
+        Err(VMError::Deferred(VmDeferral::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
+            requested_bytes, ..
+        }))) if requested_bytes == read_bytes
+    ));
+    assert!(!vm.program_image_valid);
+    assert_eq!(vm.remaining_gas(), gas_limit);
+    assert!(!vm.memory.merkle_storage_allocated());
     assert_eq!(budget.reserved_bytes(), total_bytes);
+    budget.set_limit_bytes(loaded_bytes);
+    vm.load_code(&code).unwrap();
+    assert_eq!(budget.reserved_bytes(), loaded_bytes);
     let mut ordinary = IVM::try_new(gas_limit).unwrap();
     ordinary.load_code(&code).unwrap();
-    // The replacement shell overlaps the old one, then retires it before
-    // unprepared fetch allocates separate read rows. Admit the exact peak of
-    // these sequential stages without changing the construction charge.
-    let read_bytes = 4 * std::mem::size_of::<crate::AccessRange>();
-    budget.set_limit_bytes(total_bytes + shell_bytes - 1);
+    // The replacement shell overlaps the old one while the read-log backing
+    // stays charged. Unprepared fetch reuses those slots after load.
+    budget.set_limit_bytes(loaded_bytes + shell_bytes - 1);
     assert!(matches!(
         vm.run(),
         Err(VMError::Deferred(VmDeferral::AllocationDeferred(iroha_allocation::AllocationRefusal::Capacity {
@@ -951,11 +969,12 @@ fn funded_vm_admits_image_at_construction_and_merkle_storage_at_first_request() 
     ));
     assert_eq!(vm.remaining_gas(), gas_limit);
     assert!(!vm.memory.merkle_storage_allocated());
-    assert_eq!(budget.reserved_bytes(), total_bytes);
-    budget.set_limit_bytes(total_bytes + shell_bytes.max(read_bytes));
+    assert_eq!(budget.reserved_bytes(), loaded_bytes);
+    budget.set_limit_bytes(loaded_bytes + shell_bytes);
     vm.run().unwrap();
     ordinary.run().unwrap();
     assert_eq!(vm.remaining_gas(), ordinary.remaining_gas());
+    assert_eq!(budget.reserved_bytes(), loaded_bytes);
     // Loading and running requested no root: the pool cannot admit the Merkle
     // storage until its limit covers it, and the refusal changes nothing.
     assert!(!vm.memory.merkle_storage_allocated());
@@ -973,10 +992,7 @@ fn funded_vm_admits_image_at_construction_and_merkle_storage_at_first_request() 
         .reset()
         .expect("private lifecycle cleanup succeeds");
     assert_eq!(vm.registers.merkle_root(), ordinary.registers.merkle_root());
-    assert_eq!(
-        budget.reserved_bytes(),
-        total_bytes + read_bytes + tree_bytes
-    );
+    assert_eq!(budget.reserved_bytes(), loaded_bytes + tree_bytes);
     drop(vm);
     assert_eq!(budget.reserved_bytes(), 0);
 }
@@ -1062,6 +1078,7 @@ fn snapshot_refusal_keeps_the_host_and_allows_retry() {
 fn funded_read_refusal_preserves_output_privacy_gas_and_exact_credit_retry() {
     let budget = AllocationBudget::new(64 * 1024 * 1024);
     let mut vm = IVM::try_new_with_memory_budget(1_000, &budget).unwrap();
+    vm.attach_access_logs();
     let mut local = quiet_vm(1_000);
     let program = program_with_imm(7);
     vm.load_program(&program).unwrap();
@@ -1150,6 +1167,13 @@ fn executed_runtime_is_retainable_after_template_reset() {
     vm.run().expect("reactivated runtime runs again");
     vm.reset_from_runtime_template(&template).unwrap();
     assert!(vm.try_retain_cache_allocations());
+    vm.activate_cached_runtime();
+    vm.attach_access_logs();
+    vm.reset_from_runtime_template(&template).unwrap();
+    assert!(
+        !vm.try_retain_cache_allocations(),
+        "never pool an observed VM"
+    );
 }
 
 #[test]
@@ -1216,4 +1240,52 @@ fn funded_non_zk_merkle_syscall_defers_on_pool_admission_and_replays_whole() {
     assert_eq!(vm.remaining_gas(), reference.remaining_gas());
     drop(vm);
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn funded_million_loads_and_stores_have_constant_peak_without_access_logs() {
+    use crate::{encoding::wide as encode, instruction::wide as isa};
+
+    // Count down in r2, storing it to the same guest word each time. r3
+    // receives the last word. Program, gas and memory geometry stay fixed.
+    let mut program = ProgramMetadata::default().encode();
+    for word in [
+        encode::encode_store(isa::memory::STORE64, 1, 2, 0),
+        encode::encode_load(isa::memory::LOAD64, 3, 1, 0),
+        encode::encode_ri(isa::arithmetic::ADDI, 2, 2, -1),
+        encode::encode_branch(isa::control::BNE, 2, 0, -3),
+        encode::encode_halt(),
+    ] {
+        program.extend_from_slice(&word.to_le_bytes());
+    }
+    let run = |iterations: u64, observe: bool| {
+        let budget = AllocationBudget::new(512 * 1024 * 1024);
+        let mut vm = IVM::try_new_with_memory_budget(16_000_000, &budget).unwrap();
+        vm.load_program(&program).unwrap();
+        if observe {
+            vm.attach_access_logs();
+        }
+        vm.set_register(1, Memory::STACK_START);
+        vm.set_register(2, iterations);
+        vm.run().expect("the funded loop must halt");
+        assert_eq!(vm.register(2), 0);
+        assert_eq!(vm.register(3), 1);
+        // Measure execution before the separate on-demand Merkle allocation.
+        let peak = budget.peak_reserved_bytes();
+        let state = (vm.registers.snapshot(), vm.execution_summary().unwrap());
+        drop(vm);
+        assert_eq!(budget.reserved_bytes(), 0);
+        (peak, state)
+    };
+    let (one, _) = run(1, false);
+    let (million, plain) = run(1_000_000, false);
+    assert_eq!(million, one);
+    let (logged, observed) = run(1_000_000, true);
+    assert!(
+        logged > million,
+        "the control must pay for its access history"
+    );
+    // Includes the full register file, memory and register roots, cycles,
+    // gas used and remaining, output and all protocol trace digests.
+    assert_eq!(plain, observed);
 }

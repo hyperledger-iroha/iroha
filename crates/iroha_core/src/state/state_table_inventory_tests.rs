@@ -553,7 +553,7 @@ const ROOTS: &[Root] = &[
     Root {
         id: "keyed_state_root",
         class: RootClass::CertifiedStateRoot,
-        carrier: "ExecutionCommitment.parent_world_state_root, ExecutionCommitment.world_state_root under the governed radix profile",
+        carrier: "ExecutionCommitment.parent_world_state_root, ExecutionCommitment.world_state_root under the governed radix profile and the intermediate cut in selected AXT source receipt writes",
         keyed: true,
         scope: "all canonical bytes of installed State and World tables and cells at one execution cut",
         construction: "ordered, path-compressed binary radix tree with raw BLAKE3 digests, split positions and subtree cardinalities; the root binds the selected profile and table schemas",
@@ -826,8 +826,8 @@ const ROOTS: &[Root] = &[
         class: RootClass::ConsensusBinding,
         carrier: "EpochId.context in every Sumeragi core header, vote, QC, timeout vote and timeout certificate; ExecutionResultCommitment.schedule and ExecutionResultCommitment.beacon in the preimage of R; the epoch context identifiers inside the schedule and the beacon pulse; the current and successor ordered-key committee roots of the fixed native X header",
         keyed: false,
-        scope: "four members. (1) The epoch context and its exact validator-generation and scheduling-authorization identities: the complete ordered BLS roster, scalar generation, epoch bounds, beacon binding and predecessor. (2) The schedule of R: the current epoch context, the boundary with its immutable E+2 preparation and the two successor slots, embedded as records; the preparation identity binds every frozen election input. (3) The finalized beacon pulse of R, embedded as a record. (4) The fixed native X current and successor committee roots: C3/C4 bind them to the exact ordered keys of the same current/boundary epoch graph. Canonical State sources: world.consensus_schedule for (1) and (2), world.validator_committee_transitions for the frozen preparation, world.global_beacon_pulses for (3); (4) projects those authenticated epoch keys and retains the SCCP generation in world.sccp_committee_generations",
-        construction: "(1) domain-separated identities of the canonical context, exact ordered BLS generation and scheduling authorization; (2) the complete frozen preparation has its own domain-separated identity, while the schedule and (3) pulse records are part of the body that R hashes; (4) SCCP committee_root over the original ordered key bytes, checked against that same schedule before the native result can be accepted",
+        scope: "four members. (1) The epoch context and its exact validator-generation and scheduling-authorization identities: the complete ordered BLS or ML-DSA roster, scalar generation, epoch bounds, beacon binding and predecessor. (2) The schedule of R: the current epoch context, the boundary with its immutable E+2 preparation and the two successor slots, embedded as records; the preparation identity binds every frozen election input. (3) The finalized beacon pulse of R, embedded as a record. (4) The fixed native X current and successor committee roots: C3/C4 bind them to the exact ordered keys of the same current/boundary epoch graph. Canonical State sources: world.consensus_schedule for (1) and (2), world.validator_committee_transitions for the frozen preparation, world.global_beacon_pulses for (3); (4) projects those authenticated epoch keys and retains the SCCP generation in world.sccp_committee_generations",
+        construction: "(1) domain-separated identities of the canonical context, exact ordered validator generation and scheduling authorization; (2) the complete frozen preparation has its own domain-separated identity, while the schedule and (3) pulse records are part of the body that R hashes; (4) SCCP committee_root over the original ordered key bytes, checked against that same schedule before the native result can be accepted",
         witnesses: "none over State: votes and certificates bind the epoch context, and R binds the schedule and the pulse. Authority follows signed genesis and authenticated predecessor transitions; it does not depend on a State opening authenticated by the certificate being verified",
         owner: "Sumeragi (specs/sumeragi.md §§3, 4.1, 10)",
         disposition: "kept in its specified role under §§3, 4.1 and 10: the binding authenticates no State read, and its canonical State source entries are also committed by the keyed State root",
@@ -853,7 +853,7 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_data_model/src/nexus/committee.rs",
-                "let mut bytes = b\"iroha:validator-committee-preparation:v1\".to_vec();",
+                "writer.write_all(b\"iroha:validator-committee-preparation:v1\")?;",
             ),
             (
                 "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs",
@@ -1152,14 +1152,8 @@ const ROOTS: &[Root] = &[
                 "crates/iroha_core/src/fastpq/mod.rs",
                 "const PERMISSION_TABLE_ROOT_DOMAIN: &[u8] = b\"fastpq:v1:permission-table:blake2b-256\";",
             ),
-            (
-                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
-                "|| block.world.roles.iter(),",
-            ),
-            (
-                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
-                "perm_root: permission_root,",
-            ),
+            (FINALIZED_SOURCE, "|| block.world.roles.iter(),"),
+            (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
             (
                 "crates/iroha_core/src/state.rs",
                 ".then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));",
@@ -1635,6 +1629,84 @@ const ROOTS: &[Root] = &[
         ],
     },
     Root {
+        id: "taira_multisig_reservation_inventory",
+        class: RootClass::LocalBindingDigest,
+        carrier: "local comparison with the independent replay constant INVENTORY",
+        keyed: false,
+        scope: "the 87 pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
+        construction: "check both canonical rows of each pair for identical bytes and require 174 rows. SHA-256 covers the domain then each original, mapped and instruction hash triple once in original StatePath order",
+        witnesses: "none",
+        owner: "Taira multisig checkpoint and recovery",
+        disposition: "kept to reject drift in checkpoint candidates and restored reservation images. It checks only local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
+        defect: None,
+        domains: &[r"iroha:taira:multisig-reservations:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "const PAIRS: usize = 87;",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "digest.update(row.instructions.as_ref());",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "if count != 2 * PAIRS || hex::encode(digest.finalize()) != INVENTORY {",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "verify_inventory(rows, |k| current.get(k))?;",
+            ),
+            (
+                "crates/iroha_core/src/state/deserialize_world.rs",
+                "crate::smartcontracts::isi::multisig::validate_reservation_history(&mut world)",
+            ),
+            (
+                "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+                "if world.smart_contract_state().get(&key(id)).is_some() {",
+            ),
+        ],
+    },
+    Root {
+        id: "taira_outbound_owner_binding",
+        class: RootClass::LocalBindingDigest,
+        carrier: "local comparison with the archived outbound commitment OWNER",
+        keyed: false,
+        scope: "the immutable owner and transfer fields of the historical world.sccp_outbound_messages row selected by world.sccp_outbound_by_nonce for TON testnet revision 1 nonce 0",
+        construction: "SHA-256 over the domain, network, anchor, big-endian height and commitment index, message id, leaf, SHA-256 of the payload and SHA-256 of the sender id bytes",
+        witnesses: "none",
+        owner: "Taira SCCP snapshot recovery",
+        disposition: "kept to reject a substituted historical sender or transfer during snapshot recovery. It checks only the local recovery image, never State reads or transaction validity. The prefix and migration publications require independent authentication and status transitions remain checked separately",
+        defect: None,
+        domains: &[r"iroha:taira:outbound-owner:v1\0"],
+        evidence: &[
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs",
+                "let outbound = world.sccp_outbound_messages.history();",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs",
+                ".map(|anchor| taira::Owner::verify(network_id, anchor, &outbound, &nonces))",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+                "let record = outbox.current().get(id).ok_or_else(mismatch)?;",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+                ".chain_update(Sha256::digest(row.sender.id_bytes().as_ref()))",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+                "|| commitment(network.as_bytes(), anchor, id, record) != OWNER",
+            ),
+            (
+                "crates/iroha_core/src/state/sccp_snapshot_state/transfers.rs",
+                "Some(owner) if record.height <= taira::ANCHOR => owner.matches(id),",
+            ),
+        ],
+    },
+    Root {
         id: "private_settlement_test_network_evidence",
         class: RootClass::LocalBindingDigest,
         carrier: "PrivateSettlementLedgerEvidenceV1.commitment and PrivateSettlementReplicatedStagedLockEvidenceV1.commitment, returned to a test-network observer",
@@ -1863,7 +1935,7 @@ struct ConstructionUse {
 const CONSTRUCTION_USES: &[ConstructionUse] = &[
     ConstructionUse {
         path: "crates/iroha_core/src/block.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 5)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -1931,6 +2003,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Accumulator("sccp_message_accumulator"),
     },
     ConstructionUse {
+        path: "crates/iroha_core/src/smartcontracts/isi/sccp/test_support.rs",
+        uses: &[("HistoryAccumulator", 2)],
+        owner: UseOwner::Other(
+            Use::Test,
+            "SCCP snapshot and projection fixtures append one seeded message to the history peaks",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_core/src/smartcontracts/isi/sccp/witness.rs",
         uses: &[("smt::", 1)],
         owner: UseOwner::Roots(&["sccp_state_delta_digest"]),
@@ -1977,32 +2057,16 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Accumulator("confidential_note_tree"),
     },
     ConstructionUse {
-        path: "crates/iroha_core/src/state/output_capacity.rs",
+        path: "crates/iroha_core/src/state/output_publication.rs",
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's execution outputs: block content bound by R's output commitment, not State content",
-        ),
-    },
-    ConstructionUse {
-        path: "crates/iroha_core/src/state/output_producer.rs",
-        uses: &[("MerkleTree", 2)],
-        owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
-        ),
-    },
-    ConstructionUse {
-        path: "crates/iroha_core/src/state/output_seal.rs",
-        uses: &[("MerkleTree", 1)],
-        owner: UseOwner::Other(
-            Use::BlockContent,
-            "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
+            Use::Test,
+            "Reference tree over ordered event hashes for the publication and event commitment tests",
         ),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/state/output_source.rs",
-        uses: &[("MerkleTree", 1)],
+        uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle commitment of a block's network inputs: block content bound by R's input commitment, not State content",
@@ -2020,6 +2084,11 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_core/src/state/retail_contract_state_snapshot.rs",
         uses: &[("MerkleMap", 3)],
         owner: UseOwner::Roots(&["retail_contract_state_map_root"]),
+    },
+    ConstructionUse {
+        path: "crates/iroha_core/src/state/sccp_snapshot_state/history.rs",
+        uses: &[("HistoryAccumulator", 5)],
+        owner: UseOwner::Accumulator("sccp_message_accumulator"),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/state/storage_transactions/block/membership_append.rs",
@@ -2050,8 +2119,16 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Accumulator("confidential_note_tree"),
     },
     ConstructionUse {
+        path: "crates/iroha_core/src/sumeragi/block_store/execution.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Rebuilds the transaction input commitment from the checked block header root and network entrypoint count for comparison with the certified result",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
-        uses: &[("MerkleTree", 7), ("smt::", 1)],
+        uses: &[("MerkleTree", 12), ("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
@@ -2098,7 +2175,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/mod.rs",
-        uses: &[("MerkleTree", 3)],
+        uses: &[("MerkleTree", 4)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -2113,8 +2190,16 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         ),
     },
     ConstructionUse {
+        path: "crates/iroha_data_model/src/block/output_proposal.rs",
+        uses: &[("MerkleTree", 3)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Builds the block's execution output tree in row order and checks it against serial construction",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_data_model/src/block/payload.rs",
-        uses: &[("MerkleTree", 7)],
+        uses: &[("MerkleTree", 11)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -2148,7 +2233,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/fastpq/source_statement.rs",
-        uses: &[("MerkleTree", 15)],
+        uses: &[("MerkleTree", 16)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle root of the block's source-statement leaves (the D7 manifest); each leaf carries perm_root, which is listed as fastpq_permission_table_root",
@@ -2203,6 +2288,22 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle commitments of the block's events, network inputs and typed outputs carried in R",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/sumeragi_finality/taira_history/lanes.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "The Taira history verifier reconstructs the original proposal's transaction root from its entrypoint hashes before checking the certificate",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs",
+        uses: &[("MerkleTree", 1)],
+        owner: UseOwner::Other(
+            Use::Test,
+            "The native finality fixture commits caller-supplied events in one signed test result; the module exists only for tests and grants no State or finality authority",
         ),
     },
     ConstructionUse {
@@ -2691,6 +2792,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "CellTransaction",
     "CellView",
     "CommittedLoadReceipts",
+    "DeferredTransaction",
     "DetachedBlockHashes",
     "DetachedSet",
     "DetachedStateTransactionDelta",
@@ -2737,6 +2839,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "WorldBlockFields",
     "WorldData",
     "WorldHistory",
+    "WorldMap",
     "WorldReadOnly",
     "WorldStateSnapshot",
     "WorldTransaction",
@@ -3013,6 +3116,40 @@ fn test_only_control_end(code: &[u8], from: usize) -> Option<usize> {
     }
 }
 
+/// The end of the macro invocation with a braced body that starts at `from`
+/// (`path::name! { .. }`), or `None` when the code at `from` is anything else. An
+/// invocation with parentheses or square brackets ends at its own separator, like any
+/// other expression.
+fn braced_macro_end(code: &[u8], from: usize) -> Option<usize> {
+    let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut at = from;
+    if code[at..].starts_with(b"::") {
+        at += 2;
+    }
+    loop {
+        let segment = at;
+        while at < code.len() && is_identifier(code[at]) {
+            at += 1;
+        }
+        if at == segment {
+            return None;
+        }
+        if code[at..].starts_with(b"::") {
+            at += 2;
+        } else {
+            break;
+        }
+    }
+    if code.get(at) != Some(&b'!') {
+        return None;
+    }
+    at += 1;
+    while at < code.len() && code[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    (code.get(at) == Some(&b'{')).then(|| closing(code, at))
+}
+
 /// The end of an attributed item, argument, field, statement or expression. Only a
 /// literal item keyword uses the item-header scan: non-items stop at their own separator
 /// or enclosing close, so an attribute on a call argument cannot consume a later item.
@@ -3066,6 +3203,12 @@ fn test_only_target_end(code: &[u8], from: usize) -> usize {
     // Rust permits a following local item without a semicolon after this block.
     if code.get(at) == Some(&b'{') {
         return closing(code, at);
+    }
+    // A macro invocation with a braced body is complete at its closing brace: Rust takes no
+    // separator after it in item or statement position, so the separator scan below would
+    // run on into the items that follow it.
+    if let Some(end) = braced_macro_end(code, at) {
+        return end;
     }
     // Keep nested groups inside the same target. At this level a close belongs to its
     // enclosing owner; it must never be crossed in search of the next item's body.
@@ -3405,6 +3548,47 @@ const VALIDATION_FEE_MODEL: &str = "crates/iroha_data_model/src/validation_fee.r
 /// value digests State content names the listed commitment under `digests`.
 const WITNESS_FAMILIES: &[WitnessFamily] = &[
     WitnessFamily {
+        id: "axt_source_receipt",
+        tags: &["AxtSourceReceipt"],
+        key: "reserved tag 0xDE, version 1 and the little-endian Network input index",
+        value: "canonical successful Network execution receipt core with its intermediate keyed State root and ordered effects digest",
+        reads: false,
+        fields: &[],
+        source: "Original successful Network input, both keyed State cuts, accepted execution output, ordered emitted events, transfer transcripts and mandatory quantity journal. The finalized anchor is bound separately by the issuer.",
+        derivation: &[],
+        accessors: &[],
+        digests: &["keyed_state_root"],
+        value_types: &[(
+            "crates/iroha_data_model/src/nexus/axt/source_receipt.rs",
+            "struct AxtSourceReceiptCoreV1 {",
+        )],
+        hashes: &[
+            (
+                "AxtSourceReceiptCoreV1.source_tx_commitment",
+                HashUse::Block("Network execution-call identity"),
+            ),
+            (
+                "AxtSourceReceiptCoreV1.post_transaction_state_root",
+                HashUse::State("keyed_state_root"),
+            ),
+            (
+                "AxtSourceReceiptCoreV1.effect_set_digest",
+                HashUse::Block("ordered transaction effects between the keyed State cuts"),
+            ),
+        ],
+        opaque: &[],
+        evidence: &[
+            (
+                "crates/iroha_core/src/exec_witness.rs",
+                "pub(crate) fn record_write_axt_source_receipt(",
+            ),
+            (
+                "crates/iroha_core/src/state/output_network_axt.rs",
+                "exec_witness::record_write_axt_source_receipt(",
+            ),
+        ],
+    },
+    WitnessFamily {
         id: "native_lifecycle_runtime_selection",
         tags: &["TriggerLifecycleSelection"],
         key: "fixed key 0xDD followed by iroha:runtime:lifecycle-selection:v1; invalid as a UTF-8 StatePath",
@@ -3430,35 +3614,6 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
             (
                 "crates/iroha_data_model/src/sumeragi_finality/lifecycle_runtime.rs",
                 "pub fn lifecycle_runtime_anchor(",
-            ),
-        ],
-    },
-    WitnessFamily {
-        id: "public_lane_signing_definition",
-        tags: &["PublicLaneSigning"],
-        key: "fixed key 0xDE followed by iroha:sumeragi:public-lane:transaction-authorization:v1; invalid as a UTF-8 StatePath",
-        value: "72 raw bytes: network identity, little-endian anchor height and immutable signing implementation DefinitionId",
-        reads: false,
-        fields: &["world.runtime_selection"],
-        source: "the universal root's separately selected public-lane signing hook and enrollment binding at the certified anchor; authenticated absence retains original lane signatures",
-        derivation: &[],
-        accessors: &[],
-        digests: &[],
-        value_types: &[],
-        hashes: &[],
-        opaque: &[],
-        evidence: &[
-            (
-                "crates/iroha_core/src/state/native_lifecycle_state.rs",
-                "fn public_lane_signing_anchor(",
-            ),
-            (
-                "crates/iroha_data_model/src/execution_witness.rs",
-                "pub fn public_lane_signing_anchor_v1(",
-            ),
-            (
-                "crates/iroha_core/src/runtime/mldsa87_transaction.rs",
-                "pub(crate) fn public_lane_definition(",
             ),
         ],
     },
@@ -3650,9 +3805,9 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "let witness = state.retain_quantity_source_witness(witness)?;",
+                "|| state.retain_quantity_source_witness(drained),",
             ),
-            (FINALIZED_SOURCE, "perm_root: permission_root,"),
+            (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
         ],
     },
     WitnessFamily {
@@ -5053,8 +5208,8 @@ const CARRIERS: &[Carrier] = &[
             ("DataSpaceId", "dataspace identifier"),
             ("DaProofScheme", "enumeration without a hash payload"),
             (
-                "Evidence",
-                "consensus evidence as admitted: the signed messages of the offence. Proposal input",
+                "NposEvidenceAdmissions",
+                "ordered signed evidence messages supplied as proposal input. Transport and funded custody carry the same sequence and grant no State authority",
             ),
             (
                 "NposParentServiceCommitQc",
@@ -5471,15 +5626,15 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "ValidatorCommitteeMemberV1.validator",
-                "exact canonical BLS-normal peer identity",
+                "canonical BLS-normal or ML-DSA validator identity",
             ),
             (
                 "ValidatorCommitteeMemberV1.proof_of_possession",
-                "original BLS proof of possession for this exact peer",
+                "original proof of possession for this validator and its committee's signature suite",
             ),
             (
                 "ValidatorEpochAuthorizationV1.version",
-                "sole first-release authorization layout version",
+                "authorization version identifying the ordinary schedule or governed voting upgrade",
             ),
             (
                 "ValidatorEpochAuthorizationV1.network_id",
@@ -5499,7 +5654,7 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "ValidatorEpochAuthorizationV1.authority_generation",
-                "scalar generation of the exact ordered BLS committee",
+                "scalar generation of the exact ordered committee",
             ),
             (
                 "ValidatorEpochAuthorizationV1.beacon",
@@ -5518,8 +5673,12 @@ const CARRIERS: &[Carrier] = &[
                 "exact installed beacon binding, walked as InstalledBeaconEpochBindingV1",
             ),
             (
+                "BeaconEpochBindingV1.PqV1",
+                "PQ beacon selected in signed genesis and fixed for all epochs",
+            ),
+            (
                 "ValidatorCommitteePreparationV1.version",
-                "sole first-release preparation layout version",
+                "preparation version identifying the ordinary schedule or governed voting upgrade",
             ),
             (
                 "ValidatorCommitteePreparationV1.network_id",
@@ -5555,7 +5714,7 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "ValidatorCommitteePreparationV1.committee",
-                "complete ordered target BLS roster and original proofs of possession",
+                "complete ordered target roster and original proofs of possession",
             ),
             (
                 "ValidatorElectionPolicyV1.xor_asset_definition_id",
@@ -5608,7 +5767,7 @@ const CARRIERS: &[Carrier] = &[
             ("ConsensusMode", "enumeration without a hash payload"),
             (
                 "PeerId",
-                "exact BLS public-key identity of one ordered validator seat",
+                "exact public-key identity of one ordered validator seat",
             ),
             (
                 "ValidatorEpochDecisionV1",
@@ -6131,6 +6290,10 @@ const CARRIERS: &[Carrier] = &[
                 "bounded producer-authorized DA commitment and pin scope submitted to route validators",
             ),
             (
+                "NetworkMessage.PqBeacon",
+                "bounded PQ beacon availability packet checked against the locally authenticated committee and certified round",
+            ),
+            (
                 "NetworkMessage.PeersGossiper",
                 "peer addresses and transport capabilities",
             ),
@@ -6472,6 +6635,10 @@ const CARRIERS: &[Carrier] = &[
                 "the same original ordered action graph under shared exact custody: walked as Funded",
             ),
             (
+                "Storage.Planned",
+                "the producer's original charged action sequence under shared custody, walked as NposPenaltyAction",
+            ),
+            (
                 "Funded.values",
                 "original canonical actions, including retained peer keys, account controllers and amounts: walked as NposPenaltyAction",
             ),
@@ -6528,6 +6695,10 @@ const CARRIERS: &[Carrier] = &[
             (
                 "ChargedBuffer",
                 "exact typed allocation backing retaining its original pool; canonical children are walked",
+            ),
+            (
+                "RetainedPayload",
+                "retains the producer's exact allocation charges while the canonical action children are walked",
             ),
             (
                 "ActionCustody",
@@ -9085,6 +9256,34 @@ fn source_scan_classifies_every_domain_literal_and_construction_use() {
         )])
     );
 
+    let consent = r"iroha.taira.subject-consent.v1\0";
+    assert_eq!(owners.get(consent), Some(&DomainOwner::Other(Use::Record)));
+    assert_eq!(
+        scan.literal_uses[consent],
+        BTreeMap::from([(
+            "crates/iroha_core/src/snapshot/taira_genesis.rs".to_owned(),
+            1
+        )])
+    );
+
+    // The nested fixture stays visible so an additional tree requires its own review.
+    let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
+    assert!(!is_test_source(path));
+    let fixture = CONSTRUCTION_USES
+        .iter()
+        .find(|listed| listed.path == path)
+        .unwrap();
+    assert_eq!(fixture.uses, &[("MerkleTree", 1)]);
+    assert!(matches!(fixture.owner, UseOwner::Other(Use::Test, _)));
+    let changed = format!(
+        "{}\nfn extra() -> MerkleTree<u8> {{ todo!() }}\n",
+        source(path)
+    );
+    assert_eq!(
+        scan_sources([(path, changed.as_str())]).unlisted_uses.len(),
+        1
+    );
+
     // Negative controls. Each probe is a source text at a path outside the State owner.
     let unlisted = |path: &str, text: &str| -> Vec<String> {
         scan_sources([(path, text)])
@@ -9450,6 +9649,16 @@ fn state_hash_function_scan_lists_every_state_reader_that_returns_a_hash() {
         (
             "fn rows_digest(rows: &impl StorageReadOnly<Key, Row>) -> Hash { todo!() }",
             "rows_digest",
+        ),
+        // Ordinary World journals expose the same rows under both the mv type
+        // and its State import. Their reader impl lives outside the scan scope.
+        (
+            "fn deferred_digest(rows: &DeferredTransaction<'_, '_, Key, Row>) -> Hash { todo!() }",
+            "deferred_digest",
+        ),
+        (
+            "fn world_map_digest(rows: &WorldMap<'_, '_, Key, Row>) -> Hash { todo!() }",
+            "world_map_digest",
         ),
         (
             "fn cell_digest(cell: &CellView<'_, Row>) -> ShadowDigest { todo!() }",
@@ -10028,6 +10237,98 @@ fn state_inventory_native_abc_result_tag_is_a_schema_name() {
     assert!(!scan.unlisted_domains.contains(&format!("{tag} in {path}")));
 }
 
+/// Bind each migration use to its source and distinguish recovery digests from signing.
+#[test]
+fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
+    let owners = domain_owners();
+    for (literal, path, owner) in [
+        (
+            r"iroha.sccp.light_client.ton-testnet.v2",
+            "crates/iroha_core/src/runtime/catalog/global_foundation.rs",
+            DomainOwner::Other(Use::Name),
+        ),
+        (
+            r"iroha:taira:runtime-migration-authorization:v1\0",
+            "crates/iroha_core/src/runtime/taira_migration.rs",
+            DomainOwner::Other(Use::Record),
+        ),
+        (
+            r"iroha:taira:multisig-reservations:v1\0",
+            "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
+            DomainOwner::Root("taira_multisig_reservation_inventory"),
+        ),
+        (
+            r"iroha:taira:outbound-owner:v1\0",
+            "crates/iroha_core/src/state/sccp_snapshot_state/transfers/taira.rs",
+            DomainOwner::Root("taira_outbound_owner_binding"),
+        ),
+    ] {
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(owners.get(literal), Some(&owner), "{literal}");
+        assert_eq!(
+            scan.literal_uses.get(literal),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{literal}"
+        );
+        if let DomainOwner::Root(id) = owner {
+            let root = ROOTS
+                .iter()
+                .find(|root| root.id == id)
+                .expect("listed binding");
+            assert_eq!(root.class, RootClass::LocalBindingDigest);
+            assert_eq!(root.domains, &[literal]);
+            assert_eq!(root_anchors(root), ["domain_literal"]);
+        }
+    }
+}
+
+/// Each governed layout has a distinct wire name. The installed names keep their owners.
+#[test]
+fn governed_layout_successors_have_exact_instruction_name_owners() {
+    use iroha_data_model::isi::layout_successors::LAYOUTS;
+
+    let path = "crates/iroha_data_model/src/isi/layout_successors.rs";
+    let text = source(path);
+    let scan = scan_sources([(path, text.as_str())]);
+    let owners = domain_owners();
+    assert_eq!(LAYOUTS.len(), 19);
+    for pair in LAYOUTS {
+        assert_ne!(pair.installed, pair.successor);
+        assert_eq!(
+            owners.get(pair.successor),
+            Some(&DomainOwner::Other(Use::Name)),
+            "{}",
+            pair.successor
+        );
+        assert_eq!(
+            scan.literal_uses.get(pair.successor),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{}",
+            pair.successor
+        );
+    }
+}
+
+/// The merged entrypoint root covers block inputs and retains the block-content owner.
+#[test]
+fn merged_entrypoint_tree_retains_the_block_content_owner() {
+    let listed = CONSTRUCTION_USES
+        .iter()
+        .find(|item| item.path == BLOCK_MODEL)
+        .expect("block model construction inventory");
+    assert_eq!(listed.uses, &[("MerkleTree", 4)]);
+    assert!(matches!(
+        listed.owner,
+        UseOwner::Other(Use::BlockContent, _)
+    ));
+    let text = source(BLOCK_MODEL);
+    assert!(text.contains("payload.header.merkle_root = MerkleTree::root_from_typed_leaves("));
+    let scan = scan_sources([(BLOCK_MODEL, text.as_str())]);
+    assert!(scan.unlisted_uses.is_empty());
+    assert!(!scan.stale_uses.contains(BLOCK_MODEL));
+}
+
 /// Privacy wire names and proof-free action input digests retain their distinct roles.
 #[test]
 fn privacy_request_inventory_pins_exact_domains_and_source_uses() {
@@ -10269,6 +10570,37 @@ fn state_hash_scan_cfg_nonitems_preserve_later_production_functions() {
     );
 }
 
+/// A test-only macro invocation with a braced body ends at its closing brace, so the
+/// production functions after it stay in the scan.
+#[test]
+fn state_hash_scan_cfg_braced_macros_preserve_later_production_functions() {
+    for text in [
+        "#[cfg(test)] std::thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } struct Held<'a> { a: &'a A } impl State { fn visible(&self) -> Hash { todo!() } }",
+        "#[cfg(test)] thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] ::std::thread_local! { static PROBE: Cell<usize> = const { Cell::new(0) }; } fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] define! { fn hidden(s: &State) -> Hash { todo!() } } impl World { fn visible(&self) -> Hash { todo!() } }",
+        "fn outer() { #[cfg(test)] probe! { fn hidden(s: &State) -> Hash { todo!() } } fn visible(s: &State) -> Hash { todo!() } }",
+        "#[cfg(test)] probe!(fn hidden(s: &State) -> Hash { todo!() }); fn visible(s: &State) -> Hash { todo!() }",
+        "#[cfg(test)] macro_rules! probe { () => { fn hidden(s: &State) -> Hash { todo!() } }; } fn visible(s: &State) -> Hash { todo!() }",
+    ] {
+        let (_, code) = split_source(text);
+        let matched: Vec<_> = fn_signatures(&code)
+            .into_iter()
+            .filter(|signature| signature.reads_state && signature.returns_hash)
+            .map(|signature| signature.name)
+            .collect();
+        assert_eq!(
+            matched,
+            ["visible"],
+            "test-only macro swallowed a later owner: {text}"
+        );
+    }
+    assert_eq!(braced_macro_end(b"std::probe! { a } b", 0), Some(17));
+    assert_eq!(braced_macro_end(b"probe!(a); b", 0), None);
+    assert_eq!(braced_macro_end(b"probe != { a }", 0), None);
+    assert_eq!(braced_macro_end(b"{ a }", 0), None);
+}
+
 /// Real test-only items remain excluded, including associated items and generic headers.
 #[test]
 fn state_hash_scan_cfg_items_preserve_exact_item_exclusion() {
@@ -10467,6 +10799,66 @@ fn fixture_and_slash_publication_domains_keep_exact_non_state_roles() {
     }
 }
 
+/// The consent to keep a deployment across a Taira opening names authenticated evidence.
+/// Its exact literal and single source are pinned, and the next version is reviewed again.
+#[test]
+fn taira_subject_consent_domain_keeps_its_exact_record_role() {
+    let path = "crates/iroha_core/src/snapshot/taira_genesis.rs";
+    let literal = r"iroha.taira.subject-consent.v1\0";
+    assert_eq!(
+        domain_owners().get(literal),
+        Some(&DomainOwner::Other(Use::Record))
+    );
+    let text = source(path);
+    let scan = scan_sources([(path, text.as_str())]);
+    assert!(scan.unlisted_domains.is_empty(), "{path}");
+    assert_eq!(
+        scan.literal_uses.get(literal),
+        Some(&BTreeMap::from([(path.to_owned(), 1)]))
+    );
+    let changed = format!("{text}\nconst NEXT: &[u8] = b\"iroha.taira.subject-consent.v2\\0\";\n");
+    assert_eq!(
+        scan_sources([(path, changed.as_str())])
+            .unlisted_domains
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [format!(r"iroha.taira.subject-consent.v2\0 in {path}")]
+    );
+}
+
+/// The finality fixture owns one test event tree. A second tree in the same source changes
+/// the pinned count and is reviewed again.
+#[test]
+fn finality_fixture_event_tree_keeps_its_exact_test_role() {
+    let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
+    assert!(
+        !is_test_source(path),
+        "the existing scan must still inspect {path}"
+    );
+    let listed = CONSTRUCTION_USES
+        .iter()
+        .find(|listed| listed.path == path)
+        .expect("the finality fixture must be classified");
+    assert_eq!(listed.uses, &[("MerkleTree", 1)]);
+    assert!(matches!(listed.owner, UseOwner::Other(Use::Test, _)));
+    let text = source(path);
+    assert!(
+        scan_sources([(path, text.as_str())])
+            .unlisted_uses
+            .is_empty()
+    );
+    let changed = format!("{text}\nfn extra_event_tree() -> MerkleTree<[u8; 32]> {{ todo!() }}\n");
+    assert_eq!(
+        scan_sources([(path, changed.as_str())])
+            .unlisted_uses
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [format!(
+            "{path}: found [(\"MerkleTree\", 2)], listed [(\"MerkleTree\", 1)]"
+        )]
+    );
+}
+
 /// Expiry-proof schema names and the issuer statement preimage retain exact record roles.
 #[test]
 fn enrollment_expiry_domains_bind_records_without_state_authority() {
@@ -10509,7 +10901,8 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// slices 2 and 3): its reducer drives the board's registration ledger and seal, its
 /// lifecycle adapters and its positioned pass drive the board's schedule, opening, casting
 /// clock and closure, and the `iroha.governance.parliament.anonymous.v1` addition keeps its
-/// attempts, credentials and boards in exactly three tables. Every tag above hashes one
+/// attempts, credentials and boards in exactly three tables. The node separately binds
+/// the SCCP service statement and reconciliation review. Each ballot model tag hashes one
 /// record or message those tables keep as content (a roster, a registration mapping, a corpus
 /// entry, a closure, and in a lifecycle receipt an attempt State or a board record); none
 /// computes a State commitment, which remains the World root, so every tag keeps its record
@@ -10535,7 +10928,28 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     const REVIEW: &str = "review the anonymous-ballot tag classification";
     let record = DomainOwner::Other(Use::Record);
     let fixture_use = DomainOwner::Other(Use::Test);
-    let tags: Vec<(&str, DomainOwner)> = domain_owners()
+    // The node owns these two qualification records. Only the service statement
+    // shares the ballot model's PARL prefix.
+    let mut owners = domain_owners();
+    for (tag, path) in [
+        (
+            "PARL/SCCP/SERVICE/v1",
+            "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs",
+        ),
+        (
+            "SCCP/RECONCILIATION/v1",
+            "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
+        ),
+    ] {
+        assert_eq!(owners.remove(tag), Some(record), "{tag}");
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(
+            scan.literal_uses[tag],
+            BTreeMap::from([(path.to_owned(), 1)])
+        );
+    }
+    let tags: Vec<(&str, DomainOwner)> = owners
         .into_iter()
         .filter(|(literal, _)| literal.starts_with("PARL/"))
         .collect();
@@ -10629,8 +11043,8 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
         ballot_fields, TABLES,
         "ballot State outside the anonymous family's tables: classify its corpus, roster and result commitments"
     );
-    // The node depends on the ballot crate without features; its tests add the fixed-tape
-    // fixtures, whose only tags are the `PARL/TEST/*` test uses classified above.
+    // Core's SIMD feature forwards arithmetic acceleration only. Its tests
+    // separately add the fixed-tape fixtures with the PARL/TEST/* tags above.
     let manifest = source("crates/iroha_core/Cargo.toml");
     assert_eq!(
         manifest
@@ -10638,11 +11052,27 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             .filter(|line| line.contains("iroha_parliament_ballot"))
             .collect::<Vec<_>>(),
         [
+            r#"simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]"#,
             "iroha_parliament_ballot = { workspace = true }",
             "iroha_parliament_ballot = { workspace = true, features = [\"test-fixtures\"] }",
         ],
         "the node's ballot-crate dependency changed: {REVIEW}"
     );
+    for (package, feature) in [
+        (
+            "iroha_parliament_ballot",
+            "iroha_parliament_ballot_proof/accel",
+        ),
+        ("iroha_parliament_ballot_proof", "iroha_zkp_vole/accel"),
+        ("iroha_zkp_vole", "aes/hardware"),
+    ] {
+        let manifest = source(&format!("crates/{package}/Cargo.toml"));
+        let expected = format!(r#"accel = ["{feature}"]"#);
+        assert!(
+            manifest.lines().any(|line| line == expected),
+            "{package} acceleration changed: {REVIEW}"
+        );
+    }
     let node_sources: Vec<(String, String)> = rust_sources(&["crates/iroha_core/src"])
         .into_iter()
         .filter(|path| !is_test_source(path))
@@ -10666,6 +11096,9 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // owner (slice 4) decides each signerless ballot of a block against the board recomputed
     // from World, through the board's own block execution, and the queue's ballot partition
     // admits a ballot through the board's own admission checks before claiming its nullifier.
+    // Its verifier uses the envelope and payload digests for local scheduling and keeps
+    // proof results only for identical frames and contexts. Neither the pool nor its
+    // admission test fixture owns a State table or contributes a World commitment.
     // The codec refusal adapter borrows the original local cause through typed ballot errors.
     assert_eq!(
         node_uses,
@@ -10697,6 +11130,14 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             (
                 "crates/iroha_core/src/queue/anonymous_ballots.rs",
                 "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
+                "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",
+                "use iroha_parliament_ballot::{ballot::precheck_admission_v1, board::BoardsAtAdmissionV1};"
             ),
         ],
         "the node uses a ballot crate differently: {REVIEW}"
@@ -11087,9 +11528,18 @@ fn state_hash_scan_carrier_fixture_keeps_production_alias_and_visitor_visible() 
 /// Current execution and attestation proofs serve existing certified identities and results.
 #[test]
 fn state_hash_scan_current_execution_proof_classifies_certified_identity() {
-    let path = "crates/iroha_core/src/sumeragi/finality.rs";
-    let (_, code) = split_source(&source(path));
-    for name in ["attestation_proofs", "current_execution_proof"] {
+    const FINALITY: &str = "crates/iroha_core/src/sumeragi/finality.rs";
+    const PQ: &str = "crates/iroha_core/src/sumeragi/finality/pq.rs";
+    const TRANSPORT: &str = "crates/iroha_core/src/sumeragi/finality/pq/transport.rs";
+    for (path, name) in [
+        (FINALITY, "attestation_proofs"),
+        (FINALITY, "current_execution_proof"),
+        (PQ, "current_proof"),
+        (PQ, "execution_proof"),
+        (PQ, "sign_with_beacon"),
+        (TRANSPORT, "sign_frame_with_beacon"),
+    ] {
+        let (_, code) = split_source(&source(path));
         assert_eq!(
             fn_signatures(&code)
                 .iter()
@@ -11672,6 +12122,14 @@ fn every_listed_commitment_has_one_owner_and_disposition() {
         ("tiered_backend_row_hashes", "Tiered State backend"),
         ("query_projection_payload_hash", "Query projection store"),
         (
+            "taira_multisig_reservation_inventory",
+            "Taira multisig checkpoint and recovery",
+        ),
+        (
+            "taira_outbound_owner_binding",
+            "Taira SCCP snapshot recovery",
+        ),
+        (
             "private_settlement_test_network_evidence",
             "private-settlement test-network evidence (non-shipping feature)",
         ),
@@ -11831,11 +12289,11 @@ fn witness_families_cover_every_witness_key_tag() {
     let tags = witness_key_tags();
     for tag in [
         "AmxRecord",
+        "AxtSourceReceipt",
         "AssetBalance",
         "FeeRecord",
         "RewardExposureArchive",
         "TriggerLifecycleSelection",
-        "PublicLaneSigning",
     ] {
         assert!(tags.iter().any(|known| known == tag), "{tag}");
     }
@@ -11850,10 +12308,7 @@ fn witness_families_cover_every_witness_key_tag() {
     assert_eq!(witnessed["world.sumeragi_lanes"], ["sumeragi_lane_state"]);
     assert_eq!(
         witnessed["world.runtime_selection"],
-        [
-            "native_lifecycle_runtime_selection",
-            "public_lane_signing_definition"
-        ]
+        ["native_lifecycle_runtime_selection"]
     );
     assert_eq!(witnessed["world.sccp_parameters"], [SCCP_FAMILY]);
     // The table that the permission-table root digests is mapped to its family, and the
@@ -12321,13 +12776,16 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let envelope = carrier("node_network_envelope");
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
-    assert_eq!(network[0].1.len(), 12);
-    assert!(
-        network[0]
-            .1
-            .iter()
-            .any(|(name, kind)| name == "DaProposal" && kind == "Arc<Vec<u8>>")
-    );
+    assert_eq!(network[0].1.len(), 13);
+    for variant in ["DaProposal", "PqBeacon"] {
+        assert!(
+            network[0]
+                .1
+                .iter()
+                .any(|(name, kind)| name == variant && kind == "Arc<Vec<u8>>"),
+            "unexpected frame representation for {variant}"
+        );
+    }
     assert!(state_fields("node_network_envelope").is_empty());
     network[0]
         .1
@@ -12340,8 +12798,25 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
         unclassified_value_fields(&network, envelope.hashes, envelope.opaque),
         ["unclassified hash field NetworkMessage.StateDigest: [u8; 32]"]
     );
+    let execution = carrier("execution_result");
+    let binding = carrier_types(execution)
+        .into_iter()
+        .find(|(name, _)| *name == "BeaconEpochBindingV1")
+        .expect("the epoch beacon selection is walked");
+    assert!(
+        binding
+            .1
+            .iter()
+            .any(|(name, kind)| name == "PqV1" && kind.is_empty())
+    );
+    assert!(
+        execution
+            .content
+            .iter()
+            .any(|(field, _)| *field == "BeaconEpochBindingV1.PqV1")
+    );
     assert_eq!(
-        carrier("execution_result").embeds,
+        execution.embeds,
         [
             (
                 "ExecutionResultCommitment.schedule",
@@ -13558,6 +14033,14 @@ fn contract_section_states_every_publication_and_binding_rule_once() {
     );
 }
 
+/// A separate failed source scan must not mask a stale policy or recovery citation.
+#[test]
+fn open_defect_evidence_survives_source_changes() {
+    for defect in DEFECTS {
+        let _ = evidence_list(defect.evidence);
+    }
+}
+
 #[test]
 fn inventory_text_helpers_escape_and_cite_exactly() {
     assert_eq!(string("a\"b\\c\n"), "\"a\\\"b\\\\c\\u000a\"");
@@ -13659,6 +14142,20 @@ fn telemetry_counter_corruption_fixture_has_exact_test_construction_custody() {
 }
 
 #[test]
+fn evidence_admission_custody_preserves_the_ordered_evidence_leaf() {
+    let text = source("crates/iroha_data_model/src/consensus/evidence_admissions.rs");
+    assert!(text.contains("pub struct NposEvidenceAdmissions(Storage);"));
+    assert!(text.contains("type Frames = RetainedPayload<Vec<Evidence>>;"));
+    assert_eq!(
+        declared_fields(&text, "enum Storage {"),
+        [
+            ("Untrusted".to_owned(), "Vec<Evidence>".to_owned()),
+            ("Funded".to_owned(), "ChargedShared<Frames>".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn penalty_action_custody_inventory_walks_canonical_graph_without_hiding_new_hashes() {
     let actions = CARRIERS
         .iter()
@@ -13666,6 +14163,12 @@ fn penalty_action_custody_inventory_walks_canonical_graph_without_hiding_new_has
         .expect("npos_penalty_actions is a listed carrier");
     let mut types = carrier_types(actions);
     assert!(unclassified_value_fields(&types, actions.hashes, actions.opaque).is_empty());
+    assert!(
+        declared_fields(&source(PENALTY_ACTION_MODEL), "enum Storage {").contains(&(
+            "Planned".to_owned(),
+            "ChargedShared<RetainedPayload<Vec<NposPenaltyAction>>>".to_owned(),
+        ))
+    );
     assert_eq!(
         declared_fields(&source(PENALTY_ACTION_MODEL), "struct Funded {"),
         [

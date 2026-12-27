@@ -175,7 +175,7 @@ impl ReleaseCatalog {
                 reference_closure: iroha_crypto::Hash::new(SERVICE_CLOSURE).into(),
             },
             None,
-            None,
+            true,
         )?;
         Ok(())
     }
@@ -206,6 +206,7 @@ impl ReleaseCatalog {
             network,
             effective_height,
             qualification,
+            &[],
         )
     }
 }

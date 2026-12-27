@@ -288,7 +288,7 @@ pub fn npos_post_topology_instructions(
             instructions.push(InstructionBox::from(RegisterPublicLaneValidator {
                 lane_id,
                 validator: validator_id.clone(),
-                peer_id: PeerId::from(validator_id.expect_single_signatory().clone()),
+                peer_id: PeerId::from(key_pair.public_key().clone()),
                 stake_account: validator_id.clone(),
                 initial_stake: min_self_bond.clone(),
                 metadata: Metadata::default(),
@@ -2313,6 +2313,11 @@ impl ChaosState {
             signer: self.treasury.clone(),
             expect_success: true,
         })
+    }
+    /// A workload user that genesis registers, with a fee balance when the profile charges fees.
+    #[cfg(test)]
+    pub fn first_user(&self) -> &AccountRecord {
+        self.users.first().expect("the prepared state has users")
     }
     fn random_user(&self, rng: &mut StdRng) -> Result<&AccountRecord> {
         self.users

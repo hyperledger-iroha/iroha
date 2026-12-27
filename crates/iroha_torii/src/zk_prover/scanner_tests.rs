@@ -10,8 +10,9 @@ fn store_scanner_attachment(tenant_key: &str, body: &[u8], content_type: &str) -
         zk1_tags: None,
     };
     ensure_tenant_dir(tenant_key);
-    fs::write(attachment_bin_path(tenant_key, &id), body).expect("write scanner attachment body");
-    fs::write(
+    write_storage_fixture(attachment_bin_path(tenant_key, &id), body)
+        .expect("write scanner attachment body");
+    write_storage_fixture(
         attachment_meta_path(tenant_key, &id),
         norito::json::to_json_pretty(&meta).expect("scanner attachment metadata JSON"),
     )
@@ -37,8 +38,8 @@ fn scan_and_report_single_attachment() {
         zk1_tags: None,
     };
     ensure_tenant_dir(&tenant_key);
-    fs::write(attachment_bin_path(&tenant_key, &id), &body).unwrap();
-    fs::write(
+    write_storage_fixture(attachment_bin_path(&tenant_key, &id), &body).unwrap();
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         norito::json::to_json_pretty(&meta).unwrap(),
     )
@@ -248,7 +249,7 @@ fn malformed_report_file_stops_processing_fail_closed() {
     let body = fixture_attachment_bytes();
     let id = store_scanner_attachment(&tenant_key, &body, "application/x-norito");
     ensure_dirs().expect("create prover directories");
-    fs::write(report_path_from_sanitized(&id), b"{not a report")
+    write_storage_fixture(report_path_from_sanitized(&id), b"{not a report")
         .expect("persist malformed report fixture");
 
     let error = block_on_scan().expect_err("malformed report must be a persistence failure");
@@ -513,7 +514,7 @@ fn attachment_file_loading_is_bounded_and_metadata_size_is_not_trusted() {
     ensure_tenant_dir(&tenant_key);
     let oversized_id = format!("{:064x}", 0xBAD0u64);
     let oversized_path = attachment_bin_path(&tenant_key, &oversized_id);
-    fs::write(
+    write_storage_fixture(
         &oversized_path,
         vec![
             0_u8;
@@ -540,7 +541,7 @@ fn attachment_file_loading_is_bounded_and_metadata_size_is_not_trusted() {
     );
     let id = format!("{:064x}", 0xBAD1u64);
     let body = fixture_attachment_bytes();
-    fs::write(attachment_bin_path(&tenant_key, &id), &body)
+    write_storage_fixture(attachment_bin_path(&tenant_key, &id), &body)
         .expect("write canonical attachment body");
     let meta = super::super::zk_attachments::AttachmentMeta {
         id: id.clone(),
@@ -551,7 +552,7 @@ fn attachment_file_loading_is_bounded_and_metadata_size_is_not_trusted() {
         provenance: Some(fixture_attachment_provenance(&body, "application/x-norito")),
         zk1_tags: None,
     };
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         norito::json::to_json_pretty(&meta).expect("metadata JSON"),
     )
@@ -577,7 +578,7 @@ fn nonregular_attachment_body_produces_a_zero_read_rejection_report() {
         provenance: Some(fixture_attachment_provenance(&[], "application/x-norito")),
         zk1_tags: None,
     };
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         norito::json::to_json_pretty(&meta).expect("metadata JSON"),
     )
@@ -641,7 +642,7 @@ fn attachment_body_secure_open_rejects_a_symlinked_tenant_anchor() {
     let env = TestDataDirGuard::new();
     init_test_cfg();
     let tenant_key = anon_tenant_key();
-    fs::create_dir_all(attachments_root_dir()).expect("create attachment root");
+    ensure_direct_directory(&attachments_root_dir()).expect("create attachment root");
     let outside = env.path().join("outside-tenant");
     fs::create_dir(&outside).expect("create outside tenant directory");
     let id = format!("{:064x}", 0xBAD8u64);
@@ -711,7 +712,7 @@ fn attachment_body_loader_accepts_the_closed_eight_mib_boundary() {
     let tenant_key = anon_tenant_key();
     ensure_tenant_dir(&tenant_key);
     let id = format!("{:064x}", 0xBAD3u64);
-    fs::write(
+    write_storage_fixture(
         attachment_bin_path(&tenant_key, &id),
         vec![
             0_u8;
@@ -754,9 +755,9 @@ fn immutable_snapshot_survives_path_replacement_without_reread() {
         provenance: Some(fixture_attachment_provenance(&body, "application/x-norito")),
         zk1_tags: None,
     };
-    fs::write(attachment_bin_path(&tenant_key, &id), &body)
+    write_storage_fixture(attachment_bin_path(&tenant_key, &id), &body)
         .expect("write canonical attachment snapshot body");
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         norito::json::to_json_pretty(&meta).expect("metadata JSON"),
     )
@@ -773,7 +774,7 @@ fn immutable_snapshot_survives_path_replacement_without_reread() {
         }
     };
     assert_eq!(snapshot.body_load.bytes_read, body.len() as u64);
-    fs::write(
+    write_storage_fixture(
         attachment_bin_path(&tenant_key, &id),
         vec![
             0_u8;
@@ -808,9 +809,9 @@ fn same_size_body_substitution_is_rejected_by_content_address() {
         provenance: Some(fixture_attachment_provenance(&body, "application/x-norito")),
         zk1_tags: None,
     };
-    fs::write(attachment_bin_path(&tenant_key, &id), substituted)
+    write_storage_fixture(attachment_bin_path(&tenant_key, &id), substituted)
         .expect("write same-size substituted body");
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         norito::json::to_json_pretty(&meta).expect("metadata JSON"),
     )
@@ -954,7 +955,7 @@ fn snapshot_metadata_and_provenance_invariants_fail_closed() {
 fn first_release_scanner_rejects_retired_root_attachment_layout() {
     let _env = TestDataDirGuard::new();
     init_test_cfg();
-    fs::create_dir_all(attachments_root_dir()).expect("create attachment root");
+    ensure_direct_directory(&attachments_root_dir()).expect("create attachment root");
     let body = fixture_attachment_bytes();
     let id = attachment_body_id(&body);
     let meta = super::super::zk_attachments::AttachmentMeta {
@@ -966,9 +967,9 @@ fn first_release_scanner_rejects_retired_root_attachment_layout() {
         provenance: Some(fixture_attachment_provenance(&body, "application/x-norito")),
         zk1_tags: None,
     };
-    fs::write(attachments_root_dir().join(format!("{id}.bin")), body)
+    write_storage_fixture(attachments_root_dir().join(format!("{id}.bin")), body)
         .expect("write retired root body");
-    fs::write(
+    write_storage_fixture(
         attachments_root_dir().join(format!("{id}.json")),
         norito::json::to_json_pretty(&meta).expect("retired metadata JSON"),
     )
@@ -1039,7 +1040,7 @@ fn complete_attachment_discovery_window_is_canonically_ordered() {
     for tenant_key in &tenant_keys {
         ensure_tenant_dir(tenant_key);
         for id in &ids {
-            fs::write(attachment_meta_path(tenant_key, id), b"{}")
+            write_storage_fixture(attachment_meta_path(tenant_key, id), b"{}")
                 .expect("write discovery metadata fixture");
         }
     }
@@ -1071,7 +1072,7 @@ fn complete_attachment_discovery_window_is_canonically_ordered() {
 #[test]
 fn attachment_discovery_retry_queue_is_canonical_and_hard_bounded() {
     let _env = TestDataDirGuard::new();
-    fs::create_dir_all(attachments_root_dir()).expect("create attachment root");
+    ensure_direct_directory(&attachments_root_dir()).expect("create attachment root");
     let hard_cap =
         usize::try_from(ATTACHMENT_DISCOVERY_MAX_LOCATIONS).expect("fixture bound fits usize");
     let tenant_key = format!("{:064x}", 5_u8);
@@ -1102,8 +1103,8 @@ fn discovery_tolerates_completed_deletion_without_restarting_a_retained_cursor()
     let root = attachments_root_dir();
     let tenant_key = format!("{:064x}", 6_u8);
     let tenant_dir = root.join(&tenant_key);
-    fs::create_dir_all(&tenant_dir).expect("create tenant directory");
-    fs::write(tenant_dir.join(format!("{:064x}.json", 1_u8)), b"{}")
+    ensure_direct_directory(&tenant_dir).expect("create tenant directory");
+    write_storage_fixture(tenant_dir.join(format!("{:064x}.json", 1_u8)), b"{}")
         .expect("write retained-cursor fixture");
     let mut stream = AttachmentDirectoryStream::open(root.clone()).expect("open retained cursor");
     assert!(matches!(
@@ -1147,7 +1148,7 @@ fn bounded_attachment_discovery_cursor_reaches_every_later_entry() {
         })
         .collect();
     for location in &expected {
-        fs::write(
+        write_storage_fixture(
             attachment_meta_path(&location.tenant_key, &location.id),
             b"{}",
         )
@@ -1190,7 +1191,7 @@ fn attachment_discovery_work_and_time_boundaries_do_not_consume_later_entries() 
     let tenant_key = format!("{:064x}", 4_u8);
     let id = format!("{:064x}", 30_u8);
     ensure_tenant_dir(&tenant_key);
-    fs::write(attachment_meta_path(&tenant_key, &id), b"{}")
+    write_storage_fixture(attachment_meta_path(&tenant_key, &id), b"{}")
         .expect("write discovery metadata fixture");
     let mut stream = AttachmentDirectoryStream::open(attachments_root_dir())
         .expect("open attachment discovery stream");
@@ -1265,12 +1266,12 @@ fn oversized_first_attachment_cannot_starve_later_valid_work() {
         )),
         zk1_tags: None,
     };
-    fs::write(
+    write_storage_fixture(
         attachment_bin_path(&tenant_key, &oversized_id),
         oversized_body,
     )
     .expect("write oversized first body");
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &oversized_id),
         norito::json::to_json_pretty(&oversized_meta).expect("oversized metadata JSON"),
     )
@@ -1289,9 +1290,9 @@ fn oversized_first_attachment_cannot_starve_later_valid_work() {
         )),
         zk1_tags: None,
     };
-    fs::write(attachment_bin_path(&tenant_key, &valid_id), &valid_body)
+    write_storage_fixture(attachment_bin_path(&tenant_key, &valid_id), &valid_body)
         .expect("write later valid body");
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &valid_id),
         norito::json::to_json_pretty(&valid_meta).expect("valid metadata JSON"),
     )
@@ -1322,7 +1323,7 @@ fn attachment_metadata_loading_rejects_oversized_files_before_parsing() {
     let tenant_key = anon_tenant_key();
     ensure_tenant_dir(&tenant_key);
     let id = format!("{:064x}", 0xBAD2u64);
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         vec![
             b' ';
@@ -1363,8 +1364,8 @@ fn scan_respects_byte_budget() {
             )),
             zk1_tags: None,
         };
-        fs::write(attachment_bin_path(&tenant_key, &id), body).unwrap();
-        fs::write(
+        write_storage_fixture(attachment_bin_path(&tenant_key, &id), body).unwrap();
+        write_storage_fixture(
             attachment_meta_path(&tenant_key, &id),
             norito::json::to_json_pretty(&meta).unwrap(),
         )
@@ -1455,8 +1456,9 @@ fn deferred_attachment_cannot_head_of_line_block_later_fitting_work() {
             )),
             zk1_tags: None,
         };
-        fs::write(attachment_bin_path(&tenant_key, &id), &body).expect("write budget-order body");
-        fs::write(
+        write_storage_fixture(attachment_bin_path(&tenant_key, &id), &body)
+            .expect("write budget-order body");
+        write_storage_fixture(
             attachment_meta_path(&tenant_key, &id),
             norito::json::to_json_pretty(&meta).expect("budget-order metadata JSON"),
         )
@@ -1498,8 +1500,9 @@ fn snapshot_that_crosses_time_budget_is_charged_and_completed_once() {
         provenance: Some(fixture_attachment_provenance(&body, "application/x-norito")),
         zk1_tags: None,
     };
-    fs::write(attachment_bin_path(&tenant_key, &id), body).expect("write delayed snapshot body");
-    fs::write(
+    write_storage_fixture(attachment_bin_path(&tenant_key, &id), body)
+        .expect("write delayed snapshot body");
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &id),
         norito::json::to_json_pretty(&meta).expect("delayed snapshot metadata JSON"),
     )
@@ -1565,8 +1568,8 @@ fn scan_bounds_concurrency() {
             )),
             zk1_tags: None,
         };
-        fs::write(attachment_bin_path(&tenant_key, &id), body).unwrap();
-        fs::write(
+        write_storage_fixture(attachment_bin_path(&tenant_key, &id), body).unwrap();
+        write_storage_fixture(
             attachment_meta_path(&tenant_key, &id),
             norito::json::to_json_pretty(&meta).unwrap(),
         )
@@ -1636,7 +1639,8 @@ async fn background_worker_processes_pending_attachments() {
     ensure_tenant_dir(&tenant_key);
     let ok_body = fixture_attachment_bytes();
     let ok_id = attachment_body_id(&ok_body);
-    fs::write(attachment_bin_path(&tenant_key, &ok_id), &ok_body).expect("write ok body");
+    write_storage_fixture(attachment_bin_path(&tenant_key, &ok_id), &ok_body)
+        .expect("write ok body");
     let ok_meta = super::super::zk_attachments::AttachmentMeta {
         id: ok_id.clone(),
         content_type: "application/x-norito".to_string(),
@@ -1649,7 +1653,7 @@ async fn background_worker_processes_pending_attachments() {
         )),
         zk1_tags: None,
     };
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &ok_id),
         norito::json::to_json_pretty(&ok_meta).expect("ok meta json"),
     )
@@ -1658,7 +1662,8 @@ async fn background_worker_processes_pending_attachments() {
     err_body.extend_from_slice(b"PROF");
     err_body.extend_from_slice(&10u32.to_le_bytes());
     let err_id = attachment_body_id(&err_body);
-    fs::write(attachment_bin_path(&tenant_key, &err_id), &err_body).expect("write err body");
+    write_storage_fixture(attachment_bin_path(&tenant_key, &err_id), &err_body)
+        .expect("write err body");
     let err_meta = super::super::zk_attachments::AttachmentMeta {
         id: err_id.clone(),
         content_type: "application/x-zk1".to_string(),
@@ -1671,7 +1676,7 @@ async fn background_worker_processes_pending_attachments() {
         )),
         zk1_tags: None,
     };
-    fs::write(
+    write_storage_fixture(
         attachment_meta_path(&tenant_key, &err_id),
         norito::json::to_json_pretty(&err_meta).expect("err meta json"),
     )
@@ -1782,7 +1787,7 @@ async fn parallel_scan_retains_all_worker_originals_in_both_arrival_orders() {
             store_scanner_attachment(&tenant, &fixture_attachment_bytes(), "application/x-norito");
         let io_id = store_scanner_attachment(&tenant, b"io-worker-input", "application/x-norito");
         ensure_dirs().unwrap();
-        fs::write(report_path_from_sanitized(&io_id), b"{not a report").unwrap();
+        write_storage_fixture(report_path_from_sanitized(&io_id), b"{not a report").unwrap();
         let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
         let mut tasks = JoinSet::new();
         let mut releases = Vec::new();

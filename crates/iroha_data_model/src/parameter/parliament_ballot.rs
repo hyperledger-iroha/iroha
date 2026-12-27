@@ -15,12 +15,12 @@
 //! inputs and `b0 × 263,168` complete entrypoint wire bytes per block. Registration and SCCP
 //! reservations are separate.
 //!
-//! TODO: the Core integration reads this custom parameter, validates updates against the
-//! committed block cadence and every outstanding capacity commitment (an update may not
-//! reduce `K` below the reservations held, and an increase of `K` revalidates outstanding
-//! windows), and wires the reservations into the effective input-count, input-wire, output
-//! and complete executed-wire limits (`block.max_transactions`, the FASTPQ input capacity and
-//! the block-wire limit) with cross-limit validation that they fit.
+//! Core checks cadence, live reservations and frozen windows on publication and restore.
+//! The reservations must fit the transaction count, FASTPQ and execution output limits
+//! and both successor block caps including the block framing reserve.
+//! Fresh proposals give verified ballots their own bounded scan and reserve their slots
+//! and wire bytes before ordinary packing. Mandatory certified work and local execution
+//! limits still apply. These structural checks alone cannot guarantee inclusion latency.
 
 use iroha_primitives::json::Json;
 
@@ -264,12 +264,15 @@ impl ParliamentBallotParametersV1 {
     /// Largest `stamp_difficulty_bits`.
     pub const MAX_STAMP_DIFFICULTY_BITS: u8 = 32;
 
+    /// Canonical name used to reserve this identity during executor migration.
+    pub const PARAMETER_ID_STR: &'static str = "parliament_ballot_v1";
+
     /// The sole canonical custom parameter identity.
     #[must_use]
     pub fn parameter_id() -> &'static CustomParameterId {
         static ID: std::sync::OnceLock<CustomParameterId> = std::sync::OnceLock::new();
         ID.get_or_init(|| {
-            "parliament_ballot_v1"
+            Self::PARAMETER_ID_STR
                 .parse()
                 .expect("static parameter identity")
         })

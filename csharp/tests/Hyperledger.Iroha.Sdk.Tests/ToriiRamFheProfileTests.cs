@@ -244,7 +244,7 @@ public sealed class ToriiRamFheProfileTests
     private static JsonObject PolicyJson(JsonNode? profile) => new()
     {
         ["policy_id"] = "phone#retail",
-        ["owner"] = "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+        ["owner"] = "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
         ["active"] = true,
         ["normalization"] = "phone_e164",
         ["program_id"] = "identifier_lookup_retail",

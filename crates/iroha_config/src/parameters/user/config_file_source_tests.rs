@@ -319,7 +319,7 @@ fn supplied_node_files_match_native_inputs_and_never_fall_back_to_existing_files
         supplied.streaming.codec.rans_tables_path
     );
     let mut oversized_key = files.values[&directory.0.join("onboarding.key")].1.to_vec();
-    oversized_key.resize(4097, b'\n');
+    oversized_key.resize(iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES + 1, b'\n');
     assert!(
         std::str::from_utf8(&oversized_key)
             .unwrap()
@@ -449,7 +449,7 @@ fn default_onboarding_and_faucet_key_readers_refuse_oversize_and_unsafe_permissi
         assert!(emitter.into_result().is_ok());
     }
     let mut oversized_key = key.as_bytes().to_vec();
-    oversized_key.resize(4097, b'\n');
+    oversized_key.resize(iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES + 1, b'\n');
     assert!(
         std::str::from_utf8(&oversized_key)
             .unwrap()

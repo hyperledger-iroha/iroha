@@ -716,6 +716,7 @@ fn actual_native_store_matches_original_operand_order_bytes_and_completion_tarif
                     bytes.extend_from_slice(&program.words[0].to_le_bytes());
                     bytes.extend_from_slice(&enc::encode_halt().to_le_bytes());
                     let mut vm = ivm::IVM::new(100);
+                    vm.attach_access_logs();
                     vm.load_program(&bytes).unwrap();
                     vm.set_zk_trace_enabled(true);
                     vm.set_register(2, packet::half(originals.producer(4), BEFORE, 0));

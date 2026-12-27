@@ -11,8 +11,8 @@ use hkdf::SimpleHkdfExtract;
 use rand_core::TryCryptoRng;
 use sha3::{Digest, Sha3_256};
 use soranet_pq::{
-    HedgedRngSeed, MlKemSuite, decapsulate_mlkem_into, encapsulate_mlkem_into,
-    generate_mlkem_keypair_into, hedged_chacha20_rng,
+    HedgedRngSeed, MlKemSuite, decapsulate_mlkem_into, deterministic_chacha20_rng,
+    encapsulate_mlkem_into, generate_mlkem_keypair_into, hedged_chacha20_rng,
 };
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -332,6 +332,7 @@ pub struct HybridKeyPair {
 }
 impl HybridKeyPair {
     /// Move an already checked secret owner after authenticated checkpoint recovery.
+    #[cfg(feature = "bls")]
     pub(crate) fn from_checkpoint_secret(secret: HybridSecretKey) -> Self {
         Self { secret }
     }
@@ -517,6 +518,9 @@ impl fmt::Debug for DerivedSecret {
 }
 /// Derive symmetric material for the given recipient public key.
 ///
+/// Draws the ephemeral X25519 secret and an ML-KEM encapsulation seed from
+/// `rng`; the seed is hedged with live OS entropy.
+///
 /// # Errors
 ///
 /// Returns [`HybridError`] if encapsulation fails (for example, when the X25519 shared secret is
@@ -530,36 +534,80 @@ pub fn encapsulate<R>(
 where
     R: TryCryptoRng,
 {
+    let mut ephemeral_bytes = Zeroizing::new([0_u8; 32]);
+    fill_random(
+        rng,
+        "generating hybrid ephemeral x25519 secret",
+        ephemeral_bytes.as_mut(),
+    )?;
+    let mut kem_seed = Zeroizing::new([0_u8; 32]);
+    fill_random(
+        rng,
+        "seeding hybrid ml-kem encapsulation",
+        kem_seed.as_mut(),
+    )?;
+    let mut kem_rng = hedged_chacha20_rng(
+        HedgedRngSeed::from_entropy(*kem_seed),
+        b"iroha-crypto:hybrid:encapsulate",
+    );
+    encapsulate_with_kem_rng(suite, recipient, &ephemeral_bytes, &mut kem_rng)
+}
+
+/// Deterministically encapsulate from a retained opening.
+///
+/// The opening is the ephemeral X25519 secret and the 32-byte ML-KEM
+/// encapsulation seed, expanded without OS entropy. Whoever holds it and the
+/// recipient public key recomputes the exact ciphertext and derived material,
+/// so an auditor can authenticate a published envelope without the
+/// recipient's secret key. Callers draw both halves from a healthy CSPRNG.
+///
+/// # Errors
+///
+/// Returns [`HybridError`] when either opening half is all zero, the X25519
+/// shared secret is all zero, Kyber rejects the recipient key, or HKDF
+/// expansion fails.
+pub fn encapsulate_from_opening(
+    suite: HybridSuite,
+    recipient: &HybridPublicKey,
+    ephemeral_secret: &[u8; 32],
+    kem_seed: &[u8; 32],
+) -> Result<(HybridKemCiphertext, DerivedSecret), HybridError> {
+    if kem_seed.iter().all(|&byte| byte == 0) {
+        return Err(HybridError::RandomBytes {
+            operation: "seeding hybrid ml-kem encapsulation",
+            message: "opening carries all-zero material".to_owned(),
+        });
+    }
+    let mut kem_rng = deterministic_chacha20_rng(
+        HedgedRngSeed::from_entropy(*kem_seed),
+        b"iroha-crypto:hybrid:encapsulate-from-opening",
+    );
+    encapsulate_with_kem_rng(suite, recipient, ephemeral_secret, &mut kem_rng)
+}
+
+fn encapsulate_with_kem_rng(
+    suite: HybridSuite,
+    recipient: &HybridPublicKey,
+    ephemeral_secret: &[u8; 32],
+    kem_rng: &mut soranet_pq::HedgedChaCha20Rng,
+) -> Result<(HybridKemCiphertext, DerivedSecret), HybridError> {
     match suite {
         HybridSuite::X25519MlKem768ChaCha20Poly1305 => {
-            let mut ephemeral_bytes = Zeroizing::new([0_u8; 32]);
-            fill_random(
-                rng,
-                "generating hybrid ephemeral x25519 secret",
-                ephemeral_bytes.as_mut(),
-            )?;
-            let ephemeral_secret = StaticSecret::from(*ephemeral_bytes);
+            if ephemeral_secret.iter().all(|&byte| byte == 0) {
+                return Err(HybridError::InvalidX25519SecretKey);
+            }
+            let ephemeral_secret = StaticSecret::from(*ephemeral_secret);
             let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
             let shared_ecdh = ephemeral_secret.diffie_hellman(recipient.x25519());
             if shared_ecdh.as_bytes().iter().all(|&byte| byte == 0) {
                 return Err(HybridError::InvalidX25519SharedSecret);
             }
-            let mut kem_seed = Zeroizing::new([0_u8; 32]);
-            fill_random(
-                rng,
-                "seeding hybrid ml-kem encapsulation",
-                kem_seed.as_mut(),
-            )?;
-            let mut kem_rng = hedged_chacha20_rng(
-                HedgedRngSeed::from_entropy(*kem_seed),
-                b"iroha-crypto:hybrid:encapsulate",
-            );
             let mut kyber_shared = Zeroizing::new([0_u8; HYBRID_KEM_SUITE.shared_secret_len()]);
             let mut kyber_ciphertext = [0_u8; HYBRID_KEM_SUITE.ciphertext_len()];
             encapsulate_mlkem_into(
                 HYBRID_KEM_SUITE,
                 recipient.kyber_bytes(),
-                &mut kem_rng,
+                kem_rng,
                 &mut kyber_shared[..],
                 &mut kyber_ciphertext,
             )
@@ -730,6 +778,36 @@ mod tests {
     use rand::SeedableRng as _;
     use rand_chacha::ChaCha20Rng;
     use rand_core::{TryCryptoRng, TryRng};
+
+    #[test]
+    fn encapsulation_from_an_opening_is_reproducible_and_decapsulates() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x4950_4831);
+        let recipient = HybridKeyPair::generate(&mut rng).expect("recipient key pair");
+        let suite = HybridSuite::X25519MlKem768ChaCha20Poly1305;
+        let (ciphertext, derived) =
+            encapsulate_from_opening(suite, recipient.public(), &[0x11; 32], &[0x22; 32])
+                .expect("encapsulation");
+        let (again, derived_again) =
+            encapsulate_from_opening(suite, recipient.public(), &[0x11; 32], &[0x22; 32])
+                .expect("repeat encapsulation");
+        assert_eq!(ciphertext, again);
+        assert_eq!(derived.encryption_key(), derived_again.encryption_key());
+        let opened = decapsulate(suite, &ciphertext, recipient.secret()).expect("decapsulation");
+        assert_eq!(opened.encryption_key(), derived.encryption_key());
+
+        let (other_seed, _) =
+            encapsulate_from_opening(suite, recipient.public(), &[0x11; 32], &[0x23; 32])
+                .expect("other seed");
+        assert_eq!(other_seed.ephemeral_public(), ciphertext.ephemeral_public());
+        assert_ne!(other_seed.kyber_ciphertext(), ciphertext.kyber_ciphertext());
+        assert_eq!(
+            encapsulate_from_opening(suite, recipient.public(), &[0; 32], &[0x22; 32]).err(),
+            Some(HybridError::InvalidX25519SecretKey)
+        );
+        assert!(
+            encapsulate_from_opening(suite, recipient.public(), &[0x11; 32], &[0; 32]).is_err()
+        );
+    }
     struct FailingTryRng;
     #[derive(Debug)]
     struct FailingTryRngError;

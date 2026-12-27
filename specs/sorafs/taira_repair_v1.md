@@ -1,7 +1,7 @@
 # One-time Taira SoraFS repair
 
 The network owner explicitly authorized this exception on 2026-11-07: initialize
-SoraFS with all four validators, preserve all BPNG accounts and data, and publish
+SoraFS with all four validators, preserve all application accounts and data, and publish
 SORA Cars through the public gateway. This exception applies only to chain
 `fc56984b-2be7-431d-840e-21514d1883f0` and its existing genesis-derived network identity.
 It is not permission for a reset, snapshot substitution, general governance grants,
@@ -64,12 +64,12 @@ prevent reuse of this exceptional transition.
 
 Required evidence includes the exact signed source/release identities; all-four native
 restore/replay of retained histories; fixed parent/selection/committee and exact payload
-review; unchanged BPNG accounts, balances, wallets, controllers, contracts and history
+review; unchanged application accounts, balances, wallets, controllers, contracts and history
 except the declared SoraFS and normal fee delta; deterministic failure/rollback/restart
 tests; copied-State execution without consensus voting; and native client decoding and
 proof verification of the exact new instruction on a synthetic network. Production
 validator keys must not sign a divergent rehearsal fork.
-The older native checkpoint walker rejects this new wire ID; BPNG Core needs a qualified
+The older native checkpoint walker rejects this new wire ID; affected clients need a qualified
 checkpoint decoder and its matching finality pins before activation. Validator kernel and
 handler support also require the matching executable. Pin changes alone add no decoder or
 execution support. Phones use direct finality of their own entrypoint and output; these

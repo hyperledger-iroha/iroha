@@ -8,6 +8,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 /** Explicit endpoint guards share the same default-off local HTTP policy. */
@@ -16,7 +17,7 @@ class HttpClientTransportLocalHttpEndpointTest {
     fun authenticatedEndpointGuardsRejectDefaultLocalAndOptedInPublicHttp() {
         val auth = ToriiCanonicalRequestAuth(
             "alice@universal",
-            RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private),
+            RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private), TestEd25519Keys.publicKey(0x01),
         )
         for ((base, optIn) in listOf(
             "http://localhost:8080" to false,

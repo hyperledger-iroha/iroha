@@ -6,7 +6,8 @@ use ivm::{
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
 use ivm_abi::error::VmTrap;
-const TEST_CALLER_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+const TEST_CALLER_ID: &str =
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 fn test_caller_account() -> AccountId {
     AccountId::parse_encoded(TEST_CALLER_ID)
         .expect("test account literal must be valid canonical AccountId")

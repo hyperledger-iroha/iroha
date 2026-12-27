@@ -30,9 +30,7 @@ pub(crate) fn validate_committed_public_balance_scope(
     scope: AssetBalanceScope,
     operation: &str,
 ) -> Result<(), Error> {
-    let definition = state_transaction
-        .world
-        .asset_definition(definition_id)
+    let definition = crate::state::stored_asset_definition(&state_transaction.world, definition_id)
         .map_err(Error::from)?;
     let execution_dataspace = coherent_execution_dataspace(state_transaction)?;
     match (definition.balance_scope_policy(), scope) {
@@ -55,12 +53,14 @@ pub(crate) fn validate_committed_public_balance_scope(
                     "the universal coordinator is not a restricted public balance scope".into(),
                 ));
             }
-            if let Some(home) = crate::read_scope::confined_home(&state_transaction.world, &definition)
-                .map_err(|error| {
-                    InstructionExecutionError::InvariantViolation(
-                        format!("invalid asset-definition home: {error}").into(),
-                    )
-                })?
+            if let Some(home) =
+                crate::read_scope::confined_home(&state_transaction.world, definition).map_err(
+                    |error| {
+                        InstructionExecutionError::InvariantViolation(
+                            format!("invalid asset-definition home: {error}").into(),
+                        )
+                    },
+                )?
                 && home != dataspace
             {
                 return Err(InstructionExecutionError::InvariantViolation(
@@ -110,15 +110,14 @@ fn bare_restricted_asset_home_dataspace_hint(
     ) {
         return Ok(None);
     }
-    let definition = state_transaction
-        .world
-        .asset_definition(asset_id.definition())
-        .map_err(Error::from)?;
+    let definition =
+        crate::state::stored_asset_definition(&state_transaction.world, asset_id.definition())
+            .map_err(Error::from)?;
     if definition.balance_scope_policy() != AssetBalancePolicy::DataspaceRestricted {
         return Ok(None);
     }
     Ok(
-        asset_definition_home_dataspace_id(state_transaction, &definition)?
+        asset_definition_home_dataspace_id(state_transaction, definition)?
             .filter(|dataspace| *dataspace != DataSpaceId::UNIVERSAL),
     )
 }
@@ -127,14 +126,12 @@ fn ensure_global_asset_write_on_authoritative_route(
     definition_id: &AssetDefinitionId,
     operation: &str,
 ) -> Result<(), Error> {
-    let definition = state_transaction
-        .world
-        .asset_definition(definition_id)
+    let definition = crate::state::stored_asset_definition(&state_transaction.world, definition_id)
         .map_err(Error::from)?;
     if definition.balance_scope_policy() != AssetBalancePolicy::Global {
         return Ok(());
     }
-    let home_dataspace = asset_definition_home_dataspace_id(state_transaction, &definition)?
+    let home_dataspace = asset_definition_home_dataspace_id(state_transaction, definition)?
         .unwrap_or(DataSpaceId::UNIVERSAL);
     let route_dataspace = state_transaction
         .current_dataspace_id
@@ -200,6 +197,28 @@ mod direct_dataspace_home_tests {
             0,
         ));
         let transaction = block.transaction();
+        let row = crate::state::stored_asset_definition(&transaction.world, &id).unwrap();
+        assert!(std::ptr::eq(
+            row,
+            transaction.world.asset_definitions().get(&id).unwrap()
+        ));
+        ensure_usage_policy_for_accounts(&transaction, &id, [(&*ALICE_ID, Some(home))], None)
+            .expect("unrestricted issuer policy");
+        let missing =
+            AssetDefinitionId::derive_from_components(domain, "missing".parse().expect("name"));
+        assert!(
+            ensure_usage_policy_for_accounts(
+                &transaction,
+                &missing,
+                [(&*ALICE_ID, Some(home))],
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_global_asset_write_on_authoritative_route(&transaction, &missing, "transfer")
+                .is_err()
+        );
         let bare = AssetId::of(id.clone(), ALICE_ID.clone());
         assert_eq!(
             asset_definition_home_dataspace_id(&transaction, &definition).unwrap(),

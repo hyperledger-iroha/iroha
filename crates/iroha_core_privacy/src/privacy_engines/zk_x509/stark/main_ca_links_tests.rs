@@ -30,6 +30,47 @@ fn transcript_v1() -> TransparentTranscriptV1 {
 }
 
 #[test]
+fn main_batch_counts_active_weights_and_preserves_unused_squeezes() {
+    let (layout, _) = plan_v1();
+    let mut transcript = transcript_v1();
+    let keys = main_key_joins::MainKeyJoinPlanV1::derive_mixes_v1(&mut transcript).unwrap();
+    let mut omitted = transcript;
+    let (main, unused) = MainCaPrivatePlanV1::derive_mixes_v1(&mut transcript).unwrap();
+    assert_eq!((keys.len(), main.len(), unused.len()), (36, 24, 108));
+    for expected in main {
+        assert_eq!(
+            omitted
+                .challenge_fp4(b"zk-x509-main-ca-main-extra-mix-v1")
+                .unwrap(),
+            expected
+        );
+    }
+    let mixes = derive_fri_mixes_v1(&mut transcript, &layout).unwrap();
+    let lanes = aggregate_deep_lane_mixes_v1(&mixes, &layout).unwrap();
+    assert_eq!(lanes.len(), 1);
+    let lane = &lanes[0];
+    let trace = lane
+        .trace_groups
+        .iter()
+        .map(|group| {
+            group.base_current.len()
+                + group.base_next.len()
+                + group.aux_current.len()
+                + group.aux_next.len()
+        })
+        .sum::<usize>();
+    assert_eq!(
+        trace + lane.composition.len() + keys.len() + main.len(),
+        11_728
+    );
+    // MAIN consumes these 108 challenges, but the CA verifier samples its
+    // own. Omitting the unused draws would silently change later MAIN coins.
+    let changed = derive_fri_mixes_v1(&mut omitted, &layout).unwrap();
+    assert_ne!(changed[0][0].composition, lane.composition);
+    assert_ne!(omitted.state(), transcript.state());
+}
+
+#[test]
 fn main_ca_mapping_uses_28_original_auxiliary_columns_and_24_exact_translates() {
     let (layout, plan) = plan_v1();
     let unique = plan

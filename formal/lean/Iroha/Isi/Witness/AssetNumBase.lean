@@ -11,11 +11,12 @@ namespace Iroha.Isi.Witness.Asset
 open Iroha Iroha.Isi.Asset Iroha.Isi.Asset.Numeric
 
 def admission0 : Admission.State :=
-  ⟨.ok none, 0, 0, fun _ => [], .ok [], ⟨0⟩, none, 0, fun _ => false, fun _ => false⟩
+  ⟨.ok none, 0, 0, fun _ => .singleKey (some 0), .ok [0], ⟨0⟩, none, 0, fun _ => false, fun _ => false,
+    fun _ => .ok false⟩
 
 def uid0 : Uid.State :=
   ⟨fun _ => alice, fun _ => true, fun _ => .absent, fun _ => .absent, fun _ => .absent,
-    fun _ => .absent, fun _ => .absent, fun _ => .absent, [], fun _ => [], fun _ => false,
+    fun _ => .absent, fun _ => .absent, fun _ => .absent, [], .empty, fun _ => [], fun _ => false,
     fun _ => none, fun _ => alice, 0, fun _ => false, fun _ => false, fun _ => false,
     fun _ => false, fun _ => false⟩
 
@@ -37,12 +38,13 @@ def issuer0 : IssuerUsage.State :=
   ⟨1, fun _ => none, fun _ => false, fun _ => none, fun _ _ => none⟩
 
 def payment0 : Payment.State :=
-  ⟨[], false, .ok none, ⟨fun _ => alice, fun _ => none, fun _ => none⟩, 1, 5, []⟩
+  ⟨[], false, .ok none, ⟨fun _ => alice, fun _ => none⟩, 1, 5, []⟩
 
 def fi0 : Fi.Observation :=
   { owner := fun _ => alice, global := fun _ => true, fi := fun _ => none, att := fun _ => none,
     links := fun _ => none, binding := fun _ => none, systemOccupied := fun _ => false,
-    policy := fun _ => none, escrows := [], incarnation := fun _ => none, anchors := fun _ => none,
+    policy := fun _ => none, escrows := [], enrollment := fun _ => none, staking := .empty,
+    incarnation := fun _ => none, anchors := fun _ => none,
     instanceHash := fun _ => none, addressForSubject := fun _ => none,
     subjectForAddress := fun _ => alice, fiSize := fun _ => none, attSize := fun _ => none,
     linkSize := fun _ => none, anchorSize := fun _ => none, scopeKeyEncodes := fun _ => false,

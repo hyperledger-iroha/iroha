@@ -1286,16 +1286,30 @@ async fn bound_generation_rejects_same_byte_directory_substitution() {
         .expect("bind canonical generation");
     let snapshot_directory = current_generation_dir(&store_dir);
     let displaced_dir = snapshot_directory.with_extension("displaced");
-    std::fs::rename(&snapshot_directory, &displaced_dir).unwrap();
-    std::fs::create_dir(&snapshot_directory).unwrap();
-    for name in [
+    let artifacts = [
         SNAPSHOT_FILE_NAME,
         SNAPSHOT_DIGEST_FILE_NAME,
         SNAPSHOT_SIGNATURE_FILE_NAME,
         SNAPSHOT_FAST_MANIFEST_FILE_NAME,
         SNAPSHOT_MERKLE_FILE_NAME,
-    ] {
+    ];
+    // NTFS refuses to rename a directory containing open files. Move the bound files
+    // individually, keeping every reader open and every artifact's identity intact.
+    #[cfg(windows)]
+    for name in artifacts {
+        std::fs::rename(snapshot_directory.join(name), tmp_root.path().join(name)).unwrap();
+    }
+    std::fs::rename(&snapshot_directory, &displaced_dir).unwrap();
+    std::fs::create_dir(&snapshot_directory).unwrap();
+    for name in artifacts {
+        #[cfg(windows)]
+        std::fs::rename(tmp_root.path().join(name), snapshot_directory.join(name)).unwrap();
+        #[cfg(not(windows))]
         std::fs::copy(displaced_dir.join(name), snapshot_directory.join(name)).unwrap();
+    }
+    #[cfg(windows)]
+    for file in &bound.artifacts {
+        super::verify_bound_snapshot_file(file).expect("the original file is still bound");
     }
     assert!(
         bound.verify_generation_unchanged().is_err(),
@@ -1367,8 +1381,15 @@ async fn snapshot_write_reuses_the_exact_immutable_generation() {
     try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE)
         .expect("initial snapshot write");
     let pointer_before = std::fs::read(store_dir.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
+    let mut reader = std::fs::File::open(store_dir.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
     try_write_snapshot(&state, &store_dir, &key_pair, TEST_CHUNK_SIZE)
         .expect("snapshot idempotent publication");
+    let mut retained = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut retained).unwrap();
+    assert_eq!(
+        retained, pointer_before,
+        "the previous pointer stays readable"
+    );
     assert_eq!(
         std::fs::read(store_dir.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap(),
         pointer_before

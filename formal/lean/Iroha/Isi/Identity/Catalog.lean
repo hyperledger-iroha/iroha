@@ -194,20 +194,42 @@ theorem ClaimId.squatted_counterexample {C a b r v} {w w' : W}
   · obtain ⟨c, hc, _⟩ := (Revoke.ok_iff ..).1 h
     rw [hn] at hc; cases hc
 
+/-- Identifier receipts always require a production HKDF program, including on Taira. -/
+theorem ClaimId.production {C a b r} {w w' : W}
+    (h : (ClaimId.exec C a b r).run w = .ok ((), w')) :
+    ∃ p g, w.fam.policies.get r.policy = some p ∧ w.fam.programs.get p.program = some g ∧
+      g.backend = .hkdf ∧ g.valid = true := by
+  obtain ⟨p, hp, g, hg, hc, _⟩ := (ok_iff ..).1 h
+  have hr := hc.nth 6 rfl
+  simp only [Bool.and_eq_true] at hr
+  refine ⟨p, g, hp, hg, ?_, hr.2⟩
+  cases hb : g.backend <;> simp [hb, Backend.production] at hr ⊢
+
 isi "identity::RegisterRamLfeProgramPolicy" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::RegisterRamLfeProgramPolicy", "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub(crate) fn validate_program_policy(", "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_production_support("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::RegisterRamLfeProgramPolicy",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub fn validate_program_policy_for_chain(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::fn validate_policy_header(",
+    "crates/iroha_data_model/src/lib.rs::pub fn is_taira_testnet(",
+    "crates/iroha_data_model/src/ram_lfe.rs::pub fn taira_bfv_parameter_digests(",
+    "crates/iroha_data_model/src/ram_lfe.rs::pub fn require_attestation_keys(",
+    "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_attestation_key(",
+    "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_production_support("]
   model := RegisterProgram.exec
   characterization := [RegisterProgram.ok_iff]
   effects := [RegisterProgram.within]
   authority := [RegisterProgram.authority, RegisterProgram.permissionless]
-  invariant := [RegisterProgram.sound]
+  invariant := [RegisterProgram.sound, RegisterProgram.production]
 
 isi "identity::ActivateRamLfeProgramPolicy" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::ActivateRamLfeProgramPolicy"]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::ActivateRamLfeProgramPolicy",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub fn validate_program_policy_for_chain(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::fn validate_policy_header(",
+    "crates/iroha_data_model/src/ram_lfe.rs::pub fn taira_bfv_parameter_digests("]
   model := ActivateProgram.exec
   characterization := [ActivateProgram.ok_iff]
   effects := [ActivateProgram.within]
   authority := [ActivateProgram.authority]
+  invariant := [ActivateProgram.sound]
 
 isi "identity::DeactivateRamLfeProgramPolicy" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::impl Execute for iroha_data_model::isi::ram_lfe::DeactivateRamLfeProgramPolicy"]
@@ -233,12 +255,15 @@ isi "identity::ActivateIdentifierPolicy" where
   invariant := [ActivatePolicy.no_repeat]
 
 isi "identity::ClaimIdentifier" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/identifier.rs::impl Execute for iroha_data_model::isi::identifier::ClaimIdentifier", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn apply_verified_identifier_claim(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn evict_expired_identifier_binding(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_program_receipt(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_phone_retail_canonicality(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_output_opening("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/identifier.rs::impl Execute for iroha_data_model::isi::identifier::ClaimIdentifier", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn apply_verified_identifier_claim(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn evict_expired_identifier_binding(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_program_receipt(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_phone_retail_canonicality(", "crates/iroha_core/src/smartcontracts/isi/identifier.rs::fn validate_output_opening(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::pub(crate) fn validate_program_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/ram_lfe.rs::fn validate_policy_header(",
+    "crates/iroha_crypto/src/ram_lfe.rs::pub fn require_production_support("]
   model := ClaimId.exec
   characterization := [ClaimId.ok_iff]
   effects := [ClaimId.within]
   authority := [ClaimId.authority]
-  invariant := [ClaimId.consistent, ClaimId.exclusive, ClaimId.holder, ClaimId.lease]
+  invariant := [ClaimId.consistent, ClaimId.exclusive, ClaimId.holder, ClaimId.lease, ClaimId.production]
   property := [ClaimId.squatted_counterexample]
 
 isi "identity::RevokeIdentifier" where

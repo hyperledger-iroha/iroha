@@ -20,6 +20,7 @@ from scripts.tests.sorafs_release_contract_support import release_module, requir
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CERTIFIED_CHAIN = "crates/iroha_core/src/sumeragi/certified_chain.rs"
 NATIVE_ACQUISITION = "crates/iroha_core/src/sumeragi/certified_chain/native_acquisition.rs"
+SIGNER_LIFECYCLE = "crates/iroha_torii/src/sorafs/token/signer_lifecycle.rs"
 
 
 def read(relative: str) -> str:
@@ -50,9 +51,9 @@ def test_hedging_plan_uses_the_current_bridge_abi() -> None:
     assert source_match is not None
     assert canonical_match is not None
     assert header_match is not None
-    assert canonical_match.group(1) == header_match.group(1) == "33"
+    assert canonical_match.group(1) == header_match.group(1) == "34"
     assert "bridge source ABI is now 12" not in plan
-    assert "sole first-release ABI, version 33" in plan
+    assert "sole first-release ABI, version 34" in plan
 
 
 def test_reference_sdk_plan_does_not_reopen_native_orderbook_work() -> None:
@@ -124,7 +125,7 @@ def test_fixture_readmes_do_not_claim_native_or_provider_qualification() -> None
         in provider
     )
     assert (
-        "It is not evidence of clean ABI-33 builds for all five native release "
+        "It is not evidence of clean ABI-34 builds for all five native release "
         "targets, skip-free SDK parity, published packages, external software signing, "
         "a qualified provider deployment, or L1/L2 promotion."
         in cookbook
@@ -242,7 +243,7 @@ def test_stream_token_template_names_every_required_independent_signer_pin() -> 
 def test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners() -> None:
     prefix = "crates/iroha_torii/src/sorafs/token/"
     transport = read(prefix + "signer_transport.rs")
-    lifecycle = read(prefix + "signer_lifecycle.rs")
+    lifecycle = read(SIGNER_LIFECYCLE)
     assert '#[path = "signer_completed_phase.rs"]' in lifecycle
     assert "mod completed_phase;" in lifecycle
     assert "completed_phase::Received::new(" in lifecycle
@@ -265,9 +266,28 @@ def test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners() 
     assert "Option<StreamTokenApprovedCustodyAnchorV1>" in issuer
     for phase in ("Startup", "BeforeProvider", "AfterCommit", "BeforeRelease"):
         assert f"Phase::{phase}" in lifecycle
-    assert re.sub(r"\s+", "", lifecycle).count("self.client.sign(") == 1
-    assert re.sub(r"\s+", "", lifecycle).count("self.client.recover(") == 1
+    # One signature request at most, and one read-only lookup at most: either the caller is
+    # recovering and never signs, or the signature request ended without a clear result.
+    calls = re.sub(r"\s+", "", lifecycle)
+    assert calls.count("self.client.sign(") == 1
+    assert calls.count("self.client.recover(") == 2
+    lookup = "self.client.recover(&prepared,&body).map_err(map_call_error)?}"
+    assert (
+        "ifmatches!(submission,Submission::Recover){" + lookup
+        + "else{matchself.client.sign(&prepared,&body){Ok(receipt)=>receipt,"
+        "Err(StreamTokenSignerCallErrorV1::AmbiguousCompletion)=>{self.check_handles()?;"
+        + lookup + "Err(error)=>returnErr(map_call_error(error)),}};"
+    ) in calls
     assert "StreamTokenSignerCallErrorV1::AmbiguousCompletion" in lifecycle
+    # No other receiver signs or looks up, and only an undelivered token starts with a lookup.
+    lifecycle_tokens = "".join(rust_tokens(lifecycle))
+    assert lifecycle_tokens.count(".sign(") == 1
+    assert lifecycle_tokens.count(".recover(") == 2
+    for entry, submission in (("sign", "Sign"), ("recover_undelivered", "Recover"), ("sign_paid", "Paid")):
+        assert "".join(rust_tokens(
+            f"fn {entry}(&self, body: StreamTokenBodyV1,) -> Result<StreamTokenV1, StreamTokenIssuerError>"
+            f" {{ self.complete(body, Submission::{submission}) }}"
+        )) in lifecycle_tokens
     for verifier in ("verify_stream_token_signer_current_evidence_v1", "verify_stream_token_signer_completed_observation_v1",
                      "verify_stream_token_signer_evidence_v1"):
         assert verifier in lifecycle
@@ -393,6 +413,43 @@ def test_future_dated_seaglass_reports_are_not_readiness_evidence() -> None:
         assert marker in normalized_status
 
 
+def refuse_changed_source(monkeypatch, path: str, old: str, new: str) -> None:
+    """The runtime guard passes on the checked-in sources and fails after one replacement."""
+
+    test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners()
+    original_read = read
+    source = original_read(path)
+    assert source.count(old) == 1
+    changed = source.replace(old, new, 1)
+    monkeypatch.setattr(__import__(__name__, fromlist=["read"]), "read",
+                        lambda relative: changed if relative == path else original_read(relative))
+    with pytest.raises(AssertionError):
+        test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners()
+
+
+UNDELIVERED = "            self.client\n                .recover(&prepared, &body)"
+AMBIGUOUS = "                    self.client\n                        .recover(&prepared, &body)"
+AMBIGUOUS_ARM = "Err(StreamTokenSignerCallErrorV1::AmbiguousCompletion) => {"
+
+
+@pytest.mark.parametrize("old,new", (
+    (UNDELIVERED, UNDELIVERED.replace("recover", "sign")),
+    (AMBIGUOUS, AMBIGUOUS.replace("recover", "sign")),
+    (AMBIGUOUS, AMBIGUOUS.replace("&body", "&other_body")),
+    (AMBIGUOUS_ARM, "Err(_) => {"),
+    (AMBIGUOUS_ARM, "Err(StreamTokenSignerCallErrorV1::Refused) => {"),
+    (AMBIGUOUS_ARM + "\n                    self.check_handles()?;", AMBIGUOUS_ARM),
+    ("self.complete(body, Submission::Recover)", "self.complete(body, Submission::Sign)"),
+    ("matches!(submission, Submission::Recover)", "matches!(submission, Submission::Sign)"),
+    ("        self.check_handles()?;\n        let claims = ReceiptClaims(",
+     "        let _ = self.client.recover(&prepared, &body);\n        let claims = ReceiptClaims("),
+), ids=("undelivered-signs", "ambiguous-signs-again", "other-body", "any-error-recovers", "ambiguous-is-lost",
+        "handles-unchecked", "delivery-signs", "sign-is-only-looked-up", "third-lookup"))
+def test_stream_token_signs_a_body_once_and_only_looks_it_up_afterwards(monkeypatch, old, new):
+    """A second signature, a lookup of another operation or a lost ambiguous result is refused."""
+    refuse_changed_source(monkeypatch, SIGNER_LIFECYCLE, old, new)
+
+
 @pytest.mark.parametrize("path,old,new", (
     (CERTIFIED_CHAIN, "read_durable_pinned_block(view.kura(), index, *expected, &view.execution_budget())", "read_durable_pinned_block(view.kura(), index, *expected, &other_budget)"),
     (CERTIFIED_CHAIN, "budget.clone(),\n            maximum_wire_bytes,", "other_budget.clone(),\n            maximum_wire_bytes,"),
@@ -410,12 +467,4 @@ def test_future_dated_seaglass_reports_are_not_readiness_evidence() -> None:
 ))
 def test_stream_token_finality_requires_actual_durable_certificate_and_signed_availability(monkeypatch, path, old, new):
     """A source guard must refuse dropped native frame, exact height, QC or availability checks."""
-    test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners()
-    original_read = read
-    source = original_read(path)
-    assert source.count(old) == 1
-    changed = source.replace(old, new, 1)
-    monkeypatch.setattr(__import__(__name__, fromlist=["read"]), "read",
-                        lambda relative: changed if relative == path else original_read(relative))
-    with pytest.raises(AssertionError):
-        test_stream_token_runtime_has_separate_trust_and_one_body_recovery_owners()
+    refuse_changed_source(monkeypatch, path, old, new)

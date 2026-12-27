@@ -15,7 +15,6 @@ const ABI_SYSCALL_GOLDEN_BEGIN: &str = "    // BEGIN GENERATED ABI V1 SYSCALL LI
 const ABI_SYSCALL_GOLDEN_END: &str = "    // END GENERATED ABI V1 SYSCALL LIST";
 fn guess_defaults(n: u32) -> (String, String, String) {
     let name = ivm::syscalls::syscall_name(n).unwrap_or("");
-    // Baseline defaults
     let mut args = String::from("-");
     let mut ret = String::from("-");
     let mut gas = String::from("-");
@@ -334,11 +333,15 @@ fn guess_defaults(n: u32) -> (String, String, String) {
     }
     (args, ret, gas)
 }
-fn spec_entry(
-    map: &std::collections::BTreeMap<u32, (String, String, String)>,
-    n: u32,
-) -> (String, String, String) {
-    map.get(&n).cloned().unwrap_or_else(|| {
+#[derive(Debug, PartialEq, Eq)]
+struct SyscallSpec {
+    args: String,
+    descriptor_args: Option<String>,
+    ret: String,
+    gas: String,
+}
+fn spec_entry(map: &BTreeMap<u32, SyscallSpec>, n: u32) -> &SyscallSpec {
+    map.get(&n).unwrap_or_else(|| {
         let (args, ret, gas) = guess_defaults(n);
         panic!(
             "ABI syscall 0x{n:06X} has no explicit spec row; suggested starting point: args={args:?}, ret={ret:?}, gas={gas:?}"
@@ -475,9 +478,10 @@ fn parse_syscall_number(value: &str, line_number: usize) -> Result<u32, String> 
     })
 }
 fn finish_syscall_spec_row(
-    fields: BTreeMap<String, String>,
+    mut fields: BTreeMap<String, String>,
     row_line: usize,
-) -> Result<(u32, String, String, String), String> {
+) -> Result<(u32, SyscallSpec), String> {
+    let descriptor_args = fields.remove("descriptor_args");
     let keys = fields.keys().map(String::as_str).collect::<BTreeSet<_>>();
     let expected = ["args", "gas", "number", "ret"]
         .into_iter()
@@ -493,9 +497,25 @@ fn finish_syscall_spec_row(
         .get("number")
         .expect("validated syscall number field");
     let number = parse_syscall_number(number_text, row_line)?;
-    let args = fields.get("args").expect("validated args field").clone();
-    let ret = fields.get("ret").expect("validated ret field").clone();
-    let gas = fields.get("gas").expect("validated gas field").clone();
+    let args = fields.remove("args").expect("validated args field");
+    let ret = fields.remove("ret").expect("validated ret field");
+    let gas = fields.remove("gas").expect("validated gas field");
+    // Only these two ABI V1 queries bind a different spelling in the frozen
+    // descriptor. All other descriptors bind the caller signature directly.
+    let separate_descriptor = matches!(
+        number,
+        ivm::syscalls::SYSCALL_QUERY_GET_PARAMETER
+            | ivm::syscalls::SYSCALL_QUERY_GET_CONTRACT_INSTANCE
+    );
+    if separate_descriptor != descriptor_args.is_some()
+        || descriptor_args
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s == &args)
+    {
+        return Err(format!(
+            "syscall spec row beginning on line {row_line}: a distinct descriptor_args is required only for the two frozen name-key queries"
+        ));
+    }
     if args.is_empty() || ret.is_empty() || gas.is_empty() {
         return Err(format!(
             "syscall spec row beginning on line {row_line} must define non-empty args, ret, and gas"
@@ -515,9 +535,17 @@ fn finish_syscall_spec_row(
             "syscall spec row beginning on line {row_line} must use canonical G_<name> gas tokens or a bounded numeric `per` formula"
         ));
     }
-    Ok((number, args, ret, gas))
+    Ok((
+        number,
+        SyscallSpec {
+            args,
+            descriptor_args,
+            ret,
+            gas,
+        },
+    ))
 }
-fn parse_syscall_spec(spec: &str) -> Result<BTreeMap<u32, (String, String, String)>, String> {
+fn parse_syscall_spec(spec: &str) -> Result<BTreeMap<u32, SyscallSpec>, String> {
     let mut map = BTreeMap::new();
     let mut current: Option<(usize, BTreeMap<String, String>)> = None;
     for (line_index, line) in spec.lines().enumerate() {
@@ -528,8 +556,8 @@ fn parse_syscall_spec(spec: &str) -> Result<BTreeMap<u32, (String, String, Strin
         }
         if trimmed == "[[syscall]]" {
             if let Some((row_line, fields)) = current.take() {
-                let (number, args, ret, gas) = finish_syscall_spec_row(fields, row_line)?;
-                if map.insert(number, (args, ret, gas)).is_some() {
+                let (number, entry) = finish_syscall_spec_row(fields, row_line)?;
+                if map.insert(number, entry).is_some() {
                     return Err(format!(
                         "syscall spec line {line_number}: duplicate syscall number 0x{number:06X}"
                     ));
@@ -549,7 +577,7 @@ fn parse_syscall_spec(spec: &str) -> Result<BTreeMap<u32, (String, String, Strin
             ));
         };
         let key = key.trim();
-        if !matches!(key, "number" | "args" | "ret" | "gas") {
+        if !matches!(key, "number" | "args" | "descriptor_args" | "ret" | "gas") {
             return Err(format!(
                 "syscall spec line {line_number}: unknown field `{key}`"
             ));
@@ -569,8 +597,8 @@ fn parse_syscall_spec(spec: &str) -> Result<BTreeMap<u32, (String, String, Strin
     let Some((row_line, fields)) = current.take() else {
         return Err("syscall spec contains no [[syscall]] rows".to_owned());
     };
-    let (number, args, ret, gas) = finish_syscall_spec_row(fields, row_line)?;
-    if map.insert(number, (args, ret, gas)).is_some() {
+    let (number, entry) = finish_syscall_spec_row(fields, row_line)?;
+    if map.insert(number, entry).is_some() {
         return Err(format!(
             "syscall spec row beginning on line {row_line}: duplicate syscall number 0x{number:06X}"
         ));
@@ -580,18 +608,20 @@ fn parse_syscall_spec(spec: &str) -> Result<BTreeMap<u32, (String, String, Strin
 fn escape_rust_string_literal(value: &str) -> String {
     value.escape_default().to_string()
 }
-fn render_table(map: &std::collections::BTreeMap<u32, (String, String, String)>) -> String {
+fn render_table(map: &BTreeMap<u32, SyscallSpec>) -> String {
     let mut nums: Vec<u32> = ivm::syscalls::abi_syscall_list().to_vec();
     nums.sort_unstable();
     let mut out = String::new();
     out.push_str("| Number | Name | Args | Return | Gas |\n");
     out.push_str("|---|---|---|---|---|\n");
     for n in nums {
-        let name = ivm::syscalls::syscall_name(n).unwrap_or("");
-        let (args, ret, gas_raw) = spec_entry(map, n);
-        let (gas, _) = rewrite_gas_tokens(&gas_raw);
-        out.push_str(&format!(
-            "| 0x{n:02X} | {name} | {args} | {ret} | {gas} |\n"
+        let entry = spec_entry(map, n);
+        let (gas, _) = rewrite_gas_tokens(&entry.gas);
+        out.push_str(&ivm::syscalls::render_syscall_markdown_row(
+            n,
+            &entry.args,
+            &entry.ret,
+            &gas,
         ));
     }
     out
@@ -789,12 +819,6 @@ fn main() {
         missing.is_empty() && extra.is_empty(),
         "canonical syscall spec must exactly cover ABI v1; missing={missing:#X?}, extra={extra:#X?}"
     );
-    for (&number, (args, ret, gas)) in &map {
-        assert!(
-            !args.is_empty() && !ret.is_empty() && !gas.is_empty(),
-            "syscall spec row 0x{number:06X} must define non-empty args, ret, and gas"
-        );
-    }
     // Generate the expected code and gas assets for the `ivm_abi` crate, which
     // owns the syscall renderer used by docs/tests. Rendering is deliberately
     // side-effect free; publication happens only after every output is ready.
@@ -808,17 +832,28 @@ fn main() {
         nums.sort_unstable();
         let mut gas_keys: std::collections::BTreeSet<String> = Default::default();
         for n in nums {
-            let (args, ret, gas_raw) = spec_entry(&map, n);
-            let (out_gas, discovered_gas_keys) = rewrite_gas_tokens(&gas_raw);
+            let entry = spec_entry(&map, n);
+            let (out_gas, discovered_gas_keys) = rewrite_gas_tokens(&entry.gas);
             for gas_key in discovered_gas_keys {
                 gas_keys.insert(gas_key);
             }
-            let args = escape_rust_string_literal(&args);
-            let ret = escape_rust_string_literal(&ret);
+            let args =
+                escape_rust_string_literal(entry.descriptor_args.as_ref().unwrap_or(&entry.args));
+            let ret = escape_rust_string_literal(&entry.ret);
             let out_gas = escape_rust_string_literal(&out_gas);
             buf.push_str(&format!(
                 "    crate::syscalls::SyscallDoc {{ number: {n}, args: \"{args}\", ret: \"{ret}\", gas: \"{out_gas}\" }},\n"
             ));
+        }
+        buf.push_str("];\n");
+        // Keep caller spellings separate from the rows consumed by the ABI hash.
+        buf.push_str("// Caller arguments where the frozen ABI descriptor uses different text.\n");
+        buf.push_str("#[rustfmt::skip]\npub(super) static CALLER_ARGS: &[(u32, &str)] = &[\n");
+        for (&number, entry) in &map {
+            if entry.descriptor_args.is_some() {
+                let args = escape_rust_string_literal(&entry.args);
+                buf.push_str(&format!("    ({number}, \"{args}\"),\n"));
+            }
         }
         buf.push_str("];\n");
         // Generate gas_spec.rs
@@ -842,8 +877,8 @@ fn main() {
         }
         (buf, gbuf)
     };
-    // Render the documentation from the same canonical specification as the
-    // Rust assets so check mode can compare all outputs without mutating any.
+    // Use the same caller-facing renderer as the compiled table. Only the
+    // generated Rust assets preserve the descriptor strings verbatim.
     let table = render_table(&map);
     let rendered_docs = match render_docs(&text, &table) {
         Ok(rendered) => rendered,
@@ -907,6 +942,15 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
     static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+    #[test]
+    fn caller_table_matches_the_compiled_registry() {
+        let spec = parse_syscall_spec(include_str!("../../spec/syscalls.toml"))
+            .expect("canonical syscall spec");
+        assert_eq!(
+            super::render_table(&spec),
+            ivm::syscalls::render_syscalls_markdown_table()
+        );
+    }
     fn temp_file(name: &str) -> std::path::PathBuf {
         let serial = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
@@ -960,15 +1004,30 @@ gas = "G_test + bytes"
         )
     }
     #[test]
+    fn descriptor_arguments_are_required_only_for_the_two_name_queries() {
+        for number in ["0x010006", "0x010008"] {
+            let spec = valid_spec_row(number);
+            assert!(parse_syscall_spec(&spec).is_err());
+            for descriptor in [r#""""#, r#""r10=\"value\"""#] {
+                let invalid = format!("{spec}descriptor_args = {descriptor}\n");
+                assert!(parse_syscall_spec(&invalid).is_err());
+            }
+        }
+        let ordinary = valid_spec_row("0x01");
+        let invalid = format!("{ordinary}descriptor_args = \"different\"\n");
+        assert!(parse_syscall_spec(&invalid).is_err());
+    }
+    #[test]
     fn syscall_spec_parser_accepts_only_complete_canonical_rows() {
         let parsed = parse_syscall_spec(&valid_spec_row("0x01")).expect("parse canonical row");
         assert_eq!(
             parsed.get(&1),
-            Some(&(
-                "r10=\"value\"".to_owned(),
-                "u64=0".to_owned(),
-                "G_test + bytes".to_owned(),
-            ))
+            Some(&super::SyscallSpec {
+                args: "r10=\"value\"".to_owned(),
+                descriptor_args: None,
+                ret: "u64=0".to_owned(),
+                gas: "G_test + bytes".to_owned(),
+            })
         );
         let explicit_formula = valid_spec_row("0x02")
             .replace("G_test + bytes", "250,000 per proof + 5 per encoded byte");

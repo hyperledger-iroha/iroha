@@ -688,8 +688,8 @@ pub mod tests {
         }
         let sponsor_key = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
         assert_eq!(
-            bundle.manifest.sponsor,
-            AccountId::new(sponsor_key.public_key().clone())
+            bundle.manifest.sponsor(),
+            &AccountId::new(sponsor_key.public_key().clone())
         );
         (bundle, sponsor_key)
     }

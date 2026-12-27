@@ -25,9 +25,10 @@ pub fn descriptor() -> Vec<u8> {
 type Entries = Vec<(&'static str, Vec<u8>)>;
 
 fn entries() -> Entries {
+    use crate::wire_schema::count_bytes;
     use norito::NoritoSchema;
 
-    let number = |value: usize| (value as u64).to_le_bytes().to_vec();
+    let number = |value| count_bytes(value).to_vec();
     let mut out = vec![
         ("format", b"raw-X || canonical-Norito-body; no outer prefix or padding".to_vec()),
         ("x.magic", X_MAGIC.to_vec()),
@@ -41,81 +42,31 @@ fn entries() -> Entries {
         ("x.max_validity_ms", MAX_VALIDITY_MS.to_le_bytes().to_vec()),
         ("x.rules", b"X1 magic+reserved-flags; X2 inactive: rotation=0, suffix-after-flags=0; X3 active: generation>0, committee-root!=0; X4 count=0 iff sccp-root=0; X5 history-size=0 iff history-root=0; X6 rotation: successor-root!=0, validity>=1, height+1 and generation+1 fit u64; nonrotation: successor-root=0, validity=0; X7 height>=1".to_vec()),
     ];
-    // The codec's own offsets are used, rather than a second set of numeric offsets.
-    for (name, start, end, encoding) in [
-        ("x.field.magic", 0, OFFSET_NETWORK_ID, "fixed-bytes"),
-        (
-            "x.field.network_id",
-            OFFSET_NETWORK_ID,
-            OFFSET_HEIGHT,
-            "fixed-bytes",
-        ),
-        (
-            "x.field.height",
-            OFFSET_HEIGHT,
-            OFFSET_TIMESTAMP_MS,
-            "u64-be",
-        ),
-        (
-            "x.field.timestamp_ms",
-            OFFSET_TIMESTAMP_MS,
-            OFFSET_FLAGS,
-            "u64-be",
-        ),
-        ("x.field.flags", OFFSET_FLAGS, OFFSET_MESSAGE_COUNT, "u8"),
-        (
-            "x.field.message_count",
-            OFFSET_MESSAGE_COUNT,
-            OFFSET_SCCP_ROOT,
-            "u32-be",
-        ),
-        (
-            "x.field.sccp_root",
-            OFFSET_SCCP_ROOT,
-            OFFSET_HISTORY_SIZE,
-            "fixed-bytes",
-        ),
-        (
-            "x.field.history_size",
-            OFFSET_HISTORY_SIZE,
-            OFFSET_HISTORY_ROOT,
-            "u64-be",
-        ),
-        (
-            "x.field.history_root",
-            OFFSET_HISTORY_ROOT,
-            OFFSET_GENERATION,
-            "fixed-bytes",
-        ),
-        (
-            "x.field.generation",
-            OFFSET_GENERATION,
-            OFFSET_COMMITTEE_ROOT,
-            "u64-be",
-        ),
-        (
-            "x.field.committee_root",
-            OFFSET_COMMITTEE_ROOT,
-            OFFSET_VALIDITY_MS,
-            "fixed-bytes",
-        ),
-        (
-            "x.field.validity_ms",
-            OFFSET_VALIDITY_MS,
-            OFFSET_NEXT_COMMITTEE_ROOT,
-            "u64-be",
-        ),
-        (
-            "x.field.next_committee_root",
-            OFFSET_NEXT_COMMITTEE_ROOT,
-            X_LEN,
-            "fixed-bytes",
-        ),
+    // X is contiguous. Each codec offset ends one field and begins the next.
+    let mut start = 0;
+    for (name, end, encoding) in [
+        ("x.field.magic", OFFSET_NETWORK_ID, "fixed-bytes"),
+        ("x.field.network_id", OFFSET_HEIGHT, "fixed-bytes"),
+        ("x.field.height", OFFSET_TIMESTAMP_MS, "u64-be"),
+        ("x.field.timestamp_ms", OFFSET_FLAGS, "u64-be"),
+        ("x.field.flags", OFFSET_MESSAGE_COUNT, "u8"),
+        ("x.field.message_count", OFFSET_SCCP_ROOT, "u32-be"),
+        ("x.field.sccp_root", OFFSET_HISTORY_SIZE, "fixed-bytes"),
+        ("x.field.history_size", OFFSET_HISTORY_ROOT, "u64-be"),
+        ("x.field.history_root", OFFSET_GENERATION, "fixed-bytes"),
+        ("x.field.generation", OFFSET_COMMITTEE_ROOT, "u64-be"),
+        ("x.field.committee_root", OFFSET_VALIDITY_MS, "fixed-bytes"),
+        ("x.field.validity_ms", OFFSET_NEXT_COMMITTEE_ROOT, "u64-be"),
+        ("x.field.next_committee_root", X_LEN, "fixed-bytes"),
     ] {
-        let mut value = number(start);
-        value.extend_from_slice(&number(end - start));
-        value.extend_from_slice(encoding.as_bytes());
+        let value = [
+            count_bytes(start).as_slice(),
+            &count_bytes(end - start),
+            encoding.as_bytes(),
+        ]
+        .concat();
         out.push((name, value));
+        start = end;
     }
     out.extend([
         ("preimage.min_bytes", number(X_LEN + 1)),
@@ -142,13 +93,9 @@ fn entries() -> Entries {
 }
 
 fn render(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut out = (entries.len() as u64).to_le_bytes().to_vec();
-    for (name, value) in entries {
-        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
-        out.extend_from_slice(value);
-    }
+    let mut out = Vec::new();
+    crate::wire_schema::write_named_bytes(&mut out, entries)
+        .expect("writing to a Vec is infallible");
     out
 }
 

@@ -80,7 +80,7 @@ pub enum RetailActivationProofError {
 /// selected genesis or complete authenticated checkpoint, and `block` must carry its header and
 /// executed wire (as [`VerifiedSumeragiBlock::block`] does); any other block is refused.
 /// The owner, complete policy (including cap, reserve, issuer accounts and
-/// keys), and exact BPNG coordinates must come from signed allocation and
+/// keys), and exact data space and asset coordinates must come from signed allocation and
 /// policy authority, not from the candidate transaction or this response.
 ///
 /// # Errors

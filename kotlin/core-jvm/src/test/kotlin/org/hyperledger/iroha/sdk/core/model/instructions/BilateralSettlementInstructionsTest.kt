@@ -188,13 +188,13 @@ class BilateralSettlementInstructionsTest {
         ByteArray(value.length / 2) { value.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
     private companion object {
-        const val ALICE = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
-        const val BOB = "sorauﾛ1P58ﾊt2MaｺxhpﾄｽﾅｲｼKヰkDﾑｱjｴｴ9GFﾉﾌkrｽRzﾑﾌxKBMEBH"
+        const val ALICE = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
+        const val BOB = "soraQﾌﾋfhﾀﾄｲRRﾋｾS3nﾈ6oﾈﾖｹ1gXﾆYﾛﾕb5ヰ5Hﾒｲ5dk3EsDﾌYwD7Wｱﾎﾑｹﾅｹﾐ6vGRN5S9R3"
         const val BOND = "7cgpbDVabB1g8uax9JkhGckEHwfe"
         const val USD = "4eaant86faGEgeH21U4qTTfpvwSb"
         const val EUR = "5n4HJrqdiJkuFTa2Kmx2DvXnBkos"
         const val REPO_INITIATOR = ALICE
         const val REPO_COUNTERPARTY = BOB
-        const val REPO_CUSTODIAN = "sorauﾛ1Q3ﾘヰｴﾀknﾀﾏｾｳﾚﾒﾎvﾘEPｶﾉPmｼMﾘｱﾂSNFsｶヱeﾒyヰﾜPD63RA"
+        const val REPO_CUSTODIAN = "soraQﾌｷヱ9ﾅヰｺTﾘｦbQﾉﾘﾂZRﾐZq9vヱvMZﾈMXﾘヱNf4ﾌ1ﾐ2tkgﾍﾛｽﾑｻSﾃﾃHuSoKﾓﾍﾃｻJ65FRC"
     }
 }

@@ -18,8 +18,8 @@
 //!    whose block start activates the change set; every peer must then report it `Activated`
 //!    at that height, select its successor and execute that selection.
 //!
-//! Step 4 has no route on this release ([`ParliamentApprovalUnavailable`]), so a governed
-//! activation stops there. The harness never injects a certificate, a scheduled record or a
+//! The baseline genesis used by this harness lacks a route for step 4
+//! ([`ParliamentApprovalUnavailable`]). The harness never injects a certificate, a scheduled record or a
 //! selection, and uses no node-configuration toggle and no fixture-only activation.
 
 use std::{
@@ -76,6 +76,7 @@ fn fee() -> FeePaymentIntent {
 #[must_use]
 pub fn notice_policy() -> RuntimeUpgradePolicyV1 {
     RuntimeUpgradePolicyV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         activation: NOTICE,
         disable: NOTICE,
     }
@@ -126,7 +127,7 @@ pub fn with_governed_activation_genesis(builder: NetworkBuilder) -> Result<Netwo
 pub struct RuntimeView {
     /// Identity of the committed selection, lowercase hex.
     pub selection_id_hex: String,
-    /// Keys of the current committee, in the route's order.
+    /// Keys scheduled for the next block, in the route's order.
     pub committee: Vec<PublicKey>,
     /// Every recorded change set, by identity hex.
     pub records: Vec<(String, ChangeSetRecordV1)>,
@@ -223,18 +224,39 @@ pub fn draft_on_every_validator(
     effective_height: u64,
     qualification: [u8; 32],
 ) -> Result<DraftedChangeSet> {
+    draft_step_on_every_validator(network, addition, None, effective_height, qualification)
+}
+
+/// Require the same universal-root checks on release additions and migration steps.
+///
+/// # Errors
+/// A node refuses the draft or disagrees about the change, network or predecessor.
+pub fn draft_step_on_every_validator(
+    network: &Network,
+    addition: &str,
+    migration_step: Option<&str>,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<DraftedChangeSet> {
     let mut agreed: Option<DraftedChangeSet> = None;
+    let digest = hex::encode(qualification);
     for peer in network.validators() {
         let committed = runtime_view(peer)?.selection_id_hex;
-        let draft = peer
-            .client()
-            .client()
-            .post_runtime_draft_upgrade_json(
+        let client = peer.client();
+        let draft = match migration_step {
+            Some(step) => client.client().post_runtime_draft_migration_json(
                 addition,
+                step,
                 effective_height,
-                &hex::encode(qualification),
-            )
-            .wrap_err_with(|| format!("a validator refused to draft {addition}"))?;
+                &digest,
+            ),
+            None => {
+                client
+                    .client()
+                    .post_runtime_draft_upgrade_json(addition, effective_height, &digest)
+            }
+        }
+        .wrap_err_with(|| format!("a validator refused to draft {addition}"))?;
         let change_set: ChangeSetV1 = json::from_value(draft["change_set"].clone())
             .wrap_err("decode the drafted change set")?;
         let id = change_set
@@ -479,7 +501,7 @@ pub fn open_parliament_attempt(
     })
 }
 
-/// Why Parliament cannot schedule a runtime change set on a network of this release.
+/// Why Parliament cannot schedule a runtime change set on this fixture's baseline.
 ///
 /// A `RuntimeUpgrade` attempt needs the Policy Jury's hidden binding ballot
 /// (`governance::parliament::parliament_attempt_policy_v1`), and `construct_certificate`
@@ -487,10 +509,9 @@ pub fn open_parliament_attempt(
 /// Parliament TLE session: the owner retired it (`specs/parliament_private_ballot_design.md`
 /// §12.1 and §12.3), `specs/live_runtime_upgrades.md` ("Committed lifecycle activation
 /// readiness") forbids reviving it as an activation route, consensus produces no pulse for its
-/// release slot, and the daemon carries no TLE signer. Its replacement, the anonymous ballot
-/// family, is itself an inactive release addition that only certifies candidate-testing
-/// attempts and enacts nothing (design §12.3, slice 5). Only Parliament enactment, or the
-/// exact-Taira activation certificate, records a change set `Scheduled`.
+/// release slot, and the daemon carries no TLE signer. This fixture has neither the anonymous
+/// ballot family selected nor the deployment-specific bootstrap authority described in
+/// `specs/runtime/taira_parliament_bootstrap_v1.md`. Candidate testing cannot supply that authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParliamentApprovalUnavailable {
     /// The open attempt that cannot reach a certificate.
@@ -501,9 +522,8 @@ impl core::fmt::Display for ParliamentApprovalUnavailable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "Parliament cannot enact runtime change set attempt {}: the baseline Policy Jury \
-             ballot is the retired timed-OVN ballot, and the anonymous ballot family is an \
-             inactive addition that enacts no production certificate",
+            "Parliament cannot enact runtime change set attempt {} on this baseline. The Policy \
+             Jury uses the retired timed-OVN ballot and the anonymous ballot family is inactive",
             hex::encode(self.attempt_id.as_bytes())
         )
     }
@@ -526,13 +546,13 @@ pub struct ScheduledChangeSet {
 /// Only a genuine enactment can produce that record: the harness reads it from every peer and
 /// never writes or injects one.
 ///
-/// TODO(roadmap N14; `specs/parliament_private_ballot_design.md` §12.3 slice 5): this release
+/// TODO(roadmap N14; `specs/parliament_private_ballot_design.md` §12.3 slice 5): this baseline
 /// has no binding ballot that can certify the attempt, so an unscheduled change set fails
 /// closed here. Once one exists, drive the attempt through its bodies and ballot with signed
 /// transitions, carry the chain to the certificate's due block, then read the record.
 ///
 /// # Errors
-/// A peer's runtime route cannot be read, or, on this release, the change set is not
+/// A peer's runtime route cannot be read, or the change set is not
 /// scheduled on every peer ([`ParliamentApprovalUnavailable`]).
 pub fn await_parliament_schedule(
     network: &Network,
@@ -611,17 +631,32 @@ pub fn tip(client: &Client) -> Result<u64> {
     Ok(client.client().get_sumeragi_status()?.committed_height)
 }
 
-/// Wait until every peer has committed `height`. Reads alone never create a block, so the
+fn governance_view_ready(committed: u64, applied: u64, height: u64) -> Result<bool> {
+    ensure!(
+        applied <= committed,
+        "State application exceeds the certified tip"
+    );
+    Ok(applied >= height)
+}
+
+/// Wait until every peer has applied `height`. A certificate can precede State publication,
+/// so waiting only for the committed tip can race the subsequent proposal or attempt read.
+/// Reads alone never create a block, so the
 /// caller has already committed a transaction at that height.
 ///
 /// # Errors
-/// A peer stays below `height` for the harness's height timeout.
+/// A peer halts, serves inconsistent progress or stays below `height` until timeout.
 pub fn await_height_on_every_peer(network: &Network, height: u64) -> Result<()> {
     let deadline = Instant::now() + HEIGHT_TIMEOUT;
     loop {
         let mut behind = false;
         for peer in network.peers() {
-            behind |= tip(&peer.client())? < height;
+            let status = peer.client().client().get_sumeragi_status()?;
+            if let Some(reason) = status.halted {
+                return Err(eyre!("peer {} halted: {reason:?}", peer.id()));
+            }
+            behind |=
+                !governance_view_ready(status.committed_height, status.applied_height, height)?;
         }
         if !behind {
             return Ok(());
@@ -707,8 +742,15 @@ pub fn await_activation(
 /// the current tip, with Alice proposing, opening the attempt and relaying attestations.
 ///
 /// # Errors
-/// Any step fails; on this release always at Parliament approval
+/// Any step fails. The fixture baseline stops at Parliament approval
 /// ([`ParliamentApprovalUnavailable`]).
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "only the makoto_keyed_governance example drives a full activation"
+    )
+)]
 pub fn activate_addition(
     network: &Network,
     addition: &str,
@@ -732,6 +774,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn certified_height_alone_cannot_authorize_a_governance_read() -> Result<()> {
+        assert!(!governance_view_ready(8, 7, 8)?);
+        assert!(governance_view_ready(8, 8, 8)?);
+        assert!(governance_view_ready(9, 8, 8)?);
+        assert!(governance_view_ready(7, 8, 8).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_harness_notice_is_a_valid_committed_policy() {
         let parameter = notice_policy()
             .to_custom_parameter()
@@ -750,7 +801,8 @@ mod tests {
         }
         .to_string();
         assert!(error.contains("retired timed-OVN ballot"));
-        assert!(error.contains("anonymous ballot family"));
+        assert!(error.contains("anonymous ballot family is inactive"));
+        assert!(error.contains("on this baseline"));
         assert!(error.contains(&hex::encode([7_u8; 32])));
     }
 
@@ -787,7 +839,6 @@ mod tests {
             "selection_id_hex": "ab",
             "selection": {},
             "committee": [committee_key],
-            "committee_digest_hex": "cd",
             "items": [],
         });
         let view = RuntimeView::from_route(&route).expect("decode the route");

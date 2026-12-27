@@ -118,19 +118,18 @@ fn every_canonical_type_roundtrips_through_norito() {
 
 #[test]
 fn domains_and_contexts_are_distinct_and_prefix_free() {
-    for (index, domain) in RAM_LFE_V1_PUBLIC_DOMAINS.iter().enumerate() {
+    let domains: Vec<_> = RAM_LFE_V1_PUBLIC_DOMAINS
+        .into_iter()
+        .chain(RAM_LFE_V1_PRIVATE_CONTEXTS.into_iter().map(str::as_bytes))
+        .collect();
+    for (index, domain) in domains.iter().enumerate() {
         assert!(domain.starts_with(b"iroha.ram_lfe.v1."));
-        for (other_index, other) in RAM_LFE_V1_PUBLIC_DOMAINS.iter().enumerate() {
+        for (other_index, other) in domains.iter().enumerate() {
             assert!(
                 index == other_index || !other.starts_with(domain),
                 "a domain must not be a prefix of another"
             );
         }
-    }
-    for (index, context) in RAM_LFE_V1_PRIVATE_CONTEXTS.iter().enumerate() {
-        assert!(context.starts_with("iroha.ram_lfe.v1."));
-        assert!(!RAM_LFE_V1_PRIVATE_CONTEXTS[..index].contains(context));
-        assert!(!RAM_LFE_V1_PUBLIC_DOMAINS.contains(&context.as_bytes()));
     }
 }
 
@@ -190,60 +189,24 @@ fn specification_lists_every_domain_and_context() {
 /// string, compared with what the byte-string commitments hash.
 #[test]
 fn specification_states_the_digest_that_byte_strings_are_committed_with() {
-    use blake2::{
-        Blake2b,
-        digest::{Digest as _, consts::U32},
-    };
-
-    let document = specification();
-    let start = document
-        .find("A byte string is committed through the last row:")
-        .expect("specification defines how a byte string is committed");
-    let paragraph: String = document[start..]
-        .split("\n\n")
-        .next()
-        .unwrap()
+    let document = specification()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(
-        paragraph.contains(
-            "`length` is a u64 and `digest` is the Iroha Blake2b-256 `Hash` of the bytes, \
-             with the low bit of its last byte set (`Hash::new`); it is not the unmarked \
-             Blake2b output."
-        ),
-        "the specification must state the digest the code commits: {paragraph}"
+    assert!(document.contains("`length` is a u64 and `digest` is the full SHA3-384 of the bytes"));
+    let bytes = *b"abc";
+    let digest = sha3_384(bytes);
+    assert_eq!(
+        hex::encode(digest),
+        "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
     );
+    let frame = norito::encode_canonical(&OpaqueBytesInputV1 { length: 3, digest }).unwrap();
     assert!(
-        !document.contains("plain Blake2b"),
-        "no committed digest is the unmarked Blake2b output"
+        frame.windows(48).any(|window| window == digest),
+        "the entire inner digest must be a contiguous byte array"
     );
-
-    // The code: `Hash::new` is Blake2b-256 with the low bit of the last byte set. A byte
-    // string whose unmarked digest has that bit clear tells the two apart.
-    let unmarked = |bytes: &[u8]| -> [u8; 32] { Blake2b::<U32>::digest(bytes).into() };
-    let bytes = (0_u8..=u8::MAX)
-        .map(|byte| [byte; 3])
-        .find(|bytes| unmarked(bytes)[31] & 1 == 0)
-        .expect("some three-byte string has an unmarked digest with a clear low bit");
-    let plain = unmarked(&bytes);
-    let mut marked = plain;
-    marked[31] |= 1;
-    assert_ne!(plain, marked);
-    assert_eq!(Hash::new(bytes).as_ref(), &marked);
-
-    // The frame of the last row holds the length and the marked digest, never the
-    // unmarked one, and every byte-string role commits exactly that frame under its
-    // own domain.
-    let frame = norito::encode_canonical(&OpaqueBytesInputV1 {
-        length: 3,
-        digest: Hash::new(bytes),
-    })
-    .unwrap();
-    let holds = |digest: &[u8; 32]| frame.windows(32).any(|window| window == digest);
-    assert!(holds(&marked) && !holds(&plain));
     let expected = |domain: &[u8]| public_digest(domain, &frame);
-    let committed: [(&[u8], Hash); 10] = [
+    let committed: [(&[u8], [u8; 48]); 10] = [
         (
             PROFILE_DOMAIN,
             *RamLfeProfileIdV1::from_descriptor(&bytes)
@@ -474,7 +437,7 @@ fn secret_owners_keep_one_address_and_clear_on_success_error_and_unwind() {
     assert_eq!(cleared_cells() - before, 64);
 
     // Success through the commitments that borrow them. The memory commitment
-    // also clears the 32-byte blinding it derives; the key and the 32 lanes
+    // also clears the 48-byte blinding it derives; the key and the 32 lanes
     // clear when their owners drop.
     let before = cleared_cells();
     {
@@ -496,7 +459,7 @@ fn secret_owners_keep_one_address_and_clear_on_success_error_and_unwind() {
         )
         .unwrap();
     }
-    assert_eq!(cleared_cells() - before, 32 + 32 + 32);
+    assert_eq!(cleared_cells() - before, 32 + 48 + 32);
 
     // Error: the all-zero import is rejected and its allocation is cleared.
     let before = cleared_cells();
@@ -535,7 +498,7 @@ fn secret_owners_keep_one_address_and_clear_on_success_error_and_unwind() {
     frame = "iroha_crypto::ram_lfe::RamLfeFunctionCommitmentInputV1"
 )]
 struct OwnedFunctionCommitmentInput {
-    plaintext_semantics: Hash,
+    plaintext_semantics: [u8; 48],
     class: RamLfeClassV1,
     program_key: Vec<u8>,
     instruction_count: u16,
@@ -548,17 +511,20 @@ struct OwnedFunctionCommitmentInput {
     frame = "iroha_crypto::ram_lfe::RamLfeInitializerKeyInputV1"
 )]
 struct OwnedInitializerKeyInput {
-    plaintext_semantics: Hash,
+    plaintext_semantics: [u8; 48],
     class: RamLfeClassV1,
     function_commitment: Vec<u8>,
     program_key: Vec<u8>,
 }
 
-fn blake3_commitment<T: norito::NoritoSerialize>(context: &str, value: &T) -> [u8; 32] {
+fn sha3_384(input: impl AsRef<[u8]>) -> [u8; 48] {
+    use sha3::{Digest as _, Sha3_384};
+    Sha3_384::digest(input).into()
+}
+
+fn sha3_384_commitment<T: norito::NoritoSerialize>(context: &str, value: &T) -> [u8; 48] {
     let frame = norito::encode_canonical(value).unwrap();
-    let mut hasher = blake3::Hasher::new_derive_key(context);
-    hasher.update(&frame);
-    *hasher.finalize().as_bytes()
+    sha3_384([context.as_bytes(), &frame].concat())
 }
 
 fn tape_bytes(instructions: &[Op]) -> Vec<u8> {
@@ -576,7 +542,7 @@ fn function_identity_is_the_documented_framing() {
     assert_eq!(identity.class, RamLfeClassV1::Affine);
     assert_eq!(identity.plaintext_semantics, semantics);
     assert_eq!(identity.query_limit, limit());
-    let function = blake3_commitment(
+    let function = sha3_384_commitment(
         "iroha.ram_lfe.v1.function_commitment",
         &OwnedFunctionCommitmentInput {
             plaintext_semantics: semantics,
@@ -589,7 +555,7 @@ fn function_identity_is_the_documented_framing() {
     assert_eq!(identity.function.as_bytes(), &function);
     assert_eq!(
         identity.initializer.as_bytes(),
-        &blake3_commitment(
+        &sha3_384_commitment(
             "iroha.ram_lfe.v1.initializer_key",
             &OwnedInitializerKeyInput {
                 plaintext_semantics: semantics,
@@ -602,7 +568,7 @@ fn function_identity_is_the_documented_framing() {
     let frame = norito::encode_canonical(&identity).unwrap();
     assert_eq!(
         identity.id().unwrap().as_hash(),
-        &Hash::new([b"iroha.ram_lfe.v1.function_identity".as_slice(), &frame].concat())
+        &sha3_384([b"iroha.ram_lfe.v1.function_identity".as_slice(), &frame].concat())
     );
 }
 
@@ -697,7 +663,7 @@ fn function_identity_binds_class_key_limit_and_every_tape_instruction() {
 
     // Each public field of the record is bound by the identity digest.
     let mut other_semantics = base;
-    other_semantics.plaintext_semantics = Hash::new(b"other semantics");
+    other_semantics.plaintext_semantics = sha3_384(b"other semantics");
     assert_eq!(
         other_semantics.id().unwrap_err(),
         RamLfeError::InvalidCanonicalValue("function identity names unknown plaintext semantics")
@@ -730,7 +696,7 @@ fn reusing_a_program_key_for_two_functions_is_not_visible_in_any_commitment() {
         &build(&[Op::LoadInput(0, 1), Op::Output(0)]),
     );
     let third = commit(RamLfeClassV1::Bounded, 7, &affine_program());
-    let commitments: std::collections::BTreeSet<[u8; 32]> = [first, second, third]
+    let commitments: std::collections::BTreeSet<[u8; 48]> = [first, second, third]
         .iter()
         .flat_map(|identity| {
             [
@@ -936,16 +902,16 @@ fn output_leakage_bound_is_the_exact_size_of_one_output_times_the_total() {
 )]
 struct OwnedOpaqueBytesInput {
     length: u64,
-    digest: Hash,
+    digest: [u8; 48],
 }
 
-fn opaque(domain: &[u8], bytes: &[u8]) -> Hash {
+fn opaque(domain: &[u8], bytes: &[u8]) -> [u8; 48] {
     let frame = norito::encode_canonical(&OwnedOpaqueBytesInput {
         length: bytes.len() as u64,
-        digest: Hash::new(bytes),
+        digest: sha3_384(bytes),
     })
     .unwrap();
-    Hash::new([domain, &frame].concat())
+    sha3_384([domain, &frame].concat())
 }
 
 #[test]
@@ -1017,7 +983,7 @@ fn byte_commitments_are_role_separated_and_reject_empty_material() {
         RamLfeEncryptionKeyCommitmentV1::commit(b"key-a\0").unwrap()
     );
 
-    let empty = |result: Result<Hash, RamLfeError>| {
+    let empty = |result: Result<[u8; 48], RamLfeError>| {
         assert!(matches!(result, Err(RamLfeError::InvalidCanonicalValue(_))));
     };
     empty(RamLfeProfileIdV1::from_descriptor(b"").map(|value| *value.as_hash()));
@@ -1054,7 +1020,7 @@ fn policy_commitment_binds_every_field() {
     let frame = norito::encode_canonical(&base).unwrap();
     assert_eq!(
         commitment.as_hash(),
-        &Hash::new([b"iroha.ram_lfe.v1.policy".as_slice(), &frame].concat())
+        &sha3_384([b"iroha.ram_lfe.v1.policy".as_slice(), &frame].concat())
     );
 
     let other_function = commit(RamLfeClassV1::Affine, 8, &affine_program());
@@ -1170,7 +1136,7 @@ fn policy_commitment_binds_every_field() {
     // Unknown plaintext semantics cannot be committed at all.
     let unknown = RamLfePolicyV1 {
         function: RamLfeFunctionIdentityV1 {
-            plaintext_semantics: Hash::new(b"other semantics"),
+            plaintext_semantics: sha3_384(b"other semantics"),
             ..base.function
         },
         ..base
@@ -1233,9 +1199,9 @@ fn function_identity_survives_encryption_key_rotation() {
     frame = "iroha_crypto::ram_lfe::RamLfeMemoryBlindingInputV1"
 )]
 struct OwnedMemoryBlindingInput {
-    function_identity: Hash,
-    associated_data_hash: Hash,
-    execution_context: Hash,
+    function_identity: [u8; 48],
+    associated_data_hash: [u8; 48],
+    execution_context: [u8; 48],
     program_key: Vec<u8>,
 }
 
@@ -1245,8 +1211,8 @@ struct OwnedMemoryBlindingInput {
     frame = "iroha_crypto::ram_lfe::RamLfeInitializedMemoryInputV1"
 )]
 struct OwnedInitializedMemoryInput {
-    function_identity: Hash,
-    associated_data_hash: Hash,
+    function_identity: [u8; 48],
+    associated_data_hash: [u8; 48],
     blinding: Vec<u8>,
     lanes: Vec<u8>,
 }
@@ -1269,7 +1235,7 @@ fn memory_and_output_commitments_are_the_documented_framing() {
     let execution = execution(b"execution");
     let lanes: [u16; 32] = std::array::from_fn(|lane| u16::try_from(lane * 8 + 1).unwrap());
     let memory = RamLfeInitialMemoryV1::from_lanes(&lanes).unwrap();
-    let blinding = blake3_commitment(
+    let blinding = sha3_384_commitment(
         "iroha.ram_lfe.v1.memory_blinding",
         &OwnedMemoryBlindingInput {
             function_identity: *function.as_hash(),
@@ -1282,7 +1248,7 @@ fn memory_and_output_commitments_are_the_documented_framing() {
         RamLfeInitializedMemoryCommitmentV1::commit(&key(7), function, context, execution, &memory)
             .unwrap()
             .as_bytes(),
-        &blake3_commitment(
+        &sha3_384_commitment(
             "iroha.ram_lfe.v1.initialized_memory",
             &OwnedInitializedMemoryInput {
                 function_identity: *function.as_hash(),
@@ -1300,7 +1266,7 @@ fn memory_and_output_commitments_are_the_documented_framing() {
         )
         .unwrap()
         .as_bytes(),
-        &blake3_commitment(
+        &sha3_384_commitment(
             "iroha.ram_lfe.v1.ordered_output",
             &OwnedOrderedOutputInput {
                 blinding: vec![3; 32],
@@ -1550,15 +1516,15 @@ fn canonical_commitment_vectors_are_pinned() {
         ),
     ];
     let expected = [
-        "7288d7be51b502877dea8e24ada39831d7c8214c31b680eb01f990ec4f2d6698",
-        "48f906f760329d779c032df1b77ce76ddd8d706801ba55976725eacc13c27d23",
-        "9bd080be150e1323b545166c91e8c3856390175691ebcd953722d8b0f58ceb75",
-        "411743239f4e94ce772d04de59f73f3f32e8f9f79b92f9d39eb6330c5311268f",
-        "a5b3b5f0acd93d3b1bc0bc6ee5a93ec1a01d7887af0e2789ac98fcef52178e25",
-        "de1512e2f9e48c6333e318f666596a1d9b3f69b88409c5238786ba007e9813ef",
-        "16b034156daf37aea2e7db19a90aae245e0d5578c31482e07196522d5fecca08",
-        "32134cf228b6bf19be6fe6855a3d543962d4e7a01e847e89850aa322a1e4b63e",
-        "807c20e42998b60eba8bf6f107e1c640c4875057b5b7f27af298746b73e50837",
+        "69ef9978e313834143c499ee17e108e4ba87de9c7099de195bee846dd0409ab8825b7e806917fe73ca883b25ea2bbeff",
+        "e14bd0553aa739f640d7d01e5a1d36923df82efb8abd319120df55a8bcca1b1808e1ac75a8960a8d9281ff7e20b7a255",
+        "130027f50dd992863e95ee14664113401ad074f304a17374b092854291f64e9f7497e23bfbec153782e78bb6c70d7fb5",
+        "c95d4cfb3b059202ef8ffe26533b7e82f9672203e04a5fabd12f1a537f628e4d5f8d82f89bd63a1119812d3e21d9b053",
+        "f38079ec5bd547dc5912f1fbd662cac1434e0f94266b93d94e043690963e20b6bcb07cbb391ae5b7f71b97ead724cc88",
+        "e2cf6b72dd885c728d8222025593da609c9d0c6f85fbef4fb71a20a4b7651bfdcbbadc2c5ef28afed618a37a5009e05c",
+        "65315e53e4862faae108bc702afe265b787ae123dd1c835577f281433380d665f9887514401cdbce867e8c7c87c60c85",
+        "394aabda90573d06add02f01d5a52ba6f823a5952c6b2d254fb065b8c1514c5cc207f08e559703a9cfbd15a284f1a52e",
+        "0c58ceeb2a471a848da79e7a516b56a8f1ec6d926bb2cfcdc15aa86434c8daed190c30f1326f551057a440456c6d6e7c",
     ];
     let actual: Vec<(&str, &str)> = vectors
         .iter()

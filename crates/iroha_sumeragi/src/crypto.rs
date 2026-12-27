@@ -5,6 +5,8 @@
 //! Certificates are verified only against the committee of their own height (`C_{cert.height}`);
 //! passing that committee is the caller's obligation (SR15).
 
+pub mod mldsa;
+
 use std::collections::BTreeMap;
 
 use crate::{
@@ -134,8 +136,22 @@ pub trait Signer: Send + Sync {
     }
 }
 
+/// A thread-safe verifier with an existing local worker pool. Only immutable row hashing and
+/// individual signature checks may run here. The caller retains the original table and signs
+/// sequentially. All submitted work must finish before this call returns.
+pub trait AvailabilityWorkers: Crypto + Sync {
+    /// Visit each index in `0..count` using the caller's bounded workers.
+    fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync));
+}
+
 /// Pure cryptographic primitives (§12.1): BLS in production, a fake scheme in the simulator.
 pub trait Crypto {
+    /// Return this same verifier when its own workers can run independent row operations.
+    /// Other owners, including non-thread-safe readers, run in the caller's thread.
+    fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
+        None
+    }
+
     /// The chain hash `H` over one contiguous input.
     fn hash(&self, bytes: &[u8]) -> Hash32 {
         self.hash_chunks(&[bytes])
@@ -475,7 +491,7 @@ pub fn form_qc(crypto: &dyn Crypto, n: usize, votes: &[&Vote]) -> Result<Qc, For
             FormError::BadSigner,
         )?;
     }
-    let sigs: Vec<Signature> = sorted.iter().map(|vote| vote.sig).collect();
+    let sigs: Vec<Signature> = sorted.iter().map(|vote| vote.sig.clone()).collect();
     Ok(Qc {
         kind: first.kind,
         instance: first.instance,
@@ -530,7 +546,7 @@ pub fn form_tc(
     #[cfg(sumeragi_mutation = "MS11")]
     let high_pqc = chosen.iter().find_map(|t| t.high_pqc.clone());
     chosen.sort_by_key(|t| t.signer);
-    let sigs: Vec<Signature> = chosen.iter().map(|t| t.sig).collect();
+    let sigs: Vec<Signature> = chosen.iter().map(|t| t.sig.clone()).collect();
     Ok(TimeoutCert {
         instance: first.instance,
         epoch: first.epoch,
@@ -571,6 +587,15 @@ fn aggregate_certificate(
 /// Return the exact first refusal while keeping certificate checks in protocol order.
 fn reject_if<E>(failed: bool, error: E) -> Result<(), E> {
     (!failed).then_some(()).ok_or(error)
+}
+
+impl Verifier<'_> {
+    /// Verify the exact timeout signers and their signed `hq` values as own-history evidence.
+    /// The attached high QC must match the maximum signed view. Its aggregate is independent
+    /// of the timeout signatures and needs its own verification for certificate admission.
+    pub(crate) fn verify_tc_timeout_signatures(&self, tc: &TimeoutCert) -> Result<(), CertError> {
+        self.verify_tc_inner(tc, false)
+    }
 }
 
 #[cfg(test)]
@@ -1071,7 +1096,7 @@ mod tests {
         let vote = v.vote(VoteKind::Prepare, 1, &I, 9, 0, &h(2), &h(3));
         let replay = Vote {
             instance: J,
-            ..vote
+            ..vote.clone()
         };
         assert_eq!(
             crate::crypto::Verifier::new(
@@ -1154,7 +1179,7 @@ mod tests {
         let vote = v.vote(VoteKind::Commit, 0, &I, 9, 0, &h(2), &h(3));
         let rewritten = Vote {
             result: h(4),
-            ..vote
+            ..vote.clone()
         };
         assert_eq!(
             crate::crypto::Verifier::new(
@@ -1189,7 +1214,10 @@ mod tests {
                 &crate::testing::TEST_EPOCH.id,
                 &v.committee
             )
-            .verify_vote(&Vote { signer: 2, ..vote }),
+            .verify_vote(&Vote {
+                signer: 2,
+                ..vote.clone()
+            }),
             Err(CertError::BadSignature)
         );
         assert_eq!(
@@ -1199,7 +1227,10 @@ mod tests {
                 &crate::testing::TEST_EPOCH.id,
                 &v.committee
             )
-            .verify_vote(&Vote { signer: 4, ..vote }),
+            .verify_vote(&Vote {
+                signer: 4,
+                ..vote.clone()
+            }),
             Err(CertError::SignerOutOfRange)
         );
         assert_eq!(
@@ -1211,7 +1242,7 @@ mod tests {
             )
             .verify_vote(&Vote {
                 sig: Signature([7; SIGNATURE_LEN]),
-                ..vote
+                ..vote.clone()
             }),
             Err(CertError::BadSignature)
         );
@@ -1602,7 +1633,7 @@ mod tests {
         );
         let out_of_range = Vote {
             signer: 8,
-            ..votes[0]
+            ..votes[0].clone()
         };
         assert_eq!(
             form_qc(&v.crypto, 4, &[refs[0], refs[1], &out_of_range]),
@@ -1610,7 +1641,7 @@ mod tests {
         );
         let spare = Vote {
             signer: 5,
-            ..votes[0]
+            ..votes[0].clone()
         };
         assert_eq!(
             form_qc(&v.crypto, 4, &[refs[0], refs[1], &spare]),

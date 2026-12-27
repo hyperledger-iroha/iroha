@@ -19,7 +19,7 @@ internal static class NameNative
             return NativeLibrary.TryLoad(Library, typeof(NameNative).Assembly, null, out handle)
                 && NativeLibrary.TryGetExport(handle, "connect_norito_bridge_abi_version", out _)
                 && NativeLibrary.TryGetExport(handle, "connect_norito_name_validate_v1", out _)
-                && BridgeAbiVersion() == 33;
+                && BridgeAbiVersion() == 34;
         }
         catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
@@ -60,7 +60,7 @@ internal static class NameNative
         "Name must use exact native-canonical NFC text within 255 UTF-8 bytes.", paramName);
 
     private static InvalidOperationException Unavailable(Exception? inner = null) => new(
-        "Names require the ABI-33 Rust Name validator from connect_norito_bridge.", inner);
+        "Names require the ABI-34 Rust Name validator from connect_norito_bridge.", inner);
 
     [DllImport(Library, EntryPoint = "connect_norito_bridge_abi_version", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint BridgeAbiVersion();

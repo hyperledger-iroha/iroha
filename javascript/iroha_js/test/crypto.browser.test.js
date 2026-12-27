@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import {
   buildKaigiAuthorizationProofV1,
@@ -60,7 +61,8 @@ test("browser crypto bundle rejects native Kaigi authorization proof constructio
 });
 
 test("browser crypto advertises only algorithms it can execute locally", () => {
-  assert.deepEqual(supportedCryptoAlgorithms(), ["ed25519"]);
+  assert.deepEqual(supportedCryptoAlgorithms(), ["ed25519", "ml-dsa", "ml-dsa-87"]);
+  assert.equal(generateKeyPair().algorithm, "ml-dsa");
   for (const algorithm of supportedCryptoAlgorithms()) {
     assert.equal(generateKeyPair({ algorithm }).algorithm, algorithm);
   }
@@ -119,24 +121,73 @@ test("browser crypto advertises only algorithms it can execute locally", () => {
       );
     }
   }
-  assert.equal(generateKeyPair({ seed: Buffer.alloc(32, 7) }).algorithm, "ed25519");
+  assert.equal(generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 7) }).algorithm, "ed25519");
   assert.throws(
-    () => generateKeyPair({ seed: Buffer.alloc(16, 7) }),
+    () => generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(16, 7) }),
     /seed must be exactly 32 bytes/,
   );
   for (const crypto of [srcBrowserCrypto, distBrowserCrypto]) {
     for (const seed of [null, "", 0, false]) {
       assert.throws(
-        () => crypto.generateKeyPair({ seed }),
+        () => crypto.generateKeyPair({ algorithm: "ed25519", seed }),
         /seed must be a Buffer, string, or ArrayBuffer view|seed must be exactly 32 bytes/,
       );
     }
   }
   assert.throws(
-    () => generateKeyPair({ algorithm: "ml-dsa", seed: Buffer.alloc(32, 7) }),
-    /generateKeyPair\(ml-dsa\) is unavailable in browser-only crypto builds/,
+    () => generateKeyPair({ algorithm: "secp256k1", seed: Buffer.alloc(32, 7) }),
+    /generateKeyPair\(secp256k1\) is unavailable in browser-only crypto builds/,
   );
 });
+
+const mlDsaSeeds = [
+  // SHA-256 of expanded (secret, public) keys returned by Rust KeyPair::try_from_seed([0x51; 32], suite).
+  ["ml-dsa", "65", "43faccd399bad5427da9e4cfdfd6de46ada8656f3042de5f6cab22f9933f2140",
+    "7061ad8244578561927b9411af3988af4c87a3d4344a9fb5189f0471bd5bc343"],
+  ["ml-dsa-87", "87", "5a40114a71519ab3ed9ff4dcf366756e5ac579f8bf9f6a1cecffa92701c65669",
+    "febe2795f31bf5c04ad5bcebe781f2bc7a798e4ad616c65160db0a54492ae518"],
+];
+
+for (const [algorithm, parameterSet, secretDigest, publicDigest] of mlDsaSeeds) {
+  test(`browser ${algorithm} keys and signatures match Rust and FIPS 204`, () => {
+    const kat = readFileSync(new URL(
+      `../../../crates/soranet_pq/tests/fixtures/nistkat/ml-dsa-${parameterSet}.rsp`, import.meta.url,
+    ), "utf8");
+    const fields = Object.fromEntries(kat.trim().split(/\r?\n/).map((line) => line.split(" = ")));
+    const message = Buffer.from(fields.msg, "hex");
+    const publicKey = Buffer.from(fields.pk, "hex");
+    const privateKey = Buffer.from(fields.sk, "hex");
+    const signed = Buffer.from(fields.sm, "hex");
+    const signature = signed.subarray(0, signed.length - message.length);
+    const options = algorithm === "ml-dsa" ? {} : { algorithm };
+    for (const crypto of [srcPublicBrowserCrypto, distPublicBrowserCrypto]) {
+      const seed = Buffer.alloc(32, 0x51);
+      const pair = crypto.generateKeyPair({ ...options, seed });
+      assert.equal(pair.algorithm, algorithm);
+      assert.deepEqual(seed, Buffer.alloc(32, 0x51));
+      assert.equal(createHash("sha256").update(pair.privateKey).digest("hex"), secretDigest);
+      assert.equal(createHash("sha256").update(pair.publicKey).digest("hex"), publicDigest);
+      assert.deepEqual(crypto.publicKeyFromPrivate(privateKey, options), publicKey);
+      assert.deepEqual(crypto.loadKeyPair(privateKey, options), { algorithm, publicKey, privateKey, distid: null });
+      assert.ok(crypto.verify(message, signature, publicKey, options));
+      assert.ok(crypto.verify(message, crypto.sign(message, privateKey, options), publicKey, options));
+      assert.equal(crypto.verify(Buffer.from("changed message"), signature, publicKey, options), false);
+      assert.equal(crypto.verify(message, signature, pair.publicKey, options), false);
+      assert.equal(crypto.verify(message, signature.subarray(1), publicKey, options), false);
+      assert.equal(crypto.verify(message, signature, Buffer.alloc(publicKey.length), options), false);
+      assert.throws(() => crypto.generateKeyPair({ ...options, seed: Buffer.alloc(32) }), /all zero/);
+      for (const offset of [64, privateKey.length - 1]) {
+        const damaged = Buffer.from(privateKey);
+        damaged[offset] ^= 1;
+        assert.throws(() => crypto.publicKeyFromPrivate(damaged, options), /inconsistent/);
+        assert.throws(() => crypto.sign(message, damaged, options), /inconsistent/);
+      }
+      const malformed = Buffer.from(privateKey);
+      malformed[128] = 0xff;
+      assert.throws(() => crypto.loadKeyPair(malformed, options), /coefficient/);
+    }
+  });
+}
 
 test("browser crypto exposes recovery phrase helpers in source and dist bundles", () => {
   const entropy = Buffer.from(Array.from({ length: 32 }, (_, index) => index + 1));

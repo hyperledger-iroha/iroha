@@ -32,14 +32,14 @@ fn fixtures() -> Vec<(&'static str, &'static str, InstructionBox)> {
         .expect("retail test-only reserve key");
     let issuer = AccountId::new(issuer_key.public_key().clone());
     let reserve = AccountId::new(reserve_key.public_key().clone());
-    let domain = DomainId::try_new("retail", "bpng").expect("retail test domain");
+    let domain = DomainId::try_new("retail", "public").expect("retail test domain");
     let definition_id = AssetDefinitionId::derive_from_components(
         domain.clone(),
         "kina".parse().expect("retail test asset name"),
     );
     let policy = RetailDailyLimitPolicyV1 {
         asset_definition_id: definition_id.clone(),
-        physical_dataspace: DataSpaceId::new(8_648_377_547_929_788_715),
+        physical_dataspace: DataSpaceId::new(3_023_328_293_465_740_382),
         revision: 1,
         daily_cap: Quantity::from(5_u32),
         identity_issuer: issuer.clone(),
@@ -203,7 +203,7 @@ fn retail_json_rejects_rounded_dataspace_and_zero_operation_digest() {
         .unwrap()
         .insert(
             "physical_dataspace".to_owned(),
-            Value::String("8648377547929788715".to_owned()),
+            Value::String("3023328293465740382".to_owned()),
         );
     assert!(instruction_from_json(&source(&activation)).is_err());
 

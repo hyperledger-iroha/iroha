@@ -6,16 +6,11 @@ use host_pair::NativePythonRuntimeV1;
 
 const SCHEMA: &str = "iroha.taira.public-reset.native-python-runtime.v1";
 const MAX_IMAGE: u64 = 512 * 1024 * 1024;
-const PROBE: &str = r"import ctypes, hashlib, json, os, stat, sys
+const PROBE: &str = r"import hashlib, json, os, stat, sys
 image, fd = json.loads(sys.argv[1]), int(sys.argv[2])
-if sys.platform != 'darwin' or sys.version_info[:2] < (3, 11):
+if sys.platform != 'linux' or sys.version_info[:2] < (3, 11):
     raise RuntimeError('native_python_platform_version')
-library = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
-library.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-library.proc_pidpath.restype = ctypes.c_int
-buffer = ctypes.create_string_buffer(4096)
-length = library.proc_pidpath(os.getpid(), buffer, len(buffer))
-if length <= 0 or buffer.value.decode() != image['file']['path']:
+if os.uname().machine != 'x86_64' or os.readlink('/proc/self/exe') != image['file']['path'] or not os.path.samestat(os.stat('/proc/self/exe'),os.fstat(fd)):
     raise RuntimeError('native_python_image_changed')
 def identity(value):
     if not stat.S_ISREG(value.st_mode): raise RuntimeError('native_python_not_regular')
@@ -40,7 +35,7 @@ sys.stdout.write(json.dumps(list(sys.version_info[:3]), separators=(',', ':')) +
 
 #[derive(clap::Args, Debug)]
 pub(in crate::taira_public_reset) struct CaptureNativePython {
-    /// Absolute path to the actual Darwin main image, selected independently of PATH.
+    /// Absolute path to the actual Linux main image, selected independently of PATH.
     #[arg(long, value_name = "PATH")]
     executable: PathBuf,
     /// Independent SHA-256 pin of the selected image's public bytes.
@@ -114,8 +109,8 @@ pub(in crate::taira_public_reset) fn capture_native_python(
     args: &CaptureNativePython,
     mut output: impl Write,
 ) -> Result<()> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(eyre!("native Python capture requires Darwin/AArch64"));
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(eyre!("native Python capture requires Linux/x86_64"));
     }
     let (uid, _, _, _) = native_account()?;
     validate_absolute_normal_path(&args.output, "native Python capability output")?;
@@ -173,7 +168,7 @@ mod tests {
             "--expected-executable-sha256",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "--output",
-            "/Users/operator/capability",
+            "/home/operator/capability",
         ];
         assert!(crate::Args::try_parse_from(command).is_ok());
         for range in [4..6, 6..8, 8..10] {

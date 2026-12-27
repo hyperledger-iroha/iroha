@@ -61,7 +61,7 @@ structure Binding where
 structure State where
   bindings : Nat → Option Binding
   instances : Nat → Option Nat
-  /-- Address-to-curve-point derivation. -/
+  /-- `ContractAddress::subject_id` derives the protocol account from the address literal. -/
   subjectId : Nat → AccountId
 
 def checked (addr revision : Nat) : Prog State Binding := do

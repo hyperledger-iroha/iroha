@@ -34,6 +34,8 @@ pub fn submit_ingest_phase<T>(
         network_id: request.network_id,
         lane_id: request.lane_id,
         epoch: request.epoch,
+        stream_transaction: DaUploadDescriptor::stream_for_request(request)
+            .map_err(eyre::Report::msg)?,
         wire_bytes: length as u64,
         wire_hash: BlobDigest::from_hash(blake3::hash(&request.payload)),
     };

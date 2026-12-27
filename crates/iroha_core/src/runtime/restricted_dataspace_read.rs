@@ -65,7 +65,7 @@ fn composition(
     implementation.code = base_implementation.code.clone();
     let mut interfaces = addition.rebinds.values().copied().collect::<Vec<_>>();
     interfaces.sort_unstable();
-    implementation.entrypoint = EntrypointV1::Instructions(interfaces);
+    implementation.entrypoint = EntrypointV1::Instructions(interfaces.into());
     let descriptor = DefinitionDescriptorV1::Implementation(implementation);
     addition.implementation = descriptor.id()?;
     Ok((addition, descriptor))
@@ -88,18 +88,28 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
         selections.push(selection);
     }
     for selection in selections {
-        let (addition, descriptor) = composition(catalog, &selection)?;
-        catalog.publish(descriptor)?;
-        let predecessor = selection
-            .bindings
-            .iter()
-            .find(|binding| binding.wire_id == "iroha.grant")
-            .ok_or_else(|| failure("compiled grant binding is missing"))?
-            .implementation;
-        catalog
-            .restricted_read_compositions
-            .insert(predecessor, addition);
+        compile_predecessor(catalog, &selection)?;
     }
+    Ok(())
+}
+
+/// Publish an exact release composition during catalog construction, including
+/// the signed child foundation once its service bundle exists.
+pub(super) fn compile_predecessor(
+    catalog: &mut ReleaseCatalog,
+    selection: &RootSelectionV1,
+) -> Result<(), CatalogError> {
+    let (addition, descriptor) = composition(catalog, selection)?;
+    catalog.publish(descriptor)?;
+    let predecessor = selection
+        .bindings
+        .iter()
+        .find(|binding| binding.wire_id == "iroha.grant")
+        .ok_or_else(|| failure("compiled grant binding is missing"))?
+        .implementation;
+    catalog
+        .restricted_read_compositions
+        .insert(predecessor, addition);
     Ok(())
 }
 
@@ -134,7 +144,7 @@ pub(super) fn for_selection(
 
 /// Carry the predecessor bundle's containment onto its replacement. A future restriction cannot
 /// be silently moved or removed by this activation; its owner must choose a compatible height.
-pub(super) fn inherited_restriction(
+pub(crate) fn inherited_restriction(
     selection: &RootSelectionV1,
     effective_height: u64,
     wire: &str,
@@ -201,7 +211,8 @@ mod tests {
     fn restricted_read_catalog_preserves_each_compiled_predecessor_and_only_rebinds_permission_paths()
      {
         let mut catalog = super::super::release_catalog().unwrap().clone();
-        let mut predecessors = vec![catalog.baseline.clone(), catalog.lifecycle.clone()];
+        let (child, _) = catalog.child_foundation().unwrap();
+        let mut predecessors = vec![catalog.baseline.clone(), catalog.lifecycle.clone(), child];
         if let Some(ironwood) = &catalog.ironwood {
             let selection = ironwood.selection.clone();
             predecessors.push(catalog.lifecycle_successor(&selection).unwrap());
@@ -260,6 +271,43 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn child_uses_its_published_closure_and_refuses_a_partially_rebound_predecessor() {
+        let catalog = super::super::release_catalog().unwrap();
+        let (mut child, published) = catalog.child_foundation().unwrap();
+        let draft = |current: &RootSelectionV1| {
+            catalog.activation(
+                RESTRICTED_DATASPACE_READ.module,
+                current,
+                &published,
+                network(),
+                50,
+                [9; 32],
+            )
+        };
+        let change = draft(&child).unwrap();
+        let applied = change.apply(&child, &published).unwrap();
+        let mut definitions = published.clone();
+        definitions.extend(applied.published);
+        applied.selection.check_closure(&definitions).unwrap();
+        assert_eq!(applied.selection.services_profile, child.services_profile);
+        let alien = catalog
+            .lifecycle
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == "iroha.revoke")
+            .unwrap();
+        let revoke = child
+            .bindings
+            .iter_mut()
+            .find(|b| b.wire_id == "iroha.revoke")
+            .unwrap();
+        assert_ne!(revoke.implementation, alien.implementation);
+        revoke.implementation = alien.implementation;
+        assert!(for_selection(catalog, &child).is_err());
+        assert!(draft(&child).is_err());
     }
 
     #[test]

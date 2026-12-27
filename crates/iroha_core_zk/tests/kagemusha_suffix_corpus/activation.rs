@@ -231,6 +231,8 @@ fn retained_merchant_activation_preserves_every_original_and_reopens_exactly() {
     );
     let account_key = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519);
     assert_eq!(AccountId::new(account_key.public_key().clone()), account);
+    // The 32-byte key the wallet presents with the account original at begin and finish.
+    let account_public_key: [u8; 32] = account_key.public_key().to_bytes().1.try_into().unwrap();
     let asset_bytes = bounded(&corpus.root.join("setup/asset.norito"), 4_096);
     let asset: KagemushaWalletAssetScopeV1 = decode(&asset_bytes).unwrap();
     assert_eq!(asset.asset_digest(), credential.body.asset_digest);
@@ -304,11 +306,19 @@ fn retained_merchant_activation_preserves_every_original_and_reopens_exactly() {
             MemoryBudget::new(128 << 20),
         );
         let pending = runtime
-            .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+            .begin(
+                &frames[0],
+                &frames[1],
+                &frames[2],
+                &account_public_key,
+                &frames[3],
+            )
             .unwrap();
         let signature =
             AccountSignature::try_new(account_key.private_key(), pending.challenge()).unwrap();
-        pending.finish(signature.payload()).unwrap()
+        pending
+            .finish(&account_public_key, signature.payload())
+            .unwrap()
     };
     let mut wallet = open();
     let snapshot = wallet.snapshot().unwrap();

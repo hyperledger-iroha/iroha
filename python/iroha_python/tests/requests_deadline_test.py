@@ -6,9 +6,11 @@ import os
 import selectors
 import subprocess
 import sys
+import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +18,38 @@ import requests
 from norito.errors import LengthMismatchError, SchemaMismatchError, UnsupportedVersionError
 
 from iroha_python import requests_deadline as owner
-from staking_transport_server import observation_server
+from staking_transport_server import expire_at_phase, observation_server
+
+
+def _assert_reaped(process):
+    assert process.poll() is not None
+    assert process.stdin.closed and process.stdout.closed
+    if os.name == "nt":
+        import _winapi
+
+        # Windows waitpid takes a process handle and closes it. Popen still
+        # owns that handle, so inspect its signalled state without consuming it.
+        assert _winapi.WaitForSingleObject(int(process._handle), 0) == _winapi.WAIT_OBJECT_0
+    else:
+        with pytest.raises(ChildProcessError):
+            os.waitpid(process.pid, os.WNOHANG)
+
+
+def _ready_line(process):
+    if os.name == "nt":
+        import _winapi
+        import msvcrt
+
+        end = time.monotonic() + 2
+        handle = msvcrt.get_osfhandle(process.stdout.fileno())
+        while not _winapi.PeekNamedPipe(handle, 0)[0]:
+            assert time.monotonic() < end, "owned cleanup-test child did not become ready"
+            time.sleep(0.005)
+    else:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            assert selector.select(timeout=2), "owned cleanup-test child did not become ready"
+    return process.stdout.readline()
 
 
 @pytest.fixture
@@ -32,20 +65,21 @@ def children(monkeypatch):
     monkeypatch.setattr(owner.subprocess, "Popen", start)
     yield processes
     for process in processes:
-        assert process.poll() is not None
-        assert process.stdin.closed and process.stdout.closed
-        with pytest.raises(ChildProcessError):
-            os.waitpid(process.pid, os.WNOHANG)
+        _assert_reaped(process)
 
 
-def send(url, *, duration=2, session=None, max_body=256 * 1024):
+def send(url, *, duration=30, session=None, max_body=256 * 1024, deadline_ns=None):
+    # The budget covers the start of a new interpreter, which takes seconds on a
+    # busy host. Tests of the deadline itself pass an explicit duration.
+    if deadline_ns is None:
+        deadline_ns = time.monotonic_ns() + int(duration * 1e9)
     if session is None:
         session = requests.Session()
         session.trust_env = False
     return owner.send_bounded_request(
         session=session, method="POST", url=url + "/v1/nexus/staking/prepare",
         headers={"Content-Type": "application/x-norito", "Authorization": "Bearer disposable-test"},
-        body=b"exact request", timeout=duration, deadline_ns=time.monotonic_ns() + int(duration * 1e9),
+        body=b"exact request", timeout=duration, deadline_ns=deadline_ns,
         max_body=max_body, media_type="application/x-norito",
     )
 
@@ -67,29 +101,46 @@ def test_bounded_requests_preserves_prepared_wire_and_reaps_success(children):
     ]
 
 
-@pytest.mark.parametrize("status", [200, 503, 302])
-def test_bounded_requests_slow_body_keeps_original_deadline_after_late_headers(status, children):
-    started = time.monotonic()
-    with observation_server(b"slow response" * 30, status=status, header_delay=0.6,
-                            chunk_delay=0.03, chunk_size=1,
-                            headers={"Location": "/must-not-follow"}) as server:
+@pytest.mark.parametrize("duration,latest,status", [
+    (0.5, 1.1, 200), (0.9, 1.5, 200),
+    (1.2, 1.55, 200), (1.2, 1.55, 503), (1.2, 1.55, 302),
+])
+def test_bounded_requests_cold_worker_keeps_wall_deadline(duration, latest, status, children):
+    # Interpreter startup is part of the budget. A busy host can expire before
+    # dispatch. If headers arrive, restarting a 1.2 s budget would take >= 1.8 s.
+    with observation_server(b"slow response" * 30, header_delay=0.6, status=status,
+                            headers={"Location": "/must-not-follow"}, chunk_delay=0.03, chunk_size=1) as server:
+        started = time.monotonic()
         with pytest.raises(requests.Timeout):
-            send(server["url"], duration=1.2)
-        elapsed = time.monotonic() - started
-        # A fresh 1.2 s deadline started at headers would take at least 1.8 s.
-        assert 1.1 <= elapsed < 1.55
+            send(server["url"], duration=duration)
+        assert duration - 0.1 <= time.monotonic() - started < latest
+        assert len(children) == 1 and len(server["calls"]) <= 1
+        if server["calls"]:
+            assert server["finished"].wait(1)
+            assert server["peer_closed"]
+
+
+@pytest.mark.parametrize("status", [200, 503, 302])
+def test_bounded_requests_slow_body_keeps_original_deadline_after_late_headers(status, children, monkeypatch):
+    with observation_server(b"slow response" * 30, status=status, header_delay=0.6,
+                            chunk_delay=0.03, chunk_size=1, probe_after_first_chunk=True,
+                            headers={"Location": "/must-not-follow"}) as server:
+        with expire_at_phase(monkeypatch, server["first_chunk"].is_set) as deadline:
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                send(server["url"], duration=1.2, deadline_ns=deadline)
         assert server["finished"].wait(1)
         assert server["peer_closed"] and len(server["calls"]) == 1
         assert 0 < server["body_writes"] < len(b"slow response" * 30)
     assert len(children) == 1
 
 
-def test_bounded_requests_late_headers_cannot_create_late_response_or_leaked_child(children):
-    started = time.monotonic()
-    with observation_server(b"late", header_delay=0.9, probe_before_body=True) as server:
-        with pytest.raises(requests.Timeout):
-            send(server["url"], duration=0.5)
-        assert time.monotonic() - started < 1.1
+def test_bounded_requests_late_headers_cannot_create_late_response_or_leaked_child(children, monkeypatch):
+    with observation_server(b"late", hold_headers=True, probe_before_body=True) as server:
+        with expire_at_phase(monkeypatch, server["request_received"].is_set) as deadline:
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                send(server["url"], duration=0.5, deadline_ns=deadline)
+        assert children[0].poll() is not None
+        server["release_headers"].set()
         assert server["finished"].wait(1.5)
         assert server["peer_closed"] and len(server["calls"]) == 1
     assert len(children) == 1
@@ -98,6 +149,7 @@ def test_bounded_requests_late_headers_cannot_create_late_response_or_leaked_chi
 @pytest.mark.parametrize("headers", [
     {"Content-Length": "262145"}, {"Content-Length": "01"},
     {"Content-Encoding": "gzip"}, {"Content-Type": "application/json"},
+    {"X-Iroha-Reject-Code": "staking_preparation_refused"},
     {"Set-Cookie": "session=disposable; HttpOnly"},
 ])
 def test_bounded_requests_rejects_headers_before_body_and_reaps(headers, children):
@@ -212,56 +264,184 @@ def test_bounded_requests_private_norito_frames_reject_wrong_schema_flags_and_un
 
 def test_bounded_requests_cleanup_kills_only_owned_child_that_ignores_term():
     process = subprocess.Popen(
-        [sys.executable, "-I", "-c", "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(10)"],
+        [sys._base_executable if os.name == "nt" else sys.executable, "-I", "-c",
+         "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+         "sys.stdout.buffer.write(b'ready\\n'); sys.stdout.buffer.flush(); time.sleep(10)"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            assert selector.select(timeout=2), "owned cleanup-test child did not become ready"
-        assert process.stdout.readline() == b"ready\n"
+        assert _ready_line(process) == b"ready\n"
         started = time.monotonic()
         owner._retire(process)
         assert time.monotonic() - started < 1.2
-        assert process.returncode == -9
-        assert process.stdin.closed and process.stdout.closed
-        with pytest.raises(ChildProcessError):
-            os.waitpid(process.pid, os.WNOHANG)
+        assert process.returncode == (1 if os.name == "nt" else -9)
+        _assert_reaped(process)
     finally:
         owner._retire(process)
 
 
+if os.name == "nt":
+    import _winapi
+
+    from iroha_python import _requests_windows as windows
+
+    def test_windows_requests_job_refusal_never_resumes_or_dispatches(monkeypatch, children):
+        monkeypatch.setattr(windows, "_assign_job", lambda *_: False)
+        monkeypatch.setattr(windows, "_resume_primary", lambda *_: pytest.fail("worker resumed"))
+        with observation_server() as server:
+            with pytest.raises(OSError):
+                send(server["url"])
+            assert len(children) == 1
+            assert server["calls"] == []
+
+    def test_windows_requests_job_retires_the_interpreter_and_its_descendants():
+        script = (
+            "import subprocess, sys, time; "
+            "child = subprocess.Popen([sys._base_executable, '-I', '-c', "
+            "'import time; time.sleep(30)']); print(child.pid, flush=True); time.sleep(30)"
+        )
+        command = [sys.executable, "-I", "-B", "-c", script]
+        with windows.worker(command, dict(os.environ), ()) as (process, handles):
+            assert not handles
+            descendant = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(_ready_line(process)))
+        try:
+            _assert_reaped(process)
+            assert _winapi.WaitForSingleObject(descendant, 1200) == _winapi.WAIT_OBJECT_0
+        finally:
+            _winapi.CloseHandle(descendant)
+
+    @pytest.mark.parametrize("excess", [False, True])
+    def test_windows_requests_private_pipes_enforce_the_result_limit(excess):
+        script = (
+            "import sys; data = sys.stdin.buffer.read(); "
+            "sys.stdout.buffer.write(data" + (" + b'x'" if excess else "") + ")"
+        )
+        command = [sys.executable, "-I", "-B", "-c", script]
+        payload = bytes(range(256)) * 96
+        deadline = time.monotonic_ns() + 3_000_000_000
+        with windows.worker(command, dict(os.environ), ()) as (process, _):
+            def transfer():
+                return windows.transfer(process, payload, len(payload), lambda: owner._remaining(deadline))
+
+            if excess:
+                with pytest.raises(ValueError, match="output exceeds"):
+                    transfer()
+            else:
+                assert transfer() == payload
+        _assert_reaped(process)
+
+    def test_windows_requests_worker_that_never_reads_cannot_block_parent_writes():
+        command = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"]
+        with windows.worker(command, dict(os.environ), ()) as (process, _):
+            started = time.monotonic()
+            deadline = time.monotonic_ns() + 300_000_000
+            with pytest.raises(requests.Timeout):
+                windows.transfer(process, bytes(owner._FRAME_LIMIT), owner._FRAME_LIMIT,
+                                 lambda: owner._remaining(deadline))
+        assert time.monotonic() - started < 1.5
+        _assert_reaped(process)
+
+    def test_windows_requests_unmodified_redirected_stderr_receives_one_alias_warning():
+        headers, _ = alias_fixture_headers()
+        script = """
+import logging, requests, sys, time
+from iroha_python.requests_deadline import send_bounded_request
+from iroha_python.sorafs import SorafsAliasPolicy
+
+with requests.Session() as session:
+    session.trust_env = False
+    with send_bounded_request(
+        session=session, method="POST", url=sys.argv[1], headers={}, body=b"request",
+        timeout=15, deadline_ns=time.monotonic_ns() + 15_000_000_000, max_body=256,
+        media_type="application/x-norito", alias_policy=SorafsAliasPolicy.defaults(),
+        alias_logger=logging.getLogger("iroha_python.sorafs.client"),
+    ) as response:
+        assert response._iroha_alias_evaluation.state == "refresh_window"
+"""
+        with observation_server(headers=headers) as server:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", script, server["url"]],
+                capture_output=True, check=True, timeout=25,
+            )
+            assert result.stderr.count(b"SoraFS alias 'docs/sora' nearing refresh window:") == 1
+            assert len(server["calls"]) == 1
+
+
+def _windows_netrc_pipe(stack):
+    import _winapi
+    import uuid
+
+    path = rf"\\.\pipe\iroha-netrc-{uuid.uuid4().hex}"
+    # CPython may open short-lived pipe connections while checking exists()
+    # before the actual NETRC read. Give those probes separate instances.
+    instances = []
+    for index in range(6):
+        first_instance = 0x00080000 if index == 0 else 0
+        handle = _winapi.CreateNamedPipe(
+            path, _winapi.PIPE_ACCESS_DUPLEX | first_instance,
+            0x08 | 0x01,  # PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT
+            6, 1024, 1024, 0, _winapi.NULL,
+        )
+        stack.callback(_winapi.CloseHandle, handle)
+        instances.append(handle)
+
+    def connected():
+        for handle in instances:
+            try:
+                _winapi.PeekNamedPipe(handle, 0)
+                time.sleep(0.02)
+                _winapi.PeekNamedPipe(handle, 0)
+            except OSError as error:
+                if error.winerror not in (230, _winapi.ERROR_BROKEN_PIPE):
+                    raise
+            else:
+                return True
+        return False
+
+    return path, connected
+
+
 def test_bounded_requests_netrc_fifo_is_inside_original_deadline_and_owned_child(tmp_path, monkeypatch, children):
-    fifo = tmp_path / "netrc"
-    os.mkfifo(fifo, 0o600)
-    monkeypatch.setenv("NETRC", str(fifo))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     session = requests.Session()
     session.trust_env = True
-    writer = None
-    started = time.monotonic()
-    with observation_server() as server:
-        executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(send, server["url"], duration=1.2, session=session)
-        try:
-            # Opening the writer proves the request owner reached the real NETRC
-            # FIFO. Keeping it empty/open then blocks netrc.read until child expiry.
-            while writer is None and time.monotonic() - started < 0.9:
+    reading = threading.Event()
+    with (
+        ExitStack() as stack,
+        observation_server() as server,
+        expire_at_phase(monkeypatch, reading.is_set) as deadline,
+    ):
+        if os.name == "nt":
+            fifo, connected = _windows_netrc_pipe(stack)
+        else:
+            fifo = tmp_path / "netrc"
+            os.mkfifo(fifo, 0o600)
+
+            def connected():
                 try:
                     writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                 except OSError as error:
                     assert error.errno == errno.ENXIO
-                    time.sleep(0.01)
-            assert writer is not None, "the Requests owner never reached its original NETRC read"
+                    return False
+                stack.callback(os.close, writer)
+                return True
+
+        monkeypatch.setenv("NETRC", str(fifo))
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(send, server["url"], duration=1.2, session=session, deadline_ns=deadline)
+        try:
+            # Keep the writer empty/open to block netrc.read until child expiry.
+            while not connected():
+                assert not future.done() and time.monotonic_ns() < deadline, "worker never reached the NETRC read"
+                time.sleep(0.01)
             assert len(children) == 1, "NETRC preparation happened before owned-worker dispatch"
-            with pytest.raises(requests.Timeout):
+            reading.set()
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
                 future.result(timeout=1.6)
-            assert time.monotonic() - started < 1.6
             assert server["calls"] == []
         finally:
-            if writer is not None:
-                os.close(writer)
+            stack.close()
             executor.shutdown(wait=True)
     assert len(children) == 1
 
@@ -574,6 +754,36 @@ def test_bounded_staking_genuine_refresh_proof_updates_exact_metrics_and_logs_on
     assert len(children) == 2
 
 
+def test_bounded_staking_expiry_during_validation_preserves_previous_alias_state(monkeypatch, children):
+    from iroha_python import validator_staking
+    from staking_preparation_test import client, fixture
+
+    request, prepared, _, body = fixture()
+    headers, _ = alias_fixture_headers()
+    validate = validator_staking.validate_staking_preparation_v1
+
+    def expire_after_validation(*args):
+        result = validate(*args)
+        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic_ns=lambda: 1 << 64))
+        return result
+
+    with observation_server(body, headers=headers) as server:
+        api = client(server["url"], prepared.network_id)
+        api.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        previous = api.get_last_sorafs_alias_evaluation()
+        assert previous.state == "refresh_window"
+        before = dict(api.get_sorafs_alias_metrics())
+        assert before == {"total": 1, "refresh": 1, "warnings": 1}
+        monkeypatch.setattr(
+            validator_staking, "validate_staking_preparation_v1", expire_after_validation
+        )
+        with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+            api.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        assert api.get_last_sorafs_alias_evaluation() is previous
+        assert api.get_sorafs_alias_metrics() == before
+        assert len(server["calls"]) == len(children) == 2
+
+
 @pytest.mark.parametrize("kind", ["invalid", "expired"])
 def test_bounded_staking_alias_proof_rejection_uses_real_native_policy_and_no_metrics(kind, children):
     from staking_preparation_test import client, fixture
@@ -639,7 +849,9 @@ def test_bounded_staking_rejects_blocking_alias_graph_before_callback_child_or_d
         assert markers == [] and children == [] and server["calls"] == []
 
 
-def test_bounded_staking_standard_alias_log_pipe_block_is_owned_by_original_deadline(children):
+def test_bounded_staking_standard_alias_log_pipe_block_is_owned_by_original_deadline(children, monkeypatch, tmp_path):
+    import logging
+
     from staking_preparation_test import client, fixture
     request, prepared, _, body = fixture()
     headers, _ = alias_fixture_headers()
@@ -655,12 +867,15 @@ def test_bounded_staking_standard_alias_log_pipe_block_is_owned_by_original_dead
     stream = os.fdopen(write_fd, "w", encoding="utf-8")
     try:
         with observation_server(body, headers=headers) as server:
-            api = client(server["url"], prepared.network_id, timeout=0.9)
-            api._sorafs_alias_logger = alias_logger(stream)
-            started = time.monotonic()
-            with pytest.raises(requests.Timeout):
-                api.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
-            assert 0.8 <= time.monotonic() - started < 1.5
+            api = client(server["url"], prepared.network_id, timeout=30)
+            # A first sink proves the real worker reached alias logging before
+            # the second sink blocks on the full pipe. A cold timeout cannot pass.
+            with (tmp_path / "alias.log").open("w", encoding="utf-8") as notice:
+                api._sorafs_alias_logger = alias_logger(notice)
+                api._sorafs_alias_logger.addHandler(logging.StreamHandler(stream))
+                with expire_at_phase(monkeypatch, lambda: os.fstat(notice.fileno()).st_size > 0):
+                    with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                        api.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
             assert len(server["calls"]) == 1 and server["finished"].wait(1)
             assert api.get_sorafs_alias_metrics() == {}
             assert not stream.closed and os.fstat(write_fd)
@@ -851,7 +1066,7 @@ def test_bounded_staking_admission_retains_original_closed_inputs_after_caller_r
     from iroha_python.validator_staking import encode_staking_preparation_frame_v1
     from staking_preparation_test import client, fixture
     request, prepared, request_bytes, _ = fixture()
-    api = client("http://127.0.0.1:1", prepared.network_id)
+    api = client("http://127.0.0.1:1", prepared.network_id, timeout=3)
     timeout, network, frozen = owner.check_preparation_inputs(api, request, prepared.xor_asset_definition_id)
     configuration = owner.check_bounded_client(api)
     original_headers = dict(api._default_headers)

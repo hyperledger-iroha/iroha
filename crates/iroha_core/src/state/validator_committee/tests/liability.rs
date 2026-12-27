@@ -34,11 +34,13 @@ fn liability_fixture() -> (World, AccountId, PeerId) {
             lane_id: LaneId::SINGLE,
             validator: owner.clone(),
             staker: owner.clone(),
+            lots: [(1, Quantity::from(100u64))].into(),
             bonded: Quantity::from(100u64),
             pending_unbonds: BTreeMap::from([(
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, Quantity::from(10u64))].into(),
                     amount: Quantity::from(10u64),
                     release_at_ms: 0,
                     slashable_through_height: 30,
@@ -126,4 +128,37 @@ fn committee_obligation_union_never_shortens_a_retained_seat() {
     assert_eq!(obligations.get(&peer), Some(&30));
     add_obligations(&mut obligations, [peer.clone()], 40);
     assert_eq!(obligations.get(&peer), Some(&40));
+}
+
+#[test]
+fn committee_restore_accepts_a_nomination_ending_before_later_service() {
+    let (mut world, owner, peer) = liability_fixture();
+    let key = (LaneId::SINGLE, owner.clone(), owner.clone());
+    let mut nomination = world
+        .public_lane_stake_shares
+        .view()
+        .get(&key)
+        .unwrap()
+        .clone();
+    nomination.staker = iroha_test_samples::BOB_ID.clone();
+    let nomination_key = (LaneId::SINGLE, owner, nomination.staker.clone());
+    let mut operator = nomination.clone();
+    operator.staker = key.2.clone();
+    operator.pending_unbonds.clear();
+    world.public_lane_stake_shares.insert(key, operator);
+    world
+        .public_lane_stake_shares
+        .insert(nomination_key.clone(), nomination.clone());
+    let later = BTreeMap::from([(peer, 90)]);
+    assert!(validate_retained_staking_obligations(&world.view(), &later, &later).is_ok());
+    nomination
+        .pending_unbonds
+        .values_mut()
+        .next()
+        .unwrap()
+        .liability_release_height = 29;
+    world
+        .public_lane_stake_shares
+        .insert(nomination_key, nomination);
+    assert!(validate_retained_staking_obligations(&world.view(), &later, &later).is_err());
 }

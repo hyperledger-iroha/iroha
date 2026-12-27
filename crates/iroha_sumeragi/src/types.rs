@@ -11,23 +11,19 @@ mod control_witness;
 pub use crate::bytes::ByteLengthError;
 pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};
 
-/// Length in bytes of every signature and aggregate signature.
-///
-/// Production uses BLS12-381 in the min-pk setting (`BlsNormal`), whose signatures and aggregates
-/// are compressed G2 points of 96 bytes; the simulator's fake scheme uses the same length.
-// SPEC: §3.1 leaves the signature length to the scheme. The length is fixed here because
-// `tc_digest` places `agg_sig` before a variable-length `opt(..)` field: with variable-length
-// aggregates two different TCs could share a digest (and a cached verification verdict).
-// (Appendix E, E9)
-pub const SIGNATURE_LEN: usize = 96;
+mod signatures;
+pub use signatures::{
+    AggregateSignature, MAX_ML_DSA_SIGNATURES, MAX_SIGNATURE_BUNDLE_BYTES, ML_DSA_SIGNATURE_LEN,
+    SIGNATURE_LEN, Signature,
+};
 
 /// Largest committee the core accepts anywhere (bounds bitmaps, TC entries and header key lists).
 // SPEC: the spec has no hard committee bound (it plans for n ≤ 31); 1024 bounds decoding.
 // (Appendix E, E10)
 pub const MAX_COMMITTEE_SIZE: usize = 1024;
 
-/// Largest raw public key in bytes (production: 48-byte compressed G1 point; simulator: 32).
-pub const MAX_PUBLIC_KEY_LEN: usize = 128;
+/// Largest raw key in bytes. The production suites have distinct wire widths.
+pub const MAX_PUBLIC_KEY_LEN: usize = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES;
 
 /// Local monotonic milliseconds.
 pub type Millis = u64;
@@ -80,6 +76,20 @@ fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 pub struct PublicKey(Vec<u8>);
 
 impl PublicKey {
+    /// Whether the raw key has the unique ML-DSA-65 wire width.
+    pub fn is_mldsa(&self) -> bool {
+        self.0.len() == iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
+    }
+
+    /// Fixed detached signature size for a key of this suite.
+    pub fn signature_len(&self) -> usize {
+        if self.is_mldsa() {
+            ML_DSA_SIGNATURE_LEN
+        } else {
+            SIGNATURE_LEN
+        }
+    }
+
     /// Wrap raw key bytes; fails unless `1 ≤ len ≤ MAX_PUBLIC_KEY_LEN`.
     ///
     /// # Errors
@@ -139,29 +149,6 @@ impl fmt::Display for KeyError {
 }
 
 impl std::error::Error for KeyError {}
-
-/// An individual signature (canonical compressed encoding, [`SIGNATURE_LEN`] bytes).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema)]
-pub struct Signature(pub [u8; SIGNATURE_LEN]);
-
-/// An aggregate signature (canonical compressed encoding, [`SIGNATURE_LEN`] bytes).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema)]
-#[norito(decode_fields)]
-pub struct AggregateSignature(pub [u8; SIGNATURE_LEN]);
-
-impl fmt::Debug for Signature {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("sig:")?;
-        write_hex(f, &self.0[..4])
-    }
-}
-
-impl fmt::Debug for AggregateSignature {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("agg:")?;
-        write_hex(f, &self.0[..4])
-    }
-}
 
 /// Signer bitmap of a certificate: exactly `ceil(n/8)` bytes, bit `i` = canonical index `i`,
 /// spare bits zero (§3.4).
@@ -298,6 +285,11 @@ impl Committee {
             return Err(CommitteeError::TooLarge);
         }
         if !keys.iter().all(PublicKey::is_well_formed) {
+            return Err(CommitteeError::MalformedKey);
+        }
+        if keys.iter().any(PublicKey::is_mldsa)
+            && (keys.len() > MAX_ML_DSA_SIGNATURES || !keys.iter().all(PublicKey::is_mldsa))
+        {
             return Err(CommitteeError::MalformedKey);
         }
         // Canonical keys have a total order and duplicates are rejected below. In-place

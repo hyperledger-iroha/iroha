@@ -27,10 +27,10 @@ const BOB_KEY = deterministicPublicKey(0x22);
 const CAROL_KEY = deterministicPublicKey(0x33);
 const CONTROLLER_KEY = deterministicPublicKey(0x44);
 
-const ALICE_ID = AccountAddress.fromAccount({ publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ publicKey: BOB_KEY }).toI105();
-const CAROL_ID = AccountAddress.fromAccount({ publicKey: CAROL_KEY }).toI105();
-const CONTROLLER_ID = AccountAddress.fromAccount({ publicKey: CONTROLLER_KEY }).toI105();
+const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
+const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
+const CAROL_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CAROL_KEY }).toI105();
+const CONTROLLER_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CONTROLLER_KEY }).toI105();
 
 function canonicalSignatureBase64Fixture() {
   return Buffer.alloc(64, 0x01).toString("base64");
@@ -54,12 +54,14 @@ function noncanonicalStandardBase64PadBitAlias(encoded) {
   return chars.join("");
 }
 
+const multihash = (key) => `ed0120${Buffer.from(key).toString("hex").toUpperCase()}`;
+
 function sampleSpec() {
   return new MultisigSpecBuilder()
-    .setQuorum(2)
+    .setThreshold(2)
     .setTransactionTtlMs(60_000)
-    .addSignatory(ALICE_ID, 1)
-    .addSignatory(BOB_ID, 1)
+    .addMember(multihash(ALICE_KEY), 1)
+    .addMember(multihash(BOB_KEY), 1)
     .build();
 }
 
@@ -161,7 +163,7 @@ test("buildMultisigExecuteTriggerInstruction enforces strict signer checks when 
     (error) =>
       error instanceof ValidationError &&
       error.code === ValidationErrorCode.INVALID_ACCOUNT_ID &&
-      /not present in multisigSpec\.signatories/.test(error.message),
+      /not a member of multisigSpec\.policy/.test(error.message),
   );
 });
 

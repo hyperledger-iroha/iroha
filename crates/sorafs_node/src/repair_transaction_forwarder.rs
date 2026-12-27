@@ -2614,7 +2614,9 @@ mod tests {
             &invalid_builder.payload_hash_bytes(),
         )
         .unwrap();
-        let invalid_signature = invalid_builder.build_with_signature(invalid_signature);
+        let invalid_signature = invalid_builder
+            .try_build_with_signature(invalid_signature, signer.public_key())
+            .expect("the authority is the account of the signer key");
         assert!(
             invalid_signature.verify_signature().is_err(),
             "fixture must be structurally valid but carry a signature from the wrong authority"

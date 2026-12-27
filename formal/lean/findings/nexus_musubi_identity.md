@@ -2,6 +2,14 @@
 
 The Lean theorems are about the models in `Iroha/Isi/{Nexus,Musubi,Identity}`. Rust lines are those read on 2026-11-30. Each entry was confirmed by reading the named Rust code; none was executed against a node.
 
+The first five findings concern Global sponsorship. The private selection on an
+independently signed data space root refuses relay leases, reserves the restricted
+fee currency balance for the sponsor ledger, excludes custody as sponsor,
+returns withdrawals only to the sponsor, and permits closure from staging.
+[FeePrivate](../Iroha/Isi/Nexus/FeePrivate.lean)
+checks the principal postings and additional guards. The full private lifecycle,
+queue reservations, and execution fee debits still need a composed solvency proof.
+
 ## A fee-sponsor spend lease has no maximum lifetime and cannot be removed
 
 `RegisterVerifiedFeeSponsorVaultAllocation` only requires `expires_at_height >= height` (`crates/iroha_core/src/smartcontracts/isi/world.rs:15534`). A lease with `expires_at_height = u64::MAX` is admitted whenever some shorter lease is. `locked_fee_sponsor_vault_capacity` (`world.rs:1085`) counts it at every height, no instruction removes a lease, and no production path writes the usage rows that would reduce it. A delegated manager (`CanManageFeeSponsorProgram`, which deliberately may not withdraw) can therefore lock the sponsor's whole vault: every `WithdrawFeeSponsorProgram` fails at `world.rs:16831`, and every later revision is refused because the lease "never drains" (`state.rs:22017`).
@@ -43,6 +51,8 @@ Theorem: `Fee.stranded_counterexample` ([FeeStranded](../Iroha/Isi/Nexus/FeeStra
 Proposed fix: allow `BeginCloseFeeSponsorProgram` from `Staged` (and clear the staged revision), or let the sponsor unstage a revision.
 
 ## Anybody can spend the endorsement of a pending domain registration
+
+**Admission checked** on 2026-12-02 by `isi_findings::standalone_domain_endorsement_is_outside_initial_admission` in the shared checkout at `46bf38daa8`. The ordinary Initial executor refused standalone endorsement submission before it consumed an endorsement.
 
 `SubmitDomainEndorsement` (`world.rs:15428`) is permissionless and records the body hash of a valid endorsement; the domain need not exist. `Register<Domain>` verifies the endorsement in its metadata through the same helper (`world.rs:14967`), which refuses an already recorded body (`world.rs:15165`). A party that sees the registration transaction submits its endorsement first and the registration fails; the committee must sign a new body each time. The endorsement also does not name the registrant.
 
@@ -99,6 +109,8 @@ Theorems: `Identity.RegisterProgram.permissionless`, `Identity.RegisterPolicy.pe
 Proposed fix: require a governance permission, or genesis registration, for the reserved phone program and policy.
 
 ## Removing a Musubi package member leaves its invitations open
+
+**Admission checked** on 2026-12-02 by `isi_findings::musubi_package_member_removal_is_outside_initial_admission` in the shared checkout at `46bf38daa8`. The ordinary Initial executor refused maintainer removal before it could change membership or invitations.
 
 `RemoveMusubiPackageMaintainerV1` (`smartcontracts/isi/musubi.rs:1518`) deletes the member row and nothing else. `plan_package_governance_advance` rebinds every pending invitation to the new governance revision (`musubi.rs:2241`), so the compare-and-set on the invitation never fails. Consequences: an account that was invited twice, accepted once and is then removed can accept the second invitation and is a member (or owner) again; and an owner who issued owner invitations to its own other accounts before being removed keeps them open until they expire.
 

@@ -41,7 +41,7 @@ class HttpClientTransportVpnParserTest {
                   "tunnel_addresses": ["10.208.0.2/32"],
                   "mtu_bytes": 1280,
                   "display_billing_label": "standard XOR",
-                  "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                  "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                   "lease_fee": "1000000.25",
                   "settlement_grace_secs": 120,
                   "flow_label_bits": 24,
@@ -68,7 +68,7 @@ class HttpClientTransportVpnParserTest {
         val profile = transport.getVpnProfile().join()
 
         assertTrue(profile.available)
-        assertEquals("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", profile.operatorAccountId)
+        assertEquals("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", profile.operatorAccountId)
         assertEquals("1000000.25", profile.leaseFee)
         assertEquals(60L, profile.dnsPushIntervalSecs)
         assertEquals(120L, profile.settlementGraceSecs)
@@ -360,7 +360,7 @@ class HttpClientTransportVpnParserTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_050L,
-            "vpn-status-nonce",
+            "vpn-status-nonce", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val config = ClientConfig.builder()
             .setBaseUri(URI.create(baseUri))
@@ -466,7 +466,7 @@ class HttpClientTransportVpnParserTest {
             }
         """.trimIndent()
 
-    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(780)
+    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(781)
 
     private fun vpnSessionJson(sessionId: String, quoteId: String, paymentTxHash: String): String =
         """
@@ -578,7 +578,7 @@ class HttpClientTransportVpnParserTest {
                 .setStatusCode(200)
                 .setBody(
                     (
-                        "{\"data_model_version\":4,\"signed_transaction_schema_hash_hex\":" +
+                        "{\"data_model_version\":5,\"signed_transaction_schema_hash_hex\":" +
                             "\"7ab5ff9c572efb316deac478f19209c5\"}"
                         ).toByteArray(StandardCharsets.UTF_8),
                 )

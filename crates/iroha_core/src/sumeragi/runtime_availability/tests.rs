@@ -50,7 +50,7 @@ fn historical_schedule_comes_from_native_execution_ancestry_without_rechecking_l
     .unwrap();
     let (result, counts) =
         crate::sumeragi::certified_chain::relation_counts::measure(|| provider.height_config(3));
-    assert_eq!(result.unwrap(), Some(expected));
+    assert_eq!(result.unwrap(), Some(expected.into()));
     assert!(
         counts.qcs.is_empty(),
         "local quorum bytes are not native execution authority"
@@ -424,7 +424,9 @@ fn historical_lane_authority_retains_original_creation_bytes_and_prepaid_config_
     );
     assert_eq!(
         owner.schedule.height_config(1).unwrap().unwrap(),
-        super::super::lanes::lane_height_config(&record).unwrap()
+        super::super::lanes::lane_height_config(&record)
+            .unwrap()
+            .into()
     );
     assert_eq!(crypto.admitted_len(), record.committee.len());
     // The original authority verifies exact BLS quorums and rejects a changed signature
@@ -491,6 +493,106 @@ fn historical_lane_authority_retains_original_creation_bytes_and_prepaid_config_
 }
 
 #[test]
+fn historical_lane_schedule_shares_one_funded_configuration_through_its_last_reader() {
+    let (chain, record, _epoch) = fixed_lane_chain();
+    let budget = chain.state().ivm_execution_budget();
+    let before = budget.reserved_bytes();
+    let crypto = Arc::new(BlsCrypto::new());
+    let instance = super::super::lanes::lane_instance(
+        &*crypto,
+        &chain.network_id(),
+        chain.state().chain_id_ref().as_ref(),
+        &record,
+    );
+    let provider = NativeLaneStoreAuthorities::new(Arc::clone(chain.state()), crypto);
+    let owner = provider
+        .authority(record.lane, &record.incarnation, instance)
+        .unwrap()
+        .unwrap();
+    let installed = budget.reserved_bytes();
+    // A full original pool cannot fund a copy, and no read may allocate one outside it.
+    let full = budget
+        .try_reserve_bytes(budget.limit_bytes() - installed)
+        .unwrap();
+    let first = owner.schedule.height_config(1).unwrap().unwrap();
+    let second = owner.schedule.height_config(2).unwrap().unwrap();
+    assert!(
+        std::ptr::eq(&*first, &*second),
+        "HC1049 a lane schedule must share its original funded configuration"
+    );
+    let source = iroha_sumeragi::availability::AvailabilitySource::new(
+        instance,
+        1,
+        Hash32([0x71; 32]),
+        first,
+    )
+    .unwrap();
+    let last = source.clone();
+    assert!(std::ptr::eq(source.config(), &*second));
+    assert!(std::ptr::eq(last.config(), &*second));
+    assert_eq!(
+        last.config(),
+        &super::super::lanes::lane_height_config(&record).unwrap()
+    );
+    drop(full);
+    assert_eq!(budget.reserved_bytes(), installed);
+    // Retiring the schedule returns its creation bytes, never the credit readers still use.
+    drop(owner);
+    let shared = budget.reserved_bytes();
+    assert!(before < shared && shared < installed);
+    drop((source, second));
+    assert_eq!(budget.reserved_bytes(), shared);
+    drop(last);
+    assert_eq!(budget.reserved_bytes(), before);
+}
+
+/// Exercise the pending read against the strongest substitution the host permits.
+/// On Windows the pending descriptor excludes replacement and writing. Install the
+/// corrupt record as soon as the retry releases that descriptor, before any fresh read.
+pub(super) fn retry_with_history_replacement(
+    path: &std::path::Path,
+    replacement: &[u8],
+    retry: impl FnOnce(),
+) -> std::path::PathBuf {
+    let held = path.with_extension("original-held");
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(path, &held).unwrap();
+        std::fs::write(path, replacement).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let original = std::fs::read(path).unwrap();
+        assert_eq!(
+            std::fs::rename(path, &held).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            std::fs::write(path, replacement)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+    retry();
+    #[cfg(windows)]
+    {
+        std::fs::rename(path, &held).unwrap();
+        // Use an admitted private file so it is the payload that fails authentication.
+        iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+            .unwrap()
+            .write_private_atomic(
+                path.file_name().unwrap(),
+                replacement,
+                iroha_fs::PublishMode::CreateNew,
+            )
+            .unwrap();
+    }
+    held
+}
+
+#[test]
 fn historical_lane_authority_refusal_keeps_original_file_and_rejects_a_fresh_replacement() {
     let (chain, record, _epoch) = fixed_lane_chain();
     let budget = chain.state().ivm_execution_budget();
@@ -514,21 +616,20 @@ fn historical_lane_authority_refusal_keeps_original_file_and_rejects_a_fresh_rep
             1,
             hex::encode(chain.genesis().hash().as_ref())
         ));
-    let held = path.with_extension("original-held");
-    std::fs::rename(&path, &held).unwrap();
-    std::fs::write(&path, b"changed creation source").unwrap();
-    budget.set_limit_bytes(limit);
-    let owner = provider
-        .historical_record(record.lane, record.incarnation)
-        .unwrap()
-        .expect("same original read descriptor retries");
-    assert!(owner.belongs_to(&budget));
-    assert_eq!(
-        owner.config(),
-        &super::super::lanes::lane_height_config(&record).unwrap()
-    );
-    drop(owner);
-    assert_eq!(budget.reserved_bytes(), before);
+    let held = retry_with_history_replacement(&path, b"changed creation source", || {
+        budget.set_limit_bytes(limit);
+        let owner = provider
+            .historical_record(record.lane, record.incarnation)
+            .unwrap()
+            .expect("same original read descriptor retries");
+        assert!(owner.belongs_to(&budget));
+        assert_eq!(
+            owner.config(),
+            &super::super::lanes::lane_height_config(&record).unwrap()
+        );
+        drop(owner);
+        assert_eq!(budget.reserved_bytes(), before);
+    });
     assert!(
         provider
             .historical_record(record.lane, record.incarnation)

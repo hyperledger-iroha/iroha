@@ -1376,6 +1376,7 @@ impl<'a> P256CrossTraceWriterSourceStreamV1<'a> {
     }
 }
 /// Pure degree-three writer-source residues over the actual committed value-bus source cell.
+#[cfg(test)]
 pub fn evaluate_zk_x509_p256_cross_trace_writer_row_constraints_v1<A: PolynomialAirFieldV1>(
     fixed: P256CrossTraceWriterFixedRowV1<A>,
     source_values: [A; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
@@ -1384,6 +1385,26 @@ pub fn evaluate_zk_x509_p256_cross_trace_writer_row_constraints_v1<A: Polynomial
     challenges: P256CrossTraceChallengesV1,
 ) -> Vec<A> {
     let mut residues = Vec::with_capacity(P256_CROSS_TRACE_WRITER_CONSTRAINT_COUNT_V1);
+    append_writer_row_residues_v1(
+        fixed,
+        source_values,
+        current,
+        next,
+        challenges,
+        &mut residues,
+    );
+    residues
+}
+
+/// Append the writer equations immediately after the value-bus prefix.
+pub(super) fn append_writer_row_residues_v1<A: PolynomialAirFieldV1>(
+    fixed: P256CrossTraceWriterFixedRowV1<A>,
+    source_values: [A; P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1],
+    current: &P256CrossTraceWriterAuxRowV1<A>,
+    next: &P256CrossTraceWriterAuxRowV1<A>,
+    challenges: P256CrossTraceChallengesV1,
+    residues: &mut Vec<A>,
+) {
     for (slot, source) in source_values.into_iter().enumerate() {
         residues.push(current.event_values[slot].sub(fixed.events[slot].active.mul(source)));
     }
@@ -1456,7 +1477,6 @@ pub fn evaluate_zk_x509_p256_cross_trace_writer_row_constraints_v1<A: Polynomial
         residues.push(fixed.boundary.last.mul(current.terminal[lane].sub(after)));
         residues.push(next.terminal[lane].sub(current.terminal[lane]));
     }
-    residues
 }
 /// Complete public inactive tuple; an inactive bit alone is insufficient.
 fn writer_slot_is_inactive_v1(fixed: &P256CrossTraceWriterFixedRowV1, slot: usize) -> bool {

@@ -88,14 +88,12 @@ fn decode_multisig(
     instruction: &InstructionBox,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
 ) -> Result<Option<MultisigInstructionBox>, Attempt<NexusFeeAdmissionError>> {
-    match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
+    // One observer covers the parse and its classification (B15), so a local refusal inside a
+    // nested tolerant envelope is still recognized as local.
+    match crate::tx::multisig_instruction_attempt(instruction, selection) {
         Ok(value) => Ok(Some(value)),
-        Err(error) => {
-            match multisig_instruction_decode_attempt(error, |error| invalid(error.to_string())) {
-                Attempt::Deferred(reason) => Err(Attempt::Deferred(reason)),
-                Attempt::Rejected(_) => Ok(None),
-            }
-        }
+        Err(Attempt::Deferred(reason)) => Err(Attempt::Deferred(reason)),
+        Err(Attempt::Rejected(_)) => Ok(None),
     }
 }
 

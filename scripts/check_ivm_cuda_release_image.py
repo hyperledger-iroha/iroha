@@ -41,7 +41,8 @@ def verify(reference: str, image_digest: str,
            inspection: Path, bundle: Path, output: Path) -> Path:
     """Bind Docker's measured repository/config identities to the reviewed inputs."""
     pins = custody.require_release_cuda_source_inputs(SOURCE_ROOT, "x86_64-unknown-linux-gnu")
-    assert pins is not None
+    if pins is None:
+        raise custody.ReleaseArtifactError("CUDA image qualification requires an approved source bundle")
     key_digest = pins.public_key_sha256
     configured_image(reference, image_digest)
     inspection_info, data = custody.stable_read_path(inspection, max_size=1024 * 1024)

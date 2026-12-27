@@ -6,7 +6,7 @@
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId, asset::id::AssetDefinitionId, block::BlockHeader, nexus::UniversalAccountId,
-    transaction::signed::TransactionEntrypoint,
+    sumeragi_finality::KeyedStateRoot, transaction::signed::TransactionEntrypoint,
 };
 use iroha_crypto::{Hash, HashOf, PrivateKey, PublicKey, Signature};
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
@@ -16,6 +16,13 @@ use iroha_zkp_poseidon::poseidon::hash_bytes as poseidon_hash_bytes;
 use norito::codec::{Decode, Encode, encode_adaptive};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+
+mod source_receipt;
+pub use source_receipt::{
+    axt_source_receipt_opening_v1, axt_source_receipt_write_v1,
+    verify_axt_source_receipt_opening_v1,
+};
+
 /// Maximum number of proof-bound remote-spend statements in one V1 FASTPQ binding.
 ///
 /// This matches the consensus ceiling for authenticated AXT handles in one
@@ -121,6 +128,84 @@ where
         max_count,
         MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1,
     )
+}
+
+/// Commit an immutable block input slice with the exact V1 ordered wire preimage.
+///
+/// A transfer that fits in the shared stack buffer can supply both its length and
+/// bytes from one serialization. The general iterator path retains its two passes
+/// for metered work, other input types and any unsuccessful scratch attempt.
+///
+/// # Errors
+/// Returns the same count, wire and encoding errors as
+/// [`axt_ordered_transaction_set_digest_v1`].
+pub fn axt_ordered_transaction_slice_digest_v1(
+    transactions: &[TransactionEntrypoint],
+) -> Result<Hash, AxtOrderedTransactionSetErrorV1> {
+    if let Some(digest) =
+        try_axt_transfer_digest(transactions, MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1)
+    {
+        return Ok(digest);
+    }
+    axt_ordered_transaction_set_digest_v1(transactions)
+}
+
+// Only speculate on closed, immutable transfer values. In particular, never
+// visit an arbitrary instruction serializer before the original counting pass.
+// On a miss, discard the partial hash and let that pass report the first error.
+pub(crate) fn try_axt_transfer_digest(
+    transactions: &[TransactionEntrypoint],
+    mut remaining: u64,
+) -> Option<Hash> {
+    use crate::{asset::instructions::TransferAsset, isi::TransferBox, transaction::Executable};
+
+    if transactions.len() as u64 > remaining
+        || norito::core::decode_limits_active()
+        || norito::core::encode_work_accounting_active()
+    {
+        return None;
+    }
+
+    // Check the entire shape first so even a trailing non-transfer uses the
+    // original iterator path without first serializing any of the prefix.
+    // Instruction is sealed. Its blanket implementation exposes the concrete
+    // registered value through as_any, and opaque envelopes expose themselves.
+    for entry in transactions {
+        let TransactionEntrypoint::External(tx) = entry else {
+            return None;
+        };
+        let Executable::Instructions(instructions) = tx.instructions() else {
+            return None;
+        };
+        if !instructions.iter().all(|instruction| {
+            let value = instruction.as_any();
+            value.is::<TransferBox>() || value.is::<TransferAsset>()
+        }) {
+            return None;
+        }
+    }
+
+    let mut wire = [0_u8; 2048];
+    wire[0] = 1;
+    Hash::new_from_writer(|writer| {
+        writer.write_all(AXT_ORDERED_TRANSACTION_SET_DOMAIN_V1)?;
+        writer.write_all(&(transactions.len() as u64).to_le_bytes())?;
+        for entry in transactions {
+            let Ok(Some(bytes)) =
+                norito::codec::encode_adaptive_into_scratch(entry, &mut wire[1..])
+            else {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            };
+            let length = bytes + 1;
+            remaining = remaining
+                .checked_sub(length as u64)
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            writer.write_all(&(length as u64).to_le_bytes())?;
+            writer.write_all(&wire[..length])?;
+        }
+        Ok(())
+    })
+    .ok()
 }
 
 fn axt_ordered_transaction_set_digest_with_limits<I>(
@@ -972,10 +1057,10 @@ pub struct AxtFinalizedSpendAnchorV1 {
     pub quorum_certificate_digest: Hash,
     /// Digest of the exact ordered `3f + 1` committee and key lineages.
     pub committee_digest: Hash,
-    /// State root before the anchored transaction set executed.
-    pub pre_state_root: Hash,
-    /// State root after the anchored transaction set executed.
-    pub post_state_root: Hash,
+    /// All 256 certified State bits before the anchored transaction set executed.
+    pub pre_state_root: KeyedStateRoot,
+    /// All 256 certified State bits after the anchored transaction set executed.
+    pub post_state_root: KeyedStateRoot,
     /// Digest of the exact ordered canonical transaction-wire set, computed by
     /// [`axt_ordered_transaction_set_digest_v1`].
     pub transaction_set_digest: Hash,
@@ -1032,7 +1117,16 @@ impl AxtFinalizedSpendAnchorV1 {
             ),
         ];
         for (field, bytes) in bindings {
-            if axt_logical_hash_is_zero(bytes) {
+            // Complete-State roots have no reserved marker bit. Only the exact
+            // all-zero value is absent, including under a keyed commitment profile.
+            let missing = match field {
+                AxtFinalizedSpendAnchorFieldV1::PreStateRoot
+                | AxtFinalizedSpendAnchorFieldV1::PostStateRoot => {
+                    *bytes == [0; KeyedStateRoot::BYTES]
+                }
+                _ => axt_logical_hash_is_zero(bytes),
+            };
+            if missing {
                 return Err(AxtFinalizedSpendAnchorValidationErrorV1::ZeroBinding { field });
             }
         }
@@ -2184,6 +2278,26 @@ pub struct AxtAnchoredSpendV1 {
     pub draft: AxtAnchoredSpendDraftV1,
     /// Fresh finalized-anchor authorization.
     pub authorization: AxtAnchoredSpendIssuerAuthorizationV1,
+    /// Canonical Norito [`AxtSourceEvidenceV1`] for the signed anchor and occurrence.
+    /// A detached issuer signature without these openings cannot be redeemed.
+    pub source_evidence: Vec<u8>,
+}
+
+/// Independent finality, quantity and State-receipt evidence supplied for redemption.
+/// The signature commits to the verified facts. The enclosing transaction carries
+/// the exact evidence and no local certificate may substitute for it.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::nexus::axt::AxtSourceEvidenceV1")]
+#[norito(decode_fields)]
+pub struct AxtSourceEvidenceV1 {
+    /// Native header, exact quorum, result and signed availability.
+    pub certificate: crate::block::CommitCertificate,
+    /// Inclusion under the certified ordinary-write root.
+    pub opening: crate::fastpq::FastpqOrdinarySourceStatementOpeningV1,
+    /// Original complete ordered quantity effects for the selected Network input.
+    pub effects: crate::fastpq::FastpqExecutionEffectsV1,
+    /// Leaf-first ordinary-write path of the native per-input receipt.
+    pub receipt_siblings: [[u8; 32]; 256],
 }
 
 /// Durable identity of one fresh issuer spend authorization.
@@ -2559,6 +2673,7 @@ impl AxtAnchoredSpendDraftV1 {
             .map_err(|_| AxtAnchoredSpendValidationErrorV1::Cryptography)?;
         Ok(AxtAnchoredSpendV1 {
             draft: self,
+            source_evidence: Vec::new(),
             authorization: AxtAnchoredSpendIssuerAuthorizationV1 {
                 anchor,
                 expiry_slot,
@@ -2570,6 +2685,18 @@ impl AxtAnchoredSpendDraftV1 {
 }
 
 impl AxtAnchoredSpendV1 {
+    /// Attach the independent openings to this signed spend for transport.
+    ///
+    /// # Errors
+    /// Returns the original canonical encoding error. Attachment grants no authority.
+    pub fn with_source_evidence(
+        mut self,
+        evidence: &AxtSourceEvidenceV1,
+    ) -> Result<Self, norito::Error> {
+        self.source_evidence = norito::encode_canonical(evidence)?;
+        Ok(self)
+    }
+
     /// Reconstruct the canonical issuer-signed payload from the carried fields.
     ///
     /// # Errors

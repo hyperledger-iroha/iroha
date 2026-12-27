@@ -1,11 +1,12 @@
 //! Pre-bound native migration storage. Only the engine owns World projections.
 //!
 //! A registered adapter binds one source and one successor before invoking native code.
+//! This adapter maps each source row to one distinct successor row.
 //! The callback cannot open another table, obtain an MV writer, or recover the World. Source
 //! point reads and scans are different static capabilities. Additional storage shapes need
 //! another reviewed adapter, not an unrestricted projection supplied by the migration.
 
-use core::marker::PhantomData;
+use core::{cell::Cell, marker::PhantomData};
 
 use mv::{
     Key, Value,
@@ -80,15 +81,15 @@ macro_rules! source_access {
 }
 source_access!(
     PointOnly,
-    b"table-migration.v1/original-refusal/fixed-original-scratch/source-point"
+    b"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point"
 );
 source_access!(
     ScanOnly,
-    b"table-migration.v1/original-refusal/fixed-original-scratch/source-scan"
+    b"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-scan"
 );
 source_access!(
     PointAndScan,
-    b"table-migration.v1/original-refusal/fixed-original-scratch/source-point-and-scan"
+    b"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point-and-scan"
 );
 impl sealed::Lookup for PointOnly {}
 impl sealed::Lookup for PointAndScan {}
@@ -98,6 +99,27 @@ impl sealed::Scan for ScanOnly {}
 impl sealed::Scan for PointAndScan {}
 impl ScanAccess for ScanOnly {}
 impl ScanAccess for PointAndScan {}
+
+// Charge requested extents before opening an iterator or mutating a child. A callback
+// cannot turn an overrun into success by catching a refusal and reporting fewer rows.
+struct RowBudget(Cell<Option<u64>>);
+
+impl RowBudget {
+    fn charge(&self, count: usize) -> MigrationResult<()> {
+        let left = self
+            .0
+            .get()
+            .and_then(|n| n.checked_sub(u64::try_from(count).ok()?));
+        self.0.set(left);
+        self.remaining().map(|_| ())
+    }
+
+    fn remaining(&self) -> MigrationResult<u64> {
+        self.0
+            .get()
+            .ok_or_else(|| "migration exceeded its row budget".to_owned().into())
+    }
+}
 
 /// A borrowed source table with only the adapter's declared read authority.
 ///
@@ -117,23 +139,37 @@ impl ScanAccess for PointAndScan {}
 /// ```
 pub struct Source<'a, 'block, A, K: Key, V: Value> {
     storage: &'a Transaction<'block, K, V>,
+    reads: &'a RowBudget,
     access: PhantomData<A>,
 }
 
 impl<A: LookupAccess, K: Key, V: Value> Source<'_, '_, A, K, V> {
     /// Read one source row. This capability provides no mutable value or storage handle.
-    pub fn get(&self, key: &K) -> Option<&V> {
-        self.storage.get(key)
+    ///
+    /// # Errors
+    /// Refuses a lookup beyond the stage's shared source budget.
+    pub fn get(&self, key: &K) -> MigrationResult<Option<&V>> {
+        self.reads.charge(1)?;
+        Ok(self.storage.get(key))
     }
 }
 
 impl<A: ScanAccess, K: Key, V: Value> Source<'_, '_, A, K, V> {
     /// Visit at most `limit` source rows strictly after the supplied key, in canonical order.
-    pub fn scan_after(&self, after: Option<&K>, limit: usize) -> impl Iterator<Item = (&K, &V)> {
+    ///
+    /// # Errors
+    /// Refuses a scan beyond the shared budget for a census, a copy and one lookahead.
+    pub fn scan_after(
+        &self,
+        after: Option<&K>,
+        limit: usize,
+    ) -> MigrationResult<impl Iterator<Item = (&K, &V)>> {
         use core::ops::Bound::{Excluded, Unbounded};
-        self.storage
+        self.reads.charge(limit)?;
+        Ok(self
+            .storage
             .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .take(limit)
+            .take(limit))
     }
 }
 
@@ -148,12 +184,18 @@ impl<A: ScanAccess, K: Key, V: Value> Source<'_, '_, A, K, V> {
 /// ```
 pub struct Successor<'a, 'block, K: Key, V: Value> {
     storage: &'a mut Transaction<'block, K, V>,
+    writes: &'a RowBudget,
 }
 
 impl<K: Key, V: Value> Successor<'_, '_, K, V> {
     /// Replace one successor row. Previous values remain private to the storage owner.
-    pub fn insert(&mut self, key: K, value: V) {
+    ///
+    /// # Errors
+    /// Refuses writes beyond the migration's declared effects per stage.
+    pub fn insert(&mut self, key: K, value: V) -> MigrationResult<()> {
+        self.writes.charge(1)?;
         self.storage.insert(key, value);
+        Ok(())
     }
 }
 
@@ -182,21 +224,34 @@ impl<K: Key, V: Value> SourceChanges<'_, '_, K, V> {
 /// Successor-only mutation authority for the block barrier.
 pub struct BarrierSuccessor<'a, 'block, K: Key, V: Value> {
     storage: &'a mut Transaction<'block, K, V>,
+    writes: &'a RowBudget,
 }
 
 impl<K: Key, V: Value> BarrierSuccessor<'_, '_, K, V> {
     /// Mirror one current source row into the successor.
-    pub fn insert(&mut self, key: K, value: V) {
+    ///
+    /// # Errors
+    /// Refuses more effects than the source journal contains.
+    pub fn insert(&mut self, key: K, value: V) -> MigrationResult<()> {
+        self.writes.charge(1)?;
         self.storage.insert(key, value);
+        Ok(())
     }
     /// Mirror a source deletion without exposing a general storage writer.
-    pub fn remove(&mut self, key: K) {
+    ///
+    /// # Errors
+    /// Refuses more effects than the source journal contains.
+    pub fn remove(&mut self, key: K) -> MigrationResult<()> {
+        self.writes.charge(1)?;
         self.storage.remove(key);
+        Ok(())
     }
 }
 
 /// Original source journal and successor writes, bound before the barrier callback starts.
 pub struct BarrierStorage<'a, 'world, 'successor, K: Key, V: Value, K2: Key, V2: Value> {
+    /// The entire source is staged. Mirror even new keys beyond the final cursor.
+    pub copy_complete: bool,
     /// Original-pool fixed scratch retained by each returned buffer.
     pub scratch: Scratch<'a>,
     /// Changes in the source's original block journal, without ordinary table reads or writes.
@@ -217,6 +272,8 @@ pub struct BarrierStorage<'a, 'world, 'successor, K: Key, V: Value, K2: Key, V2:
 pub struct SourceDrain<'a, 'block, K: Key, V: Value> {
     storage: &'a mut Transaction<'block, K, V>,
     scratch: Scratch<'a>,
+    reads: &'a RowBudget,
+    writes: &'a RowBudget,
 }
 
 impl<K: Key, V: Value> SourceDrain<'_, '_, K, V> {
@@ -225,12 +282,21 @@ impl<K: Key, V: Value> SourceDrain<'_, '_, K, V> {
         self.scratch
     }
     /// Visit at most `limit` original source keys in canonical order.
-    pub fn keys(&self, limit: usize) -> impl Iterator<Item = &K> {
-        self.storage.iter().take(limit).map(|(key, _)| key)
+    ///
+    /// # Errors
+    /// Refuses scans whose cumulative extent exceeds the drain limit.
+    pub fn keys(&self, limit: usize) -> MigrationResult<impl Iterator<Item = &K>> {
+        self.reads.charge(limit)?;
+        Ok(self.storage.iter().take(limit).map(|(key, _)| key))
     }
     /// Remove an old row. Insertion and mutable-value access are unavailable after cutover.
-    pub fn remove(&mut self, key: K) {
+    ///
+    /// # Errors
+    /// Refuses removals beyond the migration's declared effects per stage.
+    pub fn remove(&mut self, key: K) -> MigrationResult<()> {
+        self.writes.charge(1)?;
         self.storage.remove(key);
+        Ok(())
     }
     /// Whether every old row has been drained.
     pub fn is_empty(&self) -> bool {
@@ -316,7 +382,12 @@ pub(crate) trait MigrationProgram: sealed::Program + Sync {
         limit: u32,
     ) -> MigrationResult<StageOutcome>;
     /// Bind the original source journal and successor before invoking the total barrier.
-    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()>;
+    fn barrier(
+        &self,
+        world: &mut WorldBlock<'_>,
+        cursor: &[u8],
+        copy_complete: bool,
+    ) -> MigrationBoundaryResult<()>;
     /// Give the drain callback only source deletion authority.
     fn drain(
         &self,
@@ -359,23 +430,52 @@ impl<A: SourceAccess, K: Key, V: Value, K2: Key, V2: Value> MigrationProgram
     ) -> MigrationResult<StageOutcome> {
         let budget = world.sccp_committee_generations.allocation_budget().clone();
         let (source, successor) = (self.pair.transaction)(world);
-        (self.stage)(
+        let before = successor.len();
+        // Census and copy the bounded batch, with one extra row to detect the end.
+        let reads = RowBudget(Cell::new(Some(2 * u64::from(limit) + 1)));
+        let writes = RowBudget(Cell::new(Some(u64::from(limit))));
+        let outcome = (self.stage)(
             StageStorage {
                 scratch: Scratch { budget: &budget },
                 source: Source {
                     storage: source,
+                    reads: &reads,
                     access: PhantomData,
                 },
-                successor: Successor { storage: successor },
+                successor: Successor {
+                    storage: successor,
+                    writes: &writes,
+                },
             },
             cursor,
             limit,
-        )
+        )?;
+        reads.remaining()?;
+        if writes.remaining()? + u64::from(outcome.rows) != u64::from(limit)
+            || successor.len().checked_sub(before) != usize::try_from(outcome.rows).ok()
+            || successor.len() > source.len()
+            || outcome.done != (source.len() == successor.len())
+            || (outcome.rows == 0 && (!outcome.done || outcome.cursor != cursor))
+            || (outcome.rows != 0 && (outcome.cursor.is_empty() || outcome.cursor == cursor))
+        {
+            return Err("migration stage outcome disagrees with its writes"
+                .to_owned()
+                .into());
+        }
+        Ok(outcome)
     }
 
-    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {
+    fn barrier(
+        &self,
+        world: &mut WorldBlock<'_>,
+        cursor: &[u8],
+        copy_complete: bool,
+    ) -> MigrationBoundaryResult<()> {
         let budget = world.sccp_committee_generations.allocation_budget().clone();
         let (source, successor) = (self.pair.block)(world);
+        let writes = RowBudget(Cell::new(
+            u64::try_from(source.touched_entries().len()).ok(),
+        ));
         let mut child = successor.try_transaction().map_err(|original| {
             MigrationBoundaryError::Storage(crate::state::StateStorageAdmissionError::World(
                 mv::storage::AdmittedStorageError::Planning(original),
@@ -383,14 +483,23 @@ impl<A: SourceAccess, K: Key, V: Value, K2: Key, V2: Value> MigrationProgram
         })?;
         (self.barrier)(
             BarrierStorage {
+                copy_complete,
                 scratch: Scratch { budget: &budget },
                 source: SourceChanges { storage: source },
                 successor: BarrierSuccessor {
                     storage: &mut child,
+                    writes: &writes,
                 },
             },
             cursor,
         )?;
+        let remaining = writes.remaining()?;
+        if copy_complete && (remaining != 0 || child.len() != source.len()) {
+            return Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                "completed migration did not mirror the full source journal".to_owned(),
+            )
+            .into());
+        }
         child.apply();
         Ok(())
     }
@@ -401,13 +510,30 @@ impl<A: SourceAccess, K: Key, V: Value, K2: Key, V2: Value> MigrationProgram
         limit: u32,
     ) -> MigrationResult<DrainOutcome> {
         let budget = world.sccp_committee_generations.allocation_budget().clone();
-        (self.drain)(
+        let reads = RowBudget(Cell::new(Some(u64::from(limit))));
+        let writes = RowBudget(Cell::new(Some(u64::from(limit))));
+        let storage = (self.pair.drain)(world);
+        let before = storage.len();
+        let outcome = (self.drain)(
             SourceDrain {
-                storage: (self.pair.drain)(world),
+                storage,
                 scratch: Scratch { budget: &budget },
+                reads: &reads,
+                writes: &writes,
             },
             limit,
-        )
+        )?;
+        reads.remaining()?;
+        if writes.remaining()? + u64::from(outcome.rows) != u64::from(limit)
+            || before.checked_sub(storage.len()) != usize::try_from(outcome.rows).ok()
+            || outcome.empty != storage.is_empty()
+            || (!outcome.empty && outcome.rows == 0)
+        {
+            return Err("migration drain disagrees with the remaining source"
+                .to_owned()
+                .into());
+        }
+        Ok(outcome)
     }
 
     fn stale(&self, world: &WorldBlock<'_>) -> bool {
@@ -417,8 +543,30 @@ impl<A: SourceAccess, K: Key, V: Value, K2: Key, V2: Value> MigrationProgram
     }
 }
 
+/// Stock stages immutable V1 game sessions without opening any other World field.
+pub(crate) static GAME_TABLES: TablePair<
+    iroha_crypto::Hash,
+    iroha_data_model::game::GameSessionRecordV1,
+    iroha_crypto::Hash,
+    iroha_data_model::game::ReplayGameSessionV1,
+> = TablePair {
+    source: "world.game_sessions",
+    successor: "world.replay_game_sessions",
+    transaction: |world| {
+        (
+            world.game_sessions.journal_mut(),
+            world.replay_game_sessions.journal_mut(),
+        )
+    },
+    block: |world| {
+        let fields = &mut **world;
+        (&fields.game_sessions, &mut fields.replay_game_sessions)
+    },
+    drain: |world| world.game_sessions.journal_mut(),
+    changes: |world| &world.game_sessions,
+};
+
 /// The fixture's native adapter is registered by the engine, not by its migration callbacks.
-/// TODO(N14): register each real migration's exact field pair here when it is implemented.
 #[cfg(test)]
 pub(crate) static SEQUENCE_TABLES: TablePair<
     iroha_data_model::account::AccountId,
@@ -428,12 +576,17 @@ pub(crate) static SEQUENCE_TABLES: TablePair<
 > = TablePair {
     source: "world.tx_sequences",
     successor: "world.viral_bonus_paid",
-    transaction: |world| (&world.tx_sequences, &mut world.viral_bonus_paid),
+    transaction: |world| {
+        (
+            world.tx_sequences.journal_mut(),
+            world.viral_bonus_paid.journal_mut(),
+        )
+    },
     block: |world| {
         let fields = &mut **world;
         (&fields.tx_sequences, &mut fields.viral_bonus_paid)
     },
-    drain: |world| &mut world.tx_sequences,
+    drain: |world| world.tx_sequences.journal_mut(),
     changes: |world| &world.tx_sequences,
 };
 

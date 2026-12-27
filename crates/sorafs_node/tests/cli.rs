@@ -497,9 +497,15 @@ fn sorafs_node_cli_ingest_por_flow() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(Path::parent)
         .ok_or("failed to resolve workspace root")?
         .join("fixtures/sorafs_manifest/por");
-    let challenge_path = base.join("challenge_v1.to");
-    let proof_path = base.join("proof_v1.to");
-    let verdict_path = base.join("verdict_v1.to");
+    // Use local originals even if Cargo reads the fixture corpus from a share.
+    let challenge_path = temp_path.join("challenge_v1.to");
+    let proof_path = temp_path.join("proof_v1.to");
+    let verdict_path = temp_path.join("verdict_v1.to");
+    for path in [&challenge_path, &proof_path, &verdict_path] {
+        let bytes = fs::read(base.join(path.file_name().unwrap()))?;
+        fs::write(path, &bytes)?;
+        assert_eq!(fs::read(path)?, bytes);
+    }
     let mut cmd = cargo_bin_cmd!("sorafs-node");
     let assert = cmd
         .arg("ingest")
@@ -525,8 +531,16 @@ fn sorafs_node_cli_ingest_por_flow() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(norito::json::Value::as_str),
         Some("e725de3d9e31f4d5150cb9f26122f7e4ca1c21b177c1c27a3e7047ae7832a9da")
     );
+    assert_eq!(
+        value.get("status").and_then(norito::json::Value::as_str),
+        Some("metadata_valid")
+    );
+    assert!(
+        fs::read_dir(&storage_dir)?.next().is_none(),
+        "offline diagnostics must not write a live checkpoint"
+    );
     let verdict = value
-        .get("verdict")
+        .get("claimed_verdict")
         .and_then(norito::json::Value::as_object)
         .expect("verdict summary present");
     assert_eq!(
@@ -610,7 +624,7 @@ fn sorafs_node_cli_ingest_por_replays_proof() -> Result<(), Box<dyn std::error::
         norito::json::from_str(por_stdout.trim()).expect("por JSON");
     assert_eq!(
         por_json.get("status").and_then(norito::json::Value::as_str),
-        Some("accepted")
+        Some("metadata_valid")
     );
     let digest_hex = hex::encode(manifest_digest);
     assert_eq!(

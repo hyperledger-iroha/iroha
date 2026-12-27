@@ -33,6 +33,7 @@ import org.hyperledger.iroha.sdk.address.AccountAddress;
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest;
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys;
 import org.junit.jupiter.api.Test;
 
 /** Java consumers of the Kotlin data availability client. */
@@ -260,7 +261,7 @@ public final class DaToriiClientJavaConsumerTest {
       final byte[] spki = keys.getPublic().getEncoded();
       account = AccountAddress.fromAccount(Arrays.copyOfRange(spki, spki.length - 32, spki.length), "ed25519")
           .toI105Default();
-      auth = new ToriiCanonicalRequestAuth(account, RequestSigner.ed25519(keys.getPrivate()));
+      auth = new ToriiCanonicalRequestAuth(account, RequestSigner.ed25519(keys.getPrivate()), TestEd25519Keys.rawPublicKey(keys.getPublic()));
     }
 
     private void assertSigned(final TransportRequest request) throws Exception {

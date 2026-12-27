@@ -1,6 +1,6 @@
 //! SCCP v1 route registry state (`specs/sccp.md` §2.3, §4.14.1, §4.14.2).
 //!
-//! Each external network has one route (`taira_eth_xor`, `taira_bsc_xor`, `taira_ton_xor`) with
+//! Each external network has one route with
 //! one escrow account and a map of revisions. Each revision binds one destination deployment and
 //! carries its own liability, nonces and activation state.
 
@@ -19,8 +19,14 @@ use std::collections::BTreeMap;
 pub const SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1: &str = "taira_eth_xor";
 /// Route id of Taira XOR on BSC.
 pub const SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1: &str = "taira_bsc_xor";
-/// Route id of Taira XOR on TON.
+/// Route id of Taira XOR on TON mainnet.
 pub const SCCP_ROUTE_ID_TAIRA_TON_XOR_V1: &str = "taira_ton_xor";
+
+/// Route id of Taira XOR on TON testnet.
+pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1: &str = "taira_ton_testnet_xor";
+
+/// Route id of Taira KUSD on TON testnet.
+pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1: &str = "taira_ton_testnet_kusd";
 
 /// Return the route id of `network`, or `None` for `sora-taira`.
 #[must_use]
@@ -30,14 +36,26 @@ pub const fn route_id_for(network: SccpNetworkV1) -> Option<&'static str> {
         SccpNetworkV1::EthereumMainnet => Some(SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1),
         SccpNetworkV1::BscMainnet => Some(SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1),
         SccpNetworkV1::TonMainnet => Some(SCCP_ROUTE_ID_TAIRA_TON_XOR_V1),
+        SccpNetworkV1::TonTestnet => Some(SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1),
+        SccpNetworkV1::TonTestnetKusd => Some(SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1),
     }
 }
 
-/// The three external networks with a route, in registry order (§2.3, §4.14.1).
-pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 3] = [
+/// The external profiles, each with one route, in registry order (§2.3, §4.14.1).
+pub const SCCP_ROUTE_NETWORKS_V1: [SccpNetworkV1; 5] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,
     SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
+    SccpNetworkV1::TonTestnetKusd,
+];
+
+/// The external chains, each with one light client, in registry order (§4.13).
+pub const SCCP_SOURCE_CHAINS_V1: [SccpNetworkV1; 4] = [
+    SccpNetworkV1::EthereumMainnet,
+    SccpNetworkV1::BscMainnet,
+    SccpNetworkV1::TonMainnet,
+    SccpNetworkV1::TonTestnet,
 ];
 
 /// Activation state of one route revision (§4.14.2).
@@ -361,6 +379,14 @@ mod tests {
             route_id_for(SccpNetworkV1::TonMainnet),
             Some("taira_ton_xor")
         );
+        assert_eq!(
+            route_id_for(SccpNetworkV1::TonTestnet),
+            Some("taira_ton_testnet_xor")
+        );
+        assert_eq!(
+            route_id_for(SccpNetworkV1::TonTestnetKusd),
+            Some("taira_ton_testnet_kusd")
+        );
         assert!(
             SCCP_ROUTE_NETWORKS_V1
                 .iter()
@@ -369,18 +395,41 @@ mod tests {
     }
 
     #[test]
-    fn route_networks_are_ethereum_bsc_ton() {
+    fn route_networks_and_source_chains_are_exact() {
         assert_eq!(
             SCCP_ROUTE_NETWORKS_V1,
             [
                 SccpNetworkV1::EthereumMainnet,
                 SccpNetworkV1::BscMainnet,
                 SccpNetworkV1::TonMainnet,
+                SccpNetworkV1::TonTestnet,
+                SccpNetworkV1::TonTestnetKusd,
             ]
         );
         assert_eq!(
+            SCCP_SOURCE_CHAINS_V1.to_vec(),
+            SCCP_ROUTE_NETWORKS_V1
+                .into_iter()
+                .filter(|network| network.is_source_chain())
+                .collect::<Vec<_>>()
+        );
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            assert!(SCCP_SOURCE_CHAINS_V1.contains(&network.source_chain()));
+            assert_eq!(network.source_chain() == network, network.is_source_chain());
+            assert_eq!(
+                network.source_chain().ton_global_id(),
+                network.ton_global_id()
+            );
+        }
+        assert_eq!(
             SCCP_ROUTE_NETWORKS_V1.map(|network| route_id_for(network).expect("route")),
-            ["taira_eth_xor", "taira_bsc_xor", "taira_ton_xor"]
+            [
+                "taira_eth_xor",
+                "taira_bsc_xor",
+                "taira_ton_xor",
+                "taira_ton_testnet_xor",
+                "taira_ton_testnet_kusd"
+            ]
         );
     }
 

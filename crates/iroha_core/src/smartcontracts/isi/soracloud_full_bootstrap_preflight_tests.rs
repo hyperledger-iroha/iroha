@@ -1,9 +1,7 @@
 //! Direct material preflight controls, without bootstrap output or proof construction.
 //!
-//! The original audited-prover regression still fails during execution-fixture setup at the
-//! production-qualification gate (native23: 0 passed, 1 failed). These separate tests exercise
-//! its eleven malformed-context cases through the same production preflight helper. Local
-//! audit-package fixtures are unqualified test data; an unmutated fixture must still reject.
+//! A signed package can establish artifact integrity independently of the profile's production
+//! qualification. Exercise malformed contexts through the same preflight used by the prover.
 
 use super::*;
 
@@ -83,9 +81,9 @@ fn material_only_fixture() -> MaterialOnlyFixture {
 }
 
 #[test]
-fn unmutated_material_reaches_closed_production_qualification_gate() {
+fn unmutated_material_passes_audit_validation_without_production_qualification() {
     let fixture = material_only_fixture();
-    let error = validate_soracloud_fhe_full_bootstrap_release_audit_package_for_evaluation_keys_v1(
+    validate_soracloud_fhe_full_bootstrap_release_audit_package_for_evaluation_keys_v1(
         "FHE full-bootstrap execution proof",
         &fixture.params,
         &fixture.evaluation_keys,
@@ -99,12 +97,16 @@ fn unmutated_material_reaches_closed_production_qualification_gate() {
         ),
         BfvRefreshTranscriptModeV1::ExactLift,
     )
-    .expect_err("local material must remain rejected by production qualification");
-    assert_invalid_parameter_contains(&(error), "release audit package failed validation");
-    assert_invalid_parameter_contains(
-        &(error),
-        "BFV production qualification unavailable: KnownInsecureExactProfile",
-    );
+    .expect("the signed package matches the evaluation keys and trusted reviewer");
+    use iroha_crypto::fhe_bfv::{
+        BfvError, BfvProductionSupportBlockerV1, require_ram_lfe_bfv_production_qualification_v1,
+    };
+    assert!(matches!(
+        require_ram_lfe_bfv_production_qualification_v1(),
+        Err(BfvError::ProductionQualificationUnavailable(
+            BfvProductionSupportBlockerV1::KnownInsecureExactProfile
+        ))
+    ));
 }
 
 #[test]

@@ -37,7 +37,7 @@ from iroha_torii_client.errors import (
     ToriiNotFoundError,
 )
 
-from .helpers import RecordingSession
+from .helpers import RecordingSession, signed_transaction_fixture
 
 NORITO = "application/x-norito"
 
@@ -166,7 +166,7 @@ def test_transaction_submission_surfaces_the_norito_error_envelope_once():
         client, session = client_for(norito_response(body, 400))
         client._ensure_data_model_validation = lambda: None  # type: ignore[method-assign]
         with pytest.raises(ToriiBadRequestError) as raised:
-            client.submit_transaction(b"\x01signed-transaction")
+            client.submit_transaction(signed_transaction_fixture()[0])
         if typed:
             assert_typed(raised.value, ToriiBadRequestError, 400, code, message)
         else:
@@ -200,10 +200,11 @@ def test_exact12_capability_transport_surfaces_the_norito_error_envelope_once(mo
     public_key = Ed25519KeyPair.from_private_key(bytes([0x11]) * 32).public_key
     canonical_auth = ToriiCanonicalRequestAuth(
         network_id=network_id.literal,
-        account_id=AccountAddress.from_account(public_key=public_key).to_i105(0x02F1),
+        account_id=AccountAddress.from_account(algorithm="ed25519", public_key=public_key).to_i105(0x02F1),
         signer=lambda _message: bytes([0x44]) * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="privacy-capability-envelope-test",
+        public_key=public_key,
     )
     code, message = "privacy_capabilities_forbidden", "the signing account may not read privacy capabilities"
     for body, typed in (

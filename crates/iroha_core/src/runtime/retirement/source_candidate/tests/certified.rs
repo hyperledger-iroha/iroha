@@ -25,10 +25,14 @@ use iroha_data_model::{
     parameter::{Parameter, RuntimeCheckpointPolicyV1},
     runtime::{
         checkpoint::{StartupFloorAttestationV1, StartupFloorV1},
-        child_admin::ChildRuntimeAdminActionV1,
+        child_admin::{
+            ChildAdminSignatureV1, ChildRuntimeAdminActionV1, ChildRuntimeAdminCertificateV1,
+            ChildRuntimeAdminPlanV1, MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1,
+            MAX_CHILD_ADMIN_SIGNERS_V1,
+        },
         lifecycle::{
-            ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RuntimeNoticeV1,
-            SelectionTransitionV1, SupportAttestationV1, committee_digest,
+            ChangeSetEndorsementV1, ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1,
+            RestrictionKindV1, RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1,
         },
     },
     sns::{NameControllerV1, NameRecordV1},
@@ -108,17 +112,12 @@ fn next_time(chain: &CertifiedTestChain) -> u64 {
 fn submit(chain: &mut CertifiedTestChain, instructions: Vec<InstructionBox>) {
     let at = next_time(chain);
     let transaction = chain.sign(&payer(), instructions, at - 1);
-    let accepted = chain.commit_at(at, vec![transaction]);
-    let committed = chain.committed(chain.height());
     assert_eq!(
-        accepted,
+        chain.commit_at(at, vec![transaction]),
         [true],
-        "height {} transaction result: {:?}",
+        "rejected at height {}: {:?}",
         chain.height(),
-        committed
-            .block()
-            .network_execution_output_at(0)
-            .map(|(_, row)| row.result()),
+        chain.committed(chain.height()).block().execution_outputs()
     );
 }
 
@@ -152,14 +151,25 @@ fn reviewed_aliases() -> (
     (owner, aliases)
 }
 
-fn retirement_change(
-    chain: &CertifiedTestChain,
-    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-) -> ChangeSetV1 {
-    let view = chain.state().view();
-    let selected = view.world().runtime_selection();
-    let mut change = crate::runtime::draft_addition(
-        view.world(),
+/// Every native code identity of the release with all of its compiled copies.
+fn native_owners() -> BTreeMap<ImplementationCodeV1, BTreeMap<DefinitionId, DefinitionDescriptorV1>>
+{
+    let mut owners = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (id, descriptor) in &crate::runtime::release_catalog().unwrap().definitions {
+        if let Some(owner @ ImplementationCodeV1::Native { .. }) = code(descriptor) {
+            owners
+                .entry(owner.clone())
+                .or_default()
+                .insert(*id, descriptor.clone());
+        }
+    }
+    owners
+}
+
+/// The retirement addition's own activation on `chain`'s root.
+fn retirement_activation(chain: &CertifiedTestChain) -> ChangeSetV1 {
+    crate::runtime::draft_addition(
+        chain.state().view().world(),
         chain.network_id(),
         match chain.root_scope() {
             SumeragiRootScope::Global => additions::RUNTIME_RETIREMENT.module,
@@ -170,46 +180,75 @@ fn retirement_change(
         chain.height() + 4,
         [0x6A; 32],
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Add the governed exclusion of every compiled copy in `aliases` to `change`.
+///
+/// Each service addition compiles one more copy of every native implementation per services
+/// profile, so an owner has as many copies as the release has profiles. A root publishes only
+/// what it may select. Where neither the root nor `change` holds a copy, one is published to
+/// stand for that; the root never published the others and excludes them by identity, so the
+/// change carries none of their descriptors.
+fn exclude_aliases(
+    chain: &CertifiedTestChain,
+    change: &mut ChangeSetV1,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    let view = chain.state().view();
     let mut published: BTreeMap<_, _> = change
         .publish
         .drain(..)
         .map(|descriptor| (descriptor.id().unwrap(), descriptor))
         .collect();
-    for (id, descriptor) in aliases {
-        assert!(
-            !selected.active.contains(id),
-            "the reviewed native owner is unused"
-        );
-        if view.world().runtime_definitions().get(id).is_none() {
-            published.insert(*id, descriptor.clone());
-        }
+    let held = aliases.keys().any(|id| {
+        view.world().runtime_definitions().get(id).is_some() || published.contains_key(id)
+    });
+    if let Some((id, descriptor)) = aliases.iter().next().filter(|_| !held) {
+        published.insert(*id, descriptor.clone());
+    }
+    for id in aliases.keys() {
+        // These explicit ordered exclusions are approved with the change. Neither publishing
+        // inactive code nor leaving it unpublished is sufficient; the producer retains this
+        // exact governed intent.
+        change.transitions.extend([
+            SelectionTransitionV1::Restrict {
+                definition: *id,
+                restriction: RestrictionKindV1::Disabled,
+            },
+            SelectionTransitionV1::Deactivate(*id),
+        ]);
     }
     change.publish = published.into_values().collect();
-    change
+}
+
+fn retirement_change(
+    chain: &CertifiedTestChain,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) -> ChangeSetV1 {
+    let mut change = retirement_activation(chain);
+    exclude_aliases(chain, &mut change, aliases);
+    let view = chain.state().view();
+    let selected = view.world().runtime_selection();
+    assert!(
+        aliases.keys().all(|id| !selected.active.contains(id)),
+        "the reviewed native owner is unused"
+    );
+    let applied = change
         .apply(
             selected,
             &PublishedDefinitions(view.world().runtime_definitions()),
         )
-        .expect("publishing inactive aliases preserves the independently drafted successor");
+        .expect("inactive exclusions preserve the independently drafted successor");
+    assert_eq!(
+        aliases
+            .keys()
+            .filter(|id| applied.published.contains_key(*id))
+            .count(),
+        1,
+        "the change publishes one copy and names the others by identity"
+    );
     change
-}
-
-fn exclusion_transitions(
-    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-) -> Vec<SelectionTransitionV1> {
-    aliases
-        .keys()
-        .flat_map(|id| {
-            [
-                SelectionTransitionV1::Restrict {
-                    definition: *id,
-                    restriction: RestrictionKindV1::Disabled,
-                },
-                SelectionTransitionV1::Deactivate(*id),
-            ]
-        })
-        .collect()
 }
 
 fn assert_activated(chain: &CertifiedTestChain, change: &ChangeSetV1) {
@@ -230,26 +269,9 @@ fn assert_activated(chain: &CertifiedTestChain, change: &ChangeSetV1) {
     );
 }
 
-fn activate_parent(
-    chain: &mut CertifiedTestChain,
-    mut change: ChangeSetV1,
-    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-) {
-    change.transitions.extend(exclusion_transitions(aliases));
-    {
-        let view = chain.state().view();
-        change
-            .apply(
-                view.world().runtime_selection(),
-                &PublishedDefinitions(view.world().runtime_definitions()),
-            )
-            .expect("inactive exclusions preserve the drafted parent successor");
-    }
-    let committee: Vec<_> = fixture_keys()
-        .into_iter()
-        .map(|key| key.public_key().clone())
-        .collect();
+fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -271,7 +293,6 @@ fn activate_parent(
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 0,
                 valid_until: u64::MAX,
@@ -295,23 +316,11 @@ fn activate_parent(
     assert_activated(chain, &change);
 }
 
-fn activate_child(
-    chain: &mut CertifiedTestChain,
-    mut change: ChangeSetV1,
-    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
-) {
-    // Publish each descriptor under its original authority, then activate the service before
-    // authorizing the permanent exclusions. Each final schedule has its own threshold and votes.
+fn activate_child(chain: &mut CertifiedTestChain, mut change: ChangeSetV1) {
+    // Retain the complete ordered exclusions. Publish descriptors under the
+    // current selection before certifying the transition that uses them.
     child_fixture::publish_descriptors(chain, &mut change, &payer());
-    let exclusions = ChangeSetV1 {
-        predecessor: change.successor,
-        successor: change.successor,
-        transitions: exclusion_transitions(aliases),
-        publish: Vec::new(),
-        ..change.clone()
-    };
     activate_child_change(chain, change);
-    activate_child_change(chain, exclusions);
 }
 
 fn activate_child_change(chain: &mut CertifiedTestChain, mut change: ChangeSetV1) {
@@ -376,7 +385,7 @@ fn a_threshold_approved_change_with_an_unchanged_selection_still_requires_activa
         .spawn(|| {
             let config = child_fixture::config_for_root(root().network, DataSpaceId::new(17));
             let mut child = CertifiedTestChain::start(config).unwrap();
-            let mut change = retirement_change(&child, &BTreeMap::new());
+            let mut change = retirement_activation(&child);
             assert!(!change.publish.is_empty());
             change.publish.truncate(1);
             change.transitions.clear();
@@ -417,6 +426,44 @@ fn a_threshold_approved_change_with_an_unchanged_selection_still_requires_activa
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Use the actual kernel adoption and profile cutover. In particular the
+/// child's signed genesis must start on its prescribed foundation.
+fn activate_keyed(
+    chain: &mut CertifiedTestChain,
+    activate: fn(&mut CertifiedTestChain, ChangeSetV1),
+) {
+    for marker in [0x68, 0x69] {
+        let change = crate::runtime::draft_addition(
+            chain.state().view().world(),
+            chain.network_id(),
+            iroha_data_model::runtime::keyed_state::PROFILE_NAME,
+            chain.height() + 4,
+            [marker; 32],
+        )
+        .unwrap();
+        activate(chain, change);
+    }
+    assert!(crate::runtime::keyed_state::selected(
+        chain.state().world_view().runtime_selection()
+    ));
+}
+
+fn activate_retirement_roots(
+    parent: &mut CertifiedTestChain,
+    child: &mut CertifiedTestChain,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    // The parent's explicit approval fixture can publish only a World cut.
+    // Carry the approved retirement census across the governed keyed switch.
+    // The child schedules with signed admin instructions on the keyed root.
+    let parent_change = retirement_change(parent, aliases);
+    activate_parent(parent, parent_change);
+    activate_keyed(parent, activate_parent);
+    activate_keyed(child, activate_child);
+    let child_change = retirement_change(child, aliases);
+    activate_child(child, child_change);
 }
 
 fn retire(
@@ -602,7 +649,7 @@ fn child_retirement_scope_retains_original_authorities() {
 
             let aliases = reviewed_aliases().1.into_iter().take(1).collect();
             let change = retirement_change(&child, &aliases);
-            activate_child(&mut child, change, &aliases);
+            activate_child(&mut child, change);
             let authority = child
                 .state()
                 .view()
@@ -669,8 +716,21 @@ fn retire_with_checkpoint(
             .unwrap()
             .expect("original native retirement write is archived");
         assert_eq!(proof.receipt.receipt_height, chain.height());
-        assert!(proof.receipt.last_required.unwrap() < proof.receipt.startup_floor.height);
+        // A published copy was conservatively counted as needed at its first census; a copy
+        // this root never published was needed at no height.
+        match proof.receipt.last_required {
+            Some(last) => {
+                assert!(view.world().runtime_definitions().get(id).is_some());
+                assert!(last < proof.receipt.startup_floor.height);
+            }
+            None => assert!(view.world().runtime_definitions().get(id).is_none()),
+        }
     }
+    let published = aliases
+        .keys()
+        .filter(|id| view.world().runtime_definitions().get(id).is_some())
+        .count();
+    assert_eq!(published, 1, "the other copies were retired by identity");
 }
 
 fn anchor_instruction(
@@ -696,6 +756,127 @@ fn anchor_instruction(
     .into()
 }
 
+/// A reviewed retirement excludes every compiled copy of one native owner in one governed
+/// change, and a founded child authorizes that change with one administrator certificate. So
+/// the retirement of each native owner of the release must fit one, with the retirement
+/// addition's own activation and every bounded certificate field at its maximum.
+#[test]
+fn every_native_owner_retirement_fits_one_child_admin_certificate() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(verify_every_owner_fits)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn verify_every_owner_fits() {
+    let parent = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        iroha_crypto::Hash::new(b"retirement certificate bound parent"),
+    ));
+    let home = crate::sns::dataspace_id_for_sns_alias(ALIAS).unwrap();
+    let child = CertifiedTestChain::start(child_fixture::config_for_root(parent, home)).unwrap();
+    let activation = retirement_activation(&child);
+    let plan_for = |change_set: ChangeSetV1, provenance| {
+        let view = child.state().view();
+        let authority = view.world().runtime_child_admin_state().as_ref().unwrap();
+        ChildRuntimeAdminPlanV1 {
+            root: authority.root,
+            policy_id: authority.policy.id().unwrap(),
+            policy_revision: authority.policy.revision,
+            nonce: authority.next_nonce,
+            valid_from: child.height() + 1,
+            valid_until: child.height() + 20,
+            action: ChildRuntimeAdminActionV1::Schedule {
+                change_set,
+                provenance,
+            },
+        }
+    };
+    let frame = |plan: &ChildRuntimeAdminPlanV1| norito::canonical_frame_len(plan).unwrap();
+    let base = frame(&plan_for(activation.clone(), Vec::new()));
+
+    let owners = native_owners();
+    assert!(owners.values().any(|aliases| aliases.len() > 1));
+    let mut widest: Option<(usize, ChangeSetV1)> = None;
+    for (owner, aliases) in &owners {
+        let mut change = activation.clone();
+        exclude_aliases(&child, &mut change, aliases);
+        assert!(
+            change.publish.len() <= activation.publish.len() + 1,
+            "a retirement names the copies a root never published; it does not publish them"
+        );
+        let plan = plan_for(change.clone(), Vec::new());
+        plan.validate().unwrap_or_else(|error| {
+            panic!(
+                "retiring {owner:?} with {} compiled copies: {error}",
+                aliases.len()
+            )
+        });
+        let bytes = frame(&plan);
+        if widest.as_ref().is_none_or(|(most, _)| bytes > *most) {
+            widest = Some((bytes, change));
+        }
+    }
+    let (bytes, change) = widest.unwrap();
+
+    // Endorsements and signatures add the same bytes to every plan, so the widest plan decides
+    // for all owners. ML-DSA-87 has the largest keys and signatures the release signs with.
+    let mut keys: Vec<_> = (0..MAX_CHILD_ADMIN_SIGNERS_V1)
+        .map(|seed| {
+            KeyPair::from_seed(
+                vec![u8::try_from(seed + 1).unwrap(); 32],
+                Algorithm::MlDsa87,
+            )
+        })
+        .collect();
+    keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+    let id = change.id().unwrap();
+    let provenance = keys
+        .iter()
+        .map(|key| {
+            ChangeSetEndorsementV1::sign(id, key.public_key().clone(), key.private_key()).unwrap()
+        })
+        .collect();
+    let plan = plan_for(change, provenance);
+    let signatures = keys
+        .iter()
+        .map(|key| ChildAdminSignatureV1::sign(&plan, key).unwrap())
+        .collect();
+    let certificate = ChildRuntimeAdminCertificateV1 { plan, signatures };
+    certificate
+        .verify_signatures()
+        .expect("the widest retirement fits a certificate at every maximum");
+    let full = norito::canonical_frame_len(&certificate).unwrap();
+    assert!(full <= MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1);
+
+    // One more compiled copy costs its identity, and a root's retirement history holds at most
+    // `MAX_RETIREMENT_DEFINITIONS` identities. The widest certificate has room for every
+    // exclusion a history can ever record, so further service additions cannot outgrow it.
+    let mut census = activation.clone();
+    census.transitions.extend(
+        (0..iroha_data_model::runtime::retirement::MAX_RETIREMENT_DEFINITIONS).flat_map(|n| {
+            let id = DefinitionId(iroha_crypto::Hash::new(n.to_le_bytes()).into());
+            [
+                SelectionTransitionV1::Restrict {
+                    definition: id,
+                    restriction: RestrictionKindV1::Disabled,
+                },
+                SelectionTransitionV1::Deactivate(id),
+            ]
+        }),
+    );
+    let census = plan_for(census, Vec::new());
+    census.validate().unwrap();
+    let every_identity = frame(&census) - base;
+    assert!(
+        full + every_identity <= MAX_CHILD_ADMIN_CERTIFICATE_BYTES_V1,
+        "{} native owners: widest plan {bytes} B, {full} B at every maximum, and \
+         {every_identity} B to exclude a whole history by identity exceed one certificate",
+        owners.len()
+    );
+}
+
 #[test]
 fn original_parent_and_registered_child_receipts_join_every_reviewed_native_alias() {
     std::thread::Builder::new()
@@ -707,16 +888,56 @@ fn original_parent_and_registered_child_receipts_join_every_reviewed_native_alia
 }
 
 fn verify_certified_join() {
-    let (owner, aliases) = reviewed_aliases();
+    let (owner, mut aliases) = reviewed_aliases();
     let mut parent = CertifiedTestChain::start(parent_config(seed_parent_alias)).unwrap();
     let home = crate::sns::dataspace_id_for_sns_alias(ALIAS).unwrap();
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
-    let parent_change = retirement_change(&parent, &aliases);
-    let child_change = retirement_change(&child, &aliases);
-    activate_parent(&mut parent, parent_change, &aliases);
-    activate_child(&mut child, child_change, &aliases);
+    activate_keyed(&mut parent, activate_parent);
+    activate_keyed(&mut child, activate_child);
+    let mut parent_change = retirement_change(&parent, &aliases);
+    let mut child_change = retirement_change(&child, &aliases);
+    let compiled_id = *aliases.keys().next().unwrap();
+    // The child publishes a distinct, inactive descriptor of this owner. Its parent
+    // knows only the ID. Neither the parent's definitions nor this release's catalog
+    // can supply this alias to the source inventory. Both roots must exclude it.
+    let mut local = child_change
+        .publish
+        .iter()
+        .find(|value| code(value) == Some(&owner))
+        .unwrap()
+        .clone();
+    let DefinitionDescriptorV1::Implementation(implementation) = &mut local else {
+        unreachable!()
+    };
+    implementation.limits.max_gas = implementation.limits.max_gas.checked_sub(1).unwrap();
+    let local_id = local.id().unwrap();
+    assert!(
+        !crate::runtime::release_catalog()
+            .unwrap()
+            .definitions
+            .contains_key(&local_id)
+    );
+    child_change
+        .publish
+        .retain(|value| code(value) != Some(&owner));
+    child_change.publish.push(local.clone());
+    child_change
+        .publish
+        .sort_by_cached_key(|value| value.id().unwrap());
+    for change in [&mut parent_change, &mut child_change] {
+        change.transitions.extend([
+            SelectionTransitionV1::Restrict {
+                definition: local_id,
+                restriction: RestrictionKindV1::Disabled,
+            },
+            SelectionTransitionV1::Deactivate(local_id),
+        ]);
+    }
+    assert!(aliases.insert(local_id, local).is_none());
+    activate_parent(&mut parent, parent_change);
+    activate_child(&mut child, child_change);
     retire(&mut parent, &aliases);
     retire(&mut child, &aliases);
 
@@ -806,14 +1027,21 @@ fn verify_certified_join() {
     assert_eq!(visited.len(), aliases.len() * 2);
     evidence.recheck_sources().unwrap();
 
-    let missing = (*aliases.keys().next().unwrap(), child_root);
-    assert!(
-        verify_source_candidate(&sources, &parent_cut, &child_cuts, &mut |id, root| {
-            Ok(((id, root) != missing).then(|| read(id, root)).flatten())
-        })
-        .is_err(),
-        "one missing child alias must refuse the complete join"
-    );
+    assert_eq!(proofs[&local_id][0].receipt.last_required, None);
+    assert!(proofs[&local_id][1].receipt.last_required.is_some());
+    for missing in [
+        (compiled_id, child_root),
+        (local_id, parent_root),
+        (local_id, child_root),
+    ] {
+        assert!(
+            verify_source_candidate(&sources, &parent_cut, &child_cuts, &mut |id, root| {
+                Ok(((id, root) != missing).then(|| read(id, root)).flatten())
+            })
+            .is_err(),
+            "every alias needs a receipt from each root, even a child-only alias"
+        );
+    }
     assert!(
         verify_source_candidate(&sources, &parent_cut, &[], &mut |_, _| {
             panic!("missing registered root refuses before receipt lookup")
@@ -848,19 +1076,18 @@ fn verify_certified_join() {
     )
     .expect("the actual newly anchored cuts retain their original receipt carriers");
 
-    std::fs::write(directory.path().join("handler.rs"), b"substituted").unwrap();
-    let refusal =
+    // The retained native file owner detects the changed custody before any digest comparison;
+    // the join preserves that original I/O refusal, as the source-only recheck does.
+    change_retained_source(
+        &sources,
+        directory.path().join("handler.rs"),
+        b"substituted",
+    );
+    assert!(matches!(
         verify_source_candidate(&sources, &new_parent_cut, &new_child_cuts, &mut |_, _| {
             panic!("changed source refuses before receipt acquisition")
-        })
-        .err()
-        .expect("the changed source must invalidate the complete join");
-    assert!(
-        matches!(
-            &refusal,
-            CandidateError::Sources(source_ownership::Error::Io { path, source })
-                if path == "handler.rs" && source.kind() == std::io::ErrorKind::Other
-        ),
-        "expected the retained file's custody refusal, got {refusal:?}"
-    );
+        }),
+        Err(CandidateError::Sources(source_ownership::Error::Io { path, source }))
+            if path == "handler.rs" && source.kind() == std::io::ErrorKind::Other
+    ));
 }

@@ -1,9 +1,9 @@
-//! Private metadata borrowed only from native receipts or sealed portable ancestry.
+//! Private metadata borrowed from authenticated native, portable or Taira ancestry.
 
 use super::*;
 use iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1;
 
-/// This private trait has exactly two authenticated owners and grants no body custody.
+/// Only authenticated ancestry can lend this metadata. It grants no body custody.
 pub(super) trait ParentServiceBlock {
     fn height(&self) -> u64;
     fn block_hash(&self) -> HashOf<IrohaHeader>;
@@ -18,6 +18,13 @@ pub(super) trait ParentServiceBlock {
         u64::try_from(self.iroha_header().creation_time().as_millis()).unwrap_or(u64::MAX)
     }
 }
+/// Only a native receipt or a sealed portable decision can be the current
+/// service target of a proposal. Archive checks only borrow the shared verifier.
+pub(super) trait ParentServiceCurrent: ParentServiceBlock {}
+
+impl ParentServiceCurrent for CommittedBlock {}
+impl ParentServiceCurrent for PortableCertifiedBlockV1 {}
+
 impl ParentServiceBlock for CommittedBlock {
     fn height(&self) -> u64 {
         CommittedBlock::height(self)
@@ -126,7 +133,7 @@ pub(super) fn verify_service_boundary(
             core_hash: predecessor.core_hash(),
             result: predecessor.result(),
             root_scope: predecessor.root_scope(),
-            beacon: predecessor.commitment().beacon,
+            beacon: ParentBeacon::from_checked(predecessor.commitment(), predecessor.header()),
         },
         authority,
     )

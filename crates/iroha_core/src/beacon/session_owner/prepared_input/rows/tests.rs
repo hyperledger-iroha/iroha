@@ -9,7 +9,13 @@ use norito::core::{
 
 #[test]
 fn prepared_peer_field_retains_complete_framing_and_crypto_logical_charges() {
-    let keys = KeyPair::from_seed(vec![0x6b; 32], Algorithm::BlsNormal);
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        check_prepared_peer(algorithm);
+    }
+}
+
+fn check_prepared_peer(algorithm: Algorithm) {
+    let keys = KeyPair::try_from_seed(vec![0x6b; 32], algorithm).unwrap();
     let source = PeerId::new(keys.public_key().clone());
     let width = source.public_key().retained_allocation_layout().size();
     let pool = AllocationBudget::new(width);
@@ -37,7 +43,7 @@ fn prepared_peer_field_retains_complete_framing_and_crypto_logical_charges() {
         // child charges count + each element payload + compact backing;
         // borrowed framing contributes no allocation charge.
         let required = 3 * width;
-        let protocol = DecodeLimits::new(4096, 4096, 4096, required, 32);
+        let protocol = DecodeLimits::new(4096, bytes.len(), 4096, required, 32);
         let (owned, owned_usage) = with_decode_limits_measured(protocol, || {
             PeerId::decode_fields(bytes, &mut OwnedFields)
         });
@@ -52,7 +58,7 @@ fn prepared_peer_field_retains_complete_framing_and_crypto_logical_charges() {
         assert_eq!(pool.reserved_bytes(), width);
         let pointer = destination.key.decoded_compact().unwrap().as_ptr();
         for allowed in [width - 1, width, 2 * width - 1, 2 * width, required - 1] {
-            let outer = DecodeLimits::new(4096, 4096, 4096, allowed, 32);
+            let outer = DecodeLimits::new(4096, bytes.len(), 4096, allowed, 32);
             let owned = with_decode_limits_scope(outer, || {
                 classify_decode_attempt(|| {
                     with_decode_limits_scope(protocol, || {

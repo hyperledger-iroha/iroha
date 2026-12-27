@@ -76,6 +76,7 @@ pub struct FinalPromotionAccountCustodyRevocationV1 {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+#[allow(variant_size_differences)] // An account ID is its 50 bytes inline (`specs/account_id_commitment.md` section 2); boxing it would allocate per value.
 pub enum FinalPromotionAccountCustodyActionV1 {
     /// Canonical Manifest `SignerCustodyPolicyV1`, with role 15, Ed25519 and this deployment.
     #[codec(index = 0)]

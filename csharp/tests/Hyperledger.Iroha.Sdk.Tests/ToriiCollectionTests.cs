@@ -11,7 +11,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 /// <summary>Collection reads over a mocked Torii transport.</summary>
 public sealed class ToriiCollectionTests
 {
-    private const string AccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string AccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string NetworkIdLiteral =
         "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private static readonly byte[] PrivateKeySeed = Convert.FromHexString(
@@ -135,6 +135,38 @@ public sealed class ToriiCollectionTests
         Assert.Equal("kept", Assert.Single(found)["id"]!.GetValue<string>());
         Assert.Equal(2, handler.Requests.Count);
         Assert.Equal("next", ListQuery.FromJson(handler.Requests[1].Body!).Cursor);
+    }
+
+    [Fact]
+    public async Task ExplorerBlockWalkContinuesPastABlockWhoseTimeIsUnknown()
+    {
+        // The second row is the one that Torii's test
+        // `block_dto_from_hash_only_reports_verified_hash_fields` expects, in Torii's JSON form.
+        const string UnknownTime = """
+            {"hash":"hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF","height":2,"created_at":"","prev_block_hash":"hash:1111111111111111111111111111111111111111111111111111111111111111#4667","transactions_hash":null,"transactions_rejected":0,"transactions_total":0}
+            """;
+        var pages = new Queue<string>([
+            """{"items":[{"hash":"hash:3333333333333333333333333333333333333333333333333333333333333333#70D6","height":3,"created_at":"2023-11-14T22:13:20.123456789Z","prev_block_hash":"hash:2222222222222222222222222222222222222222222222222222222222222223#F3BF","transactions_hash":"hash:CA7BEBB1579D7F490C23BCBABD27E116BF2F921A7DB69862F0AD28E22257B465#450F","transactions_rejected":1,"transactions_total":1}],"next_cursor":"next"}""",
+            $$"""{"items":[{{UnknownTime}}],"next_cursor":"last"}""",
+            """{"items":[{"hash":"hash:1111111111111111111111111111111111111111111111111111111111111111#4667","height":1,"created_at":"2023-11-14T22:13:19Z","prev_block_hash":null,"transactions_hash":null,"transactions_rejected":0,"transactions_total":0}],"next_cursor":null}""",
+        ]);
+        using var handler = new RecordingHandler(_ => Page(pages.Dequeue()));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var blocks = new List<ToriiExplorerBlock>();
+        await foreach (var block in client.ExplorerBlocks.EnumerateAsync(
+            new ListQuery { Limit = 1 }, TestContext.Current.CancellationToken))
+            blocks.Add(block);
+
+        Assert.Equal([3UL, 2UL, 1UL], blocks.Select(block => block.Height));
+        Assert.Equal(["2023-11-14T22:13:20.123456789Z", null, "2023-11-14T22:13:19Z"], blocks.Select(block => block.CreatedAt));
+        Assert.Equal(new string('2', 63) + "3", blocks[1].Hash);
+        Assert.Equal(new string('1', 64), blocks[1].PreviousBlockHash);
+        Assert.Null(blocks[1].TransactionsHash);
+        Assert.Equal(UnknownTime.Trim(), JsonSerializer.Serialize(blocks[1]));
+        Assert.Equal(blocks[1], new ToriiExplorerBlock
+        {
+            Hash = blocks[1].Hash, Height = 2, CreatedAt = null, PreviousBlockHash = blocks[1].PreviousBlockHash,
+        });
     }
 
     [Theory]
@@ -372,11 +404,46 @@ public sealed class ToriiCollectionTests
     }
 
     [Fact]
+    public async Task AccountRowsRetainControllerStatusAndAllowIdOnlyProjection()
+    {
+        var pages = new Queue<string>(
+        [
+            $$$"""{"items":[{"id":"{{{AccountId}}}","controller":{"status":"too_large"}}],"next_cursor":null}""",
+            $$"""{"items":[{"id":"{{AccountId}}"}],"next_cursor":null}""",
+        ]);
+        using var handler = new RecordingHandler(_ => Page(pages.Dequeue()));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var account = Assert.Single(
+            (await client.Accounts.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
+        Assert.Equal(AccountId, account.Id);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, account.Controller);
+
+        var projected = await client.Accounts.Rows.GetPageAsync(
+            new ListQuery { Select = ["id"] }, TestContext.Current.CancellationToken);
+        Assert.Equal(AccountId, Assert.Single(projected.Items)["id"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"controller\":null}")]
+    [InlineData("{\"controller\":{\"status\":\"unknown\"}}")]
+    public async Task FullAccountRowsRequireController(string fields)
+    {
+        var row = JsonNode.Parse(fields)!.AsObject();
+        row["id"] = AccountId;
+        using var handler = new RecordingHandler(_ => Page($$"""{"items":[{{row.ToJsonString()}}],"next_cursor":null}"""));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<JsonException>(() =>
+            client.Accounts.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Contains("controller", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AssetDefinitionRowsCarryTheDefinitionRecordAndAliasBinding()
     {
         using var handler = new RecordingHandler(_ => Page("""
             {"items":[{"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","name":"Digital Shekel","alias":"ds#boi.is",
-              "owned_by":"o","owning_domain":"boi.is","mintable":"Infinitely","description":null,
+              "owned_by":"o","owning_domain":"boi.is","owning_dataspace":null,"mintable":"Infinitely","description":null,
               "spec":{"scale":2},"balance_scope_policy":"Global",
               "alias_binding":{"alias":"ds#boi.is","status":"active","bound_at_ms":12},
               "metadata":{"tier":3}}],"next_cursor":null}
@@ -388,12 +455,28 @@ public sealed class ToriiCollectionTests
 
         Assert.Equal("Digital Shekel", definition.Name);
         Assert.Equal("boi.is", definition.OwningDomain);
+        Assert.Null(definition.OwningDataspace);
         Assert.Equal(2, definition.Spec!["scale"]!.GetValue<int>());
         Assert.Equal("Global", definition.BalanceScopePolicy!.GetValue<string>());
         Assert.Equal(12UL, definition.AliasBinding!.BoundAtMs);
         Assert.Null(definition.AliasBinding.LeaseExpiryMs);
         Assert.Equal(3, definition.Metadata!["tier"]!.GetValue<int>());
         Assert.Equal("""{}""", Assert.Single(handler.Requests).Body);
+    }
+
+    [Fact]
+    public async Task AssetDefinitionRowReadsDirectDataSpaceExactly()
+    {
+        using var handler = new RecordingHandler(_ => Page("""
+            {"items":[{"id":"7ZepsJTHCVLKsrFFNZGSRGZgvBhv","owning_domain":null,
+              "owning_dataspace":"8648377547929788715"}],"next_cursor":null}
+            """));
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var definition = Assert.Single(
+            (await client.AssetDefinitions.GetPageAsync(cancellationToken: TestContext.Current.CancellationToken)).Items);
+
+        Assert.Equal(8648377547929788715UL, definition.OwningDataspace);
+        Assert.Null(definition.OwningDomain);
     }
 
     [Fact]

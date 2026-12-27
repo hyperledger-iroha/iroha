@@ -64,6 +64,22 @@ fn fixture_with_effects(
     fixture_with_effects_in_root(pipeline_transfer, fee_and_protocol, None)
 }
 
+fn pipeline_gas(body: &[InstructionBox], index: usize) -> u64 {
+    let instructions = crate::gas::meter_instructions(body, &crate::gas::DEFAULT_ZK_GAS)
+        .expect("gas quote must complete for this fixture");
+    // Both inputs use Alice. Only the successful first input records her controller.
+    if index == 0 {
+        instructions
+            + crate::gas::account_controller_record_gas(
+                &iroha_data_model::account::AccountController::single(
+                    ALICE_KEYPAIR.public_key().clone(),
+                ),
+            )
+    } else {
+        instructions
+    }
+}
+
 fn fixture_with_effects_in_root(
     pipeline_transfer: bool,
     fee_and_protocol: bool,
@@ -429,8 +445,7 @@ fn fixture_with_effects_in_root(
         ))],
         vec![Unregister::trigger("owned_inventory_absent".parse().unwrap()).into()],
     ] {
-        let gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
-            .expect("gas quote must complete for this fixture");
+        let gas = pipeline_gas(&body, contexts.len());
         let mut tx = TransactionBuilder::new(
             state.network_id,
             ALICE_ID.clone(),
@@ -462,6 +477,7 @@ fn fixture_with_effects_in_root(
                 &state.pipeline,
                 &state.zk.gas,
                 tx.payload(),
+                &iroha_test_samples::sample_account_witness(&tx.payload().authority),
                 u64::try_from(header.creation_time().as_millis()).unwrap(),
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),
@@ -675,7 +691,7 @@ fn actual_three_phase_zero_transcript_inventory_retains_every_call_in_output_ord
             .all(|entry| entry.route == FastpqSourceRouteV1::Unrouted
                 && entry.dataspace_id == DataSpaceId::UNIVERSAL)
     );
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     // A second consumer cannot obtain or finalize the already sealed source owner.
     assert!(
         block
@@ -707,10 +723,7 @@ fn known_rejected_call_capture_and_typed_protocol_extra_remain_owned() {
         let Executable::Instructions(body) = transaction.instructions() else {
             panic!("instruction fee fixture")
         };
-        Quantity::from(
-            crate::gas::meter_instructions(body.as_ref(), &crate::gas::DEFAULT_ZK_GAS)
-                .expect("gas quote must complete for this fixture"),
-        )
+        Quantity::from(pipeline_gas(body.as_ref(), index))
     };
     let success_fee = gas_fee(0);
     let rejected_fee = gas_fee(1);
@@ -836,7 +849,7 @@ fn known_rejected_call_capture_and_typed_protocol_extra_remain_owned() {
         assert_eq!(delta.to_account, *BOB_ID);
         assert_eq!(delta.amount, fee);
     }
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     assert!(matches!(
         block.commit().unwrap_err(),
         TransactionsBlockError::ExecutionOutputCapacity
@@ -1054,7 +1067,7 @@ fn owned_seal_still_rejects_late_applied_capture_after_transcript_drain() {
     assert!(block.fastpq_transcripts.is_empty());
     assert_eq!(source.fastpq_transcripts().len(), 1);
     assert_eq!(source.fastpq_transcripts()[&call].len(), 1);
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     // The completed output owner refuses the attempted append before it can
     // invalidate the original source. The paired inspection test below reaches
     // the actual accumulator's applied-after-seal rejection before completion.
@@ -1072,7 +1085,7 @@ fn owned_seal_still_rejects_late_applied_capture_after_transcript_drain() {
     );
     assert_eq!(source.fastpq_transcripts(), &archive);
     assert!(block.fastpq_transcripts.is_empty());
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     assert!(matches!(
         block.commit().unwrap_err(),
         TransactionsBlockError::ExecutionOutputCapacity
@@ -1228,7 +1241,7 @@ fn actual_private_root_pipeline_and_time_keep_authenticated_invocation_dataspace
             FastpqSourceExecutionKindV1::ExecutionCall
         );
     }
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     // This actual producer/inventory control does not supply a QC or claim finality.
     assert!(matches!(
         block.commit().unwrap_err(),

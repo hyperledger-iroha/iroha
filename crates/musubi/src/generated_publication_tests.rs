@@ -293,7 +293,9 @@ fn changed_current_binding_and_readonly_absence_cannot_create_namespace_attempt(
         let original = parent_image(&fixture);
         let context = fixture.context().unwrap();
         assert!(ensure_namespace(&context, &fixture.namespace.binding.namespace, false).is_err());
-        server.join().unwrap();
+        let observed: MusubiOrderedPrefixQueryV1 =
+            norito::json::from_slice(&server.join().expect("namespace query")).unwrap();
+        assert_eq!(observed, response.query);
         assert_eq!(parent_image(&fixture), original);
         fixture.no_http();
     }

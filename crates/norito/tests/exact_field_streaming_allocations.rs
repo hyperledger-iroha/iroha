@@ -9,6 +9,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
 };
+mod allocations;
 #[path = "fixed_frame.rs"]
 mod fixed_frame;
 struct TrackingAllocator;
@@ -96,8 +97,217 @@ fn allocations_during(operation: impl FnOnce()) -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
+fn single_allocation_block(encode: impl Fn() -> Vec<u8>) -> Vec<u8> {
+    let mut actual = encode();
+    REQUESTED_ALLOCATION_BYTES.with(|bytes| bytes.set(0));
+    let calls = allocations_during(|| actual = encode());
+    let requested = REQUESTED_ALLOCATION_BYTES.with(Cell::get);
+    assert_eq!(calls, 1);
+    assert_eq!(requested, actual.len());
+    actual
+}
+
 #[test]
-fn three_column_ncb_byte_rows_only_allocate_the_body_and_flag_mask() {
+fn all_aos_shapes_allocate_their_exact_size_once() {
+    use norito::{
+        aos,
+        columnar::EnumBorrow,
+        core::{WireLayout, WireLayoutGuard},
+    };
+
+    let text = "é".repeat(64);
+    let name = text.as_str();
+    let bytes = name.as_bytes();
+    let numbers = [(0, None, true), (u64::MAX, Some(u32::MAX), false)];
+    let names = [
+        (1, Some(name), false),
+        (2, None, true),
+        (3, Some(""), false),
+    ];
+    let variants = [
+        (4, EnumBorrow::Code(0), true),
+        (5, EnumBorrow::Name(name), false),
+    ];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        single_allocation_block(|| aos::encode_rows_u64_u32_bool(&[(1, 2, true); 128]));
+        single_allocation_block(|| aos::encode_rows_u64_optu32_bool(&numbers));
+        single_allocation_block(|| aos::encode_rows_u64_optstr_bool(&names));
+        single_allocation_block(|| aos::encode_rows_u64_enum_bool(&variants));
+        single_allocation_block(|| aos::encode_rows_u64_str_bool(&[(1, name, false)]));
+        single_allocation_block(|| aos::encode_rows_u64_bytes_bool(&[(1, bytes, false)]));
+        single_allocation_block(|| aos::encode_rows_u64_str_u32_bool(&[(1, name, 2, true)]));
+        single_allocation_block(|| aos::encode_rows_u64_bytes_u32_bool(&[(1, bytes, 2, true)]));
+    }
+}
+
+#[test]
+fn small_ncb_winner_skips_the_aos_allocation() {
+    use norito::{
+        columnar,
+        core::{WireLayout, WireLayoutGuard},
+    };
+
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let field = [0xff; 128];
+    let rows = [(9, field.as_slice(), true); 64];
+    let expected = columnar::encode_ncb_u64_bytes_bool(&rows);
+    let tagged = single_allocation_block(|| columnar::encode_rows_u64_bytes_bool_adaptive(&rows));
+    assert_eq!(
+        tagged.split_first(),
+        Some((&columnar::ADAPTIVE_TAG_NCB, expected.as_slice()))
+    );
+}
+
+#[test]
+fn small_aos_winners_skip_the_ncb_allocation() {
+    use norito::{
+        columnar::{self as ncb, EnumBorrow},
+        core::{WireLayout, WireLayoutGuard},
+    };
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    // Neither a single long label nor three words of repeated labels
+    // can pay for a dictionary. The probe should need no scratch buffer.
+    let name = "a single label cannot benefit from a dictionary";
+    for block in [
+        single_allocation_block(|| ncb::encode_rows_u64_str_bool_adaptive(&[(0, name, true)])),
+        single_allocation_block(|| {
+            ncb::encode_rows_u64_str_bool_adaptive(&[(0, "label", true); 2])
+        }),
+        single_allocation_block(|| ncb::encode_rows_u64_bytes_bool_adaptive(&[(0, b"", true)])),
+        single_allocation_block(|| ncb::encode_rows_u64_optstr_bool_adaptive(&[(0, None, true)])),
+        single_allocation_block(|| ncb::encode_rows_u64_optu32_bool_adaptive(&[(0, None, true)])),
+        single_allocation_block(|| ncb::encode_rows_u64_u32_bool_adaptive(&[(0, 2, true)])),
+        single_allocation_block(|| {
+            ncb::encode_rows_u64_bytes_u32_bool_adaptive(&[(0, b"", 2, true)])
+        }),
+        single_allocation_block(|| {
+            ncb::encode_rows_u64_str_u32_bool_adaptive(&[(0, name, 2, true)])
+        }),
+        single_allocation_block(|| {
+            ncb::encode_rows_u64_enum_bool_adaptive(&[(0, EnumBorrow::Name(name), true)])
+        }),
+        single_allocation_block(|| {
+            ncb::encode_rows_u64_enum_bool_adaptive(&[(0, EnumBorrow::Code(2), true)])
+        }),
+    ] {
+        assert_eq!(block[0], ncb::ADAPTIVE_TAG_AOS);
+    }
+}
+
+#[test]
+fn enum_and_integer_writers_size_deltas_without_temporary_columns() {
+    use norito::columnar::{self as ncb, EnumBorrow};
+
+    let integers = [(0, 0, true), (1 << 63, u32::MAX, true), (2, 3, false)];
+    let mixed = [
+        (3, EnumBorrow::Code(u32::MAX), false),
+        (1, EnumBorrow::Name("雪"), true),
+        (2, EnumBorrow::Code(0), true),
+        (2, EnumBorrow::Name(""), false),
+        (7, EnumBorrow::Code(1), false),
+    ];
+    for ids in [false, true] {
+        for codes in [false, true] {
+            let raw = single_allocation_block(|| {
+                ncb::encode_ncb_u64_enum_bool(&mixed, ids, false, codes)
+            });
+            let view = ncb::view_ncb_u64_enum_bool(&raw).unwrap();
+            assert!(view.iter_names_dense().eq(["雪", ""]));
+            assert!(view.iter_codes_dense().eq([u32::MAX, 0, 1]));
+            let raw =
+                single_allocation_block(|| ncb::encode_ncb_u64_u32_bool(&integers, ids, codes));
+            let view = ncb::view_ncb_u64_u32_bool(&raw).unwrap();
+            assert_eq!(view.id(1), 1 << 63);
+            assert_eq!(view.val(1), u32::MAX);
+        }
+    }
+    let codes: Vec<_> = (0..257)
+        .map(|i| (u64::from(i), EnumBorrow::Code(i), true))
+        .collect();
+    let tagged = single_allocation_block(|| ncb::encode_rows_u64_enum_bool_adaptive(&codes));
+    assert_eq!(tagged[0], ncb::ADAPTIVE_ENUM_TAG_NCB);
+    assert_eq!(
+        &tagged[1..],
+        ncb::encode_ncb_u64_enum_bool(&codes, true, false, true)
+    );
+}
+
+#[test]
+fn enum_view_shares_one_index_and_moves_owned_names_on_return() {
+    use norito::columnar::{EnumBorrow, encode_ncb_u64_enum_bool, view_ncb_u64_enum_bool};
+
+    let rows: Vec<_> = (0..257)
+        .map(|i| {
+            let payload = if i % 2 == 0 {
+                EnumBorrow::Name("naïve")
+            } else {
+                EnumBorrow::Code(i)
+            };
+            (u64::from(i), payload, true)
+        })
+        .collect();
+    let encoded = encode_ncb_u64_enum_bool(&rows, false, false, false);
+    // Keep both integer columns aligned regardless of the byte allocator.
+    let mut storage = vec![0; encoded.len() + 7];
+    let start = storage.as_ptr().align_offset(8);
+    let body = &mut storage[start..start + encoded.len()];
+    body.copy_from_slice(&encoded);
+    let mut view = view_ncb_u64_enum_bool(body).unwrap();
+    let builds = allocations_during(|| view = view_ncb_u64_enum_bool(body).unwrap());
+    // Big-endian hosts also need native copies of the IDs and codes.
+    assert_eq!(builds, if cfg!(target_endian = "little") { 1 } else { 3 });
+
+    let names = view.iter_names_flag_true_fast_rev();
+    let scans = allocations_during(|| {
+        assert!(names.eq(std::iter::repeat_n("naïve", 129)));
+        assert!(
+            view.iter_names_flag_true_fast()
+                .rev()
+                .eq(std::iter::repeat_n("naïve", 129))
+        );
+        assert!(
+            view.iter_codes_flag_true_indexed()
+                .rev()
+                .eq((1..257).step_by(2).rev())
+        );
+        assert!(view.iter_ids_flag_true_fast().rev().eq((0..257u64).rev()));
+        assert_eq!(view.iter_names_flag_true_indexed().count(), 129);
+        assert_eq!(view.iter_codes_flag_true_indexed().count(), 128);
+    });
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn owned_reverse_scans_allocate_only_the_selected_results() {
+    use norito::columnar::{EnumBorrow, encode_ncb_u64_enum_bool, view_ncb_u64_enum_bool};
+    let rows: Vec<_> = (0..1025u32)
+        .map(|i| {
+            let value = if i % 2 == 0 {
+                EnumBorrow::Name("雪")
+            } else {
+                EnumBorrow::Code(i)
+            };
+            (u64::from(i), value, i % 8 < 2)
+        })
+        .collect();
+    let bytes = encode_ncb_u64_enum_bool(&rows, true, true, true);
+    let view = view_ncb_u64_enum_bool(&bytes).unwrap();
+    let calls = allocations_during(|| {
+        let names = view.iter_names_flag_true_fast_rev();
+        let codes = view.iter_codes_flag_true_fast_rev();
+        let ids = view.iter_ids_flag_true_fast_rev();
+        assert_eq!((names.len(), codes.len(), ids.len()), (129, 128, 257));
+        assert!(names.eq(std::iter::repeat_n("雪", 129)));
+        assert!(codes.eq((1..1025u32).step_by(8).rev()));
+        assert!(ids.eq((0..1025u64).rev().filter(|i| i % 8 < 2)));
+    });
+    // Three exact output buffers plus one String per nonempty name.
+    assert_eq!(calls, 3 + 129);
+}
+
+#[test]
+fn three_column_ncb_byte_rows_pack_flags_in_the_output_allocation() {
     use norito::columnar;
 
     const N: usize = 1023;
@@ -141,18 +351,39 @@ fn three_column_ncb_byte_rows_only_allocate_the_body_and_flag_mask() {
             }
             expected.push(flags);
         }
-        let tagged = columnar::encode_rows_u64_bytes_bool_adaptive(&rows);
+        let actual = single_allocation_block(|| columnar::encode_ncb_u64_bytes_bool(&rows));
+        assert_eq!(actual, expected);
+        let tagged =
+            single_allocation_block(|| columnar::encode_rows_u64_bytes_bool_adaptive(&rows));
         assert_eq!(
             tagged.split_first(),
             Some((&columnar::ADAPTIVE_TAG_NCB, expected.as_slice()))
         );
-        let mut actual = Vec::new();
-        REQUESTED_ALLOCATION_BYTES.with(|bytes| bytes.set(0));
-        let calls = allocations_during(|| actual = columnar::encode_ncb_u64_bytes_bool(&rows));
-        let requested = REQUESTED_ALLOCATION_BYTES.with(Cell::get);
-        assert_eq!(actual, expected);
-        assert_eq!(calls, 2);
-        assert_eq!(requested, expected.len() + N.div_ceil(8));
+    }
+}
+
+#[test]
+fn optional_columns_pack_presence_values_and_flags_in_the_output_allocation() {
+    use norito::columnar;
+
+    let strings: Vec<_> = (0..1023_u64)
+        .map(|i| (i, [None, Some(""), Some("雪")][i as usize % 3], i % 2 == 0))
+        .collect();
+    let numbers: Vec<_> = strings
+        .iter()
+        .map(|&(id, name, flag)| (id, name.map(|_| id as u32), flag))
+        .collect();
+    let raw = single_allocation_block(|| columnar::encode_ncb_u64_optstr_bool(&strings));
+    let tagged =
+        single_allocation_block(|| columnar::encode_rows_u64_optstr_bool_adaptive(&strings));
+    let raw_numbers = single_allocation_block(|| columnar::encode_ncb_u64_optu32_bool(&numbers));
+    let tagged_numbers =
+        single_allocation_block(|| columnar::encode_rows_u64_optu32_bool_adaptive(&numbers));
+    for (body, adaptive) in [(raw, tagged), (raw_numbers, tagged_numbers)] {
+        assert_eq!(
+            adaptive.split_first(),
+            Some((&columnar::ADAPTIVE_TAG_NCB, body.as_slice()))
+        );
     }
 }
 
@@ -173,7 +404,7 @@ fn three_column_small_byte_rows_keep_aos_on_an_equal_size() {
     let aos = aos::encode_rows_u64_bytes_bool(&rows);
     let ncb = columnar::encode_ncb_u64_bytes_bool(&rows);
     assert_eq!((aos.len(), ncb.len()), (429, 429));
-    let tagged = columnar::encode_rows_u64_bytes_bool_adaptive(&rows);
+    let tagged = single_allocation_block(|| columnar::encode_rows_u64_bytes_bool_adaptive(&rows));
     assert_eq!(
         tagged.split_first(),
         Some((&columnar::ADAPTIVE_TAG_AOS, aos.as_slice()))

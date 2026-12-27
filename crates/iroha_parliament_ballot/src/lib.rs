@@ -34,17 +34,16 @@
 //! # Status
 //!
 //! **Nothing here is qualified.** The data-model launch gate
-//! [`PARLIAMENT_BALLOT_QUALIFICATION_V1`] is `None`, so no attempt has the production
-//! purpose and binding production use stays disabled. Core runs these rules only on a root
-//! whose selection installs the anonymous Parliament definition family
-//! (`specs/parliament_private_ballot_design.md` §12.3), for attempts of the candidate-testing
-//! purpose a genesis selected; no live network has activated the family. This crate neither
-//! reads nor changes the gate: its real candidate proofs and protocol rules are available
-//! for engineering tests now. Run `scripts/test_parliament_ballot_local.sh` for
+//! [`PARLIAMENT_BALLOT_QUALIFICATION_V1`] is `None`. General binding use stays disabled.
+//! Core requires a root whose selection installs the anonymous Parliament definition
+//! family (`specs/parliament_private_ballot_design.md` §12.3). A genesis testing policy
+//! cannot install it or authorize enactment. The separate network-bootstrap authority
+//! covers only runtime upgrades on its authorized deployment and grants no qualification.
+//!
+//! Run `scripts/test_parliament_ballot_local.sh` for
 //! registration, wallet admission/execution, corpus closure and replay, or add `--full` for
 //! the complete crate suite. These tests use an in-memory board with fixture authority and
-//! anchors; they do not establish network finality or qualification. No verification step
-//! is a placeholder.
+//! anchors. They do not establish network finality or qualification.
 //!
 //! # One row
 //!

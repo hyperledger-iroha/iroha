@@ -215,17 +215,18 @@ fn native_bridge_cancelled_queued_read_retains_original_until_disk_work_ends() {
         // Drop the actual read future while its already-submitted disk job remains queued.
         drop(read);
         drop(opened);
+        assert!(weak.upgrade().is_some());
         assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
         assert!(fs::rename(&root, temporary.path().join("moved")).is_err());
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("detached disk job releases its own original");
+        // Weak::upgrade can fail before the original's directory handles
+        // finish closing. Queue a barrier behind the read on the sole worker.
+        tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(|| ()))
+            .await
+            .expect("detached disk job completes")
+            .expect("blocking worker reaches the barrier");
+        assert!(weak.upgrade().is_none());
         fs::write(&path, b"released").unwrap();
         fs::rename(&root, temporary.path().join("moved")).unwrap();
     });

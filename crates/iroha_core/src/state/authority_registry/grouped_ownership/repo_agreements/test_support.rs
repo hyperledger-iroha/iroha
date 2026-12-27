@@ -2,7 +2,7 @@
 use super::*;
 use crate::test_allocations::allocations_during;
 use iroha_data_model::{
-    account::{Account, AccountController},
+    account::Account,
     asset::{AssetDefinitionId, AssetId},
     prelude::Registrable,
     repo::{RepoCashLeg, RepoCollateralLeg, RepoGovernance},
@@ -91,17 +91,8 @@ impl Geometry for RepoAgreementId {
 }
 impl Geometry for AccountId {
     fn units(&self) -> u64 {
-        match self.controller() {
-            AccountController::Single(key) => 2 + key.input_payload_len() as u64,
-            AccountController::Multisig(policy) => {
-                12 + policy.members().len() as u64
-                    + policy
-                        .members()
-                        .iter()
-                        .map(|m| 3 + m.public_key().input_payload_len() as u64)
-                        .sum::<u64>()
-            }
-        }
+        // An account ID is the fixed 50-byte commitment of every class.
+        iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64
     }
 }
 fn logical<K: mv::Key, V: mv::Value>(

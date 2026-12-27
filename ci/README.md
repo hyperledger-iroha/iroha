@@ -16,11 +16,34 @@ its bounded runtime, the ordinary coverage requirement remains in force.
 ## Affected Rust lanes
 
 `ci/rust_lanes.toml` assigns every Cargo workspace package to exactly one
-validation lane. `scripts/rust_ci.py` reads locked Cargo metadata, identifies
+validation lane. Lane names must match `[a-z0-9][a-z0-9_-]*` because CI uses
+them in artifact and cache keys. `scripts/rust_ci.py` reads locked Cargo metadata, identifies
 the package that owns each changed path, and expands that seed through the
-workspace reverse-dependency graph. The PR workflow runs locked Clippy, build,
+workspace reverse-dependency graph. A dev-only edge selects the dependent's
+tests and stops there. Normal and build edges continue through workspace and
+external packages, including when the same dependency also has a dev edge.
+The PR workflow runs locked Clippy, build,
 test, and documentation commands for the resulting package sets, then exposes
 one required aggregate result.
+
+The [isolated test workflow](../.github/workflows/rust_package_isolation.yml)
+runs weekly and on manual dispatch. It checks the complete lane inventory
+against locked Cargo metadata, including members outside the default set.
+Each package gets a separate `cargo test --locked --no-run --package` invocation
+so another member cannot supply a missing dependency feature. Tool packages
+whose test targets all require `dev-tools` enable it for that invocation only.
+No test binaries run. The scanner support package declares no test targets.
+
+Preview the groups with `python3 scripts/rust_ci.py isolated-tests --matrix`.
+Reproduce a subset with
+`python3 scripts/rust_ci.py isolated-tests --packages iroha,iroha_cli`.
+Add `--dry-run` to print the commands without compiling.
+
+Run `scripts/ci_check_shielded_merkle.sh` for the shielded commitment vectors
+and membership proofs, or `scripts/sm_interop_matrix.sh` for SM2 and SM3
+interoperability with available OpenSSL and Tongsuo tools; it fails when no tool
+was compared for either algorithm. Both select modules in the shared
+`iroha_crypto_group_01` test binary and accept extra Cargo test arguments.
 
 Binary-free execution packages run in separate data-model, IVM/Kotodama,
 KAGEMUSHA proof, and general execution jobs. Each selected package keeps its
@@ -28,6 +51,11 @@ supported feature plan and all four checks. These jobs and binary-free jobs
 containing `iroha_core` use the qualified CI image after the host provisions
 16 GiB of additional swap. One selected execution job enforces the data-model
 compile-unit budget even when the selection omits the model itself.
+
+Both jobs in `formal_lean.yml` compile `iroha_core` on GitHub-hosted Linux.
+They reserve the same 16 GiB of additional swap before restoring caches and
+limit Cargo to two parallel jobs. The swap helper requires 24 GiB of free
+build space after provisioning.
 
 Torii integration tests require its explicit `test-fixtures` feature. The routed
 test command enables it whenever Torii is selected; a direct full Torii run uses
@@ -251,7 +279,10 @@ Five fast, read-only checks keep structural and provisioning debt from returning
   workspace member. Capability bundles belong to the crate or binary that
   consumes them.
 - `python3 scripts/check_workspace_target_inventory.py` keeps ordinary
-  workspace builds limited to the first-release shipping executables. Fixture
+  workspace builds limited to the first-release shipping executables. It joins
+  locked Cargo target metadata to the workspace roots from `cargo tree` with
+  normal and build edges across all platforms. This keeps test-only fixture
+  features out of the default binary count. Fixture
   generators, probes, benchmarks, and evidence tools require explicit opt-in.
   The standalone SoraFS software signer is release-only and requires the
   `irohad/external-software-signer-bin` feature; the shared daemon-side signer

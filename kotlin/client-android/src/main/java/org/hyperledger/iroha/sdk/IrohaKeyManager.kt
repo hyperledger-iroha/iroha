@@ -420,7 +420,7 @@ class IrohaKeyManager private constructor(
         /** Creates a manager that uses the provided providers in priority order. */
         @JvmStatic
         fun fromProviders(providers: List<KeyProvider>): IrohaKeyManager =
-            fromProviders(providers, SigningAlgorithm.ED25519)
+            fromProviders(providers, SigningAlgorithm.DEFAULT)
 
         /** Creates a manager that uses the provided providers in priority order. */
         @JvmStatic
@@ -432,7 +432,7 @@ class IrohaKeyManager private constructor(
         /** Creates a manager with explicit keystore telemetry configuration. */
         @JvmStatic
         fun fromProviders(providers: List<KeyProvider>, telemetry: KeystoreTelemetryEmitter): IrohaKeyManager =
-            IrohaKeyManager(providers, telemetry, SigningAlgorithm.ED25519)
+            IrohaKeyManager(providers, telemetry, SigningAlgorithm.DEFAULT)
 
         /** Creates a manager with explicit keystore telemetry configuration. */
         @JvmStatic
@@ -444,7 +444,7 @@ class IrohaKeyManager private constructor(
 
         /** Creates a manager with a software provider only (desktop/emulator friendly). */
         @JvmStatic
-        fun withSoftwareProvider(signingAlgorithm: SigningAlgorithm = SigningAlgorithm.ED25519): IrohaKeyManager =
+        fun withSoftwareProvider(signingAlgorithm: SigningAlgorithm = SigningAlgorithm.DEFAULT): IrohaKeyManager =
             IrohaKeyManager(
                 listOf(SoftwareKeyProvider(signingAlgorithm)),
                 KeystoreTelemetryEmitter.noop(),
@@ -459,7 +459,7 @@ class IrohaKeyManager private constructor(
         fun withExportableSoftwareKeys(
             exportStore: KeyExportStore,
             passphraseProvider: KeyPassphraseProvider,
-            signingAlgorithm: SigningAlgorithm = SigningAlgorithm.ED25519,
+            signingAlgorithm: SigningAlgorithm = SigningAlgorithm.DEFAULT,
         ): IrohaKeyManager = IrohaKeyManager(
             listOf(
                 SoftwareKeyProvider(
@@ -473,10 +473,10 @@ class IrohaKeyManager private constructor(
             signingAlgorithm,
         )
 
-        /** Creates a manager with an optional keystore provider and a software fallback. */
+        /** Creates a software ML-DSA-65 manager for app-level signing. */
         @JvmStatic
         fun withDefaultProviders(): IrohaKeyManager =
-            withDefaultProviders(KeyGenParameters.builder().build())
+            withDefaultProviders(SigningAlgorithm.DEFAULT)
 
         /** Creates a manager with the supplied app-level signing algorithm. */
         @JvmStatic

@@ -189,10 +189,19 @@ isi "iroha.sumeragi.amx.relay_prepared.v1" where
 /-- A verified boundary of the current epoch advances the tracker; a stale one changes nothing. -/
 def handedOff (ctx : GCtx) (f : GState) (d : Nat) (t : Tracker) (b : Block) : Option GState :=
   if t.verify ctx.crypto [] b = true then
-    if b.epoch ≠ t.current.number then some f
+    if b.epoch ≠ t.current.number then
+      if t.replaysBoundary ctx.crypto b then some f else none
     else (t.next ctx.crypto b).map fun n =>
       { f with dataspaces := f.dataspaces.map fun x => if x.1 = d then (d, t.advance n) else x }
   else none
+
+/-- A stale participant certificate succeeds precisely for the original boundary replay. -/
+theorem handedOff_stale_iff {ctx : GCtx} {f g : GState} {d : Nat} {t : Tracker} {b : Block}
+    (old : b.epoch ≠ t.current.number) :
+    handedOff ctx f d t b = some g ↔
+      t.verify ctx.crypto [] b = true ∧ t.replaysBoundary ctx.crypto b = true ∧ f = g := by
+  cases hv : t.verify ctx.crypto [] b <;> cases hr : t.replaysBoundary ctx.crypto b <;>
+    simp [handedOff, old, hv, hr]
 
 def handoffGuards (ctx : GCtx) (f : GState) (d : Nat) : Guards :=
   [(!f.captured || (f.entries.filter fun e => e.decided.isNone &&
@@ -232,7 +241,9 @@ theorem handoff_contiguous {ctx : GCtx} {d : Nat} {b : Block} {w w' : World GSta
   split at hf
   · rename_i hv
     split at hf
-    · cases hf; exact .inl rfl
+    · split at hf
+      · cases hf; exact .inl rfl
+      · cases hf
     · simp only [Option.map_eq_some_iff] at hf
       obtain ⟨n, hn, rfl⟩ := hf
       unfold Tracker.next at hn
@@ -253,6 +264,7 @@ theorem handoff_permissionless (ctx : GCtx) (d : Nat) (b : Block) (w : World GSt
 
 isi "iroha.sumeragi.amx.relay_handoff.v1" where
   rust := ["crates/iroha_core/src/sumeragi/amx/mod.rs::impl Execute for RelayAmxHandoffV1",
+    "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub fn verify_handoff",
     "crates/iroha_data_model/src/sumeragi_amx/tracker.rs::pub(super) fn apply_handoff_retaining_evicted",
     "crates/iroha_core/src/runtime/native_amx_capture.rs::fn guard_global_handoff_checked"]
   model := handoff

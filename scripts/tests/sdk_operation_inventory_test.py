@@ -38,6 +38,11 @@ def test_inventory_is_exact_and_preserves_every_explicit_operation(generated: by
     assert operator["authentication"] == "operator_signature"
     assert operator["admission"] == "operator"
     assert operator["private_no_store"] == "true"
+    proof = operations["game.sessions.proof"]
+    assert proof["path"] == "/v1/games/sessions/{session_id}/proof"
+    assert (proof["method"], proof["admission"], proof["effect"]) == ("GET", "public", "read")
+    assert (proof["sdk"], proof["openapi"], proof["mcp"]) == ("true", "true", "false")
+    assert proof["private_no_store"] == "true"
     stream = operations["blocks.stream_websocket"]
     assert stream["transport"] == "websocket"
     assert stream["admission"] == "authenticated_account"

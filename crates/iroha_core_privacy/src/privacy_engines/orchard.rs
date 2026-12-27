@@ -1964,6 +1964,34 @@ pub(crate) mod tests {
         )
     }
     #[test]
+    fn wallet_change_constructor_preserves_borrowed_memo_and_selected_scope() {
+        let spending_key = spending_key(0x39);
+        let memo = [0x5a; 512];
+        for (internal_scope, expected_scope) in [(false, Scope::External), (true, Scope::Internal)]
+        {
+            let input = OrchardChangeProverInputV1::from_wallet_parts_v1(
+                *spending_key.to_bytes(),
+                internal_scope,
+                17,
+                23,
+                &memo,
+            )
+            .expect("canonical wallet change input");
+            assert_eq!(input.diversifier_index, 17);
+            assert_eq!(input.value, 23);
+            assert_eq!(input.memo, memo);
+            assert_eq!(
+                FullViewingKey::from(&input.spending_key)
+                    .address_at(input.diversifier_index, input.scope)
+                    .to_raw_address_bytes(),
+                FullViewingKey::from(&spending_key)
+                    .address_at(17_u32, expected_scope)
+                    .to_raw_address_bytes(),
+                "the retained key and requested scope must derive the exact wallet address"
+            );
+        }
+    }
+    #[test]
     fn wallet_spend_constructor_binds_key_note_path_and_retained_anchor() {
         let valid = wallet_spend_parts(0x31, 0x31);
         OrchardSpendProverInputV1::from_wallet_parts_v1(

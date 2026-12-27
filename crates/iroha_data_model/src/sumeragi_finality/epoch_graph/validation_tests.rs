@@ -18,6 +18,20 @@ fn params() -> ChainParamsRecord {
     ChainParamsRecord::from_core(&ChainParams::default())
 }
 
+#[test]
+fn schedule_slot_storage_counts_spare_capacity_without_changing_entries() {
+    let mut schedule = ConsensusSchedule::empty();
+    assert_eq!(schedule.retained_slot_bytes(), 0);
+    schedule.entries.reserve_exact(11);
+    schedule.entries.push(slot(1, &fixture(4)));
+    assert_eq!(schedule.entries().len(), 1);
+    assert_eq!(
+        schedule.retained_slot_bytes(),
+        schedule.entries.capacity() * std::mem::size_of::<ScheduledSlot>()
+    );
+    assert!(schedule.retained_slot_bytes() >= 11 * std::mem::size_of::<ScheduledSlot>());
+}
+
 fn slot(height: u64, epoch: &ValidatorEpochContextV1) -> ScheduledSlot {
     ScheduledSlot::Ready(ScheduledConfig {
         height,

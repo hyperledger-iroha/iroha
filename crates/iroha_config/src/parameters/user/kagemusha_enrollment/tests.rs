@@ -70,7 +70,7 @@ fn fixture() -> KagemushaEnrollmentIssuer {
     KagemushaEnrollmentIssuer {
         revision: 1,
         scope_hex: "01".repeat(32),
-        journal_dir: "/var/lib/iroha/enrollment".into(),
+        journal_dir: absolute_fixture_path("var/lib/iroha/enrollment"),
         request_timeout_ms: 5000,
         max_inflight: 16,
         providers: vec![KagemushaEnrollmentProvider {
@@ -83,20 +83,22 @@ fn fixture() -> KagemushaEnrollmentIssuer {
             release_digest_hex: "12".repeat(32),
             service_origin_digest_hex: "13".repeat(32),
             observation_endpoint: "https://provider.example/eligibility".into(),
-            observation_credential: "/var/lib/iroha/private/provider-credential".into(),
+            observation_credential: absolute_fixture_path(
+                "var/lib/iroha/private/provider-credential",
+            ),
             observation_tls_root: None,
             worker: KagemushaEnrollmentWorker {
-                python_executable: "/opt/issuer/python".into(),
+                python_executable: absolute_fixture_path("opt/issuer/python"),
                 python_sha256_hex: "41".repeat(32),
-                verifier_archive: "/opt/issuer/verifier.pyz".into(),
+                verifier_archive: absolute_fixture_path("opt/issuer/verifier.pyz"),
                 verifier_sha256_hex: "42".repeat(32),
-                openssl_executable: "/opt/issuer/openssl".into(),
+                openssl_executable: absolute_fixture_path("opt/issuer/openssl"),
                 openssl_sha256_hex: "43".repeat(32),
-                attestation_root: Some("/opt/issuer/root.pem".into()),
-                store_directory: "/var/lib/issuer/worker".into(),
+                attestation_root: Some(absolute_fixture_path("opt/issuer/root.pem")),
+                store_directory: absolute_fixture_path("var/lib/issuer/worker"),
                 exchange_timeout_ms: 60_000,
             },
-            signer_private_key: "/var/lib/iroha/private/enrollment-signer".into(),
+            signer_private_key: absolute_fixture_path("var/lib/iroha/private/enrollment-signer"),
         }],
     }
 }
@@ -114,10 +116,11 @@ fn canonical_boundaries_reject_aliases_and_excessive_input_before_decode() {
 
 #[test]
 fn paths_and_endpoints_do_not_accept_credentials_or_ambiguous_routing() {
-    assert!(absolute_path(Path::new("/private/issuer")).is_ok());
-    for value in ["relative", "/private/../issuer"] {
-        assert!(absolute_path(Path::new(value)).is_err());
-    }
+    assert!(absolute_path(&absolute_fixture_path("private/issuer")).is_ok());
+    assert!(absolute_path(Path::new("relative")).is_err());
+    let traversal = absolute_fixture_path("private/../issuer");
+    assert!(traversal.is_absolute());
+    assert!(absolute_path(&traversal).is_err());
     assert!(endpoint("https://provider.example/eligibility").is_ok());
     for value in [
         "http://provider.example/",
@@ -173,6 +176,7 @@ fn optional_observation_tls_root_defaults_to_none_and_preserves_explicit_file_se
     use iroha_config_base::{read::ConfigReader, toml::TomlSource};
 
     let provider = fixture().providers.remove(0);
+    let private = absolute_fixture_path("private");
     let mut table = toml::Table::new();
     for (name, value) in [
         (
@@ -190,26 +194,33 @@ fn optional_observation_tls_root_defaults_to_none_and_preserves_explicit_file_se
             provider.service_origin_digest_hex,
         ),
         ("observation_endpoint", provider.observation_endpoint),
-        ("observation_credential", "/private/transport".to_owned()),
-        ("signer_private_key", "/private/signer".to_owned()),
+        (
+            "observation_credential",
+            private.join("transport").display().to_string(),
+        ),
+        (
+            "signer_private_key",
+            private.join("signer").display().to_string(),
+        ),
     ] {
         table.insert(name.into(), toml::Value::String(value));
     }
     let worker: toml::Table = toml::from_str(&format!(
         r#"
-python_executable = "/private/python"
+python_executable = '{private}/python'
 python_sha256_hex = "{}"
-verifier_archive = "/private/verifier.pyz"
+verifier_archive = '{private}/verifier.pyz'
 verifier_sha256_hex = "{}"
-openssl_executable = "/private/openssl"
+openssl_executable = '{private}/openssl'
 openssl_sha256_hex = "{}"
-attestation_root = "/private/apple-root.pem"
-store_directory = "/private/store"
+attestation_root = '{private}/apple-root.pem'
+store_directory = '{private}/store'
 exchange_timeout_ms = 60000
 "#,
         "41".repeat(32),
         "42".repeat(32),
         "43".repeat(32),
+        private = private.display(),
     ))
     .unwrap();
     table.insert("worker".into(), toml::Value::Table(worker));
@@ -220,9 +231,10 @@ exchange_timeout_ms = 60000
         .unwrap();
     assert_eq!(parsed.observation_tls_root, None);
     assert_eq!(parsed.checked().unwrap().observation_tls_root, None);
+    let tls_root = private.join("middleware-root.der");
     table.insert(
         "observation_tls_root".into(),
-        toml::Value::String("/private/middleware-root.der".into()),
+        toml::Value::String(tls_root.display().to_string()),
     );
     let parsed = ConfigReader::new()
         .without_env()
@@ -231,18 +243,19 @@ exchange_timeout_ms = 60000
         .unwrap()
         .checked()
         .unwrap();
-    assert_eq!(
-        parsed.observation_tls_root,
-        Some(PathBuf::from("/private/middleware-root.der"))
-    );
+    assert_eq!(parsed.observation_tls_root, Some(tls_root));
 }
 
 #[test]
 fn optional_observation_tls_root_refuses_relative_and_traversing_paths() {
-    for path in ["", "relative.der", "/private/../root.der"] {
+    for path in [
+        PathBuf::new(),
+        PathBuf::from("relative.der"),
+        absolute_fixture_path("private/../root.der"),
+    ] {
         let mut selected = fixture();
-        selected.providers[0].observation_tls_root = Some(path.into());
-        assert!(selected.checked().is_err(), "{path}");
+        selected.providers[0].observation_tls_root = Some(path.clone());
+        assert!(selected.checked().is_err(), "{path:?}");
     }
 }
 
@@ -319,7 +332,8 @@ fn absent_trust_and_unbounded_limits_never_fall_back() {
 #[test]
 fn debug_omits_custody_paths_handles_and_endpoints() {
     let mut input = fixture();
-    input.providers[0].observation_tls_root = Some("/var/lib/private/tls-root.der".into());
+    input.providers[0].observation_tls_root =
+        Some(absolute_fixture_path("var/lib/private/tls-root.der"));
     for text in [
         format!("{input:?}"),
         format!("{:?}", input.providers[0]),
@@ -353,7 +367,7 @@ fn worker_original_paths_pins_timeouts_and_platform_are_required() {
     };
     let edits: [fn(&mut KagemushaEnrollmentWorker); 11] = [
         |worker| worker.python_executable = "relative".into(),
-        |worker| worker.verifier_archive = "/private/../archive".into(),
+        |worker| worker.verifier_archive = absolute_fixture_path("private/../archive"),
         |worker| worker.openssl_executable.clear(),
         |worker| worker.attestation_root = Some(PathBuf::new()),
         |worker| worker.attestation_root = None,

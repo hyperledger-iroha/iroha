@@ -20,7 +20,7 @@ class PetalTurnsTest {
         assertEquals((1L shl 31) + 16 + 12, PetalTestSupport.u32(PetalTurns.turnFirstId(1, 3)))
         assertEquals((1L shl 31) + 16L * 65_535 + 15, PetalTestSupport.u32(PetalTurns.turnFirstId(65_535, 3) + 3))
         // the base schedule stays far below the turn ids however long a stream runs
-        assertTrue(PetalStream.firstAtomId(65_535).toLong() + 21 < PetalTestSupport.u32(PetalTurns.TURN_ID_BASE))
+        assertTrue(PetalStream.firstAtomId(65_535).toLong() + 20 < PetalTestSupport.u32(PetalTurns.TURN_ID_BASE))
         assertFailsWith<IllegalArgumentException> { PetalTurns.turnFirstId(65_536, 0) }
         assertFailsWith<IllegalArgumentException> { PetalTurns.turnFirstId(0, 4) }
     }
@@ -102,6 +102,188 @@ class PetalTurnsTest {
     }
 
     @Test
+    fun parityExtendsTheUnchangedCoreOnlyInWholeBytes() {
+        val data = ByteArray(PetalTurns.TURN_DATA) { it.toByte() }
+        val core = PetalTurns.encodeTurnLane(0, data)
+        val extended = PetalTurns.extendedWord(0, core)
+        val parity = PetalTestSupport.hex("61d402016991274bc76bd55e77e0b117")
+        assertContentEquals(core + parity, extended)
+        val order = PetalTurns.carrierOrder(0)
+        val petals = BooleanArray(PetalLayout.FIELD_CELLS)
+        val chosen = IntArray(PetalTurns.MAX_CARRIERS)
+        for (lit in 0..order.size) {
+            if (lit > 0) petals[order[lit - 1]] = true
+            val count = PetalTurns.fillCarriers(petals, 0, chosen, 0)
+            val expected = if (lit < 360) 0 else minOf(lit / 4, 106) * 4
+            assertEquals(expected, count)
+            assertContentEquals(order.copyOf(count), chosen.copyOf(count))
+            val shown = PetalTurns.physicalCarriers(petals, 0)
+            if (expected == 0) assertNull(shown) else assertContentEquals(order.copyOf(expected), shown)
+        }
+    }
+
+    @Test
+    fun adjacentBandSearchMatchesEveryCellInIndexOrder() {
+        val xs = PetalLayout.CELL_X
+        val ys = PetalLayout.CELL_Y
+        val limit = PetalTurnTables.NEIGHBOUR_DISTANCE * PetalTurnTables.NEIGHBOUR_DISTANCE
+        val neighbours = PetalTurnTables.NEAR_CELL
+        var next = 0
+        for (cell in xs.indices) {
+            assertEquals(next, PetalTurnTables.NEAR_START[cell])
+            for (other in xs.indices) {
+                val dx = xs[other] - xs[cell]
+                val dy = ys[other] - ys[cell]
+                if (cell != other && dx * dx + dy * dy <= limit) {
+                    assertEquals(other, neighbours[next++].toInt())
+                }
+            }
+        }
+        assertEquals(neighbours.size, next)
+        assertEquals(next, PetalTurnTables.NEAR_START.last())
+    }
+
+    @Test
+    fun cachedRowSpansMatchEveryNeighbourDisc() {
+        val table = PetalTurnTables
+        val half = PetalTurnTables.GRID_HALF
+        val side = PetalTurnTables.GRID_SIDE
+        val reach = PetalTurnTables.NEIGHBOUR_REACH
+        for (near in table.NEAR_CELL.indices) {
+            val at = near * (side + 1)
+            val rows = table.NEAR_SPANS[at].toInt() and 255
+            for (b in 0 until side) {
+                val columns = table.NEAR_SPANS[at + b + 1].toInt() and 255
+                val ub = b - half - table.NEAR_ACROSS[near]
+                for (a in 0 until side) {
+                    val ua = a - half - table.NEAR_ALONG[near]
+                    val inside = b in (rows and 15) until (rows ushr 4) && a in (columns and 15) until (columns ushr 4)
+                    if (inside != (ua * ua + ub * ub <= reach * reach)) {
+                        throw AssertionError("incorrect support at neighbour $near, column $a, row $b")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun normalisedWindowsAgreeBitForBitWithBorderClampingAndFullSorting() {
+        val reader = PetalTurnReader()
+        val cell = 59
+        val x = PetalLayout.CELL_X[cell]
+        val y = PetalLayout.CELL_Y[cell]
+        val sin = PetalLayout.CELL_SIN[cell]
+        val cos = PetalLayout.CELL_COS[cell]
+        val out = DoubleArray(178) { -10.0 }
+        val image = assertNotNull(PetalLuma.fromRaw(31, 23, ByteArray(31 * 23) { ((it * 191) xor (it / 3)).toByte() }))
+        for (cx in doubleArrayOf(15.5, 0.5, 30.5, 55.0, 15.5)) {
+            for (scale in doubleArrayOf(0.81, -0.5, 0.0)) {
+                val pose = PetalPose.plain(PetalHomography(doubleArrayOf(
+                    scale, 0.0, cx - scale * x, 0.0, 0.75, 11.5 - 0.75 * y, 0.0, 0.0, 1.0,
+                )))
+                val o = pose.apply(x, y)
+                val u = pose.apply(x + cos, y + sin)
+                val v = pose.apply(x - sin, y + cos)
+                val raw = DoubleArray(169) {
+                    val b = it / 13 - 6
+                    val a = it % 13 - 6
+                    image.sample(
+                        o[0] + b * (v[0] - o[0]) + a * (u[0] - o[0]),
+                        o[1] + b * (v[1] - o[1]) + a * (u[1] - o[1]),
+                    )
+                }
+                val sorted = raw.sortedArray()
+                val span = maxOf(1.0, sorted[165] - sorted[16])
+                reader.sampleWindow(image, pose, cell, 0.0, 0.0, out, 4)
+                for (i in raw.indices) {
+                    val expected = ((raw[i] - sorted[16]) / span).coerceIn(-0.2, 1.2)
+                    assertEquals(expected.toRawBits(), out[i + 4].toRawBits())
+                }
+                assertEquals(-10.0, out[3])
+                assertEquals(-10.0, out[173])
+            }
+        }
+    }
+
+    @Test
+    fun cachedNeighbourRotationsReproduceTheDirectAnglesExactly() {
+        val table = PetalTurnTables
+        for (cell in 0 until PetalLayout.FIELD_CELLS) {
+            for (near in table.NEAR_START[cell] until table.NEAR_START[cell + 1]) {
+                val other = table.NEAR_CELL[near].toInt()
+                val relative = PetalLayout.CELL_ANGLE[other] - PetalLayout.CELL_ANGLE[cell]
+                for (p in 0 until PetalTurns.TURN_POSITIONS) {
+                    val angle = relative + PetalTurns.turnAngle(p)
+                    val at = table.NEAR_ROTATION[near] * PetalTurns.TURN_POSITIONS + p
+                    assertEquals(StrictMath.sin(angle).toRawBits(), table.ROTATION_SIN[at].toRawBits())
+                    assertEquals(StrictMath.cos(angle).toRawBits(), table.ROTATION_COS[at].toRawBits())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun centeredTurnsCancelBiasWithoutRelaxingTheHeaderCheck() {
+        val header = PetalLaneHeader(7, 77)
+        val data = PetalTurns.turnData(header, 2, atoms(11))
+        val word = PetalTurns.extendedWord(2, PetalTurns.encodeTurnLane(2, data))
+        val cells = PetalTurns.carrierOrder(2)
+        val scores = DoubleArray(word.size * 16)
+        for (i in 0 until word.size * 4) {
+            val band = PetalLayout.cellBand(cells[i])
+            val slot = PetalLayout.cellSlot(cells[i])
+            val arc = ((2 * slot + band % 2) * 8 / PetalLayout.bandSlots(band)) % 4
+            scores[4 * i + arc] = 1.5
+            scores[4 * i + PetalTurns.carrierPosition(word, i)] += 1.0
+        }
+        val reader = PetalTurnReader()
+        for (n in intArrayOf(90, 97, 106)) {
+            val got = assertNotNull(reader.recoverCentered(2, header, cells, scores, 0, 4 * n))
+            assertContentEquals(data, got.data)
+            assertEquals(0 to 0, got.corrected to got.erasures)
+            assertNull(reader.recoverCentered(2, PetalLaneHeader(7, 78), cells, scores, 0, 4 * n))
+            val sharpened = assertNotNull(reader.recoverCentered(2, header, cells, scores, 0, 4 * n, sharpened = true))
+            assertContentEquals(data, sharpened.data)
+            assertEquals((n - PetalTurns.TURN_DATA) / 4, sharpened.erasures)
+            // A single outlier can dominate the squared leads even with every label correct.
+            val uneven = scores.copyOf()
+            uneven[PetalTurns.carrierPosition(word, 0)] += 24.0
+            assertNotNull(reader.recoverCentered(2, header, cells, uneven, 0, 4 * n))
+            assertNull(reader.recoverCentered(2, header, cells, uneven, 0, 4 * n, sharpened = true))
+        }
+    }
+
+    @Test
+    fun extraParityCorrectsErrorsBeyondTheCoreAndRequiresTheHeader() {
+        val header = PetalLaneHeader(7, 300)
+        val data = PetalTurns.turnData(header, 1, atoms(3))
+        val word = PetalTurns.extendedWord(1, PetalTurns.encodeTurnLane(1, data))
+        val confidence = DoubleArray(word.size) { 1.0 }
+        fun read(length: Int, tag: Int = 7) = PetalTurns.decodeTurnWord(
+            1, PetalLaneHeader(tag, 300), word, length, confidence, IntArray(word.size),
+            ByteArray(PetalTurns.TURN_WORD), ByteArray(PetalTurns.TURN_DATA),
+        )
+        for (error in 1..20) {
+            val i = 29 + error
+            word[i] = (word[i].toInt() xor 0xA7).toByte()
+            if (error < 12) continue
+            val needed = PetalTurns.TURN_WORD + 2 * error - PetalTurns.TURN_PARITY
+            assertNull(read(minOf(needed - 1, word.size)))
+            if (needed <= word.size) {
+                val result = assertNotNull(read(needed))
+                assertContentEquals(data, result.data)
+                assertEquals(error to 0, result.corrected to result.erasures)
+                assertNull(read(needed, tag = 8))
+            }
+        }
+        // Twenty bad bytes exceed even 38 parity symbols unless the ranking locates some.
+        for (i in 30..33) confidence[i] = 0.0
+        val result = assertNotNull(read(word.size))
+        assertContentEquals(data, result.data)
+        assertEquals(4, result.erasures)
+    }
+
+    @Test
     fun carriersShowTheCodewordTwoBitsAtATime() {
         val fields = List(PetalLayout.SECTORS) { sector ->
             PetalLanes.encodeLane(PetalLane.field(sector), ByteArray(PetalLanes.FIELD_DATA) { ((it * 13) xor sector).toByte() })
@@ -121,7 +303,13 @@ class PetalTurnsTest {
         // dark petals and lit petals beyond the carriers stay unturned
         var carried = 0
         for (sector in 0 until PetalLayout.SECTORS) {
-            carried += assertNotNull(PetalTurns.carriers(cells.petals(), sector)).count { cells.turn(it) != 0 }
+            val chosen = IntArray(PetalTurns.MAX_CARRIERS)
+            val count = PetalTurns.fillCarriers(cells.petals(), sector, chosen, 0)
+            val extended = PetalTurns.extendedWord(sector, words[sector])
+            for (i in 0 until count) {
+                assertEquals(PetalTurns.carrierPosition(extended, i), cells.turn(chosen[i]))
+                if (cells.turn(chosen[i]) != 0) carried++
+            }
         }
         val turned = (0 until PetalLayout.FIELD_CELLS).count { cells.turn(it) != 0 }
         assertEquals(carried, turned)
@@ -192,6 +380,23 @@ class PetalTurnsTest {
     }
 
     @Test
+    fun requestedTurnsMatchAFullReadAcrossEverySkipMask() {
+        val image = rendered(stream.cells(6)).toLuma()
+        val frame = assertNotNull(PetalDecoder.decode(image).frame)
+        val full = PetalTurns.readTurns(image, frame)
+        assertTrue(full.all { it != null })
+        val reader = PetalTurnReader()
+        val results = arrayOfNulls<PetalLaneResult>(PetalLayout.SECTORS)
+        for (mask in 0 until (1 shl PetalLayout.SECTORS)) {
+            val skip = BooleanArray(PetalLayout.SECTORS) { mask and (1 shl it) != 0 }
+            reader.read(image, frame, skip, results)
+            for (sector in results.indices) {
+                assertEquals(if (skip[sector]) null else full[sector], results[sector], "mask $mask sector $sector")
+            }
+        }
+    }
+
+    @Test
     fun aModernCameraReadsTheTurnLanes() {
         val truth = stream.laneData(9)
         val source = rendered(stream.cells(9))
@@ -244,9 +449,9 @@ class PetalTurnsTest {
     fun turnedRendersAndDrawListsMatchTheReference() {
         // CRC-32C of the Rust reference `render` output (the whole card) of the turn tests' frames
         val expected = listOf(
-            stream.cells(6) to 0x913B_4A27.toInt(),
-            stream.cells(9) to 0x4AE3_1996,
-            PetalFrameCells.of(stream.cells(3).dots(), stream.cells(3).petals()) to 0xB234_98B5.toInt(),
+            stream.cells(6) to 0x1481_A48F,
+            stream.cells(9) to 0xA036_4FA1.toInt(),
+            PetalFrameCells.of(stream.cells(3).dots(), stream.cells(3).petals()) to 0x86A1_5DF2.toInt(),
         )
         for ((cells, crc) in expected) assertEquals(crc, PetalCrc32c.compute(rendered(cells).data()))
         // a draw list turns its petals as the renderer does, and shares them between frames

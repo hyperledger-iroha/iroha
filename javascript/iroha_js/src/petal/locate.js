@@ -56,9 +56,8 @@ function prepareThreshold(image) {
     scratch.integralWide = grow(scratch.integralWide, cells, Float64Array);
     integral = scratch.integralWide;
   }
-  for (let index = 0; index < stride; index += 1) {
-    integral[index] = 0;
-  }
+  integral.fill(0, 0, stride);
+  const histogram = new Uint32Array(256);
   for (let y = 0; y < h; y += 1) {
     let row = 0;
     const base = (y + 1) * stride;
@@ -66,13 +65,11 @@ function prepareThreshold(image) {
     const source = y * w;
     integral[base] = 0;
     for (let x = 0; x < w; x += 1) {
-      row += data[source + x];
+      const grey = data[source + x];
+      histogram[grey] += 1;
+      row += grey;
       integral[base + x + 1] = integral[previous + x + 1] + row;
     }
-  }
-  const histogram = new Uint32Array(256);
-  for (let index = 0; index < w * h; index += 1) {
-    histogram[data[index]] += 1;
   }
   const total = w * h;
   const percentile = (p) => {
@@ -176,7 +173,7 @@ function labelTable(mask, w, h) {
         parent[count] = count;
         labels[i] = count;
         count += 1;
-      } else if (up === 0) {
+      } else if (up === 0 || up === left) {
         labels[i] = left;
       } else if (left === 0) {
         labels[i] = up;
@@ -192,12 +189,16 @@ function labelTable(mask, w, h) {
   }
   // Roots are the smallest label of their set, so ascending root order is the
   // reference's component order.
-  const compact = new Int32Array(count).fill(-1);
+  // Every non-root points to a smaller label, whose component is known by
+  // this point. Resolve once per label instead of once per foreground pixel.
+  const compact = new Uint32Array(count);
   let components = 0;
   for (let label = 1; label < count; label += 1) {
-    if (findRoot(parent, label) === label) {
+    if (parent[label] === label) {
       compact[label] = components;
       components += 1;
+    } else {
+      compact[label] = compact[parent[label]];
     }
   }
   const table = {
@@ -219,7 +220,7 @@ function labelTable(mask, w, h) {
     for (let x = 0; x < w; x += 1) {
       const label = labels[y * w + x];
       if (label === 0) continue;
-      const c = compact[findRoot(parent, label)];
+      const c = compact[label];
       if (area[c] === 0) {
         minX[c] = x;
         maxX[c] = x;
@@ -403,69 +404,65 @@ export function strongFinders(finders) {
   return finders.filter((finder) => finder.size >= 0.55 * largest);
 }
 
-/**
- * The ten largest candidates, largest first (ties keep discovery order), so
- * that clutter in a busy scene cannot push the real finders out of the set
- * that is combined.
- */
+const MAX_FINDERS = 10;
+
+// Stable sort preserves discovery order, including ties at the search limit.
 function ranked(finders) {
-  return finders
-    .map((finder, index) => ({ finder, index }))
-    .sort((a, b) => totalCmp(b.finder.size, a.finder.size) || a.index - b.index)
-    .slice(0, 10)
-    .map((entry) => entry.finder);
+  return finders.slice().sort((a, b) => totalCmp(b.size, a.size));
 }
 
-function selectQuadFrom(finders) {
-  if (finders.length < 4) {
-    return null;
-  }
-  const pool = ranked(finders);
-  let best = null;
-  let bestScore = 0;
-  const n = pool.length;
+// Try groups in discovery order within each size rank so equal scores keep the first match.
+function* groups(pool, size) {
+  const n = Math.min(pool.length, MAX_FINDERS);
   for (let a = 0; a < n; a += 1) {
     for (let b = a + 1; b < n; b += 1) {
       for (let c = b + 1; c < n; c += 1) {
-        for (let d = c + 1; d < n; d += 1) {
-          const set = [pool[a], pool[b], pool[c], pool[d]];
-          let smin = Number.MAX_VALUE;
-          let smax = 0;
-          for (const finder of set) {
-            smin = fmin(smin, finder.size);
-            smax = fmax(smax, finder.size);
-          }
-          if (smax / smin > 1.9) {
-            continue;
-          }
-          const quad = orderClockwise(set);
-          if (quad === null) {
-            continue;
-          }
-          const sides = [0, 1, 2, 3].map((i) => {
-            const p = quad[i];
-            const q = quad[(i + 1) % 4];
-            return Math.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y));
-          });
-          let lmin = Number.MAX_VALUE;
-          let lmax = 0;
-          for (const side of sides) {
-            lmin = fmin(lmin, side);
-            lmax = fmax(lmax, side);
-          }
-          const meanSize = (set[0].size + set[1].size + set[2].size + set[3].size) / 4;
-          // canvas geometry: side / finder diameter = 880 / 120
-          const ratio = (sides[0] + sides[1] + sides[2] + sides[3]) / 4 / meanSize;
-          if (lmax / lmin > 2.6 || !(ratio >= 4.8 && ratio <= 10.5)) {
-            continue;
-          }
-          const score = smax / smin - 1 + (lmax / lmin - 1) + Math.abs((ratio - 7.33) / 7.33);
-          if (best === null || score < bestScore) {
-            best = quad;
-            bestScore = score;
+        if (size === 3) {
+          yield [pool[a], pool[b], pool[c]];
+        } else {
+          for (let d = c + 1; d < n; d += 1) {
+            yield [pool[a], pool[b], pool[c], pool[d]];
           }
         }
       }
+    }
+  }
+}
+
+function sizeRatio(values) {
+  let min = Number.MAX_VALUE;
+  let max = 0;
+  for (const value of values) {
+    min = fmin(min, value);
+    max = fmax(max, value);
+  }
+  return max / min;
+}
+
+function distance(a, b) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function selectQuadFrom(pool) {
+  let best = null;
+  let bestScore = 0;
+  for (const set of groups(pool, 4)) {
+    const sizes = sizeRatio(set.map((finder) => finder.size));
+    if (sizes > 1.9) continue;
+    const quad = orderClockwise(set);
+    if (quad === null) continue;
+    const sides = quad.map((p, i) => distance(p, quad[(i + 1) % 4]));
+    const legs = sizeRatio(sides);
+    const meanSize = (set[0].size + set[1].size + set[2].size + set[3].size) / 4;
+    // The canvas side is 880 units and a finder spans 120.
+    const ratio = (sides[0] + sides[1] + sides[2] + sides[3]) / 4 / meanSize;
+    if (legs > 2.6 || !(ratio >= 4.8 && ratio <= 10.5)) continue;
+    const score = sizes - 1 + (legs - 1) + Math.abs((ratio - 7.33) / 7.33);
+    if (best === null || score < bestScore) {
+      best = quad;
+      bestScore = score;
     }
   }
   return best;
@@ -484,7 +481,8 @@ export function selectQuad(finders) {
   if (!Array.isArray(finders)) {
     throw new TypeError("finders must be an array");
   }
-  return selectQuadFrom(strongFinders(finders)) ?? selectQuadFrom(finders);
+  const pool = ranked(finders);
+  return selectQuadFrom(strongFinders(pool)) ?? selectQuadFrom(pool);
 }
 
 /**
@@ -499,60 +497,50 @@ export function selectTriple(finders) {
   if (!Array.isArray(finders)) {
     throw new TypeError("finders must be an array");
   }
-  const pool = ranked(finders);
-  const n = pool.length;
+  return selectTripleFrom(ranked(finders));
+}
+
+function selectTripleFrom(pool) {
   let best = null;
   let bestScore = 0;
-  for (let a = 0; a < n; a += 1) {
-    for (let b = a + 1; b < n; b += 1) {
-      for (let c = b + 1; c < n; c += 1) {
-        const set = [pool[a], pool[b], pool[c]];
-        let smin = Number.MAX_VALUE;
-        let smax = 0;
-        for (const finder of set) {
-          smin = fmin(smin, finder.size);
-          smax = fmax(smax, finder.size);
-        }
-        if (smax / smin > 1.9) {
-          continue;
-        }
-        const meanSize = (set[0].size + set[1].size + set[2].size) / 3;
-        for (let corner = 0; corner < 3; corner += 1) {
-          const k = set[corner];
-          const p = set[(corner + 1) % 3];
-          const q = set[(corner + 2) % 3];
-          const ux = p.x - k.x;
-          const uy = p.y - k.y;
-          const vx = q.x - k.x;
-          const vy = q.y - k.y;
-          const lu = Math.sqrt(ux * ux + uy * uy);
-          const lv = Math.sqrt(vx * vx + vy * vy);
-          if (lu <= 0 || lv <= 0) {
-            continue;
-          }
-          const legs = fmax(lu, lv) / fmin(lu, lv);
-          const cos = (ux * vx + uy * vy) / (lu * lv);
-          // canvas geometry: side / finder diameter = 880 / 120
-          const ratio = (0.5 * (lu + lv)) / meanSize;
-          if (legs > 2 || Math.abs(cos) > 0.5 || !(ratio >= 4.8 && ratio <= 10.5)) {
-            continue;
-          }
-          const fourth = { x: p.x + q.x - k.x, y: p.y + q.y - k.y, size: meanSize };
-          const quad = orderClockwise([k, p, q, fourth]);
-          if (quad === null) {
-            continue;
-          }
-          // the inferred corner is found by its coordinates, as in the reference
-          const inferred = quad.findIndex((f) => Object.is(f.x, fourth.x) && Object.is(f.y, fourth.y));
-          if (inferred < 0) {
-            continue;
-          }
-          const score = smax / smin - 1 + (legs - 1) + Math.abs(cos) + Math.abs((ratio - 7.33) / 7.33);
-          if (best === null || score < bestScore) {
-            best = { corners: quad, inferred };
-            bestScore = score;
-          }
-        }
+  for (const set of groups(pool, 3)) {
+    const sizes = sizeRatio(set.map((finder) => finder.size));
+    if (sizes > 1.9) continue;
+    const meanSize = (set[0].size + set[1].size + set[2].size) / 3;
+    for (let corner = 0; corner < 3; corner += 1) {
+      const k = set[corner];
+      const p = set[(corner + 1) % 3];
+      const q = set[(corner + 2) % 3];
+      const ux = p.x - k.x;
+      const uy = p.y - k.y;
+      const vx = q.x - k.x;
+      const vy = q.y - k.y;
+      const lu = Math.sqrt(ux * ux + uy * uy);
+      const lv = Math.sqrt(vx * vx + vy * vy);
+      if (lu <= 0 || lv <= 0) {
+        continue;
+      }
+      const legs = fmax(lu, lv) / fmin(lu, lv);
+      const cos = (ux * vx + uy * vy) / (lu * lv);
+      // canvas geometry: side / finder diameter = 880 / 120
+      const ratio = (0.5 * (lu + lv)) / meanSize;
+      if (legs > 2 || Math.abs(cos) > 0.5 || !(ratio >= 4.8 && ratio <= 10.5)) {
+        continue;
+      }
+      const fourth = { x: p.x + q.x - k.x, y: p.y + q.y - k.y, size: meanSize };
+      const quad = orderClockwise([k, p, q, fourth]);
+      if (quad === null) {
+        continue;
+      }
+      // the inferred corner is found by its coordinates, as in the reference
+      const inferred = quad.findIndex((f) => Object.is(f.x, fourth.x) && Object.is(f.y, fourth.y));
+      if (inferred < 0) {
+        continue;
+      }
+      const score = sizes - 1 + (legs - 1) + Math.abs(cos) + Math.abs((ratio - 7.33) / 7.33);
+      if (best === null || score < bestScore) {
+        best = { corners: quad, inferred };
+        bestScore = score;
       }
     }
   }
@@ -566,16 +554,14 @@ export function selectTriple(finders) {
  */
 export function completeTriple(finders, quad, missing) {
   const d = quad[missing];
-  const distance = (f) => Math.sqrt((f.x - d.x) * (f.x - d.x) + (f.y - d.y) * (f.y - d.y));
-  const leg = 0.5 * (distance(quad[(missing + 1) % 4]) + distance(quad[(missing + 3) % 4]));
+  const leg = 0.5 * (distance(quad[(missing + 1) % 4], d) + distance(quad[(missing + 3) % 4], d));
   // the nearest such blob; the first of equally near ones
   let fourth = null;
   let nearest = 0;
   for (const finder of finders) {
-    if (!(finder.size >= 0.3 * d.size && distance(finder) <= 0.3 * leg)) {
-      continue;
-    }
-    const away = distance(finder);
+    if (!(finder.size >= 0.3 * d.size)) continue;
+    const away = distance(finder, d);
+    if (!(away <= 0.3 * leg)) continue;
     if (fourth === null || totalCmp(away, nearest) < 0) {
       fourth = finder;
       nearest = away;
@@ -609,8 +595,7 @@ function centroid(image, finder) {
   const y1 = Math.min(cy + radius, h - 1);
   const x0 = Math.max(cx - radius, 0);
   const x1 = Math.min(cx + radius, w - 1);
-  // Two passes over the same pixels in the same order as the reference's
-  // sample list: extremes first, then the weighted centroid.
+  // Scan the same disc twice for the extrema and then the weighted centroid.
   let floor = Number.MAX_VALUE;
   let peak = 0;
   for (let y = y0; y <= y1; y += 1) {
@@ -682,15 +667,13 @@ export function followFinder(image, expected) {
     if (next === null) {
       return null;
     }
-    const step = Math.sqrt((next.x - current.x) * (next.x - current.x) + (next.y - current.y) * (next.y - current.y));
+    const step = distance(next, current);
     current = next;
     if (step < 0.25) {
       break;
     }
   }
-  const moved = Math.sqrt(
-    (current.x - expected.x) * (current.x - expected.x) + (current.y - expected.y) * (current.y - expected.y),
-  );
+  const moved = distance(current, expected);
   return moved <= 0.75 * expected.size ? current : null;
 }
 
@@ -728,9 +711,10 @@ export function* finderCandidates(image) {
   for (const sensitivity of SENSITIVITIES) {
     binarizeInto(image, prepared, sensitivity, mask);
     const finders = blossomsFromTable(labelTable(mask, image.width, image.height));
-    const strong = strongFinders(finders);
+    const pool = ranked(finders);
+    const strong = strongFinders(pool);
     if (inferred === null) {
-      const triple = selectTriple(strong);
+      const triple = selectTripleFrom(strong);
       if (triple !== null) {
         const full = completeTriple(finders, triple.corners, triple.inferred);
         completed = full === null ? null : full.map(refine);
@@ -740,11 +724,13 @@ export function* finderCandidates(image) {
         };
       }
     }
-    if (smaller === null) {
-      const quad = selectQuadFrom(finders);
-      smaller = quad === null ? null : quad.map(refine);
-    }
     const quad = selectQuadFrom(strong);
+    if (smaller === null) {
+      // Reuse the search when both pools have the same top candidates.
+      // Refine separately so callers can mutate one result without changing another.
+      const full = strong.length >= Math.min(pool.length, MAX_FINDERS) ? quad : selectQuadFrom(pool);
+      smaller = full === null ? null : full.map(refine);
+    }
     if (quad !== null) {
       yield { corners: quad.map(refine), inferred: null };
     }

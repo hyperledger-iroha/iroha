@@ -110,6 +110,7 @@ struct SorafsReserveFinalizedProviderMetricsV1 {
 enum SorafsReserveFinalizedTelemetryRefreshV1 {
     Published,
     CatchingUp,
+    NotActivated,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SorafsReserveFinalizedTelemetryErrorV1 {
@@ -715,6 +716,15 @@ fn collect_reserve_finalized_provider_metrics(
         after_provider_id = page.next_after;
     }
 }
+/// Whether governance has activated reserves. Before that the ledger holds no reserve state,
+/// which is not a failure.
+fn reserve_is_activated(view: &impl StateReadOnly) -> Result<bool, QueryExecutionFail> {
+    match FindSorafsReservePolicy::new().execute(view) {
+        Ok(_) => Ok(true),
+        Err(QueryExecutionFail::Find(FindError::SorafsReservePolicy)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 fn refresh_sorafs_reserve_finalized_telemetry(
     state: &SharedAppState,
     projection: &mut SorafsReserveFinalizedTelemetryProjectionV1,
@@ -722,6 +732,14 @@ fn refresh_sorafs_reserve_finalized_telemetry(
     let view = state.state.view();
     let finalized_cursor = reserve_finalized_cursor_from_view(&view)
         .ok_or(SorafsReserveFinalizedTelemetryErrorV1::FinalizedViewUnavailable)?;
+    if !reserve_is_activated(&view)
+        .map_err(|_| SorafsReserveFinalizedTelemetryErrorV1::QueryFailed)?
+    {
+        state.telemetry.with_metrics(
+            iroha_core::telemetry::Telemetry::mark_sorafs_reserve_finalized_projection_unready,
+        );
+        return Ok(SorafsReserveFinalizedTelemetryRefreshV1::NotActivated);
+    }
     if !consume_reserve_finalized_telemetry_events(&view, finalized_cursor, projection)? {
         state.telemetry.with_metrics(
             iroha_core::telemetry::Telemetry::mark_sorafs_reserve_finalized_projection_unready,
@@ -1114,6 +1132,7 @@ pub async fn run_sorafs_reserve_transaction_forwarder_scan(
             Ok(SorafsReserveFinalizedTelemetryRefreshV1::CatchingUp) => {
                 scan.telemetry_catching_up = 1;
             }
+            Ok(SorafsReserveFinalizedTelemetryRefreshV1::NotActivated) => {}
             Err(error) => {
                 scan.telemetry_failed = 1;
                 state.telemetry.with_metrics(|metrics| {
@@ -1500,7 +1519,10 @@ async fn sign_sorafs_reserve_transaction(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),
@@ -1528,34 +1550,36 @@ async fn submit_sorafs_reserve_transaction(
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return ReserveTransactionSubmissionResultV1::Deferred;
     }
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let exact = state
-            .sorafs_node
-            .begin_reserve_transaction_submission(operation_id);
-        if !exact
-            .as_ref()
-            .is_ok_and(|bytes| bytes == &transaction_bytes)
-        {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => {
             return ReserveTransactionSubmissionResultV1::Deferred;
         }
-        let Some(finalized_cursor) = current_reserve_finalized_cursor(state) else {
-            return ReserveTransactionSubmissionResultV1::Deferred;
-        };
-        return if state
-            .sorafs_node
-            .mark_reserve_transaction_rejected(operation_id, finalized_cursor)
-            .is_ok()
-        {
-            ReserveTransactionSubmissionResultV1::Rejected
-        } else {
-            ReserveTransactionSubmissionResultV1::Deferred
-        };
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let exact = state
+                .sorafs_node
+                .begin_reserve_transaction_submission(operation_id);
+            if !exact
+                .as_ref()
+                .is_ok_and(|bytes| bytes == &transaction_bytes)
+            {
+                return ReserveTransactionSubmissionResultV1::Deferred;
+            }
+            let Some(finalized_cursor) = current_reserve_finalized_cursor(state) else {
+                return ReserveTransactionSubmissionResultV1::Deferred;
+            };
+            return if state
+                .sorafs_node
+                .mark_reserve_transaction_rejected(operation_id, finalized_cursor)
+                .is_ok()
+            {
+                ReserveTransactionSubmissionResultV1::Rejected
+            } else {
+                ReserveTransactionSubmissionResultV1::Deferred
+            };
+        }
     };
     let routing_plan = match state
         .queue
@@ -2366,5 +2390,46 @@ mod tests {
             classify_local_reserve_transaction_submission(&iroha_core::queue::Error::Expired),
             ReserveTransactionSubmissionDispositionV1::Rejected
         );
+    }
+    #[tokio::test]
+    async fn reserves_governance_has_not_activated_are_no_failure() {
+        let app = crate::mk_app_state_for_tests();
+        assert!(!reserve_is_activated(&app.state.view()).unwrap());
+        assert_eq!(
+            refresh_sorafs_reserve_finalized_telemetry(&app, &mut Default::default()),
+            Ok(SorafsReserveFinalizedTelemetryRefreshV1::NotActivated)
+        );
+    }
+    #[tokio::test]
+    async fn submission_marks_nothing_rejected_while_admission_is_deferred() {
+        // Review round 3B, F1: only Core's completed verdict reaches the rejection branch.
+        let fixture = crate::sorafs::ForwardedAdmissionFixture::new(0xB2);
+        let operation_id = [0xB2; 32];
+        let deferred = submit_sorafs_reserve_transaction(
+            &fixture.pristine,
+            operation_id,
+            norito::to_bytes(&fixture.deferred).unwrap(),
+            fixture.deferred.clone(),
+        )
+        .await;
+        assert!(matches!(
+            deferred,
+            ReserveTransactionSubmissionResultV1::Deferred
+        ));
+        assert!(!crate::sorafs::forwarded_rejection_noted_for_test(
+            &fixture.pristine,
+            operation_id
+        ));
+        let _ = submit_sorafs_reserve_transaction(
+            &fixture.ready,
+            operation_id,
+            norito::to_bytes(&fixture.refused).unwrap(),
+            fixture.refused.clone(),
+        )
+        .await;
+        assert!(crate::sorafs::forwarded_rejection_noted_for_test(
+            &fixture.ready,
+            operation_id
+        ));
     }
 }

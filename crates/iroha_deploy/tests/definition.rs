@@ -155,8 +155,13 @@ fn assert_read_error(
 ) {
     let error = result.expect_err("definition must be rejected");
     assert!(matches!(error, DefinitionError::Read { .. }), "{error}");
+    let file = std::path::absolute(file).unwrap();
+    assert_eq!(error.path(), file);
     let rendered = error.to_string();
-    assert!(rendered.contains(file), "file missing from:\n{rendered}");
+    assert!(
+        rendered.contains(file.to_str().unwrap()),
+        "file missing from:\n{rendered}"
+    );
     for needle in needles {
         assert!(
             rendered.contains(needle),
@@ -734,9 +739,11 @@ fn release_signers_must_be_ed25519_and_nonempty() {
     let definition = network(&text).unwrap();
     assert_eq!(
         definition.release.source,
-        Some(ReleaseSource::Directory(PathBuf::from(
-            "/defs/networks/../dist"
-        )))
+        Some(ReleaseSource::Directory(
+            std::path::absolute("/defs/networks")
+                .unwrap()
+                .join("../dist")
+        ))
     );
 }
 
@@ -749,7 +756,7 @@ fn paths_resolve_against_the_file_and_home() {
     let definition = network(&text).unwrap();
     assert_eq!(
         definition.network.admin_key,
-        Some(PathBuf::from("/defs/networks/keys/admin.key"))
+        Some(std::path::absolute("/defs/networks/keys/admin.key").unwrap())
     );
     assert_eq!(
         definition.monitor.webhook_file,
@@ -758,14 +765,15 @@ fn paths_resolve_against_the_file_and_home() {
     assert_eq!(definition.monitor.interval.get().as_secs(), 90);
     let no_home = NetworkDefinition::parse(&text, NETWORK_FILE, None).unwrap_err();
     assert_eq!(issue_keys(&no_home), ["monitor.webhook_file"]);
+    let key = std::path::absolute("/etc/iroha/admin.key").unwrap();
     let absolute = LOCAL.replace(
         "profile = \"iroha-dev-v1\"",
-        "profile = \"iroha-dev-v1\"\nadmin_key = \"/etc/iroha/admin.key\"",
+        &format!(
+            "profile = \"iroha-dev-v1\"\nadmin_key = '{}'",
+            key.display()
+        ),
     );
-    assert_eq!(
-        network(&absolute).unwrap().network.admin_key,
-        Some(PathBuf::from("/etc/iroha/admin.key"))
-    );
+    assert_eq!(network(&absolute).unwrap().network.admin_key, Some(key));
 }
 
 #[test]
@@ -1099,9 +1107,11 @@ fn dataspace_network_is_https_or_a_path() {
             .unwrap();
     assert_eq!(
         anchor.dataspace.network,
-        NetworkRef::CardAnchor(PathBuf::from(
-            "/defs/dataspaces/../networks/taira.card.toml"
-        ))
+        NetworkRef::CardAnchor(
+            std::path::absolute("/defs/dataspaces")
+                .unwrap()
+                .join("../networks/taira.card.toml")
+        )
     );
 }
 

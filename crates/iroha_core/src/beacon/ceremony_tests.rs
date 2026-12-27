@@ -619,8 +619,8 @@ fn seat_bindings_and_install_ranges_roundtrip_norito_and_json() {
 
 #[test]
 fn maximum_deal_and_install_keep_one_original_graph_within_sixty_four_mebibytes() {
-    let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
     let keys = roster_keys(31, 0x49);
+    let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
     let plan = plan(&keys, 0x59);
     let dealt =
         deal_global_beacon_at_logical_clock_v1(&plan, &keys.iter().collect::<Vec<_>>(), &budget)
@@ -675,4 +675,78 @@ fn maximum_deal_and_install_keep_one_original_graph_within_sixty_four_mebibytes(
     drop(retained);
     assert_eq!(budget.reserved_bytes(), 0);
     assert!(budget.peak_reserved_bytes() <= 64 * 1024 * 1024);
+}
+
+#[test]
+fn maximum_mldsa_deal_and_install_with_one_local_credential_at_a_time() {
+    let keys = crate::beacon::fixtures::adaptive_fixture_signing_keys_for(31, Algorithm::MlDsa);
+    // The in-process fixture prepares all 31 hosts concurrently, including
+    // their complete publication buffers. The common owner must also fund
+    // the single reducer graph used by every seat for aggregation.
+    let aggregate_limit = 512 * 1024 * 1024;
+    let budget = iroha_allocation::AllocationBudget::new(aggregate_limit);
+    let plan = plan(&keys, 0x59);
+    // Each host retains its own wire image, including the entire authenticated
+    // transcript. Only public bindings travel back to the coordinator.
+    let mut bindings = Vec::new();
+    let record = deal_with_seat_sink(&plan, &keys.iter().collect::<Vec<_>>(), &budget, |seat| {
+        assert!(seat.credential.belongs_to(&budget));
+        if bindings.is_empty() {
+            // A different runtime imports the canonical bytes under its own budget.
+            drop(custody(&seat, &network_id(0x59)));
+        }
+        bindings.push(seat.binding.clone());
+    })
+    .expect("deal every ML-DSA seat using the original pool");
+    assert_eq!(bindings.len(), 31);
+    assert!(record.session.belongs_to(&budget));
+    plan.verify_seat_bindings(&record, &bindings)
+        .expect("verify every ML-DSA seat");
+    let context =
+        GlobalBeaconInstallContextV1::new(record, roster(&keys)).expect("install full transcript");
+    assert_eq!(context.quorum(), 21);
+    // Exercise the same signed transaction envelope budget used by Core.
+    // A public-state estimate alone excludes the quorum and outer signature.
+    let height = context.record().session.adaptive_dkg.finalized_at_height + 1;
+    let signatures = keys[..usize::from(context.quorum())]
+        .iter()
+        .map(|key| context.sign(key, height).expect("sign install"))
+        .collect();
+    let certificate = context
+        .assemble(height, signatures)
+        .expect("authenticate the complete installation");
+    let public_bytes = certificate.public_state.len();
+    let payer = KeyPair::from_seed(vec![0xc1; 32], Algorithm::MlDsa);
+    let signed = iroha_data_model::transaction::TransactionBuilder::new(
+        context.record().session.network_id,
+        iroha_data_model::account::AccountId::new(payer.public_key().clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(
+            vec![iroha_data_model::transaction::FeeChargeLimit {
+                kind: iroha_data_model::transaction::FeeChargeKind::Nexus,
+                asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().expect("XOR"),
+                max_amount: 1_000_000_u32.into(),
+            }],
+            None,
+        ),
+    )
+    .with_instructions([
+        iroha_data_model::isi::consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {
+            certificate,
+        },
+    ])
+    .sign(payer.private_key());
+    let tx = crate::tx::AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(signed));
+    let bytes = tx.encoded_len();
+    assert_eq!(bytes, tx.signed_bytes().unwrap().len());
+    let defaults = iroha_data_model::parameter::Parameters::default();
+    let available = defaults.sumeragi.max_block_bytes.get()
+        - iroha_data_model::parameter::system::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+    eprintln!(
+        "ML-DSA-65 31 seats, public state {public_bytes}, signed install {bytes}, available {available}"
+    );
+    assert!(public_bytes > defaults.transaction.max_tx_bytes.get() as usize);
+    assert!(bytes > public_bytes && bytes <= available as usize);
+    drop(context);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert!(budget.peak_reserved_bytes() <= aggregate_limit);
 }

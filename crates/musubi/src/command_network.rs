@@ -963,7 +963,8 @@ mod tests {
         let retained = "[networks.taira]\nconfig = \"runtime/client.toml\"\n"
             .parse::<toml::Table>()
             .expect("retained binding");
-        let explicit = PathBuf::from("/runtime/explicit/client.toml");
+        let explicit = wallets.path().join("explicit").join("client.toml");
+        assert!(explicit.is_absolute());
         assert_eq!(
             configured_client_path(
                 project.path(),
@@ -982,9 +983,14 @@ mod tests {
             .expect("retained client"),
             project.path().join("runtime/client.toml")
         );
-        let absolute = "[networks.taira]\nconfig = \"/runtime/retained/client.toml\"\n"
-            .parse::<toml::Table>()
-            .expect("absolute retained binding");
+        let absolute_client = wallets.path().join("retained").join("client.toml");
+        assert!(absolute_client.is_absolute());
+        let absolute = format!(
+            "[networks.taira]\nconfig = {}\n",
+            toml::Value::String(path_string(&absolute_client).expect("absolute client path"))
+        )
+        .parse::<toml::Table>()
+        .expect("absolute retained binding");
         assert_eq!(
             configured_client_path(
                 project.path(),
@@ -992,7 +998,7 @@ mod tests {
                 &absolute
             )
             .expect("absolute retained client"),
-            PathBuf::from("/runtime/retained/client.toml")
+            absolute_client
         );
         // Selecting a wallet bypasses the retained binding and requires that wallet's client.
         let wallet = client_selection(None, Some("missing"), Some(wallets.path().join("store")));

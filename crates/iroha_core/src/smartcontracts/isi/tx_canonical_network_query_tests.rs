@@ -200,23 +200,22 @@ fn canonical_query_keeps_sealed_outer_identity_authority_time_and_result_filters
             )
             .unwrap(),
         ),
-        (
-            "creation_time_ms",
-            norito::json::to_value(&901_u64).unwrap(),
-        ),
+        ("timestamp_ms", norito::json::to_value(&901_u64).unwrap()),
         ("result_ok", norito::json::to_value(&false).unwrap()),
     ] {
-        assert!(
-            transaction_field_equals(sealed, field, &value, None),
-            "field {field}"
-        );
+        let filter = CompoundPredicate::<CommittedTransaction>::build(|p| p.equals(field, value));
+        assert!(filter.applies(sealed), "field {field}");
     }
-    assert!(!transaction_field_equals(
-        sealed,
-        "entrypoint_hash",
-        &norito::json::to_value(&reveal.signed_transaction().hash_as_entrypoint()).unwrap(),
-        None,
-    ));
+    let inner = CompoundPredicate::<CommittedTransaction>::build(|p| {
+        p.equals(
+            "entrypoint_hash",
+            reveal.signed_transaction().hash_as_entrypoint(),
+        )
+    });
+    assert!(!inner.applies(sealed));
+    let unknown =
+        CompoundPredicate::<CommittedTransaction>::build(|p| p.equals("creation_time_ms", 901_u64));
+    assert!(!unknown.applies(sealed));
 }
 
 fn replace_outputs_untrusted(block: &SignedBlock, rows: &Vec<ExecutionOutputV1>) -> SignedBlock {

@@ -368,6 +368,8 @@ pub struct Arena {
     symbols: Vec<Symbol>,
     symbol_ids: HashMap<Symbol, SymbolId>,
     next_bound: u32,
+    // Interned nodes are immutable. IDs are meaningful only inside this arena.
+    closedness: Closedness,
 }
 
 fn intern<K: Clone + Eq + std::hash::Hash, I: Copy>(
@@ -872,6 +874,16 @@ impl Arena {
         Closedness::default().formula(self, formula, &BTreeSet::new())
     }
 
+    /// Reuse the empty-scope walk across certificates on this append-only DAG.
+    /// No result from a nonempty binder environment enters the cache. Taking
+    /// the cache out temporarily keeps the node table immutable during the walk.
+    pub(crate) fn check_closed(&mut self, id: FormulaId) -> bool {
+        let mut memo = std::mem::take(&mut self.closedness);
+        let result = memo.formula(self, id, &BTreeSet::new());
+        self.closedness = memo;
+        result
+    }
+
     // ----- substitution ---------------------------------------------------------------------
 
     /// Replace bound variables in a formula.
@@ -887,7 +899,7 @@ impl Arena {
 }
 
 /// Scope check. Results are cached only for the empty scope, which is where sharing matters.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct Closedness {
     terms: HashMap<TermId, bool>,
     maps: HashMap<MapId, bool>,
@@ -1217,6 +1229,48 @@ mod tests {
         let np = a.not(p);
         assert_eq!(a.not(np), p);
         assert_eq!(a.iff(p, f), np);
+    }
+
+    #[test]
+    fn closedness_is_scoped_to_immutable_nodes_and_empty_environments() {
+        let mut a = Arena::new();
+        let k = a.bound(Sort::Int);
+        let map = a.map_var("balances", Sort::Int, true);
+        let entries = a.store(map, vec![Poly::term(k)], Poly::int(10));
+        let value = a.select(entries, vec![Poly::int(42)]);
+        let body = a.le(&value, &Poly::int(5));
+        let bound = a.forall(vec![k], body);
+        // A closed quantifier does not close its bare body. Conversely,
+        // checking the bare body first cannot invalidate the quantifier.
+        let mut reverse = a.clone();
+        assert!(a.check_closed(bound));
+        assert!(!a.check_closed(body));
+        assert!(!reverse.check_closed(body));
+        assert!(reverse.check_closed(bound));
+        let other = a.bound(Sort::Int);
+        let unrelated = a.forall(vec![other], body);
+        assert!(!a.check_closed(unrelated));
+        let closed = a.substitute(body, &BTreeMap::from([(k, Poly::int(4))]));
+        assert!(a.check_closed(closed));
+        for id in [bound, body, unrelated, closed] {
+            assert_eq!(a.check_closed(id), a.is_closed(id));
+        }
+    }
+
+    #[test]
+    fn cloned_arenas_do_not_share_new_closedness_results() {
+        let mut a = Arena::new();
+        let x = a.var("x", Sort::Int);
+        let first = a.le(&Poly::term(x), &Poly::int(7));
+        assert!(a.check_closed(first));
+        let mut b = a.clone();
+        let k = b.bound(Sort::Int);
+        let closed = a.lt(&Poly::term(x), &Poly::int(4));
+        let open = b.lt(&Poly::term(k), &Poly::int(4));
+        assert_eq!(closed, open);
+        assert!(a.check_closed(closed));
+        assert!(!b.check_closed(open));
+        assert!(a.check_closed(closed));
     }
 
     #[test]

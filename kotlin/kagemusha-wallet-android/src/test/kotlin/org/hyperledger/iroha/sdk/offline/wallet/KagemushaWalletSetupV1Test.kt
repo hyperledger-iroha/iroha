@@ -90,6 +90,40 @@ class KagemushaWalletSetupV1Test {
         assertFailsWith<KagemushaWalletExceptionV1> { KagemushaWalletCallV1(48, -1, 0, 0, 0, 0, ByteArray(16_385)) }
     }
 
+    @Test fun `held fee transport requires three caller originals without authority fields`() {
+        val payment = ByteArray(10_034) { 1 }
+        val request = ByteArray(10_034) { 2 }
+        val beneficiary = ByteArray(16_384) { 3 }
+        val input = KagemushaWalletSetupInputV1(60, first = payment, second = request, third = beneficiary)
+        payment.fill(0)
+        request.fill(0)
+        beneficiary.fill(0)
+        assertContentEquals(ByteArray(10_034) { 1 }, input.first())
+        assertContentEquals(ByteArray(10_034) { 2 }, input.second())
+        assertContentEquals(ByteArray(16_384) { 3 }, input.third())
+        for (i in 0..2) {
+            for (count in listOf(0, listOf(10_035, 10_035, 16_385)[i])) {
+                val fields = arrayOf(payment, request, beneficiary)
+                fields[i] = ByteArray(count)
+                assertFailsWith<IllegalArgumentException> {
+                    KagemushaWalletSetupInputV1(60, first = fields[0], second = fields[1], third = fields[2])
+                }
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KagemushaWalletSetupInputV1(60, identity = ByteArray(32) { 1 }, first = payment, second = request, third = beneficiary)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KagemushaWalletSetupInputV1(60, amount = KagemushaWalletUInt128V1(1, 0), first = payment, second = request, third = beneficiary)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KagemushaWalletSetupInputV1(60, token = 1, first = payment, second = request, third = beneficiary)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            KagemushaWalletSetupInputV1(26, first = payment, second = request, third = beneficiary)
+        }
+    }
+
     @Test fun `fee transport preserves native bytes and rejects authority fields`() {
         val retained = KagemushaWalletCallV1(31, -1, 0, 0, 0, 0, byteArrayOf(0, -1, 7))
         val beneficiary = byteArrayOf(3, 0, -1)
@@ -168,6 +202,21 @@ class KagemushaWalletSetupV1Test {
             assertFailsWith<KagemushaWalletExceptionV1> { KagemushaWalletBackgroundStatusV1(KagemushaWalletCallV1(29, -1, 0, 0, 0, detail, byteArrayOf())) }
         }
         assertFailsWith<KagemushaWalletExceptionV1> { KagemushaWalletBackgroundStatusV1(KagemushaWalletCallV1(29, -1, 0, 1, 0, 0, byteArrayOf())) }
+    }
+    @Test fun `closure replay preserves only the exact retry identity`() {
+        val id = ByteArray(32) { (it + 1).toByte() }
+        val expected = id.copyOf()
+        val retry = KagemushaWalletSetupInputV1(19, identity = id)
+        id.fill(0)
+        retry.identity().fill(0)
+        assertContentEquals(expected, retry.identity())
+        assertContentEquals(byteArrayOf(), retry.first())
+        assertContentEquals(byteArrayOf(), retry.second())
+        assertContentEquals(byteArrayOf(), retry.third())
+        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(19, identity = expected, token = 1) }
+        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(19, identity = expected, amount = KagemushaWalletUInt128V1(1, 0)) }
+        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(19, identity = expected, second = byteArrayOf(1)) }
+        assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(19, identity = expected, third = byteArrayOf(1)) }
     }
     @Test fun `closure transport has no foreign body and separate result`() {
         KagemushaWalletSetupInputV1(19, identity = ByteArray(32) { 1 })

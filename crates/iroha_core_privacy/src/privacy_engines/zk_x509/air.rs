@@ -14,8 +14,8 @@ pub const ZK_X509_AIR_COMPONENT_DESCRIPTOR_V1: &[u8] = b"byte-memory-permutation
 ///
 /// The pin binds the exact X5C1/X5C2 proof system rather than only its component name.
 pub const ZK_X509_COMPACT_CA_SUBPROOF_DESCRIPTOR_SHA256_V1: [u8; 32] = [
-    0x1d, 0xab, 0x24, 0xa7, 0xdd, 0x4c, 0x60, 0x61, 0xbb, 0x38, 0xe1, 0x58, 0x65, 0xdf, 0xdf, 0x5b,
-    0xe7, 0x01, 0x67, 0x16, 0x97, 0xa7, 0xba, 0x66, 0x94, 0x55, 0xc7, 0x78, 0xdd, 0xc1, 0x46, 0x05,
+    0x76, 0x57, 0x49, 0xc9, 0x13, 0x8c, 0x00, 0xf6, 0x61, 0x9f, 0x4c, 0x32, 0x02, 0x2f, 0xa6, 0x30,
+    0xbc, 0xd7, 0xb9, 0x6a, 0x87, 0xe7, 0x68, 0xc7, 0x2f, 0xb1, 0xf7, 0xcf, 0xe7, 0xac, 0xa9, 0x26,
 ];
 /// Failure of an implemented zk-X509 AIR primitive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -318,6 +318,7 @@ mod tests {
             "trace-mask2100-coefficients",
             "fri136-distinct-post-grinding20",
             "one-MAIN-and-CA-joint-deep-point-current+next",
+            "both-local-DEEP-plus-MAIN36-key-and-orderedMAIN24-CA108-before-independent-mixes",
             "all-four-terminal-families-algebraically-bound",
             "joint-original-polynomial-MAIN108-links=ordered-sha13-source-and-digest-plus-rfc91-root-consumer",
             "shared-X5S1-pre-aux-after-one-joined-main-plus-one-ca-base-roots",

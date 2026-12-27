@@ -23,13 +23,14 @@ theorem attest_ok (c : Crypto) (who : AccountId) (a : Attestation) (w w' : World
 
 theorem attest_within (c who a) : (attest c who a).Within Effects.tables := update_within _ _
 
-/-- The validator's own signature is the authority; the validator is in the current committee and
-the statement is bound to exactly this committee. -/
+/-- The validator's own signature is the authority, and the validator is in the current
+committee. The statement names its validator, not the committee, so it keeps counting for any
+later activation committee that still contains the validator. -/
 theorem attest_authority {c who a} {w w' : World State}
     (h : (attest c who a).run w = .ok ((), w')) :
-    c.verify a = true ∧ a.validator ∈ w.fam.committee ∧ a.committee = c.digest w.fam.committee := by
+    c.verify a = true ∧ a.validator ∈ w.fam.committee := by
   obtain ⟨_, _, sup, _⟩ := (attest_ok ..).1 h
-  exact ⟨sup.verified, sup.member, sup.committee⟩
+  exact ⟨sup.verified, sup.member⟩
 
 theorem attest_permissionless (c : Crypto) (x y : AccountId) (a) (w : World State) :
     (attest c x a).run w = (attest c y a).run w := rfl
@@ -64,12 +65,13 @@ def enactGuards (c : Crypto) (index : List Nat) (cs : ChangeSet) (s : State) : G
   [(cs.network == s.network, .policy), (cs.root == .universal, .policy),
    (decide (satAdd s.height 1 ≤ cs.effective), .policy),
    (c.projects s.selection (due s index cs.effective) cs, .policy),
+   (validWindow cs.effective 1, .policy),
    ((s.records cs.id).isNone, .alreadyExists)]
 
 def enactAfter (cs : ChangeSet) (n : Notice) (s : State) : State :=
   { s with
     records := put s.records cs.id
-      (some ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, n, []⟩)
+      (some ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, n, 1, []⟩)
     containments := reviewed s cs }
 
 structure Enactable (c : Crypto) (index : List Nat) (cs : ChangeSet) (s : State) : Prop where
@@ -77,6 +79,7 @@ structure Enactable (c : Crypto) (index : List Nat) (cs : ChangeSet) (s : State)
   root : cs.root = .universal
   later : satAdd s.height 1 ≤ cs.effective
   projects : c.projects s.selection (due s index cs.effective) cs = true
+  valid : validWindow cs.effective 1 = true
   fresh : s.records cs.id = none
 
 theorem enactGuards_ok {c : Crypto} {index : List Nat} {cs : ChangeSet} {s : State} :
@@ -84,7 +87,7 @@ theorem enactGuards_ok {c : Crypto} {index : List Nat} {cs : ChangeSet} {s : Sta
   simp only [enactGuards, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
     and_true, beq_iff_eq, decide_eq_true_eq, Option.isNone_iff_eq_none]
   constructor
-  · rintro ⟨h1, h2, h3, h4, h5⟩; exact ⟨h1, h2, h3, h4, h5⟩
-  · intro k; exact ⟨k.network, k.root, k.later, k.projects, k.fresh⟩
+  · rintro ⟨h1, h2, h3, h4, h5, h6⟩; exact ⟨h1, h2, h3, h4, h5, h6⟩
+  · intro k; exact ⟨k.network, k.root, k.later, k.projects, k.valid, k.fresh⟩
 
 end Iroha.Isi.Runtime.ChangeSets

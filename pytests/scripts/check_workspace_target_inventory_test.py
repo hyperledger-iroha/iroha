@@ -21,7 +21,9 @@ assert SPEC is not None and SPEC.loader is not None
 TARGET_INVENTORY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TARGET_INVENTORY)
 
-# The reviewed owner set fixes the declared count; tests derive it rather than pin it.
+# Pin the default ceiling independently of the implementation.
+DEFAULTS = 24
+# The reviewed owner set fixes the declared count.
 DECLARED = TARGET_INVENTORY.EXPECTED_DECLARED_BIN_COUNT
 
 
@@ -29,6 +31,86 @@ def test_repository_target_inventory() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
 
     assert TARGET_INVENTORY.check_metadata(metadata) == []
+
+
+def test_kaigi_hub_keeps_its_declared_owner_behind_hub_cli() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("iroha_kaigi_route", "kaigi-hub")
+    assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+    defaults = TARGET_INVENTORY.resolved_default_bins(metadata)
+    assert owner not in defaults
+
+    # A replacement behind the same feature evades both count checks.
+    package = next(p for p in metadata["packages"] if p["name"] == owner[0])
+    binary = next(t for t in package["targets"] if t["name"] == owner[1])
+    assert binary["required-features"] == ["hub-cli"]
+    binary["name"] = "unreviewed-hub"
+    assert TARGET_INVENTORY.resolved_default_bins(metadata) == defaults
+    assert len(TARGET_INVENTORY.all_workspace_bins(metadata)) == DECLARED
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    assert any("reviewed binary owners are no longer declared" in e and repr(owner) in e for e in errors)
+    assert any("unreviewed binary owners are declared" in e and "unreviewed-hub" in e for e in errors)
+
+
+def test_operator_and_adoption_tools_require_their_own_build_selection() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    defaults = TARGET_INVENTORY.resolved_default_bins(metadata)
+    packages = {p["name"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
+    for owner, feature, requires, binaries in (
+        ("irohad", "pq-launcher-bin", ["daemon"], {"iroha3d_pq"}),
+        ("iroha_cli", "stock-operator-bin", ["cli"], {"iroha-stock"}),
+        ("iroha_kaigi_route", "hub-cli", ["dep:clap", "dep:tracing-subscriber"], {"kaigi-hub"}),
+        ("iroha_torii", "taira-connect-bin", ["connect"], {"iroha-taira-connect"}),
+        ("iroha_adoption_import", "adoption-tools", [], {
+            "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
+            "taira-review-manifests", "taira-verify-history", "taira-verify-snapshot",
+        }),
+        ("iroha_adoption_import", "native-successor", [
+            "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
+            "dep:ivm_abi", "dep:ivm_artifact_admission",
+        ], {"taira-review-runtime"}),
+    ):
+        package = packages[owner]
+        assert package["features"][feature] == requires
+        declared = {
+            target["name"] for target in package["targets"]
+            if "bin" in target["kind"] and target.get("required-features") == [feature]
+        }
+        assert declared == binaries
+        selected = {(owner, name) for name in binaries}
+        assert selected <= TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+        assert selected.isdisjoint(defaults)
+        node = next(row for row in metadata["resolve"]["nodes"] if row["id"] == package["id"])
+        node["features"].append(feature)
+        try:
+            assert TARGET_INVENTORY.resolved_default_bins(metadata) == defaults | selected
+            errors = TARGET_INVENTORY.check_metadata(metadata)
+            assert any(
+                "non-shipping binaries enabled by default" in error
+                and all(repr(pair) in error for pair in selected)
+                for error in errors
+            )
+        finally:
+            node["features"].pop()
+
+
+def test_workspace_feature_nodes_include_host_and_target_and_reject_incomplete_trees() -> None:
+    metadata = {
+        "workspace_members": ["a", "b"],
+        "packages": [
+            {"id": "a", "name": "one", "version": "1.0.0"},
+            {"id": "b", "name": "two", "version": "2.0.0"},
+        ],
+    }
+    tree = "one v1.0.0 (/a path)\tdefault\n\none v1.0.0 (/a path)\tbuild,default\n"
+    complete = tree + "two v2.0.0 (/two)\t\n"
+    assert TARGET_INVENTORY.workspace_feature_nodes(metadata, complete) == [
+        {"id": "a", "features": ["build", "default"]},
+        {"id": "b", "features": []},
+    ]
+    for invalid in (tree, complete.replace("v2", "v3"), complete.replace("\t", " ")):
+        with pytest.raises(ValueError):
+            TARGET_INVENTORY.workspace_feature_nodes(metadata, invalid)
 
 
 def test_musubi_fixture_owner_is_declared_but_never_default() -> None:
@@ -40,12 +122,51 @@ def test_musubi_fixture_owner_is_declared_but_never_default() -> None:
     assert target not in TARGET_INVENTORY.resolved_default_bins(metadata)
 
 
+def test_iso_payment_verifier_is_available_to_operators_and_notary_tests() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("iroha_torii", "iroha-verify-iso-native-payment")
+    package = next(package for package in metadata["packages"] if package["name"] == owner[0])
+    binary = next(target for target in package["targets"] if target["name"] == owner[1])
+    feature = "iso-native-payment-verifier"
+
+    assert binary["required-features"] == [feature]
+    assert package["features"][feature] == []
+    assert feature in package["features"]["test-fixtures"]
+    assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    node = next(row for row in metadata["resolve"]["nodes"] if row["id"] == package["id"])
+    assert "test-fixtures" not in node["features"]
+    node["features"].append(feature)
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
+    assert any(f"default binary count {DEFAULTS + 1} exceeds {DEFAULTS}" in e for e in errors)
+
+
 def test_external_software_signer_is_declared_but_never_default() -> None:
     metadata = TARGET_INVENTORY.load_metadata(ROOT)
     target = ("irohad", "sorafs_external_software_signer")
 
     assert target in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert target not in TARGET_INVENTORY.resolved_default_bins(metadata)
+
+
+def test_native_amx_crash_launcher_requires_explicit_disposable_selection() -> None:
+    metadata = TARGET_INVENTORY.load_metadata(ROOT)
+    owner = ("irohad", "iroha_test_amx_crash")
+    package = next(row for row in metadata["packages"] if row["name"] == owner[0])
+    target = next(row for row in package["targets"] if row["name"] == owner[1])
+    assert target["required-features"] == ["test-network-disposable-broker"]
+    assert owner in TARGET_INVENTORY.EXPECTED_DECLARED_BINS
+    assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
+    launcher = Path(target["src_path"])
+    assert launcher == ROOT / "crates/irohad/bins/src/bin/iroha_test_amx_crash.rs"
+    assert "install_test_amx_crash" in launcher.read_text()
+    for name in ("iroha3d.rs", "iroha3d_taira.rs"):
+        stock = launcher.with_name(name).read_text()
+        assert "install_test_amx_crash" not in stock
+        assert "IROHA_TEST_AMX_CRASH_" not in stock
+    target["required-features"] = []
+    errors = TARGET_INVENTORY.check_metadata(metadata)
+    assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
 
 
 def test_disposable_beacon_conductor_requires_explicit_dev_tools_opt_in() -> None:
@@ -63,7 +184,7 @@ def test_disposable_beacon_conductor_requires_explicit_dev_tools_opt_in() -> Non
     assert declared["required-features"] == target["required-features"] == ["dev-tools"]
     assert owner in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
-    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == 24
+    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == DEFAULTS
 
 
 @pytest.mark.parametrize("mutation", ("missing", "replaced", "ungated", "default-feature"))
@@ -104,8 +225,8 @@ def test_disposable_beacon_conductor_cannot_escape_its_development_inventory(
         )
         assert any("non-shipping binaries enabled by default" in e and repr(owner) in e
                    for e in errors)
-        assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == 25
-        assert any("default binary count 25 exceeds 24" in e for e in errors)
+        assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == DEFAULTS + 1
+        assert any(f"default binary count {DEFAULTS + 1} exceeds {DEFAULTS}" in e for e in errors)
         assert not any("declared binary count" in e for e in errors)
 
 
@@ -235,8 +356,8 @@ def test_rejects_retired_irohad_daemon_alias() -> None:
 
 
 def test_reviewed_inventory_preserves_the_existing_default_ceiling() -> None:
-    assert TARGET_INVENTORY.MAX_DEFAULT_BIN_COUNT == 24
-    assert len(TARGET_INVENTORY.EXPECTED_DEFAULT_BINS) == 24
+    assert TARGET_INVENTORY.MAX_DEFAULT_BIN_COUNT == DEFAULTS
+    assert len(TARGET_INVENTORY.EXPECTED_DEFAULT_BINS) == DEFAULTS
     assert len(TARGET_INVENTORY.EXPECTED_DECLARED_BINS) == DECLARED
     assert TARGET_INVENTORY.EXPECTED_DEFAULT_BINS <= TARGET_INVENTORY.EXPECTED_DECLARED_BINS
 
@@ -293,7 +414,7 @@ def test_rejects_new_default_enablement_of_an_existing_developer_owner() -> None
     )
     errors = TARGET_INVENTORY.check_metadata(modified)
     assert any("non-shipping binaries enabled by default" in error for error in errors)
-    assert any("default binary count 26 exceeds 24" in error for error in errors)
+    assert any(f"default binary count {DEFAULTS + 2} exceeds {DEFAULTS}" in error for error in errors)
     assert not any("declared binary count" in error for error in errors)
 
 
@@ -311,10 +432,10 @@ def test_rejects_unreviewed_default_owner_above_unchanged_ceiling() -> None:
     package = next(row for row in modified["packages"] if row["name"] == "ivm")
     target = next(row for row in package["targets"] if row["name"] == "ivm_fixture_export")
     target["required-features"] = []
-    assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == 25
+    assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == DEFAULTS + 1
     errors = TARGET_INVENTORY.check_metadata(modified)
     assert any("non-shipping binaries enabled by default" in error for error in errors)
-    assert any("default binary count 25 exceeds 24" in error for error in errors)
+    assert any(f"default binary count {DEFAULTS + 1} exceeds {DEFAULTS}" in error for error in errors)
     assert not any("declared binary count" in error for error in errors)
 
 
@@ -390,8 +511,8 @@ def test_unreviewed_owner_is_refused_behind_dev_tools() -> None:
 
 def test_declared_count_is_derived_from_the_complete_closed_owner_set() -> None:
     assert TARGET_INVENTORY.EXPECTED_DECLARED_BIN_COUNT == len(TARGET_INVENTORY.EXPECTED_DECLARED_BINS)
-    assert TARGET_INVENTORY.MAX_DEFAULT_BIN_COUNT == 24
-    assert len(TARGET_INVENTORY.EXPECTED_DEFAULT_BINS) == 24
+    assert TARGET_INVENTORY.MAX_DEFAULT_BIN_COUNT == DEFAULTS
+    assert len(TARGET_INVENTORY.EXPECTED_DEFAULT_BINS) == DEFAULTS
 
 
 def test_fee_rewards_evidence_verifier_requires_explicit_dev_tools_opt_in() -> None:
@@ -416,8 +537,8 @@ def test_fee_rewards_evidence_verifier_requires_explicit_dev_tools_opt_in() -> N
     assert owner in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
     assert len(TARGET_INVENTORY.all_workspace_bins(metadata)) == DECLARED
-    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == 24
-    assert TARGET_INVENTORY.MAX_DEFAULT_BIN_COUNT == 24
+    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == DEFAULTS
+    assert TARGET_INVENTORY.MAX_DEFAULT_BIN_COUNT == DEFAULTS
     assert TARGET_INVENTORY.check_metadata(metadata) == []
 
 
@@ -483,10 +604,10 @@ def test_fee_rewards_evidence_verifier_cannot_escape_development_inventory(
         assert TARGET_INVENTORY.resolved_default_bins(modified) == (
             TARGET_INVENTORY.resolved_default_bins(metadata) | enabled
         )
-        assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == 24 + len(enabled)
+        assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == DEFAULTS + len(enabled)
         assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
         assert not any("declared binary count" in e for e in errors)
-        assert any("exceeds 24" in e for e in errors)
+        assert any(f"exceeds {DEFAULTS}" in e for e in errors)
 
 
 ARTIFACT_ADMISSION_TOOL = ("ivm_artifact_admission", "ivm_artifact_admit")
@@ -518,7 +639,7 @@ def test_artifact_admission_tool_requires_explicit_dev_tools_opt_in() -> None:
     assert owner in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
     assert len(TARGET_INVENTORY.all_workspace_bins(metadata)) == DECLARED
-    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == 24
+    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == DEFAULTS
     assert TARGET_INVENTORY.check_metadata(metadata) == []
     # The release gate and the fixture regeneration guide build the tool explicitly.
     for relative in (
@@ -573,9 +694,9 @@ def test_artifact_admission_tool_cannot_escape_development_inventory(mutation: s
         assert TARGET_INVENTORY.resolved_default_bins(modified) == (
             TARGET_INVENTORY.resolved_default_bins(metadata) | {owner}
         )
-        assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == 25
+        assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == DEFAULTS + 1
         assert any("non-shipping binaries enabled by default" in e and repr(owner) in e for e in errors)
-        assert any("default binary count 25 exceeds 24" in e for e in errors)
+        assert any(f"default binary count {DEFAULTS + 1} exceeds {DEFAULTS}" in e for e in errors)
         assert not any("declared binary count" in e for e in errors)
 
 
@@ -673,7 +794,7 @@ def test_enrollment_journal_provisioner_is_an_explicit_node_shipping_owner() -> 
     assert ENROLLMENT_JOURNAL_TOOL in TARGET_INVENTORY.resolved_default_bins(metadata)
     assert ENROLLMENT_JOURNAL_TOOL in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert TARGET_INVENTORY.check_metadata(metadata) == []
-    documented_build = "cargo iroha-fast -- build -p iroha_core --bin kagemusha_enrollment_journal_init"
+    documented_build = "scripts/cargo_fast.sh -- build -p iroha_core --bin kagemusha_enrollment_journal_init"
     assert documented_build in (
         ROOT / "crates/iroha_core/src/kagemusha_wallet_v1/enrollment_issuer/README.md"
     ).read_text()
@@ -716,7 +837,7 @@ def test_enrollment_journal_provisioner_cannot_disappear_or_change_owner(mutatio
             assert len(TARGET_INVENTORY.all_workspace_bins(modified)) == DECLARED
             assert any("unreviewed binary owners are declared" in e for e in errors)
             assert any("non-shipping binaries enabled by default" in e for e in errors)
-            assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == 24
+            assert len(TARGET_INVENTORY.resolved_default_bins(modified)) == DEFAULTS
             assert not any("declared binary count" in e or "exceeds" in e for e in errors)
 
 
@@ -731,7 +852,7 @@ def test_oss_scanner_feature_owner_is_explicit_and_never_default() -> None:
     assert manifest["bin"][0]["path"] == "main.rs"
     assert owner in TARGET_INVENTORY.all_workspace_bins(metadata)
     assert owner not in TARGET_INVENTORY.resolved_default_bins(metadata)
-    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == 24
+    assert len(TARGET_INVENTORY.resolved_default_bins(metadata)) == DEFAULTS
 
 
 @pytest.mark.parametrize("mutation", ("missing", "replaced", "ungated", "default-feature"))
@@ -758,4 +879,4 @@ def test_oss_scanner_feature_owner_cannot_escape_inventory(mutation: str) -> Non
     elif mutation == "replaced":
         assert any("unreviewed binary owners are declared" in error for error in errors)
     else:
-        assert any("default binary count 25 exceeds 24" in error for error in errors)
+        assert any(f"default binary count {DEFAULTS + 1} exceeds {DEFAULTS}" in error for error in errors)

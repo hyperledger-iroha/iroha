@@ -103,18 +103,31 @@ pub(crate) async fn handle_post_sorafs_storage_account_token(
 }
 
 #[cfg(feature = "app_api")]
+fn account_read_admission_error(
+    error: iroha_core::query::provider_admission::ProviderAdmissionErrorV1,
+) -> Response {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1::{Deferred, Rejected};
+    match error {
+        Rejected => json_error(
+            StatusCode::FORBIDDEN,
+            "this provider has no active admitted account-read policy for this account",
+        ),
+        Deferred => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider admission unavailable",
+        ),
+    }
+}
+
+#[cfg(feature = "app_api")]
 fn current_account_read_policy(
     state: &iroha_core::state::State,
     account: &AccountId,
     provider: ProviderId,
 ) -> Result<sorafs_manifest::provider_advert::account_read::RegisteredAccountReadV1, Response> {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1::{Deferred, Rejected};
     use sorafs_manifest::provider_advert::account_read::RegisteredAccountReadV1;
-    let denied = || {
-        json_error(
-            StatusCode::FORBIDDEN,
-            "this provider has no active admitted account-read policy for this account",
-        )
-    };
+    let denied = || account_read_admission_error(Rejected);
     let view = state.view();
     if iroha_core::sumeragi::lanes::routing::committed_root_scope(view.world())
         != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
@@ -124,10 +137,10 @@ fn current_account_read_policy(
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| denied())?
+        .map_err(|_| account_read_admission_error(Deferred))?
         .as_secs();
     let admitted = crate::sorafs::admission::current_transport_admission(&view, provider, now)
-        .map_err(|_| denied())?
+        .map_err(account_read_admission_error)?
         .ok_or_else(denied)?;
     RegisteredAccountReadV1::from_capabilities(&admitted.envelope().proposal.capabilities)
         .map_err(|_| denied())?
@@ -569,4 +582,18 @@ fn stream_token_body_json(body: &StreamTokenBodyV1) -> Value {
         Value::from(body.token_pk_version),
     );
     Value::Object(obj)
+}
+
+#[cfg(all(test, feature = "app_api"))]
+#[test]
+fn account_read_admission_refusal_does_not_deny_a_provider() {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1::{Deferred, Rejected};
+    assert_eq!(
+        account_read_admission_error(Deferred).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        account_read_admission_error(Rejected).status(),
+        StatusCode::FORBIDDEN
+    );
 }

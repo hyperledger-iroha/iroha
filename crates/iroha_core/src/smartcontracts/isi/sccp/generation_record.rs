@@ -592,6 +592,37 @@ impl RetainedSccpGeneration {
                         |cleared| cleared.saturating_add(self.grace_ms),
                     ))
     }
+    /// Check the retained facts that an installed rotation must match. A skewed
+    /// destination clock may shorten the deadline. The exact event clock and
+    /// checkpoint pair are checked during proof admission.
+    #[must_use]
+    pub(crate) fn matches_rotation_pin(
+        &self,
+        pin: &iroha_data_model::sccp::deployment::SccpCommitteePinV1,
+        previous: Option<&Self>,
+    ) -> bool {
+        // Once the outgoing committee has been pruned only the two G2 causes
+        // are admissible. While retained, its root determines the exact cause.
+        let cause_matches = match previous {
+            Some(old) => {
+                self.cause
+                    == iroha_sccp::v1::finality::rotation_cause(
+                        old.committee_root,
+                        self.committee_root,
+                    )
+            }
+            None => matches!(
+                self.cause,
+                SccpGenerationCauseV1::KeyChange | SccpGenerationCauseV1::Heartbeat
+            ),
+        };
+        cause_matches
+            && self.generation == pin.generation
+            && self.committee_root == pin.committee_root
+            && self.start_height == pin.start_height
+            && (self.validity_ms..=self.deadline_ms).contains(&pin.until_ms)
+    }
+
     /// Structural key/deadline checks; this grants no committee authority.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {

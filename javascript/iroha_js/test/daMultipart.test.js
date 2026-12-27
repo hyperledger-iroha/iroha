@@ -13,6 +13,7 @@ test("multipart DA resumes at the first missing part and finishes with signed me
     assert.equal(path, "/v1/da/ingest/parts");
     assert.deepEqual(body.upload.wire_hash, [Array.from(blake3(wire))]);
     assert.equal(body.upload.wire_bytes, wire.length);
+    assert.equal(body.upload.stream_transaction, null);
     const { kind, value } = body.action;
     calls.push(kind);
     if (kind === "Finish") {
@@ -27,6 +28,45 @@ test("multipart DA resumes at the first missing part and finishes with signed me
   });
   assert.equal(result, "submitted");
   assert.deepEqual(calls, ["Begin", "Put", "Finish"]);
+});
+
+test("Taikai multipart admission binds every part to the signed opening transaction", async () => {
+  const wire = Buffer.alloc(partSize + 1);
+  const raw = "324dcf027dd4a30a932c441f365a25e86b173defa4b8e58948253471b81b72cf";
+  const entry = {
+    key: "taikai.stream_transaction",
+    value: Buffer.from(raw, "utf8").toString("base64"),
+    visibility: { visibility: "Public", value: null },
+    encryption: { cipher: "None", params: null },
+  };
+  const request = {
+    network_id: "network", lane_id: 0, epoch: 0xfaa3_d47d_02cf_4d32n,
+    blob_class: { class: "TaikaiSegment", value: null }, metadata: { items: [entry] },
+  };
+  const calls = [];
+  const result = await postDaIngestPhase(request, wire, async (_path, { upload, action }) => {
+    assert.equal(upload.stream_transaction, "hash:324DCF027DD4A30A932C441F365A25E86B173DEFA4B8E58948253471B81B72CF#A3C5");
+    assert.equal(upload.epoch, request.epoch);
+    calls.push(action.kind);
+    if (action.kind === "Finish") {
+      assert.deepEqual(action.value.metadata, { items: [entry] });
+      return "published";
+    }
+    return { next_part: action.kind === "Begin" ? 1 : 2 };
+  });
+  assert.equal(result, "published");
+  assert.deepEqual(calls, ["Begin", "Put", "Finish"]);
+  const noUpload = () => assert.fail("invalid stream must be rejected before Begin");
+  await assert.rejects(postDaIngestPhase({ ...request, epoch: 0 }, wire, noUpload), /upload epoch/u);
+  for (const items of [
+    [], [entry, entry],
+    [{ ...entry, visibility: { visibility: "GovernanceOnly", value: null } }],
+    [{ ...entry, encryption: { cipher: "ChaCha20Poly1305", params: null } }],
+    [{ ...entry, value: Buffer.from(raw.toUpperCase()).toString("base64") }],
+    [{ ...entry, value: Buffer.from(raw.slice(0, -1) + "e").toString("base64") }],
+  ]) {
+    await assert.rejects(postDaIngestPhase({ ...request, metadata: { items } }, wire, noUpload), /Taikai stream transaction/u);
+  }
 });
 
 test("multipart DA rejects impossible progress and leaves the signed payload intact", async () => {

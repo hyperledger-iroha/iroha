@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 use eyre::{Result, bail, ensure, eyre};
 use integration_tests::{
     sandbox::{self, SerializedNetwork},
-    sync::sumeragi_statuses_reach_height,
+    sync::{sumeragi_statuses_applied_through_commit, sumeragi_statuses_reach_height},
 };
 use iroha::data_model::{account::Account, isi::Register, prelude::*, sumeragi::SumeragiStatus};
-use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, init_instruction_registry};
+use iroha_test_network::{
+    Network, NetworkBuilder, NetworkPeer, PeerLifecycleEvent, init_instruction_registry,
+};
 use iroha_test_samples::gen_account_in;
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::broadcast};
 
 const TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 
@@ -50,6 +52,93 @@ fn start(name: &str) -> Result<Option<(SerializedNetwork, Runtime)>> {
     sandbox::start_network_blocking_or_skip(builder(), name)
 }
 
+/// Admission and process closure are part of each real-validator scenario.
+fn with_validators(
+    started: Option<(SerializedNetwork, Runtime)>,
+    runs: [usize; 4],
+    scenario: impl FnOnce(&Network, &Runtime) -> Result<()>,
+) -> Result<()> {
+    let (network, rt) =
+        started.ok_or_else(|| eyre!("required Sumeragi network could not start"))?;
+    let mut exits = network
+        .all_peers()
+        .map(NetworkPeer::events)
+        .collect::<Vec<_>>();
+    let result = if network.validators().len() == runs.len() && exits.len() == runs.len() {
+        scenario(&network, &rt)
+    } else {
+        Err(eyre!("expected exactly four validators"))
+    };
+    rt.block_on(network.shutdown());
+    match (result, checked_exits(&network, &rt, &mut exits, &runs)) {
+        (result, Ok(total)) => {
+            eprintln!("SUMERAGI_CLEAN_EXITS {total}");
+            result
+        }
+        (Err(cause), Err(error)) => {
+            Err(cause.wrap_err(format!("validator cleanup failed: {error:#}")))
+        }
+        (Ok(()), Err(error)) => Err(error),
+    }
+}
+
+#[test]
+fn skipped_network_cannot_pass_validator_scenarios() {
+    let result = with_validators(None, [1; 4], |_, _| panic!("missing network"));
+    assert!(result.is_err());
+}
+
+#[test]
+fn clean_exits_require_one_successful_termination_per_boot() {
+    use iroha_test_network::PeerLifecycleEvent::{
+        BlockApplied, Killed, ServerStarted, Spawned, Terminated,
+    };
+    let exited = Terminated {
+        status: std::process::ExitStatus::default(),
+    };
+    let check = |events: &[PeerLifecycleEvent], expected| {
+        let (tx, mut rx) = broadcast::channel(8);
+        for event in events {
+            tx.send(*event).unwrap();
+        }
+        check_boot_events(&mut rx, expected)
+    };
+    assert!(check(&[exited], 1).is_ok());
+    assert!(check(&[exited, Spawned, exited], 2).is_ok());
+    assert!(
+        check(
+            &[
+                exited,
+                Spawned,
+                ServerStarted,
+                BlockApplied { height: 2 },
+                exited
+            ],
+            2
+        )
+        .is_ok()
+    );
+    assert!(check(&[exited, Spawned, exited, Spawned, exited], 3).is_ok());
+    assert!(check(&[], 1).is_err());
+    assert!(check(&[exited], 2).is_err());
+    assert!(check(&[exited, exited], 2).is_err());
+    assert!(check(&[exited, Spawned], 2).is_err());
+    assert!(check(&[Spawned, exited, exited], 2).is_err());
+    assert!(check(&[Killed, exited], 1).is_err());
+    let (tx, mut lagged) = broadcast::channel(1);
+    tx.send(Killed).unwrap();
+    tx.send(exited).unwrap();
+    assert!(check_boot_events(&mut lagged, 1).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = Terminated {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+        };
+        assert!(check(&[failed], 1).is_err());
+    }
+}
+
 /// Every configured peer's Sumeragi status for the all-validator assertions.
 fn statuses(network: &Network) -> Vec<Result<SumeragiStatus>> {
     network
@@ -66,6 +155,23 @@ fn wait_for_committed(
     limit: Duration,
     stopped: &[&NetworkPeer],
 ) -> Result<()> {
+    wait_for_progress(
+        network,
+        height,
+        limit,
+        stopped,
+        sumeragi_statuses_reach_height,
+    )
+}
+
+/// Keep the original peer set and deadline while polling the requested progress condition.
+fn wait_for_progress(
+    network: &Network,
+    height: u64,
+    limit: Duration,
+    stopped: &[&NetworkPeer],
+    ready: fn(&[Result<SumeragiStatus>], u64) -> Result<bool>,
+) -> Result<()> {
     let peers: Vec<_> = network
         .peers()
         .iter()
@@ -77,7 +183,7 @@ fn wait_for_committed(
             .iter()
             .map(|peer| peer.client().client().get_sumeragi_status())
             .collect();
-        if sumeragi_statuses_reach_height(&statuses, height)? {
+        if ready(&statuses, height)? {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -85,17 +191,20 @@ fn wait_for_committed(
                 .iter()
                 .map(|status| match status {
                     Ok(status) => format!(
-                        "h{}/v{} committed={} signing={} unanchored={}",
+                        "h{}/v{} committed={} applied={} signing={} unanchored={}",
                         status.height,
                         status.view,
                         status.committed_height,
+                        status.applied_height,
                         status.is_signing(),
                         status.unanchored
                     ),
                     Err(error) => format!("error: {error}"),
                 })
                 .collect::<Vec<_>>();
-            bail!("peers did not commit height {height} in {limit:?}: {summary:?}");
+            bail!(
+                "peers did not reach the requested progress at height {height} in {limit:?}: {summary:?}"
+            );
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -120,7 +229,7 @@ fn committed_height(network: &Network) -> Result<u64> {
 }
 
 /// Register a fresh account through a running peer (the client waits until the transaction is
-/// applied), then wait until every seat the scenario expects committed its block.
+/// applied), then wait until every expected seat commits and applies its block.
 fn register_account_everywhere(network: &Network, stopped: &[&NetworkPeer]) -> Result<AccountId> {
     let (account, _) = gen_account_in("wonderland");
     running_peer(network)?.client().submit(
@@ -128,104 +237,110 @@ fn register_account_everywhere(network: &Network, stopped: &[&NetworkPeer]) -> R
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let height = committed_height(network)?;
-    wait_for_committed(network, height, Duration::from_secs(60), stopped)?;
+    wait_for_progress(
+        network,
+        height,
+        Duration::from_secs(60),
+        stopped,
+        sumeragi_statuses_applied_through_commit,
+    )?;
     Ok(account)
 }
 
 #[test]
 fn four_validators_commit_a_transaction() -> Result<()> {
-    let Some((network, rt)) = start(stringify!(four_validators_commit_a_transaction))? else {
-        return Ok(());
-    };
-    let result = (|| -> Result<()> {
-        wait_for_committed(&network, 1, network.sync_timeout(), &[])?;
-        let before = committed_height(&network)?;
-        register_account_everywhere(&network, &[])?;
-        let after = committed_height(&network)?;
-        assert!(after > before, "the transaction's block is committed");
-        for status in statuses(&network) {
-            let status = status?;
-            assert!(status.is_signing(), "every validator signs: {status:?}");
-            assert_eq!(status.applied_height, status.committed_height);
-        }
-        Ok(())
-    })();
-    rt.block_on(async { network.shutdown().await });
-    result
+    with_validators(
+        start(stringify!(four_validators_commit_a_transaction))?,
+        [1; 4],
+        |network, _rt| {
+            wait_for_committed(network, 1, network.sync_timeout(), &[])?;
+            let before = committed_height(network)?;
+            register_account_everywhere(network, &[])?;
+            let after = committed_height(network)?;
+            ensure!(after > before, "the transaction's block is committed");
+            for status in statuses(network) {
+                let status = status?;
+                ensure!(status.is_signing(), "every validator signs: {status:?}");
+                ensure!(
+                    status.applied_height == status.committed_height,
+                    "validator has an unapplied commitment: {status:?}"
+                );
+            }
+            Ok(())
+        },
+    )
 }
 
 /// One validator restarts (records and Kura kept) while the other three commit, catches up and
 /// signs again; then the whole cluster restarts and goes on.
 #[test]
 fn validators_restart_one_and_all() -> Result<()> {
-    let Some((network, rt)) = start(stringify!(validators_restart_one_and_all))? else {
-        return Ok(());
-    };
-    let result = (|| -> Result<()> {
-        wait_for_committed(&network, 1, network.sync_timeout(), &[])?;
-        // One validator down: the remaining quorum (3 of 4) commits.
-        let restarted = &network.peers()[1];
-        rt.block_on(restarted.shutdown());
-        register_account_everywhere(&network, &[restarted])?;
-        let height = committed_height(&network)?;
-        let layers: Vec<_> = network.config_layers_for_peer(restarted).collect();
-        rt.block_on(restarted.start_checked(layers.iter(), None))?;
-        wait_for_committed(&network, height, Duration::from_secs(60), &[])?;
-        register_account_everywhere(&network, &[])?;
-        // Whole cluster down and up: every validator rebuilds its state from Kura.
-        let height = committed_height(&network)?;
-        for peer in network.peers() {
-            rt.block_on(peer.shutdown());
-        }
-        for peer in network.peers() {
-            let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
-            rt.block_on(peer.start_checked(layers.iter(), None))?;
-        }
-        wait_for_committed(&network, height, Duration::from_secs(60), &[])?;
-        register_account_everywhere(&network, &[])?;
-        for status in statuses(&network) {
-            let status = status?;
-            assert!(
-                status.is_signing(),
-                "every validator signs again: {status:?}"
-            );
-        }
-        Ok(())
-    })();
-    rt.block_on(async { network.shutdown().await });
-    result
+    with_validators(
+        start(stringify!(validators_restart_one_and_all))?,
+        [2, 3, 2, 2],
+        |network, rt| {
+            wait_for_committed(network, 1, network.sync_timeout(), &[])?;
+            // One validator down: the remaining quorum (3 of 4) commits.
+            let restarted = &network.peers()[1];
+            rt.block_on(restarted.shutdown());
+            register_account_everywhere(network, &[restarted])?;
+            let height = committed_height(network)?;
+            let layers: Vec<_> = network.config_layers_for_peer(restarted).collect();
+            rt.block_on(restarted.start_checked(layers.iter(), None))?;
+            wait_for_committed(network, height, Duration::from_secs(60), &[])?;
+            register_account_everywhere(network, &[])?;
+            // Whole cluster down and up: every validator rebuilds its state from Kura.
+            let height = committed_height(network)?;
+            for peer in network.peers() {
+                rt.block_on(peer.shutdown());
+            }
+            for peer in network.peers() {
+                let layers: Vec<_> = network.config_layers_for_peer(peer).collect();
+                rt.block_on(peer.start_checked(layers.iter(), None))?;
+            }
+            wait_for_committed(network, height, Duration::from_secs(60), &[])?;
+            register_account_everywhere(network, &[])?;
+            for status in statuses(network) {
+                let status = status?;
+                ensure!(
+                    status.is_signing(),
+                    "every validator signs again: {status:?}"
+                );
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The leader of the next round crashes: the others time out, change the view, and commit a
 /// transaction under the next leader.
 #[test]
 fn a_crashed_leader_is_replaced() -> Result<()> {
-    let Some((network, rt)) = start(stringify!(a_crashed_leader_is_replaced))? else {
-        return Ok(());
-    };
-    let result = (|| -> Result<()> {
-        wait_for_committed(&network, 1, network.sync_timeout(), &[])?;
-        let status = network.client().client().get_sumeragi_status()?;
-        let leader = status
-            .leader
-            .clone()
-            .ok_or_else(|| eyre::eyre!("no leader while awaiting: {status:?}"))?;
-        let leader_peer = network
-            .peers()
-            .iter()
-            .find(|peer| peer.id().public_key() == &leader)
-            .ok_or_else(|| eyre::eyre!("the leader {leader} is not a peer"))?;
-        rt.block_on(leader_peer.shutdown());
-        let started = Instant::now();
-        register_account_everywhere(&network, &[leader_peer])?;
-        eprintln!(
-            "committed without the crashed leader in {:?}",
-            started.elapsed()
-        );
-        Ok(())
-    })();
-    rt.block_on(async { network.shutdown().await });
-    result
+    with_validators(
+        start(stringify!(a_crashed_leader_is_replaced))?,
+        [1; 4],
+        |network, rt| {
+            wait_for_committed(network, 1, network.sync_timeout(), &[])?;
+            let status = network.client().client().get_sumeragi_status()?;
+            let leader = status
+                .leader
+                .clone()
+                .ok_or_else(|| eyre::eyre!("no leader while awaiting: {status:?}"))?;
+            let leader_peer = network
+                .peers()
+                .iter()
+                .find(|peer| peer.id().public_key() == &leader)
+                .ok_or_else(|| eyre::eyre!("the leader {leader} is not a peer"))?;
+            rt.block_on(leader_peer.shutdown());
+            let started = Instant::now();
+            register_account_everywhere(network, &[leader_peer])?;
+            eprintln!(
+                "committed without the crashed leader in {:?}",
+                started.elapsed()
+            );
+            Ok(())
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -239,6 +354,22 @@ mod rs16_validator_loss;
 #[cfg(unix)]
 #[path = "support/rs16_local_state.rs"]
 mod rs16_local_state;
+
+#[cfg(unix)]
+#[path = "support/rs16_row_source.rs"]
+mod rs16_row_source;
+
+#[cfg(unix)]
+#[path = "support/rs16_threshold_evidence.rs"]
+mod rs16_threshold_evidence;
+
+#[cfg(unix)]
+#[path = "support/rs16_last_row.rs"]
+mod rs16_last_row;
+
+#[cfg(target_os = "macos")]
+#[path = "support/rs16_repair_profile.rs"]
+mod rs16_repair_profile;
 
 /// Opaque inbound transport hold, not selective RS16 row withholding or a
 /// Byzantine-node switch. Finality is verified independently from original
@@ -519,10 +650,14 @@ fn observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality() -> 
         );
         // Different honest exact-quorum certificate bytes are permissible; the
         // independently authenticated header, result and original body agree.
+        let roster =
+            rs16_hold::TransportRoster::from_peers(network.all_peers().map(NetworkPeer::id))?;
         let evidence = rs16_hold::verify_peer_rows(
             &network,
+            &rt,
+            &roster,
             observer,
-            original[4].0,
+            original[4],
             &observer_certified,
             deadline,
         )?;
@@ -560,7 +695,6 @@ mod rs16_hold {
     use iroha_core::sumeragi::certified_chain::{CertifiedBlock, CertifiedPrefix};
     use iroha_model_base::peer::PeerId;
     use iroha_primitives::numeric::Quantity;
-    use iroha_test_network::PeerLifecycleEvent;
     use std::{
         collections::{BTreeMap, BTreeSet},
         fs::{self, File},
@@ -568,39 +702,11 @@ mod rs16_hold {
         num::NonZeroU64,
         path::Path,
     };
-    use tokio::sync::broadcast;
 
     pub fn exact_processes(network: &Network, rt: &Runtime) -> Result<Vec<(u32, usize)>> {
-        let snapshots = network.startup_snapshot();
         network
             .all_peers()
-            .zip(snapshots)
-            .map(|(peer, snapshot)| {
-                let pid = rt
-                    .block_on(peer.process_id())
-                    .ok_or_else(|| eyre!("original process missing"))?;
-                ensure!(
-                    peer.is_running() && snapshot.is_running,
-                    "peer exited during transport control"
-                );
-                let stdout = snapshot
-                    .logs
-                    .stdout_log
-                    .as_ref()
-                    .ok_or_else(|| eyre!("stdout missing"))?;
-                let stderr = snapshot
-                    .logs
-                    .stderr_log
-                    .as_ref()
-                    .ok_or_else(|| eyre!("stderr missing"))?;
-                let run = transport_evidence::current_run_log(
-                    &network.env_dir().join(peer.mnemonic()),
-                    snapshot.logs.stderr_run_id,
-                    stdout,
-                    stderr,
-                )?;
-                Ok((pid, run))
-            })
+            .map(|peer| rs16_threshold_evidence::process_run(network, peer, rt))
             .collect()
     }
 
@@ -729,21 +835,49 @@ mod rs16_hold {
         original.ok_or_else(|| eyre!("validator fee supply observations absent"))
     }
 
+    /// Independently configured signed genesis, shared by reads from different peers.
+    /// Each endpoint still supplies its own complete height-one and successor proofs.
+    pub(super) struct FinalityAnchor {
+        genesis_wire: Vec<u8>,
+        network_id: NetworkId,
+        root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    }
+
+    impl FinalityAnchor {
+        pub(super) fn new(genesis: &iroha_data_model::block::SignedBlock) -> Result<Self> {
+            Ok(Self {
+                root_scope: iroha_genesis::signed_genesis_consensus_metadata(genesis)?
+                    .sumeragi_context
+                    .root_scope,
+                genesis_wire: genesis.canonical_resultless_proposal()?.encode_wire()?,
+                network_id: NetworkId::from_genesis_hash(genesis.hash()),
+            })
+        }
+    }
+
     pub fn certified_at(
         network: &Network,
         peer: &NetworkPeer,
         height: u64,
         deadline: Instant,
     ) -> Result<CertifiedBlock> {
+        let anchor = FinalityAnchor::new(&network.genesis().0)?;
+        certified_at_with_anchor(network, peer, height, deadline, &anchor)
+    }
+
+    pub(super) fn certified_at_with_anchor(
+        network: &Network,
+        peer: &NetworkPeer,
+        height: u64,
+        deadline: Instant,
+        anchor: &FinalityAnchor,
+    ) -> Result<CertifiedBlock> {
         ensure!(
             (2..=4_096).contains(&height),
             "non-genesis bounded prefix required"
         );
         let client = peer.client().with_request_deadline(deadline)?;
-        let genesis = network.genesis().0;
-        let root_scope = iroha_genesis::signed_genesis_consensus_metadata(&genesis)?
-            .sumeragi_context
-            .root_scope;
+        let root_scope = anchor.root_scope;
         let budget = iroha_core::state::AllocationBudget::new(32 * 1024 * 1024);
         let mut prefix = None;
         let mut target = None;
@@ -759,19 +893,19 @@ mod rs16_hold {
                 proof.height() == at,
                 "finality source substituted requested height"
             );
-            proof.decode_checked(root_scope.into())?;
+            // The SDK read already called decode_checked for this exact height and scope.
+            // Native prefix admission below independently authenticates the complete chain.
             let block = iroha_data_model::block::decode_framed_signed_block(&proof.block_wire)?;
             let block = iroha_data_model::block::SharedSignedBlock::try_new(block, &budget)
                 .map_err(|(_, error)| error)?;
             if at == 1 {
                 ensure!(
-                    block.canonical_resultless_proposal()?.encode_wire()?
-                        == genesis.canonical_resultless_proposal()?.encode_wire()?,
+                    block.canonical_resultless_proposal()?.encode_wire()? == anchor.genesis_wire,
                     "finality source replaced independently signed genesis"
                 );
                 prefix = Some(CertifiedPrefix::new(
                     &network.chain_id(),
-                    network.network_id(),
+                    anchor.network_id,
                     block,
                 )?);
             } else {
@@ -801,6 +935,10 @@ mod rs16_hold {
                     |qc| qc.signers.count_ones() == committee.len() - (committee.len() - 1) / 3
                 ),
             "finality must use the original signed committee and exact quorum"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "certified committee observation exceeded its original deadline"
         );
         Ok(target)
     }
@@ -841,13 +979,31 @@ mod rs16_hold {
         Ok(bytes)
     }
 
-    pub fn verify_peer_rows(
-        network: &Network,
-        peer: &NetworkPeer,
+    pub(super) struct TransportRoster {
+        keys: BTreeMap<PeerId, String>,
+        allowed: std::sync::Arc<BTreeSet<String>>,
+    }
+
+    impl TransportRoster {
+        pub(super) fn from_peers(peers: impl Iterator<Item = PeerId>) -> Result<Self> {
+            let keys = peers
+                .map(|id| -> Result<_> {
+                    let key =
+                        hex::encode(iroha_core::sumeragi::schedule::consensus_key(&id)?.as_bytes());
+                    Ok((id, key))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let allowed = std::sync::Arc::new(keys.values().cloned().collect());
+            Ok(Self { keys, allowed })
+        }
+    }
+
+    pub(super) fn expected_transport(
+        roster: &TransportRoster,
+        id: &PeerId,
         pid: u32,
         certified: &CertifiedBlock,
-        deadline: Instant,
-    ) -> Result<transport_evidence::Verified> {
+    ) -> Result<transport_evidence::Expected> {
         let committed = certified.committed();
         let header = committed
             .header()
@@ -859,12 +1015,11 @@ mod rs16_hold {
             .ok_or_else(|| eyre!("certified proposer missing"))?;
         let layout = current.da_layout;
         let shape = layout.shape(u64::from(header.payload_len))?;
-        let key = |peer: &PeerId| -> Result<String> {
-            Ok(hex::encode(
-                iroha_core::sumeragi::schedule::consensus_key(peer)?.as_bytes(),
-            ))
-        };
-        let expected = transport_evidence::Expected {
+        let local = roster
+            .keys
+            .get(id)
+            .ok_or_else(|| eyre!("receiver missing from fixture roster"))?;
+        Ok(transport_evidence::Expected {
             process_id: pid,
             instance: header.instance.to_string(),
             height: header.height,
@@ -876,43 +1031,76 @@ mod rs16_hold {
             epoch: header.epoch.epoch,
             context: header.epoch.context.to_string(),
             proposer: u64::from(header.proposer),
-            local_is_author: author.validator == peer.id(),
-            local: key(&peer.id())?,
-            peers: network
-                .all_peers()
-                .map(|peer| key(&peer.id()))
-                .collect::<Result<_>>()?,
+            local_is_author: &author.validator == id,
+            local: local.clone(),
+            peers: std::sync::Arc::clone(&roster.allowed),
             k: usize::from(layout.data_shards),
             width: usize::from(layout.data_shards) + usize::from(layout.parity_shards),
             stripes: shape.stripe_count(),
-        };
-        let snapshot = network
-            .startup_snapshot()
-            .into_iter()
-            .find(|snapshot| snapshot.mnemonic == peer.mnemonic())
-            .ok_or_else(|| eyre!("peer source snapshot absent"))?;
-        ensure!(snapshot.is_running, "peer source exited");
-        let path = snapshot
-            .logs
-            .stdout_log
-            .as_ref()
-            .ok_or_else(|| eyre!("observer stdout source absent"))?;
-        let stderr = snapshot
-            .logs
-            .stderr_log
-            .as_ref()
-            .ok_or_else(|| eyre!("observer stderr source absent"))?;
-        transport_evidence::current_run_log(
+        })
+    }
+
+    /// Bind the current run to the peer's two actual log paths without inspecting
+    /// another daemon's diagnostics or reading this log just to obtain its run.
+    pub(super) fn current_log_source(
+        network: &Network,
+        peer: &NetworkPeer,
+    ) -> Result<(usize, std::path::PathBuf)> {
+        let live = peer
+            .live_log_run()
+            .ok_or_else(|| eyre!("peer {} lacks its live log run", peer.mnemonic()))?;
+        let path = peer
+            .latest_stdout_log_path()
+            .ok_or_else(|| eyre!("peer stdout source absent"))?;
+        let stderr = peer
+            .latest_stderr_log_path()
+            .ok_or_else(|| eyre!("peer stderr source absent"))?;
+        let run = transport_evidence::current_run_log(
             &network.env_dir().join(peer.mnemonic()),
-            snapshot.logs.stderr_run_id,
-            path,
-            stderr,
+            Some(live),
+            &path,
+            &stderr,
         )?;
+        ensure!(
+            peer.live_log_run() == Some(run),
+            "peer log run changed during selection"
+        );
+        Ok((run, path))
+    }
+
+    pub(super) fn current_transport_log(
+        network: &Network,
+        peer: &NetworkPeer,
+    ) -> Result<(usize, Vec<u8>)> {
+        let (run, path) = current_log_source(network, peer)?;
+        let bytes = transport_log_prefix(&path)?;
+        ensure!(
+            peer.live_log_run() == Some(run),
+            "peer log run changed during read"
+        );
+        Ok((run, bytes))
+    }
+
+    pub fn verify_peer_rows(
+        network: &Network,
+        rt: &Runtime,
+        roster: &TransportRoster,
+        peer: &NetworkPeer,
+        process: (u32, usize),
+        certified: &CertifiedBlock,
+        deadline: Instant,
+    ) -> Result<transport_evidence::Verified> {
         ensure!(
             Instant::now() < deadline,
             "transport evidence deadline elapsed"
         );
-        let log = transport_log_prefix(path)?;
+        ensure!(
+            rt.block_on(peer.process_id()) == Some(process.0),
+            "receiver PID changed before audit"
+        );
+        let expected = expected_transport(roster, &peer.id(), process.0, certified)?;
+        let (run, log) = current_transport_log(network, peer)?;
+        ensure!(run == process.1, "receiver run changed before audit");
         let verified = transport_evidence::verify(&log, &expected)?;
         ensure!(
             expected.local_is_author
@@ -927,7 +1115,76 @@ mod rs16_hold {
             Instant::now() < deadline,
             "transport evidence deadline elapsed"
         );
+        ensure!(
+            rt.block_on(peer.process_id()) == Some(process.0)
+                && peer.live_log_run() == Some(process.1),
+            "receiver process changed during audit"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "transport evidence deadline elapsed for {}",
+            peer.mnemonic()
+        );
         Ok(verified)
+    }
+
+    #[test]
+    fn shared_genesis_and_roster_bind_each_peer_to_its_own_signed_evidence() -> Result<()> {
+        use iroha_data_model::block::{SharedSignedBlock, decode_framed_signed_block};
+        use iroha_model_base::chain::ChainId;
+        iroha_genesis::init_instruction_registry();
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/core/first_release_history");
+        let budget = iroha_core::state::AllocationBudget::new(32 * 1024 * 1024);
+        let block = |height| -> Result<SharedSignedBlock> {
+            let block =
+                decode_framed_signed_block(&fs::read(root.join(format!("block-{height}.wire")))?)?;
+            SharedSignedBlock::try_new(block, &budget).map_err(|(_, error)| eyre!(error))
+        };
+        let genesis = block(1)?;
+        let anchor = FinalityAnchor::new(&genesis)?;
+        assert_eq!(
+            anchor.network_id,
+            NetworkId::from_genesis_hash(genesis.hash())
+        );
+        assert_eq!(
+            anchor.genesis_wire,
+            genesis.canonical_resultless_proposal()?.encode_wire()?
+        );
+        let next = block(2)?;
+        assert_ne!(
+            anchor.genesis_wire,
+            next.canonical_resultless_proposal()?.encode_wire()?
+        );
+        let mut prefix = CertifiedPrefix::new(
+            &ChainId::from("sumeragi-node-test"),
+            anchor.network_id,
+            genesis,
+        )?;
+        let certified = prefix.push(next)?.into_parts().0;
+        let committee = &certified
+            .committed()
+            .commitment()
+            .schedule
+            .current
+            .committee;
+        let roster =
+            TransportRoster::from_peers(committee.iter().map(|seat| seat.validator.clone()))?;
+        let author = usize::try_from(certified.committed().header().unwrap().proposer)?;
+        let first = expected_transport(&roster, &committee[author].validator, 17, &certified)?;
+        let second = expected_transport(
+            &roster,
+            &committee[(author + 1) % committee.len()].validator,
+            23,
+            &certified,
+        )?;
+        assert!(std::sync::Arc::ptr_eq(&first.peers, &second.peers));
+        assert!(first.local_is_author && !second.local_is_author);
+        assert_ne!(first.local, second.local);
+        assert_eq!((first.process_id, second.process_id), (17, 23));
+        let foreign = PeerId::new(iroha_test_samples::ALICE_KEYPAIR.public_key().clone());
+        assert!(expected_transport(&roster, &foreign, 17, &certified).is_err());
+        Ok(())
     }
 
     pub fn clean_exits(
@@ -936,61 +1193,70 @@ mod rs16_hold {
         exits: &mut [broadcast::Receiver<PeerLifecycleEvent>],
         runs: &[usize],
     ) -> Result<()> {
-        ensure!(
-            exits.len() == runs.len() && network.all_peers().count() == runs.len(),
-            "each run must have an owned peer event stream"
-        );
-        let mut total = 0;
-        for ((peer, events), &expected) in network.all_peers().zip(exits).zip(runs) {
-            ensure!(
-                !peer.is_running() && rt.block_on(peer.process_id()).is_none(),
-                "process survived cleanup"
-            );
-            let mut terminated = 0;
-            let mut restarts = 0;
-            let mut count = 0;
-            loop {
-                count += 1;
-                ensure!(
-                    count <= 256,
-                    "peer lifecycle stream exceeded bounded test work"
-                );
-                match events.try_recv() {
-                    Ok(PeerLifecycleEvent::Terminated { status }) => {
-                        ensure!(
-                            status.success(),
-                            "peer {} exited unsuccessfully: {status:?}",
-                            peer.mnemonic()
-                        );
-                        terminated += 1;
-                    }
-                    Ok(PeerLifecycleEvent::Killed) => bail!("peer was forcibly killed"),
-                    Ok(PeerLifecycleEvent::Spawned) => {
-                        ensure!(terminated == restarts + 1, "unexpected peer replacement");
-                        restarts += 1;
-                    }
-                    Ok(_) => {}
-                    Err(
-                        broadcast::error::TryRecvError::Empty
-                        | broadcast::error::TryRecvError::Closed,
-                    ) => break,
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                        bail!("lost lifecycle custody")
-                    }
-                }
-            }
-            ensure!(
-                terminated == expected && restarts + 1 == expected,
-                "peer {} lacks its exact clean exits",
-                peer.mnemonic()
-            );
-            total += terminated;
-        }
-        ensure!(
-            total == runs.iter().sum::<usize>(),
-            "clean process closure omitted a boot"
-        );
+        let total = checked_exits(network, rt, exits, runs)?;
         eprintln!("RS16_TRANSPORT_HOLD_CLEAN_EXITS {total}");
         Ok(())
     }
+}
+
+fn checked_exits(
+    network: &Network,
+    rt: &Runtime,
+    exits: &mut [broadcast::Receiver<PeerLifecycleEvent>],
+    runs: &[usize],
+) -> Result<usize> {
+    use eyre::WrapErr as _;
+    ensure!(
+        exits.len() == runs.len() && network.all_peers().count() == runs.len(),
+        "each run must have an owned peer event stream"
+    );
+    let mut total = 0;
+    for ((peer, events), &expected) in network.all_peers().zip(exits).zip(runs) {
+        ensure!(
+            !peer.is_running() && rt.block_on(peer.process_id()).is_none(),
+            "process survived cleanup"
+        );
+        total += check_boot_events(events, expected)
+            .wrap_err_with(|| format!("peer {} lacks its exact clean exits", peer.mnemonic()))?;
+    }
+    ensure!(
+        total == runs.iter().sum::<usize>(),
+        "clean process closure omitted a boot"
+    );
+    Ok(total)
+}
+
+/// The subscription starts on the first running boot. Every later spawn must
+/// follow a clean exit and have a clean exit of its own.
+fn check_boot_events(
+    events: &mut broadcast::Receiver<PeerLifecycleEvent>,
+    expected: usize,
+) -> Result<usize> {
+    let mut running = true;
+    let mut terminated = 0;
+    for _ in 0..256 {
+        match events.try_recv() {
+            Ok(PeerLifecycleEvent::Terminated { status }) => {
+                ensure!(running, "duplicate peer termination");
+                ensure!(status.success(), "peer exited unsuccessfully: {status:?}");
+                running = false;
+                terminated += 1;
+            }
+            Ok(PeerLifecycleEvent::Killed) => bail!("peer was forcibly killed"),
+            Ok(PeerLifecycleEvent::Spawned) => {
+                ensure!(!running, "unexpected peer replacement");
+                running = true;
+            }
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                ensure!(
+                    !running && terminated == expected,
+                    "expected {expected} exits, received {terminated}"
+                );
+                return Ok(terminated);
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => bail!("lost lifecycle custody"),
+        }
+    }
+    bail!("peer lifecycle stream exceeded bounded test work")
 }

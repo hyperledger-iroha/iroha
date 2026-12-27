@@ -6,9 +6,6 @@ use iroha_crypto::{ExposedPrivateKey, PrivateKey};
 use std::path::Path;
 
 #[cfg(test)]
-const MAX_BYTES: usize = 4096;
-
-#[cfg(test)]
 pub(super) fn read(path: &Path) -> Result<PrivateKey> {
     use iroha_config_base::file_source::{ConfigFileAccess, ConfigFileRequest, read_checked};
     let encoded = read_checked(
@@ -16,7 +13,7 @@ pub(super) fn read(path: &Path) -> Result<PrivateKey> {
         path,
         ConfigFileRequest {
             access: ConfigFileAccess::Private,
-            maximum: MAX_BYTES,
+            maximum: iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES,
         },
     )?;
     parse(&encoded)
@@ -85,7 +82,11 @@ mod tests {
             assert!(read(&path).is_err());
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::write(&path, vec![b'x'; MAX_BYTES + 1]).unwrap();
+        fs::write(
+            &path,
+            vec![b'x'; iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES + 1],
+        )
+        .unwrap();
         assert!(read(&path).is_err());
         fs::remove_file(&path).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();

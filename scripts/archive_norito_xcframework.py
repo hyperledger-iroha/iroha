@@ -866,6 +866,7 @@ def archive_xcframework(
     _, _, stamp = _source_date_epoch()
     lock_owner = _load_source_lock_owner()
     try:
+        lock_owner.refuse_demo_source_drift("NoritoBridge archive creation")
         selected_lock = lock_owner.selected_lockfile_path(repository_root, lockfile_path)
         lock_identity = lock_owner.lockfile_identity(selected_lock)
     except RuntimeError as error:

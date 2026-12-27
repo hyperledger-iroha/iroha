@@ -1,10 +1,11 @@
 //! Native Receive input, exact original digest and deciding-selection rejection tests.
 
 use super::*;
-use crate::a_relation::native::support::{select_pallas, select_vesta};
-use crate::a_relation::schedule::OperationTask;
+use crate::a_relation::{
+    native::{artifact::source_descriptor, send},
+    schedule::OperationTask,
+};
 use iroha_pasta::PastaAffine;
-use iroha_plonk_recursion::K;
 
 #[test]
 fn installed_transport_and_sigma_descriptors_must_fit_the_exact_payment_budget() {
@@ -99,51 +100,56 @@ fn corrected_pallas_retains_challenges_and_requires_a_distinct_deciding_point() 
     let wrong = Option::<EpAffine>::from(EpAffine::from_xy(x, -y)).unwrap();
     let original = FoldInput::from_normalized(wrong, 16, *good.challenges()).unwrap();
     assert!(
-        select_pallas(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Accept,
             *good.g(),
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
     assert!(
-        select_pallas(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let corrected = select_pallas(
+    let corrected = decided_selection(
         &params,
         &original,
         IncomingMode::Corrected,
         *good.g(),
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(corrected.challenges(), original.challenges());
     assert_eq!(corrected.g(), good.g());
     assert!(
-        select_pallas(
+        decided_selection(
             &params,
             &good,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let trivial = select_pallas(
+    let trivial = decided_selection(
         &params,
         &original,
         IncomingMode::Trivial,
         wrong,
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(trivial, good);
@@ -158,54 +164,101 @@ fn corrected_vesta_retains_challenges_and_requires_a_distinct_deciding_point() {
     let wrong = Option::<EqAffine>::from(EqAffine::from_xy(x, -y)).unwrap();
     let original = FoldInput::from_normalized(wrong, 16, *good.challenges()).unwrap();
     assert!(
-        select_vesta(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Accept,
             *good.g(),
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
     assert!(
-        select_vesta(
+        decided_selection(
             &params,
             &original,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let corrected = select_vesta(
+    let corrected = decided_selection(
         &params,
         &original,
         IncomingMode::Corrected,
         *good.g(),
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(corrected.challenges(), original.challenges());
     assert_eq!(corrected.g(), good.g());
     assert!(
-        select_vesta(
+        decided_selection(
             &params,
             &good,
             IncomingMode::Corrected,
             wrong,
-            MemoryBudget::DEFAULT
+            MemoryBudget::DEFAULT,
+            None,
         )
         .is_err()
     );
-    let trivial = select_vesta(
+    let trivial = decided_selection(
         &params,
         &original,
         IncomingMode::Trivial,
         wrong,
         MemoryBudget::DEFAULT,
+        None,
     )
     .unwrap();
     assert_eq!(trivial, good);
+}
+
+/// The original claim leaves with the terminal, so preparation only decides the selection that
+/// Omega later folds.
+#[test]
+fn an_exported_vesta_selection_must_decide_in_every_mode() {
+    let params = PinnedParams::derive(16).unwrap();
+    let good = incoming().vesta.as_input();
+    let (x, y) = Option::<(Fq, Fq)>::from(good.g().coordinates()).unwrap();
+    let wrong = Option::<EqAffine>::from(EqAffine::from_xy(x, -y)).unwrap();
+    let undecidable = FoldInput::from_normalized(wrong, 16, *good.challenges()).unwrap();
+    for (original, mode, correction, expected) in [
+        (&good, IncomingMode::Accept, wrong, Ok(())),
+        (
+            &undecidable,
+            IncomingMode::Accept,
+            *good.g(),
+            Err(Error::Proof),
+        ),
+        (&undecidable, IncomingMode::Trivial, wrong, Ok(())),
+        (&undecidable, IncomingMode::Corrected, *good.g(), Ok(())),
+        (
+            &undecidable,
+            IncomingMode::Corrected,
+            wrong,
+            Err(Error::Input),
+        ),
+        (&good, IncomingMode::Corrected, wrong, Err(Error::Proof)),
+    ] {
+        assert_eq!(
+            decide_exported_selection(
+                &params,
+                original,
+                mode,
+                correction,
+                MemoryBudget::DEFAULT,
+                None,
+            ),
+            expected,
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]
@@ -288,12 +341,9 @@ fn mandatory_owner_schedule_proves_the_step_inline_beside_the_predecessor() {
 
 #[test]
 fn native_terminal_matches_current_catalog_profile_and_internal_is_exactly_distinct() {
-    let internal =
-        super::super::artifact::source_descriptor::<StageCircuit>(INTERNAL_RANGE_BUSES).unwrap();
-    let terminal =
-        super::super::artifact::source_descriptor::<StageCircuit>(TERMINAL_RANGE_BUSES).unwrap();
-    let send =
-        super::super::artifact::source_descriptor::<super::super::send::StageCircuit>(()).unwrap();
+    let internal = source_descriptor::<StageCircuit>(INTERNAL_RANGE_BUSES).unwrap();
+    let terminal = source_descriptor::<StageCircuit>(TERMINAL_RANGE_BUSES).unwrap();
+    let send = source_descriptor::<send::StageCircuit>(TERMINAL_RANGE_BUSES).unwrap();
     assert_eq!(terminal, send);
     assert_ne!(internal, terminal);
     assert_eq!(internal.descriptor().lookups.len(), 5);

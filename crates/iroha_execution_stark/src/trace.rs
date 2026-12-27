@@ -200,7 +200,9 @@ fn eval_row(
             ),
             Hint::Inverse(q) => {
                 let v = Fp::from_i128(q.eval_i(|x| lookup(values, x)));
-                (0, Some(v.inverse().unwrap_or(Fp::ZERO)))
+                // Later integer hints read zero here. Invert field denominators together
+                // once the complete witness column has been assembled.
+                (0, Some(v))
             }
             // A key outside the table reads zero; its packed row then fails the table lookup below.
             Hint::Table { table, key } => (
@@ -214,6 +216,98 @@ fn eval_row(
         values[index] = value;
         field[index] = field_value.unwrap_or_else(|| Fp::from_i128(value));
     }
+}
+
+/// Montgomery's trick applied only to the nonzero entries of an inverse-hint column.
+fn invert_nonzero(column: &mut [Fp]) {
+    let mut product = Fp::ONE;
+    let mut prefix = Vec::new();
+    for (index, &value) in column.iter().enumerate() {
+        if value != Fp::ZERO && value != Fp::ONE {
+            prefix.push((index, product));
+            product *= value;
+        }
+    }
+    if prefix.is_empty() {
+        return;
+    }
+    let mut inverse = product.inverse().expect("nonzero product");
+    for (index, before) in prefix.into_iter().rev() {
+        let value = column[index];
+        column[index] = inverse * before;
+        inverse *= value;
+    }
+}
+
+/// Validate the integer witness and add this row's lookup multiplicities to its group's histogram.
+fn check_row(
+    circuit: &Circuit,
+    row: usize,
+    public: &[Vec<i64>],
+    values: &[i128],
+    active: bool,
+    next_state: Option<&[i64]>,
+    counts: &mut [u64],
+) -> Result<(), TraceError> {
+    let lookup = |var| match var {
+        Var::Main(i) => values[i as usize],
+        Var::Public(i) => i128::from(public[i as usize][row]),
+        Var::Next(_) => unreachable!("row checks read the current row"),
+    };
+    if let Some(next_state) = next_state {
+        for (register, spec) in circuit.registers.iter().enumerate() {
+            let expected = i128::from(next_state[register]);
+            let computed = if active {
+                spec.next.eval_i(lookup)
+            } else {
+                values[spec.column as usize]
+            };
+            if computed != expected {
+                return Err(TraceError::Divergence {
+                    row,
+                    register,
+                    circuit: i64::try_from(computed).unwrap_or(i64::MAX),
+                    native: next_state[register],
+                });
+            }
+        }
+    }
+    for (index, fact) in circuit.assumptions.iter().enumerate() {
+        let v = fact.value.eval_i(lookup);
+        if v < fact.lo || v > fact.hi {
+            return Err(TraceError::Assumption {
+                row,
+                assumption: index,
+            });
+        }
+    }
+    // Multiplicity positions: range values first, then fixed-table rows.
+    for (index, lin) in circuit.lookups.iter().enumerate() {
+        let v = lin.eval_i(lookup);
+        if v < 0 || v >= 1i128 << circuit.range_bits {
+            return Err(TraceError::LookupOutOfRange {
+                row,
+                lookup: index,
+                value: v,
+            });
+        }
+        counts[v as usize] += 1;
+    }
+    for (index, lin) in circuit.table_lookups.iter().enumerate() {
+        let v = lin.eval_i(lookup);
+        let Some(position) = u64::try_from(v)
+            .ok()
+            .and_then(|packed| circuit.fixed_row_index(packed))
+        else {
+            return Err(TraceError::LookupOutOfRange {
+                row,
+                lookup: circuit.lookups.len() + index,
+                value: v,
+            });
+        };
+        counts[position + (1usize << circuit.range_bits)] += 1;
+    }
+    Ok(())
 }
 
 /// Generates the main trace.
@@ -258,104 +352,162 @@ pub(crate) fn generate_inner(
         }
     }
     let width = circuit.columns.len();
-    let limb_limit = 1i128 << circuit.range_bits;
-    let has_lookups = circuit.has_lookups();
-    let rows: Vec<Result<(Vec<Fp>, Vec<usize>), TraceError>> = (0..n)
+    // Each group owns one histogram and reuses its integer scratch across rows.
+    // Bound the number of histograms even when a table is as tall as the trace.
+    let table_len = circuit.table_len();
+    let max_groups = (n.saturating_mul(width) / table_len.max(1)).max(1);
+    let groups_wanted = (4 * rayon::current_num_threads().clamp(1, 16)).min(max_groups);
+    let group_rows = n.div_ceil(groups_wanted);
+    let groups: Vec<_> = (0..n.div_ceil(group_rows))
         .into_par_iter()
-        .map(|row| {
-            let state = &states[if per_row { row } else { row.min(steps) }];
+        .map(|group| {
+            let first = group * group_rows;
+            let height = group_rows.min(n - first);
+            let mut fields = vec![Fp::ZERO; height * width];
+            let mut counts = vec![0u64; table_len];
             let mut values = vec![0i128; width];
-            let mut field = vec![Fp::ZERO; width];
-            eval_row(circuit, row, public, state, &mut values, &mut field);
-            // Next-state consistency (rows past the end are frozen).
-            let next_state = &states[(row + 1).min(states.len() - 1)];
-            if check_transitions && row + 1 < n {
-                for (register, spec) in circuit.registers.iter().enumerate() {
-                    let expected = i128::from(next_state[register]);
-                    let computed = if row < steps {
-                        spec.next.eval_i(|v| match v {
-                            Var::Main(i) => values[i as usize],
-                            Var::Public(i) => i128::from(public[i as usize][row]),
-                            Var::Next(_) => unreachable!(),
-                        })
-                    } else {
-                        values[spec.column as usize]
-                    };
-                    if computed != expected {
-                        return Err(TraceError::Divergence {
-                            row,
-                            register,
-                            circuit: i64::try_from(computed).unwrap_or(i64::MAX),
-                            native: next_state[register],
-                        });
-                    }
-                }
+            for offset in 0..height {
+                let row = first + offset;
+                let state = &states[if per_row { row } else { row.min(steps) }];
+                values.fill(0);
+                eval_row(
+                    circuit,
+                    row,
+                    public,
+                    state,
+                    &mut values,
+                    &mut fields[offset * width..(offset + 1) * width],
+                );
+                let next = (check_transitions && row + 1 < n)
+                    .then(|| states[(row + 1).min(states.len() - 1)].as_slice());
+                check_row(
+                    circuit,
+                    row,
+                    public,
+                    &values,
+                    row < steps,
+                    next,
+                    &mut counts,
+                )?;
             }
-            for (index, fact) in circuit.assumptions.iter().enumerate() {
-                let v = fact.value.eval_i(|var| match var {
-                    Var::Main(i) => values[i as usize],
-                    Var::Public(i) => i128::from(public[i as usize][row]),
-                    Var::Next(_) => unreachable!(),
-                });
-                if v < fact.lo || v > fact.hi {
-                    return Err(TraceError::Assumption {
-                        row,
-                        assumption: index,
-                    });
-                }
-            }
-            // Multiplicity positions: range values first, then fixed-table rows.
-            let mut lookups = Vec::new();
-            if has_lookups {
-                let eval = |lin: &crate::circuit::Lin| {
-                    lin.eval_i(|var| match var {
-                        Var::Main(i) => values[i as usize],
-                        Var::Public(i) => i128::from(public[i as usize][row]),
-                        Var::Next(_) => unreachable!(),
-                    })
-                };
-                for (index, lin) in circuit.lookups.iter().enumerate() {
-                    let v = eval(lin);
-                    if v < 0 || v >= limb_limit {
-                        return Err(TraceError::LookupOutOfRange {
-                            row,
-                            lookup: index,
-                            value: v,
-                        });
-                    }
-                    lookups.push(v as usize);
-                }
-                for (index, lin) in circuit.table_lookups.iter().enumerate() {
-                    let v = eval(lin);
-                    let Some(position) = u64::try_from(v)
-                        .ok()
-                        .and_then(|packed| circuit.fixed_row_index(packed))
-                    else {
-                        return Err(TraceError::LookupOutOfRange {
-                            row,
-                            lookup: circuit.lookups.len() + index,
-                            value: v,
-                        });
-                    };
-                    lookups.push(position + (1usize << circuit.range_bits));
-                }
-            }
-            Ok((field, lookups))
+            Ok((fields, counts))
         })
         .collect();
-    let mut columns = vec![vec![Fp::ZERO; n]; width];
-    let mut counts = vec![0u64; circuit.table_len()];
-    for (row, result) in rows.into_iter().enumerate() {
-        let (field, lookups) = result?;
-        for (column, value) in columns.iter_mut().zip(field) {
-            column[row] = value;
+    // Consume errors in row order, as the scalar row loop does.
+    let mut counts = vec![0u64; table_len];
+    let mut row_groups = Vec::with_capacity(groups.len());
+    for group in groups {
+        let (fields, local) = group?;
+        for (total, count) in counts.iter_mut().zip(local) {
+            *total += count;
         }
-        for position in lookups {
-            counts[position] += 1;
-        }
+        row_groups.push(fields);
     }
+
+    let mut columns = vec![vec![Fp::ZERO; n]; width];
+    const TILE: usize = 16;
+    columns
+        .par_chunks_mut(TILE)
+        .enumerate()
+        .for_each(|(tile, outputs)| {
+            let first_column = tile * TILE;
+            for (group, fields) in row_groups.iter().enumerate() {
+                for (offset, row) in fields.chunks_exact(width).enumerate() {
+                    for (column, &value) in outputs.iter_mut().zip(&row[first_column..]) {
+                        column[group * group_rows + offset] = value;
+                    }
+                }
+            }
+            for (column, spec) in outputs.iter_mut().zip(&circuit.columns[first_column..]) {
+                if matches!(spec.hint, Hint::Inverse(_)) {
+                    for batch in column.chunks_mut(4096) {
+                        invert_nonzero(batch);
+                    }
+                }
+            }
+        });
     Ok(MainTrace {
         columns,
         multiplicities: counts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_trace_preserves_columns_counts_and_first_error() {
+        use crate::circuit::{Builder, Column, Lin, Quad};
+        let mut builder = Builder::new("grouped witness", 8);
+        builder.set_range_bits(8);
+        let mut circuit = builder.finish();
+        let input = Lin::var(Var::Public(PUBLIC_ROW));
+        for column in 0..19 {
+            let value = Quad {
+                lin: input.clone(),
+                products: vec![],
+            };
+            let hint = if column == 16 {
+                Hint::Inverse(value)
+            } else {
+                Hint::Limb {
+                    value,
+                    shift: 0,
+                    bits: 4,
+                }
+            };
+            circuit.columns.push(Column {
+                label: column.to_string(),
+                hint,
+            });
+        }
+        circuit.lookups = vec![Lin::var(Var::Main(0)), Lin::var(Var::Main(18))];
+        let public = public_columns(&circuit, 0, None, &[]).unwrap();
+        let states = vec![vec![]];
+        let trace = generate(&circuit, &public, 0, &states).unwrap();
+        let mut counts = vec![0; 256];
+        counts[..16].fill(32);
+        assert_eq!(trace.multiplicities, counts);
+        for (index, column) in trace.columns.iter().enumerate() {
+            for (row, &cell) in column.iter().enumerate() {
+                let value = if index == 16 {
+                    Fp::new(row as u64).inverse().unwrap_or(Fp::ZERO)
+                } else {
+                    Fp::new((row % 16) as u64)
+                };
+                assert_eq!(cell, value);
+            }
+        }
+        circuit.lookups.push(Lin {
+            constant: 240,
+            ..input
+        });
+        assert_eq!(
+            generate(&circuit, &public, 0, &states).unwrap_err(),
+            TraceError::LookupOutOfRange {
+                row: 16,
+                lookup: 2,
+                value: 256
+            }
+        );
+    }
+
+    #[test]
+    fn inverse_hint_columns_match_scalar_including_zeros() {
+        for input in [
+            vec![],
+            vec![Fp::ZERO; 32],
+            vec![Fp::ONE; 15],
+            vec![Fp::TWO, Fp::ZERO, Fp::ONE, -Fp::TWO, Fp::TWO, -Fp::ONE],
+        ] {
+            let expected: Vec<_> = input
+                .iter()
+                .map(|v| v.inverse().unwrap_or(Fp::ZERO))
+                .collect();
+            let mut actual = input;
+            invert_nonzero(&mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
 }

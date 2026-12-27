@@ -511,6 +511,28 @@ fn candidate_geometry_sizes_work_units_and_contract_inputs_are_those_of_the_crat
         let profile = profiles.get(shape);
         assert_eq!(section.text("identity"), hex(profile.identity()), "{name}");
         assert_eq!(section.text("intended_class"), intended_class(candidate));
+        // Require explicit review if the recorded security verdict changes.
+        // The Rust protocol never reads a local estimator file at runtime.
+        section.expect(
+            "security_floor_bits",
+            u64::from(BgvCandidate::SECURITY_FLOOR_BITS),
+        );
+        let measured_screen = match candidate {
+            BgvCandidate::AffineF257 | BgvCandidate::RefreshF257 => "rejected",
+            BgvCandidate::BoundedF257 => "inconclusive",
+        };
+        assert_eq!(section.text("joint_screen"), measured_screen, "{name}");
+        let review = candidate.review_parameters().unwrap();
+        assert_eq!(
+            section.text("review_identity"),
+            hex(&review.identity()),
+            "{name}"
+        );
+        assert_eq!(
+            section.text("review_joint_screen"),
+            "inconclusive",
+            "{name}"
+        );
         check_profile_lines(&section, profile);
         // The values proposed for the open inputs of the resource contract.
         let model = CostModel::new(profile);

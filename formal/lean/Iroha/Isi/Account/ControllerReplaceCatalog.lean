@@ -39,16 +39,40 @@ theorem replace_objects {c who old target} {w v : World State}
   exact replaced_objects hm exact k i
 
 /-- Approvals of the old policy cannot be carried over, the identity changes, the successor was
-unregistered, and retained escrow or VPN custody was refused. -/
+unregistered, and retained escrow or VPN custody and monetary policy accounts were refused. -/
 theorem replace_guards {c who old target} {w v : World State}
     (h : (replace c who old target).run w = .ok ((),v)) :
     Iroha.Isi.Registry.Multisig.candidates c.multisig old w.fam.proposals = [] ∧
       c.members.account target ≠ old ∧ w.ledger.account (c.members.account target) = false ∧
       Retention.custody w.fam.custody old = .ok () ∧
-      Retention.receiptsClear w.fam.receipts old = true := by
+      Retention.receiptsClear w.fam.receipts old = true ∧
+      w.fam.retained.monetary.rekeyClear old = true := by
   obtain ⟨m,⟨ha,r,_,x,⟨rd,hp,_⟩,_⟩,_⟩ := replace_replaced h
-  obtain ⟨_,_,_,hr,hc⟩ := scan_ok hp.scan
-  exact ⟨ha.quiet,ha.changes,ha.fresh,hc,hr⟩
+  obtain ⟨_,_,_,hr,hc,hm,_⟩ := scan_ok hp.scan
+  exact ⟨ha.quiet,ha.changes,ha.fresh,hc,hr,hm⟩
+
+/-- A new key does not free its owner to open another citizen referendum: the open one follows, and
+the replacement is refused if the new ID already has one. -/
+theorem replace_keeps_open_referendum {c who old target} {w v : World State}
+    (h : (replace c who old target).run w = .ok ((),v)) :
+    w.fam.refs.referenda.Follow old (c.members.account target) v.fam.refs.referenda := by
+  obtain ⟨m,hm,rfl⟩ := replace_replaced h
+  have b := replaced_referenda hm
+  exact b
+
+/-- Successful controller replacement excludes a retained anonymous Parliament bond. -/
+theorem replace_anonymous_clear {c who old target} {w v : World State}
+    (h : (replace c who old target).run w = .ok ((),v)) :
+    w.fam.parliament.anonymousRetained old ≠ true := by
+  obtain ⟨_,⟨_,_,_,_,⟨_,hp,_⟩,_⟩,_⟩ := replace_replaced h
+  have scan := hp.scan
+  simp only [Preflight.scan] at scan
+  obtain ⟨⟨⟩,_,next⟩ := bind_ok scan
+  obtain ⟨_,guarded,_⟩ := bind_ok next
+  have clear : Parliament.clear w.fam.parliament old = true := check_ok guarded
+  intro retained
+  rw [Parliament.anonymous_retained_member_blocks _ _ retained] at clear
+  contradiction
 
 theorem replace_backed {c who old target} {w v : World State} {ks : List AssetKey}
     (h : (replace c who old target).run w = .ok ((),v))
@@ -76,8 +100,8 @@ theorem reach_invariant {c ks} {w v : World State} (steps : Reach c ks w v) (nd 
       exact ⟨run_backed h nd covers ih.1,((replace_within ..).supply_eq rfl rfl rfl h).trans ih.2.1,
         (replace_objects h ih.2.2 .nft 0).2.2⟩
 
-/-- Lots, escrow party indexes, protocol configuration and reserve markers are neither checked
-nor moved. After a change to a single key the account they name is gone. -/
+/-- Lots, escrow party indexes and reserve markers are neither checked nor moved, and neither is any
+retained configuration except the fee and staking policies. After a change to a single key the account they name is gone. -/
 theorem stranded_counterexample {c who old k} {w v : World State}
     (h : (replace c who old (.single k)).run w = .ok ((),v)) (nd : w.fam.assetKeys.Nodup) :
     v.ledger.account old = false ∧ v.fam.owners.rwaOwner = w.fam.owners.rwaOwner ∧
@@ -104,14 +128,33 @@ theorem reserve_escape_counterexample {c who old k} {w v : World State}
   rw [← same k rfl] at a b
   exact ⟨hr ▸ marked,hr ▸ unmarked,gone,a,m,hc,b⟩
 
-/-- A committed fee sink can be replaced away: the policy keeps naming the removed identity. -/
-theorem fee_sink_counterexample {c who k} {w v : World State}
+/-- No replacement retires a fee sink, sponsor vault, stake escrow or slash sink of the executing or
+the pending policy. A due slash or fee would otherwise pay an account that no longer exists. -/
+theorem replace_keeps_payees {c who old target} {w v : World State}
+    (h : (replace c who old target).run w = .ok ((),v)) (cut : Iroha.Isi.Registry.AccountRemoval.Cut)
+    (bound : cut = w.fam.retained.monetary.predecessor ∨ cut = w.fam.retained.monetary.pending) :
+    (∀ f, cut.fees = some f → f.sink ≠ old ∧ f.sponsorVault ≠ old) ∧
+      ∀ s, cut.stake = some s → s.escrow ≠ old ∧ s.slashSink ≠ old := by
+  have clear := (replace_guards h).2.2.2.2.2
+  have none : cut.pays old = false := by
+    simp only [Iroha.Isi.Registry.AccountRemoval.Monetary.rekeyClear, Bool.and_eq_true,
+      Bool.not_eq_true'] at clear
+    rcases bound with rfl | rfl
+    · exact clear.1
+    · exact clear.2
+  simp only [Iroha.Isi.Registry.AccountRemoval.Cut.pays, Bool.or_eq_false_iff] at none
+  refine ⟨fun f e => ?_, fun s e => ?_⟩
+  · simpa [e] using none.1
+  · simpa [e, Iroha.Isi.Registry.AccountRemoval.StakeAccounts.names] using none.2
+
+/-- A claim-fee exempt authority is not checked: the policy keeps naming the removed identity. -/
+theorem exempt_authority_counterexample {c who old k} {w v : World State}
     {f : Iroha.Isi.Registry.AccountRemoval.FeeAccounts}
-    (sink : w.fam.retained.monetary.pending.fees = some f)
-    (h : (replace c who f.sink (.single k)).run w = .ok ((),v)) (nd : w.fam.assetKeys.Nodup) :
-    v.fam.retained.monetary.pending.fees = some f ∧ v.ledger.account f.sink = false := by
+    (policy : w.fam.retained.monetary.pending.fees = some f) (listed : old ∈ f.exempt)
+    (h : (replace c who old (.single k)).run w = .ok ((),v)) (nd : w.fam.assetKeys.Nodup) :
+    v.fam.retained.monetary.pending.fees = some f ∧ old ∈ f.exempt ∧ v.ledger.account old = false := by
   obtain ⟨gone,_,_,_,hr,_⟩ := stranded_counterexample h nd
-  exact ⟨by rw [hr]; exact sink,gone⟩
+  exact ⟨by rw [hr]; exact policy,listed,gone⟩
 
 /-- No movement can credit an identity that the change removed. -/
 theorem removed_account_refuses_credit {c who old k} {w v : World State}
@@ -126,15 +169,24 @@ isi "iroha.account.controller.replace" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_rekeyed_id_was_not_given_up(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(super) fn ensure_rekey_preserves_liability(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_account_rekey_preserves_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_state_from_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_public_lane(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_rekey_keeps_one_open_referendum(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_citizens(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_citizen_referenda(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/sns.rs::fn prepare_all_account_alias_lease_rekeys(",
     "crates/iroha_core/src/smartcontracts/isi/bond.rs::pub(crate) fn rekey_bond_references(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn preflight_c10_rekey(",
@@ -151,8 +203,8 @@ isi "iroha.account.controller.replace" where
   effects := [replace_within]
   authority := [replace_authority]
   conservation := [replace_balances]
-  invariant := [replace_objects, replace_guards, replace_backed]
-  property := [stranded_counterexample, reserve_escape_counterexample, fee_sink_counterexample,
+  invariant := [replace_objects, replace_guards, replace_keeps_payees, replace_keeps_open_referendum, replace_anonymous_clear, replace_backed]
+  property := [stranded_counterexample, reserve_escape_counterexample, exempt_authority_counterexample,
     removed_account_refuses_credit]
 
 end Iroha.Isi.Account.Rekey.Whole

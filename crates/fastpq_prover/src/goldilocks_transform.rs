@@ -955,6 +955,13 @@ fn mul_mod_v1(left: u64, right: u64) -> u64 {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "fastpq-gpu", target_os = "macos"))]
+    impl CompletedGoldilocksColumnsV1 {
+        pub(crate) fn wait_for_final_owner_for_test(&self) {
+            self.inner.wait_for_final_owner_for_test();
+        }
+    }
+
     #[test]
     fn canonical_scan_policy_depends_only_on_public_extent_and_workers() {
         for workers in [1, 4, 20] {

@@ -33,9 +33,15 @@ function gameExamples(value) {
   const signatures = checkpoint.signatures;
   checkpoint.checkpoint.epoch = value;
   const frontier = { ...row("GameCommitmentSetBodyV1"), signatures, epoch: value };
+  const stock = [{ slot: 0, signature: "01".repeat(3309) }];
   return [
     ["OpenGameSessionV1", { ...row("OpenGameSessionV1"), join_deadline_height: value }],
     ["CommitGameCheckpointV1", { session_id, checkpoint, frontier }],
+    ["CommitStockCheckpointV1", {
+      session_id,
+      checkpoint: { ...checkpoint, signatures: stock, replay: [1, 2, 3] },
+      frontier: { ...frontier, signatures: stock },
+    }],
     ["ChallengeGameSessionV1", { session_id, epoch: value, slot: 0, signature: signatures[0].signature }],
     ["CommitGameInputsV1", { input: { session_id, epoch: value, start_tick: 0, slot: 0, commitment: frontier.commitments[0], signature: signatures[0].signature } }],
     ["RevealGameInputsV1", { reveal: { ...row("GameInputRevealV1"), epoch: value } }],
@@ -129,6 +135,7 @@ test("native execution instruction codecs reject an empty proof payload", () => 
   const instructions = [
     { VerifyExecutionProofV1: { proof } },
     { SettleGameSessionV1: { session_id: proof.statement.session_id, proof, outcome: row("GameOutcomeV1") } },
+    { SettleStockSessionV1: { session_id: proof.statement.session_id, proof, outcome: row("GameOutcomeV1") } },
   ];
   for (const instruction of instructions) {
     assert.throws(() => noritoEncodeInstruction(instruction, 753), /proof_bytes must not be empty/u);

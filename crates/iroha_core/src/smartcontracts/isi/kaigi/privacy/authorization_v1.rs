@@ -1,7 +1,7 @@
 //! Exact ledger-context projection for the final Kaigi authorization relation.
 //!
 //! Core owns the network, permanent call identity, original account identities,
-//! participation sequence and current roster root. The circuit proves the
+//! participation sequence and action-specific pre-state. The circuit proves the
 //! private opening and action authorization against that complete projection.
 
 use super::super::{
@@ -11,11 +11,11 @@ use super::super::{
 use super::{Error, privacy_error};
 use crate::state::StateTransaction;
 use ff::PrimeField as _;
-use iroha_crypto::Hash;
+use iroha_core_zk::kaigi_client_v1::{KaigiAuthorizationStateV1, kaigi_authorization_context_v1};
 use iroha_data_model::{
     NetworkId,
     kaigi::{
-        KAIGI_MAX_NULLIFIER_LOG_ENTRIES_V1, KaigiId, authorization::KaigiAuthorizationIdentitiesV1,
+        KAIGI_MAX_NULLIFIER_LOG_ENTRIES_V1, KaigiId,
         participation::KaigiPrivateParticipationLedgerV1,
     },
     prelude::AccountId,
@@ -140,33 +140,16 @@ use kaigi_zk::authorization_v1::{
 /// Account lineage and current signer checks must precede this projection.
 /// In particular, `subject` is the immutable original participation owner,
 /// which can differ from its authenticated active rekey successor.
-#[allow(clippy::too_many_arguments)]
 pub fn context_from_ledger_v1(
     network_id: NetworkId,
     call_id: &KaigiId,
     host: &AccountId,
     subject: &AccountId,
     sequence: u64,
-    action: KaigiAuthorizationActionV1,
-    pre_roster_root: &Hash,
+    state: KaigiAuthorizationStateV1,
 ) -> Result<KaigiAuthorizationContextV1, Error> {
-    let identities = KaigiAuthorizationIdentitiesV1::new(network_id, call_id, host, subject)
-        .map_err(|error| {
-            privacy_error(format!("cannot bind canonical Kaigi identities: {error}"))
-        })?;
-    let context = KaigiAuthorizationContextV1 {
-        network_id: *network_id.as_bytes(),
-        call_id: identities.call_id.words(),
-        host_id: identities.host_id.words(),
-        subject_id: identities.subject_id.words(),
-        participation_sequence: sequence,
-        action,
-        pre_roster_root: (*pre_roster_root).into(),
-    };
-    context
-        .validate()
-        .map_err(|error| privacy_error(format!("invalid Kaigi authorization context: {error}")))?;
-    Ok(context)
+    kaigi_authorization_context_v1(network_id, call_id, host, subject, sequence, state)
+        .map_err(|error| privacy_error(error.to_string()))
 }
 
 /// Require one exact 25-row column and all externally authenticated values.
@@ -217,7 +200,7 @@ pub fn verify_public_inputs_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{Algorithm, HashOf, KeyPair};
+    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::name::Name;
     use kaigi_zk::authorization_v1::{KaigiAuthorizationWitnessV1, compute_authorization_v1};
@@ -326,8 +309,16 @@ mod tests {
             &host,
             &subject,
             u64::from(subject != host),
-            action,
-            &Hash::new(b"authenticated pre-state root"),
+            match action {
+                KaigiAuthorizationActionV1::HostCreate => KaigiAuthorizationStateV1::HostCreate,
+                KaigiAuthorizationActionV1::HostEnd => {
+                    KaigiAuthorizationStateV1::HostEnd(Hash::new(b"authenticated pre-state root"))
+                }
+                KaigiAuthorizationActionV1::Join => KaigiAuthorizationStateV1::Join,
+                KaigiAuthorizationActionV1::Leave => {
+                    KaigiAuthorizationStateV1::Leave(Default::default())
+                }
+            },
         )
         .unwrap()
     }
@@ -342,9 +333,11 @@ mod tests {
         ] {
             let context = context(action);
             assert_eq!(context.action, action);
+            assert!(Hash::from_marked_bytes(context.pre_roster_root).is_some());
             assert_eq!(
-                context.pre_roster_root,
-                <[u8; 32]>::from(Hash::new(b"authenticated pre-state root"))
+                context.pre_roster_root
+                    == <[u8; 32]>::from(Hash::new(b"authenticated pre-state root")),
+                action == KaigiAuthorizationActionV1::HostEnd
             );
             assert_eq!(
                 context.host_id == context.subject_id,

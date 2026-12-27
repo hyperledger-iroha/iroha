@@ -231,7 +231,7 @@ fn transactional_device_wait_failure_preserves_inputs() {
         ));
     }
     assert_eq!(original, columns(256, 4));
-    assert!(observation.counts().0 >= METAL_BUFFER_PAGE_WORDS);
+    observation.wait_for_cleared(METAL_BUFFER_PAGE_WORDS);
     assert_eq!(observation.counts().1, 0);
 }
 

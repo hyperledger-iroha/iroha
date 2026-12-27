@@ -67,8 +67,7 @@ fn width3_permutation_matches_the_independent_reference() {
     );
     for row in rows {
         assert_eq!(row.len(), 8, "permute3 row shape");
-        let mut state = [field(row[2]), field(row[3]), field(row[4])];
-        poseidon3_permute(&mut state);
+        let state = permute3_fields([field(row[2]), field(row[3]), field(row[4])]);
         assert_eq!(
             state.map(field_to_bytes),
             [bytes32(row[5]), bytes32(row[6]), bytes32(row[7])],
@@ -163,11 +162,9 @@ fn selected_width3_table_is_the_published_bn254_instantiation() {
 #[test]
 fn fixed_arity_capacity_output_and_second_absorption_are_binding() {
     let inputs = [1, 2, 3, 4, 5, 6];
-    let mut wrong_tag = [Fr::ZERO, Fr::from(1), Fr::from(2)];
-    poseidon3_permute(&mut wrong_tag);
+    let wrong_tag = permute3_fields([Fr::ZERO, Fr::from(1), Fr::from(2)]);
     assert_ne!(hash2_bytes(1, 2), field_to_bytes(wrong_tag[1]));
-    let mut correct = [Fr::from_u128(2_u128 << 64), Fr::from(1), Fr::from(2)];
-    poseidon3_permute(&mut correct);
+    let correct = permute3_fields([Fr::from_u128(2_u128 << 64), Fr::from(1), Fr::from(2)]);
     assert_eq!(hash2_bytes(1, 2), field_to_bytes(correct[1]));
     assert_ne!(hash2_bytes(1, 2), field_to_bytes(correct[0]));
     let mut six = [

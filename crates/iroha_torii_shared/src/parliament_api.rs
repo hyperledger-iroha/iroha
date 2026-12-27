@@ -18,6 +18,70 @@ use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSe
 /// Current Parliament draft/read API layout.
 pub const PARLIAMENT_API_VERSION_V1: u16 = 1;
 
+/// JSON form of a 32-byte root: the array of 32 numbers that the published schema
+/// `GovernanceParliamentFixedBytes32V1` and every SDK use.
+mod root_bytes {
+    use norito::json::{
+        self, BoundedJsonError, JsonDeserialize, JsonSerialize, JsonWriteSink, Parser,
+    };
+
+    pub fn serialize(root: &[u8; 32], out: &mut String) {
+        root.as_slice().json_serialize(out);
+    }
+
+    pub fn serialize_bounded(
+        root: &[u8; 32],
+        out: &mut dyn JsonWriteSink,
+    ) -> Result<(), BoundedJsonError> {
+        root.as_slice().json_serialize_to(out)
+    }
+
+    pub fn deserialize(parser: &mut Parser<'_>) -> Result<[u8; 32], json::Error> {
+        let bytes = Vec::<u8>::json_deserialize(parser)?;
+        bytes.try_into().map_err(|bytes: Vec<u8>| {
+            json::Error::Message(format!("expected 32 bytes, got {}", bytes.len()))
+        })
+    }
+
+    /// The same form for a root that can be absent, which is `null`.
+    pub mod option {
+        use super::{BoundedJsonError, JsonWriteSink, Parser, json};
+
+        #[expect(
+            clippy::ref_option,
+            reason = "Norito serializers receive optional fields by shared reference"
+        )]
+        pub fn serialize(root: &Option<[u8; 32]>, out: &mut String) {
+            match root {
+                Some(root) => super::serialize(root, out),
+                None => out.push_str("null"),
+            }
+        }
+
+        #[expect(
+            clippy::ref_option,
+            reason = "Norito bounded serializers receive optional fields by shared reference"
+        )]
+        pub fn serialize_bounded(
+            root: &Option<[u8; 32]>,
+            out: &mut dyn JsonWriteSink,
+        ) -> Result<(), BoundedJsonError> {
+            match root {
+                Some(root) => super::serialize_bounded(root, out),
+                None => out.push_str("null"),
+            }
+        }
+
+        pub fn deserialize(parser: &mut Parser<'_>) -> Result<Option<[u8; 32]>, json::Error> {
+            parser.skip_ws();
+            if parser.try_consume_null()? {
+                return Ok(None);
+            }
+            super::deserialize(parser).map(Some)
+        }
+    }
+}
+
 /// Strict request for one locally signed governance-attempt creation.
 #[derive(
     Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize,
@@ -116,6 +180,7 @@ pub struct ParliamentTransitionDraftResponseV1 {
     /// Bounded classification of the exact transition.
     pub transition_kind: ParliamentLifecycleTransitionKindV1,
     /// Domain-separated digest of the complete transition evidence.
+    #[norito(json = "root_bytes")]
     pub transition_digest: [u8; 32],
     /// Exactly one canonical transition instruction.
     pub tx_instructions: Vec<ParliamentInstructionDraftV1>,
@@ -227,6 +292,7 @@ pub struct ParliamentAttemptReadResponseV1 {
     /// Height of the terminal execution outcome, when present.
     pub terminal_height: Option<u64>,
     /// Deterministic root of a rollback-isolated execution failure, when present.
+    #[norito(json = "root_bytes::option")]
     pub execution_failure_root: Option<[u8; 32]>,
     /// Compare-and-set head that superseded the certificate, when present.
     pub superseding_head: Option<GovernanceExpectedHeadV1>,
@@ -385,6 +451,81 @@ mod tests {
         let decoded = norito::decode_from_bytes::<ParliamentTransitionDraftRequestV1>(&bytes)
             .expect("decode transition request Norito");
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn roots_are_arrays_of_32_numbers_in_json() {
+        use iroha_data_model::{
+            governance::types::{GovernanceAttemptStatusV1, GovernanceStageV1, RiskTierV1},
+            isi::governance::ParliamentEndorsePublicFindingV1,
+        };
+        let root = [0xA7_u8; 32];
+        let array = json::to_value(&root.to_vec()).expect("array of numbers");
+
+        let request = transition_request(ParliamentLifecycleTransitionV1::EndorsePublicFinding(
+            ParliamentEndorsePublicFindingV1 {
+                body_instance_id: BodyInstanceId::new([0x42; 32]),
+                result_root: root,
+            },
+        ));
+        let value = json::to_value(&request).expect("endorsement JSON");
+        assert_eq!(value["transition"]["payload"]["result_root"], array);
+        assert_eq!(
+            json::from_value::<ParliamentTransitionDraftRequestV1>(value).expect("endorsement"),
+            request
+        );
+
+        let response = ParliamentTransitionDraftResponseV1 {
+            version: PARLIAMENT_API_VERSION_V1,
+            governance_attempt_id: request.governance_attempt_id,
+            transition_kind: ParliamentLifecycleTransitionKindV1::EndorsePublicFinding,
+            transition_digest: root,
+            tx_instructions: Vec::new(),
+        };
+        let value = json::to_value(&response).expect("draft JSON");
+        assert_eq!(value["transition_digest"], array);
+        assert_eq!(
+            json::from_value::<ParliamentTransitionDraftResponseV1>(value).expect("draft"),
+            response
+        );
+
+        let mut read = ParliamentAttemptReadResponseV1 {
+            version: PARLIAMENT_API_VERSION_V1,
+            current_height: 9,
+            attempt: GovernanceAttemptV1 {
+                id: request.governance_attempt_id,
+                proposal_content_id: ProposalContentId::new([0x24; 32]),
+                sequence: 0,
+                risk_tier: RiskTierV1::Standard,
+                stage: GovernanceStageV1::Enactment,
+                status: GovernanceAttemptStatusV1::ExecutionFailed,
+            },
+            policy_version: 1,
+            required_bodies: Vec::new(),
+            body_states: Vec::new(),
+            certificate: None,
+            terminal_height: Some(8),
+            execution_failure_root: Some(root),
+            superseding_head: None,
+            state_payload_hex: String::new(),
+        };
+        for expected in [array, json::Value::Null] {
+            let value = json::to_value(&read).expect("attempt JSON");
+            assert_eq!(value["execution_failure_root"], expected);
+            assert_eq!(
+                json::from_value::<ParliamentAttemptReadResponseV1>(value).expect("attempt"),
+                read
+            );
+            read.execution_failure_root = None;
+        }
+        assert!(
+            json::from_str::<ParliamentTransitionDraftResponseV1>(
+                &json::to_json(&response)
+                    .expect("draft text")
+                    .replacen("[167,", "[", 1)
+            )
+            .is_err()
+        );
     }
 
     #[test]

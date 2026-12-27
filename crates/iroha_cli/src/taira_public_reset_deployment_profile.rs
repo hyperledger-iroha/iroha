@@ -25,6 +25,11 @@ fn derive_profile(
     wire: &[u8],
 ) -> Result<DeploymentTrustV1> {
     validate_inventory(inventory)?;
+    if inventory.canary_public_key != public.canary_public_key.to_string() {
+        return Err(eyre!(
+            "inventory canary key differs from the selected native public input bundle"
+        ));
+    }
     derive_admitted_profile(
         &inventory.next_genesis_hash,
         &inventory.canary_onboarding_request,
@@ -100,6 +105,7 @@ pub(super) fn derive_admitted_profile(
         });
     }
     let profile = DeploymentTrustV1 {
+        parent_tls: None,
         chain: CHAIN_ID.into(),
         account_chain_discriminant: CHAIN_DISCRIMINANT,
         genesis_public_key: public.genesis_public_key.clone(),

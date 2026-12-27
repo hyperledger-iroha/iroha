@@ -716,48 +716,43 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
             );
         }
     }
-    fn set_parliament_tle_provider_binding(
-        table: &mut Table,
-        handle: Option<&str>,
-        revision: Option<i64>,
-        policy_digest_hex: Option<&str>,
-    ) {
-        let section = provider_table_mut(table, "gov");
-        if let Some(handle) = handle {
-            section.insert(
-                "parliament_tle_partial_release_signer_provider_handle".into(),
-                Value::String(handle.to_owned()),
-            );
-        }
-        if let Some(revision) = revision {
-            section.insert(
-                "parliament_tle_partial_release_signer_provider_revision".into(),
-                Value::Integer(revision),
-            );
-        }
-        if let Some(policy_digest_hex) = policy_digest_hex {
-            section.insert(
-                "parliament_tle_partial_release_signer_provider_policy_digest_hex".into(),
-                Value::String(policy_digest_hex.to_owned()),
+    #[test]
+    fn retired_parliament_tle_signer_binding_keys_are_unknown_parameters() {
+        load_root(base_table());
+        for (key, value) in [
+            (
+                "parliament_tle_partial_release_signer_provider_handle",
+                Value::String("software://iroha/parliament-tle/primary".into()),
+            ),
+            (
+                "parliament_tle_partial_release_signer_provider_revision",
+                Value::Integer(9),
+            ),
+            (
+                "parliament_tle_partial_release_signer_provider_policy_digest_hex",
+                Value::String("22".repeat(32)),
+            ),
+        ] {
+            let mut retired = base_table();
+            provider_table_mut(&mut retired, "gov").insert(key.into(), value);
+            let error = actual::Root::from_toml_source(TomlSource::inline(retired))
+                .expect_err("a retired signer key must not parse");
+            let report = format!("{error:?}");
+            assert!(
+                report.contains("unknown parameter") && report.contains(key),
+                "{key}: {report}"
             );
         }
     }
     #[test]
     fn consensus_signer_provider_bindings_are_exact_and_public_only() {
         let beacon_digest = "11".repeat(32);
-        let tle_digest = "22".repeat(32);
         let mut table = base_table();
         set_global_beacon_provider_binding(
             &mut table,
             Some("software://iroha/global-beacon/primary"),
             Some(7),
             Some(&beacon_digest),
-        );
-        set_parliament_tle_provider_binding(
-            &mut table,
-            Some("software://iroha/parliament-tle/primary"),
-            Some(9),
-            Some(&tle_digest),
         );
         let parsed = load_root(table);
         assert_eq!(
@@ -772,19 +767,6 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
                 .sumeragi
                 .global_beacon_partial_signer_provider_policy_digest,
             Some([0x11; 32])
-        );
-        assert_eq!(
-            parsed
-                .gov
-                .parliament_tle_partial_release_signer_provider_handle
-                .as_deref(),
-            Some("software://iroha/parliament-tle/primary")
-        );
-        assert_eq!(
-            parsed
-                .gov
-                .parliament_tle_partial_release_signer_provider_policy_digest,
-            Some([0x22; 32])
         );
     }
     #[test]
@@ -828,40 +810,20 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
                 "invalid beacon provider binding must fail: {handle:?}/{revision:?}/{digest:?}"
             );
         }
-
-        let mut partial_tle = base_table();
-        set_parliament_tle_provider_binding(
-            &mut partial_tle,
-            Some("software://iroha/parliament-tle/primary"),
-            Some(1),
-            None,
-        );
-        assert!(actual::Root::from_toml_source(TomlSource::inline(partial_tle)).is_err());
     }
     #[test]
-    fn observer_cannot_configure_consensus_share_providers() {
+    fn observer_cannot_configure_the_global_beacon_share_provider() {
         let digest = "41".repeat(32);
-        for configure_tle in [false, true] {
-            let mut table = base_table();
-            provider_table_mut(&mut table, "sumeragi")
-                .insert("role".into(), Value::String("observer".into()));
-            if configure_tle {
-                set_parliament_tle_provider_binding(
-                    &mut table,
-                    Some("software://iroha/parliament-tle/primary"),
-                    Some(1),
-                    Some(&digest),
-                );
-            } else {
-                set_global_beacon_provider_binding(
-                    &mut table,
-                    Some("software://iroha/global-beacon/primary"),
-                    Some(1),
-                    Some(&digest),
-                );
-            }
-            assert!(actual::Root::from_toml_source(TomlSource::inline(table)).is_err());
-        }
+        let mut table = base_table();
+        provider_table_mut(&mut table, "sumeragi")
+            .insert("role".into(), Value::String("observer".into()));
+        set_global_beacon_provider_binding(
+            &mut table,
+            Some("software://iroha/global-beacon/primary"),
+            Some(1),
+            Some(&digest),
+        );
+        assert!(actual::Root::from_toml_source(TomlSource::inline(table)).is_err());
     }
     #[test]
     fn torii_http_per_ip_connection_limit_must_not_exceed_global_limit() {
@@ -899,6 +861,45 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         );
     }
     #[test]
+    fn torii_http_stream_and_proxy_limits_follow_the_total_and_leave_a_reserve() {
+        let limits = |values: &[(&str, i64)]| {
+            let mut table = base_table();
+            let http = torii_http_table_mut(&mut table);
+            for (field, value) in values {
+                http.insert((*field).to_owned(), Value::Integer(*value));
+            }
+            let http = actual::Root::from_toml_source(TomlSource::inline(table))
+                .expect("valid Torii HTTP transport limits")
+                .torii
+                .transport
+                .http;
+            [
+                http.max_connections_per_trusted_proxy.get(),
+                http.max_streams.get(),
+                http.max_streams_per_client.get(),
+            ]
+        };
+        assert_eq!(limits(&[]), [768, 512, 32]);
+        // A smaller total alone stays a valid configuration.
+        assert_eq!(limits(&[("max_connections", 400)]), [300, 200, 32]);
+        assert_eq!(
+            limits(&[
+                ("max_connections_per_trusted_proxy", 900),
+                ("max_streams", 100),
+                ("max_streams_per_client", 4),
+            ]),
+            [900, 100, 4]
+        );
+        assert_torii_http_config_rejected(
+            &[("max_connections_per_trusted_proxy", 1_025)],
+            "max_connections_per_trusted_proxy must not exceed max_connections",
+        );
+        assert_torii_http_config_rejected(
+            &[("max_streams", 769)],
+            "max_streams must not exceed max_connections_per_trusted_proxy",
+        );
+    }
+    #[test]
     fn torii_preauth_ban_capacity_is_configurable_and_nonzero() {
         let mut table = base_table();
         table
@@ -928,6 +929,9 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         .expect("deterministic private key");
         let private_key = key_pair.private_key().clone();
         let canonical_private_key = ExposedPrivateKey(private_key.clone()).to_string();
+        let resolver = KeyPair::try_from_seed(vec![0x5a; 32], Algorithm::MlDsa87)
+            .expect("deterministic RAM-LFE signer");
+        let canonical_resolver_key = ExposedPrivateKey(resolver.private_key().clone()).to_string();
         let mut config = load_user_root(base_table());
         config.snapshot.signing_private_key = Some(private_key.clone());
         config.network.soranet_vpn.operator_account_id =
@@ -938,9 +942,9 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         config.torii.ram_lfe = Some(super::ToriiRamLfe {
             programs: vec![super::ToriiRamLfeProgram {
                 program_id: "phone_retail".to_owned(),
-                secret_hex: "01020304".parse().expect("valid RAM-LFE secret"),
+                secret_hex: "01020304".repeat(8).parse().expect("valid RAM-LFE secret"),
                 hidden_program_hex: iroha_crypto::default_bfv_programmed_hidden_program(),
-                signer_private_key: private_key,
+                signer_private_key: resolver.private_key().clone(),
                 receipt_ttl_ms: None,
             }],
         });
@@ -964,6 +968,10 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
         for (subtree, debug) in debug_outputs {
             assert!(debug.contains("REDACTED"), "{subtree}: {debug}");
             assert!(
+                !debug.contains(&canonical_resolver_key),
+                "{subtree} leaked the resolver key"
+            );
+            assert!(
                 !debug.contains(&canonical_private_key),
                 "{subtree} leaked canonical private-key material: {debug}"
             );
@@ -979,6 +987,10 @@ overrides = [{{ class = "nexus_lane_sidecar", retention = {RETENTION} }}, {{ cla
             ("actual RAM-LFE", format!("{:?}", actual.torii.ram_lfe)),
         ] {
             assert!(debug.contains("REDACTED"), "{subtree}: {debug}");
+            assert!(
+                !debug.contains(&canonical_resolver_key),
+                "{subtree} leaked the resolver key"
+            );
             assert!(
                 !debug.contains(&canonical_private_key),
                 "{subtree} leaked canonical private-key material: {debug}"

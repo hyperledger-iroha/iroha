@@ -8,7 +8,7 @@ import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 import { canonicalRequestSignatureMessage } from "../src/canonicalRequest.js";
 
 const ACCOUNT_ID = AccountAddress.fromAccount({
-  publicKey: Buffer.from(
+  algorithm: "ed25519", publicKey: Buffer.from(
     "EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
     "hex",
   ),

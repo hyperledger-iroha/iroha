@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.offline.petal
 
+import java.nio.ByteBuffer
 import java.util.ArrayDeque
 
 /** Limits of a scan session. Immutable. */
@@ -110,8 +111,19 @@ fun interface PetalWorkCost {
     }
 }
 
+/** Scanner feedback and suggested framing advice. Apps can localize by phase. */
+enum class PetalScanPhase(val guidance: String) {
+    SEARCHING("Fit all four blossoms in view."),
+    SYNCHRONIZING("Hold the card steady and in focus."),
+    RECEIVING("Keep the card in view."),
+    STALLED("Adjust the angle to avoid glare and bring the whole card into focus."),
+    COMPLETE("Transfer verified."),
+}
+
 /** The result of offering one camera frame. */
 class PetalScanOutcome internal constructor(
+    /** Scanner feedback for this capture. */
+    val phase: PetalScanPhase,
     /**
      * Why the frame produced nothing, when it did not. [PetalDecodeError.NO_ORIENTATION]
      * means a code was located but no lane could be read (too far, too blurry).
@@ -143,7 +155,7 @@ class PetalScanOutcome internal constructor(
  * [PetalScanLimits.absoluteTimeoutMillis] after it started. Scratch buffers are
  * reused between frames.
  *
- * A camera sees each shown frame two to four times, and noise, display banding or hand shake can
+ * A camera can capture a recovery card several times, and noise, display banding or hand shake can
  * cost every one of those captures a field lane. When a capture reads some lane but not every
  * field lane, the session keeps its field evidence (the level of every petal under the capture's
  * pose) under the shown frame its decoded lane headers name, up to [MERGE_CAPTURES] captures of
@@ -163,15 +175,13 @@ class PetalScanOutcome internal constructor(
  * back-off of at most [KANA_BACKOFF] captures after tries that read no kana lane (a camera that does
  * not see the bands, or too blurred for their glyphs and polarity).
  *
- * The bands go first. A capture whose bands read a kana lane tries the turn lanes too only when it
- * has time to spare: when the work it has done (finding or following the code, a merge, the bands)
- * and what the session's last turn try took fit together in [CAPTURE_BUDGET_MILLIS], a 30 fps
- * camera's frame time (before the first turn try, twice the work done stands in for it). Otherwise
- * the turn lanes of that shown frame wait for its next capture. On a slow phone core a turn try costs
- * five tracked decodes and a band try one, so reading both on one capture overran the time a frame is
- * shown at 12 fps and the session missed the next shown frames; a fast decoder reads both at once,
- * which matters when its camera gives it few frames a second. A band try that reads nothing (bands
- * out of view, too blurred, or a torn capture) leaves the turn lanes to the same capture.
+ * The bands go first. A capture that reads no kana lane can try turns immediately.
+ * After a successful band read, the estimated turn cost must fit the capture budget.
+ * On tracked captures the budget grows with the shorter of two recent frame intervals.
+ * Three steady intervals can raise the allowance from 90% to 95%, capped at 180 ms.
+ * A slower camera can also spread one turn attempt over two intervals if the previous
+ * capture did not try turns. After verification the session skips remaining auxiliary
+ * reads. Every capture still checks stream identity and runs the usual merge logic.
  *
  * The session times its work on the monotonic clock; a [PetalWorkCost] given to the constructor puts
  * a model's costs in place of the measured times, as tests do.
@@ -186,11 +196,15 @@ class PetalScanSession @JvmOverloads constructor(
 ) {
     private val assembler = PetalStreamAssembler(limits.assembler)
     private val workspace = PetalWorkspace()
+    private var planePixels: ByteArray? = null
     private var startedMillis: Long? = null
     private var progressMillis = 0L
-    private var lastRank = 0
     private var lastPose: PetalDecodedFrame? = null
     private var lastPoseMillis = 0L
+    private var previousCaptureMillis = -1L
+    private var previousGapMillis = 0L
+    private var olderGapMillis = 0L
+    private var previousTriedTurns = false
     private var frames = 0L
     private var located = 0L
     private var readable = 0L
@@ -269,9 +283,14 @@ class PetalScanSession @JvmOverloads constructor(
     @Synchronized
     fun reset() {
         assembler.reset()
+        planePixels = null
         startedMillis = null
-        lastRank = 0
+        progressMillis = 0L
         lastPose = null
+        previousCaptureMillis = -1L
+        previousGapMillis = 0L
+        olderGapMillis = 0L
+        previousTriedTurns = false
         held.clear()
         forgetTurns()
     }
@@ -286,6 +305,32 @@ class PetalScanSession @JvmOverloads constructor(
         kanaWait = 0
     }
 
+    /**
+     * Scans the Y plane starting at [buffer]'s position, with strides in bytes and a
+     * non-negative monotonic [nowMillis]. The scanner handles rotation and mirrors.
+     * Keep the camera frame valid until this call returns. Its buffer is neither
+     * retained nor advanced. One private pixel array is reused across captures.
+     *
+     * @throws IllegalArgumentException for invalid geometry, timestamps or a plane
+     * larger than [PetalDecodeOptions.maxPixels].
+     */
+    @Synchronized
+    fun pushPlane(
+        buffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        nowMillis: Long,
+    ): PetalScanOutcome {
+        require(nowMillis >= 0) { "scan time must not be negative" }
+        require(width.toLong() * height <= limits.decode.maxPixels) { "plane exceeds the decoder pixel limit" }
+        val pixels = PetalLuma.copyPlane(buffer, width, height, rowStride, pixelStride, planePixels)
+        // Nothing returned by push retains the image. Keep the array private to this session.
+        planePixels = pixels
+        return push(PetalLuma.wrap(width, height, pixels), nowMillis)
+    }
+
     /** Offers one camera luma plane captured at monotonic time [nowMillis] (non-negative). */
     @Synchronized
     fun push(image: PetalLuma, nowMillis: Long): PetalScanOutcome {
@@ -297,6 +342,8 @@ class PetalScanSession @JvmOverloads constructor(
         ) {
             reset()
         }
+        val triesBefore = turnTries
+        val previousProgress = assembler.progress()
         frames += 1
         val pushStarted = System.nanoTime()
         val previous = lastPose
@@ -305,48 +352,77 @@ class PetalScanSession @JvmOverloads constructor(
         } else {
             null
         }
+        val budget = observeCapture(nowMillis, followed != null)
         if (followed != null) tracked += 1
         val result = if (followed != null) PetalDecodeResult(followed, null) else PetalDecoder.decode(image, limits.decode, workspace)
-        val frame = result.frame
         var lanes = ""
         var merged = ""
         var kanaRead = ""
         var turnedLanes = ""
-        if (frame != null) {
+        result.frame?.let { frame ->
             if (frame.inferredCorner != null) inferred += 1
             lastPose = frame
             lastPoseMillis = nowMillis
-            lanes = absorb(frame)
+            lanes = frame.lanes
+            if (!absorb(frame)) return@let
             var spent = cost(if (followed != null) PetalWork.Track else PetalWork.Search, pushStarted)
             val mergesBefore = merges
             var partStarted = System.nanoTime()
-            merged = merge(image, frame)
+            merged = merge(image, frame) ?: return@let
             if (merges > mergesBefore) spent += cost(PetalWork.Merge, partStarted)
+            if (assembler.progress().complete) return@let
             val bandsBefore = kanaTries
             partStarted = System.nanoTime()
             kanaRead = kana(image, frame)
             val bands = (kanaTries - bandsBefore).toInt()
             if (bands > 0) spent += cost(PetalWork.Bands(bands), partStarted)
-            // a capture whose bands read a lane tries the turn lanes only with time to spare (see the class docs)
-            turnedLanes = when {
-                kanaRead.isEmpty() -> turn(image, frame)
-                spent + (turnCostMillis ?: (2 * spent)) <= CAPTURE_BUDGET_MILLIS -> {
-                    val triesBefore = turnTries
-                    turn(image, frame).also { if (turnTries > triesBefore) spareTurns += 1 }
-                }
-                else -> ""
+            if (assembler.progress().complete) return@let
+            if (kanaRead.isEmpty() || canTryTurns(spent, budget)) {
+                turnedLanes = turn(image, frame)
+                if (kanaRead.isNotEmpty() && turnTries > triesBefore) spareTurns += 1
             }
         }
-        if (result.error != PetalDecodeError.NO_FINDERS && result.error != PetalDecodeError.UNSUPPORTED_IMAGE) {
-            located += 1
-        }
+        previousTriedTurns = turnTries > triesBefore
+        val found = result.error != PetalDecodeError.NO_FINDERS && result.error != PetalDecodeError.UNSUPPORTED_IMAGE
+        if (found) located += 1
         val progress = assembler.progress()
-        if (progress.rank > lastRank || (progress.meta != null && startedMillis == null)) {
+        if (progress.meta != previousProgress.meta) {
+            startedMillis = nowMillis
             progressMillis = nowMillis
-            if (startedMillis == null) startedMillis = nowMillis
+        } else if (progress.rank > previousProgress.rank) {
+            progressMillis = nowMillis
         }
-        lastRank = progress.rank
-        return PetalScanOutcome(result.error, lanes, merged, turnedLanes, kanaRead, progress, assembler.takeCompleted())
+        val phase = when {
+            progress.complete -> PetalScanPhase.COMPLETE
+            progress.meta == null -> if (found) PetalScanPhase.SYNCHRONIZING else PetalScanPhase.SEARCHING
+            saturatingElapsed(nowMillis, progressMillis) >= STALL_MILLIS -> PetalScanPhase.STALLED
+            else -> PetalScanPhase.RECEIVING
+        }
+        return PetalScanOutcome(phase, result.error, lanes, merged, turnedLanes, kanaRead, progress, assembler.takeCompleted())
+    }
+
+    /** One missed frame cannot raise the budget. Three steady gaps leave a little more time
+     * for turns. Subtract the full observed spread to allow for camera jitter. */
+    internal fun observeCapture(nowMillis: Long, tracked: Boolean): Double {
+        val elapsed = if (previousCaptureMillis < 0) 0L else saturatingElapsed(nowMillis, previousCaptureMillis)
+        val gap = if (elapsed <= TRACK_WINDOW_MILLIS) minOf(elapsed, 200L) else 0L
+        val shorter = minOf(gap, previousGapMillis)
+        val shortest = minOf(shorter, olderGapMillis)
+        val spread = maxOf(gap, previousGapMillis, olderGapMillis) - shortest
+        previousCaptureMillis = nowMillis
+        olderGapMillis = previousGapMillis
+        previousGapMillis = gap
+        if (!tracked) return CAPTURE_BUDGET_MILLIS
+        val steady = minOf(180.0, 0.95 * shortest - spread)
+        return maxOf(CAPTURE_BUDGET_MILLIS, 0.90 * shorter, steady)
+    }
+
+    /** Leave headroom for camera work and bound any overrun to half a capture budget. */
+    private fun canTryTurns(spent: Double, budget: Double): Boolean {
+        val estimate = turnCostMillis ?: (2 * spent)
+        if (spent + estimate <= budget) return true
+        return budget > CAPTURE_BUDGET_MILLIS && !previousTriedTurns &&
+            spent + estimate <= 1.5 * budget && 2 * spent + estimate <= 2 * budget
     }
 
     /**
@@ -390,20 +466,21 @@ class PetalScanSession @JvmOverloads constructor(
         return read.toString()
     }
 
-    internal fun absorb(frame: PetalDecodedFrame): String {
+    /** A rejected identity rules out merging or gathering repair atoms from this capture. */
+    internal fun absorb(frame: PetalDecodedFrame): Boolean {
         val lanes = frame.lanes
         if (frame.d != null) laneD += 1
         fieldLanes += frame.fields.count { it != null }
         if (lanes.isNotEmpty()) readable += 1
         val previousMeta = assembler.progress().meta
-        frame.feed(assembler)
+        val accepted = frame.feed(assembler)
         // A short tag can collide: accepted metadata replacement starts a new capture cache.
         // Keep pre-beacon evidence when the first stream identity is learned.
         if (previousMeta != null && assembler.progress().meta != previousMeta) {
             held.clear()
             forgetTurns()
         }
-        return lanes
+        return accepted
     }
 
     /**
@@ -456,9 +533,10 @@ class PetalScanSession @JvmOverloads constructor(
 
     /**
      * Holds this capture's field evidence under its shown frame and, from the second capture on,
-     * merges the held captures of that frame.
+     * merges the held captures of that frame. A rejected identity returns `null`
+     * so that the caller also skips the turn and kana lanes.
      */
-    internal fun merge(image: PetalLuma, frame: PetalDecodedFrame): String {
+    internal fun merge(image: PetalLuma, frame: PetalDecodedFrame): String? {
         val shown = shownFrame(frame) ?: return ""
         val captures = held.firstOrNull { it.shown == shown } ?: Held(shown).also {
             if (held.size == MERGE_WINDOW) held.removeFirst()
@@ -478,16 +556,26 @@ class PetalScanSession @JvmOverloads constructor(
         merges += 1
         val results = PetalDecoder.mergeFields(captures.evidence, captures.done, workspace)
         val merged = StringBuilder(PetalLayout.SECTORS)
+        val packets = ArrayList<PetalAtomPacket>(PetalLayout.SECTORS)
         for (lane in PetalLane.FIELDS) {
             val packet = results[lane.sector]?.let { PetalStream.parseAtomLane(lane, it.dataView) } ?: continue
             // a merge offers only atoms of the shown frame it was made for
             if (packet.header != shown) continue
             captures.done[lane.sector] = true
-            assembler.pushAtoms(packet)
+            packets += packet
             mergedLanes += 1
             merged.append(lane.letter)
         }
         if (captures.complete) captures.evidence.clear()
+        val previousMeta = assembler.progress().meta
+        if (!assembler.pushPackets(null, packets)) {
+            held.remove(captures)
+            return null
+        }
+        if (previousMeta != null && assembler.progress().meta != previousMeta) {
+            held.clear()
+            forgetTurns()
+        }
         return merged.toString()
     }
 
@@ -519,6 +607,9 @@ class PetalScanSession @JvmOverloads constructor(
         workCost.cost(work, (System.nanoTime() - startedNanos) / 1e6)
 
     companion object {
+        /** Time without rank growth before a locked stream asks the user to reframe. */
+        const val STALL_MILLIS = 1_500L
+
         /** How long a decoded pose stays usable for tracking the next frames. */
         const val TRACK_WINDOW_MILLIS = 500L
 
@@ -540,11 +631,7 @@ class PetalScanSession @JvmOverloads constructor(
         /** Most captures passed over after tries that read no kana lane. */
         const val KANA_BACKOFF = 8
 
-        /**
-         * The time a capture's work may take, turn lanes included, for a capture whose bands read a
-         * lane to try the turn lanes too: a 30 fps camera's frame time, so a decoder that keeps to it
-         * misses no camera frame.
-         */
+        /** Baseline turn budget before a slower camera establishes a regular cadence. */
         const val CAPTURE_BUDGET_MILLIS = 1000.0 / 30.0
     }
 }

@@ -1,4 +1,4 @@
-import Iroha.Isi.Governance.BallotCatalog
+import Iroha.Isi.Governance.CitizenReferenda
 import Iroha.Isi.Governance.LockCatalog
 
 /-!
@@ -46,6 +46,11 @@ inductive Step (K : Kernel P) (n : Names) (k : AssetKey) : World (State P) → W
       Step K n k w w'
   | update (custodian : a ≠ k.account) : (UpdatePlainConviction.exec K n a b).run w = .ok ((), w') →
       Step K n k w w'
+  | create : (CreateCitizenReferendum.exec n a d).run w = .ok ((), w') → Step K n k w w'
+  | citizenCast (custodian : a ≠ k.account) : (CitizenCast.exec K n a b).run w = .ok ((), w') →
+      Step K n k w w'
+  | citizenUpdate (custodian : a ≠ k.account) :
+      (CitizenUpdate.exec K n a b).run w = .ok ((), w') → Step K n k w w'
   | slash : (SlashGovernanceLock.exec K n a r o q reason).run w = .ok ((), w') → Step K n k w w'
   | penalty : (Slash.apply K n r o q reason).run w = .ok ((), w') → Step K n k w w'
   | restitute : (RestituteGovernanceLock.exec K n a r o q reason).run w = .ok ((), w') →
@@ -190,8 +195,8 @@ theorem position_owed {act : Action} {p : Policy} {s : State P} {a : AccountId} 
       · simp only [he, if_false]
 
 /-- Placing or extending a position escrows exactly the increase of its amount. -/
-theorem inv_vote {K : Kernel P} {n act k a b w w'} (hK : K.Keeps k) (hi : Inv k w)
-    (hc : a ≠ k.account) (h : (vote K n act a b).run w = .ok ((), w')) : Inv k w' := by
+theorem inv_vote {K : Kernel P} {n r act k a b w w'} (hK : K.Keeps k) (hi : Inv k w)
+    (hc : a ≠ k.account) (h : (vote K n r act a b).run w = .ok ((), w')) : Inv k w' := by
   obtain ⟨_, f, p, hf, hp, hv⟩ := (vote_ok ..).1 h
   obtain ⟨f', p', hf', hp', hk, _⟩ := vote_policy h
   obtain rfl : p' = p := Option.some.inj (hp'.symm.trans hp)
@@ -261,6 +266,11 @@ theorem step_inv {K : Kernel P} {n k w w'} (hK : K.Keeps k) (hi : Inv k w)
   | unregister h => exact inv_unregister hK hi h
   | cast hc h => exact inv_vote hK hi hc h
   | update hc h => exact inv_vote hK hi hc h
+  | create h =>
+    obtain ⟨_, rfl⟩ := (CreateCitizenReferendum.ok_iff ..).1 h
+    exact ⟨hi.citizens, hi.locks, hi.covered⟩
+  | citizenCast hc h => exact inv_vote hK hi hc (routed_run .. ▸ h)
+  | citizenUpdate hc h => exact inv_vote hK hi hc (routed_run .. ▸ h)
   | penalty h => exact inv_penalty hK hi h
   | unlock h => exact inv_unlock hK hi h
   | slash h =>

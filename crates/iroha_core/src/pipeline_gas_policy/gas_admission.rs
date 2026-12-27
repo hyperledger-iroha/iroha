@@ -6,7 +6,6 @@
 use std::alloc::Layout;
 
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferError};
-use iroha_data_model::account::{AccountLiteralAdmissionError, ChargedAccount};
 use iroha_primitives::numeric::{ChargedNumeric, NumericDecimalAdmissionError};
 use norito::json::{self, JsonDeserialize};
 
@@ -14,6 +13,12 @@ use super::{
     ACCEPTED_ASSETS, AssetDefinitionId, CommittedGasRate, Gas, GasLiquidity, GasRate,
     GasVolatility, Json, Numeric, Parameters, RATES, TECH_ACCOUNT,
 };
+
+/// The code-default gas technical account literal, used when the parameter is absent. Built once
+/// from its key by `iroha_config`'s `pipeline::gas_tech_account`, outside any admission pool, as
+/// the retired literal was a static; each admission still charges its own copy to the pool.
+static DEFAULT_TECH_ACCOUNT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(iroha_config::parameters::defaults::pipeline::gas_tech_account);
 
 /// The original gas-policy error or original allocation refusal.
 #[derive(Debug, thiserror::Error)]
@@ -78,20 +83,10 @@ impl AdmittedGas {
         let technical = match payload(TECH_ACCOUNT) {
             Some(source) => {
                 let text = document(source, |p| Text::decode(p, pool))?;
-                ChargedAccount::try_from_encoded(text.as_ref(), None, pool).map_err(|error| {
-                    match error {
-                        AccountLiteralAdmissionError::Address(error) => {
-                            GasAdmissionError::Decode(super::receiver_error(error))
-                        }
-                        AccountLiteralAdmissionError::Allocation(error) => error.into(),
-                    }
-                })?;
+                super::receiver_id(text.as_ref()).map_err(GasAdmissionError::Decode)?;
                 text
             }
-            None => Text::copy(
-                iroha_config::parameters::defaults::pipeline::GAS_TECH_ACCOUNT_ID,
-                pool,
-            )?,
+            None => Text::copy(DEFAULT_TECH_ACCOUNT.as_str(), pool)?,
         };
         let assets = match payload(ACCEPTED_ASSETS) {
             Some(source) => decode_assets(source, pool)?,

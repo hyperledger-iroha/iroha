@@ -17,12 +17,13 @@ import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 class DaToriiClientTest {
     private val keyPair by lazy { KeyPairGenerator.getInstance("Ed25519").generateKeyPair() }
     private val proofSigner by lazy {
         val publicKey = keyPair.public.encoded.takeLast(32).toByteArray()
-        ToriiCanonicalRequestAuth(AccountAddress.fromAccount(publicKey, "ed25519").toI105Default(), RequestSigner.ed25519(keyPair.private))
+        ToriiCanonicalRequestAuth(AccountAddress.fromAccount(publicKey, "ed25519").toI105Default(), RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
     }
     private val proofNetwork = NetworkId.parse(HASH)
 

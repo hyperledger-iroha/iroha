@@ -479,6 +479,93 @@ fn unload_pays_once_requires_proof_even_on_retry_and_keeps_full_value() {
     ));
 }
 #[test]
+fn recovered_unload_preserves_the_first_payout_after_reply_loss_and_record_reopen() {
+    // The native projection control reconstructs this exact charged claim. Its proof
+    // is a fixture, so verification here exercises the ledger orchestration only.
+    let mut tx = Memory::new();
+    let mut load = tx.active();
+    let claim: KagemushaWalletUnloadClaimV1 = fixture("KagemushaWalletUnloadClaimV1");
+    let original = claim.to_canonical_bytes().unwrap();
+    let paid = claim.verify(&tx.registration.scheme).unwrap();
+    assert_eq!(claim.credential.body.wallet_id, load.wallet);
+    let nullifier =
+        kagemusha_wallet_unload_nullifier_v1(&load.scheme, &load.wallet, paid.redeem_ordinal);
+    assert_eq!(paid.nullifier, nullifier);
+    let key = KagemushaWalletPayoutKeyV1::Unload(nullifier);
+    let reserve = tx.registration.reserve.clone();
+    let beneficiary = claim.charge.beneficiary().unwrap().clone();
+    assert!(paid.online_charge > 0 && paid.account_payout > 0);
+    assert_eq!(paid.account_payout + paid.online_charge, paid.amount);
+    let before = tx.balances[&tx.authority];
+    tx.balances.insert(reserve.clone(), 0);
+    load.amount = paid.amount;
+    issue_load(&mut tx, &load).unwrap();
+    let funded = tx.balances.clone();
+    let writes = tx.writes;
+
+    // The caller loses the speculative attempt before publication.
+    let verifier = Verifier::new(true);
+    let mut discarded = tx.clone();
+    discarded.transaction_hash = [43; 32];
+    let abandoned = pay_unload(&mut discarded, &verifier, &claim).unwrap();
+    assert_eq!(discarded.balances[&reserve], 0);
+    drop(discarded);
+    assert_eq!(tx.balances, funded);
+    assert!(tx.payouts.is_empty());
+
+    tx.transaction_hash = [44; 32];
+    let first = pay_unload(&mut tx, &verifier, &claim).unwrap();
+    assert_eq!(first.key, key);
+    assert_eq!(first.source, paid.package);
+    assert_eq!(first.amount, paid.amount);
+    assert_eq!(first.transaction, tx.transaction_hash);
+    assert_ne!(first.transaction, abandoned.transaction);
+    assert_eq!(tx.balances[&reserve], 0);
+    assert_eq!(tx.balances[&beneficiary], paid.online_charge);
+    assert_eq!(tx.balances[&tx.authority], before - paid.online_charge);
+    let settled = tx.balances.clone();
+
+    // Reopen the persisted row after losing the payout reply. The retry carries
+    // the original claim and a new transaction identity, with no reserve left.
+    drop(claim);
+    let row = storage::encode(&tx.payouts.remove(&key).unwrap()).unwrap();
+    assert!(tx.payouts.is_empty());
+    let reopened = storage::decode(&row, storage::PAYOUT_CAP).unwrap();
+    tx.payouts.insert(key, reopened);
+    tx.transaction_hash = [45; 32];
+    tx.height += 1;
+    let retry = KagemushaWalletUnloadClaimV1::decode_canonical(&original, &load.scheme).unwrap();
+    tx.unavailable = true;
+    assert!(matches!(
+        pay_unload(&mut tx, &verifier, &retry),
+        Err(Error::Unavailable)
+    ));
+    tx.unavailable = false;
+    assert_eq!(pay_unload(&mut tx, &verifier, &retry).unwrap(), first);
+
+    // Equal nullifiers cannot convert a different package or amount into an exact retry.
+    let mut different_source = reopened;
+    different_source.source[0] ^= 1;
+    let mut different_amount = reopened;
+    different_amount.amount -= 1;
+    for conflict in [different_source, different_amount] {
+        tx.payouts.insert(key, conflict);
+        assert!(matches!(
+            pay_unload(&mut tx, &verifier, &retry),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(tx.payouts[&key], conflict);
+    }
+    tx.payouts.insert(key, reopened);
+    assert_eq!(pay_unload(&mut tx, &verifier, &retry).unwrap(), first);
+    assert_eq!(storage::encode(&tx.payouts[&key]).unwrap(), row);
+    assert_eq!(tx.payouts.len(), 1);
+    assert_eq!(tx.balances, settled);
+    assert_eq!(tx.writes, writes + 1);
+    assert_eq!(verifier.calls.get(), 7);
+}
+
+#[test]
 fn fee_claim_cannot_substitute_caller_records_for_missing_history() {
     let mut tx = Memory::new();
     let claim = fixture("KagemushaWalletFeeClaimV1");
@@ -693,3 +780,4 @@ fn uncommitted_world_row_cannot_supply_receipt_recovery() {
 mod home_scope_tests;
 mod suffix_tests;
 mod wsv_tests;
+pub(crate) use wsv_tests::with_funded_redemption;

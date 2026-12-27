@@ -193,3 +193,24 @@ fn selected_resume_rechecks_custody_after_acquiring_payment_priority() {
         );
     }
 }
+
+#[test]
+fn selected_resume_rejects_marker_change_while_reading_the_capsule() {
+    let mut wallet = wallet();
+    let prior = wallet.custody.status.clone();
+    wallet.custody.pause = true;
+    assert_eq!(wallet.commit(bootstrap()).unwrap(), Completion::Pending);
+    wallet.custody.pause = false;
+    let selected = wallet.custody.status.clone();
+    wallet.custody.status_replacement = Some((wallet.custody.status_calls + 3, prior));
+    assert!(matches!(wallet.resume(), Err(Error::OperationConflict)));
+    assert_eq!(wallet.custody.signatures, 0);
+    assert_eq!(wallet.custody.status, selected);
+    assert!(wallet.custody.pending.is_some());
+    wallet.custody.status_replacement = None;
+    assert!(matches!(
+        wallet.resume().unwrap(),
+        Some(Completion::Complete(_))
+    ));
+    assert_eq!(wallet.custody.signatures, 1);
+}

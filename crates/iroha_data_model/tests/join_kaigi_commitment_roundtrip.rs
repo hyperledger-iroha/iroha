@@ -14,9 +14,10 @@ fn join_kaigi_preserves_canonical_raw_commitment() {
         DomainId::try_new("wonderland", "universal").expect("domain"),
         Name::from_str("weekly-sync").expect("call name"),
     );
-    let participant =
-        AccountId::parse_encoded("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-            .expect("account id");
+    let participant = AccountId::parse_encoded(
+        "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+    )
+    .expect("account id");
     let commitment = KaigiAuthorizationScalarV1::from_le_bytes([0x24; 32]).unwrap();
     let join = JoinKaigi::new(
         call,

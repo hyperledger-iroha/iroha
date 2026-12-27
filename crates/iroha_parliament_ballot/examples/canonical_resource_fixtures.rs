@@ -1,9 +1,10 @@
 //! Generate public canonical ballot fixtures using real candidate proofs and 28-bit stamps.
 //!
-//! Usage: `canonical_resource_fixtures OUTPUT_DIR SEATS THREADS [valid|late-invalid]`,
+//! Usage: `canonical_resource_fixtures OUTPUT_DIR SEATS THREADS [valid|late-invalid] [--max-context]`,
 //! where SEATS is 3, 500 or 1000 and `OUTPUT_DIR` must not exist. Inputs and proving tapes
 //! are deterministic public fixture material. Parallel stamp search may select different
-//! valid nonces and attempt counts on different runs. These files carry no qualification.
+//! valid nonces and attempt counts on different runs. Only a 1,000-seat jury can
+//! exercise the largest canonical context. These files carry no qualification.
 
 use std::{
     error::Error,
@@ -26,7 +27,8 @@ use iroha_data_model::{
             digests::verify_stamp_v1, framing::enc,
         },
         types::{
-            BodyElectionAttemptId, BodyInstanceId, GovernanceAttemptId, ParliamentBody, RiskTierV1,
+            BodyElectionAttemptId, BodyInstanceId, GovernanceAttemptId, PARLIAMENT_BODIES_V1,
+            ParliamentBody, RiskTierV1,
         },
     },
     prelude::{Hash, HashOf},
@@ -53,8 +55,7 @@ use norito::json::JsonSerialize;
 /// Errors remain visible to the caller; partial output is retained.
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str =
-    "usage: canonical_resource_fixtures OUTPUT_DIR SEATS(3|500|1000) THREADS [valid|late-invalid]";
+const USAGE: &str = "usage: canonical_resource_fixtures OUTPUT_DIR SEATS(3|500|1000) THREADS [valid|late-invalid] [--max-context]";
 
 /// Whether the encoded proof is honest or has the qualification coefficient mutation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,15 +80,21 @@ struct Options {
     seats: u16,
     threads: NonZeroUsize,
     variant: Variant,
+    maximum_context: bool,
 }
 
 fn options(args: &[String]) -> Result<Options> {
+    let maximum_context = args.last().is_some_and(|arg| arg == "--max-context");
+    let args = &args[..args.len() - usize::from(maximum_context)];
     if !(3..=4).contains(&args.len()) {
         return Err(USAGE.into());
     }
     let seats = args[1].parse::<u16>()?;
     if !matches!(seats, 3 | 500 | 1000) {
         return Err("SEATS must be 3, 500 or 1000".into());
+    }
+    if maximum_context && seats != 1000 {
+        return Err("--max-context requires 1000 seats".into());
     }
     let threads = args[2].parse::<NonZeroUsize>()?;
     let variant = match args.get(3).map_or("valid", String::as_str) {
@@ -100,6 +107,7 @@ fn options(args: &[String]) -> Result<Options> {
         seats,
         threads,
         variant,
+        maximum_context,
     })
 }
 
@@ -132,8 +140,11 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
-fn standard_policy(body_role: ParliamentBody) -> Result<FrozenBallotPolicyV1> {
-    let pipeline = [
+fn standard_policy(
+    body_role: ParliamentBody,
+    maximum_context: bool,
+) -> Result<FrozenBallotPolicyV1> {
+    let default_pipeline = [
         ParliamentBody::RulesCommittee,
         ParliamentBody::AgendaCouncil,
         ParliamentBody::InterestPanel,
@@ -144,9 +155,17 @@ fn standard_policy(body_role: ParliamentBody) -> Result<FrozenBallotPolicyV1> {
         ParliamentBody::PolicyJury,
         ParliamentBody::ConfirmationJury,
     ];
+    let mut lifecycle = ParliamentLifecycleParametersV1::default();
+    let pipeline = if maximum_context {
+        // Exercise all body records and a positive bond with a leading sign byte.
+        lifecycle.sortition.minimum_citizenship_bond = u128::MAX.into();
+        PARLIAMENT_BODIES_V1.as_slice()
+    } else {
+        default_pipeline.as_slice()
+    };
     let attempt = FrozenParliamentAttemptPolicyV1::freeze_v1(
-        &pipeline,
-        &ParliamentLifecycleParametersV1::default(),
+        pipeline,
+        &lifecycle,
         Some(&ParliamentBallotParametersV1::default()),
         1_000,
         3_600,
@@ -168,7 +187,7 @@ struct Prepared {
     position: u16,
 }
 
-fn prepare(seats: u16) -> Result<Prepared> {
+fn prepare(seats: u16, maximum_context: bool) -> Result<Prepared> {
     if !matches!(seats, 3 | 500 | 1000) {
         return Err("unsupported fixture roster".into());
     }
@@ -199,8 +218,11 @@ fn prepare(seats: u16) -> Result<Prepared> {
         Digest512::new([0x33; 64]),
         BodyInstanceId::new([0x03; 32]),
         &list,
-        standard_policy(body_role)?,
+        standard_policy(body_role, maximum_context)?,
     )?;
+    if maximum_context && context.encoded_context().as_bytes().len() != 130_995 {
+        return Err("fixture missed the maximum canonical context length".into());
+    }
     let profile = proof_profile_v1()?;
     let roster_member = seats - 1;
     let secret = CredentialSecret::from_bytes(&public_secret(roster_member));
@@ -272,6 +294,7 @@ struct Manifest {
     schema: &'static str,
     status: &'static str,
     variant: &'static str,
+    maximum_context: bool,
     seats: u16,
     threads: usize,
     network_id: String,
@@ -323,6 +346,7 @@ impl Manifest {
             schema: "parliament-canonical-resource-fixture-v1",
             status: "preparing",
             variant: options.variant.name(),
+            maximum_context: options.maximum_context,
             seats: options.seats,
             threads: options.threads.get(),
             network_id: network_id(0x5a).to_string(),
@@ -393,7 +417,7 @@ impl Manifest {
 }
 
 fn generate(options: &Options, manifest: &mut Manifest) -> Result<()> {
-    let prepared = prepare(options.seats)?;
+    let prepared = prepare(options.seats, options.maximum_context)?;
     manifest.record_context(&prepared)?;
     let context_bytes = enc(prepared.context.context())?;
     if context_bytes != prepared.context.encoded_context().as_bytes() {
@@ -554,11 +578,22 @@ mod tests {
         };
         let default = options(&args(&["out", "3", "2"])).expect("valid arguments");
         assert_eq!(default.variant, Variant::Valid);
+        assert!(!default.maximum_context);
         assert_eq!(default.variant.name(), "valid");
         let late = options(&args(&["out", "1000", "4", "late-invalid"])).expect("late fixture");
         assert_eq!(late.variant.name(), "late-invalid");
         assert_eq!(late.seats, 1000);
+        for variant in ["valid", "late-invalid"] {
+            let largest = options(&args(&["out", "1000", "2", variant, "--max-context"]))
+                .expect("maximum context");
+            assert!(largest.maximum_context);
+            assert_eq!(largest.variant.name(), variant);
+        }
         for invalid in [
+            vec![],
+            vec!["--max-context"],
+            vec!["out", "500", "1", "--max-context"],
+            vec!["out", "1000", "1", "--max-context", "--max-context"],
             vec!["out", "2", "1"],
             vec!["out", "3", "0"],
             vec!["out", "3", "1", "bad"],
@@ -598,7 +633,7 @@ mod tests {
 
     #[test]
     fn context_and_manifest_keep_protocol_policy_and_false_qualification() {
-        let prepared = prepare(3).expect("real checked fixture context");
+        let prepared = prepare(3, false).expect("real checked fixture context");
         assert_eq!(prepared.context.seats(), 3);
         assert_eq!(prepared.context.policy().binding.stamp_difficulty_bits, 28);
         assert_eq!(*prepared.context.network_id(), network_id(0x5a));
@@ -611,12 +646,13 @@ mod tests {
             enc(prepared.context.context()).expect("canonical context"),
             prepared.context.encoded_context().as_bytes()
         );
-        assert!(prepare(2).is_err());
+        assert!(prepare(2, false).is_err());
         let options = Options {
             output: PathBuf::from("unused"),
             seats: 3,
             threads: NonZeroUsize::MIN,
             variant: Variant::Valid,
+            maximum_context: false,
         };
         let mut manifest = Manifest::new(&options);
         manifest.record_context(&prepared).expect("checked context");
@@ -655,7 +691,8 @@ mod tests {
 
     #[test]
     fn thousand_seats_use_the_unchanged_default_confirmation_jury_policy() {
-        let prepared = prepare(1000).expect("default confirmation jury accepts 1000 seats");
+        let prepared = prepare(1000, false).expect("default confirmation jury accepts 1000 seats");
+        assert_eq!(prepared.context.encoded_context().as_bytes().len(), 130_963);
         let policy = prepared.context.policy();
         assert_eq!(prepared.context.seats(), 1000);
         assert_eq!(
@@ -668,7 +705,7 @@ mod tests {
         assert_eq!(policy.binding.stamp_difficulty_bits, 28);
         assert_eq!(
             policy,
-            &standard_policy(ParliamentBody::ConfirmationJury).expect("unchanged defaults")
+            &standard_policy(ParliamentBody::ConfirmationJury, false).expect("unchanged defaults")
         );
         assert!(prepared.position < 1000);
         let options = Options {
@@ -676,6 +713,7 @@ mod tests {
             seats: 1000,
             threads: NonZeroUsize::MIN,
             variant: Variant::Valid,
+            maximum_context: false,
         };
         let mut manifest = Manifest::new(&options);
         manifest.record_context(&prepared).expect("checked context");
@@ -684,6 +722,38 @@ mod tests {
         let json = norito::json::to_json(&manifest).expect("manifest JSON");
         assert!(json.contains("\"body_role\":\"confirmation-jury\""));
         assert!(json.contains("\"target_seats\":1000"));
+    }
+
+    #[test]
+    fn maximum_context_fills_the_valid_wire_shape_with_the_standard_stamp() {
+        let args = ["unused", "1000", "1", "--max-context"].map(String::from);
+        let mut opts = options(&args).expect("maximum context defaults to a valid proof");
+        assert_eq!(opts.variant, Variant::Valid);
+        let prepared = prepare(opts.seats, opts.maximum_context).expect("largest context");
+        let policy = prepared.context.policy();
+        assert_eq!(policy.required_bodies.len(), PARLIAMENT_BODIES_V1.len());
+        assert_eq!(
+            policy.sortition_policy.minimum_citizenship_bond,
+            u128::MAX.into()
+        );
+        assert_eq!(policy.risk_tier, RiskTierV1::Standard);
+        assert_eq!(policy.binding.stamp_difficulty_bits, 28);
+        assert_eq!(
+            enc(prepared.context.context()).expect("context").len(),
+            130_995
+        );
+        let mut manifest = Manifest::new(&opts);
+        assert!(manifest.maximum_context);
+        assert!(!manifest.profile_qualified);
+        // A mislabeled fixture must fail before writing a context or mining.
+        opts.seats = 500;
+        let error = generate(&opts, &mut manifest).expect_err("short context");
+        assert!(
+            error
+                .to_string()
+                .contains("maximum canonical context length")
+        );
+        assert!(manifest.context_bytes.is_none());
     }
 
     #[test]
@@ -699,6 +769,7 @@ mod tests {
             seats: 3,
             threads: NonZeroUsize::MIN,
             variant: Variant::Valid,
+            maximum_context: false,
         };
         assert!(run(&options).is_err());
         assert_eq!(

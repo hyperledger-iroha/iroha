@@ -22,6 +22,7 @@ def handshake : Handshake := ⟨true, 1, 1, 1, 4, 2, 1, 8, 4⟩
 
 def material : Material :=
   { Spartan.unloadCrypto with
+    indexedProducer := fun id => id == 18,
     quotes := ⟨fun _ => 1, fun _ _ => true⟩, decodeQuote := fun _ => none,
     decodeHandshake := fun _ => some handshake, rowsFrame := fun _ _ _ _ _ => some [1],
     eventDigest := fun _ => some 9 }
@@ -44,5 +45,20 @@ def state : Load.State :=
 theorem load_succeeds : (exec material user wire).succeeds ⟨ledger, Spartan.authz, state⟩ = true := by
   decide +kernel
 witness "iroha.kagemusha.wallet.ledger.v1" / "IssueLoad" := load_succeeds
+
+/-- The indexed module has its own binding. Keep the same funded command,
+then disable just its wallet interface without changing its ledger inputs. -/
+def indexed (disabled : List Nat) : Load.State :=
+  let selection := { Spartan.selection with
+    bindings := [(.wallet, 4, 18)], active := [4, 18], disabled := disabled }
+  { state with selected := selection }
+
+theorem indexed_load_succeeds :
+    (exec material user wire).succeeds ⟨ledger, Spartan.authz, indexed []⟩ = true := by
+  decide +kernel
+
+theorem indexed_load_requires_wallet_interface :
+    (exec material user wire).succeeds ⟨ledger, Spartan.authz, indexed [4]⟩ = false := by
+  decide +kernel
 
 end Iroha.Isi.Witness.WalletLoad

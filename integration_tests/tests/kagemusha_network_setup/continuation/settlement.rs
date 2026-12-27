@@ -771,7 +771,7 @@ fn canonical_observation_retains_exact_bytes_and_refuses_oversized_or_replaced_o
 fn settlement_requires_explicit_closed_adversarial_selection() {
     let none = norito::json!({"adversarial":{"kind":"none"}});
     assert!(adversarial_selection(&none).unwrap().is_none());
-    let software = norito::json!({"adversarial":{"kind":"software_bad_sigma", "claim":{"path":"/private/bad-sigma.norito", "sha256":(hash(b"negative"))}}});
+    let software = norito::json!({"adversarial":{"kind":"software_bad_sigma", "claim":{"path":(absolute_fixture_path("/private/bad-sigma.norito")), "sha256":(hash(b"negative"))}}});
     assert!(adversarial_selection(&software).unwrap().is_some());
     for changed in [
         norito::json!({}),
@@ -800,7 +800,7 @@ fn omitted_software_input_never_qualifies_adversarial_coverage() {
 
 #[test]
 fn settlement_command_refuses_implicit_or_foreign_proof_inputs() {
-    let reference = norito::json!({"path":"/private/original", "sha256":(hash(b"original"))});
+    let reference = norito::json!({"path":(absolute_fixture_path("/private/original")), "sha256":(hash(b"original"))});
     let original = norito::json!({"schema":"iroha.kagemusha.real-network-command.v1", "phase":"settlement",
         "setup_sha256":(hash(b"setup")), "previous_sha256":(hash(b"funded")), "exchange":(reference.clone()), "target":(reference.clone()),
         "verifier_pack":reference, "adversarial":{"kind":"none"}});

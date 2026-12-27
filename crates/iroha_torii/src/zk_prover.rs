@@ -2913,6 +2913,7 @@ pub(crate) fn start_worker(
 mod tests {
     use super::*;
     use crate::test_utils::TestDataDirGuard;
+    use crate::zk_attachments::{ensure_direct_directory, write_storage_fixture};
     use iroha_core_zk::stark::{
         STARK_FRI_CONSENSUS_MIN_BLOWUP_LOG2, STARK_FRI_CONSENSUS_MIN_N_LOG2,
         STARK_FRI_CONSENSUS_MIN_QUERIES, StarkFriVerifyingKeyV1,
@@ -3085,8 +3086,8 @@ mod tests {
         let slash_path = crate::zk_vk_store_path(directory.path(), &slash);
         let underscore_path = crate::zk_vk_store_path(directory.path(), &underscore);
         assert_ne!(slash_path, underscore_path);
-        fs::write(&slash_path, b"slash-key").expect("write slash key");
-        fs::write(&underscore_path, b"underscore-key").expect("write underscore key");
+        write_storage_fixture(&slash_path, b"slash-key").expect("write slash key");
+        write_storage_fixture(&underscore_path, b"underscore-key").expect("write underscore key");
         assert_eq!(
             load_vk_bytes(directory.path(), &slash).expect("load slash key"),
             b"slash-key"
@@ -3139,7 +3140,11 @@ mod tests {
         let path = crate::zk_vk_store_path(directory.path(), &id);
         let limit = u64::try_from(VERIFYING_KEY_BOX_MAX_PAYLOAD_BYTES_V1)
             .expect("V1 verifying-key byte ceiling fits u64");
-        let file = fs::File::create(&path).expect("create exact-bound sparse verifying key");
+        write_storage_fixture(&path, []).expect("create exact-bound sparse verifying key");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open sparse verifying key");
         file.set_len(limit)
             .expect("size exact-bound sparse verifying key");
         drop(file);
@@ -3191,8 +3196,8 @@ mod tests {
         super::ensure_dirs().expect("create prover directories");
         let report_temp = super::reports_dir().join(".tmpABC123");
         let summary_temp = super::report_index_dir().join(".tmpXYZ789");
-        fs::write(&report_temp, b"partial report").expect("write report temp");
-        fs::write(&summary_temp, b"partial summary").expect("write summary temp");
+        write_storage_fixture(&report_temp, b"partial report").expect("write report temp");
+        write_storage_fixture(&summary_temp, b"partial summary").expect("write summary temp");
 
         super::init_persistence().expect("recover prover persistence");
 
@@ -3204,7 +3209,7 @@ mod tests {
         let _data_dir = TestDataDirGuard::new();
         init_test_cfg();
         super::ensure_dirs().expect("create prover directories");
-        fs::write(super::reports_dir().join("unexpected"), b"not a report")
+        write_storage_fixture(super::reports_dir().join("unexpected"), b"not a report")
             .expect("write unexpected report entry");
 
         let error = super::init_persistence()
@@ -3352,8 +3357,8 @@ mod tests {
         }
     }
     fn corrupt_report_summary(id: &str) {
-        fs::create_dir_all(report_index_dir()).expect("create report summary directory");
-        fs::write(report_summary_path_from_sanitized(id), "{not json")
+        ensure_direct_directory(&report_index_dir()).expect("create report summary directory");
+        write_storage_fixture(report_summary_path_from_sanitized(id), "{not json")
             .expect("write malformed report summary");
     }
     #[test]
@@ -4059,7 +4064,7 @@ mod tests {
             .to_string()
     }
     fn ensure_tenant_dir(tenant_key: &str) {
-        fs::create_dir_all(attachments_root_dir().join(tenant_key))
+        ensure_direct_directory(&attachments_root_dir().join(tenant_key))
             .expect("attachments tenant dir");
     }
     fn sample_report(
@@ -4511,7 +4516,7 @@ mod tests {
         ensure_dirs().expect("create prover directories");
         let id = "ab".repeat(32);
         let path = report_path_from_sanitized(&id);
-        std::fs::write(
+        write_storage_fixture(
             &path,
             vec![
                 b'x';
@@ -4532,7 +4537,8 @@ mod tests {
         init_test_cfg();
         ensure_dirs().expect("create prover directories");
         let id = "ac".repeat(32);
-        fs::write(report_path_from_sanitized(&id), [0xff, 0xfe, 0xfd]).expect("write report");
+        write_storage_fixture(report_path_from_sanitized(&id), [0xff, 0xfe, 0xfd])
+            .expect("write report");
         assert_eq!(
             try_load_report(&id)
                 .expect_err("non-utf8 report payload must be rejected")
@@ -4546,7 +4552,7 @@ mod tests {
         init_test_cfg();
         ensure_dirs().expect("create prover directories");
         let id = "ad".repeat(32);
-        fs::write(report_path_from_sanitized(&id), "{not json").expect("write report");
+        write_storage_fixture(report_path_from_sanitized(&id), "{not json").expect("write report");
         assert_eq!(
             try_load_report(&id)
                 .expect_err("malformed report json must be rejected")
@@ -4755,7 +4761,7 @@ mod tests {
             "application/json",
             crate::utils::unix_now_ms(),
         );
-        fs::write(
+        write_storage_fixture(
             report_path_from_sanitized(&id),
             norito::json::to_json_pretty(&persisted).expect("report json"),
         )
@@ -4827,9 +4833,12 @@ mod tests {
         ensure_dirs().expect("create prover directories");
         let uppercase_id = "AB".repeat(32);
         let clean_id = uppercase_id.to_ascii_lowercase();
-        fs::write(report_path_from_sanitized(&clean_id), b"{}").expect("write report file");
-        fs::write(reports_dir().join("bad.json"), b"{}").expect("write invalid report id");
-        fs::write(reports_dir().join("not-a-report.txt"), b"{}").expect("write non-report file");
+        write_storage_fixture(report_path_from_sanitized(&clean_id), b"{}")
+            .expect("write report file");
+        write_storage_fixture(reports_dir().join("bad.json"), b"{}")
+            .expect("write invalid report id");
+        write_storage_fixture(reports_dir().join("not-a-report.txt"), b"{}")
+            .expect("write non-report file");
         visit_report_ids(|_| Ok(true)).expect_err("invalid owned report entries must fail closed");
     }
     #[test]

@@ -13,7 +13,7 @@ final class AccountIdTests: XCTestCase {
 
     func testMakeProducesI105Format() throws {
         let publicKey = try validEd25519PublicKey(seed: 0xAB)
-        let accountId = try AccountId.make(publicKey: publicKey)
+        let accountId = try AccountId.make(publicKey: publicKey, algorithm: "ed25519")
 
         XCTAssertFalse(accountId.hasPrefix("ed0120"))
         XCTAssertFalse(accountId.contains("@"))
@@ -22,7 +22,7 @@ final class AccountIdTests: XCTestCase {
 
     func testMakeI105ProducesValidFormat() throws {
         let publicKey = try validEd25519PublicKey(seed: 0xAB)
-        let accountId = try AccountId.makeI105(publicKey: publicKey)
+        let accountId = try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519")
 
         // i105 format should NOT start with ed0120
         XCTAssertFalse(accountId.hasPrefix("ed0120"))
@@ -37,7 +37,7 @@ final class AccountIdTests: XCTestCase {
         let publicKey = try validEd25519PublicKey(seed: 0xCD)
         let customPrefix: UInt16 = 753
 
-        let accountId = try AccountId.makeI105(publicKey: publicKey, networkPrefix: customPrefix
+        let accountId = try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519", networkPrefix: customPrefix
         )
 
         XCTAssertFalse(accountId.hasPrefix("ed0120"))
@@ -48,7 +48,7 @@ final class AccountIdTests: XCTestCase {
         let invalidPublicKey = Data(repeating: 0x00, count: 16) // Too short
 
         XCTAssertThrowsError(
-            try AccountId.makeI105(publicKey: invalidPublicKey)
+            try AccountId.makeI105(publicKey: invalidPublicKey, algorithm: "ed25519")
         )
     }
 
@@ -76,8 +76,8 @@ final class AccountIdTests: XCTestCase {
     func testMakeAndMakeI105ProduceSameFormat() throws {
         let publicKey = try validEd25519PublicKey(seed: 0xEF)
 
-        let accountId = try AccountId.make(publicKey: publicKey)
-        let i105AccountId = try AccountId.makeI105(publicKey: publicKey)
+        let accountId = try AccountId.make(publicKey: publicKey, algorithm: "ed25519")
+        let i105AccountId = try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519")
 
         XCTAssertEqual(accountId, i105AccountId)
         XCTAssertFalse(accountId.hasPrefix("ed0120"))
@@ -86,7 +86,7 @@ final class AccountIdTests: XCTestCase {
 
     func testNormalizeForComparisonLeavesAccountAliasesUntouched() throws {
         let publicKey = try validEd25519PublicKey(seed: 0x11)
-        let i105 = try AccountId.makeI105(publicKey: publicKey)
+        let i105 = try AccountId.makeI105(publicKey: publicKey, algorithm: "ed25519")
         let alias = "alice@dataspace"
         let scopedAlias = "alice@banka.dataspace"
 

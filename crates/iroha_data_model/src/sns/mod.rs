@@ -40,16 +40,31 @@ pub fn dataspace_id_for_alias(alias: &str) -> Option<iroha_model_base::topology:
     }
     Some(DataSpaceId::from_hash(&selector.name_hash()))
 }
+/// Exact SNS record lookup without allocating a path for a read or a range check.
+#[must_use]
+pub fn record_storage_lookup(selector: &NameSelectorV1) -> impl AsRef<str> + use<> {
+    use std::io::Write as _;
+    const CAPACITY: usize = "sns/records/65535/".len() + 64;
+    struct Lookup([u8; CAPACITY], usize);
+    impl AsRef<str> for Lookup {
+        fn as_ref(&self) -> &str {
+            std::str::from_utf8(&self.0[..self.1]).expect("ASCII SNS record path")
+        }
+    }
+    let mut bytes = [0; CAPACITY];
+    let mut remaining = &mut bytes[..];
+    write!(remaining, "sns/records/{}/", selector.suffix_id).expect("bounded u16 suffix");
+    let len = CAPACITY - remaining.len() + 64;
+    hex::encode_to_slice(selector.name_hash(), &mut remaining[..64]).expect("32-byte name hash");
+    Lookup(bytes, len)
+}
 /// Canonical native World storage key for an exact SNS record selector.
 #[must_use]
 pub fn record_storage_key(selector: &NameSelectorV1) -> iroha_model_base::state_path::StatePath {
-    format!(
-        "sns/records/{}/{}",
-        selector.suffix_id,
-        hex::encode(selector.name_hash())
-    )
-    .parse()
-    .expect("canonical SNS storage key is a valid StatePath")
+    record_storage_lookup(selector)
+        .as_ref()
+        .parse()
+        .expect("canonical SNS storage key is a valid StatePath")
 }
 /// Canonical selector payload for SNS names.
 #[derive(
@@ -643,6 +658,22 @@ mod tests {
     use iroha_model_base::metadata::Metadata;
     use iroha_primitives::numeric::Numeric;
     use norito::codec::{Decode, Encode};
+    #[test]
+    fn sccp_sns_lookup_matches_canonical_paths_across_decimal_widths() {
+        for suffix_id in [0, 9, 10, 99, 100, 999, 1000, 4099, 9999, 10000, u16::MAX] {
+            let selector = NameSelectorV1 {
+                version: NameSelectorV1::VERSION,
+                suffix_id,
+                label: "merchant@banka.paynet".to_owned(),
+            };
+            let expected = format!(
+                "sns/records/{suffix_id}/{}",
+                hex::encode(selector.name_hash())
+            );
+            assert_eq!(super::record_storage_lookup(&selector).as_ref(), expected);
+            assert_eq!(super::record_storage_key(&selector).as_ref(), expected);
+        }
+    }
     #[derive(Encode, norito::NoritoSchema)]
     #[norito_schema(name = "iroha_data_model::sns::tests::ForgedTokenValue")]
     struct ForgedTokenValue {

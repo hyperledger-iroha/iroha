@@ -942,7 +942,7 @@ sccp_event_payload! {
         pub revision: u32,
         /// Enacting ledger time.
         pub opened_at_ms: u64,
-        /// Proof deadline and window-end due time.
+        /// Earliest source-progress check. Enrollment closes only upon reconciliation.
         pub closes_at_ms: u64,
     }
 }
@@ -970,7 +970,7 @@ sccp_event_payload! {
         pub network: SccpNetworkV1,
         /// Quarantined revision.
         pub revision: u32,
-        /// Liability net of pending refunds.
+        /// Backing allocated to registered burns after reserving refunds, capped at face.
         pub backing: u128,
         /// Distinct forged face amount counted in the window.
         pub forged_supply: u128,

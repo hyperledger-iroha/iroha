@@ -2,12 +2,13 @@ package org.hyperledger.iroha.sdk.crypto.export
 
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.SoftwareKeyProvider
 
 class DeterministicKeyExporterTest {
     @Test
     fun `import rejects a substituted Ed25519 public key`() {
-        val provider = SoftwareKeyProvider()
+        val provider = SoftwareKeyProvider(SigningAlgorithm.ED25519)
         val original = provider.generateEphemeral()
         val attacker = provider.generateEphemeral()
         val passphrase = "authenticated-key-pair".toCharArray()
@@ -40,7 +41,7 @@ class DeterministicKeyExporterTest {
 
     @Test
     fun `export rejects an inconsistent Ed25519 key pair`() {
-        val provider = SoftwareKeyProvider()
+        val provider = SoftwareKeyProvider(SigningAlgorithm.ED25519)
         val privateKey = provider.generateEphemeral().private
         val unrelatedPublicKey = provider.generateEphemeral().public
         val passphrase = "authenticated-key-pair".toCharArray()

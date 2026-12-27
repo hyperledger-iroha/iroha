@@ -14,6 +14,7 @@ def exec (id : Id) (actor src dst : AccountId) : Prog (State Numeric.State) Unit
 
 theorem ok_iff (id actor src dst) (w w' : W) :
     (exec id actor src dst).run w = .ok ((),w') ↔
+    Permitted w id actor src ∧
     w.fam.custodyByNft id = false ∧ w.fam.custody dst = false ∧ w.ledger.account src ∧
     ∃ m, admitted Numeric.admissionLens (charge actor dst) w m dst ∧
       (∃ dom, m.fam.domainOwner id.1 = some dom ∧
@@ -40,6 +41,8 @@ theorem conservation (id actor src dst) (w w' : W) (h : (exec id actor src dst).
 
 isi "iroha.transfer" / "Nft" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/nft.rs::impl Execute for Transfer<Account, NftId, Account>",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_nft(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_domain(",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_destination_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",

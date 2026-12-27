@@ -1,46 +1,134 @@
 //! Tests for NCB enum layout and optional string column utilities.
-#![allow(clippy::needless_range_loop)]
 use norito::columnar as ncb;
-#[test]
-fn ncb_enum_roundtrip() {
-    // Build a small mixed dataset
-    let rows_aos: Vec<(u64, String, u32, bool)> = vec![
-        (1, "alice".into(), 0, true),
-        (2, "".into(), 42, false),
-        (3, "carol".into(), 0, true),
-        (4, "".into(), 7, false),
-        (5, "dave".into(), 0, true),
-    ];
-    // Borrow as enum payload
-    let rows_borrowed: Vec<(u64, ncb::EnumBorrow<'_>, bool)> = rows_aos
-        .iter()
-        .map(|(id, name, code, flag)| {
-            if *code == 0 {
-                (*id, ncb::EnumBorrow::Name(name.as_str()), *flag)
-            } else {
-                (*id, ncb::EnumBorrow::Code(*code), *flag)
-            }
-        })
-        .collect();
-    let bytes = ncb::encode_ncb_u64_enum_bool(
-        &rows_borrowed,
-        /*id-delta*/ false,
-        /*dict*/ false,
-        /*code-delta*/ false,
+
+/// Compare every projection with the input, preserving row order and duplicates.
+pub(super) fn assert_enum_rows(
+    view: &ncb::NcbU64EnumBoolView<'_>,
+    rows: &[(u64, ncb::EnumBorrow<'_>, bool)],
+) {
+    use super::ncb::assert_scan;
+    use ncb::EnumBorrow;
+
+    assert_eq!(view.len(), rows.len());
+    assert_eq!(view.is_empty(), rows.is_empty());
+    for (i, (id, payload, flag)) in rows.iter().enumerate() {
+        assert_eq!((view.id(i), view.flag(i)), (*id, *flag), "row {i}");
+        let tag = match payload {
+            EnumBorrow::Name(_) => 0,
+            EnumBorrow::Code(_) => 1,
+        };
+        assert_eq!(view.tag(i), tag, "tag at row {i}");
+        assert_eq!(view.payload(i).unwrap(), *payload, "payload at row {i}");
+    }
+
+    let names = rows.iter().filter_map(|(_, value, flag)| match value {
+        EnumBorrow::Name(name) => Some((*name, *flag)),
+        EnumBorrow::Code(_) => None,
+    });
+    let codes = rows.iter().filter_map(|(_, value, flag)| match value {
+        EnumBorrow::Code(code) => Some((*code, *flag)),
+        EnumBorrow::Name(_) => None,
+    });
+
+    assert_eq!(view.rows().len(), rows.len());
+    assert_eq!(view.iter_names_dense().len(), view.names_count());
+    assert_eq!(view.iter_codes_dense().len(), view.codes_count());
+    assert_scan(|| view.rows().map(|row| row.id()), rows.iter().map(|r| r.0));
+    assert_scan(
+        || view.iter_names_dense(),
+        names.clone().map(|(name, _)| name),
     );
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    assert_eq!(view.len(), rows_borrowed.len());
-    // Validate ids, tags, payloads, flags
-    for i in 0..view.len() {
-        assert_eq!(view.id(i), rows_borrowed[i].0);
-        match (&rows_borrowed[i].1, view.payload(i).unwrap()) {
-            (ncb::EnumBorrow::Name(exp), ncb::ColEnumRef::Name(got)) => assert_eq!(got, *exp),
-            (ncb::EnumBorrow::Code(exp), ncb::ColEnumRef::Code(got)) => assert_eq!(got, *exp),
-            _ => panic!("tag mismatch"),
-        }
-        assert_eq!(view.flag(i), rows_borrowed[i].2);
+    assert_scan(
+        || view.iter_codes_dense(),
+        codes.clone().map(|(code, _)| code),
+    );
+
+    let ids = rows.iter().filter_map(|(id, _, flag)| flag.then_some(*id));
+    let names = names.filter_map(|(name, flag)| flag.then_some(name));
+    let codes = codes.filter_map(|(code, flag)| flag.then_some(code));
+    assert_scan(|| view.iter_ids_flag_true_fast(), ids.clone());
+    assert_scan(|| view.iter_names_flag_true_fast(), names.clone());
+    assert_scan(|| view.iter_codes_flag_true_fast(), codes.clone());
+    assert_scan(|| view.iter_names_flag_true_indexed(), names.clone());
+    assert_scan(|| view.iter_codes_flag_true_indexed(), codes.clone());
+    assert!(view.iter_ids_flag_true_fast_rev().eq(ids.rev()));
+    assert!(view.iter_names_flag_true_fast_rev().eq(names.rev()));
+    assert!(view.iter_codes_flag_true_fast_rev().eq(codes.rev()));
+}
+
+/// Collect the flagged payloads in row order without copying names.
+pub(super) fn collect_flag_true_payloads<'a>(
+    view: &'a ncb::NcbU64EnumBoolView<'_>,
+) -> Vec<ncb::EnumBorrow<'a>> {
+    view.rows()
+        .filter(|row| row.flag())
+        .map(|row| row.payload().unwrap())
+        .collect()
+}
+
+/// Search exact, contiguous payloads, including overlapping matches.
+pub(super) fn has_pattern_window(
+    seq: &[ncb::EnumBorrow<'_>],
+    pattern: &[ncb::EnumBorrow<'_>],
+) -> bool {
+    !pattern.is_empty() && seq.windows(pattern.len()).any(|window| window == pattern)
+}
+
+/// Find a matching name immediately followed by a code in the requested range.
+pub(super) fn has_name_code(
+    seq: &[ncb::EnumBorrow<'_>],
+    accepts: impl Fn(&str) -> bool,
+    codes: std::ops::RangeInclusive<u32>,
+) -> bool {
+    use ncb::EnumBorrow::{Code, Name};
+    seq.windows(2).any(
+        |pair| matches!(pair, [Name(name), Code(code)] if accepts(name) && codes.contains(code)),
+    )
+}
+
+/// Compare against the checked-in hex. A missing fixture must fail the test.
+pub(super) fn assert_hex_fixture(rel_path: &str, bytes: &[u8]) {
+    use std::{fmt::Write as _, path::Path};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("cannot read {rel_path}: {err}"));
+    let expected = expected.trim();
+    assert!(expected.is_ascii(), "non-ASCII hex in {rel_path}");
+    assert_eq!(
+        expected.len(),
+        bytes.len() * 2,
+        "fixture length mismatch for {rel_path}"
+    );
+    let mut actual = String::with_capacity(2);
+    for (i, byte) in bytes.iter().enumerate() {
+        actual.clear();
+        write!(&mut actual, "{byte:02x}").unwrap();
+        assert_eq!(
+            actual,
+            &expected[2 * i..2 * i + 2],
+            "fixture mismatch for {rel_path} at byte {i}"
+        );
     }
 }
+
+#[test]
+fn ncb_enum_roundtrip() {
+    use ncb::EnumBorrow::{Code, Name};
+    let rows = [
+        (1, Name("alice"), true),
+        (2, Code(42), false),
+        (3, Name("carol"), true),
+        (4, Code(7), false),
+        (5, Name("dave"), true),
+    ];
+    let bytes = ncb::encode_ncb_u64_enum_bool(
+        &rows, /*id-delta*/ false, /*dict*/ false, /*code-delta*/ false,
+    );
+    let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
+    assert_enum_rows(&view, &rows);
+}
+
 #[test]
 fn ncb_enum_indexed_vs_fast_iter_match() {
     // Build a mixed dataset
@@ -59,14 +147,9 @@ fn ncb_enum_indexed_vs_fast_iter_match() {
         .collect();
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, false, false, false);
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    // Collect names where flag==true via fast popcount+tag check
-    let mut a: Vec<&str> = view.iter_names_flag_true_fast().collect();
-    // Collect names via indexed intersection
-    let mut b: Vec<&str> = view.iter_names_flag_true_indexed().collect();
-    a.sort_unstable();
-    b.sort_unstable();
-    assert_eq!(a, b);
+    assert_enum_rows(&view, &rows);
 }
+
 #[test]
 fn ncb_enum_codes_indexed_vs_fast_iter_match() {
     let rows: Vec<(u64, ncb::EnumBorrow<'_>, bool)> = (0..2048u64)
@@ -82,12 +165,9 @@ fn ncb_enum_codes_indexed_vs_fast_iter_match() {
         .collect();
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, false, false, false);
     let view = ncb::view_ncb_u64_enum_bool(&bytes).expect("view");
-    let mut a: Vec<u32> = view.iter_codes_flag_true_fast().collect();
-    let mut b: Vec<u32> = view.iter_codes_flag_true_indexed().collect();
-    a.sort_unstable();
-    b.sort_unstable();
-    assert_eq!(a, b);
+    assert_enum_rows(&view, &rows);
 }
+
 #[test]
 fn ncb_enum_delta_ids() {
     let mut rows = Vec::new();
@@ -104,10 +184,9 @@ fn ncb_enum_delta_ids() {
     }
     let bytes = ncb::encode_ncb_u64_enum_bool(&rows, true, false, false);
     let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
-    for i in 0..view.len() {
-        assert_eq!(view.id(i), rows[i].0);
-    }
+    assert_enum_rows(&view, &rows);
 }
+
 #[test]
 fn ncb_enum_codes_delta() {
     let mut rows = Vec::new();
@@ -123,19 +202,9 @@ fn ncb_enum_codes_delta() {
         &rows, /*id-delta*/ false, /*dict*/ false, /*code-delta*/ true,
     );
     let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
-    for i in 0..view.len() {
-        match rows[i].1 {
-            ncb::EnumBorrow::Code(v) => match view.payload(i).unwrap() {
-                ncb::ColEnumRef::Code(g) => assert_eq!(g, v),
-                _ => panic!("tag"),
-            },
-            ncb::EnumBorrow::Name(s) => match view.payload(i).unwrap() {
-                ncb::ColEnumRef::Name(g) => assert_eq!(g, s),
-                _ => panic!("tag"),
-            },
-        }
-    }
+    assert_enum_rows(&view, &rows);
 }
+
 #[test]
 fn ncb_enum_dict_names() {
     // Build repeated names to exercise dictionary
@@ -153,19 +222,9 @@ fn ncb_enum_dict_names() {
         &rows, /*id-delta*/ false, /*dict*/ true, /*code-delta*/ false,
     );
     let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
-    for i in 0..view.len() {
-        match rows[i].1 {
-            ncb::EnumBorrow::Name(s) => match view.payload(i).unwrap() {
-                ncb::ColEnumRef::Name(g) => assert_eq!(g, s),
-                _ => panic!("tag"),
-            },
-            ncb::EnumBorrow::Code(v) => match view.payload(i).unwrap() {
-                ncb::ColEnumRef::Code(g) => assert_eq!(g, v),
-                _ => panic!("tag"),
-            },
-        }
-    }
+    assert_enum_rows(&view, &rows);
 }
+
 #[test]
 fn ncb_enum_dict_codes_out_of_range_rejected() {
     let rows = vec![
@@ -177,31 +236,18 @@ fn ncb_enum_dict_codes_out_of_range_rejected() {
     );
     let n = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     assert_eq!(n, rows.len());
-    let mut off = 5usize;
-    let mis = off & 7;
-    if mis != 0 {
-        off += 8 - mis;
-    }
-    off += 8 * n; // ids
-    off += n; // tags
-    let mis4 = off & 3;
-    if mis4 != 0 {
-        off += 4 - mis4;
-    }
-    let dict_len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
-    off += 4;
-    let dict_offs_len = 4 * (dict_len + 1);
-    off += dict_offs_len;
-    let dict_last = u32::from_le_bytes(bytes[off - 4..off].try_into().unwrap()) as usize;
-    off += dict_last;
-    let mis4_codes = off & 3;
-    if mis4_codes != 0 {
-        off += 4 - mis4_codes;
-    }
+    // Fixed IDs begin at byte 8. The dictionary follows the tag bytes.
+    let dict_start = (8 + 8 * n + n).next_multiple_of(4);
+    let dict_len =
+        u32::from_le_bytes(bytes[dict_start..dict_start + 4].try_into().unwrap()) as usize;
+    let blob = dict_start + 4 + 4 * (dict_len + 1);
+    let len = u32::from_le_bytes(bytes[blob - 4..blob].try_into().unwrap()) as usize;
+    let off = (blob + len).next_multiple_of(4);
     bytes[off..off + 4].copy_from_slice(&(dict_len as u32).to_le_bytes());
     let res = ncb::view_ncb_u64_enum_bool(&bytes);
     assert!(res.is_err());
 }
+
 #[test]
 fn ncb_enum_dict_names_codes_delta() {
     // Mix Name(Code by dict) and Code(u32) with code delta enabled
@@ -218,19 +264,9 @@ fn ncb_enum_dict_names_codes_delta() {
         &rows, /*id-delta*/ false, /*dict*/ true, /*code-delta*/ true,
     );
     let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
-    for i in 0..view.len() {
-        match rows[i].1 {
-            ncb::EnumBorrow::Name(s) => match view.payload(i).unwrap() {
-                ncb::ColEnumRef::Name(g) => assert_eq!(g, s),
-                _ => panic!("tag"),
-            },
-            ncb::EnumBorrow::Code(v) => match view.payload(i).unwrap() {
-                ncb::ColEnumRef::Code(g) => assert_eq!(g, v),
-                _ => panic!("tag"),
-            },
-        }
-    }
+    assert_enum_rows(&view, &rows);
 }
+
 #[test]
 fn ncb_enum_dense_iters_match() {
     // Mixed dataset
@@ -243,45 +279,13 @@ fn ncb_enum_dense_iters_match() {
         };
         rows.push(((i as u64) * 3, payload, i % 2 == 0));
     }
-    // offsets
-    let bytes = ncb::encode_ncb_u64_enum_bool(&rows, false, false, false);
-    let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
-    let dense_names: Vec<&str> = view.iter_names_dense().collect();
-    let row_names: Vec<&str> = (0..view.len())
-        .filter_map(|i| match view.payload(i).unwrap() {
-            ncb::ColEnumRef::Name(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(dense_names, row_names);
-    let dense_codes: Vec<u32> = view.iter_codes_dense().collect();
-    let row_codes: Vec<u32> = (0..view.len())
-        .filter_map(|i| match view.payload(i).unwrap() {
-            ncb::ColEnumRef::Code(v) => Some(v),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(dense_codes, row_codes);
-    // dict + code-delta
-    let bytes2 = ncb::encode_ncb_u64_enum_bool(&rows, false, true, true);
-    let view2 = ncb::view_ncb_u64_enum_bool(&bytes2).unwrap();
-    let dense_names2: Vec<&str> = view2.iter_names_dense().collect();
-    let row_names2: Vec<&str> = (0..view2.len())
-        .filter_map(|i| match view2.payload(i).unwrap() {
-            ncb::ColEnumRef::Name(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(dense_names2, row_names2);
-    let dense_codes2: Vec<u32> = view2.iter_codes_dense().collect();
-    let row_codes2: Vec<u32> = (0..view2.len())
-        .filter_map(|i| match view2.payload(i).unwrap() {
-            ncb::ColEnumRef::Code(v) => Some(v),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(dense_codes2, row_codes2);
+    for compressed in [false, true] {
+        let bytes = ncb::encode_ncb_u64_enum_bool(&rows, false, compressed, compressed);
+        let view = ncb::view_ncb_u64_enum_bool(&bytes).unwrap();
+        assert_enum_rows(&view, &rows);
+    }
 }
+
 #[test]
 fn opt_str_column_basic() {
     let data = vec![Some("a"), None, Some("bb"), Some("ccc"), None];
@@ -289,27 +293,17 @@ fn opt_str_column_basic() {
     assert_eq!(present, 3);
     let view = ncb::view_opt_str_column(&bytes, data.len()).expect("view");
     assert_eq!(view.len(), data.len());
-    for i in 0..data.len() {
-        let got = view.get(i).unwrap();
-        match (data[i], got) {
-            (None, None) => {}
-            (Some(exp), Some(got)) => assert_eq!(exp, got),
-            _ => panic!("mismatch"),
-        }
+    for (i, expected) in data.into_iter().enumerate() {
+        assert_eq!(view.get(i).unwrap(), expected);
     }
 }
+
 #[test]
 fn opt_str_column_rejects_non_monotonic_offsets() {
     let data = vec![Some("a"), Some("bb"), Some("ccc")];
     let (mut bytes, present) = ncb::encode_opt_str_column(&data);
     let n_rows = data.len();
-    let bit_bytes = n_rows.div_ceil(8);
-    let mut off = bit_bytes;
-    let mis4 = off & 3;
-    if mis4 != 0 {
-        off += 4 - mis4;
-    }
-    let offs_start = off;
+    let offs_start = n_rows.div_ceil(8).next_multiple_of(4);
     let offs_len = 4 * (present + 1);
     assert!(offs_start + offs_len <= bytes.len());
     let off2 = u32::from_le_bytes(bytes[offs_start + 8..offs_start + 12].try_into().unwrap());
@@ -318,17 +312,14 @@ fn opt_str_column_rejects_non_monotonic_offsets() {
     let res = ncb::view_opt_str_column(&bytes, n_rows);
     assert!(res.is_err());
 }
+
 #[test]
 fn opt_u32_column_basic() {
     let data = vec![Some(1u32), None, Some(2u32), None, Some(3u32), Some(4u32)];
     let (bytes, present) = ncb::encode_opt_u32_column(&data);
     assert_eq!(present, 4);
     let view = ncb::view_opt_u32_column(&bytes, data.len()).expect("view");
-    for i in 0..data.len() {
-        match (data[i], view.get(i)) {
-            (None, None) => {}
-            (Some(a), Some(b)) => assert_eq!(a, b),
-            _ => panic!("mismatch"),
-        }
+    for (i, expected) in data.into_iter().enumerate() {
+        assert_eq!(view.get(i), expected);
     }
 }

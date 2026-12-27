@@ -31,10 +31,16 @@ def admission (a : AccountId) (w : World State) : Guards :=
   if initialGenesis w.fam then [] else
     [(w.ledger.account a, .notFound), (w.authz.holds a managePeers, .unauthorized)]
 
+def batchOk (c : Crypto) (peer cap : Nat) : Bool :=
+  c.algorithm peer != some .blsNormal || decide (0 < cap)
+
+def validatorSuite (c : Crypto) (peer : Nat) : Bool :=
+  c.algorithm peer == some .blsNormal || c.algorithm peer == some .mlDsa
+
 def prepared (c : Crypto) (r : Registration) (s : State) : Guards :=
   let k := committeeKey c s r
-  [(decide (0 < s.batchCap), .policy), (c.algorithm r.peer == some .blsNormal, .policy),
-   (c.popNormal r.peer r.pop, .verification), (decide (s.height ≤ k.activation), .policy),
+  [(batchOk c r.peer s.batchCap, .policy), (validatorSuite c r.peer, .policy),
+   (c.popConsensus r.peer r.pop, .verification), (decide (s.height ≤ k.activation), .policy),
    (k.activation == expectedActivation s || (s.height == 1 && k.activation == s.height), .policy)] ++
   (if r.peer ∈ s.peers then [(s.height == 1, .alreadyExists), (exactDuplicate s k, .policy)]
    else [((ids s r.peer).all (· == k.id), .policy), ((s.keys k.id).all (·.pub == r.peer), .policy)] ++
@@ -50,9 +56,9 @@ def registerCommittee (c : Crypto) (a : AccountId) (r : Registration) : Prog Sta
 structure CommitteeOk (c : Crypto) (a : AccountId) (r : Registration) (w : World State) : Prop where
   admitted : initialGenesis w.fam = true ∨
     (w.ledger.account a = true ∧ w.authz.holds a managePeers = true)
-  cap : 0 < w.fam.batchCap
-  algorithm : c.algorithm r.peer = some .blsNormal
-  proved : c.popNormal r.peer r.pop = true
+  cap : batchOk c r.peer w.fam.batchCap = true
+  algorithm : validatorSuite c r.peer = true
+  proved : c.popConsensus r.peer r.pop = true
   future : w.fam.height ≤ (committeeKey c w.fam r).activation
   exact : (committeeKey c w.fam r).activation = expectedActivation w.fam ∨
     (w.fam.height = 1 ∧ (committeeKey c w.fam r).activation = w.fam.height)
@@ -106,7 +112,7 @@ theorem registerCommittee_authority {c a r} {w w' : World State}
 activation is exactly the lead after the executing height, and the peer is in the peer list. -/
 theorem registerCommittee_proved {c a r} {w w' : World State}
     (h : (registerCommittee c a r).run w = .ok ((), w')) :
-    c.popNormal r.peer r.pop = true ∧ r.peer ∈ w'.fam.peers ∧
+    c.popConsensus r.peer r.pop = true ∧ r.peer ∈ w'.fam.peers ∧
       (w.fam.height ≠ 1 → (committeeKey c w.fam r).activation = satAdd w.fam.height w.fam.lead) := by
   obtain ⟨ok, rfl⟩ := (registerCommittee_ok ..).1 h
   refine ⟨ok.proved, ?_, ?_⟩

@@ -191,11 +191,9 @@ fn deployment_trust_uses_explicit_chain_and_requires_address_profile() {
     }
 }
 
-#[test]
-fn deployment_peer_clients_reject_runtime_chain_pin_mismatch_before_io() {
-    let trust = test_trust();
+fn deployment_context(trust: &TrustV1) -> crate::PrintJsonContext<Vec<u8>, Vec<u8>> {
     let owner = KeyPair::try_from_seed(vec![0xAF; 32], Algorithm::Ed25519).unwrap();
-    let mut context = crate::PrintJsonContext {
+    crate::PrintJsonContext {
         write: Vec::<u8>::new(),
         err_write: Vec::<u8>::new(),
         config: crate::client_config_with_defaults(
@@ -215,7 +213,168 @@ fn deployment_peer_clients_reject_runtime_chain_pin_mismatch_before_io() {
         output_format: crate::CliOutputFormat::Json,
         json_lines: false,
         i18n: iroha_i18n::Localizer::new(iroha_i18n::Bundle::Cli, iroha_i18n::Language::English),
+    }
+}
+
+#[test]
+fn deployment_parent_tls_binds_one_profile_and_preserves_operator_and_peer_contexts() -> Result<()>
+{
+    let mut trust = test_trust();
+    let original = json::to_vec(&trust)?;
+    assert!(!std::str::from_utf8(&original)?.contains("parent_tls"));
+    assert_eq!(json::from_slice::<TrustV1>(&original)?, trust);
+    let mut context = deployment_context(&trust);
+    let endpoint: url::Url = "https://127.0.0.1:8443/".parse()?;
+    context.config.torii_api_url = endpoint.clone();
+    context.operator_key_pair = Some(KeyPair::try_random_with_algorithm(Algorithm::MlDsa)?);
+    assert!(trust.admit_parent(&endpoint)?.is_none());
+    let ordinary = trust.parent_client(&context, None)?;
+    // Only the public DER shape matters here. This test never connects to a server.
+    let pin = ParentTlsV1 {
+        origin: endpoint.to_string(),
+        root_der_hex: hex::encode(include_bytes!(
+            "../../../certs/google_attestation_root_ecdsa.der"
+        )),
     };
+    trust.parent_tls = Some(pin.clone());
+    let selected = json::to_vec(&trust)?;
+    assert_ne!(digest(&selected), digest(&original));
+    assert_eq!(json::from_slice::<TrustV1>(&selected)?, trust);
+    let admitted = trust.admit_parent(&endpoint)?.unwrap();
+    let parent = trust.parent_client(&context, Some(&admitted))?;
+    assert_eq!(parent.to_builder().torii_url, endpoint);
+    assert_eq!(parent.account(), ordinary.account());
+    assert_eq!(
+        parent.operator_key_pair().unwrap().public_key(),
+        context.operator_key_pair.as_ref().unwrap().public_key()
+    );
+    let peers = peer_clients(&context, &trust, &[])?;
+    assert_eq!(peers.len(), 4);
+    for (peer, expectation) in peers.iter().zip(&trust.peers) {
+        assert_eq!(
+            peer.to_builder().torii_url.as_str(),
+            expectation.torii_origin
+        );
+        assert_eq!(peer.account(), parent.account());
+        assert_eq!(
+            peer.operator_key_pair().unwrap().public_key(),
+            parent.operator_key_pair().unwrap().public_key()
+        );
+    }
+    assert!(trust.parent_client(&context, None).is_err());
+    context.config.torii_api_url = "https://127.0.0.1:9443/".parse()?;
+    assert!(trust.parent_client(&context, Some(&admitted)).is_err());
+    assert!(trust.admit_parent(&context.config.torii_api_url).is_err());
+    context.config.torii_api_url = endpoint;
+    trust.parent_tls.as_mut().unwrap().root_der_hex = hex::encode(include_bytes!(
+        "../../../certs/google_attestation_root_rsa.der"
+    ));
+    assert_ne!(digest(&json::to_vec(&trust)?), digest(&selected));
+    assert!(trust.parent_client(&context, Some(&admitted)).is_err());
+    trust.parent_tls = None;
+    assert!(trust.parent_client(&context, Some(&admitted)).is_err());
+    assert_eq!(json::to_vec(&trust)?, original);
+    Ok(())
+}
+
+#[test]
+fn deployment_parent_tls_rejects_malformed_or_unscoped_pins() {
+    let mut pin = ParentTlsV1 {
+        origin: "https://example.com/".into(),
+        root_der_hex: "00".repeat(16_384),
+    };
+    assert_eq!(pin.decode().unwrap().1.len(), 16_384);
+    pin.root_der_hex.push_str("00");
+    assert!(pin.decode().is_err());
+    for encoded in ["", "0", "FF", "0x00", "gg", " 00 "] {
+        pin.root_der_hex = encoded.into();
+        assert!(pin.decode().is_err());
+    }
+    pin.root_der_hex = "00".into();
+    for origin in [
+        "https://example.com",
+        "https://EXAMPLE.COM/",
+        "http://example.com/",
+        "https://example.com:443/",
+        "https://user@example.com/",
+        "https://example.com/path",
+        "https://example.com/?q=1",
+        "https://example.com/#fragment",
+    ] {
+        pin.origin = origin.into();
+        assert!(pin.decode().is_err(), "{origin}");
+    }
+    assert!(
+        json::from_str::<ParentTlsV1>(
+            r#"{"origin":"https://example.com/","root_der_hex":"00","extra":true}"#
+        )
+        .is_err()
+    );
+    assert!(json::from_str::<ParentTlsV1>(r#"{"origin":"https://example.com/"}"#).is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn deployment_parent_tls_rejects_bad_der_or_wrong_origin_before_credentials() -> Result<()> {
+    use clap::Parser as _;
+    let root = tempfile::tempdir()?;
+    let directory = root.path().canonicalize()?;
+    let definition = directory.join("definition.toml");
+    let profile = directory.join("trust.json");
+    let absent = directory.join("missing-operator.key");
+    fs::write(
+        &definition,
+        "[dataspace]\nname = 'acme'\nnetwork = 'https://127.0.0.1:8443/'\nowner_key = 'missing-owner.key'\nmax_fee = '20'\n",
+    )?;
+    let mut trust = test_trust();
+    for (command, origin, expected) in [
+        (
+            "plan",
+            "https://127.0.0.1:8443/",
+            "invalid parent_tls HTTPS root",
+        ),
+        (
+            "apply",
+            "https://127.0.0.1:9443/",
+            "parent_tls.origin differs",
+        ),
+        (
+            "status",
+            "https://127.0.0.1:8443/",
+            "invalid parent_tls HTTPS root",
+        ),
+    ] {
+        trust.parent_tls = Some(ParentTlsV1 {
+            origin: origin.into(),
+            root_der_hex: "00".into(),
+        });
+        fs::write(&profile, json::to_vec(&trust)?)?;
+        let args = crate::Args::try_parse_from([
+            "iroha",
+            "--operator-private-key-file",
+            absent.to_str().unwrap(),
+            "dataspace",
+            command,
+            definition.to_str().unwrap(),
+            "--trust",
+            profile.to_str().unwrap(),
+        ])?;
+        let error = crate::dataspace_definition::run(
+            &args,
+            Vec::new(),
+            Vec::new(),
+            iroha_i18n::Localizer::new(iroha_i18n::Bundle::Cli, iroha_i18n::Language::English),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn deployment_peer_clients_reject_runtime_chain_pin_mismatch_before_io() {
+    let trust = test_trust();
+    let mut context = deployment_context(&trust);
     assert_eq!(peer_clients(&context, &trust, &[]).unwrap().len(), 4);
     let routes: Vec<_> = (9100..9104)
         .map(|port| format!("http://127.0.0.1:{port}/"))
@@ -557,27 +716,95 @@ fn deployment_peer_progress_never_masks_fixed_worker_errors() {
     }
 }
 
-fn typed_attestation_progress_error() -> eyre::Report {
+fn typed_attestation_progress_error(
+    requested_height: u64,
+    applied_height: u64,
+    status_height: u64,
+) -> eyre::Report {
     let key = KeyPair::try_from_seed(vec![96; 32], Algorithm::Ed25519).expect("reporter key");
     let node = PeerId::new(key.public_key().clone());
     let network = test_network_id();
     let response = iroha_torii_shared::bridge_finality::BridgeFinalityAttestationTipMismatchV1 {
-        requested_height: 10,
-        applied_height: 9,
-        status_height: 10,
+        requested_height,
+        applied_height,
+        status_height,
         challenge: [17; 32],
         node_id: node.clone(),
         network_id: network,
     };
     iroha::client::BridgeFinalityAttestationTipMismatch::from_response(
         response,
-        NonZeroU64::new(10).unwrap(),
+        NonZeroU64::new(requested_height).unwrap(),
         [17; 32],
         &node,
         network,
     )
     .expect("exact request-bound progress")
     .into()
+}
+
+#[test]
+fn deployment_opening_attestation_tracks_application_without_accepting_rollback() {
+    use iroha_data_model::sumeragi::{
+        PROTOCOL_VERSION, SumeragiFootprint, SumeragiHaltReason, SumeragiStatus,
+    };
+    let mut status = SumeragiStatus {
+        protocol_version: PROTOCOL_VERSION,
+        config_fingerprint: Hash::new(b"opening deployment tip"),
+        beacon_horizon: None,
+        instance: [1; 32],
+        height: 182,
+        view: 0,
+        stage: 0,
+        leader: None,
+        proxy_tail: None,
+        high_qc_view: None,
+        level: 0,
+        start_level: 0,
+        t_retx_ms: 250,
+        committed_height: 181,
+        applied_height: 180,
+        awaiting: false,
+        signer: None,
+        unanchored: false,
+        abstaining: false,
+        halted: None,
+        footprint: SumeragiFootprint::default(),
+    };
+    // State can be on either side of publication while the driver still
+    // acknowledges 180. Both snapshots differ from the requested or committed tip.
+    for state_height in [180, 181] {
+        let result = opening_peer_attestation::<()>(&status, |requested| {
+            assert_eq!(requested.get(), 180);
+            Err(typed_attestation_progress_error(
+                requested.get(),
+                state_height,
+                181,
+            ))
+        })
+        .unwrap();
+        assert!(matches!(result, PeerRead::Pending));
+    }
+    // The status observation alone never licenses retry or an older success.
+    assert!(opening_peer_attestation(&status, Ok).is_err());
+    let conflict = "current finality attestation unavailable: conflicting_state";
+    let error = match opening_peer_attestation::<()>(&status, |_| Err(eyre!(conflict))) {
+        Err(error) => error,
+        Ok(_) => panic!("conflicting state must remain terminal"),
+    };
+    assert_eq!(error.to_string(), conflict);
+    status.applied_height = 181;
+    assert!(matches!(
+        opening_peer_attestation(&status, Ok).unwrap(),
+        PeerRead::Verified(height) if height.get() == 181
+    ));
+    for applied in [0, 182] {
+        status.applied_height = applied;
+        assert!(opening_peer_attestation::<()>(&status, |_| panic!("invalid tip")).is_err());
+    }
+    status.applied_height = 180;
+    status.halted = Some(SumeragiHaltReason::ApplyDiverged(181));
+    assert!(opening_peer_attestation::<()>(&status, |_| panic!("halted tip")).is_err());
 }
 
 #[test]
@@ -588,7 +815,8 @@ fn deployment_attestation_progress_retries_only_exact_sdk_type() {
     ));
     assert!(matches!(
         peer_attestation_progress::<()>(
-            Err(typed_attestation_progress_error()).wrap_err("fresh validator attestation")
+            Err(typed_attestation_progress_error(10, 9, 10))
+                .wrap_err("fresh validator attestation")
         )
         .unwrap(),
         PeerRead::Pending
@@ -619,7 +847,7 @@ fn deployment_attestation_progress_joins_all_peers_and_preserves_fixed_errors() 
             peer_attestation_progress::<()>(if index == fixed_peer {
                 Err(eyre!("fixed malformed attestation"))
             } else {
-                Err(typed_attestation_progress_error())
+                Err(typed_attestation_progress_error(10, 9, 10))
             })
         });
         assert_eq!(reads.load(Ordering::SeqCst), 4);

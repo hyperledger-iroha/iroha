@@ -57,9 +57,9 @@ public sealed class PetalLaneResult : IEquatable<PetalLaneResult>
     public byte[] Data { get; }
 
     /// <summary>
-    /// Byte positions the Reed–Solomon decoder rewrote: the erased bytes plus any
-    /// errors it found among the others (a measure of how close the lane was to
-    /// failing).
+    /// Byte positions rewritten by error and erasure correction. For a
+    /// binary glyph solve this counts the distinct bytes changed from
+    /// the optical predictions, with zero byte erasures.
     /// </summary>
     public int Corrected { get; }
 
@@ -171,9 +171,9 @@ public sealed class PetalDecodedFrame
     /// <returns>The parsed lane, or <see langword="null"/>.</returns>
     public PetalDLane? DLane() => D is null ? null : PetalStream.ParseDLane(D.Data);
 
-    /// <summary>The beacon, when lane <c>D</c> decoded on a beacon frame.</summary>
+    /// <summary>The first valid beacon, preferring the ring when both are available.</summary>
     /// <returns>The beacon, or <see langword="null"/>.</returns>
-    public PetalBeacon? Beacon() => DLane()?.Beacon;
+    public PetalBeacon? Beacon() => DLane()?.Beacon ?? AtomPackets().FirstOrDefault(static p => p.Beacon.HasValue)?.Beacon;
 
     /// <summary>Atom packets from every lane that decoded (the field lanes in sector order, then <c>D</c>).</summary>
     /// <returns>The packets.</returns>
@@ -196,14 +196,10 @@ public sealed class PetalDecodedFrame
     public void Feed(PetalStreamAssembler assembler)
     {
         ArgumentNullException.ThrowIfNull(assembler);
-        if (DLane() is { } d)
-            assembler.PushDLane(d);
-        foreach (var lane in PetalLanes.Fields)
-        {
-            if (Lane(lane) is { } result && PetalStream.ParseAtomLane(lane, result.Data) is { } packet)
-                assembler.PushAtoms(packet);
-        }
+        TryFeed(assembler);
     }
+
+    internal bool TryFeed(PetalStreamAssembler assembler) => assembler.PushPackets(DLane()?.Beacon, AtomPackets());
 }
 
 /// <summary>The outcome of <see cref="PetalDecoder.Decode"/>: a frame or the reason there is none.</summary>
@@ -262,14 +258,14 @@ public sealed class PetalFieldEvidence
 /// <para>
 /// When some field lanes do not decode, the pose is searched for radial lens distortion: a
 /// cheap camera's barrel distortion moves the petals by a third of their pitch at the edge of a
-/// 480p frame, while the finders that fix the homography sit far outside the field. Sectors
-/// still unread are read again from <em>local levels</em>: every cell rescaled by the darkest and
-/// brightest levels of its 32-unit neighbourhood, which cancels shadows, glare, banding and
-/// veiling light.
+/// 480p frame, while the finders that fix the homography sit far outside the field. For each
+/// sector still unread, the decoder compares local contrast in 32-unit neighbourhoods with
+/// levels sharpened by subtracting light spill from adjacent petals. It retries once with
+/// whichever estimate separates dark and lit cells more consistently.
 /// </para>
 /// <para>
 /// <see cref="Track"/> reads the next camera frame by following the pose of the previous one,
-/// which skips the finder search. A camera sees each shown frame two to four times:
+/// which skips the finder search. A camera can capture a recovery card several times:
 /// <see cref="FieldEvidence"/> keeps what one capture shows of the petal field, and
 /// <see cref="MergeFields"/> reads the field lanes from the average of several captures of one
 /// shown frame.
@@ -330,6 +326,10 @@ public static class PetalDecoder
     private static readonly int[] NeighbourStarts = new int[PetalLayout.FieldCells + 1];
     private static readonly ushort[] NeighbourCells;
     private static readonly int LargestNeighbourhood;
+    private static readonly int[] NearStarts = new int[PetalLayout.FieldCells + 1];
+    private static readonly ushort[] NearCells;
+    private static readonly double[] NearWeights;
+    private static readonly double[] WeightSums = new double[PetalLayout.FieldCells];
 
     static PetalDecoder()
     {
@@ -365,9 +365,12 @@ public static class PetalDecoder
         var bands = PetalLayout.CellBandTable;
         var offsets = PetalLayout.BandOffsetTable;
         var neighbours = new List<ushort>(PetalLayout.FieldCells * 24);
+        var near = new List<ushort>(PetalLayout.FieldCells * 6);
+        var weights = new List<double>(PetalLayout.FieldCells * 6);
         for (var cell = 0; cell < PetalLayout.FieldCells; cell++)
         {
             NeighbourStarts[cell] = neighbours.Count;
+            NearStarts[cell] = near.Count;
             var (x, y) = (xs[cell], ys[cell]);
             var band = bands[cell];
             var first = offsets[Math.Max(band - 3, 0)];
@@ -375,8 +378,16 @@ public static class PetalDecoder
             for (var other = first; other < last; other++)
             {
                 var (dx, dy) = (xs[other] - x, ys[other] - y);
-                if (dx * dx + dy * dy <= Neighbourhood * Neighbourhood)
+                var distance2 = dx * dx + dy * dy;
+                if (distance2 <= Neighbourhood * Neighbourhood)
                     neighbours.Add((ushort)other);
+                if (other != cell && distance2 < 16.0 * 16.0)
+                {
+                    var weight = 16.0 - Math.Sqrt(distance2);
+                    near.Add((ushort)other);
+                    weights.Add(weight);
+                    WeightSums[cell] += weight;
+                }
             }
 
             LargestNeighbourhood = Math.Max(LargestNeighbourhood, neighbours.Count - NeighbourStarts[cell]);
@@ -384,6 +395,9 @@ public static class PetalDecoder
 
         NeighbourStarts[PetalLayout.FieldCells] = neighbours.Count;
         NeighbourCells = neighbours.ToArray();
+        NearStarts[PetalLayout.FieldCells] = near.Count;
+        NearCells = near.ToArray();
+        NearWeights = weights.ToArray();
     }
 
     /// <summary>Decodes one camera frame.</summary>
@@ -391,7 +405,7 @@ public static class PetalDecoder
     /// Tries the finder candidates of <see cref="PetalLocator.Candidates"/> in order and returns
     /// the first that reads. For each, the orientation hypotheses (four quarter turns,
     /// optionally mirrored) are ranked by the ring gates; lane <c>D</c> is tried under the best
-    /// three whose gate score is at least 0.2, then the field lanes under the best four.
+    /// three whose gate score is at least 0.2, then the field lanes under all orientations in score order.
     /// </remarks>
     /// <param name="image">The luma plane.</param>
     /// <param name="options">Decoder options; <see cref="PetalDecodeOptions.Default"/> when omitted.</param>
@@ -696,7 +710,7 @@ public static class PetalDecoder
     /// <summary>
     /// One finder candidate: refines an inferred corner against the rings, ranks the orientation
     /// hypotheses by gate score, tries lane <c>D</c> under the best three whose gate score is at
-    /// least 0.2 and the field lanes under the best four.
+    /// least 0.2 and the field lanes under all orientations in score order.
     /// </summary>
     private static PetalDecodedFrame? DecodeCandidate(PetalLuma image, PetalDecodeOptions options, PetalFinderSet set)
     {
@@ -736,12 +750,12 @@ public static class PetalDecoder
             }
         }
 
-        // 2. fall back to the field lanes under the most promising orientations: a wrong
+        // 2. fall back to the field lanes under all orientations in score order: a wrong
         //    orientation reads permuted petals, which no field codeword accepts. Strong lens
         //    distortion can hide both lane D and the field from a plain pose, so the distortion
         //    is searched under the best orientation whose gates line up even when its plain pose
         //    reads nothing.
-        for (var i = 0; i < Math.Min(4, scored.Count); i++)
+        for (var i = 0; i < scored.Count; i++)
         {
             var s = scored[i];
             var plain = workspace.First;
@@ -1135,36 +1149,67 @@ public static class PetalDecoder
     }
 
     /// <summary>
-    /// Cell levels rescaled by their neighbourhood: the mean of the lowest and of the highest
-    /// <see cref="NeighbourhoodEnds"/> levels around a cell become 0 and 1 (a span below 0.05
-    /// counts as 0.05).
+    /// Select the clearer of two estimates for each unread sector. Local rescaling counters
+    /// shadows. Subtracting nearby brightness counters light spilling between blurred petals.
+    /// Only the winning estimate reaches the ordinary field decoder.
     /// </summary>
-    /// <remarks>
-    /// About half the petals around any cell are lit, so shadows, glare, banding and veiling
-    /// light, which the finder levels cannot describe, cancel.
-    /// </remarks>
-    internal static void LocalLevels(ReadOnlySpan<double> levels, Span<double> local)
+    private static void LocalLevels(ReadOnlySpan<double> levels, int unread, Workspace workspace)
     {
         Span<double> values = stackalloc double[LargestNeighbourhood];
-        for (var cell = 0; cell < PetalLayout.FieldCells; cell++)
+        var rescaled = workspace.SectorValues.AsSpan();
+        var sharpened = workspace.ClassValues.AsSpan();
+        for (var sector = 0; sector < PetalLayout.Sectors; sector++)
         {
-            var start = NeighbourStarts[cell];
-            var count = NeighbourStarts[cell + 1] - start;
-            var around = values[..count];
-            for (var i = 0; i < count; i++)
-                around[i] = levels[NeighbourCells[start + i]];
-            PetalMath.SortTotal(around);
-            var ends = Math.Max(Math.Min(NeighbourhoodEnds, count / 2), 1);
-            var low = PetalMath.SumIdentity;
-            for (var i = 0; i < ends; i++)
-                low += around[i];
-            low /= ends;
-            var high = PetalMath.SumIdentity;
-            for (var i = count - ends; i < count; i++)
-                high += around[i];
-            high /= ends;
-            local[cell] = (levels[cell] - low) / PetalMath.Max(high - low, 0.05);
+            if ((unread >> sector & 1) == 0)
+                continue;
+            var cells = SectorBitCells.AsSpan(sector * PetalLanes.FieldBits, PetalLanes.FieldBits);
+            for (var bit = 0; bit < cells.Length; bit++)
+            {
+                var cell = cells[bit];
+                var start = NeighbourStarts[cell];
+                var count = NeighbourStarts[cell + 1] - start;
+                var around = values[..count];
+                for (var i = 0; i < count; i++)
+                    around[i] = levels[NeighbourCells[start + i]];
+                PetalMath.SortTotal(around);
+                var ends = Math.Max(Math.Min(NeighbourhoodEnds, count / 2), 1);
+                var low = PetalMath.SumIdentity;
+                for (var i = 0; i < ends; i++)
+                    low += around[i];
+                low /= ends;
+                var high = PetalMath.SumIdentity;
+                for (var i = count - ends; i < count; i++)
+                    high += around[i];
+                high /= ends;
+                rescaled[bit] = (levels[cell] - low) / PetalMath.Max(high - low, 0.05);
+
+                var sum = PetalMath.SumIdentity;
+                for (var j = NearStarts[cell]; j < NearStarts[cell + 1]; j++)
+                    sum += NearWeights[j] * levels[NearCells[j]];
+                sharpened[bit] = levels[cell] - 0.6 * (sum / Math.Max(WeightSums[cell], 1e-8));
+            }
+
+            var best = ContrastQuality(sharpened) > ContrastQuality(rescaled) ? sharpened : rescaled;
+            for (var bit = 0; bit < cells.Length; bit++)
+                workspace.Local[cells[bit]] = best[bit];
         }
+    }
+
+    /// <summary>Scale-independent separation around a common two-means threshold. A few
+    /// bright outliers contribute less than consistently well-separated dark and lit cells.</summary>
+    internal static double ContrastQuality(ReadOnlySpan<double> values)
+    {
+        var threshold = TwoMeans(values);
+        var magnitude = 0.0;
+        var squared = 0.0;
+        foreach (var value in values)
+        {
+            var delta = value - threshold;
+            magnitude += Math.Abs(delta);
+            squared += delta * delta;
+        }
+
+        return magnitude * magnitude / Math.Max(squared, 1e-12);
     }
 
     /// <summary>
@@ -1185,7 +1230,7 @@ public static class PetalDecoder
 
         if (unread != 0)
         {
-            LocalLevels(levels, workspace.Local);
+            LocalLevels(levels, unread, workspace);
             Span<PetalLaneResult?> retry = new PetalLaneResult?[PetalLayout.Sectors];
             ReadSectors(workspace.Local, ~unread & AllSectors, retry, workspace);
             for (var sector = 0; sector < PetalLayout.Sectors; sector++)
@@ -1303,7 +1348,7 @@ public static class PetalDecoder
             var unread = 0;
             for (var sector = 0; sector < PetalLayout.Sectors; sector++)
                 unread |= read.Fields[sector] is null ? 1 << sector : 0;
-            LocalLevels(read.Levels, workspace.Local);
+            LocalLevels(read.Levels, unread, workspace);
             Span<PetalLaneResult?> retry = new PetalLaneResult?[PetalLayout.Sectors];
             ReadSectors(workspace.Local, ~unread & AllSectors, retry, workspace);
             for (var sector = 0; sector < PetalLayout.Sectors; sector++)

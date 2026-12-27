@@ -98,9 +98,9 @@ export class ToriiStreamGapError extends ToriiError {
 }
 
 /**
- * A non-success HTTP response from Torii. `code` is the reject code when Torii
- * names one and the envelope's code otherwise; `envelopeCode` is always the
- * envelope's own `code`.
+ * A non-success HTTP response from Torii. `code` gives priority to a reject
+ * code. `envelopeCode` records the envelope's own code and stays null for a
+ * conflict that failed typed decoding.
  */
 export class ToriiHttpError extends ToriiError {
   /**
@@ -134,24 +134,14 @@ export class ToriiHttpError extends ToriiError {
         ? expected.slice().sort((a, b) => a - b).join(", ")
         : "none";
     const statusLabel = statusText ? `${status} ${statusText}` : String(status);
-    const detailParts = [];
-    if (rejectCode && rejectCode !== code) {
-      detailParts.push(`reject=${rejectCode}`);
-    }
-    if (code) {
-      detailParts.push(code);
-    }
-    if (errorMessage && (!code || errorMessage !== code)) {
-      detailParts.push(errorMessage);
-    }
-    if (detailParts.length === 0 && bodyText) {
-      detailParts.push(trimErrorText(bodyText) ?? "");
-    }
+    const detailParts = [
+      rejectCode && rejectCode !== code && `reject=${rejectCode}`,
+      code,
+      errorMessage !== code && errorMessage,
+    ].filter(Boolean);
+    if (!detailParts.length && bodyText) detailParts.push(trimErrorText(bodyText) ?? "");
     const suffix = detailParts.length > 0 ? `: ${detailParts.join(" — ")}` : "";
-    super(`Torii responded with HTTP ${statusLabel} (expected ${expectedLabel})${suffix}`, {
-      code: code ?? null,
-      details: details ?? null,
-    });
+    super(`Torii responded with HTTP ${statusLabel} (expected ${expectedLabel})${suffix}`, { code, details });
     this.name = "ToriiHttpError";
     this.status = status;
     this.statusText = statusText ?? null;
@@ -164,41 +154,46 @@ export class ToriiHttpError extends ToriiError {
   }
 }
 
-// Torii queue rejections for signed bytes it already holds: HTTP 409 with the
-// envelope code `already_committed`/`already_enqueued` and the matching reject code.
-const IDEMPOTENT_SUBMISSION_CODES = new Set(["already_committed", "already_enqueued"]);
-const IDEMPOTENT_SUBMISSION_REJECT_CODES = new Set([
-  "PRTRY:ALREADY_COMMITTED",
-  "PRTRY:ALREADY_ENQUEUED",
+const IDEMPOTENT_SUBMISSION_CODES = new Map([
+  ["already_committed", "PRTRY:ALREADY_COMMITTED"],
+  ["already_enqueued", "PRTRY:ALREADY_ENQUEUED"],
 ]);
 
 /**
  * Whether a submission error means Torii already queued or committed the same
  * signed transaction, so a caller can continue with the finality wait.
  */
-export function isIdempotentSubmissionRejection(error) {
+export function isIdempotentSubmissionRejection(error, hashHex) {
+  if (!(error instanceof ToriiHttpError) || error.status !== 409) return false;
+  // The capability probe can fail before any transaction bytes are sent.
+  // Its HTTP 200 contract cannot establish a duplicate HTTP 202 admission.
+  if (error.expected.length > 0 && !error.expected.includes(202)) return false;
+  const expected = IDEMPOTENT_SUBMISSION_CODES.get(error.envelopeCode);
+  if (!expected) return false;
+  for (const key of ["entrypoint_hash", "tx_hash"]) {
+    if (error.details && Object.hasOwn(error.details, key) && error.details[key] !== hashHex) {
+      return false;
+    }
+  }
+  // A proxy can omit the reject code. When present, the header takes precedence
+  // in rejectCode, so also check the body for a conflicting admission result.
   return (
-    error instanceof ToriiHttpError &&
-    error.status === 409 &&
-    (IDEMPOTENT_SUBMISSION_REJECT_CODES.has(error.rejectCode) ||
-      IDEMPOTENT_SUBMISSION_CODES.has(error.envelopeCode))
+    (error.code === null || error.code === error.envelopeCode || error.code === expected) &&
+    (error.rejectCode === null || error.rejectCode === expected) &&
+    (error.details?.reject_code == null || error.details.reject_code === expected) &&
+    (error.details?.axt?.code == null || error.details.axt.code === expected)
   );
 }
 
-function trimErrorText(text, maxLength = ERROR_TEXT_MAX_LENGTH) {
-  if (typeof text !== "string") return null;
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  return trimmed.length <= maxLength ? trimmed : `${trimmed.slice(0, maxLength)}...`;
+function nonBlankText(value) {
+  return typeof value === "string" ? value.trim() || null : null;
 }
 
-function rejectCodeFromDetails(details) {
-  if (!details || typeof details !== "object") return null;
-  const direct = details.reject_code;
-  if (typeof direct === "string" && direct.trim()) return direct.trim();
-  const axtCode = details.axt?.code;
-  if (typeof axtCode === "string" && axtCode.trim()) return axtCode.trim();
-  return null;
+function trimErrorText(text) {
+  const trimmed = nonBlankText(text);
+  return trimmed && trimmed.length > ERROR_TEXT_MAX_LENGTH
+    ? `${trimmed.slice(0, ERROR_TEXT_MAX_LENGTH)}...`
+    : trimmed;
 }
 
 const MESSAGE_KEYS = Object.freeze([
@@ -212,25 +207,24 @@ const MESSAGE_KEYS = Object.freeze([
   "description",
 ]);
 
+// In priority order, use the first case-insensitive match for each key,
+// even when its value is empty.
+function messageCandidates(record) {
+  if (Array.isArray(record)) return record;
+  const fields = new Map();
+  for (const [key, value] of Object.entries(record)) {
+    const name = key.toLowerCase();
+    if (MESSAGE_KEYS.includes(name) && !fields.has(name)) fields.set(name, value);
+  }
+  return MESSAGE_KEYS.map((name) => fields.get(name));
+}
+
 function messageFromValue(value) {
   if (typeof value === "string") return trimErrorText(value);
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const nested = messageFromValue(item);
-      if (nested) return nested;
-    }
-    return null;
-  }
   if (!value || typeof value !== "object") return null;
-  const byKey = new Map();
-  for (const [key, entry] of Object.entries(value)) {
-    const normalized = key.toLowerCase();
-    if (!byKey.has(normalized)) byKey.set(normalized, entry);
-  }
-  for (const key of MESSAGE_KEYS) {
-    if (!byKey.has(key)) continue;
-    const nested = messageFromValue(byKey.get(key));
-    if (nested) return nested;
+  for (const candidate of messageCandidates(value)) {
+    const message = messageFromValue(candidate);
+    if (message) return message;
   }
   return null;
 }
@@ -251,21 +245,24 @@ function compactJson(value) {
  * `x-iroha-reject-code` header (or `details.reject_code`) carries the precise
  * admission rejection code and takes precedence as `code` when present.
  * `envelopeCode` is the envelope's own `code` regardless of that precedence.
+ * When a typed decoder rejected a conflict, generic JSON fields can still
+ * explain the error but cannot authorize duplicate-submission recovery.
  *
- * @param {{bodyText?: string | null, bodyJson?: unknown, rejectCodeHeader?: string | null}} input
+ * @param {{bodyText?: string | null, bodyJson?: unknown, rejectCodeHeader?: string | null, untypedConflict?: boolean}} input
  * @returns {{code: string | null, envelopeCode: string | null, rejectCode: string | null, errorMessage: string | null, details: Record<string, unknown> | null}}
  */
-export function extractToriiErrorFields({ bodyText = null, bodyJson = null, rejectCodeHeader = null }) {
+export function extractToriiErrorFields({
+  bodyText = null, bodyJson = null, rejectCodeHeader = null, untypedConflict = false,
+}) {
   const payload = bodyJson && typeof bodyJson === "object" && !Array.isArray(bodyJson)
     ? bodyJson
     : null;
   const details = payload?.details && typeof payload.details === "object" && !Array.isArray(payload.details)
     ? payload.details
     : null;
-  const headerRejectCode = typeof rejectCodeHeader === "string" && rejectCodeHeader.trim()
-    ? rejectCodeHeader.trim()
-    : null;
-  const rejectCode = headerRejectCode ?? rejectCodeFromDetails(details);
+  const rejectCode = nonBlankText(rejectCodeHeader)
+    ?? nonBlankText(details?.reject_code)
+    ?? nonBlankText(details?.axt?.code);
   const envelopeCode = typeof payload?.code === "string" && payload.code ? payload.code : null;
   let bodyCode = envelopeCode;
   if (payload && bodyCode === null) {
@@ -278,8 +275,8 @@ export function extractToriiErrorFields({ bodyText = null, bodyJson = null, reje
   const textCode = typeof bodyText === "string" ? bodyText.match(/ERR_[A-Z0-9_]+/u)?.[0] ?? null : null;
   const code = rejectCode ?? bodyCode ?? textCode ?? null;
   const errorMessage =
-    messageFromValue(payload ?? bodyJson) ?? compactJson(bodyJson) ?? trimErrorText(bodyText);
-  return { code, envelopeCode, rejectCode, errorMessage, details };
+    messageFromValue(bodyJson) ?? compactJson(bodyJson) ?? trimErrorText(bodyText);
+  return { code, envelopeCode: untypedConflict ? null : envelopeCode, rejectCode, errorMessage, details };
 }
 
 /**
@@ -330,7 +327,7 @@ export function parseErrorBodyJson(bodyText, contentType) {
 /**
  * Build a `ToriiHttpError` from a failed response's status, headers and text.
  *
- * @param {{status: number, statusText?: string | null, expected?: ReadonlyArray<number>, bodyText?: string | null, contentType?: string | null, rejectCodeHeader?: string | null}} input
+ * @param {{status: number, statusText?: string | null, expected?: ReadonlyArray<number>, bodyText?: string | null, contentType?: string | null, rejectCodeHeader?: string | null, untypedConflict?: boolean}} input
  * @returns {ToriiHttpError}
  */
 export function toriiHttpErrorFromResponseText({
@@ -340,16 +337,17 @@ export function toriiHttpErrorFromResponseText({
   bodyText = null,
   contentType = null,
   rejectCodeHeader = null,
+  untypedConflict = false,
 }) {
   const text = typeof bodyText === "string" ? bodyText : null;
   const bodyJson = parseErrorBodyJson(text, contentType);
-  const fields = extractToriiErrorFields({ bodyText: text, bodyJson, rejectCodeHeader });
+  const fields = extractToriiErrorFields({ bodyText: text, bodyJson, rejectCodeHeader, untypedConflict });
   return new ToriiHttpError({
     status,
     statusText,
     expected,
     ...fields,
-    bodyText: text === null ? null : text,
+    bodyText: text,
     bodyJson,
   });
 }

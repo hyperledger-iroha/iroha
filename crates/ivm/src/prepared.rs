@@ -22,7 +22,6 @@ pub(crate) struct PreparedContractParts {
     pub(crate) artifact: crate::cache_memory::SharedAllocation<u8>,
     pub(crate) metadata: ProgramMetadata,
     pub(crate) profile: crate::IvmProfileId,
-    pub(crate) vector_length: u8,
     pub(crate) manifest: ContractManifest,
     pub(crate) header_len: usize,
     pub(crate) code_offset: usize,
@@ -36,7 +35,6 @@ struct PreparedContractInner {
     artifact: crate::cache_memory::SharedAllocation<u8>,
     metadata: ProgramMetadata,
     profile: crate::IvmProfileId,
-    vector_length: u8,
     manifest: SharedValue<ContractManifest>,
     header_len: usize,
     code_offset: usize,
@@ -58,6 +56,50 @@ struct PreparedContractInner {
 pub struct PreparedContract {
     inner: PreparedOwner,
 }
+/// Direct, exclusively owned allocations even when nested metadata can be
+/// shared independently. These disjoint backings fit in the address space.
+pub(crate) trait DirectMetadataBytes {
+    fn direct_bytes(&self) -> usize;
+}
+
+fn vector_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
+
+impl DirectMetadataBytes for EmbeddedContractInterfaceV1 {
+    fn direct_bytes(&self) -> usize {
+        self.seiyaku_name.capacity()
+            + self.compiler_fingerprint.capacity()
+            + vector_bytes(&self.permissions)
+            + vector_bytes(&self.events)
+            + vector_bytes(&self.kotoba)
+            + vector_bytes(&self.entrypoints)
+            + vector_bytes(&self.callables)
+            + vector_bytes(&self.states)
+            + vector_bytes(&self.error_types)
+            + vector_bytes(&self.enum_types)
+            + vector_bytes(&self.error_messages)
+    }
+}
+
+impl DirectMetadataBytes for ContractManifest {
+    fn direct_bytes(&self) -> usize {
+        self.seiyaku_name.as_ref().map_or(0, String::capacity)
+            + self
+                .compiler_fingerprint
+                .as_ref()
+                .map_or(0, String::capacity)
+            + vector_bytes(&self.permissions)
+            + vector_bytes(&self.events)
+            + vector_bytes(&self.enum_types)
+            + self.entrypoints.as_ref().map_or(0, vector_bytes)
+            + self.states.as_ref().map_or(0, vector_bytes)
+            + self.error_types.as_ref().map_or(0, vector_bytes)
+            + self.error_messages.as_ref().map_or(0, vector_bytes)
+            + self.kotoba.as_ref().map_or(0, vector_bytes)
+    }
+}
+
 /// Normalize native metadata into a measured, immutable allocation owner.
 ///
 /// Norito reports cumulative allocator requests, including temporary decode
@@ -66,14 +108,18 @@ pub struct PreparedContract {
 /// failure makes the original admitted value uncacheable; it cannot invalidate it.
 pub(crate) fn shared_metadata<T>(value: T, exclusively_owned: bool) -> SharedValue<T>
 where
-    T: norito::NoritoSerialize + PartialEq,
+    T: norito::NoritoSerialize + PartialEq + DirectMetadataBytes,
     for<'de> T: norito::NoritoDeserialize<'de>,
 {
-    // TODO: Give trigger Json/other independently shared backing allocations
-    // their own lifetime reservations. Cloning a child must not escape a charge
+    let cold = |value: T| {
+        let direct_bytes = value.direct_bytes();
+        SharedValue::new_partial(value, direct_bytes)
+    };
+    // TODO: Measure nested fields and give independently shared trigger Json
+    // its own lifetime reservation. Cloning a child must not escape a charge
     // attached only to this aggregate owner; until then these values stay cold.
     if !exclusively_owned {
-        return SharedValue::new(value, None);
+        return cold(value);
     }
     let limits =
         norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
@@ -91,7 +137,7 @@ where
         }
         // The reservation marks unknown active owners explicitly; they can
         // never consume an unmeasured share of the retention budget.
-        _ => SharedValue::new(value, None),
+        _ => cold(value),
     }
 }
 impl PreparedContract {
@@ -116,14 +162,12 @@ impl PreparedContract {
             &parts.control_flow,
             instruction_entry_pc,
             budget,
-            parts.profile.engine(),
         )?;
         Ok(Self {
             inner: shell.initialize(PreparedContractInner {
                 artifact: parts.artifact,
                 metadata: parts.metadata,
                 profile: parts.profile,
-                vector_length: parts.vector_length,
                 manifest: {
                     let exclusively_owned =
                         parts.manifest.entrypoints.as_ref().is_none_or(|entries| {
@@ -149,11 +193,21 @@ impl PreparedContract {
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         PreparedOwner::ptr_eq(&this.inner, &other.inner)
     }
+    /// Whether both immutable metadata owners have complete allocation measurements.
+    ///
+    /// A cache cannot retain an unmeasured owner, even after evicting other entries.
+    /// Measured metadata still requires ordinary retention admission.
+    #[must_use]
+    pub fn has_measured_metadata(&self) -> bool {
+        self.inner.contract_interface.allocation_bytes().is_some()
+            && self.inner.manifest.allocation_bytes().is_some()
+    }
     /// Attempt nonblocking retention of the prepared program's shared allocations.
     ///
     /// A false result only disables caching; the program remains valid and executable.
     pub fn try_retain_allocations(&self) -> bool {
-        self.inner.contract_interface.try_retain()
+        self.has_measured_metadata()
+            && self.inner.contract_interface.try_retain()
             && self.inner.manifest.try_retain()
             && self.inner.reservation.try_retain()
             && self.inner.entrypoints.try_retain()
@@ -199,11 +253,6 @@ impl PreparedContract {
     #[must_use]
     pub fn profile_id(&self) -> crate::IvmProfileId {
         self.inner.profile
-    }
-    /// Logical vector length a baseline header declared; zero for a C10 contract.
-    #[must_use]
-    pub fn vector_length(&self) -> u8 {
-        self.inner.vector_length
     }
     /// Return the manifest derived from the validated artifact.
     ///
@@ -336,6 +385,91 @@ impl fmt::Debug for PreparedContract {
 #[cfg(test)]
 mod allocation_tests {
     use super::shared_metadata;
+
+    impl super::DirectMetadataBytes for Vec<String> {
+        fn direct_bytes(&self) -> usize {
+            super::vector_bytes(self)
+        }
+    }
+
+    #[test]
+    fn prepared_metadata_eligibility_is_independent_of_cache_pressure() {
+        let _limits = crate::ivm_cache::CacheLimitsGuard::new(crate::ivm_cache::CacheLimits {
+            capacity: 4,
+            max_bytes: usize::MAX,
+            max_decoded_ops: 0,
+        });
+        let compiler = kotodama_lang::compiler::Compiler::new();
+        for (source, measured) in [
+            (
+                "seiyaku Simple { view fn answer() authorize(anyone) -> bool { true } }",
+                true,
+            ),
+            (include_str!("../fixtures/koto_v1/kotodama/049.ko"), false),
+        ] {
+            let bytes = compiler.compile_source(source).unwrap();
+            let contract = crate::prepare_contract(std::sync::Arc::from(bytes)).unwrap();
+            assert_eq!(contract.has_measured_metadata(), measured);
+            assert_eq!(contract.try_retain_allocations(), measured);
+        }
+    }
+
+    #[test]
+    fn cold_metadata_counts_direct_capacity_until_the_last_borrower() {
+        use crate::cache_memory::{GuardBudgetScope, memory_stats};
+
+        let artifact = kotodama_lang::compiler::Compiler::new()
+            .compile_source(
+                "seiyaku ColdOwners { permission Run; kotoage fn alpha() authorize(Run) {} }",
+            )
+            .unwrap();
+        let prepared = crate::prepare_contract(std::sync::Arc::from(artifact)).unwrap();
+        let _scope = GuardBudgetScope::enter();
+        let compact = (
+            shared_metadata(prepared.contract_interface().clone(), false),
+            shared_metadata(prepared.manifest().clone(), false),
+        );
+        let compact_bytes = memory_stats().active_bytes;
+        let mut interface = prepared.contract_interface().clone();
+        let mut manifest = prepared.manifest().clone();
+        interface.entrypoints.reserve_exact(16);
+        manifest
+            .compiler_fingerprint
+            .as_mut()
+            .unwrap()
+            .reserve_exact(8192);
+        let growth = (interface.entrypoints.capacity() - compact.0.entrypoints.capacity())
+            * std::mem::size_of_val(&interface.entrypoints[0])
+            + (manifest.compiler_fingerprint.as_ref().unwrap().capacity()
+                - compact.1.compiler_fingerprint.as_ref().unwrap().capacity());
+        assert!(growth > 0);
+        drop(compact);
+        assert_eq!(memory_stats().active_bytes, 0);
+
+        // Exercise both cold paths: a nonexclusive interface and a manifest
+        // whose optional normalization cannot allocate in the outer scope.
+        let interface = shared_metadata(interface, false);
+        let limits =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let manifest =
+            norito::core::with_decode_limits_scope(limits, || shared_metadata(manifest, true));
+        assert_eq!(interface.as_ref(), prepared.contract_interface());
+        assert_eq!(manifest.as_ref(), prepared.manifest());
+        assert_eq!(interface.allocation_bytes(), None);
+        assert_eq!(manifest.allocation_bytes(), None);
+        assert!(!interface.try_retain());
+        assert!(!manifest.try_retain());
+        let active = memory_stats();
+        assert_eq!(active.active_bytes, compact_bytes + growth);
+        assert_eq!(active.peak_reserved_bytes, active.active_bytes);
+        assert_eq!(active.unmeasured_active_owners, 2);
+        let borrowers = (interface.clone(), manifest.clone());
+        drop((interface, manifest));
+        assert_eq!(memory_stats(), active);
+        drop(borrowers);
+        assert_eq!(memory_stats().active_bytes, 0);
+        assert_eq!(memory_stats().unmeasured_active_owners, 0);
+    }
 
     #[test]
     fn independently_shared_metadata_cannot_enter_aggregate_retention() {

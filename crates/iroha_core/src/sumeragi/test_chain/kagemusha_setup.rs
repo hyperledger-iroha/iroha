@@ -22,11 +22,7 @@ use iroha_data_model::{
 use iroha_executor_data_model::permission::asset_definition::CanManageKagemushaWallet;
 use iroha_primitives::numeric::{Numeric, NumericSpec, Quantity};
 use sha2::{Digest as _, Sha256};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::Write as _,
-    path::Path,
-};
+use std::{fs, path::Path};
 
 const CHAIN: &str = "kagemusha-native-monetary-acceptance-v1";
 const SCALE: u32 = 2;
@@ -311,16 +307,26 @@ fn source_capture(setup: &ExecutedKagemushaSetup) -> norito::json::Value {
     })
 }
 
+// All captures create an exclusive private child and retain it until both
+// directory entries are durable. Windows cannot sync a directory via File::open.
+fn create_export_directory(path: &Path) -> iroha_fs::OwnerDirectory {
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+        .unwrap()
+        .create_child(path.file_name().unwrap())
+        .unwrap()
+}
+
+fn sync_export_directory(directory: iroha_fs::OwnerDirectory) {
+    directory.sync().unwrap();
+    directory.sync_parent().unwrap();
+}
+
 fn publish(root: &Path, name: &str, bytes: &[u8]) -> norito::json::Value {
     assert!(!bytes.is_empty() && bytes.len() <= 16 << 20);
-    let path = root.join(name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
+    iroha_fs::OwnerDirectory::open(root)
+        .unwrap()
+        .write_private_atomic(name, bytes, iroha_fs::PublishMode::CreateNew)
         .unwrap();
-    file.write_all(bytes).unwrap();
-    file.sync_all().unwrap();
     norito::json!({"name": name, "bytes": (bytes.len()), "sha256": (hex::encode(Sha256::digest(bytes)))})
 }
 
@@ -329,12 +335,7 @@ fn export(setup: &ExecutedKagemushaSetup, root: &Path) {
         !root.exists(),
         "exclusive output, never overwrite an earlier setup"
     );
-    fs::create_dir(root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let output = create_export_directory(root);
     let proofs = registration_proofs(setup);
     let originals = vec![
         publish(
@@ -402,11 +403,7 @@ fn export(setup: &ExecutedKagemushaSetup, root: &Path) {
         "setup.json",
         norito::json::to_json(&manifest).unwrap().as_bytes(),
     );
-    File::open(root).unwrap().sync_all().unwrap();
-    File::open(root.parent().unwrap())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    sync_export_directory(output);
 }
 
 #[test]
@@ -472,11 +469,12 @@ fn executed_setup_export_retains_exact_originals_and_refuses_overwrite() {
     let manifest: norito::json::Value =
         norito::json::from_slice(&fs::read(root.join("setup.json")).unwrap()).unwrap();
     for original in manifest["originals"].as_array().unwrap() {
-        let bytes = fs::read(root.join(original["name"].as_str().unwrap())).unwrap();
+        let bytes = iroha_fs::read_private(root.join(original["name"].as_str().unwrap()), 16 << 20)
+            .unwrap();
         assert_eq!(original["bytes"].as_u64().unwrap(), bytes.len() as u64);
         assert_eq!(
             original["sha256"].as_str().unwrap(),
-            hex::encode(Sha256::digest(&bytes))
+            hex::encode(Sha256::digest(bytes.as_slice()))
         );
     }
     let before = fs::read(root.join("setup.json")).unwrap();

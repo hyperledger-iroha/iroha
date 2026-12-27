@@ -18,7 +18,7 @@ pub fn decode(memory: &Memory, pc: u64) -> Result<u32, VMError> {
     memory.load_instruction_u32(pc)
 }
 
-/// Decode through exclusive read logging while the interpreter owns the guest image.
+/// Decode through exclusive access to the guest image and any attached read log.
 pub(crate) fn decode_guest(memory: &mut Memory, pc: u64) -> Result<u32, VMError> {
     check_fetch(memory.code_len(), pc)?;
     memory
@@ -99,6 +99,7 @@ mod tests {
     #[test]
     fn shared_and_exclusive_fetch_keep_the_same_read_set_and_fault_order() {
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         memory.load_code(&0x01234567u32.to_le_bytes()).unwrap();
         assert_eq!(decode(&memory, 0).unwrap(), 0x01234567);
         let expected = memory.try_read_log_snapshot().unwrap();

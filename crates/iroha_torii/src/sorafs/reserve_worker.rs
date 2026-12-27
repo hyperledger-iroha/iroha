@@ -872,7 +872,7 @@ mod tests {
     fn forwarder() -> (ReserveTransactionForwarder, TempDir) {
         let state_dir = tempfile::tempdir().expect("reserve forwarder state directory");
         let forwarder = ReserveTransactionForwarder::open(
-            state_dir.path(),
+            &state_dir.path().join("state"),
             ReserveTransactionForwarderPolicyV1 {
                 max_pending: 32,
                 max_completed: 32,

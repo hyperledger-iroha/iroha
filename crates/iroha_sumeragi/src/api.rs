@@ -514,7 +514,9 @@ pub enum HaltReason {
     /// §7.4 step 4 (E2), the
     /// record of some key at `tip.height + 1` has a `parent_commit_qc` that is not a valid
     /// `CommitQC` of the block-store tip (or one is present at `g + 1` or absent above it);
-    /// §6.9 rule 6, a committed body does not extend the committed parent.
+    /// §6.9 rule 6, a committed body does not extend the committed parent; SR46, a verified
+    /// signature of the signing key that its safety record does not cover (a rolled-back
+    /// record or a key that signs elsewhere), reported with `LocalFault::RecordContradicted`.
     SafetyRecordInconsistent,
     /// §7.6: a valid `CommitQC` conflicts with a committed block.
     SafetyViolation {
@@ -620,6 +622,17 @@ pub enum LocalFault {
         /// The new `T_req(nominal)`.
         t_req: Millis,
     },
+    /// SR46: a verified signature of the signing key that its safety record does not cover;
+    /// reported beside `Halt(SafetyRecordInconsistent)`. The operator stops every other holder
+    /// of the key, then quarantines restored storage or rotates the key (§7.4 rule 5).
+    RecordContradicted {
+        /// Kind of the uncovered signature.
+        kind: SigningKind,
+        /// Its height.
+        height: u64,
+        /// Its view.
+        view: u64,
+    },
 }
 
 /// Memory footprint counters of a core (§8.4), checked by the O-MEM oracle.
@@ -659,13 +672,21 @@ pub struct Footprint {
     pub probe: usize,
 }
 
+/// One exact collector for the first local Prepare, and a second for the
+/// newest acknowledged view when the committee has a fault allowance.
+pub(crate) const fn prepare_replay_slots(n: usize) -> usize {
+    let q = crate::types::quorum(n);
+    if q == n { q } else { q.saturating_mul(2) }
+}
+
 impl Footprint {
     /// The §8.4 bounds for a committee of `n` members and the demotion window `window`.
     pub fn bound(n: usize, local: &LocalParams, window: u64) -> Self {
         let sync_batch = usize::from(local.sync_batch);
         let window = usize::try_from(window).unwrap_or(usize::MAX);
         Self {
-            votes: 3 * 2 * n,
+            // Three live views in two phases, plus the delayed Prepare collectors.
+            votes: 3 * 2 * n + prepare_replay_slots(n),
             timeouts: n,
             fresh_payloads: 1,
             control_peers: n,
@@ -703,6 +724,22 @@ impl Footprint {
             && self.evidence_keys <= bound.evidence_keys
             && self.probe <= bound.probe
     }
+}
+
+/// Why a body may enter the driver's body store before the core sees it (§7.4 body
+/// durability): the core's answer to [`Core::custody_class`](crate::Core::custody_class).
+/// The driver admits a body only within its node-local capacity; this class decides which
+/// share of that capacity the body may use. It grants no custody and is never signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CustodyClass {
+    /// Wanted (the current proposal, or a body named by no certificate the core holds).
+    Proposal,
+    /// Named by a `PrepareQC` the core holds: its lock, `high_tc.high_pqc`, or the
+    /// certificate justifying the current re-proposal.
+    Certified,
+    /// Named by a `CommitQC` the core holds: the committed tip, a `pending_apply` entry or a
+    /// buffered sync entry, at a height not applied yet.
+    Committed,
 }
 
 /// Read-only diagnostics of a core (§12.1 `status()`).
@@ -773,10 +810,45 @@ mod tests {
     }
 
     #[test]
+    fn replay_capacity_covers_each_supported_committee_and_the_dispatch_cell() {
+        use crate::{message::Vote, types::MAX_COMMITTEE_SIZE};
+
+        let local = LocalParams::default();
+        for n in 1..=MAX_COMMITTEE_SIZE {
+            let f = (n - 1) / 3;
+            let q = n - f;
+            let expected = if f == 0 { q } else { 2 * q };
+            assert_eq!(prepare_replay_slots(n), expected);
+            let bound = Footprint::bound(n, &local, 128);
+            assert_eq!(bound.votes, 6 * n + expected);
+            assert!(bound.votes <= 8 * n);
+        }
+        // §8.4 counts the separate driver cell once, outside Core's vote pools.
+        let n = 31;
+        assert_eq!(Footprint::bound(n, &local, 128).votes + 1, 229);
+        let cells = prepare_replay_slots(n) * size_of::<Vote>() + size_of::<Option<(u64, Vote)>>();
+        // The detached suite stores shared signature bytes outside the inline Vote.
+        // Conservatively count an unshared ML-DSA-65 value for every retained slot.
+        let payload = (prepare_replay_slots(n) + 1) * crate::types::ML_DSA_SIGNATURE_LEN;
+        assert!(size_of::<Vote>() <= 272);
+        assert!(size_of::<Option<(u64, Vote)>>() <= 280);
+        assert!(
+            cells + payload <= 153_991,
+            "review the §8.4 replay byte bound"
+        );
+    }
+
+    #[test]
     fn footprint_bounds() {
         let local = LocalParams::default();
         let bound = Footprint::bound(4, &local, 128);
-        assert_eq!(bound.votes, 24);
+        assert_eq!(bound.votes, 30);
+        assert_eq!(prepare_replay_slots(3), 3);
+        for f in 1..=10 {
+            let n = 3 * f + 1;
+            assert_eq!(prepare_replay_slots(n), 2 * (n - f));
+            assert_eq!(Footprint::bound(n, &local, 128).votes, 6 * n + 2 * (n - f));
+        }
         assert_eq!(bound.timeouts, 4);
         assert_eq!(bound.cert_cache, 16);
         assert_eq!(bound.peers, 68);
@@ -787,7 +859,7 @@ mod tests {
         assert!(Footprint::default().within(&bound));
         assert!(bound.within(&bound));
         let over = Footprint {
-            votes: 25,
+            votes: 31,
             ..Footprint::default()
         };
         assert!(!over.within(&bound));

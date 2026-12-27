@@ -14,7 +14,7 @@ fn main() {
         dir: Dir::AppToWallet,
         seq: 1,
         kind: FrameKind::Control(ConnectControlV1::Open {
-            app_pk: [0x33; 32],
+            app_pk: [0x33; 1184],
             app_meta: Some(AppMeta {
                 name: "SoraSwap".into(),
                 url: Some("https://example.test/".into()),

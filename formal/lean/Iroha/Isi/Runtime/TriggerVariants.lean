@@ -5,16 +5,20 @@ are events; the prepared-program cache holds no consensus value. A generation ov
 so it has no successor here. -/
 
 namespace Iroha.Isi.Runtime.Triggers
-open Obligation (blocking)
+open Obligation (bindingOf blocking)
 
 /-! ## C10 -/
 
-/-- `ensure_at_height` of the selected C10 host profile. -/
-def profileOpen (s : State) : Bool :=
-  s.executing.active.contains s.c10Profile && !blocking s.executing s.c10Profile s.height
+/-- A new trigger requires the service and its own open registration binding in the
+executing selection. The ordinary ABI is available even when this service is closed. -/
+def c10RegistrationOpen (e : Env) (s : State) : Bool :=
+  e.c10ServicesProfiles.contains s.executing.services &&
+    (bindingOf s.executing e.triggerWire).any fun b =>
+      e.c10Implementations.contains b.implementation &&
+        !blocking s.executing b.interface s.height && !blocking s.executing b.implementation s.height
 
 def c10Guards (e : Env) (ids : List Nat) (a : AccountId) (r : Action) (w : World State) : Guards :=
-  (profileOpen w.fam, .closed) :: metadataGuards e ids true false a r w ++
+  (c10RegistrationOpen e w.fam, .closed) :: metadataGuards e ids false a r w ++
   [((w.fam.rows r.id).isNone && (w.fam.c10 r.id).isNone, .alreadyExists),
    ((prepare e false w.fam r).isSome, .policy), (decide (w.fam.generation < u64Max), .arithmetic)]
 
@@ -33,8 +37,8 @@ def registerC10 (e : Env) (ids : List Nat) (a : AccountId) (r : Action) : Prog S
   update (c10Guards e ids a r) (fun w => c10After e a r w.fam)
 
 structure C10Ok (e : Env) (ids : List Nat) (a : AccountId) (r : Action) (w : World State) : Prop where
-  profile : profileOpen w.fam = true
-  metadata : ∀ g ∈ metadataGuards e ids true false a r w, g.1 = true
+  registration : c10RegistrationOpen e w.fam = true
+  metadata : ∀ g ∈ metadataGuards e ids false a r w, g.1 = true
   fresh : w.fam.rows r.id = none ∧ w.fam.c10 r.id = none
   consent : (prepare e false w.fam r).isSome = true
   generation : w.fam.generation < u64Max
@@ -48,7 +52,19 @@ theorem registerC10_ok (e ids a r) (w w' : World State) :
     Option.isNone_iff_eq_none, decide_eq_true_eq, and_assoc]
   constructor
   · rintro ⟨h1, h2, h3, h4, h5, h6, rfl⟩; exact ⟨⟨h1, h2, ⟨h3, h4⟩, h5, h6⟩, rfl⟩
-  · rintro ⟨k, rfl⟩; exact ⟨k.profile, k.metadata, k.fresh.1, k.fresh.2, k.consent, k.generation, rfl⟩
+  · rintro ⟨k, rfl⟩; exact ⟨k.registration, k.metadata, k.fresh.1, k.fresh.2, k.consent, k.generation, rfl⟩
+
+theorem registerC10_selected {e ids a r} {w w' : World State}
+    (h : (registerC10 e ids a r).run w = .ok ((), w')) :
+    w.fam.executing.services ∈ e.c10ServicesProfiles ∧
+      ∃ b, bindingOf w.fam.executing e.triggerWire = some b ∧
+        b.implementation ∈ e.c10Implementations ∧
+        blocking w.fam.executing b.interface w.fam.height = false ∧
+        blocking w.fam.executing b.implementation w.fam.height = false := by
+  have gate := ((registerC10_ok ..).1 h).1.registration
+  cases hb : bindingOf w.fam.executing e.triggerWire <;>
+    simp [c10RegistrationOpen, hb, and_assoc] at gate ⊢
+  exact gate
 
 theorem registerC10_within (e ids a r) : (registerC10 e ids a r).Within Effects.tables := update_within _ _
 
@@ -64,7 +80,7 @@ def storeGuards (s : State) (ids : List Nat) (r : Action) : Guards :=
    (r.ivm.all (fun h => decide (s.blobs h < u64Max)), .arithmetic), (decide (s.generation < u64Max), .arithmetic)]
 
 def currentGuards (e : Env) (ids : List Nat) (a : AccountId) (r : Action) (w : World State) : Guards :=
-  requireEnabled e w.fam ++ metadataGuards e ids false true a r w ++
+  requireEnabled e w.fam ++ metadataGuards e ids true a r w ++
   [((w.fam.c10 r.id).isNone, .alreadyExists), ((prepare e true w.fam r).isSome, .policy)] ++ storeGuards w.fam ids r
 
 def isActive (r : Action) : Bool := r.repeats != some 0 && r.enabled
@@ -90,7 +106,7 @@ def registerCurrent (e : Env) (ids : List Nat) (a : AccountId) (r : Action) : Pr
 
 structure CurrentOk (e : Env) (ids : List Nat) (a : AccountId) (r : Action) (w : World State) : Prop where
   enabled : service e w.fam = some true ∧ currentExecution w.fam = true
-  metadata : ∀ g ∈ metadataGuards e ids false true a r w, g.1 = true
+  metadata : ∀ g ∈ metadataGuards e ids true a r w, g.1 = true
   fresh : w.fam.c10 r.id = none
   consent : (prepare e true w.fam r).isSome = true
   store : ∀ g ∈ storeGuards w.fam ids r, g.1 = true
@@ -111,14 +127,14 @@ theorem registerCurrent_within (e ids a r) : (registerCurrent e ids a r).Within 
 
 /-! ## Authority and consent -/
 
-theorem metadata_authority {e ids c10 cur a r} {w : World State}
-    (h : ∀ g ∈ metadataGuards e ids c10 cur a r w, g.1 = true) :
+theorem metadata_authority {e ids cur a r} {w : World State}
+    (h : ∀ g ∈ metadataGuards e ids cur a r w, g.1 = true) :
     w.fam.height = 1 ∨ a = r.owner ∨ w.authz.holds a (registerPerm r.owner) = true := by
   have := h (mayRegister w a r, .unauthorized) (by simp [metadataGuards])
   simpa [mayRegister, Bool.or_eq_true, or_assoc] using this
 
-theorem metadata_scope {e ids c10 cur a r} {w : World State}
-    (h : ∀ g ∈ metadataGuards e ids c10 cur a r w, g.1 = true) (hd : r.kind = .data) :
+theorem metadata_scope {e ids cur a r} {w : World State}
+    (h : ∀ g ∈ metadataGuards e ids cur a r w, g.1 = true) (hd : r.kind = .data) :
     (w.fam.ownsScope r.owner r.filter = true ∨ globalPerm r.owner ∈ w.authz.direct a) ∧
       total w.fam ids .data < 4096 ∧ ownedCount w.fam ids r.owner + ownedCandidates w.fam ids r.owner < 64 := by
   have hs : ∀ g ∈ scopeGuards w ids a r, g.1 = true := fun g m => h g (by simp [metadataGuards, m])

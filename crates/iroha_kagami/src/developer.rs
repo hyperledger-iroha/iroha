@@ -30,6 +30,9 @@ use crate::{Outcome, RunArgs, localnet, tui};
 /// than a slower report of a real one.
 const DEFAULT_START_TIMEOUT_SECONDS: u64 = 120;
 
+/// Storage startup also funds the providers, restarts validators and verifies each service.
+const STORAGE_START_TIMEOUT_SECONDS: u64 = 600;
+
 /// Store selection and output formatting for managed developer commands.
 #[derive(Debug, Clone, Args)]
 pub struct StoreArgs {
@@ -110,9 +113,9 @@ pub struct UpArgs {
     /// Complete generation and readiness budget in seconds.
     ///
     /// A ready localnet returns as soon as all four validators are verified; the budget only
-    /// bounds slow first starts, such as debug builds on a loaded machine.
-    #[arg(long, default_value_t = DEFAULT_START_TIMEOUT_SECONDS, value_parser = clap::value_parser!(u64).range(1..=600))]
-    timeout: u64,
+    /// bounds slow starts. Defaults to 120 seconds, or 600 for a storage network.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
+    timeout: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -164,6 +167,11 @@ pub struct DataspaceUpArgs {
     /// Canonical owner label leased on the parent as LABEL@ALIAS; retained across retries.
     #[arg(long, default_value = "admin")]
     account_alias: String,
+    /// Sign an explicit revision-1 ChildRuntimeAdminPolicyV1 JSON file into a new
+    /// data space and register separate sponsor custody. Administrators must still
+    /// activate sponsorship. Omit on restart or supply the same original policy.
+    #[arg(long, value_name = "FILE")]
+    child_admin_policy: Option<PathBuf>,
     /// Store-local context name (defaults to the dataspace alias).
     #[arg(long)]
     name: Option<String>,
@@ -411,11 +419,7 @@ impl<T: Write> RunArgs<T> for LocalnetCommand {
             Self::Generate(args) => args.run(writer),
             Self::Up(args) => {
                 let store = args.named.store.open()?;
-                tui::status(format!(
-                    "Starting localnet `{}`: four validators, up to {}s",
-                    args.named.name, args.timeout
-                ));
-                match up(&store, &args.named.name, args.timeout, args.with_storage) {
+                match up(&store, &args) {
                     Ok(status) if status.phase == ManagedPhase::Ready => {
                         print_status(writer, &status, args.named.store.json)
                     }
@@ -540,16 +544,40 @@ impl<T: Write> RunArgs<T> for ContextCommand {
     }
 }
 
+fn read_child_admin_policy(
+    path: &Path,
+) -> Result<iroha_data_model::runtime::child_admin::ChildRuntimeAdminPolicyV1> {
+    use iroha_data_model::runtime::child_admin::{
+        ChildRuntimeAdminPolicyV1, foundation::MAX_CHILD_FOUNDATION_BYTES_V1,
+    };
+    let bytes = iroha_fs::read_regular(path, MAX_CHILD_FOUNDATION_BYTES_V1)
+        .wrap_err("cannot read child administrator policy")?;
+    let policy: ChildRuntimeAdminPolicyV1 =
+        norito::json::from_slice(&bytes).wrap_err("cannot decode child administrator policy")?;
+    ensure!(
+        policy.revision == 1,
+        "initial child administrator policy requires revision 1"
+    );
+    policy.validate()?;
+    Ok(policy)
+}
+
 impl<T: Write> RunArgs<T> for DataspaceCommand {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         match self {
             Self::Up(args) => {
+                let child_admin_policy = args
+                    .child_admin_policy
+                    .as_deref()
+                    .map(read_child_admin_policy)
+                    .transpose()?;
                 let store = args.store.open()?;
                 let request = DataspaceRequest {
                     name: args.name.unwrap_or_else(|| args.alias.clone()),
                     network: args.network,
                     alias: args.alias,
                     account_alias: args.account_alias,
+                    child_admin_policy,
                     timeout: Duration::from_secs(args.timeout),
                 };
                 tui::status("Authenticating the installed parent and preparing private validators");
@@ -1216,29 +1244,53 @@ fn localnet_service_profile(
     Ok(profile)
 }
 
-fn up(store: &ManagedStore, name: &str, timeout: u64, with_storage: bool) -> Result<ManagedStatus> {
+fn localnet_start_timeout(
+    explicit: Option<u64>,
+    profile: iroha_deploy::localnet::LocalnetServiceProfile,
+) -> Duration {
+    use iroha_deploy::localnet::LocalnetServiceProfile::{Standard, StreamTokenAuthorities};
+    Duration::from_secs(explicit.unwrap_or(match profile {
+        Standard => DEFAULT_START_TIMEOUT_SECONDS,
+        StreamTokenAuthorities => STORAGE_START_TIMEOUT_SECONDS,
+    }))
+}
+
+fn up(store: &ManagedStore, args: &UpArgs) -> Result<ManagedStatus> {
+    let name = &args.named.name;
     let runtime = InstalledRuntime::discover()?;
-    let mut request = runtime.localnet_request(name, Duration::from_secs(timeout));
+    let request_for = |retained| -> Result<managed::LocalnetRequest> {
+        let profile = localnet_service_profile(args.with_storage, retained)?;
+        let timeout = localnet_start_timeout(args.timeout, profile);
+        let mut request = runtime.localnet_request(name, timeout);
+        request.service_profile = profile;
+        Ok(request)
+    };
+    let mut request = request_for(None)?;
     if store.discard_unready_generation(&request)? {
         tui::status(format!(
             "Replacing `{name}`, which never became ready and was created by other binaries"
         ));
     }
-    match store.prepared(name) {
+    let retained = match store.prepared(name) {
         Ok(prepared) => {
-            request.service_profile =
-                localnet_service_profile(with_storage, Some(prepared.service_profile))?;
-            store
-                .up_retained(&request, &prepared.context)
-                .map_err(Into::into)
+            // Select the timeout from the same generation that up_retained will check.
+            request = request_for(Some(prepared.service_profile))?;
+            Some(prepared.context)
         }
         Err(iroha_deploy::managed::Error::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound =>
         {
-            request.service_profile = localnet_service_profile(with_storage, None)?;
-            store.up(&request).map_err(Into::into)
+            None
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    tui::status(format!(
+        "Starting localnet `{name}`: four validators, up to {}s",
+        request.startup_timeout.as_secs()
+    ));
+    match retained {
+        Some(context) => store.up_retained(&request, &context).map_err(Into::into),
+        None => store.up(&request).map_err(Into::into),
     }
 }
 
@@ -2236,6 +2288,46 @@ mod tests {
     }
 
     #[test]
+    fn dataspace_up_reads_an_explicit_initial_administrator_policy() {
+        use iroha_data_model::runtime::child_admin::ChildRuntimeAdminPolicyV1;
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("child-admin.json");
+        let cli = crate::Cli::try_parse_from([
+            "kagami",
+            "dataspace",
+            "up",
+            "privateapp",
+            "--network",
+            "taira",
+            "--child-admin-policy",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::Command::Dataspace(DataspaceCommand::Up(args)) = cli.command else {
+            panic!("expected private data space startup");
+        };
+        assert_eq!(args.child_admin_policy.as_ref(), Some(&path));
+        let admin =
+            iroha_crypto::KeyPair::from_seed(vec![0x71; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut policy = ChildRuntimeAdminPolicyV1 {
+            revision: 1,
+            admins: vec![admin.public_key().clone()],
+            threshold: 1,
+            notice: Default::default(),
+            provenance: None,
+        };
+        std::fs::write(&path, norito::json::to_vec(&policy).unwrap()).unwrap();
+        assert_eq!(read_child_admin_policy(&path).unwrap(), policy);
+        policy.revision = 2;
+        std::fs::write(&path, norito::json::to_vec(&policy).unwrap()).unwrap();
+        assert!(read_child_admin_policy(&path).is_err());
+        policy.revision = 1;
+        policy.threshold = 2;
+        std::fs::write(&path, norito::json::to_vec(&policy).unwrap()).unwrap();
+        assert!(read_child_admin_policy(&path).is_err());
+    }
+
+    #[test]
     fn dataspace_up_needs_only_alias_and_explicit_installed_parent() {
         let cli = crate::Cli::try_parse_from([
             "kagami",
@@ -2252,6 +2344,7 @@ mod tests {
         assert_eq!(args.alias, "privateapp");
         assert_eq!(args.network, "taira");
         assert_eq!(args.account_alias, "admin");
+        assert!(args.child_admin_policy.is_none());
         assert!(args.name.is_none());
         assert_eq!(args.timeout, 60);
         assert!(args.store.state.is_none());
@@ -2555,7 +2648,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_start_budgets_default_to_two_minutes_and_are_bounded() {
+    fn contract_auto_start_defaults_to_two_minutes_and_is_bounded() {
         let parse = |extra: &[&str]| {
             let mut command_line = vec!["kagami", "contract", "deploy", "hello.ko"];
             command_line.extend_from_slice(extra);
@@ -2568,12 +2661,33 @@ mod tests {
         assert_eq!(parse(&["--timeout", "180"]).unwrap(), 180);
         assert!(parse(&["--timeout", "0"]).is_err());
         assert!(parse(&["--timeout", "601"]).is_err());
-        // `localnet up` shares the budget: a ready network returns as soon as it is verified.
-        let up = crate::Cli::try_parse_from(["kagami", "localnet", "up"]).unwrap();
-        let crate::Command::Localnet(LocalnetCommand::Up(args)) = up.command else {
-            unreachable!("localnet up parses as localnet up");
+    }
+
+    #[test]
+    fn localnet_start_timeout_tracks_the_selected_profile_unless_explicit() {
+        use iroha_deploy::localnet::LocalnetServiceProfile::StreamTokenAuthorities;
+        let parse = |extra: &[&str], retained| {
+            let cmd = ["kagami", "localnet", "up"]
+                .into_iter()
+                .chain(extra.iter().copied());
+            crate::Cli::try_parse_from(cmd).map(|cli| {
+                let crate::Command::Localnet(LocalnetCommand::Up(args)) = cli.command else {
+                    unreachable!("localnet up parses as localnet up");
+                };
+                let profile = localnet_service_profile(args.with_storage, retained).unwrap();
+                localnet_start_timeout(args.timeout, profile).as_secs()
+            })
         };
-        assert_eq!(args.timeout, 120);
+        assert_eq!(parse(&[], None).unwrap(), 120);
+        assert_eq!(parse(&["--with-storage"], None).unwrap(), 600);
+        assert_eq!(parse(&[], Some(StreamTokenAuthorities)).unwrap(), 600);
+        assert_eq!(
+            parse(&["--timeout", "90"], Some(StreamTokenAuthorities)).unwrap(),
+            90
+        );
+        assert_eq!(parse(&["--timeout", "600"], None).unwrap(), 600);
+        assert!(parse(&["--timeout", "0"], None).is_err());
+        assert!(parse(&["--timeout", "601"], None).is_err());
     }
 
     #[test]

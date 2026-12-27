@@ -1,9 +1,16 @@
 //! Governed lifecycle upgrades and committed activation provenance.
 
-use super::*;
+#[path = "taira_migration.rs"]
+pub mod taira_migration;
+
+use super::{
+    catalog::{GlobalFoundation, names_global_foundation},
+    *,
+};
 use crate::state::{StorageReadOnly, WorldReadOnly};
 use iroha_data_model::{
     NetworkId,
+    parameter::CustomParameterId,
     runtime::{
         definition::SelectionId,
         lifecycle::{
@@ -53,14 +60,17 @@ pub(super) fn from_selection(
         .bindings
         .iter()
         .map(|binding| binding.implementation)
+        .chain(catalog.selected_sccp_verifiers(current))
         .collect();
     let new: std::collections::BTreeSet<_> = successor
         .bindings
         .iter()
         .map(|binding| binding.implementation)
+        .chain(catalog.selected_sccp_verifiers(&successor))
         .collect();
     let mut transitions: Vec<_> = new
-        .into_iter()
+        .iter()
+        .copied()
         .map(SelectionTransitionV1::Activate)
         .collect();
     transitions.extend(
@@ -81,12 +91,8 @@ pub(super) fn from_selection(
         successor.services_profile,
     ));
     // Previously compiled descriptors may not yet be published on the network.
-    let needed: std::collections::BTreeSet<_> = successor
-        .bindings
-        .iter()
-        .map(|binding| binding.implementation)
-        .chain(std::iter::once(successor.services_profile))
-        .collect();
+    let mut needed = new;
+    needed.insert(successor.services_profile);
     let publish = catalog
         .definitions
         .iter()
@@ -120,6 +126,64 @@ struct FoundedLineage {
     selection: SelectionId,
     root: RootScopeV1,
     lifecycle_enabled: bool,
+}
+
+/// Whether this root was founded on the global selection whose recipe `id` names, which makes
+/// that parameter immutable.
+pub(crate) fn owns_global_foundation(world: &impl WorldReadOnly, id: &CustomParameterId) -> bool {
+    names_global_foundation(id)
+        && release_catalog().is_ok_and(|catalog| {
+            catalog
+                .global_foundation(id)
+                .is_ok_and(|found| globally_founded(world, catalog, found))
+        })
+}
+
+/// Whether the root was founded on exactly this recipe. A recipe can contain every addition of
+/// another one. Then a root founded on the larger recipe also published the additions of the
+/// smaller one originally, but it signed only the larger one.
+fn globally_founded(
+    world: &impl WorldReadOnly,
+    catalog: &ReleaseCatalog,
+    found: &GlobalFoundation,
+) -> bool {
+    originally_published(world, catalog, found)
+        && !catalog.global_foundations().iter().any(|larger| {
+            larger.implementations.len() > found.implementations.len()
+                && larger.implementations.is_superset(&found.implementations)
+                && originally_published(world, catalog, larger)
+        })
+}
+
+/// Distinguish original publication from a later governed activation, independently of the
+/// contents of any custom parameter. An executor on a baseline root can own an ordinary value
+/// with the same name. Even an exact copy cannot turn a live upgrade into a founding selection.
+fn originally_published(
+    world: &impl WorldReadOnly,
+    catalog: &ReleaseCatalog,
+    found: &GlobalFoundation,
+) -> bool {
+    if world.runtime_child_admin_state().is_some() {
+        return false;
+    }
+    let Some(definitions) = found
+        .implementations
+        .iter()
+        .map(|id| world.runtime_definitions().get(id))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    // Every live publication is retained in its activated change set. In particular, an
+    // activated baseline -> identical selection edge must still be checked by committed_policy.
+    !world.runtime_change_sets().iter().any(|(_, record)| {
+        matches!(record.status, ChangeSetStatusV1::Activated(_))
+            && (record.change_set.predecessor == catalog.baseline_id
+                || record.change_set.successor == found.identity
+                || definitions
+                    .iter()
+                    .any(|definition| record.change_set.publish.contains(definition)))
+    })
 }
 
 /// Validate the retained foundation of an already authenticated World. This does not turn an
@@ -161,6 +225,27 @@ fn founded_lineage(
         .custom()
         .get(ChildRuntimeFoundationV1::parameter_id());
     let authority = world.runtime_child_admin_state().as_ref();
+    if let Some((found, signed)) = catalog.global_foundations().iter().find_map(|found| {
+        let signed = world.parameters().custom().get(found.parameter.id())?;
+        globally_founded(world, catalog, found).then_some((found, signed))
+    }) {
+        if signed != &found.parameter
+            || scope != Some(SumeragiRootScope::Global)
+            || authority.is_some()
+            || found
+                .definitions
+                .iter()
+                .any(|(id, expected)| world.runtime_definitions().get(id) != Some(expected))
+        {
+            return Err(invalid("inconsistent global runtime foundation"));
+        }
+        return Ok(FoundedLineage {
+            selection: found.identity,
+            root: RootScopeV1::Universal,
+            lifecycle_enabled: trigger_lifecycle_enabled(&found.selection)
+                .map_err(|error| invalid(&error.to_string()))?,
+        });
+    }
     let Some(SumeragiRootScope::Dataspace {
         parent_network_id,
         dataspace_id,
@@ -265,10 +350,28 @@ pub fn committed_policy(
     let selected = world.runtime_selection();
     let selection = selected.id().map_err(|error| error.to_string())?;
     let active = trigger_lifecycle_enabled(selected).map_err(|error| error.to_string())?;
+    let migration = taira_migration::read(world, network, height, catalog)?;
+    if migration.is_some()
+        && (foundation.root != RootScopeV1::Universal
+            || foundation.selection != catalog.baseline_id
+            || !matches!(
+                crate::sumeragi::lanes::routing::read_routing_root_scope(world),
+                Ok(Some(
+                    iroha_data_model::block::consensus::SumeragiRootScope::Global
+                ))
+            ))
+    {
+        return Err("Taira migration requires the original universal root".into());
+    }
+    let terminal = migration
+        .as_ref()
+        .map_or(foundation.selection, |edge| edge.foundation);
+    let mut crossed_repair = false;
+    let mut crossed_migration = false;
     let mut cursor = selection;
     let mut visited = std::collections::BTreeSet::new();
     let mut lineage = Vec::new();
-    while cursor != foundation.selection {
+    while cursor != terminal {
         if !visited.insert(cursor) {
             return Err("cyclic committed runtime activation lineage".into());
         }
@@ -276,7 +379,35 @@ pub fn committed_policy(
             matches!(record.status, ChangeSetStatusV1::Activated(_))
                 && record.change_set.successor == cursor
         });
+        if taira_migration::target(network, cursor) {
+            let edge = migration
+                .as_ref()
+                .ok_or("missing Taira runtime migration receipt")?;
+            if foundation.root != RootScopeV1::Universal || candidates.next().is_some() {
+                return Err("conflicting Taira runtime migration provenance".into());
+            }
+            // A separately commissioned edge preserves the original lifecycle
+            // interval. It cannot manufacture an ordinary activation or support.
+            crossed_migration = true;
+            cursor = edge.predecessor;
+            continue;
+        }
+        if let Some(edge) = &migration
+            && cursor == edge.repaired
+        {
+            if !crossed_migration || candidates.next().is_some() {
+                return Err("conflicting Taira repair provenance".into());
+            }
+            // The separate migration reader has authenticated the exact
+            // original signed repair and its immutable predecessor.
+            crossed_repair = true;
+            cursor = edge.foundation;
+            continue;
+        }
         let Some((id, record)) = candidates.next() else {
+            if migration.is_some() {
+                return Err("incomplete Taira migration lineage".into());
+            }
             if foundation.root != RootScopeV1::Universal {
                 return Err("selected child runtime lacks committed activation provenance".into());
             }
@@ -301,7 +432,7 @@ pub fn committed_policy(
         if record.change_set.network != network
             || record.change_set.root != foundation.root
             || record.change_set.id().map_err(|error| error.to_string())? != *id
-            || activated_height != record.change_set.effective_height
+            || !record.in_support_window(activated_height)
             || activated_height < 2
             || activated_height > height
         {
@@ -310,27 +441,36 @@ pub fn committed_policy(
         lineage.push((*id, activated_height, &record.change_set));
         cursor = record.change_set.predecessor;
     }
-    let mut enabled = foundation.lifecycle_enabled;
+    if migration.is_some() != crossed_migration || crossed_repair != crossed_migration {
+        return Err("unrelated Taira migration receipt".into());
+    }
+    // The reviewed original universal foundation predates lifecycle output.
+    let mut enabled = migration.is_none() && foundation.lifecycle_enabled;
     let mut activation = None;
     let mut previous_order = None;
     for (id, activated_height, change) in lineage.into_iter().rev() {
-        let order = (activated_height, id);
+        // One block may drain several scheduled heights. Their original order
+        // precedes identity even though they share an actual activation height.
+        let order = (activated_height, change.effective_height, id);
         if previous_order.is_some_and(|previous| previous >= order) {
             return Err("unordered committed runtime activation lineage".into());
         }
         previous_order = Some(order);
         for transition in &change.transitions {
             if let SelectionTransitionV1::SetServicesProfile(profile) = transition {
-                let next = catalog
-                    .service_enabled(
-                        *profile,
-                        "trigger_lifecycle",
-                        iroha_crypto::Hash::new(
-                            iroha_data_model::runtime::TRIGGER_LIFECYCLE_SERVICE_CLOSURE,
+                let next = migration
+                    .as_ref()
+                    .is_some_and(|edge| edge.original_trigger(id, activated_height, *profile))
+                    || catalog
+                        .service_enabled(
+                            *profile,
+                            "trigger_lifecycle",
+                            iroha_crypto::Hash::new(
+                                iroha_data_model::runtime::TRIGGER_LIFECYCLE_SERVICE_CLOSURE,
+                            )
+                            .into(),
                         )
-                        .into(),
-                    )
-                    .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.to_string())?;
                 if next && !enabled {
                     activation = Some((
                         id,

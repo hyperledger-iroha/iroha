@@ -91,7 +91,7 @@ use std::{
     fmt, fs,
     future::{Future, IntoFuture},
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     ops::Deref,
     path::{Component, Path, PathBuf},
     sync::{
@@ -4994,49 +4994,13 @@ where
     if !allow_private
         && addresses
             .iter()
-            .any(|address| !is_publicly_routable(address.ip()))
+            .any(|address| !iroha_crypto::is_public_ip(address.ip().to_canonical()))
     {
         return Err(GovernanceDagServiceError::Config(
             "endpoint DNS includes a private, local, reserved, or documentation address".to_owned(),
         ));
     }
     Ok(addresses)
-}
-fn is_publicly_routable(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_ipv4(ip),
-        IpAddr::V6(ip) => {
-            if let Some(ipv4) = ip.to_ipv4_mapped() {
-                return is_public_ipv4(ipv4);
-            }
-            is_public_ipv6(ip)
-        }
-    }
-}
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || octets[0] == 0
-        || octets[0] >= 240
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && matches!(octets[1], 18 | 19)))
-}
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        || (segments[0] == 0x2001 && segments[1] == 0x0010))
 }
 impl PinnedEndpoint {
     fn validate_qualified_request_url(&self, url: &Url) -> Result<(), GovernanceDagServiceError> {

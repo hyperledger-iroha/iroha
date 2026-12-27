@@ -233,7 +233,11 @@ impl<K: Key, V: Value, M: mv::storage::StorageMode<K, V>> StorageField<'_, K, V,
     }
 
     /// Borrow the original preimage; absent original entries stay absent.
-    pub fn get_before_block(&self, key: &K) -> Option<&V> {
+    pub fn get_before_block<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         match self.read_phase() {
             ReadPhase::Executing(block) => block.get_before_block(key),
             ReadPhase::Frozen(original) => original.get_before_block(key),

@@ -19,6 +19,12 @@ pub mod race;
 mod race_air;
 mod registry;
 mod stark;
+mod stock;
+
+pub use stock::{
+    derive_stock_checkpoint_v1, derive_stock_settlement_v1, validate_retained_stock_history_v1,
+    validate_stock_checkpoint_v1, verify_stock_settlement_v1,
+};
 
 pub use error::ExecutionProofErrorV1;
 pub use proof::{
@@ -28,8 +34,9 @@ pub use proof::{
 };
 pub use registry::{
     compiled_execution_profile_v1, compiled_execution_profiles_v1, game_resource_requirements_v1,
-    initial_game_state_root_v1, validate_game_input_v1, validate_game_manifest_v1,
-    validate_game_participant_v1, verify_execution_proof_v1, verify_game_proof_for_history_v1,
+    initial_game_state_root_v1, qualified_arena_profile_v1, validate_game_input_v1,
+    validate_game_manifest_v1, validate_game_participant_v1, verify_execution_proof_v1,
+    verify_game_proof_for_history_v1,
 };
 
 pub use race::{

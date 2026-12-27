@@ -56,7 +56,7 @@ structure Lifecycle where
   maxUses : Nat
   deriving DecidableEq
 
-inductive Binding | bootstrap | installed (session transcript : Nat) deriving DecidableEq
+inductive Binding | bootstrap | installed (session transcript : Nat) | pqV1 deriving DecidableEq
 
 /-- `current_authority`: generation and epoch authorization, already checked against each other. -/
 structure Authority where

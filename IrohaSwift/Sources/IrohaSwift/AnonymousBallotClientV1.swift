@@ -32,6 +32,7 @@ public final class AnonymousBallotClientV1: Sendable {
     private let session: URLSession
     private static let media = "application/x-norito"
 
+    /// Require HTTPS unless the caller opts into HTTP for localhost, loopback or a private IPv4 literal.
     public convenience init(baseURL: URL, allowLocalHTTP: Bool = false) throws {
         try self.init(baseURL: baseURL, allowLocalHTTP: allowLocalHTTP, protocolClasses: [])
     }
@@ -89,22 +90,34 @@ public final class AnonymousBallotClientV1: Sendable {
     }
 
     private func request(url: URL, frame: Data?, limit: Int) async throws -> Data {
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
         request.httpMethod = frame == nil ? "GET" : "POST"
         request.httpBody = frame
         request.httpShouldHandleCookies = false
         request.setValue(Self.media, forHTTPHeaderField: frame == nil ? "Accept" : "Content-Type")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, http.url == url else { throw AnonymousBallotErrorV1.invalidResponse }
         let success = (200..<300).contains(http.statusCode)
         let maximum = success ? limit : 65_536
         func refusal(_ body: Data) -> AnonymousBallotErrorV1 {
             struct Refusal: Decodable { let code: String }
-            let raw = try? JSONDecoder().decode(Refusal.self, from: body).code
-            let code = raw.flatMap { $0.range(of: "^[A-Za-z0-9_.:-]{1,128}$", options: .regularExpression) == nil ? nil : $0 }
+            let media = http.value(forHTTPHeaderField: "Content-Type")?
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+                .first?.trimmingCharacters(in: .whitespaces).lowercased()
+            var code: String?
+            // JSONDecoder also accepts UTF-16/32 and may skip damaged unknown fields.
+            // Require the entire refusal to be intact UTF-8 before exposing a code.
+            if media == "application/json", !body.contains(0), String(data: body, encoding: .utf8) != nil,
+               let raw = try? JSONDecoder().decode(Refusal.self, from: body).code,
+               raw.range(of: #"\A[A-Za-z0-9_.:-]{1,128}\z"#, options: .regularExpression) != nil {
+                code = raw
+            }
             let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap {
-                $0.range(of: "^[0-9]{1,9}$", options: .regularExpression) == nil ? nil : Int($0)
+                $0.range(of: #"\A[0-9]{1,9}\z"#, options: .regularExpression) == nil ? nil : Int($0)
             }
             return .refused(status: http.statusCode, code: code, retryAfterSeconds: retry)
         }
@@ -112,18 +125,31 @@ public final class AnonymousBallotClientV1: Sendable {
               http.expectedContentLength <= maximum else {
             throw success ? AnonymousBallotErrorV1.invalidResponse : refusal(Data())
         }
+        var expected: Int? = http.expectedContentLength < 0 ? nil : Int(http.expectedContentLength)
+        if let declared = http.value(forHTTPHeaderField: "Content-Length") {
+            guard http.value(forHTTPHeaderField: "Transfer-Encoding") == nil,
+                  (1...19).contains(declared.utf8.count), declared.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let count = Int(declared), count <= maximum,
+                  expected == nil || expected == count else {
+                throw success ? AnonymousBallotErrorV1.invalidResponse : refusal(Data())
+            }
+            expected = count
+        }
         if success {
             guard http.statusCode == (frame == nil ? 200 : 202),
                   frame != nil || http.value(forHTTPHeaderField: "Content-Type")?.lowercased() == Self.media
             else { throw AnonymousBallotErrorV1.invalidResponse }
         }
         var data = Data()
-        if http.expectedContentLength > 0 { data.reserveCapacity(Int(http.expectedContentLength)) }
+        let bound = expected ?? maximum
+        if let expected { data.reserveCapacity(expected) }
         do {
             for try await byte in bytes {
-                guard data.count < maximum else { throw AnonymousBallotErrorV1.invalidResponse }
+                guard data.count < bound else { throw AnonymousBallotErrorV1.invalidResponse }
                 data.append(byte)
             }
+            try Task.checkCancellation()
+            if let expected, data.count != expected { throw AnonymousBallotErrorV1.invalidResponse }
         } catch {
             try Task.checkCancellation()
             if !success { throw refusal(Data()) }
@@ -132,8 +158,7 @@ public final class AnonymousBallotClientV1: Sendable {
         if !success {
             throw refusal(data)
         }
-        guard frame != nil || !data.isEmpty, http.expectedContentLength < 0 || http.expectedContentLength == data.count
-        else { throw AnonymousBallotErrorV1.invalidResponse }
+        guard frame != nil || !data.isEmpty else { throw AnonymousBallotErrorV1.invalidResponse }
         return data
     }
 }

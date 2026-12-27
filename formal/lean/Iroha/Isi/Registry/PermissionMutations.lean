@@ -61,7 +61,9 @@ def Cmd.covered (w : World State) : Cmd → Prop
 def Cmd.native (c : Cmd) (w : World State) (who : AccountId) : Guards :=
   match c with
   | .direct give a p =>
-    serviceGuard w.fam (protectedName p) ++ w.fam.reads.directGuard w.fam.special w.authz who p give ++ (if give then [(w.fam.names.activeBinding w.fam.special.directory w.ledger p,.policy)] else []) ++ payoutGuards w give (some a) p ++ [(w.ledger.account a,.notFound)] ++
+    serviceGuard w.fam (protectedName p) ++ w.fam.reads.directGuard w.fam.special w.authz who p give ++
+    [(!w.fam.special.serviceScoped p || serviceMutationAllowed w who p (!give), .policy)] ++
+    (if give then [(w.fam.names.activeBinding w.fam.special.directory w.ledger p,.policy)] else []) ++ payoutGuards w give (some a) p ++ [(w.ledger.account a,.notFound)] ++
     (if give then [(!((w.authz.direct a).contains p) || aliasIdempotent p,.alreadyExists)]
      else [((w.authz.direct a).contains p,.notFound)])
   | .membership give a r =>
@@ -97,7 +99,8 @@ def Cmd.after (c : Cmd) (w : World State) : World State :=
   match c with
   | .direct give a p =>
     if give && (w.authz.direct a).contains p then w else
-    update (setDirect w.authz a p give) (w.fam.directChanged a give)
+    let z := setDirect w.authz a p give
+    update z (w.fam.directChanged a (z.direct a))
   | .membership give a r =>
     update (setMember w.authz a r give) (w.fam.dirty (· == a))
   | .content give r p =>

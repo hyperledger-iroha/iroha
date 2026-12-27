@@ -13,7 +13,10 @@ import org.hyperledger.iroha.sdk.client.JsonEncoder
 import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
+import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.numeric.KotodamaQuantity
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
 import org.hyperledger.iroha.sdk.tx.norito.TransactionPayloadAdapter
@@ -47,6 +50,8 @@ class PreparedTransactionSignatureFixtureTest {
             )
         }
         assertEquals(networkId, prepared.receipt.body.networkId)
+        // The receipt carries the onboarding authority's key, the vector's signer key.
+        assertEquals(string(preparedVector, "signer_public_key"), prepared.receipt.authorityPublicKey)
         assertVectorTranscript(
             preparedVector,
             PreparedTransactionSignatureV1.onboardingPrepared(prepared),
@@ -231,6 +236,7 @@ class PreparedTransactionSignatureFixtureTest {
         val expectedFeePayment = FeePaymentIntent.authority(emptyList())
         val policy = AccountFaucetPolicyV1(
             string(vector, "signer_account_id"),
+            string(vector, "signer_public_key"),
             FAUCET_ASSET_DEFINITION_ID,
             KotodamaQuantity.parseCanonical(FAUCET_AMOUNT),
         )
@@ -267,18 +273,24 @@ class PreparedTransactionSignatureFixtureTest {
             )
         }
         listOf(
+            // Another self-consistent authority and key (seed 0x61 is the Rust faucet signer): the
+            // substitution is the authority.
             AccountFaucetPolicyV1(
-                prepared.accountId,
+                AccountAddress.fromAccount(TestEd25519Keys.publicKey(0x71), "ed25519")
+                    .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT),
+                encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x71)),
                 FAUCET_ASSET_DEFINITION_ID,
                 KotodamaQuantity.parseCanonical(FAUCET_AMOUNT),
             ),
             AccountFaucetPolicyV1(
                 policy.faucetAuthority,
+                policy.faucetAuthorityPublicKey,
                 otherAssetDefinition(),
                 KotodamaQuantity.parseCanonical(FAUCET_AMOUNT),
             ),
             AccountFaucetPolicyV1(
                 policy.faucetAuthority,
+                policy.faucetAuthorityPublicKey,
                 FAUCET_ASSET_DEFINITION_ID,
                 KotodamaQuantity.parseCanonical("6"),
             ),
@@ -317,6 +329,7 @@ class PreparedTransactionSignatureFixtureTest {
         assertTrue(
             AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
                 string(vector, "signer_account_id"),
+                string(vector, "signer_public_key"),
                 PreparedTransactionSignatureV1.digest(transcript),
                 responseSignature,
             ),

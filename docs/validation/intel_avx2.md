@@ -145,7 +145,7 @@ arithmetic lives beside its scalar owner in `transparent_stark_goldilocks_avx2.r
 Duplicated prototype evaluators and recursion have been removed. Scheduling,
 masking coefficients, exact output allocations and clearing remain unchanged.
 
-The current default-feature image passes 85 ordinary and seven explicit native
+The recorded Linux default-feature image passes 85 ordinary and seven explicit native
 controls. Actual full-eight-column dispatch exercises 375,317,728 vector blocks
 across all six registered shapes, with both counted and ordinary outputs matching
 the scalar reference. The feature-off image passes 86 ordinary controls,
@@ -180,10 +180,22 @@ The separate [integrated maximum run](maximum_x509_intel.md) verifies its proof
 but still exceeds the unchanged time and phase-detail limits. Earlier component artifacts remain preserved in
 `dist/intel-platform/production-dif-controls-20261031/` and
 `dist/csharp-production-dif-20261031/feature-off-privacy-attempt1/`.
-The native workflow now requires five
-DIF passes, three feature-off passes and five explicit native refusals on all
-three x86-64 runners; actual CI execution and runtime within its unchanged
-60-minute limit remain unqualified.
+
+On 2026-12-12, Windows 11 build 26300 on the i7-11800H passed all five
+required AVX2 DIF tests in the MSVC Rust 1.99.1 `iroha_core_privacy` library.
+The full eight-column runs covered the same 375,317,728 vector blocks over
+six registered shapes. Counted and ordinary outputs matched the scalar
+reference. A separate `--no-default-features` build passed the three scalar
+dispatch tests. Its five AVX2-only tests each reported the expected missing
+native admission and the process exited 101. The workflow verifier checked
+the test names, counts, refusal messages and exit status.
+
+Both builds used package optimization level 3. The NTFS test copies matched
+the MSVC images before and after execution. Their SHA-256 digests were
+`a913117922ac1fd6a47090bb599a9092bd206f86e15a6f46bb66ed6c169cde25` (default)
+and `5f528447c8602297c346bcfbee141ee5343e54a94693dd16236928e728c4220c`
+(feature off). Hosted CI execution on all three x86-64 runners and runtime
+within the 120-minute job limit remain unqualified.
 
 The full-output joined transform uses a different, prefix-pruned DIF path from
 the DIT experiment above. The preceding archived test-only trial replaced its butterfly

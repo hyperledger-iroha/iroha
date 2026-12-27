@@ -127,10 +127,10 @@ impl<'world> CheckedAssetDefinitions<'world> {
     }
 }
 
-/// One-row Single Ed25519/domain126/pending-window reference over both images.
-/// Wider controllers and quadratic cuts may need more local admitted work; this
-/// is not a row, policy, controller, gas, schema or ledger-validity maximum.
-pub(in super::super) const ASSET_DEFINITION_WORK_PER_ROW: u64 = 3856;
+/// One definition with a 126-byte domain and pending conversion window.
+/// Each image covers references, the fixed commitment owner, domain and
+/// policy indexes. Dense histories can require a larger local allowance.
+pub(in super::super) const ASSET_DEFINITION_WORK_PER_ROW: u64 = 2 * (831 + 268 + 575 + 318);
 
 /// Prepay the existing fixed sixteen UUID bytes before copying/comparing them.
 /// The callback preserves the caller's exact local refusal and never reparses an id.

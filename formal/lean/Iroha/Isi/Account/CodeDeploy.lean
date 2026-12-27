@@ -63,6 +63,12 @@ theorem advances (e who i w t) (h : (exec e who i).run w = .ok ((),t)) :
   obtain ⟨_,_,hn,hmax,_,_,_,r,_,_,_,rfl⟩ := (ok_iff ..).mp h
   exact ⟨hn,read_written e r.fam who (i.nonce+1) (by omega)⟩
 
+/-- A deployment cannot replace a retained binding, even after deactivation. -/
+theorem fresh_lifecycle (e who i w t) (h : (exec e who i).run w = .ok ((),t)) :
+    Activation.fetchSubject (project activationLens w) i.addr = .ok none := by
+  obtain ⟨_,_,_,_,_,_,_,_,⟨b,hb,_⟩,_⟩ := (ok_iff ..).mp h
+  exact setup_fresh _ _ _ b hb
+
 theorem no_replay (e who i w t) (h : (exec e who i).run w = .ok ((),t)) (other : Input)
     (old : other.nonce = i.nonce) (u : World State) : (exec e who other).run t ≠ .ok ((),u) := by
   intro again
@@ -74,11 +80,29 @@ theorem no_replay (e who i w t) (h : (exec e who i).run w = .ok ((),t)) (other :
 isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::CommitContractDeployment",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn decode_protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn protected_contract_namespaces_cover(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn fetch_contract_lifecycle_binding<",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn validate_for(&self, address: &ContractAddress)",
+    "crates/iroha_data_model/src/smart_contract.rs::pub fn subject_id(&self)",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(in crate::smartcontracts::isi) fn create_contract_subject(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn precheck_account_bindings(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn ensure_not_rekeyed(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_account_id_is_not_retired_rekey_predecessor(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn is_fx_corridor_escrow_account(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn is_escrow(",
+    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn reopen_account(",
     "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
     "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activation_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn contract_upgrade_added_scalars(",
+    "crates/ivm_abi/src/upgrade.rs::pub fn validate_contract_upgrade<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::DeactivateContractInstance",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for SetContractAlias"]
   model := exec
@@ -86,6 +110,6 @@ isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
   effects := [within]
   authority := [authority]
   conservation := [supply,balances]
-  invariant := [advances,no_replay]
+  invariant := [advances,no_replay,fresh_lifecycle]
 
 end Iroha.Isi.Account.Deploy

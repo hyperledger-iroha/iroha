@@ -134,6 +134,24 @@ theorem reach_invariant {c ks} {w v : World State} (steps : Reach c ks w v) (nd 
     | edit e who target h covers =>
       exact ⟨run_backed h nd covers ih.1,(conservation h).trans ih.2.1,objects h ih.2.2.1,records h ih.2.2.2⟩
 
+/-- An edit that changes the account identity moves its open citizen referendum and is refused if
+the new identity already has one. Any other edit leaves every proposer as it was. -/
+theorem referenda {c e who target} {w v : World State} (h : (exec c e who target).run w = .ok ((),v)) :
+    ∃ r, prepared c e (wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) := by
+  obtain ⟨r,m,hr,hm,kp,_⟩ := step_kept h
+  have k : v.fam.whole.refs = m.fam.refs := kp.refs
+  refine ⟨r,hr,?_⟩
+  rw [k]
+  rcases hm with ⟨same,rfl⟩ | ⟨ne,x,hx,rfl⟩
+  · exact .inl ⟨same,rfl⟩
+  · obtain ⟨he,clear⟩ := Whole.rekey_referenda hx
+    have q := References.referenda_follow _ (Ne.symm ne) clear
+    rw [← he] at q
+    exact .inr ⟨ne,q⟩
+
 /-- Escrow parties, lots, protocol configuration and reserve markers are neither checked nor
 moved when the edit changes the account identity. -/
 theorem stranded {c e who target} {w v : World State} (h : (exec c e who target).run w = .ok ((),v)) :

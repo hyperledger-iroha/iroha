@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlencode
+
+import requests
+from iroha_torii_client.canonical_request_v1 import require_zero_retry_adapter
 
 _RETIRED_ISO_AUTH_HEADERS = frozenset(
     {
@@ -18,6 +23,7 @@ _RETIRED_ISO_AUTH_HEADERS = frozenset(
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
         "x-iroha-iso-profile",
         "x-iroha-operator-public-key",
@@ -30,11 +36,16 @@ _PROFILE_ID = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z")
 _ISO_STATUS_VALUES = {
     "pending": "Pending",
     "accepted": "Accepted",
-    "committed": "Committed",
     "rejected": "Rejected",
 }
-_ISO_NON_TERMINAL_STATUSES = frozenset({"Pending", "Accepted"})
-_PACS002_STATUS_CODES = frozenset({"ACTC", "ACSP", "ACSC", "ACWC", "PDNG", "RJCT"})
+# The current ISO bridge's IsoMessageRecordV2::derived_status pairs.
+_PACS002_BY_STATUS = {
+    "Pending": frozenset({"ACTC", "ACSP", "ACWC", "PDNG"}),
+    "Accepted": frozenset({"ACSP", "ACSC"}),
+    "Rejected": frozenset({"RJCT"}),
+}
+_PACS002_STATUS_CODES = frozenset(code for codes in _PACS002_BY_STATUS.values() for code in codes)
+_ISO_RESPONSE_MAX_BYTES = 64 * 1024 * 1024
 
 
 def normalize_iso_optional_string(
@@ -60,7 +71,7 @@ def normalize_iso_string_array(value: Any, context: str) -> Tuple[str, ...]:
 
     if value is None:
         return ()
-    if not isinstance(value, Sequence):
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
         raise TypeError(f"{context} must be an array of strings")
     entries: List[str] = []
     for index, entry in enumerate(value):
@@ -96,12 +107,20 @@ def normalize_pacs002_code(value: Any, context: str) -> Optional[str]:
     if not isinstance(value, str):
         raise TypeError(f"{context} must be a string or null")
     trimmed = value.strip().upper()
-    if not trimmed:
-        return None
     if trimmed not in _PACS002_STATUS_CODES:
         allowed = ", ".join(sorted(_PACS002_STATUS_CODES))
         raise ValueError(f"{context} must be one of {allowed}")
     return trimmed
+
+
+def normalize_iso_lifecycle(record: Mapping[str, Any], context: str) -> Tuple[str, Optional[str]]:
+    """A pacs.002 code, when reported, must be consistent with the bridge state."""
+
+    status = normalize_iso_status(record.get("status"), f"{context}.status")
+    code = normalize_pacs002_code(record.get("pacs002_code"), f"{context}.pacs002_code")
+    if code is not None and code not in _PACS002_BY_STATUS[status]:
+        raise ValueError(f"{context}.pacs002_code conflicts with status {status}")
+    return status, code
 
 
 def is_iso_status_terminal(status: Optional[Any], resolve_on_accepted: bool) -> bool:
@@ -109,9 +128,10 @@ def is_iso_status_terminal(status: Optional[Any], resolve_on_accepted: bool) -> 
 
     if status is None:
         return False
-    if status.status in _ISO_NON_TERMINAL_STATUSES:
-        return status.status == "Accepted" and resolve_on_accepted
-    return True
+    # Torii retains Accepted when the ledger settles and advances ACSP to ACSC.
+    return status.status == "Rejected" or (
+        status.status == "Accepted" and (status.pacs002_code == "ACSC" or resolve_on_accepted)
+    )
 
 
 def normalize_iso_wait_kwargs(
@@ -119,21 +139,38 @@ def normalize_iso_wait_kwargs(
     *,
     context: str,
 ) -> Dict[str, Any]:
-    """Validate the bounded options accepted by ISO submit-and-wait helpers."""
+    """Check the same wait options before a payment submission or standalone poll."""
 
     if options is None:
         return {}
     if not isinstance(options, Mapping):
         raise TypeError(f"{context} must be a mapping when provided")
     allowed = ("poll_interval", "max_attempts", "resolve_on_accepted", "timeout", "on_poll")
-    extras = [key for key in options.keys() if key not in allowed]
+    normalized = dict(options)
+    extras = [str(key) for key in normalized if key not in allowed]
     if extras:
         extras_str = ", ".join(sorted(extras))
         raise ValueError(f"{context} contains unsupported fields: {extras_str}")
-    normalized: Dict[str, Any] = {}
-    for key in allowed:
-        if key in options:
-            normalized[key] = options[key]
+    for key in ("poll_interval", "timeout"):
+        if key not in normalized or (key == "timeout" and normalized[key] is None):
+            continue
+        value = normalized[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"{context}.{key} must be a number")
+        if not math.isfinite(value) or value < 0 or (key == "timeout" and value == 0):
+            bound = "positive" if key == "timeout" else "non-negative"
+            raise ValueError(f"{context}.{key} must be finite and {bound}")
+    if "max_attempts" in normalized:
+        attempts = normalized["max_attempts"]
+        if isinstance(attempts, bool) or not isinstance(attempts, int):
+            raise TypeError(f"{context}.max_attempts must be a positive integer")
+        if attempts <= 0:
+            raise ValueError(f"{context}.max_attempts must be a positive integer")
+    if not isinstance(normalized.get("resolve_on_accepted", False), bool):
+        raise TypeError(f"{context}.resolve_on_accepted must be a boolean")
+    on_poll = normalized.get("on_poll")
+    if on_poll is not None and not callable(on_poll):
+        raise TypeError(f"{context}.on_poll must be callable when provided")
     return normalized
 
 
@@ -196,7 +233,7 @@ class ToriiClientIsoOperatorContextMixin:
         timeout: Optional[float],
         context: str,
     ) -> Optional[Any]:
-        payload = _normalize_payload(message, f"{context}.message")
+        payload = normalize_iso_payload(message, f"{context}.message")
         return submit_iso_message(
             self,
             path,
@@ -260,17 +297,18 @@ def _require_profile(value: Optional[str], context: str) -> Optional[str]:
     return value
 
 
-def _normalize_payload(message: Any, context: str) -> bytes:
+def normalize_iso_payload(message: Any, context: str) -> bytes:
+    """Snapshot the exact XML bytes for both operator signing and status recovery."""
+
     if isinstance(message, (bytes, bytearray, memoryview)):
         payload = bytes(message)
         if not payload:
             raise ValueError(f"{context} must be non-empty")
         return payload
     if isinstance(message, str):
-        trimmed = message.strip()
-        if not trimmed:
+        if not message.strip():
             raise ValueError(f"{context} must be a non-empty string")
-        return trimmed.encode("utf-8")
+        return message.encode("utf-8")
     raise TypeError(f"{context} must be bytes or a UTF-8 string")
 
 
@@ -401,6 +439,79 @@ def operator_post(
     )
 
 
+def _iso_endpoint(client: Any, method: str, target: str, context: str) -> str:
+    """Check the URL Requests will send and the adapter selected for that URL."""
+
+    session = client._session
+    if getattr(session, "params", None):
+        raise ValueError(f"{context} forbids Session.params on a signed request target")
+    if any(getattr(session, "hooks", {}).values()):
+        raise ValueError(f"{context} forbids session response hooks that can repeat a request")
+    url = f"{client._base_url}{target}"
+    prepared = requests.Request(method, url).prepare()
+    if not prepared.url or prepared.path_url != target:
+        raise ValueError(f"{context} requires an exact request target")
+    # A normalized origin can select a different adapter from the raw URL
+    # checked by _signed_headers and the client's _request.
+    if prepared.url != url:
+        require_zero_retry_adapter(session, prepared.url)
+    return prepared.url
+
+
+def _request_iso_record(
+    client: Any,
+    target: str,
+    *,
+    payload: Optional[bytes] = None,
+    content_type: Optional[str] = None,
+    timeout: Optional[float],
+    context: str,
+) -> Optional[Mapping[str, Any]]:
+    """Bind one submission or status read to its exact signed endpoint."""
+
+    method = "GET" if payload is None else "POST"
+    endpoint = _iso_endpoint(client, method, target, context)
+    headers = _signed_headers(client, method, target, payload or b"", context)
+    headers["Accept"] = "application/json"
+    if payload is not None:
+        headers["Content-Type"] = (
+            content_type.strip()
+            if isinstance(content_type, str) and content_type.strip()
+            else "application/xml"
+        )
+    # A delegated signer can change the Session during signing.
+    if _iso_endpoint(client, method, target, context) != endpoint:
+        raise ValueError(f"{context} endpoint changed during signing")
+    response = client._request(
+        method,
+        target,
+        data=payload,
+        headers=headers,
+        timeout=timeout,
+        stream=True,
+        allow_retry=False,
+        allow_redirects=False,
+    )
+    try:
+        url = getattr(response, "url", None)
+        if getattr(response, "history", None) or (url is not None and url != endpoint):
+            raise RuntimeError(f"{context} response did not come from the requested endpoint")
+        if 200 <= response.status_code < 300 and "x-iroha-reject-code" in response.headers:
+            raise RuntimeError(f"{context} success response must not include x-iroha-reject-code")
+    except BaseException:
+        response.close()
+        raise
+
+    client._expect_status(response, (200,) if payload is None else (202,))
+    record = client._bounded_strict_json_object_response(response, _ISO_RESPONSE_MAX_BYTES, context)
+    if record is not None:
+        message_id = record.get("message_id")
+        if not isinstance(message_id, str) or not message_id or message_id.strip() != message_id:
+            raise RuntimeError(f"{context}.message_id must be an exact nonempty string")
+        normalize_iso_lifecycle(record, context)
+    return record
+
+
 def submit_iso_message(
     client: Any,
     path: str,
@@ -415,26 +526,19 @@ def submit_iso_message(
 
     profile_id = _require_profile(profile, f"{context}.profile")
     target = path if profile_id is None else f"{path}?{urlencode({'profile': profile_id})}"
-    headers = _signed_headers(client, "POST", target, payload, context)
-    headers.update(
-        {
-            "Content-Type": content_type.strip()
-            if isinstance(content_type, str) and content_type.strip()
-            else "application/xml",
-            "Accept": "application/json",
-        }
-    )
-    response = client._request(
-        "POST",
+    record = _request_iso_record(
+        client,
         target,
-        data=payload,
-        headers=headers,
+        payload=payload,
+        content_type=content_type,
         timeout=timeout,
-        allow_retry=False,
-        allow_redirects=False,
+        context=context,
     )
-    client._expect_status(response, (202,))
-    return client._maybe_json(response)
+    if record is not None:
+        reported = record.get("payload_hash")
+        if reported is not None and reported != hashlib.sha256(payload).hexdigest():
+            raise RuntimeError("ISO submission payload_hash does not match the submitted XML")
+    return record
 
 
 def get_iso_message_status(
@@ -446,15 +550,4 @@ def get_iso_message_status(
 ) -> Optional[Any]:
     """Sign and dispatch one existing ISO status read exactly once."""
 
-    headers = _signed_headers(client, "GET", path, b"", context)
-    headers["Accept"] = "application/json"
-    response = client._request(
-        "GET",
-        path,
-        headers=headers,
-        timeout=timeout,
-        allow_retry=False,
-        allow_redirects=False,
-    )
-    client._expect_status(response, (200,))
-    return client._maybe_json(response)
+    return _request_iso_record(client, path, timeout=timeout, context=context)

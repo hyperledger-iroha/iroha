@@ -1,0 +1,82 @@
+--- a/src/plonk/circuit_builder.rs
++++ b/src/plonk/circuit_builder.rs
+@@ -1135,9 +1135,34 @@
+     }
+
+     pub fn try_build_with_options<C: GenericConfig<D, F = F>>(
++        self,
++        commit_to_sigma: bool,
++    ) -> (CircuitData<F, C, D>, bool)
++    where
++        C::InnerHasher: AlgebraicHasher<F>,
++    {
++        self.build_inner(commit_to_sigma, None)
++            .expect("no public cache supplied")
++    }
++
++    /// Only skip the public low-degree extension and tree construction.
++    pub fn build_with_public_columns<C: GenericConfig<D, F = F>>(
++        self,
++        cache: PolynomialBatch<F, C, D>,
++    ) -> anyhow::Result<CircuitData<F, C, D>>
++    where
++        C::InnerHasher: AlgebraicHasher<F>,
++    {
++        let (data, matched) = self.build_inner(true, Some(cache))?;
++        anyhow::ensure!(matched, "wrong circuit shape");
++        Ok(data)
++    }
++
++    fn build_inner<C: GenericConfig<D, F = F>>(
+         mut self,
+         commit_to_sigma: bool,
+-    ) -> (CircuitData<F, C, D>, bool)
++        cache: Option<PolynomialBatch<F, C, D>>,
++    ) -> anyhow::Result<(CircuitData<F, C, D>, bool)>
+     where
+         C::InnerHasher: AlgebraicHasher<F>,
+     {
+@@ -1249,12 +1274,20 @@
+                     coeffs
+                 })
+                 .collect::<Vec<_>>();
+-            PolynomialBatch::<F, C, D>::from_stripes(
+-                constants_sigmas_coeffs,
+-                rate_bits,
+-                PlonkOracle::CONSTANTS_SIGMAS.blinding,
+-                cap_height,
+-            )
++            match cache {
++                Some(batch) => batch.restore_public(
++                    &constants_sigmas_coeffs,
++                    public_initial_degree_bits,
++                    rate_bits,
++                    cap_height,
++                )?,
++                None => PolynomialBatch::<F, C, D>::from_stripes(
++                    constants_sigmas_coeffs,
++                    rate_bits,
++                    PlonkOracle::CONSTANTS_SIGMAS.blinding,
++                    cap_height,
++                ),
++            }
+         } else {
+             PolynomialBatch::<F, C, D>::default()
+         };
+@@ -1390,14 +1423,14 @@
+         timing.print();
+         #[cfg(feature = "timing")]
+         debug!("Building circuit took {}s", start.elapsed().as_secs_f32());
+-        (
++        Ok((
+             CircuitData {
+                 prover_only,
+                 verifier_only,
+                 common,
+             },
+             success,
+-        )
++        ))
+     }
+
+     /// Builds a "full circuit", with both prover and verifier data.

@@ -62,7 +62,7 @@ impl NativeMusubiPinSessionV1 {
         ensure!(
             self.network.as_bytes()[31] & 1 == 1
                 && self.session != [0; 32]
-                && self.authority.try_signatory().is_some()
+                && self.authority.class() == iroha_data_model::account::AccountClass::SingleKey
                 && self.storage_class <= 2
                 && self.retention_horizon_secs > 0,
             "native pin session original is invalid"

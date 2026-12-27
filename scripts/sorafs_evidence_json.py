@@ -325,6 +325,29 @@ def _anchored_evidence_identity_matches(
             os.close(directory_fd)
 
 
+def _read_windows_evidence(path: Path, max_bytes: int) -> bytes:
+    """Keep the NTFS parent chain and original file pinned through capture."""
+
+    from release_artifact_contract import stable_read_relative
+
+    try:
+        # Preserve the evidence reader's typed diagnostics. The native reader
+        # enforces both constraints again on the retained handle before reading.
+        before = path.stat(follow_symlinks=False)
+        if before.st_nlink != 1:
+            raise ValueError(EVIDENCE_FILE_HARDLINK_DIAGNOSTIC)
+        if before.st_size > max_bytes:
+            raise EvidenceFileTooLargeError(max_bytes)
+        info, payload = stable_read_relative(
+            path.parent, path.name, max_size=max_bytes, return_payload=True, allow_empty=True
+        )
+    except (OSError, RuntimeError):
+        raise RuntimeError(EVIDENCE_FILE_INSPECTION_DIAGNOSTIC) from None
+    if payload is None or (info.inode, info.size) != (before.st_ino, before.st_size):
+        raise ValueError(EVIDENCE_FILE_CHANGED_DIAGNOSTIC)
+    return payload
+
+
 def read_evidence_bytes(path: Path, max_bytes: int) -> bytes:
     """Read bounded evidence bytes from disk."""
 
@@ -336,7 +359,14 @@ def read_evidence_bytes(path: Path, max_bytes: int) -> bytes:
         or max_bytes <= 0
     ):
         raise ValueError("evidence byte limit must be positive")
+    if os.name == "nt":
+        if path.anchor and (not path.is_absolute() or len(path.drive) != 2):
+            raise RuntimeError(EVIDENCE_FILE_INSPECTION_DIAGNOSTIC)
+        _anchored_evidence_components(path)
+        path = path.absolute()
     validate_evidence_file_for_read(path)
+    if os.name == "nt":
+        return _read_windows_evidence(path, max_bytes)
     directory_fds: list[int] = []
     fd = -1
     chunks: list[bytes] = []

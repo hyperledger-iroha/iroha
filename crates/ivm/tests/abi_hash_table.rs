@@ -19,7 +19,7 @@ fn abi_hash_markdown_matches_computed_values() {
     assert_eq!(
         rows.len(),
         3,
-        "expected baseline, lifecycle and carrier profile rows"
+        "expected ABI V1, lifecycle and carrier profile rows"
     );
     let mut parsed = Vec::new();
     for row in rows {

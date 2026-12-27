@@ -25,7 +25,6 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
         ("paynet", SoraProfile::Dataspace),
         ("sbp", SoraProfile::PrivateSbp),
         ("cbuae", SoraProfile::PrivateCbuae),
-        ("bpng", SoraProfile::PrivateBpng),
     ];
     let mut generated_paths = std::collections::BTreeSet::new();
     for (label, sora_profile) in profiles {
@@ -49,8 +48,10 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
             start_script.contains("IROHA_SORA_MODE=\"1\""),
             "{label} startup mode must follow the Sora profile"
         );
-        let canonical_out_dir =
-            fs::canonicalize(&out_dir).expect("canonical generated output directory");
+        let root = generated_root(&out_dir);
+        let canonical_out_dir = root
+            .canonicalize()
+            .expect("canonical generated output directory");
         let expected_path =
             fs::canonicalize(canonical_out_dir.join(LOCALNET_RANS_TABLE_RELATIVE_PATH))
                 .expect("canonical generated rANS table");
@@ -82,7 +83,12 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
                 "{label} peer {peer_index} rANS table path must be absolute"
             );
             assert_eq!(
-                configured_path, expected_path,
+                configured_path,
+                root.join(LOCALNET_RANS_TABLE_RELATIVE_PATH)
+            );
+            assert_eq!(
+                fs::canonicalize(&configured_path).expect("resolve configured rANS table"),
+                expected_path,
                 "{label} peer {peer_index} must bind its own generated rANS table"
             );
             let sorafs_storage = peer_config
@@ -97,8 +103,7 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
                     .and_then(toml::Value::as_str)
                     .map(PathBuf::from),
                 Some(
-                    canonical_out_dir
-                        .join("state")
+                    root.join("state")
                         .join(format!("peer{peer_index}"))
                         .join("sorafs")
                 ),
@@ -120,8 +125,7 @@ fn generated_peer_configs_isolate_absolute_rans_tables_for_every_profile() {
             assert_eq!(
                 sorafs_por_state_dir,
                 Some(
-                    canonical_out_dir
-                        .join("state")
+                    root.join("state")
                         .join(format!("peer{peer_index}"))
                         .join("sorafs")
                         .join("por")

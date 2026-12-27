@@ -3,6 +3,7 @@
 use std::{
     ffi::{OsStr, OsString},
     path::Path,
+    time::Instant,
 };
 
 use iroha_data_model::{NetworkId, governance::types::BodyInstanceId};
@@ -10,7 +11,7 @@ use norito::json::JsonSerialize;
 
 use super::{arena, budget, fatal, staging, workspace};
 
-const USAGE: &str = "canonical_resource_probe ENVELOPE CONTEXT --network CHECKED_HASH_LITERAL --body LOWERCASE_HEX32 --fatal-fd FD [--heap-limit N] [--units N] [--input-bytes N]\nThe two files contain complete canonical Enc frames. Either positional argument may be --borrowed-oversize to exercise its independent cap+1 borrow. FD is a fresh zeroed owner-only unlinked writable native page inherited from the supervisor. This candidate-only proof-validity diagnostic has no protocol effects or qualification authority.";
+const USAGE: &str = "canonical_resource_probe ENVELOPE CONTEXT --network CHECKED_HASH_LITERAL --body LOWERCASE_HEX32 --fatal-fd FD [--heap-limit N] [--units N] [--input-bytes N] [--measure cold | --journal NEW_PATH]\nThe two files contain complete canonical Enc frames. Either positional argument may be --borrowed-oversize to exercise its independent cap+1 borrow. FD is a fresh zeroed owner-only unlinked writable native page inherited from the supervisor. This candidate-only proof-validity diagnostic has no protocol effects or qualification authority.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Input<'a> {
@@ -47,6 +48,8 @@ struct Arguments<'a> {
     heap_limit: usize,
     units: u64,
     input_bytes: u64,
+    measure: bool,
+    journal: Option<&'a Path>,
 }
 
 fn unsigned(value: &OsStr) -> Result<u64, ()> {
@@ -58,6 +61,15 @@ fn unsigned(value: &OsStr) -> Result<u64, ()> {
 }
 
 fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
+    // The site counter starts its server in a dylib constructor, before main.
+    // An allocation observer requires exclusive single-threaded entry. A cold
+    // report must never include an injected library, even with an empty path.
+    let instrumented = std::env::var_os("SITE_COUNTER_FILE").is_some()
+        || std::env::var_os("DYLD_INSERT_LIBRARIES").is_some();
+    parse_mode(args, instrumented)
+}
+
+fn parse_mode(args: &[OsString], instrumented: bool) -> Result<Arguments<'_>, ()> {
     if args.len() < 9 || !(args.len() - 3).is_multiple_of(2) {
         return Err(());
     }
@@ -67,6 +79,8 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
     let mut heap_limit = arena::HEAP_BYTES;
     let mut units = budget::VERIFICATION_UNITS;
     let mut input_bytes = budget::MAX_INPUT_BYTES as u64;
+    let mut measure = false;
+    let mut journal = None;
     let mut seen = 0u8;
     for pair in args[3..].as_chunks::<2>().0 {
         let bit = match pair[0].to_str() {
@@ -103,12 +117,23 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
                 input_bytes = unsigned(&pair[1])?;
                 32
             }
+            Some("--measure") if pair[1] == "cold" => {
+                measure = true;
+                64
+            }
+            Some("--journal") if !pair[1].is_empty() => {
+                journal = Some(Path::new(&pair[1]));
+                128
+            }
             _ => return Err(()),
         };
         if seen & bit != 0 {
             return Err(());
         }
         seen |= bit;
+    }
+    if (measure && journal.is_some()) || (instrumented && (measure || journal.is_some())) {
+        return Err(());
     }
     Ok(Arguments {
         envelope: Input::parse(&args[1]),
@@ -119,6 +144,8 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
         heap_limit,
         units,
         input_bytes,
+        measure,
+        journal,
     })
 }
 
@@ -188,6 +215,9 @@ pub fn run() -> i32 {
     };
     // No concurrent application work. Both immutable owners stay live through
     // synchronous worker join; the separate arena copies are dropped inside it.
+    // Include native workspace setup, admission, copying, verification, owned
+    // input destruction and join. Only caller staging and reporting are outside.
+    let start = args.measure.then(Instant::now);
     let result = workspace::run(workspace::Options {
         envelope: &envelope,
         context: &context,
@@ -196,11 +226,16 @@ pub fn run() -> i32 {
         heap_limit: args.heap_limit,
         units: args.units,
         input_bytes: args.input_bytes,
+        journal: args.journal,
     });
+    let elapsed = start.map(|instant| instant.elapsed());
     drop(context);
     drop(envelope);
     match result {
-        Ok((report, exit)) => {
+        Ok((mut report, exit)) => {
+            report.cold_verification_ns = elapsed.map(|duration| {
+                u64::try_from(duration.as_nanos()).expect("cold call under 585 years")
+            });
             println!(
                 "{}",
                 norito::json::to_json(&report).expect("fixed worker report")
@@ -261,6 +296,43 @@ mod tests {
             (parsed.heap_limit, parsed.units, parsed.input_bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn injected_observer_precludes_journaling_and_cold_measurement() {
+        assert!(parse_mode(&arguments(), true).is_ok());
+        for pair in [["--measure", "cold"], ["--journal", "events.bin"]] {
+            let mut args = arguments();
+            args.extend(pair.map(OsString::from));
+            assert!(parse_mode(&args, false).is_ok());
+            assert!(parse_mode(&args, true).is_err());
+        }
+    }
+
+    #[test]
+    fn journal_is_fresh_and_separate_from_cold_measurement() {
+        let mut args = arguments();
+        args.extend(["--journal", "events.bin"].map(OsString::from));
+        assert_eq!(parse(&args).unwrap().journal, Some(Path::new("events.bin")));
+        for pair in [["--journal", "second"], ["--measure", "cold"]] {
+            let mut extra = args.clone();
+            extra.extend(pair.map(OsString::from));
+            assert!(parse(&extra).is_err());
+        }
+        *args.last_mut().unwrap() = "".into();
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn cold_measurement_is_explicit_and_single_use() {
+        let mut args = arguments();
+        assert!(!parse(&args).unwrap().measure);
+        args.extend(["--measure", "warm"].map(OsString::from));
+        assert!(parse(&args).is_err());
+        *args.last_mut().unwrap() = "cold".into();
+        assert!(parse(&args).unwrap().measure);
+        args.extend(["--measure", "cold"].map(OsString::from));
+        assert!(parse(&args).is_err());
     }
 
     #[test]

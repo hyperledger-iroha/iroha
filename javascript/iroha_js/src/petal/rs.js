@@ -47,7 +47,7 @@ export function gfExp(exponent) {
 }
 
 /** Returns the multiplicative inverse of a non-zero element. */
-function gfInv(a) {
+export function gfInv(a) {
   return GF_EXP[255 - GF_LOG[a]];
 }
 

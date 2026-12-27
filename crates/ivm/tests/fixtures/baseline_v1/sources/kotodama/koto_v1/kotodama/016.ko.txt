@@ -1,6 +1,0 @@
-
-        seiyaku StateIteration {
-            state StateMap<int, int> values;
-            fn f() { for (k, v) in values #[bounded(1)] { let z = k; } }
-        }
-    

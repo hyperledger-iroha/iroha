@@ -274,14 +274,39 @@ impl<'a> MainFixedCosetV1<'a> {
             (retained, false, stripe.shift, self.coefficient_prefix),
             (recovered, previous.is_some(), diagonal, &[][..]),
         ] {
+            // A cached public prefix contains exactly the native support.
+            // Apply its shift while copying and clear only the padding. The
+            // suffix retains its inverse/diagonal/forward transition.
+            let native = 1usize << self.native_log2;
+            let table = if prefix.is_empty() {
+                None
+            } else {
+                Some(
+                    main_transform::PublicCosetPowersV1::shifted_v1(native, diagonal)
+                        .map_err(map_aggregate_error_v1)?,
+                )
+            };
+            let powers = table
+                .as_ref()
+                .map(|p| p.for_stripe_v1(native, diagonal))
+                .transpose()?;
+            let diagonal = if powers.is_some() { F::ONE } else { diagonal };
             for (batch_index, batch) in columns.chunks_mut(batch_columns).enumerate() {
                 check_completion_v1(uncertain())?;
-                if !prefix.is_empty() {
+                if let Some(powers) = powers {
                     let first = batch_index * batch_columns;
-                    for (column, coefficients) in batch.iter_mut().zip(&prefix[first..]) {
-                        column.fill(F::ZERO);
-                        column[..coefficients.len()].copy_from_slice(coefficients);
-                    }
+                    batch
+                        .par_iter_mut()
+                        .zip(prefix[first..].par_iter())
+                        .for_each(|(column, coefficients)| {
+                            let (head, tail) = column.split_at_mut(native);
+                            for ((value, coefficient), power) in
+                                head.iter_mut().zip(coefficients.iter()).zip(powers)
+                            {
+                                *value = coefficient.mul(*power);
+                            }
+                            tail.fill(F::ZERO);
+                        });
                 }
                 if device_columns == 0 {
                     // The bounded outer batch owns parallelism on the CPU path.
@@ -292,10 +317,12 @@ impl<'a> MainFixedCosetV1<'a> {
                         } else { goldilocks_ifft_coarse_v1(column, stripe.root) }
                         .map_err(map_transparent_error_v1)?;
                     }
-                    let mut power = F::ONE;
-                    for value in &mut *column {
-                        *value = value.mul(power);
-                        power = power.mul(diagonal);
+                    if diagonal != F::ONE {
+                        let mut power = F::ONE;
+                        for value in &mut *column {
+                            *value = value.mul(power);
+                            power = power.mul(diagonal);
+                        }
                     }
                     if let Some(powers) = &forward_powers {
                         crate::privacy_engines::transparent_stark::goldilocks_fft_coarse_with_powers_v1(column, stripe.root, powers)

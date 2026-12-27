@@ -2,7 +2,7 @@
 
 use crate::frame_identity_test_support::record_checked;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, derive_non_signing_ed25519_public_key};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
@@ -292,15 +292,15 @@ fn fixture_network() -> NetworkId {
 }
 
 fn custody(session_id: Hash, nft_id: &NftId, purpose: NftCustodyPurposeV1) -> AccountId {
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        b"iroha:nft:custody:v1",
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::NFT_CUSTODY,
         &[
             fixture_network().as_bytes(),
             session_id.as_ref(),
             &purpose.encode(),
             &nft_id.encode(),
         ],
-    ))
+    )
 }
 
 fn game(open: bool) -> GameSessionEventV1 {

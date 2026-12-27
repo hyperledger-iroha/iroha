@@ -5,9 +5,9 @@ import XCTest
 /// Adversarial coverage for nominal quantity values embedded in explorer instruction readbacks.
 final class ToriiQuantityReadbackTests: XCTestCase {
     private let source =
-        "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     private let destination =
-        "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+        "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
 
     func testAssetTransferReadbackAcceptsOnlyCanonicalQuantityStrings() throws {
         XCTAssertEqual(try quantityFromJSON(#""1.25""#).canonicalString, "1.25")
@@ -89,7 +89,7 @@ final class ToriiQuantityReadbackTests: XCTestCase {
     private func item(kind: String, box: String) throws -> ToriiExplorerInstructionItem {
         let json = """
         {
-            "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             "created_at":"2025-01-01T00:00:00Z",
             "kind":"\(kind)",
             "box":\(box),

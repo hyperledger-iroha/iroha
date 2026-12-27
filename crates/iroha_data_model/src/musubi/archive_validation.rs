@@ -359,8 +359,6 @@ impl MusubiSeedIngressReceiptBindingV1 {
     /// malformed, a required identity, digest, or nonce is zero, or the CAR body length is outside
     /// its V1 bound.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.publisher)?;
-        validate_musubi_account_id_v1(&self.ingress_broker)?;
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.seed_provider.as_bytes().iter().all(|byte| *byte == 0)
             || self.semantic_release_manifest_digest.is_zero()
@@ -410,6 +408,22 @@ impl MusubiSeedIngressReceiptPayloadV1 {
 }
 
 impl MusubiSeedIngressReceiptV1 {
+    /// Assemble a receipt from its payload, approvals and the ingress broker's
+    /// policy (`None` for a single-key broker). Nothing is checked here:
+    /// [`Self::verify`] checks the approvals, binds the policy and verifies the
+    /// signatures, as for a decoded receipt.
+    #[must_use]
+    pub fn new(
+        payload: MusubiSeedIngressReceiptPayloadV1,
+        approvals: Vec<MusubiSeedIngressReceiptApprovalV1>,
+        signer_policy: Option<MultisigPolicy>,
+    ) -> Self {
+        Self {
+            payload,
+            approvals,
+            signer_policy,
+        }
+    }
     /// Validate the payload and bounded, strictly ordered controller approval set.
     ///
     /// # Errors
@@ -435,6 +449,11 @@ impl MusubiSeedIngressReceiptV1 {
     }
     /// Verify the exact request binding, receipt validity window, and broker controller quorum.
     ///
+    /// After the approval-set, binding and window checks, the order is that of
+    /// `specs/account_id_commitment.md` section 6.2: the carried policy binds the broker, then a
+    /// single-key broker's one approval key binds it or every approval key of a multisig broker is
+    /// a policy member, then the signatures, then the threshold.
+    ///
     /// # Errors
     ///
     /// Returns an error if validation fails, the expected binding or validity window does not
@@ -457,18 +476,24 @@ impl MusubiSeedIngressReceiptV1 {
             MUSUBI_SEED_INGRESS_RECEIPT_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        match self.payload.binding.ingress_broker.controller() {
-            AccountController::Single(public_key) => {
+        let signer_policy = self
+            .signer_policy()
+            .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(ParseError::new(
                         "Musubi single-key ingress broker requires exactly one approval",
                     ));
                 };
-                if &approval.public_key != public_key {
-                    return Err(ParseError::new(
-                        "Musubi seed-ingress receipt approval is not a broker key",
-                    ));
-                }
+                let public_key = self
+                    .payload
+                    .binding
+                    .ingress_broker
+                    .bind_signer_key(&approval.public_key)
+                    .map_err(|_| {
+                        ParseError::new("Musubi seed-ingress receipt approval is not a broker key")
+                    })?;
                 iroha_crypto::verify_signature_borrowed(
                     &approval.signature,
                     public_key,
@@ -476,14 +501,26 @@ impl MusubiSeedIngressReceiptV1 {
                 )
                 .map_err(|_| ParseError::new("Musubi seed-ingress receipt signature failed"))
             }
-            AccountController::Multisig(policy) => {
-                let mut approved_weight = 0_u32;
-                for approval in &self.approvals {
-                    let Some(member) = policy
+            Some(policy) => {
+                let member_of = |approval: &MusubiSeedIngressReceiptApprovalV1| {
+                    policy
                         .members()
                         .iter()
                         .find(|member| member.public_key() == &approval.public_key)
-                    else {
+                };
+                // Every approval key is a member before any signature is verified.
+                if !self
+                    .approvals
+                    .iter()
+                    .all(|approval| member_of(approval).is_some())
+                {
+                    return Err(ParseError::new(
+                        "Musubi seed-ingress receipt approval is not a broker key",
+                    ));
+                }
+                let mut approved_weight = 0_u32;
+                for approval in &self.approvals {
+                    let Some(member) = member_of(approval) else {
                         return Err(ParseError::new(
                             "Musubi seed-ingress receipt approval is not a broker key",
                         ));
@@ -509,6 +546,28 @@ impl MusubiSeedIngressReceiptV1 {
             }
         }
     }
+    /// The carried ingress broker policy, once it binds
+    /// `payload.binding.ingress_broker` with [`AccountId::bind_signer_policy`]
+    /// (`specs/account_id_commitment.md` section 6.2): `None` for a single-key
+    /// broker, whose one approval key a verifier then binds with
+    /// [`AccountId::bind_signer_key`], and the policy with
+    /// `AccountId::new_multisig(policy) == ingress_broker` for a multisig one.
+    ///
+    /// After the approval-set checks a verifier maps the error to "Musubi
+    /// approval policy does not bind the account" before it verifies any
+    /// signature.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerPolicyError`] for a protocol broker, for a policy whose presence
+    /// does not match the broker's class, and for a policy that is not the
+    /// broker's.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.payload
+            .binding
+            .ingress_broker
+            .bind_signer_policy(self.signer_policy.as_ref())
+    }
 }
 
 impl MusubiProviderBundleVerificationBindingV1 {
@@ -520,9 +579,6 @@ impl MusubiProviderBundleVerificationBindingV1 {
     /// replication order, exact network identity, or required bundle commitment is invalid or
     /// inert.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.completed_by)?;
-        validate_musubi_account_id_v1(&self.completion_authority.provider_owner)?;
-        validate_musubi_account_id_v1(&self.completion_authority.completion_signer)?;
         if self.network_id.as_bytes()[31] & 1 != 1
             || self.provider_id.as_bytes().iter().all(|byte| *byte == 0)
             || self.completed_by != self.completion_authority.completion_signer
@@ -573,6 +629,22 @@ impl MusubiProviderBundleVerificationPayloadV1 {
 }
 
 impl MusubiProviderBundleVerificationAttestationV1 {
+    /// Assemble an attestation from its payload, approvals and the completion
+    /// signer's policy (`None` for a single-key signer). Nothing is checked
+    /// here: [`Self::verify`] checks the approvals, binds the policy and
+    /// verifies the signatures, as for a decoded attestation.
+    #[must_use]
+    pub fn new(
+        payload: MusubiProviderBundleVerificationPayloadV1,
+        approvals: Vec<MusubiProviderBundleVerificationApprovalV1>,
+        signer_policy: Option<MultisigPolicy>,
+    ) -> Self {
+        Self {
+            payload,
+            approvals,
+            signer_policy,
+        }
+    }
     /// Validate the payload and bounded, strictly ordered controller approval set.
     ///
     /// # Errors
@@ -633,6 +705,11 @@ impl MusubiProviderBundleVerificationAttestationV1 {
     }
     /// Verify the exact finalized completion binding and completion-signer controller quorum.
     ///
+    /// After the approval-set and binding checks, the order is that of
+    /// `specs/account_id_commitment.md` section 6.2: the carried policy binds the completion
+    /// signer, then a single-key signer's one approval key binds it or every approval key of a
+    /// multisig signer is a policy member, then the signatures, then the threshold.
+    ///
     /// # Errors
     ///
     /// Returns an error if validation fails, the expected binding differs, an approval is not a
@@ -651,24 +728,27 @@ impl MusubiProviderBundleVerificationAttestationV1 {
             MUSUBI_PROVIDER_BUNDLE_ATTESTATION_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        match self
-            .payload
-            .binding
-            .completion_authority
-            .completion_signer
-            .controller()
-        {
-            AccountController::Single(public_key) => {
+        let signer_policy = self
+            .signer_policy()
+            .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(ParseError::new(
                         "Musubi single-key completion signer requires exactly one approval",
                     ));
                 };
-                if &approval.public_key != public_key {
-                    return Err(ParseError::new(
-                        "Musubi provider bundle approval is not a completion-signer key",
-                    ));
-                }
+                let public_key = self
+                    .payload
+                    .binding
+                    .completion_authority
+                    .completion_signer
+                    .bind_signer_key(&approval.public_key)
+                    .map_err(|_| {
+                        ParseError::new(
+                            "Musubi provider bundle approval is not a completion-signer key",
+                        )
+                    })?;
                 iroha_crypto::verify_signature_borrowed(
                     &approval.signature,
                     public_key,
@@ -676,14 +756,26 @@ impl MusubiProviderBundleVerificationAttestationV1 {
                 )
                 .map_err(|_| ParseError::new("Musubi provider bundle signature failed"))
             }
-            AccountController::Multisig(policy) => {
-                let mut approved_weight = 0_u32;
-                for approval in &self.approvals {
-                    let Some(member) = policy
+            Some(policy) => {
+                let member_of = |approval: &MusubiProviderBundleVerificationApprovalV1| {
+                    policy
                         .members()
                         .iter()
                         .find(|member| member.public_key() == &approval.public_key)
-                    else {
+                };
+                // Every approval key is a member before any signature is verified.
+                if !self
+                    .approvals
+                    .iter()
+                    .all(|approval| member_of(approval).is_some())
+                {
+                    return Err(ParseError::new(
+                        "Musubi provider bundle approval is not a completion-signer key",
+                    ));
+                }
+                let mut approved_weight = 0_u32;
+                for approval in &self.approvals {
+                    let Some(member) = member_of(approval) else {
                         return Err(ParseError::new(
                             "Musubi provider bundle approval is not a completion-signer key",
                         ));
@@ -708,6 +800,30 @@ impl MusubiProviderBundleVerificationAttestationV1 {
                 Ok(())
             }
         }
+    }
+    /// The carried completion-signer policy, once it binds
+    /// `payload.binding.completion_authority.completion_signer` with
+    /// [`AccountId::bind_signer_policy`] (`specs/account_id_commitment.md`
+    /// section 6.2): `None` for a single-key signer, whose one approval key a
+    /// verifier then binds with [`AccountId::bind_signer_key`], and the policy
+    /// with `AccountId::new_multisig(policy) == completion_signer` for a
+    /// multisig one. The provider owner never approves.
+    ///
+    /// After the approval-set checks a verifier maps the error to "Musubi
+    /// approval policy does not bind the account" before it verifies any
+    /// signature.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerPolicyError`] for a protocol completion signer, for a policy
+    /// whose presence does not match the signer's class, and for a policy that
+    /// is not the signer's.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.payload
+            .binding
+            .completion_authority
+            .completion_signer
+            .bind_signer_policy(self.signer_policy.as_ref())
     }
 }
 
@@ -756,7 +872,6 @@ impl MusubiProviderBundleAttestationRecordV1 {
     pub fn validate(&self) -> Result<(), ParseError> {
         self.key.validate()?;
         self.attestation.validate()?;
-        validate_musubi_account_id_v1(&self.registered_by)?;
         if self.key != self.attestation.key()
             || self.attestation_digest.is_zero()
             || self.attestation_digest != self.attestation.digest()
@@ -779,7 +894,6 @@ fn validate_archive_registration_fields(
 ) -> Result<(), ParseError> {
     commitment.validate()?;
     staging_receipt.validate()?;
-    validate_musubi_account_id_v1(registered_by)?;
     if archive_id != commitment.archive_id()
         || staging_receipt.payload.binding.archive_id != archive_id
         || staging_receipt.payload.binding.car_body_digest != commitment.car_digest

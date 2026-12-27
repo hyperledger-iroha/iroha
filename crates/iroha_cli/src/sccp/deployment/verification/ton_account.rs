@@ -238,6 +238,7 @@ pub(super) fn verify(
     }
     let constructor = constructor(original, registration);
     let init = TonMinterInitV1 {
+        network: registration.network,
         taira_network_id: original.network,
         consensus_instance: original.instance,
         route_revision: registration.revision,
@@ -251,7 +252,7 @@ pub(super) fn verify(
         minter_account_id(&init, deployment.minter_code)? == deployment.master_account,
         "proposed minter differs from locked StateInit"
     );
-    let lite = ton::connect_config(&context.sccp_config()?, &args.rpc_url)?;
+    let lite = ton::connect_config(registration.network, &context.sccp_config()?, &args.rpc_url)?;
     let at = ton::last_block(&lite)?;
     let state = lite.get_account_state(
         at,

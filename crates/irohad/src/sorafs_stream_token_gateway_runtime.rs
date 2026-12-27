@@ -4,6 +4,7 @@
 //! and the ordered callback outbox. The daemon signs bounded native actions and independently
 //! challenged Checks; only their opaque verified readbacks cross the Torii capture boundary.
 //! Startup reconciliation finishes before Torii begins serving.
+use crate::sorafs_service_supervision::stopped_until_shutdown;
 use iroha_config::parameters::actual::SorafsTokenConfig;
 use iroha_data_model::sorafs::stream_token_gateway::{
     StreamTokenGatewayAdmissionErrorV1, StreamTokenGatewayAdmissionQualificationV1,
@@ -18,6 +19,7 @@ use iroha_torii::sorafs::{
 use std::{fmt, sync::Arc, time::Duration};
 pub mod native;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const SERVICE: &str = "stream-token gateway reconciliation";
 /// Fail-closed launcher error without runtime credentials or evidence payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamTokenGatewayRuntimeErrorV1 {
@@ -179,20 +181,15 @@ pub fn start_reconciler(
                                 "stream-token gateway callback reconciliation is temporarily unavailable"
                             );
                         }
+                        // Every admission first runs the same reconciliation, so the gateway
+                        // keeps refusing tokens while this worker is stopped.
                         Ok(Err(error)) => {
-                            iroha_logger::error!(
-                                ?error,
-                                "stream-token gateway callback reconciliation failed closed"
-                            );
-                            shutdown_signal.send();
+                            stopped_until_shutdown(SERVICE, format!("{error:?}"), &shutdown_signal)
+                                .await;
                             return;
                         }
                         Err(error) => {
-                            iroha_logger::error!(
-                                ?error,
-                                "stream-token gateway callback reconciliation task panicked"
-                            );
-                            shutdown_signal.send();
+                            stopped_until_shutdown(SERVICE, error, &shutdown_signal).await;
                             return;
                         }
                     }
@@ -288,7 +285,7 @@ mod tests {
         {
             Ok(self.readback.clone())
         }
-        fn pending_for_background(
+        fn pending_for_reconciliation(
             &self,
             max_items: u32,
             deadline: std::time::Instant,

@@ -10,8 +10,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
-import org.hyperledger.iroha.android.address.AccountAddress;
-import org.hyperledger.iroha.android.address.AccountIdLiteral;
+import org.hyperledger.iroha.sdk.address.AccountAddress;
+import org.hyperledger.iroha.sdk.address.AccountIdCodec;
 import org.hyperledger.iroha.android.address.AssetDefinitionIdEncoder;
 import org.hyperledger.iroha.android.address.PublicKeyCodec;
 import org.hyperledger.iroha.android.model.ContractInvocation;
@@ -1049,242 +1049,26 @@ final class TransactionPayloadAdapter implements TypeAdapter<TransactionPayload>
     }
   }
 
+  /**
+   * {@code AccountId}: the payload of a {@code Vec<u8>} holding the 50 ID bytes, a {@code u64}
+   * count then the raw bytes ({@code specs/account_id_commitment.md} section 2.3). The ID commits
+   * to its controller and holds no key or policy.
+   */
   private static final class AccountIdAdapter implements TypeAdapter<String> {
-    private static final long SINGLE_CONTROLLER_TAG = 0L;
-    private static final long MULTISIG_CONTROLLER_TAG = 1L;
-    private static final TypeAdapter<ControllerPayload> CONTROLLER_ADAPTER = new AccountControllerAdapter();
-    private static final TypeAdapter<AccountAddress.MultisigPolicyPayload> MULTISIG_POLICY_ADAPTER =
-        new MultisigPolicyAdapter();
-    private static final TypeAdapter<AccountAddress.MultisigMemberPayload> MULTISIG_MEMBER_ADAPTER =
-        new MultisigMemberAdapter();
-    private static final TypeAdapter<List<AccountAddress.MultisigMemberPayload>> MULTISIG_MEMBER_LIST_ADAPTER =
-        NoritoAdapters.sequence(MULTISIG_MEMBER_ADAPTER);
-
     @Override
     public void encode(final NoritoEncoder encoder, final String value) {
-      CONTROLLER_ADAPTER.encode(encoder, parseAuthority(value));
+      final AccountAddress id = AccountIdCodec.parseField(value, requiredChainDiscriminant());
+      encoder.writeBytes(AccountIdCodec.encodePayload(id, encoder.flags()));
     }
 
     @Override
     public String decode(final NoritoDecoder decoder) {
-      final byte[] payload = decoder.readBytes(decoder.remaining());
-      return decodePayload(payload, decoder.flags());
+      return decodePayload(decoder.readBytes(decoder.remaining()), decoder.flags());
     }
 
-    private static String decodePayload(
-        final byte[] payload, final int flags) {
-      final NoritoDecoder controllerDecoder = new NoritoDecoder(payload, flags);
-      final ControllerPayload controller = decodeControllerPayload(controllerDecoder);
-      if (controllerDecoder.remaining() != 0) {
-        throw new IllegalArgumentException("Trailing bytes after authority payload");
-      }
-      return renderAuthority(controller);
-    }
-
-    private static ControllerPayload decodeControllerPayload(final NoritoDecoder decoder) {
-      final long controllerTag = ENUM_TAG_ADAPTER.decode(decoder);
-      if (controllerTag == SINGLE_CONTROLLER_TAG) {
-        return ControllerPayload.single(decodeSizedField(decoder, BYTE_VECTOR_ADAPTER));
-      }
-      if (controllerTag == MULTISIG_CONTROLLER_TAG) {
-        return ControllerPayload.multisig(decodeSizedField(decoder, MULTISIG_POLICY_ADAPTER));
-      }
-      throw new IllegalArgumentException("Unsupported AccountController tag: " + controllerTag);
-    }
-
-    private static ControllerPayload parseAuthority(final String authority) {
-      final String canonicalAuthority =
-          AccountIdLiteral.requireCanonicalI105Address(authority, "authority");
-      final AccountAddress parsed;
-      try {
-        parsed =
-            AccountAddress.parseEncodedIgnoringCurveSupport(
-                canonicalAuthority, requiredChainDiscriminant());
-      } catch (final AccountAddress.AccountAddressException ex) {
-        throw new IllegalArgumentException("authority must use canonical I105 encoding", ex);
-      }
-      return parseAddressToController(parsed);
-    }
-
-    private static ControllerPayload parseAddressToController(final AccountAddress address) {
-      try {
-        final java.util.Optional<AccountAddress.SingleKeyPayload> singlePayload =
-            address.singleKeyPayloadIgnoringCurveSupport();
-        if (singlePayload.isPresent()) {
-          final AccountAddress.SingleKeyPayload payload = singlePayload.get();
-          final byte[] publicKeyPayload =
-              PublicKeyCodec.compactPublicKeyPayload(payload.curveId(), payload.publicKey());
-          return ControllerPayload.single(publicKeyPayload);
-        }
-        final java.util.Optional<AccountAddress.MultisigPolicyPayload> multisigPayload =
-            address.multisigPolicyPayloadIgnoringCurveSupport();
-        if (multisigPayload.isPresent()) {
-          return ControllerPayload.multisig(multisigPayload.get());
-        }
-      } catch (final AccountAddress.AccountAddressException ex) {
-        throw new IllegalArgumentException(
-            "Failed to extract controller from canonical I105 account id", ex);
-      }
-      throw new IllegalArgumentException(
-          "Address contains neither single-key nor multisig controller");
-    }
-
-    private static String renderAuthority(final ControllerPayload controller) {
-      if (controller.isSingle()) {
-        final PublicKeyCodec.PublicKeyPayload payload =
-            PublicKeyCodec.decodeCompactPublicKeyPayload(controller.publicKeyPayload());
-        if (payload == null) {
-          throw new IllegalArgumentException("Invalid single-key AccountController payload");
-        }
-        return renderSingleAuthority(payload);
-      }
-      return renderMultisigAuthority(controller.multisigPolicy());
-    }
-
-    private static final class ControllerPayload {
-      private final byte[] publicKeyPayload;
-      private final AccountAddress.MultisigPolicyPayload multisigPolicy;
-
-      private ControllerPayload(
-          final byte[] publicKeyPayload,
-          final AccountAddress.MultisigPolicyPayload multisigPolicy) {
-        this.publicKeyPayload =
-            publicKeyPayload == null ? null : Arrays.copyOf(publicKeyPayload, publicKeyPayload.length);
-        this.multisigPolicy = multisigPolicy;
-      }
-
-      private static ControllerPayload single(final byte[] publicKeyPayload) {
-        if (publicKeyPayload == null || publicKeyPayload.length == 0) {
-          throw new IllegalArgumentException("public key payload must not be empty");
-        }
-        return new ControllerPayload(publicKeyPayload, null);
-      }
-
-      private static ControllerPayload multisig(
-          final AccountAddress.MultisigPolicyPayload multisigPolicy) {
-        if (multisigPolicy == null) {
-          throw new IllegalArgumentException("multisig policy must not be null");
-        }
-        return new ControllerPayload(null, multisigPolicy);
-      }
-
-      private boolean isSingle() {
-        return multisigPolicy == null;
-      }
-
-      private byte[] publicKeyPayload() {
-        return Arrays.copyOf(publicKeyPayload, publicKeyPayload.length);
-      }
-
-      private AccountAddress.MultisigPolicyPayload multisigPolicy() {
-        return multisigPolicy;
-      }
-    }
-
-    private static final class AccountControllerAdapter implements TypeAdapter<ControllerPayload> {
-      @Override
-      public void encode(final NoritoEncoder encoder, final ControllerPayload value) {
-        if (value == null) {
-          throw new IllegalArgumentException("AccountController payload must not be null");
-        }
-        if (value.isSingle()) {
-          ENUM_TAG_ADAPTER.encode(encoder, SINGLE_CONTROLLER_TAG);
-          encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, value.publicKeyPayload());
-          return;
-        }
-        ENUM_TAG_ADAPTER.encode(encoder, MULTISIG_CONTROLLER_TAG);
-        encodeSizedField(encoder, MULTISIG_POLICY_ADAPTER, value.multisigPolicy());
-      }
-
-      @Override
-      public ControllerPayload decode(final NoritoDecoder decoder) {
-        final long controllerTag = ENUM_TAG_ADAPTER.decode(decoder);
-        final ControllerPayload controller;
-        if (controllerTag == SINGLE_CONTROLLER_TAG) {
-          final byte[] publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER);
-          controller = ControllerPayload.single(publicKeyPayload);
-        } else if (controllerTag == MULTISIG_CONTROLLER_TAG) {
-          final AccountAddress.MultisigPolicyPayload policy =
-              decodeSizedField(decoder, MULTISIG_POLICY_ADAPTER);
-          controller = ControllerPayload.multisig(policy);
-        } else {
-          throw new IllegalArgumentException("Unsupported AccountController tag: " + controllerTag);
-        }
-        if (decoder.remaining() != 0) {
-          throw new IllegalArgumentException("Trailing bytes after AccountController payload");
-        }
-        return controller;
-      }
-    }
-
-    private static final class MultisigPolicyAdapter
-        implements TypeAdapter<AccountAddress.MultisigPolicyPayload> {
-      @Override
-      public void encode(
-          final NoritoEncoder encoder, final AccountAddress.MultisigPolicyPayload value) {
-        encodeSizedField(encoder, UINT8_ADAPTER, (long) value.version());
-        encodeSizedField(encoder, UINT16_ADAPTER, (long) value.threshold());
-        encodeSizedField(encoder, MULTISIG_MEMBER_LIST_ADAPTER, value.members());
-      }
-
-      @Override
-      public AccountAddress.MultisigPolicyPayload decode(final NoritoDecoder decoder) {
-        final int version = Math.toIntExact(decodeSizedField(decoder, UINT8_ADAPTER));
-        final int threshold = Math.toIntExact(decodeSizedField(decoder, UINT16_ADAPTER));
-        final List<AccountAddress.MultisigMemberPayload> members =
-            decodeSizedField(decoder, MULTISIG_MEMBER_LIST_ADAPTER);
-        return AccountAddress.MultisigPolicyPayload.of(version, threshold, members);
-      }
-    }
-
-    private static final class MultisigMemberAdapter
-        implements TypeAdapter<AccountAddress.MultisigMemberPayload> {
-      @Override
-      public void encode(
-          final NoritoEncoder encoder, final AccountAddress.MultisigMemberPayload value) {
-        final byte[] publicKeyPayload =
-            PublicKeyCodec.compactPublicKeyPayload(value.curveId(), value.publicKey());
-        encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, publicKeyPayload);
-        encodeSizedField(encoder, UINT16_ADAPTER, (long) value.weight());
-      }
-
-      @Override
-      public AccountAddress.MultisigMemberPayload decode(final NoritoDecoder decoder) {
-        final byte[] publicKeyPayload = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER);
-        final int weight = Math.toIntExact(decodeSizedField(decoder, UINT16_ADAPTER));
-        final PublicKeyCodec.PublicKeyPayload payload =
-            PublicKeyCodec.decodeCompactPublicKeyPayload(publicKeyPayload);
-        if (payload == null) {
-          throw new IllegalArgumentException("Invalid multisig member public key");
-        }
-        return AccountAddress.MultisigMemberPayload.of(
-            payload.curveId(), weight, payload.keyBytes());
-      }
-    }
-
-    private static String renderSingleAuthority(
-        final PublicKeyCodec.PublicKeyPayload payload) {
-      final String algorithm = PublicKeyCodec.algorithmForCurveId(payload.curveId());
-      if (algorithm == null) {
-        throw new IllegalArgumentException(
-            "Unsupported curve id in AccountController payload: " + payload.curveId());
-      }
-      try {
-        final AccountAddress address = AccountAddress.fromAccount(payload.keyBytes(), algorithm);
-        return address.toI105(requiredChainDiscriminant());
-      } catch (final AccountAddress.AccountAddressException ex) {
-        throw new IllegalArgumentException("Invalid single-key AccountController payload", ex);
-      }
-    }
-
-    private static String renderMultisigAuthority(
-        final AccountAddress.MultisigPolicyPayload policy) {
-      try {
-        final AccountAddress address = AccountAddress.fromMultisigPolicy(policy);
-        return address.toI105(requiredChainDiscriminant());
-      } catch (final AccountAddress.AccountAddressException ex) {
-        throw new IllegalArgumentException("Invalid multisig policy for AccountId", ex);
-      }
+    private static String decodePayload(final byte[] payload, final int flags) {
+      return AccountIdCodec.renderField(
+          AccountIdCodec.decodePayload(payload, flags), requiredChainDiscriminant());
     }
   }
 
@@ -1292,7 +1076,7 @@ final class TransactionPayloadAdapter implements TypeAdapter<TransactionPayload>
     final Integer value = CHAIN_DISCRIMINANT.get();
     if (value == null) {
       throw new IllegalStateException(
-          "Account controller encoding/rendering requires an explicit chainDiscriminant");
+          "AccountId encoding/rendering requires an explicit chainDiscriminant");
     }
     return value;
   }
@@ -1593,31 +1377,15 @@ final class TransactionPayloadAdapter implements TypeAdapter<TransactionPayload>
   private static final class CustomInstructionAdapter implements TypeAdapter<String> {
     private static final CustomInstructionAdapter INSTANCE = new CustomInstructionAdapter();
 
-    private static final TypeAdapter<String> PAYLOAD_FIELD_ADAPTER =
-        new TypeAdapter<>() {
-          @Override
-          public void encode(final NoritoEncoder encoder, final String value) {
-            encodeSizedField(encoder, JSON_VALUE_ADAPTER, value);
-          }
-
-          @Override
-          public String decode(final NoritoDecoder decoder) {
-            return decodeSizedField(decoder, JSON_VALUE_ADAPTER);
-          }
-        };
-
     @Override
     public void encode(final NoritoEncoder encoder, final String value) {
-      // CustomInstruction's derived struct field and Json's wire field are independently
-      // self-delimiting. Keep both envelopes: Rust and iroha-js therefore emit four compact
-      // lengths before the canonical UTF-8 document (Custom struct, Json field, String field,
-      // and String bytes).
-      encodeSizedField(encoder, PAYLOAD_FIELD_ADAPTER, value);
+      // This is CustomInstruction's field; JSON_VALUE_ADAPTER owns Json's wire field.
+      encodeSizedField(encoder, JSON_VALUE_ADAPTER, value);
     }
 
     @Override
     public String decode(final NoritoDecoder decoder) {
-      return decodeSizedField(decoder, PAYLOAD_FIELD_ADAPTER);
+      return decodeSizedField(decoder, JSON_VALUE_ADAPTER);
     }
   }
 

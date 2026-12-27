@@ -66,6 +66,7 @@ pub struct SyntheticParliaChainV1 {
     profile: BscChainProfileV1,
     rosters: Vec<SyntheticRosterV1>,
     receipts_roots: BTreeMap<u64, [u8; 32]>,
+    attestations: BTreeMap<u64, Vec<u8>>,
     headers: Mutex<BTreeMap<u64, SyntheticParliaHeaderV1>>,
     members: Mutex<BTreeMap<u32, Arc<Vec<SyntheticMemberV1>>>>,
 }
@@ -77,6 +78,7 @@ impl Clone for SyntheticParliaChainV1 {
             profile: self.profile,
             rosters: self.rosters.clone(),
             receipts_roots: self.receipts_roots.clone(),
+            attestations: self.attestations.clone(),
             headers: Mutex::new(BTreeMap::new()),
             members: Mutex::new(BTreeMap::new()),
         }
@@ -135,6 +137,7 @@ impl SyntheticParliaChainV1 {
                 turn_length,
             }],
             receipts_roots: BTreeMap::new(),
+            attestations: BTreeMap::new(),
             headers: Mutex::new(BTreeMap::new()),
             members: Mutex::new(BTreeMap::new()),
         }
@@ -160,6 +163,22 @@ impl SyntheticParliaChainV1 {
     pub fn with_receipts_root(&self, height: u64, receipts_root: [u8; 32]) -> Self {
         let mut chain = self.clone();
         chain.receipts_roots.insert(height, receipts_root);
+        chain
+    }
+
+    /// The same chain whose header at `height` carries the attestation `(source → source + 1)`
+    /// of the full set announced at `set_height`. Other headers carry none.
+    ///
+    /// # Panics
+    ///
+    /// When `height` is not above the target, which it would then have to contain itself.
+    #[must_use]
+    pub fn with_attestation(&self, height: u64, set_height: u64, source: u64) -> Self {
+        assert!(height > source + 1, "an attestation follows its target");
+        let mut chain = self.clone();
+        chain
+            .attestations
+            .insert(height, self.attestation(set_height, usize::MAX, source));
         chain
     }
 
@@ -234,6 +253,9 @@ impl SyntheticParliaChainV1 {
                 extra.extend_from_slice(&member.public_key);
             }
             extra.push(roster.turn_length);
+        }
+        if let Some(attestation) = self.attestations.get(&height) {
+            extra.extend_from_slice(attestation);
         }
         extra.extend_from_slice(&[0_u8; 65]);
         let time_ms = Self::time_ms(height);

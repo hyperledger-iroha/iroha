@@ -5,11 +5,35 @@ use std::io;
 
 use iroha_allocation::ChargedBuffer;
 use iroha_sumeragi::{
-    availability::{AuthoringError, PayloadAuthoring, PayloadBytes},
+    availability::{AuthoringError, PayloadAuthoring, PayloadBytes, SourceConfig},
     types::HeightConfig,
 };
 
 use super::*;
+
+/// A publishing State writer can defer the fixture's read. Other refusals, including
+/// unrelated `WouldBlock` errors, must reach the caller without another attempt.
+fn read_schedule(
+    mut read: impl FnMut() -> Result<Option<SourceConfig>, Attempt<io::Error>>,
+) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
+    let busy_until = std::time::Instant::now() + super::STATE_VIEW_BUSY_HANG_GUARD;
+    loop {
+        match read() {
+            Err(Attempt::Rejected(error))
+                if std::time::Instant::now() < busy_until
+                    && matches!(
+                        error
+                            .get_ref()
+                            .and_then(|cause| cause.downcast_ref::<crate::state::StateViewError>()),
+                        Some(crate::state::StateViewError::Busy(_))
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            other => return other,
+        }
+    }
+}
 
 impl CertifiedTestChain {
     /// The original State allocation pool funding this fixture's execution and availability.
@@ -17,6 +41,14 @@ impl CertifiedTestChain {
     #[must_use]
     pub fn execution_budget(&self) -> iroha_allocation::AllocationBudget {
         self.state.ivm_execution_budget()
+    }
+
+    /// Resolve the same authenticated height for both queued and direct fixture payloads.
+    pub(super) fn scheduled_height_config(&self, height: u64) -> HeightConfig {
+        let config = read_schedule(|| self.availability.height_config(height))
+            .expect("read original authenticated historical availability authority")
+            .expect("exact height has a ready authenticated configuration");
+        HeightConfig::clone(&config)
     }
 
     /// Author the exact supplied payload with this chain's independently scheduled proposer.
@@ -29,29 +61,7 @@ impl CertifiedTestChain {
     #[must_use]
     pub fn author_payload(&self, header: BlockHeader, payload: Vec<u8>) -> AvailableBody {
         assert_eq!(header.instance, self.instance, "original chain instance");
-        // A State writer that is still publishing makes the read wait, not fail; the node
-        // reads the same authority again once it releases, and so does the fixture.
-        let busy_until = std::time::Instant::now() + super::STATE_VIEW_BUSY_HANG_GUARD;
-        let config = loop {
-            match self.availability.height_config(header.height) {
-                Err(Attempt::Rejected(error))
-                    if std::time::Instant::now() < busy_until
-                        && matches!(
-                            error.get_ref().and_then(
-                                |cause| cause.downcast_ref::<crate::state::StateViewError>()
-                            ),
-                            Some(crate::state::StateViewError::Busy(_))
-                        ) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                other => {
-                    break other
-                        .expect("read original authenticated historical availability authority");
-                }
-            }
-        }
-        .expect("exact height has a ready authenticated configuration");
+        let config = self.scheduled_height_config(header.height);
         self.author_payload_in_context(header, payload, &config)
             .unwrap_or_else(|(_, error)| panic!("original signed RS16 authoring: {error:?}"))
     }
@@ -133,6 +143,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn schedule_read_retries_only_a_busy_state_writer() {
+        let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        let busy = chain
+            .state
+            .with_held_view_publication_for_reader_test(|_| chain.availability.height_config(2));
+        let mut attempts = [
+            busy,
+            Err(Attempt::Rejected(io::ErrorKind::WouldBlock.into())),
+            Ok(None),
+        ]
+        .into_iter();
+        let Err(Attempt::Rejected(error)) = read_schedule(|| attempts.next().unwrap()) else {
+            panic!("the unrelated refusal must propagate");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.get_ref().is_none());
+        assert_eq!(attempts.len(), 1);
+    }
+
+    #[test]
     fn execution_budget_retains_the_original_state_owner() {
         let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
         let backing = ChargedBuffer::<u8>::new(64, &chain.execution_budget()).unwrap();
@@ -146,7 +176,7 @@ mod tests {
         let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
         let proposal = chain.proposal(Some(2_000), Vec::new());
         let payload = payload::encode(&proposal).unwrap();
-        let config = chain.availability.height_config(2).unwrap().unwrap();
+        let config = chain.scheduled_height_config(2);
         let header = BlockHeader {
             instance: chain.instance,
             epoch: config.epoch.id,

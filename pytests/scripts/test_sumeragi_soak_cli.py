@@ -6,6 +6,7 @@ offline verdict (``--analyze``) of a synthetic run directory, clean and violatin
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib.util
 import json
 import os
@@ -27,6 +28,36 @@ logs = soak.logs
 
 T0 = 1_790_000_000_000.0
 INSTANCE = "11" * 32
+
+
+class ToriiReadinessTests(unittest.TestCase):
+    def test_truncated_status_is_unavailable(self) -> None:
+        with mock.patch.object(soak.urllib.request, "urlopen") as request:
+            request.return_value.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{}")
+            self.assertIsNone(soak.http_json("http://127.0.0.1:19080/status"))
+
+    def test_malformed_health_reply_requires_a_later_success_without_restart(self) -> None:
+        net = mock.Mock(validators=1)
+        net.api_port.return_value = 19080
+        net.reap_exited.return_value = []
+        ready = mock.MagicMock()
+        ready.__enter__.return_value.status = 200
+        with mock.patch.object(soak.time, "sleep"), mock.patch.object(
+            soak.urllib.request, "urlopen", side_effect=[http.client.BadStatusLine("invalid"), ready]
+        ) as request:
+            soak.wait_for_torii(net, timeout_s=30, max_restarts=0)
+        self.assertEqual(request.call_args_list, [mock.call("http://127.0.0.1:19080/health", timeout=3)] * 2)
+        net.start.assert_not_called()
+
+    def test_persistent_protocol_error_fails_with_the_original_deadline(self) -> None:
+        net = mock.Mock(validators=1)
+        net.api_port.return_value = 19080
+        net.reap_exited.return_value = []
+        with mock.patch.object(soak.time, "monotonic", side_effect=[1, 32]), mock.patch.object(
+            soak.urllib.request, "urlopen", side_effect=http.client.BadStatusLine("invalid")
+        ), self.assertRaisesRegex(RuntimeError, "did not answer /health within 30 s"):
+            soak.wait_for_torii(net, timeout_s=30, max_restarts=0)
+        net.start.assert_not_called()
 
 
 class ArgumentTests(unittest.TestCase):
@@ -653,6 +684,35 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertTrue(all(entry["ok"] for entry in verdict["oracles"].values()))
                 expected = "invalid-requested-fault-kinds" if requested is None else "missing-requested-fault-kinds"
                 self.assertEqual([entry["kind"] for entry in verdict["harness"]], [expected])
+
+    def test_timed_lane_soak_needs_successful_retirement_recreation_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_run(root, conflicting=False)
+            record = json.loads((root / "run.json").read_text())
+            record.update(source=logs.LANE_SOAK_SOURCE, faults=["restart"])
+            (root / "run.json").write_text(json.dumps(record))
+            timeline = json.loads((root / "timeline.json").read_text())
+            timeline["windows"][0]["kind"] = "restart"
+            timeline["boots"][0]["ended"] = "stopped"
+            (root / "timeline.json").write_text(json.dumps(timeline))
+            lifecycle = {
+                "closing": 60, "anchor_freshness": 64, "retired_at": 125, "created_at": 129,
+                "active_from": 131, "merged_at": 132, "original": "12" * 32, "replacement": "34" * 32,
+            }
+            for change in (None, {"retired_at": 124}, {"created_at": 125}, {"active_from": 130},
+                           {"merged_at": 131}, {"replacement": "12" * 32}, {"original": ""}):
+                with self.subTest(change=change):
+                    if change:
+                        (root / "lifecycle.json").write_text(json.dumps({**lifecycle, **change}))
+                    self.assertEqual(soak.main(["--analyze", str(root)]), soak.EXIT_VIOLATION)
+                    verdict = json.loads((root / "verdict.json").read_text())
+                    self.assertEqual([row["kind"] for row in verdict["harness"]], ["lane-lifecycle-incomplete"])
+            (root / "lifecycle.json").write_text(json.dumps(lifecycle))
+            self.assertEqual(soak.main(["--analyze", str(root)]), soak.EXIT_OK)
+            verdict = json.loads((root / "verdict.json").read_text())
+            self.assertEqual(verdict["run"]["lane_lifecycle"], lifecycle)
+            self.assertEqual(verdict["timeline"]["kills"], 0)
 
     def test_a_clean_run_passes_and_a_conflicting_commit_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

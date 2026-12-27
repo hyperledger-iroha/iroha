@@ -9,7 +9,9 @@ use crate::execution_attempt::ExecutionAttemptError;
 use iroha_allocation::{AllocationBudget, ChargedShared, PrepaidBufferError, PrepaidSharedError};
 use iroha_data_model::fastpq::{
     FastpqOrdinarySourceStatementLeafV1, FastpqOrdinarySourceStatementManifestV1,
-    FastpqSourceEffectCoverageV1, build_fastpq_ordinary_source_statement_manifest_v1,
+    FastpqSourceEffectCoverageV1, FastpqSourceStatementContextV1,
+    build_fastpq_ordinary_source_statement_manifest_scheduled_v1,
+    build_fastpq_ordinary_source_statement_manifest_v1,
 };
 use std::{alloc::Layout, io, sync::Arc};
 pub use witness::{AdmittedQuantityArchive, CapturedExecWitness, CapturedQuantityEntry};
@@ -67,6 +69,232 @@ impl io::Write for FixedWriter<'_> {
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Only immutable, original source data crosses onto the pipeline pool.
+struct StatementProjection<'a> {
+    journal: &'a QuantityCommitmentJournal,
+    source: FastpqSourceStatementContextV1,
+    entries: &'a [FastpqSourceExecutionEntryV1],
+    slot: u64,
+    permission_root: [u8; 32],
+    tx_set_hash: [u8; 32],
+}
+
+impl StatementProjection<'_> {
+    // Both passes synchronously join the pool. Underfilled proposals can
+    // finish a short serial pass before a busy worker is even scheduled.
+    const PARALLEL_ROWS: usize = 16_384;
+
+    fn leaf(
+        &self,
+        original: &FastpqExecutionEffectCommitmentV1,
+        statement_index: u32,
+        entry_index: u32,
+    ) -> Result<FastpqOrdinarySourceStatementLeafV1, norito::Error> {
+        let entry = original.context().entry;
+        Ok(FastpqOrdinarySourceStatementLeafV1 {
+            source: self.source,
+            statement_index,
+            entry_index,
+            effect_count: original.count(),
+            entry_hash: entry.entry_hash,
+            execution_kind: entry.execution_kind,
+            route: entry.route,
+            dataspace_id: entry.dataspace_id,
+            effects_digest: original.digest()?.into(),
+            slot: self.slot,
+            perm_root: self.permission_root,
+            tx_set_hash: self.tx_set_hash,
+        })
+    }
+
+    /// A dense inventory has exactly one nonempty journal row at each source
+    /// position. This makes the two indices equal without a parallel prefix sum.
+    fn dense_leaf(&self, index: usize) -> Option<FastpqOrdinarySourceStatementLeafV1> {
+        let entry = self.entries[index];
+        let original = self.journal.get(&entry.entry_hash)?;
+        if original.count() == 0
+            || original.context()
+                != &(FastpqExecutionEffectContextV1 {
+                    source: self.source,
+                    entry,
+                })
+        {
+            return None;
+        }
+        let index = u32::try_from(index).ok()?;
+        self.leaf(original, index, index).ok()
+    }
+
+    fn dense_pool<'a>(
+        &self,
+        count: usize,
+        pool: Option<&'a rayon::ThreadPool>,
+    ) -> Option<&'a rayon::ThreadPool> {
+        pool.filter(|pool| {
+            count >= Self::PARALLEL_ROWS
+                && count == self.entries.len()
+                && count == self.journal.entry_count()
+                && pool.current_num_threads() > 1
+                && norito::core::unmetered_encode_root()
+        })
+    }
+
+    /// The caller already checked every source context and prepaid exactly
+    /// the nonempty leaf count. A worker refusal leaves no partial projection.
+    fn prepare_leaves(
+        &self,
+        leaves: &mut ChargedBuffer<FastpqOrdinarySourceStatementLeafV1>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> SourceResult<()> {
+        use rayon::prelude::*;
+        if let Some(pool) = self.dense_pool(leaves.capacity(), pool)
+            && let Some(first) = self.dense_leaf(0)
+        {
+            // Populate the existing charged slots without a second result vector.
+            for _ in self.entries {
+                leaves.push_reserved(first);
+            }
+            let tail = &mut leaves.as_mut_slice()[1..];
+            if pool.install(|| {
+                tail.par_iter_mut()
+                    .enumerate()
+                    .with_min_len(64)
+                    .all(|(offset, slot)| {
+                        if !norito::core::unmetered_encode_root() {
+                            return false;
+                        }
+                        let Some(leaf) = self.dense_leaf(offset + 1) else {
+                            return false;
+                        };
+                        *slot = leaf;
+                        true
+                    })
+            }) {
+                return Ok(());
+            }
+            leaves.truncate(0);
+        }
+        for (entry_index, entry) in self.entries.iter().enumerate() {
+            let Some(original) = self
+                .journal
+                .get(&entry.entry_hash)
+                .filter(|value| value.count() != 0)
+            else {
+                continue;
+            };
+            let leaf = self
+                .leaf(
+                    original,
+                    u32::try_from(leaves.as_slice().len()).map_err(|_| overflow())?,
+                    u32::try_from(entry_index).map_err(|_| overflow())?,
+                )
+                .map_err(|_| {
+                    owner("mandatory ordered quantity source digest failed canonical encoding")
+                })?;
+            leaves.push_reserved(leaf);
+        }
+        Ok(())
+    }
+
+    fn manifest(
+        &self,
+        leaves: &[FastpqOrdinarySourceStatementLeafV1],
+        source_count: u32,
+        workers: Option<&rayon::ThreadPool>,
+    ) -> Option<FastpqOrdinarySourceStatementManifestV1> {
+        let Some(pool) = workers.filter(|pool| pool.current_num_threads() > 1) else {
+            return build_fastpq_ordinary_source_statement_manifest_v1(
+                self.source,
+                self.entries,
+                leaves,
+                source_count,
+                source_count,
+            );
+        };
+        build_fastpq_ordinary_source_statement_manifest_scheduled_v1(
+            self.source,
+            self.entries,
+            leaves,
+            source_count,
+            source_count,
+            |left, right| {
+                if pool.current_thread_index().is_some() {
+                    rayon::join(left, right);
+                } else {
+                    // Keep the ordered entry digest on State while a scoped
+                    // worker builds the root. Every nested split stays in this pool.
+                    pool.in_place_scope(|scope| {
+                        scope.spawn(move |_| right());
+                        left();
+                    });
+                }
+            },
+        )
+    }
+
+    fn verify_leaves(
+        &self,
+        leaves: &[FastpqOrdinarySourceStatementLeafV1],
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(), String> {
+        use rayon::prelude::*;
+        if let Some(pool) = self.dense_pool(leaves.len(), pool)
+            && pool.install(|| {
+                leaves
+                    .par_iter()
+                    .enumerate()
+                    .with_min_len(64)
+                    .all(|(index, leaf)| {
+                        norito::core::unmetered_encode_root()
+                            && self.dense_leaf(index).as_ref() == Some(leaf)
+                    })
+            })
+        {
+            return Ok(());
+        }
+        // Missing or explicit empty rows can separate entry and statement
+        // indices. Replay any failed parallel check here for first-error order.
+        let mut present = 0usize;
+        let mut statement_index = 0usize;
+        for (entry_index, entry) in self.entries.iter().enumerate() {
+            let Some(original) = self.journal.get(&entry.entry_hash) else {
+                continue;
+            };
+            present = present
+                .checked_add(1)
+                .ok_or("retained source count changed")?;
+            if original.context()
+                != &(FastpqExecutionEffectContextV1 {
+                    source: self.source,
+                    entry: *entry,
+                })
+            {
+                return Err("mandatory finalized source context changed".into());
+            }
+            if original.count() == 0 {
+                continue;
+            }
+            let expected = self
+                .leaf(
+                    original,
+                    u32::try_from(statement_index).map_err(|_| "retained source index changed")?,
+                    u32::try_from(entry_index).map_err(|_| "retained source index changed")?,
+                )
+                .map_err(|_| "mandatory source digest encoding changed".to_owned())?;
+            if leaves.get(statement_index) != Some(&expected) {
+                return Err("mandatory finalized original effect commitment changed".into());
+            }
+            statement_index = statement_index
+                .checked_add(1)
+                .ok_or("retained source count changed")?;
+        }
+        if present != self.journal.entry_count() || statement_index != leaves.len() {
+            return Err("mandatory finalized source census changed".into());
+        }
         Ok(())
     }
 }
@@ -166,44 +394,23 @@ impl FinalizedQuantitySource {
             return Err(owner("mandatory source left unaccounted prepaid backing"));
         }
         let creation_time_ms = block._curr_block.creation_time_ms;
-        let slot = creation_time_ms.saturating_mul(1_000_000);
-        for (entry_index, entry) in inventory.entries().iter().enumerate() {
-            let Some(commitment) = journal
-                .get(&entry.entry_hash)
-                .filter(|value| value.count() != 0)
-            else {
-                continue;
-            };
-            leaves.push_reserved(FastpqOrdinarySourceStatementLeafV1 {
-                source: inventory.source(),
-                statement_index: u32::try_from(leaves.as_slice().len()).map_err(|_| overflow())?,
-                entry_index: u32::try_from(entry_index).map_err(|_| overflow())?,
-                effect_count: commitment.count(),
-                entry_hash: entry.entry_hash,
-                execution_kind: entry.execution_kind,
-                route: entry.route,
-                dataspace_id: entry.dataspace_id,
-                effects_digest: commitment
-                    .digest()
-                    .map_err(|_| {
-                        owner("mandatory ordered quantity source digest failed canonical encoding")
-                    })?
-                    .into(),
-                slot,
-                perm_root: permission_root,
-                tx_set_hash: inventory.tx_set_hash(),
-            });
-        }
-        let mut manifest = build_fastpq_ordinary_source_statement_manifest_v1(
-            inventory.source(),
-            inventory.entries(),
-            leaves.as_slice(),
-            source_count,
-            source_count,
-        )
-        .ok_or_else(|| {
-            owner("mandatory quantity source manifest differs from the complete original census")
-        })?;
+        let workers = block.state_ref.pipeline_parallelism().pool();
+        let projection = StatementProjection {
+            journal,
+            source: inventory.source(),
+            entries: inventory.entries(),
+            slot: creation_time_ms.saturating_mul(1_000_000),
+            permission_root,
+            tx_set_hash: inventory.tx_set_hash(),
+        };
+        projection.prepare_leaves(&mut leaves, workers.as_deref())?;
+        let mut manifest = projection
+            .manifest(leaves.as_slice(), source_count, workers.as_deref())
+            .ok_or_else(|| {
+                owner(
+                    "mandatory quantity source manifest differs from the complete original census",
+                )
+            })?;
         manifest.coverage = if journal.unsupported.is_some() {
             FastpqSourceEffectCoverageV1::Unsupported
         } else {
@@ -269,56 +476,18 @@ impl FinalizedQuantitySource {
         {
             return Err("mandatory finalized permission table changed".into());
         }
-        let mut present = 0usize;
-        let mut statement_index = 0usize;
-        for (entry_index, entry) in self.inventory.entries().iter().enumerate() {
-            let Some(original) = journal.get(&entry.entry_hash) else {
-                continue;
-            };
-            present = present
-                .checked_add(1)
-                .ok_or("retained source count changed")?;
-            if original.context()
-                != &(FastpqExecutionEffectContextV1 {
-                    source: self.inventory.source(),
-                    entry: *entry,
-                })
-            {
-                return Err("mandatory finalized source context changed".into());
-            }
-            if original.count() == 0 {
-                continue;
-            }
-            let expected = FastpqOrdinarySourceStatementLeafV1 {
-                source: self.inventory.source(),
-                statement_index: u32::try_from(statement_index)
-                    .map_err(|_| "retained source index changed")?,
-                entry_index: u32::try_from(entry_index)
-                    .map_err(|_| "retained source index changed")?,
-                effect_count: original.count(),
-                entry_hash: entry.entry_hash,
-                execution_kind: entry.execution_kind,
-                route: entry.route,
-                dataspace_id: entry.dataspace_id,
-                effects_digest: original
-                    .digest()
-                    .map_err(|_| "mandatory source digest encoding changed".to_owned())?
-                    .into(),
-                slot: self.creation_time_ms.saturating_mul(1_000_000),
-                perm_root: self.permission_root,
-                tx_set_hash: self.inventory.tx_set_hash(),
-            };
-            if self.leaves.as_slice().get(statement_index) != Some(&expected) {
-                return Err("mandatory finalized original effect commitment changed".into());
-            }
-            statement_index = statement_index
-                .checked_add(1)
-                .ok_or("retained source count changed")?;
+        StatementProjection {
+            journal,
+            source: self.inventory.source(),
+            entries: self.inventory.entries(),
+            slot: self.creation_time_ms.saturating_mul(1_000_000),
+            permission_root: self.permission_root,
+            tx_set_hash: self.inventory.tx_set_hash(),
         }
-        if present != journal.entry_count() || statement_index != self.leaves.as_slice().len() {
-            return Err("mandatory finalized source census changed".into());
-        }
-        Ok(())
+        .verify_leaves(
+            self.leaves.as_slice(),
+            block.state_ref.pipeline_parallelism().pool().as_deref(),
+        )
     }
 }
 
@@ -352,5 +521,202 @@ impl StateBlock<'_> {
             retained.leaves.as_slice(),
             retained.manifest_bytes.as_slice(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::HashOf;
+    use iroha_data_model::{
+        NetworkId,
+        fastpq::{
+            FastpqExecutionAssetRefV1, FastpqExecutionEffectKindRefV1, FastpqSourceExecutionKindV1,
+            FastpqSourceRouteV1,
+        },
+        nexus::AxtAssetIncarnationV1,
+    };
+    use iroha_model_base::{domain::DomainId, topology::DataSpaceId};
+
+    #[test]
+    fn parallel_statement_projection_matches_serial_order_credit_and_refusals() {
+        let source = FastpqSourceStatementContextV1 {
+            network_id: NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+                b"genesis",
+            ))),
+            height: 2,
+        };
+        let entries: Vec<_> = (0_u64..16_387)
+            .map(|i| FastpqSourceExecutionEntryV1 {
+                entry_hash: Hash::new(i.to_le_bytes()),
+                execution_kind: FastpqSourceExecutionKindV1::ExecutionCall,
+                route: FastpqSourceRouteV1::Unrouted,
+                dataspace_id: DataSpaceId::new(i),
+            })
+            .collect();
+        let definition = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("quantity-source", "universal").unwrap(),
+            "units".parse().unwrap(),
+        );
+        let budget = AllocationBudget::new(
+            entries.len()
+                * (size_of::<(Hash, Entry)>() + size_of::<FastpqOrdinarySourceStatementLeafV1>()),
+        );
+        let mut journal = QuantityCommitmentJournal::default();
+        journal
+            .entries
+            .grow(QuantityArchiveMap::reserve(entries.len(), &budget).unwrap());
+        for &entry in &entries {
+            let mut commitment =
+                FastpqExecutionEffectCommitmentV1::new(FastpqExecutionEffectContextV1 {
+                    source,
+                    entry,
+                });
+            commitment
+                .append(FastpqExecutionEffectRefV1 {
+                    ordinal: 0,
+                    authority_digest: Hash::new(b"authority"),
+                    authorization_context: Hash::new(b"context"),
+                    kind: FastpqExecutionEffectKindRefV1::Retire(FastpqExecutionAssetRefV1 {
+                        definition: &definition,
+                        incarnation: AxtAssetIncarnationV1::try_from_bytes(entry.entry_hash.into())
+                            .unwrap(),
+                    }),
+                })
+                .unwrap();
+            journal.entries.insert_reserved(
+                entry.entry_hash,
+                Entry {
+                    commitment,
+                    baseline: None,
+                },
+            );
+        }
+        let projection = StatementProjection {
+            source,
+            journal: &journal,
+            entries: &entries,
+            slot: 7,
+            permission_root: [3; 32],
+            tx_set_hash: [5; 32],
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut leaves = ChargedBuffer::new(entries.len(), &budget).unwrap();
+        let reserved = budget.reserved_bytes();
+        assert!(projection.dense_pool(entries.len(), Some(&pool)).is_some());
+        let narrowed = StatementProjection {
+            entries: &entries[..StatementProjection::PARALLEL_ROWS - 1],
+            ..projection
+        };
+        assert!(
+            narrowed
+                .dense_pool(narrowed.entries.len(), Some(&pool))
+                .is_none()
+        );
+        assert!(
+            projection
+                .dense_pool(entries.len() - 1, Some(&pool))
+                .is_none()
+        );
+        projection.prepare_leaves(&mut leaves, None).unwrap();
+        let expected = leaves.as_slice().to_vec();
+        leaves.truncate(0);
+        projection.prepare_leaves(&mut leaves, Some(&pool)).unwrap();
+        assert_eq!(leaves.as_slice(), expected);
+        projection.verify_leaves(&expected, Some(&pool)).unwrap();
+        for (index, leaf) in expected.iter().enumerate() {
+            assert_eq!(leaf.entry_hash, entries[index].entry_hash);
+            assert_eq!(leaf.entry_index, leaf.statement_index);
+            assert_eq!(usize::try_from(leaf.statement_index).unwrap(), index);
+            assert_eq!(
+                leaf.effects_digest,
+                <[u8; 32]>::from(journal.get(&leaf.entry_hash).unwrap().digest().unwrap())
+            );
+        }
+
+        let count = u32::try_from(entries.len()).unwrap();
+        let serial_manifest = projection.manifest(&expected, count, None).unwrap();
+        assert_eq!(
+            projection.manifest(leaves.as_slice(), count, Some(&pool)),
+            Some(serial_manifest)
+        );
+        assert_eq!(budget.reserved_bytes(), reserved);
+
+        // A conflicting context and a mismatching digest in different chunks
+        // must report the earliest source error independent of worker scheduling.
+        leaves.as_mut_slice()[129].effects_digest[0] ^= 1;
+        let mut changed = entries.clone();
+        changed[376].dataspace_id = DataSpaceId::new(0);
+        let stale = StatementProjection {
+            entries: &changed,
+            ..projection
+        };
+        let serial = stale.verify_leaves(leaves.as_slice(), None).unwrap_err();
+        assert_eq!(
+            serial,
+            "mandatory finalized original effect commitment changed"
+        );
+        assert_eq!(
+            stale
+                .verify_leaves(leaves.as_slice(), Some(&pool))
+                .unwrap_err(),
+            serial
+        );
+        assert_eq!(
+            stale.verify_leaves(&expected, Some(&pool)).unwrap_err(),
+            "mandatory finalized source context changed"
+        );
+        let metered = || {
+            assert!(projection.dense_pool(entries.len(), Some(&pool)).is_none());
+            leaves.truncate(0);
+            projection.prepare_leaves(&mut leaves, Some(&pool)).unwrap();
+            assert_eq!(leaves.as_slice(), expected);
+            projection.verify_leaves(&expected, Some(&pool)).unwrap();
+        };
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), metered);
+        {
+            let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            assert!(projection.dense_pool(entries.len(), Some(&pool)).is_none());
+        }
+        assert_eq!(budget.reserved_bytes(), reserved);
+        // An explicit empty row splits the two indices. It still counts toward
+        // the journal census, even though it does not produce a statement.
+        let entry = entries[75];
+        journal.entries.insert_reserved(
+            entry.entry_hash,
+            Entry {
+                commitment: FastpqExecutionEffectCommitmentV1::new(
+                    FastpqExecutionEffectContextV1 { source, entry },
+                ),
+                baseline: None,
+            },
+        );
+        let sparse = StatementProjection {
+            source,
+            journal: &journal,
+            entries: &entries,
+            slot: 7,
+            permission_root: [3; 32],
+            tx_set_hash: [5; 32],
+        };
+        leaves.truncate(0);
+        sparse.prepare_leaves(&mut leaves, Some(&pool)).unwrap();
+        assert_eq!(leaves.as_slice().len(), entries.len() - 1);
+        assert_eq!(leaves.as_slice()[75].entry_index, 76);
+        assert_eq!(leaves.as_slice()[75].statement_index, 75);
+        sparse
+            .verify_leaves(leaves.as_slice(), Some(&pool))
+            .unwrap();
+        let serial_manifest = sparse.manifest(leaves.as_slice(), count, None).unwrap();
+        assert_eq!(
+            sparse.manifest(leaves.as_slice(), count, Some(&pool)),
+            Some(serial_manifest)
+        );
+        assert_eq!(budget.reserved_bytes(), reserved);
+        drop((leaves, journal));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

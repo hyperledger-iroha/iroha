@@ -287,9 +287,11 @@ impl ReleaseNotification {
     /// not turn later ordinary contention into a poisoned-writer failure.
     pub fn guard<T>(&self, guard: T) -> ReleaseGuard<'_, T> {
         ReleaseGuard {
-            inner: Some(guard),
-            notification: self,
-            poison: PoisonPolicy::Never,
+            inner: guard,
+            signal: SignalAfterRelease {
+                notification: self,
+                poison: PoisonPolicy::Never,
+            },
         }
     }
 
@@ -298,9 +300,11 @@ impl ReleaseNotification {
     /// the same absence result as ordinary contention.
     pub fn poisoning_guard<T>(&self, guard: T) -> ReleaseGuard<'_, T> {
         ReleaseGuard {
-            inner: Some(guard),
-            notification: self,
-            poison: PoisonPolicy::Unwind,
+            inner: guard,
+            signal: SignalAfterRelease {
+                notification: self,
+                poison: PoisonPolicy::Unwind,
+            },
         }
     }
 
@@ -313,9 +317,11 @@ impl ReleaseNotification {
         poisoned: &'a AtomicBool,
     ) -> ReleaseGuard<'a, T> {
         ReleaseGuard {
-            inner: Some(guard),
-            notification: self,
-            poison: PoisonPolicy::Observed(poisoned),
+            inner: guard,
+            signal: SignalAfterRelease {
+                notification: self,
+                poison: PoisonPolicy::Observed(poisoned),
+            },
         }
     }
 
@@ -685,9 +691,47 @@ impl PoisonPolicy<'_> {
 /// Drop covers abort/unwind as well as ordinary release. This wrapper deliberately
 /// exposes no extraction that could separate the guard from its release signal.
 pub struct ReleaseGuard<'owner, T> {
-    inner: Option<T>,
+    // Declaration order is essential. Rust drops the physical guard and all
+    // its fields before the signal, even if the inner destructor unwinds.
+    inner: T,
+    signal: SignalAfterRelease<'owner>,
+}
+
+// Keep the notification path concrete across all physical owner types.
+struct SignalAfterRelease<'owner> {
     notification: &'owner ReleaseNotification,
     poison: PoisonPolicy<'owner>,
+}
+
+impl<'owner> SignalAfterRelease<'owner> {
+    // Transfer delivery to a batch, pair or deferred owner. Both fields are
+    // Copy and the signal owns no other resources.
+    fn into_parts(self) -> (&'owner ReleaseNotification, PoisonPolicy<'owner>) {
+        let signal = std::mem::ManuallyDrop::new(self);
+        (signal.notification, signal.poison)
+    }
+
+    // The physical owner is gone. Capture its verdict before returning any
+    // cleanup to the caller, and keep delivery armed through the transfer.
+    fn defer(self) -> DeferredRelease {
+        let poisoned = self.poison.observe();
+        let deferred = DeferredRelease {
+            notification: ReleaseNotification {
+                state: self.notification.state.clone(),
+            },
+            poisoned,
+            armed: true,
+        };
+        self.into_parts();
+        deferred
+    }
+}
+
+impl Drop for SignalAfterRelease<'_> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        self.notification.released(self.poison.observe());
+    }
 }
 
 /// Original notification retained after physical unlock until aggregate cleanup.
@@ -755,7 +799,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// # Errors
     /// Returns the unchanged guard if the batch belongs to another notification source.
     pub fn try_release_into<R>(
-        mut self,
+        self,
         batch: &mut DeferredReleaseBatch,
         release: impl FnOnce(T) -> R,
     ) -> Result<R, Self> {
@@ -769,18 +813,14 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
                 self.batch.poisoned |= self.poison.observe();
             }
         }
-        if !ErasedShared::ptr_eq(&self.notification.state, &batch.notification.state) {
+        if !self.signal.notification.owns_batch(batch) {
             return Err(self);
         }
         // On callback unwind the original physical owner drops before this
         // record. The batch remains in its caller's aggregate throughout.
-        let record = Record {
-            batch,
-            poison: self.poison,
-        };
-        let inner = self.inner.take().expect("owned release guard");
-        let _transferred = std::mem::ManuallyDrop::new(self);
-        let result = release(inner);
+        let (_, poison) = self.signal.into_parts();
+        let record = Record { batch, poison };
+        let result = release(self.inner);
         drop(record);
         Ok(result)
     }
@@ -790,20 +830,10 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// release allocates nothing and runs no wake callback; the returned owner is
     /// dropped only after every enclosing publication fence has released.
     pub fn release_deferred<R>(self, release: impl FnOnce(T) -> R) -> (R, DeferredRelease) {
-        let policy = self.poison;
-        let mut retirement = self.release_retaining(release);
-        // Actual primitive poison is established when its guard is released.
-        let poisoned = policy.observe();
-        let notification = DeferredRelease {
-            notification: ReleaseNotification {
-                state: retirement.notification.state.clone(),
-            },
-            poisoned,
-            armed: true,
-        };
-        let retained = retirement.inner.take().expect("owned release retirement");
-        let _transferred = std::mem::ManuallyDrop::new(retirement);
-        (retained, notification)
+        // On unwind the signal still drops after the consumed guard. On
+        // success the notification needs no intermediate ReleaseGuard<R>.
+        let cleanup = release(self.inner);
+        (cleanup, self.signal.defer())
     }
 
     /// Release this actual guard into its original batch with an exact poison verdict.
@@ -814,7 +844,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// # Errors
     /// Returns the unchanged guard if the batch belongs to another notification source.
     pub fn try_release_into_observed<R>(
-        mut self,
+        self,
         batch: &mut DeferredReleaseBatch,
         release: impl FnOnce(T) -> R,
         observe_poison: impl Fn() -> bool,
@@ -829,16 +859,15 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
                 self.batch.poisoned |= (self.observe_poison)();
             }
         }
-        if !ErasedShared::ptr_eq(&self.notification.state, &batch.notification.state) {
+        if !self.signal.notification.owns_batch(batch) {
             return Err(self);
         }
         let record = Record {
             batch,
             observe_poison,
         };
-        let inner = self.inner.take().expect("original physical guard");
-        let _transferred = std::mem::ManuallyDrop::new(self);
-        let result = release(inner);
+        self.signal.into_parts();
+        let result = release(self.inner);
         drop(record);
         Ok(result)
     }
@@ -856,7 +885,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// The outer error returns the unchanged guard for a foreign batch. The inner error
     /// returns the original guard and the callback's refusal without recording a release.
     pub fn try_map_preserving_release_into<R, E>(
-        mut self,
+        self,
         batch: &mut DeferredReleaseBatch,
         consume: impl FnOnce(T) -> Result<R, (T, E)>,
         observe_poison: impl Fn() -> bool,
@@ -874,7 +903,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
                 }
             }
         }
-        if !ErasedShared::ptr_eq(&self.notification.state, &batch.notification.state) {
+        if !self.signal.notification.owns_batch(batch) {
             return Err(self);
         }
         let mut record = Record {
@@ -882,25 +911,17 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
             observe_poison,
             armed: true,
         };
-        let inner = self.inner.take().expect("original physical guard");
-        let transferred = std::mem::ManuallyDrop::new(self);
-        let result = consume(inner);
+        let (notification, poison) = self.signal.into_parts();
+        let result = consume(self.inner);
         record.armed = false;
         drop(record);
+        let signal = SignalAfterRelease {
+            notification,
+            poison,
+        };
         Ok(match result {
-            Ok(inner) => Ok(ReleaseGuard {
-                inner: Some(inner),
-                notification: transferred.notification,
-                poison: transferred.poison,
-            }),
-            Err((inner, error)) => Err((
-                Self {
-                    inner: Some(inner),
-                    notification: transferred.notification,
-                    poison: transferred.poison,
-                },
-                error,
-            )),
+            Ok(inner) => Ok(ReleaseGuard { inner, signal }),
+            Err((inner, error)) => Err((Self { inner, signal }, error)),
         })
     }
 
@@ -911,46 +932,37 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// # Errors
     /// Returns the original guard and the callback's error when the phase change is refused.
     pub fn try_map_preserving_release<R, E>(
-        mut self,
+        self,
         consume: impl FnOnce(T) -> Result<R, (T, E)>,
     ) -> Result<ReleaseGuard<'owner, R>, (Self, E)> {
-        let result = consume(self.inner.take().expect("owned release guard"));
-        let result = match result {
+        match consume(self.inner) {
             Ok(inner) => Ok(ReleaseGuard {
-                inner: Some(inner),
-                notification: self.notification,
-                poison: self.poison,
+                inner,
+                signal: self.signal,
             }),
             Err((inner, error)) => Err((
                 Self {
-                    inner: Some(inner),
-                    notification: self.notification,
-                    poison: self.poison,
+                    inner,
+                    signal: self.signal,
                 },
                 error,
             )),
-        };
-        let _transferred = std::mem::ManuallyDrop::new(self);
-        result
+        }
     }
 
     /// Transfer the original release notification across an ownership phase.
     /// No notification or old-owner destructor runs after a successful transfer.
     /// An unwind still drops the consumed physical owner before signaling.
     pub fn map_preserving_release<R>(
-        mut self,
+        self,
         consume: impl FnOnce(T) -> R,
     ) -> ReleaseGuard<'owner, R> {
-        let inner = consume(self.inner.take().expect("owned release guard"));
-        let result = ReleaseGuard {
-            inner: Some(inner),
-            notification: self.notification,
-            poison: self.poison,
-        };
-        // The empty predecessor owns no allocation or physical guard. Its
-        // notification has moved to result and must not run at this transition.
-        let _transferred = std::mem::ManuallyDrop::new(self);
-        result
+        // A callback unwind still drops the signal left in self.
+        let inner = consume(self.inner);
+        ReleaseGuard {
+            inner,
+            signal: self.signal,
+        }
     }
 
     /// Release the physical owner while retaining cleanup and its notification.
@@ -959,7 +971,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// behavior; a later cleanup unwind must not poison an already healthy lock.
     pub fn release_retaining<R>(self, release: impl FnOnce(T) -> R) -> ReleaseGuard<'owner, R> {
         let mut retirement = self.map_preserving_release(release);
-        retirement.poison = match retirement.poison {
+        retirement.signal.poison = match retirement.signal.poison {
             PoisonPolicy::Observed(flag) => PoisonPolicy::Fixed(flag.load(Ordering::Acquire)),
             PoisonPolicy::Fixed(value) => PoisonPolicy::Fixed(value),
             _ => PoisonPolicy::Never,
@@ -969,8 +981,8 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
 
     /// Consume a guard through its commit operation, then notify after it returns.
     /// Unwinding also releases the guard before notification.
-    pub fn release_with<R>(mut self, consume: impl FnOnce(T) -> R) -> R {
-        consume(self.inner.take().expect("owned release guard"))
+    pub fn release_with<R>(self, consume: impl FnOnce(T) -> R) -> R {
+        consume(self.inner)
     }
 
     /// Release this actual owner and report its physical poison after unlock.
@@ -978,7 +990,7 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// panic state, the observation also preserves poison predating acquisition
     /// and excludes a later callback panic after a healthy physical release.
     pub fn release_with_observed_poison<R>(
-        mut self,
+        self,
         consume: impl FnOnce(T) -> R,
         observe_poison: impl Fn() -> bool,
     ) -> R {
@@ -991,13 +1003,12 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
                 self.notification.released((self.observe_poison)());
             }
         }
+        let (notification, _) = self.signal.into_parts();
         let signal = Signal {
-            notification: self.notification,
+            notification,
             observe_poison,
         };
-        let inner = self.inner.take().expect("owned release guard");
-        let _transferred = std::mem::ManuallyDrop::new(self);
-        let result = consume(inner);
+        let result = consume(self.inner);
         drop(signal);
         result
     }
@@ -1031,8 +1042,8 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
     /// # Errors
     /// Returns the callback's error after both physical guards are released and notified.
     pub fn try_map_pair_preserving_release<'other, S, A, B, E>(
-        mut self,
-        mut other: ReleaseGuard<'other, S>,
+        self,
+        other: ReleaseGuard<'other, S>,
         consume: impl FnOnce(T, S) -> Result<(A, B), E>,
         observe_poison: impl Fn() -> (bool, bool),
     ) -> Result<(ReleaseGuard<'owner, A>, ReleaseGuard<'other, B>), E> {
@@ -1072,30 +1083,31 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
                 drop(second);
             }
         }
+        let (first, first_poison) = self.signal.into_parts();
+        let (second, second_poison) = other.signal.into_parts();
         let mut signals = PairSignals {
-            first: self.notification,
-            second: other.notification,
+            first,
+            second,
             observe_poison,
             armed: true,
         };
-        let first = self.inner.take().expect("owned first release guard");
-        let second = other.inner.take().expect("owned second release guard");
-        // Only empty wrappers remain; the pair owns both original signals.
-        let first_owner = std::mem::ManuallyDrop::new(self);
-        let second_owner = std::mem::ManuallyDrop::new(other);
-        match consume(first, second) {
-            Ok((first, second)) => {
+        match consume(self.inner, other.inner) {
+            Ok((a, b)) => {
                 signals.armed = false;
                 Ok((
                     ReleaseGuard {
-                        inner: Some(first),
-                        notification: first_owner.notification,
-                        poison: first_owner.poison,
+                        inner: a,
+                        signal: SignalAfterRelease {
+                            notification: first,
+                            poison: first_poison,
+                        },
                     },
                     ReleaseGuard {
-                        inner: Some(second),
-                        notification: second_owner.notification,
-                        poison: second_owner.poison,
+                        inner: b,
+                        signal: SignalAfterRelease {
+                            notification: second,
+                            poison: second_poison,
+                        },
                     },
                 ))
             }
@@ -1110,33 +1122,12 @@ impl<'owner, T> ReleaseGuard<'owner, T> {
 impl<T> Deref for ReleaseGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().expect("owned release guard")
+        &self.inner
     }
 }
 impl<T> DerefMut for ReleaseGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.as_mut().expect("owned release guard")
-    }
-}
-impl<T> Drop for ReleaseGuard<'_, T> {
-    fn drop(&mut self) {
-        struct SignalAfterRelease<'a> {
-            notification: &'a ReleaseNotification,
-            poison: PoisonPolicy<'a>,
-        }
-        impl Drop for SignalAfterRelease<'_> {
-            fn drop(&mut self) {
-                self.notification.released(self.poison.observe());
-            }
-        }
-        let signal = SignalAfterRelease {
-            notification: self.notification,
-            poison: self.poison,
-        };
-        // Even a panic in the inner destructor must run its drop glue before
-        // signaling. The local guard keeps that ordering on both exits.
-        drop(self.inner.take());
-        drop(signal);
+        &mut self.inner
     }
 }
 

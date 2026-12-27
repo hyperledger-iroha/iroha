@@ -36,7 +36,16 @@ impl SerializePayload for ProjectedSequence<'_> {
 }
 
 fn layouts() -> impl Iterator<Item = u8> {
-    [0, header_flags::COMPACT_LEN].into_iter()
+    [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE].into_iter()
+}
+
+fn count_prefix(count: usize, flags: u8) -> Vec<u8> {
+    if is_dense_layout_code(flags) {
+        assert!(count < 128);
+        vec![count as u8]
+    } else {
+        u64::try_from(count).unwrap().to_le_bytes().to_vec()
+    }
 }
 
 #[test]
@@ -126,7 +135,7 @@ fn element_sequences_reject_wrong_reported_cardinality_in_both_destinations() {
                 write_element_sequence::<u16, _>(&mut Encoder::for_buffer(&mut bytes), iter),
                 Err(Error::LengthMismatch)
             ));
-            let mut expected = u64::try_from(reported).unwrap().to_le_bytes().to_vec();
+            let mut expected = count_prefix(reported, flags);
             for item in items.iter().take(actual.min(reported)) {
                 write_len_with_flags(&mut expected, 2, flags).unwrap();
                 expected.extend_from_slice(&item.to_le_bytes());
@@ -135,6 +144,7 @@ fn element_sequences_reject_wrong_reported_cardinality_in_both_destinations() {
                 bytes, expected,
                 "actual {actual}, reported {reported}, {flags:#x}"
             );
+            assert_eq!(counter.finish().unwrap(), expected.len());
         }
     }
 }
@@ -169,7 +179,7 @@ impl SerializePayload for PayloadView<'_> {
 }
 
 fn element_prefix(length: usize, flags: u8) -> Vec<u8> {
-    let mut prefix = 1_u64.to_le_bytes().to_vec();
+    let mut prefix = count_prefix(1, flags);
     write_len_with_flags(&mut prefix, u64::try_from(length).unwrap(), flags).unwrap();
     prefix
 }
@@ -250,7 +260,7 @@ fn projected_sequences_preserve_measurement_and_emission_errors() {
             assert_eq!(
                 bytes,
                 if fail_on == 1 {
-                    1_u64.to_le_bytes().to_vec()
+                    count_prefix(1, flags)
                 } else {
                     element_prefix(1, flags)
                 },
@@ -298,7 +308,7 @@ fn generalized_payload_helpers_preserve_map_columns_and_counting() {
         serialize_to_writer(&map, &mut streamed).unwrap();
         assert_eq!(visits.get(), entries.len() * 2);
         assert_eq!(streamed, actual);
-        let mut expected = 2_u64.to_le_bytes().to_vec();
+        let mut expected = count_prefix(2, flags);
         for (key, value) in entries {
             for field in [key, value] {
                 write_len_with_flags(&mut expected, 2, flags).unwrap();

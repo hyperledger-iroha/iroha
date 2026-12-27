@@ -119,7 +119,7 @@ public final class SorafsGatewayFetchOptionsTests {
     assert Integer.valueOf(5).equals(json.get("retry_budget"));
     assert "direct-only".equals(json.get("transport_policy"));
     assert "anon-majority-pq".equals(json.get("anonymity_policy"));
-    assert "upload-pq-only".equals(json.get("write_mode_hint"));
+    assert "upload-pq-only".equals(json.get("write_mode"));
     assert json.size() == 10 : "expected ten entries in JSON map";
   }
 
@@ -128,7 +128,7 @@ public final class SorafsGatewayFetchOptionsTests {
     final Map<String, Object> json = options.toJson();
     assert "soranet-first".equals(json.get("transport_policy"));
     assert "anon-guard-pq".equals(json.get("anonymity_policy"));
-    assert !json.containsKey("write_mode_hint");
+    assert !json.containsKey("write_mode");
   }
 
   private static void gatewayFetchRequestSerialisesProviders() {
@@ -161,7 +161,7 @@ public final class SorafsGatewayFetchOptionsTests {
     final Map<String, Object> options = (Map<String, Object>) json.get("options");
     assert "ap-southeast-1".equals(options.get("telemetry_region"));
     assert "anon-guard-pq".equals(options.get("anonymity_policy"));
-    assert !options.containsKey("write_mode_hint");
+    assert !options.containsKey("write_mode");
     @SuppressWarnings("unchecked")
     final Iterable<Map<String, Object>> providers =
         (Iterable<Map<String, Object>>) json.get("providers");

@@ -39,7 +39,7 @@ mod model {
         ContainmentReviewed(RuntimeUpgradeContainmentReviewed),
         ContainmentResolved(RuntimeUpgradeContainmentResolved),
     }
-    /// Emitted when governance approves a change set for its effective height.
+    /// Emitted when governance schedules a change set. Its effective height opens the window.
     #[derive(
         Debug,
         Clone,
@@ -106,8 +106,8 @@ mod model {
         pub height: u64,
         pub successor: crate::runtime::definition::SelectionId,
     }
-    /// Emitted when a change set reaches its effective height without complete support,
-    /// elapsed notice or a selection it still applies to; it never applies.
+    /// Emitted when the change misses its last eligible height or fails a structural
+    /// activation check. A lapsed change cannot activate later.
     #[derive(
         Debug,
         Clone,

@@ -258,6 +258,14 @@ impl LaneStores {
         (stores.len(), self.registrations.load(Ordering::Relaxed))
     }
 
+    // Only used before the startup owner exposes the registry to the live runner.
+    // Even an Opening that has not yet acquired its OS lock retains the original key.
+    pub(super) fn unowned_at_startup(&self, lane: LaneId, incarnation: &[u8; 32]) -> bool {
+        self.stores
+            .try_lock()
+            .is_some_and(|stores| !stores.contains_key(&(lane, *incarnation)))
+    }
+
     /// The root directory.
     #[must_use]
     pub fn root(&self) -> &Path {

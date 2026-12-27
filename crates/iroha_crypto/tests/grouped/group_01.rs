@@ -1,4 +1,6 @@
 //! Grouped Iroha crypto integration tests.
+#[path = "../aigis_sig2.rs"]
+mod aigis_sig2;
 #[path = "../bls_batch.rs"]
 mod bls_batch;
 #[path = "../bls_keys_match.rs"]

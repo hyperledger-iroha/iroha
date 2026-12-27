@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { NetworkId } from "../src/networkId.js";
+import { stringifyStrictLosslessIntegerJson } from "../src/strictLosslessJson.js";
 import { ToriiClient, isStatusQueueStalled } from "../src/toriiClient.js";
 import { makeTestOperatorSigningContext } from "./toriiClientTestHelpers.js";
 
@@ -31,7 +32,7 @@ async function fetchPreflight(payload, onRequest = () => {}) {
     operatorSigningContext: OPERATOR_SIGNING_CONTEXT,
     fetchImpl: async (url, init) => {
       onRequest(url, init);
-      return new Response(JSON.stringify(payload), {
+      return new Response(typeof payload === "string" ? payload : JSON.stringify(payload), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -90,7 +91,6 @@ test("getPipelinePreflight parses every served field of the Rust sample", async 
     signature_batch_max_bls: 24,
     overlay_max_instructions: 2_048,
     ivm_max_cycles_upper_bound: 2_000_000,
-    ivm_admission_cycle_limit: 1_000_000,
     ivm_max_decoded_instructions: 131_072,
   });
   assert.deepEqual(preflight.queue, { size: 3, queued: 2, inflight: 1 });
@@ -193,10 +193,19 @@ test("getPipelinePreflight rejects the retired aggregate signature batch field",
   );
 });
 
-test("getPipelinePreflight requires both positive current IVM cycle limits", async () => {
+test("getPipelinePreflight rejects the retired admission cycle limit", async () => {
+  const payload = servedPayload();
+  payload.pipeline.ivm_admission_cycle_limit = 1_000_000;
+  await assert.rejects(
+    () => fetchPreflight(payload),
+    /pipeline contains unknown field ivm_admission_cycle_limit/u,
+  );
+});
+
+test("getPipelinePreflight requires a positive IVM trace ceiling", async () => {
   for (const [field, value] of [
     ["ivm_max_cycles_upper_bound", undefined],
-    ["ivm_admission_cycle_limit", 0],
+    ["ivm_max_cycles_upper_bound", 0],
   ]) {
     const payload = servedPayload();
     if (value === undefined) {
@@ -205,6 +214,38 @@ test("getPipelinePreflight requires both positive current IVM cycle limits", asy
       payload.pipeline[field] = value;
     }
     await assert.rejects(() => fetchPreflight(payload), /is required|must be positive/u);
+  }
+});
+
+test("getPipelinePreflight preserves both full-width IVM limits without rounding", async () => {
+  for (const limit of [1, Number.MAX_SAFE_INTEGER, 9_007_199_254_740_993n, (1n << 64n) - 1n]) {
+    const payload = servedPayload();
+    payload.pipeline.ivm_max_cycles_upper_bound = limit;
+    payload.pipeline.ivm_max_decoded_instructions = limit === 1 ? 0 : limit;
+    const parsed = await fetchPreflight(stringifyStrictLosslessIntegerJson(payload, "preflight"));
+    assert.deepEqual(parsed.pipeline, payload.pipeline);
+    assert.deepEqual(parsed.raw, payload);
+  }
+});
+
+test("getPipelinePreflight requires canonical unsigned 64-bit IVM limits", async () => {
+  for (const field of ["ivm_max_cycles_upper_bound", "ivm_max_decoded_instructions"]) {
+    const payload = servedPayload();
+    delete payload.pipeline[field];
+    await assert.rejects(() => fetchPreflight(payload), new RegExp(`${field} is required`, "u"));
+    payload.pipeline[field] = "limit";
+    const body = JSON.stringify(payload);
+    for (const [token, message] of [
+      ["-1", /unsigned 64-bit integer/u],
+      ["18446744073709551616", /at most 18446744073709551615/u],
+      ['"1"', /must be an integer/u],
+      ["-0", /negative zero/u],
+      ["1.0", /canonical integers/u],
+      ["1e0", /canonical integers/u],
+      [`1,"${field}":2`, /duplicate object key/u],
+    ]) {
+      await assert.rejects(() => fetchPreflight(body.replace('"limit"', token)), message);
+    }
   }
 });
 

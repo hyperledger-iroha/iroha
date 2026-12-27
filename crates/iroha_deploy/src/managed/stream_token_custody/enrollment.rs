@@ -17,6 +17,14 @@ pub(in crate::managed) struct DiscoveryCustody<'a> {
 }
 
 impl DiscoveryCustody<'_> {
+    #[cfg(all(test, windows))]
+    pub(in crate::managed) fn replace_operation_lock_for_test(
+        &mut self,
+        other: std::fs::File,
+    ) -> std::fs::File {
+        std::mem::replace(&mut self.custody.authority.lock, other)
+    }
+
     /// Authenticate the exact captured account and custody proof before releasing either.
     pub(in crate::managed) fn verify_enrollment<T>(
         &self,

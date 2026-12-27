@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -19,13 +18,10 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location(
-    "check_kotodama_perf", ROOT / "scripts" / "check_kotodama_perf.py"
-)
-assert SPEC is not None and SPEC.loader is not None
-PERF = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = PERF
-SPEC.loader.exec_module(PERF)
+# The compiler wrapper imports this module by name. Share its instance so
+# source and lock fixtures exercise the same gate in either collection order.
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_kotodama_perf as PERF
 
 EXPECTED_DECIMAL_BENCHMARKS = {
     "kotodama_decimal_add",
@@ -1445,13 +1441,15 @@ class KotodamaPerfGateTests(unittest.TestCase):
         representative_job, release_jobs = workflow.split(
             "  representative-regression:\n", 1
         )[1].split("  release-artifacts:\n", 1)
-        representative_job = representative_job.split("  prepare-candidate:\n", 1)[0]
+        representative_job, preparation_job = representative_job.split("  prepare-candidate:\n", 1)
+        for job in (representative_job, preparation_job, release_jobs):
+            self.assertTrue(job.startswith("    if: github.event_name != 'push'\n"))
         release_job, aggregate_job = release_jobs.split("  performance-and-release-gate:\n", 1)
         self.assertIn("    name: Measure representative performance\n", representative_job)
         self.assertIn("    needs: representative-regression\n", release_job)
         self.assertIn("    name: representative-regression\n", aggregate_job)
         self.assertIn("    needs: [representative-regression, release-artifacts]\n", aggregate_job)
-        self.assertIn("    if: ${{ always() }}\n", aggregate_job)
+        self.assertIn("    if: ${{ always() && github.event_name != 'push' }}\n", aggregate_job)
         self.assertIn("MEASUREMENTS: ${{ needs.representative-regression.result }}", aggregate_job)
         self.assertIn("RELEASE_ARTIFACTS: ${{ needs.release-artifacts.result }}", aggregate_job)
         self.assertEqual(

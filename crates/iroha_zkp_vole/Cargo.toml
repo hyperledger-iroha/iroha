@@ -12,9 +12,8 @@ workspace = true
 
 [features]
 default = []
-# Hardware AES through the patched `aes` crate's positive `hardware` feature.
+# Hardware AES and carry-less multiplication with runtime CPU detection.
 # Outputs are byte-identical with and without this feature.
-# TODO: add carry-less-multiply field arithmetic behind this feature.
 accel = ["aes/hardware"]
 
 [dependencies]

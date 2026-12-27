@@ -51,7 +51,7 @@ use eyre::{Result, WrapErr, eyre};
 use iroha_config::parameters::defaults::confidential::RULES_VERSION;
 #[cfg(test)]
 use iroha_crypto::Algorithm;
-use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, bls_normal_pop_verify};
+use iroha_crypto::{Hash, HashOf, KeyPair, PublicKey, consensus_pop_verify};
 use iroha_data_model::prelude::*;
 use iroha_data_model::proof::VerifyingKeyId;
 use iroha_data_model::proof::VerifyingKeyRecord;
@@ -221,14 +221,27 @@ pub fn validate_prepared_genesis_bundle(
         .external_transactions()
         .next()
         .ok_or_else(|| eyre!("signed genesis contains no external transactions"))?;
-    let embedded_signer = first
-        .authority()
-        .try_signatory()
-        .ok_or_else(|| eyre!("genesis authority must be one canonical single-key account"))?;
-    if embedded_signer != public_key {
-        return Err(eyre!(
-            "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
-        ));
+    // The verifier key must be the single key of the genesis authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); a mismatch names the key the transaction carries for it.
+    let not_single_key = || eyre!("genesis authority must be one canonical single-key account");
+    match first.authority().bind_signer_key(public_key) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(not_single_key());
+        }
+        Err(_) => {
+            // The carried witness names the signer only once it is bound to
+            // the authority (section 5.3, W1 to W4).
+            let witness = first
+                .bound_authority_witness()
+                .map_err(|error| eyre!("signed genesis authority witness is refused: {error}"))?
+                .view();
+            let embedded_signer = witness.single_public_key().map_err(|_| not_single_key())?;
+            return Err(eyre!(
+                "signed genesis signer {embedded_signer} differs from verifier key {public_key}"
+            ));
+        }
     }
     {
         let mut signatures = block.signatures();
@@ -339,7 +352,7 @@ pub fn signed_genesis_validator_pops(block: &SignedBlock) -> Result<BTreeMap<Pub
                     "signed genesis validator roster exceeds the supported maximum {MAX_VALIDATORS_PER_HEIGHT}"
                 ));
             }
-            bls_normal_pop_verify(&validator_key, &register.pop).map_err(|error| {
+            consensus_pop_verify(&validator_key, &register.pop).map_err(|error| {
                 eyre!("signed genesis validator {validator_key} has an invalid PoP: {error}")
             })?;
             validator_pops.insert(validator_key, register.pop.clone());
@@ -1131,6 +1144,14 @@ impl GenesisSourceTemplate {
         })
     }
 
+    /// The chain identifier authored in this template, before materialization.
+    #[must_use]
+    pub fn chain_id(&self) -> Option<&str> {
+        self.value
+            .get("chain")
+            .and_then(norito::json::Value::as_str)
+    }
+
     /// Bind the explicit `NPoS` XOR selection to election, fee and staking policies.
     /// Produce a complete Raw manifest without changing any other authored policy term.
     ///
@@ -1156,11 +1177,7 @@ impl GenesisSourceTemplate {
             ));
         }
         if let Some(asset) = xor_asset_definition_id {
-            let chain = self
-                .value
-                .get("chain")
-                .and_then(norito::json::Value::as_str)
-                .unwrap_or_default();
+            let chain = self.chain_id().unwrap_or_default();
             if chain == "00000000-0000-0000-0000-000000000753"
                 && asset.to_string() == "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             {
@@ -1498,10 +1515,19 @@ impl RawGenesisTransaction {
         iroha_data_model::sumeragi_amx::amx_max_time_window_ms(
             parameters.sumeragi().block_cadence_ms().get(),
         )?;
+        iroha_data_model::parameter::system::resource_coherence::validate_transaction_floor(
+            parameters.transaction().max_tx_bytes(),
+        )?;
         iroha_data_model::parameter::system::resource_coherence::validate_transaction_block_limits(
             parameters.transaction().max_tx_bytes(),
             parameters.sumeragi().max_block_bytes(),
         )?;
+        // A full proposal, full outputs and the executed reserve must fit the executed-wire
+        // limit; core refuses every later invocation that leaves them incoherent.
+        parameters
+            .block()
+            .execution_output()
+            .validate_block_bytes(parameters.sumeragi().max_block_bytes().get())?;
         // Executed genesis applies the same rule before installing its schedule; checking it
         // here keeps an author from signing a genesis that every validator would reject.
         iroha_data_model::sumeragi_finality::ChainParamsRecord::from_parameters(
@@ -1707,7 +1733,7 @@ impl RawGenesisTransaction {
             let pop = entry.pop_bytes()?.ok_or_else(|| {
                 eyre!("missing `pop_hex` entry for topology peer {validator_key}")
             })?;
-            bls_normal_pop_verify(validator_key, &pop).map_err(|error| {
+            consensus_pop_verify(validator_key, &pop).map_err(|error| {
                 eyre!("genesis topology validator {validator_key} has an invalid PoP: {error}")
             })?;
         }
@@ -1983,7 +2009,11 @@ impl RawGenesisTransaction {
         Self::from_json_slice_at_path(&contents, json_path)
     }
     /// Revert to builder to add modifications.
-    pub fn into_builder(self) -> GenesisBuilder {
+    ///
+    /// Preserve the manifest's account context and its original fee declaration
+    /// unless the author explicitly replaces the latter.
+    /// Opening an incomplete manifest never supplies a new network's default policy.
+    pub fn into_builder(mut self) -> GenesisBuilder {
         let block_cadence_ms = self
             .transactions
             .iter()
@@ -1993,6 +2023,18 @@ impl RawGenesisTransaction {
                     .map(|parameters| parameters.sumeragi.block_cadence_ms)
             })
             .unwrap_or_else(|| Parameters::default().sumeragi.block_cadence_ms);
+        // An unsigned deployment recipe may replace the original policy once, but
+        // absent or multiple snapshots must never be repaired by fresh defaults.
+        let mut snapshots = self
+            .transactions
+            .iter_mut()
+            .filter_map(|tx| tx.parameters.as_mut());
+        let fees = match (snapshots.next(), snapshots.next()) {
+            (Some(parameters), None) => parameters
+                .custom
+                .remove(&iroha_data_model::block::consensus::RootFeePolicy::parameter_id()),
+            _ => None,
+        };
         let transactions = self
             .transactions
             .into_iter()
@@ -2006,6 +2048,11 @@ impl RawGenesisTransaction {
             })
             .collect();
         GenesisBuilder {
+            fee_source: GenesisFeeSource::Manifest {
+                chain_discriminant: self.chain_discriminant,
+                root_scope: self.sumeragi_context.root_scope,
+                fees,
+            },
             chain: self.chain,
             executor: self.executor,
             ivm_dir: self.ivm_dir.0,
@@ -2398,6 +2445,7 @@ impl norito::json::JsonDeserialize for RawGenesisTransaction {
 /// No guarantee of validity of the built genesis transactions and block.
 #[must_use]
 pub struct GenesisBuilder {
+    fee_source: GenesisFeeSource,
     chain: ChainId,
     executor: Option<IvmPath>,
     ivm_dir: PathBuf,
@@ -2410,9 +2458,11 @@ pub struct GenesisBuilder {
     consensus_fingerprint: Option<ConsensusFingerprint>,
     sumeragi_context: Option<SumeragiGenesisContextParameters>,
 }
-/// Domain editing mode of the [`GenesisBuilder`] to register accounts and assets under the domain.
+/// A [`GenesisBuilder`] with a domain selected for deriving asset definition IDs.
+/// Account registrations remain domainless.
 #[must_use]
 pub struct GenesisDomainBuilder {
+    fee_source: GenesisFeeSource,
     chain: ChainId,
     executor: Option<IvmPath>,
     ivm_dir: PathBuf,
@@ -2425,6 +2475,15 @@ pub struct GenesisDomainBuilder {
     wire_protocol_version: u32,
     consensus_fingerprint: Option<ConsensusFingerprint>,
     sumeragi_context: Option<SumeragiGenesisContextParameters>,
+}
+// Fresh recipes author defaults. An imported snapshot already owns its declaration.
+enum GenesisFeeSource {
+    Recipe,
+    Manifest {
+        chain_discriminant: u16,
+        root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+        fees: Option<CustomParameter>,
+    },
 }
 #[derive(Default)]
 struct GenesisTxBuilder {
@@ -2450,6 +2509,7 @@ impl GenesisBuilder {
             executor: Some(executor.into().into()),
             ivm_dir: ivm_dir.into(),
             transactions: vec![GenesisTxBuilder::default()],
+            fee_source: GenesisFeeSource::Recipe,
             crypto_admission_policy,
             da_proof_policies: None,
             block_cadence_ms: SumeragiParameters::default().block_cadence_ms,
@@ -2474,6 +2534,7 @@ impl GenesisBuilder {
             executor: None,
             ivm_dir: ivm_dir.into(),
             transactions: vec![GenesisTxBuilder::default()],
+            fee_source: GenesisFeeSource::Recipe,
             crypto_admission_policy,
             da_proof_policies: None,
             block_cadence_ms: SumeragiParameters::default().block_cadence_ms,
@@ -2515,11 +2576,11 @@ impl GenesisBuilder {
             .last_mut()
             .expect("at least one transaction exists")
     }
-    /// Entry a domain registration and transition to [`GenesisDomainBuilder`].
+    /// Register a domain and select it for subsequent asset definitions.
     pub fn domain(self, domain_id: DomainId) -> GenesisDomainBuilder {
         self.domain_with_metadata(domain_id, Metadata::default())
     }
-    /// Same as [`GenesisBuilder::domain`], but attach a metadata to the domain.
+    /// Register and select a domain with the supplied metadata.
     pub fn domain_with_metadata(
         mut self,
         domain_id: DomainId,
@@ -2534,6 +2595,7 @@ impl GenesisBuilder {
             executor: self.executor,
             ivm_dir: self.ivm_dir,
             transactions: self.transactions,
+            fee_source: self.fee_source,
             domain_id,
             crypto_admission_policy: self.crypto_admission_policy,
             da_proof_policies: self.da_proof_policies,
@@ -2649,12 +2711,37 @@ impl GenesisBuilder {
     /// # Errors
     ///
     /// Fails unless the signed Sumeragi context and one valid explicit staking
-    /// policy have been supplied. Repeated staking assignments are invalid.
+    /// policy have been supplied. Repeated staking or fee assignments are invalid.
+    /// Fresh recipes author a default fee declaration if no override was provided.
+    /// Imported parameter snapshots must contain a valid declaration under
+    /// their original network and root scope, even when replacing it.
     pub fn build_raw(self) -> Result<RawGenesisTransaction> {
+        use iroha_data_model::{
+            account::address::{ChainDiscriminantGuard, chain_discriminant},
+            block::consensus::RootFeePolicy,
+        };
+
         self.crypto_admission_policy.validate()?;
         let mut parameter_snapshot = Parameters::default();
         let mut source_transactions = self.transactions;
         let mut staking_policy_seen = false;
+        let (discriminant, inherited_fees) = match self.fee_source {
+            GenesisFeeSource::Recipe => (chain_discriminant(), None),
+            GenesisFeeSource::Manifest {
+                chain_discriminant,
+                root_scope,
+                fees,
+            } => {
+                let original = fees.ok_or_else(|| {
+                    eyre!("genesis manifest requires exactly one root_fees_v1 declaration")
+                })?;
+                (chain_discriminant, Some((root_scope, original)))
+            }
+        };
+        // Both staking and fees contain lazily decoded account literals. A caller
+        // editing another network's manifest cannot reinterpret either policy.
+        let _chain = ChainDiscriminantGuard::enter(discriminant);
+        let fee_id = RootFeePolicy::parameter_id();
         for tx in &mut source_transactions {
             for parameter in std::mem::take(&mut tx.parameters) {
                 if matches!(&parameter, Parameter::Custom(custom) if custom.id() == &CryptoAdmissionPolicyV1::parameter_id())
@@ -2673,16 +2760,31 @@ impl GenesisBuilder {
                     }
                     staking_policy_seen = true;
                 }
+                if matches!(&parameter, Parameter::Custom(custom) if custom.id() == &fee_id)
+                    && parameter_snapshot.custom().contains_key(&fee_id)
+                {
+                    return Err(eyre!("genesis contains repeated root_fees_v1 assignments"));
+                }
                 parameter_snapshot.set_parameter(parameter);
             }
         }
         iroha_data_model::block::consensus::PublicLaneStakingPolicy::from_parameters(
             &parameter_snapshot,
         )?;
-        if !parameter_snapshot
-            .custom()
-            .contains_key(&iroha_data_model::block::consensus::RootFeePolicy::parameter_id())
-        {
+        let sumeragi_context = self.sumeragi_context.ok_or_else(|| {
+            eyre!("genesis builder requires explicit signed Sumeragi context parameters")
+        })?;
+        if let Some((original_scope, original)) = inherited_fees {
+            let inherited = RootFeePolicy::from_custom_parameter(&original)?;
+            inherited.validate_for_scope(&original_scope)?;
+            if let Some(replacement) = parameter_snapshot.custom().get(&fee_id) {
+                RootFeePolicy::from_custom_parameter(replacement)?
+                    .validate_for_scope(&sumeragi_context.root_scope)?;
+            } else {
+                inherited.validate_for_scope(&sumeragi_context.root_scope)?;
+                parameter_snapshot.set_parameter(Parameter::Custom(original));
+            }
+        } else if !parameter_snapshot.custom().contains_key(&fee_id) {
             let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
             if let Some(npos) = parameter_snapshot
                 .custom()
@@ -2709,12 +2811,9 @@ impl GenesisBuilder {
             .first_mut()
             .expect("genesis builder always contains at least one transaction");
         first.parameters = Some(parameter_snapshot);
-        let sumeragi_context = self.sumeragi_context.ok_or_else(|| {
-            eyre!("genesis builder requires explicit signed Sumeragi context parameters")
-        })?;
         Ok(RawGenesisTransaction {
             chain: self.chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
+            chain_discriminant: discriminant,
             executor: self.executor,
             ivm_dir: self.ivm_dir.into(),
             transactions,
@@ -2730,6 +2829,7 @@ impl GenesisDomainBuilder {
     /// Finish this domain and return to genesis block building.
     pub fn finish_domain(self) -> GenesisBuilder {
         GenesisBuilder {
+            fee_source: self.fee_source,
             chain: self.chain,
             executor: self.executor,
             ivm_dir: self.ivm_dir,
@@ -2743,18 +2843,18 @@ impl GenesisDomainBuilder {
             sumeragi_context: self.sumeragi_context,
         }
     }
-    /// Add an account to this domain.
+    /// Register a domainless account with empty metadata and no alias.
     pub fn account(self, signatory: PublicKey) -> Self {
         self.account_with_metadata(signatory, Metadata::default())
     }
-    /// Add an account (having provided `metadata`) to this domain.
+    /// Register a domainless account with the supplied metadata and no alias.
     pub fn account_with_metadata(mut self, signatory: PublicKey, metadata: Metadata) -> Self {
         let account_id = AccountId::new(signatory);
         let register = Register::account(Account::new(account_id.clone()).with_metadata(metadata));
         self.current_tx_mut().instructions.push(register.into());
         self
     }
-    /// Add [`AssetDefinition`] to this domain.
+    /// Register an [`AssetDefinition`] with an ID derived from this domain and `asset_name`.
     pub fn asset(mut self, asset_name: Name, asset_spec: NumericSpec) -> Self {
         let asset_display_name = asset_name.to_string();
         let asset_definition_id =
@@ -3131,7 +3231,8 @@ mod tests {
         parameters.transaction.max_signatures = NonZeroU64::new(3).unwrap();
         parameters.transaction.max_instructions = NonZeroU64::new(5).unwrap();
         parameters.transaction.ivm_bytecode_size = NonZeroU64::new(65_536).unwrap();
-        parameters.transaction.max_tx_bytes = NonZeroU64::new(524_288).unwrap();
+        // Distinct from the default and at least `MAX_TX_BYTES_FLOOR_V1`.
+        parameters.transaction.max_tx_bytes = NonZeroU64::new(1_572_864).unwrap();
         parameters.transaction.max_decompressed_bytes = NonZeroU64::new(1_048_576).unwrap();
         parameters.transaction.max_metadata_depth = NonZeroU16::new(3).unwrap();
         parameters.transaction.max_time_to_live_ms = NonZeroU64::new(1_000).unwrap();
@@ -3185,6 +3286,45 @@ mod tests {
             parameters.sumeragi().max_block_bytes().get(),
             4 * 1024 * 1024
         );
+    }
+
+    /// R3 t3 at genesis: the transaction cap floor refuses 1,048,575 before signing and
+    /// admits 1,048,576.
+    #[test]
+    fn effective_genesis_parameters_refuse_a_transaction_cap_below_the_floor() {
+        use iroha_data_model::parameter::system::{MAX_TX_BYTES_FLOOR_V1, TransactionParameter};
+        for (max_tx_bytes, accepted) in [
+            (MAX_TX_BYTES_FLOOR_V1, true),
+            (MAX_TX_BYTES_FLOOR_V1 - 1, false),
+        ] {
+            let mut manifest = GenesisBuilder::new_without_executor(
+                ChainId::from("transaction-floor"),
+                ".",
+                CryptoAdmissionPolicyV1::new(vec![
+                    Algorithm::Ed25519,
+                    Algorithm::Secp256k1,
+                    Algorithm::BlsNormal,
+                ])
+                .expect("explicit policy for the floor regression"),
+            )
+            .with_staking_policy(crate::staking_policy_authoring::fixture_policy())
+            .expect("explicit fixture staking policy")
+            .build_raw_for_test();
+            manifest.transactions[0]
+                .parameters
+                .get_or_insert_default()
+                .set_parameter(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                    NonZeroU64::new(max_tx_bytes).unwrap(),
+                )));
+            let result = manifest.effective_parameters();
+            assert_eq!(result.is_ok(), accepted, "max_tx_bytes={max_tx_bytes}");
+            if !accepted {
+                assert!(
+                    format!("{}", result.unwrap_err()).contains("below the floor 1048576"),
+                    "the refusal names the floor"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3306,6 +3446,55 @@ mod tests {
                 NonZeroU32::new(4 * 1024 * 1024).unwrap(),
             )));
             assert!(manifest.effective_parameters().is_err());
+        }
+    }
+
+    #[test]
+    fn effective_block_and_output_limits_fit_the_executed_wire_limit() {
+        use iroha_data_model::parameter::{ExecutionOutputPolicyV1, system::BlockParameter};
+        let block_bytes = u64::from(
+            iroha_data_model::parameter::system::SumeragiParameters::default()
+                .max_block_bytes
+                .get(),
+        );
+        let exact = ExecutionOutputPolicyV1::bootstrap();
+        let exact = ExecutionOutputPolicyV1 {
+            max_executed_wire_bytes: block_bytes
+                + exact.max_total_output_bytes
+                + exact.executed_reserve_bytes(),
+            ..exact
+        };
+        let over = ExecutionOutputPolicyV1 {
+            max_executed_wire_bytes: exact.max_executed_wire_bytes - 1,
+            ..exact
+        };
+        for (policy, accepted) in [(exact, true), (over, false)] {
+            policy.validate().expect("finite output profile");
+            let mut manifest = GenesisBuilder::new_without_executor(
+                ChainId::from("chain-executed-wire-limit"),
+                ".",
+                CryptoAdmissionPolicyV1::new(vec![
+                    Algorithm::Ed25519,
+                    Algorithm::Secp256k1,
+                    Algorithm::BlsNormal,
+                ])
+                .expect("explicit policy for the current genesis regression"),
+            )
+            .with_staking_policy(crate::staking_policy_authoring::fixture_policy())
+            .expect("explicit fixture staking policy")
+            .build_raw_for_test();
+            manifest.transactions[0]
+                .parameters
+                .get_or_insert_default()
+                .set_parameter(Parameter::Block(BlockParameter::ExecutionOutput(policy)));
+            let result = manifest.effective_parameters();
+            assert_eq!(result.is_ok(), accepted, "{policy:?}");
+            if !accepted {
+                assert!(
+                    format!("{:?}", result.unwrap_err()).contains("executed-wire limit"),
+                    "the refusal names the executed-wire limit"
+                );
+            }
         }
     }
 
@@ -4050,6 +4239,72 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn soranexus_taira_genesis_defines_every_sccp_route_asset() -> Result<()> {
+        use iroha_data_model::sccp::{
+            escrow::{sccp_route_asset_definition_id, sccp_route_asset_id_text},
+            registry::SCCP_ROUTE_NETWORKS_V1,
+        };
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../configs/soranexus/taira/genesis.template.json");
+        let value = norito::json::parse_value(&std::fs::read_to_string(&manifest_path)?)?;
+        let transactions = value
+            .get("transactions")
+            .and_then(norito::json::Value::as_array)
+            .ok_or_else(|| eyre!("{} missing transactions array", manifest_path.display()))?;
+        let instructions: Vec<_> = transactions
+            .iter()
+            .filter_map(|tx| tx.get("instructions"))
+            .filter_map(norito::json::Value::as_array)
+            .flatten()
+            .collect();
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            let id = sccp_route_asset_definition_id(network)
+                .expect("route asset")
+                .to_string();
+            let text = sccp_route_asset_id_text(network).expect("route asset text");
+            let definitions: Vec<_> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.get("Register")?.get("AssetDefinition"))
+                .filter(|definition| {
+                    definition.get("id").and_then(norito::json::Value::as_str) == Some(id.as_str())
+                })
+                .collect();
+            let [definition] = definitions.as_slice() else {
+                return Err(eyre!(
+                    "Taira genesis must define {network:?} asset `{id}` once"
+                ));
+            };
+            assert_eq!(
+                definition
+                    .get("spec")
+                    .and_then(|spec| spec.get("scale"))
+                    .and_then(norito::json::Value::as_u64),
+                Some(9),
+                "{network:?}"
+            );
+            assert_eq!(
+                definition
+                    .get("balance_scope_policy")
+                    .and_then(norito::json::Value::as_str),
+                Some("Global"),
+                "{network:?}"
+            );
+            let alias = format!("{text}#universal");
+            let targets: Vec<_> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.get("SetAssetDefinitionAlias"))
+                .filter(|binding| {
+                    binding.get("alias").and_then(norito::json::Value::as_str)
+                        == Some(alias.as_str())
+                })
+                .filter_map(|binding| binding.get("asset_definition_id"))
+                .filter_map(norito::json::Value::as_str)
+                .collect();
+            assert_eq!(targets, [id.as_str()], "{network:?}");
+        }
+        Ok(())
+    }
+    #[test]
     fn soranexus_taira_genesis_binds_sorafs_appeal_xor_at_scale_nine() -> Result<()> {
         const SORA_XOR_ID: &str = "61CtjvNd9T3THAR65GsMVHr82Bjc";
         const SORA_XOR_ALIAS: &str = "xor#sora.universal";
@@ -4164,7 +4419,7 @@ mod tests {
             assert!(
                 policy
                     .allowed_curves()
-                    .any(|curve| curve.algorithm() == Algorithm::BlsNormal)
+                    .any(|curve| curve.try_algorithm() == Some(Algorithm::BlsNormal))
             );
             assert!(
                 value.get("crypto").is_none(),

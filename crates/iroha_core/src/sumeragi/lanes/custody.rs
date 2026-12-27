@@ -261,12 +261,23 @@ fn pin_signers(
         .map_err(|(_rows, error)| signers_admission_attempt_error(error))
 }
 
-/// Carry forward monotone signed policy and mark exact retirement before records are removed.
-pub(super) fn prepare_retirement(
+/// Apply one retirement decision to both the live record and its original
+/// custody. A registered settlement retains the incarnation past its scheduled
+/// height until the last bundle releases it in Global State.
+pub(super) fn retire(
     state: &mut SumeragiLaneState,
     world: &impl WorldReadOnly,
     height: u64,
+    held: impl FnOnce() -> std::collections::BTreeSet<iroha_crypto::Hash>,
 ) -> Result<(), Attempt<CustodyViolation>> {
+    let due =
+        |record: &SumeragiLaneRecord| record.retirement_height().is_some_and(|end| end <= height);
+    let held = state.lanes.iter().any(due).then(held).unwrap_or_default();
+    let removing = |record: &SumeragiLaneRecord| {
+        due(record)
+            && !iroha_crypto::Hash::from_marked_bytes(record.incarnation)
+                .is_some_and(|id| held.contains(&id))
+    };
     let parameters = world
         .sumeragi_npos_parameters()
         .map_err(|error| error.map_rejection(|_| CustodyViolation::MissingPolicy))?;
@@ -296,17 +307,17 @@ pub(super) fn prepare_retirement(
             // The lane step has already applied this carrier's merges. Retain its final exact
             // frontier before retirement removes the live routing record in the same step.
             obligation.merged = record.merged;
-            if record
-                .retirement_height()
-                .is_some_and(|retirement| retirement <= height)
+            if removing(record)
+                || (cfg!(all(test, sumeragi_core_mutation = "HC891")) && due(record))
             {
-                obligation.retired_at = record.retirement_height();
+                obligation.retired_at = Some(height);
             }
         }
         obligation
             .validate()
             .map_err(|_| CustodyViolation::Obligation)?;
     }
+    state.lanes.retain(|record| !removing(record));
     state.custody.retain(|obligation| {
         obligation.retains_at(height).unwrap_or(true) || has_retained_evidence(world, obligation)
     });
@@ -426,16 +437,68 @@ pub fn retains_registration_with_parameters(
     height: u64,
     parameters: Option<&iroha_data_model::parameter::system::SumeragiNposParameters>,
 ) -> bool {
+    world
+        .sumeragi_lanes()
+        .custody
+        .iter()
+        .any(|obligation| retains_stake(world, record, obligation, height, parameters))
+}
+
+fn retains_stake(
+    world: &impl WorldReadOnly,
+    record: &PublicLaneValidatorRecord,
+    obligation: &SumeragiLaneCustody,
+    height: u64,
+    parameters: Option<&iroha_data_model::parameter::system::SumeragiNposParameters>,
+) -> bool {
+    (effective_retains_at(obligation, parameters, height)
+        || has_pending_evidence(world, obligation))
+        && obligation.signers.as_slice().iter().any(|entry| {
+            entry.binding.activation_height == record.activation_height
+                && entry
+                    .binding
+                    .names_account(record.lane_id, &record.validator)
+                    .unwrap_or(true)
+        })
+}
+
+/// Original lane creations that can still distinguish two candidate stake lots.
+/// A cut at the newest start already holds every proposed lot equally.
+pub(crate) fn retained_stake_cuts(
+    world: &impl WorldReadOnly,
+    record: &PublicLaneValidatorRecord,
+    height: u64,
+    parameters: &iroha_data_model::parameter::system::SumeragiNposParameters,
+    cuts: std::ops::Range<u64>,
+) -> impl Iterator<Item = u64> {
+    world
+        .sumeragi_lanes()
+        .custody
+        .iter()
+        .filter(move |obligation| {
+            cuts.contains(&obligation.created_at)
+                && retains_stake(world, record, obligation, height, Some(parameters))
+        })
+        .map(|obligation| obligation.created_at)
+}
+
+/// A later incarnation cannot renew a nominator's frozen liability. Earlier
+/// matching signers retain their exact retirement and pending-evidence fences.
+pub(crate) fn retains_nomination(
+    world: &impl WorldReadOnly,
+    record: &PublicLaneValidatorRecord,
+    pending: &iroha_data_model::nexus::PublicLaneUnbonding,
+    height: u64,
+    parameters: Option<&iroha_data_model::parameter::system::SumeragiNposParameters>,
+) -> bool {
     world.sumeragi_lanes().custody.iter().any(|obligation| {
-        (effective_retains_at(obligation, parameters, height)
-            || has_pending_evidence(world, obligation))
-            && obligation.signers.as_slice().iter().any(|entry| {
-                let binding = &entry.binding;
-                binding.activation_height == record.activation_height
-                    && binding
-                        .names_account(record.lane_id, &record.validator)
-                        .unwrap_or(true)
-            })
+        obligation.created_at <= pending.slashable_through_height
+            && pending
+                .lots
+                .range(..=obligation.created_at)
+                .next()
+                .is_some()
+            && retains_stake(world, record, obligation, height, parameters)
     })
 }
 

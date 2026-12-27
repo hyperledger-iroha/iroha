@@ -293,28 +293,28 @@ registry fixture generator and focused Torii/cache tests before promoting
 gateway builds:
 
 1. **Fixture refresh.** Run
-   `cargo xtask sorafs-pin-fixtures --out crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json`
-   to rebuild the canonical snapshot. The snapshot includes the signed
+   `UPDATE_FIXTURES=1 cargo test -p iroha_core --features iroha-core-tests --test iroha_core_group_04 pin_registry::pin_registry_snapshot_matches_fixture -- --exact`
+   to rebuild the canonical snapshot from the certified test genesis. The test
+   deliberately fails after writing the file. Review the diff and repeat the
+   command without `UPDATE_FIXTURES=1` to verify the snapshot. Each provider
+   completion must name the exact height-one block stored in Kura.
+   The snapshot includes the signed
    `AliasProofBundleV1` for `sora/docs`, the approved manifest, and the
    replication order used by pin registry tests. Store the resulting digest in
    the release evidence bundle.
-2. **Gateway bootstrap.** Start Torii with the normal `sorafs_alias_cache`
-   policy from `iroha_config`; the alias proof is supplied through the pin
-   registry snapshot or through `sorafs_cli manifest submit --alias-namespace=...
-   --alias-name=... --alias-proof=...` when testing a live registration path.
-3. **TTL verification.**
-   - Run the Torii alias-cache tests, including
-     `cargo test -p iroha_torii --test sorafs_discovery sorafs_pin_manifest_returns_ok_with_fresh_alias_cache_headers`
-     and the refresh-window, stale, successor, and governance variants in the
-     same test target.
-   - Confirm `Cache-Control`, `Age`, `Warning`, `sora-proof-status`, `sora-name`,
-     and response JSON `cache_state`/`cache_evaluation` fields match the
-     expected fresh, refresh, hold, or refusal state.
+2. **Gateway bootstrap.** Start Torii with the `sorafs_alias_cache` policy
+   from `iroha_config` and the signed alias proof from the pin registry snapshot.
+3. **TTL verification.** Run
+   `cargo test -p iroha_torii --features test-fixtures --test torii_nexus_sorafs sorafs_discovery::`.
+   The [discovery tests](../crates/iroha_torii/tests/sorafs_discovery.rs)
+   check fresh, refreshing, stale, expired and revoked alias projections,
+   successor refusal and header projections. Inspect the alias listing's
+   `cache_state`, `cache_decision` and `cache_evaluation` alongside the
+   finalized pin record.
 4. **Negative path checks.** Run
-   `cargo test -p iroha_torii --test sorafs_discovery sorafs_pin_register_rejects_invalid_alias_proof`
-   and keep `cargo test -p sorafs_manifest alias_cache --lib` in the focused
-   validation set so invalid bundles and expired proofs fail before gateway
-   promotion.
+   `cargo test -p iroha_core --features iroha-core-tests --lib register_manifest_rejects_malformed_alias_proof_without_side_effects`
+   for registration refusal and `cargo test -p sorafs_manifest --lib alias_cache`
+   for canonical decoding and signer checks.
 5. **Report & artifacts.** Archive the regenerated snapshot, test logs, response
    header captures, and telemetry samples for
    `torii_sorafs_alias_cache_refresh_total{result,reason}` plus

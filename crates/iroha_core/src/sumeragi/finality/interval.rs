@@ -440,7 +440,8 @@ fn build_interval_in_cache_scope(
             // starts at signed genesis, exactly as without a ladder.
             let resumed = match source.resume_point(limits.from) {
                 Some(checkpoint) => {
-                    if workspace.stage(|| reader.resume_proof_prefix(&checkpoint))? {
+                    let scope = iroha_data_model::sumeragi_finality::QueryWireScope::begin();
+                    if workspace.stage(|| reader.resume_proof_prefix(&checkpoint, scope))? {
                         Some(checkpoint)
                     } else {
                         source.forget_from(checkpoint.height());

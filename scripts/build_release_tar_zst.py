@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build a deterministic tar.zst from an exact normalized staged inventory."""
+"""Build a deterministic tar.zst with Python 3.11+ and an exact reviewed zstd.
+
+For a macOS zstd using @loader_path/../lib, supply the independent digest of
+the same installation's libzstd.1.dylib. No ambient search path is needed.
+"""
 
 from __future__ import annotations
 
@@ -73,6 +77,8 @@ def main() -> int:
     parser.add_argument("--source-date-epoch", required=True)
     parser.add_argument("--zstd", required=True)
     parser.add_argument("--trusted-zstd-sha256", required=True)
+    parser.add_argument("--trusted-zstd-dylib-sha256",
+                        help="Reviewed SHA256 of ../lib/libzstd.1.dylib on macOS")
     parser.add_argument("--file", action="append", default=[])
     parser.add_argument("--file-list-json", action="append", default=[])
     parser.add_argument("--executable", action="append", default=[])
@@ -123,6 +129,23 @@ def main() -> int:
         if not pinned_zstd.mode & stat.S_IXUSR:
             raise ReleaseArtifactError("zstd executable must be owner-executable")
 
+        dylib_pin = args.trusted_zstd_dylib_sha256
+        if dylib_pin is not None:
+            if sys.platform != "darwin" or re.fullmatch(r"[0-9a-f]{64}", dylib_pin) is None:
+                raise ReleaseArtifactError("zstd dylib requires macOS and a lowercase SHA256")
+            # Homebrew uses a versioned filename with a same-directory link.
+            # Only copy the stable regular file, never the link or the whole prefix.
+            lib_dir = zstd.absolute().parent.parent / "lib"
+            link = lib_dir / "libzstd.1.dylib"
+            library = link.resolve(strict=True)
+            if library.parent != lib_dir:
+                raise ReleaseArtifactError("zstd dylib must belong to the reviewed lib directory")
+            pinned_library, library_payload = stable_read_path(
+                library, max_size=MAX_ZSTD_EXECUTABLE_SIZE,
+            )
+            if pinned_library.sha256 != dylib_pin:
+                raise ReleaseArtifactError("zstd dylib SHA256 is not trusted")
+
         stage = Path(args.stage_root)
         if scan_inventory_paths(stage) != files:
             raise ReleaseArtifactError(
@@ -155,11 +178,19 @@ def main() -> int:
             dir=temp_parent,
         ) as tool_directory_raw:
             tool_directory = Path(tool_directory_raw)
-            private_zstd = tool_directory / "zstd"
+            private_zstd = tool_directory / "bin/zstd"
+            private_zstd.parent.mkdir(mode=0o700)
             exclusive_write_bytes(private_zstd, zstd_payload, mode=0o755)
             private_zstd_capture = stable_hash_path(private_zstd)
             if private_zstd_capture.sha256 != pinned_zstd.sha256:
                 raise ReleaseArtifactError("private zstd copy digest mismatch")
+            if dylib_pin is not None:
+                private_library = tool_directory / "lib/libzstd.1.dylib"
+                private_library.parent.mkdir(mode=0o700)
+                exclusive_write_bytes(private_library, library_payload, mode=0o644)
+                library_capture = stable_hash_path(private_library)
+                if library_capture.sha256 != dylib_pin:
+                    raise ReleaseArtifactError("private zstd dylib copy digest mismatch")
             with exclusive_output_fd(Path(args.output), mode=0o644) as output_fd:
                 try:
                     with tempfile.TemporaryFile() as error_file:
@@ -175,6 +206,8 @@ def main() -> int:
                             stdin=subprocess.PIPE,
                             stdout=output_fd,
                             stderr=error_file,
+                            env={k: v for k, v in os.environ.items()
+                                 if not k.startswith(("DYLD_", "LD_"))},
                         )
                         assert process.stdin is not None
                         with tarfile.open(
@@ -248,6 +281,11 @@ def main() -> int:
                                 "utf-8",
                                 errors="replace",
                             ).strip()
+                            if dylib_pin is None and "@rpath/libzstd.1.dylib" in rendered:
+                                raise ReleaseArtifactError(
+                                    "this macOS zstd needs --trusted-zstd-dylib-sha256 "
+                                    "for the reviewed ../lib/libzstd.1.dylib"
+                                )
                             raise ReleaseArtifactError(
                                 f"zstd failed with status {returncode}: {rendered}"
                             )
@@ -281,6 +319,12 @@ def main() -> int:
                     raise ReleaseArtifactError(
                         "private zstd copy changed during archive creation"
                     )
+                if dylib_pin is not None and (
+                    link.resolve(strict=True) != library
+                    or stable_hash_path(library) != pinned_library
+                    or stable_hash_path(private_library) != library_capture
+                ):
+                    raise ReleaseArtifactError("zstd dylib changed during archive creation")
     except (
         OSError,
         ReleaseArtifactError,

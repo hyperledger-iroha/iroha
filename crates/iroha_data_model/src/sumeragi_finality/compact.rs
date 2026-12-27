@@ -15,13 +15,13 @@ mod inclusion;
 pub use inclusion::CertifiedTransactionInclusionV1;
 
 const MAX_COMMIT_HEADER_BYTES: usize = 64 * 1024;
-const MAX_COMMIT_QC_BYTES: usize = 4 * 1024;
+const MAX_COMMIT_QC_BYTES: usize = 128 * 1024;
 
 /// Maximum canonical original certificate frame for one bounded epoch-sync response.
-/// This power-of-two ceiling covers the existing 64 KiB header, 4 KiB QC and 64 KiB result
+/// This power-of-two ceiling covers the existing 64 KiB header, 128 KiB QC and 512 KiB result
 /// limits plus canonical struct/vector/schema framing. The individual component limits
 /// still apply; this is a transport allocation bound, not an enlarged consensus result.
-pub const MAX_COMMIT_CERTIFICATE_BYTES_V1: usize = 256 * 1024;
+pub const MAX_COMMIT_CERTIFICATE_BYTES_V1: usize = 1024 * 1024;
 
 /// Original native header, `CommitQC` and signed execution-result preimage, without a block body.
 /// The ordered signing roster comes exclusively from independently authenticated epochs.
@@ -33,7 +33,7 @@ pub const MAX_COMMIT_CERTIFICATE_BYTES_V1: usize = 256 * 1024;
 pub struct SumeragiCommitCertificateV1 {
     /// Canonical native consensus header named by the quorum certificate.
     pub consensus_header: Vec<u8>,
-    /// Canonical exact-quorum BLS Commit certificate.
+    /// Canonical exact-quorum Commit certificate.
     pub commit_qc: Vec<u8>,
     /// Complete canonical native execution result, including its counted event root.
     pub result_preimage: Vec<u8>,
@@ -248,6 +248,9 @@ pub struct SumeragiCommitVerifierV1 {
     instance: Hash32,
     initial: ValidatorEpochContextV1,
     epochs: BTreeMap<u64, ValidatorEpochContextV1>,
+    // Indexed by the preparing epoch. An empty selection is itself certified,
+    // so a second certificate cannot silently replace it with another election.
+    selections: BTreeMap<u64, Option<crate::nexus::ValidatorCommitteePreparationV1>>,
 }
 
 impl SumeragiCommitVerifierV1 {
@@ -257,6 +260,7 @@ impl SumeragiCommitVerifierV1 {
     /// # Errors
     /// Private roots or an inconsistent signed genesis context are rejected.
     pub fn new(native: &SumeragiFinalityVerifier) -> Result<Self, FinalityError> {
+        let genesis = native.signed_genesis()?;
         need(
             matches!(
                 native.root_scope(),
@@ -265,25 +269,36 @@ impl SumeragiCommitVerifierV1 {
             "compact global finality requires global signed genesis",
         )?;
         let mut epochs = BTreeMap::new();
+        let mut selections = BTreeMap::new();
         let initial = native.initial_epoch();
         initial.validate().map_err(malformed)?;
         epochs.insert(initial.authorization.epoch, initial.clone());
-        for decision in native.decisions.values() {
+        for decision in native
+            .prior_selection
+            .as_deref()
+            .into_iter()
+            .chain(native.decisions.values())
+        {
             epochs.insert(
                 decision.schedule.current.authorization.epoch,
                 decision.schedule.current.clone(),
             );
             if let Some(boundary) = &decision.schedule.boundary {
+                selections.insert(
+                    boundary.next.authorization.epoch,
+                    boundary.preparation.clone(),
+                );
                 epochs.insert(boundary.next.authorization.epoch, boundary.next.clone());
             }
         }
         Ok(Self {
-            genesis_hash: native.genesis.hash(),
+            genesis_hash: genesis.hash(),
             network: initial.network_id,
             chain: native.chain_id().into(),
             instance: native.instance(),
             initial: initial.clone(),
             epochs,
+            selections,
         })
     }
 
@@ -299,13 +314,34 @@ impl SumeragiCommitVerifierV1 {
         &self.chain
     }
 
+    /// Earlier selecting proof needed alongside the three most recent full proofs.
+    ///
+    /// First verify all boundary certificates below `tip` in order. The earliest
+    /// decision with an available parent is at `tip - 1`. Only its preparing
+    /// epoch can carry a frozen selection from outside that recent window.
+    #[must_use]
+    pub fn checkpoint_selection_height(&self, tip: u64) -> Option<u64> {
+        let height = tip.checked_sub(1)?;
+        let first = height.checked_sub(1)?;
+        self.selections
+            .values()
+            .rev()
+            .flatten()
+            .find(|selection| {
+                selection.selection_height < height && height < selection.first_height
+            })
+            .map(|selection| selection.selection_height)
+            .filter(|selection| *selection < first)
+    }
+
     /// Produce a full restart checkpoint from native quorum-certified recent decisions.
     ///
     /// The original height-one checkpoint must name this reader's selected signed genesis.
     /// Each later decision is authenticated by this reader's exact native Commit quorum;
     /// missing epochs still require their incumbent boundary certificates first. Exactly the
     /// last three full proofs (or all heights below three) bind canonical executed bodies to
-    /// those certified results. Every retained successor additionally undergoes the ordinary
+    /// those certified results. If an earlier preparation is still needed, prepend its
+    /// full selecting proof to the window. Every retained successor additionally undergoes the ordinary
     /// native parent, schedule and payload-availability checks before checkpoint export.
     /// No remote checkpoint or candidate roster becomes a trust root. Success authenticates
     /// historical execution only; it does not establish fresh peer or quorum readiness.
@@ -329,10 +365,11 @@ impl SumeragiCommitVerifierV1 {
         let tip = proofs
             .last()
             .ok_or_else(|| FinalityError("compact checkpoint requires recent proofs".into()))?;
+        let recent = usize::try_from(tip.height().min(3)).map_err(malformed)?;
         need(
             tip.height() >= 2
                 && tip.height() < u64::MAX
-                && proofs.len() == usize::try_from(tip.height().min(3)).map_err(malformed)?,
+                && (proofs.len() == recent || (recent == 3 && proofs.len() == 4)),
             "compact checkpoint requires the exact recent proof window",
         )?;
         let first = tip.height().saturating_sub(2).max(1);
@@ -344,6 +381,25 @@ impl SumeragiCommitVerifierV1 {
         )?;
         native.decisions.clear();
         let mut candidate = self.clone();
+        let (earlier, proofs) = proofs.split_at(proofs.len() - recent);
+        if let [selection] = earlier {
+            let decoded = selection.decode_checked(CertifiedResultScope::TairaGlobal)?;
+            let certified =
+                candidate.verify(&SumeragiCommitCertificateV1::from_block(&decoded.block)?)?;
+            need(
+                selection.height() < first
+                    && certified.core_hash == decoded.core_hash
+                    && certified.certified_result == decoded.certified_result
+                    && certified
+                        .commitment()
+                        .schedule
+                        .boundary
+                        .as_ref()
+                        .is_some_and(|b| b.preparation.is_some()),
+                "compact checkpoint requires the exact selecting proof",
+            )?;
+            native.prior_selection = Some(Box::new(SumeragiFinalityVerifier::decision(&decoded)));
+        }
         for (offset, proof) in proofs.iter().enumerate() {
             need(
                 proof.height() == first + u64::try_from(offset).map_err(malformed)?,
@@ -368,6 +424,27 @@ impl SumeragiCommitVerifierV1 {
             native
                 .decisions
                 .insert(proof.height(), SumeragiFinalityVerifier::decision(&decoded));
+        }
+        if let Some(decision) = native.decisions.get(&(first + 1)) {
+            let current = &decision.schedule.current;
+            let selected = native
+                .selection_for(current)
+                .and_then(|decision| decision.schedule.boundary.as_ref());
+            need(
+                selected.and_then(|boundary| boundary.preparation.as_ref())
+                    == candidate
+                        .selections
+                        .get(&current.authorization.epoch)
+                        .and_then(Option::as_ref)
+                    && native.prior_selection.as_ref().is_none_or(|prior| {
+                        prior
+                            .schedule
+                            .boundary
+                            .as_ref()
+                            .is_some_and(|b| b.next == *current)
+                    }),
+                "compact checkpoint omits or changes the selecting decision",
+            )?;
         }
         let checkpoint = native.export_checkpoint(tip)?;
         *self = candidate;
@@ -413,7 +490,7 @@ impl SumeragiCommitVerifierV1 {
     ///
     /// # Errors
     /// Missing epoch transitions, stale or substituted rosters, wrong scope, height/result
-    /// bindings, noncanonical bytes, malformed schedules and invalid exact-quorum BLS fail.
+    /// bindings, noncanonical bytes, malformed schedules and invalid exact-quorum fail.
     /// A failure leaves all retained authority unchanged.
     pub fn verify(
         &mut self,
@@ -461,12 +538,27 @@ impl SumeragiCommitVerifierV1 {
             .verify_qc(&qc)
             .map_err(|error| FinalityError(format!("commit certificate: {error:?}")))?;
         if let Some(boundary) = &commitment.schedule.boundary {
+            preparation::validate_outcome(
+                selected,
+                &boundary.next,
+                self.selections
+                    .get(&selected.authorization.epoch)
+                    .and_then(Option::as_ref),
+            )?;
+            let epoch = boundary.next.authorization.epoch;
+            need(
+                self.selections
+                    .get(&epoch)
+                    .is_none_or(|prior| prior == &boundary.preparation),
+                "conflicting certified committee preparation",
+            )?;
             if let Some(previous) = self.epochs.get(&boundary.next.authorization.epoch) {
                 need(
                     previous == &boundary.next,
                     "conflicting certified epoch successor",
                 )?;
             }
+            self.selections.insert(epoch, boundary.preparation.clone());
             self.epochs
                 .insert(boundary.next.authorization.epoch, boundary.next.clone());
         }

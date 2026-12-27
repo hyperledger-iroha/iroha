@@ -2,12 +2,12 @@
 //!
 //! This parser grants no source authority. The caller retains the original frame and
 //! prepared canonical controls and authenticates the complete outer record. Every
-//! actual effect/member vector, compact key and Quantity digit allocation is charged
-//! before allocation and survives a later field refusal. No encoded-byte multiplier
-//! or decoded-object authority replaces the original pool.
+//! actual effect vector and Quantity digit allocation is charged before allocation
+//! and survives a later field refusal; a balance account is a 50-byte ID that
+//! retains none. No encoded-byte multiplier or decoded-object authority replaces
+//! the original pool.
 
 use super::*;
-use crate::account::prepared_decode::{AccountDecodeError, AccountDestination, ControllerCustody};
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferError};
 use iroha_primitives::numeric::{
     ChargedQuantity, PreparedQuantityDecode, QuantityDecodeAdmissionError,
@@ -26,9 +26,6 @@ pub enum FastpqEffectsDecodeError {
     /// Canonical malformed field, preserving the original diagnostic.
     #[error(transparent)]
     Codec(#[from] norito::Error),
-    /// Intrinsic canonical controller error, with no allocated replacement diagnostic.
-    #[error(transparent)]
-    Controller(#[from] crate::account::MultisigPolicyError),
     /// The original finite pool or allocator refused the concrete backing.
     #[error(transparent)]
     Allocation(#[from] ChargedBufferError),
@@ -46,16 +43,6 @@ pub enum FastpqEffectsDecodeError {
     Invariant(&'static str),
 }
 use FastpqEffectsDecodeError as Error;
-impl From<AccountDecodeError> for Error {
-    fn from(error: AccountDecodeError) -> Self {
-        match error {
-            AccountDecodeError::Codec(error) => Self::Codec(error),
-            AccountDecodeError::Multisig(error) => Self::Controller(error),
-            AccountDecodeError::Allocation(error) => Self::Allocation(error),
-            AccountDecodeError::Invariant(error) => Self::Invariant(error),
-        }
-    }
-}
 impl From<QuantityDecodeAdmissionError> for Error {
     fn from(error: QuantityDecodeAdmissionError) -> Self {
         match error {
@@ -131,7 +118,6 @@ fn invalid_tag() -> Error {
 
 struct EffectCustody {
     parser: Option<EffectDestination>,
-    accounts: [Option<ControllerCustody>; 2],
     quantities: [Option<AllocationCharge>; 5],
 }
 impl EffectCustody {
@@ -140,26 +126,16 @@ impl EffectCustody {
             .as_ref()
             .is_none_or(|parser| parser.belongs_to(pool))
             && self
-                .accounts
-                .iter()
-                .flatten()
-                .all(|owner| owner.belongs_to(pool))
-            && self
                 .quantities
                 .iter()
                 .flatten()
                 .all(|owner| owner.belongs_to(pool))
     }
     fn bytes(&self) -> Option<usize> {
-        let bytes = self
-            .accounts
-            .iter()
-            .flatten()
-            .try_fold(0usize, |n, c| n.checked_add(c.bytes()?))?;
         self.quantities
             .iter()
             .flatten()
-            .try_fold(bytes, |n, c| n.checked_add(c.layout().size()))
+            .try_fold(0usize, |n, c| n.checked_add(c.layout().size()))
     }
 }
 struct ChargedEffect {
@@ -207,38 +183,21 @@ impl AllocatedFastpqEffectsV1 {
             .try_fold(bytes, |n, c| n.checked_add(c.bytes()?))
     }
 }
-struct ChargedBalance {
-    value: FastpqExecutionBalanceV1,
-    custody: ControllerCustody,
-}
+// A balance holds no allocation: its account is a 50-byte ID.
+#[derive(Default)]
 struct BalanceDestination {
-    account: AccountDestination,
-    complete: Option<ChargedBalance>,
+    account: Option<AccountId>,
+    complete: Option<FastpqExecutionBalanceV1>,
 }
 impl BalanceDestination {
-    fn new(pool: &AllocationBudget) -> Self {
-        Self {
-            account: AccountDestination::new(pool),
-            complete: None,
-        }
-    }
-    fn belongs_to(&self, pool: &AllocationBudget) -> bool {
-        self.account.belongs_to(pool)
-            && self
-                .complete
-                .as_ref()
-                .is_none_or(|v| v.custody.belongs_to(pool))
-    }
     fn decode(
         &mut self,
         bytes: &[u8],
-        pool: &AllocationBudget,
         cached: Option<&FastpqExecutionBalanceV1>,
     ) -> Result<(), Error> {
-        let cached = cached.or_else(|| self.complete.as_ref().map(|v| &v.value));
+        let cached = cached.or(self.complete.as_ref());
         let mut fields = BalanceFields {
             account: &mut self.account,
-            pool,
             cached,
         };
         let ((asset, (), scope), used) =
@@ -247,24 +206,19 @@ impl BalanceDestination {
         if cached.is_none() {
             let account = self
                 .account
-                .complete
                 .take()
                 .ok_or(Error::Invariant("missing balance account"))?;
-            self.complete = Some(ChargedBalance {
-                value: FastpqExecutionBalanceV1 {
-                    asset,
-                    account: account.value,
-                    scope,
-                },
-                custody: account.custody,
+            self.complete = Some(FastpqExecutionBalanceV1 {
+                asset,
+                account,
+                scope,
             });
         }
         Ok(())
     }
 }
 struct BalanceFields<'a> {
-    account: &'a mut AccountDestination,
-    pool: &'a AllocationBudget,
+    account: &'a mut Option<AccountId>,
     cached: Option<&'a FastpqExecutionBalanceV1>,
 }
 impl FieldDestination for BalanceFields<'_> {
@@ -286,9 +240,20 @@ impl DecodeField<1, AccountId> for BalanceFields<'_> {
         field: CanonicalField<'_, AccountId>,
     ) -> Result<(), DecodeIntoError<Error>> {
         field.with_payload(|bytes| {
-            self.account
-                .decode(bytes, self.pool, self.cached.map(|v| &v.account))
-                .map_err(|e| destination(e.into()))
+            // `AccountId`'s own decoder over its exact payload.
+            let (account, used) = <AccountId as ncore::DecodeFromSlice>::decode_from_slice(bytes)?;
+            finish(bytes, used).map_err(destination)?;
+            // A retry, or a cached balance, must carry the account it read first.
+            match self.cached.map(|v| &v.account).or(self.account.as_ref()) {
+                Some(original) if *original != account => Err(destination(Error::Invariant(
+                    "original balance account changed",
+                ))),
+                Some(_) => Ok(()),
+                None => {
+                    *self.account = Some(account);
+                    Ok(())
+                }
+            }
         })
     }
 }
@@ -337,16 +302,15 @@ struct EffectDestination {
     retired: Option<FastpqExecutionAssetV1>,
 }
 impl EffectDestination {
-    fn new(pool: &AllocationBudget) -> Self {
+    fn new() -> Self {
         Self {
-            balances: std::array::from_fn(|_| BalanceDestination::new(pool)),
+            balances: std::array::from_fn(|_| BalanceDestination::default()),
             quantities: std::array::from_fn(|_| QuantityDestination::default()),
             retired: None,
         }
     }
     fn belongs_to(&self, pool: &AllocationBudget) -> bool {
-        self.balances.iter().all(|v| v.belongs_to(pool))
-            && self.quantities.iter().all(|v| v.belongs_to(pool))
+        self.quantities.iter().all(|v| v.belongs_to(pool))
     }
     fn decode(
         &mut self,
@@ -432,7 +396,6 @@ impl EffectDestination {
     ) -> Result<(FastpqExecutionEffectKindV1, EffectCustody), Error> {
         let mut custody = EffectCustody {
             parser: None,
-            accounts: [None, None],
             quantities: std::array::from_fn(|_| None),
         };
         if kind == 3 {
@@ -474,16 +437,14 @@ impl EffectDestination {
             .complete
             .take()
             .expect("checked complete balance");
-        custody.accounts[0] = Some(source.custody);
         let value = if kind == 0 {
             let destination = self.balances[1]
                 .complete
                 .take()
                 .expect("checked complete destination");
-            custody.accounts[1] = Some(destination.custody);
             FastpqExecutionEffectKindV1::Transfer(FastpqExecutionTransferV1 {
-                source: source.value,
-                destination: destination.value,
+                source,
+                destination,
                 amount,
                 source_before: before,
                 source_after: after,
@@ -492,7 +453,7 @@ impl EffectDestination {
             })
         } else {
             let value = FastpqExecutionSupplyChangeV1 {
-                balance: source.value,
+                balance: source,
                 amount,
                 balance_before: before,
                 balance_after: after,
@@ -577,7 +538,7 @@ impl<const I: usize> DecodeField<I, FastpqExecutionBalanceV1> for KindFields<'_>
             .balances
             .get_mut(I)
             .ok_or_else(|| destination(Error::Invariant("balance field order")))?;
-        f.with_payload(|b| target.decode(b, self.pool, cached).map_err(destination))
+        f.with_payload(|b| target.decode(b, cached).map_err(destination))
     }
 }
 impl<const I: usize> DecodeField<I, Quantity> for KindFields<'_> {
@@ -637,7 +598,7 @@ impl PendingFastpqEffectsDecodeV1 {
             spans: ncore::RetainedElementSequence::new(pool),
             effects: None,
             ledger: None,
-            current: EffectDestination::new(pool),
+            current: EffectDestination::new(),
             context: None,
             phase: TapePhase::Pending,
             max_effects,
@@ -841,7 +802,7 @@ impl DecodeField<1, Vec<FastpqExecutionEffectV1>> for PendingFastpqEffectsDecode
                         .ok_or_else(|| destination(Error::Invariant("missing original effect")))?;
                     effect.custody.parser = Some(std::mem::replace(
                         &mut self.current,
-                        EffectDestination::new(&self.pool),
+                        EffectDestination::new(),
                     ));
                     effects.push_reserved(effect.value);
                     ledger.push_reserved(effect.custody);

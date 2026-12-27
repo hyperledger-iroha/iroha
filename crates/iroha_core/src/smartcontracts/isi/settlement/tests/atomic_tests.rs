@@ -590,6 +590,36 @@ fn atomic_settlement_rejects_intrabundle_financing_of_repeated_outgoing_debits()
 }
 
 #[test]
+fn sccp_shared_control_writer_preflights_without_spending_the_source_limit() {
+    use crate::smartcontracts::isi::asset::isi::{
+        prepare_outbound_asset_transfer_control_update, update_control_record,
+    };
+    use iroha_data_model::asset::{AssetTransferControlWindow, AssetTransferLimit};
+
+    let (state, movements, definition) = atomic_state(3);
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"atomic-fixture-carrier"));
+    let source = movements[0].source.clone();
+    let mut record = AssetTransferControlRecord::new(definition);
+    record.limits.push(AssetTransferLimit {
+        window: AssetTransferControlWindow::Day,
+        cap_amount: Some(Quantity::one()),
+    });
+    update_control_record(&mut tx, source.account(), record).unwrap();
+    let instruction = atomic_instruction(&tx, movements);
+    install_atomic_consents(&mut tx, &CARPENTER_ID, &instruction, None);
+    let before = atomic_observable_state(&tx);
+    admission_validate_atomic(&CARPENTER_ID, &mut tx, &instruction).unwrap();
+    assert_eq!(atomic_observable_state(&tx), before);
+    instruction.execute(&CARPENTER_ID, &mut tx).unwrap();
+    assert!(matches!(
+        prepare_outbound_asset_transfer_control_update(&tx, &source, &Quantity::one()),
+        Err(InstructionExecutionError::AssetTransferAdmission(_))
+    ));
+    assert!(!tx.is_execution_deferred());
+}
+
+#[test]
 fn atomic_settlement_final_aggregate_holding_limit_failure_changes_nothing() {
     for count in [3, 255] {
         let (state, movements, definition) = atomic_state(count);

@@ -11,7 +11,7 @@ export function registerToriiClientConnectSessionTests({
   createResponse,
   test,
 }) {
-  const appPublicKey = Buffer.alloc(32, 0x22);
+  const appPublicKey = Buffer.alloc(1184, 0x22);
   const nonce = Buffer.alloc(16, 0x33);
   const sid = generateConnectSid({
     networkId: VK_SIGNING_NETWORK_ID,

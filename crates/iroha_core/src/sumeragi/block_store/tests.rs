@@ -15,8 +15,11 @@ impl AvailabilitySchedule for Schedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, _height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(self.config.lock().clone())
+    fn height_config(
+        &self,
+        _height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        Ok(self.config.lock().clone().map(Into::into))
     }
 }
 struct Fixture {
@@ -427,11 +430,23 @@ fn invalid_full_qc_or_staged_certificate_never_reaches_kura() {
 fn borrowed_comparison_covers_complete_executed_projection_and_canonical_helpers() {
     let f = fixture();
     let bytes = f.body.payload().as_slice();
-    assert!(publication::matches_payload(&f.executed, bytes).unwrap());
-    assert!(!publication::matches_payload(&f.executed, &bytes[..bytes.len() - 1]).unwrap());
+    assert!(
+        publication::matches_payload(&f.executed, bytes)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        publication::matches_payload(&f.executed, &bytes[..bytes.len() - 1])
+            .unwrap()
+            .is_none()
+    );
     let mut bad = bytes.to_vec();
     bad[0] ^= 1;
-    assert!(!publication::matches_payload(&f.executed, &bad).unwrap());
+    assert!(
+        publication::matches_payload(&f.executed, &bad)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         f.executed
             .canonical_resultless_proposal()
@@ -555,6 +570,54 @@ fn staging_preserves_original_identity_across_lookup_and_clear() {
     assert!(f.store.staging().get(&f.qc.block_hash).is_none());
     assert_eq!(first.block_hash, f.qc.block_hash);
 }
+
+#[test]
+fn append_measurement_requires_success_and_the_original_staged_allocation() {
+    let f = fixture();
+    let staging = f.store.staging();
+    let original = StagedBlock {
+        block_hash: f.qc.block_hash,
+        executed: f.executed.clone(),
+    };
+    let independent = StagedBlock {
+        block_hash: original.block_hash,
+        executed: SharedSignedBlock::reserve(&f.store.execution_budget)
+            .unwrap()
+            .initialize(f.executed.as_ref().clone()),
+    };
+    assert_eq!(original.executed, independent.executed);
+    let identity = original.executed.executed_block_wire_identity().unwrap();
+    staging.stage(original.clone());
+    assert!(staging.appended_identity(&original).is_none());
+    f.store.kura.fail_next_store_for_tests();
+    assert!(f.store.append(&f.body, &f.qc).is_err());
+    assert!(staging.appended_identity(&original).is_none());
+    f.store.append(&f.body, &f.qc).unwrap();
+    let receipt = staging.appended_identity(&original).unwrap();
+    let (source, wire) = receipt.measurement();
+    assert!(SharedSignedBlock::ptr_eq(source, &original.executed));
+    assert_eq!(wire, identity);
+    assert!(staging.appended_identity(&independent).is_none());
+    {
+        let _busy = staging.slot.lock();
+        assert!(staging.appended_identity(&original).is_none());
+        staging.record_append(&original, identity);
+    }
+
+    // Replacing the slot between a writer's lookup and its successful I/O
+    // must not grant the replacement the original graph's measurement.
+    staging.stage(independent.clone());
+    staging.record_append(&original, identity);
+    assert!(staging.appended_identity(&original).is_none());
+    assert!(staging.appended_identity(&independent).is_none());
+    // Committed readback checks the stored source and complete QC afresh.
+    // It did not validate the replacement, even when their bytes are identical.
+    f.store.append(&f.body, &f.qc).unwrap();
+    assert!(staging.appended_identity(&independent).is_none());
+    staging.clear();
+    staging.record_append(&original, identity);
+    assert!(staging.appended_identity(&original).is_none());
+}
 #[test]
 fn real_valid_future_certificate_cannot_skip_a_height_and_reopening_keeps_original_chain() {
     let f = fixture();
@@ -625,7 +688,11 @@ fn untrusted_certificate_and_mismatching_staged_payload_are_never_written() {
     other.certify(different);
     let mut mismatching = decode_framed_signed_block(&other.latest().block_wire).unwrap();
     assert_eq!(mismatching.header().height().get(), 2);
-    assert!(!publication::matches_payload(&mismatching, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&mismatching, f.body.payload().as_slice())
+            .unwrap()
+            .is_none()
+    );
     // Keep the original valid certificate but provide another executed frame: it must fail
     // before publication even though the certificate and pool themselves are admitted.
     mismatching.set_commit_certificate(Some(c.clone()));
@@ -684,7 +751,11 @@ fn review_changed_executed_result_must_not_publish_under_original_certificate() 
         f.executed.commit_certificate()
     );
     assert!(changed.has_results());
-    assert!(publication::matches_payload(&changed, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&changed, f.body.payload().as_slice())
+            .unwrap()
+            .is_some()
+    );
     let commitment = iroha_data_model::sumeragi_finality::CertifiedResultV1::decode(
         changed.commit_certificate().unwrap().result_preimage(),
         f.store.root_scope.into(),
@@ -740,7 +811,11 @@ fn review_changed_executed_result_must_not_be_served_from_committed_storage() {
         f.executed.commit_certificate()
     );
     assert!(changed.has_results());
-    assert!(publication::matches_payload(&changed, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&changed, f.body.payload().as_slice())
+            .unwrap()
+            .is_some()
+    );
     let commitment = iroha_data_model::sumeragi_finality::CertifiedResultV1::decode(
         changed.commit_certificate().unwrap().result_preimage(),
         f.store.root_scope.into(),
@@ -1009,7 +1084,11 @@ fn changed_merged_execution_suffix_cannot_use_the_original_result_certificate() 
         changed.executed_block_wire_identity().unwrap(),
         f.executed.executed_block_wire_identity().unwrap(),
     );
-    assert!(publication::matches_payload(&changed, f.body.payload().as_slice()).unwrap());
+    assert!(
+        publication::matches_payload(&changed, f.body.payload().as_slice())
+            .unwrap()
+            .is_some()
+    );
     assert!(execution::validate(&changed, f.store.root_scope).is_err());
     let changed = iroha_data_model::block::SharedSignedBlock::reserve(&f.store.execution_budget)
         .unwrap()

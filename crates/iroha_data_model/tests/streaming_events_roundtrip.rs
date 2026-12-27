@@ -88,14 +88,15 @@ fn sample_ticket_envelope() -> TicketEnvelopeV1 {
         metadata: Metadata::default(),
     };
     let commitment = body.compute_commitment();
-    TicketEnvelopeV1 {
+    TicketEnvelopeV1::new(
         body,
         commitment,
-        zk_proof: Vec::new(),
-        signature: Signature::try_from_bytes(&[0x42u8; 64])
+        Vec::new(),
+        Signature::try_from_bytes(&[0x42u8; 64])
             .expect("nonzero streaming ticket signature fixture"),
-        nullifier: [0xBB; 32],
-    }
+        fixture_key_pair(0x01).public_key().clone(),
+        [0xBB; 32],
+    )
 }
 fn sample_ticket_record() -> StreamingTicketRecord {
     StreamingTicketRecord::new(

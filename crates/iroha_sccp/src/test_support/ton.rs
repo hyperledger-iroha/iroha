@@ -8,15 +8,19 @@
 //! predecessor references, and minter transactions emitting `sccp_transfer_to_taira` or
 //! `sccp_voided`, so tests drive the production light client end to end.
 
+use iroha_data_model::bridge::SccpNetworkV1;
 use std::collections::BTreeMap;
 
 use iroha_crypto::{Algorithm, KeyPair, Signature};
-use iroha_data_model::sccp::light_client::SccpLcBootstrapV1;
+use iroha_data_model::sccp::{inbound::SccpSourceProofBytesV1, light_client::SccpLcBootstrapV1};
 
 use crate::{
     light_client::{
-        proof::SccpLcBootstrapDataV1,
-        ton::{TonKeyBlockHopV1, TonLcBootstrapV1, TonShardLinkV1, TonSignedBlockV1},
+        proof::{SccpLcBootstrapDataV1, SccpSourceProofV1},
+        ton::{
+            TonKeyBlockHopV1, TonLcBootstrapV1, TonMasterchainAnchorV1, TonShardLinkV1,
+            TonSignedBlockV1, TonSourceProofV1,
+        },
     },
     ton_native::{
         TonBlockIdExtV1, TonBlockSignaturesV1, TonBoc, TonBocCell, TonOrdinaryBlockSignaturesV1,
@@ -511,6 +515,22 @@ pub struct SyntheticKeyBlockV1 {
 /// What a synthetic minter transaction emits.
 #[derive(Clone, Debug)]
 pub enum SyntheticTonEventV1 {
+    /// Rotation with an optional adjacent checkpoint. Separate emitter and height
+    /// fields allow testing signed transactions that must fail pairing.
+    Rotation {
+        /// Installed generation.
+        generation: u64,
+        /// Successor root.
+        committee_root: [u8; 32],
+        /// Installed deadline.
+        until_ms: u64,
+        /// First height of the successor.
+        start_height: u64,
+        /// Transaction time, in seconds.
+        now: u32,
+        /// Emitting account, handoff height and recorded header id.
+        checkpoint: Option<([u8; 32], u64, [u8; 32])>,
+    },
     /// `SccpFinalizedEvent`; the event contains no amount field.
     Finalized {
         /// Finalized message identity.
@@ -554,6 +574,7 @@ pub struct SyntheticShardBlockV1 {
 /// Deterministic synthetic TON chain.
 #[derive(Clone, Copy)]
 pub struct SyntheticTonChainV1 {
+    network: SccpNetworkV1,
     seed: [u8; 32],
 }
 
@@ -567,10 +588,21 @@ fn ext_blk_ref(arena: &mut CellArenaV1, block: &TonBlockIdExtV1) -> usize {
 }
 
 impl SyntheticTonChainV1 {
+    /// A synthetic TON testnet with the same validator construction and its own signed global ID.
+    pub fn testnet(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            network: SccpNetworkV1::TonTestnet,
+        }
+    }
+
     /// A chain derived from `seed`.
     #[must_use]
     pub fn new(seed: [u8; 32]) -> Self {
-        Self { seed }
+        Self {
+            seed,
+            network: SccpNetworkV1::TonMainnet,
+        }
     }
 
     /// Validator epoch `index`.
@@ -626,11 +658,12 @@ impl SyntheticTonChainV1 {
         arena.cell(&bits, &refs)
     }
 
-    fn block(arena: &mut CellArenaV1, info: usize, new_state: usize, extra: usize) -> usize {
+    fn block(&self, arena: &mut CellArenaV1, info: usize, new_state: usize, extra: usize) -> usize {
         let empty = arena.cell(&BitsV1::new(), &[]);
         let update = arena.merkle_update(empty, new_state);
         let mut bits = BitsV1::new();
-        bits.uint(0x11ef_55aa, 32).int(-239, 32);
+        bits.uint(0x11ef_55aa, 32)
+            .int(i64::from(self.network.ton_global_id().unwrap()), 32);
         arena.cell(&bits, &[info, empty, update, extra])
     }
 
@@ -741,7 +774,7 @@ impl SyntheticTonChainV1 {
         let mut state = BitsV1::new();
         state
             .uint(0x9023_afe2, 32)
-            .int(-239, 32)
+            .int(i64::from(self.network.ton_global_id().unwrap()), 32)
             .shard_ident(-1)
             .uint(1, 32)
             .uint(0, 32)
@@ -802,7 +835,7 @@ impl SyntheticTonChainV1 {
         );
         let account_blocks = Self::empty_account_blocks(&mut arena);
         let extra = Self::block_extra(&mut arena, account_blocks, None);
-        let root = Self::block(&mut arena, info, state, extra);
+        let root = self.block(&mut arena, info, state, extra);
         let block_id = self.master_id(seqno, arena.hash(root));
         SyntheticKeyBlockV1 {
             hop: TonKeyBlockHopV1 {
@@ -827,11 +860,16 @@ impl SyntheticTonChainV1 {
         until: u32,
     ) -> SccpLcBootstrapV1 {
         let key = self.key_block(seqno, seqno - 10, epoch, epoch, gen_utime, until, 0);
-        SccpLcBootstrapDataV1::Ton(TonLcBootstrapV1 {
+        let value = TonLcBootstrapV1 {
             block_id: key.hop.block.block_id,
             header_proof: key.hop.block.header_proof,
             config_proof: key.hop.config_proof,
-        })
+        };
+        match self.network {
+            SccpNetworkV1::TonMainnet => SccpLcBootstrapDataV1::Ton(value),
+            SccpNetworkV1::TonTestnet => SccpLcBootstrapDataV1::TonTestnet(value),
+            _ => unreachable!("synthetic TON chain"),
+        }
         .to_bootstrap()
         .expect("synthetic bootstrap")
     }
@@ -902,7 +940,7 @@ impl SyntheticTonChainV1 {
         );
         let account_blocks = Self::empty_account_blocks(&mut arena);
         let extra = Self::block_extra(&mut arena, account_blocks, Some(custom));
-        let root = Self::block(&mut arena, info, state, extra);
+        let root = self.block(&mut arena, info, state, extra);
         let block_id = self.master_id(seqno, arena.hash(root));
         (
             TonSignedBlockV1 {
@@ -920,6 +958,19 @@ impl SyntheticTonChainV1 {
         let mut body = BitsV1::new();
         let mut body_refs = Vec::new();
         match event {
+            SyntheticTonEventV1::Rotation {
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                ..
+            } => {
+                body.uint(0x5343_5252, 32)
+                    .uint(u128::from(*generation), 64)
+                    .bytes(committee_root)
+                    .uint(u128::from(*until_ms), 64)
+                    .uint(u128::from(*start_height), 64);
+            }
             SyntheticTonEventV1::Finalized { message_id, nonce } => {
                 body.uint(0x5343_464e, 32)
                     .bytes(message_id)
@@ -967,6 +1018,42 @@ impl SyntheticTonChainV1 {
         let mut arena = CellArenaV1::new();
         let body = Self::event_body(&mut arena, event);
         arena.boc(body)
+    }
+
+    /// Prove a successful minter event at logical time 500 in shard block 10,
+    /// anchored by masterchain block 150 under epoch zero (key block 100).
+    pub fn signed_event_proof(
+        &self,
+        minter: [u8; 32],
+        event: SyntheticTonEventV1,
+        master_time: u32,
+    ) -> SccpSourceProofBytesV1 {
+        let message_index = u16::from(matches!(
+            &event,
+            SyntheticTonEventV1::Rotation {
+                checkpoint: Some(_),
+                ..
+            }
+        ));
+        let genesis = self.genesis_shard();
+        let block = self.shard_block(10, &genesis, &genesis, &minter, Some(&(500, event, true)));
+        let (anchor, _) = self.master_block(150, 100, 0, master_time, &block.link.block_id, &[], 4);
+        let proof = TonSourceProofV1 {
+            masterchain: TonMasterchainAnchorV1::Signed(anchor),
+            shard_blocks: vec![block.link.clone()],
+            event_block_proof: block.link.header_proof,
+            transaction: block.transaction.expect("successful synthetic transaction"),
+            transaction_lt: 500,
+            message_index,
+            minter,
+        };
+        match self.network {
+            SccpNetworkV1::TonMainnet => SccpSourceProofV1::Ton(proof),
+            SccpNetworkV1::TonTestnet => SccpSourceProofV1::TonTestnet(proof),
+            _ => unreachable!("TON fixture"),
+        }
+        .to_bytes()
+        .expect("bounded event proof")
     }
 
     /// Exact linked account transaction fixture and its original representation hash.
@@ -1036,29 +1123,45 @@ impl SyntheticTonChainV1 {
         event: &SyntheticTonEventV1,
         succeed: bool,
     ) -> usize {
-        let body = Self::event_body(arena, event);
-        let mut message = BitsV1::new();
-        message
-            .uint(0b11, 2)
-            .std_address(0, minter)
-            .uint(0, 2)
-            .uint(u128::from(lt), 64)
-            .uint(1, 32)
-            .bit(false)
-            .bit(true);
-        let message = arena.cell(&message, &[body]);
-        let out_messages = hashmap_edge(
-            arena,
-            &[(
-                key_bits(&0_u16.to_be_bytes(), 15),
+        let (now, checkpoint) = match event {
+            SyntheticTonEventV1::Rotation {
+                now, checkpoint, ..
+            } => (*now, *checkpoint),
+            _ => (1, None),
+        };
+        let mut messages = Vec::new();
+        let mut emit = |arena: &mut CellArenaV1, sender: &[u8; 32], body: usize| {
+            let index = u16::try_from(messages.len()).expect("at most two events");
+            let mut message = BitsV1::new();
+            message
+                .uint(0b11, 2)
+                .std_address(0, sender)
+                .uint(0, 2)
+                .uint(u128::from(lt) + u128::from(index), 64)
+                .uint(u128::from(now), 32)
+                .bit(false)
+                .bit(true);
+            let message = arena.cell(&message, &[body]);
+            messages.push((
+                key_bits(&(index << 1).to_be_bytes(), 15),
                 LeafV1 {
                     bits: BitsV1::new(),
                     refs: vec![message],
                 },
-            )],
-            15,
-            None,
-        );
+            ));
+        };
+        if let Some((sender, height, checkpoint_id)) = checkpoint {
+            let mut body = BitsV1::new();
+            body.uint(0x5343_4b4e, 32)
+                .uint(u128::from(height), 64)
+                .bytes(&checkpoint_id);
+            let body = arena.cell(&body, &[]);
+            emit(arena, &sender, body);
+        }
+        let body = Self::event_body(arena, event);
+        emit(arena, minter, body);
+        let count = messages.len() as u128;
+        let out_messages = hashmap_edge(arena, &messages, 15, None);
         let out_messages = arena.cell(&out_messages.bits, &out_messages.refs);
         let mut auxiliary = BitsV1::new();
         auxiliary.bit(false).bit(true);
@@ -1090,10 +1193,10 @@ impl SyntheticTonChainV1 {
             .bit(false)
             .int(0, 32)
             .bit(false)
-            .uint(1, 16)
+            .uint(count, 16)
             .uint(0, 16)
             .uint(0, 16)
-            .uint(1, 16)
+            .uint(count, 16)
             .uint(0, 256)
             .uint(0, 3)
             .uint(0, 3);
@@ -1119,10 +1222,11 @@ impl SyntheticTonChainV1 {
             .uint(7, 4)
             .bytes(minter)
             .uint(u128::from(lt), 64)
-            .uint(0, 256)
+            // Reserve the all-zero cursor for the first account transaction.
+            .uint(u128::from(lt - 1), 256)
             .uint(u128::from(lt - 1), 64)
-            .uint(1, 32)
-            .uint(1, 15)
+            .uint(u128::from(now), 32)
+            .uint(count, 15)
             .uint(2, 2)
             .uint(2, 2)
             .zero_currency();
@@ -1201,7 +1305,7 @@ impl SyntheticTonChainV1 {
         );
         let extra = Self::block_extra(&mut arena, account_blocks, None);
         let empty = arena.cell(&BitsV1::new(), &[]);
-        let root = Self::block(&mut arena, info, empty, extra);
+        let root = self.block(&mut arena, info, empty, extra);
         let root_hash = arena.hash(root);
         SyntheticShardBlockV1 {
             link: TonShardLinkV1 {
@@ -1322,7 +1426,7 @@ impl SyntheticTonChainV1 {
         let state = arena.cell(
             BitsV1::new()
                 .uint(0x9023_afe2, 32)
-                .int(-239, 32)
+                .int(i64::from(self.network.ton_global_id().unwrap()), 32)
                 .shard_ident(0)
                 .uint(u128::from(shard_seqno), 32)
                 .uint(0, 32)
@@ -1348,7 +1452,7 @@ impl SyntheticTonChainV1 {
         );
         let account_blocks = Self::empty_account_blocks(&mut arena);
         let extra = Self::block_extra(&mut arena, account_blocks, None);
-        let root = Self::block(&mut arena, info, state, extra);
+        let root = self.block(&mut arena, info, state, extra);
         let root_hash = arena.hash(root);
         let shard = TonShardLinkV1 {
             block_id: TonBlockIdExtV1 {

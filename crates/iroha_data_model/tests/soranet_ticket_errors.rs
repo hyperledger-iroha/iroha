@@ -37,12 +37,12 @@ fn ticket_signature_errors_preserve_owned_details_and_source() {
     };
     assert!(std::ptr::eq(source, owned.as_ref()));
 
-    let missing_signatory = TicketSignatureError::MissingIssuerSignatory;
+    let key_mismatch = TicketSignatureError::IssuerKeyMismatch;
     assert_eq!(
-        missing_signatory.to_string(),
-        "ticket issuer account has no single signatory"
+        key_mismatch.to_string(),
+        "ticket issuer key does not match the issuer"
     );
-    assert!(std::error::Error::source(&missing_signatory).is_none());
+    assert!(std::error::Error::source(&key_mismatch).is_none());
 }
 #[test]
 fn ticket_signature_error_fits_two_pointer_words() {

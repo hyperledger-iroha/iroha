@@ -478,6 +478,8 @@ fn exercise(sources: &Sources, row: &Value, account_seed: u8, expected_branch: &
     let account: AccountId = decode(&frames[2]);
     let account_key = KeyPair::from_seed(vec![account_seed; 32], Algorithm::Ed25519);
     assert_eq!(account, AccountId::new(account_key.public_key().clone()));
+    // The 32-byte key the wallet presents with the account original at begin and finish.
+    let account_public_key: [u8; 32] = account_key.public_key().to_bytes().1.try_into().unwrap();
     let device = Path::new(row["custody_device"].as_str().unwrap());
     let platform = HostPlatform::existing(device, &credential);
     let payment = original(row, "payment.norito", KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1);
@@ -502,10 +504,20 @@ fn exercise(sources: &Sources, row: &Value, account_seed: u8, expected_branch: &
     )
     .unwrap_or_else(|_| panic!("complete signed native source admission failed"));
     let handle = Handle(id);
-    let challenge = open::begin(id, frames.each_ref().map(Vec::as_slice)).unwrap();
+    let challenge = open::begin(
+        id,
+        frames.each_ref().map(Vec::as_slice),
+        &account_public_key,
+    )
+    .unwrap();
     assert_eq!(challenge.kind, 15);
     let signature = Signature::try_new(account_key.private_key(), &challenge.bytes).unwrap();
-    assert_eq!(open::finish(id, signature.payload()).unwrap().kind, 16);
+    assert_eq!(
+        open::finish(id, &account_public_key, signature.payload())
+            .unwrap()
+            .kind,
+        16
+    );
     let actual_owner = owner(id).unwrap();
     wait_idle(&actual_owner);
     let before = snapshot(id).unwrap();
@@ -647,10 +659,18 @@ fn exercise(sources: &Sources, row: &Value, account_seed: u8, expected_branch: &
         )
         .unwrap();
         let pending = runtime
-            .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+            .begin(
+                &frames[0],
+                &frames[1],
+                &frames[2],
+                &account_public_key,
+                &frames[3],
+            )
             .unwrap();
         let signature = Signature::try_new(account_key.private_key(), pending.challenge()).unwrap();
-        let mut reopened = pending.finish(signature.payload()).unwrap();
+        let mut reopened = pending
+            .finish(&account_public_key, signature.payload())
+            .unwrap();
         assert_eq!(reopened.snapshot().unwrap(), awaiting_fold);
         assert_eq!(reopened.deferred_archive_summary().unwrap().count, 0);
         assert!(
@@ -669,10 +689,20 @@ fn exercise(sources: &Sources, row: &Value, account_seed: u8, expected_branch: &
     )
     .unwrap_or_else(|_| panic!("reopened complete signed native source admission failed"));
     let handle = Handle(id);
-    let challenge = open::begin(id, frames.each_ref().map(Vec::as_slice)).unwrap();
+    let challenge = open::begin(
+        id,
+        frames.each_ref().map(Vec::as_slice),
+        &account_public_key,
+    )
+    .unwrap();
     assert_eq!(challenge.kind, 15);
     let signature = Signature::try_new(account_key.private_key(), &challenge.bytes).unwrap();
-    assert_eq!(open::finish(id, signature.payload()).unwrap().kind, 16);
+    assert_eq!(
+        open::finish(id, &account_public_key, signature.payload())
+            .unwrap()
+            .kind,
+        16
+    );
     let actual_owner = owner(id).unwrap();
     wait_idle(&actual_owner);
     assert_eq!(snapshot(id).unwrap(), awaiting_fold);
@@ -726,10 +756,18 @@ fn exercise(sources: &Sources, row: &Value, account_seed: u8, expected_branch: &
     )
     .unwrap();
     let pending = runtime
-        .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+        .begin(
+            &frames[0],
+            &frames[1],
+            &frames[2],
+            &account_public_key,
+            &frames[3],
+        )
         .unwrap();
     let signature = Signature::try_new(account_key.private_key(), pending.challenge()).unwrap();
-    let mut reopened = pending.finish(signature.payload()).unwrap();
+    let mut reopened = pending
+        .finish(&account_public_key, signature.payload())
+        .unwrap();
     assert_eq!(reopened.snapshot().unwrap(), folded);
     assert_eq!(reopened.deferred_archive_summary().unwrap().count, 0);
     assert_eq!(

@@ -11,7 +11,7 @@ use iroha_data_model::{
             CreateAnonymousParliamentAttemptV1, RegisterParliamentCredentialV1,
             SubmitAnonymousParliamentTransitionV1,
         },
-        types::MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1,
+        types::{MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1, ProposalKind},
     },
     isi::{InstructionBox, framed_instruction_payload},
 };
@@ -47,6 +47,12 @@ pub(crate) async fn attempt(
             .trim_start_matches('/'),
     )
     .await?;
+    // Only the runtime creator can freeze the notice and proposal time from State.
+    if matches!(&instruction.proposal, ProposalKind::RuntimeUpgrade(_)) {
+        return Err(conversion_error(
+            "runtime proposals require their original signed runtime creator".to_owned(),
+        ));
+    }
     if instruction.attempt_sequence > MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 {
         return Err(conversion_error(
             "Parliament attempt sequence exceeds the V1 retry limit".to_owned(),

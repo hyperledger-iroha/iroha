@@ -82,18 +82,21 @@ fn original_archive_read_refusal_preserves_pool_release_and_same_lane_prefix() {
     let wait = release.clone();
     let mut context = Context::from_waker(std::task::Waker::noop());
     assert!(registration.poll_wait(&wait, &mut context).is_pending());
-    let retained = path.with_extension("original-source-refusal");
-    std::fs::rename(&path, &retained).unwrap();
-    std::fs::write(&path, b"a replacement cannot become this pending read").unwrap();
-    drop(occupied);
-    assert!(registration.poll_wait(&wait, &mut context).is_ready());
-    assert_eq!(budget.limit_bytes(), limit);
-    scan.complete().unwrap();
-    let authority = scan.finish().expect("same original full prefix completes");
-    assert!(authority.belongs_to(&budget));
-    drop(authority);
-    drop(registration);
-    assert_eq!(budget.reserved_bytes(), baseline);
+    let retained = super::super::tests::retry_with_history_replacement(
+        &path,
+        b"a replacement cannot become this pending read",
+        || {
+            drop(occupied);
+            assert!(registration.poll_wait(&wait, &mut context).is_ready());
+            assert_eq!(budget.limit_bytes(), limit);
+            scan.complete().unwrap();
+            let authority = scan.finish().expect("same original full prefix completes");
+            assert!(authority.belongs_to(&budget));
+            drop(authority);
+            drop(registration);
+            assert_eq!(budget.reserved_bytes(), baseline);
+        },
+    );
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(retained, path).unwrap();
 }

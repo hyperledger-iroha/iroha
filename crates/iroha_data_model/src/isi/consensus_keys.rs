@@ -204,63 +204,20 @@ impl crate::seal::Instruction for ApplyThresholdKeyLifecycleCertificateV1 {}
 impl crate::seal::Instruction for RegisterConsensusKey {}
 impl crate::seal::Instruction for RotateConsensusKey {}
 impl crate::seal::Instruction for DisableConsensusKey {}
-fn consensus_key_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-macro_rules! impl_decode_key_record_instruction {
-    ($ty:ident) => {
-        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
-            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-                let flags = consensus_key_decode_flags();
-                let mut offset = 0usize;
-                let id = super::decode_aos_canonical_field::<crate::consensus::ConsensusKeyId>(
-                    super::read_aos_field(bytes, &mut offset, flags)?,
-                    flags,
-                )?;
-                let record = super::decode_aos_canonical_field::<
-                    crate::consensus::ConsensusKeyRecord,
-                >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-                if offset != bytes.len() {
-                    return Err(norito::core::Error::LengthMismatch);
-                }
-                norito::core::note_payload_access(bytes, offset);
-                Ok((Self { id, record }, offset))
-            }
-        }
-    };
-}
-impl_decode_key_record_instruction!(RegisterConsensusKey);
-impl_decode_key_record_instruction!(RotateConsensusKey);
-impl<'a> norito::core::DecodeFromSlice<'a> for DisableConsensusKey {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = consensus_key_decode_flags();
-        let mut offset = 0usize;
-        let id = super::decode_aos_canonical_field::<crate::consensus::ConsensusKeyId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { id }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for ApplyThresholdKeyLifecycleCertificateV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = consensus_key_decode_flags();
-        let mut offset = 0usize;
-        let certificate = super::decode_aos_canonical_field::<ThresholdKeyLifecycleCertificateV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { certificate }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterConsensusKey {
+    id: crate::consensus::ConsensusKeyId,
+    record: crate::consensus::ConsensusKeyRecord,
+});
+super::impl_aos_decode_from_slice!(RotateConsensusKey {
+    id: crate::consensus::ConsensusKeyId,
+    record: crate::consensus::ConsensusKeyRecord,
+});
+super::impl_aos_decode_from_slice!(DisableConsensusKey {
+    id: crate::consensus::ConsensusKeyId,
+});
+super::impl_aos_decode_from_slice!(ApplyThresholdKeyLifecycleCertificateV1 {
+    certificate: ThresholdKeyLifecycleCertificateV1,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

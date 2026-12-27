@@ -22,7 +22,8 @@ final class ConnectSessionTests: XCTestCase {
         let client = ConnectClient(url: URL(string: "wss://example.test")!,
                                    webSocketFactory: StubWebSocketFactory(task: stub).factory)
         await client.start()
-        let appPublicKey = Data(repeating: 0x02, count: 32)
+        let appKeyPair = try ConnectCrypto.generateKeyPair()
+        let appPublicKey = appKeyPair.publicKey
         let nonce = Data(repeating: 0x03, count: 16)
         let sessionID = try ConnectCrypto.deriveSessionID(
             networkID: TestNetworkIds.canonical,
@@ -30,7 +31,7 @@ final class ConnectSessionTests: XCTestCase {
             nonce: nonce
         )
         let session = try ConnectSession(networkID: TestNetworkIds.canonical,
-                                         appPublicKey: appPublicKey,
+                                         appKeyPair: appKeyPair,
                                          nonce: nonce,
                                          relayToken: "relay-token",
                                          client: client)
@@ -71,10 +72,13 @@ final class ConnectSessionTests: XCTestCase {
             while stub.pendingReceives.isEmpty {
                 try await Task.sleep(nanoseconds: 1_000_000)
             }
-            let accountID = try AccountId.make(publicKey: accountPublicKey)
+            let accountID = try AccountId.make(publicKey: accountPublicKey, algorithm: "ed25519")
             let walletSignature = try Self.validEd25519Signature(message: "connect approve")
-            let approve = ConnectApprove(walletPublicKey: Data(repeating: 0xBB, count: 32),
+            let approve = ConnectApprove(walletCiphertext: Data(repeating: 0xBB, count: 1088),
                                          accountID: accountID,
+                                         accountPublicKey: try ConnectCrypto.accountPublicKeyFrame(
+                                             algorithm: .ed25519, publicKey: accountPublicKey
+                                         ),
                                          permissions: nil,
                                          proof: nil,
                                          walletSignature: ConnectWalletSignature(algorithm: "ed25519",
@@ -91,7 +95,11 @@ final class ConnectSessionTests: XCTestCase {
         let control = try await session.nextControlFrame()
         try await emitTask.value
         if case .approve(let approve) = control {
-            XCTAssertEqual(approve.accountID, try AccountId.make(publicKey: accountPublicKey))
+            XCTAssertEqual(approve.accountID, try AccountId.make(publicKey: accountPublicKey, algorithm: "ed25519"))
+            XCTAssertEqual(
+                approve.accountPublicKey,
+                try ConnectCrypto.accountPublicKeyFrame(algorithm: .ed25519, publicKey: accountPublicKey)
+            )
         } else {
             XCTFail("expected approve frame")
         }
@@ -101,10 +109,11 @@ final class ConnectSessionTests: XCTestCase {
         let stub = StubWebSocketTask()
         let client = ConnectClient(url: URL(string: "wss://example.test")!,
                                    webSocketFactory: StubWebSocketFactory(task: stub).factory)
-        let appPublicKey = Data(repeating: 0x41, count: 32)
+        let appKeyPair = try ConnectCrypto.generateKeyPair()
+        let appPublicKey = appKeyPair.publicKey
         let session = try ConnectSession(
             networkID: TestNetworkIds.canonical,
-            appPublicKey: appPublicKey,
+            appKeyPair: appKeyPair,
             nonce: Data(repeating: 0x42, count: 16),
             relayToken: "relay-token",
             client: client

@@ -33,6 +33,7 @@ fn captured_complete_source_keeps_original_graph_and_credits_after_state_drop() 
         let original_pool = block.pipeline_ivm_prepared_cache.execution_budget().clone();
         block.capture_exec_witness().unwrap();
         let witness = block.take_exec_witness().unwrap();
+        assert_eq!(witness.hash(), iroha_crypto::HashOf::new(witness.wire()));
         assert_eq!(witness.manifest(), &manifest);
         assert_eq!(witness.source_entries().len(), 3);
         assert_eq!(witness.leaves().len(), 1);
@@ -712,7 +713,7 @@ fn optional_archive_pool_refusal_keeps_original_release_owner_through_witness() 
                 "optional refusal cannot alter canonical D7"
             );
             assert!(witness.verify_source_binding().is_ok());
-            let refusal = witness.admit_quantity_archive().err().unwrap();
+            let refusal = witness.admit_quantity_archive(None).err().unwrap();
             assert_eq!(
                 refusal,
                 QuantityCaptureIssue::Admission(original_refusal.clone())
@@ -732,7 +733,7 @@ fn optional_archive_pool_refusal_keeps_original_release_owner_through_witness() 
     assert!(registration.poll_wait(&wait, &mut task).is_ready());
     assert!(witness.verify_source_binding().is_ok());
     assert_eq!(
-        witness.admit_quantity_archive().err(),
+        witness.admit_quantity_archive(None).err(),
         Some(QuantityCaptureIssue::Admission(original_refusal))
     );
 }

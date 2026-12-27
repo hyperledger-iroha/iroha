@@ -24,7 +24,7 @@ struct ClosedLane {
     schedule: Arc<dyn AvailabilitySchedule>,
 }
 
-fn closed_lane() -> ClosedLane {
+fn active_fixed_lane() -> (Fixture, KeyPair) {
     let key = OnceLock::new();
     let mut fixture = Fixture::start_with_policy_and_configure(policy(), |config| {
         key.set(config.genesis_key.clone()).unwrap();
@@ -38,11 +38,61 @@ fn closed_lane() -> ClosedLane {
     });
     fixture.chain.commit(Vec::new());
     fixture.chain.commit(Vec::new());
+    (fixture, key.into_inner().unwrap())
+}
+
+#[test]
+fn signed_reclassification_cannot_turn_a_fixed_committee_into_a_default_shard() {
+    use iroha_data_model::sumeragi_lanes::SumeragiLaneAutoscale;
+
+    let (mut fixture, key) = active_fixed_lane();
+    let original = fixture.record();
+    let mut successor = policy();
+    successor.fixed.clear();
+    successor.routes.clear();
+    successor.autoscale = Some(SumeragiLaneAutoscale {
+        min_lane: LANE,
+        max_lane_exclusive: LaneId::new(3),
+        dataspace: original.dataspace,
+        committee_size: 4,
+        per_lane_target_tps: 1,
+        window: 3,
+        scale_out_permille: 800,
+        scale_in_permille: 200,
+        cooldown: 3,
+    });
+    let change = fixture.chain.sign(
+        &key,
+        [SetParameter::new(Parameter::Custom(successor.into_custom_parameter())).into()],
+        GENESIS_MS + 3,
+    );
+    assert_eq!(fixture.chain.commit(vec![change]), vec![true]);
+    let height = fixture.chain.height();
+    let view = fixture.chain.state().view();
+    let routing = crate::sumeragi::lanes::routing::RoutingSnapshot::of(&view).unwrap();
+    assert!(routing.policy().unwrap().is_elastic(LANE));
+    assert_eq!(
+        routing.inputs(view.world()).shards(height + 1),
+        vec![GLOBAL_LANE],
+        "a fixed incarnation cannot enter the default shard set"
+    );
+    let lanes = view.world().sumeragi_lanes();
+    let record = lanes.lane(LANE).unwrap();
+    assert_eq!(record.incarnation, original.incarnation);
+    assert_eq!(record.committee, original.committee);
+    assert_eq!(record.closing, Some(height));
+    assert!(record.admits_anchor(height - 1));
+    assert!(!record.admits_anchor(height));
+    assert_eq!(lanes.samples.last().unwrap().lanes, 1);
+}
+
+fn closed_lane() -> ClosedLane {
+    let (mut fixture, key) = active_fixed_lane();
     let mut without = policy();
     without.fixed.clear();
     without.routes.clear();
     let close = fixture.chain.sign(
-        key.get().unwrap(),
+        &key,
         [SetParameter::new(Parameter::Custom(without.into_custom_parameter())).into()],
         GENESIS_MS + 3,
     );

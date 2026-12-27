@@ -73,6 +73,8 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     )
     XCTAssertEqual(onboarding.receipt.body.networkId, onboardingVector.networkId)
     XCTAssertEqual(onboarding.receipt.body.authority, onboardingVector.signerAccountId)
+    // The receipt carries the onboarding authority's key, the vector's signer key.
+    XCTAssertEqual(onboarding.receipt.authorityPublicKey, onboardingVector.signerPublicKey)
     let onboardingBody = try ToriiAccountOnboardingPlanBodyNorito.encode(
       onboarding.receipt.body
     )
@@ -145,7 +147,7 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     XCTAssertEqual(inspected.payload.networkId, faucetVector.networkId)
     XCTAssertEqual(inspected.payload.metadata["taira_faucet_claim_marker_version"], .number(1))
     XCTAssertEqual(inspected.payload.metadata.count, 4)
-    let faucetPolicy = try policy(for: faucet, authority: faucetVector.signerAccountId)
+    let faucetPolicy = try policy(for: faucet, vector: faucetVector)
     try faucet.validate(
       claim: faucet.claim,
       binding: faucet.binding,
@@ -207,8 +209,9 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
       ToriiAccountFaucetPreparedTransactionV1.self,
       response: faucetVector.response
     )
-    let faucetPolicy = try policy(for: faucet, authority: faucetVector.signerAccountId)
-    let substitutedAuthorityPolicy = try policy(for: faucet, authority: vector.signerAccountId)
+    let faucetPolicy = try policy(for: faucet, vector: faucetVector)
+    // Another self-consistent authority and key: the substitution is the authority.
+    let substitutedAuthorityPolicy = try policy(for: faucet, vector: vector)
     XCTAssertThrowsError(
       try faucet.validate(
         claim: faucet.claim,
@@ -227,6 +230,7 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     )
     let substitutedAssetPolicy = try ToriiAccountFaucetPolicyV1(
       faucetAuthority: faucetVector.signerAccountId,
+      faucetAuthorityPublicKey: faucetVector.signerPublicKey,
       assetDefinitionId: substitutedAsset,
       amount: KotodamaQuantity(faucet.amount)
     )
@@ -241,6 +245,7 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     )
     let substitutedAmountPolicy = try ToriiAccountFaucetPolicyV1(
       faucetAuthority: faucetVector.signerAccountId,
+      faucetAuthorityPublicKey: faucetVector.signerPublicKey,
       assetDefinitionId: faucet.assetDefinitionId,
       amount: KotodamaQuantity("6")
     )
@@ -289,10 +294,11 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
 
   private func policy(
     for faucet: ToriiAccountFaucetPreparedTransactionV1,
-    authority: String
+    vector: Vector
   ) throws -> ToriiAccountFaucetPolicyV1 {
     try ToriiAccountFaucetPolicyV1(
-      faucetAuthority: authority,
+      faucetAuthority: vector.signerAccountId,
+      faucetAuthorityPublicKey: vector.signerPublicKey,
       assetDefinitionId: faucet.assetDefinitionId,
       amount: KotodamaQuantity(faucet.amount)
     )
@@ -305,16 +311,18 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     file: StaticString = #filePath,
     line: UInt = #line
   ) throws {
+    // The signer account holds no key: the vector's Ed25519 key must commit to it.
     let authority = try AccountAddress.parseEncoded(vector.signerAccountId)
-    let controller = try XCTUnwrap(
-      authority.singleControllerInfo(),
+    XCTAssertEqual(authority.singleKeyAlgorithm, .ed25519, file: file, line: line)
+    XCTAssertTrue(vector.signerPublicKey.hasPrefix("ed0120"), file: file, line: line)
+    let signerKey = try XCTUnwrap(
+      Data(hexString: String(vector.signerPublicKey.dropFirst(6))),
       file: file,
       line: line
     )
-    XCTAssertEqual(controller.algorithm, .ed25519, file: file, line: line)
-    XCTAssertEqual(
-      vector.signerPublicKey,
-      "ed0120\(controller.publicKey.hexUppercased())",
+    XCTAssertEqual(vector.signerPublicKey, "ed0120\(signerKey.hexUppercased())", file: file, line: line)
+    XCTAssertTrue(
+      AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: signerKey), account: authority),
       file: file,
       line: line
     )
@@ -353,7 +361,8 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     var signed = CanonicalNoritoReader(data: Data(wire.dropFirst()))
     let signatureWrapper = try signed.readCompactField()
     let payload = try signed.readCompactField()
-    let attachments = try signed.readCompactField()
+    let multisigSignatures = try signed.readCompactField()
+    let authorityWitness = try signed.readCompactField()
     guard signed.remaining() == 0 else {
       throw ToriiClientError.invalidPayload("golden signed transaction contains trailing bytes")
     }
@@ -383,7 +392,8 @@ final class PreparedTransactionSignatureV1Tests: XCTestCase {
     var canonicalSigned = CompactNoritoWriter()
     canonicalSigned.writeField(canonicalWrapper.data)
     canonicalSigned.writeField(payload)
-    canonicalSigned.writeField(attachments)
+    canonicalSigned.writeField(multisigSignatures)
+    canonicalSigned.writeField(authorityWitness)
     var substituted = Data([1])
     substituted.append(canonicalSigned.data)
     return substituted

@@ -14,5 +14,7 @@ pub mod namespace;
 pub mod onboarding;
 /// Native balance reads and exact fee-paying transfer/alias operations.
 pub mod operations;
+/// Authenticated Stock reads, exact wallet approvals and finalized receipts.
+pub mod stock;
 
 pub use custody::{WalletInfo, WalletNetwork, WalletStore, default_wallet_dir};

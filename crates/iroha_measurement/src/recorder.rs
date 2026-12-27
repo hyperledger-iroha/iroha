@@ -3,7 +3,7 @@
 //! One [`Session`] measures one root flow. Instrumented code opens phases with
 //! static labels, reports public sizes and counts, and receives nothing back:
 //! every recording method returns `()` or an opaque guard. The finished record
-//! goes to the sink supplied at [`Session::begin`], and the session's own
+//! goes to the sink supplied when the session starts, and the session's own
 //! buffers are overwritten and released whether the session finishes, is
 //! dropped on an error return, or is dropped while its thread unwinds.
 //!
@@ -229,9 +229,9 @@ impl Source {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ByteEntry {
+struct CounterEntry<K> {
     node: u32,
-    kind: ByteKind,
+    kind: K,
     label: &'static str,
     count: u64,
     total: u64,
@@ -239,38 +239,22 @@ struct ByteEntry {
     max: u64,
 }
 
-impl ByteEntry {
-    const EMPTY: Self = Self {
-        node: 0,
-        kind: ByteKind::Other,
-        label: "",
-        count: 0,
-        total: 0,
-        min: 0,
-        max: 0,
-    };
+impl<K> CounterEntry<K> {
+    const fn empty(kind: K) -> Self {
+        Self {
+            node: 0,
+            kind,
+            label: "",
+            count: 0,
+            total: 0,
+            min: 0,
+            max: 0,
+        }
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WorkEntry {
-    node: u32,
-    label: &'static str,
-    count: u64,
-    total: u64,
-    min: u64,
-    max: u64,
-}
-
-impl WorkEntry {
-    const EMPTY: Self = Self {
-        node: 0,
-        label: "",
-        count: 0,
-        total: 0,
-        min: 0,
-        max: 0,
-    };
-}
+const EMPTY_BYTES: CounterEntry<ByteKind> = CounterEntry::empty(ByteKind::Other);
+const EMPTY_WORK: CounterEntry<()> = CounterEntry::empty(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Declared {
@@ -316,8 +300,8 @@ struct State {
     nodes: Vec<Node>,
     spans: Vec<Span>,
     sources: Vec<Source>,
-    bytes: Vec<ByteEntry>,
-    work: Vec<WorkEntry>,
+    bytes: Vec<CounterEntry<ByteKind>>,
+    work: Vec<CounterEntry<()>>,
     declared: Vec<Declared>,
     failures: Vec<Failure>,
     phase_workers: Vec<PhaseWorkers>,
@@ -567,7 +551,7 @@ impl State {
 
     fn open_span(
         &mut self,
-        clock: &dyn Clock,
+        start: impl FnOnce(&mut Self) -> (u64, u64),
         label: &'static str,
         explicit_parent: Option<(u32, u64)>,
         boundary: Boundary,
@@ -595,7 +579,7 @@ impl State {
         };
         let slot = self.free_slot()?;
         let node = self.node_for(parent_node, label)?;
-        let (wall, process_cpu) = self.sample(clock);
+        let (wall, process_cpu) = start(self);
         if let Some(parent) = self.spans.get_mut(index(parent_slot)) {
             if parent.open_children == 0 {
                 parent.cover_start_wall = wall;
@@ -927,8 +911,8 @@ impl State {
         for source in &mut self.sources {
             *source = Source::empty();
         }
-        self.bytes.fill(ByteEntry::EMPTY);
-        self.work.fill(WorkEntry::EMPTY);
+        self.bytes.fill(EMPTY_BYTES);
+        self.work.fill(EMPTY_WORK);
         self.declared.fill(Declared::EMPTY);
         self.failures.fill(Failure::default());
         self.phase_workers.fill(PhaseWorkers {
@@ -958,8 +942,8 @@ impl State {
         self.nodes.iter().all(|node| *node == Node::default())
             && self.spans.iter().all(|span| *span == Span::default())
             && self.sources.iter().all(Source::is_empty)
-            && self.bytes.iter().all(|entry| *entry == ByteEntry::EMPTY)
-            && self.work.iter().all(|entry| *entry == WorkEntry::EMPTY)
+            && self.bytes.iter().all(|entry| *entry == EMPTY_BYTES)
+            && self.work.iter().all(|entry| *entry == EMPTY_WORK)
             && self.declared.iter().all(|entry| *entry == Declared::EMPTY)
             && self
                 .failures
@@ -1036,9 +1020,12 @@ impl Shared {
         explicit_parent: Option<(u32, u64)>,
     ) -> PhaseGuard {
         let boundary = Boundary::sample(&*self.clock);
-        let opened = self
-            .lock()
-            .open_span(&*self.clock, label, explicit_parent, boundary);
+        let opened = self.lock().open_span(
+            |state| state.sample(&*self.clock),
+            label,
+            explicit_parent,
+            boundary,
+        );
         PhaseGuard {
             open: opened.map(|(slot, generation)| OpenPhase {
                 shared: Arc::clone(self),
@@ -1051,7 +1038,7 @@ impl Shared {
     }
 
     /// End the session: close the root, deliver the record, clear the buffers.
-    fn end(&self, finished: bool) {
+    fn end(&self, finished: bool, operation: Option<u32>) {
         let boundary = Boundary::sample(&*self.clock);
         let unwinding = std::thread::panicking();
         let mut state = self.lock();
@@ -1059,6 +1046,26 @@ impl Shared {
             return;
         }
         let (wall, process_cpu) = state.sample(&*self.clock);
+        let outcome = if !finished && unwinding {
+            RunOutcome::Unwound
+        } else if !finished {
+            RunOutcome::Abandoned
+        } else if state.failures.is_empty() && state.dropped_failures == 0 {
+            RunOutcome::Succeeded
+        } else {
+            RunOutcome::Failed
+        };
+        if let Some(slot) = operation {
+            state.close_span(
+                slot,
+                wall,
+                process_cpu,
+                boundary,
+                outcome == RunOutcome::Succeeded,
+                outcome == RunOutcome::Unwound,
+                false,
+            );
+        }
         let root = state.root_slot;
         state.close_span(
             root,
@@ -1073,15 +1080,6 @@ impl Shared {
         // the measured window and cannot appear as unattributed time.
         let usage = platform::resource_usage();
         let thermal = platform::thermal_state();
-        let outcome = if !finished && unwinding {
-            RunOutcome::Unwound
-        } else if !finished {
-            RunOutcome::Abandoned
-        } else if state.failures.is_empty() && state.dropped_failures == 0 {
-            RunOutcome::Succeeded
-        } else {
-            RunOutcome::Failed
-        };
         let record = state.build_record(outcome, usage, boundary.load, thermal);
         let sink = state.sink.take();
         state.scrub();
@@ -1336,41 +1334,9 @@ impl SessionHandle {
     /// session.record_bytes(ByteKind::Key, "secret_key", &key[..]);
     /// ```
     pub fn record_bytes(&self, kind: ByteKind, label: &'static str, bytes: u64) {
-        let thread = std::thread::current().id();
-        let mut state = self.shared.lock();
-        if state.stage != Stage::Live {
-            return;
-        }
-        let (label, valid) = text::public_or_invalid(label);
-        if !valid {
-            state.health.invalid_label_events += 1;
-        }
-        let slot = state.attribution_slot(thread);
-        let Some(node) = state.spans.get(index(slot)).map(|span| span.node) else {
-            return;
-        };
-        if let Some(entry) = state
-            .bytes
-            .iter_mut()
-            .find(|entry| entry.node == node && entry.kind == kind && entry.label == label)
-        {
-            entry.count += 1;
-            entry.total = entry.total.saturating_add(bytes);
-            entry.min = entry.min.min(bytes);
-            entry.max = entry.max.max(bytes);
-        } else if state.bytes.len() < MAX_BYTE_COUNTERS {
-            state.bytes.push(ByteEntry {
-                node,
-                kind,
-                label,
-                count: 1,
-                total: bytes,
-                min: bytes,
-                max: bytes,
-            });
-        } else {
-            state.health.counter_overflow_events += 1;
-        }
+        self.record_counter(kind, label, bytes, |state| {
+            (&mut state.bytes, MAX_BYTE_COUNTERS)
+        });
     }
 
     /// Report a count of completed public work inside the current phase:
@@ -1380,6 +1346,18 @@ impl SessionHandle {
     /// of the statement or the profile, never a witness-dependent position
     /// or value.
     pub fn record_work(&self, label: &'static str, units: u64) {
+        self.record_counter((), label, units, |state| {
+            (&mut state.work, MAX_WORK_COUNTERS)
+        });
+    }
+
+    fn record_counter<K: Eq>(
+        &self,
+        kind: K,
+        label: &'static str,
+        value: u64,
+        table: impl FnOnce(&mut State) -> (&mut Vec<CounterEntry<K>>, usize),
+    ) {
         let thread = std::thread::current().id();
         let mut state = self.shared.lock();
         if state.stage != Stage::Live {
@@ -1393,23 +1371,24 @@ impl SessionHandle {
         let Some(node) = state.spans.get(index(slot)).map(|span| span.node) else {
             return;
         };
-        if let Some(entry) = state
-            .work
+        let (entries, limit) = table(&mut state);
+        if let Some(entry) = entries
             .iter_mut()
-            .find(|entry| entry.node == node && entry.label == label)
+            .find(|entry| entry.node == node && entry.kind == kind && entry.label == label)
         {
             entry.count += 1;
-            entry.total = entry.total.saturating_add(units);
-            entry.min = entry.min.min(units);
-            entry.max = entry.max.max(units);
-        } else if state.work.len() < MAX_WORK_COUNTERS {
-            state.work.push(WorkEntry {
+            entry.total = entry.total.saturating_add(value);
+            entry.min = entry.min.min(value);
+            entry.max = entry.max.max(value);
+        } else if entries.len() < limit {
+            entries.push(CounterEntry {
                 node,
+                kind,
                 label,
                 count: 1,
-                total: units,
-                min: units,
-                max: units,
+                total: value,
+                min: value,
+                max: value,
             });
         } else {
             state.health.counter_overflow_events += 1;
@@ -1556,6 +1535,7 @@ impl SessionHandle {
 /// [`PhaseGuard::parent`] to record from worker threads.
 pub struct Session {
     handle: SessionHandle,
+    operation: Option<u32>,
     // Atomic rather than `Cell` so a session, and a diagnostic receipt that
     // owns one, can be observed across `catch_unwind`.
     ended: AtomicBool,
@@ -1578,6 +1558,33 @@ impl Session {
         Self::begin_with_clock(
             identity,
             root,
+            None,
+            workers,
+            sink,
+            Box::new(SystemClock {
+                origin: Instant::now(),
+            }),
+        )
+    }
+
+    /// Measure a flow consisting of one scoped operation.
+    ///
+    /// The operation and root share their opening and closing samples. Use this
+    /// only when all work in the session belongs to the named operation. Phases
+    /// entered on the calling thread nest beneath it. A recorded failure or
+    /// dropping the session before [`Self::finish`] interrupts the operation.
+    /// For flows with separate setup, teardown or sibling phases, use [`Self::begin`].
+    pub fn begin_operation(
+        identity: RunIdentity,
+        root: &'static str,
+        operation: &'static str,
+        workers: WorkerDeclaration,
+        sink: Box<dyn RecordSink>,
+    ) -> Self {
+        Self::begin_with_clock(
+            identity,
+            root,
+            Some(operation),
             workers,
             sink,
             Box::new(SystemClock {
@@ -1589,6 +1596,7 @@ impl Session {
     fn begin_with_clock(
         identity: RunIdentity,
         root: &'static str,
+        operation: Option<&'static str>,
         workers: WorkerDeclaration,
         sink: Box<dyn RecordSink>,
         clock: Box<dyn Clock>,
@@ -1599,13 +1607,24 @@ impl Session {
             clock,
         });
         let boundary = Boundary::sample(&*shared.clock);
-        {
+        let operation = {
             let mut state = shared.lock();
-            let opened = state.open_span(&*shared.clock, root, None, boundary);
+            // The root and its optional operation open in one event, before
+            // any handle can escape. Sample once, at the normal span boundary.
+            let mut start = None;
+            let mut sample =
+                |state: &mut State| *start.get_or_insert_with(|| state.sample(&*shared.clock));
+            let opened = state.open_span(&mut sample, root, None, boundary);
             state.root_slot = opened.map_or(NONE, |(slot, _)| slot);
-        }
+            operation.and_then(|label| {
+                state
+                    .open_span(sample, label, None, boundary)
+                    .map(|(slot, _)| slot)
+            })
+        };
         Self {
             handle: SessionHandle { shared },
+            operation,
             ended: AtomicBool::new(false),
             thread: PhantomData,
         }
@@ -1619,10 +1638,11 @@ impl Session {
     /// End the root flow and deliver the record to the sink.
     ///
     /// The outcome is `succeeded` when no failure was recorded, otherwise
-    /// `failed`. Phases still open are closed as interrupted and truncated.
+    /// `failed`. The optional session operation ends here. Open guards
+    /// are closed as interrupted and truncated.
     pub fn finish(self) {
         self.ended.store(true, Ordering::Relaxed);
-        self.handle.shared.end(true);
+        self.handle.shared.end(true, self.operation);
     }
 }
 
@@ -1638,7 +1658,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if !self.ended.swap(true, Ordering::Relaxed) {
             // An error return or an unwind: the run is still recorded.
-            self.handle.shared.end(false);
+            self.handle.shared.end(false, self.operation);
         }
     }
 }
@@ -1715,6 +1735,7 @@ mod tests {
 
     #[derive(Default)]
     struct ManualTime {
+        wall_samples: std::sync::atomic::AtomicU64,
         wall: std::sync::atomic::AtomicU64,
         process_cpu: std::sync::atomic::AtomicU64,
         load: std::sync::atomic::AtomicU64,
@@ -1747,6 +1768,7 @@ mod tests {
 
     impl Clock for ManualClock {
         fn wall_ns(&self) -> u64 {
+            self.time.wall_samples.fetch_add(1, Ordering::SeqCst);
             self.time.wall.load(Ordering::SeqCst)
         }
 
@@ -1774,10 +1796,58 @@ mod tests {
         Session::begin_with_clock(
             RunIdentity::new(bound_context(), "unit", FlowKind::Proof, "rust.test"),
             "prove",
+            None,
             WORKERS,
             Box::new(sink.clone()),
             Box::new(clock.clone()),
         )
+    }
+
+    #[test]
+    fn one_operation_shares_real_boundaries_and_accounts_for_nested_work() {
+        let (sink, clock) = (CollectingSink::new(), ManualClock::default());
+        let session = Session::begin_with_clock(
+            RunIdentity::new(bound_context(), "unit", FlowKind::Sdk, "rust.test"),
+            "flow",
+            Some("operation"),
+            WORKERS,
+            Box::new(sink.clone()),
+            Box::new(clock.clone()),
+        );
+        clock.advance(13, 7);
+        clock.burn(5);
+        let nested = session.enter("nested");
+        clock.advance(30, 23);
+        clock.burn(17);
+        nested.complete();
+        clock.advance(11, 8);
+        clock.burn(6);
+        session.finish();
+
+        // One root/operation pair and one nested pair. Separate samples
+        // could admit a scheduling gap even when the clock happens to agree.
+        assert_eq!(clock.time.wall_samples.load(Ordering::SeqCst), 4);
+        let record = only(&sink);
+        assert!(record.findings().is_empty());
+        let (root_id, root) = node(&record, "flow");
+        let (operation_id, operation) = node(&record, "operation");
+        let (_, nested) = node(&record, "nested");
+        assert_eq!(operation.parent, Some(root_id));
+        assert_eq!(nested.parent, Some(operation_id));
+        assert_eq!(operation.completed, 1);
+        assert_eq!(nested.completed, 1);
+        for phase in [root, operation] {
+            assert_eq!(phase.wall_inclusive_ns, 54);
+            assert_eq!(phase.process_cpu_window_inclusive_ns, 38);
+            assert_eq!(phase.thread_cpu_inclusive_ns, 28);
+        }
+        assert_eq!(root.wall_exclusive_ns, 0);
+        assert_eq!(root.process_cpu_window_exclusive_ns, 0);
+        assert_eq!(root.thread_cpu_exclusive_ns, 0);
+        assert_eq!(operation.wall_exclusive_ns, 24);
+        assert_eq!(operation.process_cpu_window_exclusive_ns, 15);
+        assert_eq!(operation.thread_cpu_exclusive_ns, 11);
+        assert_eq!(nested.wall_inclusive_ns, 30);
     }
 
     #[test]
@@ -2981,6 +3051,8 @@ mod tests {
     fn bounded_tables_refuse_excess_entries_and_report_the_overflow() {
         let sink = CollectingSink::new();
         let session = begin(&sink);
+        session.record_bytes(ByteKind::Other, "existing", u64::MAX);
+        session.record_work("existing", 5);
         {
             let mut state = session.handle.shared.lock();
             while state.nodes.len() < MAX_NODES {
@@ -2991,16 +3063,16 @@ mod tests {
                 });
             }
             while state.bytes.len() < MAX_BYTE_COUNTERS {
-                state.bytes.push(ByteEntry {
+                state.bytes.push(CounterEntry {
                     node: 0,
                     count: 1,
-                    ..ByteEntry::EMPTY
+                    ..EMPTY_BYTES
                 });
             }
             while state.work.len() < MAX_WORK_COUNTERS {
-                state.work.push(WorkEntry {
+                state.work.push(CounterEntry {
                     count: 1,
-                    ..WorkEntry::EMPTY
+                    ..EMPTY_WORK
                 });
             }
             while state.declared.len() < MAX_DECLARED {
@@ -3014,6 +3086,9 @@ mod tests {
                 state.sources.push(Source::empty());
             }
         }
+        // Existing counters still aggregate at capacity and saturate independently.
+        session.record_bytes(ByteKind::Other, "existing", 1);
+        session.record_work("existing", 10);
         session.enter("one_too_many").complete();
         session.record_bytes(ByteKind::Proof, "one_too_many", 1);
         session.record_work("one_too_many", 1);
@@ -3042,6 +3117,13 @@ mod tests {
         session.finish();
         let record = only(&sink);
         assert_eq!(record.recorder.node_overflow_events, 1);
+        let bytes = &record.byte_counters.entries[0];
+        let work = &record.work_counters.entries[0];
+        assert_eq!(
+            (bytes.count, bytes.total_bytes, bytes.min_bytes),
+            (2, u64::MAX, 1)
+        );
+        assert_eq!((work.count, work.total_units, work.max_units), (2, 15, 10));
         assert!(record.findings().contains(&Finding::RecorderOverflow));
     }
 

@@ -1,14 +1,17 @@
 //! High-level orchestrator facade wiring SoraFS scoreboards to the async
 //! multi-source fetch loop implemented in `sorafs_car`.
 use futures::future::join_all;
-use iroha_crypto::Hash;
+use iroha_crypto::{Hash, is_public_ip};
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetPrivacyEventKindV1, SoranetPrivacyEventV1, SoranetPrivacyHandshakeFailureV1,
-    SoranetPrivacyModeV1, SoranetPrivacyPrioShareV1,
+    SoranetPrivacyModeV1,
 };
 use iroha_telemetry::{
     metrics::global_or_default,
-    privacy::{PrivacyBucketConfig, PrivacyConfigError, SoranetSecureAggregator},
+    privacy::{
+        MAX_PRIVACY_RESPONSE_BYTES, PrivacyBucketConfig, PrivacyConfigError,
+        SoranetSecureAggregator, privacy_payload_shape_is_bounded,
+    },
 };
 use norito::json;
 use rand::{rand_core::TryCryptoRng, rngs::SysRng};
@@ -17,7 +20,7 @@ use sorafs_car::{
     CarBuildPlan, CarWriteStats,
     gateway::{
         GatewayBuildError, GatewayFetchConfig, GatewayFetchContext, GatewayFetchedManifest,
-        GatewayManifestError, GatewayProviderInput,
+        GatewayManifestError, GatewayProviderInput, MAX_GATEWAY_PROVIDERS,
     },
     multi_fetch::{
         self, AttemptFailure, ChunkObserver, ChunkResponse, ChunkVerificationError, FetchOptions,
@@ -33,7 +36,7 @@ use sorafs_manifest::{
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex,
@@ -52,6 +55,7 @@ use tracing::{debug, info, warn};
 use url::Host;
 mod gateway_stream;
 pub use gateway_stream::fetch_via_gateway_to_writer;
+pub use iroha_service_model::soranet::TransportPolicy;
 pub mod appeals;
 pub mod compliance;
 pub mod incentives;
@@ -80,9 +84,6 @@ const HARD_MAX_PROVIDER_METADATA_TEXT_BYTES: usize = 1024;
 const HARD_MAX_PRIVACY_ENDPOINTS: usize = 64;
 const HARD_MAX_PRIVACY_URL_BYTES: usize = 2048;
 const HARD_MAX_PRIVACY_ALIAS_BYTES: usize = 256;
-const HARD_MAX_PRIVACY_RESPONSE_BYTES: usize = 1024 * 1024;
-const HARD_MAX_PRIVACY_PAYLOAD_LINES: usize = 4096;
-const HARD_MAX_PRIVACY_LINE_BYTES: usize = 16 * 1024;
 const HARD_MAX_DNS_ANSWERS: usize = 16;
 const OUTBOUND_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_PRIVACY_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -133,53 +134,6 @@ enum OutboundTargetError {
     NoDnsAnswers(String),
     #[error("DNS lookup returned more than {HARD_MAX_DNS_ANSWERS} addresses")]
     TooManyDnsAnswers,
-}
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_ipv4(ip),
-        IpAddr::V6(ip) => is_public_ipv6(ip),
-    }
-}
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0, _, _)
-            | (10, _, _)
-            | (127, _, _)
-            | (169, 254, _)
-            | (192, 0, 0)
-            | (192, 0, 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-            | (224..=255, _, _)
-            | (100, 64..=127, _)
-            | (172, 16..=31, _)
-    )
-}
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
-        return false;
-    }
-    let segments = ip.segments();
-    if segments[0] & 0xe000 != 0x2000
-        || segments[0] & 0xfe00 == 0xfc00
-        || segments[0] & 0xffc0 == 0xfe80
-        || segments[0] == 0x2002
-        || (segments[0] == 0x0064 && segments[1] == 0xff9b)
-        || (segments[0] == 0x0100 && segments[1] == 0)
-        || (segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
-        || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
-    {
-        return false;
-    }
-    true
 }
 fn validate_public_dns_name(host: &str) -> Result<(), OutboundTargetError> {
     if host.is_empty()
@@ -239,7 +193,7 @@ fn validate_outbound_url(
         }
         Host::Ipv6(ip) => {
             let ip = IpAddr::V6(ip);
-            if !policy.allow_non_public && !is_public_ip(ip) {
+            if !policy.allow_non_public && !is_public_ip(ip.to_canonical()) {
                 return Err(OutboundTargetError::UnsafeIp(ip));
             }
             ip.to_string()
@@ -271,7 +225,7 @@ fn validate_resolved_addresses(
     }
     if !policy.allow_non_public {
         for address in &addresses {
-            if !is_public_ip(address.ip()) {
+            if !is_public_ip(address.ip().to_canonical()) {
                 return Err(OutboundTargetError::UnsafeIp(address.ip()));
             }
         }
@@ -301,9 +255,9 @@ use crate::proxy::{
 };
 use compliance::{CompliancePolicy, ComplianceReason};
 use soranet::{
-    CircuitEvent, CircuitId, CircuitInfo, CircuitManager, CircuitManagerConfig,
-    CircuitManagerError, CircuitRotationRecord, GuardCapabilityComponents, GuardRecord, GuardSet,
-    RelayDescriptor, RelayDirectory, RelayDirectoryValidityError, RelayPathHint,
+    CircuitEvent, CircuitId, CircuitManager, CircuitManagerConfig, CircuitManagerError,
+    CircuitRotationRecord, CircuitRotationSummary, GuardCapabilityComponents, GuardSet,
+    RelayDescriptor, RelayDirectory, RelayDirectoryValidityError, RelayPathHint, RoutePlan,
 };
 /// Convenient re-exports for downstream callers.
 pub mod prelude {
@@ -329,13 +283,13 @@ pub mod prelude {
             ProxyClientCapabilityHex,
         },
         soranet::{
-            CircuitEvent, CircuitId, CircuitInfo, CircuitLatencySnapshot, CircuitManager,
-            CircuitManagerConfig, CircuitManagerError, CircuitRetirementReason,
-            CircuitRotationRecord, Endpoint, ExitDemotion, ExitDemotionReason,
+            CircuitEvent, CircuitId, CircuitLatencySnapshot, CircuitManager, CircuitManagerConfig,
+            CircuitManagerError, CircuitRetirementReason, CircuitRotationRecord,
+            CircuitRotationSummary, Endpoint, ExitDemotion, ExitDemotionReason,
             GUARD_CACHE_MAX_BYTES_V1, GUARD_CACHE_MAX_GUARDS_V1, GuardCacheKey, GuardCacheKeyError,
             GuardRecord, GuardRetention, GuardSelector, GuardSet, PathHintReport, PathMetadata,
             RelayDescriptor, RelayDirectory, RelayDirectoryValidityError, RelayPathHint,
-            RelayRoles,
+            RelayRoles, RoutePlan,
         },
         treasury::{
             AdjustmentKind, AdjustmentRequest, DisputeId, DisputeOutcome, DisputeResolution,
@@ -363,14 +317,18 @@ pub mod prelude {
 /// Outcome captured after reconciling the circuit manager with the current SoraNet state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CircuitRefreshReport {
-    /// Lifecycle events generated while updating circuits.
+    /// Lifecycle events generated while selecting routes.
     pub events: Vec<CircuitEvent>,
-    /// Snapshot of active circuits after reconciliation.
-    pub active: Vec<CircuitInfo>,
-    /// Rotation records accumulated by the circuit manager.
-    pub rotation_history: Vec<CircuitRotationRecord>,
+    /// Selected paths after reconciliation. No transport has been established.
+    pub planned: Vec<RoutePlan>,
+    /// Recent retirements without relay identities, paths or timestamps.
+    pub rotation_history: Vec<CircuitRotationSummary>,
 }
 /// Configuration describing how the orchestrator reacts to handshake downgrades.
+///
+/// A relay reports a downgrade when a client offers too little, so any client can cause these
+/// reports. Whoever enables this lets every client of the watched relays switch the local proxy
+/// to `target_mode`.
 #[derive(Debug, Clone)]
 pub struct DowngradeRemediationConfig {
     /// Enable or disable remediation.
@@ -542,6 +500,12 @@ pub enum OrchestratorError {
     /// Circuit lifecycle manager failed to reconcile SoraNet circuits.
     #[error("failed to refresh soranet circuits: {0}")]
     Circuit(#[source] CircuitManagerError),
+    /// Strict requests require a route established by an authenticated SoraNet transport.
+    #[error("soranet-strict requires an established SoraNet route unavailable to this fetcher")]
+    EstablishedRouteRequired,
+    /// A direct-only compliance rule conflicts with a mandatory SoraNet route.
+    #[error("soranet-strict conflicts with direct-only compliance policy ({0:?})")]
+    TransportComplianceConflict(ComplianceReason),
     /// Sticky guard state was supplied without a current independently authenticated directory.
     #[error("guard state requires a current independently authenticated relay directory")]
     GuardDirectoryRequired,
@@ -567,8 +531,11 @@ pub enum OrchestratorError {
     #[error("unsafe SoraFS fetch resource configuration: {0}")]
     UnsafeResourceConfig(&'static str),
 }
-use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy, WriteModeHint};
-/// Configuration for polling relay admin privacy feeds.
+use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase, WriteModeHint};
+/// Opt-in configuration for polling relay admin privacy feeds.
+///
+/// Polling makes direct HTTPS requests to advertised feeds, exposing the
+/// client's network address and fetch timing to the feed operators.
 #[derive(Clone)]
 pub struct PrivacyEventsConfig {
     /// Aggregation bucket parameters mirroring relay defaults.
@@ -670,26 +637,61 @@ pub struct OrchestratorConfig {
     pub relay_directory: Option<RelayDirectory>,
     /// Supplemental path hints to refine relay path selection.
     pub relay_path_hints: Vec<RelayPathHint>,
-    /// Optional guard cache used to prioritise pinned SoraNet relays.
+    /// Optional private guard cache for explicit SoraNet route planning.
     ///
-    /// A guard set is sticky state, not a freshness trust anchor, and therefore
-    /// requires a current independently authenticated [`Self::relay_directory`].
+    /// Sticky guards require a current independently authenticated
+    /// [`Self::relay_directory`]. Ordinary provider selection ignores the pins.
     pub guard_set: Option<GuardSet>,
     /// Optional circuit manager configuration. `None` disables lifecycle management.
     pub circuit_manager: Option<CircuitManagerConfig>,
     /// Optional local QUIC proxy configuration used by browser integrations.
     /// Runtime spawning requires the `local-quic-proxy` crate feature.
     pub local_proxy: Option<LocalQuicProxyConfig>,
-    /// Optional downgrade remediation policy triggered by telemetry.
+    /// Optional downgrade remediation policy triggered by telemetry. `None` by default, because
+    /// any client of the watched relays can trigger it.
     pub downgrade_remediation: Option<DowngradeRemediationConfig>,
     /// Optional overrides forcing specific transport/anonymity stages.
     pub policy_override: PolicyOverride,
     /// Write-mode hint indicating whether PQ-only enforcement is required.
     pub write_mode: WriteModeHint,
-    /// Privacy event polling configuration. `None` disables the collector.
+    /// Direct polling of provider privacy feeds. Disabled by default.
+    /// A provider URL alone never enables this collector.
     pub privacy_events: Option<PrivacyEventsConfig>,
 }
 impl OrchestratorConfig {
+    /// Whether any configured transport requirement prohibits a direct request.
+    #[must_use]
+    pub fn requires_established_route(&self) -> bool {
+        self.transport_policy
+            .requires_established_route(self.policy_override.transport_policy, self.write_mode)
+    }
+
+    // HTTPS and generic callbacks cannot bind all reads to an authenticated route.
+    // soranet::circuit::fetch_private owns circuit establishment for public pinned reads.
+    fn admit_fetch_transport(
+        &self,
+        plan: &CarBuildPlan,
+    ) -> Result<(TransportPolicy, Option<ComplianceReason>), OrchestratorError> {
+        let reason = self
+            .compliance
+            .decision_for_digest(plan.payload_digest.as_bytes())
+            .reason();
+        if self.requires_established_route() {
+            return Err(match reason {
+                Some(reason) => OrchestratorError::TransportComplianceConflict(reason),
+                None => OrchestratorError::EstablishedRouteRequired,
+            });
+        }
+        let transport = if reason.is_some() {
+            TransportPolicy::DirectOnly
+        } else {
+            self.policy_override
+                .transport_policy
+                .unwrap_or(self.transport_policy)
+        };
+        Ok((transport, reason))
+    }
+
     /// Attach a telemetry region label used when emitting metrics.
     #[must_use]
     pub fn with_telemetry_region(mut self, region: impl Into<String>) -> Self {
@@ -730,7 +732,7 @@ impl OrchestratorConfig {
         self.policy_override = overrides;
         self
     }
-    /// Attach a guard set used to prioritise pinned SoraNet relays.
+    /// Attach guard pins for [`Orchestrator::reconcile_circuits`].
     #[must_use]
     pub fn with_guard_set(mut self, guard_set: GuardSet) -> Self {
         self.guard_set = Some(guard_set);
@@ -772,7 +774,7 @@ impl OrchestratorConfig {
         self.compliance = policy;
         self
     }
-    /// Override the privacy events polling configuration.
+    /// Pass `Some` to opt into direct HTTPS polling during ordinary fetches.
     #[must_use]
     pub fn with_privacy_events(mut self, config: Option<PrivacyEventsConfig>) -> Self {
         self.privacy_events = config;
@@ -809,10 +811,10 @@ impl Default for OrchestratorConfig {
             guard_set: None,
             circuit_manager: Some(CircuitManagerConfig::default()),
             local_proxy: None,
-            downgrade_remediation: Some(DowngradeRemediationConfig::default()),
+            downgrade_remediation: None,
             policy_override: PolicyOverride::default(),
             write_mode: WriteModeHint::default(),
-            privacy_events: Some(PrivacyEventsConfig::default()),
+            privacy_events: None,
         }
     }
 }
@@ -1073,7 +1075,25 @@ pub mod bindings {
         }
         Value::Object(root)
     }
+    fn check_config_fields(
+        object: &Map,
+        section: &str,
+        allowed: &[&str],
+    ) -> Result<(), ConfigJsonError> {
+        if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err(ConfigJsonError::new(format!(
+                "unsupported field in {section}"
+            )));
+        }
+        Ok(())
+    }
     /// Parse an [`OrchestratorConfig`] from a Norito JSON value.
+    ///
+    /// Transport and write policies belong at the root, with an optional
+    /// `policy_override.transport_policy`. Reject misplaced or misspelled
+    /// options before the default policy can allow direct access.
+    /// Omitting `privacy_events` or setting it to `null` disables feed polling.
+    /// Supplying an object opts into direct HTTPS polling.
     pub fn config_from_json(value: &Value) -> Result<OrchestratorConfig, ConfigJsonError> {
         let root = value
             .as_object()
@@ -1083,6 +1103,28 @@ pub mod bindings {
                 "taikai_cache was removed from the V1 orchestrator configuration",
             ));
         }
+        check_config_fields(
+            root,
+            "orchestrator config",
+            &[
+                "scoreboard",
+                "fetch",
+                "telemetry_region",
+                "max_providers",
+                "rollout_phase",
+                "anonymity_policy",
+                "anonymity_policy_override",
+                "transport_policy",
+                "policy_override",
+                "write_mode",
+                "compliance",
+                "relay_path_hints",
+                "privacy_events",
+                "circuit_manager",
+                "local_proxy",
+                "downgrade_remediation",
+            ],
+        )?;
         let mut config = OrchestratorConfig::default();
         if let Some(scoreboard_value) = root.get("scoreboard") {
             let scoreboard = scoreboard_value
@@ -1133,6 +1175,21 @@ pub mod bindings {
             let fetch = fetch_value
                 .as_object()
                 .ok_or_else(|| ConfigJsonError::new("fetch must be a JSON object"))?;
+            check_config_fields(
+                fetch,
+                "fetch",
+                &[
+                    "max_payload_bytes",
+                    "max_metadata_entries",
+                    "max_buffered_bytes",
+                    "session_timeout_secs",
+                    "verify_lengths",
+                    "verify_digests",
+                    "retry_budget",
+                    "provider_failure_threshold",
+                    "global_parallel_limit",
+                ],
+            )?;
             if let Some(value) = fetch.get("max_payload_bytes") {
                 config.fetch.max_payload_bytes =
                     value.as_u64().filter(|value| *value != 0).ok_or_else(|| {
@@ -1406,6 +1463,11 @@ pub mod bindings {
                 let override_obj = override_value.as_object().ok_or_else(|| {
                     ConfigJsonError::new("policy_override must be an object or null")
                 })?;
+                check_config_fields(
+                    override_obj,
+                    "policy_override",
+                    &["transport_policy", "anonymity_policy"],
+                )?;
                 let mut overrides = PolicyOverride::default();
                 if let Some(label) = override_obj.get("transport_policy") {
                     let label = label.as_str().ok_or_else(|| {
@@ -1436,6 +1498,17 @@ pub mod bindings {
             let compliance = compliance_value.as_object().ok_or_else(|| {
                 ConfigJsonError::new("compliance must be a JSON object when present")
             })?;
+            check_config_fields(
+                compliance,
+                "compliance",
+                &[
+                    "operator_jurisdictions",
+                    "jurisdiction_opt_outs",
+                    "blinded_cid_opt_outs",
+                    "audit_contacts",
+                    "attestations",
+                ],
+            )?;
             let mut policy = CompliancePolicy::default();
             if let Some(jurisdictions) = compliance.get("operator_jurisdictions") {
                 let array = jurisdictions.as_array().ok_or_else(|| {
@@ -1725,6 +1798,11 @@ pub mod bindings {
                 let privacy_obj = privacy_value.as_object().ok_or_else(|| {
                     ConfigJsonError::new("privacy_events must be a JSON object or null")
                 })?;
+                check_config_fields(
+                    privacy_obj,
+                    "privacy_events",
+                    &["poll_interval_secs", "request_timeout_secs", "bucket"],
+                )?;
                 let mut privacy_config = PrivacyEventsConfig::default();
                 if let Some(poll_value) = privacy_obj.get("poll_interval_secs") {
                     let secs = poll_value.as_u64().ok_or_else(|| {
@@ -1756,6 +1834,18 @@ pub mod bindings {
                     let bucket_obj = bucket_value.as_object().ok_or_else(|| {
                         ConfigJsonError::new("privacy_events.bucket must be a JSON object")
                     })?;
+                    check_config_fields(
+                        bucket_obj,
+                        "privacy_events.bucket",
+                        &[
+                            "bucket_secs",
+                            "min_contributors",
+                            "flush_delay_buckets",
+                            "force_flush_buckets",
+                            "max_completed_buckets",
+                            "expected_shares",
+                        ],
+                    )?;
                     let mut bucket = PrivacyBucketConfig::default();
                     if let Some(secs) = bucket_obj.get("bucket_secs") {
                         bucket.bucket_secs = secs.as_u64().ok_or_else(|| {
@@ -1894,6 +1984,26 @@ pub mod bindings {
             if proxy_value.is_null() {
                 config.local_proxy = None;
             } else {
+                let proxy = proxy_value
+                    .as_object()
+                    .ok_or_else(|| ConfigJsonError::new("local_proxy must be an object or null"))?;
+                check_config_fields(
+                    proxy,
+                    "local_proxy",
+                    &[
+                        "bind_addr",
+                        "telemetry_label",
+                        "guard_cache_key_hex",
+                        "emit_browser_manifest",
+                        "proxy_mode",
+                        "prewarm_circuits",
+                        "max_streams_per_circuit",
+                        "circuit_ttl_hint_secs",
+                        "norito_bridge",
+                        "car_bridge",
+                        "kaigi_bridge",
+                    ],
+                )?;
                 let proxy_cfg: LocalQuicProxyConfig = norito::json::from_value(proxy_value.clone())
                     .map_err(|err| {
                         ConfigJsonError::new(format!("local_proxy configuration invalid: {err}"))
@@ -2247,7 +2357,11 @@ impl Orchestrator {
             .circuit_manager
             .clone()
             .map(|cfg| Arc::new(Mutex::new(CircuitManager::new(cfg))));
-        let proxy_runtime = match config.local_proxy.clone() {
+        let proxy_runtime = match config
+            .local_proxy
+            .clone()
+            .filter(|_| !config.requires_established_route())
+        {
             Some(proxy_cfg) => {
                 let label = proxy_cfg
                     .telemetry_label
@@ -2262,8 +2376,7 @@ impl Orchestrator {
                         ))))
                     }
                     Err(err) => {
-                        let reason = err.to_string();
-                        record_proxy_metric(&label, "spawn_error", &reason);
+                        record_proxy_metric(&label, "spawn_error", err.reason());
                         warn!(
                             target: "soranet.proxy",
                             ?err,
@@ -2351,14 +2464,12 @@ impl Orchestrator {
         &self,
         now: SystemTime,
     ) -> Result<Option<CircuitRefreshReport>, OrchestratorError> {
-        self.validate_relay_trust_at(now)?;
-        let Some(manager) = &self.circuit_manager else {
-            return Ok(None);
-        };
-        let Some(directory) = &self.config.relay_directory else {
-            return Ok(None);
-        };
-        let Some(guard_set) = &self.config.guard_set else {
+        let (Some(manager), Some(directory), Some(guard_set)) = (
+            &self.circuit_manager,
+            &self.config.relay_directory,
+            &self.config.guard_set,
+        ) else {
+            self.validate_relay_trust_at(now)?;
             return Ok(None);
         };
         let now_unix = now
@@ -2369,41 +2480,47 @@ impl Orchestrator {
             .config
             .write_mode
             .apply(self.config.transport_policy, self.config.anonymity_policy);
-        let (events, active, rotation_history) = {
+        let (events, planned, rotation_history) = {
             let mut manager = manager
                 .lock()
                 .expect("soranet circuit manager mutex poisoned");
+            // Let the manager retire stale paths before surfacing a directory error.
             let events = manager
                 .refresh(directory, guard_set, now_unix, policy)
-                .map_err(OrchestratorError::Circuit)?;
-            let active = manager.active_circuits();
+                .map_err(|error| match error {
+                    CircuitManagerError::DirectoryValidity(error) => {
+                        OrchestratorError::RelayDirectoryValidity(error)
+                    }
+                    error => OrchestratorError::Circuit(error),
+                })?;
+            let planned = manager.planned_routes();
             let rotation_history = manager.rotation_history().to_vec();
-            (events, active, rotation_history)
+            (events, planned, rotation_history)
         };
         Ok(Some(CircuitRefreshReport {
             events,
-            active,
+            planned,
             rotation_history,
         }))
     }
-    /// Refreshes circuits using `SystemTime::now()` as the reference timestamp.
+    /// Refreshes route plans using `SystemTime::now()` as the reference timestamp.
     pub fn reconcile_circuits(&self) -> Result<Option<CircuitRefreshReport>, OrchestratorError> {
         self.reconcile_circuits_at(SystemTime::now())
     }
-    /// Returns the currently active SoraNet circuits managed by the orchestrator.
-    pub fn active_circuits(&self) -> Vec<CircuitInfo> {
+    /// Returns selected SoraNet paths. Planning does not open or authenticate a connection.
+    pub fn planned_routes(&self) -> Vec<RoutePlan> {
         self.circuit_manager
             .as_ref()
             .map(|manager| {
                 manager
                     .lock()
                     .expect("soranet circuit manager mutex poisoned")
-                    .active_circuits()
+                    .planned_routes()
             })
             .unwrap_or_default()
     }
-    /// Returns the aggregated circuit rotation history.
-    pub fn circuit_rotation_history(&self) -> Vec<CircuitRotationRecord> {
+    /// Returns bounded, path-free circuit rotation summaries.
+    pub fn circuit_rotation_history(&self) -> Vec<CircuitRotationSummary> {
         self.circuit_manager
             .as_ref()
             .map(|manager| {
@@ -2415,7 +2532,7 @@ impl Orchestrator {
             })
             .unwrap_or_default()
     }
-    /// Records a latency sample for the specified circuit.
+    /// Records a caller-supplied latency sample for the specified route plan.
     pub fn record_circuit_latency(&self, circuit_id: CircuitId, latency: Duration) -> bool {
         let Some(manager) = &self.circuit_manager else {
             return false;
@@ -2425,7 +2542,7 @@ impl Orchestrator {
             .expect("soranet circuit manager mutex poisoned")
             .record_latency(circuit_id, latency)
     }
-    /// Tears down every active circuit, returning rotation records for the retired paths.
+    /// Retires every planned path, returning its rotation record.
     pub fn teardown_circuits(&self, now: SystemTime) -> Option<Vec<CircuitRotationRecord>> {
         let Some(manager) = &self.circuit_manager else {
             return None;
@@ -2439,16 +2556,6 @@ impl Orchestrator {
             .expect("soranet circuit manager mutex poisoned")
             .teardown_all(now_unix);
         Some(records)
-    }
-    fn refresh_circuits(&self) -> Result<(), OrchestratorError> {
-        if let Some(mut report) = self.reconcile_circuits()?
-            && !report.events.is_empty()
-        {
-            for event in report.events.drain(..) {
-                debug!("soranet circuit event: {:?}", event);
-            }
-        }
-        Ok(())
     }
     /// Builds a provider scoreboard from the supplied plan, adverts, and telemetry snapshot.
     ///
@@ -2486,6 +2593,8 @@ impl Orchestrator {
         Fut: std::future::Future<Output = Result<ChunkResponse, E>> + Send + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
+        // The scoreboard can persist the provider inventory to a caller-supplied path.
+        self.config.admit_fetch_transport(plan)?;
         let scoreboard = self.build_scoreboard(plan, adverts, telemetry)?;
         self.fetch_with_scoreboard(plan, &scoreboard, fetcher).await
     }
@@ -2501,7 +2610,6 @@ impl Orchestrator {
         Fut: std::future::Future<Output = Result<ChunkResponse, E>> + Send + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.refresh_circuits()?;
         self.execute_fetch(plan, scoreboard, fetcher).await
     }
     /// Runs the fetch loop using an already constructed scoreboard and a chunk observer.
@@ -2518,9 +2626,58 @@ impl Orchestrator {
         E: std::error::Error + Send + Sync + 'static,
         O: ChunkObserver + 'static,
     {
-        self.refresh_circuits()?;
         self.execute_fetch_with_observer(plan, scoreboard, fetcher, observer)
             .await
+    }
+    fn select_fetch_providers(
+        &self,
+        plan: &CarBuildPlan,
+        scoreboard: &Scoreboard,
+    ) -> Result<SelectionOutcome, OrchestratorError> {
+        let (transport, compliance_reason) = self.config.admit_fetch_transport(plan)?;
+        // Ordinary fetches must not reveal guard choices through provider
+        // ranking, weights, or a failed attempt to plan a private route.
+        self.validate_relay_trust_at(SystemTime::now())?;
+        let mut selection = eligible_providers(
+            scoreboard,
+            self.config.max_providers,
+            transport,
+            self.config
+                .policy_override
+                .anonymity_policy
+                .unwrap_or(self.config.anonymity_policy),
+            self.config.relay_directory.as_ref(),
+            !self.config.policy_override.is_empty(),
+        );
+        if let Some(reason) = compliance_reason {
+            selection.summary.apply_compliance_override(reason.into());
+        }
+        Ok(selection)
+    }
+    async fn start_privacy_collector(
+        &self,
+        providers: &[FetchProvider],
+    ) -> Option<PrivacyCollector> {
+        // Require an explicit opt-in before even discovering the feed hosts.
+        let config = self.config.privacy_events.as_ref()?;
+        match PrivacyCollector::spawn(
+            privacy_endpoints_from_providers(providers),
+            config,
+            global_or_default(),
+            self.downgrade_remediator.clone(),
+        )
+        .await
+        {
+            Ok(collector) => collector,
+            Err(error) => {
+                warn!(
+                    target: "telemetry::sorafs.privacy",
+                    ?error,
+                    "failed to initialise privacy event collector"
+                );
+                None
+            }
+        }
     }
     async fn execute_fetch<F, Fut, E>(
         &self,
@@ -2534,41 +2691,8 @@ impl Orchestrator {
         E: std::error::Error + Send + Sync + 'static,
     {
         let fetch_options = bounded_fetch_options(&self.config.fetch)?;
-        let mut base_transport = self.config.transport_policy;
-        let mut base_anonymity = self.config.anonymity_policy;
-        if let Some(policy) = self.config.policy_override.transport_policy {
-            base_transport = policy;
-        }
-        if let Some(policy) = self.config.policy_override.anonymity_policy {
-            base_anonymity = policy;
-        }
-        let (mut transport_policy, anonymity_policy) =
-            self.config.write_mode.apply(base_transport, base_anonymity);
-        let compliance_decision = self
-            .config
-            .compliance
-            .decision_for_digest(plan.payload_digest.as_bytes());
-        let compliance_reason = compliance_decision.reason();
-        if compliance_reason.is_some() {
-            transport_policy = TransportPolicy::DirectOnly;
-        }
-        let skip_policy_fallback = self.config.policy_override.transport_policy.is_some()
-            || self.config.policy_override.anonymity_policy.is_some();
-        let SelectionOutcome {
-            providers,
-            mut summary,
-        } = eligible_providers(
-            scoreboard,
-            self.config.max_providers,
-            transport_policy,
-            anonymity_policy,
-            self.config.guard_set.as_ref(),
-            self.config.relay_directory.as_ref(),
-            skip_policy_fallback,
-        );
-        if let Some(reason) = compliance_reason {
-            summary.apply_compliance_override(reason.into());
-        }
+        let SelectionOutcome { providers, summary } =
+            self.select_fetch_providers(plan, scoreboard)?;
         let region = self
             .config
             .telemetry_region
@@ -2583,40 +2707,13 @@ impl Orchestrator {
             &self.config.scoreboard,
             self.config.write_mode,
         )?;
-        if providers.is_empty()
-            || (self.config.write_mode.enforces_pq_only()
-                && !matches!(summary.status, PolicyStatus::Met))
-        {
+        if providers.is_empty() {
             let error = multi_fetch::MultiSourceError::NoProviders;
             ctx.on_error(&error);
             ctx.finish();
             return Err(OrchestratorError::from(error));
         }
-        let privacy_collector = match self.config.privacy_events.as_ref() {
-            Some(privacy_cfg) => {
-                let endpoints = privacy_endpoints_from_providers(&providers);
-                match PrivacyCollector::spawn(
-                    endpoints,
-                    privacy_cfg,
-                    global_or_default(),
-                    self.downgrade_remediator.clone(),
-                )
-                .await
-                {
-                    Ok(Some(collector)) => Some(collector),
-                    Ok(None) => None,
-                    Err(error) => {
-                        warn!(
-                            target: "telemetry::sorafs.privacy",
-                            ?error,
-                            "failed to initialise privacy event collector"
-                        );
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
+        let privacy_collector = self.start_privacy_collector(&providers).await;
         let result =
             multi_fetch::fetch_plan_parallel(plan, providers, fetcher, fetch_options).await;
         let session = match result {
@@ -2657,41 +2754,8 @@ impl Orchestrator {
         O: ChunkObserver + 'static,
     {
         let fetch_options = bounded_fetch_options(&self.config.fetch)?;
-        let mut base_transport = self.config.transport_policy;
-        let mut base_anonymity = self.config.anonymity_policy;
-        if let Some(policy) = self.config.policy_override.transport_policy {
-            base_transport = policy;
-        }
-        if let Some(policy) = self.config.policy_override.anonymity_policy {
-            base_anonymity = policy;
-        }
-        let (mut transport_policy, anonymity_policy) =
-            self.config.write_mode.apply(base_transport, base_anonymity);
-        let compliance_decision = self
-            .config
-            .compliance
-            .decision_for_digest(plan.payload_digest.as_bytes());
-        let compliance_reason = compliance_decision.reason();
-        if compliance_reason.is_some() {
-            transport_policy = TransportPolicy::DirectOnly;
-        }
-        let skip_policy_fallback = self.config.policy_override.transport_policy.is_some()
-            || self.config.policy_override.anonymity_policy.is_some();
-        let SelectionOutcome {
-            providers,
-            mut summary,
-        } = eligible_providers(
-            scoreboard,
-            self.config.max_providers,
-            transport_policy,
-            anonymity_policy,
-            self.config.guard_set.as_ref(),
-            self.config.relay_directory.as_ref(),
-            skip_policy_fallback,
-        );
-        if let Some(reason) = compliance_reason {
-            summary.apply_compliance_override(reason.into());
-        }
+        let SelectionOutcome { providers, summary } =
+            self.select_fetch_providers(plan, scoreboard)?;
         let region = self
             .config
             .telemetry_region
@@ -2706,40 +2770,13 @@ impl Orchestrator {
             &self.config.scoreboard,
             self.config.write_mode,
         )?;
-        if providers.is_empty()
-            || (self.config.write_mode.enforces_pq_only()
-                && !matches!(summary.status, PolicyStatus::Met))
-        {
+        if providers.is_empty() {
             let error = multi_fetch::MultiSourceError::NoProviders;
             ctx.on_error(&error);
             ctx.finish();
             return Err(OrchestratorError::from(error));
         }
-        let privacy_collector = match self.config.privacy_events.as_ref() {
-            Some(privacy_cfg) => {
-                let endpoints = privacy_endpoints_from_providers(&providers);
-                match PrivacyCollector::spawn(
-                    endpoints,
-                    privacy_cfg,
-                    global_or_default(),
-                    self.downgrade_remediator.clone(),
-                )
-                .await
-                {
-                    Ok(Some(collector)) => Some(collector),
-                    Ok(None) => None,
-                    Err(error) => {
-                        warn!(
-                            target: "telemetry::sorafs.privacy",
-                            ?error,
-                            "failed to initialise privacy event collector"
-                        );
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
+        let privacy_collector = self.start_privacy_collector(&providers).await;
         let result = multi_fetch::fetch_plan_parallel_with_observer(
             plan,
             providers,
@@ -2891,16 +2928,16 @@ struct PqSupport {
     majority: bool,
     strict: bool,
 }
-/// Returns `true` when the provider satisfies PQ requirements for strict anonymity.
+/// Returns `true` for an advertised strict PQ capability. This is a scheduling hint only.
 pub fn provider_supports_pq(provider: &FetchProvider) -> bool {
     PqSupport::from_provider(provider).satisfies(AnonymityPolicy::StrictPq)
 }
-/// Outcome status reported for a staged anonymity policy.
+/// Outcome of the provider capability selection policy. No handshake is observed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyStatus {
     /// Policy does not apply because no SoraNet candidates were present.
     NotApplicable,
-    /// Policy requirements were met.
+    /// The selected provider advertisements met the requested stage.
     Met,
     /// Policy fell back to a degraded mode (brownout) due to insufficient PQ supply.
     Brownout,
@@ -2929,7 +2966,10 @@ impl From<ComplianceReason> for PolicyFallback {
         }
     }
 }
-/// Public report describing the applied anonymity policy and selection outcome.
+/// Public report of advertised provider capabilities and selection outcomes.
+///
+/// Counts refer to providers, never to negotiated hops. Even a [`PolicyStatus::Met`]
+/// result cannot attest to the transport, anonymity, or a hybrid key exchange.
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyReport {
     /// Policy requested by the caller.
@@ -2950,17 +2990,17 @@ pub struct PolicyReport {
     pub fallback_reason: Option<PolicyFallback>,
 }
 impl PolicyReport {
-    /// Returns how many selected providers relied on classical handshakes.
+    /// Returns the count of selected SoraNet providers without the requested PQ advertisement.
     #[must_use]
     pub fn selected_classical(&self) -> usize {
         self.selected_soranet_total.saturating_sub(self.selected_pq)
     }
-    /// Indicates whether any classical providers were used.
+    /// Indicates whether any selected SoraNet provider lacked the requested PQ advertisement.
     #[must_use]
     pub fn uses_classical(&self) -> bool {
         self.selected_classical() > 0
     }
-    /// Ratio of PQ-capable providers among the selected SoraNet set.
+    /// Fraction of selected SoraNet providers with the requested PQ advertisement.
     #[must_use]
     pub fn pq_ratio(&self) -> f64 {
         if self.selected_soranet_total == 0 {
@@ -2969,7 +3009,7 @@ impl PolicyReport {
             self.selected_pq as f64 / self.selected_soranet_total as f64
         }
     }
-    /// Ratio of classical providers among the selected SoraNet set.
+    /// Fraction of selected SoraNet providers without the requested PQ advertisement.
     #[must_use]
     pub fn classical_ratio(&self) -> f64 {
         if self.selected_soranet_total == 0 {
@@ -3067,7 +3107,7 @@ impl PolicyReport {
 pub struct FetchSession {
     /// Resulting fetch outcome returned by the scheduler.
     pub outcome: FetchOutcome,
-    /// Applied anonymity policy report covering PQ/classical usage.
+    /// Applied provider policy and advertised PQ capabilities.
     pub policy_report: PolicyReport,
     /// Optional manifest describing the spawned local QUIC proxy.
     pub local_proxy_manifest: Option<BrowserExtensionManifest>,
@@ -3079,7 +3119,7 @@ pub struct FetchSession {
 pub struct StreamFetchSession {
     /// Receipts and bounded-buffer evidence from the consuming scheduler.
     pub outcome: StreamFetchOutcome,
-    /// Applied provider anonymity policy.
+    /// Applied provider policy and advertised PQ capabilities.
     pub policy_report: PolicyReport,
     /// Optional manifest describing the local QUIC proxy.
     pub local_proxy_manifest: Option<BrowserExtensionManifest>,
@@ -3272,38 +3312,14 @@ impl PqSupport {
         let mut support = Self::default();
         if let Some(metadata) = provider.metadata() {
             for name in &metadata.capability_names {
-                let label = name.trim().to_ascii_lowercase();
-                if label.is_empty() {
-                    continue;
+                // Exact labels emitted by the SoraFS provider advert adapter. The
+                // generic capability alone says nothing about a route's PQ coverage.
+                match name.as_str() {
+                    "soranet_pq_guard" => support.guard = true,
+                    "soranet_pq_majority" => support.majority = true,
+                    "soranet_pq_strict" => support.strict = true,
+                    _ => {}
                 }
-                if !(label.contains("soranet") && label.contains("pq")) {
-                    continue;
-                }
-                if label.contains("strict")
-                    || label.contains("full")
-                    || label.contains("only")
-                    || label.contains("exclusive")
-                    || label.contains("all")
-                {
-                    support.strict = true;
-                    continue;
-                }
-                if label.contains("majority")
-                    || label.contains("2of3")
-                    || label.contains("2/3")
-                    || label.contains("two_thirds")
-                    || label.contains("mostly")
-                    || label.contains("hybrid")
-                {
-                    support.majority = true;
-                    continue;
-                }
-                if label.contains("guard") || label.contains("entry") {
-                    support.guard = true;
-                    continue;
-                }
-                // Generic PQ capability indicator.
-                support.majority = true;
             }
         }
         if support.strict {
@@ -3330,54 +3346,15 @@ struct SoranetCandidate {
     has_pq_handshake: bool,
     bandwidth_bytes_per_sec: u64,
     reputation_weight: u32,
-    identifier: String,
 }
 impl SoranetCandidate {
-    fn new(
-        provider: FetchProvider,
-        pq: PqSupport,
-        descriptor: Option<&RelayDescriptor>,
-        guard_record: Option<&GuardRecord>,
-    ) -> Self {
-        let descriptor_guard_weight = descriptor.map(|desc| desc.guard_weight).unwrap_or(0);
-        let guard_record_weight = guard_record.map(|record| record.guard_weight).unwrap_or(0);
-        let guard_weight = if guard_record_weight > 0 {
-            guard_record_weight
-        } else {
-            descriptor_guard_weight
-        };
+    fn new(provider: FetchProvider, pq: PqSupport, descriptor: Option<&RelayDescriptor>) -> Self {
+        let guard_weight = descriptor.map_or(0, |desc| desc.guard_weight);
         let has_pq_handshake = descriptor.is_some_and(RelayDescriptor::is_pq_capable);
-        let guard_bandwidth = guard_record
-            .map(|record| record.bandwidth_bytes_per_sec)
-            .unwrap_or(0);
-        let descriptor_bandwidth = descriptor
-            .map(|desc| desc.bandwidth_bytes_per_sec)
-            .unwrap_or(0);
-        let provider_bandwidth = provider
-            .metadata()
-            .and_then(|meta| meta.stream_budget.as_ref())
-            .map(|budget| budget.max_bytes_per_sec)
-            .unwrap_or(0);
-        let bandwidth_bytes_per_sec = if guard_bandwidth > 0 {
-            guard_bandwidth
-        } else if descriptor_bandwidth > 0 {
-            descriptor_bandwidth
-        } else {
-            provider_bandwidth
-        };
-        let descriptor_reputation = descriptor.map(|desc| desc.reputation_weight).unwrap_or(0);
-        let guard_reputation = guard_record
-            .map(|record| record.reputation_weight)
-            .unwrap_or(0);
-        let provider_reputation = provider.weight().get();
-        let reputation_weight = if guard_reputation > 0 {
-            guard_reputation
-        } else if descriptor_reputation > 0 {
-            descriptor_reputation
-        } else {
-            provider_reputation
-        };
-        let identifier = canonical_provider_label(&provider);
+        // The scoreboard already contributes its base weight once. Only the
+        // directory can add reputation or capacity bonuses to that score.
+        let bandwidth_bytes_per_sec = descriptor.map_or(0, |desc| desc.bandwidth_bytes_per_sec);
+        let reputation_weight = descriptor.map_or(0, |desc| desc.reputation_weight);
         Self {
             provider,
             pq,
@@ -3385,7 +3362,6 @@ impl SoranetCandidate {
             has_pq_handshake,
             bandwidth_bytes_per_sec,
             reputation_weight,
-            identifier,
         }
     }
     fn capability_components(&self) -> GuardCapabilityComponents {
@@ -3434,90 +3410,6 @@ impl SoranetCandidate {
         self.provider.with_weight(weighted)
     }
 }
-fn canonical_provider_label(provider: &FetchProvider) -> String {
-    fn is_hex_identifier(value: &str) -> bool {
-        value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
-    }
-    if let Some(metadata) = provider.metadata() {
-        if let Some(hex_id) = metadata
-            .provider_id
-            .as_deref()
-            .filter(|value| is_hex_identifier(value))
-        {
-            return hex_id.to_ascii_lowercase();
-        }
-        if let Some(alias) = metadata
-            .profile_aliases
-            .iter()
-            .find(|alias| is_hex_identifier(alias))
-        {
-            return alias.to_ascii_lowercase();
-        }
-        if let Some(identifier) = &metadata.provider_id {
-            return identifier.clone();
-        }
-    }
-    provider.id().as_str().to_string()
-}
-fn guard_descriptor_for_provider<'a>(
-    provider: &FetchProvider,
-    catalog: &'a HashMap<[u8; 32], &'a RelayDescriptor>,
-) -> Option<&'a RelayDescriptor> {
-    if let Some(metadata) = provider.metadata() {
-        if let Some(identifier) = metadata.provider_id.as_deref()
-            && let Some(descriptor) = lookup_descriptor(identifier, catalog)
-        {
-            return Some(descriptor);
-        }
-        for alias in &metadata.profile_aliases {
-            if let Some(descriptor) = lookup_descriptor(alias, catalog) {
-                return Some(descriptor);
-            }
-        }
-    }
-    lookup_descriptor(provider.id().as_str(), catalog)
-}
-fn decode_relay_id(value: &str) -> Option<[u8; 32]> {
-    let trimmed = value.trim();
-    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut relay_id = [0u8; 32];
-    hex::decode_to_slice(trimmed, &mut relay_id).ok()?;
-    Some(relay_id)
-}
-fn lookup_descriptor<'a>(
-    value: &str,
-    catalog: &'a HashMap<[u8; 32], &'a RelayDescriptor>,
-) -> Option<&'a RelayDescriptor> {
-    let relay_id = decode_relay_id(value)?;
-    catalog.get(&relay_id).copied()
-}
-fn guard_record_for_provider<'a>(
-    provider: &FetchProvider,
-    catalog: &'a HashMap<[u8; 32], &'a GuardRecord>,
-) -> Option<&'a GuardRecord> {
-    if let Some(metadata) = provider.metadata() {
-        if let Some(identifier) = metadata.provider_id.as_deref()
-            && let Some(record) = lookup_guard_record(identifier, catalog)
-        {
-            return Some(record);
-        }
-        for alias in &metadata.profile_aliases {
-            if let Some(record) = lookup_guard_record(alias, catalog) {
-                return Some(record);
-            }
-        }
-    }
-    lookup_guard_record(provider.id().as_str(), catalog)
-}
-fn lookup_guard_record<'a>(
-    value: &str,
-    catalog: &'a HashMap<[u8; 32], &'a GuardRecord>,
-) -> Option<&'a GuardRecord> {
-    let relay_id = decode_relay_id(value)?;
-    catalog.get(&relay_id).copied()
-}
 fn compare_soranet_candidates(left: &SoranetCandidate, right: &SoranetCandidate) -> CmpOrdering {
     let left_capability = left.capability_components();
     let right_capability = right.capability_components();
@@ -3530,7 +3422,12 @@ fn compare_soranet_candidates(left: &SoranetCandidate, right: &SoranetCandidate)
                 .get()
                 .cmp(&left.provider.weight().get())
         })
-        .then_with(|| left.identifier.cmp(&right.identifier))
+        .then_with(|| {
+            left.provider
+                .id()
+                .as_str()
+                .cmp(right.provider.id().as_str())
+        })
 }
 #[derive(Debug, Clone, Copy)]
 struct PolicySummary {
@@ -3804,7 +3701,6 @@ fn eligible_providers(
     limit: Option<NonZeroUsize>,
     transport_policy: TransportPolicy,
     anonymity_policy: AnonymityPolicy,
-    guard_set: Option<&GuardSet>,
     relay_directory: Option<&RelayDirectory>,
     skip_policy_fallback: bool,
 ) -> SelectionOutcome {
@@ -3824,12 +3720,6 @@ fn eligible_providers(
             .take(HARD_MAX_PROVIDERS)
             .map(|descriptor| (descriptor.relay_id, descriptor))
             .collect::<HashMap<[u8; 32], &RelayDescriptor>>()
-    });
-    let guard_record_index = guard_set.map(|set| {
-        set.iter()
-            .take(HARD_MAX_PROVIDERS)
-            .map(|record| (record.relay_id, record))
-            .collect::<HashMap<[u8; 32], &GuardRecord>>()
     });
     for entry in scoreboard.entries().iter().take(HARD_MAX_PROVIDERS) {
         if !matches!(entry.eligibility, Eligibility::Eligible) {
@@ -3856,20 +3746,21 @@ fn eligible_providers(
         let support = TransportSupport::from_provider(&provider);
         let pq_support = PqSupport::from_provider(&provider);
         let provider_id = provider.id().as_str().to_string();
-        let descriptor = guard_descriptor_index
-            .as_ref()
-            .and_then(|catalog| guard_descriptor_for_provider(&provider, catalog));
-        let guard_record = guard_record_index
-            .as_ref()
-            .and_then(|catalog| guard_record_for_provider(&provider, catalog));
         if support.has_soranet() {
+            // Profile aliases are discovery labels. A different provider may
+            // advertise the same label, so it cannot confer a relay's rank.
+            let descriptor = guard_descriptor_index.as_ref().and_then(|catalog| {
+                // The scoreboard can use the first alias as its scheduling
+                // key when the advertisement omits its primary identity.
+                if provider.metadata()?.provider_id.as_deref()? != provider_id {
+                    return None;
+                }
+                let mut id = [0; 32];
+                hex::decode_to_slice(&provider_id, &mut id).ok()?;
+                catalog.get(&id).copied()
+            });
             soranet_catalog.insert(provider_id, pq_support);
-            soranet_candidates.push(SoranetCandidate::new(
-                provider,
-                pq_support,
-                descriptor,
-                guard_record,
-            ));
+            soranet_candidates.push(SoranetCandidate::new(provider, pq_support, descriptor));
         } else if support.has_quic {
             quic.push(provider);
         } else if support.has_torii {
@@ -3910,9 +3801,6 @@ fn eligible_providers(
                 ordered
             }
         };
-        if let Some(guards) = guard_set {
-            providers = reorder_by_guard_set(providers, guards);
-        }
         providers.truncate(effective_limit);
         providers
     };
@@ -3972,140 +3860,6 @@ fn eligible_providers(
         providers.clear();
     }
     SelectionOutcome { providers, summary }
-}
-#[derive(Clone, Copy)]
-struct GuardPreference {
-    position: usize,
-    weight: u32,
-    bandwidth_bytes_per_sec: u64,
-    reputation_weight: u32,
-    pinned_at: u64,
-}
-fn reorder_by_guard_set(providers: Vec<FetchProvider>, guard_set: &GuardSet) -> Vec<FetchProvider> {
-    if providers.is_empty() || guard_set.is_empty() {
-        return providers;
-    }
-    let guard_preferences: HashMap<[u8; 32], GuardPreference> = guard_set
-        .iter()
-        .enumerate()
-        .map(|(position, record)| {
-            (
-                record.relay_id,
-                GuardPreference {
-                    position,
-                    weight: record.guard_weight,
-                    bandwidth_bytes_per_sec: record.bandwidth_bytes_per_sec,
-                    reputation_weight: record.reputation_weight,
-                    pinned_at: record.pinned_at_unix,
-                },
-            )
-        })
-        .collect();
-    struct ProviderOrdering {
-        provider: FetchProvider,
-        original_index: usize,
-        pinned: bool,
-        guard_weight: u32,
-        bandwidth_bytes_per_sec: u64,
-        reputation: u32,
-        position: usize,
-        pinned_at: u64,
-    }
-    let mut keyed: Vec<ProviderOrdering> = providers
-        .into_iter()
-        .enumerate()
-        .map(|(original_index, provider)| {
-            let provider_bandwidth = provider
-                .metadata()
-                .and_then(|meta| meta.stream_budget.as_ref())
-                .map(|budget| budget.max_bytes_per_sec)
-                .unwrap_or(0);
-            let provider_reputation = provider.weight().get();
-            let preference = guard_preference_for_provider(&provider, &guard_preferences);
-            let (pinned, guard_weight, bandwidth_bytes_per_sec, reputation, position, pinned_at) =
-                preference
-                    .map(|pref| {
-                        let bandwidth = if pref.bandwidth_bytes_per_sec > 0 {
-                            pref.bandwidth_bytes_per_sec
-                        } else {
-                            provider_bandwidth
-                        };
-                        let reputation = if pref.reputation_weight > 0 {
-                            pref.reputation_weight
-                        } else {
-                            provider_reputation
-                        };
-                        (
-                            true,
-                            pref.weight,
-                            bandwidth,
-                            reputation,
-                            pref.position,
-                            pref.pinned_at,
-                        )
-                    })
-                    .unwrap_or((
-                        false,
-                        0,
-                        provider_bandwidth,
-                        provider_reputation,
-                        usize::MAX,
-                        0,
-                    ));
-            ProviderOrdering {
-                provider,
-                original_index,
-                pinned,
-                guard_weight,
-                bandwidth_bytes_per_sec,
-                reputation,
-                position,
-                pinned_at,
-            }
-        })
-        .collect();
-    keyed.sort_by(|left, right| {
-        right
-            .pinned
-            .cmp(&left.pinned)
-            .then_with(|| right.guard_weight.cmp(&left.guard_weight))
-            .then_with(|| {
-                right
-                    .bandwidth_bytes_per_sec
-                    .cmp(&left.bandwidth_bytes_per_sec)
-            })
-            .then_with(|| right.reputation.cmp(&left.reputation))
-            .then_with(|| left.position.cmp(&right.position))
-            .then_with(|| right.pinned_at.cmp(&left.pinned_at))
-            .then_with(|| left.original_index.cmp(&right.original_index))
-    });
-    keyed.into_iter().map(|entry| entry.provider).collect()
-}
-fn guard_preference_for_provider<'a>(
-    provider: &FetchProvider,
-    guard_preferences: &'a HashMap<[u8; 32], GuardPreference>,
-) -> Option<&'a GuardPreference> {
-    let metadata = provider.metadata()?;
-    if let Some(pref) = metadata
-        .provider_id
-        .as_deref()
-        .and_then(|value| guard_preference_from_str(value, guard_preferences))
-    {
-        return Some(pref);
-    }
-    for candidate in &metadata.profile_aliases {
-        if let Some(pref) = guard_preference_from_str(candidate, guard_preferences) {
-            return Some(pref);
-        }
-    }
-    None
-}
-fn guard_preference_from_str<'a>(
-    value: &str,
-    guard_preferences: &'a HashMap<[u8; 32], GuardPreference>,
-) -> Option<&'a GuardPreference> {
-    let relay_id = decode_relay_id(value)?;
-    guard_preferences.get(&relay_id)
 }
 struct FetchMetricsCtx {
     manifest_id: String,
@@ -4817,11 +4571,11 @@ async fn read_bounded_privacy_response(
     mut response: Response,
 ) -> Result<String, PrivacyResponseError> {
     if let Some(length) = response.content_length()
-        && length > HARD_MAX_PRIVACY_RESPONSE_BYTES as u64
+        && length > MAX_PRIVACY_RESPONSE_BYTES as u64
     {
         return Err(PrivacyResponseError::ContentLength {
             length,
-            maximum: HARD_MAX_PRIVACY_RESPONSE_BYTES,
+            maximum: MAX_PRIVACY_RESPONSE_BYTES,
         });
     }
     let mut body = Vec::with_capacity(
@@ -4829,33 +4583,23 @@ async fn read_bounded_privacy_response(
             .content_length()
             .and_then(|length| usize::try_from(length).ok())
             .unwrap_or(0)
-            .min(HARD_MAX_PRIVACY_RESPONSE_BYTES),
+            .min(MAX_PRIVACY_RESPONSE_BYTES),
     );
     while let Some(chunk) = response.chunk().await? {
         let next_len =
             body.len()
                 .checked_add(chunk.len())
                 .ok_or(PrivacyResponseError::BodyTooLarge(
-                    HARD_MAX_PRIVACY_RESPONSE_BYTES,
+                    MAX_PRIVACY_RESPONSE_BYTES,
                 ))?;
-        if next_len > HARD_MAX_PRIVACY_RESPONSE_BYTES {
+        if next_len > MAX_PRIVACY_RESPONSE_BYTES {
             return Err(PrivacyResponseError::BodyTooLarge(
-                HARD_MAX_PRIVACY_RESPONSE_BYTES,
+                MAX_PRIVACY_RESPONSE_BYTES,
             ));
         }
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body).map_err(|_| PrivacyResponseError::Utf8)
-}
-fn privacy_payload_shape_is_bounded(payload: &str) -> bool {
-    payload.len() <= HARD_MAX_PRIVACY_RESPONSE_BYTES
-        && payload
-            .lines()
-            .take(HARD_MAX_PRIVACY_PAYLOAD_LINES + 1)
-            .enumerate()
-            .all(|(index, line)| {
-                index < HARD_MAX_PRIVACY_PAYLOAD_LINES && line.len() <= HARD_MAX_PRIVACY_LINE_BYTES
-            })
 }
 fn canonical_proxy_downgrade(event: &SoranetPrivacyEventV1) -> Option<bool> {
     let SoranetPrivacyEventKindV1::HandshakeFailure(failure) = &event.kind else {
@@ -4875,78 +4619,20 @@ fn ingest_privacy_payload(
     payload: &str,
     alias: &str,
 ) -> (usize, usize, bool) {
-    if !privacy_payload_shape_is_bounded(payload) {
+    let result = aggregator.ingest_live_ndjson(payload);
+    if result.errors > 0 {
+        warn!(
+            target: "telemetry::sorafs.privacy",
+            provider = %alias,
+            rejected = result.errors,
+            "rejected privacy response or individual observations"
+        );
         metrics
             .soranet_privacy_poll_errors_total
             .with_label_values(&[alias])
-            .inc();
-        return (0, 0, true);
+            .inc_by(u64::try_from(result.errors).unwrap_or(u64::MAX));
     }
-    let mut events_ingested = 0usize;
-    let mut shares_ingested = 0usize;
-    let mut had_error = false;
-    for (idx, line) in payload.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match json::from_str::<SoranetPrivacyEventV1>(trimmed) {
-            Ok(event) => {
-                if let Err(error) = aggregator.record_event(&event) {
-                    warn!(
-                        target: "telemetry::sorafs.privacy",
-                        provider = %alias,
-                        line = idx + 1,
-                        ?error,
-                        "rejected out-of-window privacy event"
-                    );
-                    had_error = true;
-                    metrics
-                        .soranet_privacy_poll_errors_total
-                        .with_label_values(&[alias])
-                        .inc();
-                } else {
-                    events_ingested = events_ingested.saturating_add(1);
-                }
-            }
-            Err(event_error) => match json::from_str::<SoranetPrivacyPrioShareV1>(trimmed) {
-                Ok(share) => {
-                    if let Err(error) = aggregator.ingest_prio_share(share) {
-                        warn!(
-                            target: "telemetry::sorafs.privacy",
-                            provider = %alias,
-                            line = idx + 1,
-                            ?error,
-                            "failed to ingest privacy share"
-                        );
-                        had_error = true;
-                        metrics
-                            .soranet_privacy_poll_errors_total
-                            .with_label_values(&[alias])
-                            .inc();
-                    } else {
-                        shares_ingested = shares_ingested.saturating_add(1);
-                    }
-                }
-                Err(share_error) => {
-                    warn!(
-                        target: "telemetry::sorafs.privacy",
-                        provider = %alias,
-                        line = idx + 1,
-                        ?event_error,
-                        ?share_error,
-                        "failed to decode relay privacy payload line"
-                    );
-                    had_error = true;
-                    metrics
-                        .soranet_privacy_poll_errors_total
-                        .with_label_values(&[alias])
-                        .inc();
-                }
-            },
-        }
-    }
-    (events_ingested, shares_ingested, had_error)
+    (result.events, result.shares, result.errors > 0)
 }
 #[allow(clippy::too_many_arguments)]
 async fn poll_privacy_endpoint(
@@ -5315,22 +5001,33 @@ impl From<ManifestVerificationError> for GatewayOrchestratorError {
 ///
 /// # Errors
 ///
-/// Returns [`GatewayOrchestratorError::Build`] if provider descriptors are malformed,
+/// Strict SoraNet requests fail before gateway access. For public pinned reads
+/// over an admitted stream, use [`soranet::circuit::fetch_private`].
+///
+/// A provider that cannot serve now, because its host name has no usable address or its token
+/// is outside its lifetime, is left out with a warning.
+///
+/// Returns [`GatewayOrchestratorError::Build`] if provider descriptors are malformed or none can
+/// serve,
 /// [`GatewayOrchestratorError::NoEligibleProviders`] when every provider is filtered out by the
 /// scoreboard, or [`GatewayOrchestratorError::Orchestrator`] when the underlying orchestrator
 /// fails (either while building the scoreboard or during the fetch loop).
 pub async fn fetch_via_gateway(
-    config: OrchestratorConfig,
+    mut config: OrchestratorConfig,
     plan: &CarBuildPlan,
     gateway_config: GatewayFetchConfig,
     providers: impl IntoIterator<Item = GatewayProviderInput>,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
 ) -> Result<FetchSession, GatewayOrchestratorError> {
+    config.compliance.extend_manifest_opt_out(
+        &gateway_config.manifest_id_hex,
+        plan.payload_digest.as_bytes(),
+    );
     fetch_via_gateway_using(
         config,
         plan,
-        || GatewayFetchContext::new(gateway_config, providers),
+        |deadline| open_gateway_context(gateway_config, providers, deadline),
         telemetry,
         max_peers,
     )
@@ -5350,22 +5047,36 @@ pub async fn fetch_via_gateway(
 /// Returns the same build, resource, manifest and retrieval refusals as
 /// [`fetch_via_gateway`].
 pub async fn fetch_via_gateway_with_context(
-    config: OrchestratorConfig,
+    mut config: OrchestratorConfig,
     plan: &CarBuildPlan,
     context: GatewayFetchContext,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
 ) -> Result<FetchSession, GatewayOrchestratorError> {
-    fetch_via_gateway_using(config, plan, || Ok(context), telemetry, max_peers).await
+    config.compliance.extend_manifest_opt_out(
+        context.fetcher().manifest_id_hex(),
+        plan.payload_digest.as_bytes(),
+    );
+    fetch_via_gateway_using(
+        config,
+        plan,
+        |_| std::future::ready(Ok(context)),
+        telemetry,
+        max_peers,
+    )
+    .await
 }
 
-async fn fetch_via_gateway_using(
+async fn fetch_via_gateway_using<C>(
     config: OrchestratorConfig,
     plan: &CarBuildPlan,
-    make_context: impl FnOnce() -> Result<GatewayFetchContext, GatewayBuildError>,
+    make_context: impl FnOnce(tokio::time::Instant) -> C,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
-) -> Result<FetchSession, GatewayOrchestratorError> {
+) -> Result<FetchSession, GatewayOrchestratorError>
+where
+    C: Future<Output = Result<GatewayFetchContext, GatewayOrchestratorError>>,
+{
     if !config.fetch.verify_lengths || !config.fetch.verify_digests {
         return Err(GatewayOrchestratorError::IntegrityVerificationDisabled);
     }
@@ -5378,8 +5089,14 @@ async fn fetch_via_gateway_using(
             )),
         ));
     }
-    let (context, mut orchestrator, scoreboard) =
-        prepare_gateway_fetch_using(config, plan, make_context, telemetry, max_peers)?;
+    let (context, mut orchestrator, scoreboard) = prepare_gateway_fetch(
+        config,
+        plan,
+        || make_context(deadline),
+        telemetry,
+        max_peers,
+    )
+    .await?;
     let gateway_manifest = tokio::time::timeout_at(deadline, context.fetch_manifest())
         .await
         .map_err(|_| OrchestratorError::from(multi_fetch::MultiSourceError::DeadlineExceeded))??;
@@ -5404,36 +5121,60 @@ async fn fetch_via_gateway_using(
     Ok(session)
 }
 
-fn prepare_gateway_fetch(
-    config: OrchestratorConfig,
-    plan: &CarBuildPlan,
-    gateway_config: GatewayFetchConfig,
+/// Build a gateway context within the session deadline.
+///
+/// The builder looks up host names with the blocking system resolver, so it must not run on
+/// the thread that drives the session.
+fn open_gateway_context(
+    config: GatewayFetchConfig,
     providers: impl IntoIterator<Item = GatewayProviderInput>,
-    telemetry: Option<&TelemetrySnapshot>,
-    max_peers: Option<usize>,
-) -> Result<(GatewayFetchContext, Orchestrator, Scoreboard), GatewayOrchestratorError> {
-    prepare_gateway_fetch_using(
-        config,
-        plan,
-        || GatewayFetchContext::new(gateway_config, providers),
-        telemetry,
-        max_peers,
-    )
+    deadline: tokio::time::Instant,
+) -> impl Future<Output = Result<GatewayFetchContext, GatewayOrchestratorError>> {
+    // One more than the limit, so that the builder can refuse an oversized list.
+    let providers: Vec<_> = providers
+        .into_iter()
+        .take(MAX_GATEWAY_PROVIDERS + 1)
+        .collect();
+    async move {
+        let expired = || OrchestratorError::from(multi_fetch::MultiSourceError::DeadlineExceeded);
+        let build =
+            tokio::task::spawn_blocking(move || GatewayFetchContext::new(config, providers));
+        let context = match tokio::time::timeout_at(deadline, build).await {
+            Ok(Ok(context)) => context?,
+            Ok(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Ok(Err(_)) | Err(_) => return Err(expired().into()),
+        };
+        for skipped in context.skipped_providers() {
+            warn!(
+                provider = %skipped.name,
+                reason = %skipped.reason,
+                "SoraFS fetch continues without a provider that cannot serve now"
+            );
+        }
+        Ok(context)
+    }
 }
 
-fn prepare_gateway_fetch_using(
+async fn prepare_gateway_fetch<C>(
     mut config: OrchestratorConfig,
     plan: &CarBuildPlan,
-    make_context: impl FnOnce() -> Result<GatewayFetchContext, GatewayBuildError>,
+    make_context: impl FnOnce() -> C,
     telemetry: Option<&TelemetrySnapshot>,
     max_peers: Option<usize>,
-) -> Result<(GatewayFetchContext, Orchestrator, Scoreboard), GatewayOrchestratorError> {
+) -> Result<(GatewayFetchContext, Orchestrator, Scoreboard), GatewayOrchestratorError>
+where
+    C: Future<Output = Result<GatewayFetchContext, GatewayOrchestratorError>>,
+{
     bounded_fetch_options(&config.fetch)?;
     config
         .fetch
         .validate_plan_limits(plan)
         .map_err(OrchestratorError::from)?;
-    let context = make_context()?;
+    // This shared gate covers eager, streaming and preconstructed gateway contexts.
+    // No provider lookup, manifest request, retry or collector may precede it.
+    config.admit_fetch_transport(plan)?;
+    config.fetch.coalesce_car_ranges = true;
+    let context = make_context().await?;
     let metadata: Vec<ProviderMetadata> = context
         .providers()
         .into_iter()
@@ -5527,6 +5268,7 @@ mod tests {
         },
         handshake::HandshakeSuite,
     };
+    use iroha_data_model::soranet::privacy_metrics::SoranetPrivacyPrioShareV1;
     #[cfg(feature = "local-quic-proxy")]
     use iroha_data_model::soranet::privacy_metrics::{
         SoranetPowFailureReasonV1, SoranetPrivacyEventActiveSampleV1,
@@ -5534,8 +5276,12 @@ mod tests {
         SoranetPrivacyEventThrottleV1, SoranetPrivacyEventVerifiedBytesV1,
         SoranetPrivacyThrottleScopeV1,
     };
-    use iroha_logger::{telemetry::Channel, test_logger};
+    use iroha_logger::{
+        actor::LoggerHandle,
+        telemetry::{Channel, Event as TelemetryEvent},
+    };
     use iroha_telemetry::metrics::global_or_default;
+    use iroha_telemetry::privacy::{MAX_PRIVACY_LINE_BYTES, MAX_PRIVACY_PAYLOAD_LINES};
     use norito::json::{self, Map, Value};
     use rand::rand_core::TryRng;
     use reqwest::Url;
@@ -5634,7 +5380,7 @@ mod tests {
         metadata.capability_names = vec![
             "soranet_pq".into(),
             "soranet_pq_guard".into(),
-            format!("soranet_guard_pq_{id}"),
+            "soranet_pq_majority".into(),
         ];
         metadata.range_capability = Some(multi_fetch::RangeCapability {
             max_chunk_span: 2_097_152,
@@ -5774,7 +5520,7 @@ mod tests {
                 .is_none(),
             "reconciliation should be skipped when the circuit manager is disabled"
         );
-        assert!(orchestrator.active_circuits().is_empty());
+        assert!(orchestrator.planned_routes().is_empty());
         assert!(orchestrator.circuit_rotation_history().is_empty());
         assert!(
             !orchestrator.record_circuit_latency(CircuitId::from_raw(7), Duration::from_millis(5),),
@@ -5833,21 +5579,21 @@ mod tests {
         assert_eq!(
             initial_report.events.len(),
             1,
-            "initial reconciliation should emit a build event"
+            "initial reconciliation should emit a planning event"
         );
         assert!(
-            matches!(initial_report.events[0], CircuitEvent::Built { .. }),
-            "expected a built event after initial reconciliation"
+            matches!(initial_report.events[0], CircuitEvent::Planned { .. }),
+            "expected a planned route after initial reconciliation"
         );
-        assert_eq!(initial_report.active.len(), 1);
+        assert_eq!(initial_report.planned.len(), 1);
         assert!(
             initial_report.rotation_history.is_empty(),
-            "rotation history should be empty after initial build"
+            "rotation history should be empty after initial selection"
         );
-        let active_circuit = &initial_report.active[0];
+        let planned_route = &initial_report.planned[0];
         assert!(
-            orchestrator.record_circuit_latency(active_circuit.id, Duration::from_millis(47)),
-            "latency sample should be recorded for active circuit"
+            orchestrator.record_circuit_latency(planned_route.id, Duration::from_millis(47)),
+            "latency sample should be recorded for the planned route"
         );
         let rotated_report = orchestrator
             .reconcile_circuits_at(UNIX_EPOCH + Duration::from_secs(13))
@@ -5881,8 +5627,8 @@ mod tests {
             "teardown should tag retired circuits with ManualTeardown"
         );
         assert!(
-            orchestrator.active_circuits().is_empty(),
-            "no circuits should remain active after teardown"
+            orchestrator.planned_routes().is_empty(),
+            "no routes should remain planned after teardown"
         );
     }
     fn spawn_privacy_server(
@@ -6023,6 +5769,8 @@ mod tests {
             "https://[fc00::1]/events",
             "https://[3fff::1]/events",
             "https://[4000::1]/events",
+            "https://[64:ff9b::a00:1]/events",
+            "https://[2002:a00:1::]/events",
         ] {
             let url = Url::parse(raw).expect("URL fixture parses");
             assert!(
@@ -6062,9 +5810,8 @@ mod tests {
             .as_slice(),
             &[public]
         );
-        let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1).map(|suffix| {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, suffix as u8)), 443)
-        });
+        let excessive = (1..=HARD_MAX_DNS_ANSWERS + 1)
+            .map(|suffix| SocketAddr::from(([93, 184, 216, suffix as u8], 443)));
         assert!(matches!(
             validate_resolved_addresses(
                 "privacy.example.org",
@@ -6089,6 +5836,44 @@ mod tests {
         assert_eq!(endpoints[0].0, "safe");
     }
     #[test]
+    fn advertised_privacy_feed_requires_explicit_opt_in() {
+        let mut metadata = provider_metadata("publisher");
+        metadata.privacy_events_url = Some("https://privacy.example.org/events".into());
+        let providers = [FetchProvider::new("publisher").with_metadata(metadata)];
+        assert_eq!(privacy_endpoints_from_providers(&providers).len(), 1);
+        let default = OrchestratorConfig::default();
+        let serialized = config_to_json(&default);
+        assert!(serialized.get("privacy_events").unwrap().is_null());
+        for config in [
+            default,
+            config_from_json(&norito::json!({})).unwrap(),
+            config_from_json(&serialized).unwrap(),
+        ] {
+            assert!(config.privacy_events.is_none());
+            let ordinary = Orchestrator::new(config);
+            assert!(block_on(ordinary.start_privacy_collector(&providers)).is_none());
+        }
+    }
+    #[test]
+    fn privacy_feed_opt_in_roundtrips_and_rejects_unsupported_settings() {
+        let opt_in = config_from_json(&norito::json!({"privacy_events": {}})).unwrap();
+        assert!(opt_in.privacy_events.is_some());
+        let explicit = OrchestratorConfig::default().with_privacy_events(Some(
+            PrivacyEventsConfig::default().with_poll_interval(Duration::from_secs(23)),
+        ));
+        let parsed = config_from_json(&config_to_json(&explicit)).unwrap();
+        assert_eq!(
+            parsed.privacy_events.unwrap().poll_interval,
+            Duration::from_secs(23)
+        );
+        for invalid in [
+            norito::json!({"privacy_events": {"enabled": false}}),
+            norito::json!({"privacy_events": {"bucket": {"enabled": false}}}),
+        ] {
+            assert!(config_from_json(&invalid).is_err());
+        }
+    }
+    #[test]
     fn fetch_resource_envelope_rejects_unbounded_and_excessive_values() {
         let mut options = FetchOptions {
             global_parallel_limit: Some(DEFAULT_GLOBAL_PARALLEL_LIMIT),
@@ -6110,10 +5895,64 @@ mod tests {
     }
     #[test]
     fn privacy_payload_rejects_excessive_records_and_line_lengths() {
-        let too_many_lines = "{}\n".repeat(HARD_MAX_PRIVACY_PAYLOAD_LINES + 1);
+        let too_many_lines = "{}\n".repeat(MAX_PRIVACY_PAYLOAD_LINES + 1);
         assert!(!privacy_payload_shape_is_bounded(&too_many_lines));
-        let oversized_line = "x".repeat(HARD_MAX_PRIVACY_LINE_BYTES + 1);
+        let oversized_line = "x".repeat(MAX_PRIVACY_LINE_BYTES + 1);
         assert!(!privacy_payload_shape_is_bounded(&oversized_line));
+    }
+    #[test]
+    fn delayed_privacy_poll_keeps_tail_observations_and_counts_invalid_lines() {
+        use iroha_data_model::soranet::privacy_metrics::{
+            SoranetPrivacyEventHandshakeSuccessV1, SoranetPrivacyEventVerifiedBytesV1,
+        };
+        let aggregator =
+            SoranetSecureAggregator::new(PrivacyBucketConfig::default()).expect("config");
+        let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
+        let timestamp_unix = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            / 60
+            - 1)
+            * 60;
+        let success = SoranetPrivacyEventV1 {
+            timestamp_unix,
+            mode: SoranetPrivacyModeV1::Entry,
+            kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
+                SoranetPrivacyEventHandshakeSuccessV1 {
+                    rtt_ms: None,
+                    active_circuits_after: None,
+                },
+            ),
+        };
+        let bytes = SoranetPrivacyEventV1 {
+            kind: SoranetPrivacyEventKindV1::VerifiedBytes(SoranetPrivacyEventVerifiedBytesV1 {
+                bytes: 1 << 20,
+            }),
+            ..success
+        };
+        let mut payload = format!("{}\n", json::to_json(&success).expect("event")).repeat(12);
+        payload.push_str("{}\n{}\n");
+        payload.push_str(&format!("{}\n", json::to_json(&bytes).expect("bytes")).repeat(12));
+        assert_eq!(
+            ingest_privacy_payload(&aggregator, &metrics, &payload, "relay"),
+            (24, 0, true)
+        );
+        assert_eq!(
+            metrics
+                .soranet_privacy_poll_errors_total
+                .with_label_values(&["relay"])
+                .get(),
+            2
+        );
+        flush_privacy_buckets(&aggregator, &metrics);
+        assert_eq!(
+            metrics
+                .soranet_privacy_verified_bytes_total
+                .with_label_values(&["entry"])
+                .get(),
+            12 << 20
+        );
     }
     #[cfg(feature = "local-quic-proxy")]
     #[test]
@@ -6197,7 +6036,7 @@ mod tests {
     }
     #[tokio::test]
     async fn privacy_response_rejects_oversized_declared_length_before_body() {
-        let declared = HARD_MAX_PRIVACY_RESPONSE_BYTES + 1;
+        let declared = MAX_PRIVACY_RESPONSE_BYTES + 1;
         let (url, handle) = match spawn_single_privacy_response(
             "200 OK",
             format!("Content-Length: {declared}\r\nContent-Type: application/x-ndjson\r\n"),
@@ -6393,16 +6232,12 @@ mod tests {
             .with_guard_set(guard_set)
             .with_circuit_manager(Some(CircuitManagerConfig::new(Duration::from_mins(5))));
         let orchestrator = Orchestrator::new(config);
-        orchestrator
-            .refresh_circuits()
-            .expect("circuit refresh succeeds");
-        let manager = orchestrator
-            .circuit_manager
-            .as_ref()
-            .expect("circuit manager")
-            .lock()
-            .expect("lock circuit manager");
-        assert_eq!(manager.active_circuits().len(), 1);
+        let report = orchestrator
+            .reconcile_circuits()
+            .expect("circuit refresh succeeds")
+            .expect("configured circuit manager");
+        assert_eq!(report.planned.len(), 1);
+        assert_eq!(orchestrator.planned_routes(), report.planned);
     }
     #[test]
     fn policy_parsers_accept_only_exact_v1_labels() {
@@ -6513,6 +6348,65 @@ mod tests {
                 None,
                 "accepted write-mode alias {alias:?}"
             );
+        }
+    }
+    #[test]
+    fn config_json_refuses_misplaced_transport_requirements() {
+        for value in [
+            norito::json!({"transportPolicy": "soranet-strict"}),
+            norito::json!({"transport_policy_override": "soranet-strict"}),
+            norito::json!({"write_mode_hint": "upload-pq-only"}),
+            norito::json!({"fetch": {"transport_policy": "soranet-strict"}}),
+            norito::json!({"policy_override": {"transportPolicy": "soranet-strict"}}),
+            norito::json!({"policy_override": {"write_mode": "upload-pq-only"}}),
+            norito::json!({"compliance": {"transport_policy": "direct-only"}}),
+            norito::json!({"local_proxy": {
+                "bind_addr": "127.0.0.1:0",
+                "transport_policy": "soranet-strict",
+            }}),
+        ] {
+            assert!(bindings::config_from_json(&value).is_err(), "{value:?}");
+        }
+    }
+    #[tokio::test]
+    async fn strict_configuration_never_starts_or_restarts_a_direct_proxy() {
+        for config in [
+            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict),
+            OrchestratorConfig::default().with_policy_override(
+                PolicyOverride::default().with_transport_policy(TransportPolicy::SoranetStrict),
+            ),
+            OrchestratorConfig::default().with_write_mode(WriteModeHint::UploadPqOnly),
+        ] {
+            let mut proxy = LocalQuicProxyConfig::default();
+            proxy.bind_addr = "invalid".into();
+            proxy.prewarm_circuits = true;
+            let mut orchestrator = Orchestrator::new(config.with_local_proxy(Some(proxy)));
+            // Even a failed spawn would retain a runtime for automatic restarts.
+            assert!(orchestrator.proxy_runtime.is_none());
+            assert!(orchestrator.downgrade_remediator.is_none());
+            assert!(orchestrator.local_proxy().await.is_none());
+            assert!(matches!(
+                orchestrator.set_proxy_mode(ProxyMode::Bridge).await,
+                Err(OrchestratorError::ProxyNotConfigured)
+            ));
+        }
+    }
+    // Any client of a relay can cause downgrade reports.
+    #[tokio::test]
+    async fn a_proxy_reacts_to_reported_downgrades_only_on_request() {
+        for config in [
+            OrchestratorConfig::default(),
+            config_from_json(&norito::json!({})).unwrap(),
+        ] {
+            let mut proxy = LocalQuicProxyConfig::default();
+            proxy.bind_addr = "invalid".into();
+            let config = config.with_local_proxy(Some(proxy));
+            let silent = Orchestrator::new(config.clone());
+            assert!(silent.proxy_runtime.is_some());
+            assert!(silent.downgrade_remediator.is_none());
+            let asked =
+                config.with_downgrade_remediation(Some(DowngradeRemediationConfig::default()));
+            assert!(Orchestrator::new(asked).downgrade_remediator.is_some());
         }
     }
     #[test]
@@ -6729,7 +6623,6 @@ mod tests {
             config.max_providers,
             transport_policy,
             anonymity_policy,
-            config.guard_set.as_ref(),
             config.relay_directory.as_ref(),
             false,
         );
@@ -6920,7 +6813,6 @@ mod tests {
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
             None,
-            None,
             false,
         );
         let default_order: Vec<String> = providers
@@ -6942,7 +6834,6 @@ mod tests {
             TransportPolicy::DirectOnly,
             AnonymityPolicy::GuardPq,
             None,
-            None,
             false,
         );
         let direct_order: Vec<String> = providers
@@ -6958,7 +6849,6 @@ mod tests {
             None,
             TransportPolicy::SoranetStrict,
             AnonymityPolicy::GuardPq,
-            None,
             None,
             false,
         );
@@ -6980,363 +6870,151 @@ mod tests {
         assert_eq!(anonymity_direct, AnonymityPolicy::StrictPq);
     }
     #[test]
-    fn guard_set_prioritises_pinned_provider() {
-        let payload = vec![0x42; 1024];
-        let plan = CarBuildPlan::single_file(&payload).expect("plan");
-        let first_id_bytes = [0x11u8; 32];
-        let second_id_bytes = [0x22u8; 32];
-        let first_id_hex = hex::encode(first_id_bytes);
-        let second_id_hex = hex::encode(second_id_bytes);
-        let mut primary_meta = provider_metadata(&first_id_hex);
-        primary_meta.transport_hints = vec![TransportHint {
-            protocol: "soranet".into(),
-            protocol_id: 3,
-            priority: 0,
-        }];
-        let mut secondary_meta = provider_metadata(&second_id_hex);
-        secondary_meta.transport_hints = vec![TransportHint {
-            protocol: "soranet".into(),
-            protocol_id: 3,
-            priority: 0,
-        }];
-        let adverts = vec![primary_meta, secondary_meta];
-        let telemetry = TelemetrySnapshot::default();
-        let orchestrator = Orchestrator::new(OrchestratorConfig::default());
-        let scoreboard = orchestrator
-            .build_scoreboard(&plan, &adverts, &telemetry)
-            .expect("scoreboard");
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            None,
-            None,
-            false,
-        );
-        let baseline: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(baseline, vec![first_id_hex.clone(), second_id_hex.clone()]);
-        let guard_set = GuardSet::new(vec![GuardRecord {
-            relay_id: second_id_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://relay-secondary", 0),
+    fn direct_and_preferred_scheduling_ignore_guard_pins_and_aliases() {
+        let plan = CarBuildPlan::single_file(&[0x42; 1024]).expect("plan");
+        let first = hex::encode(relay_id(1));
+        let second = hex::encode(relay_id(2));
+        let endpoint = Endpoint::new("soranet://second", 0);
+        let directory = RelayDirectory::new(vec![
+            entry_descriptor(1, 100, vec![Endpoint::new("soranet://first", 0)]),
+            entry_descriptor(2, 100, vec![endpoint.clone()]),
+            entry_descriptor(3, 100, vec![Endpoint::new("soranet://third", 0)]),
+        ]);
+        let guard = GuardRecord {
+            relay_id: relay_id(2),
+            pinned_at_unix: 10,
+            endpoint,
             guard_weight: 100,
             bandwidth_bytes_per_sec: 0,
             reputation_weight: 0,
             certificate: None,
             path_metadata: PathMetadata::default(),
-        }]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
+        };
+        for transport in [
+            TransportPolicy::DirectOnly,
             TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
-        );
-        let prioritised: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(prioritised, vec![second_id_hex, first_id_hex]);
+        ] {
+            for by_alias in [false, true] {
+                let mut adverts = [
+                    provider_metadata(&first),
+                    provider_metadata(if by_alias { "second" } else { &second }),
+                ];
+                if by_alias {
+                    adverts[1].profile_aliases.push(second.clone());
+                }
+                if transport == TransportPolicy::DirectOnly {
+                    for advert in &mut adverts {
+                        advert.transport_hints = vec![TransportHint {
+                            protocol: "torii-http-range".into(),
+                            protocol_id: 1,
+                            priority: 0,
+                        }];
+                    }
+                }
+                let config = OrchestratorConfig::default()
+                    .with_relay_directory(directory.clone())
+                    .with_transport_policy(transport);
+                let baseline = Orchestrator::new(config.clone());
+                let scoreboard = baseline
+                    .build_scoreboard(&plan, &adverts, &TelemetrySnapshot::default())
+                    .expect("scoreboard");
+                let schedule = |orchestrator: &Orchestrator| {
+                    orchestrator
+                        .select_fetch_providers(&plan, &scoreboard)
+                        .expect("ordinary selection")
+                        .providers
+                        .into_iter()
+                        .map(|provider| (provider.id().to_string(), provider.weight()))
+                        .collect::<Vec<_>>()
+                };
+                let expected = schedule(&baseline);
+                assert_eq!(expected.len(), 2);
+                assert_eq!(expected[0].0, first);
+                let mut changed = guard.clone();
+                changed.guard_weight = 500;
+                changed.bandwidth_bytes_per_sec = 9 * 1024 * 1024;
+                changed.reputation_weight = 300;
+                changed.pinned_at_unix = 20;
+                for pin in [guard.clone(), changed] {
+                    let pinned = config.clone().with_guard_set(GuardSet::new(vec![pin]));
+                    let ordinary = Orchestrator::new(pinned.clone());
+                    assert_eq!(schedule(&ordinary), expected);
+                    assert!(ordinary.planned_routes().is_empty());
+                    let limited = Orchestrator::new(pinned.with_max_providers(NonZeroUsize::MIN));
+                    assert_eq!(schedule(&limited), expected[..1]);
+                }
+            }
+        }
     }
     #[test]
-    fn guard_set_applies_capability_weighting() {
-        let payload = vec![0xAA; 2048];
-        let plan = CarBuildPlan::single_file(&payload).expect("plan");
-        let alpha_id_bytes = [0x31u8; 32];
-        let beta_id_bytes = [0x41u8; 32];
-        let alpha_id_hex = hex::encode(alpha_id_bytes);
-        let beta_id_hex = hex::encode(beta_id_bytes);
-        let mut alpha_meta = provider_metadata(&alpha_id_hex);
-        alpha_meta.transport_hints = vec![TransportHint {
-            protocol: "soranet".into(),
-            protocol_id: 3,
-            priority: 0,
-        }];
-        let mut beta_meta = provider_metadata(&beta_id_hex);
-        beta_meta.transport_hints = vec![TransportHint {
-            protocol: "soranet".into(),
-            protocol_id: 3,
-            priority: 0,
-        }];
-        let mut alpha_telemetry = ProviderTelemetry::new(alpha_id_hex.clone());
-        alpha_telemetry.staking_weight = Some(3.0);
-        let mut beta_telemetry = ProviderTelemetry::new(beta_id_hex.clone());
-        beta_telemetry.staking_weight = Some(1.0);
-        let telemetry =
-            TelemetrySnapshot::from_records(vec![alpha_telemetry.clone(), beta_telemetry.clone()]);
-        let orchestrator = Orchestrator::new(OrchestratorConfig::default());
+    fn provider_alias_cannot_borrow_another_relays_public_weight() {
+        let plan = CarBuildPlan::single_file(&[0xa1; 1024]).unwrap();
+        let relay = hex::encode(relay_id(3));
+        let mut descriptor = entry_descriptor(3, 500, vec![Endpoint::new("soranet://relay", 0)]);
+        descriptor.reputation_weight = 300;
+        let orchestrator = Orchestrator::new(
+            OrchestratorConfig::default()
+                .with_transport_policy(TransportPolicy::SoranetPreferred)
+                .with_relay_directory(RelayDirectory::new(vec![descriptor])),
+        );
+        let schedule = |advert| {
+            let adverts = [advert, provider_metadata(&relay)];
+            let scoreboard = orchestrator
+                .build_scoreboard(&plan, &adverts, &TelemetrySnapshot::default())
+                .unwrap();
+            orchestrator
+                .select_fetch_providers(&plan, &scoreboard)
+                .unwrap()
+                .providers
+                .into_iter()
+                .map(|p| (p.id().to_string(), p.weight()))
+                .collect::<Vec<_>>()
+        };
+        for id in ["alias".to_string(), hex::encode(relay_id(1))] {
+            let mut advert = provider_metadata(&id);
+            let expected = schedule(advert.clone());
+            assert_eq!(expected.len(), 2);
+            assert_eq!(expected[0].0, relay);
+            assert!(expected[0].1 > expected[1].1);
+            advert.profile_aliases.push(relay.clone());
+            assert_eq!(schedule(advert.clone()), expected);
+            advert.stream_budget.as_mut().unwrap().max_bytes_per_sec = u64::MAX;
+            assert_eq!(schedule(advert), expected);
+        }
+        let mut alias_only = provider_metadata(&relay);
+        alias_only.provider_id = None;
+        alias_only.profile_aliases = vec![relay.clone()];
         let scoreboard = orchestrator
-            .build_scoreboard(&plan, &[alpha_meta.clone(), beta_meta.clone()], &telemetry)
-            .expect("scoreboard");
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            None,
-            None,
-            false,
-        );
-        let baseline: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(baseline, vec![beta_id_hex.clone(), alpha_id_hex.clone()]);
-        let guard_alpha_classical = GuardRecord {
-            relay_id: alpha_id_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://alpha-classic", 0),
-            guard_weight: 300,
-            bandwidth_bytes_per_sec: 6 * 1024 * 1024,
-            reputation_weight: 320,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
+            .build_scoreboard(&plan, &[alias_only], &TelemetrySnapshot::default())
+            .unwrap();
+        let weights = |client: &Orchestrator| {
+            let selection = client.select_fetch_providers(&plan, &scoreboard).unwrap();
+            assert_eq!(selection.providers.len(), 1);
+            assert_eq!(selection.providers[0].id().as_str(), relay);
+            selection.providers[0].weight()
         };
-        let guard_beta = GuardRecord {
-            relay_id: beta_id_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://beta", 0),
-            guard_weight: 200,
-            bandwidth_bytes_per_sec: 8 * 1024 * 1024,
-            reputation_weight: 280,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_set = GuardSet::new(vec![guard_alpha_classical, guard_beta]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
+        let plain = Orchestrator::new(
+            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetPreferred),
         );
-        let guard_weight_pref: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(
-            guard_weight_pref,
-            vec![alpha_id_hex.clone(), beta_id_hex.clone()]
-        );
-        let guard_alpha = GuardRecord {
-            relay_id: alpha_id_bytes,
-            pinned_at_unix: 10,
-            endpoint: Endpoint::new("soranet://alpha", 0),
-            guard_weight: 150,
-            bandwidth_bytes_per_sec: 7 * 1024 * 1024,
-            reputation_weight: 340,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_beta_heavier = GuardRecord {
-            relay_id: beta_id_bytes,
-            pinned_at_unix: 10,
-            endpoint: Endpoint::new("soranet://beta-heavy", 0),
-            guard_weight: 400,
-            bandwidth_bytes_per_sec: 7 * 1024 * 1024,
-            reputation_weight: 360,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_set = GuardSet::new(vec![guard_alpha.clone(), guard_beta_heavier]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
-        );
-        let weight_pref: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(weight_pref, vec![beta_id_hex.clone(), alpha_id_hex.clone()]);
-        let guard_beta_equal = GuardRecord {
-            relay_id: beta_id_bytes,
-            pinned_at_unix: 20,
-            endpoint: Endpoint::new("soranet://beta-peer", 0),
-            guard_weight: guard_alpha.guard_weight,
-            bandwidth_bytes_per_sec: guard_alpha.bandwidth_bytes_per_sec,
-            reputation_weight: guard_alpha.reputation_weight,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_set = GuardSet::new(vec![guard_alpha, guard_beta_equal]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
-        );
-        let reputation_pref: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(
-            reputation_pref,
-            vec![alpha_id_hex.clone(), beta_id_hex.clone()]
-        );
-        let guard_alpha_high_bw = GuardRecord {
-            relay_id: alpha_id_bytes,
-            pinned_at_unix: 25,
-            endpoint: Endpoint::new("soranet://alpha-high-bw", 0),
-            guard_weight: 250,
-            bandwidth_bytes_per_sec: 9 * 1024 * 1024,
-            reputation_weight: 310,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_beta_low_bw = GuardRecord {
-            relay_id: beta_id_bytes,
-            pinned_at_unix: 25,
-            endpoint: Endpoint::new("soranet://beta-low-bw", 0),
-            guard_weight: 250,
-            bandwidth_bytes_per_sec: 5 * 1024 * 1024,
-            reputation_weight: 360,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_set = GuardSet::new(vec![guard_alpha_high_bw.clone(), guard_beta_low_bw.clone()]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
-        );
-        let bandwidth_pref: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(
-            bandwidth_pref,
-            vec![alpha_id_hex.clone(), beta_id_hex.clone()]
-        );
-        let guard_set = GuardSet::new(vec![guard_beta_low_bw, guard_alpha_high_bw]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
-        );
-        let stable_sorted: Vec<String> = providers
-            .into_iter()
-            .filter_map(|provider| {
-                provider
-                    .metadata()
-                    .and_then(|meta| meta.provider_id.clone())
-            })
-            .collect();
-        assert_eq!(stable_sorted, vec![alpha_id_hex, beta_id_hex]);
+        assert_eq!(weights(&orchestrator), weights(&plain));
     }
     #[test]
-    fn guard_set_weighting_updates_provider_weights_without_directory() {
-        let payload = vec![0xCD; 4096];
-        let plan = CarBuildPlan::single_file(&payload).expect("plan");
-        let alpha_bytes = [0x71u8; 32];
-        let beta_bytes = [0x72u8; 32];
-        let alpha_hex = hex::encode(alpha_bytes);
-        let beta_hex = hex::encode(beta_bytes);
-        let mut alpha_meta = provider_metadata(&alpha_hex);
-        alpha_meta.capability_names = vec!["soranet_classic".into()];
-        let mut beta_meta = provider_metadata(&beta_hex);
-        beta_meta.capability_names = vec![
-            "soranet_pq".into(),
-            "soranet_pq_guard".into(),
-            "soranet_pq_strict".into(),
-        ];
-        let orchestrator = Orchestrator::new(OrchestratorConfig::default());
-        let adverts = vec![alpha_meta.clone(), beta_meta.clone()];
+    fn ordinary_selection_still_requires_current_directory_for_guard_state() {
+        let plan = CarBuildPlan::single_file(&[0x42; 1024]).expect("plan");
+        let orchestrator = Orchestrator::new(
+            OrchestratorConfig::default().with_guard_set(GuardSet::new(Vec::new())),
+        );
         let scoreboard = orchestrator
-            .build_scoreboard(&plan, &adverts, &TelemetrySnapshot::default())
+            .build_scoreboard(
+                &plan,
+                &[provider_metadata("alpha")],
+                &TelemetrySnapshot::default(),
+            )
             .expect("scoreboard");
-        let guard_alpha = GuardRecord {
-            relay_id: alpha_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://alpha-classic", 0),
-            guard_weight: 120,
-            bandwidth_bytes_per_sec: 4 * 1024 * 1024,
-            reputation_weight: 220,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_beta = GuardRecord {
-            relay_id: beta_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://beta-pq", 0),
-            guard_weight: 240,
-            bandwidth_bytes_per_sec: 9 * 1024 * 1024,
-            reputation_weight: 340,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_set = GuardSet::new(vec![guard_alpha, guard_beta]);
-        let SelectionOutcome { providers, .. } = eligible_providers(
-            &scoreboard,
-            None,
-            TransportPolicy::SoranetPreferred,
-            AnonymityPolicy::GuardPq,
-            Some(&guard_set),
-            None,
-            false,
-        );
-        let provider_ids: Vec<String> = providers
-            .iter()
-            .filter_map(|provider| provider.metadata()?.provider_id.clone())
-            .collect();
-        assert_eq!(provider_ids, vec![beta_hex.clone(), alpha_hex.clone()]);
-        let beta_weight = providers[0].weight().get();
-        let alpha_weight = providers[1].weight().get();
-        assert!(
-            beta_weight > alpha_weight,
-            "expected PQ guard weighting to increase beta weight (alpha {alpha_weight}, beta {beta_weight})"
-        );
+        assert!(matches!(
+            orchestrator.select_fetch_providers(&plan, &scoreboard),
+            Err(OrchestratorError::GuardDirectoryRequired)
+        ));
     }
     #[test]
     fn policy_override_enforces_strict_stage_selection() {
@@ -7374,7 +7052,6 @@ mod tests {
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::StrictPq,
             None,
-            None,
             true,
         );
         assert_eq!(providers.len(), 1);
@@ -7395,7 +7072,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::StrictPq,
-            None,
             None,
             true,
         );
@@ -7505,7 +7181,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
-            None,
             Some(&directory),
             false,
         );
@@ -7513,9 +7188,11 @@ mod tests {
             .into_iter()
             .filter_map(|provider| provider.metadata()?.provider_id.clone())
             .collect();
+        // The certified PQ handshake leads, then guard weight, bandwidth
+        // and reputation. Equal candidates keep the ascending ID tie-break.
         assert_eq!(
             ordered_ids,
-            vec![delta_hex, epsilon_hex, gamma_hex, beta_hex, alpha_hex]
+            vec![alpha_hex, beta_hex, gamma_hex, delta_hex, epsilon_hex]
         );
     }
     #[test]
@@ -7568,7 +7245,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
-            None,
             Some(&directory),
             false,
         );
@@ -7576,7 +7252,18 @@ mod tests {
             .iter()
             .filter_map(|provider| provider.metadata()?.provider_id.clone())
             .collect();
-        assert_eq!(provider_ids, vec![beta_hex.clone(), alpha_hex.clone()]);
+        assert_eq!(provider_ids, vec![alpha_hex, beta_hex]);
+        assert!(providers[0].weight() > providers[1].weight());
+        let limited = eligible_providers(
+            &scoreboard,
+            Some(NonZeroUsize::MIN),
+            TransportPolicy::SoranetPreferred,
+            AnonymityPolicy::GuardPq,
+            Some(&directory),
+            false,
+        );
+        assert_eq!(limited.providers.len(), 1);
+        assert_eq!(limited.providers[0].id(), providers[0].id());
     }
     #[test]
     fn capability_weighting_is_deterministic_for_equal_descriptors() {
@@ -7609,7 +7296,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
-            None,
             Some(&directory),
             false,
         );
@@ -7670,7 +7356,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
-            None,
             Some(&directory),
             false,
         );
@@ -7681,7 +7366,7 @@ mod tests {
         assert_eq!(provider_ids, vec![pq_hex, classical_hex]);
     }
     #[test]
-    fn capability_weighting_uses_descriptor_when_guard_record_is_weaker() {
+    fn capability_weighting_uses_public_directory_reputation_and_bandwidth() {
         let payload = vec![0xCE; 1024];
         let plan = CarBuildPlan::single_file(&payload).expect("plan");
         let alpha_bytes = [0xA1u8; 32];
@@ -7707,34 +7392,12 @@ mod tests {
         let scoreboard = orchestrator
             .build_scoreboard(&plan, &adverts, &TelemetrySnapshot::default())
             .expect("scoreboard");
-        let alpha_record = GuardRecord {
-            relay_id: alpha_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://alpha", 0),
-            guard_weight: 260,
-            bandwidth_bytes_per_sec: 5 * 1024 * 1024,
-            reputation_weight: 210,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let beta_record = GuardRecord {
-            relay_id: beta_bytes,
-            pinned_at_unix: 0,
-            endpoint: Endpoint::new("soranet://beta", 0),
-            guard_weight: 35,
-            bandwidth_bytes_per_sec: 2 * 1024 * 1024,
-            reputation_weight: 90,
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let guard_set = GuardSet::new(vec![alpha_record, beta_record]);
         let mut alpha_descriptor =
             entry_descriptor(0xA1, 240, vec![Endpoint::new("soranet://relay-alpha", 0)]);
         alpha_descriptor.bandwidth_bytes_per_sec = 4 * 1024 * 1024;
         alpha_descriptor.reputation_weight = 180;
         let mut beta_descriptor =
-            entry_descriptor(0xB2, 480, vec![Endpoint::new("soranet://relay-beta", 0)]);
-        beta_descriptor.certificate = Some(pq_test_bundle(beta_descriptor.relay_id));
+            entry_descriptor(0xB2, 240, vec![Endpoint::new("soranet://relay-beta", 0)]);
         beta_descriptor.bandwidth_bytes_per_sec = 9 * 1024 * 1024;
         beta_descriptor.reputation_weight = 260;
         let directory = RelayDirectory::new(vec![alpha_descriptor, beta_descriptor]);
@@ -7743,7 +7406,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
-            Some(&guard_set),
             Some(&directory),
             false,
         );
@@ -7751,9 +7413,9 @@ mod tests {
             .iter()
             .filter_map(|provider| provider.metadata()?.provider_id.clone())
             .collect();
-        assert_eq!(ordered_ids, vec![alpha_hex.clone(), beta_hex.clone()]);
-        let alpha_weight = providers[0].weight().get();
-        let beta_weight = providers[1].weight().get();
+        assert_eq!(ordered_ids, vec![beta_hex, alpha_hex]);
+        let beta_weight = providers[0].weight().get();
+        let alpha_weight = providers[1].weight().get();
         assert!(
             beta_weight > alpha_weight,
             "descriptor weighting should boost descriptor-provided guard metrics (alpha {alpha_weight}, beta {beta_weight})"
@@ -7810,14 +7472,33 @@ mod tests {
             priority: 0,
         }];
         direct_meta.capability_names = vec!["torii_http_range".into()];
+        let mut alias_meta = direct_meta.clone();
+        alias_meta.provider_id = Some("other-torii".into());
+        alias_meta.profile_aliases.push(hex::encode(relay_id(1)));
+        let entry = entry_descriptor(1, 100, vec![Endpoint::new("soranet://first", 0)]);
+        let guard = GuardRecord {
+            relay_id: entry.relay_id,
+            pinned_at_unix: 1,
+            endpoint: entry.endpoints[0].clone(),
+            guard_weight: entry.guard_weight,
+            bandwidth_bytes_per_sec: entry.bandwidth_bytes_per_sec,
+            reputation_weight: entry.reputation_weight,
+            certificate: entry.certificate.clone(),
+            path_metadata: entry.path_metadata.clone(),
+        };
         let orchestrator = Orchestrator::new(OrchestratorConfig {
             transport_policy: TransportPolicy::DirectOnly,
+            max_providers: Some(NonZeroUsize::MIN),
+            // This directory has no matching middle or exit. Neither route
+            // availability nor a matching guard alias should affect a callback.
+            relay_directory: Some(RelayDirectory::new(vec![entry])),
+            guard_set: Some(GuardSet::new(vec![guard])),
             ..OrchestratorConfig::default()
         });
         let scoreboard = orchestrator
             .build_scoreboard(
                 &plan,
-                &[soranet_meta, direct_meta],
+                &[soranet_meta, direct_meta, alias_meta],
                 &TelemetrySnapshot::default(),
             )
             .expect("scoreboard");
@@ -7851,7 +7532,7 @@ mod tests {
         );
         assert!(
             observed.iter().all(|id| id == "relay-torii"),
-            "direct-only policy must filter out SoraNet relays; saw {observed:?}"
+            "direct-only callbacks must honor transport policy and ignore guard aliases, saw {observed:?}"
         );
     }
     #[tokio::test(flavor = "multi_thread")]
@@ -7874,10 +7555,172 @@ mod tests {
             .fetch_with_scoreboard(&plan, &scoreboard, fetcher)
             .await
             .expect_err("upload mode must reject classical-only providers");
-        match error {
-            OrchestratorError::MultiSource(multi_fetch::MultiSourceError::NoProviders) => {}
-            other => panic!("expected NoProviders error, got {other:?}"),
+        assert!(matches!(error, OrchestratorError::EstablishedRouteRequired));
+    }
+    #[test]
+    fn pq_hints_require_exact_advertised_stage_labels() {
+        for (label, expected) in [
+            ("soranet_pq_guard", [true, false, false]),
+            ("soranet_pq_majority", [true, true, false]),
+            ("soranet_pq_strict", [true, true, true]),
+            ("soranet_pq", [false; 3]),
+            ("soranet_pq_strict_disabled", [false; 3]),
+            ("SoraNet_PQ_Strict", [false; 3]),
+            (" soranet_pq_strict", [false; 3]),
+            ("soranet_pq_full", [false; 3]),
+            ("soranet_pq_hybrid", [false; 3]),
+        ] {
+            let mut metadata = provider_metadata("untrusted");
+            metadata.capability_names = vec![label.into()];
+            let provider = FetchProvider::new("untrusted").with_metadata(metadata);
+            let hints = PqSupport::from_provider(&provider);
+            assert_eq!(
+                [hints.guard, hints.majority, hints.strict],
+                expected,
+                "{label}"
+            );
+            assert_eq!(provider_supports_pq(&provider), expected[2], "{label}");
         }
+    }
+    #[tokio::test]
+    async fn strict_transport_rejects_unbound_fetchers_even_with_strict_advertisements() {
+        let plan = CarBuildPlan::single_file(b"strict").unwrap();
+        let mut advert = provider_metadata("relay");
+        advert.capability_names = vec!["soranet_pq_strict".into()];
+        let strict =
+            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict);
+        let non_strict_override =
+            PolicyOverride::default().with_transport_policy(TransportPolicy::DirectOnly);
+        for config in [
+            strict.clone(),
+            strict.with_policy_override(non_strict_override.clone()),
+            OrchestratorConfig::default().with_policy_override(
+                PolicyOverride::default().with_transport_policy(TransportPolicy::SoranetStrict),
+            ),
+            OrchestratorConfig::default()
+                .with_write_mode(WriteModeHint::UploadPqOnly)
+                .with_policy_override(non_strict_override),
+        ] {
+            let orchestrator = Orchestrator::new(config);
+            let scoreboard = orchestrator
+                .build_scoreboard(
+                    &plan,
+                    std::slice::from_ref(&advert),
+                    &TelemetrySnapshot::default(),
+                )
+                .unwrap();
+            let fetcher =
+                |_: FetchRequest| -> futures::future::Ready<Result<ChunkResponse, std::io::Error>> {
+                    panic!("an unbound callback cannot establish a SoraNet circuit")
+                };
+            assert!(matches!(
+                orchestrator
+                    .fetch_plan(
+                        &plan,
+                        std::slice::from_ref(&advert),
+                        &TelemetrySnapshot::default(),
+                        fetcher
+                    )
+                    .await,
+                Err(OrchestratorError::EstablishedRouteRequired)
+            ));
+            assert!(matches!(
+                orchestrator
+                    .fetch_with_scoreboard(&plan, &scoreboard, fetcher)
+                    .await,
+                Err(OrchestratorError::EstablishedRouteRequired)
+            ));
+            assert!(matches!(
+                orchestrator
+                    .fetch_with_scoreboard_and_observer(
+                        &plan,
+                        &scoreboard,
+                        fetcher,
+                        |_: multi_fetch::ChunkDelivery<'_>| Ok(())
+                    )
+                    .await,
+                Err(OrchestratorError::EstablishedRouteRequired)
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn strict_transport_refuses_compliance_conflicts_before_gateway_setup() {
+        let plan = CarBuildPlan::single_file(b"strict").unwrap();
+        let mut jurisdiction = CompliancePolicy::default();
+        jurisdiction.set_operator_jurisdictions(vec!["JP".into()]);
+        jurisdiction.set_jurisdiction_opt_outs(["JP".into()].into());
+        let mut cid = CompliancePolicy::default();
+        cid.set_blinded_cid_opt_outs([*plan.payload_digest.as_bytes()].into());
+        for (policy, expected) in [
+            (jurisdiction, ComplianceReason::JurisdictionOptOut),
+            (cid, ComplianceReason::BlindedCidOptOut),
+        ] {
+            let config = OrchestratorConfig::default().with_compliance_policy(policy);
+            assert_eq!(
+                config.admit_fetch_transport(&plan).unwrap(),
+                (TransportPolicy::DirectOnly, Some(expected))
+            );
+            let error = fetch_via_gateway_using(
+                config.with_transport_policy(TransportPolicy::SoranetStrict),
+                &plan,
+                |_| -> std::future::Ready<_> {
+                    panic!("gateway setup must follow strict admission")
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                GatewayOrchestratorError::Orchestrator(
+                    OrchestratorError::TransportComplianceConflict(reason)
+                ) if reason == expected
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn a_manifest_opt_out_applies_to_ordinary_gateway_fetches() {
+        let plan = CarBuildPlan::single_file(b"opted out").unwrap();
+        let mut compliance = CompliancePolicy::default();
+        compliance.set_blinded_cid_opt_outs([[0xAB; 32]].into());
+        let mut ordinary = compliance.clone();
+        ordinary.extend_manifest_opt_out(&"cd".repeat(32), plan.payload_digest.as_bytes());
+        assert_eq!(ordinary, compliance);
+        ordinary.extend_manifest_opt_out(&"AB".repeat(32), plan.payload_digest.as_bytes());
+        assert_eq!(
+            OrchestratorConfig::default()
+                .with_compliance_policy(ordinary)
+                .admit_fetch_transport(&plan)
+                .unwrap(),
+            (
+                TransportPolicy::DirectOnly,
+                Some(ComplianceReason::BlindedCidOptOut)
+            )
+        );
+        // The public entry point reports the conflict without reaching a provider.
+        let strict = OrchestratorConfig::default()
+            .with_transport_policy(TransportPolicy::SoranetStrict)
+            .with_compliance_policy(compliance);
+        let gateway = GatewayFetchConfig {
+            manifest_id_hex: "ab".repeat(32),
+            chunker_handle: "sorafs.sf1@1.0.0".into(),
+            manifest_envelope_b64: None,
+            client_id: None,
+            expected_manifest_cid_hex: None,
+            blinded_cid_b64: None,
+            salt_epoch: None,
+            expected_cache_version: None,
+        };
+        let error = fetch_via_gateway(strict, &plan, gateway, Vec::new(), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GatewayOrchestratorError::Orchestrator(OrchestratorError::TransportComplianceConflict(
+                ComplianceReason::BlindedCidOptOut
+            ))
+        ));
     }
     #[test]
     fn anonymity_policy_guard_requires_pq_presence() {
@@ -7907,7 +7750,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::GuardPq,
-            None,
             None,
             false,
         );
@@ -7953,7 +7795,6 @@ mod tests {
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::StrictPq,
             None,
-            None,
             false,
         );
         let selected_ids: Vec<_> = providers
@@ -7974,7 +7815,6 @@ mod tests {
             None,
             TransportPolicy::SoranetPreferred,
             AnonymityPolicy::StrictPq,
-            None,
             None,
             false,
         );
@@ -8364,7 +8204,9 @@ mod tests {
     fn pq_ratchet_fire_drill_records_metrics() {
         use futures::executor::block_on;
         fn pq_provider(id: &str) -> ProviderMetadata {
-            provider_metadata(id)
+            let mut metadata = provider_metadata(id);
+            metadata.capability_names.push("soranet_pq_strict".into());
+            metadata
         }
         fn classical_provider(id: &str) -> ProviderMetadata {
             let mut metadata = provider_metadata(id);
@@ -8597,21 +8439,63 @@ mod tests {
             "Stage C brownout should increment brownout counter"
         );
     }
+    /// The process-wide test logger. `iroha_logger::test_logger` starts its actor on the runtime
+    /// that first calls it, so create it on one that outlives every test.
+    fn test_logger() -> LoggerHandle {
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("test logger runtime")
+            });
+        let _runtime = RUNTIME.enter();
+        iroha_logger::test_logger()
+    }
+    /// Collects one manifest's fetch events while the fetch runs, up to its success event. The
+    /// telemetry channel keeps 32 events for the whole process, so reading after the fetch can
+    /// miss them.
+    async fn collect_fetch_events(
+        manifest: String,
+    ) -> tokio::task::JoinHandle<Vec<(&'static str, Map)>> {
+        let mut receiver = tokio::time::timeout(
+            Duration::from_secs(30),
+            test_logger().subscribe_on_telemetry(Channel::Regular),
+        )
+        .await
+        .expect("telemetry subscription answers within 30s")
+        .expect("telemetry channel is available");
+        tokio::spawn(async move {
+            let mut events = Vec::new();
+            loop {
+                let TelemetryEvent { target, fields } = match receiver.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return events,
+                };
+                let Value::Object(fields) = Value::from(fields) else {
+                    continue;
+                };
+                if !target.starts_with("sorafs.fetch")
+                    || fields.get("manifest").and_then(Value::as_str) != Some(manifest.as_str())
+                {
+                    continue;
+                }
+                let finished = target == "sorafs.fetch.lifecycle"
+                    && fields.get("status").and_then(Value::as_str) == Some("success");
+                events.push((target, fields));
+                if finished {
+                    return events;
+                }
+            }
+        })
+    }
     #[tokio::test(flavor = "multi_thread")]
     async fn fetch_emits_telemetry_events() {
-        let handle = test_logger();
-        let mut receiver = match handle.subscribe_on_telemetry(Channel::Regular).await {
-            Ok(receiver) => receiver,
-            Err(err) => {
-                eprintln!(
-                    "skipping fetch telemetry assertion (telemetry channel unavailable): {err}"
-                );
-                return;
-            }
-        };
         let payload = vec![0x33; 2048];
         let plan = CarBuildPlan::single_file(&payload).expect("plan");
-        let manifest_id_hex_str = manifest_id_hex(&plan);
+        let events = collect_fetch_events(manifest_id_hex(&plan)).await;
         let adverts = vec![provider_metadata("primary")];
         let telemetry = TelemetrySnapshot::default();
         let config = OrchestratorConfig::default().with_telemetry_region("telemetry-test");
@@ -8653,32 +8537,17 @@ mod tests {
             .map(|chunk| chunk.len() as u64)
             .sum();
         assert_eq!(session.policy_report.status, PolicyStatus::Met);
+        let events = tokio::time::timeout(Duration::from_secs(30), events)
+            .await
+            .expect("the fetch must emit its success event")
+            .expect("telemetry collector");
         let mut saw_start = false;
         let mut saw_complete = false;
         let mut saw_retry = false;
         let mut saw_provider_failure = false;
         let mut saw_stall = false;
-        for _ in 0..128 {
-            let Ok(result) =
-                tokio::time::timeout(Duration::from_millis(200), receiver.recv()).await
-            else {
-                continue;
-            };
-            let Ok(event) = result else { continue };
-            if !event.target.starts_with("sorafs.fetch") {
-                continue;
-            }
-            let payload: Value = event.fields.clone().into();
-            let Some(fields) = payload.as_object() else {
-                continue;
-            };
-            let Some(manifest_field) = fields.get("manifest").and_then(Value::as_str) else {
-                continue;
-            };
-            if manifest_field != manifest_id_hex_str {
-                continue;
-            }
-            match event.target {
+        for (target, fields) in events {
+            match target {
                 "sorafs.fetch.lifecycle" => {
                     let status = fields
                         .get("status")
@@ -8765,18 +8634,12 @@ mod tests {
                 }
                 _ => {}
             }
-            if saw_start && saw_complete && saw_retry && saw_provider_failure {
-                break;
-            }
         }
-        if !(saw_start && saw_complete) {
-            eprintln!(
-                "skipping fetch telemetry assertions (start={saw_start}, complete={saw_complete})"
-            );
-            return;
-        }
-        // Retry/provider-failure events may be coalesced when telemetry subscribers lag;
-        // they remain informative but are not mandatory for this smoke test.
+        assert!(
+            saw_start && saw_complete && saw_retry && saw_provider_failure,
+            "missing fetch events: start={saw_start}, complete={saw_complete}, \
+             retry={saw_retry}, provider_failure={saw_provider_failure}"
+        );
         assert!(
             !saw_stall,
             "unexpected stall event emitted during basic fetch"
@@ -8801,24 +8664,7 @@ mod tests {
             .sorafs_orchestrator_stalls_total
             .with_label_values(&[manifest_label.as_str(), "slow"])
             .get();
-        let handle = test_logger();
-        // The shared test logger's actor runs on whichever test runtime first created it; bound
-        // the subscription so an unpolled actor fails this test instead of hanging the suite.
-        let mut receiver = match tokio::time::timeout(
-            Duration::from_secs(30),
-            handle.subscribe_on_telemetry(Channel::Regular),
-        )
-        .await
-        {
-            Ok(Ok(receiver)) => receiver,
-            Ok(Err(err)) => {
-                eprintln!(
-                    "skipping stall telemetry assertion (telemetry channel unavailable): {err}"
-                );
-                return;
-            }
-            Err(_) => panic!("telemetry subscription did not answer within 30s"),
-        };
+        let events = collect_fetch_events(manifest_label.clone()).await;
         let payload_arc = Arc::new(payload);
         let fetcher = {
             let payload = Arc::clone(&payload_arc);
@@ -8854,27 +8700,16 @@ mod tests {
         );
         let mut saw_stall_event = false;
         let mut success_stall_count: Option<u64> = None;
-        for _ in 0..128 {
-            let Ok(result) =
-                tokio::time::timeout(Duration::from_millis(200), receiver.recv()).await
-            else {
-                continue;
-            };
-            let Ok(event) = result else { continue };
-            if !event.target.starts_with("sorafs.fetch") {
-                continue;
-            }
-            let payload: Value = event.fields.clone().into();
-            let Some(fields) = payload.as_object() else {
-                continue;
-            };
-            if fields.get("manifest").and_then(Value::as_str) != Some(manifest_label.as_str()) {
-                continue;
-            }
-            if fields.get("region").and_then(Value::as_str) != Some("stall-test") {
-                continue;
-            }
-            match event.target {
+        let events = tokio::time::timeout(Duration::from_secs(30), events)
+            .await
+            .expect("the fetch must emit its success event")
+            .expect("telemetry collector");
+        for (target, fields) in events {
+            assert_eq!(
+                fields.get("region").and_then(Value::as_str),
+                Some("stall-test")
+            );
+            match target {
                 "sorafs.fetch.lifecycle" => {
                     if fields.get("status").and_then(Value::as_str) == Some("success") {
                         success_stall_count = fields.get("stall_count").and_then(Value::as_u64);
@@ -8890,18 +8725,13 @@ mod tests {
                 }
                 _ => {}
             }
-            if saw_stall_event && success_stall_count.is_some() {
-                break;
-            }
         }
-        // Stall metrics are validated above; telemetry events may be dropped under heavy load.
-        if saw_stall_event && let Some(count) = success_stall_count {
-            assert_eq!(
-                count,
-                plan.chunks.len() as u64,
-                "stall count must reflect the number of delayed chunks"
-            );
-        }
+        assert!(saw_stall_event, "a slow provider must emit a stall event");
+        assert_eq!(
+            success_stall_count,
+            Some(plan.chunks.len() as u64),
+            "stall count must reflect the number of delayed chunks"
+        );
     }
     #[test]
     fn config_json_roundtrip_preserves_fields() {
@@ -9153,7 +8983,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("current time before unix epoch")
             .as_secs();
-        let bucket_start = ((now_secs.saturating_sub(bucket_secs)) / bucket_secs) * bucket_secs;
+        // Simulate a complete group that crossed a minute boundary in flight.
+        let bucket_start = (now_secs / bucket_secs - 1) * bucket_secs;
         let mode = SoranetPrivacyModeV1::Middle;
         let events = [
             SoranetPrivacyEventV1 {
@@ -9161,41 +8992,41 @@ mod tests {
                 mode,
                 kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
                     SoranetPrivacyEventHandshakeSuccessV1 {
-                        rtt_ms: Some(90),
-                        active_circuits_after: Some(4),
+                        rtt_ms: None,
+                        active_circuits_after: None,
                     },
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 10,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::HandshakeFailure(
                     SoranetPrivacyEventHandshakeFailureV1 {
                         reason: SoranetPrivacyHandshakeFailureV1::Pow,
                         pow_reason: Some(SoranetPowFailureReasonV1::InvalidSolution),
-                        rtt_ms: Some(110),
+                        rtt_ms: None,
                     },
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 20,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::Throttle(SoranetPrivacyEventThrottleV1 {
                     scope: SoranetPrivacyThrottleScopeV1::RemoteQuota,
                 }),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 30,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::VerifiedBytes(
-                    SoranetPrivacyEventVerifiedBytesV1 { bytes: 2_048 },
+                    SoranetPrivacyEventVerifiedBytesV1 { bytes: 1 << 20 },
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 45,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::ActiveSample(SoranetPrivacyEventActiveSampleV1 {
-                    active_circuits: 6,
+                    active_circuits: 8,
                 }),
             },
         ];
@@ -9205,16 +9036,17 @@ mod tests {
                 let value = json::to_value(event).expect("serialize privacy event");
                 json::to_string(&value).expect("encode privacy event")
             })
+            .flat_map(|line| std::iter::repeat_n(line, 12))
             .collect::<Vec<_>>()
             .join("\n");
         let downgrade_event = SoranetPrivacyEventV1 {
-            timestamp_unix: bucket_start + 55,
+            timestamp_unix: bucket_start,
             mode,
             kind: SoranetPrivacyEventKindV1::HandshakeFailure(
                 SoranetPrivacyEventHandshakeFailureV1 {
                     reason: SoranetPrivacyHandshakeFailureV1::Downgrade,
                     pow_reason: None,
-                    rtt_ms: Some(88),
+                    rtt_ms: None,
                 },
             ),
         };
@@ -9237,9 +9069,9 @@ mod tests {
         let config = PrivacyEventsConfig {
             bucket: PrivacyBucketConfig {
                 bucket_secs,
-                min_contributors: 1,
+                min_contributors: 12,
                 flush_delay_buckets: 1,
-                force_flush_buckets: 2,
+                force_flush_buckets: 6,
                 max_completed_buckets: 8,
                 expected_shares: 1,
                 max_share_lag_buckets: 12,
@@ -9293,11 +9125,13 @@ mod tests {
             1,
             "collector enabled gauge should be 1 while running"
         );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        {
-            let guard = runtime.lock().await;
-            assert_eq!(guard.mode(), ProxyMode::MetadataOnly);
-        }
+        tokio::time::timeout(config.request_timeout * 2, async {
+            while runtime.lock().await.mode() != ProxyMode::MetadataOnly {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("privacy poll and downgrade remediation should complete");
         collector.shutdown().await;
         server_handle
             .join()
@@ -9311,22 +9145,22 @@ mod tests {
             .soranet_privacy_circuit_events_total
             .with_label_values(&[mode.as_label(), "accepted"])
             .get();
-        assert_eq!(accepted, 1);
+        assert_eq!(accepted, 12);
         let pow_rejected = metrics
             .soranet_privacy_circuit_events_total
             .with_label_values(&[mode.as_label(), "pow_rejected"])
             .get();
-        assert_eq!(pow_rejected, 1);
+        assert_eq!(pow_rejected, 12);
         let throttled = metrics
             .soranet_privacy_throttles_total
             .with_label_values(&[mode.as_label(), "remote_quota"])
             .get();
-        assert_eq!(throttled, 1);
+        assert_eq!(throttled, 12);
         let verified_bytes = metrics
             .soranet_privacy_verified_bytes_total
             .with_label_values(&[mode.as_label()])
             .get();
-        assert_eq!(verified_bytes, 2_048);
+        assert_eq!(verified_bytes, 12 << 20);
         let suppressed = metrics
             .soranet_privacy_bucket_suppressed
             .with_label_values(&[mode.as_label()])
@@ -9336,7 +9170,7 @@ mod tests {
             .soranet_privacy_active_circuits_max
             .with_label_values(&[mode.as_label()])
             .get();
-        assert_eq!(max_active, 6.0);
+        assert_eq!(max_active, 8.0);
         let last_poll = metrics.soranet_privacy_last_poll_unixtime.get();
         assert!(last_poll > 0, "expected last poll timestamp to be recorded");
         let poll_errors = metrics

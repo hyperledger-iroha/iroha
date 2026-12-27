@@ -41,7 +41,7 @@ def collect (c : Charge) : Prog Numeric.State Unit := do
   let w ← view
   let n := c.assessment.fee
   let src := c.source
-  let dst := AssetKey.mk c.policy.treasury c.policy.asset .global
+  let dst := w.fam.maintenance.amx.paymentAsset c.policy.treasury c.policy.asset
   let q := n * Maintenance.minorUnit
   let (x,y) ← readResult (do
     Numeric.noPrivate w src
@@ -51,6 +51,7 @@ def collect (c : Charge) : Prog Numeric.State Unit := do
     check (n ≤ x) .arithmetic
     let y ← cents (w.ledger.amount dst)
     check (y+n < 2^64) .arithmetic
+    check (Maintenance.treasuryFits (Numeric.mw w) dst ((y+n) * Maintenance.minorUnit))
     if x != n then Numeric.assignable w.ledger src ((x-n) * Maintenance.minorUnit)
     Numeric.assignable w.ledger dst ((y+n) * Maintenance.minorUnit)
     pure (x,y))

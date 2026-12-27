@@ -398,16 +398,19 @@ def assert_false_flags(value):
     assert all(value[name] is False for name in FLAGS)
 
 
-def test_report_authenticates_exact_four_sources_and_keeps_all_exclusions():
+def test_report_authenticates_exact_six_sources_and_keeps_all_exclusions():
     result = M.report(ROOT)
     independent = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in M.PINS}
     assert result["source_sha256_before"] == result["source_sha256_after"] == independent == M.PINS
-    assert result["selected_source_count"] == 4
+    assert result["selected_source_count"] == 6
+    assert {M.FIELD, M.ACCEL, M.FIELD_DELTA} <= independent.keys()
     assert result["schema"] == "parliament-gf-circuit-v1"
     assert result["verdict"] == "PASS_UNDER_STATED_PREMISES"
     assert result["checked_component_construction"] is True
     correspondence = result["field_source_correspondence"]
     assert correspondence["current_sha256"] == independent[M.FIELD]
+    assert correspondence["previous_sha256"] == "6bd8298d50a513d29979928f964dcfd3f7de3d12f1950203673d694ad8ca2b1a"
+    assert correspondence["compared_sha256"] == json.loads((ROOT / M.FIELD_DELTA).read_bytes())["current_sha256"]
     previous = json.loads((ROOT / M.ACCOUNTING).read_text())
     assert correspondence["historical_sha256"] == previous["source_sha256_before"][M.FIELD]
     assert correspondence["historical_accounting_requalified"] is False
@@ -420,9 +423,10 @@ def test_report_authenticates_exact_four_sources_and_keeps_all_exclusions():
 
 
 @pytest.mark.parametrize("change", ("removed", "duplicate", "body", "unreviewed_comment"))
-def test_field_correspondence_allows_only_exact_reviewed_lint_attribute(change):
+def test_field_correspondence_allows_only_exact_reviewed_changes(change):
     source = (ROOT / M.FIELD).read_text()
-    assert M.field_source_correspondence(source)["current_sha256"] == M.PINS[M.FIELD]
+    delta = (ROOT / M.FIELD_DELTA).read_bytes()
+    assert M.field_source_correspondence(source, delta)["current_sha256"] == M.PINS[M.FIELD]
     if change == "removed":
         source = source.replace(M.REVIEWED_LINT_ATTRIBUTE, "", 1)
     elif change == "duplicate":
@@ -432,7 +436,34 @@ def test_field_correspondence_allows_only_exact_reviewed_lint_attribute(change):
     else:
         source += "\n// unreviewed change\n"
     with pytest.raises(ValueError, match="(reviewed field lint attribute differs|field source differs beyond)"):
-        M.field_source_correspondence(source)
+        M.field_source_correspondence(source, delta)
+
+
+@pytest.mark.parametrize("before, after, message", (
+    ("            #[inline]\n            fn add(", "            fn add(", "reviewed field inline hint differs"),
+    ("            #[inline]\n            fn add_assign(", "            #[inline(always)]\n            fn add_assign(",
+     "reviewed field inline hint differs"),
+    ("*limb ^= other;", "*limb |= other;", "field comparison source differs"),
+))
+def test_inline_hint_step_hides_no_other_field_change(before, after, message, monkeypatch):
+    source = (ROOT / M.FIELD).read_text()
+    assert before in source
+    changed = source.replace(before, after, 1)
+    monkeypatch.setitem(M.PINS, M.FIELD, hashlib.sha256(changed.encode()).hexdigest())
+    with pytest.raises(ValueError, match=message):
+        M.field_source_correspondence(changed, (ROOT / M.FIELD_DELTA).read_bytes())
+
+
+def test_field_comparison_refuses_changed_hunks_even_if_the_final_source_matches(monkeypatch):
+    source = (ROOT / M.FIELD).read_text()
+    delta = json.loads((ROOT / M.FIELD_DELTA).read_bytes())
+    delta["replacements"][0]["previous"].append("\n")
+    changed = json.dumps(delta).encode()
+    with pytest.raises(ValueError, match="field source comparison changed"):
+        M.field_source_correspondence(source, changed)
+    monkeypatch.setitem(M.PINS, M.FIELD_DELTA, hashlib.sha256(changed).hexdigest())
+    with pytest.raises(ValueError, match="pre-acceleration source differs"):
+        M.field_source_correspondence(source, changed)
 
 
 @pytest.mark.parametrize("relative", tuple(M.PINS))

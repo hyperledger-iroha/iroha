@@ -18,6 +18,46 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::DataSpaceId;
 
+/// Change a real source preimage while its checked manifest remains retained.
+pub(super) fn change_retained_source(
+    sources: &source_ownership::CheckedSourceManifest<'_>,
+    path: impl AsRef<std::path::Path>,
+    replacement: &[u8],
+) {
+    let path = path.as_ref();
+    sources.recheck_preimages().unwrap();
+    #[cfg(not(windows))]
+    std::fs::write(path, replacement).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // A live NTFS reader excludes write-data and delete access. Check the
+        // attempted overwrite, then change only the retained object's timestamp
+        // so the same preimage and evidence checks still see real custody drift.
+        let original = std::fs::read(path).unwrap();
+        let error =
+            std::fs::write(path, replacement).expect_err("retained source excludes writers");
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        sources.recheck_preimages().unwrap();
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .unwrap();
+        sources.recheck_preimages().unwrap();
+        let before = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(before + std::time::Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        assert_ne!(std::fs::metadata(path).unwrap().modified().unwrap(), before);
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+}
+
 fn large_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)

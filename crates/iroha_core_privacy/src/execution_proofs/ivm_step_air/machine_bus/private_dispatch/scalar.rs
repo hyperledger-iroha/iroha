@@ -265,7 +265,7 @@ pub(super) fn append_residues(
             })
     };
     let select = |predicate: &dyn Fn(u32) -> bool| weighted(&|w| F(u64::from(predicate(w))));
-    // LOAD and LDI use this same original atomic destination port. Their
+    // LOAD64 and both literal loads use this original atomic destination port. Their
     // values are owned by the memory effect relation and admitted literal table,
     // respectively; no sequential diagnostic tag event is fabricated.
     let external = |value: &dyn Fn(u32) -> F| {
@@ -675,13 +675,8 @@ pub(super) fn append_residues(
                 .sub(external(&|word| {
                     if role(word) == Some(Role::Literal) && wide::rd(word) != 0 {
                         constant_limb(
-                            program
-                                .contract
-                                .scalar_literal(
-                                    u16::try_from(wide::literal_index(word))
-                                        .expect("bounded circuit index"),
-                                )
-                                .expect("Program retains admitted scalar literal"),
+                            literal_value(&program.contract, word)
+                                .expect("Program retains the admitted literal of the fetched kind"),
                             limb,
                         )
                     } else {

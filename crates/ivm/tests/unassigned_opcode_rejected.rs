@@ -56,9 +56,9 @@ fn unassigned_crypto_slots_report_their_opcode_byte_on_both_paths() {
 
 #[test]
 fn removed_opcode_bytes_are_rejected_on_both_paths() {
-    // LOAD128/STORE128, JR, GETGAS, the vector operations, the crypto operations, the
+    // LOAD128/STORE128, JR, GETGAS, the extended syscall, the vector operations, the crypto operations, the
     // former ISO 20022 reservations and the zero-knowledge operations left the instruction set.
-    let removed = [0x32u8, 0x33, 0x47, 0x61]
+    let removed = [0x32u8, 0x33, 0x47, 0x61, 0x62]
         .into_iter()
         .chain(0x70..=0x78)
         .chain(0x80..=0x8A)

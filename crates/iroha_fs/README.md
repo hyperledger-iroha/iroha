@@ -7,11 +7,18 @@ network policy, process signalling or persistent PID authority.
 - `PrivateDirectory` requires current-user private custody. `OwnerDirectory`
   admits reader-shared project directories while refusing foreign mutation.
   Both retain ancestor authority and create private files/directories.
+  `PrivateDirectory::open_retained_regular` shares that private ancestry when
+  reading a regular file such as a mode `0755` executable. Private files use
+  `open_retained_private` to enforce owner-only access on the file too.
   `OwnerDirectory::open_private_child` and its optional form share the original
   ancestor handles while enforcing private child custody. Optional admission
   accepts absence only at the first native child open.
   `open_retained_regular_optional` retains reader-shared files under the same
   original ancestry; Windows excludes writers and deletion for that lifetime.
+- On Windows, `OwnerDirectory::open_snapshot_input` retains a read-only
+  snapshot leaf and its initial hard-link count. The caller must verify the
+  complete set of aliases and compare snapshots before and after streaming
+  any bytes. Ordinary and private file owners still require a single link.
 - `read_private` and `read_regular` perform bounded, stable descriptor reads into
   zeroizing allocations. `RetainedFile` supports streaming with explicit custody
   revalidation; `seal` freezes a completed writer's observation without reopening.
@@ -215,6 +222,16 @@ Job members. Only explicit disk, pipe or character streams are admitted. Named
 pipes use the canonical protected effective-owner DACL. Temporary inheritable
 stream duplicates can still be inherited by an unrelated concurrent launcher
 using unrestricted native inheritance; this API makes no broader exclusion claim.
+
+On Windows, `ProcessCommand::spawn_in_app_container` runs a worker under a
+fresh AppContainer profile with zero capabilities and child creation disabled.
+It requires cleared environment settings, pipes or null streams, and explicit
+limits for user CPU time and committed memory. Windows supplies the profile
+directory for the working directory and `LOCALAPPDATA`. Torii uses this path
+for the attachment sanitizer. Setup failures reject the launch. The owner
+removes the profile after whole-Job exit and reports cleanup errors to the
+waiter. Cancellation leaves cleanup with the reaper. An abrupt host shutdown
+can leave a profile behind. Later launches never reuse it.
 
 `ProcessChild::wait_async` needs no Tokio runtime or timer driver. Its cancelable
 wake worker holds only wake state; the child stays available for polling and

@@ -1,7 +1,10 @@
 //! Consensus-owned SBD conversion accounting and reserved SORA Nexus staking rewards.
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize, account::AccountId, oracle::Observation};
-use crate::{oracle::ObservationOutcome, validation_fee::ValidationFeeTreasuryPayoutBindingV1};
+use crate::{
+    oracle::{ObservationOutcome, ObservationValue},
+    validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+};
 use iroha_crypto::Hash;
 use iroha_model_base::state_path::StatePath;
 use iroha_primitives::{bigint::BigInt, numeric::Quantity};
@@ -104,9 +107,6 @@ pub const MAX_REWARD_VALIDATORS: usize = 4_096;
 pub const MAX_REWARD_EXPOSURE_COHORTS: usize = 1_024;
 /// Maximum stake entries across all cohorts in one exposure page.
 pub const MAX_REWARD_EXPOSURE_ENTRIES: usize = 4_096;
-/// Maximum canonical encoded account identity admitted to staking reward history.
-/// This applies to staking participants and reward recovery, not general accounts.
-pub const MAX_REWARD_IDENTITY_BYTES: usize = 256;
 /// Maximum canonical encoded historical exposure page, including all identities.
 pub const MAX_REWARD_EXPOSURE_BYTES: usize = 128 * 1024;
 /// Maximum archived page and its fixed-size authenticated predecessor reference.
@@ -116,25 +116,10 @@ pub const MAX_REWARD_ALLOCATION_BYTES: usize = 3 * 1024 * 1024;
 /// Maximum retained authenticated oracle report, including signed connector metadata.
 pub const MAX_REWARD_REFERENCE_BYTES: usize = 16 * 1024;
 
-/// Reject reward identities whose variable-length controller would defeat page bounds.
-///
-/// # Errors
-/// Rejects serialization failure or an identity exceeding the canonical byte limit.
-pub fn validate_reward_identity(account: &AccountId) -> Result<(), String> {
-    if norito::to_bytes(account)
-        .map_err(|error| error.to_string())?
-        .len()
-        > MAX_REWARD_IDENTITY_BYTES
-    {
-        return Err("staking reward account identity exceeds encoded byte bound".into());
-    }
-    Ok(())
-}
-
 /// Equal-service cohort with the same historical eligible stake distribution.
 ///
-/// Cohorts are retained in earning order and adjacent identical maps may be
-/// coalesced. Commission is zero. Monetary quantities retain
+/// Cohorts are retained in earning order and adjacent identical maps and rates
+/// coalesce. Monetary quantities retain
 /// their full canonical precision; they are never narrowed into service counts.
 #[derive(
     Debug,
@@ -150,6 +135,8 @@ pub fn validate_reward_identity(account: &AccountId) -> Result<(), String> {
 )]
 #[norito_schema(name = "iroha_data_model::validation_fee_rewards::ValidationFeeRewardExposure")]
 pub struct ValidationFeeRewardExposure {
+    /// Operator's signed service cut at the earning height, in basis points.
+    pub commission_bps: u16,
     /// Number of authenticated validator service units with these eligible stakes.
     pub service_blocks: u64,
     /// Exact eligible self-stake and nominations, keyed by their earning account.
@@ -526,8 +513,10 @@ pub struct ValidationFeeConversionAttempt {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid payout binding, unsupported scale, zero input,
-/// or overflowing conversion arithmetic.
+/// Returns an error for an invalid payout binding, unsupported scale or zero input.
+/// Provider reports never return an error: every signed magnitude keeps its rank in
+/// the quorum, so one provider cannot stop the mandatory conversion phase. A quorum
+/// whose own minimum exceeds the minor-unit domain supplies no offer.
 pub fn reference_minimum(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     records: &[ValidationFeeReferenceObservation],
@@ -542,7 +531,7 @@ pub fn reference_minimum(
     if xor_scale > 18 || sbd_minor == 0 {
         return Err("reference minimum requires positive exact supported-scale input".into());
     }
-    let mut groups: BTreeMap<(u64, Hash), Vec<u128>> = BTreeMap::new();
+    let mut groups: BTreeMap<(u64, Hash), Vec<BigInt>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for record in records {
         let body = &record.observation.body;
@@ -572,34 +561,54 @@ pub fn reference_minimum(
         if value.mantissa <= 0 || value.scale > 18 || xor_scale > 18 {
             continue;
         }
-        let numerator = u128::try_from(value.mantissa)
-            .map_err(|_| String::from("negative reference price"))?
-            .checked_mul(u128::from(sbd_minor))
-            .and_then(|v| v.checked_mul(10u128.pow(xor_scale)))
-            .ok_or_else(|| String::from("reference price overflow"))?;
-        let denominator = 100u128
-            .checked_mul(10u128.pow(value.scale))
-            .ok_or_else(|| String::from("reference scale overflow"))?;
-        let loss_adjusted = numerator
-            .checked_mul(u128::from(10_000 - binding.max_slippage_bps))
-            .ok_or_else(|| String::from("minimum conversion overflow"))?;
-        let denominator = denominator
-            .checked_mul(10_000)
-            .ok_or_else(|| String::from("minimum denominator overflow"))?;
-        // Apply the execution-loss limit to the exact reference output before
-        // rounding upward. Flooring the reference first could permit >1% loss.
-        let minimum = loss_adjusted / denominator + u128::from(loss_adjusted % denominator != 0);
         groups
             .entry((body.slot, body.request_hash))
             .or_default()
-            .push(minimum);
+            .push(reference_report_minimum(
+                value,
+                sbd_minor,
+                xor_scale,
+                binding.max_slippage_bps,
+            )?);
     }
     let Some((_, mut values)) = groups.into_iter().rev().find(|(_, v)| v.len() >= 3) else {
         return Ok(None);
     };
     values.sort_unstable();
-    let minimum = values[values.len() / 2];
-    Ok((minimum > 0).then_some(minimum))
+    Ok(values[values.len() / 2]
+        .try_to_u128()
+        .filter(|minimum| *minimum > 0))
+}
+
+/// Exact loss-adjusted output of one positive report at a supported scale.
+///
+/// The product is at most `i128::MAX * u64::MAX * 10^18 * 10^4`, below 2^266, so
+/// it always fits the exact 512-bit integer domain.
+fn reference_report_minimum(
+    value: &ObservationValue,
+    sbd_minor: u64,
+    xor_scale: u32,
+    max_slippage_bps: u16,
+) -> Result<BigInt, String> {
+    let scale = |exp| BigInt::pow10(exp).ok_or("unsupported reference scale");
+    let numerator = BigInt::from_i128(value.mantissa)
+        .checked_mul(&BigInt::from(sbd_minor))
+        .and_then(|v| v.checked_mul(&BigInt::from(u64::from(10_000 - max_slippage_bps))))
+        .map_err(|error| error.to_string())?
+        .checked_mul(&scale(xor_scale)?)
+        .map_err(|error| error.to_string())?;
+    // SBD cents and basis points contribute 10^2 and 10^4.
+    let (floor, remainder) = numerator
+        .checked_div_rem(&scale(value.scale + 6)?)
+        .map_err(|error| error.to_string())?;
+    // Apply the execution-loss limit to the exact reference output before
+    // rounding upward. Flooring the reference first could permit >1% loss.
+    if remainder.is_zero() {
+        return Ok(floor);
+    }
+    floor
+        .checked_add(&BigInt::one())
+        .map_err(|error| error.to_string())
 }
 
 /// Validate one bounded historical exposure page.
@@ -609,7 +618,6 @@ pub fn reference_minimum(
 /// Rejects empty pages, nonpositive stakes or service, adjacent duplicate
 /// cohorts, checked service-count overflow, and exceeded per-page bounds.
 pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), String> {
-    validate_reward_identity(&page.validator)?;
     if page.exposure.is_empty() || page.exposure.len() > MAX_REWARD_EXPOSURE_COHORTS {
         return Err("reward exposure page cohort bound exceeded".into());
     }
@@ -624,6 +632,9 @@ pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), St
         {
             return Err("reward exposure page stake entry bound exceeded".into());
         }
+        if cohort.commission_bps > 10_000 {
+            return Err("operator commission cannot exceed 10000 bps".into());
+        }
         if cohort.service_blocks == 0
             || cohort.stakes.is_empty()
             || cohort.stakes.values().any(Quantity::is_zero)
@@ -633,19 +644,17 @@ pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), St
         service_total = service_total
             .checked_add(cohort.service_blocks)
             .ok_or("reward exposure service count overflow")?;
+        if cohort.commission_bps > 0 {
+            recipients.insert(&page.validator);
+        }
         recipients.extend(cohort.stakes.keys());
         if recipients.len() > MAX_REWARD_RECIPIENTS {
             return Err("reward exposure page beneficiary bound exceeded".into());
         }
     }
-    for recipient in recipients {
-        validate_reward_identity(recipient)?;
-    }
-    if page
-        .exposure
-        .windows(2)
-        .any(|pair| pair[0].stakes == pair[1].stakes)
-    {
+    if page.exposure.windows(2).any(|pair| {
+        pair[0].stakes == pair[1].stakes && pair[0].commission_bps == pair[1].commission_bps
+    }) {
         return Err("adjacent reward exposure cohorts must be coalesced".into());
     }
     if norito::to_bytes(page)
@@ -751,9 +760,6 @@ pub fn allocate(
     if weights.len() > MAX_REWARD_VALIDATORS {
         return Err("monthly reward validator bound exceeded".into());
     }
-    for validator in weights.keys() {
-        validate_reward_identity(validator)?;
-    }
     allocate_exact(
         amount,
         &weights
@@ -763,13 +769,31 @@ pub fn allocate(
     )
 }
 
+/// Exact amount attributable to a chronological prefix of validator service.
+pub(crate) fn cumulative_reward(
+    gross: u128,
+    count: u64,
+    total_service: u64,
+) -> Result<u128, String> {
+    if total_service == 0 || count > total_service {
+        return Err("reward prefix outside funded service".into());
+    }
+    BigInt::from(gross)
+        .checked_mul(&BigInt::from(count))
+        .and_then(|value| value.checked_div_rem(&BigInt::from(total_service)))
+        .map_err(|error| error.to_string())?
+        .0
+        .try_to_u128()
+        .ok_or_else(|| "reward cumulative amount overflow".to_owned())
+}
+
 /// Allocate one historical exposure page from an already funded validator reward.
 ///
 /// At cumulative service count `c`, exactly `floor(gross * c / total_service)`
 /// minor units have been assigned. Each chronological cohort receives the
-/// difference between its ending and starting cumulative quotients, then divides
-/// that amount proportionally by exact stake using largest remainder with
-/// canonical account order breaking ties. Commission is zero. Across contiguous
+/// difference between its ending and starting cumulative quotients, then pays
+/// the historical commission rounded down to minor units. Divide the remainder
+/// by exact stake using largest remainder with canonical account order for ties. Across contiguous
 /// pages every funded minor unit is allocated exactly once, independently of when
 /// funding arrives or pages are materialized. Stake quantities are never narrowed.
 ///
@@ -787,15 +811,7 @@ pub fn allocate_page(
     if total_service == 0 || service_start >= total_service {
         return Err("reward exposure page starts outside authenticated service".into());
     }
-    let cumulative = |count: u64| -> Result<u128, String> {
-        BigInt::from(gross)
-            .checked_mul(&BigInt::from(count))
-            .and_then(|value| value.checked_div_rem(&BigInt::from(total_service)))
-            .map_err(|error| error.to_string())?
-            .0
-            .try_to_u128()
-            .ok_or_else(|| "reward cumulative amount overflow".to_owned())
-    };
+    let cumulative = |count| cumulative_reward(gross, count, total_service);
     let initial = cumulative(service_start)?;
     let mut previous = initial;
     let mut service = service_start;
@@ -830,7 +846,17 @@ pub fn allocate_page(
                 Ok((account.clone(), weight))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
-        for (account, credit) in allocate_exact(amount, &weights)? {
+        // Divide first to preserve the full u128 range. Any fractional minor unit
+        // stays in the common pool and is paid by the ordinary remainder rule.
+        let rate = u128::from(cohort.commission_bps);
+        let operator = (amount / 10_000) * rate + (amount % 10_000) * rate / 10_000;
+        if operator > 0 {
+            let earned = shares.entry(page.validator.clone()).or_default();
+            *earned = earned
+                .checked_add(operator)
+                .ok_or("operator reward overflow")?;
+        }
+        for (account, credit) in allocate_exact(amount - operator, &weights)? {
             let accrued = shares.entry(account).or_default();
             *accrued = accrued
                 .checked_add(credit)
@@ -955,6 +981,7 @@ mod tests {
         stakes: impl IntoIterator<Item = (AccountId, Quantity)>,
     ) -> ValidationFeeRewardExposure {
         ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks,
             stakes: stakes.into_iter().collect(),
         }
@@ -970,6 +997,52 @@ mod tests {
             page_index,
             exposure,
         }
+    }
+
+    #[test]
+    fn cumulative_reward_preserves_full_width_prefixes() {
+        assert_eq!(cumulative_reward(u128::MAX, 0, 3).unwrap(), 0);
+        assert_eq!(cumulative_reward(u128::MAX, 1, 2).unwrap(), u128::MAX / 2);
+        assert_eq!(
+            cumulative_reward(u128::MAX, u64::MAX, u64::MAX).unwrap(),
+            u128::MAX
+        );
+        assert!(cumulative_reward(1, 0, 0).is_err());
+        assert!(cumulative_reward(1, 2, 1).is_err());
+    }
+
+    #[test]
+    fn service_commission_preserves_historical_rates_and_full_precision() {
+        let operator = account(1);
+        let nominator = account(2);
+        let mut earning = cohort(
+            1,
+            [
+                (operator.clone(), Quantity::one()),
+                (nominator.clone(), Quantity::from(9u64)),
+            ],
+        );
+        earning.commission_bps = 1_000;
+        let mut source = page(&operator, 0, vec![earning]);
+        let bytes = norito::encode_canonical(&source).unwrap();
+        let decoded: ValidationFeeExposurePage = norito::decode_canonical(&bytes).unwrap();
+        assert_eq!(source, decoded);
+        let credits = allocate_page(100, 1, 0, &decoded).unwrap();
+        assert_eq!((credits[&operator], credits[&nominator]), (19, 81));
+        assert_eq!(
+            allocate_page(u128::MAX, 1, 0, &decoded)
+                .unwrap()
+                .values()
+                .sum::<u128>(),
+            u128::MAX
+        );
+        source.exposure[0].commission_bps = 10_000;
+        for gross in [0, 1, 101, u128::MAX] {
+            let credits = allocate_page(gross, 1, 0, &source).unwrap();
+            assert_eq!((credits[&operator], credits[&nominator]), (gross, 0));
+        }
+        source.exposure[0].commission_bps = 10_001;
+        assert!(validate_exposure_page(&source).is_err());
     }
 
     #[test]

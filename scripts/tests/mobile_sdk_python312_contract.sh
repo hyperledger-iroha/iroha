@@ -241,7 +241,7 @@ expect_failure_containing \
 # The builder refuses an absent wallet runtime selection before every later check.
 # Each invocation below exercises a later refusal, so supply a well-formed fixture
 # selection, as the source-seal and fallback tests do.
-export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=bpng-taira-v7
+export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=boi-taira-v1
 export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX=3333333333333333333333333333333333333333333333333333333333333333
 expect_failure_containing \
   "retired Apple boolean lock bypass" \

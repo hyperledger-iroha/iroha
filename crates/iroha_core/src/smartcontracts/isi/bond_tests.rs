@@ -888,6 +888,7 @@ fn recording_is_paged_and_unbounded_in_holders() {
                 stx,
                 &accounts()[HOLDER_A],
                 AccountController::Single(key(0x51).public_key().clone()),
+                false,
             )
         })
         .expect_err("rekey during recording");
@@ -1639,6 +1640,7 @@ fn registered_bond_units_only_enter_attributed_custody() {
     for purpose in [
         "game-seat-funding",
         "vpn-lease-funding",
+        "kaigi-usage-funding",
         "native-amx-prepare",
         "sccp-escrow-lock",
         "fx-corridor-owner-funding",
@@ -1934,6 +1936,7 @@ fn rekey_moves_bond_parties_and_unclaimed_entitlements() {
                     stx,
                     &old,
                     AccountController::Single(key(seed).public_key().clone()),
+                    false,
                 )
             })
             .expect("rekey");
@@ -1965,6 +1968,7 @@ fn rekey_moves_bond_parties_and_unclaimed_entitlements() {
                 stx,
                 &vault,
                 AccountController::Single(key(0x64).public_key().clone()),
+                false,
             )
         })
         .expect_err("vault rekey");

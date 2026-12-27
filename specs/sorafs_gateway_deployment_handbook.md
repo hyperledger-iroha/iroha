@@ -20,7 +20,7 @@ This handbook gives infra teams a single playbook for shipping and running Torii
 | GAR admission artefacts | Gateway admission envelope + manifest signed via governance tooling. |
 | Stream token signer custody | Complete signer/attester/observer public pins, an authorized signing key, separate runtime clients and independently approved finalized custody state. See the [source contract](sorafs/stream_token_signer_custody.md); public pins and simulated receipts do not qualify a deployment. |
 | Observability stack | Prometheus + Grafana dashboards (`grafana_sorafs_gateway_*`) shipped in `specs/`. |
-| Smoke tooling | Latest `sorafs-fetch` CLI (`cargo run -p sorafs_fetch -- --help`) with the gateway options described below. |
+| Smoke tooling | The `sorafs_fetch` binary (`cargo run -p sorafs_car --features cli --bin sorafs_fetch -- --help`) with the gateway options described below. |
 
 ## 3. Configuration Checklist
 
@@ -111,16 +111,19 @@ range of at most 8 MiB and receive `206` plus `Content-Range`.
      --client-id stage-orchestrator \
      | jq .
    ```
-2. Run a gateway fetch dry-run from a staging orchestrator using the new CLI flag:
+2. Set `STREAM_TOKEN` to the issued base64 token and `GATEWAY_KEY_HEX` to
+   the independently verified Ed25519 public key in hex. Set `MANIFEST_ID`
+   to the final manifest digest in lowercase hex. Fetch the staged payload.
    ```bash
-   sorafs-fetch \
-     --plan=plan.json \
-     --gateway-provider=name=stage-gw,provider-id=<hex>,gateway-key=<ed25519-public-key-hex>,base-url=https://stage-gw.example/,stream-token=<base64> \
-     --gateway-manifest-id=<manifest_id_hex> \
+   mkdir -p artifacts/gateway
+   sorafs_fetch \
+     --plan=plan.json --manifest=manifest.to \
+     --gateway-provider="name=stage-gw,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://stage-gw.example/,stream-token=$STREAM_TOKEN" \
+     --gateway-manifest-id="$MANIFEST_ID" \
      --gateway-chunker-handle=sorafs.sf1@1.0.0 \
      --gateway-client-id=stage-orchestrator \
-     --output=/tmp/stage.bin \
-     --json-out=/tmp/stage_report.json
+     --output=artifacts/gateway/stage.bin \
+     --json-out=artifacts/gateway/stage_report.json
    ```
    The report should show zero retries and `provider_reports[].metadata.capabilities` must include `chunk_range_fetch`.
 3. Capture a trustless verification summary for the staged CAR:
@@ -226,28 +229,24 @@ Gateway rollouts must include the shared WAF/rate pack emitted under `configs/so
 
 ## 7. Appendix: CLI Reference
 
-### 7.1 `sorafs-fetch` gateway usage
+### 7.1 `sorafs_fetch` gateway usage
 
-```
-sorafs-fetch \
-  --plan=chunk_fetch_plan.json \
-  --gateway-provider=name=gw-a,provider-id=e1ab...,gateway-key=<ed25519-public-key-hex>,base-url=https://gw-a.example/,stream-token=<b64> \
-  --gateway-provider=name=gw-b,provider-id=f2cd...,gateway-key=<ed25519-public-key-hex>,base-url=https://gw-b.example/,stream-token=<b64> \
-  --gateway-manifest-id=<manifest_id_hex> \
+Use each provider's own hex ID, trusted gateway public key and base64 stream
+token in the `A_` and `B_` variables. Both tokens must cover the same manifest
+digest, chunker and client ID.
+
+```bash
+sorafs_fetch \
+  --plan=chunk_fetch_plan.json --manifest=manifest.to \
+  --gateway-provider="name=gw-a,provider-id=$A_PROVIDER_ID,gateway-key=$A_GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token=$A_STREAM_TOKEN" \
+  --gateway-provider="name=gw-b,provider-id=$B_PROVIDER_ID,gateway-key=$B_GATEWAY_KEY_HEX,base-url=https://gw-b.example/,stream-token=$B_STREAM_TOKEN" \
+  --gateway-manifest-id="$MANIFEST_ID" \
   --gateway-chunker-handle=sorafs.sf1@1.0.0 \
   --gateway-client-id=stage-orchestrator \
   --json-out=gateway_report.json
 ```
 
 Outputs include provider metadata (`metadata.capabilities`, `metadata.range_capability`) so operators can archive conformance evidence alongside the rollout record.
-
-Guard-aware fetches reuse the same entry guards as the SoraNet client stack. Add the following flags when the directory consensus is available:
-
-- `--guard-directory=consensus.json` — Norito JSON payload containing the relay descriptors published by SNNet-3. The CLI refreshes the pinned guards before running the fetch.
-- `--guard-cache=/var/lib/sorafs/guards.norito` — Norito-encoded `GuardSet` persisted after a successful run; reruns reuse the cache even without a new directory.
-- `--guard-target 3` / `--guard-retention-days 30` — Override the default pin count (3) and retention window (30 days) when staging region-specific rollouts.
-
-The cache file lives alongside the orchestrator config so multi-source runs stay deterministic across CLI/SDK tooling.
 
 ---
 

@@ -3,6 +3,8 @@ import Foundation
 /// Fixed selectors of the committed Load receipt read route. They identify an original;
 /// they do not authorize issuance, prove finality or select a different wallet incarnation.
 public struct ToriiKagemushaWalletLoadSelectionV1: Equatable, Sendable {
+    /// One certificate, one event path and framing: the Rust Load finality bound.
+    static let finalityMaximumBytes = ToriiKagemushaWalletLedgerSelectionV1.epochMaximumBytes + 16 * 1024
     public let schemeID: Data
     public let walletID: Data
     public let requestID: Data

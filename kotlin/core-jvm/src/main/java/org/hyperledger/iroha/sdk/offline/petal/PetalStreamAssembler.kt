@@ -4,7 +4,7 @@ package org.hyperledger.iroha.sdk.offline.petal
 class PetalAssemblerLimits @JvmOverloads constructor(
     /** Largest payload the receiver accepts. */
     val maxPayloadLength: Int = PetalStream.DEFAULT_MAX_PAYLOAD_LEN,
-    /** Atoms buffered while waiting for the first beacon (`0` drops them). */
+    /** Distinct atoms buffered while waiting for the first beacon (`0` drops them). */
     val maxPendingAtoms: Int = 512,
 ) {
     init {
@@ -70,11 +70,11 @@ class PetalProgress internal constructor(
 /**
  * Receiver side: collects atoms from any lane of any frame.
  *
- * Atoms that arrive before the first beacon wait in a bounded buffer
+ * Before the first beacon, each distinct tag, ID and byte sequence waits once in a bounded buffer
  * ([PetalAssemblerLimits.maxPendingAtoms]; with `0` they are dropped). A beacon
  * of a different stream replaces the active one only after two consecutive
- * sightings. A reassembled payload is delivered only when its CRC-32C matches
- * the beacon; otherwise the elimination restarts and the cumulative
+ * sightings on distinct frames. Payload delivery requires the CRC-32C to match
+ * the beacon. On failure, elimination restarts and the cumulative
  * [PetalProgress.integrityFailures] grows. Instances are mutable and not
  * thread-safe; confine one to a single thread (or use [PetalScanSession]).
  */
@@ -91,8 +91,7 @@ class PetalStreamAssembler @JvmOverloads constructor(
 
     private var active: Active? = null
     private var pending = ArrayDeque<Pending>()
-    private var conflicting: PetalStreamMeta? = null
-    private var conflictingSeen = 0
+    private var conflicting: PetalBeacon? = null
     private var completed: PetalCompleted? = null
     private var atomsReceived = 0L
     private var integrityFailures = 0L
@@ -105,7 +104,6 @@ class PetalStreamAssembler @JvmOverloads constructor(
         active = null
         pending.clear()
         conflicting = null
-        conflictingSeen = 0
         completed = null
         atomsReceived = 0
     }
@@ -126,29 +124,41 @@ class PetalStreamAssembler @JvmOverloads constructor(
     /** Takes the completed payload, if any; it is delivered exactly once. */
     fun takeCompleted(): PetalCompleted? = completed.also { completed = null }
 
-    /** Offers a beacon read from lane `D`. */
+    /** Offers a beacon from a field lane or lane `D`. */
     fun pushBeacon(beacon: PetalBeacon) {
         val meta = beacon.meta
-        if (meta.length == 0 || meta.length > limits.maxPayloadLength) return
+        if (beacon.header.tag != meta.tag || meta.length == 0 || meta.length > limits.maxPayloadLength) return
         val current = active
+        val candidate = conflicting
         when {
             current == null -> start(meta)
             current.meta == meta -> conflicting = null
-            else -> {
-                // A different stream: switch only after two consecutive sightings.
-                val seen = if (conflicting == meta) conflictingSeen + 1 else 1
-                if (seen >= 2) {
-                    start(meta)
-                } else {
-                    conflicting = meta
-                    conflictingSeen = seen
-                }
-            }
+            // Two copies in one frame count as one sighting.
+            candidate?.meta == meta && candidate.header.frame != beacon.header.frame -> start(meta)
+            else -> conflicting = beacon
         }
     }
 
     /** Offers atoms read from a lane. */
     fun pushAtoms(packet: PetalAtomPacket) {
+        pushPackets(null, listOf(packet))
+    }
+
+    /** Resolve the identity before adding atoms, preferring the rings if a torn capture has several counters. */
+    internal fun pushPackets(ring: PetalBeacon?, packets: List<PetalAtomPacket>): Boolean {
+        (ring ?: packets.firstNotNullOfOrNull { it.beacon })?.let {
+            pushBeacon(it)
+            if (active?.meta != it.meta) return false
+        }
+        for (packet in packets) {
+            val beacon = packet.beacon
+            if (beacon != null && (beacon.meta != active?.meta || beacon.header != packet.header)) continue
+            pushPacketAtoms(packet)
+        }
+        return true
+    }
+
+    private fun pushPacketAtoms(packet: PetalAtomPacket) {
         for (index in 0 until packet.atomCount) {
             val id = packet.firstId + index
             val current = active
@@ -156,8 +166,10 @@ class PetalStreamAssembler @JvmOverloads constructor(
                 if (current.meta.tag == packet.header.tag) addAtom(id, packet.atom(index))
             } else {
                 if (limits.maxPendingAtoms == 0) continue
+                val atom = packet.atom(index)
+                if (pending.any { it.tag == packet.header.tag && it.id == id && it.atom.contentEquals(atom) }) continue
                 if (pending.size >= limits.maxPendingAtoms) pending.removeFirstOrNull()
-                pending.addLast(Pending(packet.header.tag, id, packet.atom(index)))
+                pending.addLast(Pending(packet.header.tag, id, atom))
             }
         }
     }
@@ -171,7 +183,6 @@ class PetalStreamAssembler @JvmOverloads constructor(
     private fun start(meta: PetalStreamMeta) {
         active = Active(meta)
         conflicting = null
-        conflictingSeen = 0
         completed = null
         atomsReceived = 0
         val tag = meta.tag

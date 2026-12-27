@@ -333,3 +333,102 @@ fn prepaid_context_keeps_original_pool_and_counters_through_pool_shrink_and_last
     assert_eq!(foreign.reserved_bytes(), 0);
     assert_eq!(pool.limit_bytes(), 0);
 }
+
+#[test]
+fn sequence_ceiling_and_cumulative_refusals_keep_each_original_charge() {
+    let outer = DecodeBudgetContext::new(DecodeLimits::new(9, 1024, 10, 10, 16));
+    let inner = DecodeBudgetContext::new(DecodeLimits::new(5, 1024, 9, 7, 16));
+    let elements = |ctx: &DecodeBudgetContext| {
+        ctx.layer
+            .budget
+            .counters
+            .total_elements
+            .load(Ordering::Relaxed)
+    };
+    outer.with(|| {
+        inner.with(|| {
+            outer.clone().with(|| {
+                assert_eq!(active_count(), 2);
+                assert!(matches!(
+                    enforce_decode_sequence_length(6),
+                    Err(Error::SequenceLengthExceeded {
+                        length: 6,
+                        limit: 5
+                    })
+                ));
+                assert_eq!((elements(&outer), elements(&inner)), (0, 0));
+                enforce_decode_sequence_length(5).unwrap();
+                assert!(matches!(
+                    enforce_decode_sequence_length(3),
+                    Err(Error::TotalAllocationExceeded {
+                        attempted: 8,
+                        limit: 7
+                    })
+                ));
+                assert_eq!((elements(&outer), elements(&inner)), (8, 8));
+                assert_eq!(
+                    (
+                        outer.consumed_allocated_bytes(),
+                        inner.consumed_allocated_bytes()
+                    ),
+                    (8, 5)
+                );
+                assert!(matches!(
+                    enforce_decode_sequence_length(2),
+                    Err(Error::TotalElementsExceeded {
+                        attempted: 10,
+                        limit: 9
+                    })
+                ));
+                assert_eq!((elements(&outer), elements(&inner)), (10, 8));
+                assert_eq!(
+                    (
+                        outer.consumed_allocated_bytes(),
+                        inner.consumed_allocated_bytes()
+                    ),
+                    (8, 5)
+                );
+            })
+        })
+    });
+}
+
+#[test]
+fn zero_charge_observes_the_current_total_and_limit_without_modifying_it() {
+    let counter = AtomicU64::new(7);
+    assert_eq!(charge_atomic_budget(&counter, 0, 7), Ok(7));
+    assert_eq!(charge_atomic_budget(&counter, 0, 6), Err(7));
+    assert_eq!(
+        charge_atomic_budget(&counter, u64::MAX - 7, u64::MAX),
+        Ok(u64::MAX)
+    );
+    assert_eq!(charge_atomic_budget(&counter, 0, u64::MAX), Ok(u64::MAX));
+    assert_eq!(charge_atomic_budget(&counter, 1, u64::MAX), Err(u64::MAX));
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn scalar_json_checks_the_shared_budget_before_decoding() {
+    let context = DecodeBudgetContext::new(bytes_limit(6));
+    // Model overlapping charge_to_active calls that exceeded the shared limit.
+    context
+        .layer
+        .budget
+        .counters
+        .total_allocated_bytes
+        .store(7, Ordering::Relaxed);
+    for input in ["null", "true", "42", r#""hello""#] {
+        let error = context
+            .with(|| crate::json::parse_value(input))
+            .unwrap_err();
+        assert_eq!(
+            error.into_core_error().decode_resource_error(),
+            Some(DecodeResourceError::TotalAllocationExceeded {
+                attempted: 7,
+                limit: 6,
+            })
+        );
+        assert_eq!(context.consumed_allocated_bytes(), 7);
+    }
+}

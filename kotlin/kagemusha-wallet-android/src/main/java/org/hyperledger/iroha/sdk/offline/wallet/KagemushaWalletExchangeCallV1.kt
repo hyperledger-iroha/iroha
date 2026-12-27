@@ -3,6 +3,16 @@
 package org.hyperledger.iroha.sdk.offline.wallet
 
 import java.io.Closeable
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
+
+/** Bound the retained copy by the same ledger frame limit as Torii and Native. */
+@JvmSynthetic
+internal fun suffixFinalityOriginal(finality: ByteArray): ByteArray {
+    require(finality.size in 1..ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES) {
+        "ledger finality original bound"
+    }
+    return finality.copyOf()
+}
 
 /** Work admitted synchronously before UI/actor/worker enqueue. Finish after its last result.
  * Aliases share the same task fence; finishing never abandons an already running Native call. */
@@ -57,8 +67,7 @@ class KagemushaWalletExchangeCallV1 internal constructor(
     }
     private fun ingestSuffixFinalityAccepted(attempt: KagemushaWalletLedgerAttemptV1.SuffixUnloadStage,
         finality: ByteArray): KagemushaWalletLedgerIngestV1 {
-        require(finality.size in 1..1_327_104) { "ledger finality original bound" }
-        val original = finality.copyOf()
+        val original = suffixFinalityOriginal(finality)
         val reply = suffixReply { KagemushaWalletNativeCallsV1.suffixUnloadIngestFinality(handle(), exchange.token,
             attempt.requestId(), attempt.ordinal, attempt.signedWire(), original) }
         return if (reply.status == 68) KagemushaWalletLedgerIngestV1.EpochRequired(reply.sequenceLow)
@@ -171,8 +180,10 @@ class KagemushaWalletExchangeCallV1 internal constructor(
         return result.bytes()
     }
 
-    /** Exact native signed CloseLoads frame for ledger submission, not closure confirmation.
-     * Reuse requestId for exact retries; use a fresh id after a preissued Load and new complete consumer. */
+    /** Exact signed CloseLoads frame for ledger submission. Confirmation requires ledger finality.
+     * Reuse requestId for exact retries. While a later operation is pending, only a signed
+     * closure without a Send can be replayed. A preissued Load and new complete consumer
+     * require a fresh id after pending work resolves. */
     fun closeLoads(requestId: ByteArray): ByteArray = task.useCall { closeLoadsAccepted(requestId) }
     private fun closeLoadsAccepted(requestId: ByteArray): ByteArray {
         val result = setup(KagemushaWalletSetupInputV1(19, identity = requestId))

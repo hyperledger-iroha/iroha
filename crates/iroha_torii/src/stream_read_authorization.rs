@@ -136,10 +136,12 @@ impl ToriiStreamReadAuthorization {
         event: EventBox,
     ) -> EventHistoryResult<Option<EventBox>> {
         self.refresh_if_stale();
-        let budget = self.context.app.state.ivm_execution_budget();
+        // Kura keeps the original owner of a cached body. Only a cold
+        // stream read admits a new shell against the public endpoint pool.
+        let budget = self.context.app.endpoint_execution.budget();
         filter_event_for_visibility(
             kura,
-            &budget,
+            budget,
             &self.decision.visibility,
             &mut self.transactions,
             event,
@@ -574,6 +576,52 @@ mod tests {
             transaction_event_scope(&kura, &queued, &budget, &mut cache).unwrap(),
             ScopedEventScope::GlobalReaderOnly
         );
+    }
+
+    #[tokio::test]
+    async fn stream_history_refuses_only_cold_endpoint_credit_and_preserves_cached_ownership() {
+        let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
+        let state_pool = app.state.ivm_execution_budget();
+        let endpoint = app.endpoint_execution.budget();
+        let height = NonZeroUsize::new(1).unwrap();
+        let cached = app.kura.get_block(height, endpoint).unwrap().unwrap();
+        assert!(cached.belongs_to(&state_pool));
+        assert!(!cached.belongs_to(endpoint));
+        drop(cached);
+        app.kura.forget_cached_block_for_testing(height).unwrap();
+
+        let visible = DataspaceReadVisibility::all_for_tests();
+        let mut stream = ToriiStreamReadAuthorization::new(ToriiDataspaceReadContext {
+            app: app.clone(),
+            caller: None,
+            admitted_visibility: visible.clone(),
+            fixed_visibility: Some(visible),
+        });
+        let event = || {
+            EventBox::Pipeline(PipelineEventBox::Transaction(TransactionEvent {
+                hash: hash(99),
+                block_height: core::num::NonZeroU64::new(1),
+                lane_id: LaneId::SINGLE,
+                dataspace_id: DataSpaceId::UNIVERSAL,
+                status: TransactionStatus::Approved,
+            }))
+        };
+        let held = endpoint.try_reserve_bytes(endpoint.limit_bytes()).unwrap();
+        assert!(matches!(
+            stream.filter_current_event(event()),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+        assert!(stream.transactions.is_none());
+        assert!(state_pool.try_reserve_bytes(1).is_ok());
+        drop(held);
+
+        let limit = state_pool.limit_bytes();
+        state_pool.set_limit_bytes(0);
+        let read = stream.filter_current_event(event());
+        state_pool.set_limit_bytes(limit);
+        assert!(read.unwrap().is_some());
+        assert_eq!(stream.transactions.unwrap().height, height);
+        assert_eq!(endpoint.reserved_bytes(), 0);
     }
 
     #[test]

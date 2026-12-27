@@ -21,7 +21,7 @@ fn generated_pii_app_auth_smoke_supports_shared_sessions_and_cross_replica_logou
         assert!(api.contains("AUTH_SIGNATURE_INVALID"));
         assert!(api.contains("AUTH_SESSION_PREFIX"));
         assert!(api.contains("SameSite=Strict"));
-        assert!(api.contains("/pii/api/consent/state"));
+        assert!(api.contains("/api/pii/consent/state"));
         return;
     }
     let state_file = dir.join(".shared_auth_state.json");

@@ -1,11 +1,18 @@
 //! Bounded owner-only custody of original authorized inputs before proof preparation.
 
 use super::*;
-use iroha_data_model::privacy::PrivacyCommitmentV1;
+use iroha_data_model::{
+    NetworkId,
+    privacy::{PrivacyCommitmentV1, PrivacyPoolIdV1},
+};
 use norito::{
     Archived, Decode, DeserializePayload, Encode, SerializePayload,
     core::{DecodeFromSlice, Encoder},
 };
+
+#[path = "custody/received.rs"]
+mod received;
+pub use received::AtomicPrivateSettlementReceivedNoteV1;
 
 // Each copied primitive owns its wipe immediately. In particular an error decoding a
 // later authentication-path element cannot bypass cleanup of already decoded secret bytes.
@@ -96,6 +103,10 @@ pub struct AtomicPrivateSettlementReservationInspectionV1 {
     pub audit_plaintext_commitment: Hash,
     /// Existing relation's exact ordered input-openings commitment.
     pub audit_input_commitment: [u8; 32],
+    /// Exact canonical Norito length of the authorized audit plaintext, which is the length
+    /// native preparation seals: preparation rewrites only fixed-width input and output memo
+    /// digests and commitments, and the leg-preparation owner rechecks the length at seal.
+    pub plaintext_bytes: usize,
 }
 impl std::fmt::Debug for AtomicPrivateSettlementReservationInspectionV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,6 +121,30 @@ struct StoredInput {
     spending_secret: [SecretByte; 32],
     leaf_position: SecretPosition,
     authentication_path: [[SecretByte; 32]; PRIVATE_NOTE_TREE_DEPTH_V1],
+}
+impl StoredInput {
+    fn from_input(input: &AtomicPrivateSettlementInputSecretV1) -> Self {
+        Self {
+            spending_secret: input.spending_secret.map(SecretByte),
+            leaf_position: SecretPosition(input.leaf_position),
+            authentication_path: input.authentication_path.map(|row| row.map(SecretByte)),
+        }
+    }
+
+    fn open(
+        &self,
+    ) -> Result<AtomicPrivateSettlementInputSecretV1, AtomicPrivateSettlementWalletErrorV1> {
+        let spending_secret =
+            Zeroizing::new(core::array::from_fn(|index| self.spending_secret[index].0));
+        let authentication_path = Zeroizing::new(core::array::from_fn(|level| {
+            core::array::from_fn(|index| self.authentication_path[level][index].0)
+        }));
+        AtomicPrivateSettlementInputSecretV1::new(
+            *spending_secret,
+            self.leaf_position.0,
+            &authentication_path,
+        )
+    }
 }
 #[derive(Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::atomic_private_settlement::wallet::StoredReservationV1")]
@@ -142,11 +177,19 @@ fn input_id(
         .legs
         .get(usize::from(ordinal))
         .ok_or(AtomicPrivateSettlementPreparationErrorV1::Binding)?;
+    note_id(intent.network_id, leg.pool_id, commitment)
+}
+
+fn note_id(
+    network_id: NetworkId,
+    pool_id: PrivacyPoolIdV1,
+    commitment: PrivacyCommitmentV1,
+) -> Result<Hash, AtomicPrivateSettlementPreparationErrorV1> {
     Ok(Hash::new(
         norito::encode_canonical(&(
             "iroha:private-settlement:wallet-input:v1".to_owned(),
-            intent.network_id,
-            leg.pool_id,
+            network_id,
+            pool_id,
             atomic_private_settlement_program_id_v1()?,
             commitment,
         ))
@@ -197,7 +240,26 @@ fn inspect(
         audit_input_commitment: atomic_private_settlement_audit_input_commitment_v1(
             &plaintext.inputs,
         )?,
+        plaintext_bytes: norito::canonical_frame_len(plaintext).map_err(|_| E::Encoding)?,
     })
+}
+
+/// Inspect one original authorized wallet leg in memory, exactly as staging and reopening do.
+///
+/// The same native validation as [`encode_atomic_private_settlement_reservation_v1`] (intent
+/// binding, normalized inputs, rederived nullifiers, every payer and view signature) runs before
+/// the non-witness inspection is returned; nothing is encoded or retained. A caller that sized
+/// a leg before reserving it compares this inspection of the authorization actually reserved
+/// with the sized one, plaintext length included, before proving.
+/// # Errors
+/// Malformed/foreign intent, substituted inputs or invalid authorization.
+pub fn inspect_atomic_private_settlement_authorized_leg_v1(
+    intent: &PrivateSettlementProofIntentV1,
+    ordinal: u8,
+    authorized: &AtomicPrivateSettlementAuthorizedWalletLegV1,
+) -> Result<AtomicPrivateSettlementReservationInspectionV1, AtomicPrivateSettlementPreparationErrorV1>
+{
+    inspect(intent, ordinal, authorized)
 }
 
 /// Validate and encode the original authorized native wallet inputs before proving.
@@ -224,13 +286,7 @@ pub fn encode_atomic_private_settlement_reservation_v1(
     let stored = StoredReservation {
         intent_binding: binding(intent, ordinal)?,
         plaintext: authorized.plaintext.clone(),
-        inputs: core::array::from_fn(|index| StoredInput {
-            spending_secret: authorized.inputs[index].spending_secret.map(SecretByte),
-            leaf_position: SecretPosition(authorized.inputs[index].leaf_position),
-            authentication_path: authorized.inputs[index]
-                .authentication_path
-                .map(|row| row.map(SecretByte)),
-        }),
+        inputs: authorized.inputs.each_ref().map(StoredInput::from_input),
     };
     if norito::canonical_frame_len(&stored).map_err(|_| E::Encoding)?
         > ATOMIC_PRIVATE_SETTLEMENT_RESERVATION_MAX_BYTES_V1
@@ -278,20 +334,8 @@ pub fn decode_atomic_private_settlement_reservation_v1(
     if stored.intent_binding != binding(intent, ordinal)? {
         return Err(E::Binding);
     }
-    let mut inputs = Vec::with_capacity(PRIVATE_SETTLEMENT_INPUT_SLOTS_V1);
-    for input in &stored.inputs {
-        let spending_secret =
-            Zeroizing::new(core::array::from_fn(|index| input.spending_secret[index].0));
-        let authentication_path = Zeroizing::new(core::array::from_fn(|level| {
-            core::array::from_fn(|index| input.authentication_path[level][index].0)
-        }));
-        inputs.push(AtomicPrivateSettlementInputSecretV1::new(
-            *spending_secret,
-            input.leaf_position.0,
-            &authentication_path,
-        )?);
-    }
-    let inputs = inputs.try_into().map_err(|_| E::Binding)?;
+    let [first, second] = &stored.inputs;
+    let inputs = [first.open()?, second.open()?];
     let authorized = AtomicPrivateSettlementAuthorizedWalletLegV1::new(stored.plaintext, inputs);
     let inspection = inspect(intent, ordinal, &authorized)?;
     Ok((authorized, inspection))

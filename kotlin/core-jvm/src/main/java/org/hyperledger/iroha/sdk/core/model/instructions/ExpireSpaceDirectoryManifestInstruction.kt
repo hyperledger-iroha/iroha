@@ -43,20 +43,14 @@ class ExpireSpaceDirectoryManifestInstruction(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): ExpireSpaceDirectoryManifestInstruction {
             return ExpireSpaceDirectoryManifestInstruction(
-                uaid = requireArg(arguments, "uaid"),
+                uaid = arguments.requiredArgument("uaid"),
                 dataspace = requireLong(arguments, "dataspace"),
                 expiredEpoch = requireLong(arguments, "expired_epoch"),
             )
         }
 
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val value = requireArg(arguments, key)
+            val value = arguments.requiredArgument(key)
             try {
                 return value.toLong()
             } catch (ex: NumberFormatException) {

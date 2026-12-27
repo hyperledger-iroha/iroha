@@ -55,7 +55,7 @@ assert.equal(fixtures.rejected.filter((v) => structuralRejections.has(v.name)).l
 for (const fixture of fixtures.rejected.filter((v) => structuralRejections.has(v.name))) {
   test(`shared structural rejection: ${fixture.name}`, () => {
     const signed = validateNoritoFrame(Buffer.from(fixture.signed_transaction_hex, "hex")).payload;
-    const payload = fields(signed, ["signature", "payload", "multisig"]).payload;
+    const payload = fields(signed, ["signature", "payload", "multisig", "authorityWitness"]).payload;
     assert.throws(() => decodeSignedAttachmentsV1(frame(attachmentPayload(payload))), /signed attachments/u);
   });
 }

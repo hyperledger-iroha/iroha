@@ -17,26 +17,6 @@ fn seeded_authority(seed: u8) -> (AccountId, KeyPair) {
         .expect("seeded Kotodama authority keypair should be valid");
     (AccountId::new(keypair.public_key().clone()), keypair)
 }
-fn select_kotodama_entrypoint(vm: &mut IVM, program: &[u8], name: &str) {
-    let metadata = ivm::ProgramMetadata::parse_for_profile(
-        program,
-        ivm::IvmProfileId::declared(program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("parse Kotodama V1 artifact");
-    let entrypoint = metadata
-        .contract_interface
-        .as_ref()
-        .expect("Kotodama V1 artifact must embed CNTR")
-        .entrypoints
-        .iter()
-        .find(|entrypoint| entrypoint.name == name)
-        .unwrap_or_else(|| panic!("missing Kotodama V1 entrypoint `{name}`"));
-    let entrypoint_pc = u64::try_from(metadata.prefix_len()).expect("program prefix fits u64")
-        + entrypoint.entry_pc;
-    vm.set_program_counter(entrypoint_pc)
-        .unwrap_or_else(|error| panic!("select Kotodama V1 entrypoint `{name}`: {error:?}"));
-}
 /// Writes a detail on the authority directly. The authority's own signed transaction applies the
 /// queued write here; a real contract call runs under a scoped authority and is refused, so
 /// `examples/hello` does not do it.
@@ -65,12 +45,7 @@ fn published_hello_example_needs_no_permission_grant() {
     let program = KotodamaCompiler::new()
         .compile_source(include_str!("../../../examples/hello/hello.ko"))
         .expect("compile hello contract");
-    let metadata = ivm::ProgramMetadata::parse_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("parse hello artifact");
+    let metadata = ivm::ProgramMetadata::parse(&program).expect("parse hello artifact");
     let interface = metadata
         .contract_interface
         .as_ref()
@@ -97,13 +72,8 @@ fn selected_kotodama_hello_main_entrypoint_writes_expected_detail() {
     let (authority, authority_key) = seeded_authority(7);
     let mut vm = IVM::new(5_000_000);
     vm.set_host(CoreHost::new(authority.clone()));
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load hello contract");
-    select_kotodama_entrypoint(&mut vm, &program, "main");
+    vm.load_program(&program).expect("load hello contract");
+    vm.select_entrypoint("main").expect("select main");
     vm.run().expect("run hello contract");
     let queued = CoreHost::with_host(&mut vm, CoreHost::drain_instructions)
         .expect("ordinary instruction inspection retains no attachment owner");

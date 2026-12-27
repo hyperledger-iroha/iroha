@@ -1,7 +1,7 @@
 fn stake_index_demand_account(seed: u8) -> AccountId {
     let pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
         .expect("deterministic stake-index demand account");
-    AccountId::new(pair.public_key().clone())
+    iroha_test_samples::sample_account_of(pair.public_key())
 }
 
 fn stake_index_demand_row(
@@ -15,6 +15,7 @@ fn stake_index_demand_row(
             lane_id,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -63,17 +64,18 @@ fn stake_index_demand_compares_validator_totals_without_quantity_clones() {
 
 #[test]
 fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
+    // The three account commitments are inline in the two retained tuples.
     assert_eq!(
         std::mem::size_of::<PublicLaneStakeShareKey>()
             + std::mem::size_of::<IndexedValidatorStake>()
-            + 3 * (33 + std::mem::size_of::<AllocationCharge>())
             + 4 * std::mem::size_of::<AllocationCharge>()
             + 3 * std::mem::size_of::<usize>(),
         iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES,
-        "configured minimum must cover fixed owners, every key and exact quantity magnitudes"
+        "the minimum must fund all four descriptors and three nonzero magnitudes"
     );
     let first = stake_index_demand_account(0x11);
-    let second = stake_index_demand_account(0x22);
+    let pq = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::MlDsa).unwrap();
+    let second = iroha_test_samples::sample_account_of(pq.public_key());
     let delegator = stake_index_demand_account(0x33);
     let mut rows = [
         stake_index_demand_row(LaneId::new(2), &first, &first),
@@ -86,17 +88,25 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    assert_eq!(demand.account_clone_charges, 8);
-    assert_eq!(demand.account_clone_bytes, 8 * 33);
+    // Both account types occupy the same inline ID, already paid for by the
+    // key and group slots. Cloning one for admission allocates nothing.
+    let allocations = crate::test_allocations::allocations_during(|| {
+        for account in [&first, &second, &delegator] {
+            let cloned = account.try_clone_for_admission().unwrap();
+            assert_eq!(std::hint::black_box(&cloned), account);
+        }
+    });
+    assert_eq!(allocations, 0);
+    assert_eq!(demand.account_clone_charges, 0);
+    assert_eq!(demand.account_clone_bytes, 0);
     let (_, _, charges, retained_bytes) = demand.checked_retained_layouts().unwrap();
     assert_eq!(demand.quantity_charges, 8);
     assert_eq!(demand.quantity_bytes, 6 * std::mem::size_of::<usize>());
-    assert_eq!(charges, Layout::array::<AllocationCharge>(16).unwrap());
+    assert_eq!(charges, Layout::array::<AllocationCharge>(8).unwrap());
     assert_eq!(
         retained_bytes,
         3 * std::mem::size_of::<PublicLaneStakeShareKey>()
             + 2 * std::mem::size_of::<IndexedValidatorStake>()
-            + 8 * (33 + std::mem::size_of::<AllocationCharge>())
             + 8 * std::mem::size_of::<AllocationCharge>()
             + 6 * std::mem::size_of::<usize>()
     );
@@ -113,102 +123,6 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
     assert!(
         matches!(error, Error::InvariantViolation(message) if message.contains("stake-share capacity"))
     );
-}
-
-#[test]
-fn stake_index_demand_multisig_clones_retain_exact_nested_charges_until_keys_drop() {
-    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-
-    let first = stake_index_demand_account(0x91);
-    let second = stake_index_demand_account(0x92);
-    let validator = AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            vec![
-                MultisigMember::new(first.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(second.expect_single_signatory().clone(), 1).unwrap(),
-            ],
-        )
-        .unwrap(),
-    );
-    let staker = stake_index_demand_account(0x93);
-    let row = stake_index_demand_row(LaneId::SINGLE, &validator, &staker);
-    let demand = PublicLaneStakeIndexDemand::from_rows(std::iter::once((&row.0, &row.1)), 1, 0)
-        .expect("one canonical multisig share");
-    let one_multisig_bytes = 2 * std::mem::size_of::<MultisigMember>() + 2 * 33;
-    assert_eq!(demand.account_clone_charges, 7);
-    assert_eq!(demand.account_clone_bytes, 2 * one_multisig_bytes + 33);
-    let (_, _, _, all_bytes) = demand.checked_retained_layouts().unwrap();
-    let full_budget = AllocationBudget::new(all_bytes);
-    let held = full_budget.try_reserve_bytes(1).unwrap();
-    assert!(matches!(
-        full_budget.try_reserve_bytes(all_bytes),
-        Err(iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. })
-            if requested_bytes == all_bytes
-    ));
-    drop(held);
-    assert_eq!(full_budget.reserved_bytes(), 0);
-
-    let charge_layout = Layout::array::<AllocationCharge>(3).unwrap();
-    let nested_bytes = one_multisig_bytes + charge_layout.size();
-    let budget = AllocationBudget::new(nested_bytes);
-    let mut reservation = budget.try_reserve_bytes(nested_bytes).unwrap();
-    let charges_charge = reservation.try_split(charge_layout).unwrap();
-    let mut charges = ChargedBuffer::<AllocationCharge>::try_from_charge(3, charges_charge)
-        .unwrap_or_else(|_| panic!("charged nested owner backing"));
-    let copied = clone_index_account(&validator, &mut reservation, &mut charges).unwrap();
-    assert_eq!(copied, validator);
-    assert_eq!(reservation.remaining_bytes(), 0);
-    assert_eq!(budget.reserved_bytes(), nested_bytes);
-    drop(copied);
-    assert_eq!(budget.reserved_bytes(), nested_bytes);
-    drop(charges);
-    drop(reservation);
-    assert_eq!(budget.reserved_bytes(), 0);
-}
-
-#[test]
-fn stake_index_multisig_key_clone_refusal_refunds_prepaid_owner_after_partial_allocation() {
-    let first = stake_index_demand_account(0x95);
-    let second = stake_index_demand_account(0x96);
-    let account = AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            vec![
-                MultisigMember::new(first.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(second.expect_single_signatory().clone(), 1).unwrap(),
-            ],
-        )
-        .unwrap(),
-    );
-    let mut nested_bytes = 0_usize;
-    let mut count = 0_usize;
-    account
-        .for_each_admission_clone_layout(|layout| {
-            nested_bytes += layout.size();
-            count += 1;
-        })
-        .unwrap();
-    let charge_layout = Layout::array::<AllocationCharge>(count).unwrap();
-    let budget = AllocationBudget::new(nested_bytes + charge_layout.size());
-    let mut reservation = budget.try_reserve_bytes(budget.limit_bytes()).unwrap();
-    let backing_charge = reservation.try_split(charge_layout).unwrap();
-    let mut charges = ChargedBuffer::<AllocationCharge>::try_from_charge(count, backing_charge)
-        .unwrap_or_else(|_| panic!("prepaid nested charge backing"));
-    let limits = norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-    let result = norito::core::with_decode_limits_scope(limits, || {
-        clone_index_account(&account, &mut reservation, &mut charges)
-    });
-    assert!(
-        matches!(&result, Err(EvidencePreparationError::DecodeResource(original))
-        if original.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit
-        && original.resource_error() == norito::core::DecodeResourceError::TotalAllocationExceeded { attempted: 33, limit: 0 })
-    );
-    assert_eq!(charges.as_slice().len(), count);
-    assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
-    drop(charges);
-    drop(reservation);
-    assert_eq!(budget.reserved_bytes(), 0);
 }
 
 #[test]
@@ -242,6 +156,7 @@ fn stake_index_demand_refuses_noncanonical_and_over_capacity_rows() {
         request_id,
         PublicLaneUnbonding {
             request_id,
+            lots: [(1, Quantity::from(1_u64))].into(),
             amount: Quantity::from(1_u64),
             release_at_ms: 1,
             slashable_through_height: 1,
@@ -491,23 +406,27 @@ fn stake_index_partial_second_backing_refusal_refunds_original_pool() {
 fn stake_index_quantity_state(
     validator: &AccountId,
     bonded: Quantity,
-    pending: Quantity,
+    pending: Option<Quantity>,
 ) -> (State, PublicLaneStakeShareKey, PublicLaneStakeShare) {
     use iroha_data_model::IntoKeyValue as _;
     let state = setup_state();
     let (key, mut share) = stake_index_demand_row(LaneId::SINGLE, validator, validator);
     share.bonded = bonded.clone();
-    let request = Hash::new(b"original index pending custody");
-    share.pending_unbonds.insert(
-        request,
-        PublicLaneUnbonding {
-            request_id: request,
-            amount: pending,
-            release_at_ms: 1,
-            slashable_through_height: 1,
-            liability_release_height: 2,
-        },
-    );
+    share.lots = [(1, share.bonded.clone())].into();
+    if let Some(pending) = pending {
+        let request = Hash::new(b"original index pending custody");
+        share.pending_unbonds.insert(
+            request,
+            PublicLaneUnbonding {
+                request_id: request,
+                lots: [(1, pending.clone())].into(),
+                amount: pending,
+                release_at_ms: 1,
+                slashable_through_height: 1,
+                liability_release_height: 2,
+            },
+        );
+    }
     {
         let mut accounts = state.world.accounts.block();
         let account = Account::new(validator.clone()).build(validator);
@@ -540,10 +459,104 @@ fn stake_index_quantity_state(
 }
 
 #[test]
+fn stake_index_demand_minimum_holds_one_self_bond_and_refunds_exactly() {
+    let validator = stake_index_demand_account(0x9f);
+    let (state, key, _) = stake_index_quantity_state(&validator, Quantity::one(), None);
+    let view = state.view();
+    let minimum =
+        iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES;
+    let short = AllocationBudget::new(minimum - 1);
+    let error = match PublicLaneStakeIndex::from_world(view.world(), 1, 0, &short) {
+        Ok(_) => panic!("one byte below the minimum cannot retain a unit self-bond"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error.downcast_ref::<EvidencePreparationError>(),
+        Some(EvidencePreparationError::Admission(
+            iroha_allocation::AllocationRefusal::ExceedsLimit { requested_bytes, limit_bytes }
+        )) if *requested_bytes == minimum && *limit_bytes == minimum - 1
+    ));
+    assert_eq!(short.reserved_bytes(), 0);
+
+    let pool = AllocationBudget::new(minimum);
+    let index = PublicLaneStakeIndex::from_world(view.world(), 1, 0, &pool).unwrap();
+    assert_eq!(pool.reserved_bytes(), minimum);
+    assert_eq!(
+        index.share_keys(LaneId::SINGLE, &validator),
+        std::slice::from_ref(&key)
+    );
+    assert_eq!(
+        index.total_exposure(LaneId::SINGLE, &validator).unwrap(),
+        &Quantity::one()
+    );
+    drop(index);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn slash_row_array_uses_only_live_rows_and_preserves_original_refusals() {
+    let validator = stake_index_demand_account(0x35);
+    let (state, key, share) = stake_index_quantity_state(
+        &validator,
+        Quantity::from(1_000_u64),
+        Some(Quantity::from(9_u64)),
+    );
+    let view = state.view();
+    let removed = (key.0, validator.clone(), stake_index_demand_account(0x36));
+    let mut indexed = [key.clone(), removed];
+    indexed.sort_unstable();
+    let layout = Layout::new::<(PublicLaneStakeShareKey, PublicLaneStakeShare)>();
+    let pool = AllocationBudget::new(layout.size());
+    let read = |keys: Option<&[PublicLaneStakeShareKey]>| {
+        validator_share_updates(view.world(), key.0, &validator, keys, &pool)
+    };
+    let held = pool.try_reserve_bytes(1).unwrap();
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(matches!(
+        read(Some(&[key.clone(), key.clone()])),
+        Err(Attempt::Rejected(Error::InvariantViolation(_)))
+    ));
+    for keys in [Some(indexed.as_slice()), None] {
+        assert!(
+            matches!(read(keys), Err(Attempt::Deferred(original))
+                if original.allocation_refusal() == Some(&expected)),
+            "HC924 slash rows must defer on the original execution pool"
+        );
+        assert_eq!(pool.reserved_bytes(), 1);
+    }
+    drop(held);
+    for keys in [Some(indexed.as_slice()), None] {
+        let (result, refused) =
+            crate::test_allocations::refuse_one_layout_during(layout, || read(keys));
+        assert!(refused);
+        let Err(Attempt::Deferred(original)) = result else {
+            panic!("physical refusal must leave the slash unfinished");
+        };
+        assert!(original.allocation_refusal().is_none());
+        assert!(matches!(
+            original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+            Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+                if *requested_bytes == layout.size()
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+        let rows = read(keys).unwrap();
+        assert!(rows.belongs_to(&pool));
+        assert_eq!(rows.capacity(), 1);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+        assert_eq!(rows.as_slice(), &[(key.clone(), share.clone())]);
+        drop(rows);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn stake_index_quantities_prepaid_and_borrowed_from_original_pool() {
     let validator = stake_index_demand_account(0x9a);
-    let (state, key, share) =
-        stake_index_quantity_state(&validator, Quantity::from(7_u64), Quantity::from(5_u64));
+    let (state, key, share) = stake_index_quantity_state(
+        &validator,
+        Quantity::from(7_u64),
+        Some(Quantity::from(5_u64)),
+    );
     let view = state.view();
     let demand =
         PublicLaneStakeIndexDemand::from_rows(view.world().public_lane_stake_shares().iter(), 1, 1)
@@ -551,6 +564,12 @@ fn stake_index_quantities_prepaid_and_borrowed_from_original_pool() {
     assert_eq!(demand.quantity_charges, 4);
     assert_eq!(demand.quantity_bytes, 4 * std::mem::size_of::<usize>());
     let (_, _, _, expected_bytes) = demand.checked_retained_layouts().unwrap();
+    // The pending amount adds one native word, with its descriptor already included.
+    assert_eq!(
+        expected_bytes,
+        iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES
+            + std::mem::size_of::<usize>()
+    );
     let original_pool = AllocationBudget::new(expected_bytes);
     let held = original_pool.try_reserve_bytes(1).unwrap();
     let error = match PublicLaneStakeIndex::from_world(view.world(), 1, 1, &original_pool) {
@@ -606,15 +625,18 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
     .unwrap();
     let bonded = max.checked_sub(&Quantity::one()).unwrap();
     let mut first = stake_index_demand_row(LaneId::SINGLE, &validator, &validator);
+    first.1.lots = [(1, bonded.clone())].into();
     first.1.bonded = bonded;
     let mut second = stake_index_demand_row(LaneId::SINGLE, &validator, &delegator);
     second.1.bonded = Quantity::zero();
+    second.1.lots.clear();
     for (ordinal, row) in [&mut first, &mut second].into_iter().enumerate() {
         let request = Hash::new(ordinal.to_le_bytes());
         row.1.pending_unbonds.insert(
             request,
             PublicLaneUnbonding {
                 request_id: request,
+                lots: [(1, "0.5".parse().unwrap())].into(),
                 amount: "0.5".parse().unwrap(),
                 release_at_ms: 1,
                 slashable_through_height: 1,
@@ -638,6 +660,35 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
             .try_into_quantity()
             .unwrap(),
         max
+    );
+    let record = PublicLaneValidatorRecord {
+        lane_id: LaneId::SINGLE,
+        validator: validator.clone(),
+        peer_id: validator_peer_id(&validator),
+        stake_account: validator,
+        total_stake: max.checked_sub(&Quantity::one()).unwrap(),
+        self_stake: max.checked_sub(&Quantity::one()).unwrap(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::Active,
+        activation_height: 1,
+        election_exit_height: None,
+        deactivation_height: None,
+    };
+    // Sub-nano precision is not needed to exercise a full-width intermediate.
+    // No magnitude should be materialized for any of the four aggregates.
+    let expected = QuantityAccumulator::from_quantity(&max);
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let actual = slashable_exposure_from_shares(
+            &record,
+            rows.iter().map(|(key, share)| Ok((key, share))),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+    });
+    assert_eq!(
+        allocations, 0,
+        "offence exposure must remain inline through the original cut"
     );
     assert!(
         max.checked_sub(&Quantity::one())
@@ -682,7 +733,7 @@ fn stake_index_exposure_overflow_preserves_canonical_index_and_read_refusal() {
     ))
     .unwrap();
     assert!(max.checked_add(&Quantity::one()).is_err());
-    let (state, key, share) = stake_index_quantity_state(&validator, max, Quantity::one());
+    let (state, key, share) = stake_index_quantity_state(&validator, max, Some(Quantity::one()));
     let view = state.view();
     let demand =
         PublicLaneStakeIndexDemand::from_rows(view.world().public_lane_stake_shares().iter(), 1, 1)
@@ -712,176 +763,4 @@ fn stake_index_exposure_overflow_preserves_canonical_index_and_read_refusal() {
     );
     drop(index);
     assert_eq!(budget.reserved_bytes(), 0);
-}
-
-#[test]
-fn stake_index_actual_account_clone_refusal_retains_original_counter_and_stake_on_retry() {
-    use norito::core::{DecodeLocalRefusalKind, PreparedDecodeWorkspace};
-    let validator = stake_index_demand_account(0xad);
-    let (state, key, share) =
-        stake_index_quantity_state(&validator, Quantity::from(7_u64), Quantity::from(5_u64));
-    let view = state.view();
-    let source_pointer = validator
-        .expect_single_signatory()
-        .borrowed_parts()
-        .unwrap()
-        .1
-        .as_ptr();
-    let demand =
-        PublicLaneStakeIndexDemand::from_rows(view.world().public_lane_stake_shares().iter(), 1, 1)
-            .unwrap();
-    let (_, _, _, bytes) = demand.checked_retained_layouts().unwrap();
-    let original_pool = AllocationBudget::new(bytes);
-    let counter_pool = AllocationBudget::new(4096);
-    let mut counters = PreparedDecodeWorkspace::from_reservation(
-        &counter_pool,
-        &mut counter_pool
-            .try_reserve_layouts(PreparedDecodeWorkspace::allocation_layouts())
-            .unwrap(),
-    )
-    .unwrap();
-    let narrow = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-    let failure = counters
-        .with_limits(narrow, narrow, || {
-            PublicLaneStakeIndex::from_world(view.world(), 1, 1, &original_pool)
-        })
-        .unwrap()
-        .err()
-        .expect("actual account clone exceeds caller allocation ceiling");
-    let EvidencePreparationError::DecodeResource(original) =
-        failure.downcast::<EvidencePreparationError>().unwrap()
-    else {
-        panic!("actual account clone retains captured local refusal")
-    };
-    assert_eq!(original.kind(), DecodeLocalRefusalKind::EnclosingLimit);
-    assert_eq!(
-        original.resource_error(),
-        norito::core::DecodeResourceError::TotalAllocationExceeded {
-            attempted: 33,
-            limit: 0
-        }
-    );
-    assert_eq!(
-        original_pool.reserved_bytes(),
-        0,
-        "failed index retires prepaid destinations"
-    );
-    assert_eq!(
-        validator
-            .expect_single_signatory()
-            .borrowed_parts()
-            .unwrap()
-            .1
-            .as_ptr(),
-        source_pointer
-    );
-    assert_eq!(
-        view.world().public_lane_stake_shares().get(&key),
-        Some(&share)
-    );
-    let retry = PublicLaneStakeIndex::from_world(view.world(), 1, 1, &original_pool).unwrap();
-    assert_eq!(
-        retry.total_exposure(LaneId::SINGLE, &validator).unwrap(),
-        &Quantity::from(12_u64)
-    );
-    assert_eq!(
-        retry.share_keys(LaneId::SINGLE, &validator),
-        std::slice::from_ref(&key)
-    );
-    assert_eq!(original_pool.reserved_bytes(), bytes);
-    let last = original.clone();
-    drop(original);
-    drop(counters);
-    assert_eq!(
-        counter_pool.reserved_bytes(),
-        PreparedDecodeWorkspace::allocation_layouts()[0].size(),
-        "actual refusing counter survives until final reader"
-    );
-    drop(last);
-    assert_eq!(counter_pool.reserved_bytes(), 0);
-    drop(retry);
-    assert_eq!(original_pool.reserved_bytes(), 0);
-    assert_eq!(
-        view.world().public_lane_stake_shares().get(&key),
-        Some(&share)
-    );
-}
-
-#[test]
-fn account_clone_preparation_rejects_protocol_stale_and_copied_numeric_refusals() {
-    use norito::core::{DecodeAttemptErrorKind, PreparedDecodeWorkspace, classify_decode_attempt};
-    let account = stake_index_demand_account(0xae);
-    let pointer = account
-        .expect_single_signatory()
-        .borrowed_parts()
-        .unwrap()
-        .1
-        .as_ptr();
-    let narrow = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-    // This is a real account clone under a protocol-owned scope inserted inside
-    // its observer. Matching numbers do not make that protocol bound local.
-    let protocol = classify_decode_attempt(|| {
-        norito::with_decode_limits(narrow, || account.try_clone_for_admission())
-    })
-    .unwrap_err();
-    assert_eq!(protocol.kind(), DecodeAttemptErrorKind::Invalid);
-    assert_eq!(
-        EvidencePreparationError::from_decode_attempt(protocol),
-        EvidencePreparationError::Invariant
-    );
-    let counter_pool = AllocationBudget::new(4096);
-    let mut counters = PreparedDecodeWorkspace::from_reservation(
-        &counter_pool,
-        &mut counter_pool
-            .try_reserve_layouts(PreparedDecodeWorkspace::allocation_layouts())
-            .unwrap(),
-    )
-    .unwrap();
-    let local = counters
-        .with_limits(narrow, narrow, || {
-            classify_decode_attempt(|| account.try_clone_for_admission())
-        })
-        .unwrap()
-        .unwrap_err()
-        .into_local_refusal()
-        .unwrap();
-    let fields = local.resource_error();
-    let old = local.into_error();
-    let stale = counters
-        .with_limits(narrow, narrow, || {
-            classify_decode_attempt(|| {
-                let _fresh_actual_clone = account.try_clone_for_admission();
-                Err::<AccountId, _>(old)
-            })
-        })
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(stale.kind(), DecodeAttemptErrorKind::Invalid);
-    assert_eq!(
-        EvidencePreparationError::from_decode_attempt(stale),
-        EvidencePreparationError::Invariant
-    );
-    let copied = counters
-        .with_limits(narrow, narrow, || {
-            classify_decode_attempt(|| Err::<AccountId, _>(norito::Error::from(fields)))
-        })
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(copied.kind(), DecodeAttemptErrorKind::Invalid);
-    assert_eq!(
-        EvidencePreparationError::from_decode_attempt(copied),
-        EvidencePreparationError::Invariant
-    );
-    assert_eq!(
-        account
-            .expect_single_signatory()
-            .borrowed_parts()
-            .unwrap()
-            .1
-            .as_ptr(),
-        pointer
-    );
-    assert_eq!(account.try_clone_for_admission().unwrap(), account);
-    drop(counters);
-    assert_eq!(counter_pool.reserved_bytes(), 0);
 }

@@ -18,8 +18,9 @@ public struct PetalDecodeOptions: Equatable, Sendable {
 public struct PetalLaneResult: Equatable, Sendable {
     /// Lane data bytes (header and atoms, or the beacon).
     public let data: [UInt8]
-    /// Byte positions the Reed–Solomon decoder rewrote (erased bytes plus
-    /// unflagged errors).
+    /// Byte positions rewritten by error and erasure correction. For a
+    /// binary glyph solve this counts the distinct bytes changed from
+    /// the optical predictions, with zero byte erasures.
     public let corrected: Int
     /// Bytes that were passed to the Reed–Solomon decoder as erasures.
     public let erasures: Int
@@ -82,10 +83,10 @@ public struct PetalDecodedFrame: Equatable, Sendable {
         d.flatMap { PetalStream.parseDLane($0.data) }
     }
 
-    /// The beacon, when lane `D` decoded on a beacon frame.
+    /// The checked beacon from lane `D` or the rotating field lane.
     public var beacon: PetalBeacon? {
         if case .beacon(let beacon) = dLane { return beacon }
-        return nil
+        return atomPackets.lazy.compactMap(\.beacon).first
     }
 
     /// Atom packets from every lane that decoded: the field lanes in sector
@@ -102,13 +103,12 @@ public struct PetalDecodedFrame: Equatable, Sendable {
     }
 
     /// Offers everything this frame carries to `assembler`.
-    public func feed(_ assembler: inout PetalStreamAssembler) {
-        if let lane = dLane { assembler.push(dLane: lane) }
-        for lane in PetalLane.fields {
-            if let result = self.lane(lane), let packet = PetalStream.parseAtomLane(lane, data: result.data) {
-                assembler.push(atoms: packet)
-            }
-        }
+    /// Returns false when a checked beacon identifies a stream the assembler declined.
+    @discardableResult
+    public func feed(_ assembler: inout PetalStreamAssembler) -> Bool {
+        let ring: PetalBeacon?
+        if case .beacon(let beacon) = dLane { ring = beacon } else { ring = nil }
+        return assembler.push(ring: ring, packets: atomPackets)
     }
 }
 
@@ -145,15 +145,15 @@ public enum PetalDecodeError: Error, Equatable, LocalizedError, Sendable {
 /// codeword checks out; the payload CRC-32C of the stream catches the rare
 /// miscorrection.
 ///
-/// A field lane the levels leave unread is read again from *local levels*:
-/// every cell rescaled by the darkest and brightest cells of its
-/// neighbourhood, so shadows, glare, banding and veiling light cancel. When
+/// Unread sectors get a second read. Each chooses between local contrast
+/// normalisation for uneven light and subtraction of neighbouring petals'
+/// light for lens blur. When
 /// some field lanes do not decode, the pose is searched for radial lens
 /// distortion: a cheap camera's barrel distortion moves the petals by a third
 /// of their pitch at the edge of a 480p frame, while the finders that fix the
 /// homography sit far outside the field.
 ///
-/// A camera sees each shown frame two to four times.
+/// A camera can capture a recovery card several times.
 /// ``fieldEvidence(_:frame:options:)`` keeps what one capture shows of the
 /// petal field, and ``mergeFields(_:skip:)`` reads the field lanes from the
 /// average of several captures of one shown frame, which recovers lanes that
@@ -191,7 +191,7 @@ public enum PetalDecoder {
     /// and returns the first that reads. For each, the orientation hypotheses
     /// (four quarter turns, optionally mirrored) are ranked by the ring gates;
     /// lane `D` is tried under the best three whose gate score is at least
-    /// 0.2, then the field lanes under the best four.
+    /// 0.2, then the field lanes under all ranked orientations.
     ///
     /// - Throws: ``PetalDecodeError/unsupportedImage`` for unusable sizes,
     ///   ``PetalDecodeError/noFinders`` when no code is visible and
@@ -312,9 +312,10 @@ public enum PetalDecoder {
         var corners = found.map { $0 ?? expected[0] }
         if let m = inferred { corners = refineInferredCorner(image, corners, inferred: m) }
         let points = corners.map { PetalPoint(x: $0.x, y: $0.y) }
-        guard let read = readFieldSearching(image, points, start: previous.pose.distortion, inferred: inferred) else {
+        guard let first = readFieldAt(image, points, distortion: previous.pose.distortion, inferred: inferred) else {
             return nil
         }
+        let read = readFieldSearching(image, points, first: first, inferred: inferred)
         let d = readLaneD(image, read.pose, read.reference)
         if d == nil && read.decoded == 0 { return nil }
         return PetalDecodedFrame(
@@ -452,7 +453,7 @@ public enum PetalDecoder {
 
     /// Reads one finder candidate: ranks its orientation hypotheses by gate
     /// score, tries lane `D` under the best three whose gate score is at least
-    /// 0.2, then the field lanes under the best four.
+    /// 0.2, then the field lanes under all ranked orientations.
     static func decodeCandidate(
         _ image: PetalLumaView,
         _ options: PetalDecodeOptions,
@@ -486,13 +487,14 @@ public enum PetalDecoder {
             if candidate.gate < 0.2 { continue }
             if let d = readLaneD(image, candidate.pose, candidate.reference) {
                 let inferred = inferredCorner(candidate.rotation, candidate.mirrored)
-                let read = readFieldSearching(image, candidate.destination, start: 0.0, inferred: inferred)
+                let first = readField(image, candidate.pose, candidate.reference)
+                let read = readFieldSearching(image, candidate.destination, first: first, inferred: inferred)
                 return PetalDecodedFrame(
-                    pose: read?.pose ?? candidate.pose,
+                    pose: read.pose,
                     rotation: candidate.rotation,
                     mirrored: candidate.mirrored,
                     d: d,
-                    fields: read?.fields ?? noFields,
+                    fields: read.fields,
                     inferredCorner: inferred
                 )
             }
@@ -502,11 +504,9 @@ public enum PetalDecoder {
         //    distortion can hide both lane D and the field from a plain pose, so the distortion
         //    is searched under the best orientation whose gates line up even when its plain
         //    pose reads nothing.
-        for (index, candidate) in ranked.prefix(4).enumerated() {
+        for (index, candidate) in ranked.enumerated() {
             let inferred = inferredCorner(candidate.rotation, candidate.mirrored)
-            guard let plain = readFieldAt(image, candidate.destination, distortion: 0.0, inferred: inferred) else {
-                continue
-            }
+            let plain = readField(image, candidate.pose, candidate.reference)
             let confident = index == 0 && candidate.gate >= 0.2
             // the local read costs a sort per cell: only the best orientation gets it for free
             let read: FieldRead
@@ -515,8 +515,7 @@ public enum PetalDecoder {
             } else if plain.decoded == 0 && !confident {
                 read = index == 0 ? plain.finish() : plain
             } else {
-                read = readFieldSearching(image, candidate.destination, start: 0.0, inferred: inferred)
-                    ?? plain.finish()
+                read = readFieldSearching(image, candidate.destination, first: plain, inferred: inferred)
             }
             if read.decoded == 0 { continue }
             return PetalDecodedFrame(
@@ -881,13 +880,20 @@ public enum PetalDecoder {
     /// included) whose centres lie within ``neighbourhood`` units, in index
     /// order, are `cells[starts[c]..<starts[c + 1]]`. Bands are 11 units apart,
     /// so only the three bands on either side can hold neighbours.
-    static let neighbourhoods: (starts: [Int], cells: [UInt16]) = {
+    static let neighbourhoods: (
+        starts: [Int], cells: [UInt16], closeStarts: [Int], closeCells: [UInt16], weights: [Double], total: [Double]
+    ) = {
         let xs = PetalLayout.cellCenterX
         let ys = PetalLayout.cellCenterY
         let limit = neighbourhood * neighbourhood
         var starts = [0]
         starts.reserveCapacity(PetalLayout.fieldCells + 1)
         var cells: [UInt16] = []
+        // Positive weights for the closer neighbours, in the original cell order.
+        var closeStarts = [0]
+        var closeCells: [UInt16] = []
+        var weights: [Double] = []
+        var total = [Double](repeating: 0, count: PetalLayout.fieldCells)
         for cell in 0..<PetalLayout.fieldCells {
             let band = Int(PetalLayout.cellBands[cell])
             let first = PetalLayout.bandOffsets[max(band - 3, 0)]
@@ -895,11 +901,20 @@ public enum PetalDecoder {
             for other in first..<last {
                 let dx = xs[other] - xs[cell]
                 let dy = ys[other] - ys[cell]
-                if dx * dx + dy * dy <= limit { cells.append(UInt16(other)) }
+                let distance2 = dx * dx + dy * dy
+                if distance2 <= limit { cells.append(UInt16(other)) }
+                if other != cell && distance2 < 16.0 * 16.0 {
+                    closeCells.append(UInt16(other))
+                    let weight = 16.0 - distance2.squareRoot()
+                    weights.append(weight)
+                    total[cell] += weight
+                }
             }
             starts.append(cells.count)
+            closeStarts.append(closeCells.count)
+            total[cell] = Double.maximum(total[cell], 1e-8)
         }
-        return (starts, cells)
+        return (starts, cells, closeStarts, closeCells, weights, total)
     }()
 
     /// Cell levels rescaled by their neighbourhood: the mean of the lowest and
@@ -908,7 +923,7 @@ public enum PetalDecoder {
     /// 0.05). About half the petals around any cell are lit, so shadows, glare,
     /// banding and veiling light, which the finder levels cannot describe,
     /// cancel.
-    static func localLevels(_ levels: [Double]) -> [Double] {
+    static func localLevels(_ levels: [Double], skip: [Bool] = readAll) -> [Double] {
         let table = neighbourhoods
         let ends = neighbourhoodEnds
         return [Double](unsafeUninitializedCapacity: PetalLayout.fieldCells) { out, count in
@@ -918,7 +933,13 @@ public enum PetalDecoder {
                         withUnsafeTemporaryAllocation(of: Double.self, capacity: 2 * ends) { scratch in
                             let low = UnsafeMutableBufferPointer(rebasing: scratch[0..<ends])
                             let high = UnsafeMutableBufferPointer(rebasing: scratch[ends..<(2 * ends)])
-                            for cell in 0..<PetalLayout.fieldCells {
+                            for position in 0..<PetalLayout.fieldCells {
+                                let sector = position / PetalLayout.sectorCellCount
+                                let cell = PetalLayout.sectorTable[sector][position % PetalLayout.sectorCellCount]
+                                if skip[sector] {
+                                    out[cell] = 0
+                                    continue
+                                }
                                 let start = starts[cell]
                                 let end = starts[cell + 1]
                                 let take = max(min(ends, (end - start) / 2), 1)
@@ -974,15 +995,56 @@ public enum PetalDecoder {
         }
     }
 
+    /// Prefer the candidate whose distances from the two-means threshold are more uniform.
+    private static func fieldQuality(_ values: [Double]) -> Double {
+        let threshold = twoMeans(values)
+        var magnitude = 0.0
+        var squared = 0.0
+        for value in values {
+            let delta = value - threshold
+            magnitude += abs(delta)
+            squared += delta * delta
+        }
+        return magnitude * magnitude / Double.maximum(squared, 1e-12)
+    }
+
+    /// A soft lens spreads light between nearby petals. For each unread sector, compare
+    /// the local contrast read with a subtraction of that spill. The better one gets
+    /// the existing per-colour thresholds and one error-correction schedule. Ties stay local.
+    static func retryLevels(_ levels: [Double], skip: [Bool]) -> [Double] {
+        let table = neighbourhoods
+        var out = localLevels(levels, skip: skip)
+        var local = [Double](repeating: 0, count: fieldBits)
+        var sharpened = [Double](repeating: 0, count: fieldBits)
+        for sector in 0..<PetalLayout.sectors where !skip[sector] {
+            let cells = sectorBits[sector]
+            for bit in 0..<fieldBits {
+                let cell = cells[bit]
+                var sum = 0.0
+                for i in table.closeStarts[cell]..<table.closeStarts[cell + 1] {
+                    let weight = table.weights[i]
+                    sum += weight * levels[Int(table.closeCells[i])]
+                }
+                local[bit] = out[cell]
+                sharpened[bit] = levels[cell] - 0.6 * (sum / table.total[cell])
+            }
+            if fieldQuality(sharpened) > fieldQuality(local) {
+                for bit in 0..<fieldBits { out[cells[bit]] = sharpened[bit] }
+            }
+        }
+        return out
+    }
+
     /// The field lanes read from normalised cell levels, skipping the sectors
     /// in `skip`, and how far the cells sit from their thresholds on average.
     /// Sectors the levels leave unread are read again from their
-    /// ``localLevels(_:)``.
+    /// ``retryLevels(_:skip:)``.
     static func readFields(_ levels: [Double], skip: [Bool]) -> (results: [PetalLaneResult?], separation: Double) {
         var (results, separation) = readSectors(levels, skip: skip)
         let unread = (0..<PetalLayout.sectors).map { !skip[$0] && results[$0] == nil }
         if unread.contains(true) {
-            let retry = readSectors(localLevels(levels), skip: unread.map { !$0 }).results
+            let retrySkip = unread.map { !$0 }
+            let retry = readSectors(retryLevels(levels, skip: retrySkip), skip: retrySkip).results
             for sector in 0..<PetalLayout.sectors where results[sector] == nil {
                 results[sector] = retry[sector]
             }
@@ -1069,10 +1131,11 @@ public enum PetalDecoder {
         }
 
         /// Reads the sectors this pose left unread again from their
-        /// ``PetalDecoder/localLevels(_:)``.
+        /// ``PetalDecoder/retryLevels(_:skip:)``.
         func finish() -> FieldRead {
             guard decoded < PetalLayout.sectors else { return self }
-            let retry = readSectors(localLevels(levels), skip: fields.map { $0 != nil }).results
+            let skip = fields.map { $0 != nil }
+            let retry = readSectors(retryLevels(levels, skip: skip), skip: skip).results
             var fields = self.fields
             for sector in 0..<PetalLayout.sectors where fields[sector] == nil {
                 fields[sector] = retry[sector]
@@ -1098,6 +1161,11 @@ public enum PetalDecoder {
     ) -> FieldRead? {
         guard let pose = fitPose(image, destination, distortion: distortion),
               let reference = referenceLevels(image, pose, inferred: inferred) else { return nil }
+        return readField(image, pose, reference)
+    }
+
+    /// Reuse the pose and finder levels already measured when ranking an orientation.
+    static func readField(_ image: PetalLumaView, _ pose: PetalPose, _ reference: Reference) -> FieldRead {
         let levels = fieldLevels(image, pose, reference)
         let (fields, separation) = readSectors(levels, skip: readAll)
         return FieldRead(
@@ -1110,20 +1178,20 @@ public enum PetalDecoder {
         )
     }
 
-    /// Reads the field through the finder centres `destination`, starting from
-    /// lens distortion `start`, and searches the distortion while some field
-    /// lane stays unread: `start` plus each of ``distortionSteps`` in turn, then
+    /// Starts from the existing field read and searches for lens distortion
+    /// while some lanes stay unread. Try each of ``distortionSteps`` in turn, then
     /// the best ±``distortionRefine``. The pose that decodes the most lanes wins
     /// (ties: the clearer separation); the search stops once every lane
     /// decodes. Lanes the winning pose still leaves unread are read again from
-    /// its ``localLevels(_:)``.
+    /// its ``retryLevels(_:skip:)``.
     static func readFieldSearching(
         _ image: PetalLumaView,
         _ destination: [PetalPoint],
-        start: Double,
+        first: FieldRead,
         inferred: Int?
-    ) -> FieldRead? {
-        guard var best = readFieldAt(image, destination, distortion: start, inferred: inferred) else { return nil }
+    ) -> FieldRead {
+        let start = first.pose.distortion
+        var best = first
         if best.decoded == PetalLayout.sectors { return best }
         for step in distortionSteps {
             if let read = readFieldAt(image, destination, distortion: start + step, inferred: inferred),

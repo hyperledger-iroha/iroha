@@ -177,7 +177,7 @@ fn validate_election_policy_fields(
 #[norito_schema(name = "iroha_data_model::nexus::ValidatorCommitteePreparationV1")]
 #[norito(deny_unknown_fields)]
 pub struct ValidatorCommitteePreparationV1 {
-    /// Sole first-release layout version.
+    /// Version 1 preserves the suite. Version 2 freezes the governed NPoS voting upgrade.
     pub version: u16,
     /// Exact genesis-derived network identity.
     pub network_id: NetworkId,
@@ -201,7 +201,7 @@ pub struct ValidatorCommitteePreparationV1 {
     pub election_seed: [u8; 32],
     /// Exact signed eligibility policy at the selecting boundary's prestate.
     pub eligibility: ValidatorElectionPolicyV1,
-    /// Complete ordered equal-vote target committee and original BLS possession proofs.
+    /// Complete ordered equal-vote target committee and original consensus possession proofs.
     /// This committee cannot be shrunk or rerolled within the attempt.
     pub committee: Vec<ValidatorCommitteeMemberV1>,
 }
@@ -210,13 +210,21 @@ impl ValidatorCommitteePreparationV1 {
     /// Validate scheduling arithmetic and the canonical complete committee.
     ///
     /// # Errors
-    /// Rejects malformed bounds or any invalid BLS proof. Election-input authentication and
+    /// Rejects malformed bounds or any invalid consensus proof. Election-input authentication and
     /// current custody readiness are checked against the original execution prestate.
     pub fn validate(&self) -> Result<(), String> {
         let invalid = || "invalid frozen validator committee preparation".to_owned();
         self.eligibility.validate()?;
         validate_committee(&self.committee)?;
-        if self.version != 1
+        let upgrade = self.version == crate::sumeragi::epoch::VOTING_UPGRADE_VERSION
+            && self.selection_epoch > 0
+            && self.committee[0]
+                .validator
+                .public_key()
+                .try_algorithm()
+                .ok()
+                == Some(iroha_crypto::Algorithm::MlDsa);
+        if (self.version != 1 && !upgrade)
             || self.network_id.as_bytes() == &[0; 32]
             || self.selection_anchor.as_ref() == &[0; 32]
             || self.selection_height == 0
@@ -251,6 +259,10 @@ impl ValidatorCommitteePreparationV1 {
     ) -> Result<(), String> {
         self.validate()?;
         preparing.validate().map_err(|error| error.to_string())?;
+        if preparing.beacon == BeaconEpochBindingV1::PqV1 {
+            // The immutable target must retain the PQ suite even before its first acknowledgement.
+            self.pq_seat(0)?;
+        }
         if self.network_id != preparing.network_id
             || self.selection_epoch.checked_add(1) != Some(preparing.epoch)
             || self.selection_height.checked_add(1) != Some(preparing.first_height)
@@ -271,12 +283,61 @@ impl ValidatorCommitteePreparationV1 {
     /// Commit to every frozen input, without a certificate or a self-referential context hash.
     ///
     /// # Errors
-    /// Returns an error when the preparation is not canonical.
+    /// Returns an error when the preparation is invalid or its V1 payload cannot be encoded.
     pub fn transition_id(&self) -> Result<[u8; 32], String> {
         self.validate()?;
-        let mut bytes = b"iroha:validator-committee-preparation:v1".to_vec();
-        bytes.extend(self.encode());
-        Ok(Hash::new(bytes).into())
+        // The transcript commits to the bare V1 payload. Stream the same fixed
+        // layout as Encode::encode without materializing the roster or preimage.
+        Hash::new_from_writer(|mut writer| {
+            writer.write_all(b"iroha:validator-committee-preparation:v1")?;
+            if cfg!(all(test, sumeragi_model_mutation = "DM59")) {
+                return writer.write_all(&self.encode());
+            }
+            norito::codec::encode_adaptive_into(self, &mut writer)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        })
+        .map(Into::into)
+        .map_err(|error| error.to_string())
+    }
+
+    /// Exact ML-DSA-65 message for a target seat. The fixed-width suffix is the
+    /// genesis-derived network, immutable preparation ID and zero-based u32 LE seat.
+    /// The preparation ID commits to the entire roster, its order and target epoch.
+    ///
+    /// # Errors
+    /// Rejects an invalid preparation, suite upgrade, non-ML-DSA roster or absent seat.
+    pub fn pq_readiness_message(&self, validator_index: u32) -> Result<Vec<u8>, String> {
+        let transition_id = self.transition_id()?;
+        self.pq_seat(validator_index)?;
+        Ok(self.pq_message(&transition_id, validator_index))
+    }
+
+    // Call only after the ordered, uniform committee and its original PoPs have
+    // been checked. A governed voting upgrade retains the installed BLS beacon.
+    fn pq_seat(&self, validator_index: u32) -> Result<&iroha_crypto::PublicKey, String> {
+        let key = usize::try_from(validator_index)
+            .ok()
+            .and_then(|index| self.committee.get(index))
+            .ok_or("target validator seat is out of range")?
+            .validator
+            .public_key();
+        if self.version != 1 || key.try_algorithm() != Ok(iroha_crypto::Algorithm::MlDsa) {
+            return Err(
+                "PQ readiness requires an ML-DSA target without a voting upgrade".to_owned(),
+            );
+        }
+        Ok(key)
+    }
+
+    fn pq_message(&self, transition_id: &[u8; 32], validator_index: u32) -> Vec<u8> {
+        const DOMAIN: &[u8] = b"iroha:validator-committee-seat-readiness:ml-dsa-65:v1\0";
+        let mut message = Vec::with_capacity(DOMAIN.len() + 32 + 32 + 4);
+        message.extend_from_slice(DOMAIN);
+        message.extend_from_slice(self.network_id.as_bytes());
+        message.extend_from_slice(transition_id);
+        message.extend_from_slice(&validator_index.to_le_bytes());
+        message
     }
 
     /// Unique DKG session for this immutable preparation attempt.
@@ -348,6 +409,58 @@ pub struct ValidatorCommitteeSeatReadinessV1 {
     pub validator_index: u32,
     /// Adaptive threshold proof of the exact beacon share under a separate readiness domain.
     pub beacon: GlobalThresholdBeaconPartialSignatureV1,
+}
+
+/// An explicit signed acknowledgement from one exact seat in a frozen PQ roster.
+/// This is separate from possession at registration and from the incumbent decision.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate::DeriveJsonSerialize,
+    crate::DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::nexus::PqSeatReadinessV1")]
+#[norito(deny_unknown_fields)]
+pub struct PqSeatReadinessV1 {
+    /// Zero-based position in the frozen target roster.
+    pub validator_index: u32,
+    /// Exact ML-DSA-65 signature of [`ValidatorCommitteePreparationV1::pq_readiness_message`].
+    /// The JSON command carries one standard base64 string.
+    #[norito(json = "crate::json_helpers::base64_vec")]
+    pub signature: Vec<u8>,
+}
+
+impl PqSeatReadinessV1 {
+    /// Verify readiness under the target seat's actual consensus key.
+    ///
+    /// # Errors
+    /// Rejects a malformed preparation, index, suite or signature.
+    pub fn verify(&self, preparation: &ValidatorCommitteePreparationV1) -> Result<(), String> {
+        self.verify_bound(preparation, &preparation.transition_id()?)
+    }
+
+    // A batch of up to 31 signatures needs only one canonical preparation hash.
+    fn verify_bound(
+        &self,
+        preparation: &ValidatorCommitteePreparationV1,
+        transition_id: &[u8; 32],
+    ) -> Result<(), String> {
+        let key = preparation.pq_seat(self.validator_index)?;
+        if self.signature.len() != iroha_crypto::ML_DSA_65_SIGNATURE_BYTES {
+            return Err("invalid PQ readiness signature length".to_owned());
+        }
+        let message = preparation.pq_message(transition_id, self.validator_index);
+        iroha_crypto::Signature::try_from_bytes(&self.signature)
+            .map_err(|error| error.to_string())?
+            .verify(key, &message)
+            .map_err(|_| "invalid PQ readiness signature".to_owned())
+    }
 }
 
 /// Exact preparation attempt and target interval acknowledged by one prospective seat.
@@ -470,8 +583,10 @@ pub struct ValidatorCommitteeTransitionV1 {
     pub preparation: ValidatorCommitteePreparationV1,
     /// Once installed, the exact credentials cannot be replaced within this attempt.
     pub credentials: Option<ValidatorCommitteeCredentialsV1>,
-    /// Strictly ordered evidence for distinct target seats; activation requires every seat.
+    /// Strictly ordered target readiness for the installed threshold beacon only.
     pub readiness: Vec<ValidatorCommitteeSeatReadinessV1>,
+    /// Signed target seats for the PQ beacon only. Activation requires every seat.
+    pub pq_readiness: Vec<PqSeatReadinessV1>,
     /// Authorization body whose boundary certificate activated or cancelled this attempt.
     /// This body alone is never accepted as proof of finality.
     pub outcome: Option<ValidatorEpochAuthorizationV1>,
@@ -522,6 +637,28 @@ pub struct AdmitValidatorCommitteeSeatV1 {
     pub readiness: ValidatorCommitteeSeatReadinessV1,
 }
 
+/// Record one signed readiness acknowledgement for the indicated frozen attempt.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate::DeriveJsonSerialize,
+    crate::DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+pub struct AdmitPqSeatV1 {
+    /// Exact immutable attempt, including its authenticated selecting boundary.
+    pub transition_id: [u8; 32],
+    /// Target scheduling epoch identifying the retained preparation.
+    pub target_epoch: u64,
+    /// Seat and signature bound to the original network and preparation.
+    pub readiness: PqSeatReadinessV1,
+}
+
 /// Owner-authorized preparation commands accepted through `SetParameter`.
 ///
 /// These commands never activate a committee. Only the incumbent's boundary finality
@@ -551,6 +688,8 @@ pub enum ValidatorCommitteeOperationV1 {
     PrepareCredentials(PrepareValidatorCommitteeCredentialsV1),
     /// Record actual possession for one exact target seat.
     AdmitSeat(AdmitValidatorCommitteeSeatV1),
+    /// Acknowledge an exact seat using its frozen ML-DSA-65 key.
+    AdmitPqSeat(AdmitPqSeatV1),
 }
 
 impl ValidatorCommitteeOperationV1 {
@@ -583,8 +722,19 @@ impl ValidatorCommitteeOperationV1 {
 }
 
 impl ValidatorCommitteeTransitionV1 {
+    fn uses_pq_readiness(&self) -> bool {
+        !self.pq_readiness.is_empty()
+            || self
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.beacon == BeaconEpochBindingV1::PqV1)
+    }
+
     fn validated_credentials(&self) -> Result<&ValidatorCommitteeCredentialsV1, String> {
         self.preparation.validate()?;
+        if self.uses_pq_readiness() {
+            return Err("PQ readiness excludes installed threshold credentials".to_owned());
+        }
         let credentials = self
             .credentials
             .as_ref()
@@ -638,19 +788,27 @@ impl ValidatorCommitteeTransitionV1 {
         Ok(context)
     }
 
-    /// Validate structural consistency before cryptographic and finality verification.
+    /// Validate the preparation, PQ signatures and outcome shape. The caller still
+    /// authenticates the incumbent policy, installed threshold proofs and finality.
     ///
     /// # Errors
     /// Rejects replaced credentials, repeated seats, inconsistent terminal decisions or incomplete activation.
-    #[expect(
-        clippy::suspicious_operation_groupings,
-        reason = "the outcome epoch intentionally binds the preparation target epoch"
-    )]
     pub fn validate(&self) -> Result<(), String> {
-        self.preparation.validate()?;
         let invalid = || "invalid validator committee transition progress".to_owned();
         let preparation = &self.preparation;
+        let pq = self.uses_pq_readiness();
+        let transition_id = if pq || self.outcome.is_some() {
+            Some(preparation.transition_id()?)
+        } else {
+            preparation.validate()?;
+            None
+        };
         if self.readiness.len() > preparation.committee.len()
+            || self.pq_readiness.len() > preparation.committee.len()
+            || self
+                .pq_readiness
+                .windows(2)
+                .any(|pair| pair[0].validator_index >= pair[1].validator_index)
             || self
                 .readiness
                 .windows(2)
@@ -658,7 +816,17 @@ impl ValidatorCommitteeTransitionV1 {
         {
             return Err(invalid());
         }
-        if self.credentials.is_some() {
+        if pq {
+            if self.credentials.is_some() || !self.readiness.is_empty() {
+                return Err(invalid());
+            }
+            // Cancellation with no acknowledgements still needs a valid target.
+            preparation.pq_seat(0)?;
+            let transition_id = transition_id.as_ref().ok_or_else(invalid)?;
+            for ready in &self.pq_readiness {
+                ready.verify_bound(preparation, transition_id)?;
+            }
+        } else if self.credentials.is_some() {
             let credentials = self.validated_credentials()?;
             for ready in &self.readiness {
                 self.readiness_context(ready.validator_index)?;
@@ -673,20 +841,31 @@ impl ValidatorCommitteeTransitionV1 {
         }
         if let Some(outcome) = &self.outcome {
             outcome.validate().map_err(|_| invalid())?;
-            if outcome.network_id != preparation.network_id
+            if (outcome.beacon == BeaconEpochBindingV1::PqV1) != pq
+                || outcome.network_id != preparation.network_id
                 || outcome.epoch != preparation.target_epoch
                 || outcome.first_height != preparation.first_height
                 || outcome.last_height != preparation.last_height
                 || outcome.previous_authorization_id != preparation.preparing_authorization_id
-                || outcome.transition_id != preparation.transition_id()?
+                || Some(outcome.transition_id) != transition_id
             {
                 return Err(invalid());
             }
             match outcome.decision {
                 ValidatorEpochDecisionV1::Activate => {
-                    let credentials = self.credentials.as_ref().ok_or_else(invalid)?;
-                    if self.readiness.len() != preparation.committee.len()
-                        || outcome.beacon != BeaconEpochBindingV1::Installed(credentials.beacon)
+                    // Distinct strictly increasing in-range indices of this cardinality
+                    // are exactly the full original roster, in its original order.
+                    let count = if pq {
+                        self.pq_readiness.len()
+                    } else {
+                        let credentials = self.credentials.as_ref().ok_or_else(invalid)?;
+                        if outcome.beacon != BeaconEpochBindingV1::Installed(credentials.beacon) {
+                            return Err(invalid());
+                        }
+                        self.readiness.len()
+                    };
+                    if outcome.version != preparation.version
+                        || count != preparation.committee.len()
                         || {
                             #[cfg(not(all(test, sumeragi_model_mutation = "DM19")))]
                             let relation = outcome.validate_against_committee(
@@ -817,7 +996,184 @@ mod tests {
                 })
                 .collect(),
             credentials: Some(credentials),
+            pq_readiness: Vec::new(),
             outcome: None,
+        }
+    }
+
+    fn pq_activation() -> (
+        ValidatorEpochAuthorizationV1,
+        ValidatorCommitteeTransitionV1,
+    ) {
+        let mut keys: Vec<_> = (11..=14u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa))
+            .collect();
+        keys.sort_by_key(|key| key.public_key().try_to_bytes().unwrap().1.to_vec());
+        let mut preparation = preparation();
+        preparation.committee = keys
+            .iter()
+            .map(|key| ValidatorCommitteeMemberV1 {
+                validator: PeerId::new(key.public_key().clone()),
+                proof_of_possession: iroha_crypto::consensus_pop_prove(key.private_key()).unwrap(),
+            })
+            .collect();
+        let current = ValidatorEpochAuthorizationV1 {
+            beacon: BeaconEpochBindingV1::PqV1,
+            authority_id: ValidatorGenerationV1::from_committee(
+                network(),
+                0,
+                &preparation.committee,
+            )
+            .generation_id()
+            .unwrap(),
+            ..preparing()
+        };
+        preparation.preparing_authorization_id = current.authorization_id().unwrap();
+        preparation
+            .validate_against_preparing_authorization(&current)
+            .unwrap();
+        let pq_readiness = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let validator_index = u32::try_from(index).unwrap();
+                let message = preparation.pq_readiness_message(validator_index).unwrap();
+                let signature =
+                    iroha_crypto::Signature::try_new(key.private_key(), &message).unwrap();
+                PqSeatReadinessV1 {
+                    validator_index,
+                    signature: signature.payload().to_vec(),
+                }
+            })
+            .collect();
+        let outcome = ValidatorEpochAuthorizationV1 {
+            epoch: preparation.target_epoch,
+            first_height: preparation.first_height,
+            last_height: preparation.last_height,
+            authority_generation: preparation.authority_generation,
+            authority_id: preparation.generation().generation_id().unwrap(),
+            previous_authorization_id: preparation.preparing_authorization_id,
+            transition_id: preparation.transition_id().unwrap(),
+            decision: ValidatorEpochDecisionV1::Activate,
+            ..current
+        };
+        (
+            current,
+            ValidatorCommitteeTransitionV1 {
+                preparation,
+                credentials: None,
+                readiness: Vec::new(),
+                pq_readiness,
+                outcome: Some(outcome),
+            },
+        )
+    }
+
+    #[test]
+    fn pq_readiness_binds_the_exact_network_preparation_and_target_seat() {
+        let (current, activation) = pq_activation();
+        activation.validate().unwrap();
+        activation
+            .outcome
+            .as_ref()
+            .unwrap()
+            .validate_successor(&current)
+            .unwrap();
+        let preparation = &activation.preparation;
+        let ready = &activation.pq_readiness[1];
+        ready.verify(preparation).unwrap();
+        let id = preparation.transition_id().unwrap();
+        let mut expected = b"iroha:validator-committee-seat-readiness:ml-dsa-65:v1\0".to_vec();
+        expected.extend_from_slice(network().as_bytes());
+        expected.extend_from_slice(&id);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(preparation.pq_readiness_message(1).unwrap(), expected);
+        assert!(preparation.pq_readiness_message(4).is_err());
+        let command = ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+            transition_id: id,
+            target_epoch: preparation.target_epoch,
+            readiness: ready.clone(),
+        });
+        let parameter = command.clone().into_custom_parameter();
+        assert_eq!(
+            ValidatorCommitteeOperationV1::from_custom_parameter(&parameter).unwrap(),
+            Some(command)
+        );
+        assert_eq!(
+            ValidatorCommitteeTransitionV1::decode(&mut activation.encode().as_slice()).unwrap(),
+            activation
+        );
+        let json = norito::json::to_json(&activation).unwrap();
+        assert_eq!(
+            norito::json::from_json::<ValidatorCommitteeTransitionV1>(&json).unwrap(),
+            activation
+        );
+
+        let mut changed = preparation.clone();
+        changed.network_id =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"other")));
+        assert!(ready.verify(&changed).is_err());
+        let mut changed = preparation.clone();
+        changed.election_seed[0] ^= 1;
+        assert!(ready.verify(&changed).is_err());
+
+        // Incomplete progress is valid only while pending or when cancelled.
+        let mut partial = activation.clone();
+        partial.pq_readiness.remove(1);
+        assert!(partial.validate().is_err());
+        let mut cancelled = partial.outcome.take().unwrap();
+        partial.validate().unwrap();
+        cancelled.authority_id = current.authority_id;
+        cancelled.authority_generation = current.authority_generation;
+        cancelled.decision = ValidatorEpochDecisionV1::RetainAndCancel;
+        cancelled.validate_successor(&current).unwrap();
+        partial.outcome = Some(cancelled);
+        partial.validate().unwrap();
+        partial.pq_readiness.clear();
+        partial.validate().unwrap();
+    }
+
+    #[test]
+    fn pq_activation_refuses_mixed_suites_bad_signatures_and_inexact_rosters() {
+        let (current, activation) = pq_activation();
+        let legacy = transition();
+        assert!(legacy.preparation.pq_readiness_message(0).is_err());
+        let mut downgraded = legacy.preparation.clone();
+        downgraded.preparing_authorization_id = current.authorization_id().unwrap();
+        assert!(
+            downgraded
+                .validate_against_preparing_authorization(&current)
+                .is_err()
+        );
+        let mut mixed = legacy.clone();
+        mixed.pq_readiness.push(activation.pq_readiness[0].clone());
+        assert!(mixed.validate().is_err());
+        assert!(mixed.readiness_context(0).is_err());
+        for change in 0..13 {
+            let mut altered = activation.clone();
+            let seats = &mut altered.pq_readiness;
+            let outcome = altered.outcome.as_mut().unwrap();
+            match change {
+                0 => seats[1] = seats[0].clone(),
+                1 => seats.swap(0, 1),
+                2 => seats[3].validator_index = 4,
+                3 => seats[0].signature[0] ^= 1,
+                4 => {
+                    seats[0].signature.pop().unwrap();
+                }
+                5 => seats[0].signature.push(1),
+                6 => seats[0].signature = seats[1].signature.clone(),
+                7 => altered.credentials = legacy.credentials,
+                8 => altered.readiness.push(legacy.readiness[0].clone()),
+                9 => outcome.authority_id[0] ^= 1,
+                10 => outcome.authority_generation += 1,
+                11 => outcome.transition_id[0] ^= 1,
+                _ => {
+                    outcome.beacon =
+                        BeaconEpochBindingV1::Installed(legacy.credentials.unwrap().beacon)
+                }
+            }
+            assert!(altered.validate().is_err(), "accepted change {change}");
         }
     }
 
@@ -970,6 +1326,51 @@ mod tests {
     }
 
     #[test]
+    fn transition_id_streams_the_exact_bare_preparation_without_output_scratch() {
+        use crate::amx_prepare_streaming_allocations::measured;
+        use norito::core::{WireLayout, WireLayoutGuard};
+
+        for size in [4, 7, 10, 31] {
+            let mut original = preparation();
+            original.committee = members(1..=size);
+            original.eligibility.max_validators = u32::from(size);
+            original.eligibility.min_self_bond = "1000.000000001".parse().unwrap();
+            original.validate().unwrap();
+            let payload = original.encode();
+            let expected: [u8; 32] =
+                Hash::new_from_chunks(&[b"iroha:validator-committee-preparation:v1", &payload])
+                    .into();
+            let frame = norito::encode_canonical(&original).unwrap();
+            let decoded: ValidatorCommitteePreparationV1 =
+                norito::decode_canonical(&frame).unwrap();
+            assert_eq!(decoded, original);
+            assert_eq!(decoded.transition_id().unwrap(), expected);
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _layout = WireLayoutGuard::enter(layout);
+                // Permit only the serializer's own work and validation of the
+                // original signed roster. Observe all three allocator routes.
+                let (written, required) = measured(|| {
+                    original.validate().unwrap();
+                    norito::codec::encode_adaptive_into(&original, &mut std::io::sink()).unwrap()
+                });
+                assert_eq!(written, payload.len());
+                let (actual, requests) = measured(|| original.transition_id());
+                assert_eq!(actual.unwrap(), expected);
+                assert_eq!(norito::core::effective_layout(), layout);
+                assert_eq!(
+                    requests, required,
+                    "transition identity must stream the original preparation without an output buffer"
+                );
+            }
+            original.committee[0].proof_of_possession[0] ^= 1;
+            assert_eq!(
+                original.transition_id().unwrap_err(),
+                original.validate().unwrap_err()
+            );
+        }
+    }
+
+    #[test]
     fn frozen_preparation_binds_policy_and_verifies_every_real_pop() {
         let preparation = preparation();
         let original_id = preparation.transition_id().unwrap();
@@ -1094,6 +1495,9 @@ mod tests {
             .unwrap()
             .validate_successor(&preparing())
             .unwrap();
+        let mut wrong_epoch = transition.clone();
+        wrong_epoch.outcome.as_mut().unwrap().epoch += 1;
+        assert!(wrong_epoch.validate().is_err());
         let mut missing = transition.clone();
         missing.readiness.pop();
         assert!(
@@ -1114,6 +1518,7 @@ mod tests {
             preparation: preparation(),
             credentials: None,
             readiness: Vec::new(),
+            pq_readiness: Vec::new(),
             outcome: None,
         };
         let current = preparing();
@@ -1288,7 +1693,11 @@ mod tests {
         });
         assert_eq!(transcripts.0.unwrap(), credentials.beacon.session_id);
         assert_eq!(transcripts.1.unwrap(), expected_transition);
-        assert!(required_requests.iter().any(|count| *count != 0));
+        // Streaming may leave no transcript allocations. Calibrate the observer
+        // against the independently owned wire before comparing both paths.
+        let (owned, owned_requests) = measured(|| original.encode());
+        assert_eq!(owned, original_wire);
+        assert!(owned_requests.iter().any(|count| *count != 0));
         let (actual, actual_requests) = measured(|| original.readiness_context(0));
         let actual = actual.unwrap();
         assert_eq!(actual, expected);
@@ -1378,7 +1787,7 @@ mod tests {
         changed.credentials = None;
         assert_eq!(
             changed.readiness_context(4).unwrap_err(),
-            "native committee key order or proof shape is invalid"
+            "native committee suite, order or proof shape is invalid"
         );
         changed = original.clone();
         changed.preparation.version = 0;

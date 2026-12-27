@@ -97,13 +97,11 @@ fn signed_activate(
             ),
             _ => Error::Invalid("activation signed transaction encoding"),
         })?;
-    let public = transaction
-        .authority()
-        .try_signatory()
-        .ok_or(Error::Invalid("activation single account key"))?;
-    let (algorithm, key) = public
-        .try_to_bytes()
-        .map_err(|_| Error::Invalid("activation account key"))?;
+    let (algorithm, key) = ledger_outcome::bound_single_key(
+        &transaction,
+        "activation single account key",
+        "activation signed transaction authority",
+    )?;
     let canonical = norito::core::classify_decode_attempt(|| transaction.encode_wire_v1())
         .map_err(|error| decode_attempt_error(error, Error::Invalid("activation wire")))?;
     if canonical != bytes
@@ -347,6 +345,35 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         }
         Ok(LedgerAttemptOutcomeV1::Awaiting { entrypoint })
     }
+    // An interrupted successor cannot extend activation history. The ordinary
+    // intake still authenticates the selected plan and exact signed attempt.
+    fn read_activation_outcome(
+        &mut self,
+        signed_wire: &[u8],
+        intake: impl FnOnce(&mut Self, &Plan, &[u8]) -> Result<SignedTransaction, Error>,
+    ) -> Result<LedgerAttemptOutcomeV1, Error> {
+        let status = self.status()?;
+        if matches!(status, SlotStatus::Pending(_)) {
+            return self.read_pending_predecessor(
+                &status,
+                "Activate pending checkpoint",
+                "Activate pending source changed",
+                |wallet, manifest| {
+                    let plan = wallet.selected_activation_plan(manifest)?;
+                    plan.require_source(&wallet.step_entry(manifest, 0)?)?;
+                    let signed = intake(wallet, &plan, signed_wire)?;
+                    match wallet.activation_outcome(&plan, signed_wire, &signed)? {
+                        LedgerAttemptOutcomeV1::Awaiting { .. } => Err(Error::Pending),
+                        terminal => Ok(terminal),
+                    }
+                },
+            );
+        }
+        let (_, manifest) = self.sync_manifest()?;
+        let plan = self.selected_activation_plan(&manifest)?;
+        let signed = intake(self, &plan, signed_wire)?;
+        self.activation_outcome(&plan, signed_wire, &signed)
+    }
     // Offer one original for an intake-checked attempt. A family confirmation answers every
     // original without verification or a write. A retained rejection is reconciled and never
     // replaced. Otherwise exactly one original is verified, written and selected with its
@@ -453,16 +480,15 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     /// Read this retained attempt's outcome: the wallet's family activation, this attempt's
     /// authenticated rejection, or Awaiting with the natively derived entrypoint hash that
     /// selects its finality read. Confirmed never asserts that every attempt executed.
+    /// A later Pending operation permits only an existing family confirmation or
+    /// this retained attempt's rejection. An unresolved attempt stays Pending.
     /// # Errors
     /// Changed transaction, missing selected original, lost custody or untrusted installation.
     pub fn activation_attempt_outcome(
         &mut self,
         signed_wire: &[u8],
     ) -> Result<LedgerAttemptOutcomeV1, Error> {
-        let (_, manifest) = self.sync_manifest()?;
-        let plan = self.selected_activation_plan(&manifest)?;
-        let signed = self.activation_intake(&plan, signed_wire)?;
-        self.activation_outcome(&plan, signed_wire, &signed)
+        self.read_activation_outcome(signed_wire, Self::activation_intake)
     }
     /// Verify one direct ledger finality original for this retained attempt under the
     /// manifest-selected epoch, then atomically retain its first authenticated outcome. An

@@ -21,12 +21,16 @@ def maintenanceLens : Lens State Iroha.Isi.Asset.Maintenance.State where
   put_put := by intros; rfl
   put_get := by intros; rfl
 
+/-- `precheck_register_account` without a controller: the duplicate check, then the class of
+the ID under the committed policy (`ensure_registration_controller`). -/
 def registerChecks (w : World State) (a : AccountId) : Check Unit := do
   let s := w.fam.registration
-  let policy ← need (LifecycleAccount.crypto s) .policy
-  for key in s.controller a do
-    check (policy.contains (← need key .malformed))
   check (!w.ledger.account a) .alreadyExists
+  let policy ← need (LifecycleAccount.crypto s) .policy
+  match s.accountClass a with
+  | .protocol => check s.initialGenesis
+  | .singleKey alg => check (policy.contains (← need alg .malformed))
+  | .multisig => throw .policy
   check (!s.retiredRetail a)
   let edges ← RelayHome.graph w.fam.bindingView a
   check (!(edges.lookup a).isSome)
@@ -118,7 +122,7 @@ def repairAccount (w : World State) (r : Resolved) (owner : AccountId) (primary 
   let h ← reassigned next k owner
   let next := replaceHistory next h
   let finalB := if primary && current.isNone then
-    {next with primaryLabel := put next.primaryLabel owner (some k)} else next
+    Primary.setLabel next owner (some k) else next
   return {w.fam with bindings := finalB}
 
 def grantBundle (i : Intent) : Prog State Unit := do

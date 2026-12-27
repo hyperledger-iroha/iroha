@@ -53,11 +53,16 @@ class ConnectWalletRequest private constructor(
         return open
     }
 
-    /** Builds the exact approval preimage after the launch-bound `Open` has been consumed. */
+    /**
+     * Builds the exact approval preimage after the launch-bound `Open` has been consumed.
+     * [accountPublicKey] is the account's key as one canonical Norito `PublicKey` frame
+     * ([ConnectCrypto.accountPublicKeyFrame]).
+     */
     @Throws(ConnectProtocolException::class)
     fun buildApprovePreimage(
-        walletPublicKey: ByteArray,
+        walletCiphertext: ByteArray,
         accountId: String,
+        accountPublicKey: ByteArray,
         permissionsHash: ByteArray?,
         proofHash: ByteArray?,
     ): ByteArray {
@@ -68,8 +73,9 @@ class ConnectWalletRequest private constructor(
             networkId,
             _sessionId,
             _appPublicKey,
-            walletPublicKey,
+            walletCiphertext,
             accountId,
+            accountPublicKey,
             permissionsHash,
             proofHash,
             ConnectCrypto.relayAuthHash(_sessionId, relayToken),
@@ -146,8 +152,8 @@ class ConnectWalletRequest private constructor(
                     ?: throw ConnectProtocolException("Missing required query parameter: nonce"),
                 "nonce",
             )
-            if (appPublicKey.size != 32 || nonce.size != 16) {
-                throw ConnectProtocolException("Connect app_pk and nonce must decode to 32 and 16 bytes")
+            if (appPublicKey.size != ConnectCrypto.APP_KEY_BYTES || nonce.size != 16) {
+                throw ConnectProtocolException("Connect app_pk and nonce must decode to 1184 and 16 bytes")
             }
             val expectedSid = ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce)
             if (!sessionId.contentEquals(expectedSid)) {

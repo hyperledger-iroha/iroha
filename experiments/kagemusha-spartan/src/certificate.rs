@@ -596,7 +596,7 @@ pub(crate) fn prepare_role(
         return Err("signature has no valid ECDSA witness");
     }
     let digest = certificate_digest(cert);
-    let mut w = Wiring::default();
+    let mut w = Wiring::sealed();
     let gfam = w.family(0, 1);
     let mut c = Cells::new(gfam);
     for byte in cert.body.iter().chain(&cert.signature).chain(mb.as_ref()) {

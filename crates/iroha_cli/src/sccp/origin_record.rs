@@ -1,9 +1,89 @@
 //! Original World authority used before creating an outbound transfer.
 
 use super::*;
-use iroha::data_model::sccp::{control::SccpControlRecordV1, registry::SccpRouteRevisionV1};
+use iroha::data_model::sccp::{
+    control::SccpControlRecordV1,
+    governance::{SccpGovernanceBaseRevisionV1, SccpGovernanceSubjectV1},
+    reconciliation::SccpReconciliationStateV1,
+    registry::SccpRouteRevisionV1,
+    risk::{SccpRiskV1, risk_key},
+};
 
 impl AuthenticatedOrigin {
+    /// Only authenticated omission permits treating an uninitialized risk row as empty.
+    pub(crate) fn verify_risk(
+        &self,
+        network: SccpNetworkV1,
+        revision: u32,
+        risk: Option<SccpRiskV1>,
+    ) -> Result<SccpRiskV1> {
+        if let Some(row) = risk {
+            self.world
+                .verify_table_value("world.sccp_risk", &risk_key(network, revision), &row)?;
+            Ok(row)
+        } else {
+            self.world.verify_sccp_risk_absent(network, revision)?;
+            Ok(SccpRiskV1::default())
+        }
+    }
+
+    /// A fresh initialization replaces the light client's trust root. A proof from a
+    /// different governance revision can neither support release nor prevent reproof.
+    pub(crate) fn verified_progress(
+        &self,
+        network: SccpNetworkV1,
+        revision: u32,
+        risk: Option<SccpRiskV1>,
+        light_client: &iroha::data_model::sccp::light_client::SccpLightClientV1,
+        revisions: &[SccpGovernanceBaseRevisionV1],
+    ) -> Result<VerifiedProgress> {
+        let risk = self.verify_risk(network, revision, risk)?;
+        self.verify_light_client(network, light_client)?;
+        ensure!(!light_client.is_frozen(), "rotation light client is frozen");
+        let subject = SccpGovernanceSubjectV1::LightClient(network.source_chain());
+        let mut matches = revisions.iter().filter(|row| row.subject == subject);
+        let candidate = matches
+            .next()
+            .ok_or_else(|| eyre!("light-client revision is absent"))?;
+        ensure!(
+            candidate.revision > 0 && matches.next().is_none(),
+            "zero or duplicate light-client revision"
+        );
+        self.world.verify_table_value(
+            "world.sccp_governance_revisions",
+            &subject,
+            &candidate.revision,
+        )?;
+        Ok(VerifiedProgress {
+            rotation: risk
+                .proven_rotation
+                .filter(|_| risk.rotation_client_revision == candidate.revision),
+            frozen_void: risk.frozen_void_client_revision == candidate.revision,
+        })
+    }
+
+    /// Check the exact reconciliation and pending refunds independently of discovery.
+    pub(crate) fn verify_funding_window(
+        &self,
+        network: SccpNetworkV1,
+        revision: u32,
+        window: &SccpReconciliationStateV1,
+        pending_refunds: Option<u128>,
+    ) -> Result<u128> {
+        let key = (network, revision);
+        self.world
+            .verify_table_value("world.sccp_reconciliations", &key, window)?;
+        if let Some(amount) = pending_refunds {
+            self.world
+                .verify_table_value("world.sccp_pending_refund_amount", &key, &amount)?;
+            Ok(amount)
+        } else {
+            self.world
+                .verify_sccp_pending_refunds_absent(network, revision)?;
+            Ok(0)
+        }
+    }
+
     /// Identify the independently verified native cut that authenticated receipt checkpoints.
     pub(crate) fn receipt_authority_evidence(
         &self,
@@ -21,6 +101,11 @@ impl AuthenticatedOrigin {
         )
     }
 
+    /// Block time of the certified cut.
+    pub(crate) fn cut_time_ms(&self) -> u64 {
+        self.world.block_time_ms()
+    }
+
     pub(crate) fn source_verification_time_ms(&self, wall_time_ms: u64) -> u64 {
         self.world.block_time_ms().max(wall_time_ms)
     }
@@ -30,6 +115,7 @@ impl AuthenticatedOrigin {
         network: SccpNetworkV1,
         set: &iroha::data_model::sccp::light_client::SccpLcConsensusSetV1,
     ) -> Result<()> {
+        let network = network.source_chain();
         self.world.verify_table_value(
             "world.sccp_light_client_sets",
             &(network, set.set_id),
@@ -43,6 +129,7 @@ impl AuthenticatedOrigin {
         network: SccpNetworkV1,
         client: &iroha::data_model::sccp::light_client::SccpLightClientV1,
     ) -> Result<()> {
+        let network = network.source_chain();
         ensure!(
             client.params.network == network,
             "light client names a different network"
@@ -57,6 +144,7 @@ impl AuthenticatedOrigin {
         network: SccpNetworkV1,
         checkpoint: &iroha::data_model::sccp::light_client::SccpLcCheckpointV1,
     ) -> Result<()> {
+        let network = network.source_chain();
         self.world.verify_table_value(
             "world.sccp_light_client_checkpoints",
             &(network, checkpoint.data.source_height),
@@ -71,6 +159,7 @@ impl AuthenticatedOrigin {
         client: &iroha::data_model::sccp::light_client::SccpLightClientV1,
         newest_set: &iroha::data_model::sccp::light_client::SccpLcConsensusSetV1,
     ) -> Result<u64> {
+        let network = network.source_chain();
         ensure!(
             client.params.network == network && client.head.latest_set_id == newest_set.set_id,
             "burn light client and signing set name different original identities"
@@ -89,8 +178,83 @@ impl AuthenticatedOrigin {
         // CT4 bounds every committed current and future drift allowance, so the
         // record remains conservative even when a later block changes that cell.
         inclusion_ms
-            .checked_add(2 * iroha::data_model::parameter::system::MAX_CLOCK_DRIFT_BOUND_MS)
+            .checked_add(iroha::data_model::sccp::params::SCCP_RECORD_DRIFT_MARGIN_MS_V1)
             .ok_or_else(|| eyre!("record inclusion margin overflows"))
+    }
+
+    /// Rebuild the registered TON address even after the original generation ceases to
+    /// be slashable (§4.11). The exact revision is already authenticated by `verify_route`.
+    /// Only its initial key bytes are needed here. Take them from the signed genesis or the
+    /// authenticated native schedule at the pin's first height. Current destination keys
+    /// never stand in for that committee.
+    pub(crate) fn verify_registered_ton_minter(
+        &self,
+        network: SccpNetworkV1,
+        revision: &SccpRouteRevisionV1,
+        fetch: impl FnOnce(NonZeroU64) -> Result<SumeragiFinalityProof>,
+    ) -> Result<()> {
+        use iroha::data_model::sccp::deployment::SccpDeploymentV1;
+        use iroha_sccp::v1::ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id};
+
+        let SccpDeploymentV1::Ton(deployment) = revision.deployment else {
+            return Err(eyre!("expected a registered TON minter"));
+        };
+        let pin = revision.initial_committee;
+        ensure!(
+            pin.is_well_formed()
+                && pin.start_height <= revision.registered_at_height
+                && revision.registered_at_height <= self.height()
+                && revision.destination_word == deployment.master_account
+                && [
+                    deployment.minter_code,
+                    deployment.wallet_code,
+                    deployment.bucket_code
+                ] == locked_code_refs(),
+            "registered TON pin, deployment or code differs"
+        );
+        let block;
+        let epoch = if pin.start_height == 1 {
+            ensure!(pin.generation == 1, "invalid genesis committee generation");
+            self.verifier.initial_epoch()
+        } else {
+            let height =
+                NonZeroU64::new(pin.start_height).ok_or_else(|| eyre!("zero pin height"))?;
+            block = self.verify_retained_block(&fetch(height)?)?;
+            ensure!(
+                block.height() == pin.start_height,
+                "wrong TON pin witness height"
+            );
+            &block.commitment().schedule.current
+        };
+        let mut keys = Vec::with_capacity(epoch.committee.len());
+        for member in &epoch.committee {
+            let (algorithm, key) = member.validator.public_key().try_to_bytes()?;
+            ensure!(
+                algorithm == iroha_crypto::Algorithm::BlsNormal,
+                "non-BLS TON pin key"
+            );
+            keys.push(<[u8; 48]>::try_from(key)?);
+        }
+        ensure!(
+            iroha_sccp::v1::committee::successor_keys_match(&keys, &pin.committee_root),
+            "TON pin root differs from its original native committee"
+        );
+        let init = TonMinterInitV1 {
+            network,
+            taira_network_id: self.network,
+            consensus_instance: self.instance,
+            route_revision: revision.revision,
+            max_supply: revision.max_wrapped_supply,
+            pin,
+            keys,
+            wallet_code: deployment.wallet_code,
+            bucket_code: deployment.bucket_code,
+        };
+        ensure!(
+            minter_account_id(&init, deployment.minter_code)? == deployment.master_account,
+            "registered minter differs from its canonical StateInit"
+        );
+        Ok(())
     }
 
     pub(crate) fn record_interval(&self, from: u64, current: u64) -> Result<()> {
@@ -131,6 +295,343 @@ mod tests {
         },
         testing::native_finality::NativeFinalityFixture,
     };
+
+    #[test]
+    fn only_the_current_unfrozen_light_client_can_authenticate_progress() {
+        use iroha::data_model::sccp::light_client::{
+            SccpLcFreezeReasonV1, SccpLcHeadV1, SccpLcParliamentFreezeV1, SccpLcPointV1,
+            SccpLightClientParamsV1, SccpLightClientV1,
+        };
+        let network = SccpNetworkV1::EthereumMainnet;
+        let subject = SccpGovernanceSubjectV1::LightClient(network);
+        let mut client = SccpLightClientV1 {
+            params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            head: SccpLcHeadV1 {
+                latest_set_id: 9,
+                latest_finalized: SccpLcPointV1 {
+                    source_height: 10,
+                    block_hash: [1; 32],
+                    source_time_ms: 20,
+                },
+                last_progress_taira_ms: 21,
+            },
+            frozen: None,
+            state_hash: [2; 32],
+        };
+        let risk = SccpRiskV1 {
+            proven_rotation: Some(SccpCommitteePinV1 {
+                generation: 2,
+                committee_root: [9; 32],
+                start_height: 7,
+                until_ms: 9_000,
+            }),
+            rotation_client_revision: 2,
+            frozen_void_client_revision: 2,
+            ..SccpRiskV1::default()
+        };
+        let certify = |client: &SccpLightClientV1, revision: u64| {
+            let entry = |field: &str, key, value| WorldStateSnapshotEntryV1 {
+                field_id: field.into(),
+                kind: WorldStateElementKindV1::Table,
+                key_hash: Some(key),
+                value_hash: value,
+            };
+            let snapshot = WorldStateSnapshotV1 {
+                schema_hash: Hash::new(b"rotation authority"),
+                entries: vec![
+                    entry(
+                        "world.sccp_governance_revisions",
+                        world_state_value_hash_v1(&subject).unwrap(),
+                        world_state_value_hash_v1(&revision).unwrap(),
+                    ),
+                    entry(
+                        "world.sccp_light_clients",
+                        world_state_value_hash_v1(&network).unwrap(),
+                        world_state_value_hash_v1(client).unwrap(),
+                    ),
+                    entry(
+                        "world.sccp_risk",
+                        world_state_value_hash_v1(&risk_key(network, 3)).unwrap(),
+                        world_state_value_hash_v1(&risk).unwrap(),
+                    ),
+                ],
+            };
+            let mut native = NativeFinalityFixture::new();
+            let block = native.block_with_submitted_work(native.next_header());
+            let proof = native.certify_with_world_root(block, snapshot.root().unwrap());
+            let tip = native.verifier().verify_retained_decision(&proof).unwrap();
+            AuthenticatedOrigin {
+                network: [1; 32],
+                instance: [2; 32],
+                world: snapshot.authenticate(&tip).unwrap(),
+                element_count: snapshot.entries.len(),
+                verifier: native.verifier(),
+            }
+        };
+        let current = SccpGovernanceBaseRevisionV1 {
+            subject,
+            revision: 2,
+        };
+        let next = SccpGovernanceBaseRevisionV1 {
+            subject,
+            revision: 3,
+        };
+        let original = certify(&client, 2);
+        assert_eq!(
+            original
+                .verified_progress(network, 3, Some(risk), &client, &[current])
+                .unwrap(),
+            VerifiedProgress {
+                rotation: risk.proven_rotation,
+                frozen_void: true
+            },
+        );
+        for rows in [
+            vec![],
+            vec![next],
+            vec![current, current],
+            vec![SccpGovernanceBaseRevisionV1 {
+                subject,
+                revision: 0,
+            }],
+        ] {
+            assert!(
+                original
+                    .verified_progress(network, 3, Some(risk), &client, &rows)
+                    .is_err()
+            );
+        }
+        // An authentic reinitialization makes the old proof irrelevant, allowing reproof.
+        assert_eq!(
+            certify(&client, 3)
+                .verified_progress(network, 3, Some(risk), &client, &[next])
+                .unwrap(),
+            VerifiedProgress::default(),
+        );
+        client.frozen = Some(SccpLcFreezeReasonV1::Parliament(SccpLcParliamentFreezeV1 {
+            proposal_id: [9; 32],
+        }));
+        assert!(
+            certify(&client, 2)
+                .verified_progress(network, 3, Some(risk), &client, &[current])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn recovery_preimages_cannot_hide_or_substitute_committed_obligations() {
+        let network = SccpNetworkV1::EthereumMainnet;
+        let key = (network, 3_u32);
+        let risk = SccpRiskV1 {
+            pending_inbound_amount: 9,
+            rotation_client_revision: 2,
+            proven_rotation: Some(SccpCommitteePinV1 {
+                generation: 2,
+                committee_root: [9; 32],
+                start_height: 7,
+                until_ms: 9_000,
+            }),
+            ..SccpRiskV1::default()
+        };
+        let window = SccpReconciliationStateV1 {
+            opened_at_ms: 123,
+            closes_at_ms: 456,
+            forged_supply: 1,
+            rho: None,
+            settled_face: 0,
+        };
+        let entry = |field: &str, key, value| WorldStateSnapshotEntryV1 {
+            field_id: field.into(),
+            kind: WorldStateElementKindV1::Table,
+            key_hash: Some(key),
+            value_hash: value,
+        };
+        let hash = world_state_value_hash_v1(&key).unwrap();
+        let snapshot = WorldStateSnapshotV1 {
+            schema_hash: Hash::new(b"original SCCP accounting"),
+            entries: vec![
+                entry(
+                    "world.sccp_pending_refund_amount",
+                    hash,
+                    world_state_value_hash_v1(&5_u128).unwrap(),
+                ),
+                entry(
+                    "world.sccp_reconciliations",
+                    hash,
+                    world_state_value_hash_v1(&window).unwrap(),
+                ),
+                entry(
+                    "world.sccp_risk",
+                    world_state_value_hash_v1(&risk_key(network, 3)).unwrap(),
+                    world_state_value_hash_v1(&risk).unwrap(),
+                ),
+            ],
+        };
+        let mut native = NativeFinalityFixture::new();
+        let block = native.block_with_submitted_work(native.next_header());
+        let proof = native.certify_with_world_root(block, snapshot.root().unwrap());
+        let tip = native.verifier().verify_retained_decision(&proof).unwrap();
+        let original = AuthenticatedOrigin {
+            network: [1; 32],
+            instance: [2; 32],
+            world: snapshot.authenticate(&tip).unwrap(),
+            element_count: snapshot.entries.len(),
+            verifier: native.verifier(),
+        };
+        assert_eq!(original.verify_risk(network, 3, Some(risk)).unwrap(), risk);
+        assert!(original.verify_risk(network, 3, None).is_err());
+        assert_eq!(
+            original.verify_risk(network, 4, None).unwrap(),
+            SccpRiskV1::default()
+        );
+        let mut other = risk;
+        other.proven_rotation.as_mut().unwrap().until_ms += 1;
+        assert!(original.verify_risk(network, 3, Some(other)).is_err());
+        assert_eq!(
+            original
+                .verify_funding_window(network, 3, &window, Some(5))
+                .unwrap(),
+            5
+        );
+        for altered in [None, Some(6)] {
+            assert!(
+                original
+                    .verify_funding_window(network, 3, &window, altered)
+                    .is_err()
+            );
+        }
+        let changed = SccpReconciliationStateV1 {
+            opened_at_ms: 124,
+            ..window
+        };
+        assert!(
+            original
+                .verify_funding_window(network, 3, &changed, Some(5))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn registered_ton_minter_survives_initial_generation_pruning() {
+        use iroha::data_model::sccp::{
+            deployment::SccpTonDeploymentV1, registry::SccpRouteActivationV1,
+        };
+        use iroha_sccp::v1::ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id};
+
+        // A real certified prefix with a synthetic post-pruning World. It holds the
+        // registered revision but no generation row for its original committee.
+        let mut native = NativeFinalityFixture::new();
+        let first = native.latest().clone();
+        let keys = first
+            .committee
+            .iter()
+            .map(|member| <[u8; 48]>::try_from(member.public_key.to_bytes().1).unwrap())
+            .collect::<Vec<_>>();
+        let network = SccpNetworkV1::TonTestnet;
+        let [minter_code, wallet_code, bucket_code] = locked_code_refs();
+        let mut route = SccpRouteV1::empty(
+            network,
+            iroha::data_model::account::AccountId::new(first.committee[0].public_key.clone()),
+        )
+        .unwrap();
+        for generation in [1, 2] {
+            let pin = SccpCommitteePinV1 {
+                generation,
+                committee_root: committee_root(&keys).unwrap(),
+                start_height: generation,
+                until_ms: 1_234_567,
+            };
+            let init = TonMinterInitV1 {
+                network,
+                taira_network_id: *native.network_id().as_bytes(),
+                consensus_instance: native.verifier().instance().0,
+                route_revision: u32::try_from(generation).unwrap(),
+                max_supply: 500,
+                pin,
+                keys: keys.clone(),
+                wallet_code,
+                bucket_code,
+            };
+            let mut revision = SccpRouteRevisionV1::staged(
+                init.route_revision,
+                SccpDeploymentV1::Ton(SccpTonDeploymentV1 {
+                    master_account: minter_account_id(&init, minter_code).unwrap(),
+                    minter_code,
+                    wallet_code,
+                    bucket_code,
+                }),
+                pin,
+                init.max_supply,
+                2,
+            );
+            revision.activation = if generation == 1 {
+                SccpRouteActivationV1::InboundOnly
+            } else {
+                SccpRouteActivationV1::Bidirectional
+            };
+            revision.ever_activated = true;
+            route.revisions.insert(revision.revision, revision);
+        }
+        let snapshot = WorldStateSnapshotV1 {
+            schema_hash: Hash::new(b"post-pruning TON deployment"),
+            entries: vec![WorldStateSnapshotEntryV1 {
+                field_id: "world.sccp_routes".into(),
+                kind: WorldStateElementKindV1::Table,
+                key_hash: Some(world_state_value_hash_v1(&network).unwrap()),
+                value_hash: world_state_value_hash_v1(&route).unwrap(),
+            }],
+        };
+        let block = native.block_with_submitted_work(native.next_header());
+        let tip = native.certify_with_world_root(block, snapshot.root().unwrap());
+        let verifier = native.verifier();
+        let verified = verifier.verify_retained_decision(&tip).unwrap();
+        let original = AuthenticatedOrigin {
+            network: *native.network_id().as_bytes(),
+            instance: verifier.instance().0,
+            world: snapshot.authenticate(&verified).unwrap(),
+            element_count: 1,
+            verifier,
+        };
+        original.verify_route(network, &route).unwrap();
+        original
+            .verify_registered_ton_minter(network, &route.revisions[&1], |_| {
+                panic!("genesis keys must come from the original signed epoch")
+            })
+            .unwrap();
+        let revision = route.live_revision().unwrap();
+        original
+            .verify_registered_ton_minter(network, revision, |height| {
+                assert_eq!(height.get(), 2);
+                Ok(first.clone())
+            })
+            .unwrap();
+        assert!(
+            original
+                .verify_registered_ton_minter(network, revision, |_| Ok(tip.clone()))
+                .is_err()
+        );
+        let mut foreign = first.clone();
+        foreign.committee.swap(0, 1);
+        assert!(
+            original
+                .verify_registered_ton_minter(network, revision, |_| Ok(foreign))
+                .is_err()
+        );
+        for field in 0..4 {
+            let mut changed = *revision;
+            match field {
+                0 => changed.initial_committee.committee_root[0] ^= 1,
+                1 => changed.initial_committee.until_ms += 1,
+                2 => changed.max_wrapped_supply += 1,
+                _ => changed.destination_word[0] ^= 1,
+            }
+            assert!(
+                original
+                    .verify_registered_ton_minter(network, &changed, |_| Ok(first.clone()))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn burn_guards_authenticate_exact_light_client_and_newest_set() {

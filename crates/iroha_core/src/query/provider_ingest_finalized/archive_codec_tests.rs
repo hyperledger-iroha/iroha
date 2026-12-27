@@ -559,7 +559,7 @@ fn prepared_checkpoint_frames_roundtrip_and_reject_material_as_the_root() {
     let path = archive
         .checkpoints
         .join(checkpoint_file_name(prepared.checkpoint.checkpoint_digest));
-    fs::write(&path, &bytes).expect("persist prepared canonical checkpoint");
+    crate::query::finalized_archive_fs::create_test_artifact(&path, &bytes);
     assert_eq!(
         load_checkpoint_at(&path, bounds()).expect("load canonical checkpoint"),
         prepared.checkpoint

@@ -10,6 +10,8 @@ Reserve space for one terminal transition per active lineage at both the lineage
 
 ## An active confidential parameter record can have an empty effective interval
 
+**Admission checked** on 2026-12-02 by `isi_findings::active_confidential_parameter_with_empty_interval_is_refused_by_initial_executor` in the shared checkout at `46bf38daa8`. The ordinary Initial executor refused both publication instructions for a manager with the parameter capability. Both parameter tables remained empty.
+
 An authorized manager can publish a new Pedersen or Poseidon record with active status and activation and withdrawal both at height 5. It is present in the registry but unusable at every height. The effective interval includes the activation height and excludes the withdrawal height. If every active record must have a usable height, require withdrawal to be strictly greater than activation whenever both are present, at publication and lifecycle update. [Counterexample theorem](../Iroha/Isi/Privacy/WorldParams.lean) · [Pedersen publication, world.rs line 11917](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L11917) · [Poseidon publication, world.rs line 11970](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L11970) · [Effective-height predicate, confidential.rs line 1128](../../../crates/iroha_data_model/src/confidential.rs#L1128)
 
 ## Generic proof verification does not consult the registered proof-size limit

@@ -4,8 +4,8 @@ import Iroha.Core.Catalog
 # Permission and role tables
 
 The lists in `Authz` represent the extensional Rust sets. A separate presence bit records whether
-the direct permission table has ever been materialized for the account. Revoking its last token
-leaves an existing empty row. The epoch map belongs to the role, and its entries may be absent.
+the direct permission set has a physical row. A successful mutation stores a row exactly when
+its resulting set is nonempty. The epoch map belongs to the role, and its entries may be absent.
 The transaction-local permission cache is modeled as well. Role, membership and permission events
 are consensus-visible outputs omitted from these state projections.
 -/
@@ -49,8 +49,12 @@ def deleteRole (z : Authz) (r : RoleId) : Authz :=
   { z with roles := fun a => (z.roles a).filter (· != r)
            rolePerms := fun u => if u = r then none else z.rolePerms u }
 
-def Tables.directChanged (t : Tables) (a : AccountId) (give : Bool) : Tables :=
-  { t.dirty (· == a) with directRow := fun b => (give && b == a) || t.directRow b }
+def Tables.directChanged (t : Tables) (a : AccountId) (remaining : List Perm) : Tables :=
+  { t.dirty (· == a) with directRow := fun b => if b = a then !remaining.isEmpty else t.directRow b }
+
+theorem direct_row_after_mutation (t : Tables) (a b : AccountId) (remaining : List Perm) :
+    (t.directChanged a remaining).directRow b =
+      (if b = a then !remaining.isEmpty else t.directRow b) := rfl
 
 def Tables.setEpoch (t : Tables) (r : RoleId) (row : Perm → Option Nat) : Tables :=
   { t with epoch := fun u => if u = r then row else t.epoch u }
@@ -103,19 +107,17 @@ theorem direct_other_holds (z : Authz) (a b : AccountId) (p q : Perm) (give : Bo
   rw [e]
   rfl
 
-/-- Return bit of `WorldTransaction::add_account_permission`. The enum-like option distinguishes
-a missing BTreeMap row from an existing BTreeSet, including its empty instance. -/
+/-- The storage helper reports membership before insertion, including an absent row. -/
 def addAccountPermission (old : Option (List Perm)) (p : Perm) : Bool × List Perm :=
-  match old with
-  | none => (true, [p])
-  | some ps => if ps.contains p then (true, ps) else (false, p :: ps)
+  let ps := old.getD []
+  if ps.contains p then (true, ps) else (false, p :: ps)
 
-/-- Two empty representations receive the same first token, but only the absent-row case
-reports that the account already held it. The direct grant instruction ignores this bit. -/
-theorem first_grant_return_counterexample (p : Perm) :
-    p ∉ (none : Option (List Perm)).getD [] ∧
-    addAccountPermission none p = (true, [p]) ∧
-    addAccountPermission (some []) p = (false, [p]) := by
-  simp [addAccountPermission]
+theorem prior_membership_on_grant (old : Option (List Perm)) (p : Perm) :
+    (addAccountPermission old p).1 = (old.getD []).contains p := by
+  by_cases h : p ∈ old.getD [] <;> simp [addAccountPermission, h]
+
+theorem revoke_only_direct_grant (t : Tables) (a : AccountId) (p : Perm) :
+    (t.directChanged a ([p].filter (· != p))).directRow a = false := by
+  simp [Tables.directChanged]
 
 end Iroha.Isi.Registry.Permissions

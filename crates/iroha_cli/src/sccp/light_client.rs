@@ -91,7 +91,8 @@ pub(super) fn resolve_profiles(
     let catalog = SccpLcProfileCatalogV1::compiled();
     eyre::ensure!(
         rows.len() == SCCP_LC_PROFILE_NETWORKS_V1.len(),
-        "capabilities must name exactly three light-client profiles"
+        "capabilities must name all {} light-client profiles",
+        SCCP_LC_PROFILE_NETWORKS_V1.len()
     );
     let mut active = catalog.genesis();
     for network in SCCP_LC_PROFILE_NETWORKS_V1 {
@@ -179,7 +180,7 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
     let rpc = super::evm::connect_chain_config(&context.sccp_config()?, &args.rpc_url, network)?;
     let now = super::wall_clock_ms();
     let advance = iroha_sccp_rpc::builders::build_verified(
-        rpc.transport().endpoints().len(),
+        rpc.transport().endpoints(),
         || {
             let headers = evm_headers_at(&rpc, &heights)?;
             let segment = match network {
@@ -193,7 +194,6 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
             backfill_bytes(segment)
         },
         |advance| view.replay().advance(advance, now).map(|_| ()),
-        || rpc.transport().rotate_preferred(),
     )?;
     context.finish(vec![InstructionBox::from(AdvanceSccpLightClientV1 {
         network,
@@ -203,9 +203,9 @@ fn backfill<C: RunContext>(context: &mut C, args: &BackfillArgs) -> Result<()> {
 }
 
 fn read_actions(path: &std::path::Path) -> Result<Vec<SccpGovernanceActionV1>> {
-    // At most the three source bootstraps. JSON encodes every byte as at most four characters.
+    // One bootstrap per external profile. JSON encodes every byte as at most four characters.
     let max = SCCP_LC_BOOTSTRAP_MAX_BYTES_V1
-        .saturating_mul(12)
+        .saturating_mul(4 * SCCP_LC_PROFILE_NETWORKS_V1.len())
         .saturating_add(16_384);
     let mut bytes = Vec::new();
     File::open(path)?
@@ -217,8 +217,9 @@ fn read_actions(path: &std::path::Path) -> Result<Vec<SccpGovernanceActionV1>> {
     );
     let actions: Vec<SccpGovernanceActionV1> = norito::json::from_slice(&bytes)?;
     eyre::ensure!(
-        !actions.is_empty() && actions.len() <= 3,
-        "review between one and three initialization actions"
+        !actions.is_empty() && actions.len() <= SCCP_LC_PROFILE_NETWORKS_V1.len(),
+        "review between one and {} initialization actions",
+        SCCP_LC_PROFILE_NETWORKS_V1.len()
     );
     Ok(actions)
 }
@@ -262,7 +263,7 @@ impl Run for Command {
                     Some(network) => context.print_data(
                         &client
                             .sccp()
-                            .light_client(super::parse_network(&network)?)?,
+                            .light_client(super::parse_source_chain(&network)?)?,
                     ),
                     None => context.print_data(&client.sccp().light_clients()?),
                 }

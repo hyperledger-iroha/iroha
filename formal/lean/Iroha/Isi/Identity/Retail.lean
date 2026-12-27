@@ -1,9 +1,10 @@
 import Iroha.Isi.Nexus.Base
 
 /-! `BindRetailIdentityV1`: the pinned issuer binds one account of a retail definition to an opaque
-identity, once. Policy and activation rows are read exactly as `policy_for_exact` and
-`activation_for_exact` read them; rows that fail to decode are absent in the model because only the
-native activation writes them. Data space 0 is `UNIVERSAL`. -/
+identity, once. The model describes completed policy and activation reads under the exact
+definition and data space keys. Only native activation writes these rows. A local decoder
+or allocation refusal defers the attempt before it can bind an identity. Data space 0 is
+`UNIVERSAL`. -/
 
 namespace Iroha.Isi.Identity.Retail
 open Iroha.Isi.Nexus
@@ -62,7 +63,7 @@ def Policy.valid (p : Policy) : Bool :=
   p.dataspace != 0 && p.revision == 1 && p.cap != 0 && p.cap % wholeUnit == 0 &&
     p.monetaryIssuer != p.reserve && p.exceptions.isEmpty
 
-/-- `policy_for_exact`: present, stored under its own key and valid. -/
+/-- `policy_for_exact_with` checks the decoded policy under its own key. -/
 def State.policy (s : State) (d : AssetDefId) (ds : Nat) : Option Policy :=
   (s.policies d ds).filter (fun p => p.asset == d && p.dataspace == ds && p.valid)
 
@@ -155,7 +156,16 @@ theorem Reachable.permanent {C : Crypto} {s w : W} (h : Reachable C s w) :
     | env h => rw [h]; exact ih k v hk
 
 isi "iroha.asset.retail_day.identity.bind.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/retail_daily_limit.rs::impl Execute for BindRetailIdentityV1", "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_attempt(", "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(", "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn verify_for("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/retail_daily_limit.rs::impl Execute for BindRetailIdentityV1",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub fn policy_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_for_exact_with<",
+    "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn retail_state_lookup_v1(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn policy_digest(",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::impl<K, V: Clone> Recent<K, V> {",
+    "crates/iroha_core/src/state/canonical_text_digest.rs::pub(super) fn retail_activation_lookup(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::fn activation_for_exact_attempt(",
+    "crates/iroha_data_model/src/asset/retail_daily_limit.rs::pub fn verify_for("]
   model := Bind.exec
   characterization := [Bind.ok_iff]
   effects := [Bind.within]

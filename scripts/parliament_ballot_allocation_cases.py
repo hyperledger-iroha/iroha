@@ -115,15 +115,14 @@ def build_cases(root: Path = ROOT) -> list[dict]:
     return result
 
 
-def grammar(case: dict, accelerated: bool) -> list[dict]:
+def grammar(case: dict) -> list[dict]:
     """Compose the already reviewed allocation grammar for an expected boundary."""
     front = frontend.frontend_trace(case["row"], case["role"], record_bytes=len(case["input"]),
                                     registration_lengths=tuple(case["registration_lengths"]),
                                     seats=case["seats"] or 3, stop=case["stop"])
     if case["stop"] != "backend":
         return front["prefix"]
-    return front["prefix"] + backend.backend_trace(case["row"], case["role"], seats=case["seats"] or 3,
-                                                   accel=accelerated) + front["suffix"]
+    return front["prefix"] + backend.backend_trace(case["row"], case["role"], seats=case["seats"] or 3) + front["suffix"]
 
 
 def main() -> int:

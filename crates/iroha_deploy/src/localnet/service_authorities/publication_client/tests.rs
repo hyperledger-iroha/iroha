@@ -23,6 +23,7 @@ fn retained_publication_preserves_the_signed_custom_chain_prefix() {
     let profile = LocalnetServiceProfile::StreamTokenAuthorities;
     let options = LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: NonZeroU16::new(4).unwrap(),
         seed: None,
         bind_host: "127.0.0.1".into(),
@@ -46,8 +47,7 @@ fn retained_publication_preserves_the_signed_custom_chain_prefix() {
         },
     )
     .unwrap();
-    crate::localnet::generate(&request).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = crate::localnet::generate(&request).unwrap().out_dir;
     let client_config = root.join("client.toml");
     let original_bytes = iroha_fs::read_private(&client_config, MAX_CLIENT_BYTES).unwrap();
     let (client, _) =
@@ -536,6 +536,7 @@ fn standard_and_private_profiles_keep_publication_absent_and_reject_inserted_sec
         parent_network_id: standard.context.network_id.parse().unwrap(),
         dataspace_id: DataSpaceId::from_hash(&selector.name_hash()),
         dataspace_alias: name.into(),
+        child_admin_policy: None,
     };
     let ports = crate::managed::LocalnetPorts::reserve().unwrap();
     let private = crate::sora_network::prepare_private_root(

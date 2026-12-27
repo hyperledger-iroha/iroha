@@ -201,13 +201,13 @@ fn validate_validator_account_peer_id(
     peer_id: &str,
 ) -> Result<(), SoracloudManifestError> {
     validate_peer_id_field(manifest, peer_id)?;
-    validator_account_id.try_signatory().ok_or_else(|| {
-        invalid_field(
+    if validator_account_id.class() != crate::account::AccountClass::SingleKey {
+        return Err(invalid_field(
             manifest,
             "validator_account_id",
             "validator identity requires a single-signatory account",
-        )
-    })?;
+        ));
+    }
     Ok(())
 }
 fn invalid_field(
@@ -1004,8 +1004,9 @@ pub enum SoraConfigExportTargetV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1")]
 pub struct CanonicalRequestSignatureWitnessV1 {
-    /// Public key that produced this signature.
-    pub signer: PublicKey,
+    /// Index of the signing member in [`CanonicalRequestWitnessV1::policy`]
+    /// (`specs/account_id_commitment.md` sections 5.4 and 6.3).
+    pub member: u16,
     /// Signature over the canonical request witness payload.
     pub signature: Signature,
 }
@@ -1035,8 +1036,13 @@ pub struct CanonicalRequestWitnessV1 {
     pub nonce: String,
     /// Hash of the canonical request bytes reconstructed by the verifier.
     pub canonical_request_hash: Hash,
-    /// Verified signature witnesses supplied by multisig participants.
+    /// Signatures of policy members, by strictly increasing member index.
     pub signatures: Vec<CanonicalRequestSignatureWitnessV1>,
+    /// The subject account's multisig policy, which the verifier binds to
+    /// `subject_account` before it checks any signature
+    /// (`specs/account_id_commitment.md` section 6.3). It is the last field
+    /// and is not part of the signed payload: `subject_account` binds it.
+    pub policy: MultisigPolicy,
 }
 /// Canonical executable bundle manifest for `Soracloud` workloads.
 #[derive(
@@ -1158,6 +1164,38 @@ impl SoraContainerManifestV1 {
         validate_bundle_absolute_path("sora container manifest", "entrypoint", entrypoint)
     }
 
+    /// Refuse service materials that no first-release host delivers to an Inrou guest.
+    ///
+    /// The guest receives its environment, including environment config exports. It receives
+    /// neither secret envelopes nor exported config files, so a service that requires them would
+    /// start without them.
+    ///
+    /// # Errors
+    /// Returns [`SoracloudManifestError`] for a required secret or a file config export.
+    pub fn validate_inrou_material_delivery(
+        required_secret_names: &[String],
+        config_exports: &[SoraConfigExportV1],
+    ) -> Result<(), SoracloudManifestError> {
+        if !required_secret_names.is_empty() {
+            return Err(invalid_field(
+                "sora container manifest",
+                "required_secret_names",
+                "must be empty for Inrou V1, which does not deliver service secrets to the guest",
+            ));
+        }
+        if config_exports
+            .iter()
+            .any(|export| matches!(export.target, SoraConfigExportTargetV1::File(_)))
+        {
+            return Err(invalid_field(
+                "sora container manifest",
+                "config_exports",
+                "must use environment targets for Inrou V1, which does not deliver exported files to the guest",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate schema version and deterministic constraints.
     ///
     /// # Errors
@@ -1171,7 +1209,7 @@ impl SoraContainerManifestV1 {
             SORA_CONTAINER_MANIFEST_VERSION_V1,
         )?;
         validate_soracloud_digest_hash("sora container manifest", "bundle_hash", self.bundle_hash)?;
-        validate_nonblank_field("sora container manifest", "bundle_path", &self.bundle_path)?;
+        validate_artifact_path("sora container manifest", "bundle_path", &self.bundle_path)?;
         validate_nonblank_field("sora container manifest", "entrypoint", &self.entrypoint)?;
         for name in self.env.keys() {
             validate_environment_variable_name("env", name)?;
@@ -1204,6 +1242,10 @@ impl SoraContainerManifestV1 {
             };
             inrou.validate()?;
             self.capabilities.network.validate_for_inrou()?;
+            Self::validate_inrou_material_delivery(
+                &self.required_secret_names,
+                &self.config_exports,
+            )?;
         } else if self.inrou.is_some() {
             return Err(invalid_field(
                 "sora container manifest",
@@ -1284,14 +1326,23 @@ impl SoraContainerManifestV1 {
                 }
             }
         }
-        if let Some(path) = self.lifecycle.healthcheck_path.as_ref()
-            && !path.starts_with('/')
-        {
-            return Err(invalid_field(
+        for (field, names) in [
+            ("required_config_names", &required_configs),
+            ("required_secret_names", &required_secrets),
+            ("config_exports", &config_export_file_targets),
+        ] {
+            validate_service_material_layout(
+                "sora container manifest",
+                field,
+                names.iter().map(String::as_str),
+            )?;
+        }
+        if let Some(path) = self.lifecycle.healthcheck_path.as_ref() {
+            validate_http_path(
                 "sora container manifest",
                 "lifecycle.healthcheck_path",
-                "must start with '/'",
-            ));
+                path,
+            )?;
         }
         Ok(())
     }
@@ -1655,11 +1706,11 @@ pub struct SoraHttpServiceEconomicsV1 {
     pub schema_version: u16,
     /// Scheduler/quota class resolved by the hosting control plane.
     pub quota_class: String,
-    /// Anti-spam deployment deposit required to admit the service.
+    /// Nominal admission threshold. Admission does not escrow or transfer assets.
     pub deployment_deposit: Quantity,
-    /// Prepaid runtime balance used for fail-closed admission and routing.
+    /// Operator-authorized lifetime quota used for admission and routing.
     pub prepaid_runtime_balance: Quantity,
-    /// Lease duration, measured in canonical block heights.
+    /// Lifetime duration from the original start, measured in canonical blocks.
     pub lease_duration_blocks: NonZeroU64,
     /// Runtime charge applied per active block.
     pub runtime_price_per_block: Quantity,
@@ -1745,7 +1796,7 @@ pub enum SoraServiceLeaseClockV1 {
     /// Canonical committed block height.
     ///
     /// Wire index `4` is deliberate: the retired implicit-clock layout placed
-    /// [`SoraServiceLeaseStatusV1`] here, whose complete tag range is `0..=3`.
+    /// [`SoraServiceLeaseStatusV1`] here, whose complete tag range is `0..=2`.
     /// Keeping the domains disjoint makes every such binary payload fail
     /// before any following field can be reinterpreted.
     #[default]
@@ -1778,22 +1829,20 @@ pub enum SoraServiceLeaseStatusV1 {
     Expired,
     /// Prepaid runtime balance is exhausted.
     Exhausted,
-    /// Lease was suspended by policy and must fail closed.
-    Suspended,
 }
 /// Maximum authenticated reporter identities retained in one reporting epoch.
 ///
 /// This consensus constant bounds world-state and Norito growth under repeated
-/// revision rollout or validator churn. Once the bound is reached, the exact
-/// newly assigned reporter may advance the reporting epoch only after every
-/// prior checkpoint is explicitly terminal and no prior reporter remains
-/// actively placed.
+/// revision rollout or validator churn. At capacity, or when a new revision's
+/// whole replica roster cannot fit, a newly assigned reporter may advance the
+/// epoch only after every prior checkpoint is explicitly terminal and no prior
+/// reporter remains actively placed.
 pub const SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1: usize = 4_096;
 /// Maximum egress-byte increase one reporter may submit per elapsed consensus block.
 ///
 /// Live execution and snapshot replay share this consensus bound so a persisted
 /// usage transition is accepted under exactly the same rate limit that admitted
-/// it originally.
+/// it originally. Terminal delivery is additionally limited to one such window.
 pub const SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1: u64 = 1024 * 1024 * 1024;
 /// Immutable placement evidence bound to one admitted egress reporter.
 #[derive(
@@ -2023,13 +2072,19 @@ impl SoraServiceLeaseReportingEpochRolloverV1 {
                 "must be greater than zero",
             ));
         }
-        if usize::try_from(self.finalized_checkpoint_count).ok()
-            != Some(SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
+        // A new revision may need one identity for each replica. The audit
+        // carries the settled count, while Core checks the actual lease roster.
+        let maximum = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+        let minimum = maximum
+            .saturating_sub(usize::from(SORA_HTTP_SERVICE_REPLICA_MAX_V1))
+            .saturating_add(1);
+        if !usize::try_from(self.finalized_checkpoint_count)
+            .is_ok_and(|count| (minimum..=maximum).contains(&count))
         {
             return Err(invalid_field(
                 "sora service lease reporting epoch rollover",
                 "finalized_checkpoint_count",
-                "must equal the reporting-epoch checkpoint limit",
+                format!("must be between {minimum} and {maximum} checkpoints"),
             ));
         }
         if self
@@ -2072,9 +2127,9 @@ pub struct SoraServiceLeaseStateV1 {
     pub quota_class: String,
     /// Replica count whose private lease disks are reserved and billed.
     pub replica_count: NonZeroU16,
-    /// Anti-spam deployment deposit locked for the service.
+    /// Highest nominal threshold declared for this lease. No custody is implied.
     pub deployment_deposit: Quantity,
-    /// Prepaid runtime balance available to the service.
+    /// Cumulative runtime quota ceiling for this lease, before metered usage.
     pub prepaid_runtime_balance: Quantity,
     /// Runtime charge applied per active block.
     pub runtime_price_per_block: Quantity,
@@ -2100,7 +2155,43 @@ pub struct SoraServiceLeaseStateV1 {
     #[norito(required)]
     pub last_status_reason: Option<String>,
 }
+/// Price the reserved disks for every replica and runtime for the entire term.
+fn hosted_fixed_cost(
+    runtime_price: &Quantity,
+    storage_price: &Quantity,
+    blocks: u64,
+    storage_bytes: u128,
+) -> Result<Quantity, NumericOperationError> {
+    let storage_units = storage_bytes
+        .div_ceil(u128::from(SORA_STORAGE_BYTES_PER_GIB))
+        .checked_mul(u128::from(blocks))
+        .ok_or(NumericOperationError::MantissaOverflow)?;
+    runtime_price
+        .try_mul_decimal(&Numeric::from(blocks))?
+        .checked_add(&storage_price.try_mul_decimal(&Numeric::new(storage_units, 0))?)
+}
+
 impl SoraServiceLeaseStateV1 {
+    /// Whether adding a new reporter for this revision requires a successor epoch.
+    ///
+    /// Reserve room for the entire replica roster before its first checkpoint.
+    /// Once the revision has a row, its remaining reporters can use available
+    /// slots. An exact admitted identity always reopens in the current epoch and
+    /// callers must check for that identity before applying this rule.
+    #[must_use]
+    pub fn requires_reporting_rollover_for_revision(&self, version: &str) -> bool {
+        let checkpoints = &self.egress_reporter_checkpoints;
+        let maximum = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+        checkpoints.len() >= maximum
+            || (checkpoints
+                .len()
+                .saturating_add(usize::from(self.replica_count.get()))
+                > maximum
+                && !checkpoints
+                    .iter()
+                    .any(|row| row.assignment.service_version == version))
+    }
+
     /// Recompute the deterministic exact aggregate egress total.
     #[must_use]
     pub fn recomputed_accounted_egress_bytes(&self) -> Option<u128> {
@@ -2295,6 +2386,210 @@ impl SoraServiceLeaseStateV1 {
             .min(self.lease_expires_height)
             .saturating_sub(self.lease_started_height)
     }
+    /// Quota available for all traffic, including settled traffic. Reserving
+    /// the full term prevents a later block from revoking a host's allocation.
+    ///
+    /// # Errors
+    /// Returns an error if the fixed costs exceed the exact decimal domain or quota.
+    pub fn egress_budget(
+        &self,
+        accounted_storage_bytes: u64,
+    ) -> Result<Quantity, NumericOperationError> {
+        let fixed = hosted_fixed_cost(
+            &self.runtime_price_per_block,
+            &self.storage_price_per_gib_block,
+            self.billed_blocks_at(self.lease_expires_height),
+            accounted_storage_bytes.into(),
+        )?;
+        self.prepaid_runtime_balance.checked_sub(&fixed)
+    }
+
+    // The same epoch share belongs to each slot. If every slot used the
+    // proposed amount, the aggregate (rounded once) must still be affordable.
+    fn covers_epoch_share(&self, budget: &Quantity, bytes: u128) -> bool {
+        let Some(total) = bytes
+            .checked_mul(u128::from(self.replica_count.get()))
+            .and_then(|all| self.settled_egress_bytes.checked_add(all))
+        else {
+            return false;
+        };
+        self.covers_egress_total(budget, total)
+    }
+
+    fn covers_egress_total(&self, budget: &Quantity, total: u128) -> bool {
+        let units = total.div_ceil(u128::from(SORA_NETWORK_BYTES_PER_MIB));
+        !self.egress_price_per_mib.is_zero()
+            && self
+                .egress_price_per_mib
+                .try_mul_decimal(&Numeric::new(units, 0))
+                .is_ok_and(|cost| &cost <= budget)
+    }
+
+    /// Whole percent of the lifetime byte allowance remaining across all replicas.
+    /// Includes settled traffic and reserves the fixed costs of the full lease.
+    /// This aggregate observation cannot authorize traffic on a particular slot.
+    ///
+    /// # Errors
+    /// Returns an error when the fixed costs exceed the decimal domain or quota.
+    pub fn egress_remaining_percent(
+        &self,
+        accounted_storage_bytes: u64,
+    ) -> Result<u8, NumericOperationError> {
+        let budget = self.egress_budget(accounted_storage_bytes)?;
+        let used = self.accounted_egress_bytes;
+        if used == 0 {
+            return Ok(if self.covers_egress_total(&budget, 1) {
+                100
+            } else {
+                0
+            });
+        }
+        // At least p percent remains iff the lease covers ceil(used * 100 / (100 - p))
+        // bytes. Divide first so the intermediate product need not fit u128. The
+        // existing admission predicate applies the single aggregate MiB rounding.
+        let (mut low, mut high) = (0_u8, 99_u8);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let divisor = u128::from(100 - mid);
+            let required = (used / divisor)
+                .checked_mul(100)
+                .and_then(|whole| whole.checked_add(((used % divisor) * 100).div_ceil(divisor)));
+            if required.is_some_and(|total| self.covers_egress_total(&budget, total)) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Ok(low)
+    }
+
+    /// Whether the proposed revision can serve another byte on this slot. A fresh
+    /// roster that must roll over can repartition the exact terminal total. Open
+    /// reporters and returning revisions retain the current slot allowances.
+    /// This projection neither settles counters nor grants serving authority.
+    ///
+    /// # Errors
+    /// Returns an error when fixed costs or checkpoint arithmetic are invalid.
+    pub fn has_revision_egress(
+        &self,
+        version: &str,
+        slot: u16,
+        storage: u64,
+    ) -> Result<bool, NumericOperationError> {
+        if !(1..=self.replica_count.get()).contains(&slot) {
+            return Ok(false);
+        }
+        if self.requires_reporting_rollover_for_revision(version)
+            && self
+                .egress_reporter_checkpoints
+                .iter()
+                .all(|row| row.finalize_reporter && row.assignment.service_version != version)
+        {
+            let budget = self.egress_budget(storage)?;
+            return Ok(self.reporting_epoch < u64::MAX
+                && self
+                    .accounted_egress_bytes
+                    .checked_add(u128::from(self.replica_count.get()))
+                    .is_some_and(|total| self.covers_egress_total(&budget, total)));
+        }
+        self.egress_window_for_slot(slot, storage, 1)
+            .map(|bytes| bytes > 0)
+    }
+
+    /// Additional bytes available to this one-based replica slot, bounded by
+    /// `limit`. Every revision in the epoch consumes the same slot allocation.
+    /// Other slots' checkpoint timing cannot increase or decrease this window.
+    ///
+    /// # Errors
+    /// Returns an error if fixed costs or checkpoint arithmetic are invalid.
+    pub fn egress_window_for_slot(
+        &self,
+        replica_slot: u16,
+        accounted_storage_bytes: u64,
+        limit: u64,
+    ) -> Result<u64, NumericOperationError> {
+        if !(1..=self.replica_count.get()).contains(&replica_slot) || limit == 0 {
+            return Ok(0);
+        }
+        let committed = self
+            .egress_reporter_checkpoints
+            .iter()
+            .filter(|c| c.assignment.placement.replica_slot == replica_slot)
+            .try_fold(0_u128, |sum, c| {
+                sum.checked_add(u128::from(c.accounted_egress_bytes))
+            })
+            .ok_or(NumericOperationError::MantissaOverflow)?;
+        let budget = self.egress_budget(accounted_storage_bytes)?;
+        let fits = |additional: u64| {
+            committed
+                .checked_add(u128::from(additional))
+                .is_some_and(|bytes| self.covers_epoch_share(&budget, bytes))
+        };
+        if fits(limit) {
+            return Ok(limit);
+        }
+        let (mut low, mut high) = (0, limit - 1);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Ok(low)
+    }
+
+    /// Check every slot's fixed allocation, including finalized revisions.
+    /// Used by report admission and replay before publishing a changed lease.
+    ///
+    /// # Errors
+    /// Rejects invalid slots, arithmetic overflow and excessive usage.
+    pub fn validate_egress_allocation(
+        &self,
+        accounted_storage_bytes: u64,
+    ) -> Result<(), SoracloudManifestError> {
+        let invalid = || {
+            invalid_field(
+                "sora service lease state",
+                "egress_reporter_checkpoints",
+                "replica slot exceeds its fixed egress allocation",
+            )
+        };
+        let budget = self
+            .egress_budget(accounted_storage_bytes)
+            .map_err(|_| invalid())?;
+        let mut slots = [0_u128; SORA_HTTP_SERVICE_REPLICA_MAX_V1 as usize];
+        let mut owners = [None; SORA_HTTP_SERVICE_REPLICA_MAX_V1 as usize];
+        for checkpoint in &self.egress_reporter_checkpoints {
+            let index = checkpoint.assignment.placement.replica_slot;
+            if !(1..=self.replica_count.get()).contains(&index) {
+                return Err(invalid());
+            }
+            let slot = slots.get_mut(usize::from(index - 1)).ok_or_else(invalid)?;
+            if !checkpoint.finalize_reporter {
+                let placement = &checkpoint.assignment.placement;
+                if owners[usize::from(index - 1)]
+                    .replace(placement)
+                    .is_some_and(|other| other != placement)
+                {
+                    return Err(invalid_field(
+                        "sora service lease state",
+                        "egress_reporter_checkpoints",
+                        "a different custodian still has an open checkpoint for this slot",
+                    ));
+                }
+            }
+            *slot = slot
+                .checked_add(u128::from(checkpoint.accounted_egress_bytes))
+                .ok_or_else(invalid)?;
+        }
+        if !self.covers_epoch_share(&budget, slots.into_iter().max().unwrap_or(0)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Estimated remaining nominal prepaid balance at the observed block height.
     ///
     /// # Errors
@@ -2305,26 +2600,19 @@ impl SoraServiceLeaseStateV1 {
         accounted_storage_bytes: u64,
     ) -> Result<Quantity, NumericOperationError> {
         let billed_blocks = self.billed_blocks_at(current_height);
-        let runtime_cost = self
-            .runtime_price_per_block
-            .try_mul_decimal(&Numeric::from(billed_blocks))?;
-        let storage_gib =
-            u128::from(accounted_storage_bytes).div_ceil(u128::from(SORA_STORAGE_BYTES_PER_GIB));
-        let storage_units = u128::from(billed_blocks)
-            .checked_mul(storage_gib)
-            .ok_or(NumericOperationError::MantissaOverflow)?;
-        let storage_cost = self
-            .storage_price_per_gib_block
-            .try_mul_decimal(&Numeric::new(storage_units, 0))?;
+        let fixed = hosted_fixed_cost(
+            &self.runtime_price_per_block,
+            &self.storage_price_per_gib_block,
+            billed_blocks,
+            accounted_storage_bytes.into(),
+        )?;
         let egress_mib = self
             .accounted_egress_bytes
             .div_ceil(u128::from(SORA_NETWORK_BYTES_PER_MIB));
         let egress_cost = self
             .egress_price_per_mib
             .try_mul_decimal(&Numeric::new(egress_mib, 0))?;
-        let total_cost = runtime_cost
-            .checked_add(&storage_cost)?
-            .checked_add(&egress_cost)?;
+        let total_cost = fixed.checked_add(&egress_cost)?;
         if total_cost >= self.prepaid_runtime_balance {
             Ok(Quantity::zero())
         } else {
@@ -2340,15 +2628,25 @@ impl SoraServiceLeaseStateV1 {
         current_height: u64,
         accounted_storage_bytes: u64,
     ) -> Result<SoraServiceLeaseStatusV1, NumericOperationError> {
-        if self.status == SoraServiceLeaseStatusV1::Suspended {
-            return Ok(SoraServiceLeaseStatusV1::Suspended);
-        }
         if current_height >= self.lease_expires_height {
             return Ok(SoraServiceLeaseStatusV1::Expired);
         }
-        if self
-            .remaining_balance(current_height, accounted_storage_bytes)?
-            .is_zero()
+        // A validated allocation can serve one more byte iff at least one
+        // slot is below the common ceiling. At most N-1 bytes remain unused.
+        let used = self
+            .accounted_egress_bytes
+            .checked_sub(self.settled_egress_bytes)
+            .ok_or(NumericOperationError::QuantityUnderflow)?;
+        let required = used / u128::from(self.replica_count.get());
+        let budget = match self.egress_budget(accounted_storage_bytes) {
+            Err(NumericOperationError::QuantityUnderflow) => {
+                return Ok(SoraServiceLeaseStatusV1::Exhausted);
+            }
+            other => other?,
+        };
+        if !required
+            .checked_add(1)
+            .is_some_and(|next| self.covers_epoch_share(&budget, next))
         {
             return Ok(SoraServiceLeaseStatusV1::Exhausted);
         }
@@ -2754,15 +3052,7 @@ impl SoraArtifactRefV1 {
     /// Returns [`SoracloudManifestError`] when path fields are empty or contain control characters.
     pub fn validate(&self) -> Result<(), SoracloudManifestError> {
         validate_soracloud_digest_hash("sora artifact ref", "artifact_hash", self.artifact_hash)?;
-        validate_nonblank_field("sora artifact ref", "artifact_path", &self.artifact_path)?;
-        if self.artifact_path.chars().any(char::is_control) {
-            return Err(invalid_field(
-                "sora artifact ref",
-                "artifact_path",
-                "must not contain control characters",
-            ));
-        }
-        Ok(())
+        validate_artifact_path("sora artifact ref", "artifact_path", &self.artifact_path)
     }
 }
 /// Ordered mailbox contract attached to replicated service handlers.
@@ -2846,14 +3136,7 @@ impl SoraServiceHandlerV1 {
     pub fn validate(&self) -> Result<(), SoracloudManifestError> {
         validate_nonblank_field("sora service handler", "entrypoint", &self.entrypoint)?;
         if let Some(route_path) = self.route_path.as_ref() {
-            validate_nonblank_field("sora service handler", "route_path", route_path)?;
-            if !route_path.starts_with('/') {
-                return Err(invalid_field(
-                    "sora service handler",
-                    "route_path",
-                    "must start with '/'",
-                ));
-            }
+            validate_http_path("sora service handler", "route_path", route_path)?;
         }
         match self.class {
             SoraServiceHandlerClassV1::Asset | SoraServiceHandlerClassV1::Query => {
@@ -2968,7 +3251,7 @@ pub struct SoraServiceManifestV1 {
     pub route: Option<SoraRouteTargetV1>,
     /// Rollout and rollback policy.
     pub rollout: SoraRolloutPolicyV1,
-    /// Hosted-service economics used for prepaid open deployment.
+    /// Operator-authorized hosting quota and unit rates.
     pub economics: SoraHttpServiceEconomicsV1,
     /// State bindings exposed to the service.
     pub state_bindings: Vec<SoraStateBindingV1>,
@@ -3068,19 +3351,7 @@ impl SoraServiceManifestV1 {
     }
     fn validate_route(&self) -> Result<(), SoracloudManifestError> {
         if let Some(route) = self.route.as_ref() {
-            validate_nonblank_field("sora service manifest", "route.host", &route.host)?;
-            validate_nonblank_field(
-                "sora service manifest",
-                "route.path_prefix",
-                &route.path_prefix,
-            )?;
-            if !route.path_prefix.starts_with('/') {
-                return Err(invalid_field(
-                    "sora service manifest",
-                    "route.path_prefix",
-                    "must start with '/'",
-                ));
-            }
+            validate_route_target(route)?;
         }
         Ok(())
     }
@@ -3185,7 +3456,7 @@ impl SoraServiceManifestV1 {
                         manifest: "sora service manifest",
                         field: "economics.prepaid_runtime_balance",
                         reason: format!(
-                            "must cover at least one billed runtime+storage block ({minimum_prepaid})"
+                            "must cover the full runtime and storage term plus one MiB of egress ({minimum_prepaid})"
                         ),
                     });
                 }
@@ -3205,18 +3476,13 @@ impl SoraServiceManifestV1 {
         let storage_bytes = per_replica_storage_bytes
             .checked_mul(u128::from(self.replicas.get()))
             .ok_or(NumericOperationError::MantissaOverflow)?;
-        let storage_gib = if storage_bytes == 0 {
-            0
-        } else {
-            storage_bytes.div_ceil(u128::from(SORA_STORAGE_BYTES_PER_GIB))
-        };
-        let storage_cost = self
-            .economics
-            .storage_price_per_gib_block
-            .try_mul_decimal(&Numeric::new(storage_gib, 0))?;
-        self.economics
-            .runtime_price_per_block
-            .checked_add(&storage_cost)
+        hosted_fixed_cost(
+            &self.economics.runtime_price_per_block,
+            &self.economics.storage_price_per_gib_block,
+            self.economics.lease_duration_blocks.get(),
+            storage_bytes,
+        )?
+        .checked_add(&self.economics.egress_price_per_mib)
     }
 }
 /// Upgrade mode for long-lived AI agent apartments.
@@ -3491,5 +3757,42 @@ mod checked_container_cleanup_tests {
         };
         value.validate().expect("original canonical Inrou image profile");
         audit(&value);
+    }
+}
+
+#[cfg(test)]
+mod validator_identity_tests {
+    //! The validator of a placement target is a single-key account.
+    use super::*;
+    use crate::account::{MultisigMember, MultisigPolicy};
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    #[test]
+    fn placement_target_requires_a_single_key_validator_account() {
+        let key = KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519).expect("key pair");
+        let peer_id = iroha_model_base::peer::PeerId::from(key.public_key().clone()).to_string();
+        let single = SoraInrouPlacementTargetV1 {
+            validator_account_id: AccountId::new(key.public_key().clone()),
+            peer_id: peer_id.clone(),
+        };
+        single.validate().expect("a single-key validator");
+        let multisig = SoraInrouPlacementTargetV1 {
+            validator_account_id: AccountId::new_multisig(
+                MultisigPolicy::new(
+                    1,
+                    vec![MultisigMember::new(key.public_key().clone(), 1).expect("member")],
+                )
+                .expect("policy"),
+            ),
+            peer_id,
+        };
+        assert_eq!(
+            multisig.validate(),
+            Err(invalid_field(
+                "sora inrou placement target",
+                "validator_account_id",
+                "validator identity requires a single-signatory account",
+            ))
+        );
     }
 }

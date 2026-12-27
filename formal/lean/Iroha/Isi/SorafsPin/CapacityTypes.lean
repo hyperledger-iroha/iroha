@@ -74,6 +74,9 @@ structure State where
   /-- Pins, orders, owners and the capacity rows read by placement. -/
   pin : Pin.State
   cfg : Config
+  /-- The signer on the same provider-ingest row projected by `pin.completion`.
+  The independent meter check reads it even if that row is currently invalid. -/
+  completionSigner : Nat → Option AccountId
   decls : Nat → Option Decl
   ledgers : Nat → Option FeeLedger
   credit : Nat → Option Credit
@@ -96,7 +99,9 @@ structure Report where
   uptimeBps : Nat
   porBps : Nat
   egressBytes : Nat
+  pdpChallenges : Nat
   pdpFailures : Nat
+  potrWindows : Nat
   potrBreaches : Nat
 
 /-- The three fees of one window: storage, egress, expected settlement. -/

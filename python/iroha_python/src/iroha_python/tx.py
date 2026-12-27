@@ -1101,6 +1101,86 @@ class TransactionDraft:
         )
         return self
 
+    def register_ram_lfe_program_policy(
+        self, policy: Mapping[str, Any]
+    ) -> TransactionDraft:
+        """Register the authority's exact inactive RAM-LFE model policy."""
+
+        payload = _normalize_mapping_payload(policy, "policy")
+        if payload.get("owner") != self._config.authority:
+            raise ValueError("program owner must equal the transaction authority")
+        self.add_instruction(
+            Instruction.register_ram_lfe_program_policy(
+                json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                chain_discriminant=self._config.chain_discriminant,
+            )
+        )
+        return self
+
+    def activate_ram_lfe_program_policy(self, program_id: str) -> TransactionDraft:
+        """Activate an existing RAM-LFE program."""
+
+        self.add_instruction(Instruction.activate_ram_lfe_program_policy(program_id))
+        return self
+
+    def deactivate_ram_lfe_program_policy(self, program_id: str) -> TransactionDraft:
+        """Deactivate a RAM-LFE program for new executions."""
+
+        self.add_instruction(Instruction.deactivate_ram_lfe_program_policy(program_id))
+        return self
+
+    def register_identifier_policy(
+        self,
+        policy_id: str,
+        normalization: str,
+        program_id: str,
+        *,
+        phone_retail_attestor_public_key: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> TransactionDraft:
+        """Register an inactive identifier namespace owned by this transaction's authority."""
+
+        self.add_instruction(
+            Instruction.register_identifier_policy(
+                policy_id,
+                self._config.authority,
+                normalization,
+                program_id,
+                chain_discriminant=self._config.chain_discriminant,
+                phone_retail_attestor_public_key=phone_retail_attestor_public_key,
+                note=note,
+            )
+        )
+        return self
+
+    def activate_identifier_policy(self, policy_id: str) -> TransactionDraft:
+        """Activate an existing identifier policy."""
+
+        self.add_instruction(Instruction.activate_identifier_policy(policy_id))
+        return self
+
+    def claim_identifier(
+        self, account: str, receipt: Mapping[str, Any]
+    ) -> TransactionDraft:
+        """Bind a signed public Torii receipt to the selected account and network."""
+
+        payload = _normalize_mapping_payload(receipt, "receipt")
+        self.add_instruction(
+            Instruction.claim_identifier(
+                account,
+                json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
+                network_id=self._config.network_id,
+                chain_discriminant=self._config.chain_discriminant,
+            )
+        )
+        return self
+
+    def revoke_identifier(self, policy_id: str, opaque_id: str) -> TransactionDraft:
+        """Revoke an opaque identifier under its exact policy namespace."""
+
+        self.add_instruction(Instruction.revoke_identifier(policy_id, opaque_id))
+        return self
+
     def grant_account_permission(
         self,
         destination: str,
@@ -1555,6 +1635,10 @@ class TransactionDraft:
         builder = self.to_builder()
         draft_payload_json = builder.payload_json()
         draft_payload = json.loads(draft_payload_json)
+        from iroha_torii_client._authority_witness import (
+            authority_witness_json,
+            single_authority_witness,
+        )
         from iroha_torii_client.client import (
             ToriiCanonicalRequestAuth,
             validate_fee_quote_response_for_draft,
@@ -1570,9 +1654,17 @@ class TransactionDraft:
                 network_id=self._config.network_id.literal,
                 account_id=authority,
                 signer=keypair.sign,
+                public_key=keypair.public_key,
+            ),
+            # The signed transaction carries the signer's single-key witness; the
+            # quote bills its bytes (specs/account_id_commitment.md section 5.8).
+            authority_witness=authority_witness_json(
+                single_authority_witness("ed25519", keypair.public_key)
             ),
         )
-        quote = validate_fee_quote_response_for_draft(draft_payload, quote)
+        # A delegated client owns its request object. Validate against the
+        # same immutable native JSON that the signer will receive.
+        quote = validate_fee_quote_response_for_draft(json.loads(draft_payload_json), quote)
         intent = quote.get("intent")
         if not isinstance(intent, Mapping):
             raise RuntimeError("fee quote response is missing an intent object")

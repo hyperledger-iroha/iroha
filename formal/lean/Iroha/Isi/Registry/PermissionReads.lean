@@ -61,6 +61,7 @@ def Reads.directGuard (s : Reads) (sp : Special) (z : Authz) (who : AccountId)
 def Reads.noRole (s : Reads) (sp : Special) (p : Perm) : Guards :=
   [(!(p.name == "CanReadStateRow" && s.keyed),.policy),
    (!(p.name == "CanReadStateScope" && sp.active.contains s.scopeDefinition),.policy),
+   (!sp.serviceScoped p,.policy),
    (!(p.name == "CanPublishContentBundle" && sp.contentSelected),.policy)]
 
 def Reads.amx (s : Reads) (sp : Special) (who : AccountId) (p : Perm) : Except Err Bool := do

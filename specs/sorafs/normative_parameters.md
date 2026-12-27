@@ -14,7 +14,7 @@ auditors share a single source of truth.
 | Chunking & proofs | CDC profile | Target 256 KiB (64 KiB min, 512 KiB max) with BLAKE3 digests, two-level (64 KiB / 4 KiB) PoR tree per chunk. | `node scripts/check_sf1_vectors.mjs` and `ci/check_sorafs_fixtures.sh` (see `specs/sorafs/chunker_conformance.md`). `sorafs_car::ChunkStore` emits the PoR tree (`sorafs_car/src/lib.rs`). |
 | Provider adverts | Refresh/expiry | Providers refresh adverts every 12 h; TTL is 24 h. Payloads are signed `ProviderAdvertBodyV1` envelopes with deterministic nonce/QoS metadata. | Provider advert publishing pipelines plus the admission fixtures enforce cadence/TLV limits. Dashboards: `torii_sorafs_admission_total`, `torii_sorafs_provider_range_capability_total` (see `specs/sorafs/provider_advert_multisource.md`). |
 | Proof cadence | PoR/PDP windows | 1 h epochs, ≤32 samples, 10 m probe window + 2 m grace. Sora-PDP runs on all hot replicas; Sora-PoTR classifies 90 s (hot) / 5 m (warm) deadlines. | `sorafs_cli proof verify` (PoR) and PDP probe harnesses; dashboards `dashboards/grafana/sorafs_capacity_health.json` (`torii_da_pdp_bonus_micro_total`, `torii_da_potr_bonus_micro_total`). HTTP fetches must carry `Sora-PDP` / `Sora-PoTR` headers (`specs/soradns_gateway_content_binding.md`). |
-| Replication orders | Acceptance SLA | Orders expire if not accepted within 5 minutes, require `precommit` plus QA PoR `PASS` before completion, and every artefact lands in the GovernanceLog DAG. | Finalized replication-order queries, GovernanceLog DAG records, and the fixtures in `specs/sorafs_governance_dag_plan.md`. Regenerate fixtures via `cargo run --locked -p sorafs_car --bin sorafs_manifest_builder -- capacity replication-order --spec fixtures/sorafs_manifest/replication_order/order_v1.json`. |
+| Replication orders | Acceptance SLA | Orders expire if not accepted within 5 minutes, require `precommit` plus QA PoR `PASS` before completion, and every artefact lands in the GovernanceLog DAG. | Finalized replication-order queries, GovernanceLog DAG records, and the fixtures in `specs/sorafs_governance_dag_plan.md`. See the [replication order fixture instructions](../../fixtures/sorafs_manifest/replication_order/README.md). |
 | Pricing & auto-renew | Billing currency & decay ladder | Charges denominated in **XOR** with USD TWAP surfaced in UX; auto-renew enabled by default with per-account spend caps. Degradation ladder: Full service → Read-only (30 d) → Reduced replicas (30 d) → Cold archive (60 d) → Tombstone. | Finalized native orderbook/reserve events and supervised hedging/billing metrics, dashboards `dashboards/grafana/sorafs_capacity_health.json`, and `specs/sorafs/storage_capacity_marketplace.md`. |
 | Transport | Default mode | Read-only retrieval defaults to SoraNet anonymity (entry/middle/exit relays). Direct mode requires explicit overrides in CLI/SDK. Handshake uses hybrid X25519 + Kyber (SNNet‑16) with PQ roll-out for relay identities/tickets. | `sorafs_cli fetch` / `sorafs_fetch` policy overrides, `crates/iroha_cli/src/commands/streaming.rs`, `crates/soranet_pq`, and the PQ rollout plan (`specs/soranet/pq_rollout_plan.md`). Dashboards flag direct-mode downgrades via `torii_stream_transport_policy_total`. |
 
@@ -28,7 +28,7 @@ auditors share a single source of truth.
   ```bash
   node scripts/check_sf1_vectors.mjs
   ci/check_sorafs_fixtures.sh
-  cargo test -p sorafs_car --lib chunk_store::tests::por_tree_smoke
+  cargo test -p sorafs_car --features cli,dev-tools,da_harness --test sorafs_car_integration chunk_store_cli::cli_writes_por_proof -- --exact
   ```
 
   The chunk store emits deterministic `chunk_{index}.bin` folders plus per-leaf
@@ -63,15 +63,14 @@ auditors share a single source of truth.
 - HTTP clients MUST forward `Sora-PDP` and (when enabled) `Sora-PoTR-*` headers
   when retrieving via gateways; governance refuses captures without them
   (`specs/soradns_gateway_content_binding.md`).
-- Verification hooks:
+- To verify the local CAR, use the manifest and CAR produced by the same
+  packaging run. For gateway sampling, follow the [proof stream example](developer/overview.md#4-stream-and-verify-proofs).
 
   ```bash
   sorafs_cli proof verify \
-    --manifest artifacts/sorafs/sample.manifest.to \
-    --car artifacts/sorafs/sample.car \
-    --summary-out artifacts/sorafs/sample.pdp.json
-
-  python3 scripts/sorafs_proof_probe.py --manifest <cid> --samples 32
+    --manifest=artifacts/sorafs/sample.manifest.to \
+    --car=artifacts/sorafs/sample.car \
+    --summary-out=artifacts/sorafs/sample.pdp.json
   ```
 
 ## 4. Replication Order Lifecycle
@@ -85,15 +84,9 @@ auditors share a single source of truth.
   3. a finalized completion record committed within the same epoch.
 - Artefacts: `GovernanceLogNodeV1` entries (see
   `specs/sorafs_governance_dag_plan.md`) reference the manifest digest,
-  provider id, replication order id, and PoR summary so operators replay Every
+  provider id, replication order id, and PoR summary so operators can replay every
   stage.
-- Fixture refresh:
-
-  ```bash
-  cargo run --locked -p sorafs_car --bin sorafs_manifest_builder -- \
-    capacity replication-order \
-    --spec fixtures/sorafs_manifest/replication_order/order_v1.json
-  ```
+- Follow the [replication order fixture instructions](../../fixtures/sorafs_manifest/replication_order/README.md) to reproduce the Norito bytes.
 
 ## 5. Pricing, Auto-Renew, and Degradation Ladder
 

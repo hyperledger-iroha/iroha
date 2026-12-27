@@ -34,7 +34,7 @@ internal static class NoritoInstructionLayoutNative
                 && NativeLibrary.TryGetExport(handle, "connect_norito_bridge_abi_version", out _)
                 && NativeLibrary.TryGetExport(handle, "connect_norito_free", out _)
                 && NativeLibrary.TryGetExport(handle, Export, out _)
-                && BridgeAbiVersion() == 33;
+                && BridgeAbiVersion() == 34;
         }
         catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
@@ -46,7 +46,7 @@ internal static class NoritoInstructionLayoutNative
         }
     }
 
-    /// <summary>Whether the ABI-33 native transcoder is loadable.</summary>
+    /// <summary>Whether the ABI-34 native transcoder is loadable.</summary>
     internal static bool IsAvailable => Available.Value;
 
     /// <summary>
@@ -130,7 +130,7 @@ internal static class NoritoInstructionLayoutNative
     };
 
     private static InvalidOperationException Unavailable(Exception? inner = null) => new(
-        "Dense instruction envelopes require the ABI-33 instruction transcoder from connect_norito_bridge.", inner);
+        "Dense instruction envelopes require the ABI-34 instruction transcoder from connect_norito_bridge.", inner);
 
     [DllImport(Library, EntryPoint = "connect_norito_bridge_abi_version", CallingConvention = CallingConvention.Cdecl)]
     private static extern uint BridgeAbiVersion();

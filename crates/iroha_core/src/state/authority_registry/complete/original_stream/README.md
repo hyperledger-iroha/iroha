@@ -9,6 +9,11 @@ the supplied predecessor and apply the changed keys. Replacement blocks and
 schema changes use cold construction. A retry begins again from the same
 immutable overlay. The consensus owner independently binds the resulting root.
 
+Storage tables lend their key and value encoders to one shared row writer.
+A present frame still runs its own encoder twice, once to measure and hash
+and once to emit the admitted bytes. An absent value runs no encoder.
+When a value fails, the retained key survives for the next attempt.
+
 The frozen `OriginalCut` API retains one validated publication and its original
 journals across retries.
 

@@ -62,9 +62,10 @@ fn pin(path: &Path) -> [u8; 32] {
 
 fn dispatch(
     provider: &KagemushaEnrollmentProvider,
-    account: AccountId,
+    account_public_key: iroha_crypto::PublicKey,
     asset: KagemushaWalletAssetScopeV1,
 ) -> PreKeyDispatchV1 {
+    let account = AccountId::new(account_public_key.clone());
     PreKeyDispatchV1 {
         version: 1,
         request_id: [21; 32],
@@ -82,6 +83,7 @@ fn dispatch(
         policy: provider.enrollment.for_asset(&asset).unwrap(),
         enrollment_certificate: provider.certificate,
         account,
+        account_public_key,
         asset,
         previous_permit: None,
     }
@@ -156,11 +158,7 @@ fn real_descriptor_worker_retains_exact_evidence_after_lost_reply_and_restart() 
     provider.worker.store_directory = directory.join("store");
     let asset = super::super::test_fixture::asset(31, 0);
     let account_key = KeyPair::from_seed(vec![43; 32], Algorithm::Ed25519);
-    let selected = dispatch(
-        &provider,
-        AccountId::new(account_key.public_key().clone()),
-        asset.clone(),
-    );
+    let selected = dispatch(&provider, account_key.public_key().clone(), asset.clone());
     selected.validate().unwrap();
     let challenge = KagemushaWalletEnrollmentChallengeV1 {
         version: 1,
@@ -257,6 +255,7 @@ fn real_descriptor_worker_retains_exact_evidence_after_lost_reply_and_restart() 
         app: selected.app.clone(),
         policy: selected.policy.clone(),
         account: selected.account.clone(),
+        account_public_key: selected.account_public_key.clone(),
         asset: asset.clone(),
         evidence: norito::encode_canonical(&evidence).unwrap(),
     };

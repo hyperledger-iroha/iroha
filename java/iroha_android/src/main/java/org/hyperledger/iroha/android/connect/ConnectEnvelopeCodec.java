@@ -494,7 +494,11 @@ public final class ConnectEnvelopeCodec {
       throws ConnectProtocolException {
     Objects.requireNonNull(framedEnvelope, "framedEnvelope");
     try {
-      final EnvelopeValue decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, null);
+      if (framedEnvelope.length < NoritoHeader.HEADER_LENGTH
+          || framedEnvelope[NoritoHeader.HEADER_LENGTH - 1] != CONNECT_LAYOUT_FLAGS) {
+        throw new IllegalArgumentException("Invalid Connect envelope layout");
+      }
+      final EnvelopeValue decoded = NoritoCodec.decode(framedEnvelope, ENVELOPE_ADAPTER, ENVELOPE_SCHEMA_PATH);
       return new DecodedEnvelope(decoded.sequence, decoded.payload);
     } catch (final RuntimeException ex) {
       throw new ConnectProtocolException("Failed to decode Connect envelope", ex);
@@ -592,32 +596,14 @@ public final class ConnectEnvelopeCodec {
   }
 
   private static int algorithmTag(final String algorithm) {
-    if (algorithm == null) {
-      return 0;
-    }
-    if (!isPrintableAscii(algorithm)) {
-      throw new IllegalArgumentException("Unsupported wallet signature algorithm: " + algorithm);
-    }
-    if ("ed25519".equals(algorithm)) {
-      return 0;
+    for (org.hyperledger.iroha.sdk.crypto.SigningAlgorithm suite :
+        org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.values()) {
+      if (suite.getWireName().equals(algorithm)) return suite.getBridgeCode();
     }
     throw new IllegalArgumentException("Unsupported wallet signature algorithm: " + algorithm);
   }
 
-  private static boolean isPrintableAscii(final String value) {
-    for (int i = 0; i < value.length(); i++) {
-      final char ch = value.charAt(i);
-      if (ch < 0x20 || ch > 0x7e) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   private static String algorithmName(final int tag) {
-    if (tag == 0) {
-      return "ed25519";
-    }
-    return "unknown(" + tag + ")";
+    return org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.fromBridgeCode(tag).getWireName();
   }
 }

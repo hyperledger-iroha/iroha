@@ -16,26 +16,34 @@ pub(super) fn numeric_literal_homes(function: &Function) -> HashSet<Temp> {
     if RETAIN_LITERAL_HOMES.get() {
         return HashSet::new();
     }
-    let mut definitions = HashMap::<Temp, usize>::new();
     let mut candidates = HashMap::new();
     for instruction in function.blocks.iter().flat_map(|block| &block.instrs) {
-        visit_instr_defs(instruction, |temp| {
-            *definitions.entry(temp).or_default() += 1;
-        });
         if let Instr::DataRef { dest, kind, .. } = instruction
             && matches!(
                 kind,
                 DataRefKind::Int | DataRefKind::Decimal | DataRefKind::Quantity
             )
         {
-            candidates.insert(*dest, *kind);
+            candidates.insert(*dest, (*kind, false));
         }
     }
-    candidates.retain(|temp, _| definitions.get(temp) == Some(&1));
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
     for block in &function.blocks {
         for instruction in &block.instrs {
+            // A second definition invalidates the literal regardless of block order.
+            visit_instr_defs(instruction, |temp| {
+                if let Some((_, seen_definition)) = candidates.get_mut(&temp) {
+                    if *seen_definition {
+                        candidates.remove(&temp);
+                    } else {
+                        *seen_definition = true;
+                    }
+                }
+            });
             visit_instr_uses(instruction, |temp| {
-                if let Some(kind) = candidates.get(&temp).copied()
+                if let Some(&(kind, _)) = candidates.get(&temp)
                     && !rematerializes_use(instruction, temp, kind)
                 {
                     candidates.remove(&temp);

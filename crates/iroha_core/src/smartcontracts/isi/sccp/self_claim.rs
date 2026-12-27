@@ -120,7 +120,7 @@ fn claim_of<'a>(executable: &'a Executable, authority: &AccountId) -> Option<Cla
             instruction
                 .as_any()
                 .downcast_ref::<AdvanceSccpLightClientV1>()
-                .is_some_and(|advance| advance.network == submit.network)
+                .is_some_and(|advance| advance.network == submit.network.source_chain())
         })
         .then_some(Claim::Prove { submit, advances })
 }
@@ -161,8 +161,8 @@ fn decode_payload(
 ///
 /// * SCCP exists;
 /// * the instructions are `[Register<Account>(Account::new(authority))?,
-///   AdvanceSccpLightClientV1*, SubmitSccpInboundMessageV1]` (same source network and a bare
-///   self-registration, `registers_bare_authority`) or `[SettleSccpV1::Inbound]`;
+///   AdvanceSccpLightClientV1*, SubmitSccpInboundMessageV1]` (advances of the route's source
+///   chain and a bare self-registration, `registers_bare_authority`) or `[SettleSccpV1::Inbound]`;
 /// * the payload (decoded from the proof submission, or from the stored record of a settle)
 ///   names `authority` as its recipient and its amount exceeds `inbound_self_claim_fee`;
 /// * for a settle, the record is `Pending` and settlement can progress
@@ -200,7 +200,9 @@ pub(super) fn eligible_from(
     match claim_of(instructions, authority) {
         None => false,
         Some(Claim::Prove { submit, .. }) => {
-            decode_payload(submit).is_ok_and(|payload| recipient_claims(&payload, authority, fee))
+            !super::reconciliation::claims_closed(source, (submit.network, submit.revision))
+                && decode_payload(submit)
+                    .is_ok_and(|payload| recipient_claims(&payload, authority, fee))
         }
         Some(Claim::Settle(message_id)) => source.inbound(&message_id).is_some_and(|record| {
             record.status.is_pending()
@@ -209,6 +211,7 @@ pub(super) fn eligible_from(
                         && super::eligibility::inbound_may_progress(
                             source,
                             record,
+                            &message_id,
                             payload.amount,
                             committed_time_ms,
                         )
@@ -295,6 +298,8 @@ pub fn preverify(
     let mut deltas =
         iroha_allocation::ChargedBuffer::<SccpLcAdmittedDeltaV1>::new(advances.len(), &budget)
             .map_err(|error| SccpAdmissionRejectV1::from_attempt(error.into()))?;
+    // The light client the bundled advances move is the route's source chain's.
+    let network = submit.network.source_chain();
     let original = WorldLightClientView(world);
     let mut total_work = iroha_sccp::light_client::SccpVerifierWorkV1::default();
     let mut reserve_work =
@@ -317,9 +322,9 @@ pub fn preverify(
             .as_any()
             .downcast_ref::<AdvanceSccpLightClientV1>()
             .ok_or_else(|| reject("malformed self-claim advance"))?;
-        let overlay = SccpLcOverlayV1::new(&original, submit.network, deltas.as_slice());
+        let overlay = SccpLcOverlayV1::new(&original, network, deltas.as_slice());
         let current = overlay
-            .light_client(submit.network)
+            .light_client(network)
             .ok_or_else(|| reject("the light client is not installed"))?;
         if !cfg!(all(test, sumeragi_core_mutation = "HC306"))
             && advance
@@ -332,16 +337,11 @@ pub fn preverify(
             .map_err(SccpAdmissionRejectV1::from_attempt)?;
         reserve_work(prepared.work())?;
         let delta = prepared
-            .verify_advance(
-                &profiles,
-                &overlay,
-                submit.network,
-                view.committed_time_ms(),
-            )
+            .verify_advance(&profiles, &overlay, network, view.committed_time_ms())
             .map_err(SccpAdmissionRejectV1::from_attempt)?;
         deltas.push_reserved(delta);
     }
-    let overlay = SccpLcOverlayV1::new(&original, submit.network, deltas.as_slice());
+    let overlay = SccpLcOverlayV1::new(&original, network, deltas.as_slice());
     let prepared = PreparedLcFrameV1::proof(submit.proof.as_bytes(), maximum, &budget)
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
     reserve_work(prepared.work())?;
@@ -353,6 +353,18 @@ pub fn preverify(
             view.committed_time_ms(),
         )
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
+    super::reconciliation::check_cutoff(
+        world,
+        (submit.network, submit.revision),
+        verified.finality,
+        view.committed_time_ms(),
+        &SccpLcOverlayV1::new(
+            &overlay,
+            network,
+            core::slice::from_ref(&verified.checkpoints),
+        ),
+    )
+    .map_err(|error| reject(error.to_string()))?;
     match &verified.event {
         iroha_sccp::light_client::proof::SccpNormalizedEventV1::TransferToTaira {
             emitter,

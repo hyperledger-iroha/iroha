@@ -4,7 +4,7 @@ export * from "./crypto.browser.js";
 
 import { publicKeyFromPrivate } from "./crypto.browser.js";
 
-/** @internal Transaction's browser context uses the local Ed25519 operation only. */
+/** @internal Expose local public-key derivation to the browser transaction codec. */
 export function _createCryptoApi(_nativeRuntime) {
   return Object.freeze({ publicKeyFromPrivate });
 }

@@ -29,10 +29,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use zeroize::Zeroizing;
 
 fn config(role: Role, seed: u8) -> (tempfile::TempDir, ConfiguredBinding) {
-    let directory = tempfile::Builder::new()
-        .prefix(".native-sorafs-credential-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let directory =
+        crate::runtime_credential::credential_fixture_directory(".native-sorafs-credential-");
     let private = PrivateDirectory::open_or_create(directory.path().join("private")).unwrap();
     let path = private.path().join("credential");
     let key = Fixture::key(seed);
@@ -380,8 +378,7 @@ fn native_software_signer_refuses_shared_credential_and_recovers_exact_private_s
 
 #[cfg(windows)]
 #[test]
-fn windows_native_signer_refuses_inherited_dacl_reparse_and_competing_writer() {
-    use std::os::windows::fs::symlink_file;
+fn windows_native_signer_refuses_inherited_dacl_and_competing_writer() {
     let fixture = Fixture::new_at(1_700_000_000_000);
     let (_directory, binding) = config(Role::Repair, 2);
     let path = binding.software_credential.as_ref().unwrap();
@@ -403,18 +400,6 @@ fn windows_native_signer_refuses_inherited_dacl_reparse_and_competing_writer() {
     assert!(NativeSoftwareSigner::load(&other, Role::Repair, Arc::clone(&fixture.state)).is_err());
     fs::remove_file(inherited).unwrap();
 
-    // Native Windows symlink creation requires its usual privilege or Developer Mode. A
-    // fixture creation failure is a test failure, never counted as reparse rejection evidence.
-    let linked = path.with_file_name("reparse-credential");
-    symlink_file(path, &linked).expect("Windows native reparse fixture privilege");
-    other.software_credential = Some(linked.clone());
-    assert!(matches!(
-        crate::runtime_credential::load_bounded_runtime_credential_v1(&linked, 2, 16 * 1024 + 256),
-        Err(crate::runtime_credential::RuntimeCredentialErrorV1::InvalidSource)
-    ));
-    assert!(NativeSoftwareSigner::load(&other, Role::Repair, Arc::clone(&fixture.state)).is_err());
-    fs::remove_file(linked).unwrap();
-
     // The loader's retained FILE_SHARE_READ handle cannot coexist with a writer, and a
     // retained source refuses write/delete replacement until its original owner is dropped.
     let writer = fs::OpenOptions::new()
@@ -433,5 +418,25 @@ fn windows_native_signer_refuses_inherited_dacl_reparse_and_competing_writer() {
     assert!(matches!(rename.raw_os_error(), Some(5 | 32)), "{rename}");
     retained.revalidate().unwrap();
     drop(retained);
+    NativeSoftwareSigner::load(&binding, Role::Repair, Arc::clone(&fixture.state)).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_native_signer_refuses_symlink_to_valid_credential() {
+    let fixture = Fixture::new_at(1_700_000_000_000);
+    let (_directory, binding) = config(Role::Repair, 2);
+    let path = binding.software_credential.as_ref().unwrap();
+    let linked = path.with_file_name("reparse-credential");
+    std::os::windows::fs::symlink_file(path, &linked)
+        .expect("Windows native reparse fixture privilege");
+    let mut other = binding.clone();
+    other.software_credential = Some(linked.clone());
+    assert!(matches!(
+        crate::runtime_credential::load_bounded_runtime_credential_v1(&linked, 2, 16 * 1024 + 256),
+        Err(crate::runtime_credential::RuntimeCredentialErrorV1::InvalidSource)
+    ));
+    assert!(NativeSoftwareSigner::load(&other, Role::Repair, Arc::clone(&fixture.state)).is_err());
+    fs::remove_file(linked).unwrap();
     NativeSoftwareSigner::load(&binding, Role::Repair, Arc::clone(&fixture.state)).unwrap();
 }

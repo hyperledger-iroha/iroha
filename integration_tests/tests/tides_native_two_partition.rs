@@ -36,6 +36,7 @@ use iroha_executor_data_model::permission::{
 };
 use iroha_model_base::{metadata::Metadata, topology::DataSpaceId};
 use iroha_test_network::{NetworkBuilder, read_on_dedicated_thread};
+use iroha_torii_shared::status::Status;
 use sha2::Digest as _;
 use std::{
     num::NonZeroU64,
@@ -46,6 +47,8 @@ const CONTEXT: &str = "tides_two_partition_native_restart";
 const GAS_LIMIT: u64 = 20_000_000;
 const ADVANCES: u32 = 56;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(300);
+const STATE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const OBSERVER_PAUSE: Duration = Duration::from_secs(10);
 const SOURCE: &str = include_str!("../../crates/ivm/examples/tides_partition_fixture/contract.ko");
 
 fn artifact() -> Result<Vec<u8>> {
@@ -94,6 +97,38 @@ async fn submit_call(
         move || client.submit_transaction_and_wait(&signed)
     })
     .await
+}
+
+// The original observer talks to validator 0, which stays up while validator 3
+// is offline. Retire its idle sockets before the silent interval so the first
+// subsequent GET opens a fresh connection to the same validator.
+async fn pause_observer(http: reqwest::Client) -> reqwest::Client {
+    drop(http);
+    tokio::time::sleep(OBSERVER_PAUSE).await;
+    integration_tests::http::client_with_timeout(STATE_READ_TIMEOUT)
+}
+
+#[tokio::test(start_paused = true)]
+async fn observer_retires_the_original_pool_before_the_silent_interval() -> Result<()> {
+    use std::sync::Arc;
+
+    // A client-owned policy lets us observe the lifetime of the original
+    // client (including any clones) without depending on TCP close timing.
+    let policy = Arc::new(reqwest::redirect::Policy::none());
+    let original = Arc::downgrade(&policy);
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            policy.redirect(attempt)
+        }))
+        .build()?;
+    assert!(original.upgrade().is_some());
+    let start = tokio::time::Instant::now();
+    let mut resumed = std::pin::pin!(pause_observer(http));
+    assert!(futures_util::poll!(resumed.as_mut()).is_pending());
+    assert!(original.upgrade().is_none(), "old observer still retained");
+    let _fresh = resumed.await;
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    Ok(())
 }
 
 async fn state_int(
@@ -191,8 +226,10 @@ fn tides_fixture_has_bounded_real_ivm_entrypoints() -> Result<()> {
     let code = artifact()?;
     let verified = ivm::verify_contract_artifact_with_declared_profile(&code)?;
     ensure!(
-        verified.metadata.max_cycles == kotodama_lang::compiler::DEFAULT_BASELINE_MAX_CYCLES.get(),
-        "an ABI V1 fixture carries the baseline header's anchor cycle ceiling"
+        verified.profile == ivm::IvmProfileId::C10_ABI_V1
+            && verified.metadata.mode == 0
+            && verified.metadata.max_cycles == 0,
+        "the C10 fixture must use standard execution without a ZK trace bound"
     );
     for name in [
         "hajimari",
@@ -213,6 +250,84 @@ fn tides_fixture_has_bounded_real_ivm_entrypoints() -> Result<()> {
         );
     }
     Ok(())
+}
+
+// The height selects a candidate for the all-peer checks below. A busy
+// diagnostic read must never repeat the restart or submit another transfer.
+async fn recovered_height<F, Fut>(timeout: Duration, read: F) -> Result<u64>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Status>>,
+{
+    let status = crate::status_poll::read_once(timeout, read)
+        .await
+        .wrap_err("read final Tides height after validator restart")?;
+    Ok(status.blocks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_height_waits_for_the_original_busy_peer() -> Result<()> {
+    let start = tokio::time::Instant::now();
+    let delay = Duration::from_secs(1);
+    let mut replies = [
+        Err(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::StateBusy),
+            retry_after: Some(delay),
+        }
+        .into()),
+        Ok(Status {
+            blocks: 64,
+            ..Status::default()
+        }),
+    ]
+    .into_iter();
+    let height = recovered_height(Duration::from_secs(2), || {
+        std::future::ready(replies.next().expect("unexpected extra status read"))
+    })
+    .await?;
+    assert_eq!(height, 64);
+    assert_eq!(replies.len(), 0);
+    assert_eq!(start.elapsed(), delay);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_height_preserves_the_deadline_and_terminal_errors() {
+    let timeout = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    let mut reads = 0;
+    let error = recovered_height(timeout, || {
+        reads += 1;
+        std::future::ready(Err(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::StateBusy),
+            retry_after: Some(Duration::from_secs(30)),
+        }
+        .into()))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(reads, 1);
+    assert_eq!(start.elapsed(), timeout);
+    assert!(matches!(
+        error.downcast_ref::<iroha::Error>(),
+        Some(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::StateBusy),
+            ..
+        })
+    ));
+
+    let error = recovered_height(timeout, || {
+        reads += 1;
+        std::future::ready(Err(eyre!("unclassified status failure")))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(reads, 2);
+    assert_eq!(start.elapsed(), timeout);
+    assert_eq!(
+        error.root_cause().to_string(),
+        "unclassified status failure"
+    );
 }
 
 #[test]
@@ -310,7 +425,7 @@ async fn run() -> Result<()> {
         code.len(),
         hex::encode(sha2::Sha256::digest(&code))
     );
-    let http = integration_tests::http::client_with_timeout(Duration::from_secs(10));
+    let http = integration_tests::http::client_with_timeout(STATE_READ_TIMEOUT);
     let (address, _, _, deployment) = read_on_dedicated_thread({
         let client = client.clone();
         let code = code.clone();
@@ -319,9 +434,8 @@ async fn run() -> Result<()> {
     })
     .await?;
     let deployment_height = wait_for_tx_applied(
-        &http,
-        client.client().endpoint(),
-        &hex::encode(deployment.as_ref()),
+        client.client(),
+        deployment,
         OBSERVATION_TIMEOUT,
         "Tides deploy",
     )
@@ -412,9 +526,8 @@ async fn run() -> Result<()> {
     })
     .await?;
     let registration_height = wait_for_tx_applied(
-        &http,
-        client.client().endpoint(),
-        &hex::encode(registered.as_ref()),
+        client.client(),
+        registered,
         OBSERVATION_TIMEOUT,
         "Tides schedules",
     )
@@ -438,10 +551,11 @@ async fn run() -> Result<()> {
     );
     let dark_before = state_int(&http, &client, &address, "a_tick").await?;
     println!(
-        "TIDES_NATIVE_OBSERVER_DARK_BEGIN duration_ms=10000 a_tick={dark_before} player_writes=0"
+        "TIDES_NATIVE_OBSERVER_DARK_BEGIN duration_ms={} a_tick={dark_before} player_writes=0",
+        OBSERVER_PAUSE.as_millis()
     );
     // Deliberately send no test-client Torii request during this interval.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    let http = pause_observer(http).await;
     let dark_after = state_int(&http, &client, &address, "a_tick").await?;
     println!(
         "TIDES_NATIVE_OBSERVER_DARK_END a_tick={dark_after} tick_delta={}",
@@ -467,7 +581,10 @@ async fn run() -> Result<()> {
     .map_err(|_| eyre!("Tides validator restart timed out"))??;
     await_state(&http, &client, &address, "a_tick", i64::from(ADVANCES)).await?;
     await_state(&http, &client, &address, "b_tick", i64::from(ADVANCES)).await?;
-    let height = client.client().status().get().await?.blocks;
+    let height = recovered_height(client.client().torii_request_timeout(), || async {
+        client.client().status().get().await.map_err(Into::into)
+    })
+    .await?;
     network.ensure_blocks(height).await?;
     let fields = [
         "a_tick",

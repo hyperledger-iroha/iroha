@@ -8,7 +8,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.MessageDigest
-import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
@@ -18,6 +17,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import kotlin.test.Test
 import kotlin.test.assertNotEquals
@@ -30,12 +30,17 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.explorer.ExplorerAccountQrFixtures
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
+import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.alias.*
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.FeeChargeKind
 import org.hyperledger.iroha.sdk.core.model.FeeChargeLimit
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
@@ -50,6 +55,8 @@ import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.nexus.UaidPortfolioQuery
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
@@ -82,6 +89,64 @@ class HttpClientTransportTest {
     private fun authorityFeeQuoteResponse(debitAccount: String): ByteArray =
         """{"intent":{"payer":"authority","value":{"charge_limits":[],"gas_limit":9000}},"observation":{"ledger_time_ms":42,"next_block_height":7,"route_dataspace_id":0},"components":[],"capacities":[],"decision":{"status":"accepted","value":{"debit_source":{"kind":"account","value":"$debitAccount"},"program_revision":null}}}"""
             .toByteArray(StandardCharsets.UTF_8)
+
+    @Test
+    fun explorerAccountQrBindsExactAccountNetworkAndMetadata() {
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example/api")).build()
+        for (sentinel in listOf("dev", "test", "sora", "n1", "n65535")) {
+            val record = ExplorerAccountQrFixtures.responseFor("V3", sentinel)
+            val account = record["literal"] as String
+            val body = JsonEncoder.encode(record).toByteArray()
+            val executor = StubResponseExecutor(200, body, "application/json")
+            HttpClientTransport(executor, config).use { transport ->
+                val qr = transport.getExplorerAccountQr(account).join()
+                assertEquals("GET", executor.lastRequest.method)
+                assertEquals("/api/v1/explorer/accounts/$account/qr", executor.lastRequest.uri.path)
+                assertEquals(65_536L, executor.lastRequest.maximumResponseBytes)
+                assertEquals(account, qr.canonicalId)
+                assertEquals(account, qr.literal)
+                assertEquals(record["network_prefix"], qr.networkPrefix)
+                assertEquals("M", qr.errorCorrection)
+                assertEquals(192, qr.modules)
+                assertEquals(7, qr.qrVersion)
+                assertEquals(record["svg"], qr.svg)
+                for (invalid in listOf("operator@public", "$account ", account.dropLast(1))) {
+                    assertFailsWith<IllegalArgumentException> { transport.getExplorerAccountQr(invalid) }
+                }
+                assertEquals(1, executor.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun explorerAccountQrRefusesInconsistentResponses() {
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example")).build()
+        val record = ExplorerAccountQrFixtures.responseFor("V3", "sora")
+        val account = record["literal"] as String
+        val other = ExplorerAccountQrFixtures.responseFor("V1", "sora")
+        fun reject(bytes: ByteArray, media: String = "application/json") {
+            val executor = StubResponseExecutor(200, bytes, media)
+            HttpClientTransport(executor, config).use { transport ->
+                assertFailsWith<CompletionException> { transport.getExplorerAccountQr(account).join() }
+            }
+        }
+        for (invalid in listOf(
+            other,
+            record + ("canonical_id" to other["literal"]),
+            record + ("network_prefix" to 369),
+            record + ("modules" to 192.0),
+            record + ("qr_version" to 41),
+            record + ("error_correction" to "L"),
+            record + ("svg" to "<svg/>"),
+            (record - "network_prefix") + ("networkPrefix" to 753),
+            record + ("address_format" to "i105"),
+        )) {
+            reject(JsonEncoder.encode(invalid).toByteArray())
+        }
+        val body = JsonEncoder.encode(record).toByteArray()
+        reject(body, "text/plain")
+        reject(body + ByteArray(65_537 - body.size) { 0x20 })
+    }
 
     @Test
     fun issueIdentifierClaimReceiptBindsCanonicalPathAccount() {
@@ -239,7 +304,12 @@ class HttpClientTransportTest {
         for (input in listOf("", "x".repeat(513), "\uD800")) {
             assertFailsWith<IllegalArgumentException> { RamLfeExecuteRequest.ownerInput(input, "12".repeat(32)) }
         }
-        assertEquals("prepare", sampleHkdfOwnerPolicy().prepareRequest("private@example.org", "12".repeat(32)).phase)
+        val policy = sampleIdentifierVerifierPolicy(currentOwnerExecuteFixture()["resolver_public_key"] as String)
+        assertEquals("prepare", policy.prepareRequest("private@example.org", "12".repeat(32)).phase)
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        assertFailsWith<IllegalArgumentException> {
+            sampleIdentifierVerifierPolicy(classicalKey).prepareRequest("private@example.org", "12".repeat(32))
+        }
         assertFailsWith<IllegalArgumentException> { sampleBfvPolicy(sampleBfvParameters()).prepareRequest("private@example.org", "12".repeat(32)) }
         assertFailsWith<IllegalArgumentException> { IdentifierResolveRequest.claim("phone#retail", "+819012345678", "12".repeat(32), sampleOpening()) }
     }
@@ -247,6 +317,12 @@ class HttpClientTransportTest {
     @Test
     fun identifierReceiptVerifierRejectsAdversarialReceipts() {
         val payload = sampleIdentifierResolutionPayload()
+        // Rust RamLfeAttestationPayload with a full-sized synthetic inner opening.
+        // Compare the encoding digest independently of the pure ML-DSA signature.
+        assertEquals(
+            "EAE5D13734A49BE29B90550E65522F7FDF8937C4BF2C885E6645B9F017948C7A",
+            sha256Hex(IdentifierReceiptVerifier.resolutionMessage(payload)),
+        )
         val fixture = signedIdentifierReceiptFixture(payload)
         val policy = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey)
         val receipt = IdentifierResolutionReceipt(
@@ -260,6 +336,32 @@ class HttpClientTransportTest {
             IdentifierReceiptAttestation("signed", fixture.signatureHex.uppercase(), null, null),
         ).verifyResolverAttestation(policy, verifyingKeyNetworkId))
         assertFailsWith<IllegalArgumentException> { receipt.verifyResolverAttestation(policy, otherNetworkId) }
+        val inactive = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, active = false)
+        assertFalse(receipt.verifyResolverAttestation(inactive, verifyingKeyNetworkId))
+        val wrongResolver = sampleIdentifierVerifierPolicy(currentOwnerExecuteFixture()["resolver_public_key"] as String)
+        assertNotEquals(fixture.resolverPublicKey, wrongResolver.resolverPublicKey)
+        assertFalse(receipt.verifyResolverAttestation(wrongResolver, verifyingKeyNetworkId))
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        val weakOpener = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, openingKey = classicalKey)
+        assertFalse(receipt.verifyResolverAttestation(weakOpener, verifyingKeyNetworkId))
+        val extraneousPhoneKey = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, phoneAttestor = classicalKey)
+        assertFalse(receipt.verifyResolverAttestation(extraneousPhoneKey, verifyingKeyNetworkId))
+        val bare = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        for (message in listOf(
+            bare,
+            IrohaHash.prehash(bare),
+            "iroha.ram_lfe.execution.v1\u0000".toByteArray(StandardCharsets.US_ASCII) + bare,
+        )) {
+            val otherSignature = signedIdentifierReceiptFixture(payload, message = message)
+            val other = IdentifierResolutionReceipt(payload, IdentifierReceiptAttestation("signed", otherSignature.signatureHex, null, null))
+            assertFalse(other.verifyResolverAttestation(policy, verifyingKeyNetworkId))
+        }
+        val mlDsa65 = signedIdentifierReceiptFixture(payload, algorithm = SigningAlgorithm.ML_DSA)
+        val weakResolver = sampleIdentifierVerifierPolicy(mlDsa65.resolverPublicKey)
+        assertFalse(IdentifierResolutionReceipt(
+            payload,
+            IdentifierReceiptAttestation("signed", mlDsa65.signatureHex, null, null),
+        ).verifyResolverAttestation(weakResolver, verifyingKeyNetworkId))
 
         val tamperedReceipt = IdentifierResolutionReceipt(
             sampleIdentifierResolutionPayload(outputCiphertextHash = "67".repeat(32)),
@@ -514,7 +616,7 @@ class HttpClientTransportTest {
                     {
                       "policy_id": "phone#retail",
                       "program_id": "identifier_lookup_retail",
-                      "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                      "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                       "active": true,
                       "normalization": "phone_e164",
                       "resolver_public_key": "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -575,8 +677,8 @@ class HttpClientTransportTest {
                 "",
             ),
             "identifier policy list.items[0].owner" to canonical.replace(
-                "\"owner\": \"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
-                "\"owner\": \" sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
+                "\"owner\": \"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
+                "\"owner\": \" soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
             ),
             "identifier policy list.items[0].normalization" to canonical.replace(
                 "\"normalization\": \"phone_e164\"",
@@ -642,7 +744,14 @@ class HttpClientTransportTest {
             string(fixture, "canonical_payload_sha256"),
             sha256Hex(IdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)),
         )
-        assertTrue(receipt.verifyResolverAttestation(policy, intendedNetworkId))
+        // The diagnostic BFV vector still tests exact wire bytes and raw Ed25519 signing.
+        val prehash = IrohaHash.prehash(IdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload))
+        val key = requireNotNull(decodePublicKeyLiteral(policy.resolverPublicKey))
+        val verifier = Ed25519Signer()
+        verifier.init(false, Ed25519PublicKeyParameters(key.keyBytes, 0))
+        verifier.update(prehash, 0, prehash.size)
+        assertTrue(verifier.verifySignature(hexToBytes(requireNotNull(receipt.attestation.signature))))
+        assertFalse(receipt.verifyResolverAttestation(policy, intendedNetworkId))
 
         for (policyId in listOf(" phone#retail", "phone#retail ", "phone #retail", "phone# retail")) {
             val mutatedReceipt = identifierReceiptFromFixture(
@@ -767,8 +876,17 @@ class HttpClientTransportTest {
     fun identifierOwnerFactoriesRefuseRetiredBfvPolicies() {
         val policy = sampleBfvPolicy(sampleBfvParameters())
         for (input in listOf("", "private@example.org", "x".repeat(1_000))) {
-            assertFailsWith<IllegalArgumentException> { policy.prepareRequest(input, "12".repeat(32)) }
-            assertFailsWith<IllegalArgumentException> { policy.claimRequest(input, "12".repeat(32), sampleOpening()) }
+            val refusals = listOf(
+                assertFailsWith<IllegalArgumentException> { policy.prepareRequest(input, "12".repeat(32)) },
+                assertFailsWith<IllegalArgumentException> { policy.claimRequest(input, "12".repeat(32), sampleOpening()) },
+            )
+            if (input.isEmpty()) continue
+            for (refusal in refusals) {
+                assertTrue(
+                    generateSequence<Throwable>(refusal) { it.cause }.none { input in it.toString() },
+                    "a refusal must not echo the private input",
+                )
+            }
         }
     }
 
@@ -1114,7 +1232,7 @@ class HttpClientTransportTest {
                 authority,
                 RequestSigner.ed25519(contractKey.private),
                 1_700_000_000_030L,
-                "contract-prepare-auth",
+                "contract-prepare-auth", TestEd25519Keys.rawPublicKey(contractKey.public),
             ),
         ).join()
 
@@ -2275,7 +2393,7 @@ class HttpClientTransportTest {
         assertEquals(1, response.items.size)
         val item = response.items.first()
         assertEquals("identifier_lookup_retail", item.programId)
-        assertEquals("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", item.owner)
+        assertEquals("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", item.owner)
         assertTrue(item.active)
         assertEquals(item.resolverPublicKey, item.outputOpeningPublicKey)
         assertEquals("signed", item.verificationMode)
@@ -2301,8 +2419,8 @@ class HttpClientTransportTest {
                 "\"program_id\": \" identifier_lookup_retail\"",
             ),
             "ram-lfe program policy list.items[0].owner" to canonical.replace(
-                "\"owner\": \"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"",
-                "\"owner\": \"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV \"",
+                "\"owner\": \"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"",
+                "\"owner\": \"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ \"",
             ),
             "ram-lfe program policy list.items[0].resolver_public_key" to canonical.replace(
                 "\"resolver_public_key\": \"ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29\"",
@@ -2359,7 +2477,7 @@ class HttpClientTransportTest {
               "items": [
                 {
                   "program_id": "identifier_lookup_retail",
-                  "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "active": true,
                   "resolver_public_key": "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
                   "output_opening_public_key": "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
@@ -2621,7 +2739,7 @@ class HttpClientTransportTest {
             body = vpnQuoteJson(quoteId, meteringKey).toByteArray(StandardCharsets.UTF_8),
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_000L, "vpn-nonce-1")
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_000L, "vpn-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public))
         val transport = HttpClientTransport(
             executor = executor,
             config = signedClientConfig("https://torii.example/api"),
@@ -2690,7 +2808,7 @@ class HttpClientTransportTest {
             contentType = "application/json",
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_020L, "fee-quote-1")
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_020L, "fee-quote-1", TestEd25519Keys.rawPublicKey(keyPair.public))
         val transport = HttpClientTransport(
             executor = executor,
             config = signedClientConfig("https://torii.example/api"),
@@ -2704,7 +2822,7 @@ class HttpClientTransportTest {
             "fee_payment" to testFeePayment(9_000L).toJsonMap(),
         )
 
-        val quote = transport.quoteFees(unsignedPayload, auth).join()
+        val quote = transport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x18), auth).join()
 
         assertIs<FeePaymentIntent.Authority>(quote.intent)
         assertEquals(9_000L, quote.intent.gasLimit)
@@ -2715,16 +2833,54 @@ class HttpClientTransportTest {
         @Suppress("UNCHECKED_CAST")
         val request = JsonParser.parse(readBody(executor.lastRequest)) as Map<String, Any?>
         assertEquals(unsignedPayload, request["payload"])
+        assertEquals(setOf("payload", "authority_witness"), request.keys)
+        assertEquals(
+            mapOf("kind" to "Single", "payload" to encodePublicKeyMultihash(1, TestEd25519Keys.publicKey(0x18))),
+            request["authority_witness"],
+        )
         assertCanonicalSignature(executor.lastRequest, keyPair.public, 1_700_000_000_020L, "fee-quote-1")
 
         val requestCount = executor.requestCount
         assertFailsWith<IllegalArgumentException> {
+            transport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x19), auth)
+        }
+        assertFailsWith<IllegalArgumentException> {
             transport.quoteFees(
-                unsignedPayload,
-                ToriiCanonicalRequestAuth(testAccountId(0x19), RequestSigner.ed25519(keyPair.private)),
+                unsignedPayload, TestEd25519Keys.witness(0x18),
+                ToriiCanonicalRequestAuth(testAccountId(0x19), RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             )
         }
         assertEquals(requestCount, executor.requestCount)
+    }
+
+    @Test
+    fun quoteFeesCarriesTheBoundMultisigPolicyIndependentlyOfHttpAuthentication() {
+        val key = TestEd25519Keys.publicKey(0x18)
+        val witness = AuthorityWitness.multisig(
+            1, 300, listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, key, 300)),
+        )
+        val authority = witness.account().toI105Default()
+        val executor = StubResponseExecutor(200, authorityFeeQuoteResponse(authority), contentType = "application/json")
+        val signer = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val auth = ToriiCanonicalRequestAuth(
+            authority, RequestSigner.ed25519(signer.private), TestEd25519Keys.rawPublicKey(signer.public),
+        )
+        val payload = mapOf(
+            "domain" to mapOf("kind" to "network", "value" to verifyingKeyNetworkId.literal),
+            "authority" to authority,
+            "fee_payment" to testFeePayment(9_000L).toJsonMap(),
+        )
+        HttpClientTransport(executor, signedClientConfig("https://torii.example")).use { transport ->
+            assertFailsWith<IllegalArgumentException> {
+                transport.quoteFees(payload, TestEd25519Keys.witness(0x18), auth)
+            }
+            assertEquals(0, executor.requestCount)
+            transport.quoteFees(payload, witness, auth).join()
+            val request = JsonParser.parse(readBody(executor.lastRequest)) as Map<*, *>
+            val member = mapOf("public_key" to encodePublicKeyMultihash(1, key), "weight" to 300L)
+            val policy = mapOf("version" to 1L, "threshold" to 300L, "members" to listOf(member))
+            assertEquals(mapOf("kind" to "Multisig", "payload" to policy), request["authority_witness"])
+        }
     }
 
     @Test
@@ -2756,14 +2912,14 @@ class HttpClientTransportTest {
         )
 
         assertFailsWith<IllegalArgumentException> {
-            refusingTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private)))
+            refusingTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1a), ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
         }
         assertFailsWith<IllegalArgumentException> {
-            remoteTransport.quoteFees(unsignedPayload, ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private)))
+            remoteTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1a), ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)))
         }
         allowingTransport.quoteFees(
-            unsignedPayload,
-            ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_021L, "fee-quote-local"),
+            unsignedPayload, TestEd25519Keys.witness(0x1a),
+            ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), 1_700_000_000_021L, "fee-quote-local", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
         assertEquals(0, refusingExecutor.requestCount)
@@ -2797,12 +2953,12 @@ class HttpClientTransportTest {
         )
 
         transport.quoteFees(
-            unsignedPayload,
-            ToriiCanonicalRequestAuth(canonicalAuthority, RequestSigner.ed25519(keyPair.private)),
+            unsignedPayload, TestEd25519Keys.witness(0x1d),
+            ToriiCanonicalRequestAuth(canonicalAuthority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
         transport.quoteFees(
-            unsignedPayload,
-            ToriiCanonicalRequestAuth("wallet@universal", RequestSigner.ed25519(keyPair.private)),
+            unsignedPayload, TestEd25519Keys.witness(0x1d),
+            ToriiCanonicalRequestAuth("wallet@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
         assertEquals(2, executor.requestCount)
@@ -2817,7 +2973,7 @@ class HttpClientTransportTest {
             padded.fill(' '.code.toByte(), response.size, size)
         }
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         val unsignedPayload = linkedMapOf<String, Any?>(
             "domain" to linkedMapOf(
                 "kind" to "network",
@@ -2836,7 +2992,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
 
-        exactTransport.quoteFees(unsignedPayload, auth).join()
+        exactTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         assertEquals(64L * 1024L, exactExecutor.lastRequest.maximumResponseBytes)
 
         val oversizedTransport = HttpClientTransport(
@@ -2848,7 +3004,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
         val error = assertFailsWith<CompletionException> {
-            oversizedTransport.quoteFees(unsignedPayload, auth).join()
+            oversizedTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         }
         assertIs<IllegalArgumentException>(error.cause)
 
@@ -2861,7 +3017,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
         val errorResponse = assertFailsWith<CompletionException> {
-            oversizedErrorTransport.quoteFees(unsignedPayload, auth).join()
+            oversizedErrorTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         }
         assertIs<IllegalArgumentException>(errorResponse.cause)
 
@@ -2874,7 +3030,7 @@ class HttpClientTransportTest {
             config = signedClientConfig("https://torii.example"),
         )
         val wrongMedia = assertFailsWith<CompletionException> {
-            wrongMediaTransport.quoteFees(unsignedPayload, auth).join()
+            wrongMediaTransport.quoteFees(unsignedPayload, TestEd25519Keys.witness(0x1e), auth).join()
         }
         assertContains(
             wrongMedia.cause?.message.orEmpty(),
@@ -2908,7 +3064,7 @@ class HttpClientTransportTest {
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val authority = testAccountId(0x1a)
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         fun validPayload(): MutableMap<String, Any?> = linkedMapOf(
             "domain" to linkedMapOf(
                 "kind" to "network",
@@ -2942,7 +3098,7 @@ class HttpClientTransportTest {
 
         invalid.forEach { payload ->
             assertFailsWith<IllegalArgumentException> {
-                transport.quoteFees(payload, auth)
+                transport.quoteFees(payload, TestEd25519Keys.witness(0x1a), auth)
             }
         }
         assertEquals(0, executor.requestCount)
@@ -2953,7 +3109,7 @@ class HttpClientTransportTest {
         val sponsor = testMultisigAccountId()
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val authority = testAccountId(0x1b)
-        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         val sponsorIntent = FeePaymentIntent.sponsor(
             FeeSponsorProgramId(sponsor, "wallet_fx"),
             3,
@@ -2999,6 +3155,7 @@ class HttpClientTransportTest {
                         "authority" to authority,
                         "fee_payment" to requested.toJsonMap(),
                     ),
+                    TestEd25519Keys.witness(0x1b),
                     auth,
                 ).join()
             }
@@ -3150,7 +3307,7 @@ class HttpClientTransportTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_021L,
-            "fee-program-1",
+            "fee-program-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor = executor,
@@ -3198,7 +3355,7 @@ class HttpClientTransportTest {
             padded.fill(' '.code.toByte(), response.size, size)
         }
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         val programId = FeeSponsorProgramId(sponsor, "wallet_fx")
         val exactExecutor = StubResponseExecutor(
             200,
@@ -3332,7 +3489,7 @@ class HttpClientTransportTest {
         val error = assertFailsWith<CompletionException> {
             transport.getFeeSponsorProgram(
                 FeeSponsorProgramId(sponsor, "wallet_fx"),
-                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private)),
+                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             ).join()
         }
         assertIs<IllegalArgumentException>(error.cause)
@@ -3347,7 +3504,7 @@ class HttpClientTransportTest {
         val sponsor = testMultisigAccountId()
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
         val programId = FeeSponsorProgramId(sponsor, "wallet_fx")
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
 
         listOf("active_revision", "staged_revision", "scheduled_activation").forEach { field ->
             val executor = StubResponseExecutor(
@@ -3397,7 +3554,7 @@ class HttpClientTransportTest {
         val error = assertFailsWith<java.util.concurrent.CompletionException> {
             transport.getFeeSponsorProgram(
                 FeeSponsorProgramId(sponsor, "wallet_fx"),
-                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private)),
+                ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public)),
             ).join()
         }
         assertIs<IllegalArgumentException>(error.cause)
@@ -3415,11 +3572,11 @@ class HttpClientTransportTest {
 
         transport.registerPushDevice(
             requestBody,
-            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_010L, "push-nonce-1"),
+            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_010L, "push-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
         transport.unregisterPushDevice(
             requestBody,
-            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_011L, "push-nonce-2"),
+            ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_011L, "push-nonce-2", TestEd25519Keys.rawPublicKey(keyPair.public)),
         ).join()
 
         val register = executor.requests[0]
@@ -3457,7 +3614,7 @@ class HttpClientTransportTest {
             )
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        fun auth() = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_001L, "vpn-nonce-2")
+        fun auth() = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), 1_700_000_000_001L, "vpn-nonce-2", TestEd25519Keys.rawPublicKey(keyPair.public))
         val transport = HttpClientTransport(
             executor = executor,
             config = signedClientConfig("https://torii.example"),
@@ -3477,7 +3634,7 @@ class HttpClientTransportTest {
         assertEquals(sessionId, session.sessionId)
         assertEquals("55".repeat(1_952), session.relayMldsa65PublicKeyHex)
         assertEquals(vpnHelperTicketHex(), session.helperTicketHex)
-        assertEquals(1_576, session.helperTicketHex.length)
+        assertEquals(1_578, session.helperTicketHex.length)
         assertTrue(fetched.isPresent)
         assertEquals(quoteId, fetched.get().quoteId)
         assertEquals("settlement_pending", submitted.status)
@@ -3964,7 +4121,7 @@ class HttpClientTransportTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-resolve-nonce-1",
+            "alias-resolve-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor = executor,
@@ -4041,7 +4198,7 @@ class HttpClientTransportTest {
             authority,
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-plan-nonce-1",
+            "alias-plan-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor = executor,
@@ -4113,7 +4270,7 @@ class HttpClientTransportTest {
             authority,
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-lifecycle-nonce-1",
+            "alias-lifecycle-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val lifecycleTransport = HttpClientTransport(
             lifecycleExecutor,
@@ -4353,7 +4510,7 @@ class HttpClientTransportTest {
             account,
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "alias-list-nonce-1",
+            "alias-list-nonce-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val transport = HttpClientTransport(
             executor,
@@ -4544,14 +4701,10 @@ class HttpClientTransportTest {
     }
 
     @Test
-    fun submitTransactionPrefersAuthoritativeReceiptHashHeaderForPolling() {
+    fun submitTransactionPollsTheLocallySignedHashAfterMatchingAcknowledgement() {
         val transaction = sampleTransaction(0x11)
         val localHash = SignedTransactionHasher.hashHex(transaction)
-        val authoritativeHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        val executor = TrackingExecutor(
-            expectedHash = authoritativeHash,
-            submitHeaderHash = authoritativeHash,
-        )
+        val executor = TrackingExecutor(localHash, localHash)
         val transport = HttpClientTransport(
             executor = executor,
             config = ClientConfig.builder()
@@ -4561,8 +4714,7 @@ class HttpClientTransportTest {
 
         val response = transport.submitTransaction(transaction).join()
 
-        assertFalse(localHash == response.hashHex())
-        assertEquals(authoritativeHash, response.hashHex())
+        assertEquals(localHash, response.hashHex())
 
         val payload = transport
             .waitForTransactionStatus(response.hashHex()!!, PipelineStatusOptions(intervalMillis = 0L))
@@ -4571,6 +4723,29 @@ class HttpClientTransportTest {
         assertEquals("Applied", PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
         assertTrue(executor.observedExpectedHash)
         assertTrue(executor.observedCommittedAsPending)
+    }
+
+    @Test
+    fun submitTransactionReconcilesOnlyTheLocalHashAfterAnUnrelatedAcknowledgement() {
+        val transaction = sampleTransaction(0x11)
+        val localHash = SignedTransactionHasher.hashHex(transaction)
+        val unrelated = "0123456789abcdef".repeat(4)
+        assertNotEquals(localHash, unrelated)
+        val executor = TrackingExecutor(localHash, unrelated, unrelated)
+        val transport = HttpClientTransport(
+            executor = executor,
+            config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example/api")).build(),
+        )
+
+        val error = assertFailsWith<CompletionException> { transport.submitTransaction(transaction).join() }
+        val uncertain = assertIs<AmbiguousTransactionSubmissionException>(error.cause)
+        assertEquals(202, uncertain.statusCode)
+        assertEquals(localHash, uncertain.hashHex)
+        assertFalse(executor.observedExpectedHash)
+        val payload = uncertain.reconcileWith(transport, PipelineStatusOptions(intervalMillis = 0L)).join()
+        assertEquals("Applied", PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
+        assertTrue(executor.observedExpectedHash)
+        assertEquals(1, executor.submissions)
     }
 
     @Test
@@ -4597,7 +4772,9 @@ class HttpClientTransportTest {
             val error = assertFailsWith<CompletionException>(header) {
                 transport.submitTransaction(transaction).join()
             }
-            assertIs<IllegalStateException>(error.cause)
+            val uncertain = assertIs<AmbiguousTransactionSubmissionException>(error.cause)
+            assertEquals(localHash, uncertain.hashHex)
+            assertIs<IllegalStateException>(uncertain.cause)
         }
     }
 
@@ -4627,6 +4804,7 @@ class HttpClientTransportTest {
             val hash = "ab".repeat(32)
             val executor = StubResponseExecutor(
                 statusCode = 200,
+                contentType = "application/json",
                 body = """{"hash":"$hash","status":{"kind":"$kind"},"scope":"global","resolved_from":"state"}"""
                     .toByteArray(StandardCharsets.UTF_8),
             )
@@ -4658,6 +4836,7 @@ class HttpClientTransportTest {
                 val hash = "ab".repeat(32)
                 val executor = StubResponseExecutor(
                     statusCode = 200,
+                    contentType = "application/json",
                     body =
                         """{"hash":"$hash","status":{"kind":"$kind"$statusFields},"scope":"global","resolved_from":"$source"}"""
                             .toByteArray(StandardCharsets.UTF_8),
@@ -4708,6 +4887,99 @@ class HttpClientTransportTest {
             }
             assertIs<TransactionStatusHttpException>(error.cause)
             assertEquals(statusCode, (error.cause as TransactionStatusHttpException).status)
+        }
+    }
+
+    @Test
+    fun waitForTransactionStatusReconcilesPastQueueAndCacheWithoutResubmitting() {
+        val hash = "ab".repeat(32)
+        fun applied(source: String) =
+            """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"$source"}"""
+        val backend = QueueResponseExecutor(listOf(
+            200 to """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""",
+            200 to applied("cache"),
+            200 to applied("state"),
+        ))
+        val ambiguous = AmbiguousTransactionSubmissionException(hash, 202, null, null, null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val options = PipelineStatusOptions(intervalMillis = 1, maxAttempts = 3)
+            val result = ambiguous.reconcileWith(client, options).get(5, TimeUnit.SECONDS)
+            TransactionFinality.requireApplied(result, hash)
+            assertEquals(3, backend.requests.size)
+            assertTrue(backend.requests.all { it.method == "GET" && it.uri.query == "hash=$hash&scope=global" })
+        }
+    }
+
+    @Test
+    fun publicPipelineStatusRejectsStateResolvedAppliedWithoutHeight() {
+        val hash = "ab".repeat(32)
+        for (scope in listOf("local", "global")) {
+            val payload = mapOf(
+                "hash" to hash,
+                "status" to mapOf("kind" to "Applied"),
+                "scope" to scope,
+                "resolved_from" to "state",
+            )
+            val error = assertFailsWith<IllegalStateException> {
+                PipelineStatusExtractor.normalizePublicStatus(payload)
+            }
+            assertContains(error.message.orEmpty(), "height")
+        }
+        val body = """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}"""
+        val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray(), contentType = "application/json")
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val error = assertFailsWith<CompletionException> {
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
+            }
+            assertIs<IllegalStateException>(error.cause)
+        }
+    }
+
+    @Test
+    fun waitForTransactionStatusContinuesPastQueueAndCacheAppliedWithoutHeight() {
+        val hash = "ab".repeat(32)
+        val backend = QueueResponseExecutor(listOf(
+            200 to """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"queue"}""",
+            200 to """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"cache"}""",
+            200 to """{"hash":"$hash","status":{"kind":"Applied","block_height":9},"scope":"global","resolved_from":"state"}""",
+        ))
+        val observations = mutableListOf<Map<String, Any>>()
+        val options = PipelineStatusOptions(intervalMillis = 0, maxAttempts = 3, observer = { _, payload, _ ->
+            observations.add(payload)
+        })
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val outcome = client.waitForTransactionStatus(hash, options).get(5, TimeUnit.SECONDS)
+            TransactionFinality.requireApplied(outcome, hash)
+            assertEquals(listOf("queue", "cache", "state"), observations.map { it["resolved_from"] })
+            for (pending in observations.take(2)) {
+                assertEquals(mapOf("kind" to "Applied"), pending["status"])
+                assertFailsWith<IllegalStateException> { TransactionFinality.requireApplied(pending, hash) }
+            }
+            assertEquals(3, backend.requests.size)
+        }
+    }
+
+    @Test
+    fun publicPipelineStatusRequiresExactPositiveU64BlockHeights() {
+        val hash = "ab".repeat(32)
+        fun observe(height: String, source: String = "state"): Map<String, Any> {
+            val body = """{"hash":"$hash","status":{"kind":"Applied","block_height":$height},"scope":"global","resolved_from":"$source"}"""
+            val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray(), contentType = "application/json")
+            return HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
+            }
+        }
+
+        for (height in listOf("1", "18446744073709551615")) {
+            val payload = observe(height)
+            TransactionFinality.requireApplied(payload, hash)
+            assertEquals(height, (payload["status"] as Map<*, *>)["block_height"].toString())
+        }
+        for (source in listOf("state", "cache", "queue")) {
+            for (height in listOf("null", "0", "-1", "1.0", "1e2", "1.0000000000000001", "18446744073709551616")) {
+                val error = assertFailsWith<CompletionException>("$source $height") { observe(height, source) }
+                assertIs<IllegalStateException>(error.cause)
+            }
         }
     }
 
@@ -4836,6 +5108,7 @@ class HttpClientTransportTest {
         val hash = "fd".repeat(32)
         val executor = StubResponseExecutor(
             statusCode = 200,
+            contentType = "application/json",
             body = """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}"""
                 .toByteArray(StandardCharsets.UTF_8),
         )
@@ -4957,7 +5230,7 @@ class HttpClientTransportTest {
               "tunnel_addresses": ["10.208.0.2/32"],
               "mtu_bytes": 1280,
               "display_billing_label": "standard XOR",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "settlement_grace_secs": 120,
               "flow_label_bits": 24,
@@ -4985,8 +5258,8 @@ class HttpClientTransportTest {
               "lease_secs": 600,
               "quote_expires_at_ms": 1700000600000,
               "fee_asset_id": "xor#universal.universal",
-              "escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "route_pushes": ["0.0.0.0/0"],
               "excluded_routes": [],
@@ -5011,7 +5284,7 @@ class HttpClientTransportTest {
             }
         """.trimIndent()
 
-    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(780)
+    private fun vpnHelperTicketHex(): String = "5356504e48543100" + "00".repeat(781)
 
     private fun vpnSessionJson(sessionId: String, quoteId: String, paymentTxHash: String): String =
         """
@@ -5028,8 +5301,8 @@ class HttpClientTransportTest {
               "payment_reference": "$quoteId",
               "payment_tx_hash": "$paymentTxHash",
               "fee_asset_id": "xor#universal.universal",
-              "escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "flow_label_bits": 24,
               "padding_budget_ms": 15,
@@ -5090,8 +5363,8 @@ class HttpClientTransportTest {
               "quote_id": "$quoteId",
               "payment_tx_hash": "$paymentTxHash",
               "fee_asset_id": "xor#universal.universal",
-              "escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-              "operator_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "escrow_account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+              "operator_account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "lease_fee": "1000000.25",
               "earned_fee": "$earned",
               "refunded_fee": "$refunded",
@@ -5253,11 +5526,10 @@ class HttpClientTransportTest {
             ),
         )
         val signature = ByteArray(64) { (seed + 1).toByte() }
-        val publicKey = TestEd25519Keys.publicKey(seed + 2)
         return SignedTransaction(
             encoded,
             signature,
-            publicKey,
+            TestEd25519Keys.witness(0x37),
             codec.schemaName(),
         )
     }
@@ -5404,24 +5676,22 @@ class HttpClientTransportTest {
         val signatureHex: String,
     )
 
-    private fun signedIdentifierReceiptFixture(payload: IdentifierResolutionPayload): IdentifierReceiptFixture {
-        val generator = KeyPairGenerator.getInstance("Ed25519")
-        val keyPair = generator.generateKeyPair()
-        val rawPublicKey = rawEd25519PublicKey(keyPair)
-        val payloadBytes = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        val message = IrohaHash.prehash(payloadBytes)
-        val signer = Signature.getInstance("Ed25519")
-        signer.initSign(keyPair.private)
-        signer.update(message)
-        return IdentifierReceiptFixture(
-            resolverPublicKey = "ed25519:" + encodePublicKeyMultihash(0x01, rawPublicKey),
-            signatureHex = hex(signer.sign()).lowercase(),
-        )
-    }
-
-    private fun rawEd25519PublicKey(keyPair: KeyPair): ByteArray {
-        val encoded = keyPair.public.encoded
-        return encoded.copyOfRange(encoded.size - 32, encoded.size)
+    private fun signedIdentifierReceiptFixture(
+        payload: IdentifierResolutionPayload,
+        message: ByteArray = "iroha.identifier.resolution.v1\u0000".toByteArray(StandardCharsets.US_ASCII) +
+            IdentifierReceiptCanonicalEncoder.encodePayload(payload),
+        algorithm: SigningAlgorithm = SigningAlgorithm.ML_DSA_87,
+    ): IdentifierReceiptFixture {
+        val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(algorithm, ByteArray(32) { 0x42 })
+        try {
+            val curve = if (algorithm == SigningAlgorithm.ML_DSA_87) 0x10 else 0x02
+            return IdentifierReceiptFixture(
+                resolverPublicKey = encodePublicKeyMultihash(curve, publicKey),
+                signatureHex = hex(NativeSignerBridge.signDetached(algorithm, privateKey, message)).lowercase(),
+            )
+        } finally {
+            privateKey.fill(0)
+        }
     }
 
     private fun sampleIdentifierResolutionPayload(
@@ -5444,30 +5714,34 @@ class HttpClientTransportTest {
                 executedAtMs = 42L,
                 expiresAtMs = 142L,
             ),
-            opening = sampleOpening(),
+            opening = RamLfeOutputOpening(sampleOpening().payload, "aa".repeat(SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH)),
             opaqueId = "opaque:" + "11".repeat(32),
             receiptHash = "22".repeat(31) + "23",
             uaid = "uaid:" + "33".repeat(31) + "35",
-            accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         )
 
     private fun sampleIdentifierVerifierPolicy(
         resolverPublicKey: String,
         policyId: String = "email#retail",
+        active: Boolean = true,
+        openingKey: String = resolverPublicKey,
+        phoneAttestor: String? = null,
     ): IdentifierPolicySummary =
         IdentifierPolicySummary(
             policyId = policyId,
-            programId = policyId,
+            programId = "identifier_lookup_retail",
             owner = "owner",
-            active = true,
-            normalization = IdentifierNormalization.PHONE_E164,
+            active = active,
+            normalization = IdentifierNormalization.EMAIL_ADDRESS,
             resolverPublicKey = resolverPublicKey,
             backend = "hkdf-sha3-512-prf-v1",
-            inputEncryption = "bfv-v1",
+            inputEncryption = null,
             inputEncryptionPublicParameters = null,
             inputEncryptionPublicParametersDecoded = null,
             note = null,
-            outputOpeningPublicKey = resolverPublicKey,
+            outputOpeningPublicKey = openingKey,
+            phoneRetailAttestorPublicKey = phoneAttestor,
         )
 
     private fun hex(bytes: ByteArray): String =
@@ -5481,7 +5755,12 @@ class HttpClientTransportTest {
         val signer = Ed25519Signer()
         signer.init(true, privateKey)
         signer.update(hash, 0, hash.size)
-        return AccountOnboardingPlanReceiptV1(body, hex(hash), hex(signer.generateSignature()))
+        return AccountOnboardingPlanReceiptV1(
+            body,
+            hex(hash),
+            hex(signer.generateSignature()),
+            encodePublicKeyMultihash(0x01, privateKey.generatePublicKey().encoded),
+        )
     }
 
     private data class AtomicOnboardingProofFixture(
@@ -6125,21 +6404,6 @@ class HttpClientTransportTest {
             note = null,
             outputOpeningPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
         )
-    private fun sampleHkdfOwnerPolicy(): IdentifierPolicySummary =
-        IdentifierPolicySummary(
-            policyId = "string#retail",
-            programId = "string-retail-fixture",
-            owner = "owner",
-            active = true,
-            normalization = IdentifierNormalization.EXACT,
-            resolverPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-            backend = "hkdf-sha3-512-prf-v1",
-            inputEncryption = null,
-            inputEncryptionPublicParameters = null,
-            inputEncryptionPublicParametersDecoded = null,
-            note = null,
-            outputOpeningPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-        )
     private fun sampleBfvParameters(): IdentifierBfvPublicParameters =
         IdentifierBfvPublicParameters(
             IdentifierBfvPublicParameters.Parameters(8L, 257L, 16_842_752L, 12),
@@ -6199,6 +6463,7 @@ class HttpClientTransportTest {
             return CompletableFuture.completedFuture(
                 TransportResponse.builder()
                     .setStatusCode(statusCode)
+                    .apply { if (body.isNotEmpty()) addHeader("Content-Type", "application/json") }
                     .setBody(body.toByteArray(StandardCharsets.UTF_8))
                     .build(),
             )
@@ -6207,8 +6472,11 @@ class HttpClientTransportTest {
 
     private class TrackingExecutor(
         private val expectedHash: String,
-        private val submitHeaderHash: String?,
+        private val submitHeaderHash: String,
+        private val signedHeaderHash: String = expectedHash,
     ) : HttpTransportExecutor {
+        var submissions = 0
+            private set
         var observedExpectedHash = false
             private set
         var observedCommittedAsPending = false
@@ -6220,12 +6488,12 @@ class HttpClientTransportTest {
                 return CompletableFuture.completedFuture(compatibleCapabilitiesResponse())
             }
             if (request.method == "POST") {
+                submissions++
                 val builder = TransportResponse.builder()
                     .setStatusCode(202)
                     .setBody(byteArrayOf())
-                if (submitHeaderHash != null) {
-                    builder.addHeader("x-iroha-entrypoint-hash", submitHeaderHash)
-                }
+                    .addHeader("x-iroha-entrypoint-hash", submitHeaderHash)
+                    .addHeader("x-iroha-signed-transaction-hash", signedHeaderHash)
                 return CompletableFuture.completedFuture(builder.build())
             }
             if (request.method == "GET") {
@@ -6240,6 +6508,7 @@ class HttpClientTransportTest {
                 return CompletableFuture.completedFuture(
                     TransportResponse.builder()
                         .setStatusCode(200)
+                        .addHeader("Content-Type", "application/json")
                         .setBody(
                             """{"hash":"$expectedHash","status":{"kind":"$kind"${if (kind == "Applied") ",\"block_height\":7" else ""}},"scope":"global","resolved_from":"${if (kind == "Applied") "state" else "cache"}"}"""
                                 .toByteArray(StandardCharsets.UTF_8),
@@ -6258,14 +6527,14 @@ class HttpClientTransportTest {
                 .setStatusCode(200)
                 .setBody(
                     (
-                        "{\"data_model_version\":4,\"signed_transaction_schema_hash_hex\":" +
+                        "{\"data_model_version\":5,\"signed_transaction_schema_hash_hex\":" +
                             "\"7ab5ff9c572efb316deac478f19209c5\"}"
                         ).toByteArray(StandardCharsets.UTF_8),
                 )
                 .build()
     }
     private fun retailFeeAssessmentFixture(): JsonValue = JsonValue.parse(
-        """{"account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","retail_enrolled":true,"billing_month_start_ms":1788181200000,"policy_revision":1,"payments_used_before":49,"qualifying_payments":0,"fee_minor":0,"state_commitment":"0101010101010101010101010101010101010101010101010101010101010101","intent_hash":"410701273FD5B99A11D37224A556E1446890C74794CF495857F88F3CFFBB193F","expires_at_ms":1788934500000}""",
+        """{"account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","retail_enrolled":true,"billing_month_start_ms":1788181200000,"policy_revision":1,"payments_used_before":49,"qualifying_payments":0,"fee_minor":0,"state_commitment":"0101010101010101010101010101010101010101010101010101010101010101","intent_hash":"410701273FD5B99A11D37224A556E1446890C74794CF495857F88F3CFFBB193F","expires_at_ms":1788934500000}""",
     )
 
 }

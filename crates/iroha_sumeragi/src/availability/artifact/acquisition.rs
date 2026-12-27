@@ -1,4 +1,7 @@
 //! Source-bound actual-row acquisition. Signature-table possession never counts as custody.
+#[cfg(test)]
+mod lean_trace;
+
 use super::{
     AvailabilityError, AvailabilitySource, AvailableBody, RowBytes, VerifiedAvailability,
     VerifiedManifest, VerifiedMaterial, verify_manifest,
@@ -147,7 +150,7 @@ impl PayloadAcquisition {
                 block_hash: self.source.block_hash(),
             },
             frame: &self.manifest.availability,
-            config: self.source.config(),
+            config: self.source.manifest_config(),
         }
     }
     /// Admit and retain one actual distinct row. On error return the exact original chunk.

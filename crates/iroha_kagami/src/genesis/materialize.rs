@@ -3,6 +3,7 @@
 use crate::{Outcome, RunArgs, tui};
 use clap::Parser;
 use color_eyre::eyre::WrapErr as _;
+use iroha_data_model::account::address::ChainDiscriminantGuard;
 use iroha_genesis::{GenesisSourceTemplate, validate_genesis_manifest_json};
 use std::{
     io::{BufWriter, Write},
@@ -33,6 +34,7 @@ impl<T: Write> RunArgs<T> for Args {
         if has_topology {
             super::ensure_genesis_topology_is_generation_zero(&manifest)?;
         }
+        let _chain = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
         let mut json = norito::json::to_json_pretty(&manifest)?;
         json.push('\n');
         validate_genesis_manifest_json(json.as_bytes())

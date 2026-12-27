@@ -230,7 +230,7 @@ pub fn begin_final_promotion_check_v1(
         || expected.control_revision > FINAL_PROMOTION_CUSTODY_MAX_REVISIONS_V1
         || !super::valid_deployment(deployment_id)
         || validate_native_signatory_v1(&expected.observer).is_err()
-        || expected.expected_operator.try_signatory().is_none()
+        || expected.expected_operator.class() != iroha_data_model::account::AccountClass::SingleKey
         || expected.observer == expected.expected_operator
         || expected.control_digest == [0; 32]
         || expected.request.original_custody.record_digest == [0; 32]

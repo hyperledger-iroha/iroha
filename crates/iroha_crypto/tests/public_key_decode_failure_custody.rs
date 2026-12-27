@@ -85,6 +85,9 @@ fn algorithms() -> &'static [Algorithm] {
         Algorithm::Ed25519,
         Algorithm::Secp256k1,
         Algorithm::MlDsa,
+        Algorithm::MlDsa87,
+        #[cfg(feature = "pqc")]
+        Algorithm::AigisSig2Sm3,
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal,
         #[cfg(feature = "bls")]
@@ -105,8 +108,17 @@ fn algorithms() -> &'static [Algorithm] {
 }
 fn key(algorithm: Algorithm) -> PublicKey {
     #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::MlDsa87 {
+        return PublicKey::from_bytes(algorithm, &[0x5b; 2592]).unwrap();
+    }
+    #[cfg(not(feature = "pqc"))]
     if algorithm == Algorithm::MlDsa {
         return PublicKey::from_bytes(algorithm, &[0x5b; 1952]).unwrap();
+    }
+    #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::AigisSig2Sm3 {
+        let bytes = [0x5b; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES];
+        return PublicKey::from_bytes(algorithm, &bytes).unwrap();
     }
     KeyPair::try_from_seed(vec![0x5b; 32], algorithm)
         .unwrap()
@@ -151,7 +163,14 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             );
             cases.push(vec![0xff; 33]);
         }
-        Algorithm::MlDsa => {}
+        Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::AigisSig2Sm3 => {
+            // Every byte after the seed is a coefficient, at most 236.
+            let mut coefficient_over_bound = payload.to_vec();
+            *coefficient_over_bound.last_mut().unwrap() = 237;
+            cases.push(coefficient_over_bound);
+            cases.push(vec![0xff; payload.len()]);
+        }
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];
@@ -432,6 +451,9 @@ fn fresh_thread_byte_sequence_relations_allocate_zero() {
 fn arbitrary_decoder_hook_has_separate_cold_process_custody() {
     const CHILD: &str = "IROHA_TEST_PUBLIC_KEY_HOOK_CHILD";
     if std::env::var_os(CHILD).is_some() {
+        // Resolve only trace policy. The Windows environment lookup allocates
+        // a UTF-16 key, independently of the decoder and its panic hook.
+        assert!(!norito::debug_trace_enabled());
         // A fixed-width scalar field is decoded in place. No arbitrary decoder
         // runs for it, so even a cold process installs no panic hook.
         let (scalar, scalar_calls) =
@@ -457,6 +479,7 @@ fn arbitrary_decoder_hook_has_separate_cold_process_custody() {
             "--nocapture",
         ])
         .env(CHILD, "1")
+        .env_remove("NORITO_TRACE")
         .output()
         .unwrap();
     assert!(

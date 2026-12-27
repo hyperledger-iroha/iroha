@@ -324,7 +324,12 @@ impl JoinedTraceCommitmentPlanV1 {
                             })?;
                     }
                     RetainedReplayBuilderV1::Selected(builder) => {
+                        #[cfg(test)]
+                        let absorption =
+                            observation.enter(commitment_observation::OperationV1::RowAbsorption);
                         builder.absorb_selected_columns_v1(&evaluations)?;
+                        #[cfg(test)]
+                        absorption.complete();
                         super::initial_evaluated_column::drop_completed_v1(evaluations);
                         drop_completed_field_columns_v1(batch);
                     }
@@ -344,7 +349,14 @@ impl JoinedTraceCommitmentPlanV1 {
                 let (result, cut) = builder.finish_retaining_cut_v1()?;
                 Ok((result, Some(cut)))
             }
-            RetainedReplayBuilderV1::Selected(builder) => Ok((builder.finish_v1()?, None)),
+            RetainedReplayBuilderV1::Selected(builder) => {
+                #[cfg(test)]
+                let binding = observation.enter(commitment_observation::OperationV1::RootBinding);
+                let result = builder.finish_v1()?;
+                #[cfg(test)]
+                binding.complete();
+                Ok((result, None))
+            }
         }
     }
 

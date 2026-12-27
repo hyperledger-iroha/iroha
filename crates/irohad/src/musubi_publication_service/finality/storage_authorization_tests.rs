@@ -132,13 +132,14 @@ pub(super) fn dispatch(
     let key = keypair(0x31);
     assert_eq!(request.publisher, AccountId::new(key.public_key().clone()));
     let signature = SignatureOf::try_new(key.private_key(), &payload).unwrap();
-    let authorization = MusubiPublicationRuntimeAuthorizationV1 {
+    let authorization = MusubiPublicationRuntimeAuthorizationV1::new(
         payload,
-        approvals: vec![MusubiPublicationRuntimeAuthorizationApprovalV1 {
+        vec![MusubiPublicationRuntimeAuthorizationApprovalV1 {
             public_key: key.public_key().clone(),
             signature,
         }],
-    };
+        None,
+    );
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(norito::encode_canonical(&authorization).unwrap());
     let response = service.handle(MusubiPublicationPrivateHttpRequestV1 {

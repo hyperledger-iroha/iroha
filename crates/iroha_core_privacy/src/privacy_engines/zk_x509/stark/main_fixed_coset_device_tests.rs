@@ -317,6 +317,7 @@ fn retained_prefix_mixed_device_batches_keep_values_poison_failures_and_clear_ow
 #[test]
 #[ignore = "requires actual Metal and full native19 repeated fixed stripes; absence is a failure"]
 fn required_metal_repeated_native19_fixed_stripes_match_every_cpu_byte() {
+    use crate::privacy_engines::zk_x509::private_table::{PrivateTableV1, zeroize_fields_v1};
     use fastpq_prover::goldilocks_transform::available_goldilocks_transform_backend_v1;
     assert_eq!(
         available_goldilocks_transform_backend_v1(),
@@ -324,45 +325,87 @@ fn required_metal_repeated_native19_fixed_stripes_match_every_cpu_byte() {
         "required actual Metal backend"
     );
     let layout = AggregateProofLayoutV1::for_full_profile_v1().unwrap();
-    let policy = MainBoundedTransformPolicyV1::for_assembly_v1(&layout, 288_345_698).unwrap();
-    assert_eq!(policy.columns_v1(1 << 19), 8);
-    for native_log in [8, 19] {
-        // Eleven columns exercise a full eight-column submission and its tail.
-        let original = coefficients(native_log, 11);
-        let mut cpu = MainFixedCosetV1::new_v1(native_log, original.clone()).unwrap();
-        let mut metal = MainFixedCosetV1::new_v1(native_log, original)
-            .unwrap()
-            .with_transform_policy_v1(policy)
-            .unwrap();
-        let observation = ObservationV1::begin_v1();
-        for ordinal in 0..4 {
-            let coordinates = stripe(native_log, native_log, native_log + 2, ordinal);
-            let expected = cpu.evaluate_v1(coordinates).unwrap();
-            let actual = metal
-                .evaluate_with_v1(
-                    coordinates,
-                    |words, root, direction| {
-                        let backend = transform_preserving_caller_allocation(
-                            words,
-                            root,
-                            direction,
-                            fastpq_prover::ExecutionMode::Gpu,
-                        )?;
-                        assert_eq!(backend, Backend::Metal);
-                        Ok(backend)
-                    },
-                    goldilocks_transform_completion_uncertain_v1,
-                )
+    // Keep both actual admission widths and their three-column tail. The
+    // larger assembly leaves enough residual space for four native19 columns.
+    for (assembly, width, retained) in [
+        (288_345_698, 4, 0),
+        (215_244_730, 8, 0),
+        (215_244_730, 8, 8),
+    ] {
+        let policy = MainBoundedTransformPolicyV1::for_assembly_v1(&layout, assembly).unwrap();
+        assert_eq!(policy.columns_v1(1 << 19), width);
+        for native_log in [8, 19] {
+            let original = coefficients(native_log, 11);
+            let prefix = original[..retained]
+                .iter()
+                .map(|column| PrivateTableV1::new(column.clone(), zeroize_fields_v1))
+                .collect::<Vec<_>>();
+            let mut cpu = MainFixedCosetV1::new_v1(native_log, original.clone()).unwrap();
+            let mut metal = MainFixedCosetV1::new_v1(native_log, original)
+                .unwrap()
+                .with_transform_policy_v1(policy)
+                .unwrap()
+                .with_coefficient_prefix_v1(&prefix)
                 .unwrap();
-            for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
-                assert_eq!(actual.0.to_le_bytes(), expected.0.to_le_bytes());
+            let observation = ObservationV1::begin_v1();
+            for ordinal in 0..4 {
+                let coordinates = stripe(native_log, native_log, native_log + 2, ordinal);
+                let expected = cpu.evaluate_v1(coordinates).unwrap();
+                let mut forwards = Vec::new();
+                let mut inverses = Vec::new();
+                let actual = metal
+                    .evaluate_with_v1(
+                        coordinates,
+                        |words, root, direction| {
+                            match direction {
+                                Direction::Forward => forwards.push(words.len()),
+                                Direction::Inverse => inverses.push(words.len()),
+                            }
+                            let backend = transform_preserving_caller_allocation(
+                                words,
+                                root,
+                                direction,
+                                fastpq_prover::ExecutionMode::Gpu,
+                            )?;
+                            assert_eq!(backend, Backend::Metal);
+                            Ok(backend)
+                        },
+                        goldilocks_transform_completion_uncertain_v1,
+                    )
+                    .unwrap();
+                let batches: &[usize] = if native_log == 19 && width == 4 {
+                    &[4, 4, 3]
+                } else {
+                    &[8, 3]
+                };
+                assert_eq!(forwards, batches);
+                assert_eq!(
+                    inverses,
+                    if ordinal == 0 {
+                        &[][..]
+                    } else if retained == 8 {
+                        &[3][..]
+                    } else {
+                        batches
+                    }
+                );
+                assert_eq!(actual.len(), expected.len());
+                assert!(actual.iter().all(|column| column.len() == coordinates.rows));
+                for (actual, expected) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                    assert_eq!(actual.0.to_le_bytes(), expected.0.to_le_bytes());
+                }
             }
+            let receipt = observation.finish_v1().public_text_v1();
+            assert!(receipt.contains("fixed_coset_metal_forward_columns=44"));
+            assert!(receipt.contains(&format!(
+                "fixed_coset_metal_inverse_columns={}",
+                3 * (11 - retained)
+            )));
+            assert!(receipt.contains("fixed_coset_cpu_forward_columns=44"));
+            assert!(receipt.contains("fixed_coset_cpu_inverse_columns=33"));
+            println!(
+                "native_log={native_log}; assembly={assembly}; retained={retained}; repeated_fixed_stripes=4; {receipt}"
+            );
         }
-        let receipt = observation.finish_v1().public_text_v1();
-        assert!(receipt.contains("fixed_coset_metal_forward_columns=44"));
-        assert!(receipt.contains("fixed_coset_metal_inverse_columns=33"));
-        assert!(receipt.contains("fixed_coset_cpu_forward_columns=44"));
-        assert!(receipt.contains("fixed_coset_cpu_inverse_columns=33"));
-        println!("native_log={native_log}; repeated_fixed_stripes=4; {receipt}");
     }
 }

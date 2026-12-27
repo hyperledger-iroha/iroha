@@ -74,6 +74,69 @@ fn private_is_erased<P: ThresholdBlsPurpose>(owner: &PreparedDkgSecretsCheckpoin
     assert!(is_zero(&record.contributions));
 }
 
+#[cfg(feature = "pqc")]
+#[test]
+fn mldsa_lifecycle_binds_private_checkpoint_and_restores_without_allocations() {
+    let parameters = parameters::<BeaconPurpose>(4);
+    let budget = AllocationBudget::new(2 * 1024 * 1024);
+    let mut original = PreparedDkgSecretsCheckpointV1::new(&parameters, 4, &budget).unwrap();
+    let mut recovery = PreparedDkgSecretsCheckpointV1::new(&parameters, 4, &budget).unwrap();
+    let identity = KeyPair::try_from_seed(vec![0xa3; 32], Algorithm::MlDsa).unwrap();
+    let other = KeyPair::try_from_seed(vec![0xa4; 32], Algorithm::MlDsa).unwrap();
+    let unsupported = KeyPair::try_from_seed(vec![0xa5; 32], Algorithm::Ed25519).unwrap();
+    let context = binding(&parameters, 4, &identity, 1);
+    let bad_context = binding(&parameters, 4, &unsupported, 1);
+    let mut rng = ChaCha20Rng::from_seed([0x68; 32]);
+    let recipient = HybridKeyPair::try_generate(&mut rng).unwrap();
+    let (dealer, proof) = DasRenDealerSecret::generate_with_rng(&parameters, 4, &mut rng).unwrap();
+    warm_nonce();
+    budget.set_limit_bytes(0);
+    without_allocations(|| {
+        assert!(matches!(
+            original.seal(&bad_context, &unsupported, &recipient, Some(&dealer), &[]),
+            Err(DkgCheckpointErrorV1::Binding)
+        ));
+        original
+            .seal(&context, &identity, &recipient, Some(&dealer), &[])
+            .unwrap();
+        assert!(matches!(
+            original.encrypted_record_for(&context, &other),
+            Err(DkgCheckpointErrorV1::Binding)
+        ));
+        let bytes = original.encrypted_record_for(&context, &identity).unwrap();
+        recovery
+            .restore(
+                bytes,
+                &context,
+                &identity,
+                recipient.public(),
+                std::slice::from_ref(&proof),
+                norito::canonical_decode_limits(bytes.len()),
+            )
+            .unwrap();
+    });
+    private_is_erased(&original);
+    private_is_erased(&recovery);
+    let (restored_recipient, restored_dealer, _) = recovery.finish().ok().unwrap().into_owners();
+    assert_eq!(
+        restored_recipient.public().x25519_bytes(),
+        recipient.public().x25519_bytes()
+    );
+    assert_eq!(
+        restored_recipient.public().kyber_bytes(),
+        recipient.public().kyber_bytes()
+    );
+    let actual = restored_dealer
+        .unwrap()
+        .private_share(&parameters, &proof, 1)
+        .unwrap();
+    let expected = dealer.private_share(&parameters, &proof, 1).unwrap();
+    assert_eq!(
+        *actual.components_for_authenticated_encryption(),
+        *expected.components_for_authenticated_encryption()
+    );
+}
+
 #[test]
 fn genuine_owner_drop_and_private_file_restart_restores_exact_hybrid_and_dealer_at_both_bounds() {
     for n in [4, THRESHOLD_BLS_MAX_COMMITTEE_SIZE_V1] {

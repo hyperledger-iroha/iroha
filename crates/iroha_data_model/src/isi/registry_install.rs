@@ -6,13 +6,18 @@ use super::InstructionRegistry;
 
 /// Retain the supplied original registry regardless of who initializes the slot first.
 ///
-/// Initialization admits only the supplied owner. Once initialization completes, the same
-/// poison-aware write lock installs that owner; a competing initializer cannot discard it.
+/// Publish each owner exactly once. A cold install must never write its Arc
+/// again after a second install, since readers use a retained Arc to detect
+/// replacement across a canonical length measurement.
 pub(super) fn install(
     slot: &OnceLock<RwLock<Arc<InstructionRegistry>>>,
     registry: Arc<InstructionRegistry>,
 ) {
-    let lock = slot.get_or_init(|| RwLock::new(Arc::clone(&registry)));
+    let mut pending = Some(registry);
+    let lock = slot.get_or_init(|| RwLock::new(pending.take().expect("original registry")));
+    let Some(registry) = pending else {
+        return;
+    };
     let mut guard = lock
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

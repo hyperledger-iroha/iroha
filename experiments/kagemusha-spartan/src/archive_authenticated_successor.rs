@@ -288,13 +288,7 @@ fn with_retained_inputs(
     let originals = fixture("KAGEMUSHA_SPARTAN_ARCHIVE_RAW_ORIGINALS");
     let wallet = fixture("KAGEMUSHA_SPARTAN_DEVICE_ROOT");
     let bundle = fixture("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS");
-    let load = |name| fs::read(bundle.join(name)).unwrap();
-    let params = native::device_fixture::install(
-        &load("program-bundle.norito"),
-        &load("parameter-manifest.norito"),
-        load("parameter-signature.bin").try_into().unwrap(),
-    )
-    .unwrap();
+    let params = native::device_fixture::install_test_bundle(&bundle).unwrap();
     let scheme = native::device_fixture::scheme().scheme_id();
     let engine = NativeEngine::default();
     let paths: Vec<_> = fs::read_dir(originals)

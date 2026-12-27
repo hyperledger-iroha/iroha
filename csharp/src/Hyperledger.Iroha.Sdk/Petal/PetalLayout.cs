@@ -43,7 +43,7 @@ public readonly record struct PetalKanaTile(int Band, int Row, int Column, doubl
 }
 
 /// <summary>
-/// Normative Petal frame geometry (format 5).
+/// Normative Petal frame geometry (format 6).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -152,6 +152,12 @@ public static class PetalLayout
 
     /// <summary>Radius of the notch cut into each petal tip.</summary>
     public const double FinderNotchRadius = 6.0;
+
+    /// <summary>Distance from the finder centre to each pink stamen along a petal axis.</summary>
+    public const double FinderStamenDistance = 26.0;
+
+    /// <summary>Radius of each pink stamen.</summary>
+    public const double FinderStamenRadius = 6.0;
 
     /// <summary>Outer radius of a finder blossom (tip of a petal).</summary>
     public const double FinderOuter = 60.0;
@@ -856,6 +862,15 @@ public static class PetalLayout
 
     /// <summary>Shared finder centre table (no copy, no enumerator allocation).</summary>
     internal static ReadOnlySpan<PetalPoint> FinderCenterTable => FinderCenterValues;
+
+    /// <summary>Pink stamen offsets relative to each finder centre.</summary>
+    internal static ReadOnlySpan<PetalPoint> FinderStamenOffsets => StamenOffsets;
+
+    private static readonly PetalPoint[] StamenOffsets = Enumerable.Range(0, FinderPetals).Select(static petal =>
+    {
+        var angle = -(Math.PI / 2.0) + Math.Tau * petal / FinderPetals;
+        return new PetalPoint(FinderStamenDistance * Math.Cos(angle), FinderStamenDistance * Math.Sin(angle));
+    }).ToArray();
 
     /// <summary>Shared ring radius table.</summary>
     internal static ReadOnlySpan<double> RingRadiusTable => RingRadiiValues;

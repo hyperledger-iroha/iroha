@@ -23,12 +23,16 @@ class KeystoreKeySecurityPolicyTest {
             .setSigningAlgorithm(SigningAlgorithm.ML_DSA)
             .build()
         for (manager in listOf(
+            IrohaKeyManager.withDefaultProviders(),
+            IrohaKeyManager.withSoftwareProvider(),
+            IrohaKeyManager.fromProviders(listOf(SoftwareKeyProvider())),
             IrohaKeyManager.withDefaultProviders(parameters),
             IrohaKeyManager.withDefaultProviders(
                 parameters,
                 KeystoreTelemetryEmitter.noop(),
             ),
         )) {
+            assertEquals(SigningAlgorithm.ML_DSA, manager.signingAlgorithm())
             assertEquals(
                 listOf(KeyProviderMetadata.HardwareSecurityLevel.NONE),
                 manager.providerMetadata().map { it.securityLevel },
@@ -38,7 +42,7 @@ class KeystoreKeySecurityPolicyTest {
 
     @Test
     fun `required hardware policies reject a weaker existing alias`() {
-        val existing = SoftwareKeyProvider().generateEphemeral()
+        val existing = SoftwareKeyProvider(SigningAlgorithm.ED25519).generateEphemeral()
         val backend = MixedSecurityBackend(
             capability = KeyProviderMetadata.strongBox("mixed-keystore", false),
             keySecurity = KeyProviderMetadata.software("mixed-keystore"),
@@ -93,7 +97,7 @@ class KeystoreKeySecurityPolicyTest {
     @Test
     fun `direct Android backend policy retries preferred generation without StrongBox`() {
         val requests = mutableListOf<KeyGenParameters>()
-        val expected = SoftwareKeyProvider().generateEphemeral()
+        val expected = SoftwareKeyProvider(SigningAlgorithm.ED25519).generateEphemeral()
         val parameters = KeyGenParameters.Builder()
             .setPreferStrongBox(true)
             .build()
@@ -127,7 +131,7 @@ class KeystoreKeySecurityPolicyTest {
         assertFailsWith<KeyManagementException> {
             generateAndroidKeystoreWithPreferredStrongBoxFallback(parameters) {
                 attempts += 1
-                KeyGenerationResult(SoftwareKeyProvider().generateEphemeral(), false)
+                KeyGenerationResult(SoftwareKeyProvider(SigningAlgorithm.ED25519).generateEphemeral(), false)
             }
         }
 
@@ -166,7 +170,8 @@ class KeystoreKeySecurityPolicyTest {
     fun `StrongBox required rejects generation failure without fallback`() {
         val backend = StrongBoxRequestFailingBackend(strongBoxUnavailable = true)
         val manager = IrohaKeyManager.fromProviders(
-            listOf(provider(backend), SoftwareKeyProvider()),
+            listOf(provider(backend), SoftwareKeyProvider(SigningAlgorithm.ED25519)),
+            SigningAlgorithm.ED25519,
         )
 
         assertFailsWith<KeyManagementException> {
@@ -182,7 +187,7 @@ class KeystoreKeySecurityPolicyTest {
 
     @Test
     fun `verified StrongBox existing alias remains accepted`() {
-        val existing = SoftwareKeyProvider().generateEphemeral()
+        val existing = SoftwareKeyProvider(SigningAlgorithm.ED25519).generateEphemeral()
         val strongBox = KeyProviderMetadata.strongBox("mixed-keystore", false)
         val backend = MixedSecurityBackend(
             capability = strongBox,
@@ -200,12 +205,13 @@ class KeystoreKeySecurityPolicyTest {
 
     @Test
     fun `generic provider capability is not per-key proof`() {
-        val keyPair = SoftwareKeyProvider().generateEphemeral()
+        val keyPair = SoftwareKeyProvider(SigningAlgorithm.ED25519).generateEphemeral()
         val capability = KeyProviderMetadata.strongBox("capability-only", false)
 
         for (existing in listOf(keyPair, null)) {
             val manager = IrohaKeyManager.fromProviders(
-                listOf(CapabilityOnlyProvider(capability, existing))
+                listOf(CapabilityOnlyProvider(capability, existing)),
+                SigningAlgorithm.ED25519,
             )
             assertFailsWith<KeyManagementException> {
                 manager.generateOrLoad(
@@ -230,7 +236,7 @@ class KeystoreKeySecurityPolicyTest {
     }
 
     private fun manager(backend: KeystoreBackend): IrohaKeyManager =
-        IrohaKeyManager.fromProviders(listOf(provider(backend)))
+        IrohaKeyManager.fromProviders(listOf(provider(backend)), SigningAlgorithm.ED25519)
 
     private fun provider(backend: KeystoreBackend): KeystoreKeyProvider =
         KeystoreKeyProvider(backend, KeyGenParameters.builder().build())
@@ -241,7 +247,7 @@ class KeystoreKeySecurityPolicyTest {
         private val existing: KeyPair? = null,
         private val reportGeneratedStrongBox: Boolean = false,
     ) : KeystoreBackend {
-        private val software = SoftwareKeyProvider()
+        private val software = SoftwareKeyProvider(SigningAlgorithm.ED25519)
 
         override fun load(alias: String): KeyPair? = existing
 
@@ -265,7 +271,7 @@ class KeystoreKeySecurityPolicyTest {
     private class StrongBoxRequestFailingBackend(
         private val strongBoxUnavailable: Boolean,
     ) : KeystoreBackend {
-        private val software = SoftwareKeyProvider()
+        private val software = SoftwareKeyProvider(SigningAlgorithm.ED25519)
         val requests = mutableListOf<KeyGenParameters>()
 
         override fun load(alias: String): KeyPair? = null
@@ -302,7 +308,7 @@ class KeystoreKeySecurityPolicyTest {
         private val capability: KeyProviderMetadata,
         private val existing: KeyPair?,
     ) : KeyProvider {
-        private val software = SoftwareKeyProvider()
+        private val software = SoftwareKeyProvider(SigningAlgorithm.ED25519)
 
         override fun load(alias: String): KeyPair? = existing
 

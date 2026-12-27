@@ -286,12 +286,15 @@ impl ParliamentLifecycleParametersV1 {
     /// Largest accepted JSON payload; the largest valid payload is well below it.
     pub const MAX_PAYLOAD_BYTES: usize = 4_096;
 
+    /// Canonical name used to reserve this identity during executor migration.
+    pub const PARAMETER_ID_STR: &'static str = "parliament_lifecycle_v1";
+
     /// The sole canonical custom parameter identity.
     #[must_use]
     pub fn parameter_id() -> &'static CustomParameterId {
         static ID: std::sync::OnceLock<CustomParameterId> = std::sync::OnceLock::new();
         ID.get_or_init(|| {
-            "parliament_lifecycle_v1"
+            Self::PARAMETER_ID_STR
                 .parse()
                 .expect("static parameter identity")
         })

@@ -76,7 +76,8 @@ pub fn summarize_profile(
         },
     }
 }
-fn p999_label(p999_us: Option<f64>) -> String {
+/// Format the 99.9th percentile in microseconds, or `NA` for fewer than 1,000 samples.
+pub fn p999_label(p999_us: Option<f64>) -> String {
     p999_us.map_or_else(|| "NA".to_owned(), |value| format!("{value:.3}"))
 }
 /// Print one stable machine-readable Torii profile line.
@@ -123,6 +124,7 @@ mod tests {
         assert_close(summary.p50_us, 501.0);
         assert_close(summary.p95_us, 950.0);
         assert_close(summary.p99_us, 990.0);
+        assert_eq!(p999_label(summary.p999_us), "999.000");
         assert_close(summary.p999_us.expect("p999 available"), 999.0);
         assert_close(summary.max_us, 1_000.0);
         assert_close(summary.throughput_per_sec, 500.0);
@@ -132,5 +134,6 @@ mod tests {
         let mut samples = [Duration::from_micros(1), Duration::from_micros(2)];
         let summary = summarize_profile(&mut samples, 0, 1, Duration::from_millis(1));
         assert_eq!(summary.p999_us, None);
+        assert_eq!(p999_label(summary.p999_us), "NA");
     }
 }

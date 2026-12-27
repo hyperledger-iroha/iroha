@@ -21,13 +21,17 @@ public sealed class AddressFixtureTests
 
             if (string.Equals(testCase.Category, "single", StringComparison.Ordinal))
             {
+                // The ID carries no key: it is the commitment of the fixture's key.
                 Assert.Equal(AddressClass.SingleKey, address.AddressClass);
-                Assert.Equal(testCase.Controller.PublicKeyHex, Convert.ToHexString(address.PublicKey));
+                Assert.True(AccountIdCodec.IsSingleKey(
+                    address,
+                    address.CurveIdentifier!.Value,
+                    Convert.FromHexString(testCase.Controller.PublicKeyHex!)));
             }
             else
             {
                 Assert.Equal(AddressClass.MultiSig, address.AddressClass);
-                Assert.NotEmpty(address.ControllerBytes());
+                Assert.Null(address.CurveIdentifier);
             }
         }
     }
@@ -101,7 +105,7 @@ public sealed class AddressFixtureTests
     {
         using var keyPair = Ed25519KeyPair.FromSeed(Enumerable.Repeat((byte)0x22, 32).ToArray());
         var literal = AccountAddress
-            .FromPublicKey(keyPair.PublicKey)
+            .FromCanonicalBytes(AccountIdCommitment.SingleKeyId(CurveId.Ed25519, keyPair.PublicKey))
             .ToI105(5);
         Assert.StartsWith("n5", literal, StringComparison.Ordinal);
 
@@ -109,8 +113,9 @@ public sealed class AddressFixtureTests
         var overflowException = Assert.Throws<AccountAddressException>(() =>
             AccountAddress.Parse(overflow));
 
-        Assert.Equal(AccountAddressErrorCode.InvalidI105Discriminant, overflowException.Code);
-        Assert.Contains("unsigned 16-bit integer", overflowException.Message, StringComparison.Ordinal);
+        // As in Rust, 65536 is no u16 reading, and each shorter reading takes payload digits
+        // that then fail the checksum.
+        Assert.Equal(AccountAddressErrorCode.ChecksumMismatch, overflowException.Code);
 
         foreach (var nonAsciiOrSigned in new[]
         {
@@ -130,10 +135,10 @@ public sealed class AddressFixtureTests
     {
         using var keyPair = Ed25519KeyPair.FromSeed(Enumerable.Repeat((byte)0x33, 32).ToArray());
         var customLiteral = AccountAddress
-            .FromPublicKey(keyPair.PublicKey)
+            .FromCanonicalBytes(AccountIdCommitment.SingleKeyId(CurveId.Ed25519, keyPair.PublicKey))
             .ToI105(5);
         var devLiteral = AccountAddress
-            .FromPublicKey(keyPair.PublicKey)
+            .FromCanonicalBytes(AccountIdCommitment.SingleKeyId(CurveId.Ed25519, keyPair.PublicKey))
             .ToI105(AccountAddress.DevChainDiscriminant);
 
         foreach (var noncanonical in new[]
@@ -145,8 +150,9 @@ public sealed class AddressFixtureTests
             var exception = Assert.Throws<AccountAddressException>(() =>
                 AccountAddress.Parse(noncanonical));
 
-            Assert.Equal(AccountAddressErrorCode.UnsupportedAddressFormat, exception.Code);
-            Assert.Contains("canonical I105 form", exception.Message, StringComparison.Ordinal);
+            // As in Rust, a sentinel with a leading zero is no canonical reading of any chain.
+            Assert.Equal(AccountAddressErrorCode.MissingI105Sentinel, exception.Code);
+            Assert.Contains("chain-discriminant sentinel", exception.Message, StringComparison.Ordinal);
         }
     }
 
@@ -158,24 +164,21 @@ public sealed class AddressFixtureTests
         var expectedPublicKeyHex = Convert.ToHexString(publicKey);
         var address = AccountAddress.FromPublicKey(publicKey);
         var expectedCanonicalBytes = address.CanonicalBytes();
-        var expectedControllerBytes = address.ControllerBytes();
+        var expectedDigest = address.Digest();
         var expectedLiteral = address.ToI105();
 
         publicKey[0] = 0xFF;
-        var returnedPublicKey = address.PublicKey;
-        returnedPublicKey[1] = 0xEE;
         var returnedCanonicalBytes = address.CanonicalBytes();
         returnedCanonicalBytes[0] = 0xFF;
-        var returnedControllerBytes = address.ControllerBytes();
-        returnedControllerBytes[0] = 0xFF;
+        var returnedDigest = address.Digest();
+        returnedDigest[0] ^= 0xFF;
 
-        Assert.Equal(expectedPublicKeyHex, Convert.ToHexString(address.PublicKey));
+        Assert.True(AccountIdCodec.IsSingleKey(address, CurveId.Ed25519, Convert.FromHexString(expectedPublicKeyHex)));
         Assert.Equal(expectedCanonicalBytes, address.CanonicalBytes());
-        Assert.Equal(expectedControllerBytes, address.ControllerBytes());
+        Assert.Equal(expectedDigest, address.Digest());
         Assert.Equal(expectedLiteral, address.ToI105());
-        Assert.NotSame(returnedPublicKey, address.PublicKey);
         Assert.NotSame(returnedCanonicalBytes, address.CanonicalBytes());
-        Assert.NotSame(returnedControllerBytes, address.ControllerBytes());
+        Assert.NotSame(returnedDigest, address.Digest());
 
         var canonicalSource = address.CanonicalBytes();
         var parsed = AccountAddress.FromCanonicalBytes(canonicalSource);
@@ -190,7 +193,7 @@ public sealed class AddressFixtureTests
     {
         using var keyPair = Ed25519KeyPair.FromSeed(Enumerable.Repeat((byte)0x42, 32).ToArray());
         var literal = AccountAddress
-            .FromPublicKey(keyPair.PublicKey)
+            .FromCanonicalBytes(AccountIdCommitment.SingleKeyId(CurveId.Ed25519, keyPair.PublicKey))
             .ToI105();
         var first = AccountAddress.Parse(literal);
         var second = AccountAddress.FromCanonicalBytes(first.CanonicalBytes());
@@ -210,9 +213,11 @@ public sealed class AddressFixtureTests
         var address = AccountAddress.FromPublicKey(publicKey, CurveId.MlDsa);
         var canonical = address.CanonicalBytes();
 
-        Assert.Equal("ml-dsa", address.Algorithm);
-        Assert.Equal(new byte[] { 0x02, 0x02, 0x02, 0x07, 0xA0 }, canonical[..5]);
-        Assert.Equal(publicKey, canonical[5..]);
+        Assert.Equal(CurveId.MlDsa, address.CurveIdentifier);
+        Assert.Equal(new byte[] { 0x04, 0x02 }, canonical[..2]);
+        Assert.Equal(AccountIdCommitment.SingleKeyId(CurveId.MlDsa, publicKey), canonical);
+        // The 1,952-byte key takes the extended single-key preimage tag.
+        Assert.Equal(new byte[] { 0x04, 0x02, 0x02, 0x07, 0xA0 }, AccountIdCommitment.SingleKeyPreimage(CurveId.MlDsa, publicKey)[..5]);
         Assert.Equal(canonical, AccountAddress.FromCanonicalBytes(canonical).CanonicalBytes());
         var literal = address.ToI105(AccountAddress.DevChainDiscriminant);
         Assert.Equal(canonical, AccountAddress.Parse(literal).CanonicalBytes());
@@ -240,86 +245,11 @@ public sealed class AddressFixtureTests
     }
 
     [Fact]
-    public void MlDsaCanonicalDecodeRejectsShortAndAllZeroControllers()
-    {
-        var shortCompact = new byte[4 + 32];
-        shortCompact[0] = 0x02;
-        shortCompact[1] = 0x00;
-        shortCompact[2] = 0x02;
-        shortCompact[3] = 32;
-        Array.Fill(shortCompact, (byte)0x44, 4, 32);
-        Assert.Equal(
-            AccountAddressErrorCode.InvalidPublicKey,
-            Assert.Throws<AccountAddressException>(() => AccountAddress.FromCanonicalBytes(shortCompact)).Code);
-
-        var allZeroExtended = new byte[5 + 1_952];
-        allZeroExtended[0] = 0x02;
-        allZeroExtended[1] = 0x02;
-        allZeroExtended[2] = 0x02;
-        allZeroExtended[3] = 0x07;
-        allZeroExtended[4] = 0xA0;
-        Assert.Equal(
-            AccountAddressErrorCode.InvalidPublicKey,
-            Assert.Throws<AccountAddressException>(() => AccountAddress.FromCanonicalBytes(allZeroExtended)).Code);
-
-        var shortExtended = new byte[5 + 32];
-        shortExtended[0] = 0x02;
-        shortExtended[1] = 0x02;
-        shortExtended[2] = 0x01;
-        shortExtended[3] = 0x00;
-        shortExtended[4] = 0x20;
-        Array.Fill(shortExtended, (byte)0x11, 5, 32);
-        Assert.Equal(
-            AccountAddressErrorCode.InvalidLength,
-            Assert.Throws<AccountAddressException>(() => AccountAddress.FromCanonicalBytes(shortExtended)).Code);
-    }
-
-    [Fact]
-    public void MlDsaMultisigDecodeRequiresSuite65KeyMaterial()
-    {
-        var validKey = Enumerable.Repeat((byte)0xA5, 1_952).ToArray();
-        var valid = BuildSingleMemberMultisig(0x02, validKey);
-        Assert.Equal(valid, AccountAddress.FromCanonicalBytes(valid).CanonicalBytes());
-
-        foreach (var invalidKey in new[]
-        {
-            Enumerable.Repeat((byte)0x44, 1_312).ToArray(),
-            Enumerable.Repeat((byte)0x87, 2_592).ToArray(),
-            new byte[1_952],
-        })
-        {
-            Assert.Equal(
-                AccountAddressErrorCode.InvalidPublicKey,
-                Assert.Throws<AccountAddressException>(() =>
-                    AccountAddress.FromCanonicalBytes(BuildSingleMemberMultisig(0x02, invalidKey))).Code);
-        }
-    }
-
-    private static byte[] BuildSingleMemberMultisig(byte curveId, byte[] publicKey)
-    {
-        var canonical = new byte[12 + publicKey.Length];
-        canonical[0] = 0x0A;
-        canonical[1] = 0x01;
-        canonical[2] = 0x01;
-        canonical[3] = 0x00;
-        canonical[4] = 0x01;
-        canonical[5] = 0x00;
-        canonical[6] = 0x01;
-        canonical[7] = curveId;
-        canonical[8] = 0x00;
-        canonical[9] = 0x01;
-        canonical[10] = (byte)(publicKey.Length >> 8);
-        canonical[11] = (byte)publicKey.Length;
-        publicKey.CopyTo(canonical, 12);
-        return canonical;
-    }
-
-    [Fact]
     public void RetiredDomainSelectorPrefixIsRejected()
     {
         using var keyPair = Ed25519KeyPair.FromSeed(Enumerable.Repeat((byte)0x01, 32).ToArray());
         var canonical = AccountAddress
-            .FromPublicKey(keyPair.PublicKey)
+            .FromCanonicalBytes(AccountIdCommitment.SingleKeyId(CurveId.Ed25519, keyPair.PublicKey))
             .CanonicalBytes();
         var selectorPrefixed = new byte[canonical.Length + 13];
         selectorPrefixed[0] = canonical[0];
@@ -331,15 +261,16 @@ public sealed class AddressFixtureTests
 
         canonical.AsSpan(1).CopyTo(selectorPrefixed.AsSpan(14));
 
-        Assert.Throws<AccountAddressException>(() =>
-            AccountAddress.FromCanonicalBytes(selectorPrefixed));
+        Assert.Equal(
+            AccountAddressErrorCode.InvalidLength,
+            Assert.Throws<AccountAddressException>(() => AccountAddress.FromCanonicalBytes(selectorPrefixed)).Code);
     }
 
     [Fact]
     public void UnknownCurveIdentifiersAreRejected()
     {
         var publicKey = Enumerable.Repeat((byte)0x11, 32).ToArray();
-        foreach (var curveIdentifier in new byte[] { 0, 6, 7, 8, 9, 16, byte.MaxValue })
+        foreach (var curveIdentifier in new byte[] { 0, 6, 7, 8, 9, 18, byte.MaxValue })
         {
             var exception = Assert.Throws<AccountAddressException>(() =>
                 AccountAddress.FromPublicKey(publicKey, (CurveId)curveIdentifier));

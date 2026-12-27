@@ -23,7 +23,7 @@
 //! rather than computed here. Executables obtain it from
 //! `ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1)`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
 use iroha_schema::{IntoSchema, MetaMap, MetaMapEntry, Metadata};
 
@@ -64,11 +64,59 @@ pub fn wire_schema_hash_of(
     native_formats: &[(&str, &[u8])],
     ivm_abi_hash: [u8; 32],
 ) -> [u8; 32] {
-    hash_rendered_roots(
-        roots.iter().copied().map(render_root).collect(),
-        native_formats,
-        ivm_abi_hash,
-    )
+    iroha_crypto::Hash::new_from_writer(|writer| {
+        write_wire_schema(writer, roots, native_formats, &ivm_abi_hash)
+    })
+    .expect("writing to the in-memory hash is infallible")
+    .into()
+}
+
+/// All root, entry and field counts and byte lengths have the same fixed width.
+pub(crate) fn count_bytes(count: usize) -> [u8; 8] {
+    (count as u64).to_le_bytes()
+}
+
+/// Stream the outer framing and ordered rows without retaining a second copy of the roots.
+fn write_wire_schema(
+    writer: &mut dyn Write,
+    roots: &[&MetaMap],
+    native_formats: &[(&str, &[u8])],
+    ivm_abi_hash: &[u8; 32],
+) -> io::Result<()> {
+    write_sized(writer, WIRE_SCHEMA_HASH_DOMAIN_V1)?;
+    write_sized(writer, ivm_abi_hash)?;
+    writer.write_all(&count_bytes(roots.len()))?;
+    let mut scratch = Vec::new();
+    for root in roots {
+        let mut entries: Vec<_> = root.iter().map(|(_, entry)| entry).collect();
+        writer.write_all(&count_bytes(entries.len()))?;
+        for group in identifier_groups(&mut entries) {
+            for row in render_group(root, group, &mut scratch) {
+                writer.write_all(&row.bytes)?;
+            }
+        }
+    }
+    write_sized(writer, b"native-wire-formats")?;
+    write_named_bytes(writer, native_formats)
+}
+
+fn write_sized(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
+    writer.write_all(&count_bytes(bytes.len()))?;
+    writer.write_all(bytes)
+}
+
+/// Native formats and the fields of the certified result descriptor use the same
+/// ordered list of length-prefixed name and value pairs.
+pub(crate) fn write_named_bytes(
+    writer: &mut dyn Write,
+    entries: &[(&str, impl AsRef<[u8]>)],
+) -> io::Result<()> {
+    writer.write_all(&count_bytes(entries.len()))?;
+    for (name, value) in entries {
+        write_sized(writer, name.as_bytes())?;
+        write_sized(writer, value.as_ref())?;
+    }
+    Ok(())
 }
 
 /// Why [`wire_schema_hash_of`] cannot identify one compiled root.
@@ -89,210 +137,164 @@ pub enum WireRootDefect {
 /// types a reference names.
 #[must_use]
 pub fn wire_root_defects(schema: &MetaMap) -> Vec<WireRootDefect> {
-    let names = type_names(schema);
-    let mut renderings = BTreeMap::new();
-    let mut defects = BTreeSet::new();
-    for (_, entry) in schema.iter() {
-        if references(&entry.metadata)
-            .iter()
-            .any(|reference| !names.contains_key(reference))
-        {
-            defects.insert(WireRootDefect::UnregisteredReference(entry.type_id.clone()));
+    let mut entries: Vec<_> = schema.iter().map(|(_, entry)| entry).collect();
+    let mut defects = Vec::new();
+    let mut scratch = Vec::new();
+    for group in identifier_groups(&mut entries) {
+        let rows = render_group(schema, group, &mut scratch);
+        let id = &group[0].type_id;
+        if rows.iter().any(|row| row.missing_reference) {
+            defects.push(WireRootDefect::UnregisteredReference(id.clone()));
         }
-        let (id, rendered) = render_entry(&names, entry);
-        if renderings
-            .insert(id, rendered.clone())
-            .is_some_and(|previous| previous != rendered)
-        {
-            defects.insert(WireRootDefect::AmbiguousIdentifier(id.to_owned()));
+        if rows.windows(2).any(|pair| pair[0].bytes != pair[1].bytes) {
+            defects.push(WireRootDefect::AmbiguousIdentifier(id.clone()));
         }
     }
-    defects.into_iter().collect()
+    defects.sort_unstable();
+    defects
 }
 
-/// The schema identifier of every type one root describes.
-fn type_names(schema: &MetaMap) -> BTreeMap<core::any::TypeId, &str> {
-    schema
-        .iter()
-        .map(|(type_id, entry)| (*type_id, entry.type_id.as_str()))
-        .collect()
+/// Sort by the identifier itself, before its length prefix enters the rendering.
+fn identifier_groups<'a>(
+    entries: &'a mut [&'a MetaMapEntry],
+) -> impl Iterator<Item = &'a [&'a MetaMapEntry]> {
+    entries.sort_unstable_by_key(|entry| entry.type_id.as_str());
+    entries.chunk_by(|a, b| a.type_id == b.type_id)
 }
 
-/// The rendered entries of one root against its own types.
-fn render_root(schema: &MetaMap) -> Vec<(&str, Vec<u8>)> {
-    let names = type_names(schema);
-    schema
-        .iter()
-        .map(|(_, entry)| render_entry(&names, entry))
-        .collect()
-}
-
-/// One entry's identifier and its canonical rendering (identifier, name, metadata).
-fn render_entry<'a>(
-    names: &BTreeMap<core::any::TypeId, &str>,
-    entry: &'a MetaMapEntry,
-) -> (&'a str, Vec<u8>) {
-    let mut rendered = CanonicalPreimage::default();
-    rendered.text(&entry.type_id);
-    rendered.text(&entry.type_name);
-    render_metadata(&mut rendered, names, &entry.metadata);
-    (entry.type_id.as_str(), rendered.0)
-}
-
-/// Hash rendered roots in order after the domain and ABI; each root's entries are
-/// ordered by `(identifier, rendering)`.
-fn hash_rendered_roots(
-    roots: Vec<Vec<(&str, Vec<u8>)>>,
-    native_formats: &[(&str, &[u8])],
-    ivm_abi_hash: [u8; 32],
-) -> [u8; 32] {
-    let mut preimage = CanonicalPreimage::default();
-    preimage.bytes(WIRE_SCHEMA_HASH_DOMAIN_V1);
-    preimage.bytes(&ivm_abi_hash);
-    preimage.count(roots.len());
-    for mut entries in roots {
-        entries.sort_unstable();
-        preimage.count(entries.len());
-        for (_, rendered) in entries {
-            preimage.0.extend_from_slice(&rendered);
-        }
+/// Only entries with the same identifier need to coexist for the bytewise tie-break.
+/// Reuse their buffers for the next group and retain even byte-identical duplicates.
+fn render_group<'a>(
+    schema: &MetaMap,
+    entries: &[&MetaMapEntry],
+    scratch: &'a mut Vec<RenderedEntry>,
+) -> &'a [RenderedEntry] {
+    if scratch.len() < entries.len() {
+        scratch.resize_with(entries.len(), RenderedEntry::default);
     }
-    preimage.tag("native-wire-formats");
-    preimage.count(native_formats.len());
-    for (name, descriptor) in native_formats {
-        preimage.text(name);
-        preimage.bytes(descriptor);
+    let rows = &mut scratch[..entries.len()];
+    for (row, entry) in rows.iter_mut().zip(entries) {
+        row.render(schema, entry);
     }
-    iroha_crypto::Hash::new(preimage.0).into()
+    rows.sort_unstable_by(|a, b| a.bytes.cmp(&b.bytes));
+    rows
 }
 
-/// The types one compiled description references.
-fn references(metadata: &Metadata) -> Vec<core::any::TypeId> {
-    match metadata {
-        Metadata::Struct(fields) => fields.declarations.iter().map(|field| field.ty).collect(),
-        Metadata::Tuple(fields) => fields.types.clone(),
-        Metadata::Enum(variants) => variants
-            .variants
-            .iter()
-            .filter_map(|variant| variant.ty)
-            .collect(),
-        Metadata::FixedPoint(fixed) => vec![fixed.base],
-        Metadata::Array(array) => vec![array.ty],
-        Metadata::Vec(vector) => vec![vector.ty],
-        Metadata::Map(map) => vec![map.key, map.value],
-        Metadata::Option(inner) => vec![*inner],
-        Metadata::Result(result) => vec![result.ok, result.err],
-        Metadata::Bitmap(bitmap) => vec![bitmap.repr],
-        Metadata::Int(_) | Metadata::Float(_) | Metadata::String | Metadata::Bool => Vec::new(),
-    }
-}
-
-/// Length-prefixed canonical byte stream; every item is self-delimiting.
+/// Only the bytes enter the identity. Missing references are reported separately.
 #[derive(Default)]
-struct CanonicalPreimage(Vec<u8>);
+struct RenderedEntry {
+    bytes: Vec<u8>,
+    missing_reference: bool,
+}
 
-impl CanonicalPreimage {
-    fn count(&mut self, value: usize) {
-        self.0.extend_from_slice(&(value as u64).to_le_bytes());
+impl RenderedEntry {
+    fn render(&mut self, schema: &MetaMap, entry: &MetaMapEntry) {
+        self.bytes.clear();
+        self.missing_reference = false;
+        self.text(&entry.type_id);
+        self.text(&entry.type_name);
+        render_metadata(self, schema, &entry.metadata);
     }
-    fn bytes(&mut self, value: &[u8]) {
+
+    fn count(&mut self, value: usize) {
+        self.bytes.extend_from_slice(&count_bytes(value));
+    }
+    fn sized_bytes(&mut self, value: &[u8]) {
         self.count(value.len());
-        self.0.extend_from_slice(value);
+        self.bytes.extend_from_slice(value);
     }
     fn text(&mut self, value: &str) {
-        self.bytes(value.as_bytes());
+        self.sized_bytes(value.as_bytes());
     }
-    fn tag(&mut self, value: &str) {
-        self.text(value);
-    }
-    fn reference(&mut self, names: &BTreeMap<core::any::TypeId, &str>, id: core::any::TypeId) {
-        // `wire_root_defects` reports an unregistered edge; it still hashes
-        // deterministically but can never equal a closed schema.
-        self.text(names.get(&id).copied().unwrap_or("\0unregistered"));
+    fn reference(&mut self, schema: &MetaMap, id: core::any::TypeId) {
+        match schema.get_entry(id) {
+            Some(entry) => self.text(&entry.type_id),
+            None => {
+                // Record the defect at the same point that emits its deterministic marker.
+                self.missing_reference = true;
+                self.text("\0unregistered");
+            }
+        }
     }
 }
 
-fn render_metadata(
-    out: &mut CanonicalPreimage,
-    names: &BTreeMap<core::any::TypeId, &str>,
-    metadata: &Metadata,
-) {
+fn render_metadata(out: &mut RenderedEntry, schema: &MetaMap, metadata: &Metadata) {
     match metadata {
         Metadata::Struct(fields) => {
-            out.tag("struct");
+            out.text("struct");
             out.count(fields.declarations.len());
             for field in &fields.declarations {
                 out.text(&field.name);
-                out.reference(names, field.ty);
+                out.reference(schema, field.ty);
             }
         }
         Metadata::Tuple(fields) => {
-            out.tag("tuple");
+            out.text("tuple");
             out.count(fields.types.len());
             for ty in &fields.types {
-                out.reference(names, *ty);
+                out.reference(schema, *ty);
             }
         }
         Metadata::Enum(variants) => {
-            out.tag("enum");
+            out.text("enum");
             out.count(variants.variants.len());
             for variant in &variants.variants {
                 out.text(&variant.tag);
-                out.bytes(&variant.discriminant.to_le_bytes());
+                out.sized_bytes(&variant.discriminant.to_le_bytes());
                 match variant.ty {
                     Some(ty) => {
-                        out.tag("some");
-                        out.reference(names, ty);
+                        out.text("some");
+                        out.reference(schema, ty);
                     }
-                    None => out.tag("none"),
+                    None => out.text("none"),
                 }
             }
         }
-        Metadata::Int(mode) => out.tag(match mode {
+        Metadata::Int(mode) => out.text(match mode {
             iroha_schema::IntMode::FixedWidth => "int:fixed",
             iroha_schema::IntMode::Compact => "int:compact",
         }),
-        Metadata::Float(mode) => out.tag(match mode {
+        Metadata::Float(mode) => out.text(match mode {
             iroha_schema::FloatMode::Binary32 => "float:32",
             iroha_schema::FloatMode::Binary64 => "float:64",
         }),
-        Metadata::String => out.tag("string"),
-        Metadata::Bool => out.tag("bool"),
+        Metadata::String => out.text("string"),
+        Metadata::Bool => out.text("bool"),
         Metadata::FixedPoint(fixed) => {
-            out.tag("fixed");
-            out.reference(names, fixed.base);
-            out.bytes(&fixed.decimal_places.to_le_bytes());
+            out.text("fixed");
+            out.reference(schema, fixed.base);
+            out.sized_bytes(&fixed.decimal_places.to_le_bytes());
         }
         Metadata::Array(array) => {
-            out.tag("array");
-            out.reference(names, array.ty);
-            out.bytes(&array.len.to_le_bytes());
+            out.text("array");
+            out.reference(schema, array.ty);
+            out.sized_bytes(&array.len.to_le_bytes());
         }
         Metadata::Vec(vector) => {
-            out.tag("vec");
-            out.reference(names, vector.ty);
+            out.text("vec");
+            out.reference(schema, vector.ty);
         }
         Metadata::Map(map) => {
-            out.tag("map");
-            out.reference(names, map.key);
-            out.reference(names, map.value);
+            out.text("map");
+            out.reference(schema, map.key);
+            out.reference(schema, map.value);
         }
         Metadata::Option(inner) => {
-            out.tag("option");
-            out.reference(names, *inner);
+            out.text("option");
+            out.reference(schema, *inner);
         }
         Metadata::Result(result) => {
-            out.tag("result");
-            out.reference(names, result.ok);
-            out.reference(names, result.err);
+            out.text("result");
+            out.reference(schema, result.ok);
+            out.reference(schema, result.err);
         }
         Metadata::Bitmap(bitmap) => {
-            out.tag("bitmap");
-            out.reference(names, bitmap.repr);
+            out.text("bitmap");
+            out.reference(schema, bitmap.repr);
             out.count(bitmap.masks.len());
             for mask in &bitmap.masks {
                 out.text(&mask.name);
-                out.bytes(&mask.mask.to_le_bytes());
+                out.sized_bytes(&mask.mask.to_le_bytes());
             }
         }
     }
@@ -300,7 +302,7 @@ fn render_metadata(
 
 #[cfg(test)]
 mod tests {
-    use iroha_schema::{Declaration, NamedFieldsMeta, VecMeta};
+    use iroha_schema::{Declaration, VecMeta};
 
     use super::*;
     use crate::{block::BlockHeader, sumeragi::SumeragiStatus};
@@ -378,58 +380,122 @@ mod tests {
         );
     }
 
-    /// Entries that share a schema identifier are ordered by their rendering, so the identity
-    /// never depends on which `TypeId` each entry happens to have in this build.
+    #[test]
+    fn missing_edges_are_reported_once_per_entry_and_each_affects_the_rendering() {
+        let mut schema = Result::<u8, u16>::schema();
+        let expected = [WireRootDefect::UnregisteredReference(
+            "Result<u8, u16>".to_owned(),
+        )];
+        let render = |schema: &MetaMap| {
+            let entry = schema
+                .get_entry(core::any::TypeId::of::<Result<u8, u16>>())
+                .unwrap();
+            let mut row = RenderedEntry::default();
+            row.render(schema, entry);
+            row.bytes
+        };
+        let complete = render(&schema);
+        schema.remove::<u16>();
+        assert_eq!(wire_root_defects(&schema), expected);
+        let missing_err = render(&schema);
+        assert_ne!(missing_err, complete);
+        schema.remove::<u8>();
+        assert_eq!(wire_root_defects(&schema), expected);
+        assert_ne!(render(&schema), missing_err);
+    }
+
+    #[test]
+    fn missing_and_conflicting_entries_are_reported_once_in_defect_order() {
+        let mut schema = MetaMap::new();
+        let missing = core::any::TypeId::of::<u8>();
+        schema.insert::<String>(Metadata::Option(missing));
+        schema.insert::<Box<str>>(Metadata::Vec(VecMeta { ty: missing }));
+        schema.insert::<Vec<u8>>(Metadata::Vec(VecMeta { ty: missing }));
+        u16::update_schema_map(&mut schema);
+        let expected = [
+            WireRootDefect::UnregisteredReference("String".into()),
+            WireRootDefect::UnregisteredReference("Vec<u8>".into()),
+            WireRootDefect::AmbiguousIdentifier("String".into()),
+        ];
+        assert_eq!(wire_root_defects(&schema), expected);
+        // One open reference in the group is enough, even if the other row is closed.
+        schema.insert::<String>(Metadata::Bool);
+        assert_eq!(wire_root_defects(&schema), expected);
+        u8::update_schema_map(&mut schema);
+        assert_eq!(
+            wire_root_defects(&schema),
+            [WireRootDefect::AmbiguousIdentifier("String".into())]
+        );
+    }
+
     #[test]
     fn shared_identifiers_are_ordered_by_rendering_not_type_id() {
-        let entry = |type_name: &str, metadata: Metadata| MetaMapEntry {
-            type_id: "Shared".to_owned(),
-            type_name: type_name.to_owned(),
-            metadata,
+        let paired = |first, second| {
+            let mut map = MetaMap::new();
+            map.insert::<String>(first);
+            map.insert::<Box<str>>(second);
+            map
         };
-        let names = BTreeMap::new();
-        let first = entry("First", Metadata::Bool);
-        let second = entry("Second", Metadata::String);
-        let forward = hash_rendered_roots(
-            vec![vec![
-                render_entry(&names, &first),
-                render_entry(&names, &second),
-            ]],
-            &[],
-            ABI,
-        );
-        let reverse = hash_rendered_roots(
-            vec![vec![
-                render_entry(&names, &second),
-                render_entry(&names, &first),
-            ]],
-            &[],
-            ABI,
-        );
-        assert_eq!(forward, reverse);
-        let other = hash_rendered_roots(
-            vec![vec![
-                render_entry(&names, &first),
-                render_entry(&names, &first),
-            ]],
-            &[],
-            ABI,
-        );
-        assert_ne!(forward, other, "the content of each entry is bound");
-        let split = hash_rendered_roots(
-            vec![
-                vec![render_entry(&names, &first)],
-                vec![render_entry(&names, &second)],
-            ],
-            &[],
-            ABI,
-        );
-        assert_ne!(forward, split, "the root of each entry is bound");
-        let renamed = entry("First<0..=1>", Metadata::Bool);
+        let forward = paired(Metadata::Bool, Metadata::String);
+        let reverse = paired(Metadata::String, Metadata::Bool);
+        let identical = paired(Metadata::String, Metadata::String);
+        let single = String::schema();
+        let hash = |roots: &[&MetaMap]| wire_schema_hash_of(roots, &[], ABI);
+        assert_eq!(hash(&[&forward]), hash(&[&reverse]));
+        assert_ne!(hash(&[&forward]), hash(&[&identical]));
         assert_ne!(
-            hash_rendered_roots(vec![vec![render_entry(&names, &first)]], &[], ABI),
-            hash_rendered_roots(vec![vec![render_entry(&names, &renamed)]], &[], ABI),
-            "the name of each entry is bound, including the length bounds a byte domain names"
+            hash(&[&identical]),
+            hash(&[&single]),
+            "each duplicate counts"
+        );
+        assert_ne!(
+            hash(&[&identical]),
+            hash(&[&single, &single]),
+            "root boundaries count"
+        );
+    }
+
+    #[test]
+    fn wire_identity_binds_the_public_name_even_when_the_identifier_is_unchanged() {
+        let schema = MetaMap::new();
+        let mut entry = MetaMapEntry {
+            type_id: "Shared".into(),
+            type_name: "First".into(),
+            metadata: Metadata::Bool,
+        };
+        let mut row = RenderedEntry::default();
+        row.render(&schema, &entry);
+        let original = row.bytes.clone();
+        entry.type_name.push_str("<0..=1>");
+        row.render(&schema, &entry);
+        assert_ne!(original, row.bytes);
+    }
+
+    #[test]
+    fn streamed_identity_preserves_the_first_release_framing() {
+        // The raw identifier order puts u16 before u8. The first root also has a
+        // tie on String, while the second retains both identical String rows.
+        let mut first = Box::<str>::schema();
+        first.insert::<Box<str>>(Metadata::Bool);
+        u16::update_schema_map(&mut first);
+        u8::update_schema_map(&mut first);
+        let second = Option::<Box<str>>::schema();
+        let roots = [&first, &second];
+        let formats = [("a", b"bc".as_slice()), ("def", b"".as_slice())];
+        let digest = wire_schema_hash_of(&roots, &formats, ABI);
+        assert_eq!(
+            hex::encode(digest),
+            "cdd281a6d2d66d6265ea135fff30ddaa19b9ba2a79f686bab7b06e74bcdcbde3"
+        );
+        let mut buf = Vec::new();
+        write_wire_schema(&mut buf, &roots, &formats, &ABI).unwrap();
+        assert_eq!(<[u8; 32]>::from(iroha_crypto::Hash::new(&buf)), digest);
+        let mut short = &mut buf[..3];
+        assert_eq!(
+            write_wire_schema(&mut short, &roots, &formats, &ABI)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
         );
     }
 
@@ -458,6 +524,17 @@ mod tests {
     }
 
     #[test]
+    fn named_values_prefix_utf8_byte_lengths_and_keep_empty_values() {
+        let mut bytes = Vec::new();
+        write_named_bytes(&mut bytes, &[("é", Vec::<u8>::new())]).unwrap();
+        let mut expected = 1_u64.to_le_bytes().to_vec();
+        expected.extend_from_slice(&2_u64.to_le_bytes());
+        expected.extend_from_slice("é".as_bytes());
+        expected.extend_from_slice(&0_u64.to_le_bytes());
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
     fn native_formats_bind_names_bytes_order_and_unambiguous_boundaries() {
         let hash = |formats: &[(&str, &[u8])]| wire_schema_hash_of(&[], formats, ABI);
         let first = [("a", b"bc".as_slice())];
@@ -482,38 +559,31 @@ mod tests {
         let baseline = covered_wire_schema();
         let expected = wire_schema_hash_of(&[&baseline], &[], ABI);
 
-        let Some(Metadata::Struct(fields)) = baseline.get::<BlockHeader>().cloned() else {
+        let Some(Metadata::Struct(fields)) = baseline.get::<BlockHeader>() else {
             panic!("BlockHeader is a named-field structure");
         };
-        let mut widened = baseline.clone();
-        let mut declarations = fields.declarations.clone();
-        declarations.push(Declaration {
-            name: "hypothetical_field".to_owned(),
-            ty: core::any::TypeId::of::<u64>(),
-        });
-        widened.insert::<BlockHeader>(Metadata::Struct(NamedFieldsMeta { declarations }));
+        let changed_header = |edit: fn(&mut Vec<Declaration>)| {
+            let mut schema = baseline.clone();
+            let mut header = fields.clone();
+            edit(&mut header.declarations);
+            schema.insert::<BlockHeader>(Metadata::Struct(header));
+            wire_schema_hash_of(&[&schema], &[], ABI)
+        };
         assert_ne!(
-            wire_schema_hash_of(&[&widened], &[], ABI),
+            changed_header(|fields| fields.push(Declaration {
+                name: "hypothetical_field".to_owned(),
+                ty: core::any::TypeId::of::<u64>(),
+            })),
             expected,
             "adding a field changes the identity"
         );
-
-        let mut renamed = baseline.clone();
-        let mut declarations = fields.declarations.clone();
-        declarations[0].name.push('_');
-        renamed.insert::<BlockHeader>(Metadata::Struct(NamedFieldsMeta { declarations }));
         assert_ne!(
-            wire_schema_hash_of(&[&renamed], &[], ABI),
+            changed_header(|fields| fields[0].name.push('_')),
             expected,
             "renaming a field changes the identity"
         );
-
-        let mut reordered = baseline.clone();
-        let mut declarations = fields.declarations;
-        declarations.swap(0, 1);
-        reordered.insert::<BlockHeader>(Metadata::Struct(NamedFieldsMeta { declarations }));
         assert_ne!(
-            wire_schema_hash_of(&[&reordered], &[], ABI),
+            changed_header(|fields| fields.swap(0, 1)),
             expected,
             "reordering fields changes the identity"
         );

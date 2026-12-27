@@ -276,6 +276,86 @@ def test_release_packager_builds_locked_target_binary_path(tmp_path: Path) -> No
     assert (target_dir / "test-target" / "release" / "iroha").is_file()
 
 
+@pytest.mark.parametrize(
+    ("profile", "directory", "explicit", "alias"),
+    [
+        ("dev", "debug", False, "none"),
+        ("dev", "debug", False, "pair"),
+        ("release", "release", True, "pair"),
+        ("release", "release", True, "unexpected"),
+        ("release", "release", True, "third"),
+        ("release", "release", True, "shared-lock"),
+    ],
+)
+def test_direct_cargo_output_custody(
+    tmp_path: Path, profile: str, directory: str, explicit: bool, alias: str,
+) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    fake = write_fake_validator(tmp_path / "fixture")
+    cargo = tools / "cargo"
+    cargo.write_text(
+        """#!/usr/bin/env python3
+import os, shutil, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:6] == ['build', '--locked', '-p', 'iroha_cli', '--bin', 'iroha']
+root = Path(args[args.index('--target-dir') + 1] if '--target-dir' in args else os.environ['CARGO_TARGET_DIR'])
+profile = 'release' if '--release' in args else args[args.index('--profile') + 1]
+directory = 'debug' if profile == 'dev' else profile
+output = root / args[args.index('--target') + 1] / directory
+(output / 'deps').mkdir(parents=True)
+lock = output / '.cargo-lock'
+lock.touch(mode=0o600)
+binary = output / 'iroha'
+shutil.copy2(os.environ['FIXTURE_BINARY'], binary)
+alias = os.environ['FIXTURE_ALIAS']
+if alias != 'none':
+    name = 'wrong-0123456789abcdef' if alias == 'unexpected' else 'iroha-0123456789abcdef'
+    os.link(binary, output / 'deps' / name)
+if alias == 'third':
+    os.link(binary, root / 'third')
+if alias == 'shared-lock':
+    os.link(lock, root / 'second-lock')
+""",
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    target = tmp_path / "cargo output"
+    inherited = tmp_path / "unused" if explicit else target
+    args = ["--profile", profile]
+    if explicit:
+        args.extend(["--target-dir", str(target)])
+    result = run_packager(
+        tmp_path, fake, omit_options={"--binary"}, extra_args=args,
+        env={
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "CARGO_TARGET_DIR": str(inherited),
+            "FIXTURE_BINARY": str(fake),
+            "FIXTURE_ALIAS": alias,
+        },
+    )
+    built = target / "test-target" / directory / "iroha"
+    assert built.is_file(), result.stderr
+    if explicit:
+        assert not inherited.exists()
+    if alias in ("unexpected", "third", "shared-lock"):
+        assert result.returncode != 0
+        assert not output_paths(tmp_path / "out")["archive"].exists()
+        return
+    assert result.returncode == 0, result.stderr
+    packaged = tmp_path / "out" / PACKAGE_NAME / "iroha"
+    assert packaged.read_bytes() == built.read_bytes() == fake.read_bytes()
+    assert packaged.stat().st_nlink == 1
+    assert not packaged.samefile(built)
+    if alias == "pair":
+        assert built.samefile(built.parent / "deps" / "iroha-0123456789abcdef")
+        assert built.stat().st_nlink == 2
+        prebuilt = run_packager(tmp_path, built, out_dir=tmp_path / "explicit-binary")
+        assert prebuilt.returncode != 0
+        assert "exactly one hard link" in prebuilt.stderr
+
+
 def test_release_packager_rejects_symlinked_binary_before_outputs(
     tmp_path: Path,
 ) -> None:

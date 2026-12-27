@@ -4,6 +4,12 @@
 //! caller storage and device allocations have separate owners. It intentionally
 //! exposes no resizing operations after private values have been written.
 
+#[cfg(test)]
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
 use std::{
     collections::TryReserveError,
     ops::{Deref, DerefMut},
@@ -71,17 +77,58 @@ impl Drop for SecretWords {
 
 #[cfg(test)]
 pub fn observe_cleared_words(words: &[u64]) {
-    OBSERVATION.with(|observation| {
-        if let Some((cleared, uncleared)) = observation.get() {
-            let clean = words.iter().filter(|&&word| word == 0).count();
-            observation.set(Some((cleared + clean, uncleared + words.len() - clean)));
-        }
-    });
+    if let Some(counts) = OBSERVATION.get() {
+        let clean = words.iter().filter(|&&word| word == 0).count();
+        // Publish a fault before the progress that a waiting test reads.
+        counts
+            .uncleared
+            .fetch_add(words.len() - clean, Ordering::Release);
+        counts.cleared.fetch_add(clean, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ErasureCounts {
+    cleared: AtomicUsize,
+    uncleared: AtomicUsize,
 }
 
 #[cfg(test)]
 std::thread_local! {
-    static OBSERVATION: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    // The counts are leaked: a device callback may outlive the staging thread.
+    static OBSERVATION: Cell<Option<&'static ErasureCounts>> = const { Cell::new(None) };
+}
+
+/// The observation active where a staging owner was handed to the device.
+///
+/// Metal may drop the final owner on its own callback thread. Entering this
+/// handle there credits that erasure to the test which staged the words.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub struct ErasureObserver(Option<&'static ErasureCounts>);
+
+#[cfg(test)]
+impl ErasureObserver {
+    pub fn current() -> Self {
+        Self(OBSERVATION.get())
+    }
+
+    /// Without a handed-over observation, the calling thread keeps its own.
+    pub fn enter(self) -> ErasureObserverScope {
+        ErasureObserverScope(OBSERVATION.replace(self.0.or_else(|| OBSERVATION.get())))
+    }
+}
+
+/// Restores the calling thread's own observation, also on unwind.
+#[cfg(test)]
+pub struct ErasureObserverScope(Option<&'static ErasureCounts>);
+
+#[cfg(test)]
+impl Drop for ErasureObserverScope {
+    fn drop(&mut self) {
+        OBSERVATION.set(self.0);
+    }
 }
 
 #[cfg(test)]
@@ -93,11 +140,9 @@ pub struct ErasureObservation {
 #[cfg(test)]
 impl ErasureObservation {
     pub fn begin() -> Self {
-        OBSERVATION.with(|observation| {
-            // A refused nested scope must preserve the original observation.
-            assert_eq!(observation.get(), None);
-            observation.set(Some((0, 0)));
-        });
+        // A refused nested scope must preserve the original observation.
+        assert!(OBSERVATION.get().is_none());
+        OBSERVATION.set(Some(Box::leak(Box::default())));
         Self {
             thread: std::thread::current().id(),
             _local: std::marker::PhantomData,
@@ -105,13 +150,41 @@ impl ErasureObservation {
     }
     pub fn counts(&self) -> (usize, usize) {
         assert_eq!(self.thread, std::thread::current().id());
-        OBSERVATION.with(|observation| observation.get().unwrap())
+        let counts = OBSERVATION.get().unwrap();
+        let cleared = counts.cleared.load(Ordering::Acquire);
+        (cleared, counts.uncleared.load(Ordering::Acquire))
+    }
+
+    /// Wait until at least `words` cleared words have been observed.
+    ///
+    /// A Metal command reads as completed before Metal drops its references to
+    /// the command's buffers, so the final owner may be erased shortly after
+    /// the submitting call returned. An owner that is never released, or is
+    /// released without clearing its words, still fails here.
+    pub fn wait_for_cleared(&self, words: usize) {
+        self.wait_for_cleared_within(words, Duration::from_secs(30));
+    }
+
+    fn wait_for_cleared_within(&self, words: usize, limit: Duration) {
+        let start = Instant::now();
+        loop {
+            let (cleared, uncleared) = self.counts();
+            assert_eq!(uncleared, 0, "a released staging owner kept private words");
+            if cleared >= words {
+                return;
+            }
+            assert!(
+                start.elapsed() < limit,
+                "only {cleared} of {words} staged words were released and erased"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 #[cfg(test)]
 impl Drop for ErasureObservation {
     fn drop(&mut self) {
-        OBSERVATION.with(|observation| observation.set(None));
+        OBSERVATION.set(None);
     }
 }
 
@@ -134,6 +207,46 @@ mod tests {
         assert_eq!(next.counts(), (0, 0));
         drop(SecretWords::copy_from(&[31]).unwrap());
         assert_eq!(next.counts(), (1, 0));
+    }
+
+    #[test]
+    fn erasure_on_another_thread_is_credited_only_through_the_handed_over_observer() {
+        let observed = ErasureObservation::begin();
+        let observer = ErasureObserver::current();
+        let handed_over = SecretWords::copy_from(&[11, 13, 17]).unwrap();
+        std::thread::spawn(move || {
+            let own = ErasureObservation::begin();
+            drop(SecretWords::copy_from(&[19]).unwrap());
+            {
+                let _scope = observer.enter();
+                drop(handed_over);
+            }
+            // The callback thread keeps its own observation.
+            assert_eq!(own.counts(), (1, 0));
+        })
+        .join()
+        .unwrap();
+        observed.wait_for_cleared(3);
+        assert_eq!(observed.counts(), (3, 0));
+    }
+
+    #[test]
+    fn waiting_refuses_a_missing_release_and_a_release_without_erasure() {
+        let observed = ErasureObservation::begin();
+        drop(SecretWords::copy_from(&[11, 13]).unwrap());
+        observed.wait_for_cleared(2);
+        // Nothing releases the third word: the wait is bounded and fails.
+        let missing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observed.wait_for_cleared_within(3, Duration::from_millis(5));
+        }));
+        assert!(missing.is_err());
+        // A release that leaves one private word fails even at the full count.
+        observe_cleared_words(&[0, 0, 17]);
+        let kept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observed.wait_for_cleared(4);
+        }));
+        assert!(kept.is_err());
+        assert_eq!(observed.counts(), (4, 1));
     }
 
     #[test]

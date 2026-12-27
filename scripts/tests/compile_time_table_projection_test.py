@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "793f7ff44ae4099e560de67fd9f7301c6d6d409a7f05b360ed0a0993842c1408"
+    "2b6516d2978ce2d5d6bb051699672120cb3228bc5f603c253b08464cd6f2b120"
 )
 
 
@@ -445,7 +445,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             len(rows),
             inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
         )
-        self.assertEqual(len(rows), 453)
+        self.assertEqual(len(rows), 474)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
@@ -453,9 +453,19 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             {
                 "register_slice": 374,
                 "register": 36,
-                "register_tolerant": 36,
-                "register_slice_tolerant": 7,
+                "register_tolerant": 55,
+                "register_slice_tolerant": 9,
             },
+        )
+        self.assertIn(
+            ("base", "crate::ivm_c10::RegisterSmartContractCodeC10V1",
+             "register_tolerant", "iroha.smart_contract.code.c10.register.v1"),
+            rows,
+        )
+        self.assertIn(
+            ("base", "crate::ivm_c10::RegisterTriggerC10V1",
+             "register_tolerant", "iroha.trigger.c10.register.v1"),
+            rows,
         )
         self.assertIn(
             ("base", "crate::isi::taira_read_scope::ScheduleTairaReadScopeV1",
@@ -480,7 +490,12 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             "ProposeKagemushaVerifierReleaseRetireV1",
         ):
             self.assertFalse(any(retired in row[1] for row in rows), retired)
-        # The four additions retain the registration mode and order of the preceding 449 rows.
+        self.assertIn(
+            ("base", "soracloud::SetSoracloudRuntimeState",
+             "register_slice", "soracloud::SetSoracloudRuntimeState"),
+            rows,
+        )
+        # The additions retain the registration mode and order of the preceding 449 rows.
         additions = {
             ("base", "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1",
              "register_tolerant", "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1"),
@@ -490,6 +505,50 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
              "register_tolerant", "iroha.runtime.child_admin.attest.v1"),
             ("base", "crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1",
              "register_tolerant", "iroha.runtime.generic_carrier.stage_artifact.v1"),
+            ("base", "crate::isi::private_swap::RegisterPrivateSwapPoolV1",
+             "register_tolerant", "iroha.private_swap.register_pool.v1"),
+            ("base", "crate::isi::private_swap::UpdatePrivateSwapPoolV1",
+             "register_tolerant", "iroha.private_swap.update_pool.v1"),
+            ("base", "crate::isi::private_swap::RegisterPricedSettlementPrepareV1",
+             "register_tolerant", "iroha.private_swap.register_priced_prepare.v1"),
+            ("base", "crate::isi::private_swap::RecordPricedSettlementCommitV1",
+             "register_tolerant", "iroha.private_swap.record_priced_commit.v1"),
+            ("base", "crate::isi::private_swap::ReleaseExpiredPricedSettlementV1",
+             "register_tolerant", "iroha.private_swap.release_expired.v1"),
+            ("base", "crate::isi::taira_keyed_state::ScheduleTairaKeyedStateV1",
+             "register_tolerant", "iroha.runtime.taira_keyed_state.schedule.v1"),
+            ("base", "crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1",
+             "register_tolerant", "iroha.runtime.taira_parliament_bootstrap.schedule.v1"),
+            ("base", "crate::isi::sccp::FundSccpReconciliationV1",
+             "register_tolerant", "iroha.sccp.fund_reconciliation.v1"),
+            ("base", "crate::isi::sccp::ProveSccpRotationV1",
+             "register_tolerant", "iroha.sccp.prove_rotation.v1"),
+            ("base", "crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1",
+             "register_tolerant", "iroha.runtime.parliament_candidate_activation.schedule.v1"),
+            ("base", "crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1",
+             "register_tolerant", "iroha.private_settlement.activate_padded_pool.v1"),
+            ("base", "crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1",
+             "register_tolerant", "iroha.private_settlement.rotate_padded_pool_policy.v1"),
+            ("base", "game::CommitStockCheckpointV1",
+             "register_slice_tolerant", "iroha.instruction.v1::game::CommitStockCheckpointV1"),
+            ("base", "game::SettleStockSessionV1",
+             "register_slice_tolerant", "iroha.instruction.v1::game::SettleStockSessionV1"),
+            # iroha.kaigi.sessions.v1
+            ("base", "crate::isi::kaigi_session::SetKaigiMediaKeyV1",
+             "register_tolerant", "iroha.kaigi.media_key.set.v1"),
+            ("base", "crate::isi::kaigi_session::SetKaigiTariffV1",
+             "register_tolerant", "iroha.kaigi.tariff.set.v1"),
+            ("base", "crate::isi::kaigi_session::FundKaigiUsageV1",
+             "register_tolerant", "iroha.kaigi.usage.fund.v1"),
+            ("base", "crate::isi::kaigi_session::ClaimKaigiUsageV1",
+             "register_tolerant", "iroha.kaigi.usage.claim.v1"),
+            ("base", "crate::isi::kaigi_session::RefundKaigiUsageV1",
+             "register_tolerant", "iroha.kaigi.usage.refund.v1"),
+            ("base", "crate::isi::kaigi_session::PruneKaigiV1",
+             "register_tolerant", "iroha.kaigi.prune.v1"),
+            # iroha.governance.referenda.v1
+            ("base", "crate::isi::citizen_referendum::CreateCitizenReferendumV1",
+             "register_tolerant", "iroha.governance.citizen_referendum.create.v1"),
         }
         self.assertTrue(additions.issubset(rows))
         preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)

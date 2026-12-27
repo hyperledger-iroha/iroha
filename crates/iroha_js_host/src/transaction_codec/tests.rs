@@ -2,7 +2,7 @@
 
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use iroha_crypto::KeyPair;
+use iroha_crypto::{Algorithm, KeyPair};
 
 fn fixtures(name: &str) -> Vec<json::Value> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -18,6 +18,62 @@ fn fixture_bytes(entry: &json::Value, key: &str) -> Vec<u8> {
 
 fn text(value: &str) -> Option<String> {
     Some(value.to_owned())
+}
+
+#[test]
+fn typed_payload_signing_and_resigning_use_the_authority_key() {
+    let _network = ChainDiscriminantGuard::enter(753);
+    let fixture = &fixtures("transaction_fixtures.manifest.json")[0];
+    let options = Options::payload(Some("current"), Some("framed")).unwrap();
+    let template = decode_payload(&fixture_bytes(fixture, "payload_base64"), options).unwrap();
+    let network = template.payload().network_id().unwrap().as_bytes().to_vec();
+    for algorithm in [Algorithm::MlDsa, Algorithm::Ed25519] {
+        let key = KeyPair::try_random_with_algorithm(algorithm).unwrap();
+        let mut payload = template.payload().clone();
+        payload.authority = iroha_data_model::account::AccountId::new(key.public_key().clone());
+        let bytes = encode_payload(&payload, options).unwrap();
+        let sign = |secret: Vec<u8>| {
+            sign_transaction_payload(
+                Uint8Array::from(network.clone()),
+                Uint8Array::from(bytes.clone()),
+                Uint8Array::from(secret),
+                753.0,
+                text("current"),
+                text("framed"),
+            )
+        };
+        let (_, secret) = key.private_key().to_bytes();
+        let original = sign(secret.clone()).unwrap();
+        let resign = |secret: Vec<u8>| {
+            crate::sign_transaction(
+                Uint8Array::from(network.clone()),
+                Uint8Array::from(original.to_vec()),
+                Uint8Array::from(secret),
+                text("current"),
+                text("framed"),
+            )
+        };
+        let mut forms = vec![secret.clone()];
+        if algorithm == Algorithm::Ed25519 {
+            let mut expanded = secret;
+            expanded.extend_from_slice(key.public_key().try_to_bytes().unwrap().1);
+            forms.push(expanded.clone());
+            expanded[32] ^= 1;
+            assert!(sign(expanded.clone()).is_err());
+            assert!(resign(expanded).is_err());
+        }
+        for secret in forms {
+            for result in [sign(secret.clone()).unwrap(), resign(secret).unwrap()] {
+                let signed = decode_signed(result.as_ref(), options).unwrap();
+                assert_eq!(signed.payload(), &payload);
+                signed.verify_signature().unwrap();
+            }
+        }
+        let other = KeyPair::try_random_with_algorithm(algorithm).unwrap();
+        let (_, wrong_key) = other.private_key().to_bytes();
+        assert!(sign(wrong_key.clone()).is_err());
+        assert!(resign(wrong_key).is_err());
+    }
 }
 
 #[test]

@@ -755,6 +755,54 @@ fn prepared_signature_custody_observation_requires_exact_source_and_completed_ow
     assert_eq!(foreign.reserved_bytes(), 0);
 }
 
+#[test]
+fn shared_input_borrow_keeps_every_custody_verdict_and_source_refusal() {
+    let pool = AllocationBudget::new(1024 * 1024);
+    let untrusted = fixture(4);
+    let (source, span) = source_for(&untrusted, &pool);
+    let (copy, _) = source_for(&untrusted, &pool);
+    let mut decoder = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+    let limits = norito::canonical_decode_limits(span.end - span.start);
+    let verdicts = |decoder: &PreparedSignedBlockSignaturesDecode, block: &SignedBlock| {
+        (
+            decoder.retains_signature_custody(&source, block).unwrap(),
+            decoder
+                .retains_npos_penalty_action_custody(&source, block)
+                .unwrap(),
+            decoder
+                .retains_parent_service_custody(&source, block)
+                .unwrap(),
+        )
+    };
+    let (original, shared) =
+        PreparedSignedBlockSignaturesDecode::with_input_borrow(&source, || {
+            let original = decoder.decode(&source, span, limits).unwrap();
+            let shared = (
+                verdicts(&decoder, &original),
+                verdicts(&decoder, &untrusted),
+            );
+            // Another allocation with equal bytes is still refused inside the borrow.
+            assert!(matches!(
+                decoder.retains_signature_custody(&copy, &original),
+                Err(PreparedSignatureBlockError::SourceChanged)
+            ));
+            (original, shared)
+        });
+    assert_eq!(
+        shared,
+        (
+            verdicts(&decoder, &original),
+            verdicts(&decoder, &untrusted)
+        )
+    );
+    assert_eq!(shared.0, (true, true, true));
+    assert!(!shared.1.0);
+    drop(original);
+    drop(decoder);
+}
+
+mod evidence_admission_tests;
+
 mod penalty_action_tests;
 
 mod parent_service_tests;
@@ -918,5 +966,38 @@ fn original_shared_block_charge_survives_actual_allocator_refusal_and_retries_wi
     drop(reader);
     assert_eq!(pool.reserved_bytes(), 4096);
     drop(blocker);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn prepared_large_parent_result_preserves_canonical_frame_and_custody() {
+    let pool = AllocationBudget::new(16 * 1024 * 1024);
+    let mut block = fixture(1);
+    let mut result = BlockResult::default();
+    result.outputs = (0..16_384)
+        .map(|index| crate::block::output_test_support::network(index, Ok(Vec::new())))
+        .collect();
+    block.result = Some(result);
+    let (input, span) = source_for(&block, &pool);
+    let wire = block.encode_wire().unwrap();
+    let bytes = input.as_slice();
+    let limits = norito::canonical_decode_limits(span.end - span.start);
+    let mut ordinary = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+    let mut worker = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
+    let serial = ordinary.decode(&input, span, limits).unwrap();
+    let candidate = worker
+        .decode_with_parent_result(&input, span, limits, ResultOverlap::Checked(bytes, None))
+        .unwrap();
+    assert_eq!(candidate, serial);
+    assert_eq!(candidate.encode_wire().unwrap(), wire);
+    assert!(BlockSignatures::ptr_eq(
+        &candidate.signatures,
+        worker.retained_signatures(&input).unwrap().unwrap(),
+    ));
+    assert!(!BlockSignatures::ptr_eq(
+        &candidate.signatures,
+        &serial.signatures
+    ));
+    drop((serial, candidate, ordinary, worker, input));
     assert_eq!(pool.reserved_bytes(), 0);
 }

@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # worker's suppression, signaling process shutdown before its JoinError was
 # handled.
 NO_BARE_BLOCKING = (
+    "crates/irohad/src/game_partition.rs",
     "crates/iroha_torii/src/lib.rs",
     "crates/iroha_torii/src/lib_pipeline_handlers.rs",
     "crates/iroha_torii/src/routing.rs",
@@ -101,8 +102,22 @@ REQUIRED_SNIPPETS = {
         "ordinary_invariant_panics_remain_unsuppressed",
     ),
     "crates/iroha_torii/src/da/taikai.rs": (
-        "read_optional_regular_file",
+        'anchor_io("spool scan", move ||',
+        'anchor_io("request preparation", move ||',
+        'anchor_io("acknowledgement", move ||',
+        'anchor_io("acknowledgement cleanup", move ||',
+        "read_regular_taikai_file_bounded(path, label, maximum)",
+        "crate::panic_recovery::join_recoverable",
         "crate::panic_recovery::spawn_blocking_recoverable",
+    ),
+    "crates/iroha_torii/src/lib_pipeline_handlers.rs": (
+        "iroha_panic_hook::catch_unwind_suppressed(dispatch)",
+        "let shared = iroha_panic_hook::catch_unwind_suppressed(||",
+        "record_local_batch_entry(&mut complete, hash, ||",
+        "complete.push(\n"
+        "                BatchEntryStatus::from_response(ordinary_transaction_admission_worker_failure())\n"
+        "                    .outcome(hash),\n"
+        "            );",
     ),
     "crates/iroha_torii/src/private_settlement.rs": (
         "crate::panic_recovery::spawn_blocking_recoverable",
@@ -186,6 +201,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
     Path("crates/iroha_core/src") / name
     for name in (
         "executor_tests.rs",
+        "executor_proved_refusal_tests.rs",
         "executor_formatting_tests.rs",
         "executor_custody_tests.rs",
         "executor_restricted_dataspace_read_tests.rs",
@@ -196,6 +212,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_fee_quote_tests.rs",
         "executor_initial_batch_authorization_tests.rs",
         "executor_initial_permission_authority.rs",
+        "executor_controller_record.rs",
         "executor_execution_fee.rs",
         "executor_execution_effects.rs",
         "executor_contract_dispatch_tests.rs",
@@ -230,6 +247,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_bond_admission_tests.rs",
         "executor/resource_return_tests.rs",
         "executor/argument_refusal_tests.rs",
+        "executor/kotodama_settlement.rs",
         "executor/settlement_replay.rs",
         "executor/settlement_replay_tests.rs",
         "executor/root_scope.rs",
@@ -242,6 +260,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_opaque_sccp_record_tests.rs",
         "executor/fee_sponsor_multisig.rs",
         "executor/fee_sponsor_multisig_tests.rs",
+        "executor/private_sponsor_tests.rs",
         "executor/generic_carrier.rs",
         "executor/generic_carrier/tests.rs",
         "executor/generic_carrier/integration_tests.rs",
@@ -253,7 +272,9 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor/root_scope/tests/amx_roles.rs",
         "executor/root_scope/tests/contract_permissions.rs",
         "executor/root_scope/tests/role_removal.rs",
+        "executor/root_scope/tests/runtime_history.rs",
         "executor/root_scope/tests/decode_refusal.rs",
+        "executor/root_scope/tests/multisig_calls.rs",
         # Executor dispatch calls this State-owned unwind/restoration scope.
         # Method calls do not create a textual module edge from executor.rs.
         "state/trigger_lifecycle.rs",
@@ -266,6 +287,10 @@ AUDITED_SOURCE_PATHS = (
     Path("crates/irohad"),
     Path("crates/iroha_panic_hook/src"),
     Path("crates/iroha_core_zk/src"),
+    # Torii paid push recovery compiles these two driver fixtures via #[path].
+    # Other replay tests remain outside the audited module closure.
+    Path("crates/iroha_core/tests/sumeragi_driver_replay/joined.rs"),
+    Path("crates/iroha_core/tests/sumeragi_driver_replay/publication.rs"),
     Path("crates/iroha_kagemusha_proof/tests/common/proof_fixtures/omega_hard_fixture.rs"),
     Path("crates/sorafs_manifest/src/signer/final_promotion/tests/statement_fixture_support.rs"),
     Path("crates/sorafs_manifest/src/signer/final_promotion/tests/statement_fixture.message"),

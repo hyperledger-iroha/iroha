@@ -23,7 +23,7 @@ the working tree based on `abb574c16c`. The tree contained other uncommitted wor
 this is a local regression fixture, not authenticated release or network evidence.
 
 ```sh
-cargo iroha-fast --stable-local-metadata --incremental -- test --locked \
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- test --locked \
   -p iroha_data_model --test manual_frame_identity \
   runtime_upgrade::capture_endorsed_runtime_upgrade_frames \
   -- --exact --ignored --nocapture
@@ -46,6 +46,6 @@ That rebuilt producer's SHA-256 was
 Run the maintained regression with:
 
 ```sh
-cargo iroha-fast --stable-local-metadata --incremental -- test --locked \
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- test --locked \
   -p iroha_data_model --test manual_frame_identity runtime_upgrade::
 ```

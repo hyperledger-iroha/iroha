@@ -553,10 +553,12 @@ fn trigger_use_authority_rekey_changes_action_and_calls_without_growing_descript
         })
         .collect();
     let replacement = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
-    assert!(
-        norito::encode_canonical(&replacement).unwrap().len()
-            > norito::encode_canonical(&authority(0x31)).unwrap().len()
-    );
+    // The multisig controller changes the commitment, but both identities
+    // occupy exactly the same space on the wire.
+    let old_id = norito::encode_canonical(&authority(0x31)).unwrap();
+    let new_id = norito::encode_canonical(&replacement).unwrap();
+    assert_ne!(old_id, new_id);
+    assert_eq!(old_id.len(), new_id.len());
     // Exercise the actual Set rekey mutation, not a fabricated descriptor hash.
     // Account rekey authorization remains the enclosing State instruction's job.
     tx.replace_account_id(&authority(0x31), &replacement)

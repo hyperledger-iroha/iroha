@@ -89,9 +89,9 @@ fn checked_raw_drain_prepares_transfer_diagnostics_without_source_publication() 
         .unwrap();
     let mut prepared = None;
     let drained = exec_witness::drain_exec_witness_checked(|raw| {
-        assert_eq!(raw, &archive);
+        assert_eq!(&**raw, &archive);
         prepared = Some(block.prepare_owned_transfer_diagnostic(raw, limits())?);
-        assert_eq!(raw, &archive);
+        assert_eq!(&**raw, &archive);
         Ok(())
     })
     .unwrap();
@@ -577,7 +577,7 @@ fn changed_raw_public_content_keys_and_occurrence_count_fail_without_latching() 
     );
     exec_witness::drain_exec_witness_checked(|raw| {
         assert_eq!(
-            raw, &original,
+            &**raw, &original,
             "helper calls leave the active recorder unchanged"
         );
         Ok(())

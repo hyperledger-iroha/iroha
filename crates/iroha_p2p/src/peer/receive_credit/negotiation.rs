@@ -13,6 +13,13 @@ const DOMAIN: &[u8] = b"iroha:p2p:receive-credit-geometry:v1|";
 struct Offer {
     version: u8,
     writer_flags: u8,
+    // Fixed protocol rules. An incompatible peer must fail before either
+    // network actor publishes the session or accepts application posts.
+    credit_window: u8,
+    gossip_zstd_limits: [u32; 2],
+    gossip_advance_max: u32,
+    gossip_run: u8,
+    gossip_tail_min: u32,
     classes: [u8; CLASS_COUNT],
     counts: [u64; CLASS_COUNT],
     primary_bytes: [u64; CLASS_COUNT],
@@ -25,6 +32,11 @@ impl Offer {
         Self {
             version: 1,
             writer_flags: ncore::default_encode_flags(),
+            credit_window: CREDIT_WINDOW as u8,
+            gossip_zstd_limits: record::GOSSIP_ZSTD_LIMITS,
+            gossip_advance_max: record::GOSSIP_ADVANCE_MAX,
+            gossip_run: record::GOSSIP_RUN as u8,
+            gossip_tail_min: record::GOSSIP_TAIL_MIN,
             classes: Class::ALL.map(Class::wire_code),
             counts: pool.counts.map(|n| n as u64),
             primary_bytes: std::array::from_fn(|i| pool.class_bytes[i].max_bytes as u64),
@@ -53,6 +65,11 @@ impl Offer {
         if offer.bytes()? != bytes
             || offer.version != 1
             || offer.writer_flags != ncore::default_encode_flags()
+            || usize::from(offer.credit_window) != CREDIT_WINDOW
+            || offer.gossip_zstd_limits != record::GOSSIP_ZSTD_LIMITS
+            || offer.gossip_advance_max != record::GOSSIP_ADVANCE_MAX
+            || usize::from(offer.gossip_run) != record::GOSSIP_RUN
+            || offer.gossip_tail_min != record::GOSSIP_TAIL_MIN
             || offer.classes != Class::ALL.map(Class::wire_code)
         {
             return Err(Error::Format);
@@ -217,6 +234,23 @@ mod tests {
     fn canonical_geometry_rejects_missing_classes_and_unfunded_protected_maximum() {
         let offer = Offer::from_pool(&pool(3));
         assert_eq!(Offer::parse(&offer.bytes().unwrap()).unwrap(), offer);
+        let mut bad = offer.clone();
+        bad.credit_window -= 1;
+        assert!(Offer::parse(&bad.bytes().unwrap()).is_err());
+        let mut bad = offer.clone();
+        bad.gossip_tail_min -= 1;
+        assert!(Offer::parse(&bad.bytes().unwrap()).is_err());
+        let mut bad = offer.clone();
+        bad.gossip_run -= 1;
+        assert!(Offer::parse(&bad.bytes().unwrap()).is_err());
+        let mut bad = offer.clone();
+        bad.gossip_advance_max -= 1;
+        assert!(Offer::parse(&bad.bytes().unwrap()).is_err());
+        for i in 0..2 {
+            let mut bad = offer.clone();
+            bad.gossip_zstd_limits[i] += 1;
+            assert!(Offer::parse(&bad.bytes().unwrap()).is_err());
+        }
         for index in 0..CLASS_COUNT {
             let mut bad = offer.clone();
             bad.classes[index] = 255;

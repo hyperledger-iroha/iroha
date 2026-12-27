@@ -115,7 +115,20 @@ fn unsigned_original_decode_refusal_retries_without_transport_or_custody_change(
             assert_eq!(error.code, WorkflowErrorCode::LocalResourceUnavailable);
         });
         assert_eq!(unsigned, original);
-        assert_eq!(sign().unwrap(), signed);
+        // The retry signs the same payload again. Signing may be randomised (ML-DSA, the
+        // default algorithm, is), so the signed bytes need not repeat. The identity, which
+        // excludes the authorization proof, the signed payload and the signature's validity
+        // must.
+        let retried = sign().unwrap();
+        assert_eq!(retried.identity, signed.identity);
+        for step in [&retried, &signed] {
+            let transaction = SignedTransaction::decode_all_versioned(&step.signed_transaction)
+                .expect("canonical signed transaction");
+            assert_eq!(transaction.payload(), &payload);
+            transaction
+                .verify_signature()
+                .expect("the authority's signature verifies");
+        }
         assert!(snapshots.lock().unwrap().is_empty());
     }
     let mut malformed = unsigned;
@@ -157,6 +170,105 @@ async fn dispatch_one(response: Scripted) -> (DispatchOutcome, Vec<RequestSnapsh
     let outcome = context_of(account).dispatch(&bytes, &identity).await;
     let snapshots = std::mem::take(&mut *snapshots.lock().expect("snapshots"));
     (outcome, snapshots, bytes)
+}
+
+#[tokio::test]
+async fn prepared_workflow_dispatch_sends_only_after_the_journal_can_commit() {
+    let (account, snapshots) = scripted(
+        vec![Ok(mk_response(StatusCode::ACCEPTED, Vec::new(), None))],
+        true,
+    );
+    let (_, bytes, identity) = signed(&account);
+    let context = context_of(account);
+    let mut other = identity;
+    other.signed_transaction_hash[0] ^= 0x10;
+    assert!(matches!(
+        context.prepare_dispatch(&bytes, &other).await,
+        Err(StepFailure {
+            code: WorkflowErrorCode::BindingMismatch,
+            ..
+        })
+    ));
+    let mut wrong_entrypoint = identity;
+    wrong_entrypoint.entrypoint_hash[0] ^= 1;
+    let mut wrong_marker = identity;
+    wrong_marker.signed_transaction_hash[31] ^= 1;
+    for changed in [wrong_entrypoint, wrong_marker] {
+        assert!(matches!(
+            context.prepare_dispatch(&bytes, &changed).await,
+            Err(StepFailure {
+                code: WorkflowErrorCode::BindingMismatch,
+                ..
+            })
+        ));
+    }
+    // A losing journal writer drops its fully prepared request.
+    drop(context.prepare_dispatch(&bytes, &identity).await.unwrap());
+    let send = context.prepare_dispatch(&bytes, &identity).await.unwrap();
+    assert!(snapshots.lock().unwrap().is_empty());
+    assert_eq!(send.await, DispatchOutcome::Accepted);
+    let requests = snapshots.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, bytes);
+}
+
+#[tokio::test]
+async fn workflow_recovery_and_preflight_check_the_original_account_and_signature_before_http() {
+    use iroha_crypto::{Hash, HashOf, Signature};
+    use iroha_data_model::{NetworkId, transaction::TransactionBuilder};
+    use iroha_payment::client::workflow_ledger::identity_of;
+
+    let (account, snapshots) = scripted(Vec::new(), false);
+    let (tx, _, identity) = signed(&account);
+    let context = context_of(account.clone());
+    let key = &account.client().key_pair;
+    let forged = TransactionBuilder::from_payload(tx.payload().clone())
+        .unwrap()
+        .try_build_with_signature(
+            Signature::try_from_bytes(&[0x31; 64]).unwrap(),
+            key.public_key(),
+        )
+        .unwrap();
+    assert_eq!(identity_of(&forged), identity);
+    let (stranger, _) = scripted(Vec::new(), false);
+    let (foreign_authority, _, _) = signed(&stranger);
+    let foreign_network = TransactionBuilder::new(
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"foreign"))),
+        account.authority().clone(),
+        tx.fee_payment_intent().clone(),
+    )
+    .try_sign(key.private_key())
+    .unwrap();
+    for transaction in [forged, foreign_authority, foreign_network] {
+        let wire = transaction.encode_wire_v1().unwrap();
+        assert_eq!(
+            context.identify(&wire).unwrap_err().code,
+            WorkflowErrorCode::BindingMismatch
+        );
+        assert!(matches!(
+            context
+                .prepare_dispatch(&wire, &identity_of(&transaction))
+                .await,
+            Err(StepFailure {
+                code: WorkflowErrorCode::BindingMismatch,
+                ..
+            })
+        ));
+    }
+    assert!(snapshots.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_proof_on_success_cannot_acknowledge_or_retry_a_post() {
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header("sora-proof", "invalid!")
+        .body(Vec::new())
+        .unwrap();
+    let (outcome, requests, bytes) = dispatch_one(Ok(response)).await;
+    assert!(matches!(outcome, DispatchOutcome::Ambiguous { .. }));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, bytes);
 }
 
 #[tokio::test]
@@ -372,7 +484,7 @@ async fn a_dispatch_that_never_left_the_client_is_reported_by_its_cause() {
     assert!(matches!(
         context.dispatch(&bytes, &other).await,
         DispatchOutcome::NotAdmitted {
-            code: WorkflowErrorCode::NonCanonicalEncoding,
+            code: WorkflowErrorCode::BindingMismatch,
             ..
         }
     ));
@@ -1259,7 +1371,11 @@ async fn original_signed_preflight_refusal_sends_nothing_and_retries_identical_b
     let context = context_of(account);
     let limits = |n| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, n, 64);
     let (_, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
-        super::TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(&payload).unwrap()
+        super::TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
+            payload.as_bytes(),
+            payload.hash(),
+        )
+        .unwrap()
     });
     assert!(usage.total_allocated_bytes() > 0);
     for budget in [0, usage.total_allocated_bytes() - 1] {

@@ -232,6 +232,67 @@ macro_rules! scenario_test {
 }
 
 scenario_test!(f01_crashed_leaders, "F1", scenarios::f01);
+
+#[test]
+fn f01_crash_rotation_includes_large_committee_and_demoted_slot() {
+    let rotation: Vec<_> = (0..8).map(scenarios::f01).collect();
+    for n in [4, 5, 7, 22] {
+        assert!(
+            rotation.iter().any(|sc| sc.n == n && sc.byz.is_empty()),
+            "F1 omitted the n={n} permanent crash scenario"
+        );
+    }
+    assert!(rotation.iter().any(|sc| sc.n == 7 && !sc.byz.is_empty()));
+}
+
+#[test]
+fn f01_demoted_successor_withholds_its_own_votes() {
+    use super::{scenario::Fault, world::preview};
+
+    // ML18 combines one permanent crash and one Byzantine neighbor, within f = 2.
+    for (seed, withholding) in [
+        (3, None),
+        (11, Some(Strategy::WithholdVotes)),
+        (27, Some(Strategy::WithholdCommits)),
+    ] {
+        let sc = scenarios::f01(seed);
+        assert_eq!(sc.n, 7);
+        let [(0, Fault::Crash(crashed))] = sc.script.as_slice() else {
+            panic!("F1 seed {seed} must crash exactly one member at startup");
+        };
+        let (topology, machines) = preview(&sc, 1);
+        let order: Vec<_> = topology
+            .permutation()
+            .iter()
+            .map(|&id| machines[usize::try_from(id).unwrap()])
+            .collect();
+        let slot = order.iter().position(|id| id == crashed).unwrap();
+        let successor = order[(slot + 1) % sc.n];
+        let mut strategies = vec![Strategy::SilentLeader];
+        strategies.extend(withholding);
+        assert_eq!(sc.byz, [(successor, strategies)], "F1 + F6 seed {seed}");
+        run(sc).unwrap_or_else(|report| panic!("F1 seed {seed}: {report}"));
+    }
+}
+
+#[test]
+fn f01_seed7_finishes_eight_post_crash_heights_within_original_deadline() {
+    let mut world = World::new(scenarios::f01(7));
+    let minimum = world.duration;
+    world.run_until(minimum);
+    assert!(world.failure.is_none());
+    let (base, expect) = world.progress_obligation(1).expect("surviving replica");
+    assert_eq!(expect, 8);
+    assert_eq!(world.committed(1) - base, 7);
+    let deadline = world.oracle.reps[1].deadline;
+    assert!(deadline > minimum);
+    world.run().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(world.duration, minimum);
+    assert!(world.now > minimum);
+    assert!(world.committed(1) >= base + expect);
+    assert!(world.oracle.reps[1].last_commit <= deadline);
+}
+
 scenario_test!(f02_silent_proxy_tail, "F2", scenarios::f02);
 scenario_test!(f03_withholding_proxy_tail, "F3", scenarios::f03);
 scenario_test!(f04_silent_or_slow_set_a, "F4", scenarios::f04);
@@ -268,7 +329,36 @@ fn f04_progress_keeps_eight_heights_for_slow_rotations() {
 
 scenario_test!(f05_equivocating_leader, "F5", scenarios::f05);
 scenario_test!(f06_vote_withholders, "F6", scenarios::f06);
+
+#[test]
+fn f06_large_committee_exercises_one_and_all_faulty_withholders() {
+    for (start, strategy) in [
+        (0, Strategy::WithholdVotes),
+        (8, Strategy::WithholdCommits),
+        (16, Strategy::WithholdVotes),
+    ] {
+        let mut counts = Vec::new();
+        for seed in start..start + 8 {
+            let sc = scenarios::f06(seed);
+            assert!(!sc.byz.is_empty());
+            for (_, strategies) in &sc.byz {
+                assert_eq!(strategies.as_slice(), &[strategy], "F6 seed {seed}");
+            }
+            if sc.n == 22 {
+                counts.push(sc.byz.len());
+            }
+        }
+        assert_eq!(counts, [1, 7]);
+    }
+}
+
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);
+
+/// This seed needs the full F7 observation window to make progress after healing.
+#[test]
+fn f07_seed6_full_length_progresses_after_heal() {
+    run(scenarios::f07(6)).unwrap_or_else(|report| panic!("{report}"));
+}
 scenario_test!(f08_split_brain, "F8", scenarios::f08);
 scenario_test!(f09_loss_dup_reorder, "F9", scenarios::f09);
 
@@ -390,9 +480,444 @@ fn f22_idle_chain() {
     sweep("F22", scenarios::f22, assert_idle_chain);
 }
 scenario_test!(f23_non_3f1_committees, "F23", scenarios::f23);
+
+#[test]
+fn f24_two_deleted_records_reanchor_with_only_five_responders() {
+    use super::scenario::Fault;
+
+    // MS31c/d: neither restarting key can answer the other's probe. The
+    // remaining five keys are exactly the quorum, even across a delay spike.
+    let scenario = scenarios::f24(1);
+    assert_eq!(scenario.n, 7);
+    let deletions: Vec<_> = scenario
+        .script
+        .iter()
+        .filter_map(|(at, fault)| match fault {
+            Fault::DeleteRecord(id, 0) => Some((*at, *id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletions.len(), 2);
+    assert_eq!(deletions[0].0, deletions[1].0);
+    assert_ne!(deletions[0].1, deletions[1].1);
+    for (deleted, id) in deletions {
+        let restart = scenario
+            .script
+            .iter()
+            .find_map(|(at, fault)| matches!(fault, Fault::Restart(m) if *m == id).then_some(*at))
+            .unwrap();
+        assert!(deleted < restart);
+        assert!(
+            scenario.net.spikes.iter().any(|spike| {
+                spike.from < deleted && restart < spike.until && spike.factor == 10
+            })
+        );
+    }
+    let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+    assert_eq!(world.stats.crashes, 2);
+    for replica in world.honest() {
+        let core = world.replicas[replica].host.core().unwrap();
+        assert!(core.status().halted.is_none() && !core.abstaining());
+    }
+}
+
+// Progress alone cannot distinguish a legitimately recovered signer from one
+// that wrote a fresh initial record after its installation log rolled back.
+fn assert_f24_restored_keys(world: &World) {
+    use super::records::LogEntry;
+
+    for (id, machine) in world.machines.iter().enumerate() {
+        let Some(snapshot) = &machine.snapshot else {
+            continue;
+        };
+        if machine.crashes == 0 {
+            continue;
+        }
+        assert!(machine.up && !machine.keys.is_empty());
+        let restored = machine
+            .keystore
+            .log
+            .strip_prefix(snapshot.log.as_slice())
+            .expect("F24 must retain the exact backed-up installation prefix");
+        for key in &machine.keys {
+            assert!(snapshot.generated(key));
+            let imported = restored.iter()
+                .take_while(|entry| matches!(entry, LogEntry::Key { .. }))
+                .any(|entry| matches!(entry, LogEntry::Key { key: installed, generated: false, .. } if installed == key));
+            assert!(
+                imported && !machine.keystore.generated(key),
+                "seed {}: machine {id} must mark every restored key imported before starting an instance",
+                world.seed
+            );
+        }
+    }
+}
+
+#[test]
+fn f24_restored_keys_lose_local_provenance_before_instance_installation() {
+    use super::scenario::Fault;
+
+    // The default debug sweep can end before the first key-store rollback.
+    for (seed, empty_store) in [(5, false), (13, true)] {
+        let scenario = scenarios::f24(seed);
+        assert!(scenario.keystore_snapshot);
+        assert!(scenario.script.iter().any(|(_, fault)| match fault {
+            Fault::DeleteRecord(_, 1) => !empty_store,
+            Fault::ReplaceRecordStore(_) => empty_store,
+            _ => false,
+        }));
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        assert_eq!(world.machines.iter().filter(|m| m.crashes > 0).count(), 1);
+        assert_f24_restored_keys(&world);
+    }
+}
+
+fn assert_f24_restart_halt(
+    slot: u64,
+    expected: crate::api::HaltReason,
+    victim: impl Fn(&super::scenario::Fault) -> Option<usize>,
+    missing: &str,
+) {
+    // Omit only the record fault. Keep the same crash, Kura state, restart
+    // and progress target. Progress alone must never satisfy this scenario.
+    let mut missed = scenarios::f24(slot);
+    let before = missed.script.len();
+    missed.script.retain(|(_, fault)| victim(fault).is_none());
+    assert_eq!(missed.script.len() + 1, before);
+    let Err(report) = run(missed) else {
+        panic!("{missing}")
+    };
+    assert!(
+        report.contains(&format!("O-HALT: expected {expected:?}")),
+        "{report}"
+    );
+
+    // Check the original Core on each committee in the four-cycle rotation.
+    for seed in [slot, slot + 8, slot + 16, slot + 24] {
+        let scenario = scenarios::f24(seed);
+        let machine = scenario
+            .script
+            .iter()
+            .find_map(|(_, fault)| victim(fault))
+            .expect("the rotation must inject the record fault");
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        let r = world.replica_of(machine, 0).expect("original replica");
+        assert_eq!(
+            world.replicas[r].host.core().unwrap().status().halted,
+            Some(expected),
+            "F24 seed {seed} machine {machine}"
+        );
+    }
+}
+
+#[test]
+fn det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart() {
+    assert_f24_restart_halt(
+        0,
+        crate::api::HaltReason::SafetyRecordCorrupt,
+        |fault| match fault {
+            super::scenario::Fault::CorruptRecord(machine, 0) => Some(*machine),
+            _ => None,
+        },
+        "F24 must detect a missing corruption even when the other members progress",
+    );
+}
+
+#[test]
+fn det_s31g_f24_requires_unanchored_restart_after_record_deletion() {
+    use super::scenario::Fault;
+
+    // Keep the original restart, but leave the installed record intact. The
+    // quorum progresses and the victim ends anchored without ever probing.
+    let mut scenario = scenarios::f24(25);
+    let before = scenario.script.len();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::DeleteRecord(_, 0)));
+    assert_eq!(scenario.script.len() + 1, before);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must detect an intact record at the deletion restart");
+    };
+    assert!(
+        report.contains("expected an unanchored restart"),
+        "{report}"
+    );
+}
+
+#[test]
+fn det_s31h_f24_requires_the_deleted_replica_to_recover() {
+    use super::scenario::Fault;
+
+    // Three of the four validators still commit if the victim stays down.
+    let mut scenario = scenarios::f24(25);
+    let before = scenario.script.len();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::Restart(_)));
+    assert_eq!(scenario.script.len() + 1, before);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must detect the missing restart of the deleted replica");
+    };
+    assert!(
+        report.contains("expected a live anchored replica"),
+        "{report}"
+    );
+
+    // Exercise each loss path even when the sweep is restricted to one seed.
+    // Replacing the record store or reinstalling the key loses both instances.
+    for (seed, losses) in [(1, 2), (3, 1), (4, 2), (5, 1), (6, 1), (13, 2), (25, 1)] {
+        let scenario = scenarios::f24(seed);
+        let mut lost = std::collections::BTreeSet::new();
+        for (_, fault) in &scenario.script {
+            match *fault {
+                Fault::DeleteRecord(m, i) => {
+                    lost.insert((m, i));
+                }
+                Fault::ReinstallKey(m) | Fault::ReplaceRecordStore(m) => {
+                    lost.extend((0..scenario.instances).map(|i| (m, i)));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(lost.len(), losses, "F24 seed {seed}");
+        let targets = &scenario.checks.required_reanchor;
+        assert_eq!(targets.len(), losses, "F24 seed {seed}");
+        assert_eq!(lost, targets.iter().copied().collect(), "F24 seed {seed}");
+        let world = run(scenario).unwrap_or_else(|report| panic!("{report}"));
+        for (machine, instance) in lost {
+            let r = world.replica_of(machine, instance).unwrap();
+            let status = world.replicas[r].host.core().unwrap().status();
+            assert!(
+                !status.unanchored && status.halted.is_none(),
+                "F24 seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn det_s32d_f24_requires_the_forged_parent_to_halt_on_restart() {
+    assert_f24_restart_halt(
+        2,
+        crate::api::HaltReason::SafetyRecordInconsistent,
+        |fault| match fault {
+            super::scenario::Fault::ForgeRecordParent(machine, 0) => Some(*machine),
+            _ => None,
+        },
+        "F24 must detect a missing parent forgery even when restart recovers the chain",
+    );
+}
+
+#[test]
+fn det_s32e_f24_restarts_from_the_forged_parent_at_r5() {
+    use super::scenario::Fault;
+
+    for seed in (2..66).step_by(8) {
+        let scenario = scenarios::f24(seed);
+        let (at, machine) = scenario
+            .script
+            .iter()
+            .find_map(|(time, fault)| match fault {
+                Fault::ForgeRecordParent(machine, 0) => Some((*time, *machine)),
+                _ => None,
+            })
+            .expect("F24 forged-parent slot");
+        let mut world = World::new(scenario);
+        world.run_until(at);
+        let r = world.replica_of(machine, 0).expect("forged replica");
+        let replica = &world.replicas[r];
+        assert!(!world.machines[machine].up);
+        let durable = replica
+            .records
+            .values()
+            .next()
+            .expect("durable safety record");
+        let tip = replica.store.last().map_or(0, |(_, qc)| qc.height);
+        assert_eq!(
+            durable.record.height,
+            tip + 2,
+            "F24 must place the forged parent at R5 for seed {seed}"
+        );
+        let parent = durable
+            .record
+            .parent_commit_qc
+            .as_ref()
+            .expect("record parent");
+        assert_eq!(parent.height, tip + 1);
+        assert_eq!(parent.block_hash, crate::types::Hash32([0x66; 32]));
+        assert_eq!(durable.bytes, durable.record.encode(&world.hasher).unwrap());
+    }
+}
+
+#[test]
+fn det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit() {
+    use super::scenario::Fault;
+    use crate::safety::{RecordError, SafetyRecord};
+
+    // This victim led a round and persisted a proposal signature before the crash.
+    let scenario = scenarios::f24(10);
+    let (at, machine) = scenario
+        .script
+        .iter()
+        .find_map(|(time, fault)| match fault {
+            Fault::ForgeRecordParent(machine, 0) => Some((*time, *machine)),
+            _ => None,
+        })
+        .expect("F24 forged-parent slot");
+    let mut world = World::new(scenario);
+    world.run_until(at - 1);
+    let r = world.replica_of(machine, 0).unwrap();
+    let original = world.replicas[r]
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .record
+        .clone();
+    let signature = original
+        .proposal_signature
+        .clone()
+        .expect("seed 10 retained a signed proposal");
+    assert!(original.proposal_signature_verifies(&world.hasher));
+
+    world.run_until(at);
+    let durable = world.replicas[r].records.values().next().unwrap();
+    let mut expected = original;
+    expected.proposal_signature = None;
+    expected.parent_commit_qc.as_mut().unwrap().block_hash = crate::types::Hash32([0x66; 32]);
+    assert_eq!(
+        SafetyRecord::decode(&world.hasher, &durable.bytes).as_ref(),
+        Ok(&expected),
+        "F24 must reach R5 even if the victim signed a proposal"
+    );
+    assert_eq!(durable.record, expected);
+    // Retaining the successful proposal evidence makes this an R1 fault instead.
+    expected.proposal_signature = Some(signature);
+    let bytes = expected.encode(&world.hasher).unwrap();
+    assert_eq!(
+        SafetyRecord::decode(&world.hasher, &bytes),
+        Err(RecordError::Inconsistent)
+    );
+}
+
+#[test]
+fn det_s32g_f24_rejects_a_halt_only_on_a_later_restart() {
+    use super::scenario::Fault;
+
+    // Restart once with the genuine parent. Crash again and inject the forgery
+    // before any intervening network event or disk completion. The final halt
+    // is correct, but accepting the first restart must fail the scenario.
+    let mut scenario = scenarios::f24(2);
+    let (at, machine) = scenario
+        .script
+        .iter()
+        .find_map(|(time, fault)| match fault {
+            Fault::Restart(machine) => Some((*time, *machine)),
+            _ => None,
+        })
+        .unwrap();
+    scenario
+        .script
+        .retain(|(_, fault)| !matches!(fault, Fault::ForgeRecordParent(_, _)));
+    scenario.script.extend([
+        (at, Fault::Crash(machine)),
+        (at, Fault::ForgeRecordParent(machine, 0)),
+        (at, Fault::Restart(machine)),
+    ]);
+    let Err(report) = run(scenario) else {
+        panic!("F24 must reject a halt delayed until a second restart");
+    };
+    assert!(
+        report.contains(&format!("t={at} O-HALT: expected SafetyRecordInconsistent")),
+        "{report}"
+    );
+}
+
+#[test]
+fn det_s32h_f24_forges_an_existing_durable_parent() {
+    use super::scenario::Fault;
+    use crate::api::HaltReason;
+
+    // At the original crash time machine 7 has applied height 7 without
+    // persisting a non-genesis parent. A Kura tip alone cannot exercise R5.
+    let scenario = scenarios::f24(266);
+    let (at, victim) = scenario
+        .script
+        .iter()
+        .find_map(|(at, fault)| match fault {
+            Fault::Crash(m) => Some((*at, *m)),
+            _ => None,
+        })
+        .expect("F24 crash");
+    assert_eq!(at, 7_706);
+    let mut world = World::new(scenario);
+    world.run_until(at);
+    let drawn = &world.replicas[world.replica_of(7, 0).unwrap()];
+    assert_eq!(drawn.store.last().unwrap().1.height, 7);
+    assert!(
+        drawn
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .record
+            .parent_commit_qc
+            .is_none()
+    );
+    assert!(victim != 7, "F24 must select a durable parent at seed 266");
+    assert_eq!(world.stats.crashes, 1);
+    assert!(!world.machines[victim].up);
+    let r = world.replica_of(victim, 0).unwrap();
+    let record = &world.replicas[r].records.values().next().unwrap().record;
+    let parent = record.parent_commit_qc.as_ref().unwrap().height;
+    assert_eq!(record.height, parent + 1);
+    world.run_until(at + 300);
+    let replica = &world.replicas[r];
+    assert_eq!(
+        replica.store.last().map_or(0, |(_, qc)| qc.height) + 1,
+        parent
+    );
+    let forged = replica
+        .records
+        .values()
+        .next()
+        .unwrap()
+        .record
+        .parent_commit_qc
+        .as_ref()
+        .unwrap();
+    assert_eq!(forged.height, parent);
+    assert_eq!(forged.block_hash, crate::types::Hash32([0x66; 32]));
+    world.run_until(at + 800);
+    assert_eq!(
+        world.replicas[r].host.core().unwrap().status().halted,
+        Some(HaltReason::SafetyRecordInconsistent)
+    );
+    world.run().unwrap_or_else(|report| panic!("{report}"));
+}
+
 #[test]
 fn f24_record_corruption_and_loss() {
     sweep("F24", scenarios::f24, |world| {
+        assert_f24_restored_keys(world);
+        // An image rollback (SR46) leaves the victim among the faults: if it halts, it halts
+        // because its record does not cover a verified own signature.
+        for r in 0..world.replicas.len() {
+            if let Some(reason) = world.replicas[r]
+                .host
+                .core()
+                .and_then(|core| core.status().halted)
+                && world.machines[world.replicas[r].machine].byz
+                && world.seed % 8 == 7
+            {
+                assert_eq!(
+                    reason,
+                    crate::api::HaltReason::SafetyRecordInconsistent,
+                    "seed {}: replica {r}",
+                    world.seed
+                );
+            }
+        }
         // R2 works under every variant (forged, replayed and relayed echoes, rolled-back key
         // stores, reinstalled keys): every honest node that lost a record anchors again.
         for r in world.honest() {
@@ -1092,5 +1617,26 @@ fn o_cert_requires_exactly_q_signers() {
 /// Exact-quorum admission rejects genuine signer supersets without stalling honest progress.
 #[test]
 fn exact_quorum_under_genuine_superset_attack() {
-    sweep("exact-quorum", scenarios::exact_quorum_adversary, |_| {});
+    use crate::crypto::Crypto as _;
+
+    sweep("exact-quorum", scenarios::exact_quorum_adversary, |world| {
+        let qc = world.adv.over_received.as_ref().unwrap_or_else(|| {
+            panic!(
+                "F37 seed {} delivered no genuine signer superset",
+                world.seed
+            )
+        });
+        let instance = &world.instances[0];
+        let committee = instance.committee(qc.height);
+        let keys = committee.keys_of(&qc.signers).unwrap();
+        assert_eq!(keys.len(), committee.q() + 1);
+        assert_eq!(qc.instance, instance.id);
+        assert_eq!(qc.epoch, instance.epoch(qc.height).id);
+        let committed = &world.oracle.refs[0][&qc.height];
+        assert_eq!((qc.block_hash, qc.result), (committed.bh, committed.result));
+        let message = qc.preimage();
+        assert!(world.hasher.verify_aggregate(&keys, &message, &qc.agg_sig));
+        let log = world.log.lock().expect("signing log");
+        assert!(keys.iter().all(|k| log.was_signed(k, &message)));
+    });
 }

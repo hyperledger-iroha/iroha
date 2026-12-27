@@ -92,9 +92,8 @@ theorem prepareOpen_shape {w a i o p} (h : prepareOpen w a i o = some p) :
   · rintro x rfl
     exact (Option.map_eq_some_iff.mp hc).imp (fun _ he => he.1)
 
+/-- `ensure_custody_account`: a protocol account, so no controller policy is checked. -/
 def ensure (w : World State) (custody : AccountId) : Prog State Unit := do
-  let algorithms ← expect w.fam.escrow.context.allowedAlgorithms .policy
-  require (algorithms.contains "Ed25519") .policy
   if !w.ledger.account custody then ledger (.account custody true)
 
 def ensured (w : World State) (custody : AccountId) : Ledger :=
@@ -103,14 +102,12 @@ def ensured (w : World State) (custody : AccountId) : Ledger :=
 
 theorem ensure_ok {w w' v : World State} {a} {u : Unit} :
     (ensure v a).run w = .ok (u,w') ↔
-      (∃ algs, v.fam.escrow.context.allowedAlgorithms = some algs ∧ "Ed25519" ∈ algs) ∧
       w' = {w with ledger := if v.ledger.account a then w.ledger else
         {w.ledger with account := fun k => decide (k = a) || w.ledger.account k}} := by
   cases u
   cases hx : v.ledger.account a <;> isi_ok [ensure,hx]
   all_goals simp [LedgerEvent.apply]
-  all_goals exact ⟨fun ⟨xs,hx,hm,he⟩ => ⟨⟨xs,hx,hm⟩,he.symm⟩,
-    fun ⟨⟨xs,hx,hm⟩,he⟩ => ⟨xs,hx,hm,he.symm⟩⟩
+  all_goals exact eq_comm
 
 def recordOpening (s : State) (p : OpeningPlan) : Option State := do
   let next ← writeRow s p.row (some p.capture)
@@ -139,16 +136,15 @@ def openLock (a : AccountId) (i : OpenArgs) (o : Option ControlledOpen) : Prog S
 theorem open_ok {a i o} {w w' : World State} :
     (openLock a i o).run w = .ok ((),w') ↔
     ∃ p, prepareOpen w a i o = some p ∧
-      (∃ algs, w.fam.escrow.context.allowedAlgorithms = some algs ∧ "Ed25519" ∈ algs) ∧
       fundable w.fam p.row = true ∧ ∃ l, Moved w.fam.escrow.context.kernel p.row.definition
         [fundLeg p.row] (ensured w p.row.custody) l ∧
         ∃ s, recordOpening w.fam p = some s ∧ w' = ⟨l,w.authz,s⟩ := by
   isi_ok [openLock,ensure_ok,movements_ok,ensured]
   constructor
-  · rintro ⟨p,hp,ha,hf,_,⟨l,hl,rfl⟩,s,hs,rfl⟩
-    exact ⟨p,hp,ha,hf,l,hl,s,hs,rfl⟩
-  · rintro ⟨p,hp,ha,hf,l,hl,s,hs,rfl⟩
-    exact ⟨p,hp,ha,hf,_,⟨l,hl,rfl⟩,s,hs,rfl⟩
+  · rintro ⟨p,hp,hf,_,⟨l,hl,rfl⟩,s,hs,rfl⟩
+    exact ⟨p,hp,hf,l,hl,s,hs,rfl⟩
+  · rintro ⟨p,hp,hf,l,hl,s,hs,rfl⟩
+    exact ⟨p,hp,hf,_,⟨l,hl,rfl⟩,s,hs,rfl⟩
 
 def openingEffects : Effects := {fam := true, moves := true, registers := true}
 

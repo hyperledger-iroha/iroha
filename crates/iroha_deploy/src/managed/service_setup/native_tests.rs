@@ -139,18 +139,15 @@ fn exact_managed_setup_replays_policy_restores_missing_grants_and_recovers_origi
     };
     let original_permissions = permissions(&native);
     let mut missing_permissions = original_permissions.clone();
-    assert!(
-        missing_permissions
-            .get_mut(&operator)
-            .unwrap()
-            .remove(&operate)
-    );
-    assert!(
-        missing_permissions
-            .get_mut(&observer)
-            .unwrap()
-            .remove(&check)
-    );
+    // Revoking an account's last direct permission deletes its grant row, so an emptied
+    // entry leaves the expected table too.
+    for (account, permission) in [(&operator, &operate), (&observer, &check)] {
+        let held = missing_permissions.get_mut(account).unwrap();
+        assert!(held.remove(permission));
+        if held.is_empty() {
+            missing_permissions.remove(account);
+        }
+    }
     // Preserve the complete real gateway namespace, including the immutable policy record's
     // execution origin. These opaque bytes are compared, never decoded into a fixture authority.
     let gateway_prefix = format!(

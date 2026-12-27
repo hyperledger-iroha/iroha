@@ -5,6 +5,9 @@ summary: Specification for SNNet-2a/SNNet-2 covering canonical CID blinding, sal
 
 # Blinded CID Research & Gateway Support
 
+> The gateway lookup is implemented. Salt publication and everything under
+> [Future Enhancements](#future-enhancements), including the metrics, are not.
+
 ## Goals & Scope
 - Harden the blinded CID scheme so gateway requests no longer expose canonical manifest identifiers (SNNet-2a).
 - Teach Torii gateways to resolve blinded lookups using the published SoraNet salt schedule while retaining deterministic storage (SNNet-2).

@@ -312,8 +312,9 @@ pub(super) fn validate_callback_manifest(
     .map_err(ValidationFail::IvmAdmission)
 }
 
-/// Build one bounded schedule across the two stores, ordering retries first and then each
-/// category by ID. Guard the count before cloning IDs, independent of elapsed wall time.
+/// Freeze one bounded schedule across both stores. Keep one borrowed candidate
+/// per registered Time action, independent of elapsed ticks. Only canonical
+/// baseline billing callbacks can read subscriptions in the IVM host.
 pub(super) fn fill_time_schedule(
     world: &super::WorldBlock<'_>,
     event: &TimeEvent,
@@ -321,63 +322,58 @@ pub(super) fn fill_time_schedule(
     now: u64,
     maximum: usize,
     rows: &mut Vec<TriggerId>,
-) {
-    use crate::smartcontracts::isi::triggers::set::{SetReadOnly, time_trigger_action_is_due};
+) -> Result<Vec<TriggerId>, super::ExecutionOutputAttemptError> {
+    use crate::smartcontracts::isi::triggers::set::{
+        SetReadOnly, TimeMatch, order_time_matches, time_trigger_match,
+    };
     use iroha_data_model::events::TriggeringEventType;
-    for retry in [true, false] {
-        if rows.len() >= maximum {
-            break;
+
+    let unavailable = |_| {
+        super::ExecutionOutputAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
+        )
+    };
+    let baseline = world.triggers.time_triggers();
+    let mut candidates = Vec::new();
+    candidates
+        .try_reserve_exact(baseline.len())
+        .map_err(unavailable)?;
+    candidates.extend(baseline.iter().filter_map(|(id, action)| {
+        time_trigger_match(action, event, height, now).map(|matched| (id, matched))
+    }));
+    for (id, kind) in world.c10_trigger_candidates.iter() {
+        if *kind != TriggeringEventType::Time {
+            continue;
         }
-        let mut baseline = world
-            .triggers
-            .time_triggers()
-            .iter()
-            .filter_map(|(id, action)| {
-                if action.retry_state.is_some() != retry
-                    || !time_trigger_action_is_due(action, event, height, now)
-                {
-                    return None;
-                }
-                let n = if retry {
-                    1
-                } else {
-                    let count = action.filter.count_matches(event);
-                    match action.repeats {
-                        Repeats::Indefinitely => count,
-                        Repeats::Exactly(max) => count.min(max),
-                    }
-                };
-                (n != 0).then_some((id, n))
-            })
-            .peekable();
-        let mut c10 = world
-            .c10_trigger_candidates
-            .iter()
-            .filter_map(|(id, kind)| {
-                if *kind != TriggeringEventType::Time {
-                    return None;
-                }
-                let stored = world.c10_triggers.get(id)?;
-                if stored.retry_state().is_some() != retry {
-                    return None;
-                }
-                let n = time_occurrences(stored, event, height, now);
-                (n != 0).then_some((id, n))
-            })
-            .peekable();
-        while rows.len() < maximum {
-            let next = match (baseline.peek(), c10.peek()) {
-                (Some((lhs, _)), Some((rhs, _))) if lhs <= rhs => baseline.next(),
-                (_, Some(_)) => c10.next(),
-                (Some(_), None) => baseline.next(),
-                (None, None) => break,
-            };
-            let (id, n) = next.expect("peeked owner");
-            rows.extend(
-                std::iter::repeat_with(|| id.clone()).take((n as usize).min(maximum - rows.len())),
-            );
+        let Some(stored) = world.c10_triggers.get(id) else {
+            continue;
+        };
+        let count = time_occurrences(stored, event, height, now);
+        if count == 0 {
+            continue;
+        }
+        let matched = if stored.retry_state().is_some() {
+            TimeMatch::Retry
+        } else {
+            TimeMatch::Scheduled(count)
+        };
+        candidates.try_reserve(1).map_err(unavailable)?;
+        candidates.push((id, matched));
+    }
+    order_time_matches(&mut candidates);
+    let mut deferred = Vec::new();
+    for (id, matched) in candidates {
+        if rows.len() == maximum {
+            if matches!(matched, TimeMatch::Billing | TimeMatch::DeferredBilling(_)) {
+                deferred.try_reserve(1).map_err(unavailable)?;
+                deferred.push(id.clone());
+            }
+        } else {
+            let count = matched.occurrences().min(maximum - rows.len());
+            rows.extend(std::iter::repeat_n(id, count).cloned());
         }
     }
+    Ok(deferred)
 }
 
 /// Exercise both registered callback program representations against the certified C10 instance.
@@ -413,7 +409,7 @@ pub(crate) fn verify_deployed_callbacks(
         .unwrap()
         .clone();
     let mut invalid = bytes.clone();
-    let layout = ivm::IvmProfileId::C10_ABI_V1.engine().header_layout();
+    let layout = ivm::HEADER_LAYOUT;
     invalid[layout.budget_offset..layout.abi_version_offset].copy_from_slice(&19u64.to_le_bytes());
     let invalid_id: TriggerId = "c10_invalid_program".parse().unwrap();
     let invalid_registration = RegisterTriggerC10V1 {

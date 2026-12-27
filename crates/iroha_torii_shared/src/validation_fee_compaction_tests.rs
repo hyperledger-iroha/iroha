@@ -36,7 +36,7 @@ fn authorized(proposal: &ProposalKind, height: u64) -> ValidationFeeParliamentAu
     authorization
 }
 
-fn registry(network_id: NetworkId) -> ValidationFeePolicyRegistryV1 {
+pub(super) fn registry(network_id: NetworkId) -> ValidationFeePolicyRegistryV1 {
     let asset = |domain, name: &str| {
         AssetDefinitionId::derive_from_components(
             DomainId::try_new(domain, "universal").expect("fixture asset domain"),

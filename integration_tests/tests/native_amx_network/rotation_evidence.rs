@@ -2,17 +2,117 @@
 
 use super::*;
 use crate::amx_harness::{self as amx, proofs::Observer};
-use iroha::workflow::{WorkflowJournalV1, contract::MAX_WORKFLOW_JOURNAL_BYTES_V1};
+use iroha::workflow::{
+    TransactionAttemptV1, TransactionIdentityV1, WorkflowJournalV1,
+    contract::MAX_WORKFLOW_JOURNAL_BYTES_V1,
+};
 use iroha_data_model::sumeragi_finality::{VerifiedSumeragiBlock, authenticate_signed_genesis_v1};
 use iroha_data_model::{
     isi::sumeragi_amx::{PrepareAmxV1, RelayGlobalAmxHandoffV1, SettleAmxV1},
-    sumeragi_amx::{AmxDebitApprovalV1, AmxRecordV1, AmxTransactionV1},
+    sumeragi_amx::{
+        AmxBeginV1, AmxCertifiedBlockV1, AmxDebitApprovalV1, AmxRecordV1, AmxTransactionV1,
+    },
     transaction::{Executable, SignedTransaction, TransactionEntrypoint},
 };
 use iroha_version::codec::DecodeVersioned as _;
 
-/// Global epoch boundaries the workload crosses before its first successor payment.
-const GLOBAL_EPOCH_BOUNDARIES: u64 = (ROTATION_HISTORY_BOUND - 1) / EPOCH;
+use iroha_model_base::topology::DataSpaceId;
+
+/// Compare the certified header and result independently of the valid quorum subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BoundaryId {
+    header: Hash,
+    result: Hash,
+}
+
+impl BoundaryId {
+    pub(super) fn new(header: &[u8], result: &[u8]) -> Self {
+        Self {
+            header: Hash::new(header),
+            result: Hash::new(result),
+        }
+    }
+}
+
+pub(super) type BankHandoffs = [[amx::CarrierReceipt; 3]; 2];
+
+// A stale previous-epoch proof can succeed as a no-op. It cannot stand in for an
+// unobserved successor, even when its fee and execution evidence authenticate.
+fn consume_boundary(
+    expected: &mut &[BoundaryId],
+    destination: DataSpaceId,
+    handoff: &RelayGlobalAmxHandoffV1,
+) -> Result<()> {
+    let source = &handoff.proof.block;
+    let actual = BoundaryId::new(&source.consensus_header, &source.result_preimage);
+    ensure!(
+        handoff.dataspace == destination && expected.first() == Some(&actual),
+        "bank handoff must carry the next exact Global header and result to its own data space"
+    );
+    *expected = &expected[1..];
+    Ok(())
+}
+
+#[test]
+fn bank_handoffs_require_the_original_boundaries_in_order_once() {
+    use iroha_data_model::sumeragi_amx::AmxHandoffProofV1;
+    let [bank, other] = *amx::DATASPACES;
+    let make = |dataspace, header, result| RelayGlobalAmxHandoffV1 {
+        dataspace,
+        proof: AmxHandoffProofV1 {
+            block: AmxCertifiedBlockV1 {
+                consensus_header: vec![header],
+                result_preimage: vec![result],
+                commit_qc: vec![],
+            },
+        },
+    };
+    let sources = [0_u8, 1, 2].map(|epoch| BoundaryId::new(&[epoch], &[epoch + 10]));
+    let mut pending = sources.as_slice();
+    consume_boundary(&mut pending, bank, &make(bank, 0, 10)).unwrap();
+    for invalid in [
+        make(bank, 0, 10),
+        make(bank, 2, 12),
+        make(other, 1, 11),
+        make(bank, 1, 10),
+        make(bank, 0, 11),
+    ] {
+        assert!(consume_boundary(&mut pending, bank, &invalid).is_err());
+        assert_eq!(pending, &sources[1..]);
+    }
+    consume_boundary(&mut pending, bank, &make(bank, 1, 11)).unwrap();
+    assert_eq!(pending, &sources[2..]);
+    consume_boundary(&mut pending, bank, &make(bank, 2, 12)).unwrap();
+    assert!(pending.is_empty());
+    assert!(consume_boundary(&mut pending, bank, &make(bank, 2, 12)).is_err());
+}
+
+// Verification, execution evidence and canonical carrier encoding are synchronous.
+// Even the last proof can finish that work after a timely HTTP response.
+fn bank_scan_result<T>(deadline: tokio::time::Instant, bank: usize, result: T) -> Result<T> {
+    ensure!(
+        tokio::time::Instant::now() < deadline,
+        "bank root {bank} exceeded the original proof observation deadline"
+    );
+    Ok(result)
+}
+
+#[test]
+fn bank_handoff_scan_rejects_late_completion_even_with_no_boundaries_left() {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    assert!(!bank_scan_result(deadline, 1, false).unwrap());
+    assert!(bank_scan_result(deadline, 1, true).unwrap());
+    let expired = tokio::time::Instant::now();
+    assert!(bank_scan_result(expired, 2, false).is_err());
+    assert!(bank_scan_result(expired, 2, true).is_err());
+}
+
+#[test]
+fn bank_replay_scan_rejects_late_verified_rejection() {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    bank_scan_result(deadline, 2, ()).unwrap();
+    assert!(bank_scan_result(tokio::time::Instant::now(), 2, ()).is_err());
+}
 
 /// Wait until every bank root has applied one Global epoch handoff per boundary.
 ///
@@ -22,22 +122,38 @@ const GLOBAL_EPOCH_BOUNDARIES: u64 = (ROTATION_HISTORY_BOUND - 1) / EPOCH;
 /// a loaded host; stable heights alone cannot show them. Each handoff is counted only from
 /// an authenticated block whose execution output proves it succeeded. The bound covers one
 /// complete relay rescan.
-pub(super) fn wait_bank_handoffs(exchange: &amx::Exchange) -> Result<()> {
-    let expected = usize::try_from(GLOBAL_EPOCH_BOUNDARIES)?;
+pub(super) fn wait_bank_handoffs(
+    exchange: &amx::Exchange,
+    boundaries: &[BoundaryId; 3],
+) -> Result<BankHandoffs> {
     exchange.runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + 2 * WAIT;
+        let mut banks: Vec<[amx::CarrierReceipt; 3]> = Vec::with_capacity(2);
         for root in &exchange.roots[1..] {
             let client = root.client(&amx::genesis_key(root.index));
             let mut verifier = root.verifier()?;
-            let mut applied = 0_usize;
+            let mut expected = boundaries.as_slice();
+            let mut applied = Vec::with_capacity(expected.len());
+            let authority = if root.index == 2 {
+                amx::account(&amx::genesis_key(2))
+            } else {
+                amx::account(&amx::relay(1))
+            };
             loop {
                 let tip = crate::status_poll::read_until(deadline, || async {
                     client.client().status().get().await.map_err(Into::into)
                 })
                 .await?
                 .blocks;
+                ensure!(tip <= fee_audit::MAX_BANK_HISTORY_HEIGHT, "bank handoff history exceeded workload bound");
                 for at in verifier.authenticated_height().unwrap_or(0) + 1..=tip {
-                    let proof = amx::finality_proof(client.client(), at, root.scope).await?;
+                    // Keep the shorter of the SDK's proof bound and the original
+                    // deadline shared by both banks, including every rescan.
+                    let proof = committee_observation_until(
+                        deadline.into_std(),
+                        amx::finality_proof(client.client(), at, root.scope),
+                    )
+                    .await??;
                     let block = verifier.verify(&proof)?;
                     for (index, entry) in block.block().network_entrypoints().enumerate() {
                         let TransactionEntrypoint::External(signed) = entry else {
@@ -46,51 +162,137 @@ pub(super) fn wait_bank_handoffs(exchange: &amx::Exchange) -> Result<()> {
                         let Executable::Instructions(instructions) = signed.instructions() else {
                             continue;
                         };
-                        if !instructions.iter().any(|instruction| {
-                            instruction
-                                .as_any()
-                                .downcast_ref::<RelayGlobalAmxHandoffV1>()
-                                .is_some()
-                        }) {
+                        let Some(handoff) = instructions.iter().find_map(|instruction| {
+                            instruction.as_any().downcast_ref::<RelayGlobalAmxHandoffV1>()
+                        }) else {
                             continue;
-                        }
+                        };
                         let evidence = amx::proofs::evidence(block.block(), index.try_into()?)?;
                         block
                             .verify_transaction_execution(&root.network.network_id(), &evidence)?;
                         if evidence.output.result().is_ok() {
-                            applied += 1;
+                            ensure!(instructions.len() == 1 && signed.authority() == &authority,
+                                "bank handoff needs its original funded authority and one instruction");
+                            consume_boundary(&mut expected, root.scope.dataspace_id(), handoff)?;
+                            applied.push(amx::CarrierReceipt {
+                                height: at,
+                                hash: signed.hash(),
+                                wire: Hash::new(signed.encode_wire_v1()?),
+                            });
                         }
                     }
                 }
-                if applied >= expected {
+                if bank_scan_result(deadline, root.index, expected.is_empty())? {
                     break;
                 }
-                ensure!(
-                    tokio::time::Instant::now() < deadline,
-                    "bank root {} applied {applied} of {expected} Global epoch handoffs",
-                    root.index
-                );
-                tokio::time::sleep(POLL).await;
+                tokio::time::sleep_until((tokio::time::Instant::now() + POLL).min(deadline)).await;
             }
-            ensure!(
-                applied == expected,
-                "bank root {} applied {applied} Global epoch handoffs, expected exactly {expected}",
-                root.index
-            );
+            banks.push(applied.try_into().map_err(|_| eyre!("missing bank handoff"))?);
         }
-        Ok(())
+        let handoffs = banks.try_into().map_err(|_| eyre!("missing bank history"))?;
+        bank_scan_result(deadline, 2, handoffs)
     })
 }
 
-pub(super) async fn global_at(root: &amx::Root, height: u64) -> Result<VerifiedSumeragiBlock> {
+// The bank observer already authenticated the Commit for this exact transaction.
+// Match its header and execution result in the independently verified Global
+// prefix. Peers may have formed different exact quorums over those same bytes.
+fn matches_original_commit(
+    begin: &AmxBeginV1,
+    decision: &AmxCertifiedBlockV1,
+    header: &[u8],
+    result: &[u8],
+    height: u64,
+    time_ms: u64,
+) -> Result<bool> {
+    if decision.consensus_header != header {
+        return Ok(false);
+    }
+    ensure!(
+        decision.result_preimage == result,
+        "Global Commit result changed"
+    );
+    ensure!(
+        height < EPOCH && !begin.is_due(height, time_ms),
+        "Global Commit missed its original epoch-zero deadline"
+    );
+    Ok(true)
+}
+
+#[test]
+fn rotation_commit_requires_the_original_result_and_signed_300_second_window() -> Result<()> {
+    assert_eq!(ROTATION_DECISION_SECS, 300);
+    let begin = AmxBeginV1 {
+        tx: [1; 32],
+        participants: amx::DATASPACES.to_vec(),
+        deadline: 20,
+        expires_at_ms: 10_000 + 1_000 * ROTATION_DECISION_SECS,
+    };
+    let decision = AmxCertifiedBlockV1 {
+        consensus_header: vec![1],
+        result_preimage: vec![2],
+        commit_qc: vec![3],
+    };
+    let check = |header, result, height, time| {
+        matches_original_commit(&begin, &decision, &[header], &[result], height, time)
+    };
+    assert!(!check(0, 2, 20, 309_999)?);
+    assert!(check(1, 2, 20, 309_999)?);
+    assert!(check(1, 0, 20, 309_999).is_err());
+    assert!(check(1, 2, 20, 310_000).is_err());
+    assert!(check(1, 2, 21, 309_999).is_err());
+    let later = AmxBeginV1 {
+        deadline: EPOCH + 1,
+        ..begin
+    };
+    assert!(matches_original_commit(&later, &decision, &[1], &[2], EPOCH, 309_999).is_err());
+    Ok(())
+}
+
+pub(super) async fn global_at(
+    root: &amx::Root,
+    height: u64,
+    mut original: Option<(&AmxBeginV1, &AmxCertifiedBlockV1)>,
+) -> Result<VerifiedSumeragiBlock> {
     ensure!((2..=ROTATION_HISTORY_BOUND).contains(&height));
     let mut verifier = root.verifier()?;
     let client = root.client(&amx::genesis_key(0));
     let mut last = None;
     for at in verifier.authenticated_height().unwrap_or(0) + 1..=height {
         let proof = amx::finality_proof(client.client(), at, root.scope).await?;
-        last = Some(verifier.verify(&proof)?);
+        let block = verifier.verify(&proof)?;
+        if let Some((begin, decision)) = original
+            && at > 1
+        {
+            let certificate = block
+                .block()
+                .commit_certificate()
+                .ok_or_else(|| eyre!("missing Global commit certificate"))?;
+            let time = block.certified_result().header().timestamp_ms();
+            if matches_original_commit(
+                begin,
+                decision,
+                certificate.consensus_header(),
+                certificate.result_preimage(),
+                block.height(),
+                time,
+            )? {
+                eprintln!(
+                    "verified Global Commit height={} time_ms={} deadline_height={} expires_at_ms={}",
+                    block.height(),
+                    time,
+                    begin.deadline,
+                    begin.expires_at_ms
+                );
+                original = None;
+            }
+        }
+        last = Some(block);
     }
+    ensure!(
+        original.is_none(),
+        "original Commit absent from Global history"
+    );
     last.ok_or_else(|| eyre!("authenticated Global carrier absent"))
 }
 
@@ -208,7 +410,11 @@ pub(super) fn wait_frozen_obligation(
                 Ok::<_, eyre::Report>(true)
             }.await;
             match attempt {
-                Ok(true) => return Ok(()),
+                Ok(true) => return amx::require_timely_approval(
+                    deadline,
+                    last_acquisition.take(),
+                    "original unresolved escrow proof deadline",
+                ),
                 Ok(false) => {},
                 Err(error) => {
                     if !amx::proofs::retryable_approval_error(&error) {
@@ -229,6 +435,18 @@ pub(super) fn wait_frozen_obligation(
     })
 }
 
+#[tokio::test]
+async fn frozen_escrow_rejects_a_ready_proof_after_the_original_deadline() -> Result<()> {
+    let context = "original unresolved escrow proof deadline";
+    let deadline = tokio::time::Instant::now();
+    // Model the final ready poll after the synchronous Prepare verification.
+    let verified = tokio::time::timeout_at(deadline, std::future::ready(true)).await?;
+    assert!(verified);
+    let late = amx::require_timely_approval(deadline, None, context).unwrap_err();
+    assert_eq!(late.to_string(), context);
+    amx::require_timely_approval(tokio::time::Instant::now() + WAIT, None, context)
+}
+
 pub(super) struct PendingCarrier {
     pub signed: SignedTransaction,
     pub bytes: Vec<u8>,
@@ -245,11 +463,57 @@ pub(super) enum PendingKind {
     Prepare,
     Settle,
 }
+
+// The original ledger uses the same intent hash in both domains for
+// external inputs. The journal can contain a signature before dispatch.
+fn pending_dispatch(attempts: &[TransactionAttemptV1], hash: [u8; 32]) -> Result<u8> {
+    let [attempt] = attempts else {
+        return Err(eyre!("expected exactly one delayed carrier identity"));
+    };
+    ensure!(
+        attempt.ordinal == 1
+            && attempt.evidence.is_none()
+            && attempt.identity
+                == Some(TransactionIdentityV1 {
+                    signed_transaction_hash: hash,
+                    entrypoint_hash: hash,
+                }),
+        "delayed carrier differs from its original unresolved identity"
+    );
+    Ok(attempt.dispatch_ordinal)
+}
+
+#[test]
+fn pending_dispatch_requires_both_hashes_of_the_sole_original_attempt() -> Result<()> {
+    let hash = [1; 32];
+    let mut attempt = TransactionAttemptV1 {
+        ordinal: 1,
+        identity: Some(TransactionIdentityV1 {
+            signed_transaction_hash: hash,
+            entrypoint_hash: hash,
+        }),
+        dispatch_ordinal: 0,
+        possible_admissions: 0,
+        evidence: None,
+    };
+    assert_eq!(pending_dispatch(std::slice::from_ref(&attempt), hash)?, 0);
+    attempt.dispatch_ordinal = 1;
+    assert_eq!(pending_dispatch(std::slice::from_ref(&attempt), hash)?, 1);
+    assert!(pending_dispatch(&[], hash).is_err());
+    assert!(pending_dispatch(&[attempt.clone(), attempt.clone()], hash).is_err());
+    attempt.identity.as_mut().unwrap().signed_transaction_hash = [2; 32];
+    assert!(pending_dispatch(std::slice::from_ref(&attempt), hash).is_err());
+    attempt.identity.as_mut().unwrap().signed_transaction_hash = hash;
+    attempt.identity.as_mut().unwrap().entrypoint_hash = [2; 32];
+    assert!(pending_dispatch(&[attempt], hash).is_err());
+    Ok(())
+}
+
 pub(super) fn pending_carrier(
     exchange: &amx::Exchange,
     tx: [u8; 32],
     kind: PendingKind,
-) -> Result<PendingCarrier> {
+) -> Result<Option<PendingCarrier>> {
     // Local bytes identify a pending request only. They never prove execution,
     // rejection, absence or authority. Actual settlement is checked independently.
     let directory = exchange.custody.as_path().join("workflow-0");
@@ -266,7 +530,7 @@ pub(super) fn pending_carrier(
             continue;
         }
         let path = row.path().join("journal");
-        if !path.exists() {
+        if !path.try_exists()? {
             continue;
         }
         ensure!(fs::metadata(&path)?.len() <= MAX_WORKFLOW_JOURNAL_BYTES_V1 as u64);
@@ -294,15 +558,49 @@ pub(super) fn pending_carrier(
                 ensure!(selected.is_none(), "one source-bound pending carrier journal expected");
                 ensure!(signed.authority() == &amx::account(&amx::relay(2)));
                 signed.verify_signature()?;
-                let attempt = operation.attempts.last().ok_or_else(|| eyre!("pending carrier lacks an identity"))?;
-                ensure!(operation.attempts.len() == 1 && attempt.evidence.is_none(),
-                    "the delayed relayer must preserve its original unresolved identity");
-                ensure!(attempt.dispatch_ordinal > 0, "original carrier has not yet attempted dispatch");
-                selected = Some(PendingCarrier { signed, bytes: bytes.clone(), dispatches: attempt.dispatch_ordinal });
+                let hash = Hash::from(signed.try_hash_as_entrypoint()?);
+                let dispatches = pending_dispatch(&operation.attempts, *hash.as_ref())?;
+                selected = Some(PendingCarrier { signed, bytes: bytes.clone(), dispatches });
             }
         }
     }
-    selected.ok_or_else(|| eyre!("fee-blocked original carrier has not yet been durably signed"))
+    Ok(selected.filter(|carrier| carrier.dispatches > 0))
+}
+
+fn await_pending_dispatch<T>(
+    deadline: Instant,
+    mut read: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    while Instant::now() < deadline {
+        if let Some(carrier) = read()? {
+            ensure!(
+                Instant::now() < deadline,
+                "late pending dispatch observation"
+            );
+            return Ok(carrier);
+        }
+        std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+    Err(eyre!(
+        "missing original dispatch at the observation deadline"
+    ))
+}
+
+#[test]
+fn pending_read_refuses_expiry_and_never_retries_a_journal_error() -> Result<()> {
+    assert!(await_pending_dispatch::<()>(Instant::now(), || panic!("expired read")).is_err());
+    let mut reads = 0;
+    let failure = await_pending_dispatch::<()>(Instant::now() + WAIT, || {
+        reads += 1;
+        Err(eyre!("invalid journal"))
+    });
+    assert_eq!(failure.unwrap_err().to_string(), "invalid journal");
+    assert_eq!(reads, 1);
+    assert_eq!(
+        await_pending_dispatch(Instant::now() + WAIT, || Ok(Some(4)))?,
+        4
+    );
+    Ok(())
 }
 
 /// Stop the actual service before normal bounded retries are exhausted. This is
@@ -313,20 +611,16 @@ pub(super) fn pause_with_pending(
     kind: PendingKind,
 ) -> Result<PendingCarrier> {
     let deadline = Instant::now() + WAIT;
-    loop {
-        match pending_carrier(exchange, tx, kind) {
-            Ok(_) => break,
-            Err(error) if Instant::now() < deadline => {
-                eprintln!("awaiting original delayed carrier: {error}");
-                std::thread::sleep(POLL);
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let dispatched = await_pending_dispatch(deadline, || pending_carrier(exchange, tx, kind))?;
     exchange
         .runtime
         .block_on(exchange.roots[0].pause_service())?;
-    let carrier = pending_carrier(exchange, tx, kind)?;
+    let carrier = pending_carrier(exchange, tx, kind)?
+        .ok_or_else(|| eyre!("original dispatch absent after relay pause"))?;
+    ensure!(
+        carrier.bytes == dispatched.bytes,
+        "relay pause replaced the original carrier"
+    );
     ensure!(
         carrier.dispatches < iroha::workflow::contract::MAX_DISPATCHES_PER_IDENTITY_V1,
         "setup exhausted the original eight-dispatch bound before deliberate pause"
@@ -341,7 +635,8 @@ pub(super) fn assert_preserved(
     kind: PendingKind,
     original: &PendingCarrier,
 ) -> Result<()> {
-    let actual = pending_carrier(exchange, tx, kind)?;
+    let actual = pending_carrier(exchange, tx, kind)?
+        .ok_or_else(|| eyre!("original dispatch absent while relay paused"))?;
     ensure!(
         actual.bytes == original.bytes && actual.dispatches == original.dispatches,
         "deliberate pause must preserve exact signed bytes and original dispatch count"
@@ -384,6 +679,47 @@ pub(super) fn require_live_carrier(root: &amx::Root, carrier: &SignedTransaction
     Ok(())
 }
 
+fn verify_carrier_fee_limit(intent: &FeePaymentIntent, amount: &Quantity) -> Result<()> {
+    let [limit] = intent.charge_limits() else {
+        return Err(eyre!("expected the single signed bank relay fee limit"));
+    };
+    ensure!(
+        intent == &amx::fee_intent() && !amount.is_zero() && amount <= &limit.max_amount,
+        "bank carrier funding exceeds or differs from its original route authorization"
+    );
+    Ok(())
+}
+
+#[test]
+fn bank_funding_requires_the_original_fee_asset_and_exact_signed_maximum() -> Result<()> {
+    use iroha_data_model::transaction::{FeeChargeKind, FeeChargeLimit};
+
+    let intent = amx::fee_intent();
+    let amount = &intent.charge_limits()[0].max_amount;
+    verify_carrier_fee_limit(&intent, amount)?;
+    let greater = amount.checked_add(&Quantity::from(1_u32))?;
+    assert!(verify_carrier_fee_limit(&intent, &greater).is_err());
+    assert!(verify_carrier_fee_limit(&intent, &Quantity::zero()).is_err());
+    for limits in [
+        vec![],
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            amx::currency(1),
+            amount.clone(),
+        )],
+        vec![FeeChargeLimit::new(
+            FeeChargeKind::Nexus,
+            amx::fee_asset(),
+            greater,
+        )],
+    ] {
+        assert!(
+            verify_carrier_fee_limit(&FeePaymentIntent::authority(limits, None), amount).is_err()
+        );
+    }
+    Ok(())
+}
+
 /// Compute funding from the original signed immutable policy and the actual
 /// native gas owner. It grants no execution authority; the later receipt and
 /// authenticated zero balance must prove this exact amount was charged.
@@ -393,11 +729,30 @@ pub(super) fn native_carrier_fee(
 ) -> Result<Quantity> {
     let selected = authenticate_signed_genesis_v1(&root.genesis_wire, &root.pins)?;
     let mut policies = Vec::new();
+    let relay = amx::relay(root.index);
+    let controller =
+        iroha_data_model::account::AccountController::single(relay.public_key().clone());
+    ensure!(
+        carrier.authority() == &amx::account(&relay),
+        "unexpected rotation fee payer"
+    );
+    let mut registered = false;
     for signed in selected.block().external_transactions() {
         let Executable::Instructions(instructions) = signed.instructions() else {
             return Err(eyre!("non-instruction genesis"));
         };
         for instruction in instructions {
+            if let Some(iroha_data_model::isi::RegisterBox::Account(registration)) = instruction
+                .as_any()
+                .downcast_ref::<iroha_data_model::isi::RegisterBox>()
+                && &registration.object.id == carrier.authority()
+            {
+                ensure!(
+                    !registered && registration.object.controller() == Some(&controller),
+                    "rotation relay requires its unique matching controller in signed genesis"
+                );
+                registered = true;
+            }
             let Some(set) = instruction.as_any().downcast_ref::<SetParameter>() else {
                 continue;
             };
@@ -414,6 +769,12 @@ pub(super) fn native_carrier_fee(
             }
         }
     }
+    // Instruction-only metering is exact here only if Prepare has no
+    // additional first-use controller record to write.
+    ensure!(
+        registered,
+        "rotation relay registration absent from signed genesis"
+    );
     ensure!(
         policies.len() == 1,
         "one original immutable private fee policy required"
@@ -461,7 +822,7 @@ pub(super) fn native_carrier_fee(
         .base_fee
         .checked_add(&instruction_charge)?
         .checked_add(&gas_charge)?;
-    ensure!(!amount.is_zero());
+    verify_carrier_fee_limit(carrier.fee_payment_intent(), &amount)?;
     Ok(amount)
 }
 
@@ -470,7 +831,7 @@ pub(super) fn native_carrier_fee(
 pub(super) fn rejected_replay(
     exchange: &amx::Exchange,
     original: &SignedTransaction,
-) -> Result<()> {
+) -> Result<amx::CarrierReceipt> {
     let root = &exchange.roots[2];
     let client = root.client(&amx::relay(2));
     let account = client.account_client();
@@ -483,10 +844,13 @@ pub(super) fn rejected_replay(
         Metadata::default(),
     ))?;
     let replay = account.sign_transaction(payload)?;
+    let expected_fee = native_carrier_fee(root, original)?;
+    verify_carrier_fee_limit(replay.fee_payment_intent(), &expected_fee)?;
     ensure!(
         replay.hash() != original.hash(),
         "replay control needs its separately signed carrier"
     );
+    let wire = Hash::new(replay.encode_wire_v1()?);
     exchange.runtime.block_on(async {
         account.submit_transaction(&replay).await?;
         let mut verifier = root.verifier()?;
@@ -497,11 +861,17 @@ pub(super) fn rejected_replay(
             }).await?.blocks;
             ensure!(height <= 128);
             for at in verifier.authenticated_height().unwrap_or(0) + 1..=height {
-                let proof = amx::finality_proof(client.client(), at, root.scope).await?;
+                let proof = committee_observation_until(
+                    deadline.into_std(),
+                    amx::finality_proof(client.client(), at, root.scope),
+                )
+                .await??;
                 let block = verifier.verify(&proof)?;
                 for (index, entry) in block.block().network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = entry else { continue; };
                     if signed.hash() != replay.hash() { continue; }
+                    ensure!(Hash::new(signed.encode_wire_v1()?) == wire,
+                        "the rejected replay must retain its complete signed authorization");
                     let evidence = amx::proofs::evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &evidence)?;
                     let error = evidence.output.result().as_ref().err().ok_or_else(|| eyre!("already settled old decision was applied again"))?;
@@ -520,12 +890,16 @@ pub(super) fn rejected_replay(
                         "replay must fail for retired/settled decision authority, not unrelated fee/clock rejection: {detail}");
                     let fee = evidence.output.result().nexus_fee_receipt().ok_or_else(|| eyre!("replay fee receipt absent"))?;
                     fee.validate_for_network_input(&evidence.entrypoint, at).map_err(|error| eyre!(error))?;
-                    ensure!(!fee.fee_amount.is_zero() && fee.fee_asset_id == amx::fee_asset());
-                    return Ok::<_, eyre::Report>(());
+                    ensure!(fee.fee_amount == expected_fee && fee.fee_asset_id == amx::fee_asset());
+                    return bank_scan_result(deadline, root.index, amx::CarrierReceipt {
+                        height: at,
+                        hash: signed.hash(),
+                        wire,
+                    });
                 }
             }
             ensure!(tokio::time::Instant::now() < deadline, "original replay outcome remains unresolved");
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep_until((tokio::time::Instant::now() + POLL).min(deadline)).await;
         }
     })
 }

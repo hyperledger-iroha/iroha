@@ -380,6 +380,7 @@ mod tests {
             parent_network_id: global.network_id,
             dataspace_id: iroha_model_base::topology::DataSpaceId::from_hash(&name.name_hash()),
             dataspace_alias: alias.into(),
+            child_admin_policy: None,
         };
         let ports = iroha_deploy::managed::LocalnetPorts::reserve().unwrap();
         let prepared =
@@ -393,7 +394,8 @@ mod tests {
         let config = &prepared.peers[0].config_path;
         let original_manifest = std::fs::read(&manifest).unwrap();
         let original_config = iroha_fs::read_private(config, 1024 * 1024).unwrap();
-        let original_key = iroha_fs::read_private(&key, 4096).unwrap();
+        let original_key =
+            iroha_fs::read_private(&key, iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES).unwrap();
         let g1 = root.join("global-g1.nrt");
         let h2 = root.join("global-h2.nrt");
         std::fs::write(&g1, &global.genesis).unwrap();
@@ -455,7 +457,9 @@ mod tests {
             original_config.as_slice()
         );
         assert_eq!(
-            iroha_fs::read_private(&key, 4096).unwrap().as_slice(),
+            iroha_fs::read_private(&key, iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES)
+                .unwrap()
+                .as_slice(),
             original_key.as_slice()
         );
     }

@@ -33,8 +33,8 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
 include!("../sns_core_tests.rs");
 #[test]
-fn checked_keypair_preserves_default_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
 }
 fn another_owner() -> AccountId {
     let keypair = KeyPair::try_from_seed(vec![0xA5; 32], Algorithm::Ed25519)
@@ -112,6 +112,27 @@ fn world_with_dataspace_record(selector: &NameSelectorV1, record: &NameRecordV1)
         .smart_contract_state_mut_for_testing()
         .insert(record_storage_key(selector), record.encode());
     world
+}
+#[test]
+fn sccp_sns_lookup_binds_both_direct_and_scanned_records_to_the_exact_path() {
+    let (selector, record) = dataspace_record("banking", &owner(), 110, 210, 310);
+    let other = selector_for_dataspace_alias("paynet").unwrap();
+    let world = world_with_dataspace_record(&other, &record);
+    let view = world.view();
+    assert!(record_by_selector(&view, &selector).unwrap().is_none());
+    assert!(matches!(
+        record_by_selector(&view, &other),
+        Err(SnsError::Internal(_))
+    ));
+    assert!(matches!(
+        resolve_active_dataspace_by_id(&view, &dataspace_catalog(), DataSpaceId::new(7), 20),
+        Err(SnsError::Internal(_))
+    ));
+    let valid = world_with_dataspace_record(&selector, &record);
+    assert_eq!(
+        record_by_selector(&valid.view(), &selector).unwrap(),
+        Some(record)
+    );
 }
 #[test]
 fn account_alias_selector_uses_canonical_literal() {
@@ -814,6 +835,26 @@ mod active_dataspace_alias_tests {
     use iroha_model_base::topology::DataSpaceId;
     include!("active_dataspace_alias_tests.rs");
 }
+#[test]
+fn sccp_issuer_data_space_scan_allocates_only_the_returned_static_alias() {
+    let catalog = dataspace_catalog();
+    let mut world = World::default();
+    // Adjacent suffixes contain malformed records. Neither is a candidate.
+    for suffix in [DATASPACE_ALIAS_SUFFIX_ID - 1, DATASPACE_ALIAS_SUFFIX_ID + 1] {
+        world.smart_contract_state_mut_for_testing().insert(
+            format!("sns/records/{suffix}/other").parse().unwrap(),
+            vec![0xff],
+        );
+    }
+    let view = world.view();
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let alias = resolve_active_dataspace_alias_by_id(&view, &catalog, DataSpaceId::new(7), 50)
+            .expect("original configured alias");
+        assert_eq!(alias, "banking");
+    });
+    assert_eq!(allocations, 1);
+}
+
 #[test]
 fn active_dataspace_alias_by_id_rejects_static_dynamic_name_collision() {
     let catalog = dataspace_catalog();

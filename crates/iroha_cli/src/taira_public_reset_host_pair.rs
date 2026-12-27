@@ -1,13 +1,13 @@
-//! Canonical `MacStadium` host custody and authenticated cross-host phase checkpoints.
+//! Canonical `OVH` host custody and authenticated role checkpoints.
 //!
 //! A phase checkpoint is signed by the operator key admitted by the reset inventory.
-//! It names both physical hosts and their custody roots. Transport authentication
+//! It names both accounts on the pinned host and their custody roots. Transport authentication
 //! cannot replace this signature, and a checkpoint cannot authorize another reset.
 
 use super::*;
 use iroha_crypto::{KeyPair, Signature};
 
-pub(super) const NATIVE_EDGE_TARGET: &str = "aarch64-apple-darwin";
+pub(super) const NATIVE_EDGE_TARGET: &str = "x86_64-unknown-linux-gnu";
 const HOST_PAIR_SCHEMA: &str = "iroha.taira.public-reset.host-pair.v1";
 const CHECKPOINT_SCHEMA: &str = "iroha.taira.public-reset.host-phase-checkpoint.v1";
 const CHECKPOINT_DOMAIN: &[u8] = b"iroha:taira:public-reset:host-phase-checkpoint:v1\0";
@@ -42,7 +42,7 @@ pub(super) fn verify_checkpoint_chain(
     Ok(())
 }
 
-/// Embedded native owner helpers are identical in the guest and Darwin CLI artifacts.
+/// Embedded native owner helpers are identical in the guest and Linux CLI artifacts.
 pub(super) fn helper_source_closure_sha256() -> String {
     let mut digest = Sha256::new();
     digest.update(b"iroha:taira:public-reset:native-helper-source:v1\0");
@@ -56,8 +56,8 @@ pub(super) fn helper_source_closure_sha256() -> String {
             include_bytes!("../../../scripts/taira_native_nginx_apply.py").as_slice(),
         ),
         (
-            "taira_native_validator_forwarding.py",
-            include_bytes!("../../../scripts/taira_native_validator_forwarding.py").as_slice(),
+            "taira_native_validator_routes.py",
+            include_bytes!("../../../scripts/taira_native_validator_routes.py").as_slice(),
         ),
         (
             "taira_native_edge_completion.py",
@@ -191,12 +191,13 @@ impl NativePythonRuntimeV1 {
 pub(super) struct HostSshRouteV1 {
     pub(super) hostname: String,
     pub(super) port: u16,
+    /// Effective service owner. OVH SSH always authenticates as the fixed login.
     pub(super) user: String,
     pub(super) known_host_line_sha256: String,
     pub(super) host_identity_sha256: String,
 }
 
-/// The only public-reset transport topology: a Linux guest and a native Mac edge.
+/// Four validator units and one independent edge account on the same OVH Linux host.
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub(super) struct ResetHostPairV1 {
@@ -208,19 +209,28 @@ pub(super) struct ResetHostPairV1 {
 
 impl ResetHostPairV1 {
     pub(super) fn validate(&self) -> Result<()> {
-        if self.schema != HOST_PAIR_SCHEMA || self.provider != "macstadium-dublin" {
-            return Err(eyre!(
-                "public-reset requires the canonical MacStadium Dublin host pair"
-            ));
+        if self.schema != HOST_PAIR_SCHEMA || self.provider != "ovh" {
+            return Err(eyre!("public-reset requires the canonical OVH host pair"));
         }
         self.validator_guest.validate(false)?;
         self.native_edge.validate(true)?;
-        if self.validator_guest.endpoint.host_identity_sha256
-            == self.native_edge.endpoint.host_identity_sha256
-            || self.validator_guest.endpoint.hostname == self.native_edge.endpoint.hostname
+        let validator = &self.validator_guest;
+        let edge = &self.native_edge;
+        if validator.endpoint.host_identity_sha256 != edge.endpoint.host_identity_sha256
+            || validator.endpoint.known_host_line_sha256 != edge.endpoint.known_host_line_sha256
+            || validator.endpoint.hostname != edge.endpoint.hostname
+            || validator.endpoint.port != edge.endpoint.port
         {
             return Err(eyre!(
-                "validator guest and native edge must have distinct authenticated physical hosts"
+                "OVH validators and edge require the same pinned SSH host"
+            ));
+        }
+        if validator.capture_public_key == edge.capture_public_key
+            || validator.guard_sha256 == edge.guard_sha256
+            || edge.owner_gid == 0
+        {
+            return Err(eyre!(
+                "OVH validator and edge accounts require separate custody"
             ));
         }
         Ok(())
@@ -300,11 +310,21 @@ impl ResetHostPairV1 {
             || edge.reset_guard != format!("{}/taira-edge", self.native_edge.custody_root)
         {
             return Err(eyre!(
-                "native edge platform or guard differs from its admitted Mac custodian"
+                "native edge platform or guard differs from its admitted Linux edge custodian"
             ));
         }
         Ok(())
     }
+}
+
+/// The nginx service runs under its own named account on the OVH host.
+pub(super) fn valid_edge_user(name: &str) -> bool {
+    !matches!(name, "root" | OVH_LOGIN)
+        && name.len() <= 32
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }
 
 impl ResetHostV1 {
@@ -330,17 +350,8 @@ impl ResetHostV1 {
         ] {
             validate_lower_hex(label, value, 64)?;
         }
-        if self.endpoint.port != 22
-            || self.endpoint.user.is_empty()
-            || !self
-                .endpoint
-                .user
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-        {
-            return Err(eyre!(
-                "host pair requires an exact named SSH user at port 22"
-            ));
+        if self.endpoint.hostname != OVH_HOST || self.endpoint.port != OVH_PORT {
+            return Err(eyre!("OVH requires the pinned host and port 2222"));
         }
         for path in [&self.owner_home, &self.custody_root, &self.dispatcher_path] {
             validate_absolute_normal_path(Path::new(path), "host custody path")?;
@@ -352,12 +363,12 @@ impl ResetHostV1 {
         }
         if native_edge {
             self.native_python()?.validate(self.owner_uid)?;
-            if self.platform.os != "macos"
-                || self.platform.arch != "aarch64"
+            if self.platform.os != "linux"
+                || self.platform.arch != "x86_64"
                 || self.platform.kvm_api_version != 0
                 || self.owner_uid == 0
-                || self.endpoint.user == "root"
-                || self.owner_home != format!("/Users/{}", self.endpoint.user)
+                || !valid_edge_user(&self.endpoint.user)
+                || self.owner_home != format!("/home/{}", self.endpoint.user)
                 || self.custody_root
                     != format!(
                         "{}/.local/share/iroha/taira/public-reset-v1",
@@ -366,12 +377,12 @@ impl ResetHostV1 {
                 || self.dispatcher_path != format!("{}/dispatcher/iroha", self.custody_root)
             {
                 return Err(eyre!(
-                    "native edge requires a named Mac owner, Darwin/AArch64 and exact private custody roots"
+                    "native edge requires a named Linux owner, Linux/x86_64 and exact private custody roots"
                 ));
             }
         } else if self.native_python.is_some()
             || self.platform.os != "linux"
-            || self.platform.arch != "aarch64"
+            || self.platform.arch != "x86_64"
             || !matches!(self.platform.kvm_api_version, 0 | 12)
             || self.owner_uid != 0
             || self.owner_gid != 0
@@ -409,7 +420,7 @@ impl ResetHostV1 {
     }
 }
 
-/// Ordered cross-host decisions. Local effects remain owned by each native journal.
+/// Ordered cross-account decisions. Local effects remain owned by each native journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(tag = "kind", content = "value", deny_unknown_fields)]
 pub(super) enum HostPhaseV1 {
@@ -595,7 +606,8 @@ pub(super) struct NativePublicFileV1 {
 pub(super) struct NativeNginxMasterV1 {
     pub(super) pid: u32,
     pub(super) uid: u32,
-    pub(super) started: String,
+    pub(super) start_ticks: u64,
+    pub(super) boot_id: String,
     pub(super) executable: String,
 }
 
@@ -653,9 +665,6 @@ pub(super) struct NativeEdgeCaptureClaimsV1 {
     pub(super) master: NativeNginxMasterV1,
     pub(super) owned_publication: NativeOwnedPublicationV1,
     pub(super) completion: NativeEdgeCompletionProvenanceV1,
-    pub(super) forwarding_plan: NativePublicFileV1,
-    pub(super) forwarding_identity_receipt: NativePublicFileV1,
-    pub(super) forwarding_journal: NativePublicFileV1,
     pub(super) helper_source_closure_sha256: String,
     pub(super) captured_at_unix_ms: u64,
 }
@@ -669,7 +678,7 @@ pub(super) struct SignedNativeEdgeCaptureV1 {
 }
 
 impl SignedNativeEdgeCaptureV1 {
-    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(super) fn sign(claims: NativeEdgeCaptureClaimsV1, native_key: &KeyPair) -> Result<Self> {
         if native_key.public_key().try_algorithm()? != Algorithm::Ed25519 {
             return Err(eyre!(
@@ -721,7 +730,8 @@ impl SignedNativeEdgeCaptureV1 {
             || claims.master.uid != host.owner_uid
             || claims.master.executable != claims.nginx.path
             || claims.master.pid < 2
-            || claims.master.started.is_empty()
+            || claims.master.start_ticks == 0
+            || host::validate_boot_id(&claims.master.boot_id).is_err()
             || claims.captured_at_unix_ms == 0
         {
             return Err(eyre!(
@@ -824,9 +834,6 @@ impl SignedNativeEdgeCaptureV1 {
             &claims.native_guard,
             &claims.owned_publication.journal,
             &claims.owned_publication.publication,
-            &claims.forwarding_plan,
-            &claims.forwarding_identity_receipt,
-            &claims.forwarding_journal,
         ] {
             reference.validate_public(host.owner_uid)?;
         }
@@ -878,7 +885,8 @@ impl NativePublicFileV1 {
     }
 }
 
-/// Source- and host-bound Darwin release authorization from the independently trusted owner.
+/// Source- and host-bound Linux release authorization from the independently trusted owner.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub(super) struct NativeEdgeCandidateClaimsV1 {
@@ -890,12 +898,13 @@ pub(super) struct NativeEdgeCandidateClaimsV1 {
     pub(super) target: String,
     pub(super) host_pair_sha256: String,
     pub(super) iroha_cli: ArtifactV1,
-    /// Already admitted native guard, captured on the Mac after its native dispatcher preparation.
+    /// Already admitted native guard, captured on the edge after its native dispatcher preparation.
     pub(super) native_guard: NativePublicFileV1,
     pub(super) helper_source_closure_sha256: String,
 }
 
 /// Native candidate authorization cannot be replaced by an unsigned path or Linux import.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub(super) struct SignedNativeEdgeCandidateV1 {
@@ -903,8 +912,9 @@ pub(super) struct SignedNativeEdgeCandidateV1 {
     pub(super) signature_hex: String,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl SignedNativeEdgeCandidateV1 {
-    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(super) fn sign(claims: NativeEdgeCandidateClaimsV1, owner: &KeyPair) -> Result<Self> {
         if owner.public_key().try_algorithm()? != Algorithm::Ed25519 {
             return Err(eyre!(
@@ -918,7 +928,7 @@ impl SignedNativeEdgeCandidateV1 {
         let mut message = b"iroha:taira:public-reset:native-edge-candidate:v1\0".to_vec();
         message.extend_from_slice(body.as_bytes());
         let signature = Signature::try_new(owner.private_key(), &message)
-            .map_err(|_| eyre!("native Darwin release owner signing failed"))?;
+            .map_err(|_| eyre!("native Linux release owner signing failed"))?;
         Ok(Self {
             claims,
             signature_hex: hex::encode(signature.payload()),
@@ -965,7 +975,7 @@ impl SignedNativeEdgeCandidateV1 {
             || claims.native_guard.file.identity.mode != 0o600
         {
             return Err(eyre!(
-                "native Darwin candidate differs from the signed source, target or prepared Mac custodian"
+                "native Linux candidate differs from the signed source, target or prepared Linux edge custodian"
             ));
         }
         validate_absolute_normal_path(
@@ -991,32 +1001,27 @@ impl SignedNativeEdgeCandidateV1 {
         let mut message = b"iroha:taira:public-reset:native-edge-candidate:v1\0".to_vec();
         message.extend_from_slice(body.as_bytes());
         verify_signature_for_admission(&signature, &key, &message)
-            .wrap_err("native Darwin candidate owner authorization verification failed")
+            .wrap_err("native Linux candidate owner authorization verification failed")
     }
 }
 
 #[cfg(test)]
 pub(super) fn fixture_pair() -> ResetHostPairV1 {
     let endpoint = |native: bool| HostSshRouteV1 {
-        hostname: if native {
-            "taira-mac.example.org"
-        } else {
-            "taira-guest.example.org"
-        }
-        .into(),
-        port: 22,
+        hostname: OVH_HOST.into(),
+        port: OVH_PORT,
         user: if native { "taira" } else { "root" }.into(),
-        known_host_line_sha256: if native { "a" } else { "b" }.repeat(64),
-        host_identity_sha256: if native { "c" } else { "d" }.repeat(64),
+        known_host_line_sha256: "b".repeat(64),
+        host_identity_sha256: "d".repeat(64),
     };
     ResetHostPairV1 {
         schema: HOST_PAIR_SCHEMA.into(),
-        provider: "macstadium-dublin".into(),
+        provider: "ovh".into(),
         validator_guest: ResetHostV1 {
             endpoint: endpoint(false),
             platform: PlatformV1 {
                 os: "linux".into(),
-                arch: "aarch64".into(),
+                arch: "x86_64".into(),
                 kvm_api_version: 12,
             },
             owner_uid: 0,
@@ -1037,20 +1042,20 @@ pub(super) fn fixture_pair() -> ResetHostPairV1 {
         native_edge: ResetHostV1 {
             endpoint: endpoint(true),
             platform: PlatformV1 {
-                os: "macos".into(),
-                arch: "aarch64".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
                 kvm_api_version: 0,
             },
             owner_uid: 501,
             owner_gid: 20,
-            owner_home: "/Users/taira".into(),
-            custody_root: "/Users/taira/.local/share/iroha/taira/public-reset-v1".into(),
+            owner_home: "/home/taira".into(),
+            custody_root: "/home/taira/.local/share/iroha/taira/public-reset-v1".into(),
             dispatcher_path:
-                "/Users/taira/.local/share/iroha/taira/public-reset-v1/dispatcher/iroha".into(),
+                "/home/taira/.local/share/iroha/taira/public-reset-v1/dispatcher/iroha".into(),
             dispatcher_sha256: "1".repeat(64),
             guard_sha256: "2".repeat(64),
             capture_public_key: KeyPair::from_seed(
-                b"mac-native-capture".to_vec(),
+                b"edge-native-capture".to_vec(),
                 Algorithm::Ed25519,
             )
             .public_key()
@@ -1059,7 +1064,7 @@ pub(super) fn fixture_pair() -> ResetHostPairV1 {
                 schema: "iroha.taira.public-reset.native-python-runtime.v1".into(),
                 executable: NativePublicFileV1 {
                     file: NativeObservedFileV1 {
-                        path: "/opt/homebrew/Cellar/python@3.14/3.14.8/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python".into(),
+                        path: "/usr/bin/python3.14".into(),
                         identity: NativeFileIdentityV1 {
                             device: 1,
                             inode: 32,
@@ -1109,7 +1114,7 @@ pub(super) fn fixture_native_edge_capture(
     };
     let operation_id = "a".repeat(32);
     let publication = public(
-        "/opt/homebrew/etc/nginx/servers/taira-public-validator-listeners.conf".into(),
+        "/etc/nginx/conf.d/taira-public-validator-listeners.conf".into(),
         release.config_sha256.clone(),
         0o640,
         4,
@@ -1138,31 +1143,18 @@ pub(super) fn fixture_native_edge_capture(
             0o600,
             9,
         ),
-        nginx: public(
-            "/opt/homebrew/opt/nginx/bin/nginx".into(),
-            "b".repeat(64),
-            0o755,
-            2,
-        )
-        .file,
-        main_configuration: public(
-            "/opt/homebrew/etc/nginx/nginx.conf".into(),
-            "c".repeat(64),
-            0o644,
-            3,
-        )
-        .file,
+        nginx: public("/usr/sbin/nginx".into(), "b".repeat(64), 0o755, 2).file,
+        main_configuration: public("/etc/nginx/nginx.conf".into(), "c".repeat(64), 0o644, 3).file,
         master: NativeNginxMasterV1 {
             pid: 1024,
             uid: host.owner_uid,
-            started: "Mon Oct  5 12:00:00 2026".into(),
-            executable: "/opt/homebrew/opt/nginx/bin/nginx".into(),
+            start_ticks: 40_500,
+            boot_id: "10812763-b9ce-4456-85ec-6af7fc77d376".into(),
+            executable: "/usr/sbin/nginx".into(),
         },
         owned_publication: NativeOwnedPublicationV1 {
             journal: public(
-                format!(
-                    "/opt/homebrew/etc/nginx/.taira-native-nginx-apply-{operation_id}.receipt.ndjson"
-                ),
+                format!("/etc/nginx/.taira-native-nginx-apply-{operation_id}.receipt.ndjson"),
                 "d".repeat(64),
                 0o600,
                 5,
@@ -1173,30 +1165,12 @@ pub(super) fn fixture_native_edge_capture(
         completion: NativeEdgeCompletionProvenanceV1::PublicationOnly {
             publication_operation_id: operation_id,
         },
-        forwarding_plan: public(
-            format!("{}/native-forwarding-plan.json", host.custody_root),
-            "e".repeat(64),
-            0o600,
-            6,
-        ),
-        forwarding_identity_receipt: public(
-            format!("{}/native-forwarding-identity.json", host.custody_root),
-            "f".repeat(64),
-            0o600,
-            7,
-        ),
-        forwarding_journal: public(
-            format!("{}/native-forwarding.receipt.ndjson", host.custody_root),
-            "1".repeat(64),
-            0o600,
-            8,
-        ),
         helper_source_closure_sha256: helper_source_closure_sha256(),
         captured_at_unix_ms: 123_000,
     };
     SignedNativeEdgeCaptureV1::sign(
         claims,
-        &KeyPair::from_seed(b"mac-native-capture".to_vec(), Algorithm::Ed25519),
+        &KeyPair::from_seed(b"edge-native-capture".to_vec(), Algorithm::Ed25519),
     )
     .unwrap()
 }
@@ -1367,24 +1341,67 @@ mod tests {
     }
 
     #[test]
-    fn canonical_pair_rejects_provider_platform_owner_and_same_host_substitution() {
+    fn ovh_edge_service_requires_an_unprivileged_canonical_name() {
+        for valid in ["taira", "edge_1", "nginx-svc"] {
+            assert!(valid_edge_user(valid));
+        }
+        for invalid in [
+            "",
+            "root",
+            "ubuntu",
+            "-opt",
+            "Edge",
+            "user name",
+            "u;id",
+            &"a".repeat(33),
+        ] {
+            assert!(!valid_edge_user(invalid));
+        }
+    }
+
+    #[test]
+    fn ovh_requires_one_pinned_machine_and_independent_accounts() {
         let pair = sample_inventory_fixture().hosts;
         pair.validate().unwrap();
-        for mutation in 0..5 {
+        for mutation in 0..15 {
             let mut changed = pair.clone();
             match mutation {
-                0 => changed.provider = "aws".into(),
-                1 => changed.native_edge.platform.os = "linux".into(),
+                0 => changed.provider = "macstadium-dublin".into(),
+                1 => changed.native_edge.platform.os = "macos".into(),
                 2 => changed.native_edge.owner_uid = 0,
                 3 => {
                     changed.native_edge.custody_root = changed.validator_guest.custody_root.clone()
                 }
+                4 => changed.native_edge.endpoint.host_identity_sha256 = "5".repeat(64),
+                5 => changed.native_edge.endpoint.known_host_line_sha256 = "6".repeat(64),
+                6 => changed.native_edge.endpoint.hostname = "other.example.org".into(),
+                7 => {
+                    changed.native_edge.capture_public_key =
+                        changed.validator_guest.capture_public_key.clone()
+                }
+                8 => {
+                    changed.native_edge.guard_sha256 = changed.validator_guest.guard_sha256.clone()
+                }
+                9 => changed.native_edge.platform.arch = "aarch64".into(),
+                10 => changed.validator_guest.platform.arch = "aarch64".into(),
+                11 => changed.native_edge.owner_gid = 0,
+                12 => {
+                    let edge = &mut changed.native_edge;
+                    edge.endpoint.user = OVH_LOGIN.into();
+                    edge.owner_home = format!("/home/{OVH_LOGIN}");
+                    edge.custody_root = format!(
+                        "{}/.local/share/iroha/taira/public-reset-v1",
+                        edge.owner_home
+                    );
+                    edge.dispatcher_path = format!("{}/dispatcher/iroha", edge.custody_root);
+                }
+                13 => {
+                    changed.native_edge.endpoint.port = 22;
+                    changed.validator_guest.endpoint.port = 22;
+                }
                 _ => {
-                    changed.native_edge.endpoint.host_identity_sha256 = changed
-                        .validator_guest
-                        .endpoint
-                        .host_identity_sha256
-                        .clone()
+                    changed.native_edge.endpoint.hostname = "other.example.org".into();
+                    changed.validator_guest.endpoint.hostname = "other.example.org".into();
                 }
             }
             assert!(changed.validate().is_err());

@@ -19,6 +19,28 @@ impl Drop for Pair<'_> {
 }
 
 #[test]
+fn ordinary_map_child_borrows_the_original_in_the_field_prefix() {
+    type Field = StorageField<'static, u64, u64>;
+    assert_eq!(std::mem::offset_of!(Field, released), 0);
+    assert_eq!(std::mem::offset_of!(Field, phase), align_of::<Field>());
+
+    let target = Storage::from_iter([(1_u64, 10_u64)]);
+    let mut field = BlockField::new(target.block());
+    field.deferred_transaction().apply();
+    {
+        let mut aborted = field.deferred_transaction();
+        aborted.insert(1, 20);
+    }
+    let owner = field
+        .executing_original()
+        .expect("original map is attached");
+    assert_eq!(owner.get(&1), Some(&10));
+    assert_eq!(owner.write_observation(), (false, 1));
+    field.release_writers();
+    assert!(field.executing_original().is_none());
+}
+
+#[test]
 fn transfer_to_capture_retains_original_executing_value_and_mode() {
     let value = Arc::new(17_u64);
     let target = Cell::new(Arc::clone(&value));

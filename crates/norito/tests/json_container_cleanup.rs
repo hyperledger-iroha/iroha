@@ -272,6 +272,29 @@ impl JsonSerialize for Validated<'_> {
         json::write_validated_json_to(self.0, out)
     }
 }
+
+#[test]
+fn validated_empty_containers_share_the_native_depth_limit() {
+    let enclosing = json::MAX_JSON_VALUE_NESTING_DEPTH - 1;
+    let wrap = |inner: &str| format!("{}{inner}{}", "[".repeat(enclosing), "]".repeat(enclosing));
+    for empty in ["[]", "{}", "[ \t\n]", "{\r }"] {
+        let text = wrap(empty);
+        let native = json::parse_value(&text).unwrap();
+        json::to_json_bounded(&native, text.len()).unwrap();
+        let value = Validated(&text);
+        assert_eq!(json::to_json_bounded(&value, text.len()).unwrap(), text);
+        assert_eq!(
+            json::to_json_bounded(&value, text.len() - 1),
+            Err(BoundedJsonError::BodyTooLarge)
+        );
+        // The fragment fits alone, but another enclosing array needs one more level.
+        assert_eq!(
+            json::to_json_bounded(&vec![value], usize::MAX),
+            Err(BoundedJsonError::Unsupported)
+        );
+    }
+}
+
 #[test]
 fn original_validated_document_refusal_preserves_inherited_depth() {
     let mut defects = Vec::new();

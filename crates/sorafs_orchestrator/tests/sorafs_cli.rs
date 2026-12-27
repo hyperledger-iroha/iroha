@@ -50,6 +50,25 @@ const TEST_NETWORK_ID_LITERAL: &str =
 fn sorafs_cli_cmd() -> AssertCommand {
     cargo_bin_cmd!("sorafs_cli")
 }
+
+#[test]
+fn release_help_writes_usage_to_stdout_and_rejects_invalid_arguments() {
+    for option in ["--help", "-h", "help"] {
+        let help = sorafs_cli_cmd().arg(option).assert().success();
+        assert!(help.get_output().stderr.is_empty());
+        assert!(
+            help.get_output()
+                .stdout
+                .starts_with(b"Usage:\n  sorafs_cli ")
+        );
+    }
+    sorafs_cli_cmd().assert().failure();
+    sorafs_cli_cmd()
+        .args(["--help", "--invalid"])
+        .assert()
+        .failure();
+}
+
 fn assert_insecure_gateway_rejected(assert: assert_cmd::assert::Assert, output_paths: &[&Path]) {
     let assert = assert.failure();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -252,17 +271,21 @@ fn fee_quote(server: &MockServer, discriminant: Option<u16>) -> httpmock::Mock<'
         });
     })
 }
-fn deploy_checkpoint_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/sumeragi/native-finality/genesis-checkpoint.nrt")
-        .canonicalize()
-        .expect("canonical independently selected checkpoint path")
-}
-fn deploy_checkpoint() -> iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint {
-    iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint::decode_canonical(
-        &fs::read(deploy_checkpoint_path()).expect("read independently selected checkpoint"),
-    )
-    .expect("decode independently selected native checkpoint")
+const DEPLOY_CHECKPOINT_FILE: &str = "genesis-checkpoint.nrt";
+fn write_deploy_checkpoint(
+    dir: &Path,
+) -> iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint {
+    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+
+    // Select signed genesis independently of the mock server. Give the CLI a
+    // local original even when Cargo reads sources through a network share.
+    // The data model separately pins its exported checkpoint bytes.
+    let checkpoint = NativeFinalityFixture::start("portable-native-fixture").checkpoint();
+    let bytes = checkpoint
+        .encode_canonical()
+        .expect("encode native checkpoint");
+    fs::write(dir.join(DEPLOY_CHECKPOINT_FILE), bytes).expect("write native checkpoint");
+    checkpoint
 }
 fn deploy_keypair() -> KeyPair {
     KeyPair::try_from_seed(
@@ -275,7 +298,7 @@ fn write_deploy_client_config(dir: &Path, torii_url: &str) -> (PathBuf, String) 
     let keypair = deploy_keypair();
     let public_key = keypair.public_key().to_string();
     let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    let checkpoint = deploy_checkpoint();
+    let checkpoint = write_deploy_checkpoint(dir);
     let chain = checkpoint.chain_id();
     let network_id = checkpoint.network_id();
     let path = dir.join("client.toml");
@@ -300,7 +323,7 @@ fn write_profile_deploy_client_config(dir: &Path, torii_url: &str) -> (PathBuf, 
     let keypair = deploy_keypair();
     let public_key = keypair.public_key().to_string();
     let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    let checkpoint = deploy_checkpoint();
+    let checkpoint = write_deploy_checkpoint(dir);
     let chain_id = checkpoint.chain_id();
     let network_id = checkpoint.network_id();
     let path = dir.join("client-profile.toml");
@@ -1168,6 +1191,7 @@ fn manifest_submit_posts_payload() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let verify_summary_path = tempdir.path().join("verify_summary.json");
@@ -1583,7 +1607,7 @@ fn deploy_gateway_readback_cannot_claim_finalized_provider_publication() {
         .arg("deploy")
         .arg(format!(
             "--finality-checkpoint={}",
-            deploy_checkpoint_path().display()
+            tempdir.path().join(DEPLOY_CHECKPOINT_FILE).display()
         ))
         .arg(format!("--payload={}", payload_path.display()))
         .arg(format!("--client-config={}", client_config.display()))
@@ -1704,7 +1728,7 @@ fn deploy_accepts_profile_client_config_without_account_chain_discriminant() {
         .arg("deploy")
         .arg(format!(
             "--finality-checkpoint={}",
-            deploy_checkpoint_path().display()
+            tempdir.path().join(DEPLOY_CHECKPOINT_FILE).display()
         ))
         .arg(format!("--payload={}", payload_path.display()))
         .arg(format!("--client-config={}", client_config.display()))
@@ -1763,7 +1787,7 @@ fn deploy_falls_back_to_primary_when_peer_discovery_404() {
         .arg("deploy")
         .arg(format!(
             "--finality-checkpoint={}",
-            deploy_checkpoint_path().display()
+            tempdir.path().join(DEPLOY_CHECKPOINT_FILE).display()
         ))
         .arg(format!("--payload={}", payload_path.display()))
         .arg(format!("--client-config={}", client_config.display()))
@@ -1839,7 +1863,7 @@ fn deploy_does_not_fallback_or_replay_when_pin_register_route_is_unavailable() {
         .arg("deploy")
         .arg(format!(
             "--finality-checkpoint={}",
-            deploy_checkpoint_path().display()
+            tempdir.path().join(DEPLOY_CHECKPOINT_FILE).display()
         ))
         .arg(format!("--payload={}", payload_path.display()))
         .arg(format!("--client-config={}", client_config.display()))
@@ -1906,7 +1930,7 @@ fn deploy_gateway_hash_mismatch_fails_even_when_length_matches() {
         .arg("deploy")
         .arg(format!(
             "--finality-checkpoint={}",
-            deploy_checkpoint_path().display()
+            tempdir.path().join(DEPLOY_CHECKPOINT_FILE).display()
         ))
         .arg(format!("--payload={}", payload_path.display()))
         .arg(format!("--client-config={}", client_config.display()))
@@ -2300,6 +2324,7 @@ fn proof_verify_reports_chunk_digest() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let verify_summary_path = tempdir.path().join("verify_summary.json");
@@ -2392,6 +2417,7 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let canonical: Value =
@@ -2477,6 +2503,19 @@ fn reputation_snapshot_fixture() -> ReputationSnapshotV1 {
     )
     .expect("reputation snapshot")
 }
+fn write_private_key_fixture(path: &Path, keypair: &KeyPair) {
+    use std::io::Write as _;
+
+    let mut file = iroha_fs::RetainedFile::create_new_private(path).expect("private key fixture");
+    writeln!(
+        file.file_mut(),
+        "{}",
+        ExposedPrivateKey(keypair.private_key().clone())
+    )
+    .expect("write private key fixture");
+    file.file().sync_all().expect("flush private key fixture");
+    file.revalidate().expect("retain private key fixture");
+}
 fn reputation_auth_args(directory: &CanonicalTempDir) -> [String; 3] {
     let keypair = KeyPair::try_from_seed(
         b"sorafs-cli-reputation-read-auth".to_vec(),
@@ -2487,14 +2526,7 @@ fn reputation_auth_args(directory: &CanonicalTempDir) -> [String; 3] {
         .to_i105_for_discriminant(369)
         .expect("encode reputation read fixture account");
     let key_path = directory.path().join("reputation-read.key");
-    let exposed = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    fs::write(&key_path, format!("{exposed}\n")).expect("write reputation read fixture key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-            .expect("secure reputation read fixture key");
-    }
+    write_private_key_fixture(&key_path, &keypair);
     [
         format!("--network-id={TEST_NETWORK_ID_LITERAL}"),
         format!("--auth-account={account}"),
@@ -2978,6 +3010,7 @@ fn proof_verify_accepts_chunk_plan_for_directory_payloads() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let verify_summary_path = tempdir.path().join("site.verify.summary.json");
@@ -4423,16 +4456,15 @@ fn governance_dag_checkpoint_recover_rejects_tampered_car_without_writing_index(
 }
 #[test]
 fn ci_sample_fixtures_are_consistent() {
-    let base_rel = PathBuf::from("fixtures/sorafs_manifest/ci_sample");
+    let base_rel = "fixtures/sorafs_manifest/ci_sample";
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
-        .join(&base_rel);
+        .join(base_rel);
     assert!(
         base.is_dir(),
         "expected fixture directory `{}` to exist",
         base.display()
     );
-    let payload_path_rel = base_rel.join("payload.txt");
     let payload_path = base.join("payload.txt");
     let payload = fs::read(&payload_path).expect("read payload fixture");
     assert_eq!(
@@ -4517,7 +4549,7 @@ fn ci_sample_fixtures_are_consistent() {
             .get("input_path")
             .and_then(Value::as_str)
             .expect("input path present"),
-        payload_path_rel.display().to_string(),
+        format!("{base_rel}/payload.txt"),
         "input path should be recorded using workspace-relative path"
     );
     let manifest_path = base.join("manifest.to");
@@ -4637,6 +4669,7 @@ fn prepare_manifest_artifacts_for_input(tempdir: &Path, input_path: &Path) -> (P
         .arg("build")
         .arg(format!("--summary={}", summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     (manifest_path, plan_path)
@@ -4862,9 +4895,9 @@ fn proof_stream_rejects_retired_root_and_verification_budget_flags()
         );
         assert!(!stderr.contains("argv-secret"));
     }
-    let help = sorafs_cli_cmd().arg("--help").assert().failure();
-    let stderr = String::from_utf8(help.get_output().stderr.clone())?;
-    let proof_stream_help = stderr
+    let help = sorafs_cli_cmd().arg("--help").assert().success();
+    let stdout = std::str::from_utf8(&help.get_output().stdout)?;
+    let proof_stream_help = stdout
         .lines()
         .find(|line| line.contains("sorafs_cli proof stream"))
         .expect("global usage must include the proof-stream command");

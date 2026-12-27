@@ -1,5 +1,6 @@
 //! Peer registry and observer connectivity churn with a fixed authenticated voter set.
 use eyre::{Result, WrapErr, eyre};
+pub(super) use integration_tests::http::online_peer_count;
 use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha::data_model::{
     Level, ValidationFail,
@@ -401,74 +402,16 @@ pub(super) async fn wait_for_peer_registry(
     }
 }
 
-// This route reads the online P2P snapshot directly; it does not turn registry
-// membership into a transport count. Keep its scalar response bounded in memory.
-pub(super) async fn online_peer_count(http: &reqwest::Client, peer: &NetworkPeer) -> Result<u64> {
-    let url = peer.client().client().endpoint().join("/status/peers")?;
-    let mut response = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    eyre::ensure!(
-        response.status() == reqwest::StatusCode::OK,
-        "online peer count returned {} for {}",
-        response.status(),
-        peer.id()
-    );
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        eyre::ensure!(
-            chunk.len() <= 64 - body.len(),
-            "online peer count response exceeds 64 bytes"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    decode_online_peer_count(&body)
-}
-
-fn decode_online_peer_count(body: &[u8]) -> Result<u64> {
-    eyre::ensure!(
-        body.len() <= 64,
-        "online peer count response exceeds 64 bytes"
-    );
-    norito::json::from_slice(body).wrap_err("invalid online peer count")
-}
-
-#[test]
-fn online_peer_count_requires_a_complete_bounded_unsigned_scalar() {
-    for (body, count) in [
-        ("0", 0),
-        ("4", 4),
-        (" 7\n", 7),
-        ("18446744073709551615", u64::MAX),
-    ] {
-        assert_eq!(decode_online_peer_count(body.as_bytes()).unwrap(), count);
-    }
-    for body in [
-        "",
-        "-1",
-        "4.5",
-        "null",
-        "true",
-        "\"4\"",
-        "{\"peers\":4}",
-        "[4]",
-        "4 5",
-        "18446744073709551616",
-    ] {
-        assert!(
-            decode_online_peer_count(body.as_bytes()).is_err(),
-            "accepted {body:?}"
-        );
-    }
-    assert!(decode_online_peer_count(&[b' '; 65]).is_err());
-}
-
+// A deadline in one snapshot request can expire before the mesh observation
+// deadline. Retry only reads here and still require every peer in one pass.
 fn status_readiness_retry_delay(error: &eyre::Report, owner_running: bool) -> Option<Duration> {
     match error.downcast_ref::<iroha::Error>() {
         Some(iroha::Error::StatusUnavailable {
-            reason: Some(iroha::StatusFailureReason::StateBusy),
+            reason:
+                Some(
+                    iroha::StatusFailureReason::StateBusy
+                    | iroha::StatusFailureReason::DeadlineElapsed,
+                ),
             retry_after,
         }) => Some(Duration::from_millis(200).max(retry_after.unwrap_or_default())),
         Some(iroha::Error::Transport {
@@ -480,8 +423,75 @@ fn status_readiness_retry_delay(error: &eyre::Report, owner_running: bool) -> Op
     }
 }
 
+fn status_readiness_wake_at(now: Instant, deadline: Instant, delay: Duration) -> Instant {
+    now.checked_add(delay).unwrap_or(deadline).min(deadline)
+}
+
 #[test]
-fn status_readiness_retry_requires_exact_busy_or_live_owner_connection_refusal() {
+fn status_readiness_retry_never_extends_the_original_deadline() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+    let delay = Duration::from_millis(200);
+    assert_eq!(status_readiness_wake_at(now, deadline, delay), now + delay);
+    for (start, wait) in [
+        (now + Duration::from_millis(900), delay),
+        (deadline, delay),
+        (now, Duration::MAX),
+    ] {
+        assert_eq!(status_readiness_wake_at(start, deadline, wait), deadline);
+    }
+}
+
+#[test]
+fn status_readiness_retry_accepts_only_transient_typed_status_codes() {
+    use iroha::StatusFailureReason as Reason;
+
+    let unavailable = |reason, retry_after| {
+        eyre::Report::from(iroha::Error::StatusUnavailable {
+            reason: Some(reason),
+            retry_after,
+        })
+    };
+    let floor = Duration::from_millis(200);
+    let longer = Duration::from_secs(1);
+    for running in [false, true] {
+        for reason in [Reason::StateBusy, Reason::DeadlineElapsed] {
+            for (hint, expected) in [
+                (None, floor),
+                (Some(Duration::ZERO), floor),
+                (Some(longer), longer),
+            ] {
+                assert_eq!(
+                    status_readiness_retry_delay(&unavailable(reason, hint), running),
+                    Some(expected),
+                    "{reason:?}, hint={hint:?}, owner_running={running}"
+                );
+            }
+        }
+        for reason in [
+            Reason::Disabled,
+            Reason::MailboxUnavailable,
+            Reason::ActorClosed,
+            Reason::StateUnavailable,
+            Reason::CheckpointChanged,
+            Reason::MissingBlock,
+            Reason::JournalMismatch,
+            Reason::CounterOverflow,
+            Reason::CounterMismatch,
+            Reason::MetricsStale,
+            Reason::ProfileRestricted,
+        ] {
+            assert_eq!(
+                status_readiness_retry_delay(&unavailable(reason, Some(longer)), running),
+                None,
+                "{reason:?}, owner_running={running}"
+            );
+        }
+    }
+}
+
+#[test]
+fn status_readiness_retry_rejects_untyped_errors_and_requires_live_owner_for_refusal() {
     let refused = |operation, kind| {
         eyre::Report::from(iroha::Error::Transport {
             operation,
@@ -511,16 +521,6 @@ fn status_readiness_retry_requires_exact_busy_or_live_owner_connection_refusal()
             None
         );
     }
-    let busy = eyre::Report::from(iroha::Error::StatusUnavailable {
-        reason: Some(iroha::StatusFailureReason::StateBusy),
-        retry_after: Some(Duration::from_secs(1)),
-    });
-    for running in [false, true] {
-        assert_eq!(
-            status_readiness_retry_delay(&busy, running),
-            Some(Duration::from_secs(1))
-        );
-    }
     for error in [
         eyre::Report::from(iroha::Error::StatusUnavailable {
             reason: None,
@@ -533,6 +533,7 @@ fn status_readiness_retry_requires_exact_busy_or_live_owner_connection_refusal()
             body: b"status_state_busy".to_vec(),
         }),
         eyre!("diagnostic.status connection refused status_state_busy"),
+        eyre!("diagnostic.status returned HTTP 503 (status_deadline_elapsed)"),
     ] {
         assert_eq!(status_readiness_retry_delay(&error, true), None);
     }
@@ -609,11 +610,11 @@ pub(super) async fn assert_peers_status(
             return Ok(());
         }
         previous_mismatches = mismatches;
-        sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(retry_delay),
-        )
+        tokio::time::sleep_until(status_readiness_wake_at(
+            Instant::now(),
+            deadline,
+            retry_delay,
+        ))
         .await;
     }
 }

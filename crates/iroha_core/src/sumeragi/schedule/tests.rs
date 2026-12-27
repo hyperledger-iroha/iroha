@@ -76,7 +76,12 @@ fn consensus_key_maps_bls_peers_both_ways_and_rejects_others() {
     let key = consensus_key(&peer(&pair)).expect("bls");
     assert_eq!(key.as_bytes().len(), 48);
     assert_eq!(peer_of(&key).expect("inverse"), peer(&pair));
-    let ed = KeyPair::random();
+    // ML-DSA-65 is the other consensus suite (and the default key algorithm).
+    let ml_dsa = KeyPair::random_with_algorithm(Algorithm::MlDsa);
+    let key = consensus_key(&peer(&ml_dsa)).expect("ml-dsa");
+    assert_eq!(key.as_bytes().len(), 1952);
+    assert_eq!(peer_of(&key).expect("inverse"), peer(&ml_dsa));
+    let ed = KeyPair::random_with_algorithm(Algorithm::Ed25519);
     assert!(matches!(
         consensus_key(&peer(&ed)),
         Err(ScheduleError::NotBlsNormal(_))

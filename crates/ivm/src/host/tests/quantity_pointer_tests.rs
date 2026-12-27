@@ -184,6 +184,7 @@ fn quantity_arguments_require_canonical_quantity_pointer() {
 fn oversized_quantity_fails_from_bounded_header_before_hash_or_mutation() {
     crate::set_banner_enabled(false);
     let mut vm = IVM::new(u64::MAX);
+    vm.attach_access_logs();
     let account_ptr = vm
         .alloc_input_tlv(&test_tlv(PointerType::AccountId, &[]))
         .expect("allocate account fixture");

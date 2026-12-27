@@ -1,5 +1,5 @@
 //! Publication descriptors preserve canonical admission material and capacity payload framing.
-use super::{IntoSchema, Metadata, find_missing_schema_references};
+use super::{IntoSchema, Metadata, assert_exported};
 use iroha_data_model::{
     isi::sorafs::{
         AssertSorafsPublicationV1, InitializeSorafsProviderAdmissionV1, RegisterCapacityDeclaration,
@@ -15,17 +15,7 @@ fn publication_exports_complete_canonical_instruction_descriptors() {
     let mut expected = InitializeSorafsProviderAdmissionV1::schema();
     RegisterCapacityDeclaration::update_schema_map(&mut expected);
     AssertSorafsPublicationV1::update_schema_map(&mut expected);
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted publication descriptor: {}",
-            descriptor.type_name
-        );
-    }
-    assert!(find_missing_schema_references(&expected).is_empty());
+    assert_exported(&expected);
     assert!(expected.contains_key::<InitialProviderAdmissionCouncilV1>());
     assert!(expected.contains_key::<InitialProviderAdmissionV1>());
     let Metadata::Struct(capacity) = expected.get::<RegisterCapacityDeclaration>().unwrap() else {

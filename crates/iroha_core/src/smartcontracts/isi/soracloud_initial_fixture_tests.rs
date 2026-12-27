@@ -75,14 +75,14 @@ fn checked_keypair() -> KeyPair {
     seed.update(caller.file().as_bytes());
     seed.update(caller.line().to_le_bytes());
     seed.update(caller.column().to_le_bytes());
-    KeyPair::try_from_seed(seed.finalize().to_vec(), iroha_crypto::Algorithm::default())
+    KeyPair::try_from_seed(seed.finalize().to_vec(), iroha_crypto::Algorithm::Ed25519)
         .expect("derive Soracloud fixture key from call site")
 }
 #[test]
-fn checked_keypair_helper_preserves_default_algorithm() {
+fn checked_keypair_helper_uses_an_admitted_algorithm() {
     assert_eq!(
         checked_keypair().algorithm(),
-        iroha_crypto::Algorithm::default()
+        iroha_crypto::Algorithm::Ed25519
     );
 }
 #[test]
@@ -102,7 +102,7 @@ fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
     let policy =
         iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("multisig policy");
     let authority = AccountId::new_multisig(policy);
-    let error = single_signatory_authority(&authority)
+    let error = provenance_signer_binds(&authority, member_key.public_key())
         .expect_err("multisig authority must fail provenance admission");
     assert!(
         matches!(
@@ -113,6 +113,10 @@ fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
         ),
         "unexpected multisig provenance rejection: {error:?}"
     );
+    let single = AccountId::new(member_key.public_key().clone());
+    assert!(provenance_signer_binds(&single, member_key.public_key()).unwrap());
+    let other = checked_keypair();
+    assert!(!provenance_signer_binds(&single, other.public_key()).unwrap());
 }
 fn seed_domain_name_lease_tx(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -137,6 +141,20 @@ fn seed_domain_name_lease_tx(
         crate::sns::record_storage_key(&selector),
         norito::codec::Encode::encode(&record),
     );
+}
+/// Record the key of `signer`'s single-key account, as that account's first signed
+/// transaction does (write 3 of `specs/account_id_commitment.md` section 7.1). These
+/// component fixtures execute instructions as accounts that never signed a transaction, and
+/// a signer's key is read from its controller record.
+fn record_signer(state_transaction: &mut StateTransaction<'_, '_>, signer: &KeyPair) {
+    let key = signer.public_key().clone();
+    state_transaction
+        .world
+        .record_account_controller(
+            &AccountId::new(key.clone()),
+            &iroha_data_model::account::AccountController::Single(key),
+        )
+        .expect("record the signer's key");
 }
 fn state_with_soracloud_permission(kura: &Arc<Kura>) -> Result<State, eyre::Report> {
     state_with_soracloud_permission_on_chain(
@@ -181,6 +199,7 @@ fn state_with_soracloud_permission_on_chain(
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
     Register::account(Account::new(ALICE_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
+    record_signer(&mut state_transaction, &ALICE_KEYPAIR);
     Grant::account_permission(
         Permission::new(CAN_MANAGE_SORACLOUD_PERMISSION.into(), Json::new(())),
         ALICE_ID.clone(),
@@ -216,7 +235,12 @@ fn initial_soracloud_business_world(
             .header();
         let mut block = seed_state.block(header);
         let mut transaction = block.transaction();
+        // The fixture executes as Alice without submitting her first signed transaction.
+        record_signer(&mut transaction, &ALICE_KEYPAIR);
         seed_domain_name_lease_tx(&mut transaction, &SAMPLE_GENESIS_ACCOUNT_ID, &wonderland);
+        // Initial-executor fixtures invoke the handlers directly, without the
+        // controller write normally supplied by the reporter's first transaction.
+        record_signer(&mut transaction, &ALICE_KEYPAIR);
         insert_active_public_lane_validator(&mut transaction, ALICE_ID.clone(), 1_000);
         assert!(transaction.world.parameters().crypto_policy().is_none());
         assert!(require_soracloud_permission(&ALICE_ID, &transaction).is_err());
@@ -230,11 +254,20 @@ fn initial_soracloud_business_world(
 // Start from policy-free business fixture rows. Signed genesis owns both the initial crypto
 // policy and the Soracloud permission; the separate component fixture remains unauthenticated.
 fn state_with_initial_soracloud_permission(kura: &Arc<Kura>) -> Result<Arc<State>, eyre::Report> {
+    state_with_initial_soracloud_permission_on_chain(
+        kura,
+        iroha_model_base::chain::ChainId::from("00000000-0000-0000-0000-000000000000"),
+    )
+}
+
+fn state_with_initial_soracloud_permission_on_chain(
+    kura: &Arc<Kura>,
+    chain_id: iroha_model_base::chain::ChainId,
+) -> Result<Arc<State>, eyre::Report> {
     use crate::sumeragi::{
         startup,
         test_chain::{CertifiedTestChain, TestChainConfig},
     };
-    let chain_id = iroha_model_base::chain::ChainId::from("00000000-0000-0000-0000-000000000000");
     let world = initial_soracloud_business_world(kura, &chain_id)?;
     let mut config = TestChainConfig::new(world, 0);
     config.chain_id = chain_id;
@@ -367,7 +400,7 @@ fn soracloud_permission_rejects_ungranted_taira_testnet_authority() -> Result<()
     let kura = Kura::blank_kura_for_testing();
     let state = state_with_soracloud_permission_on_chain(
         &kura,
-        iroha_model_base::chain::ChainId::from(TAIRA_TESTNET_CHAIN_ID),
+        iroha_model_base::chain::ChainId::from(TAIRA_CHAIN_ID),
     )?;
     let block_header = ValidBlock::new_dummy(&checked_keypair().into_parts().1)
         .as_ref()
@@ -487,7 +520,7 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
         PublicLaneValidatorRecord {
             lane_id: LaneId::new(8),
             validator: BOB_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()),
             stake_account: BOB_ID.clone(),
             total_stake: Quantity::from(9_000_u64),
             self_stake: Quantity::from(9_000_u64),
@@ -507,7 +540,7 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: ALICE_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()),
             stake_account: BOB_ID.clone(),
             total_stake: Quantity::from(8_000_u64),
             self_stake: Quantity::from(8_000_u64),
@@ -524,6 +557,10 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
     );
     Ok(())
 }
+/// Resolve the key from the same sample registry that created the validator account.
+fn sample_validator_key(account: &AccountId) -> iroha_crypto::PublicKey {
+    iroha_test_samples::sample_account_key(account).expect("a sample validator account")
+}
 fn insert_active_public_lane_validator(
     state_transaction: &mut StateTransaction<'_, '_>,
     validator: AccountId,
@@ -535,7 +572,7 @@ fn insert_active_public_lane_validator(
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(sample_validator_key(&validator)),
             stake_account: validator.clone(),
             total_stake: bonded.clone(),
             self_stake: bonded.clone(),
@@ -552,6 +589,7 @@ fn insert_active_public_lane_validator(
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator,
+            lots: [(1, bonded.clone())].into(),
             bonded,
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -603,7 +641,7 @@ fn insert_active_public_lane_validator_on_lane(
         PublicLaneValidatorRecord {
             lane_id,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(sample_validator_key(&validator)),
             stake_account: validator.clone(),
             total_stake: bonded.clone(),
             self_stake: bonded.clone(),
@@ -620,6 +658,7 @@ fn insert_active_public_lane_validator_on_lane(
             lane_id,
             validator: validator.clone(),
             staker: validator,
+            lots: [(1, bonded.clone())].into(),
             bonded,
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -709,8 +748,8 @@ fn sample_bundle(
             replicas: NonZeroU16::new(2).expect("nonzero"),
             placement_targets: BTreeSet::new(),
             route: Some(SoraRouteTargetV1 {
-                host: format!("{service_name}.example.test"),
-                path_prefix: "/".to_string(),
+                host: format!("{}.example.test", service_name.replace('_', "-")),
+                path_prefix: "/api".to_string(),
                 service_port: NonZeroU16::new(8080).expect("nonzero"),
                 visibility: SoraRouteVisibilityV1::Public,
                 tls_mode: SoraTlsModeV1::Required,
@@ -801,7 +840,7 @@ fn sample_inrou_replica_runtime_state_for(
     replica_slot: u16,
     validator_account_id: AccountId,
 ) -> SoraInrouReplicaRuntimeStateV1 {
-    let peer_id = PeerId::from(validator_account_id.expect_single_signatory().clone()).to_string();
+    let peer_id = PeerId::from(sample_validator_key(&validator_account_id)).to_string();
     SoraInrouReplicaRuntimeStateV1 {
         schema_version: SORA_INROU_REPLICA_RUNTIME_STATE_VERSION_V1,
         service_name,
@@ -814,9 +853,11 @@ fn sample_inrou_replica_runtime_state_for(
         health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
         load_factor_bps: 250,
         materialized_bundle_hash: Hash::new(b"inrou-runtime-state-test-bundle"),
+        process_generation: 1,
+        config_generation: 0,
         reporting_epoch: 1,
         accounted_egress_bytes: 0,
-        updated_at_ms: 1_000,
+        updated_at_ms: 1,
         last_error: None,
     }
 }
@@ -854,6 +895,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
     let mut stx = state_block.transaction();
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     let mut bundle = sample_bundle("victim_runtime", "1.0.0", 0);
     bundle.service.handlers.push(SoraServiceHandlerV1 {
@@ -912,7 +954,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             schema_version:
                 iroha_data_model::soracloud::SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
             validator_account_id: BOB_ID.clone(),
-            peer_id: PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string(),
+            peer_id: PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string(),
             supported_guest_isas: BTreeSet::from([SoraInrouGuestIsaV1::Aarch64]),
             trusted_guest_artifact: sample_inrou_published_artifact(),
             max_hosted_replica_capacity: 1,
@@ -920,7 +962,8 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             max_memory_bytes: 1_073_741_824,
             max_storage_bytes: 16 * 1_073_741_824,
             advertised_at_ms: 1,
-            heartbeat_expires_at_ms: u64::MAX,
+            heartbeat_expires_at_ms:
+                iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
         },
     );
     let bob_other_runtime = sample_inrou_replica_runtime_state_for(
@@ -929,18 +972,35 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         1,
         BOB_ID.clone(),
     );
-    let bob_other_placement = sample_inrou_service_placement_record_for(
+    let other_lease_start = stx
+        .world
+        .soracloud_service_deployments
+        .get(&other_name)
+        .and_then(|deployment| deployment.service_lease.as_ref())
+        .expect("assigned hosted-service lease")
+        .lease_started_height;
+    let mut bob_other_placement = sample_inrou_service_placement_record_for(
         other_name.clone(),
         other_version,
         &bob_other_runtime,
     );
-    stx.world.soracloud_inrou_service_placements.insert(
-        (
-            bob_other_placement.service_name.as_ref().to_owned(),
-            bob_other_placement.service_version.clone(),
-        ),
-        bob_other_placement,
-    );
+    let bob_placement_key = (other_name.as_ref().to_owned(), other_version.to_owned());
+    bob_other_placement.placements[0].lease_started_height = other_lease_start
+        .checked_sub(1)
+        .expect("deployment follows genesis");
+    stx.world
+        .soracloud_inrou_service_placements
+        .insert(bob_placement_key.clone(), bob_other_placement);
+    let stale_lease_error =
+        require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx)
+            .expect_err("the same host and revision on a prior lease must not grant authority");
+    assert_invariant_contains(&stale_lease_error, "belongs to a different lease");
+    stx.world
+        .soracloud_inrou_service_placements
+        .get_mut(&bob_placement_key)
+        .expect("Bob placement")
+        .placements[0]
+        .lease_started_height = other_lease_start;
     assert_eq!(
         require_soracloud_service_runtime_authority(&ALICE_ID, &victim_name, victim_version, &stx,)?,
         SoracloudServiceRuntimeAuthority::Manager
@@ -949,7 +1009,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         require_soracloud_service_runtime_authority(&BOB_ID, &other_name, other_version, &stx,)?,
         SoracloudServiceRuntimeAuthority::AssignedValidator
     );
-    let bob_placement_key = (other_name.as_ref().to_owned(), other_version.to_owned());
     stx.world
         .soracloud_inrou_service_placements
         .get_mut(&bob_placement_key)
@@ -991,29 +1050,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
         InstructionExecutionError::InvariantViolation(message)
             if message.contains("is not assigned to service")
     ));
-    let runtime_state = SoraServiceRuntimeStateV1 {
-        schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-        service_name: victim_name.clone(),
-        active_service_version: victim_version.to_owned(),
-        health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
-        load_factor_bps: 125,
-        materialized_bundle_hash: bundle.container.bundle_hash,
-    };
-    let runtime_state_error = execute_initial_soracloud(
-        isi::SetSoracloudRuntimeState {
-            state: runtime_state.clone(),
-        },
-        &BOB_ID,
-        &mut stx,
-    )
-    .expect_err("a validator assigned elsewhere must not replace runtime state");
-    assert_initial_soracloud_core_denial(runtime_state_error, "is not assigned to service");
-    assert!(
-        stx.world
-            .soracloud_service_runtime
-            .get(&victim_name)
-            .is_none()
-    );
     let deployment_before_usage = stx
         .world
         .soracloud_service_deployments
@@ -1269,7 +1305,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
     falsely_attributed_receipt.execution_host = Some(SoraRuntimeDeterministicValidatorHostV1 {
         lane_id: LaneId::SINGLE,
         validator_account_id: ALICE_ID.clone(),
-        peer_id: PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string(),
+        peer_id: PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string(),
     });
     let attribution_error = execute_initial_soracloud(
         isi::RecordSoracloudRuntimeReceipt {
@@ -1288,25 +1324,6 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
             .soracloud_runtime_receipts
             .get(&falsely_attributed_receipt.receipt_id)
             .is_none()
-    );
-    let other_runtime_state = SoraServiceRuntimeStateV1 {
-        schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
-        service_name: other_name.clone(),
-        active_service_version: other_version.to_owned(),
-        health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
-        load_factor_bps: 125,
-        materialized_bundle_hash: other_bundle.container.bundle_hash,
-    };
-    execute_initial_soracloud(
-        isi::SetSoracloudRuntimeState {
-            state: other_runtime_state.clone(),
-        },
-        &BOB_ID,
-        &mut stx,
-    )?;
-    assert_eq!(
-        stx.world.soracloud_service_runtime.get(&other_name),
-        Some(&other_runtime_state)
     );
     Ok(())
 }
@@ -1367,36 +1384,107 @@ fn exact_service_revision_precondition(
         },
     )
 }
-fn rollback_provenance(
+/// Name the revision that is active now, as an operator reads it from status.
+fn current_revision_precondition(
+    stx: &StateTransaction<'_, '_>,
+    service_name: &iroha_model_base::name::Name,
+) -> SoraServiceMutationPreconditionV1 {
+    let current = stx
+        .world
+        .soracloud_service_deployments
+        .get(service_name)
+        .expect("deployed service");
+    SoraServiceMutationPreconditionV1::ExactCurrentRevision(
+        SoraServiceExactCurrentRevisionPreconditionV1 {
+            service_version: current.current_service_version.clone(),
+            service_manifest_hash: current.current_service_manifest_hash,
+            container_manifest_hash: current.current_container_manifest_hash,
+            process_generation: current.process_generation,
+            config_generation: current.config_generation,
+            secret_generation: current.secret_generation,
+        },
+    )
+}
+fn signed_rollback(
     service_name: &iroha_model_base::name::Name,
     target_version: &str,
-) -> ManifestProvenance {
-    let payload = encode_rollback_provenance_payload(service_name.as_ref(), target_version)
-        .expect("rollback payload");
-    ManifestProvenance {
-        signer: ALICE_KEYPAIR.public_key().clone(),
-        signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+    precondition: SoraServiceMutationPreconditionV1,
+) -> isi::RollbackSoracloudService {
+    let payload =
+        encode_rollback_provenance_payload(service_name.as_ref(), target_version, &precondition)
+            .expect("rollback payload");
+    isi::RollbackSoracloudService {
+        service_name: service_name.clone(),
+        target_version: target_version.to_owned(),
+        precondition,
+        provenance: ManifestProvenance {
+            signer: ALICE_KEYPAIR.public_key().clone(),
+            signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+        },
     }
 }
-fn rollout_provenance(
+/// Roll the current revision back to `target_version`.
+fn rollback_from_current(
+    stx: &StateTransaction<'_, '_>,
     service_name: &iroha_model_base::name::Name,
-    rollout_handle: &str,
+    target_version: &str,
+) -> isi::RollbackSoracloudService {
+    signed_rollback(
+        service_name,
+        target_version,
+        current_revision_precondition(stx, service_name),
+    )
+}
+fn signed_rollout_step(
+    service_name: &iroha_model_base::name::Name,
+    (rollout_handle, expected_updated_sequence): (&str, u64),
     healthy: bool,
     promote_to_percent: Option<u8>,
     governance_tx_hash: Hash,
-) -> ManifestProvenance {
+) -> isi::AdvanceSoracloudRollout {
     let payload = encode_rollout_provenance_payload(
         service_name.as_ref(),
         rollout_handle,
+        expected_updated_sequence,
         healthy,
         promote_to_percent,
         governance_tx_hash,
     )
     .expect("rollout payload");
-    ManifestProvenance {
-        signer: ALICE_KEYPAIR.public_key().clone(),
-        signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+    isi::AdvanceSoracloudRollout {
+        service_name: service_name.clone(),
+        rollout_handle: rollout_handle.to_owned(),
+        expected_updated_sequence,
+        healthy,
+        promote_to_percent,
+        governance_tx_hash,
+        provenance: ManifestProvenance {
+            signer: ALICE_KEYPAIR.public_key().clone(),
+            signature: checked_signature(ALICE_KEYPAIR.private_key(), &payload),
+        },
     }
+}
+/// Take the next step of the active rollout from its last accepted step.
+fn next_rollout_step(
+    stx: &StateTransaction<'_, '_>,
+    service_name: &iroha_model_base::name::Name,
+    healthy: bool,
+    promote_to_percent: Option<u8>,
+    governance_tx_hash: Hash,
+) -> isi::AdvanceSoracloudRollout {
+    let rollout = stx
+        .world
+        .soracloud_service_deployments
+        .get(service_name)
+        .and_then(|deployment| deployment.active_rollout.as_ref())
+        .expect("active rollout");
+    signed_rollout_step(
+        service_name,
+        (&rollout.rollout_handle, rollout.updated_sequence),
+        healthy,
+        promote_to_percent,
+        governance_tx_hash,
+    )
 }
 fn sample_bundle_with_state_binding(
     (service_name, service_version): (&str, &str),

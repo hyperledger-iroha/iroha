@@ -1,0 +1,3 @@
+seiyaku StepAdd {
+    view fn add(decimal x) authorize(anyone) -> decimal { x + 0.1 }
+}

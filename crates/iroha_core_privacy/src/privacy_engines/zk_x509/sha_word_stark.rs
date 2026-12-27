@@ -2155,21 +2155,14 @@ fn is_boolean(value: F) -> bool {
     value.mul(value.sub(F::ONE)) == F::ZERO
 }
 fn pack_bits<A: PolynomialAirFieldV1>(bits: &[A]) -> A {
-    bits.iter()
-        .copied()
-        .enumerate()
-        .fold(A::ZERO, |sum, (bit, value)| {
-            sum.add(value.mul_base(F(1_u64 << bit)))
-        })
+    A::pack_bits_v1(bits)
 }
 fn xor_three<A: PolynomialAirFieldV1>(x: A, y: A, z: A) -> A {
+    // (x + y - 2xy) + z - 2(x + y - 2xy)z, including off the Boolean cube.
     let xy = x.mul(y);
-    let xz = x.mul(z);
-    let yz = y.mul(z);
-    x.add(y)
-        .add(z)
-        .sub(xy.add(xz).add(yz).mul_base(F(2)))
-        .add(xy.mul(z).mul_base(F(4)))
+    let parity = x.add(y).sub(xy.add(xy));
+    let product = parity.mul(z);
+    parity.add(z).sub(product.add(product))
 }
 #[cfg(test)]
 fn ensure_canonical_fields(rows: &[Vec<F>], width: usize) -> Result<(), ZkX509ShaWordStarkErrorV1> {
@@ -2914,11 +2907,9 @@ fn evaluate_sha_word_residues_with_context_v1<A: PolynomialAirFieldV1>(
     for value in current {
         push_base_error(padding.mul(*value));
     }
-    let mut word_value = A::ZERO;
-    for bit in 0..32 {
-        let value = current[1 + bit];
+    let word_value = pack_bits(&current[1..33]);
+    for &value in &current[1..33] {
         push_base_error(word_or_digest.mul(value.mul(value.sub(A::ONE))));
-        word_value = word_value.add(value.mul(A::from_base(F(1_u64 << bit))));
     }
     push_base_error(word_or_digest.mul(current[0].sub(word_value)));
     for byte in 0..4 {
@@ -2975,22 +2966,10 @@ fn evaluate_sha_word_residues_with_context_v1<A: PolynomialAirFieldV1>(
     let boolean_last = boolean_any.mul(fixed[FIX_BOOLEAN_LAST]);
     for operand in 0..4 {
         push_base_error(boolean_continue.mul(next[operand].sub(current[operand])));
-        let contribution = current[4 + operand * 8..4 + (operand + 1) * 8]
-            .iter()
-            .copied()
-            .enumerate()
-            .fold(A::ZERO, |sum, (within, bit)| {
-                sum.add(bit.mul(A::from_base(F(1_u64 << within))))
-            })
+        let contribution = pack_bits(&current[4 + operand * 8..4 + (operand + 1) * 8])
             .mul(fixed[FIX_BOOLEAN_SCALE]);
         push_base_error(boolean_first.mul(current[36 + operand].sub(contribution)));
-        let next_contribution = next[4 + operand * 8..4 + (operand + 1) * 8]
-            .iter()
-            .copied()
-            .enumerate()
-            .fold(A::ZERO, |sum, (within, bit)| {
-                sum.add(bit.mul(A::from_base(F(1_u64 << within))))
-            })
+        let next_contribution = pack_bits(&next[4 + operand * 8..4 + (operand + 1) * 8])
             .mul(fixed[FIX_BOOLEAN_NEXT_SCALE]);
         push_base_error(
             boolean_continue
@@ -3001,11 +2980,9 @@ fn evaluate_sha_word_residues_with_context_v1<A: PolynomialAirFieldV1>(
     for bit in &current[6..9] {
         push_base_error(add_any.mul(bit.mul(bit.sub(A::ONE))));
     }
-    let mut add_output = A::ZERO;
-    for bit in 0..32 {
-        let value = current[9 + bit];
+    let add_output = pack_bits(&current[9..41]);
+    for &value in &current[9..41] {
         push_base_error(add_any.mul(value.mul(value.sub(A::ONE))));
-        add_output = add_output.add(value.mul(A::from_base(F(1_u64 << bit))));
     }
     push_base_error(add_any.mul(current[5].sub(add_output)));
     push_base_error(fixed[FIX_ADD_ARITY_TWO].mul(current[2]));
@@ -3044,10 +3021,11 @@ fn evaluate_sha_word_residues_with_context_v1<A: PolynomialAirFieldV1>(
     }
     residues.reserve(SHA_WORD_STARK_CONSTRAINT_COUNT_V1);
     residues.extend_residues(fold.finish_v1());
+    let packed_input = pack_bits(&current[..32]);
+    let packed_output = pack_bits(&current[32..64]);
+    let no_events = boolean_any.mul(A::ONE.sub(fixed[FIX_BOOLEAN_FIRST]));
     for lane in 0..SHA_WORD_COPY_LANES_V1 {
         let challenge = challenges.memory.lanes[lane];
-        let packed_input = pack_bits(&current[..32]);
-        let packed_output = pack_bits(&current[32..64]);
         let pair_descriptors = [
             (LOCAL_PAIR_01, [0_usize, 1_usize]),
             (LOCAL_PAIR_23, [2_usize, 3_usize]),
@@ -3121,7 +3099,6 @@ fn evaluate_sha_word_residues_with_context_v1<A: PolynomialAirFieldV1>(
                     challenge,
                 )));
             }
-            let no_events = boolean_any.mul(A::ONE.sub(fixed[FIX_BOOLEAN_FIRST]));
             error = error.add(no_events.mul(pair.sub(A::ONE)));
             residues.push(error);
         }
@@ -3467,20 +3444,16 @@ pub(super) fn evaluate_sha_word_capacity_residues_with_context_v1<A: PolynomialA
     residues.push(digest.mul(row_active.sub(A::ONE)));
     let inactive_compute = local_compute.mul(A::ONE.sub(row_active));
     let inactive_memory = memory.mul(A::ONE.sub(row_active));
-    let mut folded_inactive_compute = [A::ZERO; SHA_WORD_COPY_LANES_V1];
-    let mut folded_inactive_memory = [A::ZERO; SHA_WORD_COPY_LANES_V1];
+    // Both gates scale the same ordered polynomial. Distribute each gate
+    // once after Horner evaluation, including on non-Boolean LDE rows.
+    let mut raw_fold = [A::ZERO; SHA_WORD_COPY_LANES_V1];
     for value in current_raw {
-        for lane in 0..SHA_WORD_COPY_LANES_V1 {
-            folded_inactive_compute[lane] = folded_inactive_compute[lane]
-                .mul_base(challenges.base_folding[lane])
-                .add(inactive_compute.mul(*value));
-            folded_inactive_memory[lane] = folded_inactive_memory[lane]
-                .mul_base(challenges.base_folding[lane])
-                .add(inactive_memory.mul(*value));
+        for (sum, gamma) in raw_fold.iter_mut().zip(challenges.base_folding) {
+            *sum = sum.mul_base(gamma).add(*value);
         }
     }
-    residues.extend_residues(folded_inactive_compute);
-    residues.extend_residues(folded_inactive_memory);
+    residues.extend_residues(raw_fold.map(|sum| inactive_compute.mul(sum)));
+    residues.extend_residues(raw_fold.map(|sum| inactive_memory.mul(sum)));
     let block_first = fixed[SHA_WORD_CAPACITY_BLOCK_FIRST_V1];
     let block_continue = fixed[SHA_WORD_CAPACITY_BLOCK_CONTINUE_V1];
     let block_last = fixed[SHA_WORD_CAPACITY_BLOCK_LAST_V1];
@@ -4176,6 +4149,39 @@ pub fn validate_sha_word_stark_trace_v1(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sigma_parity_and_packing_match_expanded_polynomials_off_trace() {
+        use crate::privacy_engines::transparent_stark::GoldilocksFp4V1 as E;
+        fn check<A: PolynomialAirFieldV1 + Eq + core::fmt::Debug>(values: [A; 5]) {
+            for x in values {
+                for y in values {
+                    for z in values {
+                        let pairs = x.mul(y).add(x.mul(z)).add(y.mul(z));
+                        let expected = x
+                            .add(y)
+                            .add(z)
+                            .sub(pairs.mul_base(F(2)))
+                            .add(x.mul(y).mul(z).mul_base(F(4)));
+                        assert_eq!(xor_three(x, y, z), expected);
+                        assert_eq!(
+                            pack_bits(&[x, y, z]),
+                            x.add(y.mul_base(F(2))).add(z.mul_base(F(4)))
+                        );
+                    }
+                }
+            }
+        }
+        let values = [
+            F::ZERO,
+            F::ONE,
+            F(17),
+            F(65537),
+            F(GOLDILOCKS_MODULUS_V1 - 1),
+        ];
+        check(values);
+        check(values.map(|v| E::from_coefficients([F(2), v, v.mul(v), F(9)]).unwrap()));
+    }
+
     #[test]
     fn word_event_sort_ties_are_identical_and_in_place_order_matches_reference() {
         for message in [b"abc".to_vec(), (0_u8..97).collect::<Vec<_>>()] {

@@ -126,7 +126,7 @@ impl Core {
             self.send(to, WireMessage::Qc(qc));
         }
         // Step 3: cheap reject, signature verification, equivocation.
-        let held = self.votes.get(x.kind, x.view, x.signer).copied();
+        let held = self.votes.get(x.kind, x.view, x.signer).cloned();
         if held.as_ref().is_some_and(|old| same_value(old, &x)) {
             return;
         }
@@ -151,7 +151,7 @@ impl Core {
         if self.votes.get(x.kind, x.view, x.signer).is_some() {
             return;
         }
-        self.votes.insert(*x);
+        self.votes.insert(x.clone());
         let h0 = self.height;
         let f = self.cfg.committee.f();
         if x.view == self.view
@@ -216,7 +216,9 @@ impl Core {
             .filter_map(|slots| {
                 let mut values = BTreeMap::new();
                 for vote in slots.iter().flatten() {
-                    let entry = values.entry(vote.value()).or_insert((0, *vote));
+                    let entry = values
+                        .entry(vote.value())
+                        .or_insert_with(|| (0, vote.clone()));
                     entry.0 += 1;
                 }
                 values
@@ -390,7 +392,7 @@ impl Core {
                         vote.view == self.view && vote.block_hash == bh && vote.result == result
                     })
                 })
-                .and_then(|record| record.prepare_signature);
+                .and_then(|record| record.prepare_signature.clone());
             if let Some(signature) = retained {
                 signature
             } else {
@@ -435,7 +437,7 @@ impl Core {
                         return None;
                     }
                 };
-                self.safety.as_mut()?.prepare_signature = Some(signature);
+                self.safety.as_mut()?.prepare_signature = Some(signature.clone());
                 // The existing safety barrier must make the actual successful bytes
                 // durable before this vote can be routed or enter a certificate pool.
                 #[cfg(not(sumeragi_mutation = "MS23"))]
@@ -457,8 +459,8 @@ impl Core {
             sig,
         };
         match kind {
-            VoteKind::Prepare => self.mine.prepare = Some(vote),
-            VoteKind::Commit => self.mine.commit = Some(vote),
+            VoteKind::Prepare => self.mine.prepare = Some(vote.clone()),
+            VoteKind::Commit => self.mine.commit = Some(vote.clone()),
         }
         self.t_lastvote = Some(self.now);
         let t_retx = self.pm.t_retx(self.view);
@@ -479,14 +481,14 @@ impl Core {
     pub(super) fn route(&mut self, vote: &Vote) {
         if self.stage >= 2 {
             let to = self.members_except_me();
-            self.broadcast(to, WireMessage::Vote(*vote));
+            self.broadcast(to, WireMessage::Vote(vote.clone()));
             return;
         }
         let tail = self.rnd.proxy_tail();
         if Some(tail) != self.my_index()
             && let Some(to) = self.member_key(tail)
         {
-            self.send(to, WireMessage::Vote(*vote));
+            self.send(to, WireMessage::Vote(vote.clone()));
         }
     }
 
@@ -499,8 +501,11 @@ impl Core {
         }
         self.stage = stage;
         let unanswered = [
-            self.mine.prepare.filter(|_| !self.has_pqc_of_view()),
-            self.mine.commit,
+            self.mine
+                .prepare
+                .clone()
+                .filter(|_| !self.has_pqc_of_view()),
+            self.mine.commit.clone(),
         ];
         let t_retx = self.pm.t_retx(self.view);
         let spacing = retransmit_spacing(1, t_retx, self.local.rebroadcast_interval);

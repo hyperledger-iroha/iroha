@@ -24,6 +24,7 @@ fn execution_policy(
     )
     .expect("fixture Nexus policy");
     actual::execution_policy_digest_v1(
+        &config.common.chain,
         &config.pipeline,
         &config.oracle,
         &config.fraud_monitoring,
@@ -32,11 +33,6 @@ fn execution_policy(
         &config.settlement,
         nexus,
         iroha_core::state::compute_zk_consensus_policy_hash(&config.zk),
-        config
-            .nexus
-            .legacy_genesis
-            .as_ref()
-            .map(|legacy| &legacy.crypto),
     )
 }
 

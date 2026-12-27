@@ -8,7 +8,7 @@ namespace Iroha.Isi.Runtime.ConsensusKeys
 
 inductive Role | validator | committee | endorsement deriving DecidableEq
 inductive Status | pending | active | retiring | disabled deriving DecidableEq
-inductive Algorithm | blsNormal | blsSmall | other (tag : Nat) deriving DecidableEq
+inductive Algorithm | blsNormal | mlDsa | blsSmall | other (tag : Nat) deriving DecidableEq
 
 structure KeyId where
   role : Role
@@ -48,7 +48,7 @@ structure State where
 
 structure Crypto where
   algorithm : Nat → Option Algorithm
-  popNormal : Nat → Pop → Bool
+  popConsensus : Nat → Pop → Bool
   popSmall : Nat → Pop → Bool
   committeeId : Nat → KeyId
   validatorId : Nat → KeyId
@@ -60,7 +60,7 @@ def ids (s : State) (p : Nat) : List KeyId := (s.byPk p).getD []
 /-- Proof-of-possession rule of one algorithm. -/
 def popOk (c : Crypto) (k : Key) : Bool :=
   match c.algorithm k.pub with
-  | some .blsNormal => k.pop.any (c.popNormal k.pub)
+  | some .blsNormal | some .mlDsa => k.pop.any (c.popConsensus k.pub)
   | some .blsSmall => k.pop.any (c.popSmall k.pub)
   | some (.other _) => k.pop.isNone
   | none => false

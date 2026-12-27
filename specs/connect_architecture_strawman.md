@@ -27,7 +27,7 @@ Swift, Android, and JavaScript SDKs.
       │                    │ 2. route frame     │
       │                    │────────────────────│
       │                    │                    │
-      │                    │     3. approve frame (wallet pk, account,
+      │                    │     3. approve frame (KEM ciphertext, account,
       │                    │        permissions, proof/attest)
       │<────────────────────────────────────────│
       │                    │                    │
@@ -49,7 +49,7 @@ All SDKs MUST use the canonical Norito schema defined in `connect_norito_bridge`
 - `ConnectFrameV1` (ciphertext frames w/ AEAD payload)
 - Control codes:
   - `open_ext` (metadata, permissions)
-  - `approve_ext` (account, permissions, proofs, signature)
+  - `mlkem768_approve_with_alg` (ciphertext, account, permissions, proofs, signature)
   - `reject`, `close`, `ping/pong`, `error`
 
 Swift uses the Norito bridge and fails closed when the XCFramework is missing:
@@ -57,7 +57,7 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
 | Function | Description | Status |
 |----------|-------------|--------|
 | `connect_norito_encode_control_open_ext` | dApp open frame | Implemented in bridge |
-| `connect_norito_encode_control_approve_ext` | Wallet approval | Implemented |
+| `connect_norito_encode_control_mlkem768_approve_with_alg` | Wallet approval | Implemented |
 | `connect_norito_encode_envelope_sign_request_tx/raw` | Sign requests | Implemented |
 | `connect_norito_encode_envelope_sign_result_ok/err` | Sign results | Implemented |
 | `connect_norito_decode_*` | Parsing for wallets/dApps | Implemented |
@@ -68,7 +68,7 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   the shared bridge.
 - Android and JavaScript expose the same envelope families, error codes, and
   metadata keys.
-- Cross-SDK fixtures and integration tests keep X25519 key exchange, AEAD,
+- Cross-SDK fixtures and integration tests keep ML-KEM-768 encapsulation, AEAD,
   sequence, and Norito behaviour aligned.
 
 ## Transport Contract
@@ -94,6 +94,10 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   extension.
 - WebSocket is the only Connect V1 client transport; WebRTC is unsupported.
 - Fresh-session retry strategy: exponential back-off with full jitter (base 5 s, max 60 s); shared constants across Swift, Android, and JS so retries remain predictable.
+  Attempt zero starts at the base. Each later attempt doubles the cap up to
+  the maximum. The SDKs reduce the unsigned 64-bit `SplitMix64` sample modulo
+  `cap + 1` to include both endpoints. At a cap of `2^64 - 1`, the sample
+  itself is the delay in milliseconds.
 - Ping/pong cadence: 30 s heartbeat with tolerance for three missed pongs before the client abandons the SID and provisions a fresh session; JS clamps minimum interval to 15 s to satisfy browser throttling rules.
 - Push hooks: Android wallet SDK exposes optional FCM integration for wake-ups, while JS stays polling-based (documented limitations for browser push permissions).
 - SDK responsibilities:
@@ -110,32 +114,21 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
 ### Session identifiers & salts
 
 - `sid` is exactly
-  `BLAKE2b-256("iroha-connect|sid|" || network_id_raw_32 || app_ephemeral_pk || nonce16)`.
+  `BLAKE2b-256("iroha-connect|sid|ml-kem-768|" || network_id_raw_32 || app_ephemeral_pk || nonce16)`.
   `network_id_raw_32` is the exact genesis-derived `NetworkId` payload, never
   a display label or legacy chain identifier. DApps send all four committed
   fields to `/v1/connect/session`; Torii rejects noncanonical encodings,
   cross-network SIDs, duplicate registration, and response substitution.
-- The same salt feeds every key-derivation step so SDKs never rely on entropy harvested from the host platform.
+- Traffic keys use the salt `BLAKE2b-256("iroha-connect|salt|ml-kem-768|" || sid)`.
 
 ### Ephemeral key handling
 
-- Every session uses fresh X25519 key material. Provider-neutral software-backed
-  custody is valid on every platform. Applications may explicitly select
-  Keychain/Secure Enclave custody through `ConnectCrypto` on Swift or
-  StrongBox/TEE-backed keystores on Android; JS requires a secure-context
-  WebCrypto instance or the native `iroha_js_host` plug-in.
-- Open frames include the dApp ephemeral public key plus an optional attestation
-  bundle. Wallet approvals return the wallet public key and any hardware
-  attestation needed only when an application explicitly selects that
-  compliance profile. Hardware custody and attestation are not ordinary Connect
-  build, test, governance, deployment, or release gates.
-- Attestation payloads follow the accepted schema:
-  `attestation { platform, evidence_b64, statement_hash }`.
-  Browsers may omit the block; native wallets include it whenever hardware-backed keys are in use.
+- The application generates a fresh ML-KEM-768 encapsulation and decapsulation key pair using system entropy. The launch URI and Open carry the 1,184-byte encapsulation key. The wallet checks the Open against the original launch and encapsulates to this key.
+- Approve carries the 1,088-byte ML-KEM ciphertext. The app verifies the signed approval before decapsulating. Each plaintext control encodes its KEM field as a little-endian u64 byte count followed by raw octets.
 
 ### Directional keys & AEAD
 
-- Shared secrets are expanded with HKDF-SHA256 (via the Rust bridge helpers) and domain-separated info strings:
+- The 32-byte ML-KEM shared secret is expanded with HKDF-SHA256 (via the Rust bridge helpers) and domain-separated info strings:
   - `iroha-connect|k_app` → app→wallet traffic.
   - `iroha-connect|k_wallet` → wallet→app traffic.
 - AEAD is ChaCha20-Poly1305 for the v1 envelope (`connect_norito_bridge` exposes helpers on every platform).
@@ -148,8 +141,9 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   constraint, and requested permissions. A second Open terminates the session.
 - Approve carries a canonical account identifier and a detached account-key
   signature. The preimage binds the exact NetworkId and encoded constraints,
-  SID, application and wallet X25519 keys, account identifier, accepted
+  SID, suite tag `kem=ml-kem-768`, application encapsulation key (`app_pk`), wallet ciphertext (`wallet_ct`), account identifier, accepted
   permissions, optional sign-in proof, and the session relay-auth hash.
+- The signature carries the canonical `iroha_crypto::Algorithm` discriminant of its single-key account. New signing keys default to ML-DSA-65 (`ml-dsa`, tag 4). Existing Ed25519, SM2, GOST and other supported accounts use their own signing algorithms.
 - Torii verifies this account signature before delivering Approve. Wrong-network
   Open frames, signed-field substitution, approval-before-Open, and a second
   approval terminate the session. There is no legacy chain-label or unsigned
@@ -220,7 +214,7 @@ live in the sibling `iroha-docs` repository at
 
 - **Surfaces considered:** WebSocket transport, Norito bridge encode/decode,
   journal persistence, telemetry exporters, and app-facing callbacks.
-- **Primary goals:** protect session secrets (X25519 keys, derived AEAD keys,
+- **Primary goals:** protect session secrets (ML-KEM decapsulation keys and shared secrets, derived AEAD keys,
   nonce/sequence counters) from leaks in logs/telemetry, prevent replay and
   downgrade attacks, and bound retention of journals and anomaly reports.
 - **Mitigations codified:**
@@ -242,30 +236,26 @@ SDK-specific parity evidence is recorded in
 
 ### Journaling contract
 
-Every SDK maintains an append-only journal per session so the dApp and wallet
-can queue frames while offline, resume without data loss, and provide evidence
-for telemetry. The contract mirrors the Norito bridge types so the same byte
-representation survives across the mobile/JS stacks.
+Swift, Kotlin and JavaScript store one queue per session and direction.
+The session key is the lowercase hex encoding of SHA-256 over the raw session
+ID bytes. Swift and Kotlin use `app_to_wallet.queue`
+and `wallet_to_app.queue` under the session directory. JavaScript uses
+IndexedDB by default.
 
-- Journals live under a hashed session identifier (`sha256(sid)`), producing two
-  files per session: `app_to_wallet.queue` and `wallet_to_app.queue`. Swift uses
-  a sandboxed file wrapper, Android stores the files via `Room`/`FileChannel`,
-  and JS writes to IndexedDB; all formats are binary and endian-stable.
-- Each record serialises as `ConnectJournalRecordV1`:
-  - `direction: u8` (`0 = app→wallet`, `1 = wallet→app`)
-  - `sequence: u64`
-  - `payload_hash: [u8; 32]` (Blake3 of ciphertext + headers)
-  - `ciphertext_len: u32`
-  - `received_at_ms: u64`
-  - `expires_at_ms: u64`
-  - `ciphertext: [u8; ciphertext_len]` (exact Norito frame already AEAD-wrapped)
-- Journals store ciphertext verbatim. We never re-encrypt the payload; AEAD
-  headers already authenticate direction keys, so persistence reduces to
-  fsyncing the appended record.
+- All three writers use the fixed-width
+  [`ConnectJournalRecordV1` layout](../norito.md#connect-journal-records).
+  Direction 0 means app to wallet and 1 means wallet to app.
+  `payload_hash` is BLAKE3 of the exact ciphertext bytes supplied to the
+  journal. The Norito header and queue metadata are outside the hash input.
+- Standalone journals prune expired entries before evicting the oldest live
+  entries to meet the count and byte limits. A live entry too large to fit
+  by itself fails before eviction. File-backed handles coordinate within one
+  process. IndexedDB serializes writes in read-write transactions. A failed
+  append or pop rolls back earlier changes made during that operation.
 - A `ConnectQueueState` struct in memory mirrors the file metadata (depth,
   bytes used, oldest/newest seq). It feeds the telemetry exporters and the
   SDK-local queue limiter. This is not a Connect wire control.
-- Journals cap at 32 frames / 1 MiB by default. Hitting the cap quarantines and
+- Journals cap at 32 frames / 1 MiB by default. Session overflow quarantines and
   discards the interrupted SID (`reason=overflow`) rather than retaining a
   sequence suffix with an unrecoverable gap. `ConnectFeatureConfig.max_queue_len`
   overrides these defaults per deployment.
@@ -331,35 +321,29 @@ common across Swift (`ConnectSessionDiagnostics`), Android
   `disk_watermark_drop`, `max_disk_bytes`, `offline_timeout_ms`). When a host
   omits a value, SDKs fall back to their defaults and log a warning so configs
   can be audited from telemetry.
-- SDKs expose `ConnectQueueObserver` plus diagnostics helpers:
-  - Swift: `ConnectSessionDiagnostics.snapshot()` yields `{state, depth, bytes,
-    reason}` and `exportJournalBundle(url:)` persists both queues for support.
-  - Android: `ConnectDiagnostics.snapshot()` + `exportJournalBundle(path)`.
-  - JS: `ConnectQueueInspector.read()` returns the same struct and a blob handle
-    that UI code can upload to Torii support tools.
+- Swift's `ConnectSessionDiagnostics.snapshot()` and Node.js's
+  `readConnectQueueSnapshot()` read `<queue_root>/<session_key>/state.json`.
+  The snapshot stores the unpadded base64url session ID, state, reason,
+  watermarks and per-direction statistics. Missing optional statistics and
+  reasons are represented by explicit JSON nulls.
 - When an app toggles `deferred_queue_enabled=false`, SDKs immediately drain and
   purge both journals, mark the state as `Disabled`, and emit a terminal
   telemetry event. This preference is local and is not added to Open or Approve.
-- Operators run `connect queue inspect --sid <sid>` (CLI wrapper around the SDK
-  diagnostics) during chaos tests; this command prints the state transitions,
-  watermark history, and reconnect/termination evidence so governance reviews do not depend on
-  platform-specific tooling.
+- `iroha connect queue inspect --sid <sid>` checks the snapshot's session ID
+  and reports the current state. With `--metrics` it also summarizes sample
+  counts by state and the last sample time from the adjacent `metrics.ndjson`.
+  The shared fixture in `fixtures/sdk/connect_queue_v1` uses SID `-_8`
+  (bytes `fb ff`) and the maximum unsigned 64-bit sequence number.
 
 ### Evidence bundle workflow
 
-Support and compliance teams rely on deterministic evidence when auditing
-offline behaviour. Each SDK therefore implements the same three-step export:
-
-1. `exportJournalBundle(..)` writes `{app_to_wallet,wallet_to_app}.queue` plus a
-   manifest describing the build hash, feature flags, and disk watermarks.
-2. `exportQueueMetrics(..)` emits the last 1 000 telemetry samples so dashboards
-   can be reconstructed offline. Samples include the hashed session id when the
-   user opted in.
-3. The CLI helper zips both exports and attaches a signed Norito metadata file
-   (`ConnectQueueEvidenceV1`) so Torii ingest can archive the bundle in SoraFS.
-
-Bundles that fail validation are rejected with `connect.evidence_invalid`
-telemetry so the SDK team can reproduce and patch the exporter.
+Swift's `exportJournalBundle(to:)` and Node.js's `exportConnectQueueEvidence()`
+copy available `app_to_wallet.queue`, `wallet_to_app.queue` and `metrics.ndjson`
+files from the session directory. They publish `manifest.json` last with the
+session ID, creation time, snapshot and names of the copied files. A repeated
+export requires the existing bundle to belong to the session and its members
+to remain available. Swift's separate metrics export keeps the latest 1,000
+samples.
 
 ## Telemetry & Diagnostics
 

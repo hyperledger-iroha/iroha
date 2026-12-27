@@ -28,6 +28,34 @@ def row(number: str = "0x01") -> str:
 
 
 class SyscallSpecParserTests(unittest.TestCase):
+    def test_only_the_two_name_queries_have_distinct_descriptor_inputs(self) -> None:
+        rows = MODULE.parse_syscall_spec(MODULE.SPEC.read_text(encoding="utf-8"))
+        self.assertEqual(
+            {
+                item["number"]: (item["args"], item["descriptor_args"])
+                for item in rows
+                if "descriptor_args" in item
+            },
+            {
+                0x010006: ("r10=&Name", "r10=&NoritoBytes(Name)"),
+                0x010008: (
+                    "r10=&NoritoBytes(ContractAddress) or &Name(alias)",
+                    "r10=&NoritoBytes(ContractAddress | Name)",
+                ),
+            },
+        )
+        for bad in (
+            row("0x010006"),
+            row("0x010008"),
+            row() + 'descriptor_args = "r10=&Name"\n',
+            row("0x010006") + 'descriptor_args = ""\n',
+            row("0x010008") + 'descriptor_args = "r10=\\\"value\\\""\n',
+        ):
+            with self.subTest(spec=bad), self.assertRaisesRegex(
+                RuntimeError, "descriptor_args"
+            ):
+                MODULE.parse_syscall_spec(bad)
+
     def test_accepts_complete_canonical_rows(self) -> None:
         self.assertEqual(
             MODULE.parse_syscall_spec(row()),

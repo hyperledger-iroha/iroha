@@ -95,6 +95,8 @@ structure AgentEvent where
   requestId : Option Nat := none
   asset : Option AssetDefId := none
   amount : Option Nat := none
+  /-- The limit bound with the resolved asset in the wallet payload hash. -/
+  walletLimit : Option SpendLimit := none
   run : Option Nat := none
   receipt : Option Nat := none
   deriving DecidableEq, Repr

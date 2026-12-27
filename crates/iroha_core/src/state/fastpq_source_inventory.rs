@@ -1,10 +1,11 @@
 //! Validator-owned FASTPQ inventory reconciled against applied execution sources.
 
-#[cfg(test)]
-use std::collections::BTreeMap;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-use iroha_data_model::fastpq::FastpqSourceStatementContextV1;
+use iroha_data_model::fastpq::{FastpqSourceStatementContextV1, TransferTranscript};
 
 use super::{Hash, StateBlock, output_capacity::OwnedExecutionSources};
 use crate::fastpq::FastpqSourceExecutionEntryV1;
@@ -21,13 +22,16 @@ use iroha_data_model::transaction::TransactionEntrypoint;
 use iroha_model_base::topology::DataSpaceId;
 
 mod content_verification;
+pub(super) use content_verification::DrainedWitness;
 // Unanchored transfer preparation diagnostics have no shipping D7/wire surface.
 #[cfg(test)]
 mod owned_transfer_diagnostic;
 mod public_seal;
 #[cfg(test)]
 mod statement_reservation;
-use public_seal::{SourceTranscriptSeal, seal_public_transcripts};
+use public_seal::SourceTranscriptSeal;
+#[cfg(test)]
+use public_seal::seal_public_transcripts;
 
 /// Complete local source projection captured by a validator's block execution.
 ///
@@ -56,6 +60,56 @@ pub struct FastpqSourceInventoryV1 {
     transcript_entry_hashes: BTreeSet<Hash>,
     transcript_seal: SourceTranscriptSeal,
     tx_set_hash: [u8; 32],
+}
+
+/// A recorder copy can retain the public seal of the exact immutable inventory
+/// that measured it. Only the original completed producer sets this identity.
+/// Borrowing the map mutably invalidates it even if the caller restores the bytes.
+#[derive(Default)]
+pub(crate) struct RecorderTranscripts {
+    map: BTreeMap<Hash, Vec<TransferTranscript>>,
+    original: Option<(Arc<FastpqSourceInventoryV1>, u64)>,
+}
+
+impl RecorderTranscripts {
+    fn unmetered_limit() -> Option<u64> {
+        (norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none())
+            .then(norito::core::max_archive_len)
+    }
+
+    /// A pending append or overlay merge also changes the logical recorder.
+    pub(crate) fn invalidate(&mut self) {
+        self.original = None;
+    }
+
+    /// Consume the copy, dropping any inventory identity before further edits.
+    pub(crate) fn into_map(self) -> BTreeMap<Hash, Vec<TransferTranscript>> {
+        self.map
+    }
+}
+
+impl From<BTreeMap<Hash, Vec<TransferTranscript>>> for RecorderTranscripts {
+    fn from(map: BTreeMap<Hash, Vec<TransferTranscript>>) -> Self {
+        Self {
+            map,
+            original: None,
+        }
+    }
+}
+
+impl std::ops::Deref for RecorderTranscripts {
+    type Target = BTreeMap<Hash, Vec<TransferTranscript>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for RecorderTranscripts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.invalidate();
+        &mut self.map
+    }
 }
 
 /// Fixed local custody retained by State through capture, extraction and commit.
@@ -160,6 +214,7 @@ impl StateBlock<'_> {
         sources: &OwnedExecutionSources,
         pending: Option<crate::fastpq::PendingTransferTranscriptDigests>,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
+        let original_limit = RecorderTranscripts::unmetered_limit();
         let result = self.finalize_fastpq_source_inventory_from(
             pending,
             |state| state.validate_owned_fastpq_sources(sources),
@@ -173,6 +228,21 @@ impl StateBlock<'_> {
                 // archive retention; physical refusal leaves no consensus result.
                 self.retain_finalized_quantity_source()?;
                 self.retain_quantity_source_census();
+                // The exclusive producer has verified or filled every singleton
+                // and sealed this exact map. Only its own recorder copy can reuse
+                // that public hash at first drain. No caller can supply the pair.
+                crate::exec_witness::synchronize_fastpq_transcripts_with(|| {
+                    let map = self.fastpq_transcripts.clone();
+                    let original = match (&self.fastpq_source_inventory, original_limit) {
+                        (Some(Ok(inventory)), Some(limit))
+                            if RecorderTranscripts::unmetered_limit() == Some(limit) =>
+                        {
+                            Some((Arc::clone(inventory), limit))
+                        }
+                        _ => None,
+                    };
+                    RecorderTranscripts { map, original }
+                });
                 Ok(())
             }
             Err(error) => {
@@ -288,13 +358,18 @@ impl StateBlock<'_> {
                 })?;
             // Check shape and supplied digests before legacy digest finalization.
             self.validate_fastpq_source_transcript_shape()?;
-            crate::fastpq::validate_precomputed_transfer_transcript_digests_in_map(
+            let prepared = std::mem::take(&mut self.prepared_transfer_digests);
+            let missing = crate::fastpq::validate_precomputed_transfer_transcript_digests_in_map(
                 &self.fastpq_transcripts,
+                &prepared,
             )?;
-            crate::fastpq::finalize_transfer_transcript_digests_in_map_with_pending(
-                &mut self.fastpq_transcripts,
-                pending,
-            );
+            drop(prepared);
+            if missing {
+                crate::fastpq::fill_missing_transfer_digests_in_map(
+                    &mut self.fastpq_transcripts,
+                    pending,
+                );
+            }
             let inventory = build(self, tx_set_hash)?;
             let quota = self
                 .fastpq_source_quota
@@ -356,63 +431,79 @@ impl StateBlock<'_> {
         entries
             .try_reserve_exact(sources.entries().len())
             .map_err(|_| "host cannot retain owned FASTPQ sources")?;
-        let mut identities = BTreeSet::new();
-        for source in sources.entries() {
-            let call = source.call();
-            if !identities.insert(call) {
-                return Err(
-                    "FASTPQ source inventory contains a duplicate execution identity".into(),
-                );
-            }
-            let expected = frozen
-                .capture_transcript(Some(call), call, source.lane(), Some(source.dataspace()), 0)
-                .map_err(|error| error.to_string())?;
-            if let Some(captured) = captures.get(&call)
-                && (captured.entry_hash() != call
-                    || captured.source() != expected.source()
-                    || captured.route() != expected.route()
-                    || captured.dataspace_id() != expected.dataspace_id()
-                    || captured.execution_kind() != expected.execution_kind())
-            {
-                return Err("FASTPQ block entry differs from its applied source context".into());
-            }
-            entries.push(FastpqSourceExecutionEntryV1 {
-                entry_hash: call,
-                execution_kind: expected.execution_kind(),
-                route: expected.route(),
-                dataspace_id: expected.dataspace_id(),
-            });
-        }
-        // Applied captures are already in hash order. An unknown execution call
-        // cannot manufacture an invocation omitted by the actual output owner.
-        for (hash, captured) in captures {
-            if captured.source() != frozen.source || captured.entry_hash() != *hash {
-                return Err("FASTPQ captured source differs from the frozen block scope".into());
-            }
-            if identities.contains(hash) {
-                continue;
-            }
-            if !captured.is_protocol_purpose() {
-                return Err("FASTPQ transcript has no owned execution call".into());
-            }
-            if entries.len() >= u32::MAX as usize {
-                return Err("FASTPQ additional source identity or count is invalid".into());
-            }
-            entries
-                .try_reserve(1)
-                .map_err(|_| "host cannot retain FASTPQ protocol sources")?;
-            entries.push(FastpqSourceExecutionEntryV1 {
-                entry_hash: *hash,
-                execution_kind: captured.execution_kind(),
-                route: captured.route(),
-                dataspace_id: captured.dataspace_id(),
-            });
-        }
+        let pool = self.state_ref.pipeline_parallelism().pool();
+        let (transcript_entry_hashes, transcript_seal) =
+            public_seal::seal_during_census(&self.fastpq_transcripts, pool.as_deref(), || {
+                let mut identities = BTreeSet::new();
+                for source in sources.entries() {
+                    let call = source.call();
+                    if !identities.insert(call) {
+                        return Err(
+                            "FASTPQ source inventory contains a duplicate execution identity"
+                                .into(),
+                        );
+                    }
+                    let expected = frozen
+                        .capture_transcript(
+                            Some(call),
+                            call,
+                            source.lane(),
+                            Some(source.dataspace()),
+                            0,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    if let Some(captured) = captures.get(&call)
+                        && (captured.entry_hash() != call
+                            || captured.source() != expected.source()
+                            || captured.route() != expected.route()
+                            || captured.dataspace_id() != expected.dataspace_id()
+                            || captured.execution_kind() != expected.execution_kind())
+                    {
+                        return Err(
+                            "FASTPQ block entry differs from its applied source context".into()
+                        );
+                    }
+                    entries.push(FastpqSourceExecutionEntryV1 {
+                        entry_hash: call,
+                        execution_kind: expected.execution_kind(),
+                        route: expected.route(),
+                        dataspace_id: expected.dataspace_id(),
+                    });
+                }
+                // Applied captures are already in hash order. An unknown execution call
+                // cannot manufacture an invocation omitted by the actual output owner.
+                for (hash, captured) in captures {
+                    if captured.source() != frozen.source || captured.entry_hash() != *hash {
+                        return Err(
+                            "FASTPQ captured source differs from the frozen block scope".into()
+                        );
+                    }
+                    if identities.contains(hash) {
+                        continue;
+                    }
+                    if !captured.is_protocol_purpose() {
+                        return Err("FASTPQ transcript has no owned execution call".into());
+                    }
+                    if entries.len() >= u32::MAX as usize {
+                        return Err("FASTPQ additional source identity or count is invalid".into());
+                    }
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| "host cannot retain FASTPQ protocol sources")?;
+                    entries.push(FastpqSourceExecutionEntryV1 {
+                        entry_hash: *hash,
+                        execution_kind: captured.execution_kind(),
+                        route: captured.route(),
+                        dataspace_id: captured.dataspace_id(),
+                    });
+                }
+                Ok(captures.keys().copied().collect())
+            })?;
         Ok(FastpqSourceInventoryV1 {
             source: frozen.source,
             entries,
-            transcript_entry_hashes: captures.keys().copied().collect(),
-            transcript_seal: seal_public_transcripts(&self.fastpq_transcripts)?,
+            transcript_entry_hashes,
+            transcript_seal,
             tx_set_hash,
         })
     }
@@ -578,8 +669,7 @@ impl StateBlock<'_> {
             .as_ref()
             .ok_or("FASTPQ witness capture has no retained original quota journals")?
             .verify(self, inventory)?;
-        let captures = self
-            .fastpq_source_captures
+        self.fastpq_source_captures
             .sealed_sources()
             .map_err(|error| error.to_string())?;
         let frozen = self.fastpq_source_context.as_ref().ok_or_else(|| {
@@ -593,36 +683,11 @@ impl StateBlock<'_> {
                 "FASTPQ witness capture differs from its sealed source-height context".into(),
             );
         }
-        if !inventory.transcript_entry_hashes.iter().eq(captures.keys()) {
-            return Err("FASTPQ witness capture keys differ from the owned inventory".into());
-        }
-        if self.fastpq_tx_set_hash != Some(inventory.tx_set_hash)
-            || self.fastpq_entry_dataspaces.len() != inventory.entries.len()
-        {
-            return Err(
-                "FASTPQ witness capture source caches differ from the owned inventory".into(),
-            );
-        }
-        for entry in &inventory.entries {
-            if self.fastpq_entry_dataspaces.get(&entry.entry_hash) != Some(&entry.dataspace_id) {
-                return Err(
-                    "FASTPQ witness capture dataspace cache differs from the owned inventory"
-                        .into(),
-                );
-            }
-            if let Some(captured) = captures.get(&entry.entry_hash)
-                && (captured.source() != inventory.source
-                    || captured.entry_hash() != entry.entry_hash
-                    || captured.route() != entry.route
-                    || captured.dataspace_id() != entry.dataspace_id
-                    || captured.execution_kind() != entry.execution_kind)
-            {
-                return Err(
-                    "FASTPQ witness capture execution source differs from the owned inventory"
-                        .into(),
-                );
-            }
-        }
+        self.fastpq_source_captures.verify_projection(
+            inventory,
+            self.fastpq_tx_set_hash,
+            &self.fastpq_entry_dataspaces,
+        )?;
         Ok(Arc::clone(inventory))
     }
 }

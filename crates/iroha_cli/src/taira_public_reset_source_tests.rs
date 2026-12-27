@@ -295,6 +295,64 @@ fn assembled_manifest_roundtrips_through_admission_type_and_binds_special_entrie
 }
 
 #[test]
+fn workspace_sized_closure_roundtrips_without_raising_other_json_bounds() {
+    // A full workspace closure has over 35,000 entries. Keep the payload
+    // deterministic and independent of the checkout where the test runs.
+    let identity = [SOURCE_BRANCH.to_owned(), "a".repeat(40), "b".repeat(40)];
+    let entries = (0..36_000)
+        .map(|index| SourceFileV1 {
+            path: if index == 0 {
+                "Cargo.lock".to_owned()
+            } else {
+                format!(
+                    "crates/iroha_cli/src/taira_public_reset_source/manifest_entry_{index:05}.rs"
+                )
+            },
+            mode: 0o644,
+            size: 1024,
+            git_blob_sha1: "c".repeat(40),
+            sha256: "d".repeat(64),
+        })
+        .collect();
+    let manifest = assemble_manifest(identity, entries).expect("workspace manifest");
+    let mut output = Vec::new();
+    write_manifest(&manifest, &mut output).expect("workspace export");
+    assert!(output.len() as u64 > MAX_JSON_BYTES);
+    assert!(output.ends_with(b"\n"));
+    let directory = private_custody_test_dir("taira-reset-source-");
+    let path = directory.path().join("source-manifest.json");
+    fs::write(&path, &output).expect("store manifest");
+    assert!(read_json::<SourceManifestV1>(&path, "ordinary input").is_err());
+    let (decoded, bytes) = read_manifest(&path).expect("admit entire closure");
+    assert_eq!(bytes, output);
+    assert_eq!(decoded.tracked_files, manifest.tracked_files);
+    assert_eq!(source_closure_sha256(&decoded), manifest.closure_sha256);
+}
+
+#[test]
+fn source_manifest_limit_includes_final_newline_and_rejects_partial_output() {
+    let (_directory, root) = source_fixture();
+    let identity = [SOURCE_BRANCH.to_owned(), "a".repeat(40), "b".repeat(40)];
+    let mut manifest = assemble_manifest(identity, capture_tree(&root).unwrap()).unwrap();
+    // Pad a string solely to exercise the wire-size boundary before admission.
+    let encoded = json::to_json(&manifest).unwrap().len();
+    let padding = usize::try_from(SOURCE_MANIFEST_MAX_BYTES).unwrap() - encoded - 1;
+    manifest.branch.push_str(&"x".repeat(padding));
+    write_manifest(&manifest, &mut std::io::sink()).expect("exactly at the manifest bound");
+    manifest.branch.push('x');
+    let mut output = Vec::new();
+    assert!(write_manifest(&manifest, &mut output).is_err());
+    assert!(output.is_empty());
+    let path = root.join("oversize-manifest.json");
+    File::create(&path)
+        .unwrap()
+        .set_len(SOURCE_MANIFEST_MAX_BYTES + 1)
+        .unwrap();
+    let error = read_manifest(&path).expect_err("reject oversized input before parsing");
+    assert!(error.to_string().contains("exceeds"), "{error:#}");
+}
+
+#[test]
 fn export_rejects_missing_committed_identity_without_writing_partial_json() {
     let (_directory, root) = source_fixture();
     assert!(

@@ -456,11 +456,7 @@ fn empty_signature(key: [u8; 32]) -> PopSignatureV1 {
         signature: vec![1; 64],
     }
 }
-fn unsigned_root(
-    key: [u8; 32],
-    version: u64,
-    previous: Option<[u8; 32]>,
-) -> PopCommitmentRootV1 {
+fn unsigned_root(key: [u8; 32], version: u64, previous: Option<[u8; 32]>) -> PopCommitmentRootV1 {
     PopCommitmentRootV1 {
         version: sorafs_manifest::POP_COMMITMENT_ROOT_VERSION_V1,
         root_digest: scalar(100 + version),
@@ -587,8 +583,7 @@ fn finalized_sync_rejects_cursor_root_rollback_and_wrong_policy() {
 fn wallet_vault_rejects_symlink_and_wrong_wrapping_key() {
     let temp = TempDir::new().unwrap();
     let mut recipient_rng = ChaCha20Rng::from_seed([0x77; 32]);
-    let recipient_key =
-        HybridKeyPair::generate(&mut recipient_rng).expect("wallet recipient key");
+    let recipient_key = HybridKeyPair::generate(&mut recipient_rng).expect("wallet recipient key");
     let recipient = test_recipient("kms://wallet/recipient-one", &recipient_key);
     let wrapper = Arc::new(TestWrapper {
         key_id: "kms://wallet/one".to_owned(),
@@ -681,8 +676,8 @@ fn wallet_vault_rejects_symlink_and_wrong_wrapping_key() {
         &metadata,
         "sorafs_node::pop_credentials::PopWalletDeliveryAadV1",
     );
-    let aad = wallet_delivery_aad(metadata.request_id, metadata.operation_digest, credential)
-        .unwrap();
+    let aad =
+        wallet_delivery_aad(metadata.request_id, metadata.operation_digest, credential).unwrap();
     assert_eq!(
         aad,
         [

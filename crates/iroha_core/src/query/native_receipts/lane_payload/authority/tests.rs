@@ -11,15 +11,19 @@ use norito::codec::Encode;
 use super::*;
 
 fn record() -> (NetworkId, SumeragiLaneRecord) {
+    record_for(Algorithm::BlsNormal)
+}
+
+fn record_for(algorithm: Algorithm) -> (NetworkId, SumeragiLaneRecord) {
     let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
         b"original prepaid lane authority",
     )));
     let mut members = (1..=4)
         .map(|seed| {
-            let key = KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+            let key = KeyPair::try_from_seed(vec![seed; 32], algorithm).unwrap();
             SumeragiLaneMember {
                 peer: PeerId::new(key.public_key().clone()),
-                pop: iroha_crypto::bls_normal_pop_prove(key.private_key()).unwrap(),
+                pop: iroha_crypto::consensus_pop_prove(key.private_key()).unwrap(),
             }
         })
         .collect::<Vec<_>>();
@@ -72,7 +76,16 @@ fn source(
 
 #[test]
 fn selected_authority_matches_existing_creation_context_and_exact_original_credentials() {
-    let (network, record) = record();
+    assert_selected_authority(Algorithm::BlsNormal);
+}
+
+#[test]
+fn selected_authority_recovers_the_exact_mldsa_committee_and_proofs() {
+    assert_selected_authority(Algorithm::MlDsa);
+}
+
+fn assert_selected_authority(algorithm: Algorithm) {
+    let (network, record) = record_for(algorithm);
     let encoded = record.encode();
     let raw = RawAuthority::parse(&encoded).unwrap();
     assert_eq!(raw.context().unwrap().0, record.merged.result);
@@ -85,7 +98,7 @@ fn selected_authority_matches_existing_creation_context_and_exact_original_crede
     let budget = AllocationBudget::new(1 << 20);
     let source = source(network, &record, &budget);
     let held = budget.reserved_bytes();
-    let demand = raw.demand().unwrap().bytes;
+    let demand = raw.demand().unwrap().with_shell().unwrap().bytes;
     let owner = LaneAuthorityRead::new(source, record.incarnation)
         .complete(&budget)
         .unwrap_or_else(|(_, error)| panic!("selected original authority: {error}"));
@@ -95,7 +108,8 @@ fn selected_authority_matches_existing_creation_context_and_exact_original_crede
     assert_eq!(budget.reserved_bytes(), held + demand);
     let mut index = 0;
     owner
-        .visit_members(|key, pop| {
+        .visit_members(|suite, key, pop| {
+            assert_eq!(suite, algorithm);
             assert_eq!(
                 key,
                 record.committee[index]
@@ -111,8 +125,69 @@ fn selected_authority_matches_existing_creation_context_and_exact_original_crede
         })
         .unwrap();
     assert_eq!(index, record.committee.len());
+    let crypto = crate::sumeragi::crypto::BlsCrypto::new();
+    // An exhausted original pool defers the lookup before any member key is admitted.
+    let full = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    let refused =
+        crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner, &budget);
+    assert!(
+        matches!(
+            refused,
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+        ),
+        "HC1048 lane member keys must be charged to the original pool"
+    );
+    assert_eq!(crypto.admitted_len(), 0);
+    drop(full);
+    crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner, &budget).unwrap();
+    assert_eq!(budget.reserved_bytes(), held + demand);
+    for (selected, original) in owner
+        .config()
+        .committee
+        .members()
+        .iter()
+        .zip(&record.committee)
+    {
+        assert!(crypto.is_admitted(selected));
+        assert_eq!(
+            &crate::sumeragi::crypto::iroha_key(selected).unwrap(),
+            original.peer.public_key()
+        );
+    }
     drop(owner);
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn original_roster_rejects_mixed_suites_and_invalid_pop_without_partial_admission() {
+    let (_, mut mixed) = record();
+    mixed.committee[3] = record_for(Algorithm::MlDsa).1.committee.remove(0);
+    assert!(matches!(
+        RawAuthority::parse(&mixed.encode()),
+        Err(LanePayloadError::Source)
+    ));
+
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        let (network, mut record) = record_for(algorithm);
+        // Commit the damaged last proof to the creation context. Recovery must
+        // still independently validate it before publishing any admitted key.
+        record.committee[3].pop[0] ^= 1;
+        record.merged.result = crate::sumeragi::lanes::lane_genesis_result(&record).0;
+        let budget = AllocationBudget::new(1 << 20);
+        let owner = LaneAuthorityRead::new(source(network, &record, &budget), record.incarnation)
+            .complete(&budget)
+            .unwrap_or_else(|(_, error)| panic!("selected original authority: {error}"));
+        let crypto = crate::sumeragi::crypto::BlsCrypto::new();
+        assert!(
+            crate::sumeragi::runtime_availability::admit_lane_authority(&crypto, &owner, &budget)
+                .is_err()
+        );
+        assert_eq!(crypto.admitted_len(), 0);
+        drop(owner);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 }
 
 #[test]
@@ -168,7 +243,7 @@ fn selected_authority_preserves_all_current_parameter_coordinates_and_original_c
     let source = source(network, &record, &budget);
     let original = source.bytes.as_slice().as_ptr();
     let held = budget.reserved_bytes();
-    let demand = raw.demand().unwrap().bytes;
+    let demand = raw.demand().unwrap().with_shell().unwrap().bytes;
     let owner = LaneAuthorityRead::new(source, record.incarnation)
         .complete(&budget)
         .unwrap_or_else(|(_, error)| panic!("selected current parameter authority: {error}"));
@@ -232,6 +307,8 @@ fn selected_authority_refuses_before_graph_allocation_then_retries_same_source_a
     let demand = RawAuthority::parse(&record.encode())
         .unwrap()
         .demand()
+        .unwrap()
+        .with_shell()
         .unwrap()
         .bytes;
     let read = LaneAuthorityRead::new(source, record.incarnation);
@@ -482,13 +559,14 @@ fn selected_authority_copy_prepays_second_graph_in_original_pool_and_refunds_exa
     let demand = RawAuthority::parse(&record.encode())
         .unwrap()
         .demand()
-        .unwrap()
-        .bytes;
+        .unwrap();
+    let shared = demand.with_shell().unwrap().bytes;
+    let demand = demand.bytes;
     let owner = LaneAuthorityRead::new(source, record.incarnation)
         .complete(&budget)
         .unwrap_or_else(|(_, error)| panic!("original authority: {error}"));
     let original_epoch = std::ptr::from_ref(owner.config().epoch.as_ref());
-    let held = source_bytes + demand;
+    let held = source_bytes + shared;
     assert_eq!(budget.reserved_bytes(), held);
     let foreign = AllocationBudget::new(1 << 20);
     assert!(matches!(

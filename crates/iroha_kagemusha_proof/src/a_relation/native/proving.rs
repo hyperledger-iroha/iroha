@@ -5,6 +5,7 @@
 //! admitted descriptor, verifier and full fixed/selector/copy/sigma commitment.
 //! No proving buffers survive this call, including on cancellation or failure.
 
+use super::Error;
 use iroha_pasta::{CancellationToken, PastaCurve};
 use iroha_plonk::{
     ProverConfig, ProverOutput, ProverRandomness, create_proof_owned_with_claim,
@@ -13,17 +14,6 @@ use iroha_plonk::{
     pcs::ipa::PinnedParams,
     prover::{RebuildWitnessError, rebuild_key_and_witness_v2_cancellable},
 };
-
-/// Native family classification; no failure becomes a soft incoming verdict.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Error {
-    /// Cooperative cancellation before a completed proof.
-    Cancelled,
-    /// Reconstruction does not match the strictly admitted source identity.
-    Artifact,
-    /// Actual witness assignment or proof generation failed.
-    Prover,
-}
 
 /// Rebuild the exact admitted source, consume its witness, and release the PK.
 /// Family owners perform their unchanged full verification and decisions only
@@ -36,7 +26,7 @@ pub(super) fn prove<C: PastaCurve, Ci: Circuit<C::ScalarExt>>(
     randomness: ProverRandomness,
     config: ProverConfig,
 ) -> Result<ProverOutput<C>, Error> {
-    CancellationToken::checkpoint(config.cancellation).map_err(|_| Error::Cancelled)?;
+    CancellationToken::checkpoint(config.cancellation)?;
     let (key, witness) = rebuild_key_and_witness_v2_cancellable(
         params,
         circuit,
@@ -46,32 +36,12 @@ pub(super) fn prove<C: PastaCurve, Ci: Circuit<C::ScalarExt>>(
         config.cancellation,
     )
     .map_err(|error| match error {
-        RebuildWitnessError::Rebuild(error) => {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Artifact
-            }
-        }
-        RebuildWitnessError::Witness(error) => {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Prover
-            }
-        }
+        RebuildWitnessError::Rebuild(error) => Error::from(error),
+        RebuildWitnessError::Witness(error) => Error::from(error),
     })?;
     #[cfg(test)]
     crate::proof_entry_probe::reached();
-    let output = create_proof_owned_with_claim(params, &key, witness, randomness, config).map_err(
-        |error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Prover
-            }
-        },
-    )?;
+    let output = create_proof_owned_with_claim(params, &key, witness, randomness, config)?;
     drop(key);
     Ok(output)
 }

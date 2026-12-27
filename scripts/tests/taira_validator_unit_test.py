@@ -46,6 +46,7 @@ class ValidatorUnitTests(unittest.TestCase):
                 self.assertIn("[Service]\nType=exec\n", text)
                 self.assertEqual(text.count("ExecStart="), 1)
                 self.assertIn("ExecStart=/usr/bin/python3 -c ", text)
+                self.assertIn("MemoryMax=8589934592\n", text)
                 self.assertIn("UMask=0077\n", text)
 
     def test_generated_launcher_passes_independent_fds_and_cleans_failed_exec(self):
@@ -56,7 +57,7 @@ class ValidatorUnitTests(unittest.TestCase):
                 path.write_bytes(os.urandom(size))
                 path.chmod(0o600)
             before = {path: path.read_bytes() for path in (key, credential)}
-            code = UNIT.launcher(UNIT.ROLES[0], str(key), str(credential))
+            code = UNIT.launcher(UNIT.ROLES[0], str(key), str(credential), state_root=str(root))
             # Run descriptor manipulation in a child. Intercept only the final
             # exec: the generated custody code does the real opens and copies.
             child = """

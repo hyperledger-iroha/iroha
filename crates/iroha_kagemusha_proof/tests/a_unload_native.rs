@@ -19,7 +19,11 @@ mod common;
 
 use ff::{Field, PrimeField};
 use iroha_kagemusha_proof::{
-    a_relation::{AProofPlan, QProofPlan, native::consuming, own::OwnPolicy},
+    a_relation::{
+        AProofPlan, QProofPlan,
+        native::{self, consuming},
+        own::OwnPolicy,
+    },
     admin_sigma::{ConsumingWitness, StateWitness, UnloadCircuit},
     operation_relation::{administrative::NULLIFIER_DOMAIN, objects::ObjectKind},
     q_signature::{QSignatureCircuit, QSignaturePlan},
@@ -332,6 +336,6 @@ fn genuine_unload_sources_reject_an_oversized_predecessor() {
     .unwrap();
     assert!(matches!(
         consuming::Plan::new(operation, policy, schema, rooted.key, params, vparams),
-        Err(consuming::Error::Artifact)
+        Err(native::Error::Artifact)
     ));
 }

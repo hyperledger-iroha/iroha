@@ -2,6 +2,9 @@ package org.hyperledger.iroha.sdk.address
 
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
+import org.hyperledger.iroha.sdk.norito.NoritoAdapters
+import org.hyperledger.iroha.sdk.norito.NoritoCodec
+import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.norito.Varint
 
 class PublicKeyPayload(
@@ -58,7 +61,7 @@ fun decodePublicKeyLiteral(literal: String?): PublicKeyPayload? {
     if (algorithmPrefix != null && algorithmPrefix != algorithmForCurveId(curveId)) return null
     val keyBytes = bytes.copyOfRange(payloadOffset, payloadOffset + payloadLength)
     if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(keyBytes)) return null
-    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(keyBytes)) return null
+    if (MlDsaPublicKeyAdmission.rejection(curveId, keyBytes) != null) return null
     return admitDecodedPublicKey(curveId, keyBytes)
 }
 
@@ -91,6 +94,37 @@ fun compactPublicKeyPayload(curveId: Int, keyBytes: ByteArray): ByteArray {
     return payload
 }
 
+/** Frame name of Rust's `iroha_crypto::PublicKey` (its `norito_schema` name). */
+const val PUBLIC_KEY_FRAME_NAME: String = "iroha_crypto::PublicKey"
+
+private val PUBLIC_KEY_PAYLOAD: TypeAdapter<ByteArray> = NoritoAdapters.byteVecAdapter()
+
+/**
+ * `norito::encode_canonical(&PublicKey)`: the 40-byte Norito header of the frame
+ * [PUBLIC_KEY_FRAME_NAME] in the default layout, followed by the bare payload, the
+ * `ConstVec<u8>` of the [compactPublicKeyPayload] bytes: the u64 count, then every byte framed
+ * as `[len = 1][byte]`. Iroha Connect signs this frame
+ * (`specs/account_id_commitment.md` section 6.4).
+ */
+fun canonicalPublicKeyFrame(curveId: Int, keyBytes: ByteArray): ByteArray =
+    NoritoCodec.encode(compactPublicKeyPayload(curveId, keyBytes), PUBLIC_KEY_FRAME_NAME, PUBLIC_KEY_PAYLOAD)
+
+/**
+ * Decodes one complete canonical `PublicKey` frame, or returns `null` when the bytes are not
+ * exactly the frame [canonicalPublicKeyFrame] produces for an admitted key (another frame name,
+ * layout or checksum, trailing bytes, or a key the protocol refuses).
+ */
+fun decodeCanonicalPublicKeyFrame(frame: ByteArray?): PublicKeyPayload? {
+    if (frame == null) return null
+    val payload = try {
+        NoritoCodec.decode(frame, PUBLIC_KEY_PAYLOAD, PUBLIC_KEY_FRAME_NAME)
+    } catch (_: RuntimeException) {
+        return null
+    }
+    val key = decodeCompactPublicKeyPayload(payload) ?: return null
+    return key.takeIf { canonicalPublicKeyFrame(it.curveId, it.keyBytes).contentEquals(frame) }
+}
+
 /** Decodes Iroha's compact Norito public-key payload. */
 fun decodeCompactPublicKeyPayload(payload: ByteArray?): PublicKeyPayload? {
     if (payload == null || payload.size !in 2..AccountAddressNative.MAX_PUBLIC_KEY_BYTES + 1) return null
@@ -98,7 +132,7 @@ fun decodeCompactPublicKeyPayload(payload: ByteArray?): PublicKeyPayload? {
     if (curveId < 0) return null
     val keyBytes = payload.copyOfRange(1, payload.size)
     if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(keyBytes)) return null
-    if (curveId == 0x02 && !MlDsaPublicKeyAdmission.isValid(keyBytes)) return null
+    if (MlDsaPublicKeyAdmission.rejection(curveId, keyBytes) != null) return null
     return admitDecodedPublicKey(curveId, keyBytes)
 }
 
@@ -115,6 +149,8 @@ fun algorithmForCurveId(curveId: Int): String? = when (curveId) {
     0x0D -> "gost3410-2012-512-paramset-a"
     0x0E -> "gost3410-2012-512-paramset-b"
     0x0F -> "sm2"
+    0x10 -> "ml-dsa-87"
+    0x11 -> "aigis-sig2-sm3"
     else -> null
 }
 
@@ -123,9 +159,7 @@ private fun requireValidPublicKeyForEncoding(curveId: Int, keyBytes: ByteArray) 
     require(curveId != 0x01 || Ed25519PublicKeyAdmission.isValid(keyBytes)) {
         "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup"
     }
-    require(curveId != 0x02 || MlDsaPublicKeyAdmission.isValid(keyBytes)) {
-        "invalid ML-DSA-65 public key: expected ${MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH} nonzero bytes"
-    }
+    MlDsaPublicKeyAdmission.rejection(curveId, keyBytes)?.let { throw IllegalArgumentException(it) }
 }
 
 private fun admitDecodedPublicKey(curveId: Int, keyBytes: ByteArray): PublicKeyPayload? = try {
@@ -147,6 +181,8 @@ private fun compactAlgorithmTagForCurveId(curveId: Int): Int = when (curveId) {
     0x0D -> 8
     0x0E -> 9
     0x0F -> 10
+    0x10 -> 11
+    0x11 -> 12
     else -> throw IllegalArgumentException("Unsupported curve id: $curveId")
 }
 
@@ -162,6 +198,8 @@ private fun curveIdForCompactAlgorithmTag(tag: Int): Int = when (tag) {
     8 -> 0x0D
     9 -> 0x0E
     10 -> 0x0F
+    11 -> 0x10
+    12 -> 0x11
     else -> -1
 }
 
@@ -177,6 +215,8 @@ private fun curveIdForMultihashCode(code: Long): Int = when (code) {
     0x1203L -> 0x0D
     0x1204L -> 0x0E
     0x1306L -> 0x0F
+    0x1212L -> 0x10
+    0x300011L -> 0x11
     else -> -1
 }
 
@@ -192,6 +232,8 @@ private fun multihashCodeForCurveId(curveId: Int): Long = when (curveId) {
     0x0D -> 0x1203L
     0x0E -> 0x1204L
     0x0F -> 0x1306L
+    0x10 -> 0x1212L
+    0x11 -> 0x300011L
     else -> throw IllegalArgumentException("Unsupported curve id: $curveId")
 }
 

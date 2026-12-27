@@ -24,6 +24,7 @@ fn share(key: &StakeKey, bonded: Quantity) -> PublicLaneStakeShare {
         lane_id: key.0,
         validator: key.1.clone(),
         staker: key.2.clone(),
+        lots: [(1, bonded.clone())].into(),
         bonded,
         pending_unbonds: BTreeMap::new(),
         metadata: iroha_model_base::metadata::Metadata::default(),

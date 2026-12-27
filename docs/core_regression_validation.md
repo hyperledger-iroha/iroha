@@ -1,5 +1,12 @@
 # Core first-release regression validation
 
+The commands below record the builds used for each investigation. The current
+[Core manifest](../crates/iroha_core/Cargo.toml) has no
+`sumeragi-main-loop-tests` feature. To compile the current Core library tests
+with telemetry, use `cargo test --locked -p iroha_core --lib --features iroha-core-tests,expensive-telemetry --no-run`.
+Run the consensus simulator separately with
+`cargo test --locked -p iroha_sumeragi --features sim`.
+
 These records describe focused repairs against the current first-release
 contracts. They do not establish full workspace or release qualification.
 

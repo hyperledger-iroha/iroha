@@ -19,7 +19,7 @@ inductive Step (c : Codec) (rc : RuntimeCodec) : World (State RT) → World (Sta
   | runtime : (ProposeRuntimeUpgradeProposal.exec c rc a x).run w = .ok ((), w') → Step c rc w w'
   | endorsed : (ProposeEndorsedRuntimeUpgradeProposal.exec c rc a x es).run w = .ok ((), w') →
       Step c rc w w'
-  | sccp : (ProposeSccpRouteGovernance.exec a valid).run w = .ok ((), w') → Step c rc w w'
+  | sccp : (ProposeSccpRouteGovernance.exec e a i).run w = .ok ((), w') → Step c rc w w'
   | delegation : (SetContractParliamentDelegation.exec a x r d).run w = .ok ((), w') →
       Step c rc w w'
   /-- Anything else that leaves the register alone; heights do not go back. -/
@@ -79,7 +79,9 @@ theorem step_good {c rc w w'} (hi : Canonical c w.fam) (h : Step c rc w w') :
     exact good_submitted hi hs
   | runtime h => exact runtime_good hi ((ProposeRuntimeUpgradeProposal.ok_iff ..).1 h)
   | endorsed h => exact runtime_good hi ((ProposeEndorsedRuntimeUpgradeProposal.ok_iff ..).1 h)
-  | sccp h => exact absurd h (ProposeSccpRouteGovernance.never _ _ _ _)
+  | sccp h =>
+    obtain ⟨hp, hf, hh⟩ := ProposeSccpRouteGovernance.keeps_register h
+    exact ⟨canonical_congr hi hp hf (Nat.le_of_eq hh.symm), fun id r hr => by rw [hp]; exact hr⟩
   | delegation h =>
     obtain ⟨_, rfl⟩ := (SetContractParliamentDelegation.ok_iff ..).1 h
     obtain ⟨hp, hf, hh⟩ := after_keeps _ _ w.fam

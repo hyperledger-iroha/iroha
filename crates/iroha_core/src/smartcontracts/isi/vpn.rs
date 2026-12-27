@@ -4,7 +4,7 @@ use crate::smartcontracts::isi::helpers::ensure_custody_account;
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
 use eyre::Result;
 use iroha_crypto::{
-    Algorithm, derive_non_signing_ed25519_public_key,
+    Algorithm,
     soranet::certificate::{validate_quic_multiaddr, validate_tls_server_name},
 };
 #[cfg(test)]
@@ -65,7 +65,6 @@ impl VerifiedVpnNumericBatch {
         (self.purpose, self.legs)
     }
 }
-const VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN: &str = "iroha-soranet-vpn-lease-v1";
 const VPN_MAX_SIGNED_QUOTE_BYTES_V1: usize = 32 * 1024;
 const VPN_MAX_RELAY_ENDPOINT_BYTES_V1: usize = 1_024;
 const VPN_MAX_TLS_SERVER_NAME_BYTES_V1: usize = 253;
@@ -467,12 +466,13 @@ fn verify_operator_quote(
     state_transaction: &StateTransaction<'_, '_>,
 ) -> Result<AccountId, Error> {
     // The V1 helper ticket uses the quote operator as its fixed-width Ed25519
-    // issuer, so consensus must not admit a quote from another key algorithm.
+    // issuer, so consensus must not admit a quote from another key algorithm. The
+    // key is read through its section 6.2 accessor; an operator without a single
+    // key, and a carried `operator_key` that does not bind the operator, are
+    // refused by the signature check that follows the static preflight.
     if quote
-        .body
-        .operator_account_id
-        .try_signatory()
-        .is_some_and(|public_key| public_key.try_algorithm() != Ok(Algorithm::Ed25519))
+        .operator_key()
+        .is_ok_and(|public_key| public_key.try_algorithm() != Ok(Algorithm::Ed25519))
     {
         return Err(validation_err(
             "vpn quote operator issuer must use Ed25519 for the V1 helper-ticket format",
@@ -529,11 +529,10 @@ pub fn vpn_lease_custody_account_id(
     asset_definition: &AssetDefinitionId,
 ) -> AccountId {
     let asset_definition = asset_definition.to_string();
-    let public_key = derive_non_signing_ed25519_public_key(
-        VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN.as_bytes(),
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::VPN_LEASE_CUSTODY,
         &[network_id.as_bytes(), lease_id, asset_definition.as_bytes()],
-    );
-    AccountId::new(public_key)
+    )
 }
 fn transfer_numeric_asset_for_vpn(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -854,8 +853,11 @@ mod tests {
         Quantity::from_canonical_numeric(Numeric::new(u128::from(nanos), 9))
             .expect("test nano-XOR value is a valid quantity")
     }
+    /// A random Ed25519 key pair. The test genesis policy does not admit the default ML-DSA,
+    /// and VPN quotes and usage vouchers are signed with Ed25519 keys only.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("VPN fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("VPN fixture key generation should succeed")
     }
     fn relay_keypair() -> KeyPair {
         KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)
@@ -903,8 +905,8 @@ mod tests {
         )
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn xor_asset_check_accepts_canonical_xor_id() {
@@ -927,7 +929,9 @@ mod tests {
             vpn_lease_custody_account_id(&vpn_test_network_id(0x22), &lease_id, &asset_definition);
         assert_ne!(first, different_network);
         let mut public_seed_material = Vec::new();
-        public_seed_material.extend_from_slice(VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN.as_bytes());
+        public_seed_material.extend_from_slice(
+            iroha_data_model::account::protocol_domains::VPN_LEASE_CUSTODY.as_bytes(),
+        );
         public_seed_material.extend_from_slice(network_id.as_bytes());
         public_seed_material.extend_from_slice(&lease_id);
         public_seed_material.extend_from_slice(asset_definition.to_string().as_bytes());
@@ -941,13 +945,22 @@ mod tests {
         );
     }
     fn settlement_record_and_voucher(
+        voucher_body: VpnUsageVoucherBodyV1,
+    ) -> (
+        VpnLeaseRecordV1,
+        VpnSignedSessionReceiptV1,
+        VpnUsageVoucherV1,
+    ) {
+        settlement_evidence_of_client(&checked_keypair(), voucher_body)
+    }
+    fn settlement_evidence_of_client(
+        key_pair: &KeyPair,
         mut voucher_body: VpnUsageVoucherBodyV1,
     ) -> (
         VpnLeaseRecordV1,
         VpnSignedSessionReceiptV1,
         VpnUsageVoucherV1,
     ) {
-        let key_pair = checked_keypair();
         let client_account_id = AccountId::new(key_pair.public_key().clone());
         let operator_key = operator_keypair();
         let operator_account_id = AccountId::new(operator_key.public_key().clone());
@@ -1033,7 +1046,7 @@ mod tests {
             session_id: voucher.body.session_id,
             quote_id: voucher.body.quote_id,
             payment_tx_hash: [0x44; 32],
-            account_hash: account_hash(&client_account_id),
+            account_hash: account_hash(&client_account_id, &voucher.body.session_id),
             relay_id: voucher.body.relay_id,
             ingress_bytes: voucher.body.ingress_bytes,
             egress_bytes: voucher.body.egress_bytes,
@@ -1131,6 +1144,20 @@ mod tests {
             .expect("secp256k1 fixture key generation succeeds");
         record.signed_quote.body.operator_account_id =
             AccountId::new(non_ed25519_operator.public_key().clone());
+        // The quote carries the secp256k1 operator's own key, which binds the operator
+        // (`specs/account_id_commitment.md` section 6.2), so the static Ed25519 preflight,
+        // not the binding, is what refuses it.
+        let mut quote = norito::json::to_value(&record.signed_quote).expect("quote JSON value");
+        quote.as_object_mut().expect("quote object").insert(
+            "operator_key".to_owned(),
+            norito::json::to_value(non_ed25519_operator.public_key()).expect("key JSON value"),
+        );
+        record.signed_quote =
+            norito::json::from_value(quote).expect("quote carrying the operator's own key");
+        assert_eq!(
+            record.signed_quote.operator_key(),
+            Ok(non_ed25519_operator.public_key())
+        );
         let authority = record.client_account_id.clone();
 
         let state = vpn_test_state();
@@ -1144,6 +1171,82 @@ mod tests {
                 "vpn quote operator issuer must use Ed25519 for the V1 helper-ticket format"
             ),
             "unexpected admission error: {error}"
+        );
+    }
+    #[test]
+    fn open_vpn_lease_admission_refuses_an_operator_key_that_does_not_bind_the_operator() {
+        // `specs/account_id_commitment.md` section 6.2: the quote names another single-key
+        // operator than the one whose Ed25519 key it carries, so the carried key does not bind
+        // the operator and the quote is refused before its signature is verified.
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x13; 16],
+            quote_id: [0x25; 32],
+            relay_id: [0x35; 32],
+            sequence: 0,
+            ingress_bytes: 0,
+            egress_bytes: 0,
+            active_ms: 0,
+            issued_at_ms: 2_000,
+        };
+        let (mut record, _, _) = settlement_record_and_voucher(body);
+        let other = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("ed25519 fixture key generation succeeds");
+        record.signed_quote.body.operator_account_id = AccountId::new(other.public_key().clone());
+        assert_eq!(
+            record.signed_quote.operator_key(),
+            Err(iroha_data_model::account::SignerKeyError::KeyMismatch)
+        );
+        let authority = record.client_account_id.clone();
+
+        let state = vpn_test_state();
+        let mut block = state.block(vpn_test_block_header());
+        let mut transaction = block.transaction();
+        let error = OpenVpnLeaseEscrow::new(record.signed_quote)
+            .execute(&authority, &mut transaction)
+            .expect_err("consensus must reject a quote whose key does not bind its operator");
+        let message = error.to_string();
+        assert!(
+            message.contains("vpn operator quote signature is invalid")
+                && message.contains("does not match the operator account"),
+            "unexpected admission error: {message}"
+        );
+    }
+    #[test]
+    fn open_vpn_lease_admission_leaves_a_multisig_operator_to_signature_verification() {
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x12; 16],
+            quote_id: [0x24; 32],
+            relay_id: [0x34; 32],
+            sequence: 0,
+            ingress_bytes: 0,
+            egress_bytes: 0,
+            active_ms: 0,
+            issued_at_ms: 2_000,
+        };
+        let (mut record, _, _) = settlement_record_and_voucher(body);
+        let members = [Algorithm::Ed25519, Algorithm::Ed25519].map(|algorithm| {
+            let key = KeyPair::try_random_with_algorithm(algorithm)
+                .expect("ed25519 fixture key generation succeeds");
+            iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                .expect("member")
+        });
+        record.signed_quote.body.operator_account_id = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(1, members.to_vec()).expect("policy"),
+        );
+        assert!(record.signed_quote.operator_key().is_err());
+        let authority = record.client_account_id.clone();
+
+        let state = vpn_test_state();
+        let mut block = state.block(vpn_test_block_header());
+        let mut transaction = block.transaction();
+        let error = OpenVpnLeaseEscrow::new(record.signed_quote)
+            .execute(&authority, &mut transaction)
+            .expect_err("consensus must reject a multisig quote operator");
+        let message = error.to_string();
+        assert!(
+            message.contains("vpn operator quote signature is invalid")
+                && !message.contains("must use Ed25519"),
+            "unexpected admission error: {message}"
         );
     }
     #[test]
@@ -1256,6 +1359,253 @@ mod tests {
         let error = verify_vpn_settlement(&record, &substituted, &voucher)
             .expect_err("another relay's signature must not authorize settlement");
         assert!(error.to_string().contains("relay receipt signature"));
+    }
+    /// Registers the parties of a lease with their balances. The escrow holds the lease fee.
+    fn world_with_funded_lease(record: &VpnLeaseRecordV1) -> crate::state::World {
+        let owner = &record.operator_account_id;
+        let accounts = [&record.client_account_id, owner, &record.custody_account_id]
+            .map(|id| Account::new(id.clone()).build(id));
+        let assets = [
+            (client_asset(record), nano_quantity(5)),
+            (operator_asset(record), nano_quantity(7)),
+            (custody_asset(record), record.lease_fee.clone()),
+        ]
+        .map(|(id, amount)| Asset::new(id, amount));
+        let xor = AssetDefinition::numeric(
+            record.asset_definition.clone(),
+            "xor".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        )
+        .build(owner);
+        let domain = DomainId::parse_fully_qualified("universal.universal").expect("XOR domain");
+        crate::state::World::with_assets(
+            [Domain::new(domain).build(owner)],
+            accounts,
+            [xor],
+            assets,
+            [],
+        )
+    }
+    /// Balances of the client, the operator and the escrow.
+    fn lease_balances(
+        record: &VpnLeaseRecordV1,
+        transaction: &StateTransaction<'_, '_>,
+    ) -> [Quantity; 3] {
+        [
+            client_asset(record),
+            operator_asset(record),
+            custody_asset(record),
+        ]
+        .map(|id| {
+            transaction
+                .world
+                .assets
+                .get(&id)
+                .map_or_else(Quantity::zero, |value| {
+                    let amount: &Quantity = value.as_ref();
+                    amount.clone()
+                })
+        })
+    }
+    /// Every transfer asks this, and the State keeps closed leases for ever.
+    #[test]
+    fn only_the_custody_of_a_protocol_account_searches_the_leases() {
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x11; 16],
+            quote_id: [0x27; 32],
+            relay_id: [0x33; 32],
+            sequence: 0,
+            ingress_bytes: 1_048_576,
+            egress_bytes: 1,
+            active_ms: 1_500,
+            issued_at_ms: 3_000,
+        };
+        let (record, _, _) = settlement_evidence_of_client(&checked_keypair(), body);
+        let state = crate::state::State::new_for_testing(
+            world_with_funded_lease(&record),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(1).expect("VPN test block height is non-zero"),
+            None,
+            None,
+            4_000,
+            0,
+        ));
+        let mut transaction =
+            block.transaction_for_fastpq_testing(Hash::new(b"vpn-custody-lookup"));
+        transaction
+            .world
+            .put_vpn_lease(&record)
+            .expect("funded lease");
+        let is_custody = |transaction: &StateTransaction<'_, '_>, asset: &AssetId| {
+            crate::smartcontracts::isi::escrow::is_native_escrow_custody_asset(transaction, asset)
+                .expect("custody lookup")
+        };
+        assert!(is_custody(&transaction, &custody_asset(&record)));
+        assert!(!is_custody(&transaction, &client_asset(&record)));
+
+        // The State refuses such a lease. Only a search through the leases would find it.
+        let mut impossible = record.clone();
+        impossible.custody_account_id = record.client_account_id.clone();
+        transaction
+            .world
+            .vpn_leases
+            .insert(impossible.lease_id, impossible);
+        assert!(!is_custody(&transaction, &client_asset(&record)));
+    }
+    #[test]
+    fn settlement_refuses_correctly_signed_evidence_of_another_session_quote_or_relay() {
+        let client_key = checked_keypair();
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x11; 16],
+            quote_id: [0x26; 32],
+            relay_id: [0x33; 32],
+            sequence: 0,
+            ingress_bytes: 1_048_576,
+            egress_bytes: 1,
+            active_ms: 1_500,
+            issued_at_ms: 3_000,
+        };
+        let (record, receipt, voucher) = settlement_evidence_of_client(&client_key, body);
+        let foreign_relay = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519)
+            .expect("foreign relay fixture key generation should succeed");
+        let mut foreign_relay_id = [0; 32];
+        foreign_relay_id.copy_from_slice(
+            foreign_relay
+                .public_key()
+                .try_to_bytes()
+                .expect("foreign relay fixture key is valid")
+                .1,
+        );
+        assert_ne!(foreign_relay_id, record.relay_id);
+
+        // Each case has valid signatures and differs from the lease in one identity only.
+        let foreign_receipt = |relay: &KeyPair, change: fn(&mut VpnSessionReceiptV1, [u8; 32])| {
+            let mut changed = receipt.receipt.clone();
+            change(&mut changed, foreign_relay_id);
+            let changed = VpnSignedSessionReceiptV1::try_sign(changed, relay.private_key())
+                .expect("foreign receipt should sign");
+            changed
+                .verify()
+                .expect("foreign receipt signature is valid");
+            (changed, voucher.clone())
+        };
+        let foreign_voucher = |change: fn(&mut VpnUsageVoucherBodyV1, [u8; 32])| {
+            let mut changed = voucher.body.clone();
+            change(&mut changed, foreign_relay_id);
+            let changed = VpnUsageVoucherV1::try_sign(changed, client_key.private_key())
+                .expect("foreign voucher should sign");
+            changed
+                .verify()
+                .expect("foreign voucher signature is valid");
+            let mut committed = receipt.receipt.clone();
+            committed.client_voucher_hash = changed.hash();
+            (sign_relay_receipt(committed), changed)
+        };
+        let own_relay = relay_keypair();
+        let cases = [
+            (
+                "vpn settlement session id mismatch",
+                foreign_receipt(&own_relay, |receipt, _| receipt.session_id[0] ^= 1),
+            ),
+            (
+                "vpn settlement quote id mismatch",
+                foreign_receipt(&own_relay, |receipt, _| receipt.quote_id[0] ^= 1),
+            ),
+            (
+                "vpn settlement relay id mismatch",
+                foreign_receipt(&foreign_relay, |receipt, relay| receipt.relay_id = relay),
+            ),
+            (
+                "vpn settlement session id mismatch",
+                foreign_voucher(|voucher, _| voucher.session_id[0] ^= 1),
+            ),
+            (
+                "vpn settlement quote id mismatch",
+                foreign_voucher(|voucher, _| voucher.quote_id[0] ^= 1),
+            ),
+            (
+                "vpn settlement relay id mismatch",
+                foreign_voucher(|voucher, relay| voucher.relay_id = relay),
+            ),
+        ];
+
+        let state = crate::state::State::new_for_testing(
+            world_with_funded_lease(&record),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(1).expect("VPN test block height is non-zero"),
+            None,
+            None,
+            4_000,
+            0,
+        ));
+        let mut transaction =
+            block.transaction_for_fastpq_testing(Hash::new(b"vpn-foreign-settlement-evidence"));
+        transaction
+            .world
+            .put_vpn_lease(&record)
+            .expect("funded lease");
+        let operator = record.operator_account_id.clone();
+        let before = lease_balances(&record, &transaction);
+        for (index, (expected, (relay_receipt, client_voucher))) in cases.into_iter().enumerate() {
+            let error = SettleVpnLease {
+                lease_id: record.lease_id,
+                relay_receipt,
+                client_voucher,
+            }
+            .execute(&operator, &mut transaction)
+            .expect_err("evidence of another session, quote or relay must not settle the lease");
+            assert!(
+                error.to_string().contains(expected),
+                "case {index}: expected `{expected}`, got: {error}"
+            );
+            assert_eq!(
+                transaction.world.vpn_leases.get(&record.lease_id),
+                Some(&record),
+                "case {index} changed the lease"
+            );
+            assert_eq!(
+                lease_balances(&record, &transaction),
+                before,
+                "case {index}"
+            );
+            assert!(is_active_vpn_client(
+                &transaction.world,
+                &record.client_account_id
+            ));
+        }
+
+        // The unchanged evidence settles in the same state, so only the identity was refused.
+        let earned = receipt.receipt.earned_fee.clone();
+        SettleVpnLease {
+            lease_id: record.lease_id,
+            relay_receipt: receipt,
+            client_voucher: voucher,
+        }
+        .execute(&operator, &mut transaction)
+        .expect("the evidence of this lease settles it");
+        let settled = transaction
+            .world
+            .vpn_leases
+            .get(&record.lease_id)
+            .expect("settled lease");
+        assert_eq!(settled.status, VpnLeaseStatusV1::Settled);
+        assert_eq!(settled.earned_fee, earned);
+        let refund = record.lease_fee.checked_sub(&earned).expect("refund");
+        assert_eq!(
+            lease_balances(&record, &transaction),
+            [
+                before[0].checked_add(&refund).expect("client balance"),
+                before[1].checked_add(&earned).expect("operator balance"),
+                Quantity::zero(),
+            ]
+        );
     }
     #[test]
     fn relay_trust_must_cover_complete_lease() {

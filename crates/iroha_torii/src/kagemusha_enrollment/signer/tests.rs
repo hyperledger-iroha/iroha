@@ -18,12 +18,13 @@ fn fixture(bytes: &[u8]) -> (tempfile::TempDir, KagemushaEnrollmentProvider) {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let directory = iroha_fs::PrivateDirectory::open(root.path()).unwrap();
+    let directory = super::super::test_fixture::private_directory(&root);
     directory
         .write_atomic("enrollment.scalar", bytes, iroha_fs::PublishMode::CreateNew)
         .unwrap();
     let provider = provider(
-        root.path()
+        directory
+            .path()
             .join("enrollment.scalar")
             .canonicalize()
             .unwrap(),

@@ -3,6 +3,7 @@ package org.hyperledger.iroha.sdk.crypto
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class Blake2bTest {
     @Test
@@ -24,6 +25,35 @@ class Blake2bTest {
     fun `variable digest rejects invalid output lengths`() {
         assertFailsWith<IllegalArgumentException> { Blake2b.digest(byteArrayOf(), 0) }
         assertFailsWith<IllegalArgumentException> { Blake2b.digest(byteArrayOf(), 65) }
+    }
+
+    @Test
+    fun `personalized digest matches the account commitment check values`() {
+        // specs/account_id_commitment.md section 10: BLAKE2b("abc", person = "iroha:acct:id:v1").
+        val message = "abc".toByteArray()
+        val person = "iroha:acct:id:v1".toByteArray(Charsets.US_ASCII)
+        val digest384 = Blake2b.digest(message, 48, person)
+        val digest256 = Blake2b.digest(message, 32, person)
+
+        assertContentEquals(
+            hex(
+                "94288dad9e877de98eb3311679e8c0bdb01ad58327c85972194263470731b4f9" +
+                    "97b5b20818ab26a410564a1fbfc189c4",
+            ),
+            digest384,
+        )
+        assertContentEquals(hex("f2798486c175159fbe724098203a8de4b3302f18bc93dbbd9bf648d14cc996ed"), digest256)
+        assertFalse(digest384.copyOf(32).contentEquals(digest256))
+        assertFalse(Blake2b.digest(message, 48).contentEquals(digest384))
+    }
+
+    @Test
+    fun `personalized digest rejects invalid parameters`() {
+        val person = ByteArray(Blake2b.PERSONALIZATION_LENGTH)
+        assertFailsWith<IllegalArgumentException> { Blake2b.digest(byteArrayOf(), 0, person) }
+        assertFailsWith<IllegalArgumentException> { Blake2b.digest(byteArrayOf(), 65, person) }
+        assertFailsWith<IllegalArgumentException> { Blake2b.digest(byteArrayOf(), 48, ByteArray(15)) }
+        assertFailsWith<IllegalArgumentException> { Blake2b.digest(byteArrayOf(), 48, ByteArray(17)) }
     }
 }
 

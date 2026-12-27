@@ -32,8 +32,8 @@ use iroha_data_model::{
 use iroha_sccp::v1::history::HistoryAccumulatorV1;
 use ivm::error::ExecutionDeferral;
 
-/// Maximum light-client records deleted in one block (§4.11, §4.13.1).
-pub const MAX_PRUNE_DELETIONS_PER_BLOCK: usize = 1_024;
+/// Maximum light-client records visited (including retained rows) in one block (§4.11, §4.13.1).
+pub const MAX_PRUNE_VISITS_PER_BLOCK: usize = 1_024;
 
 /// Fix the liability clock before any instruction observes this block (§4.8 S0).
 /// A missing parent never advances liability. The post-execution step will emit inactive X.
@@ -228,6 +228,12 @@ pub fn finalize_block(
     let mut stx = state_block
         .try_transaction()
         .map_err(BlockValidationError::StateStorageAdmission)?;
+    // Retain only a due flag here. Certification and enactment stay in the
+    // next block-start pass. Preserve original local admission failures.
+    let latch = super::fast_pause::latch_restored_quorums(&mut stx);
+    stx.require_storage_admission()
+        .map_err(BlockValidationError::StateStorageAdmission)?;
+    latch.map_err(|error| BlockValidationError::ExecutionContextInvalid(error.to_string()))?;
     commitment::commit_block(&mut stx, height)?;
     let budget = stx.execution_budget();
     let mut failure = None;
@@ -333,7 +339,9 @@ pub fn finalize_block(
     if let Some(reason) = failure {
         degrade(&mut stx, height, reason);
     }
-    light_clients::prune(&mut stx, MAX_PRUNE_DELETIONS_PER_BLOCK);
+    light_clients::prune(&mut stx, MAX_PRUNE_VISITS_PER_BLOCK);
+    stx.require_storage_admission()
+        .map_err(BlockValidationError::StateStorageAdmission)?;
     super::pruning::prune(&mut stx).map_err(BlockValidationError::StateStorageAdmission)?;
     generations::clear_destinations(&mut stx)
         .map_err(BlockValidationError::StateStorageAdmission)?;

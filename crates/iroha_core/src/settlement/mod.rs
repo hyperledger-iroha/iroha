@@ -1,10 +1,8 @@
 //! Deterministic settlement pricing helpers.
 //!
-//! The implementation here wraps the primitives provided by the
-//! `settlement_router` crate so the rest of `iroha_core` interacts with a
-//! single façade.  The façade keeps the logic deterministic and hides
-//! decimal arithmetic from the rest of the code base. Pricing results are not
-//! execution receipts and never authorize an XOR balance or reserve change.
+//! [`SettlementEngine`] uses `settlement_router` to produce XOR quotes and
+//! classify caller-supplied buffer levels. Pricing results never authorize
+//! an XOR balance or reserve change.
 use iroha_config::parameters::actual as config;
 use iroha_primitives::numeric::{Numeric, Quantity};
 pub use settlement_router::VolatilityBucket;
@@ -30,13 +28,13 @@ pub enum QuoteError {
 /// Result of a settlement quote.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SettlementQuote {
-    /// Shadow price output used for buffer debits.
+    /// Source identifier, local amount, quoted XOR amounts and supplied timestamp.
     pub receipt: SettlementReceipt,
-    /// Exact XOR due immediately after inclusion.
+    /// Quoted XOR amount including the safety margin, before the haircut.
     pub xor_due: XorQuantity,
-    /// Exact XOR expected after haircuts.
+    /// Quoted XOR amount after the haircut, also stored in `receipt.xor_with_haircut`.
     pub xor_after_haircut: XorQuantity,
-    /// Effective safety margin (base + volatility) in basis points.
+    /// Base margin plus the volatility adjustment, capped at 75 basis points.
     pub effective_epsilon_bps: u16,
 }
 /// Deterministic XOR settlement engine.
@@ -54,13 +52,14 @@ fn duration_from_std(duration: std::time::Duration) -> TimeDuration {
     converted
 }
 impl SettlementEngine {
-    /// Create an engine using roadmap defaults (60s TWAP, 25 bps margin,
-    /// 72 h buffer horizon).  Used primarily in tests.
+    /// Create an engine with protocol defaults (60 s TWAP window, 25 bps base
+    /// margin and 72 h buffer horizon).
     #[must_use]
     pub fn new_roadmap_default() -> Self {
         Self::from_router_config(&config::Router::default())
     }
-    /// Create an engine from configuration provided via `iroha_config`.
+    /// Create an engine from the supplied router settings. Core resolves these
+    /// from the root's effective settlement policy.
     #[must_use]
     pub fn from_router_config(router: &config::Router) -> Self {
         let settlement_config = SettlementConfig {
@@ -101,23 +100,20 @@ impl SettlementEngine {
     pub const fn config(&self) -> &SettlementConfig {
         self.calculator.config()
     }
-    /// Check that this retained engine is exactly the deterministic derivative
-    /// of the State-owned router configuration.
-    ///
-    /// The complete State commitment owner can use this check before omitting
-    /// the engine's duplicate derived fields from its canonical row set.
+    /// Check that the pricing settings and buffer thresholds match the supplied router.
     #[must_use]
     pub fn matches_router_config(&self, router: &config::Router) -> bool {
         let expected = Self::from_router_config(router);
         self.config() == expected.config() && self.buffer_policy() == expected.buffer_policy()
     }
-    /// Quote a settlement from an exact local gas-token amount, a positive
-    /// local-token-per-XOR TWAP, and the conversion path's liquidity profile.
+    /// Quote a local amount using the caller's positive local-token-per-XOR TWAP
+    /// and Unix timestamp in milliseconds. Volatility adjusts the safety margin.
+    /// The conversion rounds up to nine decimal places before applying the
+    /// liquidity profile's haircut, then rounds up again at the same scale.
     ///
     /// # Errors
     ///
-    /// Returns a stable error when price arithmetic or timestamp validation fails. No implicit
-    /// fixed-unit conversion, rounding, or saturation is performed at this consensus boundary.
+    /// Rejects non-positive prices, unrepresentable amounts and out-of-range timestamps.
     pub fn quote(
         &self,
         source_id: [u8; 32],

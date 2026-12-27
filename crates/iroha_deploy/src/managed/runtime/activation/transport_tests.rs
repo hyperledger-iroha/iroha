@@ -380,16 +380,19 @@ fn native_carrier_pool(parallel: bool) {
     let expected = required.clone();
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut listener = Some(listener);
         let mut connections = Vec::new();
         let mut requests = Vec::new();
         while requests.len() < expected.len() * 4 && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((stream, peer)) => {
-                    stream.set_nonblocking(true).unwrap();
-                    connections.push((stream, Vec::<u8>::new(), (peer, false)));
+            if let Some(listener) = &listener {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        stream.set_nonblocking(true).unwrap();
+                        connections.push((stream, Vec::<u8>::new(), (peer, false)));
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("carrier listener: {error}"),
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                Err(error) => panic!("carrier listener: {error}"),
             }
             for (stream, pending, (_, received_bytes)) in &mut connections {
                 let mut buffer = [0_u8; 4096];
@@ -420,6 +423,13 @@ fn native_carrier_pool(parallel: bool) {
                     assert_eq!(query.get("hash").unwrap(), &expected_hash);
                     assert_eq!(query.get("scope").unwrap(), "local");
                     requests.push(url.path().to_owned());
+                    // A complete HTTP body can reach the reader just before the I/O worker
+                    // returns the stream to the pool. Stop listening before the first scalar
+                    // reply so a speculative dial cannot win that race. The remaining 115
+                    // requests must all succeed on this still-live stream within the budget.
+                    if !parallel && requests.len() == 1 {
+                        drop(listener.take());
+                    }
                     let response = PipelineTransactionStatusResponse::new(
                         expected_hash,
                         PipelineTransactionStatus {

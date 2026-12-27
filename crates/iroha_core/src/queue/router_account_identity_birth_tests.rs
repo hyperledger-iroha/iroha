@@ -483,26 +483,20 @@ fn account_identity_birth_mixed_cross_dataspace_body_keeps_explicit_refusal() {
     assert!(rule_matches(&router.policy.rules[0], &tx, Some(&view)).unwrap());
 }
 
+/// The registration of a one-member multisig whose member is the authority's
+/// key, `member` (the fixture keeps the key that made the authority's ID).
 fn account_identity_birth_multisig_instruction(
-    member: &AccountId,
+    member: &iroha_crypto::PublicKey,
     home_domain: Option<DomainId>,
 ) -> InstructionBox {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
 
-    let policy = MultisigPolicy::new(
-        1,
-        vec![MultisigMember::new(member.try_signatory().unwrap().clone(), 1).unwrap()],
-    )
-    .unwrap();
-    let account = AccountId::new_multisig(policy);
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(member.clone(), 1)]),
-        quorum: std::num::NonZeroU16::new(1).unwrap(),
-        transaction_ttl_ms: std::num::NonZeroU64::new(3_600_000).unwrap(),
-    };
+    let policy =
+        MultisigPolicy::new(1, vec![MultisigMember::new(member.clone(), 1).unwrap()]).unwrap();
+    let spec = MultisigSpec::new(policy, std::num::NonZeroU64::new(3_600_000).unwrap());
     // This conversion is the API's actual signed CustomInstruction wrapper.
-    MultisigRegister::with_account(account, home_domain, spec)
+    MultisigRegister::from_spec(home_domain, spec)
         .with_uaid(Some(UniversalAccountId::from_hash(Hash::new(
             b"company-account-identity-birth",
         ))))
@@ -518,7 +512,8 @@ fn account_identity_birth_multisig_custom_wrapper_keeps_root_agreement() {
             }
             let (state, router, authority, signer, target) =
                 account_identity_birth_fixture(private_root, multiscope, false);
-            let registration = account_identity_birth_multisig_instruction(&authority, None);
+            let registration =
+                account_identity_birth_multisig_instruction(signer.public_key(), None);
             assert!(registration.as_any().is::<CustomInstruction>());
             for body in [
                 vec![registration.clone()],
@@ -574,7 +569,7 @@ fn account_identity_birth_multisig_excludes_home_domain_and_nonbirth_bodies() {
     use iroha_executor_data_model::isi::multisig::{MultisigCancel, MultisigInvalidateOutstanding};
 
     let (state, router, authority, signer, _) = account_identity_birth_fixture(false, true, false);
-    let registration = account_identity_birth_multisig_instruction(&authority, None);
+    let registration = account_identity_birth_multisig_instruction(signer.public_key(), None);
     let proposal_instructions: Vec<InstructionBox> = vec![
         Register::domain(Domain::new(
             DomainId::try_new("merchant", "paynet").unwrap(),
@@ -584,7 +579,7 @@ fn account_identity_birth_multisig_excludes_home_domain_and_nonbirth_bodies() {
     let hash = HashOf::new(&proposal_instructions);
     let bodies = [
         vec![account_identity_birth_multisig_instruction(
-            &authority,
+            signer.public_key(),
             Some(DomainId::try_new("merchant", "paynet").unwrap()),
         )],
         vec![registration.clone(), proposal_instructions[0].clone()],
@@ -651,7 +646,7 @@ fn account_identity_birth_multisig_excludes_home_domain_and_nonbirth_bodies() {
 fn account_identity_birth_multisig_typed_policy_and_original_decode_refusal_survive() {
     let (mut state, router, authority, signer, _) =
         account_identity_birth_fixture(false, true, false);
-    let instruction = account_identity_birth_multisig_instruction(&authority, None);
+    let instruction = account_identity_birth_multisig_instruction(signer.public_key(), None);
     let selector = Instruction::id(&*instruction).to_owned();
     let mut policy = router.policy.as_ref().clone();
     policy.rules.insert(
@@ -716,6 +711,7 @@ fn account_identity_birth_multisig_typed_policy_and_original_decode_refusal_surv
                     &view.nexus().dataspace_catalog,
                     view.world(),
                     Some(0),
+                    None,
                 )
                 .is_err()
             );
@@ -816,6 +812,172 @@ fn account_identity_birth_fee_enrollment_routes_by_program_owner() {
             }
         }
     }
+}
+
+#[test]
+fn private_fee_sponsor_enrollment_distinguishes_an_unplaced_owner_from_universal() {
+    use iroha_data_model::{
+        isi::nexus::{EnrollFeeSponsorBeneficiary, UnenrollFeeSponsorBeneficiary},
+        nexus::FeeSponsorProgramId,
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+
+    let (mut state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
+    let program = FeeSponsorProgramId::new(ALICE_ID.clone(), "local".parse().unwrap());
+    let instructions: [InstructionBox; 2] = [
+        EnrollFeeSponsorBeneficiary {
+            program_id: program.clone(),
+            beneficiary: BOB_ID.clone(),
+        }
+        .into(),
+        UnenrollFeeSponsorBeneficiary {
+            program_id: program,
+            beneficiary: BOB_ID.clone(),
+        }
+        .into(),
+    ];
+    let check = |state: &crate::state::State, local: bool| {
+        let view = state.view();
+        for isi in &instructions {
+            let target =
+                fee_sponsor_enrollment_dataspace_target(&**isi, Some(view.world()), Some(0));
+            let tx = sample_transaction(&ALICE_ID, ALICE_KEYPAIR.private_key(), vec![isi.clone()]);
+            let physical = crate::queue::policy_route::PhysicalExecutionPolicyRoute::resolve(
+                view.nexus(),
+                view.world(),
+                &tx,
+                2,
+                0,
+            );
+            if local {
+                assert_eq!(target.unwrap(), Some(ds));
+                assert_eq!(
+                    physical
+                        .unwrap()
+                        .require_dataspace(RoutingDecision::new(LaneId::SINGLE, ds))
+                        .unwrap()
+                        .decision()
+                        .dataspace_id,
+                    ds
+                );
+            } else {
+                assert!(matches!(
+                    target,
+                    Err(RoutingResolveError::OrdinaryRouteUnavailable { .. })
+                ));
+                assert!(physical.is_err());
+            }
+        }
+    };
+    // The live derived directory always includes a synthetic Universal key
+    // for an unlabelled account. Missing directory rows must agree with it.
+    scope_account_to_dataspace(&mut state, &ALICE_ID, DataSpaceId::UNIVERSAL);
+    check(&state, true);
+    let mut directory = state.world.account_scope_directory.block();
+    directory.remove(ALICE_ID.clone());
+    directory.commit();
+    check(&state, true);
+    scope_account_to_dataspace(&mut state, &ALICE_ID, ds);
+    check(&state, true);
+    scope_account_to_dataspace(&mut state, &ALICE_ID, DataSpaceId::new(9));
+    check(&state, false);
+    let label = AccountAlias::new("sponsor".parse().unwrap(), None, DataSpaceId::UNIVERSAL);
+    let (id, value) = Account::new(ALICE_ID.clone())
+        .with_label(Some(label))
+        .build(&ALICE_ID)
+        .into_key_value();
+    state.world.accounts.insert(id, value);
+    scope_account_to_dataspace(&mut state, &ALICE_ID, DataSpaceId::UNIVERSAL);
+    check(&state, false);
+}
+
+#[test]
+fn private_fee_sponsor_enrollment_uses_only_recorded_secondary_alias_and_uaid_placements() {
+    use iroha_data_model::{isi::nexus::EnrollFeeSponsorBeneficiary, nexus::FeeSponsorProgramId};
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+
+    let (mut state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
+    let catalog = state.world_view().dataspace_catalog().clone();
+    let alias = account_alias("sponsor@privatefees", &catalog);
+    let (sponsor, _) = gen_account_in("local-sponsor");
+    add_unlabeled_account_with_alias(&mut state, &sponsor, alias.clone());
+    state.world.replace_account_rekey_record_for_testing(
+        iroha_data_model::account::rekey::AccountRekeyRecord::new(alias.clone(), sponsor.clone()),
+    );
+    let selector = crate::sns::selector_for_account_alias(&alias, &catalog).unwrap();
+    let record = NameRecordV1::new(
+        selector.clone(),
+        sponsor.clone(),
+        vec![NameControllerV1::account(
+            &AccountAddress::from_account_id(&sponsor).unwrap(),
+        )],
+        0,
+        0,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        Metadata::default(),
+    );
+    state
+        .world
+        .smart_contract_state_mut_for_testing()
+        .insert(crate::sns::record_storage_key(&selector), record.encode());
+    let enrollment = |owner: &AccountId| -> InstructionBox {
+        EnrollFeeSponsorBeneficiary {
+            program_id: FeeSponsorProgramId::new(owner.clone(), "local".parse().unwrap()),
+            beneficiary: BOB_ID.clone(),
+        }
+        .into()
+    };
+    let target = |state: &crate::state::State, owner: &AccountId| {
+        fee_sponsor_enrollment_dataspace_target(
+            &*enrollment(owner),
+            Some(&state.world_view()),
+            Some(0),
+        )
+    };
+    assert_eq!(
+        account_alias_and_uaid_targets(&state.world_view(), &sponsor, Some(0)).unwrap(),
+        (None, BTreeSet::from([ds])),
+    );
+    assert_eq!(target(&state, &sponsor).unwrap(), Some(ds));
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            assert!(matches!(
+                target(&state, &sponsor),
+                Err(RoutingResolveError::Deferred(_))
+            ))
+        },
+    );
+    let mut mixed = account_scope_entry(ds);
+    mixed.ensure_dataspace(DataSpaceId::UNIVERSAL);
+    state
+        .world
+        .account_scope_directory
+        .insert(sponsor.clone(), mixed.clone());
+    assert_eq!(target(&state, &sponsor).unwrap(), Some(ds));
+
+    let uaid = UniversalAccountId::from_hash(Hash::new(b"local-sponsor-owner"));
+    let (id, value) = Account::new(ALICE_ID.clone())
+        .with_uaid(Some(uaid))
+        .build(&ALICE_ID)
+        .into_key_value();
+    state.world.accounts.insert(id, value);
+    let mut bindings = crate::nexus::space_directory::UaidDataspaceBindings::default();
+    bindings.bind_account(ds, ALICE_ID.clone());
+    state.world.uaid_dataspaces.insert(uaid, bindings.clone());
+    state
+        .world
+        .account_scope_directory
+        .insert(ALICE_ID.clone(), mixed);
+    assert_eq!(target(&state, &ALICE_ID).unwrap(), Some(ds));
+    bindings.bind_account(DataSpaceId::UNIVERSAL, ALICE_ID.clone());
+    state.world.uaid_dataspaces.insert(uaid, bindings);
+    assert!(matches!(
+        target(&state, &ALICE_ID),
+        Err(RoutingResolveError::OrdinaryRouteUnavailable { .. })
+    ));
 }
 
 #[test]

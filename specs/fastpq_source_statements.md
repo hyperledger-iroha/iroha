@@ -320,7 +320,12 @@ successful execution evidence. Persisted artifact receipts are exact issuer/byte
 facts, not settlement or transaction-submission receipts.
 
 `[zk.fastpq.producer]` configures `poll_interval_ms`, `step_timeout_ms`,
-`max_native_steps` (at most 64), `max_source_entries`, and `max_source_statements`.
+`max_native_steps` (at most 64), `max_source_entries`, `max_source_statements` and
+`worker_threads`. Proving and rechecking artifacts run on `worker_threads` threads of their
+own (unset: as many as the process-wide Rayon pool), which the operating system schedules
+behind every ordinary thread of the node on Linux and Apple systems. Block execution and
+settlement-proof verification therefore never queue behind a source proof. Source reads,
+State views and Kura writes stay on the ordinary blocking worker.
 One absolute monotonic budget spans a worker attempt; it is checked around bounded reads
 and proof work. Synchronous filesystem or proof work cannot be preempted, so this is a
 cooperative bound, not a wall-clock execution guarantee or a renewed payment deadline.

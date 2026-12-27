@@ -1,0 +1,101 @@
+--- a/src/plonk/get_challenges.rs
++++ b/src/plonk/get_challenges.rs
+@@ -159,6 +159,26 @@
+             .get_challenges(self.get_public_inputs_hash(), circuit_digest, common_data)?
+             .fri_challenges
+             .fri_query_indices)
++    }
++
++    /// Derive the arguments independently from a verified ordinary proof.
++    pub fn hiding_requests(
++        &self,
++        circuit_digest: &<<C as GenericConfig<D>>::Hasher as Hasher<C::F>>::Hash,
++        common: &CommonCircuitData<F, D>,
++    ) -> anyhow::Result<super::hiding::Requests> {
++        let (mut fs, prefix) = plonk_prefix::<F, C, D>(
++            self.get_public_inputs_hash(),
++            &self.proof.wires_cap,
++            &self.proof.plonk_zs_partial_products_cap,
++            &self.proof.quotient_polys_cap,
++            circuit_digest,
++            common,
++        );
++        let claims = self.proof.openings.to_fri_openings();
++        fs.observe_openings(&claims);
++        let tensor = super::tensor::bind(&mut fs.clone(), common, prefix.plonk_zeta, &claims)?;
++        super::hiding::requests::<F, C, D>(fs, prefix.plonk_zeta, tensor.values())
+     }
+
+     /// PLONK challenges through zeta, before reading any opening claims.
+--- a/src/plonk/mod.rs
++++ b/src/plonk/mod.rs
+@@ -18,3 +18,4 @@
+ pub(crate) mod vanishing_poly;
+ pub mod vars;
+ pub mod verifier;
++pub mod hiding;
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -218,6 +218,10 @@
+         )?
+     );
+
++    let probe = super::hiding::begin();
++    let fixed_probe = probe
++        .then(|| super::hiding::commit(&prover_data.constants_sigmas_commitment, "fixed", 47))
++        .transpose()?;
+     let mut challenger = Challenger::<F, C::Hasher>::new();
+
+     // Observe the FRI config
+@@ -227,6 +231,9 @@
+     challenger.observe_hash::<C::Hasher>(prover_data.circuit_digest);
+     challenger.observe_hash::<C::InnerHasher>(public_inputs_hash);
+
++    let wires_probe = probe
++        .then(|| super::hiding::commit(&wires_commitment, "wires", 53))
++        .transpose()?;
+     challenger.observe_cap::<C::Hasher>(&wires_commitment.merkle_tree.cap);
+
+     // We need 4 values per challenge: 2 for the combos, 1 for (X-combo) in the accumulators and 1 to prove that the lookup table was computed correctly.
+@@ -287,6 +294,9 @@
+         )?
+     );
+
++    let products_probe = probe
++        .then(|| super::hiding::commit(&partial_products_zs_and_lookup_commitment, "products", 10))
++        .transpose()?;
+     challenger.observe_cap::<C::Hasher>(&partial_products_zs_and_lookup_commitment.merkle_tree.cap);
+
+     let alphas = challenger.get_n_challenges(num_challenges);
+@@ -333,6 +343,9 @@
+         )?
+     );
+
++    let quotient_probe = probe
++        .then(|| super::hiding::commit(&quotient_polys_commitment, "quotient", 16))
++        .transpose()?;
+     challenger.observe_cap::<C::Hasher>(&quotient_polys_commitment.merkle_tree.cap);
+
+     let zeta = challenger.get_extension_challenge::<D>();
+@@ -361,7 +374,21 @@
+     challenger.observe_openings(&openings.to_fri_openings());
+     let mut instance = common_data.get_fri_instance(zeta);
+     let mut projected = openings.to_fri_openings();
++    let probe_fs = probe.then(|| challenger.clone());
+     let tensor = super::tensor::bind(&mut challenger, common_data, zeta, &projected)?;
++    if let Some(fs) = probe_fs {
++        super::hiding::verify::<F, C, D>(
++            fs,
++            zeta,
++            tensor.values(),
++            [
++                wires_probe.unwrap(),
++                products_probe.unwrap(),
++                quotient_probe.unwrap(),
++                fixed_probe.unwrap(),
++            ],
++        )?;
++    }
+     tensor.apply(&mut instance, &mut projected)?;
+
+     let opening_proof = timed!(

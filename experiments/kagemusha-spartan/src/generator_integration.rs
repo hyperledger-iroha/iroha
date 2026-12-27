@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     generator_claim as gc,
     ipa::{Claim, F, Gens},
+    native::engine::VerifiedFoldSources,
 };
 use iroha_pasta::{Ep, Eq, PastaAffine, PastaCurve};
 
@@ -110,6 +111,7 @@ fn prove_sources<C: PastaCurve>(
     proofs: &[(&crate::spartan::Proof<C>, &crate::verifier::Trace<C>)],
     entropy: &crate::fs::ProofEntropy,
     purpose: &[u8],
+    checked_head: Option<&[gc::VerifiedBlocks<C>; 2]>,
 ) -> Result<(gc::Fold<C>, gc::Trace<C>), &'static str>
 where
     F<C>: Scalar,
@@ -127,7 +129,22 @@ where
         ]),
         None => None,
     };
-    gc::prove_predecessors(gens, relation, [own, inherited], incoming, entropy, purpose)
+    gc::prove_predecessors(
+        gens,
+        relation,
+        [own, inherited],
+        incoming,
+        entropy,
+        purpose,
+        checked_head,
+    )
+}
+
+/// Decisions from the native verifier. A head-only receipt leaves both
+/// incoming points to the general fold's local correction.
+enum FoldDecisions<'a> {
+    All(&'a VerifiedFoldSources<'a>),
+    DerivePeer(Option<&'a VerifiedFoldSources<'a>>),
 }
 
 impl GeneratorFolds {
@@ -137,22 +154,43 @@ impl GeneratorFolds {
         pairs: &[TracedPair],
         entropy: &crate::fs::ProofEntropy,
     ) -> Result<Self, &'static str> {
-        Self::prepare_inner(gens, pairs, entropy, None)
+        Self::prepare_inner(gens, pairs, entropy, FoldDecisions::DerivePeer(None))
     }
 
     pub(crate) fn prepare_verified(
-        receipt: &crate::native::engine::VerifiedFoldSources<'_>,
+        receipt: &VerifiedFoldSources<'_>,
         entropy: &crate::fs::ProofEntropy,
     ) -> Result<Self, &'static str> {
         let (gens, pairs) = receipt.sources();
-        Self::prepare_inner(gens, pairs, entropy, Some(receipt))
+        Self::prepare_inner(gens, pairs, entropy, FoldDecisions::All(receipt))
+    }
+
+    /// Use only the checked payer's blocks in the two-proof ArchiveSent fold.
+    pub(crate) fn prepare_with_verified_head(
+        receipt: &VerifiedFoldSources<'_>,
+        pairs: &[TracedPair],
+        entropy: &crate::fs::ProofEntropy,
+    ) -> Result<Self, &'static str> {
+        let (gens, checked) = receipt.sources();
+        let [payer, _] = pairs else {
+            return Err("ArchiveSent generator fold proof count");
+        };
+        if !std::ptr::eq(checked, std::slice::from_ref(payer)) {
+            return Err("ArchiveSent payer generator source");
+        }
+        Self::prepare_inner(
+            gens,
+            pairs,
+            entropy,
+            FoldDecisions::DerivePeer(Some(receipt)),
+        )
     }
 
     fn prepare_inner(
         gens: &PairGens,
         pairs: &[TracedPair],
         entropy: &crate::fs::ProofEntropy,
-        verified: Option<&crate::native::engine::VerifiedFoldSources<'_>>,
+        decisions: FoldDecisions<'_>,
     ) -> Result<Self, &'static str> {
         if !(1..=2).contains(&pairs.len()) {
             return Err("generator fold proof count");
@@ -167,8 +205,8 @@ impl GeneratorFolds {
             }
             relation[16 * i..16 * (i + 1)].copy_from_slice(&r[..16]);
         }
-        let ((p, tp), (s, ts)) = if let Some(receipt) = verified {
-            (
+        let ((p, tp), (s, ts)) = match decisions {
+            FoldDecisions::All(receipt) => (
                 gc::prove_verified_predecessors(
                     receipt.primary(),
                     relation,
@@ -181,31 +219,35 @@ impl GeneratorFolds {
                     entropy,
                     b"secondary inherited generator fold",
                 )?,
-            )
-        } else {
-            let ps = pairs
-                .iter()
-                .map(|p| (&p.proof_p, &p.tr_p))
-                .collect::<Vec<_>>();
-            let ss = pairs
-                .iter()
-                .map(|p| (&p.proof_s, &p.tr_s))
-                .collect::<Vec<_>>();
-            let (p, tp) = prove_sources(
-                &gens.p,
-                relation,
-                &ps,
-                entropy,
-                b"primary inherited generator fold",
-            )?;
-            let (s, ts) = prove_sources(
-                &gens.s,
-                relation,
-                &ss,
-                entropy,
-                b"secondary inherited generator fold",
-            )?;
-            ((p, tp), (s, ts))
+            ),
+            FoldDecisions::DerivePeer(checked) => {
+                let head = checked.map(VerifiedFoldSources::head_blocks);
+                let ps = pairs
+                    .iter()
+                    .map(|p| (&p.proof_p, &p.tr_p))
+                    .collect::<Vec<_>>();
+                let ss = pairs
+                    .iter()
+                    .map(|p| (&p.proof_s, &p.tr_s))
+                    .collect::<Vec<_>>();
+                let (p, tp) = prove_sources(
+                    &gens.p,
+                    relation,
+                    &ps,
+                    entropy,
+                    b"primary inherited generator fold",
+                    head.map(|(primary, _)| primary),
+                )?;
+                let (s, ts) = prove_sources(
+                    &gens.s,
+                    relation,
+                    &ss,
+                    entropy,
+                    b"secondary inherited generator fold",
+                    head.map(|(_, secondary)| secondary),
+                )?;
+                ((p, tp), (s, ts))
+            }
         };
         let mu = zeroize::Zeroizing::new(entropy.stream(b"pair binding privacy mask").scalar());
         let matrix_mask_p = zeroize::Zeroizing::new(matrix_fold_mask(

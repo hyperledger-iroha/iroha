@@ -123,16 +123,20 @@ theorem registerCurrent_newer {e ids a r} {w w' : World State} (sd : Sound w.fam
 isi "iroha.trigger.c10.register.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::impl Execute for RegisterTriggerC10V1 {",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn register_c10_trigger_internal(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn ensure_new_c10_registration(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn c10_registration_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_data_trigger_scope_and_capacity(",
     "crates/iroha_core/src/state/output_capacity.rs::pub(crate) fn validate_execution_output_registration(",
-    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::pub(crate) fn ensure_at_height(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_trigger_action(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub(crate) fn register_c10_incarnation("]
   model := registerC10
   characterization := [registerC10_ok]
   effects := [registerC10_within]
-  authority := [registerC10_authority, registerC10_scope]
+  authority := [registerC10_selected, registerC10_authority, registerC10_scope]
   invariant := [c10_sound, registerC10_newer]
 
 isi "iroha.runtime.consent.trigger.current.v1" where
@@ -141,6 +145,7 @@ isi "iroha.runtime.consent.trigger.current.v1" where
     "crates/iroha_core/src/runtime/deferred_consent.rs::fn require_current_execution(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn register_trigger_internal_with_consent(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn registration_metadata(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_trigger_action(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::fn add_to<F:"]
   model := registerCurrent

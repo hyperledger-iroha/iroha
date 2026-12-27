@@ -41,7 +41,7 @@ def consumer_package(sdk_archive_label: str) -> bytes:
 
 def verify_npm_hidden_lock(raw: bytes, *, archive: NpmArchive, lock: DependencyLock,
                            environment_label: str, sdk_archive_label: str) -> None:
-    """Join the generated closed ten-location lock to original package/lock bytes."""
+    """Join the generated fourteen-location lock to original package/lock bytes."""
     environment, sdk_path = _label(environment_label), _label(sdk_archive_label)
     package = _json(archive.files()["package.json"], 128 * 1024)
     original = _json(lock.raw, MAX_LOCK_BYTES)

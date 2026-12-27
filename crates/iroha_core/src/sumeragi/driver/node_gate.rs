@@ -6,7 +6,26 @@
 //! not interrupt publication or invent a replacement execution. Every later kernel step,
 //! worker operation and output dispatch must enter again, so buffered effects cannot escape.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    io,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use super::{Backoff, HaltReason, Kernel, LocalFault, Op, PublicKey, Report};
+use crate::sumeragi::records::FileRecordStore;
+
+/// The global instance and every native lane use the same active key and records root.
+#[derive(Debug)]
+struct SigningStore {
+    records: Arc<FileRecordStore>,
+    key: PublicKey,
+    backoff: Backoff,
+    refused: AtomicBool,
+}
 
 const CLOSED: usize = 1;
 const OPERATION: usize = 2;
@@ -15,6 +34,7 @@ const OPERATION: usize = 2;
 #[derive(Debug, Default)]
 pub struct NodeGate {
     state: AtomicUsize,
+    signing: OnceLock<SigningStore>,
 }
 impl NodeGate {
     /// Construct the storage owner's initially open gate, before any instance starts.
@@ -22,7 +42,80 @@ impl NodeGate {
     pub const fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),
+            signing: OnceLock::new(),
         }
+    }
+
+    /// Check before every installation, including a delayed lane start. A different
+    /// active key or records root cannot share this running storage owner.
+    pub(in crate::sumeragi) fn bind_signing_key(
+        &self,
+        records: &Arc<FileRecordStore>,
+        key: &PublicKey,
+        backoff: Backoff,
+    ) -> io::Result<()> {
+        records.check_signing_key(key)?;
+        let signing = self.signing.get_or_init(|| SigningStore {
+            records: Arc::clone(records),
+            key: key.clone(),
+            backoff,
+            refused: AtomicBool::new(false),
+        });
+        if signing.key != *key || signing.records.records_dir() != records.records_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Sumeragi storage owner already bound to another key or records root",
+            ));
+        }
+        Ok(())
+    }
+
+    /// An SR46 stop takes precedence over the generic closed-storage diagnostic.
+    pub(super) fn contradicted(&self) -> bool {
+        self.signing
+            .get()
+            .is_some_and(|s| s.refused.load(Ordering::Acquire))
+    }
+
+    /// Commit SR46 before polling, publishing status or calling an observer. The fault is
+    /// immediate even when an older write holds the Halt action at the effect barrier.
+    /// A crash with no surviving mark loses this input and none of its effects escaped.
+    /// Once an entry survives, even an interrupted directory sync refuses the key.
+    pub(super) fn commit_contradiction(
+        &self,
+        kernel: &Kernel,
+        first_output: usize,
+    ) -> Option<LocalFault> {
+        // Only the newly routed operations can report this input. Do not rescan a backlog.
+        let fault = kernel
+            .out
+            .range(first_output.min(kernel.out.len())..)
+            .find_map(|op| match op {
+                Op::Report(Report::Fault(fault @ LocalFault::RecordContradicted { .. })) => {
+                    Some(*fault)
+                }
+                _ => None,
+            })?;
+        let signing = self.signing.get()?;
+        if kernel.core().status().halted != Some(HaltReason::SafetyRecordInconsistent) {
+            return None;
+        }
+        // HC838: lose the contradiction on restart.
+        if cfg!(all(test, sumeragi_core_mutation = "HC838")) {
+            return None;
+        }
+        // No successful halt is visible until storage has accepted the mark. If disk
+        // service fails, also prevent any sibling instance from using this key during retry.
+        let mut failures = 0_u32;
+        while let Err(error) = signing.records.mark_contradiction(&signing.key) {
+            self.close();
+            failures = failures.saturating_add(1);
+            iroha_logger::error!(%error, failures, "cannot persist Sumeragi key refusal, retrying");
+            std::thread::sleep(Duration::from_millis(signing.backoff.delay(failures)));
+        }
+        signing.refused.store(true, Ordering::Release);
+        self.close();
+        Some(fault)
     }
 
     /// Whether canonical storage has permanently stopped new consensus operations.
@@ -114,6 +207,7 @@ mod tests {
     fn saturated_operation_count_refuses_without_wraparound() {
         let gate = NodeGate {
             state: AtomicUsize::new(usize::MAX - 1),
+            ..NodeGate::new()
         };
         assert!(gate.enter().is_none());
         assert!(!gate.is_closed());

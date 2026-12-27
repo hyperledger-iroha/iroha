@@ -8,7 +8,9 @@
 //! - `nested` to read a nested struct under the field-name namespace.
 
 use iroha_derive_primitives::Emitter;
-use proc_macro2::{Span, TokenStream};
+use manyhow::emit;
+use proc_macro2::TokenStream;
+use quote::quote;
 
 /// Derive `iroha_config_base::read::ReadConfig`.
 ///
@@ -39,141 +41,126 @@ pub fn derive_read_config_impl(input: TokenStream) -> TokenStream {
     let Some(input): Option<syn::DeriveInput> = emitter.handle(syn::parse2(input)) else {
         return emitter.finish_token_stream();
     };
-    let Some(ir) = ast::lower(input, &mut emitter) else {
+    let syn::DeriveInput {
+        attrs,
+        ident,
+        generics,
+        data,
+        ..
+    } = input;
+    for attr in attrs {
+        if attr.path().is_ident("config") {
+            emit!(
+                emitter,
+                attr,
+                "struct-level `#[config]` attributes are not supported"
+            );
+        }
+    }
+    if let Some(parameter) = generics.params.first() {
+        emit!(
+            emitter,
+            parameter,
+            "[derive(ReadConfig)]: generics are not supported"
+        );
+    } else if let Some(where_clause) = generics.where_clause {
+        emit!(
+            emitter,
+            where_clause,
+            "[derive(ReadConfig)]: generics are not supported"
+        );
+    }
+    let syn::Data::Struct(syn::DataStruct {
+        fields: syn::Fields::Named(fields),
+        ..
+    }) = data
+    else {
+        emit!(
+            emitter,
+            ident,
+            "[derive(ReadConfig)]: expected a struct with named fields"
+        );
         return emitter.finish_token_stream();
     };
-    emitter.finish_token_stream_with(ir.generate())
+
+    let mut reads = TokenStream::new();
+    let mut unwraps = TokenStream::new();
+    for (index, field) in fields.named.iter().enumerate() {
+        if let Some((read, unwrap)) = field::expand(field, index, &mut emitter) {
+            reads.extend(read);
+            unwraps.extend(unwrap);
+        }
+    }
+    // Report every invalid field without generating a partial implementation.
+    let errors = emitter.finish_token_stream();
+    if !errors.is_empty() {
+        return errors;
+    }
+    quote! {
+        impl ::iroha_config_base::read::ReadConfig for #ident {
+            fn read(
+                __reader: &mut ::iroha_config_base::read::ConfigReader
+            ) -> ::iroha_config_base::read::FinalWrap<Self> {
+                #reads
+                ::iroha_config_base::read::FinalWrap::value_fn(|| Self {
+                    #unwraps
+                })
+            }
+        }
+    }
 }
 
-mod ast {
-    use super::{Span, codegen};
+mod field {
     use iroha_derive_primitives::Emitter;
     use manyhow::emit;
+    use proc_macro2::{Span, TokenStream};
+    use quote::{format_ident, quote};
     use syn::{Ident, Token, parse::ParseStream, spanned::Spanned as _};
 
-    pub fn lower(input: syn::DeriveInput, emitter: &mut Emitter) -> Option<codegen::Ir> {
-        let syn::DeriveInput {
-            attrs,
-            ident,
-            generics,
-            data,
-            ..
-        } = input;
-        let mut valid = true;
-
-        for attr in attrs {
-            if attr.path().is_ident("config") {
-                emit!(
-                    emitter,
-                    attr,
-                    "struct-level `#[config]` attributes are not supported"
-                );
-                valid = false;
-            }
-        }
-        if let Some(parameter) = generics.params.first() {
-            emit!(
-                emitter,
-                parameter,
-                "[derive(ReadConfig)]: generics are not supported"
-            );
-            valid = false;
-        } else if let Some(where_clause) = generics.where_clause {
-            emit!(
-                emitter,
-                where_clause,
-                "[derive(ReadConfig)]: generics are not supported"
-            );
-            valid = false;
-        }
-
-        let syn::Data::Struct(syn::DataStruct {
-            fields: syn::Fields::Named(fields),
-            ..
-        }) = data
-        else {
-            emit!(
-                emitter,
-                ident,
-                "[derive(ReadConfig)]: expected a struct with named fields"
-            );
-            return None;
-        };
-        let fields = fields.named;
-
-        let mut entries = Vec::with_capacity(fields.len());
-        for field in fields {
-            let field_span = field.span();
-            let Some(field_ident) = field.ident else {
-                emit!(
-                    emitter,
-                    field_span,
-                    "[derive(ReadConfig)]: expected a named field"
-                );
-                valid = false;
-                continue;
-            };
-            let attrs = match parse_config_attrs(&field.attrs) {
-                Ok(attrs) => attrs,
-                Err(error) => {
-                    emitter.emit(error);
-                    valid = false;
-                    continue;
-                }
-            };
-            match lower_field(field_ident, &field.ty, attrs, emitter) {
-                Some(entry) => entries.push(entry),
-                None => valid = false,
-            }
-        }
-
-        valid.then_some(codegen::Ir { ident, entries })
-    }
-
     fn parse_config_attrs(attrs: &[syn::Attribute]) -> syn::Result<ConfigAttrs> {
-        let mut selected = None;
-        let mut errors: Option<syn::Error> = None;
-        for attr in attrs.iter().filter(|attr| attr.path().is_ident("config")) {
-            if selected.is_some() {
-                let error = syn::Error::new(attr.span(), "only one #[config(...)] is allowed");
-                if let Some(errors) = &mut errors {
-                    errors.combine(error);
-                } else {
-                    errors = Some(error);
-                }
-            } else {
-                selected = Some(attr);
-            }
-        }
-        if let Some(errors) = errors {
-            return Err(errors);
-        }
-        let Some(attr) = selected else {
+        let mut config = attrs.iter().filter(|attr| attr.path().is_ident("config"));
+        let Some(attr) = config.next() else {
             return Ok(ConfigAttrs::default());
         };
+        let mut duplicates =
+            config.map(|attr| syn::Error::new(attr.span(), "only one #[config(...)] is allowed"));
+        if let Some(mut error) = duplicates.next() {
+            error.extend(duplicates);
+            return Err(error);
+        }
         if !matches!(&attr.meta, syn::Meta::List(_)) {
             return Err(syn::Error::new(attr.span(), "expected #[config(...)]"));
         }
         attr.parse_args()
     }
 
-    fn lower_field(
-        ident: Ident,
-        ty: &syn::Type,
-        attrs: ConfigAttrs,
+    pub(super) fn expand(
+        field: &syn::Field,
+        index: usize,
         emitter: &mut Emitter,
-    ) -> Option<codegen::Entry> {
-        let kind = if attrs.nested.is_some() {
-            codegen::EntryKind::Nested
+    ) -> Option<(TokenStream, TokenStream)> {
+        let Some(ident) = &field.ident else {
+            emit!(
+                emitter,
+                field,
+                "[derive(ReadConfig)]: expected a named field"
+            );
+            return None;
+        };
+        let attrs = emitter.handle(parse_config_attrs(&field.attrs))?;
+        let binding = format_ident!("__iroha_config_field_{index}", span = ident.span());
+        let read = if attrs.nested.is_some() {
+            quote!(__reader.read_nested(stringify!(#ident)))
         } else {
-            let shape = ParameterTypeShape::analyze(ty);
+            let shape = ParameterTypeShape::analyze(&field.ty);
+            let env = attrs.env.map(|variable| quote!(.env(#variable)));
             let evaluation = match (shape.option, attrs.default) {
-                (false, None) => codegen::Evaluation::Required,
+                (false, None) => quote!(.value_required()),
                 (false, Some(AttrDefault::Value(expression))) => {
-                    codegen::Evaluation::OrElse(expression)
+                    quote!(.value_or_else(|| #expression))
                 }
-                (false, Some(AttrDefault::Flag)) => codegen::Evaluation::OrDefault,
-                (true, None) => codegen::Evaluation::Optional,
+                (false, Some(AttrDefault::Flag)) => quote!(.value_or_default()),
+                (true, None) => quote!(.value_optional()),
                 (true, Some(_)) => {
                     emit!(
                         emitter,
@@ -183,13 +170,17 @@ mod ast {
                     return None;
                 }
             };
-            codegen::EntryKind::Parameter {
-                env: attrs.env,
-                evaluation,
-                with_origin: shape.with_origin,
-            }
+            let finish = if shape.with_origin {
+                quote!(.finish_with_origin())
+            } else {
+                quote!(.finish())
+            };
+            quote!(__reader.read_parameter([stringify!(#ident)]) #env #evaluation #finish)
         };
-        Some(codegen::Entry { ident, kind })
+        Some((
+            quote!(let #binding = #read;),
+            quote!(#ident: #binding.unwrap(),),
+        ))
     }
 
     #[derive(Default)]
@@ -290,43 +281,26 @@ mod ast {
 
     impl ParameterTypeShape {
         fn analyze(ty: &syn::Type) -> Self {
-            #[derive(Clone, Copy)]
-            enum Wrapper {
-                Option,
-                WithOrigin,
-            }
-
-            fn path_matches(path: &syn::Path, expected: &[&str]) -> bool {
-                path.segments.len() == expected.len()
-                    && path
-                        .segments
-                        .iter()
-                        .zip(expected)
-                        .all(|(segment, expected)| segment.ident == *expected)
-            }
-
-            fn is_wrapper(path: &syn::Path, wrapper: Wrapper) -> bool {
-                match wrapper {
-                    Wrapper::Option => {
-                        path_matches(path, &["Option"])
-                            || path_matches(path, &["std", "option", "Option"])
-                            || path_matches(path, &["core", "option", "Option"])
-                    }
-                    Wrapper::WithOrigin => {
-                        path_matches(path, &["WithOrigin"])
-                            || path_matches(path, &["iroha_config_base", "WithOrigin"])
-                    }
-                }
-            }
-
-            fn single_type_argument(ty: &syn::Type, wrapper: Wrapper) -> Option<&syn::Type> {
+            fn single_type_argument<'a>(
+                ty: &'a syn::Type,
+                paths: &[&[&str]],
+            ) -> Option<&'a syn::Type> {
                 let syn::Type::Path(type_path) = ty else {
                     return None;
                 };
-                if type_path.qself.is_some() || !is_wrapper(&type_path.path, wrapper) {
+                let segments = &type_path.path.segments;
+                if type_path.qself.is_some()
+                    || !paths.iter().any(|path| {
+                        segments.len() == path.len()
+                            && segments
+                                .iter()
+                                .zip(*path)
+                                .all(|(segment, name)| segment.ident == *name)
+                    })
+                {
                     return None;
                 }
-                let segment = type_path.path.segments.last()?;
+                let segment = segments.last()?;
                 let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
                     return None;
                 };
@@ -337,13 +311,21 @@ mod ast {
                 arguments.next().is_none().then_some(inner)
             }
 
-            let optional_inner = single_type_argument(ty, Wrapper::Option);
-            let option = optional_inner.is_some();
-            let with_origin =
-                single_type_argument(optional_inner.unwrap_or(ty), Wrapper::WithOrigin).is_some();
+            let optional_inner = single_type_argument(
+                ty,
+                &[
+                    &["Option"],
+                    &["std", "option", "Option"],
+                    &["core", "option", "Option"],
+                ],
+            );
             Self {
-                option,
-                with_origin,
+                option: optional_inner.is_some(),
+                with_origin: single_type_argument(
+                    optional_inner.unwrap_or(ty),
+                    &[&["WithOrigin"], &["iroha_config_base", "WithOrigin"]],
+                )
+                .is_some(),
             }
         }
     }
@@ -351,6 +333,7 @@ mod ast {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use expect_test::expect;
 
         #[test]
         fn parses_defaults_and_environment() {
@@ -409,6 +392,9 @@ mod ast {
             case!(WithOrigin<Something>, false, true);
             case!(WithOrigin<Option<Something>>, false, true);
             case!(Option<Option<WithOrigin<Something>>>, true, false);
+            case!(Option<First, Second>, false, false);
+            case!(Option<WithOrigin<'a>>, true, false);
+            case!(<Something as Trait>::Option<Something>, false, false);
             case!(std::option::Option<WithOrigin<Something>>, true, true);
             case!(
                 core::option::Option<iroha_config_base::WithOrigin<Something>>,
@@ -431,139 +417,26 @@ mod ast {
             };
             assert!(parse_config_attrs(&field.attrs).is_err());
         }
-    }
-}
 
-mod codegen {
-    use proc_macro2::TokenStream;
-    use quote::{format_ident, quote};
-
-    pub struct Ir {
-        pub ident: syn::Ident,
-        pub entries: Vec<Entry>,
-    }
-
-    impl Ir {
-        pub fn generate(self) -> TokenStream {
-            let mut reads = TokenStream::new();
-            let mut unwraps = TokenStream::new();
-            for (index, entry) in self.entries.into_iter().enumerate() {
-                let EntryParts { read, unwrap } = entry.generate(index);
-                reads.extend(read);
-                unwraps.extend(quote! { #unwrap, });
-            }
-            let ident = self.ident;
-            quote! {
-                impl ::iroha_config_base::read::ReadConfig for #ident {
-                    fn read(
-                        __reader: &mut ::iroha_config_base::read::ConfigReader
-                    ) -> ::iroha_config_base::read::FinalWrap<Self> {
-                        #reads
-                        ::iroha_config_base::read::FinalWrap::value_fn(|| Self {
-                            #unwraps
-                        })
-                    }
-                }
-            }
+        fn read_at(index: usize, field: syn::Field) -> String {
+            let mut emitter = Emitter::new();
+            let expanded = expand(&field, index, &mut emitter);
+            assert!(emitter.finish_token_stream().is_empty());
+            expanded.unwrap().0.to_string()
         }
-    }
-
-    pub struct Entry {
-        pub ident: syn::Ident,
-        pub kind: EntryKind,
-    }
-
-    impl Entry {
-        fn generate(self, index: usize) -> EntryParts {
-            let Self { kind, ident } = self;
-            let key = quote! { stringify!(#ident) };
-            let binding = format_ident!("__iroha_config_field_{index}", span = ident.span());
-            let read = match kind {
-                EntryKind::Nested => quote! {
-                    let #binding = __reader.read_nested(#key);
-                },
-                EntryKind::Parameter {
-                    env,
-                    evaluation,
-                    with_origin,
-                } => {
-                    let mut read = quote! {
-                        let #binding = __reader.read_parameter([#key])
-                    };
-                    if let Some(variable) = env {
-                        read.extend(quote! { .env(#variable) });
-                    }
-                    read.extend(match evaluation {
-                        Evaluation::Required => quote! { .value_required() },
-                        Evaluation::OrElse(expression) => {
-                            quote! { .value_or_else(|| #expression) }
-                        }
-                        Evaluation::OrDefault => quote! { .value_or_default() },
-                        Evaluation::Optional => quote! { .value_optional() },
-                    });
-                    if with_origin {
-                        read.extend(quote! { .finish_with_origin(); });
-                    } else {
-                        read.extend(quote! { .finish(); });
-                    }
-                    read
-                }
-            };
-            EntryParts {
-                read,
-                unwrap: quote! { #ident: #binding.unwrap() },
-            }
-        }
-    }
-
-    struct EntryParts {
-        read: TokenStream,
-        unwrap: TokenStream,
-    }
-
-    pub enum EntryKind {
-        Parameter {
-            env: Option<syn::LitStr>,
-            evaluation: Evaluation,
-            with_origin: bool,
-        },
-        Nested,
-    }
-
-    pub enum Evaluation {
-        Required,
-        OrElse(Box<syn::Expr>),
-        OrDefault,
-        Optional,
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use expect_test::expect;
-        use syn::parse_quote;
 
         #[test]
         fn entry_with_environment_reading() {
-            let entry = Entry {
-                ident: parse_quote!(test),
-                kind: EntryKind::Parameter {
-                    env: Some(parse_quote!("TEST_ENV")),
-                    evaluation: Evaluation::Required,
-                    with_origin: false,
-                },
-            };
-            let actual = entry.generate(2).read.to_string();
+            let actual = read_at(
+                2,
+                syn::parse_quote!(#[config(env = "TEST_ENV")] test: String),
+            );
             expect![[r#"let __iroha_config_field_2 = __reader . read_parameter ([stringify ! (test)]) . env ("TEST_ENV") . value_required () . finish () ;"#]].assert_eq(&actual);
         }
 
         #[test]
         fn nested_entry_uses_field_name() {
-            let entry = Entry {
-                ident: parse_quote!(service),
-                kind: EntryKind::Nested,
-            };
-            let actual = entry.generate(3).read.to_string();
+            let actual = read_at(3, syn::parse_quote!(#[config(nested)] service: Service));
             expect![[
                 r"let __iroha_config_field_3 = __reader . read_nested (stringify ! (service)) ;"
             ]]
@@ -572,16 +445,31 @@ mod codegen {
 
         #[test]
         fn optional_entry_uses_field_name() {
-            let entry = Entry {
-                ident: parse_quote!(test),
-                kind: EntryKind::Parameter {
-                    env: None,
-                    evaluation: Evaluation::Optional,
-                    with_origin: false,
-                },
-            };
-            let actual = entry.generate(4).read.to_string();
+            let actual = read_at(4, syn::parse_quote!(test: Option<u64>));
             expect![[r"let __iroha_config_field_4 = __reader . read_parameter ([stringify ! (test)]) . value_optional () . finish () ;"]].assert_eq(&actual);
+        }
+
+        #[test]
+        fn errors_from_different_fields_suppress_the_entire_impl() {
+            let output = super::super::derive_read_config_impl(quote! {
+                struct Config {
+                    valid: bool,
+                    #[config(default)]
+                    invalid: Option<u32>,
+                    #[config(default)]
+                    #[config(env = "FIRST")]
+                    #[config(env = "SECOND")]
+                    duplicate: String,
+                }
+            })
+            .to_string();
+            assert_eq!(output.matches("compile_error").count(), 3);
+            assert_eq!(
+                output.matches("only one #[config(...)] is allowed").count(),
+                2
+            );
+            assert!(output.contains("conflicts with `config(default)`"));
+            assert!(!output.contains("impl"));
         }
     }
 }

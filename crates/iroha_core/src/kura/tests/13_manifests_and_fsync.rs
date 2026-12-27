@@ -755,6 +755,49 @@ fn commit_marker_ack_failure_with_new_readback_commits_append() {
     );
 }
 #[test]
+fn visible_marker_requires_successful_directory_sync_before_acknowledgement() {
+    for failures in [1, 2] {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let blocks_dir = primary_blocks_dir(&temp_dir);
+        let mut store =
+            BlockStore::with_fsync(&blocks_dir, FsyncMode::Batched, Duration::from_secs(60));
+        store.create_files_if_they_do_not_exist().unwrap();
+        let block = NativeBlocks::new().next();
+        store.append_block_to_chain(block.as_ref()).unwrap();
+        FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(failures));
+        let result = store.flush_pending_fsync(true);
+        assert_eq!(
+            FAIL_COMMIT_MARKER_DIR_SYNCS.with(|n| n.get()),
+            0,
+            "a visible marker requires a second directory sync"
+        );
+        assert_eq!(
+            store.read_commit_marker().unwrap().unwrap().tip_hash,
+            Some(block.hash())
+        );
+        assert!(store.commit_marker_pending.is_none());
+        if failures == 1 {
+            result.expect("second sync confirms the visible marker");
+            assert_eq!(store.commit_marker_count, 1);
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::DaBlockRewriteCommitStateUnknown { .. })
+            ));
+            assert_eq!(store.commit_marker_count, 0);
+            drop(store);
+            let mut reopened = BlockStore::new(&blocks_dir);
+            FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(1));
+            reopened
+                .prepare_strict_journals(true)
+                .expect_err("restart must confirm the visible rename before adopting the tip");
+            assert_eq!(reopened.commit_marker_count, 0);
+            reopened.prepare_strict_journals(true).unwrap();
+            assert_eq!(reopened.commit_marker_count, 1);
+        }
+    }
+}
+#[test]
 fn deterministic_commit_marker_temp_recovers_or_rolls_back_exactly() {
     let temp_dir = TempDir::new().expect("temp dir");
     let blocks_dir = primary_blocks_dir(&temp_dir);
@@ -1054,4 +1097,184 @@ fn fast_init_keeps_history_sparse_and_rejects_canonical_mutation() {
         kura.flush_pipeline_sidecars(&mut kura.sidecar_lock.defer_notifications()),
         0
     );
+}
+#[test]
+fn fresh_commit_marker_reuses_its_synced_temporary_and_a_retry_resyncs() {
+    let file_syncs = || COMMIT_MARKER_FILE_SYNCS.with(std::cell::Cell::get);
+    let temp_dir = TempDir::new().unwrap();
+    let blocks_dir = primary_blocks_dir(&temp_dir);
+    let mut store = BlockStore::new(&blocks_dir);
+    store.create_files_if_they_do_not_exist().unwrap();
+    let mut blocks = NativeBlocks::new();
+    store.append_block_to_chain(&blocks.next()).unwrap();
+    store.append_block_to_chain(&blocks.next()).unwrap();
+    // The temporary this writer created and synced is the published object: on Unix the
+    // second file barrier is redundant; the directory barrier and readback still run.
+    let before = file_syncs();
+    store.write_commit_marker(1).unwrap();
+    assert_eq!(file_syncs() - before, usize::from(!cfg!(unix)));
+    assert_eq!(
+        store.read_commit_marker().unwrap().expect("marker").count,
+        1
+    );
+    // A temporary left by an earlier attempt has unknown durability: the published file
+    // is synced again.
+    let marker = store.commit_marker_for_count(2).unwrap();
+    let temporary = store.commit_marker_path().with_extension("norito.tmp");
+    fs::write(&temporary, norito::encode_canonical(&marker).unwrap()).unwrap();
+    let before = file_syncs();
+    store.write_commit_marker_value(&marker).unwrap();
+    assert_eq!(file_syncs() - before, 1);
+    assert_eq!(store.read_commit_marker().unwrap(), Some(marker.clone()));
+    assert!(!temporary.exists());
+    // Confirming a visible marker (the restart path) always repeats the file barrier.
+    let before = file_syncs();
+    store.confirm_commit_marker(&marker).unwrap();
+    assert_eq!(file_syncs() - before, 1);
+    // A failed directory barrier on the fresh path still refuses, as before.
+    FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(1));
+    assert!(store.write_commit_marker(1).is_err());
+    FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(0));
+}
+
+impl Kura {
+    /// Exercise the same proposal through each journal and marker refusal.
+    /// Read-only handles allow the real writer to finish the preceding writes.
+    pub(crate) fn check_funded_append_refusals(
+        &self,
+        mut attempt: impl FnMut() -> crate::execution_attempt::ExecutionAttemptError<std::io::Error>,
+    ) {
+        use crate::execution_attempt::ExecutionAttemptError;
+        for name in [DATA_FILE_NAME, HASHES_FILE_NAME, INDEX_FILE_NAME] {
+            let path = {
+                let mut store = self.block_store.lock();
+                let path = store.path_to_blockchain.join(name);
+                let reader = FileWrap::open_read_only(path.clone()).unwrap();
+                match name {
+                    DATA_FILE_NAME => store.data_file = Some(reader),
+                    HASHES_FILE_NAME => store.hashes_file = Some(reader),
+                    INDEX_FILE_NAME => store.index_file = Some(reader),
+                    _ => unreachable!(),
+                }
+                path
+            };
+            let ExecutionAttemptError::Rejected(error) = attempt() else {
+                panic!("expected the original {name} write refusal")
+            };
+            assert!(
+                matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<Error>()),
+                    Some(Error::IO(_, failed)) if *failed == path),
+                "unexpected failure at {name}: {error:?}"
+            );
+            let mut store = self.block_store.lock();
+            store.drop_cached_handles();
+            assert_eq!(store.read_commit_marker().unwrap().unwrap().count, 1);
+        }
+        for after_sync in [false, true] {
+            {
+                let store = self.block_store.lock();
+                let refusal = if after_sync {
+                    &store.fail_next_commit_marker_after_temp_sync
+                } else {
+                    &store.fail_next_commit_marker_write
+                };
+                refusal.store(true, Ordering::Release);
+            }
+            assert!(matches!(attempt(), ExecutionAttemptError::Rejected(_)));
+            let mut store = self.block_store.lock();
+            assert!(!store.fail_next_commit_marker_write.load(Ordering::Acquire));
+            assert!(
+                !store
+                    .fail_next_commit_marker_after_temp_sync
+                    .load(Ordering::Acquire)
+            );
+            assert_eq!(store.read_commit_marker().unwrap().unwrap().count, 1);
+            assert_eq!(store.read_index_count().unwrap(), 1);
+            assert_eq!(store.read_hashes_count().unwrap(), 1);
+        }
+    }
+}
+
+impl BlockStore {
+    /// Reopen the possible disk images of a signed H2 append, including torn journal
+    /// writes. Both images come from the real writer. The stable marker alone chooses
+    /// the execution to recover, even if all other bytes reached disk before a crash.
+    pub(crate) fn check_canonical_append_crash_cuts(
+        genesis: &iroha_data_model::block::SignedBlock,
+        successor: &iroha_data_model::block::SignedBlock,
+    ) {
+        assert_eq!(genesis.header().height().get(), 1);
+        assert_eq!(successor.header().height().get(), 2);
+        assert_eq!(successor.header().prev_block_hash(), Some(genesis.hash()));
+        let source = TempDir::new().unwrap();
+        let root = primary_blocks_dir(&source);
+        let mut writer = Self::with_fsync(&root, FsyncMode::Always, FSYNC_INTERVAL);
+        writer.create_files_if_they_do_not_exist().unwrap();
+        let files = [
+            DATA_FILE_NAME,
+            HASHES_FILE_NAME,
+            INDEX_FILE_NAME,
+            COUNT_FILE_NAME,
+        ];
+        let image = || files.map(|name| fs::read(root.join(name)).unwrap());
+        writer.append_block_to_chain(genesis).unwrap();
+        let before = image();
+        writer.append_block_to_chain(successor).unwrap();
+        let after = image();
+        drop(writer);
+
+        // A crash may leave any journal unflushed. Cover each independently, with a
+        // partial write between the two complete lengths, then the marker temp/rename.
+        for (data, hashes, index, temporary, renamed) in [
+            (0, 0, 0, 0, false),
+            (1, 0, 0, 0, false),
+            (2, 0, 0, 0, false),
+            (2, 1, 0, 0, false),
+            (2, 2, 0, 0, false),
+            (2, 2, 1, 0, false),
+            (0, 2, 2, 0, false),
+            (1, 2, 2, 0, false),
+            (2, 0, 2, 0, false),
+            (2, 1, 2, 0, false),
+            (2, 2, 2, 0, false),
+            (2, 2, 2, 1, false),
+            (2, 2, 2, 2, false),
+            (2, 2, 2, 0, true),
+        ] {
+            let disk = TempDir::new().unwrap();
+            let directory = primary_blocks_dir(&disk);
+            fs::create_dir_all(&directory).unwrap();
+            for (slot, stage) in [data, hashes, index].into_iter().enumerate() {
+                assert!(after[slot].starts_with(&before[slot]));
+                let end = before[slot].len() + (after[slot].len() - before[slot].len()) * stage / 2;
+                fs::write(directory.join(files[slot]), &after[slot][..end]).unwrap();
+            }
+            let marker = directory.join(COUNT_FILE_NAME);
+            fs::write(&marker, if renamed { &after[3] } else { &before[3] }).unwrap();
+            let temp = marker.with_extension("norito.tmp");
+            if temporary > 0 {
+                fs::write(&temp, &after[3][..after[3].len() * temporary / 2]).unwrap();
+            }
+
+            let mut recovered = Self::with_fsync(&directory, FsyncMode::Always, FSYNC_INTERVAL);
+            recovered.prepare_strict_journals(true).unwrap();
+            assert_eq!(recovered.commit_marker_count, if renamed { 2 } else { 1 });
+            assert!(!temp.exists());
+            let selected = if renamed { &after } else { &before };
+            for (name, expected) in files.iter().zip(selected) {
+                assert_eq!(&fs::read(directory.join(name)).unwrap(), expected, "{name}");
+            }
+            if !renamed {
+                recovered.append_block_to_chain(successor).unwrap();
+            }
+            drop(recovered);
+            let mut reopened = Self::new(&directory);
+            reopened.prepare_strict_journals(true).unwrap();
+            assert_eq!(reopened.read_durable_index_count().unwrap(), 2);
+            assert_eq!(reopened.read_block_hash(1).unwrap(), successor.hash());
+            for (name, expected) in files.iter().zip(&after) {
+                assert_eq!(&fs::read(directory.join(name)).unwrap(), expected, "{name}");
+            }
+        }
+    }
 }

@@ -1301,3 +1301,6 @@ fn verified_rotation_attempt_uses_exact_native_selection_source_and_original_wid
         crate::beacon::AuthenticatedGlobalBeaconDkgAttemptV1::rotation(&selected, &empty).is_err()
     );
 }
+
+#[path = "tests/paged.rs"]
+mod paged;

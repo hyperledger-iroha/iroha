@@ -54,3 +54,21 @@ capture_controls!(
         record.intent.nonce += 1;
     }
 );
+
+capture_controls!(
+    replay_game_session_capture_binds_the_successor_table_and_value,
+    replay_game_sessions,
+    capture_replay_game_sessions_once,
+    {
+        let key = Hash::new(b"replay-session-capture");
+        (
+            key,
+            iroha_data_model::game::ReplayGameSessionV1::from(
+                crate::state::original_session_for_test(key),
+            ),
+        )
+    },
+    |record: &mut iroha_data_model::game::ReplayGameSessionV1| {
+        record.revision += 1;
+    }
+);

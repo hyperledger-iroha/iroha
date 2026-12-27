@@ -345,24 +345,44 @@ fn fee_transport_encoding_fits_existing_cap_at_large_original_boundaries() {
     use iroha_data_model::account::{AccountId, MultisigMember, MultisigPolicy};
     let mut claim: KagemushaWalletFeeClaimV1 =
         super::super::tests::fixture("KagemushaWalletFeeClaimV1");
-    // Encoding capacity only: opaque proof padding is not genuine proof evidence, and the
-    // enlarged account is not the fixture's authorized schedule beneficiary.
-    let mut low = 1_usize;
-    let mut high = 10_035_usize;
-    while high - low > 1 {
-        let next = low.midpoint(high);
-        claim.payment.send.step_proof.bytes.resize(next, 0);
-        if archive::encode(&claim.payment).unwrap().len() <= 10_034 {
-            low = next;
-        } else {
-            high = next;
-        }
-    }
-    claim.payment.send.step_proof.bytes.resize(low, 0);
+    let scheme = claim.payment.signed_request().unwrap().body.scheme_id;
+    let original = claim.to_canonical_bytes().unwrap();
+    assert_eq!(original, archive::encode(&claim).unwrap());
+    assert_eq!(
+        KagemushaWalletFeeClaimV1::decode_canonical(&original, &scheme).unwrap(),
+        claim
+    );
+    let account_bytes = archive::encode(&claim.beneficiary).unwrap().len();
+
+    // Size-only samples, as in the data model envelope tests. The padded proofs
+    // and substituted accounts cannot establish a signed Payment or a payout.
+    let KagemushaWalletLineageSlotV1::Present { lineage } = &mut claim.payment.send.lineage else {
+        panic!("Send must carry predecessor lineage");
+    };
+    lineage.proof.resize(KAGEMUSHA_WALLET_OMEGA_PROOF_CAP_V1, 0);
+    claim
+        .payment
+        .send
+        .step_proof
+        .bytes
+        .resize(KAGEMUSHA_WALLET_SIGMA_PROOF_CAP_V1, 0);
+    let envelope = KagemushaWalletEnvelopeV1::new(KagemushaWalletMessageV1::Payment {
+        payment: claim.payment.clone(),
+    });
+    assert_eq!(
+        archive::encode(&envelope).unwrap().len(),
+        KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1
+    );
     let payment_bytes = archive::encode(&claim.payment).unwrap().len();
+    assert!(payment_bytes > 9_900 && payment_bytes <= KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1);
+    let claim_bytes = archive::encode(&claim).unwrap().len();
+    assert_eq!(claim_bytes, payment_bytes + 64);
+    assert!(claim_bytes <= payment_bytes + account_bytes + 128);
+    assert!(claim_bytes <= KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1);
+
+    // The policy can exceed 4 KiB. Only its fixed 50-byte commitment travels
+    // in the claim, so a larger multisig cannot exhaust the aggregate budget.
     let mut members = Vec::new();
-    let mut last_fitting = claim.beneficiary.clone();
-    let mut overflowing = None;
     for seed in 1..=128u8 {
         members.push(
             MultisigMember::new(
@@ -373,38 +393,52 @@ fn fee_transport_encoding_fits_existing_cap_at_large_original_boundaries() {
             )
             .unwrap(),
         );
-        claim.beneficiary =
-            AccountId::new_multisig(MultisigPolicy::new(1, members.clone()).unwrap());
-        let account_bytes = archive::encode(&claim.beneficiary).unwrap().len();
-        assert!(account_bytes <= KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1);
-        let bytes = archive::encode(&claim).unwrap();
-        if bytes.len() > KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1 {
-            overflowing = Some(bytes);
-            break;
+        let policy = MultisigPolicy::new(1, members.clone()).unwrap();
+        if seed == 128 {
+            assert!(policy.canonical_encoded_len() > 4_096);
         }
-        assert!(bytes.len() <= payment_bytes + account_bytes + 128);
-        last_fitting = claim.beneficiary.clone();
+        claim.beneficiary = AccountId::new_multisig(policy);
+        assert_eq!(claim.beneficiary.id_bytes().as_bytes().len(), 50);
+        assert_eq!(
+            archive::encode(&claim.beneficiary).unwrap().len(),
+            account_bytes
+        );
+        let bytes = archive::encode(&claim).unwrap();
+        assert_eq!(bytes.len(), claim_bytes);
+        assert!(bytes.ends_with(claim.beneficiary.id_bytes().as_bytes()));
     }
-    let overflow =
-        overflowing.expect("large individually bounded originals exceed the aggregate cap");
-    assert!(
-        KagemushaWalletFeeClaimV1::decode_canonical(
-            &overflow,
-            &claim.payment.signed_request().unwrap().body.scheme_id
-        )
-        .is_err()
-    );
-    claim.beneficiary = last_fitting;
-    let account_bytes = archive::encode(&claim.beneficiary).unwrap().len();
-    assert!(payment_bytes > 9_900 && payment_bytes <= 10_034);
-    assert!(account_bytes > 4_096 && account_bytes < KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1);
-    let bytes = archive::encode(&claim).unwrap();
+    assert!(account_bytes < KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1);
     println!(
-        "fee transport encoding: payment={payment_bytes}, beneficiary={account_bytes}, claim={}",
-        bytes.len()
+        "fee transport encoding: payment={payment_bytes}, beneficiary={account_bytes}, claim={claim_bytes}"
     );
-    assert!(bytes.len() > KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1 - 128);
-    assert!(bytes.len() <= KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1);
+
+    // Deliberately exceed the inner proof budget to exercise the distinct
+    // complete-frame cap. Keep both frames canonical, including their checksums.
+    let max = KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1;
+    assert_eq!(max, 16_384);
+    claim
+        .payment
+        .send
+        .step_proof
+        .bytes
+        .resize(KAGEMUSHA_WALLET_SIGMA_PROOF_CAP_V1 + (max - claim_bytes), 0);
+    assert!(archive::encode(&claim.payment).unwrap().len() > KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1);
+    let at_limit = archive::encode(&claim).unwrap();
+    assert_eq!(at_limit.len(), max);
+    assert!(matches!(
+        KagemushaWalletFeeClaimV1::decode_canonical(&at_limit, &scheme),
+        Err(KagemushaWalletValidationErrorV1::InvalidField {
+            field: "payment.sigma_proof_bytes"
+        })
+    ));
+    claim.payment.send.step_proof.bytes.push(0);
+    let overflow = archive::encode(&claim).unwrap();
+    assert_eq!(overflow.len(), max + 1);
+    assert!(matches!(
+        KagemushaWalletFeeClaimV1::decode_canonical(&overflow, &scheme),
+        Err(KagemushaWalletValidationErrorV1::EncodedSizeExceeded { actual, max: bound })
+            if actual == max + 1 && bound == max
+    ));
 }
 
 #[test]

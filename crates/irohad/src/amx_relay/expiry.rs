@@ -24,6 +24,21 @@ pub(super) enum ExpiryProgress {
 }
 
 impl ExpiryRecovery {
+    // A second observer can retire the exact reservation between bounded
+    // turns. A successful absence read ends just that local Decision walk
+    // before the fresh frontier can filter its source. Neither refusal nor
+    // absence for a different original can release the active cursor.
+    pub(super) fn reservation(&mut self, plan: [u8; 32], present: Result<bool>) -> Result<bool> {
+        let held = present?;
+        if !held
+            && self.active == Some(plan)
+            && !cfg!(all(test, sumeragi_daemon_mutation = "DAMX104"))
+        {
+            *self = Self::default();
+        }
+        Ok(held)
+    }
+
     // Keep one finite cursor per configured Global route. Revisiting other historical
     // Begins cannot repeatedly reset an unfinished scan; ordinary relays remain independent.
     fn select(&mut self, identity: [u8; 32]) -> bool {
@@ -126,12 +141,14 @@ pub(super) async fn recover_carrier(
         // Mutation: decoded terminal journal progress replaces a fresh exact-carrier read.
         return Ok(());
     }
-    if let Some(identity) = progress
-        .steps
-        .first()
-        .and_then(|step| step.identities.last())
-        .and_then(|attempt| attempt.identity.as_ref())
-    {
+    // Restart may find an unsigned replacement after a rejected carrier.
+    // The latest signed attempt still needs fresh evidence in that case.
+    if let Some(identity) = progress.steps.first().and_then(|step| {
+        step.identities
+            .iter()
+            .rev()
+            .find_map(|attempt| attempt.identity.as_ref())
+    }) {
         match ledger.committed_outcome(identity).await {
             CommittedOutcome::Applied { .. } | CommittedOutcome::Rejected { .. } => {}
             _ => {
@@ -171,5 +188,66 @@ mod tests {
         recovery.active = None;
         assert!(recovery.select([3; 32]));
         assert!(ExpiryRecovery::default().select([1; 32]));
+    }
+
+    #[test]
+    fn retired_expiry_cannot_pin_the_only_slot_after_restart() {
+        let mut admissions = FreshAdmissions::default();
+        let mut recovery = ExpiryRecovery::default();
+        let first = AdmissionPosition {
+            height: 2,
+            ordinal: 0,
+            plan: [1; 32],
+        };
+        let next = AdmissionPosition {
+            ordinal: 1,
+            plan: [2; 32],
+            ..first
+        };
+        let restored = [3; 32];
+
+        // H2 encounters capacity. As the original source catches up, its H3
+        // expiry owns the only slot and yields an unfinished Decision walk.
+        assert_eq!(admissions.sweep_tip(2), 2);
+        assert!(admissions.consider(first, true));
+        assert!(!admissions.finish_sweep());
+        assert_eq!(admissions.sweep_tip(3), 3);
+        assert!(admissions.consider(first, true));
+        assert!(recovery.reservation(restored, Ok(true)).unwrap());
+        assert!(recovery.select(restored));
+        assert!(!admissions.finish_sweep());
+
+        // A failed read cannot retire the cursor, nor can a held reservation.
+        assert!(
+            recovery
+                .reservation(restored, Err(CustodyError::Busy.into()))
+                .is_err()
+        );
+        assert_eq!(recovery.active, Some(restored));
+        assert!(recovery.reservation(restored, Ok(true)).unwrap());
+        assert_eq!(recovery.active, Some(restored));
+
+        // A second observer retires H3 between turns. The first H2 expiry
+        // now takes that slot. The next H2 expiry holds the fresh frontier.
+        assert_eq!(admissions.sweep_tip(3), 3);
+        assert_eq!(admissions.frontier(3), 2);
+        assert!(!recovery.reservation(first.plan, Ok(false)).unwrap());
+        assert!(admissions.consider(first, true));
+        assert!(admissions.admitted(first));
+        assert!(!recovery.select(first.plan));
+        assert!(admissions.consider(next, true));
+
+        // H3 is now beyond the fresh frontier. Its observed absence must
+        // unblock H2, without admitting H3 or skipping the waiting H2 request.
+        assert!(!recovery.reservation(restored, Ok(false)).unwrap());
+        assert!(!admissions.finish_sweep());
+        assert_eq!(admissions.sweep_tip(3), 3);
+        assert_eq!(admissions.frontier(3), 2);
+        assert!(recovery.reservation(first.plan, Ok(true)).unwrap());
+        assert!(
+            recovery.select(first.plan),
+            "retired expiry must release its local scan for the first pending request"
+        );
+        assert!(admissions.consider(next, true));
     }
 }

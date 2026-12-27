@@ -17,7 +17,7 @@ import { makeNativeTest } from "./helpers/native.js";
 
 const nativeTest = makeNativeTest(test);
 const proposalOperator = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x23))),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x23))),
 }).toI105();
 const validationFeeNetwork = NetworkId.fromBytes(
   Buffer.from("13".repeat(32), "hex"),
@@ -300,7 +300,7 @@ test("validation-fee proposal fingerprints require exact native digest lengths",
 
 nativeTest("real native addon fingerprints, decodes, and rebuilds the policy instruction", () => {
   const authority = AccountAddress.fromAccount({
-    publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x11))),
+    algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x11))),
   }).toI105();
   const policy = JSON.parse(readFileSync(new URL("./fixtures/retail_fee_native_policy_v1.json", import.meta.url), "utf8"));
   policy.network_id = validationFeeNetworkId;

@@ -27,7 +27,7 @@ pub fn program_syscall_numbers(
 ) -> Result<impl Iterator<Item = u32> + '_, ProgramAnalysisError> {
     program_syscall_numbers_for_profile(bytes, IvmProfileId::C10_ABI_V1)
 }
-/// Scan syscall numbers of a program of one resolved profile, in its engine's syscall forms.
+/// Scan the syscall numbers of a program authenticated under one host profile.
 ///
 /// # Errors
 /// Returns the same original metadata or instruction error as aggregate program analysis.
@@ -36,20 +36,13 @@ pub fn program_syscall_numbers_for_profile(
     profile: IvmProfileId,
 ) -> Result<impl Iterator<Item = u32> + '_, ProgramAnalysisError> {
     let (_, stream) = parsed_stream(bytes, profile)?;
-    let engine = profile.engine();
-    Ok(stream
-        .iter()
-        .filter_map(move |op| syscall_number(engine, op)))
+    Ok(stream.iter().filter_map(syscall_number))
 }
 
 /// Scan the complete prepared instruction stream without allocating or cloning metadata.
 /// Results retain executable order and repeated occurrences.
 pub fn prepared_syscall_numbers(contract: &PreparedContract) -> impl Iterator<Item = u32> + '_ {
-    let engine = contract.profile_id().engine();
-    contract
-        .instructions()
-        .iter()
-        .filter_map(move |op| syscall_number(engine, op))
+    contract.instructions().iter().filter_map(syscall_number)
 }
 
 #[cfg(test)]

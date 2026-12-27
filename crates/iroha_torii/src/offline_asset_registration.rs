@@ -150,9 +150,9 @@ mod tests {
         let (_, asset, _) = inputs();
         assert_eq!(canonical_asset(&asset.to_string()).unwrap(), asset);
         for raw in [
-            "DK#bpng",
+            "DK#paynet",
             "",
-            "asset#bpng",
+            "asset#paynet",
             &format!(" {asset}"),
             &format!("{asset} "),
         ] {

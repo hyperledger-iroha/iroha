@@ -1,18 +1,17 @@
 ---
 title: SoraNet CID Blinding Research Notes
-summary: Evaluation of the per-circuit CID blinding strategy adopted for SNNet-2a.
+summary: Privacy limits of public cache labels and experimental per-request derivations.
 ---
 
 # CID Blinding Research (SNNet-2a)
 
 ## Motivation
 
-Popular manifest CIDs were previously blinded as `BLAKE3(salt ∥ cid)` using the
-daily salt published by the Salt Council. While this blocks long-term replay
-correlation, a passive observer watching multiple clients during the same epoch
-could still spot that the same position in the cache was requested repeatedly.
-SNNet-2a explores per-request randomness that keeps gateway storage
-deterministic but makes cross-circuit correlation impractical.
+An epoch salt is public. Anyone can evaluate a candidate CID under each
+published salt. The resulting cache labels expose equality within an epoch
+and permit correlation across rotations. The gateway also knows the canonical
+CID. [Private reads](private_reads.md) carry the digest in the encrypted exit
+layer and send no gateway header. The exit can still link requests.
 
 ## Design Summary
 
@@ -41,45 +40,6 @@ deterministic but makes cross-circuit correlation impractical.
 - The higher-level `CircuitBlindingKey` tests remain in place so the handshake
   rollout can adopt per-circuit/request derivations without regressing coverage.
 
-Developers can experiment with the API directly:
-
-```rust
-use iroha_crypto::soranet::blinding::canonical_cache_key;
-
-let epoch_salt = [0x11; 32];
-let cid = hex::decode("bafkreigh2akiscaildc4p").unwrap(); // canonical CID bytes
-
-let cache_key = canonical_cache_key(&epoch_salt, &cid);
-
-println!("cache={:x?}", cache_key.as_bytes());
-```
-
-For quick experiments the CLI exposes `--salt-hex`/`--salt-epoch` (or `--blinded-cid`) on `iroha_cli fetch`, which computes the same digest and emits the required headers automatically.
-
-Clients that already participate in the Noise handshake can extend the example
-with `CircuitBlindingKey` to derive per-circuit/request identifiers; the gateway
-will begin honouring those values once the SoraNet session manager threads the
-handshake secret into the resolver.
-
-```rust
-use iroha_crypto::soranet::blinding::{CircuitBlindingKey, RequestNonce};
-
-let shared_secret = [0x07; 32]; // Output of the Noise hybrid handshake
-let circuit_key = CircuitBlindingKey::derive(&epoch_salt, &shared_secret)?;
-let nonce = RequestNonce::random(&mut rand::thread_rng());
-let request_key = circuit_key.request_scoped_blinded(&cid, &nonce);
-# Ok::<(), iroha_crypto::soranet::blinding::BlindingError>(())
-```
-
-The gateway stores content against `cache_key`, while overlay requests use the
-same value for the initial rollout. Once Noise secrets are available the
-nonce-bound digest can be passed over `Sora-Req-Blinded-CID` transparently.
-
-## Next Steps
-
-- Thread `CircuitBlindingKey` through the SoraNet exit gateway so Torii
-  endpoints accept request-scoped digests derived from the Noise handshake.
-- Extend integration test fixtures (`tests/interop/soranet`) to replay captured
-  circuits with randomized nonces.
-- Capture counter metrics (`soranet_request_blinded_total`) once the gateway
-  accepts the new envelope to monitor adoption during the rollout.
+A request-scoped resolver would require an authenticated session, explicit
+nonce handling, bounded lookup work and an interoperability contract.
+The canonical gateway header has no alternate session-bound interpretation.

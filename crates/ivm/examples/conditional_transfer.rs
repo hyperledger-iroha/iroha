@@ -1,5 +1,5 @@
 //! Demonstrates a conditional asset transfer using canonical pointer-ABI
-//! account, asset-definition, quantity, and dataspace TLVs.
+//! account, asset-definition, quantity, and data space TLVs.
 use iroha_data_model::{account::AccountId, asset::AssetDefinitionId};
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::topology::DataSpaceId;
@@ -105,7 +105,7 @@ impl IVMHost for AssetHost {
                 Ok(0)
             }
             syscalls::SYSCALL_ABORT => {
-                println!("Transaction aborted");
+                vm.request_abort();
                 Ok(0)
             }
             _ => Err(VMError::Trap(VmTrap::UnknownSyscall(number))),
@@ -118,16 +118,13 @@ impl IVMHost for AssetHost {
 }
 fn build_program() -> Vec<u8> {
     let mut prog = ivm::ProgramMetadata::default().encode();
-    // If the scalar balance in x15 is below the scalar amount in x16, abort.
-    let branch = encoding::wide::encode_branch(instruction::wide::control::BLTU, 15, 16, 2);
+    // Branch offsets count words from the current PC. Skip the transfer and its HALT.
+    let branch = encoding::wide::encode_branch(instruction::wide::control::BLTU, 15, 16, 3);
     prog.extend_from_slice(&branch.to_le_bytes());
-    // perform transfer
     prog.extend_from_slice(
         &encoding::wide::encode_scall(syscalls::SYSCALL_TRANSFER_ASSET_SCOPED).to_le_bytes(),
     );
-    // halt after success
     prog.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    // abort branch target
     prog.extend_from_slice(&encoding::wide::encode_scall(syscalls::SYSCALL_ABORT).to_le_bytes());
     prog.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     prog
@@ -145,7 +142,7 @@ fn make_tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
     envelope.extend_from_slice(iroha_crypto::Hash::new(payload).as_ref());
     envelope
 }
-fn main() {
+fn transfer(amount: u64) -> (Result<(), VMError>, u64, u64) {
     let alice = AccountId::new(
         "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
             .parse()
@@ -188,7 +185,7 @@ fn main() {
         .expect("allocate asset TLV");
     let amount_pointer = vm
         .alloc_input_tlv(
-            &ivm_abi::numeric_tlv::encode_quantity(&Quantity::from(30_u64))
+            &ivm_abi::numeric_tlv::encode_quantity(&Quantity::from(amount))
                 .expect("encode quantity TLV"),
         )
         .expect("allocate quantity TLV");
@@ -204,11 +201,40 @@ fn main() {
     vm.set_register(13, amount_pointer);
     vm.set_register(14, dataspace_pointer);
     vm.set_register(15, host.balance(&alice, &asset));
-    vm.set_register(16, 30);
-    vm.run().expect("VM execution failed");
-    println!(
-        "Balances after transfer: acc1={}, acc2={}",
+    vm.set_register(16, amount);
+    (
+        vm.run(),
         host.balance(&alice, &asset),
-        host.balance(&bob, &asset)
-    );
+        host.balance(&bob, &asset),
+    )
+}
+
+fn main() {
+    let (result, alice, bob) = transfer(30);
+    result.expect("VM execution failed");
+    println!("Balances after transfer: acc1={alice}, acc2={bob}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfers_up_to_the_available_balance() {
+        for amount in [30, 100] {
+            let (result, alice, bob) = transfer(amount);
+            result.expect("funded transfer");
+            assert_eq!((alice, bob), (100 - amount, 10 + amount));
+        }
+    }
+
+    #[test]
+    fn insufficient_funds_abort_without_transferring() {
+        let (result, alice, bob) = transfer(101);
+        assert!(matches!(
+            result,
+            Err(VMError::Trap(VmTrap::AssertionFailed))
+        ));
+        assert_eq!((alice, bob), (100, 10));
+    }
 }

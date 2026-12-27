@@ -1,5 +1,5 @@
 //! Native gateway action and permission descriptors contain claims, never proof capabilities.
-use super::{IntoSchema, find_missing_schema_references};
+use super::{IntoSchema, assert_exported};
 use iroha_data_model::{
     isi::sorafs::MutateSorafsStreamTokenGateway,
     sorafs::stream_token_gateway::{
@@ -24,16 +24,7 @@ fn native_stream_token_gateway_exports_complete_claim_and_permission_descriptors
     CanManageSorafsStreamTokenGateway::update_schema_map(&mut expected);
     CanOperateSorafsStreamTokenGateway::update_schema_map(&mut expected);
     CanCheckSorafsStreamTokenGateway::update_schema_map(&mut expected);
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted native gateway descriptor: {}",
-            descriptor.type_name
-        );
-    }
+    assert_exported(&expected);
     assert!(expected.contains_key::<StreamTokenGatewayRequestV1>());
     assert!(expected.contains_key::<StreamTokenGatewayActionV1>());
     assert!(expected.contains_key::<StreamTokenGatewayCheckV1>());
@@ -42,5 +33,4 @@ fn native_stream_token_gateway_exports_complete_claim_and_permission_descriptors
     assert!(expected.contains_key::<StreamTokenGatewayPolicyV1>());
     assert!(expected.contains_key::<StreamTokenGatewayAdmissionRequestV1>());
     assert!(expected.contains_key::<StreamTokenGatewayAdmissionRecordV1>());
-    assert!(find_missing_schema_references(&expected).is_empty());
 }

@@ -2,14 +2,18 @@ package org.hyperledger.iroha.android.client.queue;
 
 import java.util.Optional;
 import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.norito.AuthorityWitnessCodec;
 import org.hyperledger.iroha.norito.NoritoAdapters;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoDecoder;
 import org.hyperledger.iroha.norito.NoritoEncoder;
 import org.hyperledger.iroha.norito.TypeAdapter;
 
-/** Canonical private record codec used only by online transaction retry queues. */
+/**
+ * Canonical private record codec used only by online transaction retry queues. The authority
+ * witness is kept as its bare compact Norito encoding ({@code specs/account_id_commitment.md} 5.2).
+ */
 final class PendingTransactionRecordCodec {
 
   private static final String SCHEMA = "iroha.android.client.PendingTransactionRecord.v1";
@@ -50,7 +54,7 @@ final class PendingTransactionRecordCodec {
       OPTIONAL_STRING_ADAPTER.encode(encoder, value.keyAlias());
       BYTES_ADAPTER.encode(encoder, value.encodedPayload());
       BYTES_ADAPTER.encode(encoder, value.signature());
-      BYTES_ADAPTER.encode(encoder, value.publicKey());
+      BYTES_ADAPTER.encode(encoder, AuthorityWitnessCodec.encode(value.authorityWitness()));
       OPTIONAL_BYTES_ADAPTER.encode(encoder, value.exportedKeyBundle());
       OPTIONAL_BYTES_ADAPTER.encode(encoder, value.blsPublicKey());
     }
@@ -62,7 +66,7 @@ final class PendingTransactionRecordCodec {
           .setKeyAlias(OPTIONAL_STRING_ADAPTER.decode(decoder).orElse(null))
           .setEncodedPayload(BYTES_ADAPTER.decode(decoder))
           .setSignature(BYTES_ADAPTER.decode(decoder))
-          .setPublicKey(BYTES_ADAPTER.decode(decoder))
+          .setAuthorityWitness(AuthorityWitnessCodec.decode(BYTES_ADAPTER.decode(decoder)))
           .setExportedKeyBundle(OPTIONAL_BYTES_ADAPTER.decode(decoder).orElse(null))
           .setBlsPublicKey(OPTIONAL_BYTES_ADAPTER.decode(decoder).orElse(null))
           .build();

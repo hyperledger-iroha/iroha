@@ -327,6 +327,23 @@ pub fn genesis_identity(
     Ok((Hash::from(block.hash()), metadata))
 }
 
+/// The integrated first-release wire and ABI fixtures. Updating them does not
+/// qualify deployed decoders or authorize a network activation.
+#[cfg(test)]
+pub(crate) fn assert_compiled_wire_and_abi() {
+    const WIRE: &str = "acd9edb4a5017516544a177ba95515d09ff288e1ef4fc095c01a58838b00c80b";
+    const ABI: &str = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
+
+    let wire = hex::encode(wire_schema_hash());
+    let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
+    eprintln!("wire_schema_hash={wire} ivm_abi_hash={abi}");
+    assert_eq!(abi, ABI, "ordinary IVM ABI V1 descriptor changed");
+    assert_eq!(
+        wire, WIRE,
+        "compiled wire roots or certified result framing changed"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use iroha_data_model::wire_schema::wire_root_defects;
@@ -559,15 +576,7 @@ mod tests {
             assert!(root.get::<PrivacyRuntimeProtocolLimitsV1>().is_none());
             assert!(root.get::<PrivacyIronwoodPoolBootstrapV1>().is_none());
         }
-        let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
-        assert_eq!(
-            abi,
-            "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"
-        );
-        println!(
-            "Ironwood wire_schema_hash={} ivm_abi={abi}",
-            hex::encode(wire_schema_hash())
-        );
+        assert_compiled_wire_and_abi();
     }
 
     #[test]
@@ -760,10 +769,48 @@ mod tests {
         );
     }
 
+    /// The block schema must distinguish full State roots from marked hashes
+    /// even though both occupy exactly 32 bytes in a finalized spend anchor.
+    #[test]
+    fn wire_schema_hash_covers_both_finalized_spend_state_roots() {
+        use core::any::TypeId;
+
+        use iroha_data_model::{
+            nexus::AxtFinalizedSpendAnchorV1, sumeragi_finality::KeyedStateRoot,
+        };
+        use iroha_schema::Metadata;
+
+        let [block, consensus, execution] = covered_wire_roots();
+        let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+        let Some(Metadata::Struct(anchor)) = block.get::<AxtFinalizedSpendAnchorV1>() else {
+            panic!("the signed block must cover finalized spend anchors");
+        };
+        for name in ["pre_state_root", "post_state_root"] {
+            let mut altered = anchor.clone();
+            let root = altered
+                .declarations
+                .iter_mut()
+                .find(|field| field.name == name)
+                .expect("the anchor binds both State roots");
+            assert_eq!(root.ty, TypeId::of::<KeyedStateRoot>());
+            root.ty = TypeId::of::<Hash>();
+            let mut changed = block.clone();
+            changed.insert::<AxtFinalizedSpendAnchorV1>(Metadata::Struct(altered));
+            assert!(wire_root_defects(&changed).is_empty());
+            assert_ne!(
+                hash_with_certified_result_framing(&[&changed, &consensus, &execution], abi),
+                wire_schema_hash(),
+                "{name} must bind the complete State root type"
+            );
+        }
+    }
+
     /// The canonical result payload remains covered inside opaque consensus witnesses.
     #[test]
     fn wire_schema_hash_covers_canonical_execution_result_fields() {
-        use iroha_data_model::sumeragi_finality::ExecutionResultCommitment;
+        use iroha_data_model::{
+            sumeragi::epoch::BeaconEpochBindingV1, sumeragi_finality::ExecutionResultCommitment,
+        };
         use iroha_schema::{IntoSchema, Metadata};
 
         let [block, consensus, execution] = covered_wire_roots();
@@ -772,6 +819,21 @@ mod tests {
         let original = hash_with_certified_result_framing(&[&block, &consensus, &execution], abi);
         assert_ne!(
             hash_with_certified_result_framing(&[&block, &consensus], abi),
+            original
+        );
+        // The result's projected roster must still reach the signed epoch authorization.
+        let Some(Metadata::Enum(mut binding)) = execution.get::<BeaconEpochBindingV1>().cloned()
+        else {
+            panic!("execution result epoch beacon binding");
+        };
+        let pq = binding.variants.pop().expect("PqV1 beacon binding");
+        assert_eq!(pq.tag, "pq_v1");
+        assert_eq!(pq.discriminant, 2);
+        let mut without_pq = execution.clone();
+        without_pq.insert::<BeaconEpochBindingV1>(Metadata::Enum(binding));
+        assert!(wire_root_defects(&without_pq).is_empty());
+        assert_ne!(
+            hash_with_certified_result_framing(&[&block, &consensus, &without_pq], abi),
             original
         );
         let Some(Metadata::Struct(mut result)) =

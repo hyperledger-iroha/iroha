@@ -2,7 +2,7 @@
 //!
 //! These assignments are untrusted witness generation. Polynomial equations,
 //! not these computations, establish fetch/control and instruction semantics.
-//! The native join admits public arithmetic and bit operations, LDI64, public-root
+//! The native join admits public arithmetic and bit operations, LDLIT, LDI64, public-root
 //! LOAD64/STORE64 and root JALR.
 //! TODO: join private memory, other instructions and complete native faults
 //! before extending this coverage. No second value/tag event is manufactured.
@@ -19,7 +19,10 @@ fn supported(instruction: u32) -> bool {
     scalar::is_native_public_scalar(instruction)
         || matches!(
             wide::opcode(instruction),
-            wide::memory::STORE64 | wide::memory::LOAD64 | wide::memory::LDI64
+            wide::memory::STORE64
+                | wide::memory::LOAD64
+                | wide::memory::LDI64
+                | wide::memory::LDLIT
         )
         || role(instruction) == Some(Role::Return)
 }

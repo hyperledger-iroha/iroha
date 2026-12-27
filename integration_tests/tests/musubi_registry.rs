@@ -115,17 +115,12 @@ fn staging_receipt(
         issued_at_ms: 1_000,
         expires_at_ms: 2_000,
     };
-    MusubiSeedIngressReceiptV1 {
-        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-            public_key: broker_keypair.public_key().clone(),
-            signature: SignatureOf::try_from_hash(
-                broker_keypair.private_key(),
-                payload.signing_hash(),
-            )
+    let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+        public_key: broker_keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(broker_keypair.private_key(), payload.signing_hash())
             .expect("sign staging receipt"),
-        }],
-        payload,
-    }
+    }];
+    MusubiSeedIngressReceiptV1::new(payload, approvals, None)
 }
 fn publication() -> MusubiPublicationV1 {
     let root = release("swap", "1.2.3");
@@ -200,16 +195,16 @@ fn namespace_claim_uses_current_signed_owner_generation() {
         delegate: delegate.clone(),
         expires_at_height: 100,
     };
-    let delegation = MusubiNamespaceDelegationV1 {
-        approvals: vec![MusubiNamespaceDelegationApprovalV1 {
+    let delegation = {
+        let approvals = vec![MusubiNamespaceDelegationApprovalV1 {
             public_key: owner_keypair.public_key().clone(),
             signature: SignatureOf::try_from_hash(
                 owner_keypair.private_key(),
                 payload.signing_hash(),
             )
             .expect("sign delegation"),
-        }],
-        payload,
+        }];
+        MusubiNamespaceDelegationV1::new(payload, approvals, None)
     };
     delegation
         .verify(&binding, &owner, 4, &delegate, 100)

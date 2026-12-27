@@ -270,7 +270,7 @@ fn seeded(chain: CertifiedTestChain) -> Fixture {
         .map(|((key, signer), count)| {
             NativeBeaconProducer::new(
                 chain.instance(),
-                Some(key.as_bytes().try_into().unwrap()),
+                Some(key.clone()),
                 Some(Arc::new(CountedSigner {
                     inner: signer,
                     count: count.clone(),
@@ -541,6 +541,78 @@ fn all_seats_drive_real_shares_once_and_followers_use_only_transported_pulse() {
         crate::execution_attempt::expect_completed_rejection(error),
         "restored beacon history adds or omits certified native pulse work".to_owned()
     );
+}
+
+#[test]
+fn every_partial_requires_the_exact_sender_in_the_original_epoch() {
+    let mut fixture = fixture();
+    let source = fixture.chain.state().view();
+    let applied = (8, fixture.context.parent_hash);
+    let world = source.world();
+    let current = &world
+        .consensus_schedule()
+        .ready(fixture.context.height)
+        .unwrap()
+        .epoch;
+    let session_id = world.active_global_beacon_key_session().unwrap();
+    let original = &world
+        .global_beacon_key_sessions()
+        .get(&session_id)
+        .unwrap()
+        .session;
+    assert_eq!(local_seat(current, None), None);
+    assert_eq!(fixture.keys.len(), current.committee.len());
+    for (index, key) in fixture.keys.iter().enumerate() {
+        let expected = u16::try_from(index + 1).unwrap();
+        assert_eq!(local_seat(current, Some(key)), Some(expected));
+        let mut different = key.as_bytes().to_vec();
+        *different.last_mut().unwrap() ^= 1;
+        let different = PublicKey::new(different).unwrap();
+        assert_eq!(local_seat(current, Some(&different)), None);
+        let message = ApplicationControl {
+            context: fixture.context,
+            bytes: fixture.producers[index]
+                .drive(&source, &fixture.context, applied)
+                .unwrap()
+                .unwrap(),
+        };
+        assert_eq!(
+            control::decode_partial(&message.bytes)
+                .unwrap()
+                .signer_index,
+            expected
+        );
+        let mut observer = NativeBeaconProducer::new(fixture.chain.instance(), None, None);
+        for wrong in [&fixture.keys[(index + 1) % fixture.keys.len()], &different] {
+            assert!(
+                matches!(
+                    observer.accept(&source, applied, wrong, &message),
+                    Err(NativeBeaconError::Sender)
+                ),
+                "HC932 a valid share must come from its exact authenticated seat"
+            );
+            let reducer = &observer.active.as_ref().unwrap().aggregator;
+            assert!(reducer.session().ptr_eq(original));
+            assert_eq!(reducer.verified_partial_count(), 0);
+        }
+        assert_eq!(
+            observer.accept(&source, applied, key, &message).unwrap(),
+            IngressOutcome::Accepted
+        );
+        assert_eq!(
+            observer.accept(&source, applied, key, &message).unwrap(),
+            IngressOutcome::Duplicate
+        );
+        assert_eq!(
+            observer
+                .active
+                .as_ref()
+                .unwrap()
+                .aggregator
+                .verified_partial_count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -1212,14 +1284,7 @@ fn readiness_no_demand_does_not_require_a_beacon_session() {
     let context = context(&chain);
     let state = chain.state();
     let generation = state.state_view_generation();
-    let key: [u8; 48] = chain.validators()[0]
-        .0
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&chain.validators()[0].0).unwrap();
     let mut producer = NativeBeaconProducer::new(chain.instance(), Some(key), None);
     let report = producer
         .attach_readiness(&state.ivm_execution_budget())
@@ -1345,13 +1410,7 @@ fn readiness_horizon_is_native_only_with_pending_parliament_slots() {
         .iter()
         .map(|(peer, _)| peer.clone())
         .collect::<Vec<_>>();
-    let key: [u8; 48] = roster[0]
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&roster[0]).unwrap();
     // The attempt froze another epoch length, so its slot 7 is an ordinary height here, as a
     // timed-OVN release height is.
     let (attempt_id, _, attempt) =
@@ -1426,13 +1485,7 @@ fn readiness_horizon_is_native_only_with_pending_parliament_slots() {
         .iter()
         .map(|(peer, _)| peer.clone())
         .collect::<Vec<_>>();
-    let key: [u8; 48] = roster[0]
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&roster[0]).unwrap();
     let (attempt_id, _, attempt) =
         crate::beacon::tests::pending_batched_sortition_attempt(&chain.network_id(), &roster, 9);
     chain.setup_world_at(2_000, |transaction| {

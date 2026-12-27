@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze the authenticated, no-skip ABI-33 Swift privacy lane."""
+"""Freeze the authenticated, no-skip ABI-34 Swift privacy lane."""
 
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
             parity,
         )
         self.assertIn(
-            'XCTFail("ABI-33 NoritoBridge is required on this platform")',
+            'XCTFail("ABI-34 NoritoBridge is required on this platform")',
             parity,
         )
         for retired in (
@@ -159,6 +159,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
 
     def test_swift_runner_reauthenticates_external_apple_artifact(self) -> None:
         source = read("ci/check_privacy_swift_sdk.sh")
+        self.assertNotIn("PRIVACY_SWIFT_SDK_PYTHON_BIN", source)
         for marker in (
             '"$(uname -s)" != "Darwin"',
             '"${MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT:-}" != "1"',
@@ -221,8 +222,11 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
         self.assertIn("Every bridge build includes mandatory privacy support", readme)
         self.assertIn("stock Rust 1.99.1", readme)
         self.assertIn("unset RUSTC_BOOTSTRAP", readme)
-        self.assertIn('bridge_local="$PWD/target/norito-bridge-local"', readme)
-        self.assertIn('--lockfile-path "$PWD/Cargo.lock" --local-integration --allow-dirty-source', readme)
+        self.assertIn("python3.12 scripts/build_norito_local_integration.py", readme)
+        self.assertIn('MOBILE_SDK_APPLE_ARTIFACT_DIR="$PWD/target/norito-bridge-local/artifacts"', readme)
+        self.assertIn("Pass `--allow-dirty-source` explicitly", readme)
+        launcher = read("scripts/build_norito_local_integration.py")
+        self.assertIn('"--lockfile-path", str(root / "Cargo.lock"), "--local-integration"', launcher)
 
     def test_privacy_builder_rejects_root_selection_with_equal_graph_digest(self) -> None:
         source = read("scripts/build_norito_xcframework.sh")
@@ -514,7 +518,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
             '"MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT"',
             "configuredArtifactDirectory == nil",
             "must be outside the reviewed Iroha source tree",
-            "requiredBridgeAbiVersion = 33",
+            "requiredBridgeAbiVersion = 34",
             '"NoritoBridge.artifacts.json"',
             'manifest["native_bridge_abi_version"]',
             "validateBridgeArtifact(at: bridgeAbsolutePath)",
@@ -602,6 +606,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
     def test_workflow_builds_authenticates_and_tests_exact_apple_artifact(self) -> None:
         source = read(".github/workflows/pr_privacy_sdk_guard.yml")
         job = workflow_job(source, "privacy_swift_sdk_parse")
+        self.assertNotIn("PRIVACY_SWIFT_SDK_PYTHON_BIN", job)
         for trigger in (
             ".github/workflows/mobile_sdk_artifacts.yml",
             "ci/README.md",
@@ -632,7 +637,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
         ):
             self.assertIn(f'      - "{trigger}"', source)
         for marker in (
-            "runs-on: macos-14",
+            "runs-on: macos-15",
             "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
             'python-version: "3.12"',
             "update-environment: false",

@@ -37,6 +37,7 @@ fn prepared_custody_publication_is_complete_exclusive_and_preserves_incumbent() 
         b"credential-1",
         b"catalog-1",
         b"receipt-1",
+        b"admission-1",
     )
     .unwrap();
     assert_eq!(
@@ -56,13 +57,18 @@ fn prepared_custody_publication_is_complete_exclusive_and_preserves_incumbent() 
             OsStr::new("generation-1"),
             b"credential-2",
             b"catalog-2",
-            b"receipt-2"
+            b"receipt-2",
+            b"admission-2",
         )
         .is_err()
     );
     assert_eq!(
         fs::read(root.path().join("generation-1").join(FILES[0])).unwrap(),
         b"credential-1"
+    );
+    assert_eq!(
+        fs::read(root.path().join("generation-1/admit-seat.json")).unwrap(),
+        b"admission-1",
     );
     assert_eq!(
         fs::read_dir(root.path()).unwrap().count(),
@@ -75,13 +81,15 @@ fn prepared_custody_publication_is_complete_exclusive_and_preserves_incumbent() 
         b"credential-2",
         b"catalog-2",
         b"receipt-2",
+        b"admission-2",
     )
     .unwrap();
-    for (name, expected) in
-        FILES
-            .iter()
-            .zip([b"credential-2".as_slice(), b"catalog-2", b"receipt-2"])
-    {
+    for (name, expected) in FILES.iter().zip([
+        b"credential-2".as_slice(),
+        b"catalog-2",
+        b"receipt-2",
+        b"admission-2",
+    ]) {
         assert_eq!(
             fs::read(root.path().join("generation-2").join(name)).unwrap(),
             expected
@@ -93,7 +101,8 @@ fn prepared_custody_publication_is_complete_exclusive_and_preserves_incumbent() 
             OsStr::new("../escaped"),
             b"credential-3",
             b"catalog-3",
-            b"receipt-3"
+            b"receipt-3",
+            b"admission-3",
         )
         .is_err()
     );
@@ -104,8 +113,11 @@ fn prepared_custody_publication_is_complete_exclusive_and_preserves_incumbent() 
 fn prepared_custody_cli_requires_external_pins_and_exposes_no_secret_argument() {
     use clap::CommandFactory as _;
     let help = Args::command().render_long_help().to_string();
+    assert!(help.contains("admit-seat.json"));
     assert!(help.contains("--chain-id"));
     assert!(help.contains("--finality-allocated-bytes"));
+    assert!(help.contains("--history-page"));
+    assert!(help.contains("--history-max-bytes"));
     assert!(!help.contains("--trusted-context-id"));
     assert!(!help.contains("--anchor-height"));
     assert!(help.contains("--transition-id"));

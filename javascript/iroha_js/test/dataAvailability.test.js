@@ -23,7 +23,7 @@ const CLIENT_BLOB_ID = "11".repeat(32);
 const PAYLOAD = Buffer.from("payload-for-da");
 const NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xA5));
 const OWNER = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
 }).toI105();
 
 function generateProofSummaryWithBinding(
@@ -137,6 +137,22 @@ test("buildDaIngestRequest derives client blob ids without the native addon", ()
   assert.deepEqual(request.client_blob_id, [Array.from(expected)]);
 });
 
+test("an oversized DA signature is refused for its length", () => {
+  // A capturing group per byte pair exhausted the pattern stack from 6,710,860 characters.
+  assert.throws(
+    () => buildDaIngestRequest({
+      payload: PAYLOAD,
+      networkId: NETWORK_ID,
+      owner: OWNER,
+      signerPublicKey:
+        "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
+      signatureHex: "aa".repeat(64),
+      pinScopeSignatureHex: "aa".repeat(4 * 1024 * 1024),
+    }),
+    /pinScopeSignatureHex must be a 64-byte Ed25519 signature/u,
+  );
+});
+
 test("DA signing digest rejects pre-release requests with omitted V1 fields", () => {
   const { request } = buildDaIngestRequest({
     payload: PAYLOAD,
@@ -186,7 +202,7 @@ test("DA intent digest and signature match the shared Rust protocol vectors", as
     new URL("../../../fixtures/da/ingest/request_signing_v1.json", import.meta.url), "utf8",
   ));
   const privateKey = Buffer.alloc(32, 0x19);
-  const owner = AccountAddress.fromAccount({ publicKey: Buffer.from(ed25519.getPublicKey(privateKey)) }).toI105();
+  const owner = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(privateKey)) }).toI105();
   const input = {
     networkId: NETWORK_ID, owner, privateKey, payload: Buffer.from("hello data availability"),
     clientBlobId: Buffer.from(Array.from({ length: 32 }, (_, index) => 0x11 + index)),

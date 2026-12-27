@@ -22,7 +22,7 @@ from sorafs_rollout_runner_test_support import (  # noqa: E402
     write_topology_qualification,
 )
 
-AUTH_ACCOUNT = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+AUTH_ACCOUNT = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
 INTEGRATION_NOW_UNIX = 1_800_400_000
 INTEGRATION_GENERATED_AT = INTEGRATION_NOW_UNIX - 120
 INTEGRATION_SNAPSHOT_ID = "11" * 16

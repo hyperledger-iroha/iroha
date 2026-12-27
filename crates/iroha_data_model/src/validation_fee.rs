@@ -1193,17 +1193,6 @@ impl ValidationFeeTreasuryPayoutBindingV1 {
     /// Return a stable policy invariant violation, if any.
     #[must_use]
     pub fn invariant_error(&self) -> Option<&'static str> {
-        if [
-            &self.treasury_account_id,
-            &self.pool_vault_account_id,
-            &self.reward_pool_account_id,
-        ]
-        .into_iter()
-        .chain(self.reference_provider_accounts.iter())
-        .any(|account| crate::validation_fee_rewards::validate_reward_identity(account).is_err())
-        {
-            return Some("payout account identity exceeds the canonical reward byte bound");
-        }
         if self.code_hash == [0; 32] || self.pool_code_hash == [0; 32] {
             return Some("conversion wrapper and pool code hashes must be non-zero");
         }
@@ -1227,12 +1216,12 @@ impl ValidationFeeTreasuryPayoutBindingV1 {
         if self.reference_feed_config_version == 0 || self.reference_provider_accounts.len() != 5 {
             return Some("conversion requires one versioned feed and five independent providers");
         }
-        let mut keys = BTreeSet::new();
+        let mut providers = BTreeSet::new();
         for account in &self.reference_provider_accounts {
-            let Some(key) = account.controller().single_signatory() else {
+            if account.class() != crate::account::AccountClass::SingleKey {
                 return Some("reference providers must use single-signature controllers");
-            };
-            if !keys.insert(key.clone()) {
+            }
+            if !providers.insert(account) {
                 return Some("reference providers must have distinct signing keys");
             }
         }
@@ -1835,6 +1824,30 @@ mod parliament_tests {
         assert!(norito::json::from_json::<ValidationFeeChargingMode>(&charging_mode).is_err());
     }
     #[test]
+    fn payout_binding_requires_distinct_single_key_reference_providers() {
+        use crate::account::{MultisigMember, MultisigPolicy};
+        assert_eq!(payout_binding().invariant_error(), None);
+        let mut repeated = payout_binding();
+        repeated.reference_provider_accounts[1] = repeated.reference_provider_accounts[0].clone();
+        assert_eq!(
+            repeated.invariant_error(),
+            Some("reference providers must have distinct signing keys")
+        );
+        let member = KeyPair::try_from_seed(vec![10; 32], Algorithm::Ed25519).expect("key pair");
+        let mut multisig = payout_binding();
+        multisig.reference_provider_accounts[0] = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(
+            multisig.invariant_error(),
+            Some("reference providers must use single-signature controllers")
+        );
+    }
+    #[test]
     fn payout_binding_roundtrips_canonical_ds_fields() {
         let binding = payout_binding();
         let canonical =
@@ -2074,11 +2087,11 @@ mod parliament_tests {
         }
     }
     #[test]
-    fn payout_binding_rejects_oversized_reward_custody_and_provider_identity() {
+    fn multisig_reward_custody_is_valid_but_reference_providers_require_single_keys() {
         use crate::account::{MultisigMember, MultisigPolicy};
         let mut binding = payout_binding();
         assert_eq!(binding.invariant_error(), None);
-        let oversized = AccountId::new_multisig(
+        let many_members = AccountId::new_multisig(
             MultisigPolicy::new(
                 1,
                 (1u8..=16)
@@ -2098,18 +2111,14 @@ mod parliament_tests {
             )
             .unwrap(),
         );
-        binding.reward_pool_account_id = oversized.clone();
-        assert_eq!(
-            binding.invariant_error(),
-            Some("payout account identity exceeds the canonical reward byte bound")
-        );
+        binding.reward_pool_account_id = many_members.clone();
+        assert_eq!(binding.invariant_error(), None);
         binding = payout_binding();
-        binding.reference_provider_accounts[0] = oversized;
+        binding.reference_provider_accounts[0] = many_members;
         assert_eq!(
             binding.invariant_error(),
-            Some("payout account identity exceeds the canonical reward byte bound")
+            Some("reference providers must use single-signature controllers")
         );
-        assert_eq!(payout_binding().invariant_error(), None);
     }
     #[test]
     fn complete_registry_byte_limit_reserves_automatic_reward_evidence_capacity() {

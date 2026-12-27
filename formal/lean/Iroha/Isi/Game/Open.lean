@@ -9,6 +9,7 @@ variable {A : Type}
 
 /-- `register_compiled_profile`. -/
 def profileOk (ctx : Ctx A) (f : State A) (id : Nat) : Bool :=
+  (id != ctx.crypto.stockProfile || ctx.policy.stock == .admitting) &&
   match ctx.crypto.compiled id with
   | none => false
   | some p => (f.profiles id).all (· == p)
@@ -38,25 +39,35 @@ theorem registerProfile_immutable {ctx : Ctx A} {id j : Nat} {p : Profile}
   obtain ⟨hok, rfl⟩ := registerProfile_ok.1 h
   by_cases hj : j = id
   · subst hj
-    unfold profileOk at hok
+    simp only [profileOk, Bool.and_eq_true] at hok
+    obtain ⟨_, hok⟩ := hok
     cases hc : ctx.crypto.compiled j with
     | none => simp [hc] at hok
     | some q => simp [hc, hp] at hok; simp [withProfile, hc, hok]
   · simpa [withProfile, put_other _ _ hj] using hp
 
-/-- Anybody may register a compiled profile. -/
+/-- Anybody may register a compiled profile subject to its committed admission policy. -/
 theorem registerProfile_permissionless (ctx : Ctx A) (id : Nat) (w : World (State A))
     (h : profileOk ctx w.fam id = true) :
     ∃ w', (registerProfile ctx id).run w = .ok ((), w') :=
   ⟨_, registerProfile_ok.2 ⟨h, rfl⟩⟩
 
+/-- The generic registrar cannot activate the Stock relation or bypass admission closure. -/
+theorem registerProfile_stock_admission {ctx : Ctx A} {w w' : World (State A)}
+    (h : (registerProfile ctx ctx.crypto.stockProfile).run w = .ok ((), w')) :
+    ctx.policy.stock = .admitting := by
+  obtain ⟨hok, _⟩ := registerProfile_ok.1 h
+  simp only [profileOk, Bool.and_eq_true] at hok
+  simpa using hok.1
+
 isi "iroha.instruction.v1::game::RegisterExecutionProofProfileV1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for RegisterExecutionProofProfileV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn stock_admission_open",
     "crates/iroha_core/src/smartcontracts/isi/game.rs::fn register_compiled_profile"]
   model := registerProfile
   characterization := [registerProfile_ok]
   effects := [registerProfile_within]
-  authority := [registerProfile_permissionless]
+  authority := [registerProfile_permissionless, registerProfile_stock_admission]
   invariant := [registerProfile_immutable]
 
 /-- `retain_execution_verification`: one compact receipt per statement, never overwritten. -/

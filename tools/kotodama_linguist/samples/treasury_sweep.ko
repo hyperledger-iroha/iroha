@@ -13,7 +13,7 @@ seiyaku TreasurySweep {
     trigger settle_block -> sweep {
         on pipeline block;
         repeats 1;
-        authority "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        authority "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         metadata {
             tag: "treasury";
             enabled: true;

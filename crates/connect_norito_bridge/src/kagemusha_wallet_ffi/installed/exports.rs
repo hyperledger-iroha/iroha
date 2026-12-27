@@ -116,7 +116,7 @@ impl WalletRuntimeOriginals {
     }
 }
 /// Authenticate the four base originals under immutable Native build trust.
-/// BPNG's signed null financial selection with an absent trio returns -4 before
+/// BOI's signed null financial selection with an absent trio returns -4 before
 /// any platform upcall, retaining no attempt or runtime. Full signed selections
 /// require all three financial inputs and genuine financial graph qualification;
 /// byte-identical originals under the same carrier root may reuse the graph this

@@ -60,9 +60,10 @@ fn node_key_pair(seed_tag: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed_tag; 32], Algorithm::BlsNormal)
         .expect("derive deterministic BLS-normal node key")
 }
-fn assert_relay_origin_signature_roundtrip(seed_tag: u8) {
-    let key_pair = node_key_pair(seed_tag);
-    let target_key_pair = node_key_pair(seed_tag.wrapping_add(0x40));
+fn assert_relay_origin_signature_roundtrip(seed_tag: u8, suite: Algorithm) {
+    let key_pair = KeyPair::try_from_seed(vec![seed_tag; 32], suite).unwrap();
+    let target_key_pair =
+        KeyPair::try_from_seed(vec![seed_tag.wrapping_add(0x40); 32], suite).unwrap();
     let target = PeerId::from(target_key_pair.public_key().clone());
     let payload = DynamicDummy {
         body: vec![seed_tag, 0xC0, 0xDE],
@@ -73,15 +74,15 @@ fn assert_relay_origin_signature_roundtrip(seed_tag: u8) {
         7,
         payload.clone(),
     )
-    .expect("sign BLS-normal relay origin");
+    .expect("sign validator relay origin");
     assert_eq!(
         frame.origin_signature.len(),
-        RELAY_ORIGIN_SIGNATURE_BYTES,
-        "BLS-normal signature width changed"
+        suite.signature_payload_len(),
+        "relay signature width must match the origin suite"
     );
     frame
         .verify_origin_signature()
-        .expect("verify fresh BLS-normal relay");
+        .expect("verify fresh validator relay");
     let materialized_wire_len = crate::peer::materialized_data_message_wire_len(frame.clone())
         .expect("materialize signed relay frame");
     assert_eq!(
@@ -101,11 +102,14 @@ fn assert_relay_origin_signature_roundtrip(seed_tag: u8) {
     let encoded = frame.encode();
     let (decoded, used) =
         <RelayMessage<DynamicDummy> as ncore::DecodeFromSlice>::decode_from_slice(&encoded)
-            .expect("decode BLS-normal relay");
+            .expect("decode validator relay");
     assert_eq!(used, encoded.len());
     assert_eq!(decoded.origin, frame.origin);
     assert_eq!(decoded.origin_signature, frame.origin_signature);
-    assert_eq!(decoded.origin_signature.len(), RELAY_ORIGIN_SIGNATURE_BYTES);
+    assert_eq!(
+        decoded.origin_signature.len(),
+        suite.signature_payload_len()
+    );
     assert_eq!(decoded.ttl, frame.ttl);
     assert_eq!(decoded.payload.body, payload.body);
     match &decoded.target {
@@ -114,12 +118,12 @@ fn assert_relay_origin_signature_roundtrip(seed_tag: u8) {
     }
     decoded
         .verify_origin_signature()
-        .expect("verify round-tripped BLS-normal relay");
+        .expect("verify round-tripped validator relay");
     let mut signature_truncated = decoded.clone();
     signature_truncated.origin_signature.pop();
     assert!(
         signature_truncated.verify_origin_signature().is_err(),
-        "relay signatures must have the exact BLS-normal width"
+        "relay signatures must have the exact validator suite width"
     );
     let mut payload_tampered = decoded;
     payload_tampered.payload.body.push(0xFF);
@@ -130,7 +134,11 @@ fn assert_relay_origin_signature_roundtrip(seed_tag: u8) {
 }
 #[test]
 fn relay_origin_signature_roundtrips_with_bls_normal() {
-    assert_relay_origin_signature_roundtrip(0x13);
+    assert_relay_origin_signature_roundtrip(0x13, Algorithm::BlsNormal);
+}
+#[test]
+fn relay_origin_signature_roundtrips_with_ml_dsa_65() {
+    assert_relay_origin_signature_roundtrip(0x13, Algorithm::MlDsa);
 }
 #[test]
 fn relay_origin_signature_rejects_non_node_algorithms() {
@@ -139,7 +147,6 @@ fn relay_origin_signature_rejects_non_node_algorithms() {
         Algorithm::Ed25519,
         Algorithm::Secp256k1,
         Algorithm::BlsSmall,
-        Algorithm::MlDsa,
     ] {
         let key_pair = KeyPair::try_from_seed(vec![0x21; 32], algorithm)
             .expect("derive non-node rejection key");
@@ -207,9 +214,10 @@ fn data_frame_wire_len_matches_manual_envelope() {
 }
 #[test]
 fn data_frame_wire_len_from_payload_len_matches_varint_boundaries() {
-    let key_pair = node_key_pair(0x51);
+    let key_pair = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::MlDsa).unwrap();
     let origin = PeerId::from(key_pair.public_key().clone());
     let target = origin.clone();
+    let bls = PeerId::from(node_key_pair(0x51).public_key().clone());
     for body_len in [0, 1, 127, 128, 16_383, 16_384] {
         let payload = DynamicDummy {
             body: vec![0xA5; body_len],
@@ -242,6 +250,8 @@ fn data_frame_wire_len_from_payload_len_matches_varint_boundaries() {
             "canonical broadcast peer geometry diverged at body length {body_len}"
         );
         assert!(direct > broadcast);
+        assert!(data_frame_wire_len(&bls, Some(&bls), &payload) < direct);
+        assert!(data_frame_wire_len(&bls, None, &payload) < broadcast);
     }
     assert_eq!(
         data_frame_wire_len_from_payload_len::<DynamicDummy>(&origin, Some(&target), usize::MAX,),

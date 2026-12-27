@@ -8,18 +8,27 @@ pub(super) fn write_content(text: &str, out: &mut String) {
     });
 }
 
+/// One spelling for both whole-run and scalar writes.
+#[inline]
+pub(super) fn escaped(character: char) -> Option<&'static str> {
+    const CONTROLS: [&str; 32] = [
+        r"\u0000", r"\u0001", r"\u0002", r"\u0003", r"\u0004", r"\u0005", r"\u0006", r"\u0007",
+        r"\b", r"\t", r"\n", r"\u000b", r"\f", r"\r", r"\u000e", r"\u000f", r"\u0010", r"\u0011",
+        r"\u0012", r"\u0013", r"\u0014", r"\u0015", r"\u0016", r"\u0017", r"\u0018", r"\u0019",
+        r"\u001a", r"\u001b", r"\u001c", r"\u001d", r"\u001e", r"\u001f",
+    ];
+    match character {
+        '"' => Some("\\\""),
+        '\\' => Some("\\\\"),
+        _ => CONTROLS.get(character as usize).copied(),
+    }
+}
+
 /// Emit plain UTF-8 runs and canonical ASCII escapes in wire order.
 pub(super) fn try_write_content<E>(
     mut text: &str,
     mut emit: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
-    // Fixed-width spellings let the uncommon controls use a single six-byte append.
-    const CONTROL_HEX: &str = concat!(
-        r"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007",
-        r"\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f",
-        r"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017",
-        r"\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f",
-    );
     while !text.is_empty() {
         let end = plain_prefix(text.as_bytes());
         let (plain, rest) = text.split_at(end);
@@ -30,19 +39,8 @@ pub(super) fn try_write_content<E>(
         // Consume adjacent escapes together. Each one is ASCII, so the suffix
         // always starts at a UTF-8 scalar boundary.
         while let Some(&byte) = text.as_bytes().first() {
-            let escape = match byte {
-                b'"' => "\\\"",
-                b'\\' => "\\\\",
-                b'\n' => "\\n",
-                b'\r' => "\\r",
-                b'\t' => "\\t",
-                8 => "\\b",
-                12 => "\\f",
-                control @ 0..=31 => {
-                    let start = usize::from(control) * 6;
-                    &CONTROL_HEX[start..start + 6]
-                }
-                _ => break,
+            let Some(escape) = escaped(char::from(byte)) else {
+                break;
             };
             emit(escape)?;
             text = &text[1..];

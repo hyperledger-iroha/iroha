@@ -83,8 +83,7 @@ impl WsvHost {
             crate::IvmProfileId::C10_ABI_V1,
         )
     }
-    /// Install a fixture admitted and prepared under one explicitly resolved profile, such as the
-    /// frozen baseline profile.
+    /// Install a fixture admitted and prepared under the resolved host profile.
     ///
     /// # Errors
     /// Rejects invalid artifacts for that profile, inconsistent lifecycle hashes and undeclared
@@ -214,8 +213,7 @@ impl WsvHost {
         let previous = self
             .contract_fixture(address)
             .ok_or(VMError::Trap(VmTrap::InvalidMetadata))?;
-        // A replacement is admitted under the profile its predecessor runs; the upgrade path does
-        // not move a contract between engines.
+        // A replacement must authenticate the same host profile as its predecessor.
         let replacement = crate::prepare_contract_with_memory_budget_for_profile(
             &artifact,
             &self.contract_execution_budget,

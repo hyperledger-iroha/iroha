@@ -1,4 +1,4 @@
-//! Exact ordinary catalog execution under independently anchored current finality.
+//! Direct and merged catalog execution under independently anchored current finality.
 //!
 //! The fixture authenticates the complete input/output and committed single route,
 //! then compares each peer's bounded local carrier with the same certified execution.
@@ -13,9 +13,10 @@ use iroha_data_model::{
     },
     query::CommittedTransaction,
     sumeragi_finality::{FinalityValidator, SumeragiFinalityProof, VerifiedSumeragiBlock},
+    sumeragi_lanes::SumeragiLaneMergeSection,
 };
 
-/// Require current finality and the exact ordinary input, output, and execution route.
+/// Require current finality and the exact input, output, source and execution route.
 pub(super) fn authenticated_native_execution(
     finality: &FixtureFinality,
     peer: &real_custody::CatalogPeer,
@@ -30,12 +31,17 @@ pub(super) fn authenticated_native_execution(
     let committed = &details.transaction;
     let verified =
         finality.verified_block(&peer.peer_id, client, height, *committed.block_hash())?;
-    verify_ordinary_execution(
+    verify_catalog_execution(
         &verified,
         &finality.network_id,
         committed,
         transaction,
         route,
+        if expected_committee.is_some() {
+            CatalogSource::LaneMerge
+        } else {
+            CatalogSource::Direct
+        },
     )?;
     client.get_lane_lifecycle_status()?.validate()?;
     let committee = finality
@@ -67,12 +73,48 @@ pub(super) fn authenticated_native_execution(
     authenticated_local_execution(&bytes, &verified, &finality.validators)
 }
 
-fn verify_ordinary_execution(
+#[derive(Clone, Copy)]
+enum CatalogSource {
+    Direct,
+    LaneMerge,
+}
+
+// Each new-lane permission change is the sole transaction in one fresh
+// certified lane block. It must occupy the merged suffix of the global block.
+// The existing route and the catalog transition still require direct inputs.
+fn verify_catalog_source(
+    source: CatalogSource,
+    lane: LaneId,
+    section: Option<&SumeragiLaneMergeSection>,
+    index: usize,
+    count: usize,
+) -> Result<()> {
+    ensure!(index < count, "catalog input outside execution context");
+    match (source, section) {
+        (CatalogSource::Direct, None) => Ok(()),
+        (CatalogSource::LaneMerge, Some(section)) => {
+            ensure!(
+                section.merged_count == 1
+                    && index == count - 1
+                    && matches!(section.merges.as_slice(), [merge]
+                        if merge.lane == lane && merge.from != 0 && merge.from == merge.to),
+                "catalog input is not the single merged transaction of the expected lane block"
+            );
+            Ok(())
+        }
+        _ => Err(eyre!(
+            "catalog transaction has a different execution source"
+        )),
+    }
+}
+
+fn verify_catalog_execution(
     verified: &VerifiedSumeragiBlock,
     network: &NetworkId,
     committed: &CommittedTransaction,
     transaction: &SignedTransaction,
     route: RoutingDecision,
+    source: CatalogSource,
 ) -> Result<()> {
     ensure!(
         committed.entrypoint() == &TransactionEntrypoint::External(transaction.clone()),
@@ -84,10 +126,17 @@ fn verify_ordinary_execution(
         .execution_context()
         .ok_or_else(|| eyre!("missing execution context"))?;
     ensure!(
-        context.lane_merge.is_none() && context.external.len() == block.network_entrypoint_count(),
-        "ordinary catalog carrier has another execution source or incomplete route contexts"
+        context.external.len() == block.network_entrypoint_count(),
+        "catalog carrier has incomplete route contexts"
     );
     let index = usize::try_from(committed.entrypoint_proof.leaf_index())?;
+    verify_catalog_source(
+        source,
+        route.lane_id,
+        context.lane_merge.as_ref(),
+        index,
+        context.external.len(),
+    )?;
     let expected = ExternalExecutionContext::new(
         transaction.hash_as_entrypoint(),
         route.lane_id,
@@ -219,12 +268,13 @@ mod tests {
     #[test]
     fn current_catalog_proof_binds_real_ordinary_route_and_success() {
         let (chain, transaction, verified, _) = fixture();
-        verify_ordinary_execution(
+        verify_catalog_execution(
             &verified,
             &chain.network_id(),
             &committed(verified.block()),
             &transaction,
             RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+            CatalogSource::Direct,
         )
         .unwrap();
     }
@@ -235,24 +285,26 @@ mod tests {
         let route = RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL);
         let original = committed(verified.block());
         assert!(
-            verify_ordinary_execution(
+            verify_catalog_execution(
                 &verified,
                 &chain.network_id(),
                 &original,
                 &transaction,
                 RoutingDecision::new(LaneId::new(1), DataSpaceId::UNIVERSAL),
+                CatalogSource::Direct,
             )
             .is_err()
         );
         let mut changed = original.clone();
         changed.output_hash = HashOf::from_untyped_unchecked(Hash::new(b"substituted output"));
         assert!(
-            verify_ordinary_execution(
+            verify_catalog_execution(
                 &verified,
                 &chain.network_id(),
                 &changed,
                 &transaction,
-                route
+                route,
+                CatalogSource::Direct,
             )
             .is_err()
         );
@@ -271,17 +323,18 @@ mod tests {
             .unwrap()
             .sign(signer.private_key());
         assert!(
-            verify_ordinary_execution(
+            verify_catalog_execution(
                 &verified,
                 &chain.network_id(),
                 &original,
                 &changed_signer,
-                route
+                route,
+                CatalogSource::Direct,
             )
             .is_err()
         );
         assert!(
-            verify_ordinary_execution(
+            verify_catalog_execution(
                 &verified,
                 &NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
                     b"foreign genesis"
@@ -289,9 +342,60 @@ mod tests {
                 &original,
                 &transaction,
                 route,
+                CatalogSource::Direct,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn catalog_permission_requires_the_exact_single_lane_suffix() {
+        use iroha_data_model::sumeragi_lanes::SumeragiLaneMerge;
+
+        let lane = LaneId::new(9);
+        let merge = SumeragiLaneMerge {
+            lane,
+            incarnation: [1; 32],
+            from: 1,
+            to: 1,
+            tip_hash: [2; 32],
+            tip_result: [3; 32],
+        };
+        let mut section = SumeragiLaneMergeSection {
+            merges: vec![merge],
+            time_floor_ms: 10,
+            merged_count: 1,
+        };
+        let check = |section: &SumeragiLaneMergeSection| {
+            verify_catalog_source(CatalogSource::LaneMerge, lane, Some(section), 1, 2)
+        };
+        check(&section).unwrap();
+        assert!(verify_catalog_source(CatalogSource::Direct, lane, Some(&section), 1, 2).is_err());
+        assert!(verify_catalog_source(CatalogSource::LaneMerge, lane, None, 1, 2).is_err());
+        assert!(
+            verify_catalog_source(CatalogSource::LaneMerge, lane, Some(&section), 0, 2).is_err()
+        );
+        assert!(
+            verify_catalog_source(CatalogSource::LaneMerge, lane, Some(&section), 0, 0).is_err()
+        );
+        for count in [0, 2, u32::MAX] {
+            section.merged_count = count;
+            assert!(check(&section).is_err());
+        }
+        section.merged_count = 1;
+        for (id, from, to) in [(8, 1, 1), (9, 0, 0), (9, 1, 2), (9, 2, 1)] {
+            section.merges[0] = SumeragiLaneMerge {
+                lane: LaneId::new(id),
+                from,
+                to,
+                ..merge
+            };
+            assert!(check(&section).is_err());
+        }
+        section.merges = vec![merge, merge];
+        assert!(check(&section).is_err());
+        section.merges.clear();
+        assert!(check(&section).is_err());
     }
 
     #[test]

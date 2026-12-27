@@ -1,6 +1,7 @@
 //! Replay checks of genuine certified copies: a clean copy, a certified result this build does not
 //! reproduce, an absent body, a snapshot start on a whole-store copy and the upgrade checkpoint.
 
+pub(super) use super::super::tests::inventory;
 use super::super::{
     NativeReplaySeed,
     tests::{fixture, keyed_fixture},
@@ -13,9 +14,10 @@ use crate::{
 };
 use iroha_data_model::prelude::*;
 use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID};
+#[cfg(windows)]
 use std::collections::BTreeMap;
 
-fn run<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn run<T: Send + 'static>(test: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .name("replay-check".into())
         .stack_size(32 * 1024 * 1024)
@@ -75,32 +77,196 @@ fn replay_copy_preserves_portable_prefix_and_sparse_body_unavailability() {
     });
 }
 
-/// Every file under `root` with its bytes.
-fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir() {
-                visit(root, &entry.path(), files);
-            } else if entry.file_type().unwrap().is_file() {
-                files.insert(
-                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(entry.path()).unwrap(),
-                );
-            }
-        }
-    }
-    let mut files = BTreeMap::new();
-    visit(root, root, &mut files);
-    files
+#[cfg(windows)]
+#[test]
+fn inventory_checks_the_locked_root_and_reads_nested_namesakes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let name = crate::kura::STORE_ROOT_LOCK_FILE_NAME;
+    let lock = Kura::acquire_store_root_lock(root, true).unwrap();
+    let nested = Path::new("nested").join(name);
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join(&nested), b"nested bytes").unwrap();
+    assert_eq!(
+        inventory(root),
+        BTreeMap::from([
+            (PathBuf::from(name), Vec::new()),
+            (nested, b"nested bytes".to_vec())
+        ])
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let mut copied = 0;
+    copy_tree(root, destination.path(), &mut copied, &mut |_| {}).unwrap();
+    assert_eq!(copied, 12);
+    assert!(!destination.path().join(name).exists());
+    let child = destination.path().join("nested");
+    iroha_fs::PrivateDirectory::open(&child).unwrap();
+    let file = std::fs::File::open(child.join(name)).unwrap();
+    iroha_fs::FileSnapshot::of(&file, true).unwrap();
+    assert_eq!(std::fs::read(child.join(name)).unwrap(), b"nested bytes");
+    drop(lock);
 }
 
-fn index(height: u64) -> NonZeroUsize {
+#[cfg(windows)]
+#[test]
+fn replay_copy_preserves_empty_locked_files_and_refuses_locked_data() {
+    use iroha_fs::{FileIdentity, OwnerDirectory, PublishMode};
+    use std::ffi::OsStr;
+
+    let source = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let input = OwnerDirectory::open(source.path()).unwrap();
+    let output = OwnerDirectory::open(destination.path()).unwrap();
+    let name = OsStr::new(".custody.lock");
+    let lock = input.open_lock(name).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(copy_private_file(&input, &output, name).unwrap(), 0);
+    let copy = output.open_existing_lock(name).unwrap();
+    assert_eq!(copy.metadata().unwrap().len(), 0);
+    assert_ne!(
+        FileIdentity::of(&copy).unwrap(),
+        FileIdentity::of(&lock).unwrap()
+    );
+    copy.try_lock().unwrap();
+    output.require_same_lock(name, &copy).unwrap();
+    input.require_same_lock(name, &lock).unwrap();
+    assert!(input.open_existing_lock(name).unwrap().try_lock().is_err());
+
+    let data = OsStr::new("locked.data");
+    input
+        .write_private_atomic(data, b"data", PublishMode::CreateNew)
+        .unwrap();
+    let held = input.open_existing_lock(data).unwrap();
+    held.try_lock().unwrap();
+    let error = copy_private_file(&input, &output, data).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(33));
+    input.require_same_lock(data, &held).unwrap();
+}
+
+#[cfg(windows)]
+fn linked_replay_files(first: &Path, second: &Path, bytes: &[u8]) {
+    for path in [first, second] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    std::fs::write(first, bytes).unwrap();
+    std::fs::hard_link(first, second).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_materializes_private_independent_tiered_and_offloaded_leaves() {
+    use iroha_fs::{FileMetadata, PrivateDirectory};
+
+    let from = tempfile::tempdir().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let previous = Path::new("da_wsv_snapshots/00000000000000000011");
+    let latest = Path::new("tiered_state/00000000000000000012");
+    let leaves = [
+        (PathBuf::from("manifest/0.json"), b"chunk".as_slice()),
+        (
+            PathBuf::from(format!("accounts/7-{}.bin", "ab".repeat(32))),
+            b"cold".as_slice(),
+        ),
+    ];
+    let originals = leaves.map(|(leaf, bytes)| {
+        let first = from.path().join(previous).join(&leaf);
+        linked_replay_files(&first, &from.path().join(latest).join(&leaf), bytes);
+        let original = FileMetadata::symlink_metadata(&first).unwrap();
+        (leaf, bytes, original)
+    });
+    let mut copied = 0;
+    let mut reported = 0;
+    copy_tree(from.path(), to.path(), &mut copied, &mut |n| reported = n).unwrap();
+    let expected = originals
+        .iter()
+        .map(|(_, _, file)| 2 * file.len())
+        .sum::<u64>();
+    assert_eq!(copied, expected);
+    assert_eq!(reported, expected);
+    for (leaf, bytes, original) in originals {
+        let mut copies = Vec::new();
+        for height in [previous, latest] {
+            let path = height.join(&leaf);
+            let source = from.path().join(&path);
+            let retained = FileMetadata::symlink_metadata(&source).unwrap();
+            assert_eq!(retained.identity(), original.identity());
+            assert_eq!(retained.links(), 2);
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+            let target = to.path().join(&path);
+            let private = PrivateDirectory::open(target.parent().unwrap()).unwrap();
+            let name = target.file_name().unwrap();
+            let copy = private.open_retained_private(name).unwrap();
+            assert_eq!(private.read(name, bytes.len()).unwrap().as_slice(), bytes);
+            let id = copy.identity().unwrap();
+            assert_ne!(id, original.identity());
+            assert!(!copies.contains(&id));
+            copies.push(id);
+            copy.revalidate().unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_refuses_journal_links_wrong_names_and_duplicate_heights() {
+    let first = "tiered_state/00000000000000000001/manifest/0.json";
+    for (a, b) in [
+        ("blocks.data", "blocks.index"),
+        (first, "tiered_state/00000000000000000002/manifest/1.json"),
+        (
+            first,
+            "da_wsv_snapshots/00000000000000000001/manifest/0.json",
+        ),
+        (first, "other/00000000000000000002/manifest/0.json"),
+    ] {
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        linked_replay_files(&from.path().join(a), &from.path().join(b), b"data");
+        let mut copied = 0;
+        let result = copy_tree(from.path(), to.path(), &mut copied, &mut |_| {});
+        assert!(
+            matches!(result, Err(ReplayCheckError::Copy { .. })),
+            "{a} -> {b}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn replay_copy_refuses_external_snapshot_links_before_and_during_copy() {
+    for during_copy in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("store");
+        let to = tempfile::tempdir().unwrap();
+        let first = from.join("tiered_state/00000000000000000001/manifest/0.json");
+        let second = from.join("tiered_state/00000000000000000002/manifest/0.json");
+        let outside = directory.path().join("outside");
+        linked_replay_files(&first, &second, b"chunk");
+        if !during_copy {
+            std::fs::hard_link(&first, &outside).unwrap();
+        }
+        let mut copied = 0;
+        let mut injected = false;
+        let result = copy_tree(&from, to.path(), &mut copied, &mut |_| {
+            if during_copy && !injected {
+                std::fs::hard_link(&first, &outside).unwrap();
+                injected = true;
+            }
+        });
+        assert_eq!(injected, during_copy);
+        assert!(matches!(result, Err(ReplayCheckError::Copy { .. })));
+        for path in [first, second, outside] {
+            assert_eq!(std::fs::read(path).unwrap(), b"chunk");
+        }
+    }
+}
+
+pub(super) fn index(height: u64) -> NonZeroUsize {
     NonZeroUsize::new(usize::try_from(height).unwrap()).unwrap()
 }
 
 /// Commit one genuine transfer at `time_ms`.
-fn transfer(chain: &mut CertifiedTestChain, asset: &AssetId, time_ms: u64) {
+pub(super) fn transfer(chain: &mut CertifiedTestChain, asset: &AssetId, time_ms: u64) {
     let transaction = chain.sign(
         &ALICE_KEYPAIR,
         [Transfer::asset_quantity(asset.clone(), 1_u32, BOB_ID.clone()).into()],
@@ -111,16 +277,21 @@ fn transfer(chain: &mut CertifiedTestChain, asset: &AssetId, time_ms: u64) {
 
 /// The original configuration's empty State on a temporary store holding the chain's blocks.
 fn genesis_destination(chain: &CertifiedTestChain, seed: &NativeReplaySeed) -> Arc<State> {
+    genesis_destination_from(chain.kura(), seed)
+}
+
+/// The original configuration's empty State on a temporary store holding every durable block of
+/// `source`, which is only read.
+pub(super) fn genesis_destination_from(source: &Kura, seed: &NativeReplaySeed) -> Arc<State> {
     let genesis = seed
         .source
         .get_block(NonZeroUsize::MIN, &seed.budget)
         .unwrap()
         .unwrap();
     let state = seed.initialize_destination(&genesis).unwrap();
-    let tip = chain.kura().exact_durable_blocks_count().unwrap();
+    let tip = source.exact_durable_blocks_count().unwrap();
     for height in state.kura().blocks_count() + 1..=tip {
-        let block = chain
-            .kura()
+        let block = source
             .get_block(NonZeroUsize::new(height).unwrap(), &seed.budget)
             .unwrap()
             .unwrap();
@@ -131,7 +302,22 @@ fn genesis_destination(chain: &CertifiedTestChain, seed: &NativeReplaySeed) -> A
 
 /// The State a snapshot of the original chain restores on a copy, configured with the process
 /// policies the original State executed with, as startup installs them from configuration.
-fn restored_destination(seed: &NativeReplaySeed, snapshot: &str, kura: &Arc<Kura>) -> Arc<State> {
+pub(super) fn restored_destination(
+    seed: &NativeReplaySeed,
+    snapshot: &str,
+    kura: &Arc<Kura>,
+) -> Arc<State> {
+    decode(seed, snapshot, kura)
+        .expect("the copied certified successor authenticates the snapshot World")
+}
+
+/// Decode `snapshot` on `kura` and install the original process policies; see
+/// [`restored_destination`].
+pub(super) fn decode(
+    seed: &NativeReplaySeed,
+    snapshot: &str,
+    kura: &Arc<Kura>,
+) -> Result<Arc<State>, crate::state::deserialize::StateRestoreError> {
     let mut state = crate::state::deserialize::KuraSeed {
         execution_budget: seed.budget.clone(),
         kura: Arc::clone(kura),
@@ -142,18 +328,17 @@ fn restored_destination(seed: &NativeReplaySeed, snapshot: &str, kura: &Arc<Kura
         #[cfg(feature = "telemetry")]
         telemetry: crate::telemetry::StateTelemetry::default(),
     }
-    .into_state_from_json_str_with_configured_nexus(snapshot, seed.nexus.clone())
-    .expect("the copied certified successor authenticates the snapshot World");
+    .into_state_from_json_str_with_configured_nexus(snapshot, seed.nexus.clone())?;
     state.install_node_zk(seed.zk.clone()).unwrap();
     state.install_crypto_snapshot_for_isolated_replay((*seed.crypto).clone());
     state.set_oracle(seed.oracle.clone());
     state.install_node_fraud_monitoring(seed.fraud.clone());
     state.set_gov(seed.governance.clone());
     let _ = state.install_node_content(seed.content.clone());
-    Arc::from(state)
+    Ok(Arc::from(state))
 }
 
-fn inputs(seed: &NativeReplaySeed, state: Arc<State>) -> ReplayCheckInputs {
+pub(super) fn inputs(seed: &NativeReplaySeed, state: Arc<State>) -> ReplayCheckInputs {
     ReplayCheckInputs {
         source_lanes: state.kura().store_root().join("lanes"),
         state,
@@ -244,11 +429,15 @@ fn certified_result_this_build_does_not_reproduce_names_the_first_differing_comp
                 Some(norito::encode_canonical(&qc).unwrap()),
             )
             .unwrap();
-        let report = check_replay(
+        let (report, identity) = check_replay_with_identity(
             inputs(&seed, genesis_destination(&chain, &seed)),
             &mut |_, _| {},
         )
         .unwrap();
+        assert!(
+            identity.is_none(),
+            "a divergent execution cannot attest identity"
+        );
         assert_eq!(
             report,
             ReplayCheckReport {
@@ -270,7 +459,7 @@ fn certified_result_this_build_does_not_reproduce_names_the_first_differing_comp
 
 #[test]
 fn absent_body_is_missing_history_above_the_reproduced_prefix() {
-    run(|| {
+    let refused = run(|| {
         let (mut chain, seed, asset) = fixture();
         transfer(&mut chain, &asset, 1_200);
         let destination = genesis_destination(&chain, &seed);
@@ -278,7 +467,7 @@ fn absent_body_is_missing_history_above_the_reproduced_prefix() {
             .kura()
             .corrupt_canonical_body_for_testing(index(3))
             .unwrap();
-        let report = check_replay(inputs(&seed, destination), &mut |_, _| {}).unwrap();
+        let report = check_replay(inputs(&seed, Arc::clone(&destination)), &mut |_, _| {}).unwrap();
         assert_eq!(
             report,
             ReplayCheckReport {
@@ -287,7 +476,18 @@ fn absent_body_is_missing_history_above_the_reproduced_prefix() {
                 outcome: ReplayCheckOutcome::MissingHistory { height: 3 },
             }
         );
+        assert_eq!(destination.committed_height(), 2);
+        let mut progressed = false;
+        let retry = check_replay(inputs(&seed, destination), &mut |_, _| progressed = true);
+        !progressed
+            && matches!(retry, Err(ReplayCheckError::Start(error))
+                if matches!(error.as_ref(), NodeError::Input(reason)
+                    if reason.contains("fresh authenticated snapshot claim")))
     });
+    assert!(
+        refused,
+        "a cold replay prefix must never qualify as a snapshot"
+    );
 }
 
 #[test]
@@ -318,7 +518,7 @@ fn whole_store_copy_replays_from_an_authenticated_snapshot_without_touching_the_
         let state = restored_destination(&seed, snapshot.as_json(), &copy);
         assert_eq!(state.committed_height(), 3);
         let mut replayed = Vec::new();
-        let report = check_replay(inputs(&seed, state), &mut |height, _| {
+        let report = check_replay(inputs(&seed, Arc::clone(&state)), &mut |height, _| {
             replayed.push(height);
         })
         .unwrap();
@@ -331,6 +531,12 @@ fn whole_store_copy_replays_from_an_authenticated_snapshot_without_touching_the_
             }
         );
         assert_eq!(replayed, [4, 5], "only blocks above the snapshot execute");
+        assert!(matches!(
+            check_replay(inputs(&seed, state), &mut |_, _| {
+                panic!("a tip has no successor to replay");
+            }),
+            Err(ReplayCheckError::Destination(_))
+        ));
         assert_eq!(
             inventory(&chain.kura().store_root()),
             source,
@@ -538,4 +744,174 @@ fn rejection_and_start_describe_themselves() {
     assert_eq!(rejected.first.actual, "rejected");
     assert_eq!(ReplayCheckStart::Genesis.height(), 0);
     assert_eq!(ReplayCheckStart::Snapshot(4).height(), 4);
+}
+
+#[test]
+fn authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lane_history() {
+    let kept_without_restore = run(|| {
+        use crate::{
+            runtime::checkpoint::{History as _, adoption_record, attest_anchor},
+            snapshot::CapturedStateSnapshot,
+            state::{StateReadOnly as _, StateReadOnlyWithTransactions as _},
+            sumeragi::{
+                certified_chain::CertifiedChain,
+                lanes::{
+                    lane_policy,
+                    merge::{
+                        advance_retirement, assert_original_burn, paid_instruction,
+                        retirement_fixture,
+                    },
+                    store::{frame_name, retirement::pin_history},
+                },
+                test_chain::fixture_keys,
+            },
+        };
+        use iroha_data_model::{
+            isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1,
+            runtime::checkpoint::RuntimeAdoptionAnchorV1,
+        };
+
+        let (mut chain, follower, stores, key, original) = retirement_fixture();
+        let record = chain.state().view().world().sumeragi_lanes().lanes[0].clone();
+        let instance = stores.instance(record.lane, &record.incarnation);
+        drop((follower, stores));
+        let mut policy = lane_policy(chain.state().view().world()).unwrap().unwrap();
+        policy.fixed.clear();
+        policy.routes.clear();
+        let close = paid_instruction(
+            &chain,
+            &key,
+            iroha_data_model::isi::SetParameter::new(
+                iroha_data_model::parameter::Parameter::Custom(policy.into_custom_parameter()),
+            )
+            .into(),
+            19_999,
+        );
+        assert_eq!(chain.commit_at(20_000, vec![close]), [true]);
+        let retirement = chain
+            .state()
+            .view()
+            .world()
+            .sumeragi_lanes()
+            .lane(record.lane)
+            .unwrap()
+            .retirement_height()
+            .unwrap();
+        while chain.height() < retirement + 3 {
+            advance_retirement(&mut chain);
+        }
+        // The checkpoint covers both the last merge and the complete undo generation.
+        // Every validator checks the real predecessor and successor before attesting.
+        let height = retirement + 2;
+        let floor = UpgradeCheckpointV1 {
+            height,
+            block_hash: chain.committed(height).block_hash(),
+        };
+        let anchor = {
+            let view = chain.state().view();
+            let history = CertifiedChain::new(&view).unwrap();
+            let record = adoption_record(&history, &chain.network_id(), Some(&floor)).unwrap();
+            let committee = history.committee(height).unwrap();
+            let attestations = fixture_keys()
+                .iter()
+                .map(|validator| {
+                    attest_anchor(
+                        &history,
+                        &chain.network_id(),
+                        Some(&floor),
+                        &committee,
+                        &record,
+                        validator,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            RuntimeAdoptionAnchorV1 {
+                record,
+                attestations,
+            }
+        };
+        let ratify = paid_instruction(
+            &chain,
+            &key,
+            RatifyRuntimeAdoptionAnchorV1 { anchor }.into(),
+            29_999,
+        );
+        assert_eq!(chain.commit_at(30_000, vec![ratify]), [true]);
+        assert_eq!(chain.kura().history_boundary(), Some(floor));
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        advance_retirement(&mut chain);
+        let tip = chain.state().view().native_execution_tip().unwrap();
+        let root = chain.state().verify_replayed_state_commitment().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let config = super::super::tests::store_config(directory.path());
+        let seed = NativeReplaySeed::capture_restored(
+            chain.state(),
+            config.clone(),
+            chain.genesis_account().clone(),
+            ConsensusMode::Permissioned,
+            chain.state().nexus_snapshot(),
+            chain.state().lane_manifests.read().clone(),
+            None,
+        )
+        .unwrap();
+        let branch = directory.path().join("lanes").join(hex::encode(instance.0));
+        let first = branch.join(frame_name(1));
+        let mut copied = 0;
+        copy_tree(
+            &chain.kura().store_root(),
+            directory.path(),
+            &mut copied,
+            &mut |_| {},
+        )
+        .unwrap();
+        let original_bytes = std::fs::read(&first).unwrap();
+        let boot = |already_discharged: bool| {
+            let (kura, _) = Kura::new_with_configured_lane_catalog(
+                &config,
+                &seed.nexus.lane_config,
+                &seed.nexus.configured_lane_catalog,
+            )
+            .unwrap();
+            assert!(!kura.is_temporary_staging());
+            assert_eq!(kura.history_boundary(), Some(floor));
+            let state = restored_destination(&seed, snapshot.as_json(), &kura);
+            if already_discharged {
+                assert!(state.authenticate_restored_keyed_state().unwrap());
+            }
+            let prepared = crate::sumeragi::node::prepare(PrepareInputs {
+                state: state.clone(),
+                events: tokio::sync::broadcast::channel(16).0,
+                genesis: None,
+                genesis_account: seed.genesis_account.clone(),
+                consensus_mode: seed.consensus_mode,
+            })
+            .unwrap();
+            assert_eq!(state.view().native_execution_tip(), Some(tip));
+            assert_eq!(state.verify_replayed_state_commitment().unwrap(), root);
+            assert!(state.view().has_entrypoint(original.hash_as_entrypoint()));
+            assert_original_burn(&state);
+            drop(prepared);
+        };
+        boot(true);
+        if !first.is_file() {
+            return false;
+        }
+        let reader = pin_history(&iroha_fs::OwnerDirectory::open(&branch).unwrap()).unwrap();
+        boot(false);
+        assert_eq!(std::fs::read(&first).unwrap(), original_bytes);
+        drop(reader);
+        boot(false);
+        assert!(
+            !first.exists(),
+            "released frames remained after a verified boot"
+        );
+        boot(false);
+        assert!(!first.exists(), "replay reconstructed the retired branch");
+        true
+    });
+    assert!(
+        kept_without_restore,
+        "a nonempty State alone cannot release retired history"
+    );
 }

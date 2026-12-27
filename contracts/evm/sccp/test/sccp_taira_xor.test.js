@@ -2610,6 +2610,55 @@ for (const hardfork of HARDFORKS) {
         assert.equal(await dest.view("opCount"), 3n);
       });
 
+      scenario(run, "a cached handoff confirms its checkpoint only when installed", {}, async (ctx) => {
+        const { taira, dest, signedBy } = ctx;
+        const ordinary = taira.block(1010n, ms(T0 + 10n), []);
+        const first = taira.certify(ordinary);
+        const other = forgerOf(ctx);
+        const higher = other.certify(other.block(1030n, ms(T0 + 30n), []));
+        const item = transferOf(ctx, { nonce: 1 });
+        const handoff = taira.block(1020n, ms(T0 + 20n), [item], { rotate: "key", nextCommittee: committeeOf(4, 1) });
+        const certificate = taira.certify(handoff);
+        const proof = proofOf(taira, item, handoff);
+        const pair = [stored(handoff), rotated(handoff, ms(T0 + 20n) + VALIDITY_MS)];
+        const state = () => dest.state({ heights: [1010n, 1020n, 1030n], nonces: [item.nonce] });
+
+        const recorded = ok(ctx, await submit(ctx, [first], { at: T0 + 100n }));
+        assertLogs(ctx, recorded, [published(first), stored(ordinary)], "ordinary checkpoint");
+        const initial = await state();
+        refused(ctx, await submit(ctx, [first]), "NothingToDo");
+        assert.deepEqual(await state(), initial, "a cached nonrotation is still a no-op");
+
+        // The two orders must leave the same token, checkpoint and committee state.
+        const fresh = await onSnapshot(ctx, async () => {
+          assertLogs(ctx, ok(ctx, await submit(ctx, [certificate])), [published(certificate), ...pair], "fresh handoff");
+          assertLogs(ctx, ok(ctx, await finalizeStored(ctx, handoff.x, proof)), minted(item), "mint after rotation");
+          return state();
+        });
+        const inline = ok(ctx, await finalizeInline(ctx, certificate, proof));
+        assertLogs(ctx, inline, [published(certificate), stored(handoff), ...minted(item)], "inline mint");
+        assert.equal((await committeeState(dest)).generation, GENERATION, "inline use did not rotate");
+
+        // A cached V3 conflict latches before the confirmation or installation.
+        await onSnapshot(ctx, async () => {
+          ok(ctx, await submit(ctx, [higher]));
+          const expected = await state();
+          const conflict = ok(ctx, await submit(ctx, [certificate]));
+          assertLogs(ctx, conflict, [latched(3, handoff, signedBy.root)], "cached rotation below high");
+          expected.equivocated = true;
+          expected.live = false;
+          expected.committee.until_ms = 0;
+          assert.deepEqual(await state(), expected, "the conflict changed only the latch");
+        });
+
+        // No republished certificate or extra event for the stored nonrotation.
+        assertLogs(ctx, ok(ctx, await submit(ctx, [first, certificate])), pair, "cached handoff log order");
+        assert.deepEqual(await state(), fresh, "a cached installation is identical to a fresh installation");
+        refused(ctx, await submit(ctx, [certificate]), "CommitteeNotAccepted");
+        assert.deepEqual(await state(), fresh, "the retired committee cannot replay the handoff");
+        assert.equal(await dest.view("balanceOf", [item.recipient]), item.amount);
+      });
+
       scenario(run, "submitCheckpoints batches: atomic, but a latch and a lost Live stop", {}, async (ctx) => {
         const { taira, dest } = ctx;
         const blocks = [0n, 1n, 2n, 3n].map((offset) => taira.block(1010n + offset, ms(T0 + 10n + offset), []));

@@ -10,17 +10,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
 /// Maximum speculative capacity reserved before bytes have been observed (64 KiB).
 const MAX_INITIAL_READ_RESERVATION: usize = 64 * 1024;
 /// Maximum size of the resolver's Norito JSON configuration (1 MiB).
@@ -318,7 +307,9 @@ fn trusted_private_file_path(_path: &Path, label: &str) -> Result<PathBuf> {
 fn open_direct_file(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut options = OpenOptions::new();
-    options.read(true).custom_flags(O_NOFOLLOW_FLAG);
+    options
+        .read(true)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     options.open(path)
 }
 #[cfg(windows)]
@@ -554,6 +545,18 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("unsupported policy is an I/O error");
         assert_eq!(io_error.kind(), std::io::ErrorKind::Unsupported);
+    }
+    /// The flag has a different value on ARM Linux, so the open itself must refuse, without the checks
+    /// around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_open_refuses_a_symbolic_link() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::write(&target, b"ab").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(open_direct_file(&target).is_ok());
+        assert!(open_direct_file(&link).is_err());
     }
     #[cfg(unix)]
     #[test]

@@ -170,8 +170,8 @@ the transport never abandons an attempt or starts key generation automatically.
 The generic installed selector now uses one independently signed application release and
 asset-independent enrollment templates. A separate bounded registration source must prove a
 successful direct Global Register under the installed genesis before it can select the exact
-asset, incarnation, scale and consenting reserve. The original CBSI/BPNG selections remain
-specific deployment authentication adapters. Neither the generic selector nor the operator
+asset, incarnation, scale and consenting reserve. CBSI retains a dedicated
+deployment authentication adapter. Neither the generic selector nor the operator
 `iroha offline registration-package` command contains a token allowlist or grants enrollment
 from caller-supplied metadata. The package command publishes a fresh immutable source only
 after native verification; importing it cannot change the installed trust root. TODO: qualify

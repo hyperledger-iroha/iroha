@@ -4,7 +4,7 @@ import Foundation
 // and the cell layout of the five lanes, the turns on top of them and the
 // katakana tiles of the card's bands. This file is a line-by-line port of
 // `crates/iroha_petal/src/{prng,rs,lanes}.rs`; the shared golden vectors in
-// `fixtures/petal/petal_stream_v5.json` pin every byte.
+// `fixtures/petal/petal_stream_v6.json` pin every byte.
 
 /// Failures of the Petal lane codec.
 public enum PetalCodecError: Error, Equatable, LocalizedError, Sendable {
@@ -334,7 +334,7 @@ public struct PetalReedSolomon: Equatable, Sendable {
 /// |------|-------|----------|------|--------|
 /// | `D` dots | 240 ring slots × 1 bit | 30 B | 19 B | 11 B |
 /// | `F0`–`F3` petals | 840 field cells of one sector × 1 bit | 105 B | 83 B | 22 B |
-/// | `T0`–`T3` turns | 360 lit petals of one sector × 2 bits | 90 B | 68 B | 22 B |
+/// | `T0`–`T3` turns | 360–424 lit petals of one sector × 2 bits | 90–106 B | 68 B | 22–38 B |
 ///
 /// Bit order is most-significant-bit first.
 public enum PetalLane: Hashable, Sendable {
@@ -352,7 +352,7 @@ public enum PetalLane: Hashable, Sendable {
     /// Bytes of the per-lane header (`tag`, `frame` high, `frame` low).
     public static let headerLength = 3
     /// Most atoms one frame can carry (the four field lanes and lane `D`).
-    public static let atomsPerFrame = 21
+    public static let atomsPerFrame = 20
     /// Field cells of a sector that carry no bit (they stay dark).
     public static let spareSectorCells = PetalLayout.sectorCellCount - 105 * 8
 
@@ -375,7 +375,7 @@ public enum PetalLane: Hashable, Sendable {
     /// Data bytes (header plus atoms or beacon).
     public var dataLength: Int { wordLength - parityLength }
 
-    /// Atoms the lane carries; lane `D` carries one only on non-beacon frames.
+    /// Number of 16-byte slots. Each beacon occupies one slot.
     public var atomCount: Int {
         switch self {
         case .d: return 1
@@ -487,8 +487,8 @@ public struct PetalFrameCells: Equatable, Sendable {
     /// The glyph (`0..<16`, see ``PetalGlyphs``) every katakana tile shows, in
     /// ``PetalLayout/kanaTiles`` order.
     public private(set) var kanaGlyphs: [UInt8]
-    /// Whether every katakana tile is light (filled, glyph in ink) rather than
-    /// dark (glyph in pink), in ``PetalLayout/kanaTiles`` order.
+    /// Whether each katakana tile has a light fill and an ink glyph,
+    /// in ``PetalLayout/kanaTiles`` order.
     public private(set) var kanaLight: [Bool]
 
     /// Builds the cells from the transmitted codewords of lane `D` and the
@@ -584,9 +584,9 @@ public struct PetalFrameCells: Equatable, Sendable {
         return word
     }
 
-    /// Turns the carriers of every sector to show its transmitted turn
-    /// codeword (see ``PetalTurns``; sector 0 first); a sector with too few
-    /// lit petals stays unturned.
+    /// Places the core turn codewords in sector order and computes extra
+    /// parity for remaining carriers. A sector with too few lit petals
+    /// for the core stays unturned.
     ///
     /// - Throws: ``PetalCodecError/invalidShape`` unless there are four
     ///   codewords of ``PetalTurns/wordLength`` bytes.
@@ -599,18 +599,19 @@ public struct PetalFrameCells: Equatable, Sendable {
     }
 
     mutating func setTurnsValidated(_ words: [[UInt8]]) {
-        for (sector, word) in words.enumerated() {
+        for (sector, core) in words.enumerated() {
             for cell in PetalTurns.carrierOrders[sector] { turns[cell] = 0 }
-            guard let chosen = PetalTurns.carriers(petals, sector: sector) else { continue }
+            guard let chosen = PetalTurns.physicalCarriers(petals, sector: sector) else { continue }
+            let word = chosen.count > PetalTurns.carriersPerSector
+                ? PetalTurns.extendedWord(sector: sector, core: core) : core
             for (index, cell) in chosen.enumerated() {
                 turns[cell] = PetalTurns.carrierPosition(word, index: index)
             }
         }
     }
 
-    /// Packs the turns of the carriers of sector `sector` (`0..<4`) into its
-    /// turn codeword, or `nil` when the sector has too few lit petals to carry
-    /// one.
+    /// Packs the first 360 carriers of `sector` into its core turn codeword.
+    /// Returns `nil` when the sector has too few lit petals to carry one.
     public func turnWord(sector: Int) -> [UInt8]? {
         guard let chosen = PetalTurns.carriers(petals, sector: sector) else { return nil }
         var word = [UInt8](repeating: 0, count: PetalTurns.wordLength)

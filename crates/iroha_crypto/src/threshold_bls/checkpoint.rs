@@ -267,6 +267,34 @@ pub enum DkgCheckpointErrorV1 {
     Terminal,
 }
 
+// Lifecycle identity protects the local checkpoint. Its signing suite is
+// independent of the threshold share's field and the dealer equations.
+fn lifecycle_secret(key: &PrivateKey) -> Result<&[u8], DkgCheckpointErrorV1> {
+    match key.0.expose_secret() {
+        PrivateKeyInner::BlsNormal(secret) => Ok(secret.as_bytes()),
+        #[cfg(feature = "pqc")]
+        PrivateKeyInner::MlDsa(crate::MlDsaSecretKey::Dsa65(secret)) => Ok(&secret.secret),
+        _ => Err(DkgCheckpointErrorV1::Binding),
+    }
+}
+
+pub(super) fn supported_lifecycle(key: &KeyPair) -> bool {
+    key.public_key().try_algorithm().ok() == Some(key.private_key().algorithm())
+        && lifecycle_secret(key.private_key()).is_ok()
+}
+
+pub(super) fn lifecycle_cipher(
+    lifecycle: &PrivateKey,
+    domain: &[u8],
+    digest: &[u8; 32],
+) -> Result<SymmetricEncryptor<ChaCha20Poly1305>, DkgCheckpointErrorV1> {
+    let hkdf = Hkdf::<Sha256>::new(Some(domain), lifecycle_secret(lifecycle)?);
+    let mut key = Zeroizing::new([0_u8; 32]);
+    hkdf.expand(digest, &mut *key)
+        .map_err(|_| ThresholdBlsError::HkdfExpand)?;
+    Ok(SymmetricEncryptor::new_with_key(&key[..])?)
+}
+
 // This is the sole private canonical DTO; it is never a public secret export.
 // Fixed raw fields avoid all nested Vec or alignment-copy decoding. Unused slots
 // are canonical zeros and remain inside the zeroizing physical owner.
@@ -580,7 +608,7 @@ impl<P: ThresholdBlsPurpose> PreparedDkgSecretsCheckpointV1<P> {
             || (binding.phase != 1
                 && (is_zero(&binding.phase_input_hash)
                     || is_zero(&binding.previous_checkpoint_hash)))
-            || lifecycle.public_key().algorithm() != crate::Algorithm::BlsNormal
+            || !supported_lifecycle(lifecycle)
         {
             return Err(DkgCheckpointErrorV1::Binding);
         }
@@ -599,14 +627,7 @@ impl<P: ThresholdBlsPurpose> PreparedDkgSecretsCheckpointV1<P> {
         lifecycle: &PrivateKey,
         digest: &[u8; 32],
     ) -> Result<SymmetricEncryptor<ChaCha20Poly1305>, DkgCheckpointErrorV1> {
-        let PrivateKeyInner::BlsNormal(secret) = lifecycle.0.expose_secret() else {
-            return Err(DkgCheckpointErrorV1::Binding);
-        };
-        let hkdf = Hkdf::<Sha256>::new(Some(DOMAIN), secret.as_bytes());
-        let mut key = Zeroizing::new([0_u8; 32]);
-        hkdf.expand(digest, &mut *key)
-            .map_err(|_| ThresholdBlsError::HkdfExpand)?;
-        Ok(SymmetricEncryptor::new_with_key(&key[..])?)
+        lifecycle_cipher(lifecycle, DOMAIN, digest)
     }
     /// Seal the original recipient, optional original polynomial and complete accepted set.
     ///

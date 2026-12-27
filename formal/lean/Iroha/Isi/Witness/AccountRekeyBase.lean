@@ -128,8 +128,8 @@ def codec : Whole.Codec where
 
 def blank : Whole.State := by fill_empty
 
-/-- Every key uses algorithm 1, which the installed policy admits. -/
-def admission : Admission.State := {blank.admission with installed := some ⟨7, [1]⟩}
+/-- Every key uses algorithm 1, which the policy committed before the block admits. -/
+def admission : Admission.State := {blank.admission with beforeBlock := some ⟨7, [1]⟩}
 
 def reservation : Fastpq.Profile := ⟨⟨1, 1, 1, 1000, 1000, 1000⟩, 8⟩
 
@@ -140,7 +140,7 @@ def base : Whole.State :=
     fastpq := ⟨reservation, reservation, []⟩
     roles := Iroha.Isi.Witness.Registry.permState
     dir := {blank.dir with slotLength := 1}
-    signers := {blank.signers with beforePolicy := some [1], controller := fun _ => [some 1]}}
+    signers := {blank.signers with beforePolicy := some [1], accountClass := fun _ => .singleKey (some 1)}}
 
 /-- Alice, bob and any account in `more` exist; alice holds 50 units of definition 10. -/
 def ledgerOf (more : List AccountId) (holder : AccountId) : Ledger where

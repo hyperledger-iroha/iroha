@@ -209,8 +209,11 @@ fn aggregate_refresh_expired_input_refuses_without_partially_replacing_original_
 
 #[test]
 fn overdue_untouched_providers_keep_their_turn_when_one_native_read_fails() {
+    // Both observation clocks start 8 s ahead so the oldest observation needs no `Instant`
+    // underflow. They move together: `schedule` caps a retry at the observation's expiry as
+    // read from the real clocks, and that cap must stay aligned with these synthetic readings.
     let mono = Instant::now() + Duration::from_secs(8);
-    let utc = now_ms().unwrap();
+    let utc = now_ms().unwrap() + 8_000;
     let long = signed_window(utc, 86_400_000);
     let mut timings = [0, 5_000, 8_000].map(|offset| {
         Timing::select(

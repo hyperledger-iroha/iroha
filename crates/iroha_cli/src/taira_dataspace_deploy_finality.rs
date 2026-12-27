@@ -133,10 +133,50 @@ fn peer_clients<C: RunContext>(
         .collect()
 }
 
+/// One independent HTTPS trust anchor for the definition's parent only.
+#[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+pub(crate) struct ParentTlsV1 {
+    origin: String,
+    root_der_hex: String,
+}
+
+impl ParentTlsV1 {
+    fn decode(&self) -> Result<(url::Url, Vec<u8>)> {
+        let origin: url::Url = self.origin.parse().wrap_err("invalid parent_tls.origin")?;
+        require(
+            origin.scheme() == "https"
+                && self.origin == format!("{}/", origin.origin().ascii_serialization()),
+            "parent_tls.origin must be a canonical HTTPS origin ending in /",
+        )?;
+        require(
+            (2..=2 * 16_384).contains(&self.root_der_hex.len())
+                && self.root_der_hex.len().is_multiple_of(2)
+                && self
+                    .root_der_hex
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "parent_tls.root_der_hex must encode 1 to 16384 bytes as lowercase hexadecimal",
+        )?;
+        Ok((origin, hex::decode(&self.root_der_hex)?))
+    }
+}
+
+/// A validated selection is kept outside the serializable trust and the four
+/// verifier clients. No mutable process-wide TLS defaults are installed.
+pub(crate) struct ParentTransport {
+    pin: ParentTlsV1,
+    http: std::sync::Arc<dyn iroha::http::HttpTransport>,
+}
+
 /// Public target profile selected independently of the server's proof responses.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
 pub struct TrustV1 {
+    /// Omission selects the SDK's ordinary roots and preserves the profile encoding.
+    #[norito(default)]
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_tls: Option<ParentTlsV1>,
     /// Explicit network-operator pin; chain IDs are not encoded in signed genesis.
     pub(crate) chain: iroha_model_base::chain::ChainId,
     /// Explicit address-format pin selected with the network profile.
@@ -165,11 +205,53 @@ struct Authority {
 }
 
 impl TrustV1 {
+    /// Validate public transport inputs before opening either signing key.
+    pub(crate) fn admit_parent(&self, endpoint: &url::Url) -> Result<Option<ParentTransport>> {
+        let Some(pin) = &self.parent_tls else {
+            return Ok(None);
+        };
+        let (origin, root) = pin.decode()?;
+        require(
+            &origin == endpoint,
+            "parent_tls.origin differs from the dataspace network URL",
+        )?;
+        let http = iroha::http::https_transport_with_root(&origin, &root)
+            .wrap_err("invalid parent_tls HTTPS root")?;
+        Ok(Some(ParentTransport {
+            pin: pin.clone(),
+            http,
+        }))
+    }
+
+    pub(super) fn parent_client<C: RunContext>(
+        &self,
+        context: &C,
+        admitted: Option<&ParentTransport>,
+    ) -> Result<Client> {
+        require(
+            self.parent_tls.as_ref() == admitted.map(|selection| &selection.pin),
+            "admitted parent TLS selection differs from the deployment trust",
+        )?;
+        let Some(selection) = admitted else {
+            return context.client_from_config();
+        };
+        let mut builder = Client::builder(context.config().clone());
+        require(
+            builder.torii_url.as_str() == selection.pin.origin,
+            "parent TLS selection differs from the runtime endpoint",
+        )?;
+        builder.operator_key_pair = context.operator_key_pair().cloned();
+        Ok(builder.http_transport(selection.http.clone()).build()?)
+    }
+
     pub(super) fn validate(&self, network: NetworkId) -> Result<()> {
         self.authority(network).map(|_| ())
     }
 
     fn authority(&self, network: NetworkId) -> Result<Authority> {
+        if let Some(pin) = &self.parent_tls {
+            pin.decode()?;
+        }
         require(
             self.account_chain_discriminant != 0,
             "public trust profile account_chain_discriminant must be nonzero",
@@ -993,6 +1075,35 @@ enum PeerRead<T> {
     Pending,
 }
 
+/// Select the opening challenge from the driver's last acknowledged application.
+/// State may already have published the next decision while the driver still
+/// reports it as committed only. Asking for that decision can hide the lag:
+/// the requested, State and committed heights would all be identical.
+fn opening_peer_attestation<T>(
+    status: &iroha_data_model::sumeragi::SumeragiStatus,
+    read: impl FnOnce(NonZeroU64) -> Result<T>,
+) -> Result<PeerRead<T>> {
+    require(
+        !status.is_halted() && iroha_core::sumeragi::finality::status_is_consistent(status),
+        "validator finality status is halted or inconsistent",
+    )?;
+    let applied = NonZeroU64::new(status.applied_height)
+        .ok_or_else(|| eyre!("validator has no applied tip"))?;
+    // The SDK authenticates a successful response at exactly the requested
+    // height. Never accept a tip below a decision we have already observed.
+    // A lagging status by itself cannot grant another attempt.
+    match peer_attestation_progress(read(applied))? {
+        PeerRead::Verified(value) => {
+            require(
+                applied.get() == status.committed_height,
+                "validator attestation predates its observed committed tip",
+            )?;
+            Ok(PeerRead::Verified(value))
+        }
+        PeerRead::Pending => Ok(PeerRead::Pending),
+    }
+}
+
 /// Only the SDK's exact request-bound tip mismatch admits a fresh snapshot.
 /// Classify inside each worker so a pending peer cannot hide another peer's error.
 fn peer_attestation_progress<T>(read: Result<T>) -> Result<PeerRead<T>> {
@@ -1383,14 +1494,15 @@ fn complete<C: RunContext>(
     let tips = read_four_peers(&clients, discriminant, |index, client| {
         require_operation_budget(deadline, "reading validator finality tip")?;
         let peer = &trust.peers[index];
-        let height = NonZeroU64::new(client.get_sumeragi_status()?.committed_height)
-            .ok_or_else(|| eyre!("validator has no durable tip"))?;
-        let before = match peer_attestation_progress(client.get_sumeragi_finality_attestation(
-            height,
-            challenge,
-            &peer.peer_id,
-            authority.root_scope()?,
-        ))? {
+        let status = client.get_sumeragi_status()?;
+        let before = match opening_peer_attestation(&status, |height| {
+            client.get_sumeragi_finality_attestation(
+                height,
+                challenge,
+                &peer.peer_id,
+                authority.root_scope()?,
+            )
+        })? {
             PeerRead::Verified(attestation) => attestation.into_attestation(),
             PeerRead::Pending => {
                 require_operation_budget(deadline, "validator finality tip is changing")?;
@@ -1538,6 +1650,7 @@ pub(super) fn test_trust() -> TrustV1 {
     let (block, key) = crate::deployment_genesis_fixture::deployment_genesis_fixture();
     let validators = iroha_genesis::signed_genesis_validator_pops(&block).unwrap();
     TrustV1 {
+        parent_tls: None,
         chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
         account_chain_discriminant: 369,
         genesis_public_key: key.public_key().clone(),

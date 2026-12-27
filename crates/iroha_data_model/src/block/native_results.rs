@@ -1,6 +1,6 @@
 //! Structural joins for the sole global output owner. No execution authority is minted.
 use super::{
-    SignedBlock,
+    BlockResult, SignedBlock,
     execution_output::{ExecutionOutputV1, validate_execution_outputs_v1},
 };
 use crate::{fastpq::TransferTranscript, transaction::signed::TransactionEntrypoint};
@@ -44,6 +44,13 @@ impl SignedBlock {
             .result
             .as_ref()
             .ok_or("block has no execution outputs")?;
+        self.validate_attached_result_structure(result)
+    }
+
+    pub(super) fn validate_attached_result_structure(
+        &self,
+        result: &BlockResult,
+    ) -> Result<(), String> {
         result
             .axt_policy_snapshot
             .validate()

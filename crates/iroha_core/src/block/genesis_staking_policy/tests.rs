@@ -618,12 +618,30 @@ fn combined_selection_requires_exactly_one_signed_crypto_and_staking_policy() {
 }
 
 #[test]
+fn keyed_state_recipe_cannot_replace_signed_genesis_policies() {
+    let (recipe, _) =
+        crate::runtime::keyed_state::genesis::genesis_recipe([4, 5], [[0x43; 32], [0xac; 32]])
+            .unwrap();
+    let block = source(vec![
+        vec![Log::new(Level::INFO, "missing policies".into()).into()],
+        vec![SetParameter::new(Parameter::Custom(recipe)).into()],
+    ]);
+    let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
+    assert!(matches!(
+        original.initial_policies(&block),
+        Err(BlockValidationError::InvalidGenesis(
+            InvalidGenesisError::CryptoPolicy(_)
+        ))
+    ));
+}
+
+#[test]
 fn production_combined_bootstrap_installs_crypto_and_staking_at_one_pristine_cut() {
     use crate::{block::genesis_policies::GenesisPolicies, smartcontracts::Execute as _};
     let state = state();
     let block = combined_source();
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let mut initial = source.initial_policies(&block).unwrap();
+    let mut initial = Some(source.initial_policies(&block).unwrap());
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
     let result = state.block_with_recorded_pristine_carrier_stage(
@@ -688,7 +706,7 @@ fn second_policy_decoder_refusal_keeps_both_original_capabilities_and_pristine_s
     let state = state();
     let block = combined_source();
     let source = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let mut initial = source.initial_policies(&block).unwrap();
+    let mut initial = Some(source.initial_policies(&block).unwrap());
     let crypto = source.initial_crypto_policy(&block).unwrap();
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();
@@ -787,7 +805,7 @@ fn combined_initialization_pool_refusal_keeps_both_capabilities_and_retries() {
         instruction(1_000),
     ]]);
     let original = authenticate_genesis_block_intents(&block, &SAMPLE_GENESIS_ACCOUNT_ID).unwrap();
-    let mut selected = original.initial_policies(&block).unwrap();
+    let mut selected = Some(original.initial_policies(&block).unwrap());
     let source_bytes = block.canonical_wire().unwrap();
     let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let generation = state.state_view_generation();

@@ -5,6 +5,17 @@ use crate::sumeragi::test_chain::Signers;
 use iroha_executor_data_model::permission::parameter::CanSetParameters;
 use std::sync::mpsc;
 
+/// Bound on each wait for a publication response after the blocker is released.
+///
+/// Before the release a refused publication must return while the fences are
+/// held, so those waits keep their 5 s bound: that bound is the property under
+/// test. After the release the publication runs to completion and
+/// `worker.join()` waits for it anyway, so this bound only stops a hung
+/// publication from blocking the test forever. A publication that writes the
+/// durable cursor journal and appends to Kura can take well over 5 s on a
+/// loaded machine, so the bound is generous.
+const POST_RELEASE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[test]
 fn signed_lifecycle_manifest_writer_refusal_retains_preflight_and_original_retry() {
     let (authority, signer) = gen_account_in("universal");
@@ -115,11 +126,11 @@ fn signed_lifecycle_manifest_writer_refusal_retains_preflight_and_original_retry
                 if commands.send(()).is_err() {
                     break;
                 }
-                if let Ok((result, _)) = response_rx.recv_timeout(Duration::from_secs(5)) {
+                if let Ok((result, _)) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
                     attempts.push(result);
                 }
             }
-        } else if let Ok((result, _)) = response_rx.recv_timeout(Duration::from_secs(5)) {
+        } else if let Ok((result, _)) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
             attempts.push(result);
         }
         drop(commands);
@@ -241,10 +252,10 @@ fn original_append_manifest_refusal_keeps_typed_wait_and_retries_the_same_frame(
         );
         if returned_before_release {
             commands.send(()).unwrap();
-            if let Ok(attempt) = response_rx.recv_timeout(Duration::from_secs(5)) {
+            if let Ok(attempt) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
                 attempts.push(attempt);
             }
-        } else if let Ok(attempt) = response_rx.recv_timeout(Duration::from_secs(5)) {
+        } else if let Ok(attempt) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
             attempts.push(attempt);
         }
         drop(commands);
@@ -350,7 +361,7 @@ fn original_append_driver_retains_manifest_release_without_timer_or_foreign_wake
         if returned_before_release {
             commands.send(2).unwrap();
         }
-        if let Ok(observation) = response_rx.recv_timeout(Duration::from_secs(5)) {
+        if let Ok(observation) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT) {
             observations.push(observation);
         }
         drop(commands);

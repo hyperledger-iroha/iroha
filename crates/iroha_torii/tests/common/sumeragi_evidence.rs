@@ -94,10 +94,10 @@ fn evidence_fixture_authenticates_and_rejects_modified_signed_bytes() {
             assert!(consensus::verify_fast_aggregate_committed(
                 &[key],
                 &digest,
-                &vote.sig.0
+                vote.sig.bls().expect("BLS fixture signature")
             ));
             assert!(
-                iroha_crypto::Signature::from_bytes(&vote.sig.0)
+                iroha_crypto::Signature::from_bytes(vote.sig.as_bytes())
                     .verify(keys[0].public_key(), &vote.preimage())
                     .is_err(),
                 "native evidence does not use the generic signing suite"
@@ -108,7 +108,7 @@ fn evidence_fixture_authenticates_and_rejects_modified_signed_bytes() {
         assert!(!consensus::verify_fast_aggregate_committed(
             &[key],
             &changed,
-            &second.sig.0
+            second.sig.bls().expect("BLS fixture signature")
         ));
     }
 }

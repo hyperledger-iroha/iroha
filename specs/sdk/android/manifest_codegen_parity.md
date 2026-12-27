@@ -171,8 +171,8 @@ artifacts are not generic transaction builders.
   committed `runtime_provenance_policy_v1` requires, or cancels one scheduled
   change-set id. Validators attest
   support with `AttestRuntimeSupportV1` (`iroha.runtime.support.attest.v1`); a
-  scheduled change set activates at its effective height only when every
-  committee member attested and its notice elapsed, otherwise it lapses. There
+  scheduled change set can activate within its frozen window only after its
+  notice elapses and every member of that height’s committee attests. There
   is no activation instruction. The runtime emergency panel closes admission of
   definitions with `ContainRuntimeV1` (`iroha.runtime.contain.v1`, §7.1), whose
   endorsements authorize it.

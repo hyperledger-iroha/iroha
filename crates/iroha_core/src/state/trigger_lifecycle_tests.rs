@@ -441,11 +441,12 @@ fn lifecycle_executor_applies_create_enabled_and_remove_only_when_executed() {
     let mut block = state.block(header());
     // Bind the real signed-root budget required by the existing artifact apply
     // boundary. Host syscalls are driven directly below to isolate this seam.
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let signed = TransactionBuilder::new(
         state.network_id,
         ALICE_ID.clone(),
@@ -561,25 +562,8 @@ fn lifecycle_callback_failure_removes_already_executed_business_effects_from_tra
 
 #[test]
 fn lifecycle_compact_wire_identity_and_unchanged_ivm_abi() {
-    // Compact frames live in existing opaque bytes under a selected service; they leave
-    // the release wire graph and ABI V1 identities (pinned with their history in
-    // `snapshot_accounting_keeps_release_wire_and_abi_pins`) unchanged.
-    let wire = crate::release_identity::wire_schema_hash();
-    let abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-    println!("wire_schema_hash={}", iroha_crypto::Hash::prehashed(wire));
-    println!("ivm_abi_hash={}", iroha_crypto::Hash::prehashed(abi));
-    assert_eq!(
-        hex::encode(wire),
-        "6dd75f608b5935ee4de7fb9c72b1c192c6c906b0963b52cbc83a9865184727b1"
-    );
-    assert_eq!(
-        abi,
-        [
-            0x75, 0x31, 0xb4, 0x5d, 0xd9, 0xd7, 0x9a, 0xab, 0xc3, 0xa0, 0xf6, 0x4a, 0xb3, 0x0a,
-            0x05, 0x3a, 0xf8, 0x47, 0xdf, 0xe2, 0x48, 0x07, 0x8c, 0xff, 0x83, 0x9a, 0xb2, 0xe1,
-            0x4e, 0x32, 0x61, 0xa7
-        ]
-    );
+    // Compact lifecycle frames stay in opaque bytes under the selected service.
+    crate::release_identity::assert_compiled_wire_and_abi();
 }
 
 #[test]

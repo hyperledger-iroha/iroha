@@ -29,7 +29,7 @@ fn fixture() -> (
         .apply_lifecycle(&LaneLifecyclePlan {
             additions: vec![LaneConfig {
                 id: LaneId::new(5),
-                alias: "bpng".to_owned(),
+                alias: "bank".to_owned(),
                 dataspace_id: DataSpaceId::new(42),
                 ..LaneConfig::default()
             }],
@@ -40,7 +40,7 @@ fn fixture() -> (
         DataSpaceMetadata::default(),
         DataSpaceMetadata {
             id: DataSpaceId::new(42),
-            alias: "bpng".to_owned(),
+            alias: "bank".to_owned(),
             description: None,
             fault_tolerance: 1,
         },
@@ -97,7 +97,7 @@ fn native_runtime_manifest() -> RuntimeLaneManifestV1 {
     RuntimeLaneManifestV1 {
         lane_id: LaneId::new(5),
         manifest: iroha_primitives::json::Json::new(norito::json!({
-            "lane": "bpng", "version": 1, "validators": validators, "quorum": 3,
+            "lane": "bank", "version": 1, "validators": validators, "quorum": 3,
         })),
     }
 }

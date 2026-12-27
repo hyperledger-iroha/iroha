@@ -382,7 +382,8 @@ fn ledger_finality_bound_is_derived_from_consensus_limits() {
         KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1,
         MAX_COMMIT_CERTIFICATE_BYTES_V1 + row + 16_384
     );
-    assert_eq!(KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1, 1_327_104);
+    assert_eq!(MAX_COMMIT_CERTIFICATE_BYTES_V1, 1_048_576);
+    assert_eq!(KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1, 2_113_536);
 }
 
 #[test]
@@ -401,7 +402,7 @@ fn maximum_output_row_round_trips_under_the_derived_bound() {
         entrypoint_hash: genuine.entrypoint_hash,
         certificate: SumeragiCommitCertificateV1 {
             consensus_header: vec![1; 64 * 1024],
-            commit_qc: vec![2; 4 * 1024],
+            commit_qc: vec![2; 128 * 1024],
             result_preimage: vec![3; MAX_RESULT_PREIMAGE_BYTES],
         },
         inclusion: CertifiedTransactionInclusionV1 {
@@ -425,6 +426,22 @@ fn maximum_output_row_round_trips_under_the_derived_bound() {
     );
 
     let mut oversized = maximum;
+    oversized.certificate.commit_qc.push(0);
+    assert!(oversized.validate().is_err());
+    oversized.certificate.commit_qc.pop();
+    let too_large = KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1 + 1;
+    oversized.inclusion.output = network_row_of_frame_len(too_large);
+    let raw = norito::encode_canonical(&oversized).unwrap();
+    assert!(raw.len() < KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1);
+    assert!(matches!(
+        oversized.validate(),
+        Err(KagemushaWalletValidationErrorV1::EncodedSizeExceeded {
+            actual,
+            max: KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1,
+        }) if actual == too_large
+    ));
+    assert!(KagemushaWalletLedgerFinalityV1::decode_canonical(&raw).is_err());
+
     oversized.inclusion.output =
         network_row_of_frame_len(KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1);
     assert!(matches!(

@@ -24,8 +24,7 @@
 //!
 //! Application circuits live beside the engine; [`games::race_v1`] is the SORA CARS Stock race.
 //!
-//! TODO: GPU (Metal/CUDA) LDE and Merkle backends; multi-row step scheduling and separate
-//! multi-height tables to shrink wide traces' proofs.
+//! Wide dense commitments can use Metal on Apple silicon.
 
 pub mod air;
 pub mod circuit;
@@ -34,6 +33,8 @@ pub mod fri;
 pub mod games;
 pub mod hash;
 pub mod merkle;
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 pub mod ntt;
 pub mod params;
 pub mod proof;

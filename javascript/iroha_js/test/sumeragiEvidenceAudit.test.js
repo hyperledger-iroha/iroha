@@ -515,7 +515,7 @@ function sccpForgeryEvidenceRecord() {
           anchor: { core_hash: "00".repeat(32), result: "00".repeat(32), path: Array(12).fill("07".repeat(32)) },
         },
         rule: { rule: "E4", detail: null }, generation: 7, start_height: 23,
-        offenders: [{ signer: 0, lane_id: 1, validator: "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP", activation_height: 19 }],
+        offenders: [{ signer: 0, lane_id: 1, validator: "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1", activation_height: 19 }],
       },
       attribution: {
         scope: { kind: "sccp_generation", value: { generation: 7 } },

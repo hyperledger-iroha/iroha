@@ -7,10 +7,11 @@ import * as publicBrowserCrypto from "../src/public/crypto.browser.js";
 test("internal browser crypto context keeps the public browser surface closed", () => {
   const context = _createCryptoApi({});
   const seed = Buffer.alloc(32, 0x11);
+  const options = { algorithm: "ed25519" };
   assert.deepEqual(Object.keys(context), ["publicKeyFromPrivate"]);
   assert.deepEqual(
-    context.publicKeyFromPrivate(seed),
-    publicBrowserCrypto.publicKeyFromPrivate(seed),
+    context.publicKeyFromPrivate(seed, options),
+    publicBrowserCrypto.publicKeyFromPrivate(seed, options),
   );
   assert.equal("_createCryptoApi" in publicBrowserCrypto, false);
 

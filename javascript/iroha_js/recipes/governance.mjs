@@ -8,7 +8,7 @@
  *
  * Every transaction is quoted before signing. By default the script only
  * prints the resulting hashes. Set
- *   GOV_SUBMIT=1 TORII_URL=http://localhost:8080 AUTHORITY=sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV PRIVATE_KEY_HEX=...
+ *   GOV_SUBMIT=1 TORII_URL=http://localhost:8080 AUTHORITY=soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ PRIVATE_KEY_HEX=...
  * to submit them to a Torii node (requires the account to hold the relevant permissions).
  */
 import { Buffer } from "node:buffer";
@@ -30,7 +30,7 @@ const NETWORK_ID = NetworkId.parse(
 );
 const AUTHORITY =
   process.env.AUTHORITY ??
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const PRIVATE_KEY =
   process.env.PRIVATE_KEY_HEX != null
     ? Buffer.from(process.env.PRIVATE_KEY_HEX, "hex")

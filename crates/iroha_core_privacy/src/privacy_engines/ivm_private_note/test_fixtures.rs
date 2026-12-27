@@ -296,14 +296,26 @@ pub(super) fn three_output_fixture() -> ThreeOutputFixture {
                 .expect("profiled output commitment")
         })
         .collect();
-    let encrypted_template = statement.encrypted_outputs[0].clone();
-    statement.encrypted_outputs = statement
-        .output_commitments
+    // Three-output (settlement) outputs carry the hybrid `IPH1` codec.
+    let mut rng = ChaCha12Rng::seed_from_u64(0x1F81);
+    statement.encrypted_outputs = outputs
         .iter()
-        .map(|commitment| {
-            let mut encrypted = encrypted_template.clone();
-            encrypted.commitment = *commitment;
-            encrypted
+        .zip(&statement.output_commitments)
+        .zip(0_u8..)
+        .map(|((output, commitment), index)| {
+            let recipient = super::ivm_private_hybrid_recipient_public_key_v1(&[0xD1 + index; 64])
+                .expect("hybrid recipient view key");
+            super::encrypt_ivm_private_hybrid_note_with_opening_v1(
+                &mut rng,
+                statement.pool_id,
+                statement.program_id,
+                &output.note,
+                *commitment,
+                &recipient,
+                &[0xE1 + index; 32],
+                &[0xF1 + index; 32],
+            )
+            .expect("hybrid settlement output")
         })
         .collect();
     statement.nullifiers = vec![

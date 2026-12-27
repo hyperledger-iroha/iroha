@@ -176,7 +176,7 @@ def artifactRow (x : Args) (d : Deployment) (u : Upload) (n : Nat) : Artifact :=
 
 def registryRow (s : State) (x : Args) (d : Deployment) (n : Nat) : Registry :=
   { (s.models.registries (x.service, x.model)).getD ⟨d.version, none, n⟩ with
-    version := d.version, current := some x.weight, updated := n }
+    version := d.version, updated := n }
 
 def after (s : State) (x : Args) (d : Deployment) (u : Upload) (n m : Nat) : State :=
   { s with
@@ -186,7 +186,7 @@ def after (s : State) (x : Args) (d : Deployment) (u : Upload) (n m : Nat) : Sta
         ((s.models.registries (x.service, x.model)).getD ⟨d.version, none, n⟩) n)
       registries := upd s.models.registries (x.service, x.model) (some (registryRow s x d n))
       artifacts := putArtifact s.models.artifacts (artifactRow x d u m)
-      weightEvents := ⟨n, .register, x.service, x.model, x.weight, some x.weight⟩ ::
+      weightEvents := ⟨n, .register, x.service, x.model, x.weight, (registryRow s x d n).current⟩ ::
         s.models.weightEvents
       artifactEvents := ⟨m, x.service, d.version, x.model, x.artifact, some x.weight⟩ ::
         s.models.artifactEvents } }
@@ -231,14 +231,16 @@ theorem finalizes {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
   have hm := (addMax_eq_some.1 hm).2
   have hn := (State.next_eq hn).2
   refine ⟨fun k q v hq hv => ?_, ?_, hp, ?_⟩
-  · by_cases e : k = (x.service, x.model)
+  · refine putWeight_isSome _ _ _ ?_
+    by_cases e : k = (x.service, x.model)
     · subst e
-      have hq := Option.some.inj ((upd_same _ _ _).symm.trans hq)
-      subst hq
-      have hv : x.weight = v := Option.some.inj hv
-      subst hv
-      refine Option.isSome_of_eq_some ((getWeight_put _ _ _).trans (if_pos rfl))
-    · exact putWeight_isSome _ _ _ (hc k q v ((upd_other _ _ e).symm.trans hq) hv)
+      have : registryRow w.fam x d n = q := Option.some.inj ((upd_same _ _ _).symm.trans hq)
+      subst this
+      unfold registryRow at hv
+      cases hreg : w.fam.models.registries (x.service, x.model) with
+      | none => rw [hreg] at hv; cases hv
+      | some g => rw [hreg] at hv; exact hc _ g v hreg hv
+    · exact hc k q v ((upd_other _ _ e).symm.trans hq) hv
   · show m = _; omega
   · show (List.any (putWeight _ _) _ || _) = true
     rw [Bool.or_eq_true]
@@ -256,13 +258,16 @@ theorem no_replay {a a' x y} {w w' w'' : W} (h : (exec a x).run w = .ok ((), w')
   have : projected w'.fam y = projected w'.fam x := by unfold projected; rw [e1, e2, e3]
   rw [this, h1] at hp; cases hp
 
-/-- FINDING. Finalization makes the uploaded weight current at once. It carries no promotion gate and
-leaves the weight unpromoted, although promotion refuses a closed gate. -/
-theorem ungated_counterexample {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    ∃ g v, w'.fam.models.registries (x.service, x.model) = some g ∧ g.current = some x.weight ∧
+/-- Finalization keeps the current version, including an empty initial
+selection. The candidate remains unpromoted. -/
+theorem keeps_selection {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    ∃ g v, w'.fam.models.registries (x.service, x.model) = some g ∧
+      g.current = (w.fam.models.registries (x.service, x.model)).bind Registry.current ∧
       getWeight w'.fam.models.weights (x.service, x.model, x.weight) = some v ∧ v.promoted = none := by
   obtain ⟨_, _, _, n, _, m, _, d, _, u, _, _, _, _, _, _, rfl⟩ := (ok ..).1 h
-  exact ⟨_, _, upd_same _ _ _, rfl, (getWeight_put _ _ _).trans (if_pos rfl), rfl⟩
+  refine ⟨_, _, upd_same _ _ _, ?_, (getWeight_put _ _ _).trans (if_pos rfl), rfl⟩
+  unfold registryRow
+  cases w.fam.models.registries (x.service, x.model) <;> rfl
 end Finalize
 
 end Iroha.Isi.Soracloud.Uploaded

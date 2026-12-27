@@ -43,11 +43,12 @@ public sealed class ConfidentialProverTests
     [Fact]
     public void NativeAvailabilityRequiresExactCurrentBridgeAbi()
     {
-        Assert.True(ConfidentialWalletNative.SupportsBridgeAbi(33U));
+        Assert.True(ConfidentialWalletNative.SupportsBridgeAbi(34U));
         Assert.False(ConfidentialWalletNative.SupportsBridgeAbi(30U));
         Assert.False(ConfidentialWalletNative.SupportsBridgeAbi(31U));
         Assert.False(ConfidentialWalletNative.SupportsBridgeAbi(32U));
-        Assert.False(ConfidentialWalletNative.SupportsBridgeAbi(34U));
+        Assert.False(ConfidentialWalletNative.SupportsBridgeAbi(33U));
+        Assert.False(ConfidentialWalletNative.SupportsBridgeAbi(35U));
     }
 
     [Fact]

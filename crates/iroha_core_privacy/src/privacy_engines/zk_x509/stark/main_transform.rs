@@ -4,8 +4,9 @@
 //! kernel is selected only when its complete staging allowance fits beyond all
 //! admitted source, replay scratch and runtime reserves. CPU fallback preserves
 //! the same polynomial and does not relax uncertain-completion admission.
-//! Measured small selected sets use CPU Horner or interleaved eight-column pruning
-//! before any full-domain device staging is allocated.
+//! Large native query batches can gather from the same completed read-only
+//! pages as initial commitments. CPU selection uses Horner or interleaved
+//! eight-column pruning without allocating full-domain device staging.
 //! Complete measured eight-column CPU batches admit AVX2 only with the existing
 //! `simd` feature and actual hardware support; all other CPU routes stay scalar.
 
@@ -52,14 +53,23 @@ pub(super) const PUBLIC_COSET_POWERS_ALLOWANCE_V1: usize = MAX_PUBLIC_COSET_POWE
     * core::mem::size_of::<F>()
     + core::mem::size_of::<MainTraceCosetEvaluatorV1>();
 
-/// Verifier-public generator powers; no witness or transcript material is stored.
-struct PublicCosetPowersV1 {
+/// Powers of a public shift only. Joined commitments, private quotient
+/// replay and fixed replay are disjoint phases sharing one table allowance.
+pub(super) struct PublicCosetPowersV1 {
     values: Vec<F>,
 }
 
 impl PublicCosetPowersV1 {
     fn new_v1(count: usize) -> Result<Self, AggregateStarkErrorV1> {
-        if count == 0 || count > MAX_PUBLIC_COSET_POWERS_V1 {
+        Self::shifted_v1(count, F(GOLDILOCKS_GENERATOR_V1))
+    }
+
+    pub(super) fn shifted_v1(count: usize, shift: F) -> Result<Self, AggregateStarkErrorV1> {
+        if count == 0
+            || count > MAX_PUBLIC_COSET_POWERS_V1
+            || shift == F::ZERO
+            || F::canonical(shift.0).is_none()
+        {
             return Err(AggregateStarkErrorV1::InvalidLayout);
         }
         let mut values = Vec::new();
@@ -69,13 +79,33 @@ impl PublicCosetPowersV1 {
         if values.capacity() != count {
             return Err(AggregateStarkErrorV1::AllocationFailure);
         }
-        let shift = F(GOLDILOCKS_GENERATOR_V1);
-        let mut power = F::ONE;
-        for _ in 0..count {
-            values.push(power);
-            power = power.mul(shift);
+        values.resize(count, F::ZERO);
+        const TILE: usize = 1 << 14;
+        let fill = |first: usize, tile: &mut [F]| {
+            let mut power = shift.pow(first as u128);
+            for value in tile {
+                *value = power;
+                power = power.mul(shift);
+            }
+        };
+        if count >= 4 * TILE && rayon::current_num_threads() > 1 {
+            values
+                .par_chunks_mut(TILE)
+                .enumerate()
+                .for_each(|(index, tile)| fill(index * TILE, tile));
+        } else {
+            fill(0, &mut values);
         }
         Ok(Self { values })
+    }
+
+    /// Only the constructor can write the table. The linear term identifies
+    /// its base whenever the shift matters.
+    pub(super) fn for_stripe_v1(&self, count: usize, shift: F) -> Result<&[F], ZkX509StarkErrorV1> {
+        if self.values.len() != count || self.values.get(1).is_some_and(|&base| base != shift) {
+            return Err(ZkX509StarkErrorV1::ProfileMismatch);
+        }
+        Ok(&self.values)
     }
 }
 
@@ -144,7 +174,6 @@ impl MainTraceCosetEvaluatorV1 {
     }
 
     /// Keep completed initial outputs in their original clearing GPU backing.
-    /// Selected replay retains its existing field outputs and pruning policy.
     pub(super) fn evaluate_initial_v1(
         &mut self,
         columns: &[Column],
@@ -337,6 +366,84 @@ impl MainTraceCosetEvaluatorV1 {
         self.evaluate_rows_v1(columns, native_log, common_log, Some(selected))
     }
 
+    /// Only choose a prepared transform for full original masked batches at
+    /// registered geometry. A q136 query touches one or two leaves per index.
+    /// Only the single eight-column Metal dispatch improved both measured
+    /// geometries at both worker counts. Keep CPU pruning for narrower budgets.
+    fn prefer_readonly_query_v1(
+        &self,
+        columns: &[Column],
+        native_log: u8,
+        common_log: u8,
+        selected_count: usize,
+    ) -> bool {
+        self.device_columns == aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1
+            && matches!(native_log, 18 | 19)
+            && (QUERY_COUNT..=2 * QUERY_COUNT).contains(&selected_count)
+            && selected_coset::measured_full_prefix_v1(
+                native_log,
+                common_log,
+                columns.iter().map(|column| column.len()),
+            )
+    }
+
+    /// Retire the previous CPU matrix before admitting even the first device
+    /// page. The eight completed columns occupy the same replay_batch slots.
+    /// Compact columns are charged by selected_payload_bound_v1, and the
+    /// read-only descriptors by MAIN_READONLY_OUTPUT_METADATA_BYTES_V1.
+    fn evaluate_readonly_query_v1(
+        &mut self,
+        columns: &[Column],
+        native_log: u8,
+        common_log: u8,
+        selected: &[usize],
+    ) -> Result<Vec<Column>, AggregateStarkErrorV1> {
+        use aggregate::initial_evaluated_column::{InitialEvaluationV1, drop_completed_v1};
+        self.selected_scratch.release_v1();
+        if selected.len() > 2 * QUERY_COUNT
+            || selected
+                .last()
+                .is_none_or(|&row| row >= self.evaluation_rows)
+            || selected.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(AggregateStarkErrorV1::InvalidLayout);
+        }
+        // The shared transaction validates every coefficient and the full
+        // device output before returning immutable borrows. Its CPU outcome
+        // evaluates only the undispatched sub-batch at the same exact root.
+        let outputs = self.evaluate_initial_inner_v1(columns, native_log, common_log)?;
+        if outputs.len() != columns.len()
+            || outputs
+                .iter()
+                .any(|output| !output.exact_initial_extent_v1(self.evaluation_rows))
+        {
+            return Err(AggregateStarkErrorV1::InvalidLayout);
+        }
+        let mut compact = Vec::new();
+        compact
+            .try_reserve_exact(outputs.len())
+            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+        if compact.capacity() != outputs.len() {
+            return Err(AggregateStarkErrorV1::AllocationFailure);
+        }
+        for output in &outputs {
+            let mut column = PrivateTableV1::new(Vec::new(), zeroize_fields_v1);
+            column
+                .try_reserve_exact(selected.len())
+                .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+            if column.capacity() != selected.len() {
+                return Err(AggregateStarkErrorV1::AllocationFailure);
+            }
+            column.extend(selected.iter().map(|&index| output.as_ref()[index]));
+            compact.push(Column::from_vec_v1(column.into_vec()));
+        }
+        drop_completed_v1(outputs);
+        if fastpq_prover::goldilocks_transform::goldilocks_transform_completion_uncertain_v1() {
+            return Err(AggregateStarkErrorV1::InternalInvariant);
+        }
+        Ok(compact)
+    }
+
     fn evaluate_rows_v1(
         &mut self,
         columns: &[Column],
@@ -352,21 +459,27 @@ impl MainTraceCosetEvaluatorV1 {
             prover_observation::failed_transform_v1();
             return Err(AggregateStarkErrorV1::InternalInvariant);
         }
-        let result = self.evaluate_selected_with_v1(
-            columns,
-            native_log,
-            common_log,
-            selected,
-            |values, root| {
-                transform_goldilocks_columns_v1(
-                    values,
-                    root,
-                    Direction::Forward,
-                    fastpq_prover::ExecutionMode::Auto,
-                )
-                .map_err(|_| AggregateStarkErrorV1::InvalidLayout)
-            },
-        );
+        let result = if let Some(indices) = selected
+            && self.prefer_readonly_query_v1(columns, native_log, common_log, indices.len())
+        {
+            self.evaluate_readonly_query_v1(columns, native_log, common_log, indices)
+        } else {
+            self.evaluate_selected_with_v1(
+                columns,
+                native_log,
+                common_log,
+                selected,
+                |values, root| {
+                    transform_goldilocks_columns_v1(
+                        values,
+                        root,
+                        Direction::Forward,
+                        fastpq_prover::ExecutionMode::Auto,
+                    )
+                    .map_err(|_| AggregateStarkErrorV1::InvalidLayout)
+                },
+            )
+        };
         #[cfg(test)]
         if result.is_err() {
             prover_observation::failed_transform_v1();
@@ -1445,3 +1558,7 @@ mod selected_owner_tests;
 #[cfg(test)]
 #[path = "main_initial_readonly_tests.rs"]
 mod initial_readonly_tests;
+
+#[cfg(test)]
+#[path = "main_selected_readonly_tests.rs"]
+mod selected_readonly_tests;

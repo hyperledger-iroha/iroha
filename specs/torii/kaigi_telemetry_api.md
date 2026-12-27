@@ -30,6 +30,7 @@ pub struct KaigiRelaySummaryDto {
     pub domain: String,
     pub bandwidth_class: u8,
     pub hpke_fingerprint_hex: String,
+    pub lease_expires_at_ms: u64,
     pub status: Option<String>, // lowercase `healthy`, `degraded`, or `unavailable`
     pub reported_at_ms: Option<u64>,
 }
@@ -115,7 +116,36 @@ comment (`"ignored"`), and filter mismatches yield `"filtered"` comments.
 For health events, the top-level `domain` is the relay registration's owning
 domain; `call.domain` remains the domain of the call that submitted the report.
 
+### Session reads and signaling
+
+The public call summary and the signed caller's own participation report
+`expires_at_ms` from the same committed view as the record. The cutoff is
+exclusive. At that ledger time a still-open call reports `expired`; finalizing
+it records `ended`. Only active calls can report a live participation or its
+commitment. The public summary omits host and billing identifiers in private
+mode. Only the signed caller's own standing includes `admission_granted`.
+This indicates whether the current room policy permits that caller to try
+joining. Hosts, current members and callers in closed calls receive `false`.
+A grant reserves no seat and does not waive any proof, signature or fee.
+The admission map and other callers' decisions are never projected.
+
+Signals and call event streams require a canonical account signature. The
+signal history projects committed carriers inside the call lifetime, including
+historical signals after expiry. It checks sender authority against the current
+validated roster. For private calls only the active signing endpoints of the
+host and owners of live commitments qualify. A pending invitation or retained
+departure sequence confers no rights. Every inspected private subject counts
+toward the query budget. The projection removes the sender, host and participant
+identity fields in private mode. Ledger signers and caller-supplied content
+remain observable to ledger readers. Clients must encrypt sensitive payloads.
+
 ### Diagnostic authentication and bounds
+
+List and detail snapshots include the registration's exclusive
+`lease_expires_at_ms` cutoff, in milliseconds since Unix epoch. Compare it with
+committed ledger time. Expired registrations can still appear for diagnostics.
+A healthy report does not extend the lease. A missing or malformed lease fails
+the snapshot. Route selection must respect every hop's lease deadline.
 
 - The three snapshot reads require all four fresh operator-signature headers.
   The signature binds the immutable, exact `NetworkId`, `GET`, encoded path,

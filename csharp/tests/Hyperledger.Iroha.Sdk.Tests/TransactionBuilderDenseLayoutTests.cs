@@ -11,7 +11,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 /// <summary>
 /// Typed transaction builds in an explicit Norito layout. Building admits account identities and
 /// the dense layout transcodes instructions without a managed dense encoder, so these tests need
-/// the ABI-33 native bridge like every other builder test; only the vector suite
+/// the ABI-34 native bridge like every other builder test; only the vector suite
 /// (<see cref="NoritoDenseLayoutVectorTests"/>) does not.
 /// </summary>
 public sealed class TransactionBuilderDenseLayoutTests

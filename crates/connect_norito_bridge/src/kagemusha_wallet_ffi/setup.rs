@@ -37,6 +37,10 @@ pub(crate) enum Setup {
         request: bool,
         original: Vec<u8>,
     },
+    HeldFeeClaimTransport {
+        claim: state::RetainedFeeClaim,
+        beneficiary: Vec<u8>,
+    },
     FeeClaimTransport {
         original: Vec<u8>,
         beneficiary: Vec<u8>,
@@ -79,6 +83,10 @@ pub(crate) enum Setup {
     },
     BackgroundStatus,
     Activation,
+    // Internal routing only. The caller always supplies selector 19 and its exact retry id.
+    PendingCloseLoads {
+        id: [u8; 32],
+    },
     CloseLoads {
         id: [u8; 32],
     },
@@ -191,6 +199,11 @@ pub(crate) fn bounds(selector: u32) -> Result<[usize; 3]> {
         21 | 22 => [state::FEE_CLAIM_MAX_BYTES_V1, 0, 0],
         23 => [state::LEDGER_PROOF_MAX_BYTES_V1, 0, 0],
         45 => [KAGEMUSHA_WALLET_UNLOAD_CLAIM_MAX_BYTES_V1, 0, 0],
+        60 => [
+            KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1,
+            KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1,
+            KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1,
+        ],
         26 => [
             state::FEE_CLAIM_MAX_BYTES_V1,
             KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1,
@@ -306,6 +319,15 @@ pub(crate) fn request(
         46 if !first.is_empty() => Setup::RetainActivationAttempt(first.to_vec()),
         23 if !first.is_empty() => Setup::LedgerFinality(first.to_vec()),
         24 => Setup::LedgerStatus,
+        60 if !first.is_empty() && !second.is_empty() && !third.is_empty() => {
+            Setup::HeldFeeClaimTransport {
+                claim: state::RetainedFeeClaim {
+                    payment: first.to_vec(),
+                    request: second.to_vec(),
+                },
+                beneficiary: third.to_vec(),
+            }
+        }
         26 if !first.is_empty() && !second.is_empty() => Setup::FeeClaimTransport {
             original: first.to_vec(),
             beneficiary: second.to_vec(),
@@ -399,6 +421,26 @@ fn take_time_response<T>(
     let exchange = take_time(times, token, origin)?;
     Ok((exchange, decode(anchor)?, decode(certificate)?))
 }
+// Only the caller's DATA enters this conversion. Malformed supplied originals
+// cannot report loss of an archive object. Keep local resource refusals distinct.
+fn held_fee_claim_transport(
+    claim: &state::RetainedFeeClaim,
+    scheme: &[u8; 32],
+    beneficiary: &[u8],
+) -> Result<Response> {
+    let bytes = claim
+        .ledger_claim_bytes(scheme, beneficiary)
+        .map_err(|error| match error {
+            state::Error::WitnessLost(_) => Failure::code(INVALID),
+            other => other.into(),
+        })?;
+    Ok(Response {
+        kind: 36,
+        bytes,
+        ..Response::default()
+    })
+}
+
 fn ledger_progress(progress: Option<state::LedgerProgressV1>) -> Response {
     match progress {
         Some(progress) => Response {
@@ -482,7 +524,7 @@ where
             Setup::FeeOriginal { request, original } => {
                 let claim = state::RetainedFeeClaim::decode_canonical(
                     &original,
-                    &self.wallet.snapshot()?.scheme_id,
+                    &self.wallet.held_fee_scheme_id()?,
                 )?;
                 if request {
                     claim.request
@@ -490,11 +532,20 @@ where
                     claim.payment
                 }
             }
+            Setup::HeldFeeClaimTransport { claim, beneficiary } => {
+                // The admitted wallet supplies only the scheme. No private fee index,
+                // retained output, signing request or payout acknowledgement is opened.
+                return held_fee_claim_transport(
+                    &claim,
+                    &self.wallet.held_fee_scheme_id()?,
+                    &beneficiary,
+                );
+            }
             Setup::FeeClaimTransport {
                 original,
                 beneficiary,
             } => {
-                let scheme = self.wallet.snapshot()?.scheme_id;
+                let scheme = self.wallet.held_fee_scheme_id()?;
                 let claim = state::RetainedFeeClaim::decode_canonical(&original, &scheme)?;
                 return Ok(Response {
                     kind: 36,
@@ -608,6 +659,13 @@ where
                 return self.discard_deletion(exchange_id, token);
             }
             Setup::Bootstrap => return completion(Some(self.wallet.bootstrap()?)),
+            Setup::PendingCloseLoads { id } => {
+                return Ok(Response {
+                    kind: 30,
+                    bytes: self.wallet.pending_close_loads_output(id)?,
+                    ..Response::default()
+                });
+            }
             Setup::CloseLoads { id } => {
                 return Ok(Response {
                     kind: 30,
@@ -732,14 +790,16 @@ mod tests {
             request(&zero, 52, 0, 0, [&[]; 3]),
             Ok(Setup::EpochStatus)
         ));
-        assert_eq!(bounds(53).unwrap(), [262_144, 0, 0]);
+        let cap = iroha_data_model::sumeragi_finality::MAX_COMMIT_CERTIFICATE_BYTES_V1;
+        assert_eq!(bounds(53).unwrap(), [cap, 0, 0]);
         for epoch in [0, u128::from(u64::MAX)] {
             assert!(matches!(request(&zero, 53, epoch, 0, [&[7], &[], &[]]),
                 Ok(Setup::EpochBoundary { epoch: selected, original }) if u128::from(selected) == epoch && original == [7]));
         }
         assert!(request(&zero, 53, u128::from(u64::MAX) + 1, 0, [&[7], &[], &[]]).is_err());
         assert!(request(&zero, 53, 0, 0, [&[]; 3]).is_err());
-        assert!(request(&zero, 53, 0, 0, [&vec![1; 262_145], &[], &[]]).is_err());
+        assert!(request(&zero, 53, 0, 0, [&vec![1; cap], &[], &[]]).is_ok());
+        assert!(request(&zero, 53, 0, 0, [&vec![1; cap + 1], &[], &[]]).is_err());
         for selector in [52, 53] {
             let first: &[u8] = if selector == 53 { &[1] } else { &[] };
             assert!(request(&[1; 32], selector, 0, 0, [first, &[], &[]]).is_err());
@@ -1081,9 +1141,10 @@ mod tests {
             assert!(request(&zero, selector, 0, 0, [&vec![0; 65_537], second, &[]]).is_err());
         }
         assert!(request(&zero, 36, 0, 0, [&[1], &[], &[]]).is_err());
-        assert_eq!(bounds(36).unwrap(), [65_536, 1_327_104, 0]);
-        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; 1_327_104], &[]]).is_ok());
-        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; 1_327_105], &[]]).is_err());
+        let cap = KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1;
+        assert_eq!(bounds(36).unwrap(), [65_536, cap, 0]);
+        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; cap], &[]]).is_ok());
+        assert!(request(&zero, 36, 0, 0, [&[1], &vec![0; cap + 1], &[]]).is_err());
         for selector in [37, 46] {
             assert!(request(&zero, selector, 0, 0, [&[1], &[2], &[]]).is_err());
         }
@@ -1095,6 +1156,69 @@ mod tests {
         assert!(bounds(35).is_err());
         assert!(request(&zero, 35, 0, 0, [&[1], &[], &[]]).is_err());
     }
+    #[test]
+    fn held_fee_claim_requires_three_originals_without_authority_fields() {
+        let limits = bounds(60).unwrap();
+        assert_eq!(limits, [10_034, 10_034, 16_384]);
+        let originals: [&[u8]; 3] = [&[1], &[2], &[3]];
+        assert!(request(&[1; 32], 60, 0, 0, originals).is_err());
+        assert!(request(&[0; 32], 60, 1, 0, originals).is_err());
+        assert!(request(&[0; 32], 60, 0, 1, originals).is_err());
+        assert!(request(&[0; 32], 26, 0, 0, originals).is_err());
+        for (i, limit) in limits.into_iter().enumerate() {
+            let mut inputs = originals;
+            inputs[i] = &[];
+            assert!(request(&[0; 32], 60, 0, 0, inputs).is_err());
+            let bytes = vec![1; limit + 1];
+            inputs[i] = &bytes[..limit];
+            assert!(request(&[0; 32], 60, 0, 0, inputs).is_ok());
+            inputs[i] = &bytes;
+            assert!(request(&[0; 32], 60, 0, 0, inputs).is_err());
+        }
+    }
+
+    #[test]
+    fn held_fee_claim_reproduces_ledger_vector_without_private_custody() {
+        let expected = vector_object("KagemushaWalletFeeClaimV1");
+        let fee: KagemushaWalletFeeClaimV1 = decode(&expected).unwrap();
+        let scheme = fee.payment.signed_request().unwrap().body.scheme_id;
+        let payment = fee.payment.to_canonical_bytes().unwrap();
+        let beneficiary = norito::encode_canonical(&fee.beneficiary).unwrap();
+        let capsule: KagemushaWalletRecoveryCapsuleV1 =
+            decode(&vector_object("KagemushaWalletRecoveryCapsuleV1")).unwrap();
+        let completed = &capsule
+            .body()
+            .retained_inputs
+            .iter()
+            .find(|input| input.role == KagemushaWalletRetainedInputRoleV1::Request)
+            .unwrap()
+            .bytes;
+        let Setup::HeldFeeClaimTransport {
+            mut claim,
+            beneficiary,
+        } = request(&[0; 32], 60, 0, 0, [&payment, completed, &beneficiary]).unwrap()
+        else {
+            panic!("held originals only")
+        };
+        let relay = held_fee_claim_transport(&claim, &scheme, &beneficiary).unwrap();
+        assert_eq!((relay.kind, relay.sequence, relay.detail), (36, 0, 0));
+        assert_eq!(relay.bytes, expected);
+        let mut foreign = scheme;
+        foreign[0] ^= 1;
+        assert!(held_fee_claim_transport(&claim, &foreign, &beneficiary).is_err());
+        assert!(held_fee_claim_transport(&claim, &scheme, &[1]).is_err());
+        claim.request.push(0);
+        assert_eq!(
+            held_fee_claim_transport(&claim, &scheme, &beneficiary)
+                .unwrap_err()
+                .status,
+            INVALID
+        );
+        assert_eq!(claim.request.pop(), Some(0));
+        claim.payment.push(0);
+        assert!(held_fee_claim_transport(&claim, &scheme, &beneficiary).is_err());
+    }
+
     #[test]
     fn ledger_and_fee_setup_enforce_bounds_identity_and_progress_shape() {
         let zero = [0; 32];
@@ -1198,7 +1322,8 @@ mod tests {
         assert!(request(&zero, 33, 1, 0, [&[1], &[2], &[]]).is_err());
         assert!(request(&zero, 33, 0, 1, [&[1], &[2], &[]]).is_err());
         assert!(request(&zero, 33, 0, 0, [&vec![1; 16_385], &[2], &[]]).is_err());
-        assert_eq!(bounds(34).unwrap(), [16_384, 65_536, 1_327_104]);
+        let cap = KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1;
+        assert_eq!(bounds(34).unwrap(), [16_384, 65_536, cap]);
         assert!(matches!(
             request(&zero, 34, 0, 0, [&[1], &[2], &[3]]).unwrap(),
             Setup::UnloadFinality { claim, signed, finality }
@@ -1212,7 +1337,8 @@ mod tests {
             assert!(request(&zero, 34, 0, 0, originals).is_err());
         }
         assert!(request(&id, 34, 0, 0, [&[1], &[2], &[3]]).is_err());
-        assert!(request(&zero, 34, 0, 0, [&[1], &[2], &vec![3; 1_327_105]]).is_err());
+        assert!(request(&zero, 34, 0, 0, [&[1], &[2], &vec![3; cap]]).is_ok());
+        assert!(request(&zero, 34, 0, 0, [&[1], &[2], &vec![3; cap + 1]]).is_err());
     }
     #[test]
     fn malformed_time_response_retires_only_its_owned_exchange_before_decoding() {

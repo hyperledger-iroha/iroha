@@ -84,12 +84,43 @@ async function waitForHealth(port) {
   throw new Error(`server failed healthcheck on port ${port}`);
 }
 
+// Send one request line as it stands. `fetch` would correct it. Returns the status line.
+async function rawRequest(port, target) {
+  return await new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1", () => {
+      socket.write(`GET ${target} HTTP/1.1\r\nHost: [\r\nConnection: close\r\n\r\n`);
+    });
+    let answer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      answer += chunk;
+    });
+    socket.once("error", reject);
+    socket.once("close", () => resolve(answer.split("\r\n")[0]));
+  });
+}
+
+// No request may end the server, whatever its target and Host header are.
+async function assertMalformedRequestsAreAnswered(port, healthPath) {
+  for (const [target, status] of [
+    ["//", "404"],
+    ["http://[/", "400"],
+    ["*", "400"],
+    [healthPath, "200"]
+  ]) {
+    const answer = await rawRequest(port, target);
+    assert(answer.includes(` ${status} `), `${target} was answered with "${answer}"`);
+  }
+}
+
 async function main() {
   let server = null;
   try {
     const port = await freePort();
     server = startServer(port);
     await waitForHealth(port);
+
+    await assertMalformedRequestsAreAnswered(port, "/api/healthz");
 
     const response = await fetch(`http://127.0.0.1:${port}/api/healthz`);
     const payload = await response.json();

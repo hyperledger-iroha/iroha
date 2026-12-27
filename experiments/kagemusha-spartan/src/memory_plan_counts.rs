@@ -19,25 +19,32 @@ enum Coefficients<'a, F> {
 struct TermRef<'a, F> {
     source: Source,
     #[cfg(test)]
-    link_map: Option<&'a [Option<usize>]>,
+    link_map: Option<MapView<'a>>,
     coefficients: Coefficients<'a, F>,
 }
 impl<'a, F: Scalar> TermRef<'a, F> {
     fn borrowed(term: &'a Term<F>) -> Self {
-        let source = match &term.src {
-            Src::One => Source::One,
-            Src::Own(k) => Source::Own(*k),
-            Src::Link { array, cell, .. } => Source::Cell(*array, *cell),
-            Src::All { array, cell } => Source::All(*array, *cell),
+        Self::viewed(TermView::of(term))
+    }
+    /// A declared term as the circuit holds it, in its arrays or packed.
+    fn viewed(term: TermView<'a, F>) -> Self {
+        let source = match term.src {
+            SrcView::One => Source::One,
+            SrcView::Own(k) => Source::Own(k),
+            SrcView::Link { array, cell, .. } => Source::Cell(array, cell),
+            SrcView::All { array, cell } => Source::All(array, cell),
+        };
+        let CoefView::Slice(coefficients) = term.coef else {
+            unreachable!("a declared term has its own coefficients")
         };
         Self {
             source,
             #[cfg(test)]
-            link_map: match &term.src {
-                Src::Link { map, .. } => Some(map),
+            link_map: match term.src {
+                SrcView::Link { map, .. } => Some(map),
                 _ => None,
             },
-            coefficients: Coefficients::Slice(&term.coef),
+            coefficients: Coefficients::Slice(coefficients),
         }
     }
     fn ones(source: Source, n: usize) -> Self {
@@ -151,7 +158,7 @@ impl<F: Scalar> UniformCircuit<F> {
         let mut max_sums = 0u128;
         let mut replacements = HashMap::new();
         for &(a, first_cell, first_row) in &self.lookup_arrays {
-            for j in 0..self.arrays[a].lookups.len() {
+            for j in 0..self.template_lookups(a) {
                 replacements.insert((a, first_row + j), Replacement::Lookup(j, first_cell));
             }
         }
@@ -171,8 +178,8 @@ impl<F: Scalar> UniformCircuit<F> {
             let n = 1usize << arr.rho;
             let present = (0..n).filter(|r| self.r_present(a, *r)).count() as u128;
             max_present = max_present.max(present);
-            counts.symbolic += arr.rows.len() as u128 * size_of::<RowKind>() as u128;
-            for (j, original) in arr.rows.iter().enumerate() {
+            counts.symbolic += self.template_rows(a) as u128 * size_of::<RowKind>() as u128;
+            for j in 0..self.template_rows(a) {
                 let row: [Vec<TermRef<'_, F>>; 3] = {
                     match replacements.get(&(a, j)) {
                         Some(Replacement::Challenge(index)) => std::array::from_fn(|mat| {
@@ -182,9 +189,12 @@ impl<F: Scalar> UniformCircuit<F> {
                                 .collect()
                         }),
                         Some(Replacement::Lookup(index, first_cell)) => {
-                            let tuple = &arr.lookups[*index].1;
                             let mut b = vec![TermRef::ones(Source::One, n)];
-                            b.extend(tuple.iter().flatten().map(TermRef::borrowed));
+                            // The tuple's terms follow its tag in its row.
+                            b.extend(
+                                (1..self.lookup_row_len(a, *index))
+                                    .map(|t| TermRef::viewed(self.lookup_row_term(a, *index, t).0)),
+                            );
                             let rhs = if let Some(&(x, k)) = self.lookup_mask_col.get(&(a, *index))
                             {
                                 TermRef::ones(Source::Cell(x, k), n)
@@ -232,7 +242,9 @@ impl<F: Scalar> UniformCircuit<F> {
                             ]
                         }
                         None => std::array::from_fn(|mat| {
-                            original[mat].iter().map(TermRef::borrowed).collect()
+                            (0..self.template_len(a, j, mat))
+                                .map(|t| TermRef::viewed(self.template_term(a, j, mat, t)))
+                                .collect()
                         }),
                     }
                 };
@@ -273,7 +285,7 @@ impl<F: Scalar> UniformCircuit<F> {
                             #[cfg(test)]
                             if matches!(scope, PlanScope::CountMatrixEntries) {
                                 for r in 0..term.len() {
-                                    if term.link_map.is_some_and(|map| map[r].is_none()) {
+                                    if term.link_map.is_some_and(|map| map.at(r).is_none()) {
                                         continue;
                                     }
                                     if !self.r_present(a, r) {
@@ -312,15 +324,18 @@ impl<F: Scalar> UniformCircuit<F> {
         let mut summed = 0u128;
         for (a, arr) in self.arrays.iter().enumerate() {
             let len = (self.counts[arr.family] as u128) << arr.rho;
-            for j in 0..arr.rows.len() {
+            for j in 0..self.template_rows(a) {
                 let base = self.row_base[a][j] as u128;
                 if len > 0 {
                     spans += 3 * (((base + len - 1) >> bits) - (base >> bits) + 1);
                 }
                 let sums = match replacements.get(&(a, j)) {
-                    None => arr.rows[j]
-                        .iter()
-                        .filter(|lin| lin.iter().any(|t| matches!(t.src, Src::All { .. })))
+                    None => (0..3)
+                        .filter(|mat| {
+                            (0..self.template_len(a, j, *mat)).any(|t| {
+                                matches!(self.template_term(a, j, *mat, t).src, SrcView::All { .. })
+                            })
+                        })
                         .count(),
                     Some(Replacement::Challenge(index)) => self.ch_rows[*index]
                         .2
@@ -347,7 +362,7 @@ impl<F: Scalar> UniformCircuit<F> {
         // The flat plans are built per group of consecutive placed blocks,
         // as `m_table_split` groups them (by the same per-block bound).
         let (mut group, mut group_max) = (0u128, 0u128);
-        let budget = M_PLAN_GROUP as u128;
+        let budget = m_plan_group() as u128;
         for (a, (arr, cells)) in self.arrays.iter().zip(&blocks).enumerate() {
             let n = 1u128 << arr.rho;
             counts.readers += cells.len() as u128 * 2 * size_of::<Vec<Reader>>() as u128;

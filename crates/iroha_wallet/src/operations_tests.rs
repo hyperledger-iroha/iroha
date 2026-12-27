@@ -318,6 +318,24 @@ fn xor_balance_uses_the_canonical_native_account_holding() {
 }
 
 #[test]
+fn validate_config_requires_the_single_key_of_the_wallet_account() {
+    use iroha::data_model::account::{AccountId, MultisigMember, MultisigPolicy};
+    const MISMATCH: &str = "wallet account must match the configured native signing key";
+    let mut config = fixture_config();
+    assert_eq!(
+        config.account,
+        AccountId::new(config.key_pair.public_key().clone())
+    );
+    assert!(validate_config(&config).is_ok());
+    config.account = iroha_test_samples::BOB_ID.clone();
+    assert_eq!(validate_config(&config).unwrap_err().to_string(), MISMATCH);
+    // A multisig account is refused even when the configured key is its only member.
+    let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+    config.account = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    assert_eq!(validate_config(&config).unwrap_err().to_string(), MISMATCH);
+}
+
+#[test]
 fn account_context_and_public_endpoint_are_validated_without_io() {
     let mut config = fixture_config();
     assert!(AccountService::new(config.clone()).is_ok());

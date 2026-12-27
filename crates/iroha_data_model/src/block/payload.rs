@@ -396,11 +396,8 @@ impl SignedBlock {
         if self.payload.external_entrypoints != entrypoints {
             self.result = None;
         }
-        self.payload.header.merkle_root = entrypoints
-            .iter()
-            .map(TransactionEntrypoint::hash)
-            .collect::<MerkleTree<_>>()
-            .root();
+        self.payload.header.merkle_root =
+            MerkleTree::root_from_typed_leaves(entrypoints.iter().map(TransactionEntrypoint::hash));
         self.payload.external_entrypoints = entrypoints;
     }
     /// Whether the proposal contains original consensus work.
@@ -479,7 +476,12 @@ impl SignedBlock {
     pub fn network_input_merkle_commitment(
         &self,
     ) -> Option<MerkleTreeCommitment<TransactionEntrypoint>> {
-        self.network_input_merkle_tree().commitment()
+        let hashes = self.network_input_hashes();
+        let count = std::num::NonZeroU64::new(u64::try_from(hashes.len()).ok()?)?;
+        Some(MerkleTreeCommitment::new(
+            MerkleTree::root_from_typed_leaves(hashes)?,
+            count,
+        ))
     }
     /// Proof for one complete network-input position; no internal invocation has an input leaf.
     pub fn network_input_proof(&self, index: u32) -> Option<MerkleProof<TransactionEntrypoint>> {
@@ -503,12 +505,57 @@ impl SignedBlock {
             .result
             .as_ref()
             .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
-        self.validate_execution_result_structure()
+        self.validate_proposal_commitments()
+            .map_err(MerkleError::InvalidLayout)?;
+        self.validate_attached_output_merkle(result)
+    }
+
+    fn validate_attached_output_merkle(&self, result: &BlockResult) -> Result<(), MerkleError> {
+        self.validate_attached_result_structure(result)
             .map_err(MerkleError::InvalidLayout)?;
         result
             .output_merkle
-            .validate_leaves(result.outputs.iter().map(HashOf::new))
+            .validate_leaves(result.outputs.iter().map(output_leaf_hash))
     }
+
+    /// Validate proposal commitments, output structure and every cached output node.
+    /// Call the returned reader at the input commitment comparison, in the same codec scope.
+    /// Ordinary callers reuse the root just checked against all actual network entries.
+    /// Metered callers retain the original traversals, including the conditional last one.
+    ///
+    /// # Errors
+    /// Returns the original proposal error first, then any missing or invalid output error.
+    pub fn validate_finality_merkle_commitments(
+        &self,
+    ) -> Result<
+        impl FnOnce() -> Option<MerkleTreeCommitment<TransactionEntrypoint>> + '_,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        self.validate_proposal_commitments()?;
+        let metered =
+            norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
+        if metered {
+            self.validate_output_merkle_cache()?;
+        } else {
+            let result = self
+                .result
+                .as_ref()
+                .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
+            self.validate_attached_output_merkle(result)?;
+        }
+        Ok(move || {
+            if metered {
+                return self.network_input_merkle_commitment();
+            }
+            let count =
+                std::num::NonZeroU64::new(u64::try_from(self.network_entrypoint_count()).ok()?)?;
+            Some(MerkleTreeCommitment::new(
+                self.header().merkle_root()?,
+                count,
+            ))
+        })
+    }
+
     /// Proof for one typed output position, independently of network-input positions.
     pub fn output_proof(&self, index: u32) -> Option<MerkleProof<ExecutionOutputV1>> {
         self.result.as_ref()?.output_merkle.get_proof(index)
@@ -599,6 +646,35 @@ impl SignedBlock {
             .enumerate()
             .filter_map(|(i, result)| result.as_ref().err().map(|err| (i as u64, err)))
     }
+}
+/// Repeatable scratch traversal without arbitrary trigger instructions.
+/// A fee receipt, if present, is always encoded in full.
+pub(crate) fn simple_network_success(output: &ExecutionOutputV1) -> bool {
+    matches!(output, ExecutionOutputV1::Network(row)
+        if matches!(&*row.result, Ok(steps) if steps.is_empty())
+            && row.result.batch_transfer_outcomes().is_empty()
+            && row.result.contract_events().is_empty()
+            && row.completions.is_empty())
+}
+
+/// Typed output-tree leaf, equal to [`HashOf::new`] of the same row.
+///
+/// A simple network success can stage its complete fixed-V1 bare encoding on
+/// the stack. A scratch miss keeps the ordinary buffered encoding. Both hash
+/// the same bytes as the streaming owner.
+/// A decode-limit scope or any bounded encode work/count scope keeps the
+/// original streaming owner, so its charges and refusals are unchanged.
+pub(super) fn output_leaf_hash(output: &ExecutionOutputV1) -> HashOf<ExecutionOutputV1> {
+    if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+        return HashOf::new(output);
+    }
+    if simple_network_success(output) {
+        let mut bytes = [0; 512];
+        if let Ok(Some(len)) = norito::codec::encode_adaptive_into_scratch(output, &mut bytes) {
+            return HashOf::from_untyped_unchecked(Hash::new(&bytes[..len]));
+        }
+    }
+    HashOf::from_untyped_unchecked(Hash::new(norito::codec::encode_adaptive(output)))
 }
 struct ExternalTransactionIterator<'a> {
     entrypoints: &'a [TransactionEntrypoint],

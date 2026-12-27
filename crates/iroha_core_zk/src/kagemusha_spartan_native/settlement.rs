@@ -473,6 +473,62 @@ struct Row {
     block: [u8; 32],
     accepted: bool,
 }
+// These two indexes are guarded by the same compare-and-swap of the custody checkpoint.
+fn retained_load_plan(
+    store: &mut impl state::ObjectStore,
+    root: IndexRoot,
+    request: &[u8; 32],
+    expected_amount: Option<u128>,
+) -> Result<Option<(u128, u128)>, ProviderError> {
+    let request_key = key(b"kgldreq1", request);
+    let Some(record) = root.get(store, &request_key).map_err(storage_error)? else {
+        return Ok(None);
+    };
+    let bytes: &[u8; 32] = record
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid("retained Load plan length"))?;
+    let mut ordinal = [0; 16];
+    ordinal.copy_from_slice(&bytes[..16]);
+    let amount = u128::from_le_bytes(bytes[16..].try_into().unwrap());
+    if amount == 0
+        || expected_amount.is_some_and(|expected| expected != amount)
+        || root
+            .get(store, &key(b"kgldord1", &ordinal))
+            .map_err(storage_error)?
+            .as_deref()
+            != Some(request.as_slice())
+    {
+        return Err(invalid("retained Load plan conflict"));
+    }
+    Ok(Some((u128::from_le_bytes(ordinal), amount)))
+}
+fn reserve_load_plan(
+    store: &mut impl state::ObjectStore,
+    root: IndexRoot,
+    request: &[u8; 32],
+    amount: u128,
+    ordinal: u128,
+) -> Result<[u8; 32], ProviderError> {
+    let ordinal_key = key(b"kgldord1", &ordinal.to_le_bytes());
+    if root
+        .get(store, &ordinal_key)
+        .map_err(storage_error)?
+        .is_some()
+    {
+        return Err(invalid("Load ordinal already reserved"));
+    }
+    let mut record = [0; 32];
+    record[..16].copy_from_slice(&ordinal.to_le_bytes());
+    record[16..].copy_from_slice(&amount.to_le_bytes());
+    let next = root
+        .set(store, key(b"kgldreq1", request), &record)
+        .map_err(storage_error)?;
+    Ok(next
+        .set(store, ordinal_key, request)
+        .map_err(storage_error)?
+        .0)
+}
 fn decode_model(bytes: &[u8]) -> Result<KagemushaWalletLedgerFinalityV1, ProviderError> {
     state::read_model_original(
         || KagemushaWalletLedgerFinalityV1::decode_canonical(bytes),
@@ -588,6 +644,84 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
             &scope,
             (origin, checkpoint),
         )
+    }
+
+    /// Reserve one IssueLoad request and ordinal under this wallet's protected archive.
+    /// No account signature may be requested before the checkpoint publication succeeds.
+    /// None only observes an earlier plan and never publishes one.
+    /// A retry returns the originally selected instruction even after its receipt arrives.
+    pub fn ledger_load_plan(
+        &mut self,
+        slot: &Slot,
+        request: [u8; 32],
+        requested_amount: Option<u128>,
+    ) -> Result<Option<Vec<u8>>, ProviderError> {
+        use iroha_data_model::isi::kagemusha_wallet::{
+            KagemushaWalletLedgerActionV1, KagemushaWalletLedgerV1,
+        };
+        if request == [0; 32] || requested_amount == Some(0) {
+            return Err(invalid("Load request or amount"));
+        }
+        self.require_account(slot, None)?;
+        let wallet = self.authorized_wallet_id(slot)?;
+        let scheme = self.scheme.scheme_id();
+        let asset = self.admitted_asset_digest(slot)?;
+        let manifest = *self.parameters.manifest_digest();
+        let account = self.payout_account(slot)?;
+        let (origin, mut checkpoint) = self.custody_checkpoint(slot, wallet)?;
+        let root = IndexRoot(checkpoint.settlements);
+        let old = self.provider.with_archive(slot, |archive| {
+            retained_load_plan(&mut Objects(archive), root, &request, requested_amount)
+        })?;
+        let (ordinal, amount) = if let Some(stored) = old {
+            stored
+        } else if let Some(amount) = requested_amount {
+            let bootstrap = self.bootstrap_operation_id(slot)?;
+            let activation = self.activation_original(slot)?;
+            let scope = ClaimScope {
+                network: self.parameters.genesis_commit_verifier().network(),
+                scheme: &scheme,
+                asset: &asset,
+                manifest_digest: &manifest,
+                claim: &activation,
+                activation: Some((&wallet, &account)),
+            };
+            self.provider.with_archive(slot, |archive| {
+                let mut store = Objects(archive);
+                let row = retained_row(
+                    &mut store,
+                    root,
+                    &scope.accepted_key(&bootstrap),
+                    &bootstrap,
+                    &scope,
+                )?;
+                if !row.is_some_and(|row| row.accepted) {
+                    return Err(invalid("Load requires a finalized activation"));
+                }
+                Ok(())
+            })?;
+            let ordinal = self.next_load_ordinal(slot)?;
+            checkpoint.settlements = self.provider.with_archive(slot, |archive| {
+                reserve_load_plan(&mut Objects(archive), root, &request, amount, ordinal)
+            })?;
+            self.publish_custody_checkpoint(slot, origin, &checkpoint)?;
+            (ordinal, amount)
+        } else {
+            return Ok(None);
+        };
+        norito::encode_canonical(&KagemushaWalletLedgerV1 {
+            scheme,
+            action: KagemushaWalletLedgerActionV1::IssueLoad {
+                wallet,
+                asset,
+                ordinal,
+                request_id: request,
+                amount,
+                charge: None,
+            },
+        })
+        .map(Some)
+        .map_err(|_| invalid("Load instruction encoding"))
     }
 
     /// Authenticate the signed transaction containing this incarnation's retained Bootstrap activation.

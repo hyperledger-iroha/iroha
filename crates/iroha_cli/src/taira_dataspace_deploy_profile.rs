@@ -73,6 +73,7 @@ fn derive_profile(
     let peers: Vec<DeploymentPeerV1> =
         json::from_slice(peer_bytes).wrap_err("invalid public deployment peer array")?;
     let profile = DeploymentTrustV1 {
+        parent_tls: None,
         chain: chain.clone(),
         account_chain_discriminant,
         genesis_public_key: key,

@@ -1,5 +1,7 @@
 # Experimental device runtime fixture
 
+> The [historical output index](../../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 This standalone crate links the current canonical Rust provider and complete experimental engine. It is installed only in disposable test application namespaces. Its public fixture issuer keys and synthetic ledger events cannot select production funds.
 
 `./build-apple.sh` builds the real iPhone static archive in the persistent `target/aarch64-apple-ios/release/` lane. The explicit iOS 18 deployment floor applies to Rust and C dependencies. The Apple app project lives in `../ios/runtime-project.yml`; it consumes `SPARTAN_DEVICE_ARCHIVE` and `SPARTAN_DEVICE_ARTIFACTS`. The C callbacks are specified in `spartan_device_fixture.h`.
@@ -55,7 +57,7 @@ The manifest v4 experimental profile authenticates four pairs of verifier progra
 
 ### Signed time-anchor recovery on the host
 
-From the Iroha checkout, set `FUNDED_FIXTURE` to the completed three-launch software fixture wallet directory and `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` to its signed program directory. The following run advances a private copy. Each command starts a new process. The last process checks the two re-encoded invalid inputs and recovers the exact successful completion without a second state change. [Recorded results](../../output/production-20261119/wallet-owned-public-refresh-result.json)
+From the Iroha checkout, set `FUNDED_FIXTURE` to the completed three-launch software fixture wallet directory and `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` to its signed program directory. The following run advances a private copy. Each command starts a new process. The last process checks the two re-encoded invalid inputs and recovers the exact successful completion without a second state change. [Recorded results](../../LOCAL_ARTIFACTS.md#run-production-20261119-wallet-owned-public-refresh-result-json)
 
 ```sh
 : "${FUNDED_FIXTURE:?set FUNDED_FIXTURE to the completed host fixture}"
@@ -65,7 +67,7 @@ KAGEMUSHA_SPARTAN_DEVICE_ROOT=$(mktemp -d) || exit 1
 export KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS KAGEMUSHA_SPARTAN_DEVICE_ROOT
 cp -R "$FUNDED_FIXTURE/." "$KAGEMUSHA_SPARTAN_DEVICE_ROOT/" || exit 1
 for stage in refresh-prepare refresh-execute refresh-recover; do
-  KAGEMUSHA_SPARTAN_HOST_LAUNCH="$stage" cargo iroha-fast -- test \
+  KAGEMUSHA_SPARTAN_HOST_LAUNCH="$stage" scripts/cargo_fast.sh -- test \
     --manifest-path experiments/kagemusha-spartan/device/runtime/Cargo.toml \
     --release --locked --offline --lib host_tests::two_wallet_device_flow_on_host \
     -- --exact --ignored --nocapture --test-threads=1 || exit 1

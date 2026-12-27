@@ -62,13 +62,16 @@ impl<E> DecodeField<0, BigInt> for NumericPlanFields<'_, E> {
     ) -> Result<(), DecodeIntoError<E>> {
         field.with_payload(|bytes| {
             let (payload, used) = crate::bigint::canonical_twos_payload(bytes)?;
-            if used != bytes.len() {
-                return Err(Error::LengthMismatch.into());
-            }
             // The shared field relation reaches this synchronous owner boundary
             // before scale or numeric-domain validation. No complete-value preview
             // can move a later deterministic error ahead of original admission.
             (self.retain_mantissa)(payload)?;
+            // The ordinary BigInt decoder materializes its valid prefix before
+            // the enclosing field rejects a trailing byte. Preserve both the
+            // logical work and the original allocation refusal at that point.
+            if used != bytes.len() {
+                return Err(Error::LengthMismatch.into());
+            }
             self.signed_len = payload.len();
             self.negative = payload.last().is_some_and(|byte| *byte & 0x80 != 0);
             // A wider canonical BigInt must survive through scale decoding: the

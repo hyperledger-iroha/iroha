@@ -58,9 +58,10 @@
 //!
 //! # Resources
 //!
-//! Constraints are streamed into `ZKHash` as they are emitted and never stored:
-//! the prover keeps `d_zk` hash states (five field elements and one word each), the
-//! verifier one state and the powers of `Delta`. There is no heap allocation per
+//! Constraints are streamed into `ZKHash` as they are emitted: the prover keeps
+//! `d_zk` hash states (13 field elements and one word each), the verifier one
+//! state, the powers of `Delta` and up to eight values of equal degree that it
+//! lifts and hashes together. There is no heap allocation per
 //! constraint and none that grows with the witness or the constraint count;
 //! polynomials are fixed arrays of `d_zk + 1` coefficients. The engine reads the
 //! witness, `V` and `Q` in place from the buffers of [`crate::vole`]. For a
@@ -165,6 +166,11 @@ pub trait ConstraintSystem {
     /// `a + bit` for a public bit.
     fn add_bit(&self, a: Self::Value, bit: bool) -> Self::Value {
         self.add(a, self.bit(bit))
+    }
+
+    /// `a * b + c`.
+    fn mul_add(&self, a: Self::Value, b: Self::Value, c: Self::Value) -> Self::Value {
+        self.add(self.mul(a, b), c)
     }
 }
 
@@ -289,6 +295,7 @@ impl Degree {
     const TWO: Self = Self::Of(2);
 
     /// Degree of a sum, with the two degrees when both are valid.
+    #[inline]
     fn sum(self, other: Self) -> (Self, Option<(usize, usize)>) {
         match (self, other) {
             (Self::Of(a), Self::Of(b)) => {
@@ -300,6 +307,7 @@ impl Degree {
     }
 
     /// Degree of a product, with the two degrees when the product is valid.
+    #[inline]
     fn product(self, other: Self) -> (Self, Option<(usize, usize)>) {
         match (self, other) {
             (Self::Of(a), Self::Of(b)) if usize::from(a) + usize::from(b) <= DEGREE => {

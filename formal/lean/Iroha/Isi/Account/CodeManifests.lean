@@ -16,14 +16,15 @@ def checks (a : AccountId) (k : Artifact) (m : Manifest) (w : World State) : Che
   let s := w.fam
   let bytes := s.code k
   let b := bytes.getD []
-  let verified := s.verify.artifact (profile s b) s.budget b
+  let verified := s.admit (profile s b) b
+  let v := verified.getD default
   [(w.ledger.account a, .notFound), (m.content.codeHash.isSome, .malformed),
    (m.content.codeHash == some k.hash, .malformed), (m.content.abiHash.isSome, .malformed),
-   (!(m.content.abiHash == some (s.runtime.abiHash .c10) && s.runtime.service), .policy)] ++
+   ((s.c10Manifests k).isNone && (s.c10Hosts k).isNone, .policy)] ++
     signatureChecks s a false m ++
     [(bytes.isSome, .notFound), (verified.isSome, .verification),
-     ((verified.getD default).hash == k.hash, .verification),
-     (m.content == (verified.getD default).manifest, .verification),
+     (s.allowsTrace v, .policy), (v.hash == k.hash, .verification),
+     (m.content == v.manifest, .verification),
      ((s.manifests k).all (fun prior => prior.content == m.content), .policy)]
 
 def afterState (s : State) (k : Artifact) (m : Manifest) : State :=
@@ -58,10 +59,11 @@ isi "iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode" where
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_manifest_signature<'manifest>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_manifest_signer_authority(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
     "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn verify_provenance<'manifest>(",
-    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
-    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("]
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -75,14 +77,15 @@ namespace RegisterC10
 def checks (a : AccountId) (k : Artifact) (m : Manifest) (w : World State) : Checks :=
   let s := w.fam
   let bytes := s.code k
-  let verified := s.verify.artifact .c10 s.budget (bytes.getD [])
+  let verified := s.admit .abiV1 (bytes.getD [])
   let v := verified.getD default
-  [(s.runtime.c10Open, .policy), (w.ledger.account a, .notFound),
-   (m.content.codeHash == some k.hash && m.content.abiHash == some (s.runtime.abiHash .c10), .malformed)] ++
+  [((s.runtime.c10Binding codeWire).isSome, .closed), (w.ledger.account a, .notFound),
+   (m.content.codeHash == some k.hash && m.content.abiHash == some (s.runtime.abiHash .abiV1), .malformed)] ++
     signatureChecks s a true m ++
     [(bytes.isSome, .notFound), (verified.isSome, .verification),
-     (v.hash == k.hash, .verification), (!v.containsBaselineRejectionFilter, .malformed),
-     (m.content == v.manifest, .verification), ((s.manifests k).isNone, .policy)] ++
+     (s.allowsTrace v, .policy), (v.hash == k.hash, .verification),
+     (!v.containsBaselineRejectionFilter && m.content == v.manifest, .verification),
+     ((s.manifests k).isNone, .policy)] ++
     match s.c10Manifests k with
     | some prior => [(prior.content == m.content && s.c10Hosts k == some s.runtime.c10HostId, .policy)]
     | none => [((s.c10Hosts k).isNone, .policy)]
@@ -103,7 +106,8 @@ theorem within (a k m) : (exec a k m).Within Effects.tables := checked_within _ 
 
 theorem authority (a k m w t) (h : (exec a k m).run w = .ok ((),t)) :
     w.ledger.account a = true ∧ signer m ∈ w.fam.controllerKeys a ∧
-    w.fam.verify.signature true w.fam.budget m = true ∧ w.fam.runtime.c10Open = true := by
+    w.fam.verify.signature true w.fam.budget m = true ∧
+    m.content.abiHash = some (w.fam.runtime.abiHash .abiV1) := by
   have hc := ((ok_iff ..).mp h).1
   simp [checks, signatureChecks] at hc
   grind
@@ -118,14 +122,17 @@ theorem first_publisher (a k m w t key old) (h : (exec a k m).run w = .ok ((),t)
 
 isi "iroha.smart_contract.code.c10.register.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for iroha_data_model::ivm_c10::RegisterSmartContractCodeC10V1",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_new_c10_registration(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn c10_registration_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_c10_manifest_signature<'manifest>(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_manifest_signer_authority(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
     "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn verify_provenance<'manifest>(",
-    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::fn check_restriction(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn verify_registered_contract_artifact_for_manifest<'a>(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/iroha_core/src/smartcontracts/code/registered_manifest.rs::pub(crate) fn agrees_with(",
     "crates/iroha_data_model/src/ivm_c10/manifest/signing.rs::impl TryFrom<ContractManifest> for ContractManifestC10V1",
-    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("]
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

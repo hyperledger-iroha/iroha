@@ -305,6 +305,20 @@ fn open_observation_custody(
         .ok_or_else(|| invalid("original provider custody is absent"))
 }
 
+/// Start one freshness interval after original policy and cursor preparation. The
+/// enclosing operation deadline still covers preparation, every retry and final checks.
+fn measure_discovery<T>(
+    deadline: Instant,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<(T, Instant, u64)> {
+    require_deadline(deadline)?;
+    let observed_at = Instant::now();
+    let observed_utc = now_ms()?;
+    let rows = read()?;
+    require_deadline(deadline)?;
+    Ok((rows, observed_at, observed_utc))
+}
+
 /// The original three storage seats read the same freshly authenticated Global block. Each
 /// worker still verifies the complete provider row and signer custody independently. The
 /// network journal has one owner, and all workers join before its final source check.
@@ -313,7 +327,7 @@ pub(in crate::managed) fn observe_generated_service_set(
     renderer: Option<&crate::managed::generated_service_runtime::GeneratedServiceRuntime>,
     requests: [ServiceRead<'_>; 3],
     deadline: Instant,
-) -> Result<[GeneratedServiceObservation; 3]> {
+) -> Result<([GeneratedServiceObservation; 3], Instant, u64)> {
     for request in &requests {
         request.validate(prepared, deadline)?;
     }
@@ -336,12 +350,14 @@ pub(in crate::managed) fn observe_generated_service_set(
             )
         };
         let [first, second, third] = requests;
-        let rows = [read(first)?, read(second)?, read(third)?];
-        if rows.map(|row| row.original_slot) != [0, 1, 2] {
-            return Err(invalid("generated observation provider order differs"));
-        }
-        consistent_cuts(rows.map(|observation| observation.certified_cut))?;
-        return Ok(rows);
+        return measure_discovery(deadline, || {
+            let rows = [read(first)?, read(second)?, read(third)?];
+            if rows.map(|row| row.original_slot) != [0, 1, 2] {
+                return Err(invalid("generated observation provider order differs"));
+            }
+            consistent_cuts(rows.map(|observation| observation.certified_cut))?;
+            Ok(rows)
+        });
     }
     let policies = match renderer {
         Some(renderer) => renderer.selected_observation_policies(prepared)?,
@@ -358,46 +374,49 @@ pub(in crate::managed) fn observe_generated_service_set(
         Some(renderer) => renderer.open_observation(prepared)?,
         None => ServiceAuthority::open_network(prepared, NetworkPurpose::ServiceObservation)?,
     };
-    let result = read_current_service_rows(
-        &mut owner,
-        deadline,
-        |owner| {
-            // Validate the common network profile once per round and open all three original
-            // custody locks before choosing the live height. Successful rows recheck the profile
-            // and their independent custody owners before the final joined revalidation.
-            owner.validate_profile()?;
-            crate::managed::provider_round::run(
-                [0, 1, 2],
-                true,
-                |slot| {
-                    let provider = requests[slot].provider;
-                    owner.provider_inventory(provider)?;
-                    let custody = open_observation_custody(owner, provider)?
-                        .prepare_discovery(&policies.providers[slot].custody, deadline)?;
-                    Ok((slot, custody))
-                },
-                || invalid("generated provider custody worker failed"),
-            )
-        },
-        |owner| {
-            discovery_cut(owner, deadline)
-                .map_err(|_| invalid("fresh native generated provider discovery is unavailable"))
-        },
-        |owner, block, custody| {
-            let read = |(slot, custody): (usize, DiscoveryCustody<'_>)| {
-                let request = requests[slot];
-                let policies = &policies.providers[slot];
-                let current =
-                    request.read_discovery_and_custody(owner, &custody, block, deadline)?;
-                current
-                    .map(|value| request.bind(owner, policies, value, block, deadline))
-                    .transpose()
-            };
-            crate::managed::provider_round::run(custody, true, read, || {
-                invalid("generated provider proof worker failed")
-            })
-        },
-    );
+    let result = measure_discovery(deadline, || {
+        read_current_service_rows(
+            &mut owner,
+            deadline,
+            |owner| {
+                // Validate the common network profile once per round and open all three original
+                // custody locks before choosing the live height. Successful rows recheck the profile
+                // and their independent custody owners before the final joined revalidation.
+                owner.validate_profile()?;
+                crate::managed::provider_round::run(
+                    [0, 1, 2],
+                    true,
+                    |slot| {
+                        let provider = requests[slot].provider;
+                        owner.provider_inventory(provider)?;
+                        let custody = open_observation_custody(owner, provider)?
+                            .prepare_discovery(&policies.providers[slot].custody, deadline)?;
+                        Ok((slot, custody))
+                    },
+                    || invalid("generated provider custody worker failed"),
+                )
+            },
+            |owner| {
+                discovery_cut(owner, deadline).map_err(|_| {
+                    invalid("fresh native generated provider discovery is unavailable")
+                })
+            },
+            |owner, block, custody| {
+                let read = |(slot, custody): (usize, DiscoveryCustody<'_>)| {
+                    let request = requests[slot];
+                    let policies = &policies.providers[slot];
+                    let current =
+                        request.read_discovery_and_custody(owner, &custody, block, deadline)?;
+                    current
+                        .map(|value| request.bind(owner, policies, value, block, deadline))
+                        .transpose()
+                };
+                crate::managed::provider_round::run(custody, true, read, || {
+                    invalid("generated provider proof worker failed")
+                })
+            },
+        )
+    });
     owner.validate_profile()?;
     require_deadline(deadline)?;
     result

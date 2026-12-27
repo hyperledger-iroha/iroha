@@ -266,13 +266,15 @@ mod tests {
     }
     #[test]
     fn reference_signer_uses_checked_default_key_generation() {
+        // The signer only produces a reference signature to dump, so it keeps the default
+        // algorithm.
         let key_pair = reference_signer().expect("checked reference signer generation");
         assert_eq!(
             key_pair
                 .public_key()
                 .try_algorithm()
                 .expect("generated public key algorithm"),
-            iroha_crypto::Algorithm::Ed25519
+            iroha_crypto::Algorithm::default()
         );
     }
 }

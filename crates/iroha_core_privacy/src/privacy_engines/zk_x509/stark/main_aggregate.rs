@@ -5,7 +5,7 @@
 // This is a private continuation of the parent module's fixed protocol
 // vocabulary; it does not define an independent extension surface.
 #[cfg(test)]
-use super::super::prover_observation::{CompletionPhaseV1, PhaseTimerV1, PhaseV1};
+use super::super::prover_observation::{CompletionPhaseV1, OperationV1, PhaseTimerV1, PhaseV1};
 use super::super::sha_residue_output::ShaResidueSinkV1;
 use super::super::{
     der_stark::ZkX509DerStarkChallengesV1, rfc5280_stark::ZkX509Rfc5280StarkChallengesV1,
@@ -575,7 +575,7 @@ impl<'a> ZkX509MainAwaitingCredentialBindingV1<'a> {
             },
             rng,
             #[cfg(test)]
-            Default::default(),
+            commit_timer.commitment_context_v1(),
         )?;
         #[cfg(test)]
         commit_timer.complete_v1();
@@ -674,12 +674,18 @@ impl ZkX509MainCompositionPhaseV1<'_> {
                 &key_mixes,
                 key_policy,
                 ca,
+                #[cfg(test)]
+                &deep_timer,
             )?,
             self.layout.common_lde_size(),
         )?;
+        #[cfg(test)]
+        let operation = deep_timer.operation_v1(OperationV1::FriMaskAddition);
         for (base, mask) in fri_bases.lanes_mut_v1().zip(&fri_masks) {
             aggregate::add_fri_mask_oracle_v1(base, mask).map_err(map_aggregate_error_v1)?;
         }
+        #[cfg(test)]
+        operation.complete_v1();
         let fri_buffer_plan = main_resources::MainProverBufferPlanV1::new_v1(&self.layout)?;
         let retained_fri_payload = fri_bases.allocated_payload_bytes_v1()?;
         let mask_fri_payload = main_fri_retention::mask_evaluation_payload_v1(&fri_masks)?;
@@ -687,6 +693,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
         fri_materials
             .try_reserve_exact(SECURITY_LANES)
             .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
+        #[cfg(test)]
+        let operation = deep_timer.operation_v1(OperationV1::FriFoldAndCommit);
         for lane in 0..SECURITY_LANES {
             let mut base_values = fri_bases.copy_lane_v1(lane, |outgoing_capacity| {
                 fri_buffer_plan
@@ -710,6 +718,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
                 .map_err(map_aggregate_error_v1)?,
             );
         }
+        #[cfg(test)]
+        operation.complete_v1();
         let retained_oracle_payload =
             aggregate::retained_scalar_commitment::oracle_payload_bytes_v1(
                 &composition_cuts,
@@ -723,6 +733,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
         }
         // The original masked FRI inputs remain in clearing owners. Reuse them
         // once queries are fixed instead of replaying every private trace column.
+        #[cfg(test)]
+        let operation = deep_timer.operation_v1(OperationV1::FriGrinding);
         let grinding_state = self.transcript.state();
         let grinding_nonce = grind_nonce_v1(
             proof_instance.main_context_v1(),
@@ -732,6 +744,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
         .map_err(map_transparent_error_v1)?;
         absorb_grinding_nonce_v1(&mut self.transcript, grinding_nonce)?;
         let query_indices = query_indices_v1(proof_instance, &self.transcript, &self.layout)?;
+        #[cfg(test)]
+        operation.complete_v1();
         #[cfg(test)]
         deep_timer.complete_v1();
         #[cfg(test)]
@@ -768,6 +782,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
                 .base_root,
             self.assembly.allocated_payload_bytes_v1(),
             &sources,
+            #[cfg(test)]
+            opening_timer.commitment_context_v1(),
         )?;
         let aux_openings = self.aux_polynomials.commit_joined_v1(
             &self.layout,
@@ -779,6 +795,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
                 .aux_root,
             self.assembly.allocated_payload_bytes_v1(),
             &sources,
+            #[cfg(test)]
+            opening_timer.commitment_context_v1(),
         )?;
         let trace_group = self
             .trace_groups
@@ -795,6 +813,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
         trace_group
             .aux_frontier
             .clone_from(&aux_openings.commitment.frontier);
+        #[cfg(test)]
+        let operation = opening_timer.operation_v1(OperationV1::QueryCompositionFrontier);
         let composition_opening_indices =
             aggregate::composition_opening_indices_v1(&query_skeleton, &shared_layout)
                 .map_err(map_aggregate_error_v1)?;
@@ -817,6 +837,10 @@ impl ZkX509MainCompositionPhaseV1<'_> {
             }
             composition_frontiers.push(commitment.frontier);
         }
+        #[cfg(test)]
+        operation.complete_v1();
+        #[cfg(test)]
+        let operation = opening_timer.operation_v1(OperationV1::QueryMaskFrontier);
         let fri_mask_frontiers = fri_masks
             .iter()
             .map(|mask| {
@@ -828,6 +852,10 @@ impl ZkX509MainCompositionPhaseV1<'_> {
                 .map_err(map_aggregate_error_v1)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(test)]
+        operation.complete_v1();
+        #[cfg(test)]
+        let operation = opening_timer.operation_v1(OperationV1::QueryFriOpenings);
         let mut fri_openings = Vec::new();
         fri_openings
             .try_reserve_exact(SECURITY_LANES)
@@ -847,6 +875,8 @@ impl ZkX509MainCompositionPhaseV1<'_> {
                 .map_err(map_aggregate_error_v1)?,
             );
         }
+        #[cfg(test)]
+        operation.complete_v1();
         let mut queries = Vec::new();
         queries
             .try_reserve_exact(query_indices.len())
@@ -1517,7 +1547,7 @@ fn stream_main_fixed_polynomial_sets_v1(
     consume(&mut completed)
 }
 /// Construct the existing final fixed matrix directly, avoiding a second
-/// pending copy. Each public SHA, arithmetic or ValueBus row fills all its
+/// pending copy. Each public RFC, SHA, arithmetic or ValueBus row fills all its
 /// admitted columns once. Arithmetic transforms only its sealed public basis; all other initial
 /// inverse transforms retain canonical column order. Both use the existing
 /// inverse adapter in batches of at most eight columns.
@@ -1527,8 +1557,11 @@ fn main_log19_fixed_polynomial_set_v1(
     transform_policy: main_bounded_transform::MainBoundedTransformPolicyV1,
     cache_plan: main_quotient_cache::MainQuotientCachePlanV1,
 ) -> Result<ZeroizingMainFixedPolynomialSetV1, ZkX509StarkErrorV1> {
-    // Each producer owns its separately sized fixed row. Resource accounting
-    // reserves both current/next rows at the maximum producer width plus16 words.
+    // Only one producer runs here at a time. RFC needs just its current
+    // public row, which fits the existing two-row replay allowance.
+    const _: () = assert!(
+        ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1 <= 2 * main_resources::MAIN_FIXED_REPLAY_ROW_WIDTH_V1
+    );
     const _: () =
         assert!(ZK_X509_SHA_BATCH_FIXED_WIDTH_V1 <= main_resources::MAIN_FIXED_REPLAY_ROW_WIDTH_V1);
     const _: () = assert!(
@@ -1578,10 +1611,20 @@ fn main_log19_fixed_polynomial_set_v1(
         .0
         .try_reserve_exact(registration.segment.fixed_width)
         .map_err(|_| ZkX509StarkErrorV1::AllocationFailure)?;
-    if (2..=5).contains(&index) {
-        // These final public columns were already retained together by the old
-        // per-column path. Construct each complete SHA row once into that same
-        // charged matrix before bounded interpolation in its original order.
+    if index == 1 {
+        for _ in 0..registration.segment.fixed_width {
+            columns.0.push(
+                zeroed_main_trace_column_v1(registration.segment.trace_size())?.into_vec_v1(),
+            );
+        }
+        source
+            .source
+            .rfc
+            .fill_fixed_matrix_v1(&mut columns.0)
+            .map_err(map_main_rfc_source_error_v1)?;
+    } else if (2..=5).contains(&index) {
+        // Construct each complete SHA row once into the same charged matrix
+        // before bounded interpolation in its original order.
         #[cfg(test)]
         let rows_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionShaFixedRows);
         for _ in 0..registration.segment.fixed_width {
@@ -1954,7 +1997,13 @@ fn main_registration_composition_coefficient_chunks_v1(
     )?;
     let cache_plan = fixed.cache_plan;
     #[cfg(test)]
+    let family = super::main_transform_observation::registration_family_v1(registration);
+    #[cfg(test)]
     let cache_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionTraceCache);
+    #[cfg(test)]
+    let cache_family = cache_timer
+        .transform_context_v1()
+        .enter_registration(family);
     let retained_base = base_polynomials.retained_registration_coefficients_v1(
         layout,
         MainTraceColumnKindV1::Base,
@@ -2012,6 +2061,8 @@ fn main_registration_composition_coefficient_chunks_v1(
         ),
     };
     #[cfg(test)]
+    cache_family.complete();
+    #[cfg(test)]
     cache_timer.complete_v1();
     let mut quotients = (0..SECURITY_LANES)
         .map(|_| {
@@ -2047,6 +2098,8 @@ fn main_registration_composition_coefficient_chunks_v1(
         denominator_timer.complete_v1();
         #[cfg(test)]
         let base_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionBaseReplay);
+        #[cfg(test)]
+        let base_family = base_timer.transform_context_v1().enter_registration(family);
         let base = main_registration_trace_columns_on_coset_v1(
             layout,
             base_polynomials,
@@ -2058,9 +2111,13 @@ fn main_registration_composition_coefficient_chunks_v1(
             transform_policy,
         )?;
         #[cfg(test)]
+        base_family.complete();
+        #[cfg(test)]
         base_timer.complete_v1();
         #[cfg(test)]
         let aux_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionAuxReplay);
+        #[cfg(test)]
+        let aux_family = aux_timer.transform_context_v1().enter_registration(family);
         let aux = main_registration_trace_columns_on_coset_v1(
             layout,
             aux_polynomials,
@@ -2072,10 +2129,18 @@ fn main_registration_composition_coefficient_chunks_v1(
             transform_policy,
         )?;
         #[cfg(test)]
+        aux_family.complete();
+        #[cfg(test)]
         aux_timer.complete_v1();
         #[cfg(test)]
         let fixed_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionFixedReplay);
+        #[cfg(test)]
+        let fixed_family = fixed_timer
+            .transform_context_v1()
+            .enter_registration(family);
         let fixed_columns = fixed_coset.evaluate_v1(stripe)?;
+        #[cfg(test)]
+        fixed_family.complete();
         #[cfg(test)]
         fixed_timer.complete_v1();
         // Each task owns disjoint windows of the canonical full quotient. Only
@@ -2088,6 +2153,10 @@ fn main_registration_composition_coefficient_chunks_v1(
             .ok_or(ZkX509StarkErrorV1::InternalInvariant)?;
         #[cfg(test)]
         let residue_timer = PhaseTimerV1::start_v1(PhaseV1::CompositionResiduesAndFold);
+        #[cfg(test)]
+        let residue_family = residue_timer
+            .transform_context_v1()
+            .enter_registration(family);
         quotients
             .par_iter_mut()
             .enumerate()
@@ -2155,6 +2224,8 @@ fn main_registration_composition_coefficient_chunks_v1(
                         },
                     )
             })?;
+        #[cfg(test)]
+        residue_family.complete();
         #[cfg(test)]
         residue_timer.complete_v1();
     }
@@ -2611,6 +2682,7 @@ fn main_fri_bases_from_polynomials_v1(
     key_mixes: &[E],
     key_policy: main_bounded_transform::MainBoundedTransformPolicyV1,
     ca: Option<main_joint::MainCaDeepContributionV1<'_>>,
+    #[cfg(test)] deep_timer: &PhaseTimerV1,
 ) -> Result<Vec<Vec<E>>, ZkX509StarkErrorV1> {
     layout.validate_exact_full_profile_registration_v1()?;
     base_polynomials.validate_v1(layout, MainTraceColumnKindV1::Base)?;
@@ -2666,6 +2738,8 @@ fn main_fri_bases_from_polynomials_v1(
             .retained_group_width_v1(group_index)
             .checked_add(aux_polynomials.retained_group_width_v1(group_index))
             .ok_or(ZkX509StarkErrorV1::ProofTooLarge)?;
+        #[cfg(test)]
+        let operation = deep_timer.operation_v1(OperationV1::DeepPointPowers);
         let points = main_deep_replay::MainMixedDeepPointsV1::new_v1(
             group_layout.native_trace_log2,
             deep_point,
@@ -2674,6 +2748,8 @@ fn main_fri_bases_from_polynomials_v1(
         )?;
         let mut weighted = main_deep_replay::MainMixedDeepQuotientV1::new_lanes_v1(&points)?;
         points.check_workspace_v1(&weighted, weighted.capacity(), &[], 0)?;
+        #[cfg(test)]
+        operation.complete_v1();
         for (kind, polynomials, width, current, next) in [
             (
                 MainTraceColumnKindV1::Base,
@@ -2692,6 +2768,11 @@ fn main_fri_bases_from_polynomials_v1(
         ] {
             for first in (0..width).step_by(aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1) {
                 let end = width.min(first + aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1);
+                #[cfg(test)]
+                let operation = deep_timer.operation_v1(match kind {
+                    MainTraceColumnKindV1::Base => OperationV1::DeepBaseReplay,
+                    MainTraceColumnKindV1::Aux => OperationV1::DeepAuxReplay,
+                });
                 let native =
                     polynomials.deep_batch_v1(layout, kind, group_index, first..end, sources)?;
                 points.check_workspace_v1(
@@ -2704,6 +2785,10 @@ fn main_fri_bases_from_polynomials_v1(
                 if native.length != end - first || masks.len() != native.length {
                     return Err(ZkX509StarkErrorV1::InternalInvariant);
                 }
+                #[cfg(test)]
+                operation.complete_v1();
+                #[cfg(test)]
+                let operation = deep_timer.operation_v1(OperationV1::DeepClaimCheckAndWeight);
                 for lane in 0..SECURITY_LANES {
                     let mut batch: [main_deep_replay::MainMixedColumnV1<'_>;
                         aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1] =
@@ -2733,8 +2818,12 @@ fn main_fri_bases_from_polynomials_v1(
                     }
                     weighted[lane].add_batch_v1(&points, &batch[..native.length])?;
                 }
+                #[cfg(test)]
+                operation.complete_v1();
             }
         }
+        #[cfg(test)]
+        let operation = deep_timer.operation_v1(OperationV1::DeepInterpolation);
         for (lane, weighted) in weighted.into_iter().enumerate() {
             weighted.accumulate_v1(
                 (group_layout.base_width + group_layout.aux_width)
@@ -2744,7 +2833,11 @@ fn main_fri_bases_from_polynomials_v1(
                 &mut accumulators[lane].0,
             )?;
         }
+        #[cfg(test)]
+        operation.complete_v1();
     }
+    #[cfg(test)]
+    let operation = deep_timer.operation_v1(OperationV1::DeepCompositionQuotients);
     for lane in 0..SECURITY_LANES {
         let composition_mix = &mixes[0][lane].composition;
         for chunk in 0..COMPOSITION_DEGREE_CHUNKS {
@@ -2757,9 +2850,13 @@ fn main_fri_bases_from_polynomials_v1(
             )?;
         }
     }
+    #[cfg(test)]
+    operation.complete_v1();
     if SECURITY_LANES != 1 {
         return Err(ZkX509StarkErrorV1::ProfileMismatch);
     }
+    #[cfg(test)]
+    let operation = deep_timer.operation_v1(OperationV1::DeepKeyQuotients);
     key_plan.accumulate_deep_v1(
         layout,
         base_polynomials,
@@ -2773,7 +2870,11 @@ fn main_fri_bases_from_polynomials_v1(
             .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
             .0,
     )?;
+    #[cfg(test)]
+    operation.complete_v1();
     if let Some(ca) = ca {
+        #[cfg(test)]
+        let operation = deep_timer.operation_v1(OperationV1::DeepCaQuotients);
         ca.plan.accumulate_deep_v1(
             layout,
             ca.original,
@@ -2785,7 +2886,11 @@ fn main_fri_bases_from_polynomials_v1(
                 .ok_or(ZkX509StarkErrorV1::ProfileMismatch)?
                 .0,
         )?;
+        #[cfg(test)]
+        operation.complete_v1();
     }
+    #[cfg(test)]
+    let operation = deep_timer.operation_v1(OperationV1::FriBaseEvaluation);
     let common_root =
         goldilocks_primitive_root_v1(layout.common_lde_log2).map_err(map_transparent_error_v1)?;
     let mut evaluated = ZeroizingExtensionChunksV1::new(Vec::new(), zeroize_extension_chunks_v1);
@@ -2804,6 +2909,8 @@ fn main_fri_bases_from_polynomials_v1(
         );
         evaluated.push(core::mem::take(&mut lane.0));
     }
+    #[cfg(test)]
+    operation.complete_v1();
     // The caller immediately adopts this allocation in MainRetainedFriInputsV1.
     Ok(evaluated.into_vec())
 }

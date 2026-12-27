@@ -203,6 +203,13 @@ impl BodyStore for FakeBodies {
         self.bodies.lock().retain(|(h, _), _| *h > height);
         Ok(())
     }
+
+    fn release(&self, height: u64, hashes: &[Hash32]) -> io::Result<()> {
+        self.bodies
+            .lock()
+            .retain(|(h, hash), _| *h != height || !hashes.contains(hash));
+        Ok(())
+    }
 }
 
 /// The committed chain above genesis height 0; the next appends can be made to fail or panic,

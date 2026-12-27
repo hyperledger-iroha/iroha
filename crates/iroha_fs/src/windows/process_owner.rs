@@ -44,6 +44,8 @@ use windows_sys::Win32::{
     },
 };
 
+#[path = "process_owner/app_container.rs"]
+mod app_container;
 #[path = "process_owner/arguments.rs"]
 mod arguments;
 #[path = "process_owner/attributes.rs"]
@@ -89,6 +91,7 @@ pub struct Command {
     stdout: Stream,
     stderr: Stream,
     kill_on_drop: bool,
+    app_container: Option<job::Limits>,
 }
 
 impl Command {
@@ -105,6 +108,7 @@ impl Command {
             stdout: Stream::Inherit,
             stderr: Stream::Inherit,
             kill_on_drop: false,
+            app_container: None,
         })
     }
 
@@ -168,6 +172,25 @@ impl Command {
         self
     }
 
+    pub(crate) fn require_app_container(
+        &mut self,
+        cpu_seconds: u64,
+        memory_bytes: u64,
+    ) -> io::Result<()> {
+        if !self.clear_environment
+            || [&self.stdin, &self.stdout, &self.stderr]
+                .iter()
+                .any(|stream| !matches!(stream, Stream::Piped | Stream::Null))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AppContainer requires a cleared environment and pipe or null streams",
+            ));
+        }
+        self.app_container = Some(job::Limits::new(cpu_seconds, memory_bytes)?);
+        Ok(())
+    }
+
     /// Create the original process already assigned to its retained unnamed Job.
     ///
     /// All fallible settings/stream/attribute preparation occurs before process creation.
@@ -175,13 +198,23 @@ impl Command {
     /// inputs are errors; there is no post-spawn assignment fallback.
     pub fn spawn(self) -> io::Result<Child> {
         let Self {
-            settings,
+            mut settings,
             clear_environment,
             stdin,
             stdout,
             stderr,
             kill_on_drop,
+            app_container,
         } = self;
+        let (profile, sandbox) = app_container
+            .as_ref()
+            .map(|_| app_container::create())
+            .transpose()?
+            .unzip();
+        if let Some(sandbox) = &sandbox {
+            let path = sandbox.directory()?;
+            settings.env("LOCALAPPDATA", &path).current_dir(path);
+        }
         let application = arguments::absolute(Path::new(settings.get_program()))?;
         let mut line = arguments::command_line(settings.get_program(), settings.get_args())?;
         let environment = environment::capture(clear_environment, settings.get_envs())?;
@@ -192,7 +225,7 @@ impl Command {
         let mut input = streams::prepare(stdin, 0)?;
         let mut output = streams::prepare(stdout, 1)?;
         let mut error = streams::prepare(stderr, 2)?;
-        let job = Job::new()?;
+        let job = Job::new(app_container)?;
         let inherited = [
             streams::duplicate(input.child.as_raw_handle(), true)?,
             streams::duplicate(output.child.as_raw_handle(), true)?,
@@ -200,7 +233,7 @@ impl Command {
         ];
         let handles = inherited.each_ref().map(AsRawHandle::as_raw_handle);
         let jobs = [job.handle().as_raw_handle()];
-        let mut attributes = Attributes::new(&handles, &jobs)?;
+        let mut attributes = Attributes::new(&handles, &jobs, sandbox.as_ref())?;
         // SAFETY: zeroed reserved fields are valid; required fields are initialized below.
         let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap();
@@ -221,7 +254,13 @@ impl Command {
                 ptr::null(),
                 ptr::null(),
                 1,
-                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | if sandbox.is_some() {
+                        windows_sys::Win32::System::Threading::DETACHED_PROCESS
+                    } else {
+                        0
+                    },
                 environment.as_ptr().cast(),
                 directory.as_ref().map_or(ptr::null(), Vec::as_ptr),
                 &raw const startup.StartupInfo,
@@ -239,6 +278,7 @@ impl Command {
             job,
             id: information.dwProcessId,
             root_status: None,
+            profile,
         };
         // These parent server endpoints were explicitly created with OVERLAPPED support,
         // as required by the stable standard-library pipe ownership conversions.
@@ -260,6 +300,7 @@ struct Originals {
     job: Job,
     id: u32,
     root_status: Option<ExitStatus>,
+    profile: Option<app_container::Profile>,
 }
 
 impl Originals {
@@ -317,6 +358,12 @@ pub struct Child {
 }
 
 impl Child {
+    /// Only called after whole-Job termination. Reapers must distinguish a profile
+    /// cleanup failure from an unconfirmed exit when deciding to retain originals.
+    pub(crate) fn release_profile(&mut self) -> io::Result<()> {
+        app_container::close(&mut self.originals.as_mut().unwrap().profile)
+    }
+
     /// Observe a diagnostic process ID, never an authority for recovering a handle.
     pub fn id(&self) -> u32 {
         self.originals.as_ref().unwrap().id

@@ -37,8 +37,9 @@ fn both_transaction_planes_are_eligible_before_torii_on_the_rate_limited_low_rou
         assert_eq!(message.subscriber_route(), SubscriberRoute::General);
         assert_eq!(message.admission_class(), TransportAdmissionClass::Low);
         assert!(Shared::low_priority(&message));
-        assert!(accepts_message(false, &message));
-        assert!(accepts_message(true, &message));
+        assert!(accepts_message(false, true, false, &message));
+        assert!(!accepts_message(false, false, true, &message));
+        assert!(accepts_message(true, false, false, &message));
     }
 }
 
@@ -75,16 +76,68 @@ fn commissioning_keeps_peer_trust_time_and_streaming_work_behind_torii() {
         }))),
     ];
     for message in messages {
-        assert!(!accepts_message(false, &message), "{:?}", message.topic());
-        assert!(accepts_message(true, &message), "{:?}", message.topic());
+        assert!(
+            !accepts_message(false, true, true, &message),
+            "{:?}",
+            message.topic()
+        );
+        assert!(
+            accepts_message(true, false, false, &message),
+            "{:?}",
+            message.topic()
+        );
     }
 }
 
 #[test]
-fn managed_startup_registers_one_bounded_low_fifo_across_both_phases() {
+fn pq_beacon_only_accepts_direct_bounded_packets_when_enabled() {
+    use iroha_core::sumeragi::pq_beacon::live;
+    use iroha_model_base::peer::Peer;
+    use iroha_p2p::peer::message::PeerMessage;
+
+    let bytes = Arc::new(vec![1, 2, 3]);
+    let message = NetworkMessage::PqBeacon(Arc::clone(&bytes));
+    assert_eq!(message.topic(), Topic::TxGossipRestricted);
+    assert_eq!(message.admission_class(), TransportAdmissionClass::Low);
+    assert!(Shared::low_priority(&message));
+    for started in [false, true] {
+        assert!(accepts_message(started, false, true, &message));
+        assert!(!accepts_message(started, true, false, &message));
+    }
+    let peer = |seed| {
+        let key =
+            iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::MlDsa)
+                .unwrap();
+        Peer::new("127.0.0.1:2000".parse().unwrap(), key.public_key().clone())
+    };
+    let direct = peer(1);
+    let other = peer(2);
+    let guard = || {
+        PeerMessage::new(direct.clone(), message.clone(), bytes.len())
+            .into_parts()
+            .4
+    };
+    let (sender, mut receiver) = live::channel();
+    super::relay_beacon(&sender, other.id(), Arc::clone(&bytes), guard());
+    super::relay_beacon(
+        &sender,
+        direct.id(),
+        Arc::new(vec![0; live::MAX_PACKET_BYTES + 1]),
+        guard(),
+    );
+    assert!(receiver.try_recv().is_err());
+    super::relay_beacon(&sender, direct.id(), Arc::clone(&bytes), guard());
+    let (via, received, retained) = receiver.try_recv().unwrap();
+    assert_eq!(&via, direct.id());
+    assert_eq!(retained.authenticated_via(), &via);
+    assert!(Arc::ptr_eq(&received, &bytes));
+}
+
+#[test]
+fn early_startup_registers_one_bounded_low_fifo_across_both_phases() {
     let capacity = 7;
-    let early =
-        early_subscription(RelayStartup::Managed, capacity).expect("pre-Torii normal subscription");
+    let early = early_subscription(RelayStartup::EarlyLow, capacity)
+        .expect("pre-Torii normal subscription");
     assert_eq!(
         early,
         (
@@ -93,7 +146,7 @@ fn managed_startup_registers_one_bounded_low_fifo_across_both_phases() {
         )
     );
 
-    let late = subscriptions_after_torii(RelayStartup::Managed, capacity);
+    let late = subscriptions_after_torii(RelayStartup::EarlyLow, capacity);
     let subscriptions: Vec<_> = std::iter::once(early).chain(late).collect();
     assert_eq!(subscriptions.len(), TransportAdmissionClass::ALL.len());
     for class in TransportAdmissionClass::ALL {
@@ -149,7 +202,7 @@ fn daemon_commissions_the_relay_before_gateway_capture_then_opens_it_at_torii() 
     for milestone in [
         "TransactionGossiper::from_config(",
         ".commission(managed_launch, supervisor.shutdown_signal())",
-        "supervisor.monitor(task::spawn(relay_task))",
+        "supervisor.monitor_named(\"network_relay\", task::spawn(relay_task))",
         "sorafs_stream_token_gateway_runtime::prepare_capture(",
         "torii.start(",
         "torii_started.send(())",

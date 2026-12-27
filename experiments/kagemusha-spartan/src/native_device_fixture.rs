@@ -66,6 +66,23 @@ pub fn install(
     manifest: &[u8],
     signature: [u8; 64],
 ) -> Result<AuthenticatedParameters> {
+    if let Some(path) = std::env::var_os("BOI_QUALIFICATION_WORLD_INSTALL") {
+        use iroha_data_model::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1 as Install;
+        let wire = std::fs::read(path).expect("independent fixture World selection");
+        let installed: Install = norito::decode_from_bytes_with_limits(
+            &wire,
+            norito::canonical_decode_limits(wire.len()),
+        )
+        .unwrap();
+        assert_eq!(installed.scheme, scheme().scheme_id());
+        assert_eq!(installed.programs, bundle);
+        return install_selected(
+            bundle,
+            manifest,
+            signature,
+            Some(&installed.manifest_digest),
+        );
+    }
     install_selected(bundle, manifest, signature, None)
 }
 
@@ -955,8 +972,836 @@ mod tests {
     #[test]
     #[ignore = "requires the authenticated full-backend-chain/native-device bundle"]
     fn two_wallet_round_trip_from_bundle() {
-        fn run() -> Result<()> {
+        two_wallet_round_trip(Flow::Plain);
+    }
+
+    struct ProvenExchange {
+        payer: iroha_data_model::account::AccountId,
+        receiver: iroha_data_model::account::AccountId,
+        payer_credential: Vec<u8>,
+        receiver_credential: Vec<u8>,
+        open: Vec<u8>,
+        payment_original: Vec<u8>,
+        status: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FirstLeg {
+        Report,
+        Measure,
+    }
+
+    impl FirstLeg {
+        fn timed<T>(self, stage: &str, work: impl FnOnce() -> T) -> T {
+            if self != Self::Measure {
+                return work();
+            }
+            let start = std::time::Instant::now();
+            let result = work();
+            self.record(stage, start.elapsed(), None);
+            result
+        }
+
+        // Sample only after the monotonic timer stops. VmHWM is the process
+        // high-water mark since launch, including both installed wallets. Do
+        // not reset it between operations or label it as per-proof allocation.
+        fn record(self, stage: &str, wall: std::time::Duration, proof: Option<[u128; 3]>) {
+            if self != Self::Measure {
+                return;
+            }
+            let sample = crate::prof::measured::sample();
+            let peak = match sample.rss_peak {
+                0 => "unavailable".to_owned(),
+                n => n.to_string(),
+            };
+            let detail = match proof {
+                Some([prepare, sign, finalize]) => format!(
+                    " prepare_us={prepare} software_receipt_us={sign} finalize_us={finalize}"
+                ),
+                None => String::new(),
+            };
+            eprintln!(
+                "spartan_first_leg stage={stage} wall_us={} process_vm_hwm_bytes={peak}{detail}",
+                wall.as_micros()
+            );
+        }
+    }
+
+    // Independent installations under the fixture genesis, with a real linked
+    // proof on every transition. Only the reproducible report vectors fix entropy.
+    fn prove_first_leg(
+        release: &std::path::Path,
+        scope: &KagemushaWalletAssetScopeV1,
+        run: FirstLeg,
+    ) -> ProvenExchange {
+        use crate::native::engine::test_schedule;
+        use iroha_data_model::account::AccountId;
+        use std::time::Instant;
+
+        let wallet_a = run.timed("install_payer", || install_test_bundle(release).unwrap());
+        // The ignored lib-test uses the same isolated software Send approval
+        // as two_wallet_round_trip. An installed app never takes this path.
+        #[cfg(target_os = "android")]
+        let wallet_a = if run == FirstLeg::Measure {
+            AuthenticatedParameters {
+                confirmation: ConfirmationScope::FixtureSend,
+                ..wallet_a
+            }
+        } else {
+            wallet_a
+        };
+        let wallet_b = run.timed("install_receiver", || install_test_bundle(release).unwrap());
+        let (engine_a, engine_b) = (NativeEngine::default(), NativeEngine::default());
+        let advance = |engine: &NativeEngine,
+                       parameters: &AuthenticatedParameters,
+                       sign: &dyn Fn(&PreparedOperation) -> Result<HardwareAdvanceReceipt>,
+                       head: &VerifiedWalletHead,
+                       witness: &ExactOperationWitness,
+                       label: &str,
+                       entropy: &[u8]| {
+            let start = Instant::now();
+            let prepared = engine.prepare(witness, head, parameters).unwrap();
+            let ready = Instant::now();
+            let receipt = sign(&prepared).unwrap();
+            if run == FirstLeg::Report {
+                test_schedule::fix_next_entropy(*blake3::hash(entropy).as_bytes());
+            }
+            let signed = Instant::now();
+            let result = engine
+                .finalize_selected(prepared, &receipt, parameters)
+                .unwrap();
+            let end = Instant::now();
+            run.record(
+                label,
+                end - start,
+                Some([
+                    (ready - start).as_micros(),
+                    (signed - ready).as_micros(),
+                    (end - signed).as_micros(),
+                ]),
+            );
+            result
+        };
+
+        // A: the payer, enrolled for the registered asset and a canonical
+        // account (RFC 8032 test 1 public key; B holds the test 2 key).
+        let payer = AccountId::new(
+            "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+                .parse()
+                .unwrap(),
+        );
+        let receiver = Counterparty::software_account();
+        let (a_key, a_bootstrap, a_marker) = run.timed("issue_payer", || {
+            registered_bootstrap(&wallet_a, scope, &payer)
+        });
+        let a_sign = |prepared: &PreparedOperation| {
+            sign_selected(
+                prepared,
+                &a_key.d,
+                "installed Activation fixture wallet receipt",
+            )
+        };
+        let ExactOperationWitness::Bootstrap(a_input) = &a_bootstrap else {
+            unreachable!()
+        };
+        let a_origin = engine_a
+            .enrollment_origin(a_input, a_marker, &wallet_a)
+            .unwrap();
+        let (_, a_enrolled) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            &a_origin,
+            &a_bootstrap,
+            "bootstrap_payer",
+            b"report vectors A Bootstrap",
+        );
+        let a_load = run.timed("certify_load", || load100(&a_bootstrap).unwrap());
+        let (_, a_loaded) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            a_enrolled.head(),
+            &a_load,
+            "load",
+            b"report vectors A Load100",
+        );
+
+        // B: the receiver under A's scheme and asset makes the Request; A pays it.
+        let b = run.timed("issue_receiver", || {
+            Counterparty::new(&wallet_b, a_bootstrap.credential()).unwrap()
+        });
+        let b_sign = |prepared: &PreparedOperation| b.sign(prepared);
+        let b_origin = b.origin(&engine_b, &wallet_b).unwrap();
+        let (_, b_enrolled) = advance(
+            &engine_b,
+            &wallet_b,
+            &b_sign,
+            &b_origin,
+            b.bootstrap(),
+            "bootstrap_receiver",
+            b"report vectors B Bootstrap",
+        );
+        let (open, request_signature) = run.timed("issue_request", || {
+            let request = request_to(&a_load, b.credential()).unwrap();
+            let signature = b.sign_request(&request).unwrap();
+            (b.open_request_wire(&request, signature).unwrap(), signature)
+        });
+        let quote = run.timed("verify_request", || {
+            engine_a
+                .authenticate_open_request_peer(&open, &wallet_a)
+                .unwrap()
+        });
+        let send = run.timed("send_witness", || {
+            send10_to(&a_load, b.credential(), request_signature).unwrap()
+        });
+        let (_, sent) = advance(
+            &engine_a,
+            &wallet_a,
+            &a_sign,
+            a_loaded.head(),
+            &send,
+            "send",
+            b"report vectors A Send10 to B",
+        );
+        let payment_original = sent.completion().output_part(1).unwrap();
+
+        // B verifies the exact Payment, receives it and releases its CreditStatus.
+        let payment = run.timed("verify_incoming_payment", || {
+            engine_b
+                .verify_payment(&payment_original, &wallet_b)
+                .unwrap()
+        });
+        let receive = run.timed("receive_witness", || {
+            receive_from(
+                b.bootstrap(),
+                b.bootstrap(),
+                b_enrolled.head().profile(),
+                &payment,
+            )
+            .unwrap()
+        });
+        let (b_receive, received) = advance(
+            &engine_b,
+            &wallet_b,
+            &b_sign,
+            b_enrolled.head(),
+            &receive,
+            "receive",
+            b"report vectors B Receive",
+        );
+        let status = run.timed("encode_credit_status", || {
+            engine_b
+                .encode_credit_status_peer(
+                    b_receive.capsule(),
+                    received.completion(),
+                    &open,
+                    &payment,
+                    &wallet_b,
+                )
+                .unwrap()
+        });
+
+        let original =
+            |credential: &Credential| [credential.body.as_slice(), &credential.signature].concat();
+        let payer_credential = original(a_bootstrap.credential());
+        let receiver_credential = original(b.credential());
+        assert!(original(payment.payer()) == payer_credential);
+        assert!(quote.receiver_credential == receiver_credential);
+        let sent_payment = run.timed("verify_outgoing_payment", || {
+            engine_a
+                .verify_payment(&payment_original, &wallet_a)
+                .unwrap()
+        });
+        let verdict = run.timed("verify_credit_status", || {
+            engine_a
+                .verify_credit_status_peer(&status, &open, &sent_payment, &wallet_a)
+                .unwrap()
+        });
+        assert_eq!(verdict, VerifiedCreditStatus::Credited);
+        ProvenExchange {
+            payer,
+            receiver,
+            payer_credential,
+            receiver_credential,
+            open,
+            payment_original,
+            status,
+        }
+    }
+
+    // Both modes produce the same real, fresh proofs. Only the export test
+    // writes public originals. The measurement excludes file output.
+    fn measured_first_leg(release: &std::path::Path) -> ProvenExchange {
+        // Exclude the test allocator's accounting overhead, as in measurement_run.
+        crate::prof::counted::stop();
+        let run = FirstLeg::Measure;
+        eprintln!("spartan_first_leg approvals=software_fixture proof_entropy=os wallets=2");
+        let exchange = run.timed("total", || {
+            let scope = run.timed("asset_scope", vector_asset);
+            prove_first_leg(release, &scope, run)
+        });
+        eprintln!(
+            "spartan_first_leg credited=true request_bytes={} payment_bytes={} status_bytes={}",
+            exchange.open.len(),
+            exchange.payment_original.len(),
+            exchange.status.len()
+        );
+        exchange
+    }
+
+    /// Run alone in a fresh process. This measures native Spartan linked proofs
+    /// and verification, with test-only funding and software approval. The
+    /// independent ML-DSA measurements and protected custody are outside it.
+    #[test]
+    #[ignore = "proves five operations in memory using an isolated signed test bundle"]
+    fn measure_spartan_pq_first_leg() {
+        let release = std::path::PathBuf::from(
+            std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").unwrap(),
+        );
+        drop(measured_first_leg(&release));
+    }
+
+    /// Produce public IPM1 originals for the separate native ML-DSA integration
+    /// test. The fixture issuer, Load event and software signing keys are test
+    /// inputs. Neither private keys nor any custody frames cross this boundary.
+    #[test]
+    #[ignore = "requires signed four-kind test artifacts and a new PQ originals directory"]
+    fn export_spartan_pq_exchange() {
+        use std::{fs, io::Write as _, path::PathBuf};
+
+        let release =
+            PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").unwrap());
+        let output = PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_PQ_ORIGINALS").unwrap());
+        fs::create_dir(&output).expect("new PQ originals directory");
+        let manifest = fs::read(release.join("parameter-manifest.norito")).unwrap();
+        assert!(!AuthenticatedParameters::is_five_manifest(&manifest));
+        let exchange = measured_first_leg(&release);
+        let scope = vector_asset();
+        for (credential, account) in [
+            (&exchange.payer_credential, &exchange.payer),
+            (&exchange.receiver_credential, &exchange.receiver),
+        ] {
+            let fields = NativeEngine::credential_original_fields(credential).unwrap();
+            assert_eq!(fields.scheme_id, scheme().scheme_id());
+            assert_eq!(fields.asset_digest, scope.asset_digest());
+            assert_eq!(
+                fields.account_digest,
+                kagemusha_wallet_account_digest_v1(account).unwrap()
+            );
+        }
+
+        // Reframe the opposite verdict with valid IPM1 hashes. A new endorsement
+        // cannot turn the real credited membership proof into a burn proof.
+        let mut altered = crate::payment_wire::decode_peer_payload(
+            4,
+            &exchange.status,
+            MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES,
+        )
+        .unwrap()
+        .to_vec();
+        assert_eq!(altered[8], 0);
+        altered[8] = 1;
+        let invalid = crate::payment_wire::encode_peer_payload(4, &altered);
+        for (name, bytes) in [
+            ("request.bin", exchange.open),
+            ("payment.bin", exchange.payment_original),
+            ("credit-status.bin", exchange.status),
+            ("invalid-credit-status.bin", invalid),
+            ("payer.credential", exchange.payer_credential),
+            ("receiver.credential", exchange.receiver_credential),
+        ] {
+            let mut file = fs::File::create_new(output.join(name)).expect(name);
+            file.write_all(&bytes).unwrap();
+            file.sync_all().unwrap();
+            eprintln!("public Spartan original {name}: {} B", bytes.len());
+        }
+    }
+
+    /// Public test vectors for a service that verifies offline exchange reports
+    /// (`ExchangeReportVerifier`): the first leg of the two-wallet round trip,
+    /// with A enrolled for the release's registered asset and a canonical account.
+    ///
+    /// `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` names the output folder of
+    /// `qualify_wallet_program_release_from_compiled_bundle` (it also holds the
+    /// device-bundle files). A loads 100 and sends 10 to B; B verifies the
+    /// Payment and receives it. `KAGEMUSHA_SPARTAN_TEST_OUTPUT`, a new folder,
+    /// receives B's open Request, the Payment and B's CreditStatus exactly as
+    /// the wallets hold them, both parties' Taira I105 account literals and the
+    /// release's public scheme, asset scope and World installation. Each
+    /// finalization runs under a fixed entropy, as in the measured round trips.
+    /// Before anything is written, the vectors must pass the service verifier
+    /// built from that World installation alone.
+    #[test]
+    #[ignore = "requires a signed five-kind release folder; writes exchange report vectors"]
+    fn exports_one_exchange_for_report_verifiers() {
+        use crate::native::{
+            CredentialIssuerParameters, ExchangeReportDelivery, ExchangeReportVerifier,
+            ProgramProfileV2,
+        };
+        use iroha_data_model::{
+            account::AccountId, isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1,
+        };
+        let env = |name: &str| {
+            std::path::PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name}")))
+        };
+        let release = env("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS");
+        let output = env("KAGEMUSHA_SPARTAN_TEST_OUTPUT");
+        let read = |name: &str| std::fs::read(release.join(name)).expect(name);
+
+        // The release's public originals: the fixture scheme, the shared
+        // vectors' asset scope and the World installation of this bundle.
+        let scheme = scheme();
+        let scope = vector_asset();
+        let asset = scope.asset_digest();
+        let world_original = read("selected-world-install.norito");
+        let world: InstallKagemushaSpartanProgramsV1 = norito::decode_from_bytes_with_limits(
+            &world_original,
+            norito::canonical_decode_limits(world_original.len()),
+        )
+        .unwrap();
+        assert_eq!(
+            read("registered-scheme.norito"),
+            scheme.to_canonical_bytes().unwrap()
+        );
+        assert_eq!(
+            read("asset-scope.norito"),
+            norito::encode_canonical(&scope).unwrap()
+        );
+        assert_eq!(
+            (world.scheme, world.asset),
+            (scheme.scheme_id(), asset),
+            "the World installation's scope"
+        );
+        assert!(
+            world.programs == read("program-bundle.norito"),
+            "the World programs"
+        );
+        assert_eq!(world.manifest, read("parameter-manifest.norito"));
+        assert_eq!(world.signature.as_slice(), read("parameter-signature.bin"));
+        assert_eq!(
+            world.manifest_digest.as_slice(),
+            read("world-manifest-digest.bin")
+        );
+
+        let ProvenExchange {
+            payer,
+            receiver,
+            open,
+            payment_original,
+            status,
+            ..
+        } = prove_first_leg(&release, &scope, FirstLeg::Report);
+
+        // The service verifier built from the World installation alone
+        // authenticates both reports and their signed facts.
+        let header = ProgramProfileV2::authenticate_manifest_header(
+            &world.manifest,
+            &world.signature,
+            &world.manifest_digest,
+            &scheme,
+        )
+        .unwrap();
+        let issuer = CredentialIssuerParameters::from_five_manifest(&header, &scheme).unwrap();
+        let verifier =
+            ExchangeReportVerifier::from_five_programs(&issuer, &header, &scheme, &world.programs)
+                .unwrap();
+        let receipt = verifier
+            .verify(&asset, &open, &payment_original, Some(&status))
+            .unwrap();
+        let account = |id: &AccountId| kagemusha_wallet_account_digest_v1(id).unwrap();
+        assert_eq!(
+            receipt.delivery(),
+            ExchangeReportDelivery::ReceiverSignedReceive
+        );
+        assert_eq!((receipt.amount(), receipt.fee()), (10, 0));
+        assert_eq!(receipt.payer_account_digest(), &account(&payer));
+        assert_eq!(receipt.receiver_account_digest(), &account(&receiver));
+        assert_eq!(receipt.receiver_account(), &receiver);
+        let paid = verifier
+            .verify(&asset, &open, &payment_original, None)
+            .unwrap();
+        assert_eq!(paid.delivery(), ExchangeReportDelivery::NotReported);
+        assert_eq!(paid.credit_id(), receipt.credit_id());
+
+        std::fs::create_dir_all(&output).unwrap();
+        for (name, bytes) in [
+            ("request.bin", open),
+            ("payment.bin", payment_original),
+            ("credit-status.bin", status),
+            (
+                "payer-account.txt",
+                payer.to_i105_for_discriminant(369).unwrap().into_bytes(),
+            ),
+            (
+                "receiver-account.txt",
+                receiver.to_i105_for_discriminant(369).unwrap().into_bytes(),
+            ),
+            (
+                "registered-scheme.norito",
+                scheme.to_canonical_bytes().unwrap(),
+            ),
+            (
+                "asset-scope.norito",
+                norito::encode_canonical(&scope).unwrap(),
+            ),
+            ("selected-world-install.norito", world_original),
+        ] {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create_new(output.join(name)).expect(name);
+            file.write_all(&bytes).unwrap();
+            file.sync_all().unwrap();
+            eprintln!(
+                "report vector {name}: {} B, blake3 {}",
+                bytes.len(),
+                blake3::hash(&bytes).to_hex()
+            );
+        }
+    }
+
+    /// Two wallets at once on one installation's programs, each through its
+    /// Bootstrap and its Load: a Load wires while the other may have let
+    /// the installed tapes go, and every operation releases the bytes it
+    /// releases alone.
+    #[test]
+    #[ignore = "requires a signed five-kind native-device bundle"]
+    fn concurrent_finalizations_on_one_installation_release_their_own_bytes() {
+        fn one(parameters: &AuthenticatedParameters, who: u8) -> Result<[Vec<u8>; 2]> {
+            use crate::native::engine::test_schedule;
+            let engine = NativeEngine::default();
+            let key = crate::full::WalletKey::labelled(if who == 0 {
+                "concurrent fixture wallet 0"
+            } else {
+                "concurrent fixture wallet 1"
+            });
+            let challenge = KagemushaWalletEnrollmentChallengeV1 {
+                version: 1,
+                scheme_id: scheme().scheme_id(),
+                asset_digest: [0xa1; 32],
+                account_digest: [0xb2 + who; 32],
+                app_policy: [0xa3; 32],
+                enrollment_policy: [0xa4; 32],
+                issuer_nonce: [0xa5; 32],
+            };
+            let sign = |prepared: &PreparedOperation| {
+                sign_selected(prepared, &key.d, "concurrent fixture receipt")
+            };
+            let boot = bootstrap(parameters, &challenge, &device_key(&key.q))?;
+            let ExactOperationWitness::Bootstrap(input) = &boot else {
+                unreachable!()
+            };
+            let origin = engine.enrollment_origin(
+                input,
+                enrollment_marker(&challenge, &device_key(&key.q))?,
+                parameters,
+            )?;
+            let prepared = engine.prepare(&boot, &origin, parameters)?;
+            let receipt = sign(&prepared)?;
+            test_schedule::fix_next_entropy([0x5c + who; 32]);
+            let (_, enrolled) = engine.finalize_selected(prepared, &receipt, parameters)?;
+            let load = load100(&boot)?;
+            let prepared = engine.prepare(&load, enrolled.head(), parameters)?;
+            let receipt = sign(&prepared)?;
+            test_schedule::fix_next_entropy([0x6c + who; 32]);
+            let (_, loaded) = engine.finalize_selected(prepared, &receipt, parameters)?;
+            Ok([
+                enrolled.completion().encode()?,
+                loaded.completion().encode()?,
+            ])
+        }
+        let path = std::path::PathBuf::from(
+            std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").expect("the bundle's folder"),
+        );
+        let parameters = install_test_bundle(&path).unwrap();
+        let alone = [0, 1].map(|who| one(&parameters, who).unwrap());
+        assert_ne!(alone[0], alone[1]);
+        for round in 0..2 {
+            let together = std::thread::scope(|scope| {
+                let first = scope.spawn(|| one(&parameters, 0));
+                let second = scope.spawn(|| one(&parameters, 1));
+                [
+                    first.join().unwrap().unwrap(),
+                    second.join().unwrap().unwrap(),
+                ]
+            });
+            assert!(together == alone, "round {round}");
+        }
+        // Every tape is back in memory; each of the six Loads restored the
+        // five primary tapes at least once.
+        let restores: usize = parameters
+            .inner
+            .programs
+            .iter()
+            .flat_map(|program| {
+                [
+                    program.primary.mounted_program(),
+                    program.secondary.mounted_program(),
+                ]
+            })
+            .map(|tape| {
+                let (resident, _, restored) = tape.expect("an installed tape");
+                assert!(resident);
+                restored
+            })
+            .sum();
+        eprintln!("concurrent finalizations: {restores} tape restores over six Loads");
+        assert!(restores >= 2 * 5);
+    }
+
+    /// How [`two_wallet_round_trip`] finalizes.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Flow {
+        /// Once, under the operating system's entropy.
+        Plain,
+        /// Once, under an entropy fixed by the operation's label, with its
+        /// memory, CPU and released bytes reported; then A's ArchiveSent.
+        Fixed,
+        /// As `Fixed`, and a second time in the earlier configuration, whose
+        /// completion must be the same bytes.
+        Compare,
+        /// Once, under the fixed entropy, on the system allocator with
+        /// nothing counted or traced: the system's own account of the
+        /// process around each Prepare and each finalization.
+        Measured,
+    }
+
+    /// A measurement run's switches ([`crate::prof::measured`]): the
+    /// allocations go uncounted to the system allocator, each request for
+    /// free pages is timed, and `KAGEMUSHA_SPARTAN_NO_PAGE_REQUESTS` leaves
+    /// the requests out (what they are worth; and the base's behaviour on
+    /// Android, where it asks for none).
+    fn measurement_run() {
+        crate::prof::counted::stop();
+        crate::prof::measured::time_page_requests();
+        crate::prof::measured::set_page_requests(
+            std::env::var_os("KAGEMUSHA_SPARTAN_NO_PAGE_REQUESTS").is_none(),
+        );
+        // (Android: the allocator's decay time of an application, or of a
+        // shell's process, whichever the run is to stand for.)
+        if let Some(seconds) = std::env::var("KAGEMUSHA_SPARTAN_DECAY_TIME")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+        {
+            eprintln!(
+                "measurement: allocator decay time {seconds} s, taken: {}",
+                crate::prof::measured::set_decay_time(seconds)
+            );
+        }
+    }
+
+    /// The file of an operation's capsule in a measurement's output folder.
+    fn capsule_file(label: &str) -> String {
+        format!("capsule-{}.norito", label.replace(' ', "-"))
+    }
+
+    /// The round trip on the system allocator, without the memory trace
+    /// (which asks for free pages itself) and without the counting: per
+    /// operation the system's account of the process (resident set, its
+    /// anonymous part, footprint; the kernel's own high-water marks) around
+    /// Prepare and around the finalization, the requests for free pages and
+    /// their time, and the digest of the completion released under the
+    /// fixed entropy. With `KAGEMUSHA_SPARTAN_TEST_OUTPUT` it keeps each
+    /// operation's capsule for
+    /// [`a_resumed_operation_first_in_its_process_reports_the_process_memory`].
+    #[test]
+    #[ignore = "a measurement: requires a signed five-kind native-device bundle"]
+    fn finalizations_under_fixed_entropy_report_the_process_memory() {
+        two_wallet_round_trip(Flow::Measured);
+    }
+
+    /// One of wallet A's operations as a phone runs it after a restart, the
+    /// first of its process: a fresh installation resumes the capsule the
+    /// measured round trip kept (`KAGEMUSHA_SPARTAN_TEST_OUTPUT`; the
+    /// operation is named by `KAGEMUSHA_SPARTAN_FIRST_OPERATION`, A's
+    /// ArchiveSent by default) and finalizes it under the round trip's
+    /// entropy for it, so it releases the round trip's bytes.
+    #[test]
+    #[ignore = "a measurement: requires a bundle and the capsules of the measured round trip"]
+    fn a_resumed_operation_first_in_its_process_reports_the_process_memory() {
+        use crate::prof::measured::Reading;
+        measurement_run();
+        let label = std::env::var("KAGEMUSHA_SPARTAN_FIRST_OPERATION")
+            .unwrap_or_else(|_| "A ArchiveSent".to_owned());
+        let kept = std::path::PathBuf::from(
+            std::env::var_os("KAGEMUSHA_SPARTAN_TEST_OUTPUT").expect("the kept capsules' folder"),
+        );
+        let bundle = std::path::PathBuf::from(
+            std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").expect("the bundle's folder"),
+        );
+        let reading = Reading::start();
+        let parameters = install_test_bundle(&bundle).unwrap();
+        eprintln!("measured installation: {}", reading.finish());
+        let engine = NativeEngine::default();
+        if label == "A Receive" {
+            // (As the wallet does before it receives: its own verifier
+            // accepts the Payment.)
+            let payment = std::fs::read(kept.join("two-wallet-return-payment.ipm1")).unwrap();
+            engine.verify_payment(&payment, &parameters).unwrap();
+        }
+        let capsule = RecoveryCapsule::decode(
+            &std::fs::read(kept.join(capsule_file(&label))).unwrap(),
+            &scheme().scheme_id(),
+        )
+        .unwrap();
+        let reading = Reading::start();
+        let prepared = engine.resume(&capsule, &parameters).unwrap();
+        let kind = prepared.capsule().kind();
+        eprintln!(
+            "measured {label} (kind {kind}) resume: {}",
+            reading.finish()
+        );
+        let key = crate::full::WalletKey::labelled("two-wallet fixture wallet A");
+        let receipt =
+            sign_selected(&prepared, &key.d, "two-wallet fixture wallet A receipt").unwrap();
+        crate::native::engine::test_schedule::fix_next_entropy(
+            *blake3::hash(label.as_bytes()).as_bytes(),
+        );
+        let reading = Reading::start();
+        let finalized = engine.finalize_selected(prepared, &receipt, &parameters);
+        let reading = reading.finish();
+        let (_, completed) = finalized.unwrap();
+        let bytes = completed.completion().encode().unwrap();
+        eprintln!(
+            "finalization {label} (kind {kind}): completion {} B, blake3 {}",
+            bytes.len(),
+            blake3::hash(&bytes).to_hex()
+        );
+        eprintln!("measured {label} (kind {kind}) finalize first in its process: {reading}");
+    }
+
+    /// The round trip under fixed entropies, each operation finalized once:
+    /// its accounted memory by phase, its process CPU and instructions for
+    /// Prepare and for Finalize, and the digest of the completion it
+    /// releases. Two builds of this crate run on the same bundle release the
+    /// same completions exactly when their provers are the same function of
+    /// the witness and the entropy. (`ZKS_PROF=1`.)
+    #[test]
+    #[ignore = "requires a signed five-kind native-device bundle and ZKS_PROF=1"]
+    fn finalizations_under_fixed_entropy_report_memory_cost_and_bytes() {
+        two_wallet_round_trip(Flow::Fixed);
+    }
+
+    /// The round trip above on a signed five-kind bundle, then A's ArchiveSent
+    /// of its delivered Send, with memory tracing on (`ZKS_PROF=1`).
+    ///
+    /// Every operation (two Bootstraps, a Load, two Sends, two Receives and
+    /// the ArchiveSent) is finalized twice under one fixed entropy: as a
+    /// wallet finalizes it now, and in the configuration every build had
+    /// before (templates left in the builder's form, 32 MiB M-plan groups).
+    /// Both runs must release byte-identical completions (both proofs, the
+    /// head and any Payment).
+    ///
+    /// The first run's memory is accounted exactly ([`crate::prof::counted`]):
+    /// per phase, the high-water mark of the live bytes over those at the
+    /// start of the finalization, and the same with freed small blocks held
+    /// until the engine asks the allocator to return them. On top of the
+    /// largest resident set a phone had at the start of any operation
+    /// ([`PHONE_WARM_START`]) the live figure must stay
+    /// [`PHONE_MARGIN_PER_MILLE`] under the phone's process limit.
+    #[test]
+    #[ignore = "requires a signed five-kind native-device bundle and ZKS_PROF=1; proves eight operations twice"]
+    fn finalizations_release_the_same_bytes_within_the_phone_limit() {
+        two_wallet_round_trip(Flow::Compare);
+    }
+
+    /// The process limit of a phone (0.68 GiB resident).
+    const PHONE_LIMIT_BYTES: u64 = 730_144_440;
+
+    /// The largest resident set at the start of an Execute or finalization
+    /// in the Pixel 6 run of 2026-11-29 (bundle 1353a03a…): its fourth
+    /// proving operation of one process, a Receive. Operations in a fresh
+    /// process started between 348.6 and 373.6 MB.
+    const PHONE_WARM_START: u64 = 410_636_288;
+
+    /// The share of the limit kept free above the accounted peak.
+    const PHONE_MARGIN_PER_MILLE: u64 = 60;
+
+    /// One finalization's growth by phase, from its trace: the exact
+    /// high-water marks of the four accounts of [`crate::prof::counted`],
+    /// each over its own level at the start. Live: allocated and not freed,
+    /// a dense witness by the pages written. Held: live, with freed small
+    /// blocks counted until the engine asks the allocator to return them.
+    /// Whole: held, with every dense witness counted whole. Kept: live, with
+    /// freed small blocks counted until the operation ends.
+    fn accounted_growth(
+        stage: &crate::prof::recorded::StageRecord,
+    ) -> Vec<(&'static str, [u64; 4])> {
+        stage
+            .phases
+            .iter()
+            .map(|phase| {
+                (
+                    phase.name,
+                    std::array::from_fn(|account| {
+                        phase.peaks[account].saturating_sub(stage.start[account])
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    /// The wallet-owned pending-outgoing tree of a payer with one pending
+    /// Send: ArchiveSent stages both of its removals here.
+    struct OnePending(iroha_data_model::kagemusha::KagemushaWalletIndexedTreeV1);
+    impl crate::native::SpartanWalletMaps for OnePending {
+        fn member_or_low(
+            &mut self,
+            _: crate::native::SpartanWalletMap,
+            _: [u8; 32],
+            _: [u8; 32],
+        ) -> Result<(
+            iroha_data_model::kagemusha::KagemushaWalletIndexedLeafV1,
+            iroha_data_model::kagemusha::KagemushaWalletIndexedOpeningV1,
+        )> {
+            Err(Error::AuthorityMismatch("fixture credit route"))
+        }
+        fn insert(
+            &mut self,
+            _: crate::native::SpartanWalletMap,
+            _: [u8; 32],
+            _: [u8; 32],
+            _: [u8; 32],
+        ) -> Result<iroha_data_model::kagemusha::KagemushaWalletIndexedInsertV1> {
+            Err(Error::AuthorityMismatch("fixture stages no insertion"))
+        }
+        fn remove(
+            &mut self,
+            map: crate::native::SpartanWalletMap,
+            root: [u8; 32],
+            key: [u8; 32],
+        ) -> Result<iroha_data_model::kagemusha::KagemushaWalletIndexedRemoveV1> {
+            if map != crate::native::SpartanWalletMap::Pending || root != self.0.root() {
+                return Err(Error::AuthorityMismatch("fixture pending root"));
+            }
+            // Staging never changes the selected tree.
+            self.0
+                .clone()
+                .remove(&key)
+                .map_err(|_| Error::AuthorityMismatch("fixture pending removal"))
+        }
+    }
+
+    fn two_wallet_round_trip(flow: Flow) {
+        fn run(flow: Flow) -> Result<()> {
             use std::time::Instant;
+            // (A run for instruction counts alone leaves the allocations
+            // uncounted: its accounts mean nothing.)
+            if std::env::var_os("KAGEMUSHA_SPARTAN_UNCOUNTED").is_some() {
+                crate::prof::counted::stop();
+            }
+            if flow == Flow::Measured {
+                measurement_run();
+            }
+            if matches!(flow, Flow::Fixed | Flow::Compare) {
+                assert!(
+                    crate::prof::memory_enabled(),
+                    "the accounted peaks come from the memory trace: ZKS_PROF=1"
+                );
+            }
+            // Per capsule kind, the largest accounted growth of a
+            // finalization (live, held), and what the runs fail.
+            let peaks = std::cell::RefCell::new(std::collections::BTreeMap::<u8, [u64; 4]>::new());
+            let failed = std::cell::RefCell::new(Vec::new());
             let started = Instant::now();
             let path = std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS")
                 .map(std::path::PathBuf::from)
@@ -969,12 +1814,30 @@ mod tests {
                 parameters: AuthenticatedParameters,
             }
             let install = || -> Result<Wallet> {
+                let parameters = install_test_bundle(&path)?;
+                // (A test image run on an Android emulator takes the host's
+                // stand-in for the Send approval too; the fixture a phone
+                // installs keeps the standard custody gate.)
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let parameters = AuthenticatedParameters {
+                    confirmation: ConfirmationScope::FixtureSend,
+                    ..parameters
+                };
                 Ok(Wallet {
                     engine: NativeEngine::default(),
-                    parameters: install_test_bundle(&path)?,
+                    parameters,
                 })
             };
+            let installing = crate::prof::process_instructions();
+            let reading = (flow == Flow::Measured).then(crate::prof::measured::Reading::start);
             let wallet_a = install()?;
+            eprintln!(
+                "two-wallet cost of one installation: {} instructions",
+                crate::prof::process_instructions().saturating_sub(installing)
+            );
+            if let Some(reading) = reading {
+                eprintln!("measured installation: {}", reading.finish());
+            }
             let install_a = started.elapsed();
             let begun = Instant::now();
             let wallet_b = install()?;
@@ -996,12 +1859,25 @@ mod tests {
                 wallet_a.parameters.manifest_digest(),
                 wallet_b.parameters.manifest_digest()
             );
+            // Process CPU seconds and instructions retired around `work`.
+            fn metered<T>(work: impl FnOnce() -> T) -> (T, f64, u64) {
+                let (cpu, instructions) = (
+                    crate::prof::process_cpu_seconds(),
+                    crate::prof::process_instructions(),
+                );
+                let out = work();
+                (
+                    out,
+                    crate::prof::process_cpu_seconds() - cpu,
+                    crate::prof::process_instructions().saturating_sub(instructions),
+                )
+            }
             let advance = |wallet: &Wallet,
                            label: &str,
                            sign: &dyn Fn(&PreparedOperation) -> Result<HardwareAdvanceReceipt>,
                            head: &VerifiedWalletHead,
                            witness: &ExactOperationWitness|
-             -> Result<CompletedOperation> {
+             -> Result<(PreparedOperation, CompletedOperation)> {
                 // Wall-clock bounds let an external RSS sampler attribute
                 // its samples to this operation.
                 let unix_ms = || {
@@ -1011,19 +1887,209 @@ mod tests {
                 };
                 let from = unix_ms();
                 let begun = Instant::now();
-                let prepared = wallet.engine.prepare(witness, head, &wallet.parameters)?;
+                let reading = (flow == Flow::Measured).then(crate::prof::measured::Reading::start);
+                let (prepared, prepare_cpu, prepare_instructions) =
+                    metered(|| wallet.engine.prepare(witness, head, &wallet.parameters));
+                let reading = reading.map(crate::prof::measured::Reading::finish);
+                let prepared = prepared?;
                 let prepare = begun.elapsed().as_secs_f64();
                 let receipt = sign(&prepared)?;
                 let begun = Instant::now();
-                let completed = wallet
-                    .engine
-                    .finalize(prepared, &receipt, &wallet.parameters)?;
+                let kind = prepared.capsule().kind();
+                let (prepared, completed) = if flow == Flow::Measured {
+                    eprintln!(
+                        "measured {label} (kind {kind}) prepare: {}",
+                        reading.unwrap_or_default()
+                    );
+                    if let Some(output) = std::env::var_os("KAGEMUSHA_SPARTAN_TEST_OUTPUT") {
+                        std::fs::write(
+                            std::path::PathBuf::from(output).join(capsule_file(label)),
+                            prepared.capsule().encode()?,
+                        )
+                        .map_err(|e| Error::Rejected(e.to_string()))?;
+                    }
+                    crate::native::engine::test_schedule::fix_next_entropy(
+                        *blake3::hash(label.as_bytes()).as_bytes(),
+                    );
+                    let reading = crate::prof::measured::Reading::start();
+                    let (finalized, cpu, instructions) = metered(|| {
+                        wallet
+                            .engine
+                            .finalize_selected(prepared, &receipt, &wallet.parameters)
+                    });
+                    let reading = reading.finish();
+                    let (prepared, completed) = finalized?;
+                    let bytes = completed.completion().encode()?;
+                    eprintln!(
+                        "finalization {label} (kind {kind}): completion {} B, blake3 {}\n  prepare CPU s / instructions: {prepare_cpu:.2} / {prepare_instructions}\n  finalize CPU s / instructions: now {cpu:.2} / {instructions}",
+                        bytes.len(),
+                        blake3::hash(&bytes).to_hex()
+                    );
+                    eprintln!("measured {label} (kind {kind}) finalize: {reading}");
+                    (prepared, completed)
+                } else if flow != Flow::Plain {
+                    use crate::native::engine::test_schedule;
+                    use crate::prof::{counted, recorded};
+                    let key = *blake3::hash(label.as_bytes()).as_bytes();
+                    // Once in the run, a restore is refused at the output,
+                    // after the proofs exist and the tapes have left memory:
+                    // the finalization ends in the engine's own refusal, the
+                    // installation is as it was once the refusal is lifted,
+                    // and the operation, prepared again, releases the bytes
+                    // it releases anywhere.
+                    let (prepared, receipt) = if flow == Flow::Compare && label == "A Send10 to B" {
+                        let tape =
+                            &wallet.parameters.inner.programs[crate::full::ARCHIVE_SENT].primary;
+                        tape.refuse_program_restores(1);
+                        test_schedule::fix_next_entropy(key);
+                        let refused =
+                            wallet
+                                .engine
+                                .finalize_selected(prepared, &receipt, &wallet.parameters);
+                        assert!(matches!(refused, Err(Error::ResourceLimit)));
+                        assert_eq!(tape.mounted_program().map(|tape| tape.0), Some(false));
+                        tape.refuse_program_restores(0);
+                        let prepared = wallet.engine.prepare(witness, head, &wallet.parameters)?;
+                        let receipt = sign(&prepared)?;
+                        (prepared, receipt)
+                    } else {
+                        (prepared, receipt)
+                    };
+                    let tapes = |wallet: &Wallet| -> usize {
+                        wallet
+                            .parameters
+                            .inner
+                            .programs
+                            .iter()
+                            .flat_map(|program| {
+                                [
+                                    program.primary.mounted_program(),
+                                    program.secondary.mounted_program(),
+                                ]
+                            })
+                            .map(|tape| tape.map_or(0, |tape| tape.2))
+                            .sum()
+                    };
+                    let (purges, restores) = (counted::purges().0, tapes(wallet));
+                    let traced = |earlier: bool, prepared| {
+                        let _ = recorded::take();
+                        let _ = counted::take_region_readings();
+                        test_schedule::set_builder_templates(earlier);
+                        crate::uniform::test_build::set_m_plan_group(earlier.then_some(32 << 20));
+                        test_schedule::fix_next_entropy(key);
+                        let (finalized, cpu, instructions) = metered(|| {
+                            wallet
+                                .engine
+                                .finalize_selected(prepared, &receipt, &wallet.parameters)
+                        });
+                        test_schedule::set_builder_templates(false);
+                        crate::uniform::test_build::set_m_plan_group(None);
+                        let (prepared, completed) = finalized?;
+                        let stages = recorded::take();
+                        let stage = stages
+                            .iter()
+                            .rev()
+                            .find(|stage| stage.label.starts_with("finalize "))
+                            .expect("a traced finalization");
+                        // (macOS: the largest physical footprint sampled.)
+                        let footprint = stage.phases.iter().map(|p| p.footprint).max();
+                        Ok::<_, Error>((
+                            prepared,
+                            completed,
+                            accounted_growth(stage),
+                            (counted::take_region_readings(), footprint.unwrap_or(0)),
+                            cpu,
+                            instructions,
+                        ))
+                    };
+                    // As a wallet finalizes it first: that run pays whatever
+                    // a first run of this operation pays (a cold fold table,
+                    // the tapes' stored forms).
+                    let (prepared, completed, now, (witness_pages, footprint), cpu, instructions) =
+                        traced(false, prepared)?;
+                    let (purges, restores) =
+                        (counted::purges().0 - purges, tapes(wallet) - restores);
+                    eprintln!("  requests for free pages {purges}, tape restores {restores}");
+                    if flow == Flow::Compare {
+                        // The start, the primary wiring, each build's pack,
+                        // the primary build, the secondary's program check
+                        // and the three proof stages ask for free pages; the
+                        // five primary tapes are restored for the output,
+                        // except a Bootstrap's, which never left.
+                        // (After the refused restore above, the tape it
+                        // left out comes back at this finalization's start.)
+                        let restored = match (kind, label) {
+                            (1, _) => 0,
+                            (_, "A Send10 to B") => 6,
+                            _ => 5,
+                        };
+                        assert_eq!((purges, restores), (9, restored), "{label}");
+                    }
+                    let (prepared, earlier, cpu_earlier, instructions_earlier) =
+                        if flow == Flow::Compare {
+                            let (prepared, reference, earlier, _, cpu, instructions) =
+                                traced(true, prepared)?;
+                            assert_eq!(
+                                completed.completion().encode()?,
+                                reference.completion().encode()?,
+                                "{label}: the completion's bytes are the earlier configuration's"
+                            );
+                            assert_eq!(completed.head().profile(), reference.head().profile());
+                            (prepared, earlier, cpu, instructions)
+                        } else {
+                            (prepared, Vec::new(), 0.0, 0)
+                        };
+                    let peak = |phases: &[(&'static str, [u64; 4])]| {
+                        phases.iter().fold([0; 4], |peak, p| {
+                            std::array::from_fn(|model| peak[model].max(p.1[model]))
+                        })
+                    };
+                    let mb = |bytes: [u64; 4]| {
+                        bytes
+                            .map(|bytes| format!("{:.1}", bytes as f64 / 1e6))
+                            .join("/")
+                    };
+                    let list = |phases: &[(&'static str, [u64; 4])]| {
+                        phases
+                            .iter()
+                            .map(|(name, bytes)| format!("{name} {}", mb(*bytes)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    eprintln!(
+                        "finalization {label} (kind {kind}): completion {} B, blake3 {}\n  growth MB live/held/whole/kept, now:     peak {}; {}\n  growth MB live/held/whole/kept, earlier: peak {}; {}\n  dense witness pages (resident over counted, most resident): {witness_pages:?}; largest footprint sample {footprint} B\n  prepare CPU s / instructions: {prepare_cpu:.2} / {prepare_instructions}\n  finalize CPU s / instructions: now {cpu:.2} / {instructions}, earlier {cpu_earlier:.2} / {instructions_earlier}",
+                        completed.completion().encode()?.len(),
+                        blake3::hash(&completed.completion().encode()?).to_hex(),
+                        mb(peak(&now)),
+                        list(&now),
+                        mb(peak(&earlier)),
+                        list(&earlier),
+                    );
+                    eprintln!(
+                        "  freed and kept MB by size class at its end: {}",
+                        crate::prof::counted::kept_report()
+                    );
+                    let mut peaks = peaks.borrow_mut();
+                    let worst = peaks.entry(kind).or_insert([0; 4]);
+                    *worst = std::array::from_fn(|model| worst[model].max(peak(&now)[model]));
+                    (prepared, completed)
+                } else {
+                    let (finalized, cpu, instructions) = metered(|| {
+                        wallet
+                            .engine
+                            .finalize_selected(prepared, &receipt, &wallet.parameters)
+                    });
+                    eprintln!(
+                        "two-wallet cost {label} (kind {kind}): prepare CPU {prepare_cpu:.2} s, {prepare_instructions} instructions; finalize CPU {cpu:.2} s, {instructions} instructions"
+                    );
+                    finalized?
+                };
                 eprintln!(
                     "two-wallet timing {label}: prepare={prepare:.3}s finalize={:.3}s unix_ms={from}..{}",
                     begun.elapsed().as_secs_f64(),
                     unix_ms()
                 );
-                Ok(completed)
+                Ok((prepared, completed))
             };
 
             let verify_incoming = |wallet: &Wallet, label: &str, bytes: &[u8]| -> Result<_> {
@@ -1067,20 +2133,24 @@ mod tests {
                 enrollment_marker(&challenge, &device_key(&a_key.q))?,
                 &wallet_a.parameters,
             )?;
-            let a_enrolled = advance(&wallet_a, "A Bootstrap", &a_sign, &a_origin, &a_bootstrap)?;
+            let (_, a_enrolled) =
+                advance(&wallet_a, "A Bootstrap", &a_sign, &a_origin, &a_bootstrap)?;
             let a_load = load100(&a_bootstrap)?;
-            let a_loaded = advance(&wallet_a, "A Load100", &a_sign, a_enrolled.head(), &a_load)?;
+            let (_, a_loaded) =
+                advance(&wallet_a, "A Load100", &a_sign, a_enrolled.head(), &a_load)?;
 
             // Wallet B, the software counterparty under A's scheme and asset.
             let b = Counterparty::new(&wallet_b.parameters, a_bootstrap.credential())?;
             let b_sign = |prepared: &PreparedOperation| b.sign(prepared);
             let b_origin = b.origin(&wallet_b.engine, &wallet_b.parameters)?;
-            let b_enrolled = advance(&wallet_b, "B Bootstrap", &b_sign, &b_origin, b.bootstrap())?;
+            let (_, b_enrolled) =
+                advance(&wallet_b, "B Bootstrap", &b_sign, &b_origin, b.bootstrap())?;
 
             // B makes the Request; A pays it.
             let request = request_to(&a_load, b.credential())?;
             let send = send10_to(&a_load, b.credential(), b.sign_request(&request)?)?;
-            let sent = advance(&wallet_a, "A Send10 to B", &a_sign, a_loaded.head(), &send)?;
+            let (a_send, sent) =
+                advance(&wallet_a, "A Send10 to B", &a_sign, a_loaded.head(), &send)?;
             let bytes = sent.completion().output_part(1)?;
             eprintln!(
                 "two-wallet complete Payment: {} B, blake3 {}",
@@ -1102,7 +2172,8 @@ mod tests {
                 b_enrolled.head().profile(),
                 &payment,
             )?;
-            let received = advance(&wallet_b, "B Receive", &b_sign, b_enrolled.head(), &receive)?;
+            let (b_receive, received) =
+                advance(&wallet_b, "B Receive", &b_sign, b_enrolled.head(), &receive)?;
 
             // Back: A makes the Request, B pays it from what it received, and
             // A receives after its own Send.
@@ -1121,7 +2192,7 @@ mod tests {
                 "two-wallet fixture wallet A Request",
             );
             let back = send10_from(&b_origin, a_bootstrap.credential(), a_request_signature)?;
-            let b_sent = advance(&wallet_b, "B Send10 to A", &b_sign, received.head(), &back)?;
+            let (_, b_sent) = advance(&wallet_b, "B Send10 to A", &b_sign, received.head(), &back)?;
             let back_bytes = b_sent.completion().output_part(1)?;
             eprintln!(
                 "two-wallet complete return Payment: {} B, blake3 {}",
@@ -1138,7 +2209,8 @@ mod tests {
             let back_payment = verify_incoming(&wallet_a, "A", &back_bytes)?;
             let a_receive =
                 receive_from(&a_bootstrap, &send, sent.head().profile(), &back_payment)?;
-            let a_received = advance(&wallet_a, "A Receive", &a_sign, sent.head(), &a_receive)?;
+            let (a_receive_selected, a_received) =
+                advance(&wallet_a, "A Receive", &a_sign, sent.head(), &a_receive)?;
             eprintln!(
                 "two-wallet timing total: {:.3}s",
                 started.elapsed().as_secs_f64()
@@ -1241,9 +2313,121 @@ mod tests {
                     crate::payment_wire::QR_BUDGET
                 );
             }
+            if flow != Flow::Plain {
+                // A archives its delivered Send at its latest head: B's
+                // CreditStatus for its released Receive under B's own open
+                // Request, and A's pending-outgoing tree with that one Send.
+                wallet_a.parameters.require_archive_sent_program()?;
+                let open = b.open_request_wire(&request, b.sign_request(&request)?)?;
+                let status = wallet_b.engine.encode_credit_status_peer(
+                    b_receive.capsule(),
+                    received.completion(),
+                    &open,
+                    &payment,
+                    &wallet_b.parameters,
+                )?;
+                let descriptor = &payment.statement()[17..24];
+                let mut pending = iroha_data_model::kagemusha::KagemushaWalletIndexedTreeV1::new();
+                pending
+                    .insert(
+                        descriptor[0].to_repr(),
+                        iroha_pasta::poseidon::hash_with_domain(
+                            crate::send_maps::PENDING_DOMAIN,
+                            descriptor,
+                        )
+                        .to_repr(),
+                    )
+                    .map_err(|_| Error::Malformed("fixture pending descriptor"))?;
+                crate::native::engine::test_schedule::fix_next_state_nonce(
+                    *blake3::hash(b"A ArchiveSent state nonce").as_bytes(),
+                );
+                let archive = wallet_a.engine.wallet_archive_sent_witness(
+                    &a_receive_selected,
+                    a_received.head(),
+                    &a_send.capsule().encode()?,
+                    &sent.completion().encode()?,
+                    &open,
+                    &status,
+                    &mut OnePending(pending),
+                    &wallet_a.parameters,
+                )?;
+                let (_, archived) = advance(
+                    &wallet_a,
+                    "A ArchiveSent",
+                    &a_sign,
+                    a_received.head(),
+                    &archive,
+                )?;
+                assert!(
+                    archived.completion().output_part(1)?.is_empty(),
+                    "ArchiveSent emits no Payment"
+                );
+                if flow == Flow::Measured {
+                    return Ok(());
+                }
+                let peaks = peaks.borrow();
+                assert_eq!(
+                    peaks.len(),
+                    5,
+                    "Bootstrap, Load, Send, Receive and ArchiveSent each accounted"
+                );
+                let target = PHONE_LIMIT_BYTES / 1000 * (1000 - PHONE_MARGIN_PER_MILLE);
+                // The installed tapes' stored forms stay with the process
+                // once made: memory a phone's measured start does not hold.
+                let stored: u64 = [&wallet_a, &wallet_b]
+                    .into_iter()
+                    .map(|wallet| {
+                        wallet
+                            .parameters
+                            .inner
+                            .programs
+                            .iter()
+                            .flat_map(|program| {
+                                [
+                                    program.primary.mounted_program(),
+                                    program.secondary.mounted_program(),
+                                ]
+                            })
+                            .map(|tape| tape.map_or(0, |tape| tape.1 as u64))
+                            .sum::<u64>()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                for (kind, [live, held, whole, kept]) in peaks.iter() {
+                    // The engine admits the kind only above this much
+                    // available memory (from the programs' shapes).
+                    let floor = wallet_a
+                        .parameters
+                        .minimum_proving_memory_bytes(match *kind {
+                            1 => crate::full::BOOTSTRAP,
+                            2 => crate::full::CONTROL,
+                            3 => crate::full::SEND,
+                            4 => crate::full::RECEIVE,
+                            _ => crate::full::ARCHIVE_SENT,
+                        })?;
+                    let warm = PHONE_WARM_START + stored + live;
+                    eprintln!(
+                        "accounted peak kind {kind}: growth live {live} B, held {held} B, whole {whole} B, kept {kept} B, over a start that holds {stored} B of stored tapes (admission floor {floor} B); on a warm phone start {PHONE_WARM_START} B: {warm} B live, {} B held, {} B whole, {} B kept, of {PHONE_LIMIT_BYTES} B (target {target} B)",
+                        PHONE_WARM_START + stored + held,
+                        PHONE_WARM_START + stored + whole,
+                        PHONE_WARM_START + stored + kept,
+                    );
+                    if warm > target && std::env::var_os("KAGEMUSHA_SPARTAN_ACCOUNT_ONLY").is_none()
+                    {
+                        failed.borrow_mut().push(format!(
+                            "kind {kind}: {warm} B accounted on a warm start, over the target {target} B"
+                        ));
+                    }
+                }
+                assert!(
+                    failed.borrow().is_empty(),
+                    "accounted peaks: {:?}",
+                    failed.borrow()
+                );
+            }
             Ok(())
         }
-        run().unwrap();
+        run(flow).unwrap();
     }
 
     /// Native q on the installed bundle: the batched matrix evaluations that

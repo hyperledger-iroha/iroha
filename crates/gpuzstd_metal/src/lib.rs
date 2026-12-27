@@ -3,25 +3,10 @@
 //! C ABI:
 //! - gpu_zstd_compress(src_ptr, src_len, level, dst_ptr, dst_len)
 //! - gpu_zstd_decompress(src_ptr, src_len, dst_ptr, dst_len)
+use gpuzstd_codec::backend::{self, RC_INVALID, RC_NO_SPACE, RC_OK};
 pub use gpuzstd_codec::{GpuZstdSequence, bitstream, fse, huffman, zstd_frame};
-use std::{io::Cursor, ptr, slice};
-const RC_OK: i32 = 0;
-const RC_INVALID: i32 = 1;
-const RC_NO_SPACE: i32 = 2;
-#[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), allow(dead_code))]
-const RC_GPU_UNAVAILABLE: i32 = 3;
-const RC_ZSTD: i32 = 4;
-const CHUNK_SIZE: u32 = 32 * 1024;
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-const MIN_MATCH: u32 = 3;
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-const MAX_MATCH: u32 = 64;
+use std::{ptr, slice};
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" {
     fn gpuzstd_metal_count_sequences(
@@ -88,90 +73,72 @@ unsafe extern "C" {
     ) -> i32;
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn gpu_sequences(input: &[u8]) -> Result<GpuSequences, i32> {
-    if input.is_empty() {
-        return Ok(GpuSequences::default());
-    }
-    let chunk_count = input.len().div_ceil(CHUNK_SIZE as usize);
-    if chunk_count == 0 {
-        return Ok(GpuSequences::default());
-    }
-    if chunk_count > u32::MAX as usize {
-        return Err(RC_ZSTD);
-    }
-    let mut counts = vec![0u32; chunk_count];
-    let rc = unsafe {
-        gpuzstd_metal_count_sequences(
-            input.as_ptr(),
-            input.len(),
-            CHUNK_SIZE,
-            MIN_MATCH,
-            MAX_MATCH,
-            counts.as_mut_ptr(),
-            counts.len() as u32,
-        )
-    };
-    if rc != RC_OK {
-        return Err(rc);
-    }
-    let mut offsets = Vec::with_capacity(chunk_count);
-    let mut total: u64 = 0;
-    for count in &counts {
-        offsets.push(total as u32);
-        total = total.saturating_add(*count as u64);
-    }
-    if total == 0 {
-        return Ok(GpuSequences {
-            counts,
-            offsets,
-            seqs: Vec::new(),
-        });
-    }
-    if total > u32::MAX as u64 {
-        return Err(RC_ZSTD);
-    }
-    let seq_len = total as usize;
-    let mut gpu_seqs = vec![GpuZstdSequence::default(); seq_len];
-    let rc = unsafe {
-        gpuzstd_metal_write_sequences(
-            input.as_ptr(),
-            input.len(),
-            CHUNK_SIZE,
-            MIN_MATCH,
-            MAX_MATCH,
-            offsets.as_ptr(),
-            offsets.len() as u32,
-            gpu_seqs.as_mut_ptr(),
-            gpu_seqs.len() as u32,
-        )
-    };
-    if rc != RC_OK {
-        return Err(rc);
-    }
-    let mut consumed: u64 = 0;
-    for seq in &gpu_seqs {
-        consumed = consumed.saturating_add(seq.lit_len as u64);
-        consumed = consumed.saturating_add(seq.match_len as u64);
-    }
-    if consumed != input.len() as u64 {
-        return Err(RC_ZSTD);
-    }
-    Ok(GpuSequences {
-        counts,
-        offsets,
-        seqs: gpu_seqs,
-    })
+fn compress(input: &[u8]) -> Result<Vec<u8>, i32> {
+    use backend::{CHUNK_SIZE, MAX_MATCH, MIN_MATCH};
+
+    // The host supplies disjoint buffers with lengths validated for the device ABI.
+    backend::compress(
+        input,
+        |counts| unsafe {
+            gpuzstd_metal_count_sequences(
+                input.as_ptr(),
+                input.len(),
+                CHUNK_SIZE,
+                MIN_MATCH,
+                MAX_MATCH,
+                counts.as_mut_ptr(),
+                counts.len() as u32,
+            )
+        },
+        |offsets, seqs| unsafe {
+            gpuzstd_metal_write_sequences(
+                input.as_ptr(),
+                input.len(),
+                CHUNK_SIZE,
+                MIN_MATCH,
+                MAX_MATCH,
+                offsets.as_ptr(),
+                offsets.len() as u32,
+                seqs.as_mut_ptr(),
+                seqs.len() as u32,
+            )
+        },
+    )
 }
+
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn gpu_sequences(_input: &[u8]) -> Result<GpuSequences, i32> {
-    Err(RC_GPU_UNAVAILABLE)
+fn compress(_input: &[u8]) -> Result<Vec<u8>, i32> {
+    Err(backend::RC_GPU_UNAVAILABLE)
 }
-#[derive(Default)]
-struct GpuSequences {
-    counts: Vec<u32>,
-    offsets: Vec<u32>,
-    seqs: Vec<GpuZstdSequence>,
+
+// Keep raw pointers in the plugin. On any error leave both output arguments untouched.
+unsafe fn run_ffi(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+    dst_len: *mut usize,
+    operation: impl FnOnce(&[u8], usize) -> Result<Vec<u8>, i32>,
+) -> i32 {
+    if src.is_null() || dst.is_null() || dst_len.is_null() || src_len > isize::MAX as usize {
+        return RC_INVALID;
+    }
+    let capacity = unsafe { *dst_len };
+    if capacity == 0 {
+        return RC_NO_SPACE;
+    }
+    let input = unsafe { slice::from_raw_parts(src, src_len) };
+    let output = match operation(input, capacity) {
+        Ok(bytes) if bytes.len() <= capacity => bytes,
+        Ok(_) => return RC_NO_SPACE,
+        Err(rc) => return rc,
+    };
+    unsafe {
+        ptr::copy_nonoverlapping(output.as_ptr(), dst, output.len());
+        *dst_len = output.len();
+    }
+    RC_OK
 }
+
 /// Compress `src` into `dst` using the shared helper path.
 ///
 /// # Safety
@@ -184,36 +151,7 @@ pub unsafe fn compress_ffi(
     dst: *mut u8,
     dst_len: *mut usize,
 ) -> i32 {
-    if src.is_null() || dst.is_null() || dst_len.is_null() {
-        return RC_INVALID;
-    }
-    let src_slice = unsafe { slice::from_raw_parts(src, src_len) };
-    let capacity = unsafe { *dst_len };
-    if capacity == 0 {
-        return RC_NO_SPACE;
-    }
-    let encoded = match gpu_sequences(src_slice) {
-        Ok(sequences) => match zstd_frame::encode_frame(
-            src_slice,
-            CHUNK_SIZE as usize,
-            &sequences.counts,
-            &sequences.offsets,
-            &sequences.seqs,
-            false,
-        ) {
-            Ok(bytes) => bytes,
-            Err(_) => return RC_ZSTD,
-        },
-        Err(rc) => return rc,
-    };
-    if encoded.len() > capacity {
-        return RC_NO_SPACE;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(encoded.as_ptr(), dst, encoded.len());
-        *dst_len = encoded.len();
-    }
-    RC_OK
+    unsafe { run_ffi(src, src_len, dst, dst_len, |input, _| compress(input)) }
 }
 #[cfg(feature = "c-abi")]
 #[unsafe(no_mangle)]
@@ -242,29 +180,7 @@ pub unsafe fn decompress_ffi(
     dst: *mut u8,
     dst_len: *mut usize,
 ) -> i32 {
-    if src.is_null() || dst.is_null() || dst_len.is_null() {
-        return RC_INVALID;
-    }
-    let src_slice = unsafe { slice::from_raw_parts(src, src_len) };
-    let capacity = unsafe { *dst_len };
-    if capacity == 0 {
-        return RC_NO_SPACE;
-    }
-    let decoded = match zstd_frame::decode_frame(src_slice) {
-        Ok(bytes) => bytes,
-        Err(_) => match zstd::decode_all(Cursor::new(src_slice)) {
-            Ok(bytes) => bytes,
-            Err(_) => return RC_ZSTD,
-        },
-    };
-    if decoded.len() > capacity {
-        return RC_NO_SPACE;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(decoded.as_ptr(), dst, decoded.len());
-        *dst_len = decoded.len();
-    }
-    RC_OK
+    unsafe { run_ffi(src, src_len, dst, dst_len, backend::decompress) }
 }
 #[cfg(feature = "c-abi")]
 #[unsafe(no_mangle)]
@@ -284,9 +200,10 @@ pub unsafe extern "C" fn gpu_zstd_decompress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backend::{RC_GPU_UNAVAILABLE, RC_ZSTD};
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     use gpuzstd_codec::test_support;
-    use std::time::Instant;
+    use std::{io::Cursor, time::Instant};
     fn lcg_payload(len: usize, mut seed: u64) -> Vec<u8> {
         let mut out = vec![0u8; len];
         for byte in &mut out {
@@ -295,11 +212,11 @@ mod tests {
         }
         out
     }
-    fn try_gpu_compress(payload: &[u8]) -> Result<Vec<u8>, i32> {
+    fn compress_if_available(payload: &[u8]) -> Option<Vec<u8>> {
         let mut out = vec![0u8; payload.len().saturating_mul(4).saturating_add(512)];
         let mut out_len = out.len();
         let rc = unsafe {
-            gpu_zstd_compress(
+            compress_ffi(
                 payload.as_ptr(),
                 payload.len(),
                 1,
@@ -307,28 +224,28 @@ mod tests {
                 &mut out_len,
             )
         };
-        if rc != RC_OK {
-            return Err(rc);
+        if skip_if_unavailable(rc) {
+            return None;
         }
+        assert_eq!(rc, RC_OK);
         out.truncate(out_len);
-        Ok(out)
+        Some(out)
     }
-    fn try_gpu_decompress(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
-        let mut out = vec![0u8; expected_len.saturating_mul(2).saturating_add(256)];
+    fn decompress_exact(payload: &[u8], expected_len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; expected_len.max(1)];
         let mut out_len = out.len();
         let rc = unsafe {
-            gpu_zstd_decompress(
+            decompress_ffi(
                 payload.as_ptr(),
                 payload.len(),
                 out.as_mut_ptr(),
                 &mut out_len,
             )
         };
-        if rc != RC_OK {
-            return Err(rc);
-        }
+        assert_eq!(rc, RC_OK);
+        assert_eq!(out_len, expected_len);
         out.truncate(out_len);
-        Ok(out)
+        out
     }
     fn skip_if_unavailable(rc: i32) -> bool {
         if rc == RC_GPU_UNAVAILABLE {
@@ -341,59 +258,40 @@ mod tests {
     #[test]
     fn gpu_roundtrip_matches_cpu() {
         let payload = b"gpuzstd metal roundtrip";
-        let compressed = match try_gpu_compress(payload) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu compress failed: {rc}");
-            }
+        let Some(compressed) = compress_if_available(payload) else {
+            return;
         };
-        let decoded = match try_gpu_decompress(&compressed, payload.len()) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu decompress failed: {rc}");
-            }
-        };
+        let decoded = decompress_exact(&compressed, payload.len());
         assert_eq!(decoded, payload);
     }
     #[test]
     fn gpu_decode_handles_cpu_zstd() {
         let payload = b"gpuzstd metal cpu decode";
         let cpu_encoded = zstd::encode_all(Cursor::new(payload), 1).expect("cpu encode");
-        let decoded = match try_gpu_decompress(&cpu_encoded, payload.len()) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu decompress failed: {rc}");
-            }
-        };
+        let decoded = decompress_exact(&cpu_encoded, payload.len());
         assert_eq!(decoded, payload);
     }
     #[test]
     fn gpu_encode_matches_cpu_zstd() {
         let payload = b"gpuzstd metal encode";
-        let compressed = match try_gpu_compress(payload) {
-            Ok(bytes) => bytes,
-            Err(rc) => {
-                if skip_if_unavailable(rc) {
-                    return;
-                }
-                panic!("gpu compress failed: {rc}");
-            }
+        let Some(compressed) = compress_if_available(payload) else {
+            return;
         };
         let decoded = zstd::decode_all(Cursor::new(&compressed)).expect("cpu decode");
         assert_eq!(decoded, payload);
     }
     #[test]
     fn gpu_determinism_corpus_roundtrip() {
+        let low_alphabet: Vec<_> = lcg_payload(32769, 32).iter().map(|b| b % 17).collect();
+        let mixed_chunks = [
+            low_alphabet.as_slice(),
+            &lcg_payload(32768, 91),
+            &[0x55; 32769],
+        ]
+        .concat();
         let corpus = [
+            low_alphabet.as_slice(),
+            mixed_chunks.as_slice(),
             b"gpuzstd verification corpus".as_slice(),
             &[0u8; 1][..],
             &[0x5a; 64][..],
@@ -406,39 +304,36 @@ mod tests {
             .into_iter()
             .chain([random_1.as_slice(), random_2.as_slice()])
         {
-            let compressed_a = match try_gpu_compress(payload) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_a) = compress_if_available(payload) else {
+                return;
             };
-            let compressed_b = match try_gpu_compress(payload) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu compress failed: {rc}");
-                }
+            let Some(compressed_b) = compress_if_available(payload) else {
+                return;
             };
             assert_eq!(compressed_a, compressed_b);
             let decoded_cpu = zstd::decode_all(Cursor::new(&compressed_a)).expect("cpu decode");
             assert_eq!(decoded_cpu, payload);
-            let decoded_gpu = match try_gpu_decompress(&compressed_a, payload.len()) {
-                Ok(bytes) => bytes,
-                Err(rc) => {
-                    if skip_if_unavailable(rc) {
-                        return;
-                    }
-                    panic!("gpu decompress failed: {rc}");
-                }
-            };
+            let decoded_gpu = decompress_exact(&compressed_a, payload.len());
             assert_eq!(decoded_gpu, payload);
         }
     }
+    #[test]
+    fn concurrent_encodes_use_independent_buffers() {
+        let input = lcg_payload(backend::CHUNK_SIZE as usize + 1, 71);
+        let Some(expected) = compress_if_available(&input) else {
+            return;
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let encoded = compress_if_available(&input).expect("Metal dispatch");
+                    assert_eq!(encoded, expected);
+                    assert_eq!(decompress_exact(&encoded, input.len()), input);
+                });
+            }
+        });
+    }
+
     #[test]
     #[ignore]
     fn gpu_vs_cpu_benchmark() {
@@ -454,21 +349,15 @@ mod tests {
             let gpu_start = Instant::now();
             let mut last = None;
             for _ in 0..iters {
-                let compressed = match try_gpu_compress(&payload) {
-                    Ok(bytes) => bytes,
-                    Err(rc) => {
-                        if skip_if_unavailable(rc) {
-                            return;
-                        }
-                        panic!("gpu compress failed: {rc}");
-                    }
+                let Some(compressed) = compress_if_available(&payload) else {
+                    return;
                 };
                 last = Some(compressed);
             }
             let gpu_elapsed = gpu_start.elapsed();
             if let Some(compressed) = last {
                 let decoded = zstd::decode_all(Cursor::new(&compressed)).expect("cpu decode");
-                assert_eq!(decoded.len(), payload.len());
+                assert_eq!(decoded, payload);
             }
             let cpu_avg = cpu_elapsed.as_secs_f64() * 1e6 / iters as f64;
             let gpu_avg = gpu_elapsed.as_secs_f64() * 1e6 / iters as f64;
@@ -484,7 +373,7 @@ mod tests {
         let mut out = [0u8; 64];
         let mut out_len = out.len();
         let rc = unsafe {
-            gpu_zstd_decompress(
+            decompress_ffi(
                 invalid.as_ptr(),
                 invalid.len(),
                 out.as_mut_ptr(),
@@ -499,7 +388,7 @@ mod tests {
         let mut out = vec![0u8; payload.len().saturating_mul(4).saturating_add(512)];
         let mut out_len = out.len();
         let rc = unsafe {
-            gpu_zstd_compress(
+            compress_ffi(
                 payload.as_ptr(),
                 payload.len(),
                 1,
@@ -520,54 +409,116 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn gpu_huffman_parity() {
-        let payload = b"gpuzstd metal huffman parity payload";
-        let (cpu_encoded, cpu_lengths) = test_support::huffman_encode(payload).expect("cpu encode");
-        let mut gpu_out = vec![0u8; cpu_encoded.len().saturating_mul(2).saturating_add(16)];
-        let mut gpu_len = gpu_out.len();
-        let mut gpu_lengths = [0u8; 256];
-        let rc = unsafe {
-            gpuzstd_metal_huff_encode(
-                payload.as_ptr(),
-                payload.len(),
-                gpu_out.as_mut_ptr(),
-                gpu_out.len(),
-                &mut gpu_len,
-                gpu_lengths.as_mut_ptr(),
-                gpu_lengths.len(),
-            )
-        };
-        if rc == RC_GPU_UNAVAILABLE {
-            eprintln!("gpuzstd_metal unavailable; skipping test");
-            return;
+        let alphabet: Vec<u8> = (0..=255).collect();
+        for payload in [
+            b"gpuzstd metal huffman parity payload".as_slice(),
+            b"gpuzstd metal huffman decode roundtrip",
+            b"abccdd",
+            b"",
+            &[0x55; 32],
+            &[0, 1, 2, 3],
+            &alphabet,
+        ] {
+            let (encoded, lengths) = test_support::huffman_encode(payload).unwrap();
+            let mut compressed = vec![0u8; encoded.len()];
+            let mut written = compressed.len();
+            let mut actual_lengths = [0xff; 256];
+            let rc = unsafe {
+                gpuzstd_metal_huff_encode(
+                    payload.as_ptr(),
+                    payload.len(),
+                    compressed.as_mut_ptr(),
+                    compressed.len(),
+                    &mut written,
+                    actual_lengths.as_mut_ptr(),
+                    actual_lengths.len(),
+                )
+            };
+            if skip_if_unavailable(rc) {
+                return;
+            }
+            assert_eq!(rc, RC_OK);
+            assert_eq!(written, encoded.len());
+            assert_eq!(actual_lengths, lengths);
+            assert_eq!(compressed, encoded);
+            let mut decoded = vec![0u8; payload.len()];
+            let rc = unsafe {
+                gpuzstd_metal_huff_decode(
+                    encoded.as_ptr(),
+                    encoded.len(),
+                    lengths.as_ptr(),
+                    lengths.len(),
+                    decoded.as_mut_ptr(),
+                    decoded.len(),
+                )
+            };
+            assert_eq!(rc, RC_OK);
+            assert_eq!(decoded, payload);
         }
-        assert_eq!(rc, RC_OK);
-        gpu_out.truncate(gpu_len);
-        assert_eq!(gpu_lengths, cpu_lengths);
-        assert_eq!(gpu_out, cpu_encoded);
     }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn gpu_huffman_decode_roundtrip() {
-        let payload = b"gpuzstd metal huffman decode roundtrip";
-        let (cpu_encoded, cpu_lengths) = test_support::huffman_encode(payload).expect("cpu encode");
-        let mut gpu_out = vec![0u8; payload.len()];
-        let rc = unsafe {
-            gpuzstd_metal_huff_decode(
-                cpu_encoded.as_ptr(),
-                cpu_encoded.len(),
-                cpu_lengths.as_ptr(),
-                cpu_lengths.len(),
-                gpu_out.as_mut_ptr(),
-                gpu_out.len(),
-            )
-        };
-        if rc == RC_GPU_UNAVAILABLE {
-            eprintln!("gpuzstd_metal unavailable; skipping test");
-            return;
+    fn metal_rejects_overlapping_or_out_of_bounds_ranges() {
+        let input = [1u8; 12];
+        let mut output = [GpuZstdSequence::default(); 3];
+        for (offsets, expected) in [
+            ([0u32, 1, 1], RC_INVALID),
+            ([0, 2, 1], RC_INVALID),
+            ([1, 2, 3], RC_INVALID),
+            ([0, 1, 3], RC_NO_SPACE),
+        ] {
+            let rc = unsafe {
+                gpuzstd_metal_write_sequences(
+                    input.as_ptr(),
+                    input.len(),
+                    4,
+                    3,
+                    64,
+                    offsets.as_ptr(),
+                    offsets.len() as u32,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                )
+            };
+            if skip_if_unavailable(rc) {
+                return;
+            }
+            assert_eq!(rc, expected);
         }
-        assert_eq!(rc, RC_OK);
-        assert_eq!(gpu_out, payload);
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn metal_preserves_output_on_a_count_write_disagreement() {
+        // One match followed by one tail. A smaller or larger range is invalid.
+        let input = b"abcabcabc";
+        for (capacity, expected) in [(1, RC_NO_SPACE), (3, RC_INVALID)] {
+            let mut output = [GpuZstdSequence {
+                reserved: 99,
+                ..Default::default()
+            }; 3];
+            let rc = unsafe {
+                gpuzstd_metal_write_sequences(
+                    input.as_ptr(),
+                    input.len(),
+                    backend::CHUNK_SIZE,
+                    backend::MIN_MATCH,
+                    backend::MAX_MATCH,
+                    [0].as_ptr(),
+                    1,
+                    output.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            if skip_if_unavailable(rc) {
+                return;
+            }
+            assert_eq!(rc, expected);
+            assert!(output.iter().all(|seq| seq.reserved == 99));
+        }
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn gpu_fse_parity() {

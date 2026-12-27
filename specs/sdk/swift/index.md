@@ -498,32 +498,20 @@ flows used by Nexus. Frames now require the native Norito bridge for encode/deco
 fail closed with `ConnectCodecError.bridgeUnavailable` when the XCFramework is missing.
 See `ConnectClientTests` for usage.
 
-`ConnectCrypto` provides NoritoBridge-backed helpers for Connect X25519 key generation,
-public-key derivation, and directional symmetric key output. When the bridge is not
-linked these helpers raise `ConnectCryptoError.bridgeUnavailable`.
+`ConnectCrypto.generateKeyPair()` creates the application’s ephemeral ML-KEM-768 key
+pair. Register its 1,184-byte public key with Torii and keep the private key on the app.
 
-After the approval handshake, call `ConnectSession.setDirectionKeys(_:)` with the derived
-keys to decrypt ciphertext frames automatically. Use `ConnectSession.nextEnvelope()` when
-you need the full decrypted payload (sign results, encrypted controls), or
-`ConnectEnvelope.decrypt(frame:symmetricKey:)` for manual inspection.
+### Session identifiers and directional keys
 
-### Session identifiers & directional keys
-
-- Use `ConnectCrypto.deriveSessionID(networkID:appPublicKey:nonce:)` for the exact SID
-  derivation `BLAKE2b-256("iroha-connect|sid|" || NetworkId_bytes || app_pk || nonce16)`.
-  `ToriiClient.createConnectSession` sends all four identity fields and rejects a response
-  that substitutes any of them.
-- `ConnectCrypto.deriveDirectionKeys(localPrivateKey:peerPublicKey:sessionID:)` expands the X25519 secret via
-  the bridge-backed HKDF (`iroha-connect|k_app` / `iroha-connect|k_wallet` labels) so
-  both directions get a deterministic ChaCha20-Poly1305 key. Feed the resulting
-  `ConnectDirectionKeys` into `ConnectSession.setDirectionKeys(_:)` immediately after the
-  approval frame arrives.
-- Wallets should persist the X25519 keypair via `ConnectKeyStore`: the default store
-  writes to Application Support with an attestation bundle (SHA-256 of the public key,
-  device label, created-at). Bridge-backed keys load automatically when you call
-  `generateOrLoad(label:)`, and the returned attestation can be forwarded with approval
-  frames. Integrity checks require canonical JSON ordering. Secure Enclave storage can be layered later by
-  swapping the keystore backing.
+- `ConnectCrypto.deriveSessionID(networkID:appPublicKey:nonce:)` computes
+  `BLAKE2b-256("iroha-connect|sid|ml-kem-768|" || NetworkId_bytes || app_pk || nonce16)`.
+  Session registration validates the returned identity against the requested values.
+- After accepting the launch-bound Open, the wallet calls
+  `ConnectCrypto.encapsulate(appPublicKey:sessionID:)` once. It signs the approval
+  containing the resulting 1,088-byte ciphertext with the account’s registered signing key.
+- Construct the app’s `ConnectSession` with the same `appKeyPair`. It verifies the
+  approval, decapsulates the ciphertext and installs both ChaCha20-Poly1305 keys.
+  `nextEnvelope()` reads authenticated encrypted messages.
 - Queue/journal telemetry exports via `ConnectQueueJournal` + `ConnectQueueStateTracker`
   (see `ConnectQueueDiagnosticsTests`/`ConnectReplayRecorderTests`). Use
   `ConnectSessionDiagnostics.snapshot()` when wiring events into dashboards; evidence
@@ -646,10 +634,10 @@ For higher-level walkthroughs, see:
   `proposeRuntimeUpgrade` (with the release signers' `ToriiRuntimeChangeSetEndorsement`s the
   committed provenance policy requires) and `cancelRuntimeUpgrade` return the drafted SORA
   Parliament proposal.
-  Change sets activate at their effective height without a client call
+  Change sets can activate within their frozen window without a client call
   (`specs/runtime_upgrades.md`).
 - **Governance:** draft typed V1 deployment proposals
-  (`submitGovernanceDeployContractProposal`), submit standalone plain/ZK
+  (`draftGovernanceDeployContractProposal`) and standalone plain/ZK
   ballots, fetch proposal/lock/tally snapshots, and inspect certificate-driven
   Parliament attempts. Deployment drafts bind typed 32-byte code/ABI hashes,
   numeric ABI version `1`, and optional manifest provenance; there are no
@@ -681,16 +669,15 @@ aliases are explicit, separate records. Account addresses validate public key le
 algorithms (ed25519 requires 32 bytes; secp256k1 requires 33 bytes when enabled), and reject empty
 keys.
 
-Show i105 as the copy/share target and QR payload. This keeps Swift parity with the Android/JS
-samples and prevents IME corruption of half-width kana.
+Share the complete I105 address and preserve its UTF-8 bytes, including half-width
+kana. Resolve aliases separately. For payment requests with additional fields,
+see the [payment QR format](../../payment_qr.md).
 
 To embed the share-ready SVG exposed by ADDR-6b, call
 `ToriiClient.getExplorerAccountQr(accountId:)` and reuse the inline payload:
 
 ```swift
-let qr = try await torii.getExplorerAccountQr(
-    accountId: formats.i105,
-)
+let qr = try await torii.getExplorerAccountQr(accountId: formats.i105)
 print("SVG payload", qr.svg)
 ```
 

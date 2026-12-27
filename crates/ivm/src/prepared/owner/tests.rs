@@ -10,7 +10,7 @@ use std::{
 };
 
 fn fixture() -> PreparedContract {
-    let artifact = kotodama_lang::compiler::Compiler::new_c10()
+    let artifact = kotodama_lang::compiler::Compiler::new()
         .compile_source(
             r#"seiyaku PreparedOwners { permission Run;
             kotoage fn zebra() authorize(Run) {}
@@ -28,7 +28,6 @@ fn parts(prepared: &PreparedContract) -> PreparedContractParts {
         artifact: prepared.shared_artifact(),
         metadata: prepared.metadata().clone(),
         profile: prepared.profile_id(),
-        vector_length: prepared.vector_length(),
         manifest: prepared.manifest().clone(),
         header_len: prepared.header_len(),
         code_offset: prepared.code_offset(),

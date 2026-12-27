@@ -234,11 +234,7 @@ pub fn execution_quantity_key_v1(
 pub fn execution_effects_digest_v1(
     effects: &FastpqExecutionEffectsV1,
 ) -> Result<Hash, norito::Error> {
-    let mut journal = FastpqExecutionEffectCommitmentV1::new(effects.context);
-    for effect in &effects.effects {
-        journal.append(FastpqExecutionEffectRefV1::from(effect))?;
-    }
-    journal.digest()
+    FastpqExecutionEffectCommitmentV1::try_from(effects)?.digest()
 }
 
 /// Commitment to the complete candidate statement under its distinct semantics domain.
@@ -267,6 +263,26 @@ fn canonical_effect_digest<T: norito::NoritoSerialize>(
         })
     });
     encoding_error.map_or_else(|| digest.map_err(norito::Error::Io), Err)
+}
+
+/// [`canonical_effect_digest`] of an immutable model value, from one buffered canonical frame.
+///
+/// A value whose serializer emits the same bytes on every pass satisfies the stream's
+/// second-pass checks, so its digest is the hash of the domain followed by that one frame.
+/// Under a codec meter (decode limits or bounded encode work), and on any buffered encoding
+/// refusal, the stream itself runs and reports the original error in its original order.
+/// The optional length comes only from a complete scratch frame at an unmetered
+/// root. The 1 KiB staging size sets no limit on an effect or context.
+fn immutable_effect_digest<T: norito::NoritoSerialize>(
+    domain: &[u8],
+    value: &T,
+) -> Result<(Hash, Option<usize>), norito::Error> {
+    let mut frame = [0; 1024];
+    if let Ok(Some(used)) = norito::core::try_canonical_frame_into_scratch(value, &mut frame) {
+        let hash = Hash::new_from_chunks(&[domain, &frame[..used]]);
+        return Ok((hash, norito::core::unmetered_encode_root().then_some(used)));
+    }
+    canonical_effect_digest(domain, value).map(|hash| (hash, None))
 }
 
 #[cfg(test)]

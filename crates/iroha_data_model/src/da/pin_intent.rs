@@ -136,8 +136,14 @@ const DA_PIN_INTENT_MERKLE_COMMITMENT_DOMAIN_V1: &[u8] =
 /// Hash a pin intent into its domain-separated Merkle leaf value.
 #[must_use]
 pub fn pin_intent_leaf_hash(intent: &DaPinIntent) -> Hash {
-    let encoded = encode_canonical(intent).expect("DaPinIntent Norito encoding must succeed");
-    Hash::new_from_chunks(&[DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1, &encoded])
+    try_pin_intent_leaf_hash(intent).expect("DaPinIntent Norito encoding must succeed")
+}
+fn try_pin_intent_leaf_hash(intent: &DaPinIntent) -> Result<Hash, norito::Error> {
+    let encoded = encode_canonical(intent)?;
+    Ok(Hash::new_from_chunks(&[
+        DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1,
+        &encoded,
+    ]))
 }
 /// Hash two child nodes into a domain-separated pin-intent Merkle node.
 #[must_use]
@@ -341,6 +347,12 @@ mod tests {
         );
         let encoded = encode_canonical(&intent).expect("encode pin intent");
         let leaf = pin_intent_leaf_hash(&intent);
+        let bundle = DaPinIntentBundle::new(vec![intent.clone()]);
+        assert_eq!(bundle.merkle_root(), Some(leaf));
+        assert_eq!(
+            bundle.try_merkle_commitment().unwrap(),
+            Some(pin_intent_merkle_commitment(bundle.version(), 1, &leaf))
+        );
         assert_eq!(
             leaf,
             Hash::new([DA_PIN_INTENT_MERKLE_LEAF_DOMAIN_V1, &encoded].concat())

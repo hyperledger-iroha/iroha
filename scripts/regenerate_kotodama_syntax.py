@@ -37,7 +37,7 @@ GRAMMAR_DOC_PATH = Path("specs/kotodama_grammar.md")
 TEXTMATE_PATH = Path(
     "tools/kotodama_linguist/grammar-repo/syntaxes/kotodama.tmLanguage.json"
 )
-JAVASCRIPT_PATHS = (Path("javascript/iroha_js/src/numericV1.js"),)
+JAVASCRIPT_PATH = Path("javascript/iroha_js/src/numericV1.js")
 TYPESCRIPT_PATH = Path("javascript/iroha_js/index.d.ts")
 PYTHON_PATH = Path("python/iroha_python/src/iroha_python/numeric_v1.py")
 KOTLIN_PATH = Path(
@@ -48,9 +48,7 @@ JAVA_PATH = Path(
 )
 SWIFT_PATH = Path("IrohaSwift/Sources/IrohaSwift/NumericV1.swift")
 CSHARP_PATH = Path("csharp/src/Hyperledger.Iroha.Sdk/Numeric/NumericV1.cs")
-JAVASCRIPT_IDENTIFIER_PATHS = (
-    Path("javascript/iroha_js/src/kotodamaIdentifiers.js"),
-)
+JAVASCRIPT_IDENTIFIER_PATH = Path("javascript/iroha_js/src/kotodamaIdentifiers.js")
 PYTHON_MANIFEST_PATH = Path("python/iroha_python/src/iroha_python/client.py")
 KOTLIN_MANIFEST_PATH = Path(
     "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ContractManifestModels.kt"
@@ -66,14 +64,14 @@ GENERATED_TARGETS = (
     IVM_ABI_ACCESS_HINTS_PATH,
     GRAMMAR_DOC_PATH,
     TEXTMATE_PATH,
-    *JAVASCRIPT_PATHS,
+    JAVASCRIPT_PATH,
     TYPESCRIPT_PATH,
     PYTHON_PATH,
     KOTLIN_PATH,
     JAVA_PATH,
     SWIFT_PATH,
     CSHARP_PATH,
-    *JAVASCRIPT_IDENTIFIER_PATHS,
+    JAVASCRIPT_IDENTIFIER_PATH,
     PYTHON_MANIFEST_PATH,
     KOTLIN_MANIFEST_PATH,
     SWIFT_MANIFEST_PATH,
@@ -82,34 +80,7 @@ GENERATED_TARGETS = (
 
 MARKER_NAME = "kotodama-v1-numeric-policy"
 VALIDATOR_MARKER_NAME = "kotodama-v1-validator-policy"
-SEMANTIC_MARKERS = (
-    "// BEGIN GENERATED: kotodama-v1-semantic-policy",
-    "// END GENERATED: kotodama-v1-semantic-policy",
-)
-DATA_MODEL_IDENTIFIER_MARKERS = (
-    "// BEGIN GENERATED: kotodama-v1-source-identifier-policy",
-    "// END GENERATED: kotodama-v1-source-identifier-policy",
-)
-IVM_ABI_ACCESS_HINT_MARKERS = (
-    "// BEGIN GENERATED: kotodama-v1-dynamic-access-policy",
-    "// END GENERATED: kotodama-v1-dynamic-access-policy",
-)
-TYPESCRIPT_DYNAMIC_ACCESS_MARKERS = (
-    "// BEGIN GENERATED: kotodama-v1-dynamic-access-policy",
-    "// END GENERATED: kotodama-v1-dynamic-access-policy",
-)
-SOURCE_DOC_MARKERS = (
-    "<!-- BEGIN GENERATED: kotodama-v1-source-policy -->",
-    "<!-- END GENERATED: kotodama-v1-source-policy -->",
-)
-KEYWORD_DOC_MARKERS = (
-    "<!-- BEGIN GENERATED: kotodama-v1-keywords -->",
-    "<!-- END GENERATED: kotodama-v1-keywords -->",
-)
-OPERATOR_DOC_MARKERS = (
-    "<!-- BEGIN GENERATED: kotodama-v1-operators -->",
-    "<!-- END GENERATED: kotodama-v1-operators -->",
-)
+DYNAMIC_ACCESS_MARKER_NAME = "kotodama-v1-dynamic-access-policy"
 
 EXPECTED_NUMERIC_ABI = {
     "int": ("Int", 0x0011),
@@ -1332,54 +1303,20 @@ def _java_policy(policy: Policy) -> str:
 def _swift_policy(policy: Policy) -> str:
     lines = ["private enum NumericV1Kind {"]
     lines.extend(f"    case {schema.source_type}" for schema in policy.numeric_schemas)
-    lines.extend(["", "    var schemaName: String {", "        switch self {"])
-    lines.extend(
-        f'        case .{schema.source_type}: return "{schema.schema_name}"'
-        for schema in policy.numeric_schemas
-    )
-    lines.extend(
-        [
-            "        }",
-            "    }",
-            "",
-            "    var schemaHash: [UInt8] {",
-            "        switch self {",
-        ]
-    )
-    lines.extend(
-        f'        case .{schema.source_type}: return NumericV1Internal.hex("{schema.schema_hash}")'
-        for schema in policy.numeric_schemas
-    )
+    for declaration, value in (
+        ("schemaName: String", lambda row: f'"{row.schema_name}"'),
+        ("schemaHash: [UInt8]", lambda row: f'NumericV1Internal.hex("{row.schema_hash}")'),
+        ("pointerType: UInt16", lambda row: f"0x{row.pointer_id:04X}"),
+        ("isScaled: Bool", lambda row: str(row.scaled).lower()),
+    ):
+        lines.extend(["", f"    var {declaration} {{", "        switch self {"])
+        lines.extend(
+            f"        case .{schema.source_type}: return {value(schema)}"
+            for schema in policy.numeric_schemas
+        )
+        lines.extend(["        }", "    }"])
     lines.extend(
         [
-            "        }",
-            "    }",
-            "",
-            "    var pointerType: UInt16 {",
-            "        switch self {",
-        ]
-    )
-    lines.extend(
-        f"        case .{schema.source_type}: return 0x{schema.pointer_id:04X}"
-        for schema in policy.numeric_schemas
-    )
-    lines.extend(
-        [
-            "        }",
-            "    }",
-            "",
-            "    var isScaled: Bool {",
-            "        switch self {",
-        ]
-    )
-    lines.extend(
-        f"        case .{schema.source_type}: return {str(schema.scaled).lower()}"
-        for schema in policy.numeric_schemas
-    )
-    lines.extend(
-        [
-            "        }",
-            "    }",
             "}",
             "",
             f"private let numericV1MinKnownPointerType: UInt16 = 0x{policy.first_known_pointer:04X}",
@@ -1587,22 +1524,6 @@ def _csharp_validator_policy(policy: Policy, grammar: LexicalGrammar) -> str:
     )
 
 
-def _replace_sdk(text: str, language: str, body: str, path: Path) -> str:
-    prefix = "#" if language == "python" else "//"
-    indentation = {
-        "typescript": "  ",
-        "java": "  ",
-        "csharp": "    ",
-    }.get(language, "")
-    return _replace_generated(
-        text,
-        f"{indentation}{prefix} BEGIN GENERATED: {MARKER_NAME}",
-        f"{indentation}{prefix} END GENERATED: {MARKER_NAME}",
-        body,
-        path=path,
-    )
-
-
 def _validate_rust_abi_sources(root: Path, policy: Policy) -> None:
     pointer_path = root / "crates/ivm_abi/src/pointer_abi.rs"
     pointer_text = _read_text(pointer_path)
@@ -1644,123 +1565,66 @@ def render_outputs(root: Path, policy: Policy) -> dict[Path, str]:
     _validate_rust_abi_sources(root, policy)
     outputs: dict[Path, str] = {}
 
-    path = DATA_MODEL_ENTRYPOINT_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        *DATA_MODEL_IDENTIFIER_MARKERS,
-        render_data_model_identifier_policy(policy),
-        path=path,
-    )
-
-    path = SEMANTIC_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        *SEMANTIC_MARKERS,
-        render_semantic_policy(policy),
-        path=path,
-    )
-
-    path = IVM_ABI_ACCESS_HINTS_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        *IVM_ABI_ACCESS_HINT_MARKERS,
-        render_ivm_abi_access_hint_policy(policy, grammar),
-        path=path,
-    )
-
-    path = GRAMMAR_DOC_PATH
-    docs = _read_text(root / path)
-    docs = _replace_generated(
-        docs, *KEYWORD_DOC_MARKERS, render_keyword_docs(grammar), path=path
-    )
-    docs = _replace_generated(
-        docs, *OPERATOR_DOC_MARKERS, render_operator_docs(grammar), path=path
-    )
-    docs = _replace_generated(
-        docs, *SOURCE_DOC_MARKERS, render_source_policy_docs(policy), path=path
-    )
-    outputs[path] = docs
-
-    path = TEXTMATE_PATH
-    outputs[path] = render_textmate(_read_text(root / path), policy, grammar, path=path)
-
-    javascript_policy = _js_policy(policy)
-    for path in JAVASCRIPT_PATHS:
-        outputs[path] = _replace_sdk(
-            _read_text(root / path), "javascript", javascript_policy, path
-        )
-
-    path = TYPESCRIPT_PATH
-    typescript = _replace_sdk(
-        _read_text(root / path), "typescript", _typescript_policy(policy), path
-    )
-    outputs[path] = _replace_generated(
-        typescript,
-        *TYPESCRIPT_DYNAMIC_ACCESS_MARKERS,
-        _typescript_dynamic_access_policy(policy),
-        path=path,
-    )
-    path = PYTHON_PATH
-    outputs[path] = _replace_sdk(
-        _read_text(root / path), "python", _python_policy(policy), path
-    )
-    path = KOTLIN_PATH
-    outputs[path] = _replace_sdk(
-        _read_text(root / path), "kotlin", _kotlin_policy(policy), path
-    )
-    path = JAVA_PATH
-    outputs[path] = _replace_sdk(
-        _read_text(root / path), "java", _java_policy(policy), path
-    )
-    path = SWIFT_PATH
-    outputs[path] = _replace_sdk(
-        _read_text(root / path), "swift", _swift_policy(policy), path
-    )
-    path = CSHARP_PATH
-    outputs[path] = _replace_sdk(
-        _read_text(root / path), "csharp", _csharp_policy(policy), path
-    )
-
-    for path in JAVASCRIPT_IDENTIFIER_PATHS:
+    def replace_region(
+        path: Path, marker: str, body: str, *, prefix: str = "//", suffix: str = ""
+    ) -> None:
+        # Markdown and TypeScript each have multiple independent regions.
+        text = outputs[path] if path in outputs else _read_text(root / path)
         outputs[path] = _replace_generated(
-            _read_text(root / path),
-            f"// BEGIN GENERATED: {VALIDATOR_MARKER_NAME}",
-            f"// END GENERATED: {VALIDATOR_MARKER_NAME}",
-            _javascript_validator_policy(policy, grammar),
+            text,
+            f"{prefix} BEGIN GENERATED: {marker}{suffix}",
+            f"{prefix} END GENERATED: {marker}{suffix}",
+            body,
             path=path,
         )
-    path = PYTHON_MANIFEST_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        f"# BEGIN GENERATED: {VALIDATOR_MARKER_NAME}",
-        f"# END GENERATED: {VALIDATOR_MARKER_NAME}",
-        _python_validator_policy(policy, grammar),
-        path=path,
+
+    replace_region(
+        DATA_MODEL_ENTRYPOINT_PATH,
+        "kotodama-v1-source-identifier-policy",
+        render_data_model_identifier_policy(policy),
     )
-    path = KOTLIN_MANIFEST_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        f"    // BEGIN GENERATED: {VALIDATOR_MARKER_NAME}",
-        f"    // END GENERATED: {VALIDATOR_MARKER_NAME}",
-        _kotlin_validator_policy(policy, grammar),
-        path=path,
+    replace_region(SEMANTIC_PATH, "kotodama-v1-semantic-policy", render_semantic_policy(policy))
+    replace_region(
+        IVM_ABI_ACCESS_HINTS_PATH,
+        DYNAMIC_ACCESS_MARKER_NAME,
+        render_ivm_abi_access_hint_policy(policy, grammar),
     )
-    path = SWIFT_MANIFEST_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        f"    // BEGIN GENERATED: {VALIDATOR_MARKER_NAME}",
-        f"    // END GENERATED: {VALIDATOR_MARKER_NAME}",
-        _swift_validator_policy(policy, grammar),
-        path=path,
+    for marker, body in (
+        ("kotodama-v1-keywords", render_keyword_docs(grammar)),
+        ("kotodama-v1-operators", render_operator_docs(grammar)),
+        ("kotodama-v1-source-policy", render_source_policy_docs(policy)),
+    ):
+        replace_region(GRAMMAR_DOC_PATH, marker, body, prefix="<!--", suffix=" -->")
+
+    outputs[TEXTMATE_PATH] = render_textmate(
+        _read_text(root / TEXTMATE_PATH), policy, grammar, path=TEXTMATE_PATH
     )
-    path = CSHARP_MANIFEST_PATH
-    outputs[path] = _replace_generated(
-        _read_text(root / path),
-        f"    // BEGIN GENERATED: {VALIDATOR_MARKER_NAME}",
-        f"    // END GENERATED: {VALIDATOR_MARKER_NAME}",
-        _csharp_validator_policy(policy, grammar),
-        path=path,
-    )
+
+    for path, prefix, render_numeric in (
+        (JAVASCRIPT_PATH, "//", _js_policy),
+        (TYPESCRIPT_PATH, "  //", _typescript_policy),
+        (PYTHON_PATH, "#", _python_policy),
+        (KOTLIN_PATH, "//", _kotlin_policy),
+        (JAVA_PATH, "  //", _java_policy),
+        (SWIFT_PATH, "//", _swift_policy),
+        (CSHARP_PATH, "    //", _csharp_policy),
+    ):
+        replace_region(path, MARKER_NAME, render_numeric(policy), prefix=prefix)
+        if path == TYPESCRIPT_PATH:
+            replace_region(
+                path, DYNAMIC_ACCESS_MARKER_NAME, _typescript_dynamic_access_policy(policy)
+            )
+
+    for path, prefix, render_validator in (
+        (JAVASCRIPT_IDENTIFIER_PATH, "//", _javascript_validator_policy),
+        (PYTHON_MANIFEST_PATH, "#", _python_validator_policy),
+        (KOTLIN_MANIFEST_PATH, "    //", _kotlin_validator_policy),
+        (SWIFT_MANIFEST_PATH, "    //", _swift_validator_policy),
+        (CSHARP_MANIFEST_PATH, "    //", _csharp_validator_policy),
+    ):
+        replace_region(
+            path, VALIDATOR_MARKER_NAME, render_validator(policy, grammar), prefix=prefix
+        )
 
     if tuple(outputs) != GENERATED_TARGETS:
         raise GenerationError("internal generated target inventory drift")

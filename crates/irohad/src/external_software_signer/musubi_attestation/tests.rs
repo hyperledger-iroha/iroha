@@ -8,6 +8,7 @@ use crate::external_software_signer::{
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
+    account::AccountController,
     block::BlockHeader,
     musubi::{
         ArchiveId, MusubiContentDigestV1, MusubiProviderBundleVerificationBindingV1,
@@ -39,19 +40,31 @@ fn network() -> NetworkId {
         Hash::prehashed([6; 32]),
     ))
 }
-fn provider_owner() -> AccountId {
-    AccountId::new(
+fn provider_owner_controller() -> AccountController {
+    AccountController::single(
         KeyPair::from_seed(vec![0x91; 32], Algorithm::Ed25519)
             .public_key()
             .clone(),
     )
 }
-fn purpose(owner: &AccountId) -> SignerPurposeBindingV1 {
+fn provider_owner() -> AccountId {
+    provider_owner_controller()
+        .account_id()
+        .expect("fixture controller commits")
+}
+/// The custody purpose for completion signer `signer`, each account carried with its controller.
+fn purpose(signer: &AccountController) -> SignerPurposeBindingV1 {
     SignerPurposeBindingV1::MusubiProviderAttestation {
         network_id: *network().as_bytes(),
         provider_id: [7; 32],
-        provider_owner_account_id: norito::encode_canonical(&provider_owner()).unwrap(),
-        completion_signer_account_id: norito::encode_canonical(owner).unwrap(),
+        provider_owner_account_id: norito::encode_canonical(&provider_owner()).unwrap().into(),
+        provider_owner_controller: norito::encode_canonical(&provider_owner_controller()).unwrap(),
+        completion_signer_account_id: norito::encode_canonical(
+            &signer.account_id().expect("fixture controller commits"),
+        )
+        .unwrap()
+        .into(),
+        completion_signer_controller: norito::encode_canonical(signer).unwrap(),
         policy_id: policy().policy_id,
         policy_revision: policy().revision,
         predecessor_digest: policy().predecessor_digest,
@@ -89,7 +102,7 @@ fn payload(owner: AccountId) -> MusubiProviderBundleVerificationPayloadV1 {
 fn provision(
     parent: &std::path::Path,
     name: &str,
-    owner: &AccountId,
+    signer: &AccountController,
     key: KeyPair,
 ) -> Arc<SoftwareSignerServiceV1> {
     let uid = rustix::process::geteuid().as_raw();
@@ -104,7 +117,7 @@ fn provision(
                 client_uid: uid + 1,
                 administrator_uid: uid + 2,
                 role: SignerRoleV1::MusubiProviderAttestation,
-                purpose_binding: purpose(owner),
+                purpose_binding: purpose(signer),
                 algorithm: SignerKeyAlgorithmV1::try_from(key.algorithm()).unwrap(),
                 key_revision: 1,
                 policy_revision: 1,
@@ -125,9 +138,13 @@ pub fn service_fixture() -> (
     let parent = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let key = KeyPair::from_seed(vec![17; 32], Algorithm::Ed25519);
-    let owner = AccountId::new(key.public_key().clone());
-    let service = provision(parent.path(), "primary", &owner, key);
-    (parent, service, payload(owner))
+    let signer = AccountController::single(key.public_key().clone());
+    let service = provision(parent.path(), "primary", &signer, key);
+    (
+        parent,
+        service,
+        payload(signer.account_id().expect("fixture controller commits")),
+    )
 }
 fn adapter(
     clients: Vec<SoftwareSignerClientV1>,
@@ -357,7 +374,7 @@ async fn musubi_software_multisig_uses_same_sorted_complete_controller_set() {
     let keys: Vec<_> = (40..43)
         .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
         .collect();
-    let owner = AccountId::new_multisig(
+    let owner = AccountController::multisig(
         MultisigPolicy::new(
             2,
             keys.iter()
@@ -390,7 +407,7 @@ async fn musubi_software_multisig_uses_same_sorted_complete_controller_set() {
         .is_err()
     );
     let adapter = adapter(services.iter().rev().map(client).collect());
-    let payload = payload(owner);
+    let payload = payload(owner.account_id().expect("fixture controller commits"));
     // One member committed before the coordinator lost its result. The complete
     // retry must combine that exact durable approval with the remaining members.
     let partial_client = client(&services[1]);
@@ -504,9 +521,9 @@ async fn musubi_software_mldsa_approves_the_canonical_typed_hash() {
     let parent = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let key = KeyPair::from_seed(vec![61; 32], Algorithm::MlDsa);
-    let owner = AccountId::new(key.public_key().clone());
-    let service = provision(parent.path(), "post-quantum", &owner, key);
-    let payload = payload(owner);
+    let signer = AccountController::single(key.public_key().clone());
+    let service = provision(parent.path(), "post-quantum", &signer, key);
+    let payload = payload(signer.account_id().expect("fixture controller commits"));
     let attestation = adapter(vec![client(&service)])
         .approve_payload(payload.clone(), [62; 32])
         .await
@@ -566,4 +583,195 @@ async fn musubi_software_shared_admission_refuses_without_custody_effects() {
     assert_eq!(service.provenance().unwrap().audit_sequence, before);
     drop(permit);
     clone.approve_payload(payload, [64; 32]).await.unwrap();
+}
+
+#[test]
+fn musubi_software_forged_controller_is_refused_before_key_import() {
+    let parent = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = KeyPair::from_seed(vec![65; 32], Algorithm::Ed25519);
+    let signer = AccountController::single(key.public_key().clone());
+    let other = AccountController::single(
+        KeyPair::from_seed(vec![66; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    // Each forgery keeps both account fields and swaps only a carried controller for a
+    // well-formed canonical one that does not control the account before it.
+    let forged_quorum = AccountController::multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for (index, (owner_controller, signer_controller)) in [
+        (other.clone(), signer.clone()),
+        (provider_owner_controller(), other.clone()),
+        (provider_owner_controller(), forged_quorum),
+        (signer.clone(), provider_owner_controller()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut purpose_binding = purpose(&signer);
+        let SignerPurposeBindingV1::MusubiProviderAttestation {
+            provider_owner_controller: owner_bytes,
+            completion_signer_controller: signer_bytes,
+            ..
+        } = &mut purpose_binding
+        else {
+            unreachable!()
+        };
+        *owner_bytes = norito::encode_canonical(&owner_controller).unwrap();
+        *signer_bytes = norito::encode_canonical(&signer_controller).unwrap();
+        let directory = parent.path().join(format!("forged-{index}"));
+        let provisioning = SoftwareSignerProvisioningV1 {
+            handle: format!("software://sorafs/musubi-provider-attestation/forged-{index}"),
+            service_id: format!("musubi-service-forged-{index}"),
+            administrator_id: format!("musubi-administrator-forged-{index}"),
+            service_uid: rustix::process::geteuid().as_raw(),
+            client_uid: rustix::process::geteuid().as_raw() + 1,
+            administrator_uid: rustix::process::geteuid().as_raw() + 2,
+            role: SignerRoleV1::MusubiProviderAttestation,
+            purpose_binding,
+            algorithm: SignerKeyAlgorithmV1::Ed25519,
+            key_revision: 1,
+            policy_revision: 1,
+            policy_digest: [16; 32],
+            max_request_bytes: 1024 * 1024,
+        };
+        // The binding refusal precedes path checks, directory creation and key wrapping.
+        assert!(
+            matches!(
+                SoftwareSignerServiceV1::provision_with_keypair(
+                    directory.clone(),
+                    provisioning,
+                    wrap(),
+                    key.clone(),
+                ),
+                Err(crate::external_software_signer::SoftwareSignerErrorV1::InvalidBinding)
+            ),
+            "forgery {index}"
+        );
+        assert!(!directory.exists(), "forgery {index}");
+    }
+    // The unforged binding provisions, so each refusal above is the controller check alone.
+    provision(parent.path(), "unforged", &signer, key);
+}
+
+#[test]
+fn musubi_forged_controller_is_refused_by_binding_validation_custody_digest_and_signing_message() {
+    // A carried controller is bound to its account wherever a public custody binding is read
+    // (`specs/account_id_commitment.md` section 6.2): the binding's validation, the custody-set
+    // digest that `try_new` checks before any endpoint probe, and the signing message. Each
+    // forgery swaps only a carried controller for a well-formed canonical one that does not
+    // control the account before it.
+    let (_parent, service, payload) = service_fixture();
+    let unforged = client(&service).expected_binding().clone();
+    let handle = "software://sorafs/musubi-provider-attestation/controller";
+    let message = norito::encode_canonical(&payload).unwrap();
+    // Positive controls: the unforged binding passes all three, so each refusal below is the
+    // controller check alone.
+    unforged.validate().unwrap();
+    ExternalSoftwareSignerMusubiProviderAttestationAdapterV1::policy_digest_for_bindings(
+        handle,
+        1,
+        std::slice::from_ref(&unforged),
+    )
+    .unwrap();
+    validated_signing_message(&unforged, &message).unwrap();
+    let key = KeyPair::from_seed(vec![17; 32], Algorithm::Ed25519);
+    let signer = AccountController::single(key.public_key().clone());
+    let other = AccountController::single(
+        KeyPair::from_seed(vec![66; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    let forged_quorum = AccountController::multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for (index, (owner_controller, signer_controller)) in [
+        (other.clone(), signer.clone()),
+        (provider_owner_controller(), other),
+        (provider_owner_controller(), forged_quorum),
+        (signer, provider_owner_controller()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut forged = unforged.clone();
+        let SignerPurposeBindingV1::MusubiProviderAttestation {
+            provider_owner_controller: owner_bytes,
+            completion_signer_controller: signer_bytes,
+            ..
+        } = &mut forged.purpose_binding
+        else {
+            unreachable!()
+        };
+        *owner_bytes = norito::encode_canonical(&owner_controller).unwrap();
+        *signer_bytes = norito::encode_canonical(&signer_controller).unwrap();
+        assert!(forged.validate().is_err(), "forgery {index}");
+        assert!(
+            matches!(
+                ExternalSoftwareSignerMusubiProviderAttestationAdapterV1::policy_digest_for_bindings(
+                    handle,
+                    1,
+                    std::slice::from_ref(&forged),
+                ),
+                Err(ExternalSoftwareSignerAdapterErrorV1::BindingMismatch)
+            ),
+            "forgery {index}"
+        );
+        assert!(
+            validated_signing_message(&forged, &message).is_err(),
+            "forgery {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn musubi_software_multisig_attestation_carries_the_bound_controller_policy() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    let parent = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let keys: Vec<_> = (67..69)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let policy = MultisigPolicy::new(
+        2,
+        keys.iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let signer = AccountController::multisig(policy.clone());
+    let services: Vec<_> = keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| provision(parent.path(), &format!("carried-{i}"), &signer, key))
+        .collect();
+    let payload = payload(signer.account_id().expect("fixture controller commits"));
+    let attestation = adapter(services.iter().map(client).collect())
+        .approve_payload(payload.clone(), [69; 32])
+        .await
+        .unwrap();
+    attestation.verify(&payload.binding).unwrap();
+    assert_eq!(attestation.signer_policy().unwrap(), Some(&policy));
+    let (_directory, single, single_payload) = service_fixture();
+    let single = adapter(vec![client(&single)])
+        .approve_payload(single_payload, [70; 32])
+        .await
+        .unwrap();
+    assert_eq!(single.signer_policy().unwrap(), None);
 }

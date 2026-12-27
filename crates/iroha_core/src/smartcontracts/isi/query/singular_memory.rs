@@ -1,5 +1,5 @@
 //! Bounded ownership corridor for server-owned singular-query execution.
-use super::Error;
+use super::{Error, QueryAttemptError};
 use norito::core::{
     DecodeFlagsGuard, Encoder, NoritoDeserialize, NoritoSerialize, SerializePayload,
 };
@@ -392,13 +392,11 @@ where
             let requested_charge = retained_allocation_bytes::<T>(capacity, capacity, 0)?;
             ensure_retained_builder_charge(0, requested_charge, limits)?;
         }
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::CapacityLimit)?;
+        crate::execution_attempt::query_reservation(values.try_reserve_exact(capacity))?;
         if ACTIVE_LIMITS.get().is_some() {
-            item_allocation_bytes
-                .try_reserve_exact(capacity)
-                .map_err(|_| Error::CapacityLimit)?;
+            crate::execution_attempt::query_reservation(
+                item_allocation_bytes.try_reserve_exact(capacity),
+            )?;
         }
         let charge_table_capacity = if ACTIVE_LIMITS.get().is_some() {
             capacity
@@ -429,9 +427,7 @@ where
     pub(crate) fn try_push(&mut self, value: T) -> Result<(), Error> {
         let Some(limits) = ACTIVE_LIMITS.get() else {
             if self.values.len() == self.values.capacity() {
-                self.values
-                    .try_reserve_exact(1)
-                    .map_err(|_| Error::CapacityLimit)?;
+                crate::execution_attempt::query_reservation(self.values.try_reserve_exact(1))?;
             }
             self.values.push(value);
             return Ok(());
@@ -884,9 +880,7 @@ impl SingularQueryCurrentAllocation {
         }
         .ensure_fits()?;
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::CapacityLimit)?;
+        crate::execution_attempt::query_reservation(values.try_reserve_exact(capacity))?;
         self.retained_bytes = next;
         Ok(SingularQueryFixedVec {
             values,
@@ -904,6 +898,31 @@ impl SingularQueryCurrentAllocation {
             .ok_or(Error::CapacityLimit)
     }
 }
+/// Decode stored JSON under both the server reservation and the input's own limits.
+///
+/// The server cap is the intersection of the two. Repeat the input limits inside
+/// the observer so a tie is decided by the input before charging the server.
+/// Classify while that observer and the server reservation are still live.
+pub(crate) fn decode_singular_query_json<T: norito::json::JsonDeserialize>(
+    payload: &str,
+    table: &'static str,
+) -> Result<T, QueryAttemptError> {
+    let protocol = norito::canonical_decode_limits(payload.len());
+    let server = singular_query_decode_limits(payload.len(), protocol)?;
+    let decode = || {
+        norito::core::classify_decode_attempt(|| {
+            norito::with_decode_limits_scope(protocol, || norito::json::from_str::<T>(payload))
+                .map_err(norito::json::Error::into_core_error)
+        })
+    };
+    let observed = if server == protocol {
+        decode()
+    } else {
+        norito::with_decode_limits_scope(server, decode)
+    };
+    observed.map_err(|error| super::stored_decode_error(error, table))
+}
+
 /// Cap an existing producer decode policy by the active singular-query lane.
 ///
 /// The protocol's tighter dimensions are preserved. Persisted source records
@@ -956,6 +975,33 @@ mod tests {
     use norito::NoritoSchema as _;
     use norito::core::DeserializePayload;
     use std::cell::Cell;
+
+    #[test]
+    fn builder_allocator_refusal_defers_a_guest_query_and_reports_capacity_to_paging() {
+        use crate::execution_attempt::{
+            ExecutionAttemptError, with_query_allocation_scope, with_refused_execution_reservations,
+        };
+        let paging = with_refused_execution_reservations(|| SingularQueryVecBuilder::<u64>::new(4));
+        assert!(matches!(paging, Err(Error::CapacityLimit)));
+        let guest: Result<SingularQueryVecBuilder<u64>, ExecutionAttemptError<Error>> =
+            with_query_allocation_scope(|| {
+                with_refused_execution_reservations(|| SingularQueryVecBuilder::<u64>::new(4))
+                    .map_err(ExecutionAttemptError::Rejected)
+            });
+        assert!(
+            matches!(guest, Err(ExecutionAttemptError::Deferred(_))),
+            "a guest query cannot see this node's allocator as CapacityLimit"
+        );
+        let mut builder = SingularQueryVecBuilder::<u64>::new(0).expect("empty builder");
+        let pushed: Result<(), ExecutionAttemptError<Error>> = with_query_allocation_scope(|| {
+            with_refused_execution_reservations(|| builder.try_push(7))
+                .map_err(ExecutionAttemptError::Rejected)
+        });
+        assert!(matches!(pushed, Err(ExecutionAttemptError::Deferred(_))));
+        builder
+            .try_push(7)
+            .expect("push with an available allocator");
+    }
 
     #[test]
     fn borrowed_optional_fields_preserve_owned_frames_and_nominal_arguments() {
@@ -1145,6 +1191,126 @@ mod tests {
         ));
         assert!(DECODE_ERROR_SOURCE_DROPPED.get());
     }
+    /// The same FX row can fail its own schema or be refused by a local reader first.
+    #[test]
+    fn fx_registry_query_retries_only_the_server_refusal() {
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            smartcontracts::ValidSingularQuery as _,
+            state::{State, World},
+        };
+        use iroha_data_model::{
+            isi::settlement::{FxCorridorPolicyRegistry, FxCorridorUsage},
+            parameter::Parameter,
+            query::settlement::prelude::{FindFxCorridorPolicyById, FindFxCorridorPolicyRegistry},
+        };
+
+        let mut registry = FxCorridorPolicyRegistry::default();
+        registry.usage.insert(
+            "example".parse().unwrap(),
+            FxCorridorUsage {
+                window_start_ms: 0,
+                settlements: 1,
+                source_amount: 1_u32.into(),
+                destination_amount: 2_u32.into(),
+            },
+        );
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        {
+            let mut world = state.world.block();
+            world
+                .set_parameter_for_testing(Parameter::Custom(
+                    registry.clone().into_custom_parameter(),
+                ))
+                .unwrap();
+            world.commit();
+        }
+        let read = |bytes| {
+            let _guard =
+                SingularOutputLimitGuard::enter(SingularQueryOutputLimits::new(1_048_576, bytes));
+            FindFxCorridorPolicyRegistry.execute(&state.view())
+        };
+        assert!(matches!(
+            super::super::query_transport_error(read(0).unwrap_err()),
+            crate::query::snapshot::SnapshotQueryError::Execution(Error::CapacityLimit)
+        ));
+        assert_eq!(read(1_048_576).unwrap(), registry);
+        assert_eq!(
+            FindFxCorridorPolicyRegistry.execute(&state.view()).unwrap(),
+            registry
+        );
+        let lookup = FindFxCorridorPolicyById::new("example".parse().unwrap());
+        assert!(matches!(
+            lookup.execute(&state.view()),
+            Err(QueryAttemptError::Rejected(Error::Conversion(_)))
+        ));
+        // Keep valid JSON and corrupt one field of the registry schema.
+        let malformed = iroha_data_model::parameter::CustomParameter::new(
+            FxCorridorPolicyRegistry::parameter_id(),
+            iroha_primitives::json::Json::new(norito::json!({
+                "usage": (registry.usage),
+                "policies": false
+            })),
+        );
+        {
+            let mut world = state.world.block();
+            world
+                .set_parameter_for_testing(Parameter::Custom(malformed))
+                .unwrap();
+            world.commit();
+        }
+        let view = state.view();
+        super::super::assert_stored_row_projection("fx_corridor_policy_registry", || {
+            let _guard = SingularOutputLimitGuard::enter(SingularQueryOutputLimits::new(
+                1_048_576, 1_048_576,
+            ));
+            FindFxCorridorPolicyRegistry.execute(&view).unwrap_err()
+        });
+        // Both direct unbounded readers must preserve the same classification.
+        super::super::assert_stored_row_projection("fx_corridor_policy_registry", || {
+            FindFxCorridorPolicyRegistry.execute(&view).unwrap_err()
+        });
+        super::super::assert_stored_row_projection("fx_corridor_policy_registry", || {
+            lookup.execute(&view).unwrap_err()
+        });
+    }
+
+    /// Self-limited nested JSON remains a completed failure of the stored source.
+    #[test]
+    fn singular_query_json_rejects_input_limits_including_nested_frames() {
+        use iroha_data_model::prelude::InstructionBox;
+        let (literal, _) =
+            crate::execution_attempt::forged_instruction::self_limited_instruction_json();
+        let _guard =
+            SingularOutputLimitGuard::enter(SingularQueryOutputLimits::new(1_048_576, 1_048_576));
+        let depth = norito::json::MAX_JSON_VALUE_NESTING_DEPTH;
+        let too_deep = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(matches!(
+            decode_singular_query_json::<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry>(
+                &too_deep,
+                "invalid registry"
+            ),
+            Err(QueryAttemptError::StoredRowDecode {
+                table: "invalid registry"
+            })
+        ));
+        // The registry schema has no nested InstructionBox. Exercise its production
+        // reader with the same real nested frame as the Core JSON rule.
+        let error =
+            decode_singular_query_json::<InstructionBox>(&literal, "invalid row").unwrap_err();
+        assert!(matches!(
+            error,
+            QueryAttemptError::StoredRowDecode {
+                table: "invalid row"
+            }
+        ));
+    }
+
     #[test]
     fn scoped_limits_restore_the_previous_value() {
         let outer = SingularQueryOutputLimits::new(1024, 2048);

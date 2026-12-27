@@ -172,9 +172,9 @@ fn native_amx_discovery_reports_the_authenticated_epoch_first_height_of_any_heig
     for height in [9, 10] {
         let mut discovery = amx_relays(&view, height).unwrap();
         assert_eq!(
-            discovery.complete_epoch_first_height().unwrap(),
-            authorization.first_height,
-            "the certified carrier at H{height} names the first height of its own epoch"
+            discovery.complete_epoch_bounds().unwrap(),
+            (authorization.first_height, authorization.last_height),
+            "the certified carrier at H{height} names both bounds of its own epoch"
         );
         // The walk step consumes nothing: the same job still delivers this height's work.
         let delivered = discovery.complete_next().unwrap();
@@ -189,8 +189,8 @@ fn native_amx_discovery_reports_the_authenticated_epoch_first_height_of_any_heig
         }
         // A completed job keeps answering from its authenticated source.
         assert_eq!(
-            discovery.complete_epoch_first_height().unwrap(),
-            authorization.first_height
+            discovery.complete_epoch_bounds().unwrap(),
+            (authorization.first_height, authorization.last_height)
         );
     }
     assert!(
@@ -268,7 +268,7 @@ fn native_amx_handoff_refusal_keeps_original_pool_graph_and_final_namespace_unti
             .proof;
         assert_eq!(handoff_pointers(proof), pointers);
         assert_eq!(norito::encode_canonical(proof).unwrap(), original_bytes);
-        let mut namespace = IntentNamespaceReplacement::new(&global);
+        let namespace = NamespaceChange::new(&global);
         namespace.replace();
         let refused = read.complete_next();
         namespace.restore();

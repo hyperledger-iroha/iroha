@@ -1427,6 +1427,23 @@ where
             .map(|inner| BptreeMapCheckpoint { inner })
             .ok_or(PlanningError::Overflow)
     }
+
+    /// Reserve a private checkpoint and save the root only on the first edit
+    /// or nested checkpoint.
+    ///
+    /// Generation exhaustion refuses here. A prepaid writer advances immediately
+    /// as in [`Self::checkpoint`], so even read-only planning sees the child
+    /// generation. Abort restores the original tag and apply keeps the new tag.
+    /// Untracked writers can also defer the generation advance until first edit.
+    /// All prepaid operations remain in their original refund-deferral scope.
+    #[inline]
+    pub fn deferred_checkpoint(
+        &mut self,
+    ) -> Result<BptreeMapCheckpoint<'_, K, V, M>, PlanningError> {
+        crate::internals::bptree::cursor::CursorCheckpoint::new_deferred(self.inner.as_mut())
+            .map(|inner| BptreeMapCheckpoint { inner })
+            .ok_or(PlanningError::Overflow)
+    }
 }
 
 impl<K, V, P> BptreeMapWriteTxn<'_, K, V, Prepaid<P>>
@@ -1603,6 +1620,14 @@ where
         }
     }
 
+    /// Whether this checkpoint is deferred and no edit has opened it yet.
+    ///
+    /// An unopened checkpoint has not changed its writer: applying or dropping it
+    /// moves nothing.
+    pub fn is_unopened(&self) -> bool {
+        self.inner.is_deferred()
+    }
+
     /// Begin a nested private checkpoint; overflow leaves the parent unchanged.
     pub fn checkpoint(&mut self) -> Result<BptreeMapCheckpoint<'_, K, V, M>, PlanningError> {
         self.inner
@@ -1623,6 +1648,7 @@ where
     /// any, arm its own failed state, apply each, finish shared metadata, and only
     /// then drop the returned owners. Disarm that failed state only after every
     /// cleanup succeeds. This is private state resolution, not publication.
+    #[inline]
     pub fn apply_retaining(self) -> CheckpointRetirement<K, V, M> {
         CheckpointRetirement {
             _buffers: self.inner.apply_retaining(),
@@ -1657,6 +1683,17 @@ where
     V: Clone + 'static,
     P: ClonePlanning<K, V>,
 {
+    /// Keep the reserved private generation of an untouched deferred checkpoint.
+    /// No displaced storage or user cleanup is possible in this state.
+    ///
+    /// # Panics
+    /// Panics for an eager checkpoint, a failed cursor, or after a mutable
+    /// operation or nested checkpoint opened the rollback journal.
+    #[inline]
+    pub fn apply_reserved(self) {
+        self.inner.apply_reserved();
+    }
+
     /// Prepare an insertion retaining this checkpoint's exact rollback ownership.
     ///
     /// The move-only result borrows the same original cursor and displaced

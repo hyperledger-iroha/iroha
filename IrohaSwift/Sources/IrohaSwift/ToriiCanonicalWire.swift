@@ -61,55 +61,8 @@ enum ToriiCanonicalWire {
         return value
     }
 
-    static func crc16(_ bytes: [UInt8]) -> UInt16 {
-        var crc = UInt16.max
-        for byte in bytes {
-            crc ^= UInt16(byte) << 8
-            for _ in 0..<8 {
-                crc = (crc & 0x8000) != 0 ? (crc &<< 1) ^ 0x1021 : crc &<< 1
-            }
-        }
-        return crc
-    }
-
     static func isCanonicalHash(_ value: String) -> Bool {
-        guard value.hasPrefix("hash:") else { return false }
-        let components = value.dropFirst(5).split(
-            separator: "#",
-            maxSplits: 1,
-            omittingEmptySubsequences: false
-        )
-        guard components.count == 2 else { return false }
-        let body = String(components[0])
-        let checksum = String(components[1])
-        guard body.count == 64,
-              body.allSatisfy({ isAsciiHex($0, uppercaseOnly: true) }),
-              checksum.count == 4,
-              checksum.allSatisfy({ isAsciiHex($0, uppercaseOnly: true) }),
-              let bodyBytes = Data(hexString: body),
-              bodyBytes.count == 32,
-              let marker = bodyBytes.last,
-              marker & 1 == 1,
-              let parsedChecksum = UInt16(checksum, radix: 16) else {
-            return false
-        }
-        return parsedChecksum == crc16(Array("hash:\(body)".utf8))
-    }
-
-    static func canonicalHash<K: CodingKey>(
-        _ value: String,
-        key: K,
-        container: KeyedDecodingContainer<K>,
-        field: String
-    ) throws -> String {
-        guard isCanonicalHash(value) else {
-            throw DecodingError.dataCorruptedError(
-                forKey: key,
-                in: container,
-                debugDescription: "\(field) has malformed hex, marker bit, or CRC16 checksum."
-            )
-        }
-        return value
+        ToriiCanonicalHashLiteral.normalizedHex(from: value) != nil
     }
 
     static func isCanonicalUnsignedDecimal(_ value: String, allowFraction: Bool) -> Bool {
@@ -236,6 +189,39 @@ enum ToriiCanonicalWire {
 
     static func isCanonicalBlsNormalPeerId(_ value: String) -> Bool {
         parseBlsNormalPeerId(value) != nil
+    }
+
+    private static let mlDsa65PeerIdPrefix = Array("ml-dsa:".utf8)
+    /// Multicodec `0xee` and the 1952-byte payload length as lowercase LEB128 hex.
+    private static let mlDsa65PeerIdHeader = Array("ee01a00f".utf8)
+    private static let mlDsa65PublicKeyBytes = 1_952
+
+    /// Whether `value` is a canonical ML-DSA-65 public-key literal: the multihash header
+    /// in lowercase hex, then the nonzero 1952-byte key in uppercase hex, optionally behind
+    /// the `ml-dsa:` algorithm prefix (`crates/iroha_crypto/src/multihash.rs`). ML-DSA keys
+    /// have no subgroup to check; the native verifier decodes the key itself.
+    static func isCanonicalMlDsa65PeerId(_ value: String) -> Bool {
+        let bareLength = mlDsa65PeerIdHeader.count + 2 * mlDsa65PublicKeyBytes
+        guard value.utf8.count <= mlDsa65PeerIdPrefix.count + bareLength else { return false }
+        var literal = Array(value.utf8)[...]
+        if literal.starts(with: mlDsa65PeerIdPrefix) {
+            literal = literal.dropFirst(mlDsa65PeerIdPrefix.count)
+        }
+        guard literal.count == bareLength, literal.starts(with: mlDsa65PeerIdHeader) else {
+            return false
+        }
+        var nonzero = false
+        for digit in literal.dropFirst(mlDsa65PeerIdHeader.count) {
+            switch digit {
+            case UInt8(ascii: "0"):
+                continue
+            case UInt8(ascii: "1")...UInt8(ascii: "9"), UInt8(ascii: "A")...UInt8(ascii: "F"):
+                nonzero = true
+            default:
+                return false
+            }
+        }
+        return nonzero
     }
 
 }

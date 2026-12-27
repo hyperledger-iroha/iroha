@@ -134,8 +134,8 @@ fn roles(
 ) -> Result<(), Error> {
     let policy = &current.policy.policy;
     let gateway_id = policy.qualification.gateway_id;
-    if !policy.observers.contains(&check.expected_observer)
-        || !policy.operators.contains(&check.expected_operator)
+    if !policy.observers.contains_key(&check.expected_observer)
+        || !policy.operators.contains_key(&check.expected_operator)
         || !has_permission(
             state.world(),
             &check.expected_observer,

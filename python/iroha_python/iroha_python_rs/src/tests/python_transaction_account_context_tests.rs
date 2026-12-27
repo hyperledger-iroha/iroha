@@ -290,7 +290,21 @@ fn transaction_account_context_matrix_preserves_wire_and_all_envelope_paths() {
                 &[0x51; 32],
             )
             .unwrap();
-        let external = external.build_with_signature(&ordinary.signature).unwrap();
+        let mut foreign_key = external.clone();
+        let external = external
+            .build_with_signature(&ordinary.signature, &ordinary.public_key)
+            .unwrap();
+        // The key must control the authority before the signature is checked.
+        let other = PublicKey::from(parse_private_key(&[0x52; 32]).unwrap());
+        let (_, other_key) = other.to_bytes();
+        let Err(refused) = foreign_key.build_with_signature(&ordinary.signature, other_key) else {
+            panic!("a key that does not control the authority is refused");
+        };
+        assert!(
+            refused
+                .to_string()
+                .contains("public_key does not control the transaction authority")
+        );
         assert_eq!(ordinary.authority, context_account(0x51, prefix));
         assert_eq!(
             ordinary.signed_transaction_versioned,
@@ -747,6 +761,10 @@ fn prepared_fixture_receipt_json(receipt: &PythonAccountOnboardingPlanReceiptV1)
         ("body", body_json),
         ("plan_hash", json::to_value(&receipt.plan_hash).unwrap()),
         ("signature", json::to_value(&receipt.signature).unwrap()),
+        (
+            "authority_public_key",
+            json::to_value(&receipt.authority_public_key).unwrap(),
+        ),
     ])
 }
 
@@ -830,6 +848,7 @@ impl IndependentlyPreparedContextFixture {
                     signature: Signature::new(&key, plan_hash.as_ref()),
                     body,
                     plan_hash,
+                    authority_public_key: PublicKey::from(key.clone()),
                 };
                 // Serializers are guarded only synchronously, after native hashing/signing.
                 let receipt_json = {
@@ -1043,17 +1062,49 @@ fn independently_signed_prepared_context_matrix_binds_exact_selected_claims() {
                     &["body", "anchor", "block_height"],
                     json::to_value(&43_u64).unwrap(),
                 );
+                let Err(refused) = verify_account_onboarding_receipt_v1_py(
+                    &json::to_json(&tampered).unwrap(),
+                    &python_test_network_id(),
+                    &authority,
+                    &target,
+                    "prefix-fixture@app.universal",
+                    "[]",
+                    prefix,
+                ) else {
+                    panic!("a tampered receipt body is refused");
+                };
+                assert!(refused.to_string().contains("hash or signature is invalid"));
+                // A forged carried key with a signature valid under it is
+                // refused by the binding to the pinned authority, before the
+                // signature and with its own error.
+                let forged_key = parse_private_key(&[0x7f; 32]).unwrap();
+                let plan_hash: Hash = json::from_value(receipt["plan_hash"].clone()).unwrap();
+                let mut forged = receipt.clone();
+                prepared_fixture_set(
+                    &mut forged,
+                    &["authority_public_key"],
+                    json::to_value(&PublicKey::from(forged_key.clone())).unwrap(),
+                );
+                prepared_fixture_set(
+                    &mut forged,
+                    &["signature"],
+                    json::to_value(&Signature::new(&forged_key, plan_hash.as_ref())).unwrap(),
+                );
+                let Err(refused) = verify_account_onboarding_receipt_v1_py(
+                    &json::to_json(&forged).unwrap(),
+                    &python_test_network_id(),
+                    &authority,
+                    &target,
+                    "prefix-fixture@app.universal",
+                    "[]",
+                    prefix,
+                ) else {
+                    panic!("a carried key that does not bind the authority is refused");
+                };
                 assert!(
-                    verify_account_onboarding_receipt_v1_py(
-                        &json::to_json(&tampered).unwrap(),
-                        &python_test_network_id(),
-                        &authority,
-                        &target,
-                        "prefix-fixture@app.universal",
-                        "[]",
-                        prefix
-                    )
-                    .is_err()
+                    refused
+                        .to_string()
+                        .contains("authority key does not bind its authority")
                 );
             }
             for foreign in [117, 369, 753].into_iter().filter(|value| *value != prefix) {

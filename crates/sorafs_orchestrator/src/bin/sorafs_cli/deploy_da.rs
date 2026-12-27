@@ -60,6 +60,33 @@ fn pin_policy(
     })
 }
 
+const PRODUCER_AUTHORIZATION_MISMATCH: &str =
+    "DA publication does not match the finalized producer authorization";
+
+/// Judge the finalized producer's two witness sets, the pin scope's and the
+/// ingest authorization's, together.
+///
+/// A witness refused in either set outranks a verifier this build lacks, as it
+/// does inside each set. Only when nothing is refused does a missing verifier
+/// surface, and then as this build's limitation: the authorization is not
+/// called invalid, because a build with that verifier may accept it.
+fn producer_witness_verdict(
+    pin_scope: Result<(), iroha_crypto::Error>,
+    authorization: Result<(), iroha_crypto::Error>,
+) -> Result<(), String> {
+    match (pin_scope, authorization) {
+        (Ok(()), Ok(())) => Ok(()),
+        (
+            Err(iroha_crypto::Error::UnsupportedImplementation(missing)),
+            Ok(()) | Err(iroha_crypto::Error::UnsupportedImplementation(_)),
+        )
+        | (Ok(()), Err(iroha_crypto::Error::UnsupportedImplementation(missing))) => Err(format!(
+            "this build cannot verify the finalized producer authorization's witnesses: {missing}"
+        )),
+        _ => Err(PRODUCER_AUTHORIZATION_MISMATCH.into()),
+    }
+}
+
 pub(super) fn prepare(
     ticket_path: &Path,
     tip: &VerifiedSumeragiBlock,
@@ -99,14 +126,16 @@ pub(super) fn prepare(
         || !scope.matches_authorization(&intent.authorization)
         || scope.storage_ticket != ticket_id
         || scope.manifest_hash != record.manifest_hash
-        // The producer's witnesses sign the digest of this exact finalized commitment.
-        || !intent
-            .pin_scope_authorization
-            .has_valid_canonical_signatures(&record.pin_scope_digest())
-        || !intent.authorization.has_valid_canonical_signatures()
     {
-        return Err("DA publication does not match the finalized producer authorization".into());
+        return Err(PRODUCER_AUTHORIZATION_MISMATCH.into());
     }
+    // The producer's witnesses sign the digest of this exact finalized commitment.
+    producer_witness_verdict(
+        intent
+            .pin_scope_authorization
+            .verify_canonical_signatures(&record.pin_scope_digest()),
+        intent.authorization.verify_canonical_signatures(),
+    )?;
     export(
         ticket_path,
         ticket,
@@ -255,5 +284,54 @@ mod tests {
         );
         assert!(pin_policy(&retention, 10, 12).is_err());
         assert!(pin_policy(&retention, 10, u64::MAX).is_err());
+    }
+
+    fn missing_verifier() -> iroha_crypto::Error {
+        iroha_crypto::Error::UnsupportedImplementation(iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::MlDsa,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        })
+    }
+
+    #[test]
+    fn producer_witnesses_that_verify_in_both_sets_are_accepted() {
+        assert_eq!(producer_witness_verdict(Ok(()), Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn a_refused_producer_witness_is_a_mismatch_even_beside_a_missing_verifier() {
+        let refused = || Err(iroha_crypto::Error::BadSignature);
+        let missing = || Err(missing_verifier());
+        for (pin_scope, authorization) in [
+            (refused(), Ok(())),
+            (Ok(()), refused()),
+            (refused(), missing()),
+            (missing(), refused()),
+        ] {
+            assert_eq!(
+                producer_witness_verdict(pin_scope, authorization),
+                Err(PRODUCER_AUTHORIZATION_MISMATCH.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_producer_witness_verifier_is_reported_apart_from_a_mismatch() {
+        let missing = || Err(missing_verifier());
+        for (pin_scope, authorization) in [
+            (missing(), Ok(())),
+            (Ok(()), missing()),
+            (missing(), missing()),
+        ] {
+            let error = producer_witness_verdict(pin_scope, authorization).unwrap_err();
+            assert_ne!(error, PRODUCER_AUTHORIZATION_MISMATCH);
+            assert!(
+                error.starts_with(
+                    "this build cannot verify the finalized producer authorization's witnesses: "
+                ),
+                "{error}"
+            );
+            assert!(error.ends_with(&missing_verifier().to_string()), "{error}");
+        }
     }
 }

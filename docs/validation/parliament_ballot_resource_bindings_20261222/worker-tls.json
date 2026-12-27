@@ -1,0 +1,84 @@
+{
+  "complete_native_cost_certificate": false,
+  "complete_stack_certificate": false,
+  "complete_workspace_certificate": false,
+  "excluded": [
+    "other images",
+    "loader and thread storage",
+    "System allocator and metadata",
+    "TLS destructors and registration",
+    "stack, heap and runtime costs"
+  ],
+  "external_allocations_covered": false,
+  "independent_review": false,
+  "inputs_unchanged": true,
+  "production_qualified": false,
+  "profile_qualified": false,
+  "schema": "parliament-arm64-worker-tls-v1",
+  "scope": "Main executable TLS initialization template per image. Descriptors are separate.",
+  "tool_sha256": {
+    "check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
+    "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
+    "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
+  },
+  "worker_executed": false,
+  "workers": {
+    "canonical/accel": {
+      "binary_sha256": "75a643c9a7f10219a554b33659780c7acfc76b0a8c858fc68653367f514233b4",
+      "build_record_sha256": "6db3a1514c0a252e17ab8c47a26f88870ee6c6f923ebde8ad229ff9b9e0ff266",
+      "descriptor_bytes_separate": 336,
+      "descriptor_count": 14,
+      "image_binding_sha256": "dae390d88e434c4ec055edc0832ab912a9a3888e3e2d5026f72eb9b3a35c034d",
+      "initialized_bytes": 280,
+      "initialized_sha256": "65f9477a2d047c7f5007d282f0f2be40730f15200c144742aa2b31c9707ee7f5",
+      "stack_audit_sha256": "944edaee7376e653e4e2dedb6af63899d755a795963a8b4311633e669267492b",
+      "template_bytes": 6488,
+      "worker_address": "0x1000018b0",
+      "worker_root": "canonical_resource_probe::workspace::worker",
+      "zero_fill_bytes": 6208
+    },
+    "canonical/portable": {
+      "binary_sha256": "af2b6dc5f85cf86d0aa733f29cf3626d4ce1e07a3aa19018f097a02ae1fe83d3",
+      "build_record_sha256": "6cf8670a19e78983cc9c6595a34056f577ee7eb4162b84ad6c5362fe2824a246",
+      "descriptor_bytes_separate": 336,
+      "descriptor_count": 14,
+      "image_binding_sha256": "0757c22095be8891ca79460a5189b3410e1d661f793e223970b97fff566f98be",
+      "initialized_bytes": 280,
+      "initialized_sha256": "65f9477a2d047c7f5007d282f0f2be40730f15200c144742aa2b31c9707ee7f5",
+      "stack_audit_sha256": "d74b70f1aa58dad809a022408384280b7e4de961177b058b0672209385deab61",
+      "template_bytes": 6488,
+      "worker_address": "0x1000018b0",
+      "worker_root": "canonical_resource_probe::workspace::worker",
+      "zero_fill_bytes": 6208
+    },
+    "charged/accel": {
+      "binary_sha256": "89dc3665c7b9457227590aa797037af6339c50261500e3b4ea3b41fde2cceb32",
+      "build_record_sha256": "b0376cc3a74afe871bcc1232b94925563cc66664ab60d6fe5b77704947c18424",
+      "descriptor_bytes_separate": 168,
+      "descriptor_count": 7,
+      "image_binding_sha256": "20156b9c4776ea280cc1a2eda403ec4a2900ff7002c1cc64e96aa4caaf9aef9d",
+      "initialized_bytes": 48,
+      "initialized_sha256": "4ff95a576265b1a76cb263fe9e7f9be4261e59f4e1395c3733577adb3e4efb07",
+      "stack_audit_sha256": "2036a37b62e07a1dff10e405eef1e0963e68d36d43bb9362a0c0a5172e733c34",
+      "template_bytes": 96,
+      "worker_address": "0x1000026a4",
+      "worker_root": "resource_contract::workspace::worker",
+      "zero_fill_bytes": 48
+    },
+    "charged/portable": {
+      "binary_sha256": "cf00059102289b0fb62e9d32a13a32e331cbe82f2731f792418d16daa1085463",
+      "build_record_sha256": "b0376cc3a74afe871bcc1232b94925563cc66664ab60d6fe5b77704947c18424",
+      "descriptor_bytes_separate": 168,
+      "descriptor_count": 7,
+      "image_binding_sha256": "60afcffb4d8964bcbfae4e11b92c13ca3e6832d9ecce589eb1b68f8841453d8b",
+      "initialized_bytes": 48,
+      "initialized_sha256": "4ff95a576265b1a76cb263fe9e7f9be4261e59f4e1395c3733577adb3e4efb07",
+      "stack_audit_sha256": "66f25d906bb39842ab759e1dcb27c6b847430591a12af647a761a822392c5a47",
+      "template_bytes": 96,
+      "worker_address": "0x1000026a4",
+      "worker_root": "resource_contract::workspace::worker",
+      "zero_fill_bytes": 48
+    }
+  }
+}

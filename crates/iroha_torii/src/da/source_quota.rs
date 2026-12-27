@@ -33,6 +33,7 @@ struct Reservation {
     expires: u64,
     charge: u64,
     chunks: u32,
+    taikai: bool,
 }
 
 #[derive(
@@ -70,6 +71,10 @@ impl Reservation {
             )
             .ok_or_else(|| invalid("DA retention deadline overflow"))?;
         let mut charge = 2 * BLOCK; // directory and completion marker
+        let taikai = manifest.blob_class == iroha_data_model::da::types::BlobClass::TaikaiSegment;
+        if taikai {
+            charge += 2 * BLOCK; // compact publication marker and directory entry
+        }
         let mut staging = BLOCK;
         for (i, chunk) in manifest.chunks.iter().enumerate() {
             if i != chunk.index as usize
@@ -83,6 +88,7 @@ impl Reservation {
             staging = staging.max(bytes + BLOCK);
         }
         Ok(Self {
+            taikai,
             ticket: *manifest.storage_ticket.as_bytes(),
             manifest: digest,
             expires,
@@ -260,6 +266,9 @@ fn release(root: &OwnerDirectory, row: &Reservation) -> io::Result<()> {
         }
         dir.remove_empty()?;
     }
+    if row.taikai {
+        super::super::taikai::window::release_confirmation(root, &row.ticket)?;
+    }
     Ok(())
 }
 
@@ -272,6 +281,7 @@ pub(super) fn reserve(
     assigned: u64,
     finalized: u64,
     budget: u64,
+    on_admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Lease> {
     let wanted = Reservation::new(manifest, digest, assigned)?;
     if wanted.expires <= finalized {
@@ -383,6 +393,10 @@ pub(super) fn reserve(
             &stripe(&wanted.ticket),
             super::super::rs16::MAX_CHUNK_SIZE_BYTES as usize,
         )?;
+        // The journal lock still protects capacity and the stripe excludes
+        // other writers. Freeze the selected assignment before charging a
+        // ticket, but never freeze a proposal rejected for lack of space.
+        on_admit()?;
         if let Err(at) = existing {
             rows.insert(at, wanted.clone());
             write_index(&control, &index)?;
@@ -400,7 +414,7 @@ pub(super) fn verify_lease(
     manifest: &DaManifestV1,
     digest: &[u8; 32],
     assigned: u64,
-) -> io::Result<Lease> {
+) -> io::Result<Option<Lease>> {
     let root = OwnerDirectory::open(spool)?;
     let lock = root.open_existing_lock(ROOT_LOCK)?;
     lock.lock_shared()?;
@@ -411,10 +425,9 @@ pub(super) fn verify_lease(
     let nominal = Reservation::new(manifest, *digest, assigned)?;
     let ticket = nominal.ticket;
     if nominal.expires <= index.retired_through {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DA source retention has expired",
-        ));
+        // A signed, already committed pin may still need its historical
+        // routing evidence. No operation may restore local custody here.
+        return Ok(None);
     }
     let i = rows
         .binary_search_by_key(&ticket, |r| r.ticket)
@@ -429,9 +442,9 @@ pub(super) fn verify_lease(
     let guard = staging.open_existing_lock(LOCK)?;
     guard.try_lock_shared().map_err(lock_error)?;
     staging.require_same_lock(LOCK, &guard)?;
-    Ok(Lease {
+    Ok(Some(Lease {
         staging,
         _guard: guard,
         expires: row.expires,
-    })
+    }))
 }

@@ -1,4 +1,4 @@
-# Iroha network and dataspace deployment
+# Iroha network and data space deployment
 
 Status: operator deployment design under implementation. This specification covers
 definition-driven `iroha network` and `iroha dataspace` workflows. The first-release
@@ -68,17 +68,21 @@ Approved decision (2026-10-26):
 
 ## 0. Summary
 
-**Problem.** Deploying public Taira, or a private dataspace on Taira, currently goes through about 153k lines of Taira-specific tooling:
-- 80.6k lines of Rust in `iroha_cli` `taira*`;
-- about 30k lines of Python scripts and 28.5k lines of Python tests;
-- plus shell and docs;
-- plus 16.7k lines of `kagami localnet`.
+### Current deployment commands
 
-The operator faces 19 `public-reset` subcommands and a hand-written topology intent of about 238 values, of which about 24 are real choices. Behind it sit four journals, four locks, a root host dispatcher (rotating it is a ceremony of its own), all validators on one SSH host, seven Taira definitions that disagree with each other, and a release gate that runs on every deploy.
+| Task | Entry point |
+|---|---|
+| Run a local network | [`kagami localnet up`](../README.md#run-a-local-network) retains the ledger. `scripts/deploy_localnet.sh --release --smoke-transfer` creates a disposable network. |
+| Prepare Docker Compose | [`bash scripts/check_docker_compose.sh --prepare DIR IMAGE`](../README.md#run-a-local-network) generates a private project from a local image. |
+| Build and deploy Taira | [`make deploy-taira`](../docs/source/taira_release.md#deploy-taira) discovers the installation and deploys all nine programs. It preserves compatible history and generates signed genesis only on four verified vacant seats. The one exception is the [approved replacement](../docs/source/taira_release.md#replace-the-one-approved-network) of a single named network. On confirmed incompatibility it stops and leaves the validators running. Retain all four stores and the controller's `network.json`. A new genesis for any other occupied network needs the separately authorized [full-State cutover](account_id_commitment.md#92-owner-decision-and-taira), which this command cannot perform. |
+| Prepare only or inspect an update | [`scripts/taira_release.py prepare`](../docs/source/taira_release.md#local-taira-release-preparation) captures the binaries. [`scripts/taira_update.py`](../docs/source/taira_release.md#updating-an-initialized-testnet) supports separate planning, staging and recovery. |
 
-One run of 32 release attempts took about 91 hours, and roughly half of those failures came from the tooling itself. Public Taira has been down since 2026-09-15: an update crossed the first mandatory NPoS beacon pulse with no beacon session installed, and nothing checked for that. No private dataspace deployment has ever completed.
+### Proposed deployment engine
 
-**Design.** One compiled engine lives in the new library crate `crates/iroha_deploy`. It is exposed as two small verb families in the existing `iroha` CLI:
+The reset, release and update tools still maintain separate inventories and
+recovery journals. Operators must bind the validator and edge hosts, signing
+authority and startup inputs to the same release. The proposed design moves
+these operations into `crates/iroha_deploy` behind two command families.
 
 ```
 iroha network   plan | apply | reset | verify | status | up | down
@@ -638,9 +642,13 @@ The controller and the agent must share `agent_protocol`. They do not need to sh
 
 ## 5. Scenario flows
 
-### S1-A. Public Taira first deploy from zero (the restore)
+### S1-A. Proposed multi-host Taira deployment
 
-**Current state.** Taira has returned 502 since 2026-09-15. The height-3598 ledger on the MacStadium guest cannot be decoded by current code. That guest is not in the definition, so the tool never touches it, and it stays as a forensic archive until it is decommissioned by hand.
+The following design assumes a new, empty network. The live Taira deployment
+uses a single OVH Linux host for four validators and nginx. Its
+[public reset workflow](runbooks/sumeragi_taira_reset.md) preserves the
+incumbent history and requires a signed cutover. The steps below do not
+apply to that occupied host.
 
 **One-time prerequisites, outside the tool:**
 - Four Linux validator hosts (x86_64 or aarch64) with systemd, `nginx` and `openssl`. Each needs at least 4 vCPU, 8 GiB RAM and 60 GiB disk, and KVM if Inrou is on.
@@ -749,7 +757,7 @@ $ iroha network apply networks/taira.toml --release 2026.10.1
 - **healthy**: all validators are live.
 - **degraded**: at most f validators are stalled or lagging, and 2f+1 are live with G4 satisfied.
 - **halted**: more than f are stalled.
-- **BLOCKED**: there is no beacon session and the fresh-bootstrap window has closed, which is the 09-15 state. Only `reset` can recover it.
+- **BLOCKED** means there is no beacon session and the fresh-bootstrap window has closed. Only `reset` can recover it.
 
 **Strategy `rolling`** (healthy). Canary order v4, v3, v2, v1. Before each restart, the G4 margin must hold (`blocks_to_pulse ≥ max(32, 3n)`); otherwise the tool first runs a supervised pulse crossing, driving writes until every validator is observed past the pulse with readyz 200. Then, for each node:
 1. Stop.
@@ -1008,7 +1016,7 @@ WorkingDirectory=/var/lib/iroha/<net>/<node>
 ExecStart=/var/lib/iroha/<net>/<node>/release/bin/iroha3d --config /etc/iroha/<net>/<node>/config.toml
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=60
+TimeoutStopSec=60               # with [inrou] enabled: stop_grace + 60, at least 90
 LimitNOFILE=65536
 MemoryMax=4G                    # profile policy
 CPUQuota=200%                   # profile policy
@@ -1428,8 +1436,9 @@ It also has:
 ### 11.4 What "restricted" honestly means
 
 - Lanes are FullReplica. Every Taira validator, every owner node and every observer executes and stores restricted-lane data. Certified-body serving checks neither membership nor visibility (`serve` in `crates/iroha_core/src/sumeragi/driver/serve.rs`).
-- "Restricted" means Torii read filtering, the restricted gossip plane and admin-managed committees. It does not mean confidentiality from Taira operators or observers.
+- "Restricted" means filtering of Torii's Explorer, event and query reads, the restricted gossip plane and admin-managed committees. It does not mean confidentiality from Taira operators or observers.
 - The plan output and the docs say this plainly.
+- "Restricted" does not mean confidentiality from the public either. The finality routes of a Global root return complete blocks, restricted entries included, to callers without an account (`specs/bridge_finality.md`, "What these reads disclose"). Data that must not be public belongs on an independent private root.
 - S2b adds narrower guarantees: the owner's 2f+1 certify every lane height, and the lane's authoritative Torii endpoints are the owner's own.
 
 ### 11.5 Tests
@@ -1453,7 +1462,7 @@ It also has:
 
 ## 12. Deletion list
 
-Line counts come from `wc -l` on this branch unless marked ~. Everything below is deleted at the **cutover (P8)** unless another phase is given. Every consumer is ported before that change or within it.
+Line counts are planning estimates from the original inventory. Everything below is deleted at the **cutover (P8)** unless another phase is given. Every consumer is ported before that change or within it.
 
 | What | Lines | Replaced by | Phase |
 |---|---|---|---|
@@ -1477,7 +1486,7 @@ Line counts come from `wc -l` on this branch unless marked ~. Everything below i
 | `scripts/taira_release_transfer.py`, `taira_source_capture.py`, `taira_retained_release.py`, `taira_retained_source.py`, `taira_signer_observation.py`, `taira_disk_capacity.py`, `taira_nginx_logrotate.py` | 5,288 | Upload, GC, G0/G11, G1, logrotate | P8 |
 | `scripts/taira_validator_unit.py` (+ `include_str!` at `taira_public_reset_validator_units.rs:11-12`), `taira_constants.py`, `render_taira_edge_nginx_conf.py` | 209 + 64 + 1,143 | `render::{unit, edge}`, card | P8 |
 | Python tests for all of the above | 28,462 | Rust tests in `iroha_deploy` | P8 |
-| `scripts/deploy_localnet.sh`, `run_local_swarm.sh`, `custom_network_test.py` + tests | ~1,750 | `iroha network up` | P8 |
+| `scripts/deploy_localnet.sh`, `custom_network_test.py` + tests | ~1,300 | `iroha network up` | P8 |
 | `defaults/docker-compose.local.yml`, `docker-compose.single.yml` | 446 | Generated `defaults/docker-compose.yml` (§6.3) | P8 |
 | `kagami sora-network` `--private-dataspace` presets + tests | ~1,000 | Dataspace definitions | P8 |
 | `scripts/nexus/lane_bootstrap.py`, `scripts/nexus_lane_bootstrap.sh` | 667 | `iroha dataspace apply` | P6 |
@@ -1635,9 +1644,9 @@ Line estimates count new or moved production lines. Tests are extra: about 12k l
 - TODOs: `run_release_pipeline.py` consumes the xtask bundle; the Bootle/Lantern broker and `kagami privacy-bootstrap *-taira-v1` become profile-driven.
 - Exit: no reference to deleted commands remains in the repository, and the full workspace test suite passes.
 
-**P9. Release and the single Taira restore.**
+**P9. Proposed multi-host Taira release.**
 - A staging rehearsal on remote hosts: fresh generation, rolling upgrade, coordinated upgrade, reset, S2a and S2b.
-- `iroha network apply networks/taira.toml --release <release>` creates generation 1 on 4 separate hosts plus the edge, with Inrou on. The retired MacStadium ledger is not touched.
+- `iroha network apply networks/taira.toml --release <release>` creates generation 1 on 4 separate hosts plus the edge, with Inrou on. The existing OVH deployment and its ledger stay outside this exercise.
 - Commit `networks/taira.card.toml`.
 - Re-register the customer dataspaces that used to be baked into genesis (is, dpn, paynet, sbp, cbuae, is2, cbsi) with `iroha dataspace apply dataspaces/<name>.toml`, committee = network. Each owner account gets its `[[grant]]` line first, so no dataspace is ever missing from the released network.
 - Exit: Taira is live and all customer dataspaces are registered. `iroha network verify https://taira.sora.org --full` and `iroha dataspace status` pass for each of them.

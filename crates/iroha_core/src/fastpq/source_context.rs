@@ -3,10 +3,14 @@
 //! These records preserve local execution provenance only. They are not finality
 //! proofs, qualified compact statements or spend-authority tokens.
 
-use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock, Weak},
+};
 
+use crate::state::FastpqSourceInventoryV1;
 use iroha_crypto::Hash;
 use iroha_data_model::fastpq::{
     FastpqSourceExecutionKindV1, FastpqSourceLaneV1, FastpqSourceStatementContextV1,
@@ -169,8 +173,19 @@ impl FastpqBlockStartSourceContext {
 #[derive(Clone, Debug, Default)]
 pub struct FastpqSourceCaptureAccumulator {
     entries: BTreeMap<Hash, FastpqCapturedTranscriptSource>,
-    error: Option<FastpqSourceCaptureError>,
-    sealed: bool,
+    status: CaptureStatus,
+}
+
+// A seal and a failure are mutually exclusive. Latch the first failure
+// in place of the seal, including its proof of the original dense projection.
+// The weak reference keeps the allocation identity unique without retaining
+// its contents, allocating a token or enlarging a State transaction.
+#[derive(Clone, Debug, Default)]
+enum CaptureStatus {
+    #[default]
+    Open,
+    Sealed(OnceLock<Weak<FastpqSourceInventoryV1>>),
+    Failed(FastpqSourceCaptureError),
 }
 
 impl FastpqSourceCaptureAccumulator {
@@ -181,10 +196,10 @@ impl FastpqSourceCaptureAccumulator {
         &self,
         entry_hashes: &BTreeSet<Hash>,
     ) -> Result<(), FastpqSourceCaptureError> {
-        if let Some(error) = self.error {
+        if let CaptureStatus::Failed(error) = self.status {
             return Err(error);
         }
-        if self.sealed {
+        if matches!(self.status, CaptureStatus::Sealed(_)) {
             return Err(FastpqSourceCaptureError::CaptureAlreadySealed);
         }
         for entry_hash in entry_hashes {
@@ -218,13 +233,13 @@ impl FastpqSourceCaptureAccumulator {
     /// Seal a healthy capture boundary once, preserving any existing sticky failure.
     /// A repeated seal is an error but does not invalidate an already healthy sealed map.
     pub(crate) fn seal(&mut self) -> Result<(), FastpqSourceCaptureError> {
-        if let Some(error) = self.error {
+        if let CaptureStatus::Failed(error) = self.status {
             return Err(error);
         }
-        if self.sealed {
+        if matches!(self.status, CaptureStatus::Sealed(_)) {
             return Err(FastpqSourceCaptureError::CaptureAlreadySealed);
         }
-        self.sealed = true;
+        self.status = CaptureStatus::Sealed(OnceLock::new());
         Ok(())
     }
 
@@ -232,13 +247,84 @@ impl FastpqSourceCaptureAccumulator {
     pub(crate) fn sealed_sources(
         &self,
     ) -> Result<&BTreeMap<Hash, FastpqCapturedTranscriptSource>, FastpqSourceCaptureError> {
-        if let Some(error) = self.error {
+        if let CaptureStatus::Failed(error) = self.status {
             return Err(error);
         }
-        if !self.sealed {
+        if !matches!(self.status, CaptureStatus::Sealed(_)) {
             return Err(FastpqSourceCaptureError::CaptureNotSealed);
         }
         Ok(&self.entries)
+    }
+
+    /// Compare every mutable data space binding on every read. Once the
+    /// complete sealed map and the immutable inventory agree one-to-one,
+    /// their keys, routes, kinds and source identities cannot change. The
+    /// two maps share Hash order, even when execution order is different.
+    /// Sparse inventories and mismatches use the original ordered checks.
+    pub(crate) fn verify_projection(
+        &self,
+        inventory: &Arc<FastpqSourceInventoryV1>,
+        tx_set_hash: Option<[u8; 32]>,
+        dataspaces: &BTreeMap<Hash, DataSpaceId>,
+    ) -> Result<(), String> {
+        let captures = self.sealed_sources().map_err(|error| error.to_string())?;
+        let CaptureStatus::Sealed(verified) = &self.status else {
+            unreachable!("sealed_sources checked the capture state")
+        };
+        if verified
+            .get()
+            .is_some_and(|original| original.as_ptr() == Arc::as_ptr(inventory))
+            && tx_set_hash == Some(inventory.tx_set_hash())
+            && dataspaces.len() == inventory.entries().len()
+            && captures
+                .iter()
+                .map(|(key, entry)| (key, &entry.dataspace_id))
+                .eq(dataspaces)
+        {
+            return Ok(());
+        }
+        if !inventory
+            .transcript_entry_hashes()
+            .iter()
+            .eq(captures.keys())
+        {
+            return Err("FASTPQ witness capture keys differ from the owned inventory".into());
+        }
+        if tx_set_hash != Some(inventory.tx_set_hash())
+            || dataspaces.len() != inventory.entries().len()
+        {
+            return Err(
+                "FASTPQ witness capture source caches differ from the owned inventory".into(),
+            );
+        }
+        let mut dense = captures.len() == inventory.entries().len();
+        for entry in inventory.entries() {
+            if dataspaces.get(&entry.entry_hash) != Some(&entry.dataspace_id) {
+                return Err(
+                    "FASTPQ witness capture dataspace cache differs from the owned inventory"
+                        .into(),
+                );
+            }
+            let Some(captured) = captures.get(&entry.entry_hash) else {
+                dense = false;
+                continue;
+            };
+            if captured.source() != inventory.source()
+                || captured.entry_hash() != entry.entry_hash
+                || captured.route() != entry.route
+                || captured.dataspace_id() != entry.dataspace_id
+                || captured.execution_kind() != entry.execution_kind
+            {
+                return Err(
+                    "FASTPQ witness capture execution source differs from the owned inventory"
+                        .into(),
+                );
+            }
+        }
+        if dense && !captures.is_empty() && verified.get().is_none() {
+            let _ = verified.set(Arc::downgrade(inventory));
+        }
+        Ok(())
     }
 
     /// Record one local occurrence, latching any failure or attempted post-seal application.
@@ -246,56 +332,59 @@ impl FastpqSourceCaptureAccumulator {
         &mut self,
         captured: Result<FastpqCapturedTranscriptSource, FastpqSourceCaptureError>,
     ) {
-        if self.error.is_some() {
+        if matches!(self.status, CaptureStatus::Failed(_)) {
             return;
         }
-        if self.sealed {
+        if matches!(self.status, CaptureStatus::Sealed(_)) {
             self.entries.clear();
-            self.error = Some(FastpqSourceCaptureError::AppliedAfterSeal);
+            self.status = CaptureStatus::Failed(FastpqSourceCaptureError::AppliedAfterSeal);
             return;
         }
         let captured = match captured {
             Ok(captured) => captured,
             Err(error) => {
                 self.entries.clear();
-                self.error = Some(error);
+                self.status = CaptureStatus::Failed(error);
                 return;
             }
         };
-        if let Some(previous) = self.entries.get_mut(&captured.entry_hash) {
-            if previous.source != captured.source
-                || previous.route != captured.route
-                || previous.dataspace_id != captured.dataspace_id
-                || previous.execution_kind != captured.execution_kind
-            {
-                self.entries.clear();
-                self.error = Some(FastpqSourceCaptureError::ConflictingSource {
-                    entry_hash: captured.entry_hash,
-                });
+        let previous = match self.entries.entry(captured.entry_hash) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(captured);
                 return;
             }
-            previous.first_fragment_index = previous
-                .first_fragment_index
-                .min(captured.first_fragment_index);
-        } else {
-            self.entries.insert(captured.entry_hash, captured);
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        if previous.source != captured.source
+            || previous.route != captured.route
+            || previous.dataspace_id != captured.dataspace_id
+            || previous.execution_kind != captured.execution_kind
+        {
+            self.entries.clear();
+            self.status = CaptureStatus::Failed(FastpqSourceCaptureError::ConflictingSource {
+                entry_hash: captured.entry_hash,
+            });
+            return;
         }
+        previous.first_fragment_index = previous
+            .first_fragment_index
+            .min(captured.first_fragment_index);
     }
 
     /// Apply another local capture scope without propagating its sealed-state bit.
     /// Healthy empty scopes are inert; any nonempty or failed scope applied after sealing
     /// invalidates the destination even if it would introduce no new map keys.
     pub(crate) fn merge(&mut self, other: Self) {
-        if self.error.is_some() {
+        if matches!(self.status, CaptureStatus::Failed(_)) {
             return;
         }
-        if self.sealed {
-            if other.error.is_some() || !other.entries.is_empty() {
+        if matches!(self.status, CaptureStatus::Sealed(_)) {
+            if matches!(other.status, CaptureStatus::Failed(_)) || !other.entries.is_empty() {
                 self.record(Err(FastpqSourceCaptureError::AppliedAfterSeal));
             }
             return;
         }
-        if let Some(error) = other.error {
+        if let CaptureStatus::Failed(error) = other.status {
             self.record(Err(error));
         } else {
             for entry in other.entries.into_values() {
@@ -308,7 +397,10 @@ impl FastpqSourceCaptureAccumulator {
     pub(crate) fn sources(
         &self,
     ) -> Result<&BTreeMap<Hash, FastpqCapturedTranscriptSource>, &FastpqSourceCaptureError> {
-        self.error.as_ref().map_or(Ok(&self.entries), Err)
+        match &self.status {
+            CaptureStatus::Failed(error) => Err(error),
+            CaptureStatus::Open | CaptureStatus::Sealed(_) => Ok(&self.entries),
+        }
     }
 }
 

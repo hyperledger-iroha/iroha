@@ -387,7 +387,7 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Self::reconcile`].
+    /// Propagates custody, key, storage and reconciliation failures.
     pub fn status(
         &mut self,
         slot: &KagemushaWalletSlotIdV1,
@@ -404,7 +404,7 @@ where
     /// write's outcome is unknown; `UnavailableCustodyData` for a current marker or bound
     /// object missing in every copy; `LostCustody` and `KeyLost` for custody loss, which is
     /// shown and never acted on destructively; `UnexpectedEntry` for a foreign entry.
-    pub fn reconcile(
+    pub(crate) fn reconcile(
         &mut self,
         slot: &KagemushaWalletSlotIdV1,
         owner: &dyn KagemushaWalletTransitionOwnerV1<C, R>,
@@ -507,7 +507,7 @@ where
     /// This read capability creates no Selected marker or monetary proof verdict.
     /// # Errors
     /// Reconciliation, custody loss or unknown protected-storage/read state; never absence.
-    pub fn current_capsule(
+    pub(crate) fn current_capsule(
         &mut self,
         slot: &KagemushaWalletSlotIdV1,
     ) -> Result<Option<C>, KagemushaWalletProviderErrorV1> {

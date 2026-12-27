@@ -1,8 +1,8 @@
-//! Exact live native replication authority for initial provider source reads.
+//! Exact live native replication authority for initial and supplemental source reads.
 use crate::{
     query::{
         provider_admission::{
-            AdmissionHistoryStart, read_at_native_current,
+            AdmissionHistoryStart, ProviderAdmissionErrorV1, read_at_native_current,
             read_finalized_provider_admission_with_block_v1,
         },
         signer_check::{
@@ -21,12 +21,27 @@ use iroha_data_model::{
 };
 use iroha_executor_data_model::permission::sorafs::CanCompleteSorafsReplicationOrder;
 use mv::storage::StorageReadOnly;
-use sorafs_manifest::capacity::ReplicationOrderV1;
+use sorafs_manifest::capacity::{MAX_REPLICATION_ORDER_ASSIGNMENTS, ReplicationOrderV1};
 
-/// An initial source request is stale, revoked, unassigned or outside durable finality.
+/// Why native source authorization did not grant access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("native provider source authority rejected")]
-pub struct ProviderSourceAuthorizationErrorV1;
+pub enum ProviderSourceAuthorizationErrorV1 {
+    /// A completed check refused this source or its assignment.
+    #[error("native provider source authority rejected")]
+    Rejected,
+    /// This node could not finish reading authority from its certified State.
+    #[error("native provider source authority unavailable")]
+    Deferred,
+}
+
+impl From<ProviderAdmissionErrorV1> for ProviderSourceAuthorizationErrorV1 {
+    fn from(error: ProviderAdmissionErrorV1) -> Self {
+        match error {
+            ProviderAdmissionErrorV1::Rejected => Self::Rejected,
+            ProviderAdmissionErrorV1::Deferred => Self::Deferred,
+        }
+    }
+}
 
 /// Exact pin and assignment selected for a publisher staging operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +78,7 @@ pub fn authorize_publisher_source_v1(
     binding: &PublisherSourceBindingV1,
     now_secs: u64,
 ) -> Result<PublisherSourceAuthorizationV1, ProviderSourceAuthorizationErrorV1> {
-    let rejected = ProviderSourceAuthorizationErrorV1;
+    let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
     if now_secs == 0 || binding.assignment_revision == 0 {
         return Err(rejected);
     }
@@ -72,8 +87,7 @@ pub fn authorize_publisher_source_v1(
     // The admission reader authenticates both the current certificate and its governance
     // history. Bind that very certificate to the signer head instead of decoding it twice.
     let (_, current) =
-        read_finalized_provider_admission_with_block_v1(view, binding.provider_id, now)
-            .map_err(|_| rejected)?
+        read_finalized_provider_admission_with_block_v1(view, binding.provider_id, now_secs)?
             .ok_or(rejected)?;
     if current.height() != u64::try_from(view.height()).map_err(|_| rejected)?
         || Some(current.block_hash()) != view.latest_block_hash()
@@ -102,11 +116,12 @@ pub fn authorize_publisher_source_v1(
         return Err(rejected);
     }
     let limit = 256 * 1024;
-    let canonical: ReplicationOrderV1 = norito::decode_canonical_with_limits(
-        &order.canonical_order,
-        norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
-    )
-    .map_err(|_| rejected)?;
+    let canonical: ReplicationOrderV1 = super::provider_admission::decode_admission(|| {
+        norito::decode_canonical_with_limits(
+            &order.canonical_order,
+            norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
+        )
+    })?;
     if canonical.validate().is_err()
         || canonical.order_id != *binding.order_id.as_bytes()
         || canonical.manifest_digest != *binding.manifest_digest.as_bytes()
@@ -127,6 +142,48 @@ pub fn authorize_publisher_source_v1(
     })
 }
 
+/// Discover surviving sources for an exact one-copy supplemental assignment.
+///
+/// This provides routing hints only. Both peers must independently call
+/// [`authorize_provider_source_v1`] for each requested source and chunk.
+///
+/// # Errors
+/// Rejects an inactive or unselected recovery, a different manifest, provider
+/// or revision, or inconsistent ticket, placement or completion evidence.
+pub fn recovery_source_candidates_v1(
+    view: &StateView<'_>,
+    binding: &PublisherSourceBindingV1,
+    now_secs: u64,
+) -> Result<Vec<[u8; 32]>, ProviderSourceAuthorizationErrorV1> {
+    let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
+    let world = view.world();
+    let pin = world
+        .pin_manifests()
+        .get(&binding.manifest_digest)
+        .ok_or(rejected)?;
+    let order = world
+        .replication_orders()
+        .get(&binding.order_id)
+        .ok_or(rejected)?;
+    let finalized = view.authenticated_query_ledger_time_ms().ok_or(rejected)? / 1_000;
+    if now_secs == 0
+        || order.issued_epoch > finalized
+        || (binding.order_id, binding.manifest_digest) != (order.order_id, pin.digest)
+        || binding.assignment_revision != order.assignment_revision
+    {
+        return Err(rejected);
+    }
+    crate::smartcontracts::isi::sorafs::reliability::recovery::source_candidates(
+        world,
+        pin,
+        order,
+        binding.provider_id,
+        finalized.max(now_secs),
+    )
+    .map(|ids| ids.into_iter().collect())
+    .map_err(|_| rejected)
+}
+
 /// Verify both admissions, the requester's exact governed completion signer and scoped permission, exact assignment and pin.
 /// Call before and after source I/O; the caller independently authenticates `authority`.
 /// One exact-view native reader covers the complete check under the existing native Check limits
@@ -141,14 +198,38 @@ pub fn authorize_provider_source_v1(
     request: &SorafsAssignedSourceRequestV1,
     now_secs: u64,
 ) -> Result<(), ProviderSourceAuthorizationErrorV1> {
+    authorize_provider_stream_v1(
+        view,
+        authority,
+        request,
+        std::slice::from_ref(&request.source_provider),
+        now_secs,
+    )
+}
+
+/// Recheck every contributor to a partially consumed assigned-source stream on
+/// one certified view. The list includes the metadata source and each distinct
+/// provider whose chunk was accepted, in ascending provider order. A failed
+/// fetch is not a contribution. All checks share one native history budget.
+///
+/// # Errors
+/// Rejects invalid contributor lists and any source or target that no longer
+/// satisfies the current admission, completion, assignment or recovery rules.
+pub fn authorize_provider_stream_v1(
+    view: &StateView<'_>,
+    authority: &AccountId,
+    request: &SorafsAssignedSourceRequestV1,
+    contributors: &[[u8; 32]],
+    now_secs: u64,
+) -> Result<(), ProviderSourceAuthorizationErrorV1> {
     let start = AdmissionHistoryStart::offchain();
     with_native_check_read_limits(|| {
-        let rejected = ProviderSourceAuthorizationErrorV1;
+        let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
         if now_secs == 0
             || request.floor_height == 0
             || request.floor_block_hash == [0; 32]
             || request.assignment_revision == 0
-            || request.source_provider == request.target_provider
+            || !valid_contributors(request, contributors)
             || [
                 request.target_provider,
                 request.source_provider,
@@ -161,7 +242,7 @@ pub fn authorize_provider_source_v1(
         }
         // One original-view reader and cumulative allowance cover this complete authorization.
         // Fresh HTTP/read checks construct fresh readers; no authority survives a State view.
-        let reader = SignerCertifiedWalkV1::new(view).map_err(|_| rejected)?;
+        let reader = SignerCertifiedWalkV1::new(view).map_err(ProviderAdmissionErrorV1::from)?;
         let current = read_provider_source_cut_v1(
             view,
             &reader,
@@ -180,11 +261,6 @@ pub fn authorize_provider_source_v1(
             || !has_provider_completion_permission_v1(world, authority, target)
         {
             return Err(rejected);
-        }
-        for provider in [target, ProviderId::new(request.source_provider)] {
-            read_at_native_current(view, &current, provider, now_secs, start)
-                .map_err(|_| rejected)?
-                .ok_or(rejected)?;
         }
         let pin = world
             .pin_manifests()
@@ -208,11 +284,12 @@ pub fn authorize_provider_source_v1(
             return Err(rejected);
         }
         let limit = 256 * 1024;
-        let canonical: ReplicationOrderV1 = norito::decode_canonical_with_limits(
-            &order.canonical_order,
-            norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
-        )
-        .map_err(|_| rejected)?;
+        let canonical: ReplicationOrderV1 = super::provider_admission::decode_admission(|| {
+            norito::decode_canonical_with_limits(
+                &order.canonical_order,
+                norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
+            )
+        })?;
         if canonical.validate().is_err()
             || canonical.order_id != request.order_id
             || canonical.manifest_digest != request.manifest_digest
@@ -220,19 +297,57 @@ pub fn authorize_provider_source_v1(
             || canonical.chunking_profile != pin.chunker.to_handle()
             || canonical.issued_at != order.issued_epoch
             || canonical.deadline_at != order.deadline_epoch
-            || [request.target_provider, request.source_provider]
+            || !canonical
+                .assignments
                 .iter()
-                .any(|provider| {
-                    !canonical
-                        .assignments
-                        .iter()
-                        .any(|assignment| assignment.provider_id == *provider)
-                })
+                .any(|slot| slot.provider_id == request.target_provider)
         {
             return Err(rejected);
         }
+        // validate() enforces strictly increasing provider IDs.
+        if contributors.iter().any(|id| {
+            canonical
+                .assignments
+                .binary_search_by_key(id, |slot| slot.provider_id)
+                .is_err()
+        }) {
+            // Only a ticket-bound single-copy recovery may read outside its
+            // own assignment list. Recompute survivors on this certified cut.
+            if canonical.recovery_ticket().is_none() {
+                return Err(rejected);
+            }
+            let survivors = recovery_source_candidates_v1(
+                view,
+                &PublisherSourceBindingV1 {
+                    provider_id: target,
+                    order_id: ReplicationOrderId::new(request.order_id),
+                    manifest_digest: ManifestDigest::new(request.manifest_digest),
+                    assignment_revision: request.assignment_revision,
+                },
+                now,
+            )?;
+            if contributors
+                .iter()
+                .any(|id| survivors.binary_search(id).is_err())
+            {
+                return Err(rejected);
+            }
+        }
+        for provider in
+            std::iter::once(target).chain(contributors.iter().copied().map(ProviderId::new))
+        {
+            read_at_native_current(view, &current, provider, now_secs, start)?.ok_or(rejected)?;
+        }
         Ok(())
     })
+}
+
+fn valid_contributors(request: &SorafsAssignedSourceRequestV1, providers: &[[u8; 32]]) -> bool {
+    providers.len() <= MAX_REPLICATION_ORDER_ASSIGNMENTS
+        && providers.first().is_some_and(|first| *first != [0; 32])
+        && providers.windows(2).all(|pair| pair[0] < pair[1])
+        && providers.binary_search(&request.source_provider).is_ok()
+        && providers.binary_search(&request.target_provider).is_err()
 }
 
 // The caller retains the reader and cumulative decoder scope through all admission checks.
@@ -243,7 +358,7 @@ fn read_provider_source_cut_v1<'view, 'state>(
     floor_height: u64,
     floor_block_hash: [u8; 32],
 ) -> Result<SignerCertifiedBlockV1<'view, 'state>, ProviderSourceAuthorizationErrorV1> {
-    let rejected = ProviderSourceAuthorizationErrorV1;
+    let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
     let height = u64::try_from(view.height()).map_err(|_| rejected)?;
     let current_hash = view.latest_block_hash().ok_or(rejected)?;
     if floor_height == 0 || floor_height > height || floor_block_hash == [0; 32] {
@@ -253,7 +368,7 @@ fn read_provider_source_cut_v1<'view, 'state>(
         .walk(height, height)
         .next()
         .ok_or(rejected)?
-        .map_err(|_| rejected)?;
+        .map_err(ProviderAdmissionErrorV1::from)?;
     let block = current.in_view(view).map_err(|_| rejected)?;
     if block.height() != height || block.block_hash() != current_hash {
         return Err(rejected);
@@ -267,7 +382,7 @@ fn read_provider_source_cut_v1<'view, 'state>(
             .walk(floor_height, floor_height)
             .next()
             .ok_or(rejected)?
-            .map_err(|_| rejected)?;
+            .map_err(ProviderAdmissionErrorV1::from)?;
         let block = floor.in_view(view).map_err(|_| rejected)?;
         if block.height() != floor_height || *block.block_hash().as_ref() != floor_block_hash {
             return Err(rejected);
@@ -310,7 +425,7 @@ mod tests {
     ) -> Result<(), ProviderSourceAuthorizationErrorV1> {
         with_native_check_read_limits(|| {
             let reader =
-                SignerCertifiedWalkV1::new(view).map_err(|_| ProviderSourceAuthorizationErrorV1)?;
+                SignerCertifiedWalkV1::new(view).map_err(ProviderAdmissionErrorV1::from)?;
             read_provider_source_cut_v1(view, &reader, height, hash).map(|_| ())
         })
     }
@@ -360,7 +475,10 @@ mod tests {
         });
         let zero =
             norito::DecodeLimits::new(64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024, 0, 128);
-        assert!(norito::with_decode_limits_scope(zero, || source_cut(&view, 1, hash)).is_err());
+        assert_eq!(
+            norito::with_decode_limits_scope(zero, || source_cut(&view, 1, hash)),
+            Err(ProviderSourceAuthorizationErrorV1::Deferred)
+        );
         assert!(
             source_cut(&view, 1, hash).is_ok(),
             "a fresh bounded attempt remains valid"
@@ -403,7 +521,7 @@ mod tests {
 
     // Both distinct providers are authored through the original signed genesis initializer.
     fn native_admissions(
-        retention_offset: u64,
+        retention_offsets: [u64; 2],
     ) -> (CertifiedTestChain, [ProviderId; 2], AccountId) {
         use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::{
             NOW, ProviderAdmissionTestFixtureV1 as Fixture, key,
@@ -426,7 +544,8 @@ mod tests {
             },
             providers: providers
                 .iter()
-                .map(|provider| {
+                .zip(retention_offsets)
+                .map(|(provider, retention_offset)| {
                     let mut material = ProviderAdmissionGenesisMaterialV1 {
                         proposal: fixture.envelope.proposal.clone(),
                         advert_body: fixture.envelope.advert_body.clone(),
@@ -449,9 +568,53 @@ mod tests {
     }
 
     #[test]
+    fn recovery_candidates_observe_both_clocks_and_skip_only_provable_expiry() {
+        use crate::{
+            query::provider_admission::with_finalized_provider_admission_records,
+            smartcontracts::isi::sorafs_provider_admission::test_fixture::NOW,
+        };
+        let (mut chain, [first, second], _) = native_admissions([2, 10]);
+        chain.commit_at((NOW + 2) * 1_000, Vec::new());
+        let scan = |wall| {
+            with_finalized_provider_admission_records(
+                &chain.state().view(),
+                wall,
+                |ledger, eligible| {
+                    assert_eq!(ledger, (NOW + 2) * 1_000);
+                    [eligible(first), eligible(second)]
+                },
+            )
+            .map(|results| results.map(|result| result.unwrap().is_some()))
+        };
+        assert_eq!(scan(NOW - 1).unwrap(), [false, false]);
+        assert_eq!(scan(NOW).unwrap(), [false, true]);
+        assert_eq!(scan(NOW + 10).unwrap(), [false, false]);
+        assert!(scan(0).is_err());
+        let zero = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+        assert_eq!(
+            norito::with_decode_limits_scope(zero, || scan(NOW)),
+            Err(ProviderAdmissionErrorV1::Deferred),
+            "a local read limit cannot turn a candidate into an expired provider"
+        );
+        assert_eq!(scan(NOW).unwrap(), [false, true]);
+        chain
+            .kura()
+            .corrupt_canonical_body_for_testing(std::num::NonZeroUsize::MIN)
+            .unwrap();
+        assert!(
+            with_finalized_provider_admission_records(&chain.state().view(), NOW, |_, eligible| {
+                // A consumer cannot turn a failed history check into a partial result.
+                let _ = eligible(first);
+                let _ = eligible(second);
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn provider_source_current_receipt_preserves_signed_genesis_admission_and_expiry() {
         use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::NOW;
-        let (mut chain, providers, owner) = native_admissions(2);
+        let (mut chain, providers, owner) = native_admissions([2; 2]);
         let provider = providers[0];
         for (offset, valid) in [(1, true), (2, false)] {
             chain.commit_at((NOW + offset) * 1_000, Vec::new());
@@ -506,10 +669,35 @@ mod tests {
                 floor_height: 1,
                 floor_block_hash: *chain.genesis().hash().as_ref(),
             };
-            assert!(
-                authorize_provider_source_v1(&view, &owner, &request, NOW).is_err(),
+            assert_eq!(
+                authorize_provider_source_v1(&view, &owner, &request, NOW),
+                Err(ProviderSourceAuthorizationErrorV1::Rejected),
                 "admission and valid finality alone do not confer completion or assignment authority"
             );
+            if valid {
+                let binding = PublisherSourceBindingV1 {
+                    provider_id: provider,
+                    order_id: ReplicationOrderId::new(request.order_id),
+                    manifest_digest: ManifestDigest::new(request.manifest_digest),
+                    assignment_revision: request.assignment_revision,
+                };
+                let zero = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+                norito::with_decode_limits_scope(zero, || {
+                    assert_eq!(
+                        authorize_publisher_source_v1(&view, &owner, &binding, NOW),
+                        Err(ProviderSourceAuthorizationErrorV1::Deferred)
+                    );
+                    assert_eq!(
+                        authorize_provider_source_v1(&view, &owner, &request, NOW),
+                        Err(ProviderSourceAuthorizationErrorV1::Deferred)
+                    );
+                });
+                assert_eq!(
+                    authorize_publisher_source_v1(&view, &owner, &binding, NOW),
+                    Err(ProviderSourceAuthorizationErrorV1::Rejected),
+                    "retry still needs the assignment"
+                );
+            }
         }
     }
 
@@ -518,7 +706,7 @@ mod tests {
         use crate::query::provider_admission::ORIGINAL_GENESIS_READS;
         use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::NOW;
         use crate::sumeragi::certified_chain::relation_counts;
-        let (mut chain, providers, _) = native_admissions(30);
+        let (mut chain, providers, _) = native_admissions([30; 2]);
         for offset in 1..=6 {
             chain.commit_at((NOW + offset) * 1_000, Vec::new());
         }
@@ -582,7 +770,7 @@ mod tests {
     fn provider_source_read_work_benchmark() {
         use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::NOW;
         use std::time::Instant;
-        let (mut chain, providers, _) = native_admissions(3_600);
+        let (mut chain, providers, _) = native_admissions([3_600; 2]);
         for height in 2..=26 {
             chain.commit_at((NOW + height) * 1_000, Vec::new());
         }
@@ -666,7 +854,11 @@ mod tests {
         let view = state.view();
         assert_eq!(
             authorize_publisher_source_v1(&view, &account, &binding, 1),
-            Err(ProviderSourceAuthorizationErrorV1)
+            Err(ProviderSourceAuthorizationErrorV1::Rejected)
+        );
+        assert_eq!(
+            recovery_source_candidates_v1(&view, &binding, 1),
+            Err(ProviderSourceAuthorizationErrorV1::Rejected)
         );
         let request = SorafsAssignedSourceRequestV1 {
             target_provider: [1; 32],
@@ -680,7 +872,22 @@ mod tests {
         };
         assert_eq!(
             authorize_provider_source_v1(&view, &account, &request, 1),
-            Err(ProviderSourceAuthorizationErrorV1)
+            Err(ProviderSourceAuthorizationErrorV1::Rejected)
+        );
+        assert!(valid_contributors(&request, &[[2; 32], [4; 32]]));
+        for invalid in [
+            vec![],
+            vec![[2; 32]],
+            vec![[0; 32], [4; 32]],
+            vec![[1; 32], [4; 32]],
+            vec![[4; 32], [4; 32]],
+            vec![[4; 32], [2; 32]],
+        ] {
+            assert!(!valid_contributors(&request, &invalid));
+        }
+        assert!(
+            authorize_provider_stream_v1(&view, &account, &request, &[[2; 32], [4; 32]], 1)
+                .is_err()
         );
     }
 }

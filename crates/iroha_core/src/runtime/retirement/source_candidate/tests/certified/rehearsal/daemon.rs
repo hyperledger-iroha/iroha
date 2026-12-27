@@ -558,36 +558,48 @@ fn check_terminal_store(input: &DaemonInput) {
     input.recheck();
 }
 
+/// Open an independent cursor before starting the child. The original writer keeps
+/// its strict namespace pin throughout. Duplicating it would share the child's
+/// write position, and a second NTFS writer-excluding open would deny that writer.
+fn log_reader(owner: &RetainedFile, path: &Path) -> std::io::Result<std::fs::File> {
+    owner.revalidate()?;
+    let directory =
+        iroha_fs::OwnerDirectory::open(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let reader = directory
+        .open_regular_optional(name)?
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    FileSnapshot::of(&reader, true)?;
+    directory.require_same_regular_file(name, &reader)?;
+    if iroha_fs::FileIdentity::of(&reader)? != owner.identity()? {
+        return Err(std::io::Error::other(
+            "daemon log reader differs from its original writer",
+        ));
+    }
+    owner.revalidate()?;
+    Ok(reader)
+}
+
 fn read_progress(
     owner: &RetainedFile,
-    reader: &mut RetainedFile,
+    reader: &mut std::fs::File,
     floor: u64,
     tip: u64,
 ) -> Result<Progress, String> {
-    // The child appends through the creator's descriptor. Its independent reader
-    // must name that original inode without sharing the child's write position.
+    // The child can append between samples. Recheck the pinned original and its
+    // private reader, without treating an incomplete trailing record as progress.
     owner.revalidate().map_err(|error| error.to_string())?;
-    if reader.identity().map_err(|error| error.to_string())?
+    if iroha_fs::FileIdentity::of(reader).map_err(|error| error.to_string())?
         != owner.identity().map_err(|error| error.to_string())?
     {
         return Err("daemon log reader differs from its original writer".into());
     }
-    if reader
-        .file()
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .len()
-        > LOG_LIMIT
-    {
+    if reader.metadata().map_err(|error| error.to_string())?.len() > LOG_LIMIT {
         return Err("bounded daemon log exceeded".into());
     }
-    reader
-        .file_mut()
-        .rewind()
-        .map_err(|error| error.to_string())?;
+    reader.rewind().map_err(|error| error.to_string())?;
     let mut log = Vec::new();
-    reader
-        .file_mut()
+    (&mut *reader)
         .take(LOG_LIMIT + 1)
         .read_to_end(&mut log)
         .map_err(|error| error.to_string())?;
@@ -618,7 +630,7 @@ pub(super) fn start_originals(binary: &Arc<RetainedBuildInput>, inputs: [DaemonI
         let path = input.directory.path().join("daemon.jsonl");
         let output_owner = RetainedFile::create_new_private(&path).unwrap();
         let output = output_owner.file().try_clone().unwrap();
-        let mut reader = RetainedFile::open_private(&path).unwrap();
+        let mut reader = log_reader(&output_owner, &path).unwrap();
         let mut command = binary.command().unwrap();
         command.current_dir_retained(&input.directory).unwrap();
         command.env_clear();

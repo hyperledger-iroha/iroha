@@ -44,7 +44,12 @@ fn merged_continuation_uses_expanded_header_and_retains_original_graph_on_retry(
     let mut parent_service = ParentServicePreparation::default();
     parent_service.prepare(&view, height - 1).unwrap();
     parent_service
-        .prepare_proposal_qc(&view, &proposal)
+        .prepare_proposal_qc(
+            &view,
+            &proposal,
+            crate::block::ValidBlock::gate_inputs_before_validation(&proposal, &view, None)
+                .as_ref(),
+        )
         .unwrap();
     drop(view);
     let topology = Topology::new(

@@ -297,10 +297,9 @@ impl AccountProfileValidationFixture {
         // Isolate the production snapshot validator from unrelated consensus
         // header admission, as the neighboring stateless snapshot tests do.
         let view = state.query_view();
-        let static_data = {
+        let mut static_data = {
             let pipeline_cfg = view.pipeline().clone();
             StaticValidationData {
-                external_signing_definition: None,
                 expected_block_height: 2,
                 max_clock_drift: view.world().parameters().sumeragi().max_clock_drift(),
                 tx_params: view.world().parameters().transaction(),
@@ -313,6 +312,7 @@ impl AccountProfileValidationFixture {
                 pipeline_parallelism: crate::state::PipelineParallelism::new(&pipeline_cfg),
                 pipeline_cfg,
                 aggregate_lane: view.nexus().routing_policy.default_lane,
+                inputs_checked: ValidBlock::inputs_checked_for_test(&block),
             }
         };
         let pool_scope = worker_discriminant.map(|discriminant| {
@@ -328,7 +328,13 @@ impl AccountProfileValidationFixture {
         });
         let observer = Arc::new(AccountProfileValidationObserver::new(worker_discriminant));
         let observation = AccountProfileValidationObservationScope::enter(Arc::clone(&observer));
-        let prepared = ValidBlock::prepare_external_transactions(&block);
+        let prepared = ValidBlock::prepare_external_transactions(
+            &block,
+            None,
+            None,
+            Vec::new(),
+            &static_data.inputs_checked,
+        );
         assert_eq!(prepared.len(), 2);
         let committed = vec![None; 2];
         #[cfg(feature = "telemetry")]
@@ -339,7 +345,7 @@ impl AccountProfileValidationFixture {
             &block,
             &state.network_id,
             &self.authority,
-            &static_data,
+            &mut static_data,
             &committed,
             &committed,
             &prepared,
@@ -371,7 +377,7 @@ impl AccountProfileValidationFixture {
             .unpack(|_| {});
         let block = valid.as_ref();
         state_block
-            .verify_execution_output_seal(block)
+            .verified_execution_output(block)
             .expect("outputs retain their actual State execution owner");
         assert_eq!(
             block.execution_outputs().len(),

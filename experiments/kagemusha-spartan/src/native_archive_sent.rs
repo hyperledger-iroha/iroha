@@ -115,6 +115,7 @@ impl NativeEngine {
         open_request: &[u8],
         credit_status: &[u8],
         parameters: &AuthenticatedParameters,
+        decisions: ReceiverDecisions<'_>,
     ) -> Result<Evidence> {
         let capsule = RecoveryCapsule::decode(send_capsule, &parameters.inner.scheme)?;
         if capsule.kind() != 3 || capsule.wallet().as_slice() != wallet {
@@ -122,8 +123,14 @@ impl NativeEngine {
         }
         let record = CompletionRecord::decode(send_completion, capsule.wallet())?;
         let (send, sent) = self.verify_released_operation(&capsule, &record, parameters)?;
-        let delivery =
-            self.verify_sent_delivery(&send, &sent, open_request, credit_status, parameters)?;
+        let delivery = self.verify_sent_delivery_with_decisions(
+            &send,
+            &sent,
+            open_request,
+            credit_status,
+            parameters,
+            decisions,
+        )?;
         let payment = delivery.payment();
         let credit = payment.statement[17];
         let descriptor = poseidon::hash_with_domain(
@@ -259,6 +266,7 @@ impl NativeEngine {
             open_request,
             credit_status,
             parameters,
+            ReceiverDecisions::Discard,
         )?;
         let key = evidence.credit.to_repr();
         let core_removal =
@@ -307,7 +315,7 @@ impl NativeEngine {
         head: &VerifiedWalletHead,
         parameters: &AuthenticatedParameters,
     ) -> Result<()> {
-        self.checked_archive(witness, head, parameters, false)
+        self.checked_archive(witness, head, parameters, false, ReceiverDecisions::Discard)
             .map(drop)
     }
 
@@ -317,6 +325,7 @@ impl NativeEngine {
         head: &VerifiedWalletHead,
         parameters: &AuthenticatedParameters,
         frozen: bool,
+        decisions: ReceiverDecisions<'_>,
     ) -> Result<Evidence> {
         let ExactOperationWitness::ArchiveSent {
             step,
@@ -361,6 +370,7 @@ impl NativeEngine {
             open_request,
             credit_status,
             parameters,
+            decisions,
         )?;
         let next = self.archive_successor(
             before,
@@ -392,7 +402,22 @@ impl NativeEngine {
         head: &VerifiedWalletHead,
         parameters: &AuthenticatedParameters,
     ) -> Result<Box<PreparedArchive>> {
-        let evidence = self.checked_archive(witness, head, parameters, true)?;
+        let ExactOperationWitness::ArchiveSent {
+            open_request,
+            credit_status,
+            ..
+        } = witness
+        else {
+            return Err(Error::AuthorityMismatch("ArchiveSent witness"));
+        };
+        let mut verified = None;
+        let evidence = self.checked_archive(
+            witness,
+            head,
+            parameters,
+            true,
+            ReceiverDecisions::Retain(&mut verified),
+        )?;
         let receiver = evidence.receiver;
         let payment = evidence.payment;
         let receipt = relation::receiver_receipt_fields(
@@ -405,6 +430,12 @@ impl NativeEngine {
         Ok(Box::new(PreparedArchive {
             pair: receiver.pair,
             pair_bytes: receiver.exact_pair,
+            fold_receiver: Some(ArchiveFoldReceiver {
+                open_request: Arc::clone(open_request),
+                credit_status: Arc::clone(credit_status),
+                verified: verified
+                    .ok_or(Error::Malformed("missing ArchiveSent receiver decisions"))?,
+            }),
             receipt,
             descriptor: payment.statement()[17..24]
                 .try_into()
@@ -416,8 +447,56 @@ impl NativeEngine {
 pub(in crate::native) struct PreparedArchive {
     pub(in crate::native::engine) pair: full::UniformPair,
     pub(in crate::native::engine) pair_bytes: Vec<u8>,
+    pub(in crate::native::engine) fold_receiver: Option<ArchiveFoldReceiver>,
     receipt: relation::receiver_signature::ReceiverReceipt,
     descriptor: [Fp; 7],
+}
+
+/// The operation owns the only reference to this receiver's block sums through
+/// its generator fold. No completed wallet head or engine cache keeps them.
+pub(in crate::native::engine) struct ArchiveFoldReceiver {
+    open_request: Arc<[u8]>,
+    credit_status: Arc<[u8]>,
+    verified: VerifiedReceiverBlocks,
+}
+
+impl ArchiveFoldReceiver {
+    /// Bind these four decisions to the exact status, Request and reconstructed
+    /// receiver proof. A fresh selection owner or installation independently
+    /// computes the peer fold from its own generators.
+    pub(in crate::native::engine) fn fold_sources<'a>(
+        &'a self,
+        owner: &Arc<()>,
+        parameters: &'a AuthenticatedParameters,
+        head: &'a InstalledBlocks,
+        open_request: &[u8],
+        credit_status: &[u8],
+        pairs: &'a [full::TracedPair],
+    ) -> Result<Option<VerifiedFoldSources<'a>>> {
+        let [pred, receiver] = pairs else {
+            return Err(Error::Malformed("ArchiveSent fold proof count"));
+        };
+        if pred.incoming_original.is_some()
+            || open_request != self.open_request.as_ref()
+            || credit_status != self.credit_status.as_ref()
+            || receiver.kind != self.verified.proof_kind
+            || receiver.incoming_original.as_deref().map(blake3::hash)
+                != Some(self.verified.pair_digest)
+            || !head.belongs_to(owner, parameters)
+        {
+            return Err(Error::AuthorityMismatch("ArchiveSent fold sources"));
+        }
+        Ok(self
+            .verified
+            .blocks
+            .belongs_to(owner, parameters)
+            .then_some(VerifiedFoldSources {
+                generators: &parameters.inner.generators,
+                pairs,
+                head,
+                second: Some(&self.verified.blocks),
+            }))
+    }
 }
 
 impl PreparedArchive {

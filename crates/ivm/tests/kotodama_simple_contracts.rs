@@ -6,7 +6,7 @@ use kotodama_lang::compiler::Compiler;
 use crate::common;
 
 fn load(source: &str) -> (IVM, Vec<u8>) {
-    let code = Compiler::new_c10()
+    let code = Compiler::new()
         .compile_source(source)
         .expect("compile concise contract");
     let mut vm = IVM::new(u64::MAX);
@@ -194,7 +194,7 @@ fn expect_rejects_untyped_errors_and_nonoptional_receivers() {
         let source = format!(
             "seiyaku Invalid {{ error enum Failure {{ Missing = 1 }} view fn run() authorize(anyone) -> int {{ {binding} return {expression}; }} }}"
         );
-        let error = Compiler::new_c10()
+        let error = Compiler::new()
             .compile_source(&source)
             .expect_err("invalid extraction must fail at compile time");
         assert!(
@@ -397,7 +397,7 @@ fn record_fields_preserve_mutability_and_type_checks() {
             "seiyaku Immutable {{ struct Note {{ int nonce }} view fn run() authorize(anyone) {{ {body} }} }}"
         );
         assert!(
-            Compiler::new_c10().compile_source(&source).is_err(),
+            Compiler::new().compile_source(&source).is_err(),
             "invalid record mutation must be rejected: {body}"
         );
     }
@@ -514,6 +514,7 @@ fn nested_tuple_record_swaps_survive_continue_and_break() {
                     Note { value: 2, evidence: b"second", approved: false }
                 );
                 let original = pair;
+                let original_note = original.1;
                 var iterations = 0;
                 for i in range(4) {
                     let left = pair.0;
@@ -528,6 +529,8 @@ fn nested_tuple_record_swaps_survive_continue_and_break() {
                 return iterations == 3
                     && pair.0.value == 2 && pair.0.evidence == b"second" && !pair.0.approved
                     && pair.1.value == 1 && pair.1.evidence == b"first" && pair.1.approved
+                    && original_note.value == 2 && original_note.evidence == b"second"
+                    && !original_note.approved
                     && original.0.value == 1 && !original.0.approved
                     && original.1.value == 2 && !original.1.approved;
             }

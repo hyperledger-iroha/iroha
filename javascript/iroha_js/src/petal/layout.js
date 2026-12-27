@@ -295,36 +295,6 @@ export function ringOffset(ring) {
   throw new RangeError("ring index out of range");
 }
 
-function gateSlots(ring) {
-  const n = RING_SLOTS[ring];
-  const bases = [0, n / 4, n / 2]; // right, bottom, left
-  const gates = [];
-  const guards = [];
-  for (let gate = 0; gate < 3; gate += 1) {
-    const base = bases[gate];
-    const count = GATE_DOTS[gate][ring];
-    let first;
-    let last;
-    if (count === 1) {
-      first = base;
-      last = base;
-    } else if (count === 2) {
-      first = base;
-      last = base + 1;
-    } else {
-      first = base + n - 1;
-      last = base + 1;
-    }
-    const span = ((last + n - first) % n) + 1;
-    for (let step = 0; step < span; step += 1) {
-      gates.push((first + step) % n);
-    }
-    guards.push((first + n - 1) % n);
-    guards.push((last + 1) % n);
-  }
-  return { gates, guards };
-}
-
 /** Slot role code of a gate dot (always lit). */
 export const ROLE_GATE = -1;
 /** Slot role code of a guard slot next to a gate (always dark). */
@@ -345,11 +315,17 @@ export const SLOT_RING = new Uint8Array(TOTAL_SLOTS);
 
 (() => {
   for (let ring = 0; ring < RING_COUNT; ring += 1) {
-    const { gates, guards } = gateSlots(ring);
+    const n = RING_SLOTS[ring];
     const offset = ringOffset(ring);
-    for (const slot of guards) SLOT_ROLE[offset + slot] = ROLE_GUARD;
-    for (const slot of gates) SLOT_ROLE[offset + slot] = ROLE_GATE;
-    for (let slot = 0; slot < RING_SLOTS[ring]; slot += 1) SLOT_RING[offset + slot] = ring;
+    SLOT_RING.fill(ring, offset, offset + n);
+    for (let gate = 0; gate < GATE_DOTS.length; gate += 1) {
+      const count = GATE_DOTS[gate][ring];
+      // One or two dots start on the cardinal slot. Three straddle it.
+      const first = n + gate * (n / 4) - (count === 3 ? 1 : 0);
+      SLOT_ROLE[offset + ((first - 1) % n)] = ROLE_GUARD;
+      for (let slot = first; slot < first + count; slot += 1) SLOT_ROLE[offset + (slot % n)] = ROLE_GATE;
+      SLOT_ROLE[offset + ((first + count) % n)] = ROLE_GUARD;
+    }
   }
   let next = 0;
   for (let flat = 0; flat < TOTAL_SLOTS; flat += 1) {

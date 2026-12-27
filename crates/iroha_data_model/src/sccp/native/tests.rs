@@ -355,7 +355,7 @@ fn closed_union_keeps_the_existing_native_evidence_parser() {
     };
     let second = Vote {
         block_hash: Hash32([9; 32]),
-        ..first
+        ..first.clone()
     };
     let original = Evidence::from_native(&NativeEvidence::VoteEquivocation(first, second))
         .expect("canonical native syntax");

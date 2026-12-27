@@ -312,7 +312,10 @@ fn durable_execution_retry_preserves_original_genesis_wire_through_h2_authentica
         .unwrap()
         .as_slice()
         .as_ptr();
-    let read = attempt.advance(view.block_hashes()).unwrap();
+    let read = attempt
+        .advance(view.block_hashes())
+        .unwrap()
+        .expect("H2 authenticates genesis in one step");
     assert!(attempt.is_completed() && attempt.pending.is_none());
     assert_eq!(read.wire.as_slice().as_ptr(), raw);
     assert_eq!(read.authority.committed().height(), GENESIS_HEIGHT);
@@ -404,7 +407,10 @@ fn durable_execution_prefix_refusal_keeps_completed_original_body_and_wire() {
     assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
     drop(blocker);
     assert_eq!(pool.reserved_bytes(), retained);
-    let read = attempt.advance(view.block_hashes()).unwrap();
+    let read = attempt
+        .advance(view.block_hashes())
+        .unwrap()
+        .expect("H2 authenticates genesis in one step");
     assert!(attempt.is_completed());
     assert_eq!(read.wire.as_slice().as_ptr(), raw);
     assert!(SharedSignedBlock::ptr_eq(read.authority.block(), &body));

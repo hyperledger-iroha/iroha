@@ -5,8 +5,8 @@
   "assets": [
     {
       "path": "hayahi_app_readme.tmpl",
-      "byte_length": 2602,
-      "sha256": "8278f5bbbf2e7328170f92763663e7c9b73aacd9fa05ed25ddee0e2b6ff9c3b4",
+      "byte_length": 2320,
+      "sha256": "0e46810ba79ce6ba7e08499b7366c315e91ee4bc156e1b95d3541cc577115f53",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -49,8 +49,8 @@
     },
     {
       "path": "http_service_readme.tmpl",
-      "byte_length": 6798,
-      "sha256": "e05f7bc465141f0a617497f7978a029d9d5756447553d23c733db6d7edf834fb",
+      "byte_length": 8897,
+      "sha256": "e475490aa96f6d6a7210ecff78625c12bb9f66cf56f19d0c7a3fae62dbe51924",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -60,8 +60,8 @@
     },
     {
       "path": "http_service_server_mjs.tmpl",
-      "byte_length": 2767,
-      "sha256": "077f596bd38fe0c13a714abb96eb990aec65476912a519fb505e48b44631b19f",
+      "byte_length": 3574,
+      "sha256": "8516e64dac33b81e5f917b0caa1a415d365ed41c70df84f0355a976d71cb440a",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -82,8 +82,8 @@
     },
     {
       "path": "pii_app_readme.tmpl",
-      "byte_length": 2446,
-      "sha256": "53e2e27b8c5e1f675f3594470ec924e402e7be0a03d68aad3b08e3d1d285b3c9",
+      "byte_length": 2777,
+      "sha256": "8748a1f81ed7d527bc6080f46c2999d76cd5eac7cd6d7efe5d016dbf644070de",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -104,8 +104,8 @@
     },
     {
       "path": "single_api_api_dev_server_mjs.tmpl",
-      "byte_length": 998,
-      "sha256": "74ee7e1aa00448bed24cfd990ac5b5ef0fa7f6818447d3875591a72abe31aa8a",
+      "byte_length": 1294,
+      "sha256": "8a932b48de38a51dddbf33519302ac95f0596d714a1db1080723df40002f0514",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -115,8 +115,8 @@
     },
     {
       "path": "single_api_api_readme.tmpl",
-      "byte_length": 1305,
-      "sha256": "bc6a29fef5bfb7a63f889814f425ed2f354b7f1b15ad1b904ffa4735bc108cb1",
+      "byte_length": 1340,
+      "sha256": "6abb595b354fedf19ac5c866fac36976b0d4216848841bc134f028d887f81431",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -126,8 +126,8 @@
     },
     {
       "path": "single_api_app_readme.tmpl",
-      "byte_length": 3826,
-      "sha256": "dda2e8bf8298ce56e76eea5e2491694ca8333da3864ad84985255ae6651d43d5",
+      "byte_length": 4799,
+      "sha256": "edbb6699c2e76a1134c6e124bda4c2fa369e05c9ca6db1d04099d649d21fd87e",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -159,8 +159,8 @@
     },
     {
       "path": "site_readme.tmpl",
-      "byte_length": 1028,
-      "sha256": "ea2d35d1f89ae55d67065cfbbb3c2a6bf8f31baf4065b079f391f417051b1617",
+      "byte_length": 970,
+      "sha256": "d9db3cf5d4e8155a0af80ffff4f0ce3b65914c86a30d1ff63c9475bcc14d27a6",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -170,8 +170,8 @@
     },
     {
       "path": "split_app_existing_repo_readme.tmpl",
-      "byte_length": 1265,
-      "sha256": "4932ac989f093fd25cc79e6885188a907cecb5a3ec1480ffcfa28ec75e0a155b",
+      "byte_length": 3489,
+      "sha256": "15219b862c554963fb5c0f2683a63de38b7eefdb9ee9cb44b0b56cb9f59d0d06",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -203,8 +203,8 @@
     },
     {
       "path": "split_app_live_readme.tmpl",
-      "byte_length": 1982,
-      "sha256": "78a83a65782e20c4b7d9d36affe5510651d5818985d11b401b986d274e991d78",
+      "byte_length": 2114,
+      "sha256": "86503b0aef50e3b7201b28435a464cd66ad3e1bc9c610b73fd2ed4a775515c04",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -214,8 +214,8 @@
     },
     {
       "path": "split_app_live_server_mjs.tmpl",
-      "byte_length": 8298,
-      "sha256": "240028206faa4b326b2da0dc01e67354051527700f4ce962417f8afdf99b4ecd",
+      "byte_length": 9105,
+      "sha256": "5c57af4baf5e51a379de2a45f3196291a6954ada596239fb8ac97ee9823a3e84",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -225,8 +225,8 @@
     },
     {
       "path": "split_app_readme.tmpl",
-      "byte_length": 6021,
-      "sha256": "bfce2600f2a0b562fd14a1280704da21e81ac46e819c7e4071c8229a1a351b99",
+      "byte_length": 8404,
+      "sha256": "8b0597e55fd3dd578c285af4d855d5f9995908b093dc45c0d843b2478e74a37a",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -247,8 +247,8 @@
     },
     {
       "path": "split_app_vault_dev_server_mjs.tmpl",
-      "byte_length": 5481,
-      "sha256": "d650919a1088c51bbf5c10b049922fefcc325b4fc2f253102d1c74d441a6d6b9",
+      "byte_length": 6288,
+      "sha256": "f27c2a6338ee41348b10db406af1dd5916cc5386e33b7f4a975639c238e7bc8f",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {
@@ -280,8 +280,8 @@
     },
     {
       "path": "webapp_readme.tmpl",
-      "byte_length": 2042,
-      "sha256": "708646b406edbb42598fb777dc7d8d2d99badcc569bcd640c86592a868ae6233",
+      "byte_length": 2381,
+      "sha256": "62c5c7f5fcb0d031568c292dee4e42bf79a8c630d480658cb0775958904d0725",
       "layout": "UTF-8 Soracloud format template bytes with symbolic placeholders and LF endings",
       "source_preimages": [
         {

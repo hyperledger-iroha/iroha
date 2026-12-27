@@ -38,7 +38,7 @@ pub(super) fn prepare_in_world(
         .get_or_prepare_for_profile(
             ivm::contract_code_hash(bytecode),
             bytecode,
-            crate::smartcontracts::ivm::profile::resolve_raw_artifact(world, bytecode).id(),
+            crate::smartcontracts::ivm::profile::resolve_artifact(world, bytecode).id(),
         )
         .map_err(|error| vm_error("failed to prepare raw contract artifact", error))
 }

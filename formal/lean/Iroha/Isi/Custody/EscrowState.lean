@@ -16,8 +16,6 @@ structure Context where
   fundingEncoding : Id → AssetKey → AssetKey → Nat → Bool
   retainedEncoding : Id → AssetKey → AssetKey → Nat → Nat → Status → Bool
   runtime : Capture.Runtime
-  /-- Committed admissible public-key algorithms; custody is always a single Ed25519 key. -/
-  allowedAlgorithms : Option (List String)
 
 structure State where
   tables : Tables
@@ -73,24 +71,21 @@ theorem generic_ok {w w' : World State} {s : State} {id} {u : Unit} :
 theorem generic_within {c : Effects} (s : State) (id) : (generic s id).Within c := by
   unfold generic; split <;> effects
 
+/-- `ensure_custody_account`: the custody account is a protocol account, which has no controller,
+so no controller policy is checked; a missing account is registered. -/
 def ensureAccount (a : AccountId) : Prog State Unit := do
   let w ← view
-  let algos ← expect w.fam.context.allowedAlgorithms .policy
-  require (algos.contains "Ed25519") .policy
   if !w.ledger.account a then ledger (.account a true)
 
 def withAccount (l : Ledger) (a : AccountId) : Ledger :=
   if l.account a then l else {l with account := fun k => decide (k = a) || l.account k}
 
 theorem ensure_ok {w w' : World State} {a} {u : Unit} :
-    (ensureAccount a).run w = .ok (u,w') ↔
-      (∃ algos, w.fam.context.allowedAlgorithms = some algos ∧ "Ed25519" ∈ algos) ∧
-        w' = {w with ledger := withAccount w.ledger a} := by
+    (ensureAccount a).run w = .ok (u,w') ↔ w' = {w with ledger := withAccount w.ledger a} := by
   cases u
   cases h : w.ledger.account a <;> isi_ok [ensureAccount,h,withAccount,put]
   all_goals simp [LedgerEvent.apply]
-  all_goals exact ⟨fun ⟨xs,hx,hm,he⟩ => ⟨⟨xs,hx,hm⟩,he.symm⟩,
-    fun ⟨⟨xs,hx,hm⟩,he⟩ => ⟨xs,hx,hm,he.symm⟩⟩
+  all_goals exact eq_comm
 
 theorem ensure_within {c : Effects} (hc : c.registers = true) (a) : (ensureAccount a).Within c := by
   unfold ensureAccount; effects [Prog.Within.ledger (.account _ true) hc]

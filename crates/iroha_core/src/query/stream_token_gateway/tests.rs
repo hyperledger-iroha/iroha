@@ -1,11 +1,11 @@
 //! Pure transition fixtures only; these maps provide no committed State or finality evidence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountController, AccountId},
     sorafs::{
         capacity::ProviderId,
         reputation::{
@@ -70,6 +70,21 @@ fn account(seed: u8) -> AccountId {
     )
 }
 
+/// A gateway policy map entry: the account of `seed` with its single-key controller.
+fn member(seed: u8) -> (AccountId, AccountController) {
+    let controller = AccountController::single(
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    (
+        controller
+            .account_id()
+            .expect("a test controller has its commitment"),
+        controller,
+    )
+}
+
 fn policy() -> StreamTokenGatewayPolicyV1 {
     let network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
         b"synthetic gateway transition network",
@@ -85,8 +100,8 @@ fn policy() -> StreamTokenGatewayPolicyV1 {
             max_tracked_tokens: 64,
             lease_ttl_ms: 120_000,
         },
-        operators: BTreeSet::from([account(1)]),
-        observers: BTreeSet::from([account(2)]),
+        operators: BTreeMap::from([member(1)]),
+        observers: BTreeMap::from([member(2)]),
         valid_from_unix_ms: 1,
         valid_until_unix_ms: NOW + 1_000_000,
         max_observation_age_ms: 300_000,
@@ -820,7 +835,7 @@ fn gateway_transition_current_operator_and_retained_execution_positions_are_chec
         TransitionError::BindingMismatch
     );
     fixture.revise_policy(|policy| {
-        policy.operators = BTreeSet::from([account(3)]);
+        policy.operators = BTreeMap::from([member(3)]);
     });
     execution.authority = account(1);
     assert_eq!(

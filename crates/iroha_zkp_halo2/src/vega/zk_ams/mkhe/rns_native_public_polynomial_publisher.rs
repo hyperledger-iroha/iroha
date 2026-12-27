@@ -1,23 +1,13 @@
-//! Fail-closed 40-limb public-polynomial publication contract.
+//! Canonical 40-limb public-polynomial publication and typed reader handoff.
 //!
-//! The live collective path cannot implement this contract yet. Its governed
-//! release profile has 38 moduli; it publishes 38 limbs of common `A`, 38 limbs
-//! of aggregate `B`, and, for each of the 43 Phase-23 records, 38 limbs of
-//! `C0` and 38 limbs of `C1`. The retained Phase-23 owner contains only those
-//! pointers and publication receipts and explicitly retains no native
-//! ciphertext. Consequently the 176 objects at limbs 38 and 39 do not exist.
-//! A digest of a 38-limb object set is not coefficient material and is never
-//! accepted as a source for the two missing limbs.
-//!
-//! This private tranche fixes the source order, canonical coefficient-domain
-//! encoder, authenticated CAS publication sequence, manifest construction, and
-//! typed reader handoff. The production adapter is deliberately uninhabited.
-//! Declaring this file must not be interpreted as creating the missing source
-//! owner or closing any integration, readiness, admission, or release gate.
+//! The private collective source supplies a complete native key and the
+//! authenticated opening snapshot used to compute all ciphertext limbs. The
+//! resulting receipts describe publication only. Live correspondence, resource
+//! qualification and release admission are separate decisions.
 
 #![allow(
     dead_code,
-    reason = "private fail-closed publication contract awaits a real 40-limb coefficient owner"
+    reason = "private native40 publication awaits live qualification"
 )]
 
 use std::sync::OnceLock;
@@ -48,13 +38,10 @@ use crate::vega::sponge::Keccak256;
 const VERSION_V1: u8 = 1;
 const DIGEST_BYTES_V1: usize = 32;
 const RECORDS_V1: usize = 43;
-const LEGACY_RELEASE_LIMBS_V1: usize = 38;
 const PUBLIC_KEY_ROLES_V1: usize = 2;
 const CIPHERTEXT_ROLES_V1: usize = 2;
 const ROLES_PER_RECORD_SET_V1: usize = PUBLIC_KEY_ROLES_V1 + CIPHERTEXT_ROLES_V1 * RECORDS_V1;
 const OBJECTS_V1: usize = ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1 * ROLES_PER_RECORD_SET_V1;
-const LEGACY_OBJECTS_V1: usize = LEGACY_RELEASE_LIMBS_V1 * ROLES_PER_RECORD_SET_V1;
-const MISSING_NEW_LIMB_OBJECTS_V1: usize = OBJECTS_V1 - LEGACY_OBJECTS_V1;
 const CIPHERTEXT_OBJECTS_PER_COMPONENT_V1: usize = RECORDS_V1 * ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1;
 const COUNT_PREFIX_BYTES_V1: usize = core::mem::size_of::<u32>();
 const RESIDUE_BYTES_V1: usize = core::mem::size_of::<u64>();
@@ -102,9 +89,6 @@ const ENCODING_LANGUAGE_V1: &[u8] = b"one-object-per-role-record-limb;coefficien
 const ORDER_LANGUAGE_V1: &[u8] = b"A-limb-0-through-39;then-B-limb-0-through-39;then-C0-record-major-0-through-42-each-limb-0-through-39;then-C1-record-major-0-through-42-each-limb-0-through-39;exactly-3520-distinct-pointers";
 const SOURCE_LANGUAGE_V1: &[u8] = b"move-only-source;nonzero-stable-source-identity-before-and-after-every-chunk;exact-request-digest;128-exact-1024-residue-chunks-per-object;complete-terminal-seal-after-3520-objects-and-461373440-residues;terminal-binds-nonzero-distinct-governed-upstream-owner-digest;legacy-38-digests-and-fabricated-limbs-38-39-forbidden";
 
-/// Exact upstream work still required to inhabit the production adapter.
-pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_PUBLISHER_REMAINING_DELTA_V1: &[u8] = b"introduce-a-governed-40-modulus-collective-key-owner;compute-and-retain-coefficient-domain-A-and-B-for-limbs-0-through-39;encrypt-all-43-phase23-records-under-the-same-40-modulus-profile;retain-or-stream-each-coefficient-domain-C0-and-C1-before-native-ownership-is-dropped;produce-upstream-40-limb-positive-and-negative-KATs;retire-the-38-limb-release-selector-and-basis-extension-path-without-inferring-limbs-38-and-39;inhabit-the-production-source-adapter;integrate-this-module;qualify-aggregate-io-work-rss-and-device-evidence;keep-composite-readiness-and-release-false-until-all-evidence-passes";
-
 pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_PUBLISHER_SOURCE_CONTRACT_SETTLED_V1: bool = true;
 pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_PUBLISHER_ENCODER_SETTLED_V1: bool = true;
 pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_PUBLISHER_HANDOFF_SETTLED_V1: bool = true;
@@ -120,12 +104,9 @@ pub(super) const RNS_NATIVE_PUBLIC_POLYNOMIAL_MEASURED_RSS_EVIDENCE_INCLUDED_V1:
 
 const _: () = {
     assert!(ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1 == 40);
-    assert!(LEGACY_RELEASE_LIMBS_V1 == 38);
     assert!(RECORDS_V1 == 43);
     assert!(ROLES_PER_RECORD_SET_V1 == 88);
     assert!(OBJECTS_V1 == 3_520);
-    assert!(LEGACY_OBJECTS_V1 == 3_344);
-    assert!(MISSING_NEW_LIMB_OBJECTS_V1 == 176);
     assert!(CIPHERTEXT_OBJECTS_PER_COMPONENT_V1 == 1_720);
     assert!(ZK_AMS_MKHE_RELEASE_RING_DEGREE_V1 == 131_072);
     assert!(COUNT_PREFIX_BYTES_V1 == 4);
@@ -466,9 +447,7 @@ pub(super) struct RnsNativePublicPolynomialSourceTerminalV1 {
 }
 
 impl RnsNativePublicPolynomialSourceTerminalV1 {
-    // Deliberately private: sibling modules may implement the streaming trait
-    // to explore a future owner, but cannot mint its successful terminal. The
-    // eventual governed adapter must land in this module beside the audit.
+    // Only the private coefficient owner and local tests can seal a stream.
     fn new_v1(
         source_identity: [u8; DIGEST_BYTES_V1],
         object_count: u16,
@@ -580,41 +559,9 @@ pub(super) trait RnsNativePublicPolynomialCoefficientSourceV1: Sized {
     ) -> Result<RnsNativePublicPolynomialSourceTerminalV1, RnsNativePublicPolynomialPublisherErrorV1>;
 }
 
-/// No value of this type can exist. It is the sole production adapter slot.
-///
-/// It must be replaced with a sealed transition from an actual governed
-/// 40-limb owner; adding a constructor or a variant without first closing the
-/// upstream delta is a release-gate violation.
-pub(super) enum RnsNativePhase23FortyLimbProductionSourceV1 {}
-
-impl RnsNativePublicPolynomialCoefficientSourceV1 for RnsNativePhase23FortyLimbProductionSourceV1 {
-    fn governed_profile_v1(
-        &mut self,
-    ) -> Result<RnsNativeGovernedSourceProfileV1, RnsNativePublicPolynomialPublisherErrorV1> {
-        match *self {}
-    }
-
-    fn source_identity_v1(
-        &mut self,
-    ) -> Result<[u8; DIGEST_BYTES_V1], RnsNativePublicPolynomialPublisherErrorV1> {
-        match *self {}
-    }
-
-    fn fill_next_chunk_v1(
-        &mut self,
-        _request: RnsNativePublicPolynomialChunkRequestV1,
-        _destination: &mut [u64; COEFFICIENTS_PER_CHUNK_V1],
-    ) -> Result<(), RnsNativePublicPolynomialPublisherErrorV1> {
-        match *self {}
-    }
-
-    fn finish_source_v1(
-        self,
-    ) -> Result<RnsNativePublicPolynomialSourceTerminalV1, RnsNativePublicPolynomialPublisherErrorV1>
-    {
-        match self {}
-    }
-}
+#[path = "rns_native_public_polynomial_source.rs"]
+mod coefficients;
+pub(super) use coefficients::{RnsNativePublicationKeyV1, publish_rns_native_openings_v1};
 
 fn encode_chunk_v1(
     request: RnsNativePublicPolynomialChunkRequestV1,
@@ -1191,6 +1138,10 @@ impl<P> RnsNativePublicPolynomialReaderHandoffV1<P>
 where
     P: ZkAmsMkheDirectObjectReadAtProviderV1,
 {
+    pub(super) const fn manifest(&self) -> &RnsNativePublicPolynomialManifestV1 {
+        self.reader.manifest()
+    }
+
     pub(super) fn take_next_evaluation_v1(
         &mut self,
         schedule: &RnsNativeQpcsRelationScheduleV1,
@@ -1248,6 +1199,7 @@ where
             return Err(RnsNativePublicPolynomialPublisherErrorV1::ReaderHandoff);
         }
         Ok(RnsNativePublicPolynomialPublishedReadReceiptV1 {
+            receipts: self.receipts,
             read_receipt,
             source_identity: self.source_identity,
             source_owner_digest: self.source_owner_digest,
@@ -1261,8 +1213,9 @@ where
 }
 
 /// Move-only receipt binding the complete publication and complete reader pass.
-#[must_use = "the future direct-source transition must consume this receipt"]
+#[must_use = "the direct-source transition must consume this receipt"]
 pub(super) struct RnsNativePublicPolynomialPublishedReadReceiptV1 {
+    receipts: Box<[ZkAmsMkheDirectObjectPublicationReceiptV1]>,
     read_receipt: RnsNativePublicPolynomialReadReceiptV1,
     source_identity: [u8; DIGEST_BYTES_V1],
     source_owner_digest: [u8; DIGEST_BYTES_V1],
@@ -1274,6 +1227,15 @@ pub(super) struct RnsNativePublicPolynomialPublishedReadReceiptV1 {
 }
 
 impl RnsNativePublicPolynomialPublishedReadReceiptV1 {
+    pub(super) fn into_parts_v1(
+        self,
+    ) -> (
+        RnsNativePublicPolynomialReadReceiptV1,
+        Box<[ZkAmsMkheDirectObjectPublicationReceiptV1]>,
+    ) {
+        (self.read_receipt, self.receipts)
+    }
+
     pub(super) const fn read_receipt_v1(&self) -> &RnsNativePublicPolynomialReadReceiptV1 {
         &self.read_receipt
     }

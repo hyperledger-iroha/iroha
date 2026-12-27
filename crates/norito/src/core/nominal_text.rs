@@ -5,8 +5,7 @@
 //! separate obligations: canonical framing alone does not validate an identity.
 
 use super::{
-    Error, NoritoSerialize, PayloadCtxGuard, default_encode_flags, from_bytes_view,
-    inspect_len_from_slice, payload_alignment_padding_for,
+    Error, Header, NoritoSerialize, PayloadCtxGuard, default_encode_flags, inspect_len_from_slice,
 };
 
 /// A nominal wire type whose payload is exactly one UTF-8 string field.
@@ -63,13 +62,8 @@ pub fn borrow_text_payload(
 pub fn borrow_canonical_text<T: NominalText>(bytes: &[u8]) -> Result<&str, Error> {
     // Restrict this allocation-free operation to its declared literal identity.
     T::static_frame_name().ok_or_else(|| Error::SchemaMismatch)?;
-    let view = from_bytes_view(bytes)?;
-    if view.schema != crate::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
-    if view.padding_len != payload_alignment_padding_for::<T>() {
-        return Err(Error::LengthMismatch);
-    }
+    let header = Header::read(bytes)?;
+    let view = header.typed_archive_view::<T>(bytes, default_encode_flags())?;
     let (text, used) = {
         let _context =
             PayloadCtxGuard::enter_with_schema_and_flags(view.bytes, view.schema, view.flags);
@@ -86,13 +80,8 @@ pub fn borrow_canonical_text<T: NominalText>(bytes: &[u8]) -> Result<&str, Error
     super::validate_decode_consumption(view.bytes, used)?;
     let (result, exact) =
         super::encode_frames::compare_typed_frame::<T, _>(&text, bytes, default_encode_flags());
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    result?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
+    exact.finish_exact(result)?;
+    super::check_validated_archive_limit(header.length, super::max_archive_len())?;
     Ok(text)
 }
 

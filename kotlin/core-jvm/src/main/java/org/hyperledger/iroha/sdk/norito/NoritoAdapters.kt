@@ -179,28 +179,17 @@ object NoritoAdapters {
 
         override fun decode(decoder: NoritoDecoder): ByteArray {
             if (decoder.denseLayoutActive()) return decodeDenseBytes(decoder)
-            val length = decoder.readLength(false)
-            require(length <= Int.MAX_VALUE) { "Byte vector too large" }
-            val count = length.toInt()
-            val out = ByteArray(count)
+            val count = decoder.readCount().toInt()
             val compactLen = decoder.compactLenActive()
-            for (i in 0 until count) {
-                val elemLen = decoder.readLength(compactLen)
-                require(elemLen <= Int.MAX_VALUE) { "Byte vector element too large" }
-                val elemSize = elemLen.toInt()
-                if (elemSize == 1) {
-                    out[i] = decoder.readByte().toByte()
-                    continue
+            // Each signature byte has a one-byte or eight-byte length prefix.
+            val elementSize = if (compactLen) 2 else 9
+            require(count <= decoder.remaining() / elementSize) { "Byte vector count exceeds the payload" }
+            return ByteArray(count) { index ->
+                require(decoder.readLength(compactLen) == 1L) {
+                    "Byte vector element $index must contain exactly one byte"
                 }
-                val payload = decoder.readBytes(elemSize)
-                val child = NoritoDecoder(payload, decoder.flags)
-                val value = child.readByte()
-                require(child.remaining() == 0) {
-                    "Byte vector element did not consume all bytes"
-                }
-                out[i] = value.toByte()
+                decoder.readByte().toByte()
             }
-            return out
         }
 
         override fun isSelfDelimiting(): Boolean = true
@@ -377,15 +366,12 @@ object NoritoAdapters {
 
         @Suppress("UNCHECKED_CAST")
         override fun decode(decoder: NoritoDecoder): List<T> {
-            val length = decoder.readCount()
-            require(length <= Int.MAX_VALUE) { "Sequence too large" }
-            val count = length.toInt()
-            if (decoder.denseLayoutActive()) {
-                // Every dense element takes at least one byte: its prefix, or the raw `u8`.
-                require(count <= decoder.remaining()) { "Sequence count exceeds the payload" }
-                if (u8Elements) {
-                    return List(count) { decoder.readByte().toLong() as T }
-                }
+            val count = decoder.readCount().toInt()
+            // Every element takes at least its length prefix, or a raw byte for dense u8.
+            val minSize = if (decoder.compactLenActive()) 1 else Long.SIZE_BYTES
+            require(count <= decoder.remaining() / minSize) { "Sequence count exceeds the payload" }
+            if (u8Elements && decoder.denseLayoutActive()) {
+                return List(count) { decoder.readByte().toLong() as T }
             }
             val values = ArrayList<T>(count)
             val compact = decoder.compactLenActive()

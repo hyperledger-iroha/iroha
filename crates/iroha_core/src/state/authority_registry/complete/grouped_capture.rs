@@ -209,7 +209,7 @@ fn finish_account_rekey_records_encoding(
 #[path = "grouped_capture/account_rekeys_fence_tests.rs"]
 mod account_rekeys_fence_tests;
 
-/// Capture canonical balances through their eight exact native dependencies.
+/// Capture canonical balances through their ten exact native dependencies.
 #[expect(
     clippy::result_large_err,
     reason = "Capture refusal propagates original allocation and source custody inline without allocating an error box"
@@ -276,7 +276,7 @@ grouped_capture!(
     "world.contract_alias_bindings",
     CONTRACT_ALIAS_WORK_PER_ROW
 );
-/// Capture canonical definitions through their seven exact native dependencies.
+/// Capture canonical definitions through their nine exact native dependencies.
 #[expect(
     clippy::result_large_err,
     reason = "Capture refusal propagates original allocation and source custody inline without allocating an error box"

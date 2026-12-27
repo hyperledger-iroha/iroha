@@ -1,0 +1,57 @@
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -201,13 +201,20 @@
+             .collect()
+     );
+
++    // Seed only this proof. Keep the original commitment and challenge order.
++    let [wire_salts, product_salts, quotient_salts] =
++        PolynomialBatch::<F, C, D>::proof_salts([
++            config.zero_knowledge && PlonkOracle::WIRES.blinding,
++            config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
++            config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
++        ])?;
+     let wires_commitment = timed!(
+         timing,
+         "compute wires commitment",
+-        PolynomialBatch::<F, C, D>::from_stripes(
++        PolynomialBatch::<F, C, D>::from_proof_stripes(
+             wires_values.into_par_iter().map(|v| v.ifft()).collect(),
+             config.fri_config.rate_bits,
+-            config.zero_knowledge && PlonkOracle::WIRES.blinding,
++            wire_salts,
+             config.fri_config.cap_height,
+-        )
++        )?
+     );
+@@ -270,13 +277,13 @@
+     let partial_products_zs_and_lookup_commitment = timed!(
+         timing,
+         "commit to partial products, Z's and, if any, lookup polynomials",
+-        PolynomialBatch::<F, C, D>::from_stripes(
++        PolynomialBatch::<F, C, D>::from_proof_stripes(
+             zs_partial_products_lookups
+                 .into_par_iter()
+                 .map(|v| v.ifft())
+                 .collect(),
+             config.fri_config.rate_bits,
+-            config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
++            product_salts,
+             config.fri_config.cap_height,
+-        )
++        )?
+     );
+@@ -319,10 +326,10 @@
+     let quotient_polys_commitment = timed!(
+         timing,
+         "commit to quotient polys",
+-        PolynomialBatch::<F, C, D>::from_stripes(
++        PolynomialBatch::<F, C, D>::from_proof_stripes(
+             all_quotient_poly_chunks,
+             config.fri_config.rate_bits,
+-            config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
++            quotient_salts,
+             config.fri_config.cap_height,
+-        )
++        )?
+     );

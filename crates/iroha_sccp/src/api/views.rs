@@ -17,7 +17,7 @@
 use iroha_data_model::{
     account::AccountId,
     bridge::SccpNetworkV1,
-    governance::types::{GovernanceAttemptV1, ProposalContentId},
+    governance::{anonymous_ballot::AnonymousGovernanceAttemptV1, types::ProposalContentId},
     sccp::{
         control::SccpControlRecordV1,
         governance::SccpGovernanceProposalV1,
@@ -591,12 +591,13 @@ pub struct SccpGovernanceProposalDetailV1 {
     pub phase: SccpGovernanceProposalPhaseV1,
     /// The full proposal body.
     pub proposal: SccpGovernanceProposalV1,
-    /// A new attempt would pass the SCCP preflight against current state (every base revision
-    /// is current and every registered destination word is unused).
+    /// Base revisions are current, destination words unused, and any TON initialization has
+    /// a qualified latency bound. Attempt creation also verifies the TON bootstrap through
+    /// that bound under its executing block's time and active profile.
     pub admissible: bool,
     /// The newest Parliament attempt, if any.
     #[norito(required)]
-    pub latest_attempt: Option<GovernanceAttemptV1>,
+    pub latest_attempt: Option<AnonymousGovernanceAttemptV1>,
     /// Every retained attempt with its frozen head and terminal outcome, in retry order.
     pub attempts: Vec<super::SccpGovernanceAttemptViewV1>,
     /// Current parameters when the proposal contains `SetParameters`; proposed values

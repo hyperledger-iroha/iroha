@@ -15,7 +15,6 @@ default = []
 transparent_api = ["iroha_data_model_derive/transparent_api"]
 
 [dependencies]
-iroha_allocation = { workspace = true }
 iroha_crypto = { workspace = true, default-features = false, features = ["json"] }
 iroha_data_model_derive = { path = "../iroha_data_model_derive" }
 iroha_primitives = { workspace = true, features = ["json"] }
@@ -28,6 +27,8 @@ icu_normalizer = { version = "=2.4.0", default-features = false, features = ["co
 idna = { version = "1.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+# The NFC and state path scratch-space tests measure reservations directly.
+iroha_allocation = { workspace = true }
 # Storage round-trip integration belongs to tests, not the model dependency graph.
 mv = { workspace = true }
 # The immutable schema fixture was captured with all algorithm enum variants.

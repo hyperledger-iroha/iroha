@@ -1,8 +1,13 @@
+---
+title: Swift Native Framework Completion Goals
+summary: Outstanding goals, owners and completion criteria for the ABI-34 NoritoBridge native framework used by the Swift SDK.
+---
+
 # Swift native framework completion goals
 
-The current Swift SDK requires the real ABI-33 NoritoBridge native implementation.
+The current Swift SDK requires the real ABI-34 NoritoBridge native implementation.
 The ABI-25 artifact and test results below are historical component evidence;
-the typed-wallet ABI-33 candidate requires a fresh build and consumer qualification.
+the typed-wallet ABI-34 candidate requires a fresh build and consumer qualification.
 The build and artifact contract is [NoritoBridge release packaging](../../../docs/norito_bridge_release.md).
 
 | Goal | Owner | State | Completion criteria |

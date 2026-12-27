@@ -8,6 +8,7 @@ use std::{
     io::Write as _,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use iroha_allocation::{AllocationBudget, AllocatorRefusal, ChargedBuffer, ChargedBufferError};
@@ -255,6 +256,8 @@ fn check_marker(value: &CheckpointTransferV1, descriptor: &PackageDescriptorV1) 
 
 /// Source-bound transport. Implementations never select root authority or expose arbitrary paths.
 pub trait CheckpointTransport {
+    /// The receiver's original local deadline, if any. It cannot be extended by a response.
+    fn deadline(&self) -> Option<Instant>;
     /// Return the source's original fixed inventory identity, preserving local refusals.
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1>;
     /// Return exactly one fixed inventory entry; caller checks its index and size independently.
@@ -412,6 +415,9 @@ impl ExportedCheckpoint {
     }
 }
 impl CheckpointTransport for ExportedCheckpoint {
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
         self.root.revalidate().map_err(io)?;
         Ok(self.descriptor.clone())
@@ -469,6 +475,8 @@ fn destination_directory(root: &OwnerDirectory, relative: &Path) -> Attempt<Owne
 /// This returns transport DATA only. The caller must independently configure genesis, snapshot
 /// verification and ordinary startup; it cannot use this return value to construct a native tip.
 /// Failed transfers retain partial files without the completion marker and never replace a store.
+/// Checks the original receiver deadline between transport calls, verification chunks and
+/// publication. The transport must bound its own blocking calls.
 ///
 /// # Errors
 /// Foreign pins, changed/truncated/substituted ranges, size limits, occupied destinations,
@@ -483,8 +491,46 @@ pub fn receive_checkpoint(
     budget: &AllocationBudget,
     destination: &Path,
 ) -> Attempt<CheckpointTransferV1> {
+    receive_checkpoint_with_clock(
+        transport,
+        expected,
+        chain,
+        network,
+        limits,
+        budget,
+        destination,
+        Instant::now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_checkpoint_with_clock(
+    transport: &mut impl CheckpointTransport,
+    expected: &PackageDescriptorV1,
+    chain: &ChainId,
+    network: NetworkId,
+    limits: TransferLimits,
+    budget: &AllocationBudget,
+    destination: &Path,
+    now: impl Fn() -> Instant,
+) -> Attempt<CheckpointTransferV1> {
     let count = check_descriptor(expected, chain, network, limits)?;
-    if &transport.descriptor()? != expected {
+    // Sample the deadline only once. A successful late response must neither renew
+    // the receiver's budget nor authorize another write to the destination.
+    let deadline = transport.deadline();
+    let check_deadline = || {
+        if deadline.is_some_and(|end| now() >= end) {
+            return Err(io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "original checkpoint transfer deadline elapsed before publication",
+            )));
+        }
+        Ok(())
+    };
+    check_deadline()?;
+    let received = transport.descriptor()?;
+    check_deadline()?;
+    if &received != expected {
         return Err(invalid("transfer changed its pinned inventory"));
     }
     // Admit all fixed-size file snapshots and working buffers before any destination mutation.
@@ -503,13 +549,25 @@ pub fn receive_checkpoint(
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o700);
     }
+    check_deadline()?;
     builder.create(destination).map_err(io)?;
     let root = OwnerDirectory::open(destination).map_err(io)?;
+    // Fast opens the stopped store read-only for copied replay. Provision its lock
+    // locally and exclude competing Kura opens until the marker is durable.
+    let kura = root.create_child("kura").map_err(io)?;
+    let lock =
+        RetainedFile::create_new_private(kura.path().join(crate::kura::STORE_ROOT_LOCK_FILE_NAME))
+            .map_err(io)?;
+    lock.file().try_lock().map_err(|error| io(error.into()))?;
+    let lock = lock.seal().map_err(io)?;
+    kura.revalidate().map_err(io)?;
     let mut inventory = inventory_start(expected);
     let mut total = 0_u64;
     let mut marker_len = 0;
     for index in 0..count {
+        check_deadline()?;
         let artifact = transport.artifact(index as u64)?;
+        check_deadline()?;
         check_artifact(artifact, index, count, limits)?;
         total = total
             .checked_add(artifact.length)
@@ -531,11 +589,13 @@ pub fn receive_checkpoint(
         let mut hash = Sha256::new();
         let mut offset = 0;
         while offset < artifact.length {
+            check_deadline()?;
             let take =
                 usize::try_from((artifact.length - offset).min(scratch.as_slice().len() as u64))
                     .unwrap();
             let chunk = &mut scratch.as_mut_slice()[..take];
             transport.read_range(index as u64, offset, chunk)?;
+            check_deadline()?;
             hash.update(&*chunk);
             if let Some(file) = &mut output {
                 file.file_mut().write_all(chunk).map_err(io)?;
@@ -552,6 +612,7 @@ pub fn receive_checkpoint(
             ));
         }
         if let Some(file) = output {
+            check_deadline()?;
             let sealed = file.seal().map_err(io)?;
             written.push_reserved(Original {
                 snapshot: sealed.snapshot().map_err(io)?,
@@ -571,6 +632,7 @@ pub fn receive_checkpoint(
     let manifest = marker(marker_bytes)?;
     check_marker(&manifest, expected)?;
     for original in written.as_slice() {
+        check_deadline()?;
         let file = original.reopen(&root, expected)?;
         // The stream digest predates sealing. Independently hash the actual sealed destination
         // so a concurrent write before its first snapshot cannot publish a corrupt package.
@@ -582,6 +644,7 @@ pub fn receive_checkpoint(
         let mut hash = Sha256::new();
         let mut offset = 0;
         while offset < original.artifact.length {
+            check_deadline()?;
             let take = usize::try_from(
                 (original.artifact.length - offset).min(scratch.as_slice().len() as u64),
             )
@@ -597,10 +660,17 @@ pub fn receive_checkpoint(
             ));
         }
     }
-    // Recheck the remote originals (and the transport owner's absolute deadline) after the
-    // final local hashing work; a timed-out receive must never publish its completion marker.
+    // The final round trip can block after hashing. Recheck each original sealed file
+    // snapshot across that wait, using the charged inventory and one open file at a time.
+    check_deadline()?;
     transport.finish(expected)?;
+    for original in written.as_slice() {
+        check_deadline()?;
+        original.reopen(&root, expected)?;
+    }
     root.revalidate().map_err(io)?;
+    lock.revalidate().map_err(io)?;
+    check_deadline()?;
     root.write_private_atomic(
         TRANSFER_MARKER,
         marker_bytes,

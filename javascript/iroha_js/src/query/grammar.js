@@ -18,6 +18,7 @@
  * never accepted as literals because they are not exact.
  */
 import { FilterSyntaxError, ListQueryError } from "../toriiErrors.js";
+import { isPlainRecord } from "./page.js";
 
 /** Maximum nesting depth of a filter expression (root is depth 0). */
 export const FILTER_MAX_DEPTH = 10;
@@ -55,12 +56,18 @@ const COMPARISON_SYMBOLS = Object.freeze({
   gt: ">",
   gte: ">=",
 });
+const COMPARISON_OPS = new Map(Object.entries(COMPARISON_SYMBOLS).map(([op, symbol]) => [symbol, op]));
+COMPARISON_OPS.set("==", "eq");
+COMPARISON_OPS.set("<>", "ne");
 const U64_MAX = 18_446_744_073_709_551_615n;
 const I64_MIN = -9_223_372_036_854_775_808n;
 const DECIMAL_TEXT = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/u;
 const BARE_SEGMENT = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const WHITESPACE_OR_CONTROL = /[\p{White_Space}\p{Cc}]/u;
 const ONLY_WHITESPACE = /^\p{White_Space}*$/u;
+
+// In Unicode mode a valid surrogate pair is a single non-surrogate code point.
+const LONE_SURROGATE = /[\ud800-\udfff]/u;
 
 /** A structural problem in a filter tree (Rust `FilterError`). */
 class FilterTreeError extends Error {}
@@ -88,47 +95,25 @@ function asFilterError(error) {
   return error;
 }
 
+function utf8Width(codePoint) {
+  if (codePoint < 0x80) return 1;
+  if (codePoint < 0x800) return 2;
+  return codePoint <= 0xffff ? 3 : 4;
+}
+
 /** UTF-8 encoded length of a JavaScript string. */
 export function utf8ByteLength(text) {
   let bytes = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit < 0x80) {
-      bytes += 1;
-    } else if (unit < 0x800) {
-      bytes += 2;
-    } else if (
-      unit >= 0xd800 &&
-      unit <= 0xdbff &&
-      index + 1 < text.length &&
-      (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00
-    ) {
-      bytes += 4;
-      index += 1;
-    } else {
-      bytes += 3;
-    }
+  for (let i = 0; i < text.length;) {
+    const codePoint = text.codePointAt(i);
+    bytes += utf8Width(codePoint);
+    i += codePoint > 0xffff ? 2 : 1;
   }
   return bytes;
 }
 
-function isWellFormedText(text) {
-  if (typeof text.isWellFormed === "function") return text.isWellFormed();
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-      index += 1;
-    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** Compare two strings by Unicode scalar value (the UTF-8 byte order). */
-function compareCodePoints(left, right) {
+export function compareCodePoints(left, right) {
   const leftIterator = left[Symbol.iterator]();
   const rightIterator = right[Symbol.iterator]();
   for (;;) {
@@ -161,7 +146,7 @@ export function fieldPathProblem(path) {
   if (WHITESPACE_OR_CONTROL.test(path)) {
     return "field paths must not contain whitespace or control characters";
   }
-  if (!isWellFormedText(path)) {
+  if (LONE_SURROGATE.test(path)) {
     return "field paths must contain only Unicode scalar values";
   }
   if (path.split(".").some((segment) => segment.length === 0)) {
@@ -252,12 +237,6 @@ function isDecimalLike(value) {
   );
 }
 
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
 function literalProblemNumber(value) {
   if (!Number.isFinite(value)) {
     return "non-finite numbers are not literals";
@@ -274,7 +253,7 @@ function normalizeScalarLiteral(value, field) {
     case "boolean":
       return value;
     case "string":
-      if (!isWellFormedText(value)) {
+      if (LONE_SURROGATE.test(value)) {
         throw invalidOperand(field, "string literals must contain only Unicode scalar values");
       }
       return value;
@@ -305,7 +284,7 @@ function normalizeStructuredValue(value, field, depth) {
     const keys = Object.keys(value).sort(compareCodePoints);
     const record = {};
     for (const key of keys) {
-      if (!isWellFormedText(key)) {
+      if (LONE_SURROGATE.test(key)) {
         throw invalidOperand(field, "object keys must contain only Unicode scalar values");
       }
       record[key] = normalizeStructuredValue(value[key], field, depth + 1);
@@ -393,11 +372,19 @@ function requireFilter(value, context) {
   throw new TypeError(`${context} must be a Filter built with field(), Filter.parse() or Filter.fromJSON()`);
 }
 
-function joinFilters(op, left, right) {
-  if (left.op === op && right.op === op) return makeFilter(op, [...left.args, ...right.args]);
-  if (left.op === op) return makeFilter(op, [...left.args, right]);
-  if (right.op === op) return makeFilter(op, [left, ...right.args]);
-  return makeFilter(op, [left, right]);
+function joinFilters(op, first, others) {
+  if (others.length === 0) return first;
+  // Flatten only the immediate groups created by this operator.
+  const args = first.op === op ? [...first.args] : [first];
+  for (const [index, value] of others.entries()) {
+    const operand = requireFilter(value, `${op}() operand ${index}`);
+    if (operand.op === op) {
+      for (const child of operand.args) args.push(child);
+    } else {
+      args.push(operand);
+    }
+  }
+  return makeFilter(op, args);
 }
 
 /**
@@ -420,18 +407,12 @@ export class Filter {
 
   /** `this and other and ...`, flattening chains of `and`. */
   and(...others) {
-    return others.reduce(
-      (left, right, index) => joinFilters("and", left, requireFilter(right, `and() operand ${index}`)),
-      this,
-    );
+    return joinFilters("and", this, others);
   }
 
   /** `this or other or ...`, flattening chains of `or`. */
   or(...others) {
-    return others.reduce(
-      (left, right, index) => joinFilters("or", left, requireFilter(right, `or() operand ${index}`)),
-      this,
-    );
+    return joinFilters("or", this, others);
   }
 
   /** `not this` */
@@ -616,15 +597,6 @@ function validateNode(filter, depth, budget) {
 
 function validateTree(filter) {
   validateNode(filter, 0, { nodes: 0, membership: 0 });
-}
-
-function validateLeaf(filter) {
-  try {
-    validateNode(filter, 0, { nodes: 0, membership: 0 });
-  } catch (error) {
-    throw asFilterError(error);
-  }
-  return filter;
 }
 
 // --- JSON form decoding (Rust `FilterExpr::from_json_value`) -----------------
@@ -821,7 +793,7 @@ function membershipLeaf(op, path, values) {
   } catch (error) {
     throw asFilterError(error);
   }
-  return validateLeaf(makeFilter(op, [path, literals]));
+  return makeFilter(op, [path, literals]).validate();
 }
 
 function comparisonLeaf(op, path, value) {
@@ -831,7 +803,7 @@ function comparisonLeaf(op, path, value) {
   } catch (error) {
     throw asFilterError(error);
   }
-  return validateLeaf(makeFilter(op, [path, literal]));
+  return makeFilter(op, [path, literal]).validate();
 }
 
 /** A field awaiting an operator; see `field()`. Reusable and immutable. */
@@ -989,18 +961,19 @@ export function parseSort(text) {
 // ---------------------------------------------------------------------------
 
 function positionOf(input, index) {
-  const before = input.slice(0, index);
+  let offset = 0;
   let line = 1;
-  let lineStart = 0;
-  for (let cursor = 0; cursor < before.length; cursor += 1) {
-    if (before.charCodeAt(cursor) === 0x0a) {
+  let column = 1;
+  for (const ch of input.slice(0, index)) {
+    offset += utf8Width(ch.codePointAt(0));
+    if (ch === "\n") {
       line += 1;
-      lineStart = cursor + 1;
+      column = 1;
+    } else {
+      column += 1;
     }
   }
-  let column = 1;
-  for (const _ of input.slice(lineStart, index)) column += 1;
-  return { offset: utf8ByteLength(before), line, column };
+  return { offset, line, column };
 }
 
 function syntaxError(parameter, input, index, reason, multiline = input.includes("\n")) {
@@ -1020,21 +993,10 @@ function isWordChar(code) {
   return isAlpha(code) || isDigit(code) || code === 0x5f;
 }
 
-/**
- * Whether a raw code point must be escaped inside a string literal. As in
- * JSON, only U+0000..U+001F must; DEL and C1 characters stay literal, so every
- * rendered literal parses.
- */
-function mustEscapeCodePoint(codePoint) {
-  return codePoint < 0x20;
-}
-
-function hexValue(code) {
-  if (code >= 0x30 && code <= 0x39) return code - 0x30;
-  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
-  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
-  return -1;
-}
+const STRING_ESCAPES = new Map([
+  ['"', '"'], ["'", "'"], ["\\", "\\"], ["/", "/"],
+  ["b", "\b"], ["f", "\f"], ["n", "\n"], ["r", "\r"], ["t", "\t"],
+]);
 
 class Lexer {
   constructor(input, allowMinus) {
@@ -1074,60 +1036,55 @@ class Lexer {
     const start = this.position;
     if (start >= input.length) return { kind: "end", start };
     const code = input.charCodeAt(start);
+    const ch = input[start];
     const single = (kind) => {
       this.position += 1;
-      return { kind, start };
+      return { kind, value: ch, start };
     };
-    const compare = (value, width) => {
-      this.position += width;
-      return { kind: "compare", value, start };
-    };
-    switch (code) {
-      case 0x28: return single("lparen");
-      case 0x29: return single("rparen");
-      case 0x5b: return single("lbracket");
-      case 0x5d: return single("rbracket");
-      case 0x2c: return single("comma");
-      case 0x2e:
+    switch (ch) {
+      case "(": return single("lparen");
+      case ")": return single("rparen");
+      case "[": return single("lbracket");
+      case "]": return single("rbracket");
+      case ",": return single("comma");
+      case ".":
         if (isDigit(this.code(start + 1))) {
           throw this.error(start, "decimal literals need a leading digit, e.g. `0.5`");
         }
         return single("dot");
-      case 0x3d:
-        return compare("eq", this.code(start + 1) === 0x3d ? 2 : 1);
-      case 0x21:
-        if (this.code(start + 1) === 0x3d) return compare("ne", 2);
-        throw this.error(start, "use the keyword `not` instead of `!`");
-      case 0x3c: {
-        const next = this.code(start + 1);
-        if (next === 0x3d) return compare("lte", 2);
-        if (next === 0x3e) return compare("ne", 2);
-        return compare("lt", 1);
+      case "=":
+      case "!":
+      case "<":
+      case ">": {
+        const pair = input.slice(start, start + 2);
+        const symbol = COMPARISON_OPS.has(pair) ? pair : ch;
+        const value = COMPARISON_OPS.get(symbol);
+        if (!value) throw this.error(start, "use the keyword `not` instead of `!`");
+        this.position += symbol.length;
+        return { kind: "compare", value, start };
       }
-      case 0x3e:
-        return this.code(start + 1) === 0x3d ? compare("gte", 2) : compare("gt", 1);
-      case 0x26:
+      case "&":
         throw this.error(start, "use the keyword `and` instead of `&` or `&&`");
-      case 0x7c:
+      case "|":
         throw this.error(start, "use the keyword `or` instead of `|` or `||`");
-      case 0x22:
-      case 0x27:
-        return this.string(code);
-      case 0x60:
+      case '"':
+      case "'":
+        return this.string(ch);
+      case "`":
         return this.quotedSegment();
-      case 0x2d:
+      case "-":
         if (isDigit(this.code(start + 1))) return this.number();
         if (this.allowMinus) return single("minus");
         throw this.error(
           start,
           "unexpected `-`; quote field names that contain `-` with backticks, e.g. `display-name`",
         );
-      case 0x3a:
+      case ":":
         throw this.error(
           start,
           this.allowMinus
             ? "unexpected `:`; write `field` for ascending and `-field` for descending order"
-            : "unexpected `:`; compare values with `=`, e.g. `status = \"active\"`",
+            : 'unexpected `:`; compare values with `=`, e.g. `status = "active"`',
         );
       default:
         break;
@@ -1180,84 +1137,60 @@ class Lexer {
   }
 
   string(quote) {
-    const { input } = this;
-    const start = this.position;
-    let out = "";
-    let index = start + 1;
-    for (;;) {
-      if (index >= input.length) {
-        throw this.error(start, "unterminated string literal");
+    const { input, position: start } = this;
+    let chunk = start + 1;
+    let value = "";
+    // Only ASCII delimiters and controls need attention. Copy unescaped spans intact.
+    this.position = chunk;
+    while (this.position < input.length) {
+      const ch = input[this.position];
+      if (ch === quote) {
+        value += input.slice(chunk, this.position);
+        this.position += 1;
+        return { kind: "str", value, start };
       }
-      const codePoint = input.codePointAt(index);
-      const width = codePoint > 0xffff ? 2 : 1;
-      if (codePoint === quote) {
-        this.position = index + 1;
-        return { kind: "str", value: out, start };
+      if (ch === "\\") {
+        value += input.slice(chunk, this.position);
+        value += this.escape();
+        chunk = this.position;
+      } else if (ch.charCodeAt(0) < 0x20) {
+        throw this.error(this.position, "control characters must be escaped inside string literals");
+      } else {
+        this.position += 1;
       }
-      if (codePoint === 0x5c) {
-        if (index + 1 >= input.length) {
-          throw this.error(index, "unterminated escape sequence");
-        }
-        const escaped = input.codePointAt(index + 1);
-        let consumed = 2;
-        switch (escaped) {
-          case 0x22: out += "\""; break;
-          case 0x27: out += "'"; break;
-          case 0x5c: out += "\\"; break;
-          case 0x2f: out += "/"; break;
-          case 0x62: out += "\b"; break;
-          case 0x66: out += "\f"; break;
-          case 0x6e: out += "\n"; break;
-          case 0x72: out += "\r"; break;
-          case 0x74: out += "\t"; break;
-          case 0x75: {
-            const decoded = this.unicodeEscape(index);
-            out += decoded.text;
-            consumed = decoded.consumed;
-            break;
-          }
-          default:
-            throw this.error(index, `unknown escape sequence \`\\${String.fromCodePoint(escaped)}\``);
-        }
-        index += consumed;
-        continue;
-      }
-      if (mustEscapeCodePoint(codePoint)) {
-        throw this.error(index, "control characters must be escaped inside string literals");
-      }
-      out += String.fromCodePoint(codePoint);
-      index += width;
     }
+    throw this.error(start, "unterminated string literal");
   }
 
-  unicodeEscape(at) {
-    const { input } = this;
-    const invalid = () =>
-      this.error(at, "invalid `\\u` escape; expected four hexadecimal digits");
-    const unpaired = () => this.error(at, "unpaired UTF-16 surrogate in `\\u` escape");
-    const readUnit = (from) => {
-      let value = 0;
-      for (let offset = 0; offset < 4; offset += 1) {
-        const digit = hexValue(this.code(from + offset));
-        if (digit < 0) return -1;
-        value = value * 16 + digit;
+  escape() {
+    const { input, position: at } = this;
+    const escaped = input[at + 1];
+    if (escaped === undefined) throw this.error(at, "unterminated escape sequence");
+    if (escaped !== "u") {
+      const value = STRING_ESCAPES.get(escaped);
+      if (value === undefined) {
+        const character = String.fromCodePoint(input.codePointAt(at + 1));
+        throw this.error(at, `unknown escape sequence \`\\${character}\``);
       }
+      this.position += 2;
       return value;
-    };
-    const first = readUnit(at + 2);
-    if (first < 0) throw invalid();
-    if (first >= 0xd800 && first < 0xdc00) {
-      if (input.charCodeAt(at + 6) !== 0x5c || input.charCodeAt(at + 7) !== 0x75) {
-        throw unpaired();
-      }
-      const second = readUnit(at + 8);
-      if (second < 0) throw invalid();
-      if (!(second >= 0xdc00 && second < 0xe000)) throw unpaired();
-      const combined = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
-      return { text: String.fromCodePoint(combined), consumed: 12 };
     }
-    if (first >= 0xdc00 && first < 0xe000) throw unpaired();
-    return { text: String.fromCodePoint(first), consumed: 6 };
+
+    const readUnit = () => {
+      const digits = input.slice(this.position + 2, this.position + 6);
+      if (!/^[0-9a-fA-F]{4}$/u.test(digits)) {
+        throw this.error(at, "invalid `\\u` escape; expected four hexadecimal digits");
+      }
+      this.position += 6;
+      return Number.parseInt(digits, 16);
+    };
+    const unpaired = () => this.error(at, "unpaired UTF-16 surrogate in `\\u` escape");
+    const first = readUnit();
+    if (first < 0xd800 || first >= 0xe000) return String.fromCharCode(first);
+    if (first >= 0xdc00 || !input.startsWith("\\u", this.position)) throw unpaired();
+    const second = readUnit();
+    if (second < 0xdc00 || second >= 0xe000) throw unpaired();
+    return String.fromCharCode(first, second);
   }
 
   quotedSegment() {
@@ -1284,31 +1217,16 @@ class Lexer {
 
 function describe(token) {
   switch (token.kind) {
-    case "word":
-    case "quoted":
-      return `\`${token.value}\``;
     case "str":
       return "a string literal";
     case "number":
       return `the number \`${token.value}\``;
     case "compare":
       return "a comparison operator";
-    case "minus":
-      return "`-`";
-    case "lparen":
-      return "`(`";
-    case "rparen":
-      return "`)`";
-    case "lbracket":
-      return "`[`";
-    case "rbracket":
-      return "`]`";
-    case "comma":
-      return "`,`";
-    case "dot":
-      return "`.`";
-    default:
+    case "end":
       return "the end of the input";
+    default:
+      return `\`${token.value}\``;
   }
 }
 
@@ -1331,12 +1249,8 @@ class Parser {
     this.nesting = 0;
   }
 
-  peek() {
-    return this.tokens[Math.min(this.position, this.tokens.length - 1)];
-  }
-
-  peekKindAt(ahead) {
-    return this.tokens[Math.min(this.position + ahead, this.tokens.length - 1)].kind;
+  peek(ahead = 0) {
+    return this.tokens[Math.min(this.position + ahead, this.tokens.length - 1)];
   }
 
   advance() {
@@ -1357,25 +1271,22 @@ class Parser {
   }
 
   filter() {
-    const first = this.and();
-    if (!isKeyword(this.peek(), "or")) return first;
-    const operands = [first];
-    while (isKeyword(this.peek(), "or")) {
-      this.advance();
-      operands.push(this.and());
-    }
-    return makeFilter("or", operands);
+    return this.group("or", this.and);
   }
 
   and() {
-    const first = this.unary();
-    if (!isKeyword(this.peek(), "and")) return first;
+    return this.group("and", this.unary);
+  }
+
+  group(op, parseOperand) {
+    const first = parseOperand.call(this);
+    if (!isKeyword(this.peek(), op)) return first;
     const operands = [first];
-    while (isKeyword(this.peek(), "and")) {
+    do {
       this.advance();
-      operands.push(this.unary());
-    }
-    return makeFilter("and", operands);
+      operands.push(parseOperand.call(this));
+    } while (isKeyword(this.peek(), op));
+    return makeFilter(op, operands);
   }
 
   unary() {
@@ -1400,16 +1311,15 @@ class Parser {
         this.expectClose("rparen", token);
         return inner;
       }
+      case "quoted":
       case "word":
-        if (isKeyword(token, "exists") && this.peekKindAt(1) === "lparen") {
+        if (isKeyword(token, "exists") && this.peek(1).kind === "lparen") {
           this.advance();
           const open = this.advance();
           const path = this.path();
           this.expectClose("rparen", open);
           return makeFilter("exists", [path]);
         }
-        return this.predicate(this.path());
-      case "quoted":
         return this.predicate(this.path());
       case "str":
       case "number":
@@ -1437,21 +1347,17 @@ class Parser {
 
   path() {
     const first = this.advance();
-    let path;
-    if (first.kind === "word") {
-      const keyword = keywordOf(first);
-      if (keyword !== null) {
-        throw this.errorAt(
-          first,
-          `expected a field name, found the keyword \`${keyword}\`; quote a field with this name as \`${first.value}\` in backticks`,
-        );
-      }
-      path = first.value;
-    } else if (first.kind === "quoted") {
-      path = first.value;
-    } else {
+    if (first.kind !== "word" && first.kind !== "quoted") {
       throw this.errorAt(first, `expected a field name, found ${describe(first)}`);
     }
+    const keyword = keywordOf(first);
+    if (keyword !== null) {
+      throw this.errorAt(
+        first,
+        `expected a field name, found the keyword \`${keyword}\`; quote a field with this name as \`${first.value}\` in backticks`,
+      );
+    }
+    let path = first.value;
     while (this.peek().kind === "dot") {
       this.advance();
       const segment = this.advance();
@@ -1497,45 +1403,25 @@ class Parser {
       );
     }
     const operators = "(=, !=, <, <=, >, >=, in, not in, is null)";
-    if (token.kind === "end") {
-      throw this.errorAt(
-        token,
-        `expected an operator after \`${renderFieldPath(path)}\` ${operators}`,
-      );
-    }
-    throw this.errorAt(
-      token,
-      `expected an operator after \`${renderFieldPath(path)}\` ${operators}, found ${describe(token)}`,
-    );
+    const suffix = token.kind === "end" ? "" : `, found ${describe(token)}`;
+    throw this.errorAt(token, `expected an operator after \`${renderFieldPath(path)}\` ${operators}${suffix}`);
   }
 
   list() {
     const open = this.advance();
-    let close;
-    if (open.kind === "lbracket") {
-      close = "rbracket";
-    } else if (open.kind === "lparen") {
-      close = "rparen";
-    } else {
+    if (open.kind !== "lbracket" && open.kind !== "lparen") {
       throw this.errorAt(open, `expected \`[\` to start a value list, found ${describe(open)}`);
     }
-    const values = [];
-    for (;;) {
-      if (this.peek().kind === close) {
-        if (values.length === 0) {
-          throw this.errorAt(this.peek(), "value lists must not be empty");
-        }
-        this.advance();
-        return Object.freeze(values);
-      }
+    const close = open.kind === "lbracket" ? "rbracket" : "rparen";
+    if (this.peek().kind === close) throw this.errorAt(this.peek(), "value lists must not be empty");
+    const values = [this.literal()];
+    while (this.peek().kind === "comma") {
+      this.advance();
+      if (this.peek().kind === close) break;
       values.push(this.literal());
-      const separator = this.peek();
-      if (separator.kind === "comma") {
-        this.advance();
-      } else if (separator.kind !== close) {
-        this.expectClose(close, open);
-      }
     }
+    this.expectClose(close, open);
+    return Object.freeze(values);
   }
 
   literal() {
@@ -1579,40 +1465,19 @@ class Parser {
 function indexAtUtf8Offset(text, byteOffset) {
   let bytes = 0;
   for (let index = 0; index < text.length;) {
-    const unit = text.charCodeAt(index);
-    const pair = unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length;
-    const width = unit < 0x80 ? 1 : unit < 0x800 ? 2 : pair ? 4 : 3;
-    if (bytes + width > byteOffset) return index;
-    bytes += width;
-    index += pair ? 2 : 1;
+    const codePoint = text.codePointAt(index);
+    bytes += utf8Width(codePoint);
+    if (bytes > byteOffset) return index;
+    index += codePoint > 0xffff ? 2 : 1;
   }
   return text.length;
 }
 
-function firstLoneSurrogate(text) {
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        index += 1;
-        continue;
-      }
-      return index;
-    }
-    if (unit >= 0xdc00 && unit <= 0xdfff) return index;
-  }
-  return -1;
-}
-
 function requireScalarText(parameter, text) {
-  if (isWellFormedText(text)) return;
-  throw syntaxError(
-    parameter,
-    text,
-    firstLoneSurrogate(text),
-    "text must contain only Unicode scalar values",
-  );
+  const index = text.search(LONE_SURROGATE);
+  if (index !== -1) {
+    throw syntaxError(parameter, text, index, "text must contain only Unicode scalar values");
+  }
 }
 
 function parseFilterText(text) {
@@ -1620,11 +1485,12 @@ function parseFilterText(text) {
     throw new TypeError("filter text must be a string");
   }
   requireScalarText("filter", text);
-  if (utf8ByteLength(text) > FILTER_TEXT_MAX_BYTES) {
+  const limitIndex = indexAtUtf8Offset(text, FILTER_TEXT_MAX_BYTES);
+  if (limitIndex < text.length) {
     throw syntaxError(
       "filter",
       text,
-      indexAtUtf8Offset(text, FILTER_TEXT_MAX_BYTES),
+      limitIndex,
       `filters must not exceed ${FILTER_TEXT_MAX_BYTES} bytes`,
     );
   }

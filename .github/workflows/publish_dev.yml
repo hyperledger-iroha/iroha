@@ -71,6 +71,8 @@ jobs:
             docker.soramitsu.co.jp/iroha3/iroha:dev
           labels: commit=${{ github.sha }}
           build-args: |
+            "IROHA_GIT_COMMIT_HASH=${{ github.sha }}"
+            "VERGEN_GIT_SHA=${{ github.sha }}"
             "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"
             "IROHA_RUNTIME_IMAGE=${{ env.IROHA_RUNTIME_IMAGE }}"
           cache-from: type=gha

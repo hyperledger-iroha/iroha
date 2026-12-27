@@ -220,7 +220,7 @@ impl CaAwaitingJointPointV1 {
 }
 impl CaAwaitingJointOpeningsV1 {
     /// This is the sole transition allowing either proof to sample DEEP mixes.
-    /// MAIN must already have absorbed its normal DEEP and31 key openings.
+    /// MAIN must already have absorbed its local DEEP record and 36 key-plan openings.
     pub(crate) fn bind_with_main_v1(
         &mut self,
         main_transcript: &mut TransparentTranscriptV1,

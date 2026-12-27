@@ -1,9 +1,9 @@
 //! Relay incentive scoring and payout helpers for `SoraNet` (SNNet-7).
 //!
 //! This module evaluates relay performance metrics, applies staking and compliance policy checks,
-//! and emits deterministic reward instructions destined for the XOR treasury. The scoring model
-//! operates on per-mille ratios so results remain deterministic across hardware while allowing
-//! fine-grained weighting of availability, bandwidth, and compliance signals.
+//! and emits deterministic reward instructions destined for the XOR treasury. The score combines
+//! the uptime and bandwidth ratios in integer per-mille units. A compliance warning scales the
+//! payout and never adds to the score, so an idle relay earns nothing.
 #[cfg(test)]
 use iroha_data_model::isi::transfer::TransferBox;
 use iroha_data_model::{
@@ -27,26 +27,18 @@ use std::{collections::BTreeMap, str::FromStr};
 use thiserror::Error;
 /// Weight distribution (basis points) applied to each reward component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the shared suffix names each field's unit"
-)]
 pub struct RewardWeights {
     /// Weight applied to the relay availability ratio.
     pub availability_bps: u16,
     /// Weight applied to the verified bandwidth ratio.
     pub bandwidth_bps: u16,
-    /// Weight applied to the compliance multiplier.
-    pub compliance_bps: u16,
 }
 impl RewardWeights {
     const MAX_TOTAL: u16 = 10_000;
     /// Returns the total configured weight (basis points).
     #[must_use]
     pub const fn total(self) -> u16 {
-        self.availability_bps
-            .saturating_add(self.bandwidth_bps)
-            .saturating_add(self.compliance_bps)
+        self.availability_bps.saturating_add(self.bandwidth_bps)
     }
     /// Validate the weight distribution.
     ///
@@ -62,30 +54,18 @@ impl RewardWeights {
         Ok(())
     }
 }
-/// Normalised reward components expressed in per-mille (0‒1000).
+/// Normalised reward components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the shared suffix names each field's unit"
-)]
 pub struct RewardComponents {
     /// Availability ratio (0‒1000).
     pub availability_per_mille: u16,
     /// Bandwidth ratio (0‒1000).
     pub bandwidth_per_mille: u16,
-    /// Compliance multiplier (0‒1000).
-    pub compliance_per_mille: u16,
-}
-impl RewardComponents {
-    /// All-zero components helper.
-    #[must_use]
-    pub const fn zero() -> Self {
-        Self {
-            availability_per_mille: 0,
-            bandwidth_per_mille: 0,
-            compliance_per_mille: 0,
-        }
-    }
+    /// Share of the payout kept after the compliance penalty (0‒10,000 basis points).
+    pub compliance_multiplier_bps: u16,
+    /// Share of the scheduled measurements with a usable proof (0‒1000). It decides whether the
+    /// epoch is payable and does not enter the score.
+    pub verified_share_per_mille: u16,
 }
 /// Reason a relay was deemed ineligible for payout in the current epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +76,39 @@ pub enum RewardSkipReason {
     ComplianceSuspended,
     /// Relay bond uses an unexpected asset, preventing payoff in XOR credits.
     BondAssetMismatch,
+    /// Uptime is below the policy floor.
+    UptimeBelowFloor,
+    /// Too few of the scheduled measurements have a usable proof.
+    VerifiedShareBelowFloor,
     /// Score reduced to zero by the weighting function (insufficient performance).
     ZeroScore,
+    /// The penalty or nano-XOR rounding reduced the payout to zero.
+    ZeroPayout,
+}
+impl RewardSkipReason {
+    /// Every reason, in evaluation order.
+    pub const ALL: [Self; 7] = [
+        Self::BondAssetMismatch,
+        Self::InsufficientBond,
+        Self::ComplianceSuspended,
+        Self::UptimeBelowFloor,
+        Self::VerifiedShareBelowFloor,
+        Self::ZeroScore,
+        Self::ZeroPayout,
+    ];
+    /// Stable label used in instruction metadata and metrics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InsufficientBond => "insufficient_bond",
+            Self::ComplianceSuspended => "compliance_suspended",
+            Self::BondAssetMismatch => "bond_asset_mismatch",
+            Self::UptimeBelowFloor => "uptime_below_floor",
+            Self::VerifiedShareBelowFloor => "verified_share_below_floor",
+            Self::ZeroScore => "zero_score",
+            Self::ZeroPayout => "zero_payout",
+        }
+    }
 }
 /// Outcome of reward evaluation for a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,16 +137,20 @@ pub enum RewardDecision {
 /// Immutable configuration backing the reward calculator.
 #[derive(Debug, Clone)]
 pub struct RewardConfig {
-    /// Bonding/slashing policy enforced by the treasury.
+    /// Bond requirement and uptime floor enforced by the treasury.
     pub policy: RelayBondPolicyV1,
-    /// Weighting applied to availability/bandwidth/compliance signals.
+    /// Measurements scheduled for one relay and epoch across all verifiers.
+    pub scheduled_measurements: u32,
+    /// Lowest payable share of the scheduled measurements with a usable proof (per-mille).
+    pub verified_share_floor_per_mille: u16,
+    /// Weighting applied to the availability and bandwidth ratios.
     pub weights: RewardWeights,
     /// Target bytes per epoch required to saturate the bandwidth component.
     pub bandwidth_target_bytes: u128,
     /// Maximum XOR payout allocated per relay/epoch (full score == this amount).
     pub epoch_base_payout: Quantity,
-    /// Penalty applied to the compliance component when the relay is under warning.
-    pub warning_penalty_per_mille: u16,
+    /// Share of the payout withheld when the relay is under warning (basis points).
+    pub warning_penalty_basis_points: u16,
     /// Bonus applied when the relay advertises exit capability (per-mille).
     pub exit_bonus_per_mille: u16,
 }
@@ -151,6 +166,18 @@ pub enum RelayIncentiveError {
     /// Bandwidth target must be non-zero to derive ratios.
     #[error("bandwidth target must be non-zero")]
     ZeroBandwidthTarget,
+    /// A bandwidth target this large cannot be scaled to per-mille units.
+    #[error("bandwidth target is too large to derive a ratio")]
+    BandwidthTargetTooLarge,
+    /// Without a schedule there is no share of verified measurements.
+    #[error("at least one measurement must be scheduled")]
+    NoScheduledMeasurements,
+    /// The compliance penalty exceeds the whole payout.
+    #[error("warning penalty must be <=10000 basis points (found {penalty})")]
+    InvalidPenalty {
+        /// Penalty supplied by the caller.
+        penalty: u16,
+    },
     /// XOR payouts cannot carry precision finer than nano-XOR.
     #[error("base payout scale {scale} exceeds nano-XOR scale 9")]
     InvalidBasePayoutScale {
@@ -171,19 +198,34 @@ pub struct RelayRewardCalculator {
     total_weight: u16,
 }
 impl RelayRewardCalculator {
-    const SCORE_SCALE_PER_MILLE: u32 = 3;
+    /// Decimal scale of a per-mille score multiplied by a basis-point share.
+    const FACTOR_SCALE: u32 = 7;
     const PAYOUT_SCALE: u32 = 9;
+    const FULL_BPS: u16 = 10_000;
     /// Create a new calculator using the supplied configuration.
     ///
     /// # Errors
     ///
     /// Returns [`RelayIncentiveError::InvalidWeights`],
-    /// [`RelayIncentiveError::ZeroBandwidthTarget`], or
+    /// [`RelayIncentiveError::ZeroBandwidthTarget`],
+    /// [`RelayIncentiveError::BandwidthTargetTooLarge`],
+    /// [`RelayIncentiveError::NoScheduledMeasurements`], [`RelayIncentiveError::InvalidPenalty`] or
     /// [`RelayIncentiveError::InvalidBasePayoutScale`] when configuration invariants are violated.
     pub fn new(config: RewardConfig) -> Result<Self, RelayIncentiveError> {
         config.weights.validate()?;
         if config.bandwidth_target_bytes == 0 {
             return Err(RelayIncentiveError::ZeroBandwidthTarget);
+        }
+        if config.bandwidth_target_bytes > u128::MAX / 1_000 {
+            return Err(RelayIncentiveError::BandwidthTargetTooLarge);
+        }
+        if config.scheduled_measurements == 0 {
+            return Err(RelayIncentiveError::NoScheduledMeasurements);
+        }
+        if config.warning_penalty_basis_points > Self::FULL_BPS {
+            return Err(RelayIncentiveError::InvalidPenalty {
+                penalty: config.warning_penalty_basis_points,
+            });
         }
         if config.epoch_base_payout.scale() > Self::PAYOUT_SCALE {
             return Err(RelayIncentiveError::InvalidBasePayoutScale {
@@ -244,7 +286,7 @@ impl RelayRewardCalculator {
                 extra_metadata,
             );
             if let Ok(name) = Name::from_str("skip_reason") {
-                let _ = metadata.insert(name, Json::new(skip_reason_label(reason)));
+                let _ = metadata.insert(name, Json::new(reason.label()));
             }
             let instruction = make_instruction(Quantity::zero(), current_score, metadata);
             Ok(RewardDecision::Skipped {
@@ -264,10 +306,19 @@ impl RelayRewardCalculator {
             score = 0;
             return make_skip(RewardSkipReason::ComplianceSuspended, score);
         }
+        if !metrics.meets_uptime_floor(&self.config.policy) {
+            return make_skip(RewardSkipReason::UptimeBelowFloor, score);
+        }
+        if components.verified_share_per_mille < self.config.verified_share_floor_per_mille {
+            return make_skip(RewardSkipReason::VerifiedShareBelowFloor, score);
+        }
         if score == 0 {
             return make_skip(RewardSkipReason::ZeroScore, score);
         }
-        let payout = self.compute_payout(score)?;
+        let payout = self.compute_payout(score, components.compliance_multiplier_bps)?;
+        if payout.is_zero() {
+            return make_skip(RewardSkipReason::ZeroPayout, score);
+        }
         let metadata = build_metadata(
             components,
             base_score,
@@ -287,20 +338,29 @@ impl RelayRewardCalculator {
     fn compute_components(&self, metrics: &RelayEpochMetricsV1) -> RewardComponents {
         let availability = metrics.uptime_ratio_per_mille();
         let bandwidth = {
+            // The target is at most `u128::MAX / 1_000`, so a saturated product still caps at 1,000.
             let scaled = metrics.verified_bandwidth_bytes.saturating_mul(1_000);
             let ratio = scaled / self.config.bandwidth_target_bytes;
             ratio.min(1_000) as u16
         };
-        let penalty = self.config.warning_penalty_per_mille.min(1_000);
-        let compliance = match metrics.compliance {
-            RelayComplianceStatusV1::Clean => 1_000,
-            RelayComplianceStatusV1::Warning => 1_000u16.saturating_sub(penalty),
+        let compliance_multiplier_bps = match metrics.compliance {
+            RelayComplianceStatusV1::Clean => Self::FULL_BPS,
+            RelayComplianceStatusV1::Warning => {
+                Self::FULL_BPS - self.config.warning_penalty_basis_points
+            }
             RelayComplianceStatusV1::Suspended => 0,
+        };
+        let verified_share = {
+            let verified = u64::try_from(metrics.measurement_ids.len()).unwrap_or(u64::MAX);
+            let share =
+                verified.saturating_mul(1_000) / u64::from(self.config.scheduled_measurements);
+            share.min(1_000) as u16
         };
         RewardComponents {
             availability_per_mille: availability,
             bandwidth_per_mille: bandwidth,
-            compliance_per_mille: compliance,
+            compliance_multiplier_bps,
+            verified_share_per_mille: verified_share,
         }
     }
     fn apply_weights(&self, components: RewardComponents) -> u16 {
@@ -309,17 +369,14 @@ impl RelayRewardCalculator {
             .saturating_mul(u32::from(self.config.weights.availability_bps));
         let bandwidth = u32::from(components.bandwidth_per_mille)
             .saturating_mul(u32::from(self.config.weights.bandwidth_bps));
-        let compliance = u32::from(components.compliance_per_mille)
-            .saturating_mul(u32::from(self.config.weights.compliance_bps));
-        let weighted = availability
+        availability
             .saturating_add(bandwidth)
-            .saturating_add(compliance);
-        weighted
             .checked_div(total_weight)
             .map_or(0, |score| score.min(1_000) as u16)
     }
     fn apply_exit_bonus(&self, score: u16, exit_capable: bool) -> u16 {
-        if exit_capable && self.config.exit_bonus_per_mille > 0 {
+        // The bonus raises a performing exit. It never pays an idle one.
+        if exit_capable && score > 0 {
             score
                 .saturating_add(self.config.exit_bonus_per_mille)
                 .min(1_000)
@@ -327,13 +384,18 @@ impl RelayRewardCalculator {
             score
         }
     }
-    fn compute_payout(&self, score: u16) -> Result<Quantity, RelayIncentiveError> {
-        let score_numeric = Numeric::try_new(u128::from(score), Self::SCORE_SCALE_PER_MILLE)
+    fn compute_payout(
+        &self,
+        score: u16,
+        multiplier_bps: u16,
+    ) -> Result<Quantity, RelayIncentiveError> {
+        let factor = u128::from(score) * u128::from(multiplier_bps);
+        let factor = Numeric::try_new(factor, Self::FACTOR_SCALE)
             .map_err(|_| RelayIncentiveError::NumericScale)?;
         self.config
             .epoch_base_payout
             .try_mul_div_decimal_round(
-                &score_numeric,
+                &factor,
                 &Numeric::one(),
                 Self::PAYOUT_SCALE,
                 RoundingMode::TowardZero,
@@ -463,8 +525,13 @@ fn build_metadata(
     );
     metadata_insert(
         &mut metadata,
-        "compliance_per_mille",
-        Json::new(u64::from(components.compliance_per_mille)),
+        "compliance_multiplier_bps",
+        Json::new(u64::from(components.compliance_multiplier_bps)),
+    );
+    metadata_insert(
+        &mut metadata,
+        "verified_share_per_mille",
+        Json::new(u64::from(components.verified_share_per_mille)),
     );
     metadata_insert(
         &mut metadata,
@@ -499,14 +566,6 @@ fn metadata_insert(metadata: &mut Metadata, key: &str, value: impl Into<Json>) {
         metadata.insert(name, value);
     }
 }
-fn skip_reason_label(reason: RewardSkipReason) -> &'static str {
-    match reason {
-        RewardSkipReason::InsufficientBond => "insufficient_bond",
-        RewardSkipReason::ComplianceSuspended => "compliance_suspended",
-        RewardSkipReason::BondAssetMismatch => "bond_asset_mismatch",
-        RewardSkipReason::ZeroScore => "zero_score",
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,8 +595,6 @@ mod tests {
                 "xor".parse().unwrap(),
             ),
             uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         }
     }
     fn bond(exit_capable: bool, amount: u64) -> RelayBondLedgerEntryV1 {
@@ -567,7 +624,7 @@ mod tests {
             compliance,
             reward_score: 0,
             confidence_floor_per_mille: 1_000,
-            measurement_ids: Vec::new(),
+            measurement_ids: (0..10).map(|id| [id; 32]).collect(),
             metadata: Metadata::default(),
         }
     }
@@ -582,14 +639,15 @@ mod tests {
     fn config() -> RewardConfig {
         RewardConfig {
             policy: default_policy(),
+            scheduled_measurements: 10,
+            verified_share_floor_per_mille: 900,
             weights: RewardWeights {
-                availability_bps: 5_000,
+                availability_bps: 6_000,
                 bandwidth_bps: 4_000,
-                compliance_bps: 1_000,
             },
             bandwidth_target_bytes: 1_000_000,
             epoch_base_payout: quantity(10),
-            warning_penalty_per_mille: 200,
+            warning_penalty_basis_points: 200,
             exit_bonus_per_mille: 100,
         }
     }
@@ -616,7 +674,8 @@ mod tests {
             RewardComponents {
                 availability_per_mille: 1_000,
                 bandwidth_per_mille: 1_000,
-                compliance_per_mille: 1_000
+                compliance_multiplier_bps: 10_000,
+                verified_share_per_mille: 1_000,
             }
         );
         assert_eq!(instruction.reward_score, 1_000);
@@ -678,7 +737,7 @@ mod tests {
         assert_eq!(reason, RewardSkipReason::BondAssetMismatch);
     }
     #[test]
-    fn warning_penalty_reduces_score() {
+    fn warning_penalty_scales_the_payout_and_leaves_the_score() {
         let calc = RelayRewardCalculator::new(config()).expect("config valid");
         let metrics = metrics(RelayComplianceStatusV1::Warning, 3_600, 3_600, 1_000_000);
         let bond = bond(false, 2_000);
@@ -689,16 +748,102 @@ mod tests {
         let RewardDecision::Rewarded { instruction, .. } = decision else {
             panic!("expected rewarded outcome");
         };
-        println!(
-            "warning payout={} score={}",
-            instruction.payout_amount, instruction.reward_score
+        assert_eq!(instruction.payout_amount, scaled_quantity(98, 1));
+        assert_eq!(instruction.reward_score, 1_000);
+    }
+    fn skip_reason(cfg: RewardConfig, metrics: &RelayEpochMetricsV1) -> Option<RewardSkipReason> {
+        let calc = RelayRewardCalculator::new(cfg).expect("config valid");
+        match calc
+            .evaluate(
+                metrics,
+                &bond(true, 2_000),
+                &sample_account("relay"),
+                1,
+                None,
+                None,
+            )
+            .expect("evaluation succeeds")
+        {
+            RewardDecision::Skipped {
+                reason,
+                instruction,
+                ..
+            } => {
+                assert!(instruction.is_zero_amount());
+                let key = Name::from_str("skip_reason").expect("name");
+                assert_eq!(
+                    instruction.metadata.get(&key),
+                    Some(&Json::new(reason.label()))
+                );
+                Some(reason)
+            }
+            RewardDecision::Rewarded { instruction, .. } => {
+                assert!(!instruction.is_zero_amount());
+                None
+            }
+        }
+    }
+    #[test]
+    fn idle_relay_earns_nothing_at_any_penalty() {
+        // Before the fix the compliance weight alone paid 2% of the base reward at 200 basis
+        // points, and all of it at 10,000. The exit bonus must not pay an idle exit either.
+        for penalty in [0, 200, 10_000] {
+            let mut cfg = config();
+            cfg.policy.uptime_floor_per_mille = 0;
+            cfg.warning_penalty_basis_points = penalty;
+            let idle = metrics(RelayComplianceStatusV1::Clean, 0, 3_600, 0);
+            assert_eq!(skip_reason(cfg, &idle), Some(RewardSkipReason::ZeroScore));
+        }
+    }
+    #[test]
+    fn uptime_and_verified_share_floors_pay_at_the_floor_and_not_below() {
+        let clean = |uptime| metrics(RelayComplianceStatusV1::Clean, uptime, 1_000, 1_000_000);
+        assert_eq!(skip_reason(config(), &clean(900)), None);
+        assert_eq!(
+            skip_reason(config(), &clean(899)),
+            Some(RewardSkipReason::UptimeBelowFloor)
         );
-        assert!(
-            instruction.payout_amount < quantity(10),
-            "payout should shrink under warning penalty (got {})",
-            instruction.payout_amount
+        let mut measured = clean(1_000);
+        measured.measurement_ids.pop();
+        assert_eq!(skip_reason(config(), &measured), None);
+        measured.measurement_ids.pop();
+        assert_eq!(
+            skip_reason(config(), &measured),
+            Some(RewardSkipReason::VerifiedShareBelowFloor)
         );
-        assert_eq!(instruction.reward_score, 980);
+        // The confidence that verifiers sign is judged before settlement, not here.
+        let mut measured = clean(1_000);
+        measured.confidence_floor_per_mille = 1;
+        assert_eq!(skip_reason(config(), &measured), None);
+        let mut unscheduled = config();
+        unscheduled.scheduled_measurements = 0;
+        assert_eq!(
+            RelayRewardCalculator::new(unscheduled).expect_err("no schedule"),
+            RelayIncentiveError::NoScheduledMeasurements
+        );
+    }
+    #[test]
+    fn full_warning_penalty_is_a_labelled_skip() {
+        let mut cfg = config();
+        cfg.warning_penalty_basis_points = 10_000;
+        let warned = metrics(RelayComplianceStatusV1::Warning, 3_600, 3_600, 1_000_000);
+        assert_eq!(
+            skip_reason(cfg.clone(), &warned),
+            Some(RewardSkipReason::ZeroPayout)
+        );
+        cfg.warning_penalty_basis_points = 10_001;
+        assert_eq!(
+            RelayRewardCalculator::new(cfg).expect_err("penalty above the payout"),
+            RelayIncentiveError::InvalidPenalty { penalty: 10_001 }
+        );
+    }
+    #[test]
+    fn skip_labels_are_unique() {
+        let labels: std::collections::BTreeSet<_> = RewardSkipReason::ALL
+            .into_iter()
+            .map(RewardSkipReason::label)
+            .collect();
+        assert_eq!(labels.len(), RewardSkipReason::ALL.len());
     }
     #[test]
     fn zero_weights_rejected() {
@@ -706,10 +851,9 @@ mod tests {
         cfg.weights = RewardWeights {
             availability_bps: 0,
             bandwidth_bps: 0,
-            compliance_bps: 0,
         };
         let err = RelayRewardCalculator::new(cfg).expect_err("should fail");
-        matches!(err, RelayIncentiveError::InvalidWeights { .. });
+        assert_eq!(err, RelayIncentiveError::InvalidWeights { total: 0 });
     }
     #[test]
     fn zero_bandwidth_target_rejected() {
@@ -717,6 +861,10 @@ mod tests {
         cfg.bandwidth_target_bytes = 0;
         let err = RelayRewardCalculator::new(cfg).expect_err("should fail");
         assert_eq!(err, RelayIncentiveError::ZeroBandwidthTarget);
+        let mut cfg = config();
+        cfg.bandwidth_target_bytes = u128::MAX / 1_000 + 1;
+        let err = RelayRewardCalculator::new(cfg).expect_err("should fail");
+        assert_eq!(err, RelayIncentiveError::BandwidthTargetTooLarge);
     }
     #[test]
     fn sub_nano_base_payout_is_rejected() {
@@ -734,7 +882,9 @@ mod tests {
         cfg.epoch_base_payout = scaled_quantity(1, 9);
         let calculator = RelayRewardCalculator::new(cfg).expect("nano-XOR payout config");
         assert_eq!(
-            calculator.compute_payout(500).expect("rounded payout"),
+            calculator
+                .compute_payout(500, 10_000)
+                .expect("rounded payout"),
             Quantity::zero(),
             "half a nano-XOR must be rounded explicitly toward zero"
         );
@@ -749,7 +899,7 @@ mod tests {
             .expect("maximum nano-XOR mantissa is a quantity");
         let calculator = RelayRewardCalculator::new(cfg).expect("boundary payout config");
         let payout = calculator
-            .compute_payout(500)
+            .compute_payout(500, 10_000)
             .expect("wide half-product rounds before the final bound");
         let expected_mantissa = maximum
             .checked_div_rem(&BigInt::from(2_i32))

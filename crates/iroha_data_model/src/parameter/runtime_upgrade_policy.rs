@@ -1,16 +1,18 @@
-//! Committed notice policy of governed runtime changes (`specs/live_runtime_upgrades.md` §6,
+//! Committed notice and support policy of governed runtime changes (`specs/live_runtime_upgrades.md` §6,
 //! "Notice"; custom parameter `runtime_upgrade_policy_v1`).
 //!
 //! A change set becomes eligible only after both its block floor and its committed-time floor
-//! have passed. Admission of a proposal freezes the policy in force into its record, so a later
-//! parameter update never changes the notice of a change already proposed. Notice is a lower
-//! bound: it never bypasses governance and never produces empty blocks.
+//! have passed. Proposal admission freezes its minimum notice. Scheduling freezes the number
+//! of heights available to gather support for an ordinary change. Later parameter updates
+//! cannot alter either frozen value. Neither bound produces empty blocks.
 //!
 //! Missing or malformed committed state never falls back to these defaults: a root without the
 //! committed parameter admits no change set, and
 //! [`RuntimeUpgradePolicyV1::from_custom_parameter`] refuses another identity, an oversized,
 //! malformed, non-canonical or invalid payload. The defaults are the production values the
 //! design recommends; a testnet commits shorter values through the same parameter.
+
+use std::num::NonZeroU64;
 
 use iroha_primitives::json::Json;
 
@@ -29,7 +31,7 @@ pub enum RuntimeUpgradePolicyErrorV1 {
     DisableShorterThanActivation,
 }
 
-/// Minimum notice of each kind of governed runtime change.
+/// Minimum activation and disable notices and the support window for ordinary changes.
 #[derive(
     Clone,
     Copy,
@@ -51,11 +53,14 @@ pub struct RuntimeUpgradePolicyV1 {
     pub activation: RuntimeNoticeV1,
     /// Notice of a change that disables or retires definitions.
     pub disable: RuntimeNoticeV1,
+    /// Number of eligible heights, beginning at the change set's effective height.
+    pub support_window_blocks: NonZeroU64,
 }
 
 impl Default for RuntimeUpgradePolicyV1 {
     /// The production values of `live_runtime_upgrades.md` §6: 3,600 blocks and 14 days to
-    /// activate, 3,600 blocks and 30 days to disable, and a 24-hour cushion after approval.
+    /// activate, 3,600 blocks and 30 days to disable, a 24-hour cushion after approval and
+    /// a support window of 10,800 blocks.
     fn default() -> Self {
         const DAY_MS: u64 = 24 * 60 * 60 * 1000;
         Self {
@@ -69,6 +74,7 @@ impl Default for RuntimeUpgradePolicyV1 {
                 ms: 30 * DAY_MS,
                 approval_cushion_ms: DAY_MS,
             },
+            support_window_blocks: NonZeroU64::new(10_800).expect("positive support window"),
         }
     }
 }
@@ -142,6 +148,11 @@ impl RuntimeUpgradePolicyV1 {
         let payload = Json::try_new(self).map_err(|_| {
             RuntimeUpgradePolicyErrorV1::CustomParameter("payload cannot be serialized")
         })?;
+        if payload.get().len() > Self::MAX_PAYLOAD_BYTES {
+            return Err(RuntimeUpgradePolicyErrorV1::CustomParameter(
+                "payload exceeds 1024 bytes",
+            ));
+        }
         Ok(CustomParameter::new(Self::parameter_id().clone(), payload))
     }
 }
@@ -157,6 +168,41 @@ mod tests {
         assert_eq!(
             RuntimeUpgradePolicyV1::from_custom_parameter(&parameter),
             Ok(policy)
+        );
+    }
+
+    #[test]
+    fn support_window_is_a_required_positive_policy_field_outside_both_notices() {
+        let mut policy = RuntimeUpgradePolicyV1::default();
+        assert_eq!(policy.support_window_blocks.get(), 10_800);
+        let parameter = policy.to_custom_parameter().unwrap();
+        let mut value: norito::json::Value =
+            norito::json::from_str(parameter.payload().get()).unwrap();
+        let field = "support_window_blocks";
+        let reject = |value: &norito::json::Value| {
+            let parameter = CustomParameter::new(
+                RuntimeUpgradePolicyV1::parameter_id().clone(),
+                Json::try_new(value).unwrap(),
+            );
+            assert!(RuntimeUpgradePolicyV1::from_custom_parameter(&parameter).is_err());
+        };
+        assert!(value.as_object_mut().unwrap().remove(field).is_some());
+        reject(&value);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert(field.into(), 0_u64.into());
+        reject(&value);
+        policy.support_window_blocks = NonZeroU64::MAX;
+        let parameter = policy.to_custom_parameter().unwrap();
+        assert_eq!(
+            RuntimeUpgradePolicyV1::from_custom_parameter(&parameter),
+            Ok(policy)
+        );
+        let bytes = norito::to_bytes(&policy).unwrap();
+        assert_eq!(
+            norito::decode_from_bytes::<RuntimeUpgradePolicyV1>(&bytes).unwrap(),
+            policy
         );
     }
 

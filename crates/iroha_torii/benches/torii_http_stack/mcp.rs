@@ -224,7 +224,7 @@ async fn measure<F: Future<Output = Bytes>>(
     let first_wall = first_start.elapsed();
     let first_cpu = process_cpu_time()
         .checked_sub(first_cpu_start)
-        .expect("process CPU clock regressed");
+        .expect("process CPU time never decreases");
     probe.check(&expected);
     let body_digest = blake3::hash(&expected);
     eprintln!(
@@ -246,7 +246,7 @@ async fn measure<F: Future<Output = Bytes>>(
     let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations_before;
     let bytes = ALLOCATED_BYTES.load(Ordering::Relaxed) - bytes_before;
     for response in &responses {
-        if response != &expected {
+        if *response != expected {
             probe.check(response);
         }
     }
@@ -265,11 +265,11 @@ async fn measure<F: Future<Output = Bytes>>(
         wall += start.elapsed();
         cpu += process_cpu_time()
             .checked_sub(start_cpu)
-            .expect("process CPU clock regressed");
+            .expect("process CPU time never decreases");
         for response in &responses {
             // Routed targets can return per-request headers. Validate full replies
             // outside the timer so client JSON parsing does not enter the measurement.
-            if response != &expected {
+            if *response != expected {
                 probe.check(response);
             }
             requests += 1;

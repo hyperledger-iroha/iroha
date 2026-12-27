@@ -70,8 +70,8 @@ fn select_access(
     let DefinitionDescriptorV1::Implementation(inner) = &mut implementation else {
         panic!("implementation");
     };
-    inner.reads = reads;
-    inner.writes = writes;
+    inner.reads = reads.into();
+    inner.writes = writes.into();
     inner.limits.max_effects = effects;
     let replacement = implementation.id().unwrap();
     binding.implementation = replacement;
@@ -487,4 +487,56 @@ fn carrier_queue_allocator_refusal_preserves_original_cause_and_returns_all_cred
         Err(ivm::VMError::Deferred(VmDeferral::AllocatorDeferred(_)))
     ));
     assert_eq!(budget.reserved_bytes(), before);
+}
+
+/// t6 (`specs/account_id_commitment.md` section 7.1, ruling C3): a generic carrier's
+/// artifacts write carrier storage only. An instruction effect, such as a rekey whose record
+/// the fee meter would reserve, refuses the whole artifact group before anything applies, so
+/// a carrier reserves no controller record gas. Its fee quote prices the declared gas limit,
+/// and the meter caps its work and any record gas by that limit all the same.
+#[test]
+fn carrier_artifacts_refuse_instruction_effects_and_reserve_no_record_gas() {
+    use crate::executor::ExecutionFeeExemption;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::{
+        account::{MultisigMember, MultisigPolicy},
+        isi::AddSignatory,
+    };
+
+    let (state, instruction, candidate) =
+        fixture::fixture(fixture::program(&[ivm_abi::encoding::wide::encode_halt()]));
+    let mut block = state.block(fixture::header());
+    candidate.install(&mut block);
+    let mut transaction = block.transaction();
+    table(&mut transaction, false, true, 1);
+    let source = fixture::source(&transaction, &instruction);
+    fixture::bind_source(&mut transaction, &source);
+    transaction
+        .begin_execution_fee_meter(&source, 1, ExecutionFeeExemption::Charged)
+        .unwrap();
+    let key = |seed: u8| {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    };
+    let policy = MultisigPolicy::new(1, vec![MultisigMember::new(key(1), 1).unwrap()]).unwrap();
+    let rekey: InstructionBox = AddSignatory::new(AccountId::new_multisig(policy), key(2)).into();
+    let mut host = CoreHostImpl::<'_, '_, NoQueryState>::for_carrier(
+        ALICE_ID.clone(),
+        &transaction,
+        &instruction,
+    )
+    .unwrap();
+    host.enqueue_priced_instruction(rekey);
+    assert_eq!(host.queued.len(), 1, "the effect is queued, not dropped");
+    let artifacts = host.into_execution_artifacts(None).unwrap();
+    let refusal = artifacts
+        .apply_to_transaction(&mut transaction, &ALICE_ID)
+        .unwrap_err();
+    assert!(
+        matches!(&refusal, ValidationFail::NotPermitted(reason) if reason.contains("foreign effect")),
+        "{refusal:?}"
+    );
+    assert_eq!(transaction.execution_fee_controller_record_gas(), 0);
+    assert_eq!(transaction.execution_fee_instruction_record_gas(), 0);
 }

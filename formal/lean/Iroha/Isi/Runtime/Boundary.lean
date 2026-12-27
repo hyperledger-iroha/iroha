@@ -56,6 +56,8 @@ structure State where
   committee : List Nat
   /-- `lifecycle_installed`. -/
   installed : Bool
+  /-- `keyed_state::selected` on this root's executing selection. -/
+  keyed : Bool
   /-- A committed and well-formed `RuntimeCheckpointPolicyV1` parameter. -/
   policy : Option Policy
   boundaries : List Boundary
@@ -79,7 +81,7 @@ def insertB (b : Boundary) (l : List Boundary) : List Boundary :=
 /-! ## Anchor -/
 
 def anchorGuards (c : Crypto) (r : Record) (ss : List Statement) (w : World State) : Guards :=
-  [(w.fam.boundaries.isEmpty, .policy), (r.network == w.fam.network, .policy)] ++
+  [(w.fam.keyed, .policy), (w.fam.boundaries.isEmpty, .policy), (r.network == w.fam.network, .policy)] ++
   committedBlock w.fam r.height r.blockHash ++
   coverage w.fam.committee Statement.validator (c.anchorOk r) ss
 
@@ -89,7 +91,7 @@ def ratify (c : Crypto) (_ : AccountId) (r : Record) (ss : List Statement) : Pro
 
 theorem ratify_ok (c a r ss) (w w' : World State) :
     (ratify c a r ss).run w = .ok ((), w') ↔
-      w.fam.boundaries = [] ∧ r.network = w.fam.network ∧
+      w.fam.keyed = true ∧ w.fam.boundaries = [] ∧ r.network = w.fam.network ∧
       (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧ hashAt w.fam r.height = some r.blockHash ∧
       (∀ g ∈ coverage w.fam.committee Statement.validator (c.anchorOk r) ss, g.1 = true) ∧
       w' = { w with fam := { w.fam with boundaries := [.anchor r ss] } } := by
@@ -97,10 +99,10 @@ theorem ratify_ok (c a r ss) (w w' : World State) :
     List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true, beq_iff_eq,
     decide_eq_true_eq, List.isEmpty_iff, and_assoc]
   constructor
-  · rintro ⟨h1, h2, h3, h4, h5, h6, rfl⟩
-    exact ⟨h1, h2, h3, h4, h5, h6, by simp [h1, insertB]⟩
-  · rintro ⟨h1, h2, h3, h4, h5, h6, rfl⟩
-    exact ⟨h1, h2, h3, h4, h5, h6, by simp [h1, insertB]⟩
+  · rintro ⟨hk, h1, h2, h3, h4, h5, h6, rfl⟩
+    exact ⟨hk, h1, h2, h3, h4, h5, h6, by simp [h1, insertB]⟩
+  · rintro ⟨hk, h1, h2, h3, h4, h5, h6, rfl⟩
+    exact ⟨hk, h1, h2, h3, h4, h5, h6, by simp [h1, insertB]⟩
 
 theorem ratify_within (c a r ss) : (ratify c a r ss).Within Effects.tables := update_within _ _
 
@@ -110,7 +112,7 @@ theorem ratify_authority {c a r ss} {w w' : World State}
     committeeSize w.fam.committee.length = true ∧ w.fam.committee.Nodup ∧
       (ss.map Statement.validator).Nodup ∧
       ∀ m ∈ w.fam.committee, ∃ s ∈ ss, s.validator = m ∧ c.anchorOk r s = true := by
-  have := coverage_full ((ratify_ok ..).1 h).2.2.2.2.1
+  have := coverage_full ((ratify_ok ..).1 h).2.2.2.2.2.1
   exact ⟨this.1, this.2.1, this.2.2.1, this.2.2.2.1⟩
 
 /-- Anyone may relay it: the submitting account does not matter. -/
@@ -120,8 +122,8 @@ theorem ratify_permissionless (c : Crypto) (a b : AccountId) (r ss) (w : World S
 /-- One-shot: no anchor is ratified twice. -/
 theorem ratify_once {c a r ss} {w w' : World State} (h : (ratify c a r ss).run w = .ok ((), w'))
     (b r' ss') : (ratify c b r' ss').run w' = .error .policy := by
-  obtain ⟨_, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
-  simp [ratify, update, anchorGuards, enforce]
+  obtain ⟨hk, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+  simp [ratify, update, anchorGuards, enforce, hk]
 
 /-! ## Floor -/
 
@@ -149,7 +151,7 @@ def effective (s : State) : Nat := s.nowMs + ((policyOf s).map Policy.notice).ge
 
 def raiseGuards (c : Crypto) (f : Floor) (ss : List Statement) (w : World State) : Guards :=
   let s := w.fam
-  [((policyOf s).isSome, .policy), ((latest s).all (fun l => decide (l.effectiveMs ≤ s.nowMs)), .policy),
+  [(s.keyed, .policy), ((policyOf s).isSome, .policy), ((latest s).all (fun l => decide (l.effectiveMs ≤ s.nowMs)), .policy),
    (f.network == s.network, .policy)] ++ committedBlock s f.height f.blockHash ++
   [((latest s).all (fun l => decide (l.floor.height < f.height)) &&
      (anchorOf s).all (fun r => decide (r.height < f.height)), .policy),
@@ -174,6 +176,7 @@ def raise (c : Crypto) (_ : AccountId) (f : Floor) (ss : List Statement) : Prog 
 /-- Every condition of a raise. -/
 structure RaiseOk (c : Crypto) (f : Floor) (ss : List Statement) (p : Policy) (w : World State) :
     Prop where
+  keyed : w.fam.keyed = true
   policy : policyOf w.fam = some p
   elapsed : ∀ l, latest w.fam = some l → l.effectiveMs ≤ w.fam.nowMs
   network : f.network = w.fam.network
@@ -195,18 +198,18 @@ theorem raise_ok (c a f ss) (w w' : World State) :
     decide_eq_true_eq, Bool.and_eq_true, Option.all_eq_true, and_assoc]
   cases hp : policyOf w.fam with
   | none =>
-    simp only [Option.isSome_none, Bool.false_eq_true, false_and, false_iff, not_and]
+    simp only [Option.isSome_none, Bool.false_eq_true, false_and, and_false, false_iff, not_and]
     rintro ⟨p, ok⟩; rw [ok.policy] at hp; cases hp
   | some p =>
     have he : effective w.fam = w.fam.nowMs + p.notice := by simp [effective, hp]
     rw [he]
     constructor
-    · rintro ⟨_, h2, h3, h4, h4', h5, h6, h7, h8, h9, h10, rfl⟩
-      exact ⟨⟨p, hp, h2, h3, ⟨h4, h4'⟩, h5, ⟨h6, h7⟩, h8, h9 p rfl, h10⟩, rfl⟩
+    · rintro ⟨hk, _, h2, h3, h4, h4', h5, h6, h7, h8, h9, h10, rfl⟩
+      exact ⟨⟨p, hk, hp, h2, h3, ⟨h4, h4'⟩, h5, ⟨h6, h7⟩, h8, h9 p rfl, h10⟩, rfl⟩
     · rintro ⟨⟨q, ok⟩, rfl⟩
       have : q = p := by have := ok.policy; rw [hp] at this; cases this; rfl
       subst this
-      exact ⟨rfl, ok.elapsed, ok.network, ok.committed.1, ok.committed.2, ok.block, ok.above.1, ok.above.2,
+      exact ⟨ok.keyed, rfl, ok.elapsed, ok.network, ok.committed.1, ok.committed.2, ok.block, ok.above.1, ok.above.2,
         ok.representable, (fun x hx => by cases hx; exact ok.recoverable), ok.covered, rfl⟩
 
 theorem raise_within (c a f ss) : (raise c a f ss).Within Effects.tables := update_within _ _

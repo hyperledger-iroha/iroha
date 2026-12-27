@@ -13,6 +13,46 @@ fn store() -> (tempfile::TempDir, PrivateDirectory) {
     (temporary, store)
 }
 
+#[test]
+fn regular_removal_requires_the_exact_snapshot_while_a_reader_is_open() {
+    let (_temporary, directory) = store();
+    let owner = OwnerDirectory::open(directory.path()).unwrap();
+    for name in ["original", "other"] {
+        directory
+            .write_atomic(name, b"same", PublishMode::CreateNew)
+            .unwrap();
+        #[cfg(unix)]
+        grant_fixture_public_read(&directory.path().join(name));
+    }
+    let held = owner.open_regular_optional("original").unwrap().unwrap();
+    let expected = FileSnapshot::of(&held, false).unwrap();
+    assert!(
+        !owner
+            .remove_regular_if_snapshot("absent", &expected)
+            .unwrap()
+    );
+    assert_eq!(
+        owner
+            .remove_regular_if_snapshot("other", &expected)
+            .unwrap_err()
+            .to_string(),
+        changed().to_string()
+    );
+    assert!(
+        owner
+            .remove_regular_if_snapshot("original", &expected)
+            .unwrap()
+    );
+    // Windows can defer final deletion until the shared reader closes.
+    drop(held);
+    assert!(
+        !owner
+            .remove_regular_if_snapshot("original", &expected)
+            .unwrap()
+    );
+    assert_eq!(fs::read(directory.path().join("other")).unwrap(), b"same");
+}
+
 fn grant_fixture_public_read(path: &Path) {
     #[cfg(unix)]
     {
@@ -222,6 +262,42 @@ fn interrupted_atomic_staging_cleanup_preserves_original_state_and_lock() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn owner_directory_reclaims_only_interrupted_atomic_writes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().canonicalize().unwrap().join("project");
+    let directory = OwnerDirectory::open_or_create(&path).unwrap();
+    for name in ["state", ".iroha-fs-1-0.tmp", ".iroha-fs-77-12.tmp"] {
+        directory
+            .write_atomic_observed(name, b"bytes", PublishMode::CreateNew, 8, |_, _| Ok(()))
+            .unwrap();
+    }
+    // Close to the staging grammar, but not written by this crate.
+    fs::write(path.join(".iroha-fs-01-0.tmp"), b"foreign").unwrap();
+    assert!(directory.available_bytes().unwrap() > 0);
+    assert_eq!(directory.reclaim_atomic_staging().unwrap(), 2);
+    assert_eq!(directory.reclaim_atomic_staging().unwrap(), 0);
+    let mut left = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    left.sort();
+    assert_eq!(left, [".iroha-fs-01-0.tmp", "state"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_directory_refuses_an_unsafe_staging_name() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().canonicalize().unwrap().join("project");
+    let directory = OwnerDirectory::open_or_create(&path).unwrap();
+    let target = temporary.path().join("target");
+    fs::write(&target, b"kept").unwrap();
+    std::os::unix::fs::symlink(&target, path.join(".iroha-fs-1-0.tmp")).unwrap();
+    assert!(directory.reclaim_atomic_staging().is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"kept");
 }
 
 #[test]
@@ -1255,11 +1331,12 @@ fn retained_child_readers_fit_native_descriptor_limit() {
     }
     let mut retained = Vec::new();
     for index in 0..32 {
-        retained.push(
-            nested
-                .open_retained_private(format!("journal-{index}"))
-                .unwrap(),
-        );
+        let name = format!("journal-{index}");
+        retained.push(if index % 2 == 0 {
+            nested.open_retained_private(name).unwrap()
+        } else {
+            nested.open_retained_regular(name).unwrap()
+        });
     }
     let path = nested.path().to_path_buf();
     drop(nested);
@@ -1305,11 +1382,13 @@ fn retained_child_readers_refuse_replaced_ancestor_and_foreign_child() {
     let reader = ReaderDirectory::open(child.path()).unwrap();
     let files = [
         child.open_retained_private("record").unwrap(),
+        child.open_retained_regular("record").unwrap(),
         reader.open_retained_private("record").unwrap(),
         reader.open_retained_regular("record").unwrap(),
     ];
     for bad in ["../record", "a/record", "", ".", ".."] {
         assert!(child.open_retained_private(bad).is_err());
+        assert!(child.open_retained_regular(bad).is_err());
         assert!(reader.open_retained_private(bad).is_err());
         assert!(reader.open_retained_regular(bad).is_err());
     }
@@ -1332,7 +1411,27 @@ fn retained_child_readers_refuse_replaced_ancestor_and_foreign_child() {
     assert!(reader.open_retained_regular("record").is_err());
     assert!(reader.open_retained_private("record").is_err());
     assert!(child.open_retained_private("record").is_err());
+    assert!(child.open_retained_regular("record").is_err());
     assert_eq!(fs::read(child.path().join("record")).unwrap(), b"foreign");
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_regular_child_keeps_private_directory_policy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_temporary, store) = store();
+    let directory = store.create_child("dispatcher").unwrap();
+    directory
+        .write_atomic("program", b"original", PublishMode::CreateNew)
+        .unwrap();
+    let path = directory.path().join("program");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(directory.open_retained_private("program").is_err());
+    let program = directory.open_retained_regular("program").unwrap();
+    program.revalidate().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(program.revalidate().is_err());
+    assert!(directory.open_retained_regular("program").is_err());
 }
 
 #[test]

@@ -657,6 +657,8 @@ impl CommitteeStateV1 {
     /// saturates ([`rotation_deadline`]).
     ///
     /// The caller records the checkpoint `X.height → keccak256(X)` when it is absent.
+    /// It emits that checkpoint on insertion and immediately before every installation,
+    /// exactly once when both happen together.
     ///
     /// A TON caller also owns the successor keys, and the order matters: V1–V3 come first.
     /// It reads [`Self::successor_needs_keys`] before this call, because the answer compares
@@ -2554,14 +2556,14 @@ mod tests {
                     live,
                 } => {
                     let id = checkpoint_id(header.as_bytes());
-                    if store.record(header.height(), id) {
+                    let recorded = store.record(header.height(), id);
+                    if recorded || rotation.is_some() {
                         events.push(Event::Checkpointed {
                             height: header.height(),
                             id,
                         });
-                        changed = true;
                     }
-                    changed |= high_raised;
+                    changed |= recorded || high_raised;
                     if let Some(rotation) = rotation {
                         let keys_match = certificate
                             .next_keys

@@ -23,20 +23,14 @@ fn assert_smart_contract_error(error: &InstructionExecutionError, expected_messa
     );
 }
 /// A minimal self-describing contract returning Unit from its single entrypoint.
-///
-/// Contract registration is a live ABI V1 path, which admits only baseline artifacts: the
-/// 49-byte baseline header with a positive cycle bound and the baseline instruction encodings.
 fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
-    use ivm_abi::baseline::{
+    use ivm_abi::{
         encoding::wide,
         instruction::wide::{arithmetic, control, memory},
     };
     let meta = ivm::ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
         abi_version,
+        ..ivm::ProgramMetadata::default()
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
@@ -80,12 +74,11 @@ fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
         wide::encode_store(memory::STORE64, 12, 0, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
         wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
         wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         code.extend_from_slice(&instruction.to_le_bytes());
     }
-    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut out = meta.encode();
     out.extend_from_slice(&interface.encode_section());
     out.extend_from_slice(&code);
     ivm::verify_contract_artifact_with_declared_profile(&out)
@@ -95,22 +88,12 @@ fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
 #[test]
 fn minimal_contract_fixture_completes_its_authenticated_unit_table() {
     let program = minimal_ivm_program(1);
-    let metadata = ivm::ProgramMetadata::parse_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .unwrap();
+    let metadata = ivm::ProgramMetadata::parse(&program).unwrap();
     let interface = metadata.contract_interface.as_ref().unwrap();
     assert_eq!(interface.callables.len(), 1);
     let entry_pc = metadata.prefix_len() as u64 + interface.entrypoints[0].entry_pc;
     let mut vm = ivm::IVM::new(100_000);
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .unwrap();
+    vm.load_program(&program).unwrap();
     vm.set_program_counter(entry_pc).unwrap();
     vm.run()
         .expect("fixture returns through its authenticated callable");
@@ -120,7 +103,7 @@ fn minimal_contract_fixture_completes_its_authenticated_unit_table() {
 fn multi_chunk_ivm_program() -> Vec<u8> {
     use iroha_data_model::isi::smart_contract_code::SMART_CONTRACT_CODE_CHUNK_BYTES;
     let mut program = minimal_ivm_program(1);
-    let halt = ivm_abi::baseline::encoding::encode_halt().to_le_bytes();
+    let halt = ivm_abi::encoding::encode_halt().to_le_bytes();
     let minimum_len = SMART_CONTRACT_CODE_CHUNK_BYTES
         .checked_mul(2)
         .and_then(|len| len.checked_add(128))
@@ -1064,7 +1047,7 @@ fn native_finalize_cleans_staging_when_atomic_registration_wins_the_race() {
     .execute(&auth, &mut stx)
     .expect("finalization of already registered code remains idempotent");
     let mut corrupted_program = minimal_ivm_program(1);
-    corrupted_program.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
+    corrupted_program.extend_from_slice(&ivm_abi::encoding::encode_halt().to_le_bytes());
     ivm::verify_contract_artifact_with_declared_profile(&corrupted_program)
         .expect("valid second race artifact");
     let corrupted_hash = ivm::contract_code_hash(&corrupted_program);

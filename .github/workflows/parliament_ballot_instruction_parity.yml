@@ -1,0 +1,131 @@
+name: Parliament ballot proofs instruction-target parity
+
+# The anonymous ballot proofs have a portable path and a hardware path (AES and
+# carry-less multiplication) that must give the same bytes. The Linux pull-request
+# lanes run on x86-64 only. These jobs compile, lint and test both paths on Apple
+# Silicon (NEON, ARM AES, PMULL) and on Intel macOS (AES-NI, PCLMULQDQ).
+# They establish correctness. They do not qualify verification time or memory.
+on:
+  pull_request:
+    paths:
+      - "crates/iroha_zkp_vole/**"
+      - "crates/iroha_parliament_ballot_proof/**"
+      - "crates/iroha_parliament_ballot/**"
+      - "crates/iroha_data_model/src/governance/anonymous_ballot/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/parliament_ballot_instruction_parity.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parliament-ballot-instruction-parity-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      TARGET: ${{ matrix.target }}
+      RECORDS: target/qualification/parliament-ballot/${{ matrix.target }}
+      PROOFS: "-p iroha_zkp_vole -p iroha_parliament_ballot_proof"
+      ACCEL: "iroha_zkp_vole/accel,iroha_parliament_ballot_proof/accel"
+      # Every command of a step runs, whatever an earlier one returned, so one run shows
+      # all failures. Each command is echoed with a leading "+" and its exit is recorded.
+      RUN: |
+        set +e
+        failed=0
+        run() {
+          local name=$1; shift
+          echo "+ $*"
+          "$@" 2>&1 | tee "$RECORDS/$name.log"
+          local code=${PIPESTATUS[0]}
+          echo "$name exit $code" | tee -a "$RECORDS/exits.log"
+          [ "$code" = 0 ] || failed=1
+        }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+          target: ${{ matrix.target }}
+          components: clippy
+          # Tests keep normal compiler warnings; the Clippy step is strict.
+          rustflags: ""
+      - name: Require the CPU's AES and carry-less multiplication
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RECORDS"
+          machine=$(uname -m)
+          # Without them the hardware path is never taken and the accelerated run would prove nothing.
+          if [ "$TARGET" = aarch64-apple-darwin ]; then
+            aes=$(sysctl -n hw.optional.arm.FEAT_AES)
+            pmull=$(sysctl -n hw.optional.arm.FEAT_PMULL)
+            echo "machine=$machine FEAT_AES=$aes FEAT_PMULL=$pmull" | tee "$RECORDS/cpu.log"
+            [ "$machine" = arm64 ] && [ "$aes" = 1 ] && [ "$pmull" = 1 ]
+          else
+            features=" $(sysctl -n machdep.cpu.features) "
+            echo "machine=$machine features=$features" | tee "$RECORDS/cpu.log"
+            [ "$machine" = x86_64 ]
+            case $features in *" AES "*) ;; *) echo "no AES"; exit 1 ;; esac
+            case $features in *" PCLMULQDQ "*) ;; *) echo "no PCLMULQDQ"; exit 1 ;; esac
+          fi
+      - name: Test the proof crates on the hardware path
+        shell: bash
+        run: |
+          eval "$RUN"
+          run test-accel cargo test --release --locked --target "$TARGET" $PROOFS --features "$ACCEL" --no-fail-fast -- --test-threads=4
+          run test-accel-diagnostics cargo test --release --locked --target "$TARGET" -p iroha_parliament_ballot_proof --features accel,diagnostics --no-fail-fast -- --test-threads=4
+          run test-tools cargo test --release --locked --target "$TARGET" -p iroha_parliament_ballot_proof --features accel,diagnostics --example parliament_ballot_qualify --example resource_contract --example prover_lifecycle --no-fail-fast -- --test-threads=1
+          exit "$failed"
+      - name: Test the proof crates on the portable path
+        if: always()
+        shell: bash
+        run: |
+          eval "$RUN"
+          run test-portable cargo test --release --locked --target "$TARGET" $PROOFS --no-fail-fast -- --test-threads=4
+          exit "$failed"
+      - name: Test the ballot crate on both paths
+        if: always()
+        shell: bash
+        run: |
+          eval "$RUN"
+          run test-ballot-accel cargo test --release --locked --target "$TARGET" -p iroha_parliament_ballot --features accel --lib --tests --no-fail-fast -- --test-threads=4
+          run test-probe-accel cargo test --release --locked --target "$TARGET" -p iroha_parliament_ballot --features accel --example canonical_resource_probe --example canonical_resource_fixtures --no-fail-fast -- --test-threads=1
+          run test-ballot-portable cargo test --release --locked --target "$TARGET" -p iroha_parliament_ballot --lib --tests --no-fail-fast -- --test-threads=4
+          run test-probe-portable cargo test --release --locked --target "$TARGET" -p iroha_parliament_ballot --example canonical_resource_probe --no-fail-fast -- --test-threads=1
+          exit "$failed"
+      - name: Lint both paths strictly
+        if: always()
+        shell: bash
+        run: |
+          eval "$RUN"
+          run clippy-accel cargo clippy --release --locked --target "$TARGET" $PROOFS --all-targets --features "$ACCEL,iroha_parliament_ballot_proof/diagnostics" -- -D warnings
+          run clippy-portable cargo clippy --release --locked --target "$TARGET" $PROOFS --all-targets -- -D warnings
+          run clippy-ballot cargo clippy --release --locked --target "$TARGET" -p iroha_parliament_ballot --all-targets --features accel -- -D warnings
+          exit "$failed"
+      - name: Retain the test records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: parliament-ballot-${{ matrix.target }}-${{ github.run_id }}
+          path: target/qualification/parliament-ballot/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14

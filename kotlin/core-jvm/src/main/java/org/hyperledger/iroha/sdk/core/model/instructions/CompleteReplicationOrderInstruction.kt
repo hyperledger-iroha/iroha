@@ -175,13 +175,13 @@ class CompleteReplicationOrderInstruction(
                 ),
             )
             return CompleteReplicationOrderInstruction(
-                orderId = require(arguments, "order_id"),
-                providerId = require(arguments, "provider_id"),
+                orderId = arguments.requiredArgument("order_id"),
+                providerId = arguments.requiredArgument("provider_id"),
                 completionEpoch = requireLong(arguments, "completion_epoch"),
-                expectedAuthority = parseAuthority(require(arguments, "expected_authority")),
+                expectedAuthority = parseAuthority(arguments.requiredArgument("expected_authority")),
                 expectedAssignmentRevision =
                     requireLong(arguments, "expected_assignment_revision"),
-                finalizedAnchor = parseAnchor(require(arguments, "finalized_anchor")),
+                finalizedAnchor = parseAnchor(arguments.requiredArgument("finalized_anchor")),
             )
         }
 
@@ -222,14 +222,8 @@ class CompleteReplicationOrderInstruction(
             return anchor
         }
 
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long =
-            requireLongLiteral(require(arguments, key), "Instruction argument '$key'")
+            requireLongLiteral(arguments.requiredArgument(key), "Instruction argument '$key'")
 
         private fun requireLongLiteral(value: String, context: String): Long {
             try {

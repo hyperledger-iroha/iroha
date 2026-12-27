@@ -9,16 +9,34 @@ use crate::{
     block::{BlockHeader, SignedBlock},
     isi::SetParameter,
     parameter::{
-        Parameter,
+        CustomParameter, Parameter,
         system::{ConsensusMode, SumeragiNposParameters},
     },
     sumeragi::epoch::{
-        ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1, ValidatorEpochContextV1,
+        BeaconEpochBindingV1, ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1,
+        ValidatorEpochContextV1,
     },
-    transaction::{Executable, TransactionDomain},
+    transaction::{
+        Executable, TransactionDomain,
+        signed::{EncodeRefusal, TransactionSignatureError},
+    },
 };
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_model_base::peer::PeerId;
+
+const PQ_BEACON_PARAMETER_ID: &str = "sumeragi_pq_beacon";
+
+/// Exact opt-in for the Global NPoS hash-commitment beacon. Include it once
+/// among the original signed genesis instructions to select the V1 policy.
+#[must_use]
+pub fn pq_beacon_parameter_v1() -> CustomParameter {
+    CustomParameter::new(
+        PQ_BEACON_PARAMETER_ID
+            .parse()
+            .expect("fixed PQ beacon parameter id"),
+        iroha_primitives::json::Json::new("v1"),
+    )
+}
 
 /// An invalid signed genesis or its original, unfinished JSON decoding attempt.
 ///
@@ -32,6 +50,74 @@ pub enum GenesisReadError {
     /// The original signed parameter decoder did not complete successfully.
     #[error("signed genesis JSON: {0}")]
     Json(#[from] norito::json::Error),
+    /// This build lacks the implementation that a registered key, signer key
+    /// or original signature needs. Not a verdict on the genesis: a node with the
+    /// implementation authenticates the same bytes, so a caller defers
+    /// (`ExecutionDeferral::CryptoImplementationUnavailable`) and never reports
+    /// the genesis invalid or foreign.
+    #[error("{0}")]
+    CryptoImplementationUnavailable(iroha_crypto::UnsupportedImplementation),
+    /// This node could not encode a signed genesis message: the signed message
+    /// of an original transaction signature, or the signed genesis block that
+    /// the pinned reader encodes again to compare with the pinned bytes,
+    /// including checkpoint wire and configuration fingerprint work. A
+    /// local allocation failed, or the caller's encode-work allowance ran out
+    /// ([`EncodeRefusal::is_local`]). Not a verdict on the genesis: a node with
+    /// the memory or the allowance authenticates the same bytes, so a caller
+    /// defers (`ExecutionDeferral::AllocationUnavailable` or
+    /// `ActiveMemoryCapacity`) and never reports the genesis invalid or foreign.
+    /// A message with no canonical encoding, which every node finds, stays
+    /// invalid.
+    #[error("this node could not encode a signed genesis message: {0}")]
+    MessageUnencoded(EncodeRefusal),
+}
+
+impl GenesisReadError {
+    /// Whether this is a refusal of this node and not of the genesis: a missing
+    /// implementation or a signed message this node could not encode. A caller
+    /// defers on it.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        match self {
+            Self::CryptoImplementationUnavailable(_) => true,
+            Self::MessageUnencoded(refusal) => refusal.is_local(),
+            Self::Invalid(_) | Self::Json(_) => false,
+        }
+    }
+
+    /// Preserve an unfinished canonical encoding before its work scope ends.
+    pub(super) fn from_encoding(error: norito::Error) -> Self {
+        let refusal = EncodeRefusal::classify(&error);
+        if refusal.is_local() {
+            Self::MessageUnencoded(refusal)
+        } else {
+            Self::Invalid(error.to_string())
+        }
+    }
+
+    /// Keep a missing local implementation apart from a refused signature or key.
+    fn from_crypto(error: iroha_crypto::Error) -> Self {
+        match error {
+            iroha_crypto::Error::UnsupportedImplementation(original) => {
+                Self::CryptoImplementationUnavailable(original)
+            }
+            refused => Self::Invalid(refused.to_string()),
+        }
+    }
+
+    /// As [`Self::from_crypto`], for a transaction signature, which also keeps a
+    /// signed message this node could not encode apart from a refused signature.
+    fn from_transaction_signature(error: TransactionSignatureError) -> Self {
+        match error {
+            TransactionSignatureError::UnsupportedImplementation(original) => {
+                Self::CryptoImplementationUnavailable(original)
+            }
+            TransactionSignatureError::MessageUnencoded(refusal) if refusal.is_local() => {
+                Self::MessageUnencoded(refusal)
+            }
+            refused => Self::Invalid(refused.to_string()),
+        }
+    }
 }
 
 impl From<String> for GenesisReadError {
@@ -122,10 +208,22 @@ fn authenticate_with_policy<P: PolicySource>(
         .external_transactions()
         .next()
         .ok_or("signed genesis is empty")?;
-    let signer = first
-        .authority()
-        .try_signatory()
-        .ok_or("genesis requires one exact signing authority")?;
+    // Genesis transactions carry their witness like any other
+    // (`specs/account_id_commitment.md` section 6.10): the signer is the first
+    // transaction's bound single key, and a multisig witness has none.
+    let signer = &first
+        .bound_authority_witness()
+        .map_err(|_| "genesis requires one exact signing authority")?
+        .view()
+        .single_public_key()
+        .map_err(|error| -> P::Error {
+            match error {
+                crate::account::WitnessKeyError::UnsupportedImplementation(original) => {
+                    GenesisReadError::CryptoImplementationUnavailable(original).into()
+                }
+                _ => "genesis requires one exact signing authority".into(),
+            }
+        })?;
     let mut signatures = genesis.signatures();
     let signature = signatures
         .next()
@@ -136,17 +234,18 @@ fn authenticate_with_policy<P: PolicySource>(
     signature
         .signature()
         .verify_hash(signer, genesis.hash())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| P::Error::from(GenesisReadError::from_crypto(error)))?;
     let mut npos_seen = false;
+    let mut pq_beacon = false;
     for (transaction_index, transaction) in genesis.external_transactions().enumerate() {
-        if transaction.authority().try_signatory() != Some(signer)
+        if transaction.authority().bind_signer_key(signer).is_err()
             || transaction.domain() != &TransactionDomain::Genesis
         {
             return Err("genesis transaction changes its signing authority or domain".into());
         }
         transaction
             .verify_signature()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| P::Error::from(GenesisReadError::from_transaction_signature(error)))?;
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return Err("genesis epoch authority requires explicit signed instructions".into());
         };
@@ -157,6 +256,15 @@ fn authenticate_with_policy<P: PolicySource>(
             let Parameter::Custom(custom) = set.inner() else {
                 continue;
             };
+            if custom.id().name().as_ref() == PQ_BEACON_PARAMETER_ID {
+                // Compare the exact canonical JSON text without reparsing
+                // a potentially unbounded or ambiguous policy object.
+                if pq_beacon || custom.payload().get() != r#""v1""# {
+                    return Err("duplicate or invalid signed PQ beacon policy".into());
+                }
+                pq_beacon = true;
+                continue;
+            }
             if custom.id() != &SumeragiNposParameters::parameter_id() {
                 continue;
             }
@@ -172,6 +280,14 @@ fn authenticate_with_policy<P: PolicySource>(
         return Err("genesis metadata does not bind the current native protocol".into());
     }
     let mode = ConsensusMode::from(metadata.mode);
+    if pq_beacon
+        && (mode != ConsensusMode::Npos
+            || metadata.sumeragi_context.root_scope
+                != crate::block::consensus::SumeragiRootScope::Global
+            || signer.try_algorithm() != Ok(iroha_crypto::Algorithm::MlDsa))
+    {
+        return Err("PQ beacon requires ML-DSA signed Global NPoS genesis".into());
+    }
     let network_id = NetworkId::from_genesis_hash(genesis.hash());
     let (last_height, leader_seed) = match mode {
         ConsensusMode::Permissioned => (
@@ -202,9 +318,12 @@ fn authenticate_with_policy<P: PolicySource>(
         )
         .collect();
     // Generation zero is the signed registered roster itself; no separate key template exists.
-    let authorization =
+    let mut authorization =
         ValidatorEpochAuthorizationV1::genesis_from_committee(network_id, &committee, last_height)
             .map_err(|error| error.to_string())?;
+    if pq_beacon {
+        authorization.beacon = BeaconEpochBindingV1::PqV1;
+    }
     let epoch = ValidatorEpochContextV1 {
         da_layout: metadata.sumeragi_context.da_layout,
         version: 1,
@@ -380,6 +499,44 @@ impl AuthenticatedSignedGenesisV1 {
     }
 }
 
+/// The refusal of the pinned reader's canonical encoding of the decoded block,
+/// and of a finality checkpoint's resultless projection and encoding of its
+/// genesis. A local refusal (an allocation, or the caller's encode-work
+/// allowance) is this node's and defers; any other refusal is a block that does
+/// not encode canonically.
+pub(super) fn genesis_wire_error(error: &norito::Error) -> super::FinalityReadError {
+    let refusal = EncodeRefusal::classify(error);
+    if refusal.is_local() {
+        super::FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(refusal))
+    } else {
+        super::malformed("signed genesis cannot encode canonically").into()
+    }
+}
+
+/// A registered account may need a different key parser from the authority.
+/// Preserve its exact cause before reducing malformed block data to one diagnostic.
+fn genesis_block_decode_error(
+    error: norito::core::DecodeAttemptError,
+    key_parser_unavailable: impl FnOnce(
+        &norito::Error,
+    ) -> Option<iroha_crypto::UnsupportedImplementation>,
+) -> super::FinalityReadError {
+    use norito::core::DecodeAttemptErrorKind;
+    match error.kind() {
+        DecodeAttemptErrorKind::Allocator | DecodeAttemptErrorKind::EnclosingLimit => {
+            super::FinalityReadError::DecodeResource(error)
+        }
+        DecodeAttemptErrorKind::Invalid => match key_parser_unavailable(error.error()) {
+            Some(original) => super::FinalityReadError::Genesis(
+                GenesisReadError::CryptoImplementationUnavailable(original),
+            ),
+            None => super::FinalityReadError::Invalid(super::malformed(
+                "signed genesis original is not an exact canonical block",
+            )),
+        },
+    }
+}
+
 /// Authenticate one exact framed signed genesis original against independent pins.
 ///
 /// # Errors
@@ -388,8 +545,9 @@ impl AuthenticatedSignedGenesisV1 {
 /// malformed pre-executed output structure; anything other than the sole
 /// index-zero authority signature; non-explicit or foreign-authority transactions; an invalid
 /// transaction signature; or a reconstructed epoch whose mode, network or ordered committee
-/// differs from the pins. Original allocator/enclosing binary limits and signed JSON
-/// refusal causes remain typed in [`super::FinalityReadError`]; they are not invalid pins.
+/// differs from the pins. Original allocator/enclosing binary limits, signed JSON
+/// refusal causes, a missing crypto implementation and a signed message this node could
+/// not encode remain typed in [`super::FinalityReadError`]; they are not invalid pins.
 pub fn authenticate_signed_genesis_v1(
     wire: &[u8],
     pins: &SignedGenesisPinsV1,
@@ -406,10 +564,12 @@ pub fn authenticate_signed_genesis_v1(
         || pins.signed_genesis_sha256 == [0; 32]
         || pins.roster.is_empty()
         || pins.roster.windows(2).any(|peers| peers[0] >= peers[1])
-        || pins
-            .roster
-            .iter()
-            .any(|peer| peer.public_key().try_algorithm() != Ok(Algorithm::BlsNormal))
+        || pins.roster.iter().any(|peer| {
+            !matches!(
+                peer.public_key().try_algorithm(),
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+            )
+        })
     {
         return Err(super::malformed("invalid independently selected native genesis pins").into());
     }
@@ -418,6 +578,10 @@ pub fn authenticate_signed_genesis_v1(
             super::malformed("signed genesis original differs from selected raw hash").into(),
         );
     }
+    // Canonical decoding includes a streaming re-encode. Capture the first
+    // refusal around this read only: the wire error alone cannot establish
+    // that the encoder (rather than the source) ran out of work.
+    let before = norito::core::encode_work_refusal();
     let block =
         norito::core::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
             crate::block::decode_framed_signed_block(wire)
@@ -432,19 +596,33 @@ pub fn authenticate_signed_genesis_v1(
                 ));
             }
             #[cfg(not(all(test, sumeragi_model_mutation = "DM11")))]
-            match error.kind() {
-                norito::core::DecodeAttemptErrorKind::Allocator
-                | norito::core::DecodeAttemptErrorKind::EnclosingLimit => {
-                    super::FinalityReadError::DecodeResource(error)
+            {
+                if before.is_none()
+                    && matches!(
+                        norito::core::encode_work_refusal(),
+                        Some(
+                            norito::core::EncodeWorkRefusal::ByteVisits
+                                | norito::core::EncodeWorkRefusal::Operations
+                                | norito::core::EncodeWorkRefusal::Depth
+                                | norito::core::EncodeWorkRefusal::FrameBytes
+                                | norito::core::EncodeWorkRefusal::NestedScope
+                        )
+                    )
+                    && !matches!(error.error(), norito::Error::NonCanonicalEncoding)
+                {
+                    return super::FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(
+                        EncodeRefusal::EncodeWork,
+                    ));
                 }
-                norito::core::DecodeAttemptErrorKind::Invalid => super::FinalityReadError::Invalid(
-                    super::malformed("signed genesis original is not an exact canonical block"),
-                ),
+                genesis_block_decode_error(
+                    error,
+                    iroha_crypto::UnsupportedImplementation::from_public_key_decode_error,
+                )
             }
         })?;
     if block
         .encode_wire()
-        .map_err(|_| super::malformed("signed genesis cannot encode canonically"))?
+        .map_err(|error| genesis_wire_error(&error))?
         != wire
         || !block.header().is_genesis()
         || block.commit_certificate().is_some()
@@ -475,8 +653,15 @@ pub fn authenticate_signed_genesis_v1(
     signature
         .signature()
         .verify_hash(&pins.genesis_public_key, pins.genesis_hash)
-        .map_err(|_| {
-            super::malformed("signed genesis signature differs from selected authority")
+        .map_err(|error| match error {
+            iroha_crypto::Error::UnsupportedImplementation(original) => {
+                super::FinalityReadError::Genesis(
+                    GenesisReadError::CryptoImplementationUnavailable(original),
+                )
+            }
+            _ => {
+                super::malformed("signed genesis signature differs from selected authority").into()
+            }
         })?;
     drop(signatures);
     if block.external_entrypoint_count() == 0
@@ -489,7 +674,10 @@ pub fn authenticate_signed_genesis_v1(
         );
     }
     for transaction in block.external_transactions() {
-        if transaction.authority().try_signatory() != Some(&pins.genesis_public_key)
+        if transaction
+            .authority()
+            .bind_signer_key(&pins.genesis_public_key)
+            .is_err()
             || transaction.domain() != &TransactionDomain::Genesis
         {
             return Err(super::malformed(
@@ -497,9 +685,12 @@ pub fn authenticate_signed_genesis_v1(
             )
             .into());
         }
-        transaction
-            .verify_signature()
-            .map_err(|_| super::malformed("signed genesis transaction signature is invalid"))?;
+        transaction.verify_signature().map_err(|error| {
+            match GenesisReadError::from_transaction_signature(error) {
+                local if local.is_local() => super::FinalityReadError::Genesis(local),
+                _ => super::malformed("signed genesis transaction signature is invalid").into(),
+            }
+        })?;
     }
     // Native epoch validation verifies canonical BLS keys, all proofs of possession,
     // signed current metadata and the complete signed genesis authority generation.
@@ -520,6 +711,8 @@ pub fn authenticate_signed_genesis_v1(
             GenesisReadError::Invalid(_) => super::FinalityReadError::Invalid(super::malformed(
                 "signed genesis native epoch is invalid",
             )),
+            local @ (GenesisReadError::CryptoImplementationUnavailable(_)
+            | GenesisReadError::MessageUnencoded(_)) => super::FinalityReadError::Genesis(local),
         })?;
     if (&epoch.mode, &epoch.network_id, epoch.committee.len())
         != (&pins.mode, &pins.network_id, pins.roster.len())
@@ -551,7 +744,7 @@ pub fn authenticate_signed_genesis_v1(
         let _ = authenticated_genesis(&block)?;
     }
     super::authenticated_genesis_instance(
-        &block,
+        block.hash(),
         &pins.chain_id,
         &validators,
         &crypto,
@@ -566,4 +759,352 @@ pub fn authenticate_signed_genesis_v1(
         epoch,
         validators,
     })
+}
+
+#[cfg(all(test, feature = "pqc"))]
+mod pq_policy_tests {
+    use super::*;
+    use crate::{
+        account::AccountId,
+        block::consensus::SumeragiRootScope,
+        isi::InstructionBox,
+        parameter::system::{SumeragiConsensusMode, consensus_metadata},
+        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+        transaction::TransactionBuilder,
+    };
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_primitives::json::Json;
+
+    fn resign(
+        fixture: &NativeFinalityFixture,
+        signer: Algorithm,
+        change: impl FnOnce(&mut Vec<InstructionBox>),
+    ) -> SignedBlock {
+        let source = fixture.genesis().external_transactions().next().unwrap();
+        let Executable::Instructions(instructions) = source.instructions() else {
+            panic!("explicit fixture instructions");
+        };
+        let mut instructions = instructions.to_vec();
+        change(&mut instructions);
+        let authority = KeyPair::from_seed(vec![41; 32], signer);
+        let mut builder = TransactionBuilder::new_genesis(
+            AccountId::new(authority.public_key().clone()),
+            source.fee_payment_intent().clone(),
+        );
+        builder.set_creation_time(source.creation_time());
+        let signed = builder
+            .with_instructions(instructions)
+            .sign(authority.private_key());
+        SignedBlock::try_genesis(vec![signed], authority.private_key(), None, None).unwrap()
+    }
+
+    fn set_parameter(value: CustomParameter) -> InstructionBox {
+        SetParameter::new(Parameter::Custom(value)).into()
+    }
+
+    fn is_parameter(
+        instruction: &InstructionBox,
+        id: &crate::parameter::CustomParameterId,
+    ) -> bool {
+        instruction
+            .as_any()
+            .downcast_ref::<SetParameter>()
+            .is_some_and(
+                |set| matches!(set.inner(), Parameter::Custom(custom) if custom.id() == id),
+            )
+    }
+
+    #[test]
+    fn pq_beacon_is_selected_by_one_exact_signed_parameter_only() {
+        let fixture = NativeFinalityFixture::start_pq_beacon("signed-beacon-policy");
+        let parameter = pq_beacon_parameter_v1();
+        assert_eq!(parameter.payload().get(), r#""v1""#);
+        let selected = authenticated_genesis(fixture.genesis())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert_eq!(selected.authorization.beacon, BeaconEpochBindingV1::PqV1);
+        let without = resign(&fixture, Algorithm::MlDsa, |body| {
+            body.retain(|i| !is_parameter(i, parameter.id()));
+        });
+        let ordinary = authenticated_genesis(&without).unwrap().into_parts().0;
+        assert_eq!(ordinary.committee, selected.committee);
+        assert_eq!(
+            ordinary.authorization.beacon,
+            BeaconEpochBindingV1::Bootstrap
+        );
+        let duplicate = resign(&fixture, Algorithm::MlDsa, |body| {
+            body.push(set_parameter(parameter.clone()));
+        });
+        assert!(authenticated_genesis(&duplicate).is_err());
+        for invalid in [Json::new("v2"), Json::new(1_u32), Json::new(true)] {
+            let changed = resign(&fixture, Algorithm::MlDsa, |body| {
+                let entry = body
+                    .iter_mut()
+                    .find(|i| is_parameter(i, parameter.id()))
+                    .unwrap();
+                *entry = set_parameter(CustomParameter::new(parameter.id().clone(), invalid));
+            });
+            assert!(authenticated_genesis(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn pq_beacon_rejects_wrong_root_mode_signer_committee_and_short_genesis() {
+        let fixture = NativeFinalityFixture::start_pq_beacon("signed-beacon-root");
+        let root = authenticated_genesis(fixture.genesis()).unwrap();
+        let mut permissioned = root.metadata();
+        permissioned.mode = SumeragiConsensusMode::Permissioned;
+        let mut private = root.metadata();
+        private.sumeragi_context.root_scope = SumeragiRootScope::Dataspace {
+            parent_network_id: fixture.network_id(),
+            dataspace_id: iroha_model_base::topology::DataSpaceId::new(7),
+        };
+        for metadata in [permissioned, private] {
+            let changed = resign(&fixture, Algorithm::MlDsa, |body| {
+                let id = consensus_metadata::handshake_meta_id();
+                let entry = body.iter_mut().find(|i| is_parameter(i, &id)).unwrap();
+                *entry = set_parameter(CustomParameter::new(id, Json::new(metadata)));
+            });
+            assert!(authenticated_genesis(&changed).is_err());
+        }
+        let classical = resign(&fixture, Algorithm::Ed25519, |_| {});
+        assert!(authenticated_genesis(&classical).is_err());
+        let bls =
+            NativeFinalityFixture::start_with_mode("other-voters", SumeragiConsensusMode::Npos);
+        let wrong_roster = resign(&bls, Algorithm::MlDsa, |body| {
+            body.push(set_parameter(pq_beacon_parameter_v1()));
+        });
+        assert!(authenticated_genesis(&wrong_roster).is_err());
+        let mut epoch = root.into_parts().0;
+        epoch.authorization.last_height = 3;
+        assert!(epoch.validate().is_err());
+        epoch.authorization.last_height = 4;
+        epoch.mode = ConsensusMode::Permissioned;
+        assert!(epoch.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod crypto_cause_tests {
+    use super::{GenesisReadError, TransactionSignatureError};
+    use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+
+    // Every build that contains `iroha_core` has every crypto backend, so no test
+    // build reaches these projections from real bytes; they are checked on the
+    // errors the verifiers return.
+    #[test]
+    fn a_missing_implementation_stays_apart_from_a_refused_signature() {
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: CryptoOperation::VerifySignature,
+        };
+        assert!(matches!(
+            GenesisReadError::from_crypto(iroha_crypto::Error::UnsupportedImplementation(missing)),
+            GenesisReadError::CryptoImplementationUnavailable(original) if original == missing
+        ));
+        let refused = iroha_crypto::Error::BadSignature.to_string();
+        assert!(matches!(
+            GenesisReadError::from_crypto(iroha_crypto::Error::BadSignature),
+            GenesisReadError::Invalid(message) if message == refused
+        ));
+        assert!(matches!(
+            GenesisReadError::from_transaction_signature(
+                TransactionSignatureError::UnsupportedImplementation(missing)
+            ),
+            GenesisReadError::CryptoImplementationUnavailable(original) if original == missing
+        ));
+        let refused = TransactionSignatureError::from(iroha_crypto::Error::BadSignature);
+        let text = refused.to_string();
+        assert!(matches!(
+            GenesisReadError::from_transaction_signature(refused),
+            GenesisReadError::Invalid(message) if message == text
+        ));
+    }
+
+    #[test]
+    fn pinned_genesis_keeps_an_absent_registered_key_parser_apart_from_bad_bytes() {
+        use crate::sumeragi_finality::FinalityReadError;
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: CryptoOperation::ParsePublicKey,
+        };
+        let name = missing.algorithm.as_static_str();
+        let cause =
+            |error| norito::core::classify_decode_attempt(|| Err::<(), _>(error)).unwrap_err();
+        let absent = super::genesis_block_decode_error(
+            cause(norito::Error::UnsupportedFeature(name)),
+            |error| {
+                assert!(
+                    matches!(error, norito::Error::UnsupportedFeature(actual) if *actual == name)
+                );
+                Some(missing)
+            },
+        );
+        assert!(matches!(
+            absent,
+            FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(original))
+                if original == missing
+        ));
+        assert!(matches!(
+            super::genesis_block_decode_error(
+                cause(norito::Error::AllocationFailed { bytes: 16 }),
+                |_| panic!("allocation refusal has its own cause"),
+            ),
+            FinalityReadError::DecodeResource(original)
+                if matches!(original.error(), norito::Error::AllocationFailed { bytes: 16 })
+        ));
+        for invalid in [
+            norito::Error::LengthMismatch,
+            norito::Error::UnsupportedFeature("layout flag"),
+        ] {
+            assert!(matches!(
+                super::genesis_block_decode_error(
+                    cause(invalid),
+                    UnsupportedImplementation::from_public_key_decode_error,
+                ),
+                FinalityReadError::Invalid(_)
+            ));
+        }
+    }
+
+    /// The real refused input of unit B9: a valid genesis transaction whose
+    /// signed message this node cannot encode within its encode-work allowance.
+    /// Every allowance too small for the check gives the verifier's own local
+    /// refusal, which the reader keeps as a local refusal; none is a verdict. A
+    /// message with no canonical encoding, which every node finds, stays an
+    /// invalid signature.
+    #[test]
+    fn a_signed_message_this_node_cannot_encode_stays_a_local_refusal() {
+        use crate::{prelude::*, transaction::signed::EncodeRefusal};
+        let key_pair = iroha_crypto::KeyPair::from_seed(vec![0x47; 32], Algorithm::Ed25519);
+        let transaction = TransactionBuilder::new_genesis(
+            AccountId::new(key_pair.public_key().clone()),
+            crate::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+        .sign(key_pair.private_key());
+        let under_an_allowance = |operations: usize| {
+            let allowance = norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: operations,
+                max_depth: usize::MAX,
+            };
+            let mut outcome = None;
+            let _ = norito::core::with_bounded_encode_work(allowance, || {
+                outcome = Some(transaction.verify_signature());
+                Ok(())
+            });
+            outcome.expect("the check ran inside the scope")
+        };
+        let mut refused = 0;
+        for operations in 0.. {
+            match under_an_allowance(operations) {
+                Ok(()) => break,
+                Err(error) => {
+                    assert_eq!(
+                        error,
+                        TransactionSignatureError::MessageUnencoded(EncodeRefusal::EncodeWork),
+                        "an allowance of {operations} operations is this node's refusal"
+                    );
+                    let local = GenesisReadError::from_transaction_signature(error);
+                    assert!(
+                        matches!(
+                            local,
+                            GenesisReadError::MessageUnencoded(EncodeRefusal::EncodeWork)
+                        ) && local.is_local()
+                    );
+                    refused += 1;
+                }
+            }
+            assert!(
+                operations < 1 << 20,
+                "a finite allowance verifies the signature"
+            );
+        }
+        assert!(
+            refused > 0,
+            "the empty allowance cannot encode the signed message"
+        );
+        transaction
+            .verify_signature()
+            .expect("outside a scope the genesis transaction verifies");
+        let completed = GenesisReadError::from_transaction_signature(
+            TransactionSignatureError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding),
+        );
+        assert!(matches!(completed, GenesisReadError::Invalid(_)) && !completed.is_local());
+        assert!(!GenesisReadError::MessageUnencoded(EncodeRefusal::NoCanonicalEncoding).is_local());
+    }
+
+    /// The pinned reader encodes the decoded genesis again to compare it with the
+    /// pinned bytes. Every allowance too small for that encoding gives the
+    /// encoder's own local refusal, which the reader keeps as a local refusal
+    /// of this node, never a block that does not encode canonically. Outside a
+    /// scope the same block encodes; a block with no canonical encoding stays
+    /// invalid.
+    #[test]
+    fn a_genesis_wire_this_node_cannot_encode_stays_a_local_refusal() {
+        use super::super::FinalityReadError;
+        use crate::{prelude::*, transaction::signed::EncodeRefusal};
+        let key_pair = iroha_crypto::KeyPair::from_seed(vec![0x48; 32], Algorithm::Ed25519);
+        let transaction = TransactionBuilder::new_genesis(
+            AccountId::new(key_pair.public_key().clone()),
+            crate::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+        .sign(key_pair.private_key());
+        let block = SignedBlock::genesis(vec![transaction], key_pair.private_key(), None, None);
+        let wire = block
+            .encode_wire()
+            .expect("outside a scope the genesis encodes");
+        let under_an_allowance = |operations: usize| {
+            let allowance = norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: operations,
+                max_depth: usize::MAX,
+            };
+            let mut outcome = None;
+            let _ = norito::core::with_bounded_encode_work(allowance, || {
+                outcome = Some(
+                    block
+                        .encode_wire()
+                        .map_err(|error| super::genesis_wire_error(&error)),
+                );
+                Ok(())
+            });
+            outcome.expect("the encoding ran inside the scope")
+        };
+        let mut refused = 0;
+        for operations in 0.. {
+            match under_an_allowance(operations) {
+                Ok(encoded) => {
+                    assert_eq!(encoded, wire);
+                    break;
+                }
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error,
+                            FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(
+                                EncodeRefusal::EncodeWork
+                            ))
+                        ),
+                        "an allowance of {operations} operations is this node's refusal: {error:?}"
+                    );
+                    refused += 1;
+                }
+            }
+            assert!(
+                operations < 1 << 24,
+                "a finite allowance encodes the genesis"
+            );
+        }
+        assert!(refused > 0, "the empty allowance cannot encode the genesis");
+        assert!(matches!(
+            super::genesis_wire_error(&norito::Error::NonCanonicalEncoding),
+            FinalityReadError::Invalid(_)
+        ));
+    }
 }

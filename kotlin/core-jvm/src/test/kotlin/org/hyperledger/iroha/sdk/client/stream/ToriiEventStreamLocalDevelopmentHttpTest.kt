@@ -23,6 +23,7 @@ import org.hyperledger.iroha.sdk.client.ToriiCanonicalRequestAuth
 import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 /** Local HTTP opt-in preserves canonical signing, authority confinement, and live-stream rules. */
@@ -137,7 +138,7 @@ class ToriiEventStreamLocalDevelopmentHttpTest {
         "alice@universal",
         RequestSigner.ed25519(keys.private),
         TIMESTAMP_MS,
-        NONCE,
+        NONCE, TestEd25519Keys.rawPublicKey(keys.public),
     )
 
     private fun assertSignedRequest(request: TransportRequest, keys: KeyPair) {

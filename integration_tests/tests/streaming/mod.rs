@@ -9,10 +9,9 @@ use iroha_primitives::addr::SocketAddr;
 use norito::{
     json,
     streaming::{
-        BUNDLED_RANS_GPU_BUILD_AVAILABLE, BundledTelemetry, CapabilityFlags, CapabilityRole,
-        EntropyMode, Hash, HpkeSuite, ManifestAnnounceFrame, ManifestV1, PrivacyBucketGranularity,
-        StreamingTicket, TicketCapabilities, TicketPolicy, TicketRevocation,
-        TransportCapabilityResolution, chunk,
+        BundledTelemetry, CapabilityFlags, CapabilityRole, EntropyMode, Hash, HpkeSuite,
+        ManifestAnnounceFrame, ManifestV1, PrivacyBucketGranularity, StreamingTicket,
+        TicketCapabilities, TicketPolicy, TicketRevocation, TransportCapabilityResolution, chunk,
         codec::{
             BaselineEncoder, BaselineEncoderConfig, BaselineManifestParams, EncodedSegment,
             FrameDimensions, RawFrame, load_bundle_tables_from_toml,
@@ -265,7 +264,7 @@ fn vector_from_segment(segment: &EncodedSegment) -> StreamingTestVector {
     };
     let ticket = StreamingTicket {
         ticket_id: fill_hash(0x44),
-        owner: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
+        owner: "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".into(),
         dsid: 42,
         lane_id: 7,
         capabilities,
@@ -630,6 +629,14 @@ mod tests {
             _ => panic!("owner must be a string"),
         };
         assert_eq!(owner, &vector.ticket.owner);
+        let account =
+            iroha_data_model::account::address::AccountAddress::parse_encoded(owner, Some(753))
+                .and_then(|address| address.to_account_id())
+                .expect("ticket owner must be a canonical Minamoto address");
+        let key = "ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29"
+            .parse()
+            .expect("Ed25519 ticket owner fixture key");
+        assert_eq!(account, iroha_data_model::account::AccountId::new(key));
         let dsid = expect_u64_field(ticket_map, "dsid");
         assert_eq!(dsid, vector.ticket.dsid);
         let lane_id = expect_u64_field(ticket_map, "lane_id");
@@ -850,13 +857,8 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "needs norito built with GPU bundles: --features norito/codec-gpu-metal (or -cuda)"]
     fn bundled_manifest_rejected_without_viewer_gpu_flag() {
-        if !BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-            eprintln!(
-                "skipping bundled_manifest_rejected_without_viewer_gpu_flag: GPU bundle acceleration unavailable"
-            );
-            return;
-        }
         let handle = bundled_streaming_handle_with_accel(4, actual::BundleAcceleration::Gpu);
         let (_publisher, viewer) = test_keypairs();
         let viewer_peer = make_peer(&viewer, 12_350);
@@ -886,13 +888,8 @@ mod tests {
         ));
     }
     #[test]
+    #[ignore = "needs norito built with GPU bundles: --features norito/codec-gpu-metal (or -cuda)"]
     fn bundled_manifest_sets_gpu_acceleration_bit_when_supported() {
-        if !BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-            eprintln!(
-                "skipping bundled_manifest_sets_gpu_acceleration_bit_when_supported: GPU bundle acceleration unavailable"
-            );
-            return;
-        }
         let handle = bundled_streaming_handle_with_accel(4, actual::BundleAcceleration::Gpu);
         let (_publisher, viewer) = test_keypairs();
         let viewer_peer = make_peer(&viewer, 12_352);
@@ -945,13 +942,8 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "needs norito built with GPU bundles: --features norito/codec-gpu-metal (or -cuda)"]
     fn bundled_manifest_strips_cpu_bit_for_gpu_handle() {
-        if !BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-            eprintln!(
-                "skipping bundled_manifest_strips_cpu_bit_for_gpu_handle: GPU bundle acceleration unavailable"
-            );
-            return;
-        }
         let handle = bundled_streaming_handle_with_accel(4, actual::BundleAcceleration::Gpu);
         let (_publisher, viewer) = test_keypairs();
         let viewer_peer = make_peer(&viewer, 12_354);
@@ -1016,13 +1008,8 @@ mod tests {
             .expect("hybrid viewer must continue to receive normalized manifests");
     }
     #[test]
+    #[ignore = "needs norito built with GPU bundles: --features norito/codec-gpu-metal (or -cuda)"]
     fn bundled_gpu_handle_rejects_cpu_viewers() {
-        if !BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-            eprintln!(
-                "skipping bundled_gpu_handle_rejects_cpu_viewers: GPU bundle acceleration unavailable"
-            );
-            return;
-        }
         let handle = bundled_streaming_handle_with_accel(4, actual::BundleAcceleration::Gpu);
         let vector = bundled_test_vector();
         let (_publisher, gpu_viewer) = test_keypairs();

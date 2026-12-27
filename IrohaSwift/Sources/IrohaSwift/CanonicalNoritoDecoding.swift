@@ -304,6 +304,28 @@ extension NoritoLayoutCodec {
     }
 }
 
+extension CompactNorito {
+    /// Decode one exact AssetBalanceScope. A global scope has no variant fields.
+    static func decodeAssetBalanceScope(_ payload: Data) throws -> UInt64? {
+        var scope = CanonicalNoritoReader(data: payload)
+        switch try scope.readUInt32LE() {
+        case 0:
+            try scope.requireFinished()
+            return nil
+        case 1:
+            var id = CanonicalNoritoReader(data: try scope.readCompactField())
+            try scope.requireFinished()
+            var field = CanonicalNoritoReader(data: try id.readCompactField())
+            try id.requireFinished()
+            let value = try field.readUInt64LE()
+            try field.requireFinished()
+            return value
+        default:
+            throw CanonicalNoritoDecodingError.invalidField("unknown asset balance scope")
+        }
+    }
+}
+
 struct ParsedPublicAssetLiteral {
     let assetDefinitionId: String
     let accountId: String

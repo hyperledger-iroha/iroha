@@ -354,6 +354,9 @@ def test_roles_are_checked_against_the_source() -> None:
     ]
     assert role_problems("crates/a/src/lib.rs", ["record"], "", definition) != []
     assert role_problems("specs/a.md", ["record"], called, definition) == []
+    assert role_problems("python/iroha_python/README.md", ["record"], "", definition) == []
+    for name in ("README.md.py", "tests/a.py", "iroha_python_rs/src/privacy_wallet_setup_x509.rs"):
+        assert role_problems(f"python/iroha_python/{name}", ["record"], called, definition)
     assert role_problems("crates/a/tests/t.rs", ["transport"], "", definition) == [
         "crates/a/tests/t.rs: a test file must carry `test`"
     ]

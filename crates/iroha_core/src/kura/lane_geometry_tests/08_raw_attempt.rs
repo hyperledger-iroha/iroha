@@ -147,12 +147,57 @@ fn raw_geometry_files_applied_keeps_claim_and_original_catalog_retry() {
             &secure_file_metadata::from_path(&kura.lane_geometry_journal_path()).unwrap()
         ));
         assert!(!original.has_pending_journal_write());
+        original.reauthenticate_catalog_under(&lease, None).unwrap();
         assert!(
             lease
                 .begin_raw_geometry_attempt(request, &BTreeSet::new())
                 .is_ok()
         );
+        original.reauthenticate_catalog_under(&lease, None).unwrap();
     });
+}
+
+#[cfg(windows)]
+#[test]
+fn native_geometry_completed_reader_excludes_writes_during_reauthentication_only() {
+    for unchanged in [false, true] {
+        with_raw_geometry_fixture(|kura, request| {
+            let maintenance = GeometryBindingRequest {
+                updated: request.previous,
+                updated_incarnations: request.previous_incarnations,
+                updated_activation_heights: request.previous_activation_heights,
+                updated_lineage_root: request.previous_lineage_root,
+                ..*request
+            };
+            let request = if unchanged { &maintenance } else { request };
+            let lease = kura.try_publication_lease().unwrap();
+            let mut original = lease
+                .begin_raw_geometry_attempt(request, &BTreeSet::new())
+                .unwrap();
+            original.resume_under(&lease).unwrap();
+            let owner = iroha_fs::OwnerDirectory::open(&kura.store_root).unwrap();
+            assert_eq!(
+                owner
+                    .open_private_journal_optional(JOURNAL_FILE_NAME)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+            original.publish_catalog_under(&lease, None).unwrap();
+            original.reauthenticate_catalog_under(&lease, None).unwrap();
+            let writer = owner
+                .open_private_journal_optional(JOURNAL_FILE_NAME)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                original.reauthenticate_catalog_under(&lease, None),
+                Err(Error::IO(error, path))
+                    if error.raw_os_error() == Some(32) && path == kura.lane_geometry_journal_path()
+            ));
+            drop(writer);
+            original.reauthenticate_catalog_under(&lease, None).unwrap();
+        });
+    }
 }
 
 #[test]
@@ -196,6 +241,11 @@ fn raw_geometry_pending_intent_retries_original_then_owned_rollback() {
             )
             .unwrap();
         assert_eq!(kura.lane_storage_entries.lock().len(), bindings.len());
+        let replacement = lease
+            .begin_raw_geometry_attempt(request, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(replacement.phase(), RawGeometryPhase::Captured);
+        assert_eq!(original.phase(), RawGeometryPhase::RolledBack);
     });
 }
 

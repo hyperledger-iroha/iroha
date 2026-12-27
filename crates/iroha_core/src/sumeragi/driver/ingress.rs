@@ -111,7 +111,8 @@ impl Lane {
 pub struct Ingress {
     limits: IngressLimits,
     lanes: [Lane; 3],
-    /// Pops since bulk was last served.
+    /// Pops since bulk was last served, saturating at `u32::MAX` (a saturated count keeps bulk's
+    /// turn due).
     since_bulk: u32,
     dropped: u64,
 }
@@ -144,14 +145,19 @@ impl Ingress {
     }
 
     /// The next message by priority: control, proposal, bulk, except that bulk is served first
-    /// when it waited for `bulk_every − 1` pops (O8).
+    /// when it waited for `bulk_every − 1` pops (O8). The pop counter saturates at `u32::MAX`, so
+    /// no number of pops overflows it and a saturated counter gives waiting bulk the next turn.
     pub fn pop(&mut self) -> Option<(PublicKey, WireMessage)> {
-        let bulk_turn =
-            self.since_bulk + 1 >= self.limits.bulk_every.max(1) && self.lanes[2].len > 0;
+        let bulk_turn = self.since_bulk.saturating_add(1) >= self.limits.bulk_every.max(1)
+            && self.lanes[2].len > 0;
         let order: [usize; 3] = if bulk_turn { [2, 0, 1] } else { [0, 1, 2] };
         for lane in order {
             if let Some(next) = self.lanes[lane].pop() {
-                self.since_bulk = if lane == 2 { 0 } else { self.since_bulk + 1 };
+                self.since_bulk = if lane == 2 {
+                    0
+                } else {
+                    self.since_bulk.saturating_add(1)
+                };
                 return Some(next);
             }
         }
@@ -318,5 +324,29 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(positions, vec![9, 19]);
+    }
+
+    /// O8 at the counter's bound: a non-bulk pop at `u32::MAX` keeps the counter saturated
+    /// instead of overflowing, and a saturated counter serves queued bulk next.
+    #[test]
+    fn bulk_counter_saturates() {
+        let mut ingress = Ingress::new(IngressLimits::default());
+        ingress.since_bulk = u32::MAX;
+        ingress.push(peer(1), request(0), TrafficClass::Control);
+        let (_, first) = ingress.pop().unwrap();
+        assert_eq!(height_of(&first), 0);
+        assert_eq!(ingress.since_bulk, u32::MAX, "the counter saturates");
+        ingress.push(peer(1), request(1), TrafficClass::Control);
+        ingress.push(peer(2), bulk(), TrafficClass::Bulk);
+        let (_, second) = ingress.pop().unwrap();
+        assert!(
+            matches!(second, WireMessage::SyncResponse(_)),
+            "a saturated counter serves bulk first"
+        );
+        assert_eq!(ingress.since_bulk, 0);
+        let (_, third) = ingress.pop().unwrap();
+        assert_eq!(height_of(&third), 1);
+        assert_eq!(ingress.since_bulk, 1);
+        assert!(ingress.pop().is_none());
     }
 }

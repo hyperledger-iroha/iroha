@@ -27,6 +27,8 @@ class KagemushaWalletAccountOriginalV1Test {
                 assertFailsWith<IllegalArgumentException> { KagemushaWalletAccountOriginalV1.decode(original, 753) }
                 assertFailsWith<IllegalArgumentException> { KagemushaWalletAccountOriginalV1.encode(literal) }
             } else {
+                assertEquals(98, original.size)
+                assertEquals(0, original[39].toInt())
                 assertEquals(literal, KagemushaWalletAccountOriginalV1.decode(original, 753), vector["name"] as String)
                 assertContentEquals(original, KagemushaWalletAccountOriginalV1.encode(literal))
                 admitted++
@@ -40,6 +42,7 @@ class KagemushaWalletAccountOriginalV1Test {
         val invalid = listOf(ByteArray(0), ByteArray(4_097), original.copyOf(original.size - 1),
             original + byteArrayOf(0), original.copyOf().apply { this[6] = (this[6].toInt() xor 1).toByte() },
             original.copyOf().apply { this[22] = 1 },
+            original.copyOf().apply { this[39] = 2 },
             original.copyOf().apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() })
         for (bytes in invalid) assertFailsWith<IllegalArgumentException> {
             KagemushaWalletAccountOriginalV1.decode(bytes, 753)

@@ -1,7 +1,7 @@
 //! Reversible replacement of the fixed dispatcher after a sealed occupied deployment.
 //!
 //! This Linux owner changes the guest dispatcher and its four validator guards.
-//! The native Mac custodian remains independently admitted through the required
+//! The native OVH edge custodian remains independently admitted through the required
 //! signed host-pair capture and candidate.
 // The root transaction runs on Linux only; other platforms compile these items solely for their
 // unit tests, which do not reach every Linux entry point.
@@ -120,7 +120,7 @@ struct Predecessor {
     inventory_sha256: String,
     authorization_sha256: String,
     authorization_nonce: String,
-    /// Independently authenticated native Mac predecessor; never part of guest role files.
+    /// Independently authenticated native OVH edge predecessor; never part of guest role files.
     native_edge_capture: super::super::host_pair::SignedNativeEdgeCaptureV1,
     /// The selected host session ended with a complete native rollback.
     rolled_back: bool,

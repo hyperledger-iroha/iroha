@@ -56,8 +56,7 @@ impl<T: ResidentOwner> ResidentMutex<T> {
         self.guard(self.inner.lock())
     }
 
-    /// Observe the original owner lock without blocking in release-callback controls.
-    #[cfg(test)]
+    /// Observe the original owner lock without blocking or starting a mutation.
     pub(super) fn try_lock(&self) -> Option<ResidentGuard<'_, T>> {
         self.inner.try_lock().map(|guard| self.guard(guard))
     }

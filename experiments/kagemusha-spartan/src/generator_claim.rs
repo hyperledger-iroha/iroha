@@ -435,6 +435,7 @@ pub(crate) fn prove_predecessors<C: PastaCurve>(
     incoming: Option<[&[F<C>]; 2]>,
     entropy: &ProofEntropy,
     purpose: &[u8],
+    checked_head: Option<&[VerifiedBlocks<C>; 2]>,
 ) -> Result<(Fold<C>, Trace<C>), &'static str>
 where
     F<C>: Scalar,
@@ -444,7 +445,13 @@ where
     }
     let k = gens.g.len().ilog2() as usize;
     let depth = BLOCK_DEPTH.min(k);
-    let mut blocks = check_private_sources(gens, k, &parents, depth)?;
+    let mut blocks = match checked_head {
+        Some(checked) => vec![
+            checked[0].for_claim(&parents[0], k)?,
+            checked[1].for_claim(&parents[1], k)?,
+        ],
+        None => check_private_sources(gens, k, &parents, depth)?,
+    };
     let [own, inherited] = parents;
     let [peer, peer_inherited] = match incoming {
         Some([own, inherited]) => [
@@ -546,6 +553,7 @@ where
             Some([&incoming[0].us, &incoming[1].us]),
             entropy,
             purpose,
+            None,
         )
     })
 }

@@ -14,9 +14,16 @@ mod retention_tests;
 /// same finite frame pool; their complete source-dependent high water is not
 /// established by this helper. Malformed leaf extents can also refuse locally.
 pub fn native_finality_source_control_bytes() -> Option<usize> {
+    use crate::sumeragi::{
+        durable_qc_codec::MAX_QC_METADATA_BYTES, durable_record_codec::MAX_HEADER_METADATA_BYTES,
+    };
     use iroha_allocation::{ChargedBuffer, ChargedShared};
-    let certificate = (iroha_sumeragi::pacemaker::FRAME_OVERHEAD as usize)
-        .checked_mul(2)?
+    // The header and CommitQC each retain one canonical metadata frame. The
+    // transport envelope includes a complete availability table, which is a
+    // separate, single leaf here. Use the same field bounds as the readers.
+    let certificate = MAX_HEADER_METADATA_BYTES
+        .checked_add(MAX_QC_METADATA_BYTES)?
+        .checked_add(norito::core::Header::SIZE.checked_mul(2)?)?
         .checked_add(iroha_data_model::sumeragi_finality::MAX_RESULT_PREIMAGE_BYTES)?
         .checked_add(iroha_sumeragi::availability::MAX_AVAILABILITY_FRAME_BYTES)?
         .checked_add(128)?
@@ -88,10 +95,18 @@ pub(super) fn authority_retention_bytes(
     epoch_clone_bytes(epoch)
         .ok()
         .and_then(|epoch_bytes| {
-            core_keys_bytes(epoch.committee.len()).and_then(|keys| epoch_bytes.checked_add(keys))
+            core_keys_bytes(epoch).and_then(|keys| epoch_bytes.checked_add(keys))
         })
         .and_then(|bytes| bytes.checked_add(crypto))
         .ok_or_else(|| iroha_allocation::AllocationRefusal::DemandOverflow.into())
+}
+
+/// Maximum deep backing retained across native finality decode stages.
+/// Both the previous and replacement authority can coexist while advancing
+/// the prefix. Inline cursor fields belong to the source pool.
+pub(crate) fn native_finality_metadata_bytes() -> Option<usize> {
+    schedule_custody::retained_schedule_bytes()?
+        .checked_add(native_finality_authority_bytes()?.checked_mul(2)?)
 }
 
 /// Maximum retained backing of one successfully validated native query authority.
@@ -100,22 +115,33 @@ pub(super) fn authority_retention_bytes(
 /// backing; its inline fields live in the Arc shell. Geometric Vec allowances
 /// include spare `PoP` capacity. The post-validation gate checks actual material
 /// capacities before escape; this bound grants no protocol or allocation authority.
-pub fn native_finality_authority_bytes() -> Option<usize> {
-    use iroha_crypto::bls::consensus;
-    use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
-    let committee = vector_capacity_series(MAX_VALIDATORS)?
-        .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?;
-    let member = consensus::PUBLIC_KEY_LEN
-        .checked_add(std::mem::size_of::<u8>())?
-        .checked_add(vector_capacity_series(consensus::SIGNATURE_LEN)?)?;
-    committee
-        .checked_add(MAX_VALIDATORS.checked_mul(member)?)?
-        .checked_add(core_keys_bytes(MAX_VALIDATORS)?)?
+fn native_finality_authority_bytes() -> Option<usize> {
+    use iroha_data_model::sumeragi::epoch::MAX_VALIDATORS;
+    maximum_committee_bytes()?
+        .checked_add(
+            core_key_controls(MAX_VALIDATORS)?.checked_add(
+                MAX_VALIDATORS.checked_mul(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)?,
+            )?,
+        )?
         .checked_add(crate::sumeragi::crypto::maximum_query_committee_allocation_bytes()?)?
         .checked_add(norito::core::owned_arc_allocation_bytes::<VerifiedAuthority>().ok()?)
 }
 
-fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
+// Include Vec growth and the key's tag. Schedule custody checks actual
+// capacities before any projected material escapes.
+pub(super) fn maximum_committee_bytes() -> Option<usize> {
+    use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
+    let committee = vector_capacity_series(MAX_VALIDATORS)?
+        .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?;
+    let member = iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES
+        .checked_add(std::mem::size_of::<u8>())?
+        .checked_add(vector_capacity_series(
+            iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
+        )?)?;
+    committee.checked_add(MAX_VALIDATORS.checked_mul(member)?)
+}
+
+pub(super) fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
     let ValidatorEpochContextV1 {
         version: _,
         network_id: _,
@@ -125,6 +151,13 @@ fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
         leader_seed: _,
         da_layout: _,
     } = epoch;
+    committee_owned_bytes(committee)
+}
+
+// The retained capacity can exceed the number of live members.
+pub(super) fn committee_owned_bytes(
+    committee: &Vec<iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1>,
+) -> Option<usize> {
     committee.iter().try_fold(
         committee.capacity().checked_mul(std::mem::size_of::<
             iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1,
@@ -193,7 +226,7 @@ pub(super) fn admit_height_config(
     epoch: &ValidatorEpochContextV1,
     height: u64,
 ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
-    let bytes = core_keys_bytes(epoch.committee.len())
+    let bytes = core_keys_bytes(epoch)
         .and_then(|bytes| {
             bytes.checked_add(std::mem::size_of::<iroha_sumeragi::types::EpochConfig>())
         })
@@ -203,13 +236,19 @@ pub(super) fn admit_height_config(
 
 // Result-collect does not promise an exact-size Vec allocation. Cover the
 // complete geometric capacity series, including the minimum nonzero capacity.
-fn core_keys_bytes(count: usize) -> Option<usize> {
+fn core_key_controls(count: usize) -> Option<usize> {
     vector_capacity_series(count)?
-        .checked_mul(std::mem::size_of::<iroha_sumeragi::types::PublicKey>())?
-        .checked_add(count.checked_mul(iroha_crypto::bls::consensus::PUBLIC_KEY_LEN)?)
+        .checked_mul(std::mem::size_of::<iroha_sumeragi::types::PublicKey>())
 }
 
-fn vector_capacity_series(count: usize) -> Option<usize> {
+fn core_keys_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
+    epoch.committee.iter().try_fold(
+        core_key_controls(epoch.committee.len())?,
+        |bytes, member| bytes.checked_add(member.validator.public_key().input_payload_len()),
+    )
+}
+
+pub(super) fn vector_capacity_series(count: usize) -> Option<usize> {
     count.max(4).checked_next_power_of_two()?.checked_mul(2)
 }
 
@@ -339,6 +378,7 @@ impl<'v> QueryCertifiedChain<'v> {
         admit_genesis_root(&genesis, chain_id)?;
         let (genesis_epoch, instance, root_scope) =
             authenticate_genesis(&genesis, network, chain_id)?;
+        schedule_custody::check_epoch(&genesis_epoch)?;
         let proof_source_genesis = genesis.canonical_wire_identity().ok();
         // The authenticated epoch and source identity are sufficient for all later
         // reads. No decoded transaction body survives this constructor stage.
@@ -354,14 +394,12 @@ impl<'v> QueryCertifiedChain<'v> {
         })
     }
 
-    fn original(
+    pub(super) fn original(
         &self,
         height: u64,
+        scope: Option<QueryWireScope>,
     ) -> Result<
-        (
-            iroha_data_model::block::SharedSignedBlock,
-            crate::kura::NativeFrameBytes,
-        ),
+        (QueryBlockWire, crate::kura::NativeFrameBytes),
         ExecutionAttemptError<ChainReadError>,
     > {
         let ChainSource::Pinned {
@@ -388,7 +426,7 @@ impl<'v> QueryCertifiedChain<'v> {
             budget.clone(),
             *maximum_wire_bytes,
         );
-        let block = original.complete()?;
+        let block = original.complete_query(scope)?;
         let bytes = original.take_delivered_bytes().ok_or_else(|| {
             ExecutionAttemptError::Deferred(retained_query_authority::invariant())
         })?;
@@ -463,7 +501,7 @@ impl VerifiedAuthority {
                     }
                 })?;
         // The canonical committee owns one Vec of core keys and each key's bytes.
-        let bytes = core_keys_bytes(material.committee.len())
+        let bytes = core_keys_bytes(&material)
             .ok_or_else(|| read_decode_error(height, norito::Error::LengthMismatch))?;
         norito::core::reserve_decode_allocation(bytes)
             .map_err(|error| read_decode_error(height, error))?;
@@ -518,7 +556,8 @@ impl QueryCertifiedChain<'_> {
     {
         progress()?;
         let target = workspace.target_context()?;
-        let (block, raw) = target.with(|| self.original(height))?;
+        let scope = QueryWireScope::begin();
+        let (block, raw) = target.with(|| self.original(height, scope))?;
         progress()?;
         let mut cursor = self.prefix.lock();
         #[cfg(all(test, sumeragi_core_mutation = "HC210"))]
@@ -551,7 +590,11 @@ impl QueryCertifiedChain<'_> {
                 self.root_scope,
                 &mut prefix.validation,
                 None,
-                Some((self.budget(), raw.len())),
+                Some(PayloadCapture {
+                    budget: self.budget(),
+                    maximum: raw.len(),
+                    original: Some(raw.as_slice()),
+                }),
             )
         })?;
         prefix
@@ -574,8 +617,9 @@ impl QueryCertifiedChain<'_> {
         {
             progress()?;
             let next_height = prefix.tip.height + 1;
+            let scope = QueryWireScope::begin();
             let next = workspace.stage(|| {
-                let (body, raw) = self.original(next_height)?;
+                let (body, raw) = self.original(next_height, scope)?;
                 let wire = (raw.len() as u64, Hash::new(raw.as_slice()));
                 let maximum_payload = raw.len();
                 // This gap is not an output. Its original source was canonically
@@ -589,7 +633,11 @@ impl QueryCertifiedChain<'_> {
                     self.root_scope,
                     &mut prefix.validation,
                     None,
-                    Some((self.budget(), maximum_payload)),
+                    Some(PayloadCapture {
+                        budget: self.budget(),
+                        maximum: maximum_payload,
+                        original: None,
+                    }),
                 )?;
                 prefix
                     .check_portable_successor(&checked)
@@ -666,9 +714,13 @@ impl QueryCertifiedChain<'_> {
 
     fn genesis_prefix_query(&self) -> Result<QueryPrefix, ExecutionAttemptError<ChainReadError>> {
         let mut validation = EpochValidationScope::new();
-        let (genesis, raw) = self.original(GENESIS_HEIGHT)?;
-        let tip =
-            read_frame_with_validation(genesis, GENESIS_HEIGHT, self.root_scope, &mut validation)?;
+        let (genesis, raw) = self.original(GENESIS_HEIGHT, None)?;
+        let tip = read_frame_with_validation(
+            genesis.into_block(),
+            GENESIS_HEIGHT,
+            self.root_scope,
+            &mut validation,
+        )?;
         admit_epoch_clone(&self.genesis_epoch, GENESIS_HEIGHT)?;
         let (schedule, authority) = {
             let mut cache = self.query_cache.lock();
@@ -690,6 +742,7 @@ impl QueryCertifiedChain<'_> {
             .map(|(length, wire)| {
                 proof_source_append(proof_source_start(), GENESIS_HEIGHT, length, wire)
             });
+        schedule_custody::check_prefix(&schedule)?;
         Ok(QueryPrefix {
             tip: ParentProjection::from_original(&tip),
             wire: Some(wire),
@@ -746,13 +799,30 @@ pub(super) fn capture_payload(
     budget: &iroha_allocation::AllocationBudget,
     height: u64,
 ) -> Result<iroha_sumeragi::availability::PayloadBytes, ExecutionAttemptError<ChainReadError>> {
+    capture_payload_with(length, maximum, budget, height, |writer| {
+        block.write_resultless_proposal_wire(writer)
+    })
+}
+
+/// The graph and projected writers share the same original-pool admissions,
+/// exact length, maximum and no-retry destination.
+pub(super) fn capture_payload_with(
+    length: usize,
+    maximum: usize,
+    budget: &iroha_allocation::AllocationBudget,
+    height: u64,
+    encode: impl Fn(&mut dyn std::io::Write) -> Result<(), norito::Error>,
+) -> Result<iroha_sumeragi::availability::PayloadBytes, ExecutionAttemptError<ChainReadError>> {
     use crate::sumeragi::driver::payload_build::{PayloadBuild, PayloadBuildError};
-    let build = PayloadBuild::new(block, budget.clone(), maximum.min(MAX_PROPOSAL_BYTES));
+    // PayloadBytes cannot retain more than the signed availability domain.
+    // Reject before allocating its writer, including on a malformed source.
+    let maximum = maximum.min(
+        usize::try_from(iroha_sumeragi::availability::MAX_DA_PAYLOAD_SIZE_BYTES)
+            .expect("availability payload bound fits usize"),
+    );
+    let build = PayloadBuild::new(encode, budget.clone(), maximum.min(MAX_PROPOSAL_BYTES));
     build
-        .finish(
-            |_| Ok(length),
-            |block, writer| block.write_resultless_proposal_wire(writer),
-        )
+        .finish(|_| Ok(length), |encode, writer| encode(writer))
         .map(|(_, payload)| payload)
         .map_err(|(original, error)| {
             drop(original);
@@ -762,7 +832,7 @@ pub(super) fn capture_payload(
                 PayloadBuildError::TooLarge | PayloadBuildError::Poisoned => {
                     ChainReadError::Malformed {
                         height,
-                        reason: "original payload exceeds its enclosing native frame".into(),
+                        reason: "original payload exceeds its enclosing frame or signed availability limit".into(),
                     }
                     .into()
                 }

@@ -17,18 +17,9 @@ pub(super) fn npos_override_instruction(max_validators: usize) -> InstructionBox
         npos.into_custom_parameter(),
     )))
 }
-pub(super) fn npos_override_transactions(max_validators: usize) -> Vec<Vec<InstructionBox>> {
-    vec![vec![npos_override_instruction(max_validators)]]
-}
 #[test]
-fn npos_override_transactions_publish_expected_schedule() {
-    let txs = npos_override_transactions(4);
-    let [tx] = txs.as_slice() else {
-        panic!("expected a single override transaction");
-    };
-    let [instruction] = tx.as_slice() else {
-        panic!("expected a single override instruction");
-    };
+fn npos_override_instruction_publishes_expected_schedule() {
+    let instruction = npos_override_instruction(4);
     let Some(set_param) = instruction.as_any().downcast_ref::<SetParameter>() else {
         panic!("expected SetParameter instruction");
     };

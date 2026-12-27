@@ -4,7 +4,8 @@ Both BLS orientations use `canonical.rs` for checked, canonical, nonidentity
 point parsing and `uncached.rs` for the single-signature relation. The checked
 W3f/Ark decoder writes roundtrips into fixed 96-byte backing. Conversion to the
 fixed blstrs point representation also checks canonical encoding, subgroup and
-identity. The synchronous blst core borrows the message without retaining it.
+identity. The synchronous blst hash-to-curve call borrows the message without
+retaining it.
 
 The transcript is Iroha's existing W3f basic-ciphersuite prefix followed by
 `for signing messages` and the message, with the one-byte hash-to-field DST
@@ -40,12 +41,29 @@ diagnostics, facade precedence, every compressed-flag family, field boundaries,
 suffixes, typed subgroup tripwires and retained-cache bypass. Shipping source
 contains no copied retired parser or single-signature verifier.
 
+## Shared pairing product
+
+The contextual and consensus suites and the Ethereum sync-committee verifier
+hash their messages under their respective domains before entering the shared
+pairing code. For checked G1 keys and a checked G2 signature, bilinearity gives
+`Π e(pk_i, H_i) = e(g1, σ)` exactly when `Π e(pk_i, H_i) · e(-g1, σ) = 1`.
+The compact orientation checks `e(H, pk) · e(σ, -g2) = 1`. Each product checks
+one signature or one aggregate. Independent signatures retain independent verdicts.
+
+`pairing.rs` appends the inverse signature term before flushing the remaining
+message terms, sharing Miller-loop squarings within blst's eight-term buffer.
+The committed product needs one final exponentiation. For G1 keys a final
+identity hash is flushed before the signature to preserve blst's single-term
+infinity rule.
+Tests compare both orientations with separate pairings and cover the signature
+filling a buffer or starting a fresh one.
+
 ## Consensus suite
 
 `consensus.rs` (`iroha_crypto::bls::consensus`) is the only BLS API that signs
 under the IETF min-pk proof-of-possession tag `DST_SIG`
-(`specs/sumeragi.md` §1 item 6); the verify-only Ethereum sync-committee API
-shares only its hash-to-curve. It signs `SHA-256(P)` only for a preimage `P`
+(`specs/sumeragi.md` §1 item 6). The verify-only Ethereum sync-committee API
+uses the same hash-to-curve tag. Consensus signs `SHA-256(P)` only for a preimage `P`
 that matches one allowlist row exactly (Sumeragi kinds `0x01`–`0x05` and the
 RS16 availability statements); `ConsensusDigest` has no other constructor.
 Signing reuses the checked scalar decoding and blinded split of `signing.rs`
@@ -63,10 +81,10 @@ context with the same raw operations and verification relation. Its audited
 size is checked against the linked blst implementation before entering C; no
 physical allocator failure is converted into a cryptographic rejection. A
 linked context outside `1..=4096` bytes would make those adapters reject every
-valid aggregate, so `consensus::check_pairing_geometry` reports it and node
+valid signature, so `consensus::check_pairing_geometry` reports it and node
 startup refuses such a build; the heap owners refuse an empty context with a
 typed `UnsupportedGeometry` error before reserving or entering C. Relation
-tests cover 1 to 21 terms, crossing blst's eight-term buffer flush, against an
+tests cover 1 to 21 message groups, crossing blst's eight-term buffer flush, against an
 independent multi-Miller-loop reference. The
 w3f transcript above and the w3f proof of possession are unchanged, so neither
 suite's signatures verify in the other.

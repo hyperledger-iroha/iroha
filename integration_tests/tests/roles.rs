@@ -574,7 +574,6 @@ async fn grant_unexisting_role_in_genesis_fail() -> Result<()> {
         &placeholder,
         grant.into(),
         "cannot delegate an unknown role",
-        Duration::from_secs(10),
     )
     .await
 }

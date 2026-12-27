@@ -1,41 +1,8 @@
 //! Real Windows provenance custody, canonical storage, lock and publication controls.
 
 use super::*;
-use iroha_crypto::{KeyPair, SignatureOf};
-use iroha_data_model::sorafs::moderation::{
-    MODERATION_SIGNED_RESULT_VERSION_V1, ModerationSignedScreeningBodyV1,
-    ModerationSignedScreeningResultV1,
-};
+use crate::moderation_provenance::codec_tests::signed_payload;
 use std::{fs, process::Command};
-
-fn signed_payload(timestamp: u64) -> ModerationProvenancePayloadV1 {
-    let keypair = KeyPair::try_random().expect("keypair");
-    let mut body = ModerationSignedScreeningBodyV1 {
-        schema_version: MODERATION_SIGNED_RESULT_VERSION_V1,
-        manifest_id: [1; 16],
-        manifest_digest: [2; 32],
-        runner_hash: [3; 32],
-        trust_policy_id: [4; 16],
-        trust_policy_digest: [5; 32],
-        subject: "cid:provenance-test".to_string(),
-        subject_digest: [6; 32],
-        model_scores: Vec::new(),
-        combined_score_bps: 0,
-        verdict: "pass".to_string(),
-        screened_at_unix: timestamp,
-        expires_at_unix: timestamp + 60,
-        policy_digest: [7; 32],
-        evidence_digest: [0; 32],
-        notes: None,
-    };
-    body.refresh_evidence_digest().expect("evidence digest");
-    let signature = SignatureOf::try_new(keypair.private_key(), &body).expect("signature");
-    ModerationProvenancePayloadV1::SignedScreeningResult(ModerationSignedScreeningResultV1 {
-        body,
-        signer_public_key: keypair.public_key().clone(),
-        signature,
-    })
-}
 
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("native provenance fixture");

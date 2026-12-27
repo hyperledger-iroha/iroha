@@ -2,7 +2,7 @@
 
 use crate::{
     message::VoteKind,
-    types::{AggregateSignature, EpochId, Hash32},
+    types::{EpochId, Hash32},
 };
 use norito::core::{
     CanonicalField, DecodeField, DecodeFromSlice, DecodeIntoError, DecodeRecordFields,
@@ -66,16 +66,6 @@ impl<const N: usize> Inline for [u8; N] {
     }
 }
 impl Inline for Hash32 {
-    fn read(bytes: &[u8]) -> Result<Self, norito::Error> {
-        let ((value,), used) =
-            Self::decode_fields(bytes, &mut Fields).map_err(DecodeIntoError::into_codec)?;
-        if used != bytes.len() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        Ok(Self(value))
-    }
-}
-impl Inline for AggregateSignature {
     fn read(bytes: &[u8]) -> Result<Self, norito::Error> {
         let ((value,), used) =
             Self::decode_fields(bytes, &mut Fields).map_err(DecodeIntoError::into_codec)?;

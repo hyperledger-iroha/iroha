@@ -203,7 +203,7 @@ def initialGuards (s : State) (a : AccountId) (i : Input) : Guards :=
    (owner.elim (s.context.committedHashes == 0) (· == a), .unauthorized)] ++
    i.metadata.map (fun (_, v) => (s.context.fits v, .policy)) ++
    [(!i.metadata.any (fun (k, _) => k.startsWith "kaigi__" || k.startsWith "kaigi_relay__" ||
-       k.startsWith "kaigi_relay_feedback__"), .policy)] ++
+       k.startsWith "kaigi_relay_lease__" || k.startsWith "kaigi_relay_feedback__"), .policy)] ++
    allowlistGuards s i.metadata ++ endorsementGuards s d i.metadata
 
 def insert (s : State) (d : String) (a : AccountId) (i : Input) : State :=

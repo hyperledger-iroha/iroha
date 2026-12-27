@@ -66,8 +66,6 @@ structure Tables where
   fcmp : RootGroup → List Item
   history : RootGroup → List Root
   heads : RootGroup → Option Head
-  /-- Capacity at each explicit try_reserve_exact in the snapshot loader. -/
-  slots : Nat
 
 def ordered (t : Tables) (g : RootGroup) :=
   (if g.protocol = .fcmp then t.fcmp g else t.notes g).mergeSort (fun a b => a.position ≤ b.position)
@@ -142,7 +140,8 @@ def load (c : Crypto) (t : Tables) (g : RootGroup) (cap : Nat) : Option View := 
   let origin ← build c cf.bootstrap
   guard (cf.initialRoot != 0 && origin.historyRoot c == cf.initialRoot)
   let rs := ordered t g
-  guard ((if g.protocol = .fcmp then t.notes g else t.fcmp g).isEmpty && decide (rs.length ≤ t.slots))
+  -- A local scratch refusal defers the attempt before a completed load.
+  guard ((if g.protocol = .fcmp then t.notes g else t.fcmp g).isEmpty)
   guard (validItems c cf g rs)
   let head ← t.heads g
   let hist := t.history g

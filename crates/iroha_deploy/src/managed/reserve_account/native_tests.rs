@@ -77,8 +77,10 @@ fn generated_native_registration_retains_exact_reserve_operator_wallet_and_disti
             .unwrap(),
     );
     assert_eq!(
-        operator.account.try_signatory(),
-        Some(operator.key_pair.public_key())
+        operator
+            .account
+            .bind_signer_key(operator.key_pair.public_key()),
+        Ok(operator.key_pair.public_key())
     );
     assert_eq!(operator.chain, manager.chain);
     assert_eq!(operator.network_id, manager.network_id);
@@ -229,8 +231,10 @@ fn generated_native_registration_retains_exact_reserve_operator_wallet_and_disti
     signed.verify_signature().unwrap();
     assert_eq!(signed.authority(), &operator.account);
     assert_eq!(
-        signed.authority().try_signatory(),
-        Some(operator.key_pair.public_key())
+        signed
+            .authority()
+            .bind_signer_key(operator.key_pair.public_key()),
+        Ok(operator.key_pair.public_key())
     );
     assert_eq!(signed.network_id(), Some(&operator.network_id));
     assert!(signed.attachments().is_none() && signed.multisig_signatures().is_none());

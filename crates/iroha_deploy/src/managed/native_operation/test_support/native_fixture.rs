@@ -80,6 +80,8 @@ use std::{
 
 pub(in crate::managed) struct NativeFixture {
     pub(in crate::managed) chain: CertifiedTestChain,
+    // Additional work expected from the pre-commit controller census at each bootstrap height.
+    pub(in crate::managed) bootstrap_controller_gas: std::collections::BTreeMap<u64, u64>,
     validators: Vec<(KeyPair, Hash)>,
     http_listeners: Option<super::owned_listeners::ReservedHttpListeners>,
     // Custody states this executed chain already proved, each by its certified cut.
@@ -132,6 +134,7 @@ impl NativeFixture {
             chain,
             validators: prepared.validators,
             http_listeners: None,
+            bootstrap_controller_gas: std::collections::BTreeMap::new(),
             proved_custody: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -488,7 +491,11 @@ impl FinalitySource for NativeFixture {
     }
 }
 
-fn native_quote(state: &State, payload: &TransactionPayload) -> FeeQuoteResponse {
+fn native_quote(
+    state: &State,
+    payload: &TransactionPayload,
+    witness: &iroha_data_model::account::AuthorityWitness,
+) -> FeeQuoteResponse {
     let header = state.latest_block_header_fast().unwrap();
     let view = state.view();
     let draft = iroha_core::executor::quote_nexus_fee_admission_draft(
@@ -497,6 +504,7 @@ fn native_quote(state: &State, payload: &TransactionPayload) -> FeeQuoteResponse
         view.pipeline(),
         &view.zk().gas,
         payload,
+        witness,
         header.creation_time_ms,
         iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original native quote time"),
@@ -564,7 +572,9 @@ pub(in crate::managed) fn quote_instructions(
     builder.set_ttl(Duration::from_secs(600));
     let builder = builder.with_instructions(instructions);
     let draft = builder.clone().sign(key.private_key());
-    let quote = native_quote(fixture.chain.state(), draft.payload());
+    let witness = iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+        .expect("signer witness");
+    let quote = native_quote(fixture.chain.state(), draft.payload(), &witness);
     assert!(!quote.components.is_empty());
     builder
         .with_fee_payment_intent(quote.intent)
@@ -681,7 +691,7 @@ fn read_response(
             let request: FeeQuoteRequest = norito::json::from_slice(&request.body).unwrap();
             assert_eq!(&request.payload.authority, manager);
             assert_eq!(request.payload.domain, TransactionDomain::Network(*state.network_id_ref()));
-            let response = native_quote(state, &request.payload);
+            let response = native_quote(state, &request.payload, &request.authority_witness);
             let bytes = norito::json::to_vec(&response).unwrap();
             assert!(quote.lock().unwrap().replace(response).is_none(), "one actual native quote");
             ("application/json", bytes)

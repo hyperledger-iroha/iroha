@@ -1,4 +1,4 @@
-error: FastJson enum support currently requires #[norito(tag = ...)]
+error: FastJson only supports structs with named fields; derive JsonDeserialize instead
  --> tests/ui/fail/fastjson_enum.rs:3:6
   |
 3 | enum E {

@@ -7,7 +7,10 @@ use crate::{
 };
 use iroha_data_model::{
     account::AccountId,
-    governance::types::{GovernanceAttemptV1, ProposalContentId, ProposalKind},
+    governance::{
+        anonymous_ballot::AnonymousGovernanceAttemptV1,
+        types::{ProposalContentId, ProposalKind},
+    },
     sccp::{
         governance::{SccpGovernanceBaseRevisionV1, SccpGovernanceProposalV1},
         registry::SccpRouteV1,
@@ -79,7 +82,7 @@ pub struct ProposalStatus<'a> {
     created_height: u64,
     proposal: PayloadRef<'a, SccpGovernanceProposalV1>,
     admissible: bool,
-    latest_attempt: Option<GovernanceAttemptV1>,
+    latest_attempt: Option<AnonymousGovernanceAttemptV1>,
 }
 schema!(ProposalStatus<'_>, SccpGovernanceProposalStatusV1);
 
@@ -96,7 +99,7 @@ pub struct ProposalDetail<'a> {
     phase: SccpGovernanceProposalPhaseV1,
     proposal: PayloadRef<'a, SccpGovernanceProposalV1>,
     admissible: bool,
-    latest_attempt: Option<GovernanceAttemptV1>,
+    latest_attempt: Option<AnonymousGovernanceAttemptV1>,
     attempts: Vec<SccpGovernanceAttemptViewV1>,
     parameters_before: Option<iroha_data_model::sccp::params::SccpParametersV1>,
     activation_diff: Vec<SccpGovernanceActivationDiffV1>,
@@ -178,14 +181,11 @@ pub fn revisions(
     })
 }
 
-fn latest_attempt(
+pub(in crate::smartcontracts::isi::sccp::read) fn latest_attempt(
     world: &(impl WorldReadOnly + ?Sized),
     content: ProposalContentId,
-) -> Option<GovernanceAttemptV1> {
-    crate::governance::parliament::canonical_governance_attempt_ids_v1(content)
-        .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
-        .last()
-        .map(|attempt| *attempt.attempt())
+) -> Result<Option<AnonymousGovernanceAttemptV1>> {
+    diagnostics::attempts(world, content).try_fold(None, |_, attempt| Ok(Some(*attempt?.attempt())))
 }
 
 fn open(record: &GovernanceProposalRecord) -> bool {
@@ -227,7 +227,7 @@ pub fn proposals<'a>(
             created_height: record.created_height,
             proposal: PayloadRef(&sccp.proposal),
             admissible: preflight_rejection_in(world, &sccp.proposal).is_none(),
-            latest_attempt: latest_attempt(world, content_id),
+            latest_attempt: latest_attempt(world, content_id)?,
         });
     }
     rows.sort_unstable_by_key(|row| (row.created_height, *row.content_id.as_bytes()));
@@ -257,7 +257,8 @@ pub fn proposal<'a>(
         return Err(SccpNativeReadError::NotFound("SCCP proposal"));
     };
     let content_id = ProposalContentId::new(id);
-    let attempt_count = diagnostics::attempts(world, content_id).count();
+    let attempt_count = diagnostics::attempts(world, content_id)
+        .try_fold(0_usize, |count, row| row.map(|_| count + 1))?;
     let diff_count = sccp
         .proposal
         .actions
@@ -280,7 +281,7 @@ pub fn proposal<'a>(
         .map_err(|_| SccpNativeReadError::PhysicalAllocation)?;
     for attempt in diagnostics::attempts(world, content_id) {
         deadline_check(control)?;
-        attempts.push(diagnostics::attempt_view(attempt));
+        attempts.push(diagnostics::attempt_view(attempt?));
     }
     let mut activation_diff = Vec::new();
     activation_diff
@@ -302,7 +303,7 @@ pub fn proposal<'a>(
         },
         proposal: PayloadRef(&sccp.proposal),
         admissible: preflight_rejection_in(world, &sccp.proposal).is_none(),
-        latest_attempt: latest_attempt(world, content_id),
+        latest_attempt: attempts.last().map(|row| row.attempt),
         attempts,
         parameters_before: diagnostics::parameters_before(world, &sccp.proposal),
         activation_diff,

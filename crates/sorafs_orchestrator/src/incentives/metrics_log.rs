@@ -181,7 +181,8 @@ impl MetricsLog {
 ///
 /// EOF is accepted only between complete frames. A partial header or payload,
 /// alternate frame, corrupt record, or exhausted limit rejects the entire batch.
-/// A missing file returns an empty vector; other opening failures remain errors.
+/// A missing file returns an empty vector. Other opening failures, including a
+/// non-directory parent, remain errors.
 ///
 /// The positive policy is checked against the documented V1 ceilings before I/O.
 /// Norito allocation accounting is cumulative across the fixed reader buffer,
@@ -197,7 +198,7 @@ pub fn read_metrics_log(
     let path = path.as_ref();
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) if metrics_log_is_missing(path, &source) => return Ok(Vec::new()),
         Err(source) => {
             return Err(MetricsLogError::Open {
                 path: path.to_path_buf(),
@@ -242,6 +243,24 @@ pub fn read_metrics_log(
             entries.push(entry);
         }
     })
+}
+
+fn metrics_log_is_missing(path: &Path, source: &io::Error) -> bool {
+    if source.kind() != io::ErrorKind::NotFound {
+        return false;
+    }
+    // Windows also reports ERROR_PATH_NOT_FOUND when an ancestor is a file.
+    // Check the nearest existing ancestor before treating the log as absent.
+    if cfg!(windows) {
+        for parent in path.ancestors().skip(1) {
+            match parent.metadata() {
+                Ok(metadata) => return metadata.is_dir(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+    true
 }
 
 // Charge each complete growth request, not just the capacity delta: Norito's

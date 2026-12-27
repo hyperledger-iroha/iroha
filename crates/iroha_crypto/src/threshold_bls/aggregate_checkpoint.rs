@@ -6,7 +6,7 @@
 
 use super::checkpoint::{DkgCheckpointBindingV1, DkgCheckpointErrorV1, DkgCheckpointSourceV1};
 use super::*;
-use crate::{KeyPair, PrivateKey, PrivateKeyInner, secrecy::ExposeSecret as _};
+use crate::{KeyPair, PrivateKey};
 use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBuffer};
 use norito::core::{
     CanonicalField, DecodeField, DecodeIntoError, Encoder, FieldDestination,
@@ -436,7 +436,7 @@ impl<P: ThresholdBlsPurpose> PreparedDkgAggregateCheckpointV1<P> {
             || binding.transcript_hash != *transcript.transcript_hash()
             || binding.lifecycle_key_hash
                 != DkgCheckpointBindingV1::lifecycle_key_digest(lifecycle.public_key())?
-            || lifecycle.public_key().algorithm() != crate::Algorithm::BlsNormal
+            || !super::checkpoint::supported_lifecycle(lifecycle)
             || !source_matches
             || binding.start_height == 0
             || binding.start_height >= binding.commitments_end_height
@@ -469,14 +469,7 @@ impl<P: ThresholdBlsPurpose> PreparedDkgAggregateCheckpointV1<P> {
         lifecycle: &PrivateKey,
         digest: &[u8; 32],
     ) -> Result<SymmetricEncryptor<ChaCha20Poly1305>, DkgCheckpointErrorV1> {
-        let PrivateKeyInner::BlsNormal(secret) = lifecycle.0.expose_secret() else {
-            return Err(DkgCheckpointErrorV1::Binding);
-        };
-        let hkdf = Hkdf::<Sha256>::new(Some(DOMAIN), secret.as_bytes());
-        let mut key = Zeroizing::new([0; 32]);
-        hkdf.expand(digest, &mut *key)
-            .map_err(|_| ThresholdBlsError::HkdfExpand)?;
-        Ok(SymmetricEncryptor::new_with_key(&key[..])?)
+        super::checkpoint::lifecycle_cipher(lifecycle, DOMAIN, digest)
     }
     /// Aggregate the actual original complete qualified contributions and seal once.
     ///

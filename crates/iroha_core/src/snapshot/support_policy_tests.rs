@@ -154,11 +154,19 @@ fn snapshot_evidence_fixture_preserves_original_signed_bytes() {
         BlsNormalPopVerifiedKey::from_owned_uncached(key.public_key().clone(), &pop).unwrap();
     for vote in [&first, &second] {
         let digest = consensus::ConsensusDigest::from_preimage(&vote.preimage()).unwrap();
-        assert!(consensus::verify(&admitted, &digest, &vote.sig.0));
+        assert!(consensus::verify(
+            &admitted,
+            &digest,
+            vote.sig.bls().expect("BLS snapshot vote")
+        ));
     }
     second.epoch.context.0[0] ^= 1;
     let changed = consensus::ConsensusDigest::from_preimage(&second.preimage()).unwrap();
-    assert!(!consensus::verify(&admitted, &changed, &second.sig.0));
+    assert!(!consensus::verify(
+        &admitted,
+        &changed,
+        second.sig.bls().expect("BLS snapshot vote")
+    ));
 }
 fn current_generation_name(store_dir: &Path) -> String {
     let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
@@ -250,6 +258,128 @@ pub(crate) fn authenticate_native_snapshot(source: &State, restored: &mut State)
     restored.set_gov(source.gov.clone());
     restored.set_pipeline(iroha_config::parameters::actual::Pipeline::default());
     assert!(restored.authenticate_restored_keyed_state().unwrap());
+}
+
+/// Reopen the disk images of one paid publication, in the actual writer's order.
+/// Only a complete generation may be bound, and only its successor authorizes State.
+pub(crate) fn reopen_paid_snapshot_at_write_cuts(
+    chain: &mut crate::sumeragi::test_chain::CertifiedTestChain,
+) -> Box<State> {
+    use std::fs;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let store = root.path().join("snapshot");
+    let key = checked_random_snapshot_keypair();
+    assert_eq!(chain.height(), 2);
+    try_write_snapshot(chain.state(), &source, &key, TEST_CHUNK_SIZE).unwrap();
+    let pointer = fs::read(source.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
+    let current = store.join(SNAPSHOT_CURRENT_FILE_NAME);
+    let generation = current_generation_dir(&source);
+    let generations = store.join(SNAPSHOT_GENERATIONS_DIR_NAME);
+    let staging = generations.join(".snapshot-generation-interrupted");
+    let target = generations.join(current_generation_name(&source));
+    fs::create_dir_all(&staging).unwrap();
+    let limit = iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES.get() as u64;
+    let bind = || bind_current_snapshot_generation(&store, limit, TEST_CHUNK_SIZE);
+    let budget = snapshot_read_budget_for_testing();
+    let read = |chain: &crate::sumeragi::test_chain::CertifiedTestChain| {
+        let result = strict_snapshot_read_for_custody_test(
+            &store,
+            chain.state(),
+            chain.kura(),
+            &key,
+            &budget,
+            &|_| Ok(()),
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+        result.map(|mut restored| {
+            restored.set_gov(chain.state().gov.clone());
+            restored.set_pipeline(iroha_config::parameters::actual::Pipeline::default());
+            restored.install_node_fraud_monitoring(
+                iroha_config::parameters::actual::FraudMonitoring::default(),
+            );
+            restored
+        })
+    };
+    let artifacts = [
+        SNAPSHOT_FILE_NAME,
+        SNAPSHOT_DIGEST_FILE_NAME,
+        SNAPSHOT_SIGNATURE_FILE_NAME,
+        SNAPSHOT_FAST_MANIFEST_FILE_NAME,
+        SNAPSHOT_MERKLE_FILE_NAME,
+    ];
+    for name in artifacts {
+        let bytes = fs::read(generation.join(name)).unwrap();
+        for end in [bytes.len() / 2, bytes.len()] {
+            fs::write(staging.join(name), &bytes[..end]).unwrap();
+            assert!(matches!(bind(), Err(TryReadError::NotFound)));
+            assert!(matches!(read(chain), Err(TryReadError::NotFound)));
+        }
+    }
+    fs::rename(&staging, &target).unwrap();
+    // Strict discovers signed generations independently of the rolling pointer.
+    // At the tip, even a complete generation cannot authorize the paid State.
+    assert!(matches!(
+        read(chain),
+        Err(TryReadError::SuccessorRequired { snapshot_height: 2 })
+    ));
+    let temporary = store.join(".snapshot-current-interrupted");
+    for end in [pointer.len() / 2, pointer.len()] {
+        fs::write(&temporary, &pointer[..end]).unwrap();
+        assert!(matches!(bind(), Err(TryReadError::NotFound)));
+        assert!(matches!(
+            read(chain),
+            Err(TryReadError::SuccessorRequired { snapshot_height: 2 })
+        ));
+    }
+    fs::write(&current, &pointer[..pointer.len() / 2]).unwrap();
+    assert!(bind().is_err());
+    assert!(matches!(
+        read(chain),
+        Err(TryReadError::SnapshotGenerationInvalid { path, .. }) if path == current
+    ));
+    fs::remove_file(&current).unwrap();
+    fs::rename(&temporary, &current).unwrap();
+    assert!(matches!(
+        read(chain),
+        Err(TryReadError::SuccessorRequired { snapshot_height: 2 })
+    ));
+    chain.commit(Vec::new());
+    let pinned = bind().unwrap();
+    for name in artifacts {
+        let original = target.join(name);
+        let displaced = root.path().join(name);
+        fs::rename(&original, &displaced).unwrap();
+        assert!(bind().is_err(), "selected generation lacks {name}");
+        assert!(
+            matches!(
+                read(chain),
+                Err(TryReadError::SnapshotGenerationInvalid { path, .. }) if path == target
+            ),
+            "expected an incomplete generation without {name}"
+        );
+        assert!(pinned.verify_generation_unchanged().is_err());
+        fs::rename(displaced, original).unwrap();
+    }
+    drop(pinned);
+    // Reopen the pre-pointer disk image again, now with a certified successor.
+    fs::rename(&current, &temporary).unwrap();
+    let discovered = read(chain).unwrap();
+    assert_eq!(discovered.committed_height(), 2);
+    assert!(discovered.authenticate_restored_keyed_state().unwrap());
+    assert!(
+        CapturedStateSnapshot::capture(&discovered)
+            .unwrap()
+            .as_json()
+            .as_bytes()
+            == fs::read(generation.join(SNAPSHOT_FILE_NAME))
+                .unwrap()
+                .as_slice()
+    );
+    drop(discovered);
+    fs::rename(&temporary, &current).unwrap();
+    read(chain).unwrap()
 }
 
 fn assert_snapshot_bundle_absent(store_dir: &Path) {
@@ -1018,21 +1148,27 @@ fn staged_and_committed_wsv_hashes_commit_consensus_evidence() {
     let (evidence, attribution) = snapshot_evidence_fixture(*state.network_id_ref());
     let evidence_key = crate::sumeragi::evidence::evidence_key(&evidence);
     let mut staged = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
-    staged.world.consensus_evidence.insert(
-        evidence_key,
-        crate::state::RetainedEvidenceRecord::from_fixture(
-            EvidenceRecord {
-                evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(evidence),
-                attribution,
-                recorded_at_height: 2,
-                recorded_at_view: 0,
-                recorded_at_ms: 2_000,
-                penalty_status: EvidencePenaltyStatus::Pending,
-            },
-            &state.ivm_execution_budget(),
+    staged
+        .world
+        .consensus_evidence
+        .try_insert_admitted(
+            evidence_key,
+            crate::state::RetainedEvidenceRecord::from_fixture(
+                EvidenceRecord {
+                    evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
+                        evidence,
+                    ),
+                    attribution,
+                    recorded_at_height: 2,
+                    recorded_at_view: 0,
+                    recorded_at_ms: 2_000,
+                    penalty_status: EvidencePenaltyStatus::Pending,
+                },
+                &state.ivm_execution_budget(),
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+        .unwrap();
     let staged_with_evidence = canonical_staged_state_snapshot_hash(&staged);
     assert_ne!(
         staged_with_evidence, committed_without_evidence,
@@ -1134,23 +1270,28 @@ async fn staged_snapshot_wsv_hash_commits_consensus_evidence() {
         let mut state_block = state.block(header);
         if let Some((evidence, attribution)) = evidence {
             let key = crate::sumeragi::evidence::evidence_key(&evidence);
-            state_block.world.consensus_evidence.insert(
-                key,
-                crate::state::RetainedEvidenceRecord::from_fixture(
-                    EvidenceRecord {
-                        evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
-                            evidence,
-                        ),
-                        attribution,
-                        recorded_at_height: 1,
-                        recorded_at_view: 0,
-                        recorded_at_ms: 1_000,
-                        penalty_status: EvidencePenaltyStatus::Pending,
-                    },
-                    &state.ivm_execution_budget(),
+            state_block
+                .world
+                .consensus_evidence
+                .try_insert_admitted(
+                    key,
+                    crate::state::RetainedEvidenceRecord::from_fixture(
+                        EvidenceRecord {
+                            evidence:
+                                iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
+                                    evidence,
+                                ),
+                            attribution,
+                            recorded_at_height: 1,
+                            recorded_at_view: 0,
+                            recorded_at_ms: 1_000,
+                            penalty_status: EvidencePenaltyStatus::Pending,
+                        },
+                        &state.ivm_execution_budget(),
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            );
+                .unwrap();
         }
         let staged_hash = canonical_staged_state_snapshot_hash(&state_block);
         state_block

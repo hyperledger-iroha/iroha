@@ -1,4 +1,4 @@
-//! Canonical typed FASTPQ keys over the independently checked complete-controller fixture.
+//! Canonical typed FASTPQ keys over the independently checked account commitment fixture.
 
 use iroha_data_model::{
     account::AccountId, asset::id::AssetDefinitionId, fastpq::transfer_balance_key,

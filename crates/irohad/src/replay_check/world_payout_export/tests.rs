@@ -1,7 +1,7 @@
 //! Public selection, original native missing-row refusal and nonpublication controls.
 
 use super::*;
-use crate::replay_check::tests::{store_config, tree};
+use crate::replay_check::tests::{replay_certified_fixture, store_config, tree};
 use clap::Parser as _;
 use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
 
@@ -156,23 +156,28 @@ fn actual_native_cut_without_payout_refuses_before_callback_or_publication() {
 
 #[test]
 fn matched_snapshot_at_tip_cannot_export_without_reexecuting_a_block() {
-    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
-    chain.commit(Vec::new());
-    let state = Arc::clone(chain.state());
+    let (chain, state, core, _) =
+        replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 2);
     let height = chain.height();
-    let core = replay_check::check_replay(
+    let before = tree(chain.kura().store_root().as_path());
+    assert_eq!(state.committed_height() as u64, height);
+
+    // Core refuses to reuse the published tip without a certified successor.
+    let refused = replay_check::check_replay(
         ReplayCheckInputs {
             state: Arc::clone(&state),
-            source_lanes: chain.kura().store_root().join("lanes"),
+            source_lanes: state.kura().store_root().join("lanes"),
             genesis_account: chain.genesis_account().clone(),
             consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
         },
         &mut |_, _| panic!("an already restored tip must not execute another block"),
-    )
-    .unwrap();
-    assert_eq!(core.outcome, ReplayCheckOutcome::Matched);
-    assert_eq!(core.start, ReplayCheckStart::Snapshot(height));
-    assert_eq!(core.replayed_to, height);
+    );
+    assert!(matches!(
+        refused,
+        Err(replay_check::ReplayCheckError::Destination(
+            "a snapshot start requires a successor in the copied store"
+        ))
+    ));
 
     let view = state.view();
     let genesis_hash = chain.genesis().hash();
@@ -187,9 +192,15 @@ fn matched_snapshot_at_tip_cannot_export_without_reexecuting_a_block() {
     };
     drop(view);
     let original = norito::json::to_vec(&selector).unwrap();
+    // Also exercise the exporter's independent rejection of a report claiming
+    // equality without execution, changing only the verified report's start.
+    let snapshot_only = ReplayCheckReport {
+        start: ReplayCheckStart::Snapshot(height),
+        ..core
+    };
     let matched = MatchedReplay {
         state: state.as_ref(),
-        report: &core,
+        report: &snapshot_only,
         tip_height: height,
         genesis_hash,
     };
@@ -200,6 +211,7 @@ fn matched_snapshot_at_tip_cannot_export_without_reexecuting_a_block() {
         failure,
         "fee export requires a block re-executed after the replay start"
     );
+    assert_eq!(tree(chain.kura().store_root().as_path()), before);
 }
 
 #[test]
@@ -267,4 +279,31 @@ fn retained_payout_bytes_hold_the_original_pool_charge_until_drop() {
     assert_eq!(retry.bytes.as_slice(), payload);
     drop(retry);
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn private_export_keeps_originals_and_refuses_overwrite() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = temporary.path().canonicalize().unwrap().join("export");
+    let budget = AllocationBudget::new(128);
+    let prepared = Prepared {
+        originals: vec![retain_bytes("fee-payout.norito".into(), b"original", &budget).unwrap()],
+        manifest: Box::from(&b"manifest"[..]),
+        _reservation: budget.try_reserve_bytes(64).unwrap(),
+    };
+    let digest = publish(&output, b"request", &prepared).unwrap();
+    assert_eq!(digest, hex::encode(iroha_crypto::sha256(b"manifest")));
+    assert!(publish(&output, b"replacement", &prepared).is_err());
+    for (name, expected) in [
+        ("request.json", &b"request"[..]),
+        ("fee-payout.norito", &b"original"[..]),
+        ("manifest.json", &b"manifest"[..]),
+    ] {
+        assert_eq!(
+            iroha_fs::read_private(output.join(name), 64)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+    }
 }

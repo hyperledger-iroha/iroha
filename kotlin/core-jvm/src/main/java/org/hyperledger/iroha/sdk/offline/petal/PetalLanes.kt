@@ -11,7 +11,7 @@ package org.hyperledger.iroha.sdk.offline.petal
  * |------|-------|----------|------|--------|
  * | `D` dots | 240 ring slots × 1 bit | 30 B | 19 B | 11 B |
  * | `F0`–`F3` petals | 840 field cells of one sector × 1 bit | 105 B | 83 B | 22 B |
- * | `T0`–`T3` turns | 360 lit petals of one sector × 2 bits | 90 B | 68 B | 22 B |
+ * | `T0`–`T3` turns | 360–424 lit petals of one sector × 2 bits | 90–106 B | 68 B | 22–38 B |
  *
  * The katakana tiles of the bands above and below the square carry four more lanes (`P0`, `K0`,
  * `P1`, `K1`, see [PetalKana]).
@@ -25,7 +25,7 @@ enum class PetalLane(
     val wordLength: Int,
     /** Parity bytes. */
     val parityLength: Int,
-    /** Atoms carried (lane `D`: on frames without a beacon). */
+    /** Number of 16-byte slots. A beacon occupies one slot. */
     val atoms: Int,
     whiteningSeed: Int,
 ) {
@@ -89,14 +89,14 @@ object PetalLanes {
     /** Bytes of the per-lane header (`tag`, `frame` high, `frame` low). */
     const val LANE_HEADER_LEN = 3
 
-    /** Atoms carried by lane `D` on frames that do not carry a beacon. */
+    /** Atoms carried by lane `D` when it does not repeat the field beacon. */
     const val D_ATOMS = 1
 
-    /** Atoms carried by each field lane. */
+    /** Number of 16-byte slots in a field lane, including any beacon. */
     const val FIELD_ATOMS = 5
 
     /** Most atoms one frame can carry (the four field lanes and lane `D`). */
-    const val ATOMS_PER_FRAME = PetalLayout.SECTORS * FIELD_ATOMS + D_ATOMS
+    const val ATOMS_PER_FRAME = PetalLayout.SECTORS * FIELD_ATOMS - 1 + D_ATOMS
 
     /** Codeword length of lane `D` in bytes. */
     const val D_WORD = PetalLayout.D_BITS / 8
@@ -289,9 +289,9 @@ class PetalFrameCells internal constructor(
     internal val turnView: ByteArray get() = turnCells
 
     /**
-     * These cells with the carriers of every sector turned to show its transmitted turn codeword
-     * ([words], [PetalTurns.TURN_WORD] bytes each, sector 0 first; see [PetalTurns]): the
-     * reference's `set_turns`. A sector with too few lit petals stays unturned.
+     * Places the given core [words] ([PetalTurns.TURN_WORD] bytes each, sector 0 first)
+     * and computes extra parity for the remaining carriers. A sector with too few lit
+     * petals for the core stays unturned.
      */
     fun withTurns(words: List<ByteArray>): PetalFrameCells {
         require(words.size == PetalLayout.SECTORS && words.all { it.size == PetalTurns.TURN_WORD }) {
@@ -303,7 +303,7 @@ class PetalFrameCells internal constructor(
     }
 
     /**
-     * Packs the turns of the carriers of sector [sector] (`0..3`) into its turn codeword, or
+     * Packs the first [PetalTurns.TURN_CARRIERS] carriers of [sector] into its core turn codeword, or
      * `null` when the sector has too few lit petals to carry one.
      */
     fun turnWord(sector: Int): ByteArray? {
@@ -472,13 +472,15 @@ class PetalFrameCells internal constructor(
          * petals stays so.
          */
         internal fun setTurns(petals: BooleanArray, turns: ByteArray, words: List<ByteArray>) {
-            val chosen = IntArray(PetalTurns.TURN_CARRIERS)
+            val chosen = IntArray(PetalTurns.MAX_CARRIERS)
             for (sector in 0 until PetalLayout.SECTORS) {
-                val word = words[sector]
                 val base = sector * PetalLayout.SECTOR_CELLS
                 for (bit in 0 until PetalLanes.FIELD_BITS) turns[PetalLayout.SECTOR_ORDER[base + bit]] = 0
-                if (!PetalTurns.fillCarriers(petals, sector, chosen, 0)) continue
-                for (index in 0 until PetalTurns.TURN_CARRIERS) {
+                val count = PetalTurns.fillCarriers(petals, sector, chosen, 0)
+                if (count == 0) continue
+                val core = words[sector]
+                val word = if (count > PetalTurns.TURN_CARRIERS) PetalTurns.extendedWord(sector, core) else core
+                for (index in 0 until count) {
                     turns[chosen[index]] = PetalTurns.carrierPosition(word, index).toByte()
                 }
             }

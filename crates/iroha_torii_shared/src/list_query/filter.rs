@@ -153,6 +153,15 @@ pub enum FilterExpr {
     IsNull(FieldPath),
 }
 
+/// Borrow the operands without copying a subtree or materializing JSON.
+/// Negation is a one-element group on the wire.
+enum Arguments<'a> {
+    Nested(&'a [FilterExpr]),
+    Comparison(&'a FieldPath, &'a Value),
+    Membership(&'a FieldPath, &'a Vec<Value>),
+    Field(&'a FieldPath),
+}
+
 impl FilterExpr {
     /// Operator name used by the JSON form.
     pub const fn op_name(&self) -> &'static str {
@@ -173,44 +182,50 @@ impl FilterExpr {
         }
     }
 
+    const fn arguments(&self) -> Arguments<'_> {
+        match self {
+            Self::And(nodes) | Self::Or(nodes) => Arguments::Nested(nodes.as_slice()),
+            Self::Not(node) => Arguments::Nested(std::slice::from_ref(&**node)),
+            Self::Eq(field, value)
+            | Self::Ne(field, value)
+            | Self::Lt(field, value)
+            | Self::Lte(field, value)
+            | Self::Gt(field, value)
+            | Self::Gte(field, value) => Arguments::Comparison(field, value),
+            Self::In(field, values) | Self::Nin(field, values) => {
+                Arguments::Membership(field, values)
+            }
+            Self::Exists(field) | Self::IsNull(field) => Arguments::Field(field),
+        }
+    }
+
     /// The field referenced by a leaf predicate, or `None` for `and`/`or`/`not`.
     pub const fn field(&self) -> Option<&FieldPath> {
-        match self {
-            Self::And(_) | Self::Or(_) | Self::Not(_) => None,
-            Self::Eq(field, _)
-            | Self::Ne(field, _)
-            | Self::Lt(field, _)
-            | Self::Lte(field, _)
-            | Self::Gt(field, _)
-            | Self::Gte(field, _)
-            | Self::In(field, _)
-            | Self::Nin(field, _)
-            | Self::Exists(field)
-            | Self::IsNull(field) => Some(field),
+        match self.arguments() {
+            Arguments::Nested(_) => None,
+            Arguments::Comparison(field, _)
+            | Arguments::Membership(field, _)
+            | Arguments::Field(field) => Some(field),
         }
     }
 
     /// Visit every leaf predicate in evaluation order.
     pub fn for_each_leaf<'a>(&'a self, visit: &mut impl FnMut(&'a FilterExpr)) {
-        match self {
-            Self::And(list) | Self::Or(list) => {
-                for nested in list {
-                    nested.for_each_leaf(visit);
-                }
+        if let Arguments::Nested(nodes) = self.arguments() {
+            for node in nodes {
+                node.for_each_leaf(visit);
             }
-            Self::Not(inner) => inner.for_each_leaf(visit),
-            leaf => visit(leaf),
+        } else {
+            visit(self);
         }
     }
 
     /// Nesting depth of the tree (a single leaf has depth 0).
     pub fn depth(&self) -> usize {
-        match self {
-            Self::And(list) | Self::Or(list) => {
-                1 + list.iter().map(Self::depth).max().unwrap_or_default()
-            }
-            Self::Not(inner) => 1 + inner.depth(),
-            _ => 0,
+        if let Arguments::Nested(nodes) = self.arguments() {
+            1 + nodes.iter().map(Self::depth).max().unwrap_or_default()
+        } else {
+            0
         }
     }
 
@@ -223,12 +238,26 @@ impl FilterExpr {
     /// Returns the first [`FilterError`] found in evaluation order.
     pub fn validate(&self) -> Result<(), FilterError> {
         let mut budget = FilterBudget::default();
-        validate_rec(self, 0, &mut budget)
+        budget.enter(0)?;
+        validate_operands(self, 0, &mut budget)
     }
 
     /// Canonical JSON form (`{"op": ..., "args": [...]}`).
     pub fn to_json_value(&self) -> Value {
-        filter_expr_to_value(self)
+        let args = match self.arguments() {
+            Arguments::Nested(nodes) => nodes.iter().map(Self::to_json_value).collect(),
+            Arguments::Comparison(field, value) => {
+                vec![Value::from(field.0.clone()), value.clone()]
+            }
+            Arguments::Membership(field, values) => {
+                vec![Value::from(field.0.clone()), Value::Array(values.clone())]
+            }
+            Arguments::Field(field) => vec![Value::from(field.0.clone())],
+        };
+        let mut map = Map::new();
+        map.insert("op".into(), Value::from(self.op_name()));
+        map.insert("args".into(), Value::Array(args));
+        Value::Object(map)
     }
 
     /// Decode the canonical JSON form.
@@ -237,10 +266,7 @@ impl FilterExpr {
     /// Returns a [`FilterError`] naming the offending node with a
     /// JSON-pointer-like location such as `args[1].args[0]`.
     pub fn from_json_value(value: Value) -> Result<Self, FilterError> {
-        let mut budget = FilterBudget::default();
-        let mut location = Location::default();
-        let expr = from_value_rec(value, 0, &mut budget, &mut location)?;
-        Ok(expr)
+        from_value_rec(value, 0, &mut FilterBudget::default())
     }
 }
 
@@ -296,6 +322,23 @@ impl fmt::Display for FilterError {
 impl std::error::Error for FilterError {}
 
 impl FilterError {
+    fn malformed(location: &str, reason: impl Into<String>) -> Self {
+        Self::Malformed {
+            location: location.to_owned(),
+            reason: reason.into(),
+        }
+    }
+
+    // Build a path only for malformed nodes. Field, operand and budget
+    // errors carry their own diagnostics regardless of their position.
+    fn in_argument(mut self, index: usize) -> Self {
+        if let Self::Malformed { location, .. } = &mut self {
+            let separator = if location.is_empty() { "" } else { "." };
+            location.insert_str(0, &format!("args[{index}]{separator}"));
+        }
+        self
+    }
+
     /// Field associated with the error, when there is one.
     pub fn field(&self) -> Option<&str> {
         match self {
@@ -330,6 +373,10 @@ impl FilterBudget {
     }
 
     fn membership(&mut self, field: &FieldPath, values: &[Value]) -> Result<(), FilterError> {
+        field.validate()?;
+        for value in values {
+            reject_inexact_numbers(field, value)?;
+        }
         if values.is_empty() {
             return Err(FilterError::InvalidOperand {
                 field: field.0.clone(),
@@ -404,53 +451,50 @@ pub fn is_decimal_text(text: &str) -> bool {
     integer_ok && fraction_ok
 }
 
-fn validate_rec(
+// The caller charges each node before inspecting its arguments. JSON parsing
+// charges nested nodes as it decodes them, before collapsing singleton groups.
+fn validate_operands(
     expr: &FilterExpr,
     depth: usize,
     budget: &mut FilterBudget,
 ) -> Result<(), FilterError> {
-    budget.enter(depth)?;
-    match expr {
-        FilterExpr::And(list) | FilterExpr::Or(list) => {
+    match expr.arguments() {
+        Arguments::Nested(list) => {
             if list.is_empty() {
-                return Err(FilterError::Malformed {
-                    location: String::new(),
-                    reason: format!("`{}` needs at least one operand", expr.op_name()),
-                });
+                return Err(FilterError::malformed(
+                    "",
+                    format!("`{}` needs at least one operand", expr.op_name()),
+                ));
             }
             for nested in list {
-                validate_rec(nested, depth + 1, budget)?;
+                budget.enter(depth + 1)?;
+                validate_operands(nested, depth + 1, budget)?;
             }
             Ok(())
         }
-        FilterExpr::Not(inner) => validate_rec(inner, depth + 1, budget),
-        FilterExpr::Eq(field, value) | FilterExpr::Ne(field, value) => {
-            field.validate()?;
-            validate_scalar_operand(field, value)
-        }
-        FilterExpr::Lt(field, value)
-        | FilterExpr::Lte(field, value)
-        | FilterExpr::Gt(field, value)
-        | FilterExpr::Gte(field, value) => {
+        Arguments::Comparison(field, value) => {
             field.validate()?;
             reject_inexact_numbers(field, value)?;
-            if is_numeric_literal(value) || value.is_string() {
-                Ok(())
-            } else {
-                Err(FilterError::InvalidOperand {
+            if matches!(expr, FilterExpr::Eq(..) | FilterExpr::Ne(..)) {
+                // Only dynamic metadata accepts structured comparison literals.
+                if matches!(value, Value::Array(_) | Value::Object(_))
+                    && !field.0.starts_with("metadata.")
+                {
+                    return Err(FilterError::InvalidOperand {
+                        field: field.0.clone(),
+                        reason: "comparison literals must be strings, numbers, booleans or null",
+                    });
+                }
+            } else if !is_numeric_literal(value) && !value.is_string() {
+                return Err(FilterError::InvalidOperand {
                     field: field.0.clone(),
                     reason: "range comparisons need a number, decimal or string literal",
-                })
+                });
             }
+            Ok(())
         }
-        FilterExpr::In(field, values) | FilterExpr::Nin(field, values) => {
-            field.validate()?;
-            values
-                .iter()
-                .try_for_each(|value| reject_inexact_numbers(field, value))?;
-            budget.membership(field, values)
-        }
-        FilterExpr::Exists(field) | FilterExpr::IsNull(field) => field.validate(),
+        Arguments::Membership(field, values) => budget.membership(field, values),
+        Arguments::Field(field) => field.validate(),
     }
 }
 
@@ -480,92 +524,50 @@ fn reject_inexact_numbers(field: &FieldPath, value: &Value) -> Result<(), Filter
     Ok(())
 }
 
-fn validate_scalar_operand(field: &FieldPath, value: &Value) -> Result<(), FilterError> {
-    reject_inexact_numbers(field, value)?;
-    // Structured literals are allowed only for dynamic metadata values, whose
-    // shape is application-defined.
-    if matches!(value, Value::Array(_) | Value::Object(_)) && !field.0.starts_with("metadata.") {
-        return Err(FilterError::InvalidOperand {
-            field: field.0.clone(),
-            reason: "comparison literals must be strings, numbers, booleans or null",
-        });
-    }
-    Ok(())
-}
-
-/// Location breadcrumb used only to build error messages.
-#[derive(Default)]
-struct Location {
-    segments: Vec<LocationSegment>,
-}
-
-enum LocationSegment {
-    Key(&'static str),
-    Index(usize),
-}
-
-impl Location {
-    fn render(&self) -> String {
-        let mut out = String::new();
-        for segment in &self.segments {
-            match segment {
-                LocationSegment::Key(key) => {
-                    if !out.is_empty() {
-                        out.push('.');
-                    }
-                    out.push_str(key);
-                }
-                LocationSegment::Index(index) => {
-                    out.push('[');
-                    out.push_str(&index.to_string());
-                    out.push(']');
-                }
-            }
-        }
-        out
-    }
-
-    fn malformed(&self, reason: impl Into<String>) -> FilterError {
-        FilterError::Malformed {
-            location: self.render(),
-            reason: reason.into(),
-        }
-    }
-}
-
 const OPERATORS: &str = "and, or, not, eq, ne, lt, lte, gt, gte, in, nin, exists, is_null";
 
 fn from_value_rec(
     value: Value,
     depth: usize,
     budget: &mut FilterBudget,
-    location: &mut Location,
 ) -> Result<FilterExpr, FilterError> {
     budget.enter(depth)?;
     let Value::Object(mut object) = value else {
-        return Err(location.malformed(
+        return Err(FilterError::malformed(
+            "",
             "a filter node must be an object such as {\"op\": \"eq\", \"args\": [\"field\", value]}",
         ));
     };
     let op = match object.remove("op") {
         Some(Value::String(op)) => op,
-        Some(_) => return Err(location.malformed("`op` must be a string")),
-        None => return Err(location.malformed("a filter node needs an `op` member")),
+        Some(_) => return Err(FilterError::malformed("", "`op` must be a string")),
+        None => {
+            return Err(FilterError::malformed(
+                "",
+                "a filter node needs an `op` member",
+            ));
+        }
     };
     let args = object.remove("args").unwrap_or(Value::Null);
     if let Some(unknown) = object.keys().next() {
-        return Err(location.malformed(format!(
-            "unknown member `{unknown}`; a filter node has only `op` and `args`"
-        )));
+        return Err(FilterError::malformed(
+            "",
+            format!("unknown member `{unknown}`; a filter node has only `op` and `args`"),
+        ));
     }
-    location.segments.push(LocationSegment::Key("args"));
-    let parsed = match op.as_str() {
+    let expr = match op.as_str() {
         "and" | "or" => {
             let Value::Array(values) = args else {
-                return Err(location.malformed(format!("`{op}` takes an array of filter nodes")));
+                return Err(FilterError::malformed(
+                    "args",
+                    format!("`{op}` takes an array of filter nodes"),
+                ));
             };
             if values.is_empty() {
-                return Err(location.malformed(format!("`{op}` needs at least one operand")));
+                return Err(FilterError::malformed(
+                    "args",
+                    format!("`{op}` needs at least one operand"),
+                ));
             }
             if values.len() > FILTER_MAX_NODES.saturating_sub(budget.nodes) {
                 return Err(FilterError::LimitExceeded {
@@ -575,52 +577,51 @@ fn from_value_rec(
             }
             let mut out = Vec::with_capacity(values.len());
             for (index, nested) in values.into_iter().enumerate() {
-                location.segments.push(LocationSegment::Index(index));
-                out.push(from_value_rec(nested, depth + 1, budget, location)?);
-                location.segments.pop();
+                out.push(
+                    from_value_rec(nested, depth + 1, budget)
+                        .map_err(|err| err.in_argument(index))?,
+                );
             }
             // A one-operand `and`/`or` is its operand: the text form cannot
             // spell it, and both forms must decode to the same tree.
-            match (out.len(), op.as_str()) {
+            return Ok(match (out.len(), op.as_str()) {
                 (1, _) => out.remove(0),
                 (_, "and") => FilterExpr::And(out),
                 _ => FilterExpr::Or(out),
-            }
+            });
         }
-        "not" => match args {
-            Value::Array(mut values) if values.len() == 1 => {
-                location.segments.push(LocationSegment::Index(0));
-                let inner = from_value_rec(values.remove(0), depth + 1, budget, location)?;
-                location.segments.pop();
-                FilterExpr::Not(Box::new(inner))
+        "not" => match fixed_args(args) {
+            Some([node]) => {
+                let inner =
+                    from_value_rec(node, depth + 1, budget).map_err(|err| err.in_argument(0))?;
+                return Ok(FilterExpr::Not(Box::new(inner)));
             }
             _ => {
-                return Err(location.malformed("`not` takes an array with exactly one filter node"));
+                return Err(FilterError::malformed(
+                    "args",
+                    "`not` takes an array with exactly one filter node",
+                ));
             }
         },
         "eq" | "ne" | "lt" | "lte" | "gt" | "gte" => {
-            let (field, operand) = binary_args(args, &op, location)?;
-            let expr = match op.as_str() {
+            let (field, operand) = binary_args(args, &op)?;
+            match op.as_str() {
                 "eq" => FilterExpr::Eq(field, operand),
                 "ne" => FilterExpr::Ne(field, operand),
                 "lt" => FilterExpr::Lt(field, operand),
                 "lte" => FilterExpr::Lte(field, operand),
                 "gt" => FilterExpr::Gt(field, operand),
                 _ => FilterExpr::Gte(field, operand),
-            };
-            validate_rec_leaf(&expr)?;
-            expr
+            }
         }
         "in" | "nin" => {
-            let (field, operand) = binary_args(args, &op, location)?;
+            let (field, operand) = binary_args(args, &op)?;
             let Value::Array(values) = operand else {
-                return Err(location.malformed(format!("`{op}` takes [\"field\", [value, ...]]")));
+                return Err(FilterError::malformed(
+                    "args",
+                    format!("`{op}` takes [\"field\", [value, ...]]"),
+                ));
             };
-            field.validate()?;
-            values
-                .iter()
-                .try_for_each(|value| reject_inexact_numbers(&field, value))?;
-            budget.membership(&field, &values)?;
             if op == "in" {
                 FilterExpr::In(field, values)
             } else {
@@ -628,14 +629,18 @@ fn from_value_rec(
             }
         }
         "exists" | "is_null" => {
-            let field = match args {
-                Value::Array(mut values) if values.len() == 1 => match values.remove(0) {
-                    Value::String(field) => FieldPath(field),
-                    _ => return Err(location.malformed("the field must be a string")),
-                },
-                _ => return Err(location.malformed(format!("`{op}` takes [\"field\"]"))),
+            let field = match fixed_args(args) {
+                Some([Value::String(field)]) => FieldPath(field),
+                Some([_]) => {
+                    return Err(FilterError::malformed("args", "the field must be a string"));
+                }
+                _ => {
+                    return Err(FilterError::malformed(
+                        "args",
+                        format!("`{op}` takes [\"field\"]"),
+                    ));
+                }
             };
-            field.validate()?;
             if op == "exists" {
                 FilterExpr::Exists(field)
             } else {
@@ -643,66 +648,35 @@ fn from_value_rec(
             }
         }
         other => {
-            location.segments.pop();
-            return Err(location.malformed(format!(
-                "unknown operator `{other}`; expected one of: {OPERATORS}"
-            )));
+            return Err(FilterError::malformed(
+                "",
+                format!("unknown operator `{other}`; expected one of: {OPERATORS}"),
+            ));
         }
     };
-    location.segments.pop();
-    Ok(parsed)
+    validate_operands(&expr, depth, budget)?;
+    Ok(expr)
 }
 
-fn validate_rec_leaf(expr: &FilterExpr) -> Result<(), FilterError> {
-    // Leaves never recurse, so a fresh budget only re-checks operand shapes.
-    validate_rec(expr, 0, &mut FilterBudget::default())
+fn fixed_args<const N: usize>(args: Value) -> Option<[Value; N]> {
+    let Value::Array(args) = args else {
+        return None;
+    };
+    args.try_into().ok()
 }
 
-fn binary_args(
-    args: Value,
-    op: &str,
-    location: &Location,
-) -> Result<(FieldPath, Value), FilterError> {
-    match args {
-        Value::Array(values) if values.len() == 2 => {
-            let mut iter = values.into_iter();
-            let field = iter.next().expect("length checked");
-            let operand = iter.next().expect("length checked");
-            match field {
-                Value::String(field) => Ok((FieldPath(field), operand)),
-                _ => Err(location.malformed("the first argument must be the field name")),
-            }
-        }
-        _ => Err(location.malformed(format!("`{op}` takes [\"field\", value]"))),
+fn binary_args(args: Value, op: &str) -> Result<(FieldPath, Value), FilterError> {
+    match fixed_args(args) {
+        Some([Value::String(field), operand]) => Ok((FieldPath(field), operand)),
+        Some(_) => Err(FilterError::malformed(
+            "args",
+            "the first argument must be the field name",
+        )),
+        None => Err(FilterError::malformed(
+            "args",
+            format!("`{op}` takes [\"field\", value]"),
+        )),
     }
-}
-
-fn filter_expr_to_value(expr: &FilterExpr) -> Value {
-    let args = match expr {
-        FilterExpr::And(list) | FilterExpr::Or(list) => {
-            Value::Array(list.iter().map(filter_expr_to_value).collect())
-        }
-        FilterExpr::Not(inner) => Value::Array(vec![filter_expr_to_value(inner)]),
-        FilterExpr::Eq(field, operand)
-        | FilterExpr::Ne(field, operand)
-        | FilterExpr::Lt(field, operand)
-        | FilterExpr::Lte(field, operand)
-        | FilterExpr::Gt(field, operand)
-        | FilterExpr::Gte(field, operand) => {
-            Value::Array(vec![Value::from(field.0.clone()), operand.clone()])
-        }
-        FilterExpr::In(field, values) | FilterExpr::Nin(field, values) => Value::Array(vec![
-            Value::from(field.0.clone()),
-            Value::Array(values.clone()),
-        ]),
-        FilterExpr::Exists(field) | FilterExpr::IsNull(field) => {
-            Value::Array(vec![Value::from(field.0.clone())])
-        }
-    };
-    let mut map = Map::new();
-    map.insert("op".into(), Value::from(expr.op_name()));
-    map.insert("args".into(), args);
-    Value::Object(map)
 }
 
 // `JsonSerialize` comes from norito's blanket impl over `FastJsonWrite`.
@@ -715,51 +689,35 @@ impl FastJsonWrite for FilterExpr {
         &self,
         out: &mut dyn json::JsonWriteSink,
     ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"args\":")?;
-            out.begin_container()?;
-            let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-                out.push('[')?;
-                match self {
-                    Self::And(list) | Self::Or(list) => {
-                        for (index, nested) in list.iter().enumerate() {
+        json::write_json_container(out, '{', '}', |out| {
+            out.push_str("\"args\":")?;
+            json::write_json_container(out, '[', ']', |out| {
+                match self.arguments() {
+                    Arguments::Nested(nodes) => {
+                        for (index, node) in nodes.iter().enumerate() {
                             if index != 0 {
                                 out.push(',')?;
                             }
-                            nested.json_serialize_to(out)?;
+                            node.json_serialize_to(out)?;
                         }
                     }
-                    Self::Not(inner) => inner.json_serialize_to(out)?,
-                    Self::Eq(field, operand)
-                    | Self::Ne(field, operand)
-                    | Self::Lt(field, operand)
-                    | Self::Lte(field, operand)
-                    | Self::Gt(field, operand)
-                    | Self::Gte(field, operand) => {
+                    Arguments::Comparison(field, value) => {
                         field.json_serialize_to(out)?;
                         out.push(',')?;
-                        operand.json_serialize_to(out)?;
+                        json::write_json_field_value(value, out)?;
                     }
-                    Self::In(field, values) | Self::Nin(field, values) => {
+                    Arguments::Membership(field, values) => {
                         field.json_serialize_to(out)?;
                         out.push(',')?;
-                        values.json_serialize_to(out)?;
+                        json::write_json_field_value(values, out)?;
                     }
-                    Self::Exists(field) | Self::IsNull(field) => field.json_serialize_to(out)?,
+                    Arguments::Field(field) => field.json_serialize_to(out)?,
                 }
-                out.push_str("],\"op\":")?;
                 Ok(())
-            })();
-            out.end_container();
-            result?;
-            self.op_name().json_serialize_to(out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
+            })?;
+            out.push_str(",\"op\":")?;
+            self.op_name().json_serialize_to(out)
+        })
     }
 }
 
@@ -825,8 +783,8 @@ impl norito::core::SerializePayload for FilterExpr {
     fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
         self.validate()
             .map_err(|err| norito::core::Error::Message(format!("invalid FilterExpr: {err}")))?;
-        let json = json::to_string(&filter_expr_to_value(self))
-            .map_err(|err| norito::core::Error::Message(err.to_string()))?;
+        let json =
+            json::to_string(self).map_err(|err| norito::core::Error::Message(err.to_string()))?;
         <String as norito::core::SerializePayload>::serialize(&json, writer)
     }
 }
@@ -841,8 +799,8 @@ impl<'de> norito::core::DeserializePayload<'de> for FilterExpr {
             json::parse_value(&raw).map_err(|err| norito::core::Error::Message(err.to_string()))?;
         let expr = FilterExpr::from_json_value(value)
             .map_err(|err| norito::core::Error::Message(format!("invalid FilterExpr: {err}")))?;
-        let canonical = json::to_string(&filter_expr_to_value(&expr))
-            .map_err(|err| norito::core::Error::Message(err.to_string()))?;
+        let canonical =
+            json::to_string(&expr).map_err(|err| norito::core::Error::Message(err.to_string()))?;
         if raw != canonical {
             return Err(norito::core::Error::Message(
                 "FilterExpr binary payload must contain canonical JSON".into(),
@@ -875,6 +833,10 @@ mod tests {
         ]);
         let value = expr.to_json_value();
         assert_eq!(decode(value).expect("roundtrip"), expr);
+        assert_eq!(expr.depth(), 2);
+        let mut fields = Vec::new();
+        expr.for_each_leaf(&mut |leaf| fields.push(leaf.field().unwrap().as_str()));
+        assert_eq!(fields, ["owned_by", "quantity", "metadata.tier", "status"]);
     }
 
     #[test]
@@ -890,6 +852,20 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("unknown operator `between`"), "{message}");
         assert!(message.contains("args[1]"), "{message}");
+
+        let nested = norito::json!({
+            "op": "not", "args": [{"op": "and", "args": [
+                {"op": "exists", "args": ["id"]},
+                {"op": "eq", "args": [false, 2]}
+            ]}]
+        });
+        assert_eq!(
+            decode(nested).unwrap_err(),
+            FilterError::Malformed {
+                location: "args[0].args[1].args".into(),
+                reason: "the first argument must be the field name".into(),
+            }
+        );
     }
 
     #[test]
@@ -1014,6 +990,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn singleton_groups_count_towards_depth_before_folding() {
+        let leaf = FilterExpr::Exists("a".into());
+        let mut nested = leaf.clone();
+        for _ in 0..FILTER_MAX_DEPTH {
+            nested = FilterExpr::And(vec![nested]);
+        }
+        assert_eq!(decode(nested.to_json_value()).unwrap(), leaf);
+        let too_deep = FilterExpr::Or(vec![nested]);
+        let error = too_deep.validate().unwrap_err();
+        assert_eq!(decode(too_deep.to_json_value()).unwrap_err(), error);
+    }
+
+    #[test]
+    fn membership_budget_is_shared_and_each_leaf_is_charged_once() {
+        let values: Vec<_> = (0..FILTER_MAX_MEMBERSHIP_VALUES as u64)
+            .map(Value::from)
+            .collect();
+        let count = FILTER_MAX_TOTAL_MEMBERSHIP_VALUES / values.len();
+        let group = FilterExpr::And(vec![FilterExpr::In("a".into(), values); count]);
+        group.validate().unwrap();
+        assert_eq!(decode(group.to_json_value()).unwrap(), group);
+        let over = FilterExpr::Or(vec![
+            group,
+            FilterExpr::Nin("b".into(), vec![Value::Bool(true)]),
+        ]);
+        let error = FilterError::LimitExceeded {
+            limit: "total membership values",
+            max: FILTER_MAX_TOTAL_MEMBERSHIP_VALUES,
+        };
+        assert_eq!(over.validate().unwrap_err(), error);
+        assert_eq!(decode(over.to_json_value()).unwrap_err(), error);
     }
 
     #[test]

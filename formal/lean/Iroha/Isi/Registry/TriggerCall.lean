@@ -118,10 +118,10 @@ theorem hydrated_exact {z : Authz} {a : AccountId} {id : Nat} :
   simp only [summary, List.mem_eraseDups, List.mem_filterMap, decode_iff, exists_eq_right,
     tokens, List.mem_append, List.mem_flatMap, Authz.holds, Bool.or_eq_true,
     List.contains_iff_mem, List.any_eq_true]
-  constructor <;> rintro (hd | ⟨r,hr,hp⟩)
-  · exact Or.inl hd
-  · apply Or.inr; exact ⟨r,hr,by cases he : z.rolePerms r <;> simpa [he] using hp⟩
-  · exact Or.inl hd
-  · apply Or.inr; exact ⟨r,hr,by cases he : z.rolePerms r <;> simpa [he] using hp⟩
+  apply or_congr Iff.rfl
+  apply exists_congr
+  intro r
+  apply and_congr Iff.rfl
+  cases z.rolePerms r <;> simp
 
 end Iroha.Isi.Registry.TriggerCall

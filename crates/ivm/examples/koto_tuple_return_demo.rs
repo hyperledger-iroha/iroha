@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     "#;
     // 2) Compile to IVM bytecode
     let options = CompilerOptions::default();
-    let profile = options.target_profile()?;
+    let profile = options.target_profile();
     let compiler = Compiler::new_with_options(options);
     let code = compiler.compile_source(src).expect("compile tuple return");
     let contract = ivm::prepare_contract_for_profile(code.into(), profile)?;

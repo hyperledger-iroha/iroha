@@ -99,7 +99,11 @@ fn expired_prekey_restart_recovers_native_completion_and_blocks_all_key_effects(
     );
     let resumed_permit = permit(&f, &new_dispatch).encode_canonical().unwrap();
     assert!(current.accept_permit(&resumed_permit).is_err());
-    assert!(current.authorize(&[1; 64]).is_err());
+    assert!(
+        current
+            .authorize(&f.account_public_key(), &[1; 64])
+            .is_err()
+    );
     let provider = current.into_provider();
     assert_eq!(
         provider
@@ -115,6 +119,7 @@ fn expired_prekey_restart_recovers_native_completion_and_blocks_all_key_effects(
         .begin(
             &[12; 32],
             &norito::encode_canonical(&f.account).unwrap(),
+            &f.account_public_key(),
             &norito::encode_canonical(&f.asset).unwrap(),
         )
         .unwrap();
@@ -219,12 +224,17 @@ fn expired_prekey_corrupt_terminal_marker_or_lost_originals_never_recover_as_abs
                 .begin(
                     &[11; 32],
                     &norito::encode_canonical(&f.account).unwrap(),
+                    &f.account_public_key(),
                     &norito::encode_canonical(&f.asset).unwrap()
                 )
                 .is_err()
         );
         assert!(current.abandon().is_err());
-        assert!(current.authorize(&[1; 64]).is_err());
+        assert!(
+            current
+                .authorize(&f.account_public_key(), &[1; 64])
+                .is_err()
+        );
         d.platform.with(|s| assert_eq!(s.generate_calls, 0));
     }
 }
@@ -320,7 +330,9 @@ fn phase_without_slot(
         let mut current = owner(f, &d);
         let message = begin(f, &mut current);
         let from = d.fs.steps();
-        current.authorize(&sign(f, &message)).unwrap();
+        current
+            .authorize(&f.account_public_key(), &sign(f, &message))
+            .unwrap();
         d.fs.steps() - from
     };
     let mut found = Vec::new();
@@ -335,7 +347,7 @@ fn phase_without_slot(
             let mut current = owner(f, &d);
             let message = begin(f, &mut current);
             d.fs.inject(d.fs.steps() + step, fault);
-            let _ = current.authorize(&sign(f, &message));
+            let _ = current.authorize(&f.account_public_key(), &sign(f, &message));
             d.fs.clear_faults();
             drop(current);
             if fault == Fault::Error {
@@ -374,7 +386,9 @@ fn expired_prekey_releases_an_authorization_interrupted_between_phase_and_slot()
             let live = d.fork();
             let mut current = owner(&f, &live);
             let message = begin(&f, &mut current);
-            let progress = current.authorize(&sign(&f, &message)).unwrap();
+            let progress = current
+                .authorize(&f.account_public_key(), &sign(&f, &message))
+                .unwrap();
             assert!(
                 matches!(progress, EnrollmentProgressV1::Evidence { slot, .. }
                     if slot == phase.binding.slot),
@@ -416,7 +430,12 @@ fn expired_prekey_releases_an_authorization_interrupted_between_phase_and_slot()
                     .is_err(),
                 "{label}"
             );
-            assert!(current.authorize(&[1; 64]).is_err(), "{label}");
+            assert!(
+                current
+                    .authorize(&f.account_public_key(), &[1; 64])
+                    .is_err(),
+                "{label}"
+            );
             assert_eq!(
                 current.abandon().unwrap(),
                 EnrollmentAbandonmentV1::LocalAbandoned,
@@ -438,7 +457,9 @@ fn expired_prekey_releases_an_authorization_interrupted_between_phase_and_slot()
             let next = next_attempt(anchor);
             let mut current = owner(&next, &d);
             let message = begin_with_id(&next, &mut current, [12; 32]);
-            let progress = current.authorize(&sign(&next, &message)).unwrap();
+            let progress = current
+                .authorize(&next.account_public_key(), &sign(&next, &message))
+                .unwrap();
             assert!(
                 matches!(progress, EnrollmentProgressV1::Evidence { slot, .. }
                     if slot != phase.binding.slot),
@@ -626,7 +647,9 @@ fn expired_prekey_release_of_a_phase_without_slot_survives_every_interruption() 
                 let next = next_attempt(anchor);
                 let mut current = owner(&next, &d);
                 let message = begin_with_id(&next, &mut current, [12; 32]);
-                let progress = current.authorize(&sign(&next, &message)).unwrap();
+                let progress = current
+                    .authorize(&next.account_public_key(), &sign(&next, &message))
+                    .unwrap();
                 assert!(
                     matches!(progress, EnrollmentProgressV1::Evidence { .. }),
                     "{label}"

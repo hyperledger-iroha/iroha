@@ -109,14 +109,14 @@ class RetainedReleaseResumeTests(unittest.TestCase):
         self.assert_complete()
 
     def test_zero_byte_interrupted_last_create_can_resume(self):
-        self.interrupted(partial=0)
+        self.interrupted(completed=len(self.rows) - 1, partial=0)
         self.resume()
         self.assert_complete()
 
     def test_full_last_file_before_seal_can_resume_without_receiving_duplicate_bytes(self):
-        self.interrupted(partial=len(self.payloads[3]))
+        self.interrupted(completed=len(self.rows) - 1, partial=len(self.payloads[-1]))
         self.resume()
-        self.assertEqual(self.envelopes[0]["resume"]["partial"]["size"], len(self.payloads[3]))
+        self.assertEqual(self.envelopes[0]["resume"]["partial"]["size"], len(self.payloads[-1]))
         self.assert_complete()
 
     def test_resume_creates_only_missing_remaining_objects(self):
@@ -127,9 +127,9 @@ class RetainedReleaseResumeTests(unittest.TestCase):
         self.assert_complete()
 
     def test_all_complete_objects_without_final_receipt_are_revalidated(self):
-        self.interrupted(completed=4, partial=None)
+        self.interrupted(completed=len(self.rows), partial=None)
         self.resume()
-        self.assertEqual(self.envelopes[0]["resume"], {"completed": 4, "partial": None})
+        self.assertEqual(self.envelopes[0]["resume"], {"completed": len(self.rows), "partial": None})
         self.assert_complete()
 
     def test_interrupted_resumed_tail_keeps_a_durable_prefix_for_next_attempt(self):

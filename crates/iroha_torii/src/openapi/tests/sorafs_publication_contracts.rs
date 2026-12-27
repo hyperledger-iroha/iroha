@@ -162,7 +162,7 @@ fn provider_source_contract_binds_assignment_authority_and_metadata_chunk_bounds
         "before and after payload I/O",
         "healthy admitted payload",
         "Metadata variant once",
-        "only the Chunk variant",
+        "only the Chunks variant",
         "without repeating the complete metadata",
     ] {
         assert!(
@@ -215,5 +215,44 @@ fn provider_attestation_contract_preserves_original_body_and_no_native_absence_c
         "not authenticated native absence",
     ] {
         assert!(description.contains(boundary), "{boundary}");
+    }
+}
+
+#[test]
+fn repair_plan_contract_is_authenticated_bounded_and_read_only() {
+    let document = compiled_spec();
+    let route = &document["paths"]["/v1/sorafs/repair/plan"]["post"];
+    let auth = &route["x-iroha-route-auth"];
+    assert_eq!(auth["stableRouteId"].as_str(), Some("sorafs.repair.plan"));
+    assert_eq!(
+        auth["authentication"].as_str(),
+        Some("canonical_account_signature")
+    );
+    assert_eq!(auth["admission"].as_str(), Some("authenticated_account"));
+    assert_eq!(route["x-iroha-tool-effect"].as_str(), Some("expensive"));
+    for (part, name, limit) in [
+        (
+            &route["requestBody"],
+            "sorafs_manifest::repair::RepairTicketId",
+            4096,
+        ),
+        (
+            &route["responses"]["200"],
+            "iroha_data_model::isi::sorafs::IssueReplicationOrder",
+            65536,
+        ),
+    ] {
+        let schema = &part["content"]["application/x-norito"]["schema"];
+        assert_eq!(schema["maxLength"].as_u64(), Some(limit));
+        assert_eq!(schema["x-iroha-norito-schema"].as_str(), Some(name));
+    }
+    let description = route["description"].as_str().unwrap();
+    assert!(description.contains("CanIssueSorafsReplicationOrder"));
+    assert!(description.contains("reserves no capacity"));
+    for status in ["200", "400", "401", "403", "409", "413", "429", "503"] {
+        assert_eq!(
+            route["responses"][status]["headers"]["Cache-Control"]["schema"]["const"].as_str(),
+            Some("private, no-store")
+        );
     }
 }

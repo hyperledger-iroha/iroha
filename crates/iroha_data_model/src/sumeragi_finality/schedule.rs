@@ -135,8 +135,8 @@ pub enum ScheduleError {
         /// Index in the canonical ordered committee.
         index: usize,
     },
-    /// A committee key is not a BLS-normal public key the core accepts.
-    #[error("committee member {0} is not a BLS-normal consensus key")]
+    /// A committee key is not a supported validator public key the core accepts.
+    #[error("committee member {0} is not a supported validator consensus key")]
     NotBlsNormal(String),
     /// The committee cannot be formed (empty, too large, duplicate or malformed keys).
     #[error("invalid committee: {0}")]
@@ -193,14 +193,14 @@ pub fn global_committee(keys: Vec<PublicKey>) -> Result<Committee, ScheduleError
     Committee::new(keys).map_err(ScheduleError::Committee)
 }
 
-/// The core consensus key of a validator peer: the raw 48-byte BLS-normal public key (§3.1).
+/// The core consensus key of a validator peer: the raw consensus public key (§3.1).
 ///
 /// # Errors
 /// [`ScheduleError::NotBlsNormal`] for another algorithm or a malformed key.
 pub fn consensus_key(peer: &PeerId) -> Result<PublicKey, ScheduleError> {
     let not_bls = || ScheduleError::NotBlsNormal(peer.to_string());
     let (algorithm, payload) = peer.public_key().try_to_bytes().map_err(|_| not_bls())?;
-    if algorithm != Algorithm::BlsNormal {
+    if !matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa) {
         return Err(not_bls());
     }
     PublicKey::new(payload.to_vec()).map_err(|_| not_bls())
@@ -212,8 +212,8 @@ pub enum GenesisCommitteeError {
     /// A genesis transaction is not an instruction list.
     #[error("genesis transactions must be instruction lists")]
     UnsupportedExecutable,
-    /// A registered validator key is not BLS-normal.
-    #[error("genesis validator {0} is not a BLS-normal key")]
+    /// A registered validator key is not supported validator.
+    #[error("genesis validator {0} is not a supported validator key")]
     NonBlsValidator(String),
     /// A registered validator's proof of possession does not verify.
     #[error("genesis validator {0} has an invalid proof of possession")]
@@ -230,7 +230,7 @@ pub enum GenesisCommitteeError {
 /// readers that independently verify each proof before granting signing authority.
 ///
 /// # Errors
-/// A non-instruction transaction, a non-BLS-normal key or a duplicate.
+/// A non-instruction transaction, a non-supported validator key or a duplicate.
 pub fn genesis_registrations(
     genesis: &SignedBlock,
 ) -> Result<BTreeMap<PeerId, Vec<u8>>, GenesisCommitteeError> {
@@ -246,7 +246,10 @@ pub fn genesis_registrations(
             }
         }) {
             let name = || register.peer.to_string();
-            if register.peer.public_key().try_algorithm() != Ok(Algorithm::BlsNormal) {
+            if !matches!(
+                register.peer.public_key().try_algorithm(),
+                Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+            ) {
                 return Err(GenesisCommitteeError::NonBlsValidator(name()));
             }
             if validators

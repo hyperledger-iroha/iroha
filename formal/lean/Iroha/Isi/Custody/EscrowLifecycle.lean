@@ -102,7 +102,7 @@ private theorem step_write {w w' : World State} (hs : Step w w') (hi : coherent 
   obtain ⟨c,hc⟩ := hs
   cases c with
   | fresh m t a =>
-    obtain ⟨p,hp,_,l,_,_,s,hw,rfl⟩ := fresh_ok.mp hc
+    obtain ⟨p,hp,l,_,_,s,hw,rfl⟩ := fresh_ok.mp hc
     obtain ⟨ho,hid,_,hf,_⟩ := prepare_shape hp
     exact ⟨p.row.id,p.row,written_rows hw,rfl,hf,by simp [hid,ho]⟩
   | progress p id a =>

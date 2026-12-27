@@ -3,13 +3,10 @@
 pub mod error;
 /// Executable payloads backing transactions and triggers.
 pub mod executable;
-/// Enrollment records for the governed ML-DSA-87 transaction definition.
-pub mod mldsa87_enrollment;
 /// Transaction submission receipts.
 pub mod receipt;
 /// Signed transaction forms and helpers.
 pub mod signed;
-pub use signed::mldsa87;
 /// Ordered intent descriptors and signed inline attachment occurrences.
 pub mod signed_attachments;
 pub use crate::trigger::{DataTriggerSequence, DataTriggerStep};
@@ -21,11 +18,12 @@ pub use receipt::{
     TX_SUBMISSION_RECEIPT_DOMAIN, TransactionSubmissionReceipt, TransactionSubmissionReceiptPayload,
 };
 pub use signed::{
-    AuthorityFeePayment, DEFAULT_TRANSACTION_TIME_TO_LIVE, ExecutionStep, FeeChargeKind,
-    FeeChargeLimit, FeePaymentIntent, FeePaymentIntentError, PrivacySubmissionRefV1,
-    SignedTransaction, SponsorFeePayment, TransactionBuilder, TransactionDomain,
+    AuthorityFeePayment, AuthorizingKeys, BoundAuthorityWitness, CarriedAuthorityWitness,
+    DEFAULT_TRANSACTION_TIME_TO_LIVE, ExecutionStep, FeeChargeKind, FeeChargeLimit,
+    FeePaymentIntent, FeePaymentIntentError, PrivacySubmissionRefV1, ReferencedKeys,
+    ReferencedMembers, SignedTransaction, SponsorFeePayment, TransactionBuilder, TransactionDomain,
     TransactionEntrypoint, TransactionPayload, TransactionResult, TransactionResultInner,
-    TransactionSignature,
+    TransactionSignature, fee_metered_bytes, fee_metered_draft_bytes,
 };
 pub use signed_attachments::{
     ActionAuthorityBindingV1, ActionIntentV1, ActionInvocationBindingV1, ActionOperationV1,

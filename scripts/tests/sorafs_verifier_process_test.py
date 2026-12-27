@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import time
 
@@ -132,6 +133,31 @@ def test_rejected_output_is_never_in_diagnostics(private_root: Path, code: str, 
         run(private_root, code, limit, expected_stderr=b"")
 
 
+def test_output_is_rejected_also_when_the_verifier_exits_before_cleanup(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleanup = PROCESS._kill_and_reap_verifier
+    exited = []
+
+    def cleanup_after_exit(process) -> bool:
+        # Wait without reaping it: macOS refuses to signal a group that holds only such a process.
+        for _ in range(1000):
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(process.pid)],
+                capture_output=True, text=True, check=False,
+            ).stdout.strip()
+            if state.startswith("Z"):
+                exited.append(process.pid)
+                break
+            time.sleep(0.01)
+        return cleanup(process)
+
+    monkeypatch.setattr(PROCESS, "_kill_and_reap_verifier", cleanup_after_exit)
+    with pytest.raises(ValueError, match="^verifier output rejected$"):
+        run(private_root, "import os; os.write(1, b'secret')", expected_stderr=b"")
+    assert len(exited) == 1
+
+
 def test_stdout_cap_is_absolute_and_checked_before_start(private_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def forbidden(*args, **kwargs):
         raise AssertionError("invalid invocation reached process creation")
@@ -179,7 +205,8 @@ def test_silent_timeout_reaps_owned_process(private_root: Path, monkeypatch: pyt
 
 @pytest.mark.parametrize("inherit_pipes", [True, False])
 def test_left_descendants_are_rejected_and_owned_group_is_reaped(private_root: Path, monkeypatch: pytest.MonkeyPatch, inherit_pipes: bool) -> None:
-    monkeypatch.setattr(PROCESS, "VERIFIER_TIMEOUT_SECS", 0.4)
+    # The descendant must exist before the deadline, also on a busy machine.
+    monkeypatch.setattr(PROCESS, "VERIFIER_TIMEOUT_SECS", 5)
     redirect = "" if inherit_pipes else ", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL"
     code = (
         "import os,sys,subprocess; from pathlib import Path; "

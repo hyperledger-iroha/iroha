@@ -13,9 +13,10 @@ class KagemushaEnrollmentAbandonmentContractTest {
         val selectors = mutableListOf<Int>()
         var proof = byteArrayOf()
         override fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray,
-            third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1 {
+            accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1 {
             assertEquals(7L, handle)
-            assertTrue(second.isEmpty() && third.isEmpty() && certificates.isEmpty())
+            // Abandonment never reaches account authorization, so no account key rides along.
+            assertTrue(second.isEmpty() && accountPublicKey.isEmpty() && third.isEmpty() && certificates.isEmpty())
             selectors.add(selector); proof = first.copyOf()
             return response(selector)
         }

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{
+    api::CustodyClass,
     message::{Defect, Echo, Status, SyncEntry, SyncResponse},
     preimage::{KIND_COMMIT, KIND_PREPARE, KIND_PROPOSAL, KIND_TIMEOUT},
     types::{AggregateSignature, SIGNATURE_LEN},
@@ -607,7 +608,9 @@ fn det_s11_tc_max_hq_core() {
 
 #[test]
 fn det_s12_tc_verify_rejects_low_high_pqc_core() {
-    let mut h = H::new(4, pick::set_b(0));
+    // Not the leader of view 3: the view-3 proposal below is its leader's, and one signed with
+    // this node's key that it never made would be an uncovered own signature (SR46, §12.5).
+    let mut h = H::new(4, pick::set_a(0));
     let o = h.others(3, &[]);
     let b0 = h.block(0, b"B0");
     let b1 = h.block(0, b"B1");
@@ -983,6 +986,31 @@ fn det_s21_forged_commitqc_via_parent_qc() {
         1,
         "the height-2 proposal is then accepted"
     );
+}
+
+/// SR21 at a set-B member, which signs nothing in view 0 (the F24 seed 266 victim role). It
+/// applies a block it never voted for only after the `CommitQC` of a `Qc` message verifies.
+#[test]
+fn det_s21_set_b_member_applies_only_a_verified_commitqc_message() {
+    let mut h = H::new(4, pick::set_b(0));
+    let b = h.block(0, b"B");
+    h.bodies.insert(h.bh(&b), b.clone());
+    let bad = forged(h.qc_q(VoteKind::Commit, 0, &b));
+    qc_msg(&mut h, bad);
+    assert_eq!(h.core.tip.height, 0, "a forged CommitQC commits nothing");
+    assert!(h.store.is_empty(), "a forged CommitQC applies nothing");
+    let good = h.qc_q(VoteKind::Commit, 0, &b);
+    qc_msg(&mut h, good);
+    assert_eq!(h.core.tip.height, 1);
+    assert_eq!(
+        h.store.len(),
+        1,
+        "the verified CommitQC applies the held body"
+    );
+    assert_eq!(h.store[0].1.block_hash, h.bh(&b));
+    assert!(!h.all.iter().any(is_persist), "the member signed nothing");
+    assert!(votes_of(&h.all, VoteKind::Prepare).is_empty());
+    assert!(votes_of(&h.all, VoteKind::Commit).is_empty());
 }
 
 #[test]
@@ -2029,4 +2057,369 @@ fn det_s42_original_publication_recovery_halts() {
         out.iter()
             .all(|action| matches!(action, Action::ServeBlocks { .. }))
     );
+}
+
+/// §7.4 body admission: the driver asks the core which share of its body store a body may use
+/// before the core takes it. An unknown body and an applied height have no class; a held
+/// proposal's body is `Proposal`; the body the lock names is `Certified` (and listed for the
+/// certified reserve); the committed tip's body is `Committed` until its height applies.
+#[test]
+fn custody_class_follows_wants_and_certificates() {
+    let mut h = H::new(4, pick::proxy_tail(0));
+    h.auto_apply = false;
+    let height = h.height();
+    let b = h.block(0, b"B");
+    let bh = h.bh(&b);
+    assert_eq!(h.core.custody_class(height, &bh), None, "unknown body");
+    assert!(h.core.certified_bodies().is_empty());
+    prop(&mut h, 0, &b, None);
+    assert_eq!(
+        h.core.custody_class(height, &bh),
+        Some(CustodyClass::Proposal)
+    );
+    assert_eq!(h.core.custody_class(0, &bh), None, "an applied height");
+    assert_eq!(
+        h.core.custody_class(height + 1, &bh),
+        None,
+        "the height is part of the identity"
+    );
+    let qc = h.qc_q(VoteKind::Prepare, 0, &b);
+    qc_msg(&mut h, qc);
+    assert_eq!(
+        h.core.custody_class(height, &bh),
+        Some(CustodyClass::Certified)
+    );
+    assert_eq!(h.core.certified_bodies(), vec![(height, bh)]);
+    let qc = h.qc_q(VoteKind::Commit, 0, &b);
+    qc_msg(&mut h, qc);
+    assert_eq!(h.core.status().applied_height, height - 1);
+    assert_eq!(
+        h.core.custody_class(height, &bh),
+        Some(CustodyClass::Committed)
+    );
+    assert!(h.core.certified_bodies().contains(&(height, bh)));
+}
+
+/// The driver's lock-superseded release (§7.4 body durability) spares every body the core still
+/// holds, wants or names; a body it never saw, or one at an applied height, is not kept.
+#[test]
+fn keeps_body_covers_held_wanted_and_named_bodies() {
+    let mut h = H::new(4, pick::proxy_tail(0));
+    h.auto_apply = false;
+    let height = h.height();
+    let b = h.block(0, b"B");
+    let bh = h.bh(&b);
+    let other = h.bh(&h.block(0, b"other"));
+    assert!(!h.core.keeps_body(height, &bh), "unknown body");
+    prop(&mut h, 0, &b, None);
+    assert!(h.core.keeps_body(height, &bh), "the held proposal");
+    assert!(!h.core.keeps_body(height, &other));
+    assert!(!h.core.keeps_body(height - 1, &bh), "an applied height");
+    let qc = h.qc_q(VoteKind::Prepare, 0, &b);
+    qc_msg(&mut h, qc);
+    assert!(h.core.keeps_body(height, &bh), "the lock");
+}
+
+// ---- SR46: own history ---------------------------------------------------------------------
+
+/// X Prepares and Commits B at `(1, 0)`; returns its durable records from before the Prepare.
+fn signed_after(h: &mut H, b: &AvailableBody) -> BTreeMap<PublicKey, Vec<u8>> {
+    let before = h.records.clone();
+    prop(h, 0, b, None);
+    h.exec_all();
+    assert_eq!(h.my_sigs(KIND_PREPARE, 1, 0).len(), 1);
+    let pqc = h.qc_q(VoteKind::Prepare, 0, b);
+    qc_msg(h, pqc);
+    assert_eq!(h.my_sigs(KIND_COMMIT, 1, 0).len(), 1);
+    before
+}
+
+/// A certificate of B at `(1, 0)` by X and `q − 1` others: it carries X's genuine signature.
+fn qc_with_me(h: &H, kind: VoteKind, b: &AvailableBody) -> Qc {
+    let mut signers = h.others(h.q() - 1, &[]);
+    signers.push(h.my_idx());
+    h.qc(kind, 0, b, &signers)
+}
+
+fn contradicted(kind: crate::api::SigningKind) -> Vec<LocalFault> {
+    vec![LocalFault::RecordContradicted {
+        kind,
+        height: 1,
+        view: 0,
+    }]
+}
+
+/// MS85: n = 4; X Prepares and Commits at `(1, 0)` and restarts from its record taken before
+/// the Prepare (block store at t = 0, R4); a `PrepareQC(1, 0)` carrying X's bit arrives →
+/// `RecordContradicted`, `Halt(SafetyRecordInconsistent)`, nothing signed after the restart.
+#[test]
+fn det_s85_rolled_back_record_halts_on_own_uncovered_qc() {
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    let rolled_back = signed_after(&mut h, &b);
+    let key = h.signers[0].public_key().clone();
+    h.records = rolled_back;
+    h.restart();
+    assert!(
+        h.core.status().signer.is_some(),
+        "the restored record anchors the key: nothing at startup reveals the rollback"
+    );
+    // The harness signs X's share with X's key; count X's signatures after building it.
+    let qc = qc_with_me(&h, VoteKind::Prepare, &b);
+    let signed = signatures_of(&h, &key);
+    let out = qc_msg(&mut h, qc);
+    assert_eq!(faults(&out), contradicted(crate::api::SigningKind::Prepare));
+    assert_eq!(halts(&out), vec![HaltReason::SafetyRecordInconsistent]);
+    // Halted: a twin of B at the same round is never prepared.
+    let twin = h.block(0, b"B-twin");
+    if h.leader(0) != h.my_idx() {
+        prop(&mut h, 0, &twin, None);
+        h.exec_all();
+    }
+    h.run_until(h.now + 20_000);
+    assert_eq!(
+        signatures_of(&h, &key),
+        signed,
+        "nothing signed after the restart"
+    );
+}
+
+/// SR46 through the other carriers: X's own Commit vote replayed by a peer, and X's
+/// `CommitQC` inside a `Status`, each at a rolled-back X.
+#[test]
+fn sr46_own_vote_and_status_certificate_halt_a_rolled_back_record() {
+    let commit = crate::api::SigningKind::Commit;
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    h.records = signed_after(&mut h, &b);
+    h.restart();
+    let vote = h.vote(VoteKind::Commit, h.my_idx(), 0, &b);
+    let from = h.others(1, &[])[0];
+    let out = h.deliver(from, WireMessage::Vote(vote));
+    assert_eq!(faults(&out), contradicted(commit));
+    assert_eq!(halts(&out), vec![HaltReason::SafetyRecordInconsistent]);
+
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    h.records = signed_after(&mut h, &b);
+    h.restart();
+    let status = Status {
+        instance: I,
+        height: 2,
+        committed_qc: Some(qc_with_me(&h, VoteKind::Commit, &b)),
+        ..Status::default()
+    };
+    let out = h.deliver(from, WireMessage::Status(Box::new(status)));
+    assert_eq!(faults(&out), contradicted(commit));
+    assert_eq!(halts(&out), vec![HaltReason::SafetyRecordInconsistent]);
+    assert_eq!(
+        h.core.tip.height, 0,
+        "the certificate is dropped, not committed"
+    );
+}
+
+/// Negatives: an honest X never trips SR46, and no peer can make it trip.
+#[test]
+fn sr46_intact_lost_and_forged_histories_never_halt() {
+    let no_halt = |out: &[Action]| {
+        assert!(halts(out).is_empty(), "{:?}", halts(out));
+        assert!(
+            !faults(out)
+                .iter()
+                .any(|f| matches!(f, LocalFault::RecordContradicted { .. }))
+        );
+    };
+    // Intact record: genuine covered signatures replayed by a Byzantine peer, any number of
+    // times, through every carrier.
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    signed_after(&mut h, &b);
+    let byzantine = h.others(1, &[])[0];
+    for _ in 0..2 {
+        let qc = qc_with_me(&h, VoteKind::Prepare, &b);
+        no_halt(&h.deliver(byzantine, WireMessage::Qc(qc)));
+        let vote = h.vote(VoteKind::Prepare, h.my_idx(), 0, &b);
+        no_halt(&h.deliver(byzantine, WireMessage::Vote(vote)));
+        let vote = h.vote(VoteKind::Commit, h.my_idx(), 0, &b);
+        no_halt(&h.deliver(byzantine, WireMessage::Vote(vote)));
+    }
+    // The same at a restart from the intact durable record.
+    h.restart();
+    let qc = qc_with_me(&h, VoteKind::Prepare, &b);
+    no_halt(&h.deliver(byzantine, WireMessage::Qc(qc)));
+    h.bodies.insert(h.bh(&b), b.clone());
+    let qc = qc_with_me(&h, VoteKind::Commit, &b);
+    no_halt(&h.deliver(byzantine, WireMessage::Qc(qc)));
+    assert_eq!(h.core.tip.height, 1, "a covered CommitQC commits as usual");
+
+    // Lost record (R2): the unanchored key does not sign, so its pre-loss signatures are not
+    // contradictions.
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    signed_after(&mut h, &b);
+    h.records.clear();
+    let key = h.signers[0].public_key().clone();
+    h.start(vec![(key, RecordState::Absent)]);
+    let qc = qc_with_me(&h, VoteKind::Prepare, &b);
+    no_halt(&h.deliver(byzantine, WireMessage::Qc(qc)));
+
+    // Rolled-back record, but the peer forges X's contribution: a bad aggregate, X's bit added
+    // to a quorum signed by others (signer superset), and a certificate at h + 2 (no
+    // configuration). None verifies or is in scope, so none halts.
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    h.records = signed_after(&mut h, &b);
+    h.restart();
+    no_halt(&h.deliver(
+        byzantine,
+        WireMessage::Qc(forged(qc_with_me(&h, VoteKind::Prepare, &b))),
+    ));
+    let mut superset = h.qc_q(VoteKind::Prepare, 0, &b);
+    superset.signers = Bitmap::from_indices(
+        h.committee().n(),
+        h.others(h.q(), &[]).into_iter().chain([h.my_idx()]),
+    )
+    .unwrap();
+    no_halt(&h.deliver(byzantine, WireMessage::Qc(superset)));
+    let mut far = qc_with_me(&h, VoteKind::Prepare, &b);
+    far.height = 3;
+    no_halt(&h.deliver(byzantine, WireMessage::Qc(far)));
+    let mut vote = h.vote(VoteKind::Prepare, h.my_idx(), 0, &b);
+    vote.view = 5;
+    no_halt(&h.deliver(byzantine, WireMessage::Vote(vote)));
+    assert!(h.core.status().signer.is_some(), "X still runs");
+}
+
+/// A message claiming an uncovered signature of X that does not verify is a forgery: one
+/// verification, then the whole message is dropped without a halt, so the handler spends
+/// nothing on it. The same `Status` without the forged TC commits its `CommitQC`.
+#[test]
+fn sr46_a_forged_own_claim_drops_the_whole_message() {
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(0, b"B");
+    h.bodies.insert(h.bh(&b), b.clone());
+    let others = h.others(2, &[]);
+    let mut tc = h.tc(
+        5,
+        &[(h.my_idx(), None), (others[0], None), (others[1], None)],
+    );
+    tc.agg_sig = AggregateSignature([7; SIGNATURE_LEN]);
+    let status = |high_tc: Option<TimeoutCert>| Status {
+        instance: I,
+        height: 2,
+        committed_qc: Some(h.qc_q(VoteKind::Commit, 0, &b)),
+        high_tc,
+        ..Status::default()
+    };
+    let forged_status = status(Some(tc));
+    let honest_status = status(None);
+    let out = h.deliver(others[0], WireMessage::Status(Box::new(forged_status)));
+    assert!(halts(&out).is_empty(), "{:?}", halts(&out));
+    assert!(faults(&out).is_empty(), "{:?}", faults(&out));
+    assert_eq!(h.core.tip.height, 0, "the forged message is dropped whole");
+    h.deliver(others[0], WireMessage::Status(Box::new(honest_status)));
+    assert_eq!(h.core.tip.height, 1);
+}
+
+#[test]
+fn sr46_timeout_aggregate_attests_own_history_independently_of_high_qc() {
+    let mut h = H::new(4, pick::set_a(0));
+    let before = h.records.clone();
+    time_out(&mut h);
+    assert_eq!(h.my_sigs(KIND_TIMEOUT, 1, 0).len(), 1);
+    h.records = before;
+    h.restart();
+
+    // Our timeout reported no lock. A different signer reported a PrepareQC at view 0.
+    let others = h.others(2, &[]);
+    let high = h.qc_q(VoteKind::Prepare, 0, &h.block(0, b"B"));
+    let mut tc = h.tc(
+        0,
+        &[
+            (h.my_idx(), None),
+            (others[0], Some(high)),
+            (others[1], None),
+        ],
+    );
+    tc.high_pqc.as_mut().unwrap().agg_sig = AggregateSignature([7; SIGNATURE_LEN]);
+    assert_eq!(
+        h.core.verifier(&h.core.cfg).verify_tc(&tc),
+        Err(crate::crypto::CertError::HighQcInvalid),
+        "this TC cannot advance a view"
+    );
+
+    let mut forged_timeout = tc.clone();
+    forged_timeout.agg_sig = AggregateSignature([8; SIGNATURE_LEN]);
+    let out = h.deliver(others[0], WireMessage::Tc(Box::new(forged_timeout)));
+    assert!(faults(&out).is_empty());
+    assert!(halts(&out).is_empty());
+    assert_eq!(h.core.view, 0);
+
+    // The genuine timeout signatures still prove what our rolled-back record lost.
+    let out = h.deliver(others[0], WireMessage::Tc(Box::new(tc)));
+    assert_eq!(faults(&out), contradicted(crate::api::SigningKind::Timeout));
+    assert_eq!(halts(&out), vec![HaltReason::SafetyRecordInconsistent]);
+    assert_eq!(h.core.view, 0);
+}
+
+#[test]
+fn sr46_sync_response_uses_ready_next_height_authority() {
+    let mut h = H::new(5, |_| 3);
+    let keys: Vec<_> = (0..5).map(|i| h.v.key(i)).collect();
+    h.committees
+        .insert(0, Committee::new(keys[..4].to_vec()).unwrap());
+    let successor = Committee::new(keys[1..].to_vec()).unwrap();
+    h.committees.insert(2, successor.clone());
+    h.records.clear();
+    h.install_keys();
+    h.restart();
+    assert_eq!(h.my_idx(), 3);
+    assert!(h.core.status().signer.is_some());
+
+    // The fixture carries k3's authentic Commit at h + 1. k3 is at successor index 2;
+    // the quorum excludes index 3, which was k3's index before the boundary.
+    let response = |h: &H| {
+        let height = h.height() + 1;
+        let parent = h.block(0, b"parent");
+        let body = h.block_at(height, (h.bh(&parent), result_of(&parent)), 0, b"successor");
+        let qc = h.qc_keys(
+            &successor,
+            VoteKind::Commit,
+            height,
+            0,
+            (h.bh(&body), result_of(&body)),
+            &keys[1..4],
+        );
+        assert!(qc.signers.get(2));
+        assert!(!qc.signers.get(3));
+        WireMessage::SyncResponse(SyncResponse {
+            instance: I,
+            blocks: vec![SyncEntry {
+                manifest: manifest(&body),
+                commit_qc: qc,
+            }],
+        })
+    };
+
+    // Until the parent boundary is applied the successor slot is pending.
+    assert!(h.core.config(2).is_none());
+    let out = h.deliver_key(keys[1].clone(), response(&h));
+    assert!(faults(&out).is_empty());
+    assert!(halts(&out).is_empty());
+    assert_eq!(h.core.tip.height, 0);
+
+    h.commit_heights(1);
+    assert_eq!(h.my_idx(), 2);
+    assert_eq!(h.core.config(3).unwrap().committee, successor);
+    let out = h.deliver_key(keys[1].clone(), response(&h));
+    assert_eq!(
+        faults(&out),
+        vec![LocalFault::RecordContradicted {
+            kind: crate::api::SigningKind::Commit,
+            height: 3,
+            view: 0,
+        }]
+    );
+    assert_eq!(halts(&out), vec![HaltReason::SafetyRecordInconsistent]);
+    assert_eq!(h.core.tip.height, 1);
 }

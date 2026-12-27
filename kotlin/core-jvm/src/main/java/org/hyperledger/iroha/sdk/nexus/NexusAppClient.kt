@@ -1,18 +1,33 @@
 package org.hyperledger.iroha.sdk.nexus
 
+import org.hyperledger.iroha.sdk.address.SingleKeyPayload
+import org.hyperledger.iroha.sdk.address.algorithmForCurveId
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
+import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.AccountIdCommitment
 import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.IrohaClient
+import org.hyperledger.iroha.sdk.client.PipelineStatusExtractor
+import org.hyperledger.iroha.sdk.client.PipelineStatusOptions
 import org.hyperledger.iroha.sdk.client.TransactionFinality
+import org.hyperledger.iroha.sdk.core.model.DEFAULT_TRANSACTION_TTL_MS
 import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.JsonValue
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoCodecAdapter
@@ -20,11 +35,15 @@ import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 
 const val NEXUS_SIGNATURE_ALGORITHM_ED25519: String = "ed25519"
 
-/** Typed error raised by [NexusAppClient]. */
-class NexusAppError(
+/**
+ * Typed error raised by [NexusAppClient]. Once submission is attempted,
+ * [transactionHashHex] identifies the local transaction to reconcile.
+ */
+class NexusAppError @JvmOverloads constructor(
     @JvmField val code: String,
     message: String,
     cause: Throwable? = null,
+    @JvmField val transactionHashHex: String? = null,
 ) : RuntimeException(message, cause)
 
 /** App-role Connect dependency used by [NexusAppClient]. */
@@ -90,7 +109,7 @@ class NexusAppClient @JvmOverloads constructor(
                 )
             }
         }
-        val publicKey = requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             accountId,
             "wallet approval account",
             "wallet approval signingPublicKey" to approved.signingPublicKey,
@@ -105,11 +124,11 @@ class NexusAppClient @JvmOverloads constructor(
             node = session.node,
             metadata = session.metadata,
             approvedAccount = accountId,
-            signingPublicKey = publicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
         )
         return NexusApprovedAccount(
             accountId = accountId,
-            signingPublicKey = publicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
             session = approvedSession,
         )
     }
@@ -128,23 +147,25 @@ class NexusAppClient @JvmOverloads constructor(
             sourceAssetOwner(input.sourceAssetId),
             "transfer source asset owner",
         )
-        val signingPublicKey = requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             authority,
             "transfer authority",
             "transfer input signingPublicKey" to input.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
+        // Keep the draft reproducible when the caller omitted either signed time field.
+        val creationTimeMs = input.creationTimeMs ?: System.currentTimeMillis()
         val normalized = NexusTransferInput(
             sourceAssetId = input.sourceAssetId,
             quantity = input.quantity,
             destinationAccountId = input.destinationAccountId,
             feePayment = input.feePayment,
-            creationTimeMs = input.creationTimeMs,
-            ttlMs = input.ttlMs,
+            creationTimeMs = creationTimeMs,
+            ttlMs = input.ttlMs ?: DEFAULT_TRANSACTION_TTL_MS,
             nonce = input.nonce,
             metadata = input.metadata,
             authority = authority,
-            signingPublicKey = signingPublicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
         )
         val instruction = TransferWirePayloadEncoder.encodeAssetTransfer(
             normalized.sourceAssetId,
@@ -154,19 +175,19 @@ class NexusAppClient @JvmOverloads constructor(
         val payload = TransactionPayload(
             networkId = config.networkId,
             authority = authority,
-            creationTimeMs = normalized.creationTimeMs ?: System.currentTimeMillis(),
+            creationTimeMs = creationTimeMs,
             executable = Executable.instructions(listOf(instruction)),
             timeToLiveMs = normalized.ttlMs,
             nonce = normalized.nonce,
             feePayment = normalized.feePayment,
-
             metadata = normalized.metadata.mapValues { JsonValue.string(it.value) },
         )
         val payloadBytes = codecAdapter.encodeTransaction(payload)
         val signable = NexusSignableTransaction(
             payloadBytes = payloadBytes,
             authority = authority,
-            signingPublicKey = signingPublicKey.copyOf(),
+            signingPublicKey = controller.publicKey,
+            signatureAlgorithm = checkNotNull(algorithmForCurveId(controller.curveId)),
         )
         return NexusTransferDraft(normalized, signable)
     }
@@ -197,15 +218,16 @@ class NexusAppClient @JvmOverloads constructor(
                 )
             }
         }
-        requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             signable.authority,
             "signable authority",
             "signable signingPublicKey" to signable.signingPublicKey,
             "Connect session signingPublicKey" to session.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
+        val algorithm = requireTransactionSigner(controller, signable)
         val signature = transport.requestSignature(session, signable, config)
-        validateEd25519Signature(signature.signature)
+        verifyWalletSignature(algorithm, signable, signature)
         return signature
     }
 
@@ -214,24 +236,20 @@ class NexusAppClient @JvmOverloads constructor(
         signature: NexusWalletSignature,
         options: NexusFinalizeOptions = NexusFinalizeOptions(),
     ): NexusTransferReceipt {
-        requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             signable.authority,
             "signable authority",
             "signable signingPublicKey" to signable.signingPublicKey,
             "config.signingPublicKey" to config.signingPublicKey,
         )
-        validateEd25519PublicKey(signable.signingPublicKey)
-        validateEd25519Signature(signature.signature)
-        validateEd25519SignatureForPayload(
-            signable.signingPublicKey,
-            signable.payloadBytes,
-            signature.signature,
-        )
+        val algorithm = requireTransactionSigner(controller, signable)
+        verifyWalletSignature(algorithm, signable, signature)
 
         val signed = SignedTransaction.builder()
             .setEncodedPayload(signable.payloadBytes)
             .setSignature(signature.signature)
-            .setPublicKey(signable.signingPublicKey)
+            // The authority's single-key witness (spec section 5.2); the checks above bind it.
+            .setAuthorityWitness(AuthorityWitness.single(algorithm, controller.publicKey))
             .setSchemaName(codecAdapter.schemaName())
             .build()
         val transactionHashHex = SignedTransactionHasher.hashHex(signed)
@@ -239,34 +257,12 @@ class NexusAppClient @JvmOverloads constructor(
             "torii_client_unavailable",
             "Torii client is required to submit a signed Nexus transfer",
         )
-        val submission = joinClientFuture("submit_failed", "failed to submit signed transfer to Torii") {
-            client.submitTransaction(signed).join()
-        }
-        val submittedHash = submission.hashHex()
-        if (submittedHash != null && submittedHash != transactionHashHex) {
-            throw NexusAppError(
-                "transaction_hash_mismatch",
-                "Torii returned transaction hash $submittedHash but local hash is $transactionHashHex",
-            )
-        }
-        val finalStatus = if (options.waitForFinalStatus) {
-            joinClientFuture("status_wait_failed", "failed while waiting for Torii pipeline status") {
-                client.waitForTransactionStatus(transactionHashHex, options.pipelineStatusOptions).join()
-            }
-        } else {
-            null
-        }
-        if (finalStatus != null) {
-            try {
-                TransactionFinality.requireApplied(finalStatus, transactionHashHex)
-            } catch (error: IllegalStateException) {
-                throw NexusAppError(
-                    "status_wait_non_applied",
-                    "Torii status waiter returned without authoritative Applied execution finality",
-                    error,
-                )
-            }
-        }
+        val (submission, finalStatus) = submitNexusTransaction(
+            transactionHashHex,
+            options,
+            submit = { client.submitTransaction(signed) },
+            waitForStatus = { client.waitForTransactionStatus(transactionHashHex, it) },
+        )
         return NexusTransferReceipt(transactionHashHex, signed, submission, finalStatus)
     }
 
@@ -292,7 +288,7 @@ class NexusAppClient @JvmOverloads constructor(
                 "transfer authority does not match the approved wallet account",
             )
         }
-        val signingPublicKey = requireAccountSigningKey(
+        val controller = requireAccountSigningKey(
             authority,
             "transfer authority",
             "transfer input signingPublicKey" to input.signingPublicKey,
@@ -310,7 +306,7 @@ class NexusAppClient @JvmOverloads constructor(
                 nonce = input.nonce,
                 metadata = input.metadata,
                 authority = authority,
-                signingPublicKey = signingPublicKey.copyOf(),
+                signingPublicKey = controller.publicKey,
             ),
         )
         val walletSignature = requestSignature(session, draft.signable)
@@ -354,11 +350,16 @@ class NexusAppClient @JvmOverloads constructor(
         return value
     }
 
+    /**
+     * The signing key of single-key [accountId]: every supplied key in [sources] must be the key
+     * the ID commits to (`specs/account_id_commitment.md` section 5.1), and at least one must be
+     * supplied. The ID holds no key, so the returned key is a supplied one.
+     */
     private fun requireAccountSigningKey(
         accountId: String,
         context: String,
         vararg sources: Pair<String, ByteArray?>,
-    ): ByteArray {
+    ): SingleKeyPayload {
         val address = try {
             AccountAddress.parseEncoded(
                 requireCanonicalAccountId(accountId, context),
@@ -369,46 +370,33 @@ class NexusAppClient @JvmOverloads constructor(
         } catch (error: Exception) {
             throw NexusAppError(
                 "missing_signing_public_key",
-                "$context must encode one Ed25519 controller",
+                "$context must name one signing-key account",
                 error,
             )
         }
-        val controller = try {
-            address.singleKeyPayload()
-        } catch (error: Exception) {
-            throw NexusAppError(
-                "missing_signing_public_key",
-                "$context must encode one Ed25519 controller",
-                error,
-            )
+        return boundNexusSigningKey(address, context, sources)
+    }
+
+    private fun requireTransactionSigner(controller: SingleKeyPayload, signable: NexusSignableTransaction): SigningAlgorithm {
+        val algorithm = nexusSigningAlgorithm(signable.signatureAlgorithm)
+        if (algorithmForCurveId(controller.curveId) != algorithm.wireName) {
+            throw NexusAppError("unsupported_signature_algorithm", "Transaction algorithm does not match its authority")
         }
-        if (controller == null || controller.curveId != 0x01) {
-            throw NexusAppError(
-                "missing_signing_public_key",
-                "$context must encode one Ed25519 controller",
-            )
-        }
-        val controllerKey = controller.publicKey
-        validateEd25519PublicKey(controllerKey)
-        var supplied = false
-        for ((field, value) in sources) {
-            if (value == null) continue
-            supplied = true
-            validateEd25519PublicKey(value)
-            if (!value.contentEquals(controllerKey)) {
-                throw NexusAppError(
-                    "approval_account_mismatch",
-                    "$field does not control $context",
-                )
+        val payload = try {
+            val bytes = signable.payloadBytes
+            codecAdapter.decodeTransaction(bytes).also { decoded ->
+                if (!codecAdapter.encodeTransaction(decoded).contentEquals(bytes)) {
+                    throw NexusAppError("invalid_signature", "Wallet transaction payload is not canonical")
+                }
             }
+        } catch (error: org.hyperledger.iroha.sdk.tx.norito.NoritoException) {
+            throw NexusAppError("invalid_signature", "Wallet transaction payload is malformed", error)
         }
-        if (!supplied) {
-            throw NexusAppError(
-                "missing_signing_public_key",
-                "$context did not provide a signing public key",
-            )
+        if (payload.authority != signable.authority || payload.networkId != config.networkId ||
+            (config.authority != null && config.authority != payload.authority)) {
+            throw NexusAppError("approval_account_mismatch", "Transaction payload does not match the authorized account and network")
         }
-        return controllerKey.copyOf()
+        return algorithm
     }
 
     private fun sourceAssetOwner(sourceAssetId: String): String {
@@ -449,41 +437,185 @@ private fun validateEd25519PublicKey(publicKey: ByteArray) {
     }
 }
 
-private fun validateEd25519Signature(signature: ByteArray) {
-    if (signature.size != 64) {
-        throw NexusAppError("invalid_signature", "Ed25519 signature must be 64 bytes")
+private fun verifyWalletSignature(algorithm: SigningAlgorithm, signable: NexusSignableTransaction, signature: NexusWalletSignature) {
+    if (signature.algorithm != algorithm.wireName) {
+        throw NexusAppError("unsupported_signature_algorithm", "Wallet signature algorithm does not match the transaction authority")
+    }
+    if (signature.signature.isEmpty() || !NativeSignerBridge.verifyDetached(
+            algorithm, signable.signingPublicKey, IrohaHash.prehash(signable.payloadBytes), signature.signature
+        )) {
+        throw NexusAppError("invalid_signature", "Wallet signature does not verify for this transaction payload and authority")
     }
 }
 
-private fun validateEd25519SignatureForPayload(
-    publicKey: ByteArray,
-    payloadBytes: ByteArray,
-    signature: ByteArray,
-) {
-    val message = IrohaHash.prehash(payloadBytes)
-    val verified = try {
-        val verifier = Ed25519Signer()
-        verifier.init(false, Ed25519PublicKeyParameters(publicKey, 0))
-        verifier.update(message, 0, message.size)
-        verifier.verifySignature(signature)
-    } catch (ex: RuntimeException) {
-        false
+/** Submit once and reconcile that exact local identity before returning a final status. */
+internal fun submitNexusTransaction(
+    transactionHashHex: String,
+    options: NexusFinalizeOptions,
+    submit: () -> CompletableFuture<ClientResponse>,
+    waitForStatus: (PipelineStatusOptions?) -> CompletableFuture<Map<String, Any>>,
+): Pair<ClientResponse, Map<String, Any>?> {
+    val submission = clientOperation(
+        transactionHashHex, "submit_failed", "failed to submit signed transfer to Torii",
+    ) {
+        checkNexusInterruption()
+        val response = checkNotNull(awaitNexusResult(submit())) { "Torii returned no submission response" }
+        check(response.statusCode == 202 && response.rejectCode == null) {
+            "Torii did not acknowledge admission (HTTP ${response.statusCode})"
+        }
+        response
     }
-    if (!verified) {
+    val submittedHash = submission.hashHex()
+    if (submittedHash != null && submittedHash != transactionHashHex) {
         throw NexusAppError(
-            "invalid_signature",
-            "Ed25519 signature does not verify for the signable payload",
+            "transaction_hash_mismatch",
+            "Torii returned transaction hash $submittedHash but local hash is $transactionHashHex",
+            transactionHashHex = transactionHashHex,
         )
     }
+    if (!options.waitForFinalStatus) return submission to null
+
+    // Delegated clients may ignore the polling budget or return a completed
+    // future after blocking synchronously. The budget starts after admission.
+    val timeout = PipelineStatusOptions.resolve(options.pipelineStatusOptions).timeoutMillis
+        ?.let(TimeUnit.MILLISECONDS::toNanos)
+    val started = System.nanoTime()
+    fun remainingNanos(): Long? {
+        // A completed future can return immediately despite a pending interrupt.
+        checkNexusInterruption()
+        if (timeout == null) return null
+        val remaining = timeout - (System.nanoTime() - started)
+        if (remaining <= 0) throw TimeoutException("transaction status deadline elapsed")
+        return remaining
+    }
+    val finalStatus = clientOperation(
+        transactionHashHex, "status_wait_failed", "failed while waiting for Torii pipeline status",
+    ) {
+        remainingNanos()
+        val polling = options.pipelineStatusOptions
+        val observer = AtomicReference(polling?.observer)
+        val caller = Thread.currentThread()
+        fun observing(): Boolean = observer.get() != null && !caller.isInterrupted &&
+            (timeout == null || System.nanoTime() - started < timeout)
+        // A delegated client can reuse a mutable observation as its final result.
+        // Give application code the same immutable snapshots as the built-in poller.
+        val delegated = if (polling?.observer == null) polling else PipelineStatusOptions(
+            polling.intervalMillis, polling.timeoutMillis, polling.maxAttempts,
+        ) { kind, payload, attempt ->
+            if (observing()) {
+                val snapshot = if (payload.isEmpty()) {
+                    emptyMap()
+                } else {
+                    PipelineStatusExtractor.normalizeGlobalStatus(payload, transactionHashHex)
+                }
+                if (observing()) observer.get()?.onStatus(kind, snapshot, attempt)
+            }
+        }
+        val observation = try {
+            awaitNexusResult(waitForStatus(delegated), ::remainingNanos, onCancel = { observer.set(null) })
+        } finally {
+            observer.set(null)
+        }
+        remainingNanos()
+        val snapshot = try {
+            TransactionFinality.appliedSnapshot(observation, transactionHashHex)
+        } catch (error: IllegalStateException) {
+            remainingNanos()
+            throw NexusAppError(
+                "status_wait_non_applied",
+                "Torii status waiter returned without authoritative Applied execution finality",
+                error,
+                transactionHashHex,
+            )
+        }
+        remainingNanos()
+        snapshot
+    }
+    return submission to finalStatus
 }
 
-private fun <T> joinClientFuture(code: String, message: String, block: () -> T): T {
+private fun checkNexusInterruption() {
+    if (Thread.currentThread().isInterrupted) throw InterruptedException("Nexus transaction interrupted")
+}
+
+/** Stop this wait only. Cancelling a future cannot undo a dispatched transaction. */
+private fun <T> awaitNexusResult(
+    pending: CompletableFuture<T>,
+    remainingNanos: () -> Long? = { null },
+    onCancel: () -> Unit = {},
+): T {
+    try {
+        val remaining = remainingNanos()
+        return if (remaining == null) pending.get() else pending.get(remaining, TimeUnit.NANOSECONDS)
+    } catch (failure: Exception) {
+        if (failure is InterruptedException || failure is TimeoutException) {
+            // get() clears the interrupt flag. Stop callbacks before cancel() can re-enter the waiter.
+            onCancel()
+            try {
+                pending.cancel(false)
+            } catch (cleanup: Exception) {
+                if (cleanup !== failure) failure.addSuppressed(cleanup)
+            }
+        }
+        throw failure
+    }
+}
+
+private fun <T> clientOperation(hash: String, code: String, message: String, block: () -> T): T {
     try {
         return block()
-    } catch (ex: CompletionException) {
-        val cause = ex.cause ?: ex
-        throw NexusAppError(code, "$message: ${cause.message ?: cause.javaClass.simpleName}", cause)
-    } catch (ex: RuntimeException) {
-        throw NexusAppError(code, "$message: ${ex.message ?: ex.javaClass.simpleName}", ex)
+    } catch (ex: Exception) {
+        if (ex is InterruptedException) Thread.currentThread().interrupt()
+        if (ex is NexusAppError && ex.transactionHashHex == hash) throw ex
+        val cause = if (ex is CompletionException || ex is ExecutionException) ex.cause ?: ex else ex
+        throw NexusAppError(code, "$message: ${cause.message ?: cause.javaClass.simpleName}", cause, hash)
     }
+}
+
+
+/** Validates all supplied signing keys against the account approved for a Nexus transaction. */
+fun requireNexusSigningKey(address: AccountAddress, context: String, vararg keys: ByteArray?): SingleKeyPayload =
+    boundNexusSigningKey(address, context, keys.map { "signing public key" to it }.toTypedArray())
+
+private fun boundNexusSigningKey(
+    address: AccountAddress,
+    context: String,
+    sources: Array<out Pair<String, ByteArray?>>,
+): SingleKeyPayload {
+    val algorithm = AccountIdCodec.singleKeyAlgorithm(address) ?: throw NexusAppError(
+        "missing_signing_public_key",
+        "$context must name one signing-key account",
+    )
+    val curveId = AccountIdCommitment.curveIdOf(algorithm)
+    var signingKey: ByteArray? = null
+    for ((field, value) in sources) {
+        if (value == null) continue
+        if (curveId == 0x01) validateEd25519PublicKey(value)
+        val binds = try {
+            AccountIdCodec.bindsSingleKey(address, algorithm, value)
+        } catch (error: AccountAddressException) {
+            if (error.code == AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE) {
+                throw NexusAppError(
+                    "missing_signing_public_key",
+                    "$field could not be checked against $context",
+                    error,
+                )
+            }
+            false
+        }
+        if (!binds) {
+            throw NexusAppError(
+                "approval_account_mismatch",
+                "$field does not control $context",
+            )
+        }
+        if (signingKey == null) signingKey = value
+    }
+    if (signingKey == null) {
+        throw NexusAppError(
+            "missing_signing_public_key",
+            "$context did not provide a signing public key",
+        )
+    }
+    return SingleKeyPayload(curveId, signingKey)
 }

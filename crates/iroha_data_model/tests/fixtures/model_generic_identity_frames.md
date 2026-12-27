@@ -7,7 +7,7 @@ Some and ordered BTreeMap frames: 68 frames in total.
 
 | Fixture | Scope | SHA-256 |
 | --- | --- | --- |
-| `model_generic_identity_frames.json` | 68 current canonical populated frames | `982eb45b2c8c217ac66704a41e3fd7850f651a6e6b16d704fe0b28a94238f731` |
+| `model_generic_identity_frames.json` | 68 current canonical populated frames | `e096c9213b561b018148eacbdad28603a1d4b6ed040c53eea4bd1adb8c69d207` |
 | `fhe_provenance_identity_frames.json` | Five actual FHE signing preimages | `bd71e00979ea12bbd3eff32144291cfd70ca474d717a768f91e2ad7e66bd7fb0` |
 
 The generic owners are MetadataChanged, Validate and Mismatch. Concrete arguments

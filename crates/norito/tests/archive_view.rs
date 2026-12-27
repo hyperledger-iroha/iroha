@@ -1,67 +1,83 @@
 //! Regression tests for `ArchiveView` validation behaviour.
-use iroha_schema::IntoSchema;
-use norito::{
-    NoritoDeserialize, NoritoSerialize,
-    core::{DecodeFromSlice, Error, from_bytes_view, to_bytes},
-};
-#[derive(Debug, IntoSchema, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
-#[norito_schema(name = "norito.test.archive_view.DummyPayload")]
-struct DummyPayload(Vec<u8>);
-impl<'a> DecodeFromSlice<'a> for DummyPayload {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        norito::core::decode_field_canonical::<DummyPayload>(bytes)
-    }
-}
-#[derive(Debug)]
-struct TrailingDecoder;
-impl<'a> DecodeFromSlice<'a> for TrailingDecoder {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        assert!(
-            !bytes.is_empty(),
-            "fixture should produce non-empty payload"
-        );
-        Ok((Self, bytes.len() - 1))
-    }
-}
-fn header_padding_for<T>() -> usize {
-    let align = norito::core::archived_payload_align::<T>();
-    if align <= 1 {
-        return 0;
-    }
-    let rem = norito::core::Header::SIZE % align;
-    if rem == 0 { 0 } else { align - rem }
-}
+use norito::core::{self, DecodeFromSlice, Error, Header, from_bytes_view, to_bytes};
+
 #[test]
 fn archive_view_rejects_trailing_bytes() {
-    let payload = DummyPayload(vec![1, 2, 3, 4]);
-    let bytes = to_bytes(&payload).expect("serialize payload");
+    let bytes = to_bytes(&0x1234_u16).expect("serialize payload");
     let view = from_bytes_view(&bytes).expect("view");
-    let err = view
-        .decode_unchecked::<TrailingDecoder>()
-        .expect_err("trailing bytes must error");
-    assert!(matches!(err, Error::LengthMismatch));
+    // The u8 decoder consumes one byte and leaves the high byte behind.
+    assert_eq!(u8::decode_from_slice(view.as_bytes()).unwrap(), (0x34, 1));
+    for result in [
+        view.decode_unchecked::<u8>(),
+        view.decode_exact_with::<u16, _, _>(u8::decode_from_slice),
+    ] {
+        assert!(matches!(result, Err(Error::LengthMismatch)), "{result:?}");
+    }
 }
+
 #[test]
 fn archive_view_rejects_excess_padding() {
-    let payload = DummyPayload(vec![1, 2, 3, 4]);
-    let bytes = to_bytes(&payload).expect("serialize payload");
-    let insert_at = norito::core::Header::SIZE + header_padding_for::<DummyPayload>();
-    let mut mutated = Vec::with_capacity(bytes.len() + 1);
-    mutated.extend_from_slice(&bytes[..insert_at]);
-    mutated.push(0);
-    mutated.extend_from_slice(&bytes[insert_at..]);
-    let view = from_bytes_view(&mutated).expect("view");
-    let err = view
-        .decode::<DummyPayload>()
-        .expect_err("excess padding must error");
-    assert!(matches!(err, Error::LengthMismatch));
+    let payload = vec![1_u8, 2, 3, 4];
+    let mut bytes = to_bytes(&payload).expect("serialize payload");
+    bytes.insert(Header::SIZE, 0);
+    let view = from_bytes_view(&bytes).expect("view");
+    for result in [
+        view.decode::<Vec<u8>>(),
+        view.decode_exact::<Vec<u8>>(),
+        view.decode_exact_with::<Vec<u8>, _, _>(|_| panic!("invalid padding")),
+        core::decode_from_bytes::<Vec<u8>>(&bytes),
+    ] {
+        assert!(matches!(result, Err(Error::LengthMismatch)), "{result:?}");
+    }
+    assert_eq!(view.decode_unchecked::<Vec<u8>>().unwrap(), payload);
 }
+
 #[test]
 fn archive_view_rejects_schema_mismatch() {
-    let bytes = to_bytes(&42u32).expect("serialize payload");
-    let view = from_bytes_view(&bytes).expect("view");
-    let err = view
-        .decode::<i32>()
-        .expect_err("schema mismatch must error");
-    assert!(matches!(err, Error::SchemaMismatch));
+    let mut bytes = to_bytes(&42u32).expect("serialize payload");
+    // The schema mismatch wins even when the padding is also wrong.
+    for extra_padding in [false, true] {
+        if extra_padding {
+            bytes.insert(Header::SIZE, 0);
+        }
+        let view = from_bytes_view(&bytes).expect("view");
+        for result in [
+            view.decode::<i32>(),
+            view.decode_exact::<i32>(),
+            view.decode_exact_with::<i32, _, _>(|_| panic!("invalid schema")),
+            core::decode_from_bytes::<i32>(&bytes),
+        ] {
+            assert!(matches!(result, Err(Error::SchemaMismatch)), "{result:?}");
+        }
+        assert_eq!(view.decode_unchecked::<i32>().unwrap(), 42);
+    }
+}
+
+#[test]
+fn archive_view_limits_use_the_payload_length_while_direct_decode_uses_the_frame() {
+    // A count of 65 exceeds the eight-byte payload's 64-element allowance.
+    // The full frame allows this count and then fails on the missing bytes.
+    let frame = core::frame_bare_with_header_flags::<Vec<u8>>(&65u64.to_le_bytes(), 0).unwrap();
+    let view = from_bytes_view(&frame).unwrap();
+    for result in [
+        view.decode::<Vec<u8>>(),
+        view.decode_exact::<Vec<u8>>(),
+        view.decode_exact_with::<Vec<u8>, _, _>(Vec::<u8>::decode_from_slice),
+        view.decode_unchecked::<Vec<u8>>(),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(Error::SequenceLengthExceeded {
+                    length: 65,
+                    limit: 64
+                })
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(matches!(
+        core::decode_from_bytes::<Vec<u8>>(&frame),
+        Err(Error::LengthMismatch)
+    ));
 }

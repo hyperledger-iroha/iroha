@@ -4,11 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build & Test Commands
 
+Run Gradle from `kotlin/`. Follow the [build instructions](README.md#build-instructions)
+to prepare the host bridge and fixture generator for JVM tests. Android packaging
+also needs the pinned native toolchain, an external artifact directory and both
+public wallet runtime inputs.
+
 ```bash
 # Build all modules
 ./gradlew build --quiet
 
-# Run all tests
+# Run the core JVM tests
 ./gradlew :core-jvm:test --console=plain
 
 # Build a specific module
@@ -35,16 +40,16 @@ WebSockets use the injected Kotlin-owned Netty engine with explicit NIO/JDK TLS
 resources, bounded complete messages and one upgrade attempt. No engine is
 selected through platform discovery or a process-global client:
 - **`sdk.norito`** — Norito binary codec (TypeAdapter, NoritoCodec, NoritoEncoder/Decoder, compression)
-- **`sdk.core.model`** — transaction models, 84 instruction types, InstructionBox, Executable (sealed class)
+- **`sdk.core.model`** — transaction models, typed instructions, InstructionBox, Executable (sealed class)
 - **`sdk.crypto`** — Blake2b/2s/3, Ed25519, IrohaHash, and Argon2id key export (JCA + direct BouncyCastle dependency)
 - **`sdk.gpu`** — one bounded batch acceleration API for both JVM languages, with explicit backend injection/native loading and automatic CPU/GPU operation selection; `cudaHardwareTest` remains an open gate until JNI per-family completion receipts are implemented
 - **`sdk.crypto.keystore.attestation`**, **`KeyAttestation`** — Android-free evidence records, certificate verification and governed revocation policy shared with Android clients and offline JVM tooling
-- **`sdk.address`** — account/asset address encoding (IH58, Bech32M)
+- **`sdk.address`** — I105 account IDs and Base58 asset definition IDs
 - **`sdk.tx`** — transaction building, signing, offline envelopes, norito adapters
 - **`sdk.client`** — Torii HTTP/WS/SSE client, JSON, transport, queue
 - **`sdk.offline`** — KAGEMUSHA wallet V1 wire (`KagemushaWalletWireV1`,
   `KagemushaP256Codec`) and the `IrohaPeer` QR/NFC/Nearby carriers
-- **`sdk.connect`** — connect protocol (BouncyCastle)
+- **`sdk.connect`** — Connect protocol (native ML-KEM and session keys, BouncyCastle for classical ciphers and digests)
 - **`sdk.telemetry`** — telemetry sink, options, providers
 - **`sdk.multisig`**, **`sdk.subscriptions`**, **`sdk.sorafs`**, **`sdk.nexus`** — feature packages
 
@@ -161,7 +166,7 @@ All mutable collections and byte arrays are copied on construction and access. U
   its ancestors and Cargo home, including absent candidates; keep global
   configuration unmodified, strict refusals intact and production routing
   unchanged. Reuse the same warm diagnostic target, then run
-  `MOBILE_SDK_ANDROID_ARTIFACT_DIR=/Users/takemiyamakoto/dev/iroha/dist/norito-bridge-android-local ./gradlew :client-android:compileArmv7Diagnostic -PirohaAndroidLocalIntegration=true --console=plain`.
+  `MOBILE_SDK_ANDROID_ARTIFACT_DIR="$(cd .. && pwd -P)/dist/norito-bridge-android-local" ./gradlew :client-android:compileArmv7Diagnostic -PirohaAndroidLocalIntegration=true --console=plain`.
   This task uses the same pinned Rust, NDK, Python, locked offline Cargo and
   source-seal gates, with one `armv7-linux-androideabi` target and the fixed
   `privacy-production-enabled` feature. It preserves the warm
@@ -193,9 +198,11 @@ artifacts and retains custody; wallet opening requires original issuer/account
 frames and the existing account's signature over a fresh native challenge. An
 unavailable native runtime returns `ARTIFACTS_UNAVAILABLE` (`-4`). The separate
 `:kagemusha-wallet-android:testDebugHostNative` task uses the explicit rebuilt
-host library to check native failure results, malformed intake, closed handles
-and unavailable runtime admission. It cannot qualify successful monetary
-operations, Android artifacts or physical devices.
+host library to check native failure results, malformed intake, closed handles,
+unavailable runtime admission and ML-DSA-65 exchange verification, where genuine
+issuer, request and payment signatures are accepted and wrong ones refused. It
+cannot qualify successful monetary operations, Android artifacts or physical
+devices.
 
 ## Version Catalog
 

@@ -79,6 +79,42 @@ fn resign(qc: &mut Qc, signers: &[usize]) {
     qc.agg_sig = AggregateSignature(consensus::aggregate(&shares).unwrap());
 }
 
+#[cfg(feature = "pqc")]
+#[test]
+fn portable_upgrade_accepts_only_the_certified_native_voting_order() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    let mut verifier = reader(&fixture);
+    for pair in proofs.windows(2) {
+        let frame = proof_from_original(&verifier, &pair[1], pair[0].block_header);
+        let committed = verifier.verify(&frame).unwrap();
+        let schedule = &committed.successor_result().commitment().schedule;
+        let expected = if pair[1].height() == 10 {
+            Algorithm::MlDsa
+        } else {
+            Algorithm::BlsNormal
+        };
+        assert_eq!(schedule.current.validator_algorithm().unwrap(), expected);
+    }
+    assert_eq!(verifier.height(), 10);
+}
+
+#[test]
+fn portable_activation_requires_the_earlier_certified_selection_and_is_atomic() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_four_seven_four_chain();
+    let mut verifier = reader(&fixture);
+    for pair in proofs.windows(2) {
+        let frame = proof_from_original(&verifier, &pair[1], pair[0].block_header);
+        if matches!(pair[1].height(), 6 | 9) {
+            let selection = verifier.selecting_tip.take().unwrap();
+            assert!(verifier.verify(&frame).is_err());
+            assert_eq!(verifier.height(), pair[0].height());
+            verifier.selecting_tip = Some(selection);
+        }
+        verifier.verify(&frame).unwrap();
+    }
+    assert!(verifier.selecting_tip.is_none());
+}
+
 #[test]
 fn portable_prefix_certifies_published_parent_state_and_exact_undo_headers() {
     let mut fixture = NativeFinalityFixture::new_with_explicit_parameters();

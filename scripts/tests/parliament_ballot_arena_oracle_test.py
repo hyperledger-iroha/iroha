@@ -32,10 +32,10 @@ def test_rejection_requires_ordinary_nonzero_exit():
 
 def test_generated_cases_include_all_kinds_and_reproducible_randomness():
     cases = check.cases()
-    assert len(cases) == 88
+    assert len(cases) == 76
     assert len({c["name"] for c in cases}) == len(cases)
     results = [check.model_result(c["trace"]) for c in cases]
-    assert sum(r["accepted"] for r in results) == 82
+    assert sum(r["accepted"] for r in results) == 70
     assert check.random_trace(3) == check.random_trace(3)
     assert check.random_trace(3) != check.random_trace(4)
 

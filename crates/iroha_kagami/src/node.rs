@@ -7,7 +7,7 @@
 //! from `data_dir`, so the starter config carries none of them. Everything the network
 //! shares comes from the `network.toml` that `kagami network create` writes, which the
 //! starter config includes with `extends`.
-use crate::{Outcome, RunArgs, tui};
+use crate::{Outcome, RunArgs, localnet::ValidatorAlgorithmArg, tui};
 use clap::{Args as ClapArgs, Subcommand};
 use color_eyre::eyre::{WrapErr as _, eyre};
 use iroha_config::parameters::{defaults::data_dir as layout, user::ConfigSocketAddr};
@@ -46,6 +46,9 @@ pub struct InitArgs {
     /// is never replaced.
     #[arg(long, value_name = "DIR")]
     dir: PathBuf,
+    /// Native Sumeragi suite, identical across all validators in this network.
+    #[arg(long, value_enum, default_value = "bls_normal")]
+    validator_algorithm: ValidatorAlgorithmArg,
     /// P2P address other peers dial (`host:port`); the node binds the same port on all
     /// interfaces in the address's IP family (IPv4 for a DNS name).
     #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:1337")]
@@ -85,7 +88,7 @@ impl<T: Write> RunArgs<T> for InitArgs {
             }
         }
         tui::status("Generating validator, SoraNet transport and streaming keys");
-        let keys = NodeKeys::generate()?;
+        let keys = NodeKeys::generate(self.validator_algorithm.into())?;
         let validator = private_record(&keys.validator)?;
         let transport = private_record(&keys.transport)?;
         let streaming = private_record(&keys.streaming)?;
@@ -111,6 +114,11 @@ impl<T: Write> RunArgs<T> for InitArgs {
         writeln!(writer, "node_dir: {}", node.path().display())?;
         writeln!(writer, "config: {}", config_path.display())?;
         writeln!(writer, "secrets: {}", secrets.path().display())?;
+        writeln!(
+            writer,
+            "validator_algorithm: {}",
+            keys.validator.private_key().algorithm()
+        )?;
         writeln!(writer, "public_key: {}", keys.validator.public_key())?;
         writeln!(writer, "pop_hex: {}", keys.pop_hex)?;
         writeln!(
@@ -147,10 +155,10 @@ struct NodeKeys {
 }
 
 impl NodeKeys {
-    fn generate() -> color_eyre::Result<Self> {
-        let validator = KeyPair::try_random_with_algorithm(Algorithm::BlsNormal)
-            .wrap_err("generate the BLS validator key")?;
-        let pop = iroha_crypto::bls_normal_pop_prove(validator.private_key())
+    fn generate(algorithm: Algorithm) -> color_eyre::Result<Self> {
+        let validator =
+            KeyPair::try_random_with_algorithm(algorithm).wrap_err("generate the validator key")?;
+        let pop = iroha_crypto::consensus_pop_prove(validator.private_key())
             .wrap_err("prove possession of the validator key")?;
         let transport = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .wrap_err("generate the SoraNet transport key")?;
@@ -231,6 +239,7 @@ mod tests {
     fn init(dir: &std::path::Path) -> color_eyre::Result<String> {
         let mut output = BufWriter::new(Vec::new());
         InitArgs {
+            validator_algorithm: ValidatorAlgorithmArg::BlsNormal,
             dir: dir.to_path_buf(),
             public_address: ConfigSocketAddr::from_str("10.0.0.5:1338").unwrap(),
             api_address: ConfigSocketAddr::from_str("127.0.0.1:8081").unwrap(),
@@ -339,6 +348,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap().join("node");
         InitArgs {
+            validator_algorithm: ValidatorAlgorithmArg::BlsNormal,
             dir: dir.clone(),
             public_address: "[2001:db8::7]:1337".parse().unwrap(),
             api_address: "[::1]:8080".parse().unwrap(),
@@ -366,6 +376,7 @@ mod tests {
             ("127.0.0.1:1337", "127.0.0.1:0", "nonzero"),
         ] {
             let error = InitArgs {
+                validator_algorithm: ValidatorAlgorithmArg::BlsNormal,
                 dir: dir.clone(),
                 public_address: public_address.parse().unwrap(),
                 api_address: api_address.parse().unwrap(),
@@ -381,6 +392,7 @@ mod tests {
     fn init_rejects_shared_p2p_and_api_ports() {
         let root = tempfile::tempdir().unwrap();
         let error = InitArgs {
+            validator_algorithm: ValidatorAlgorithmArg::BlsNormal,
             dir: root.path().join("node"),
             public_address: ConfigSocketAddr::from_str("127.0.0.1:1337").unwrap(),
             api_address: ConfigSocketAddr::from_str("127.0.0.1:1337").unwrap(),

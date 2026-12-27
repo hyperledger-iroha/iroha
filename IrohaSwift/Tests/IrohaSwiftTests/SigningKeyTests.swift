@@ -9,12 +9,16 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
         let valid: Bool
         let keyHex: String
         let singleCanonicalHex: String
+        let singleI105: String
+        let malformedI105: String?
 
         private enum CodingKeys: String, CodingKey {
             case name
             case valid
             case keyHex = "key_hex"
             case singleCanonicalHex = "single_canonical_hex"
+            case singleI105 = "single_i105"
+            case malformedI105 = "malformed_i105"
         }
     }
 
@@ -22,6 +26,91 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
 }
 
 final class SigningKeyTests: XCTestCase {
+    #if canImport(Darwin)
+    /// The bytes are read at the release call, while the allocation is still live.
+    func testNativePrivateKeyBufferIsErasedBeforeRelease() {
+        let count = 64
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: count)
+        buffer.initialize(repeating: 0xA5, count: count)
+        var releases: [Data] = []
+        NoritoNativeBridge.eraseAndRelease(buffer, count: count) { released in
+            guard let released else { return XCTFail("the buffer itself must be released") }
+            XCTAssertEqual(released, buffer)
+            releases.append(Data(bytes: released, count: count))
+            released.deallocate()
+        }
+        XCTAssertEqual(releases, [Data(repeating: 0, count: count)])
+    }
+
+    func testNativeSecretArrayIsErasedInPlaceAndItsCopyIsKept() {
+        var secret = [UInt8](repeating: 0xA5, count: 32)
+        let storage = secret.withUnsafeBytes { $0.baseAddress }
+        let copy = Data(secret)
+        NoritoNativeBridge.erase(&secret)
+        XCTAssertEqual(secret, [UInt8](repeating: 0, count: 32))
+        XCTAssertEqual(secret.withUnsafeBytes { $0.baseAddress }, storage)
+        XCTAssertEqual(copy, Data(repeating: 0xA5, count: 32))
+    }
+    #endif
+
+    func testAigisSig2Sm3SigningAndPublicKeyInteroperability() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("crates/iroha_aigis/tests/fixtures/empty-context.bin")
+        let fixture = try Data(contentsOf: fixtureURL)
+        let publicKey = Data(fixture.prefix(AigisSig2Sm3.publicKeyLength))
+        let signature = Data(fixture.dropFirst(AigisSig2Sm3.publicKeyLength))
+        let seed = Data((0..<32).map(UInt8.init))
+        let message = Data("Iroha Aigis-Sig2 SM3".utf8)
+        let algorithm = SigningAlgorithm.aigisSig2Sm3
+        XCTAssertEqual(algorithm.noritoDiscriminant, 12)
+        XCTAssertEqual(algorithm.wireName, "aigis-sig2-sm3")
+        XCTAssertTrue(ToriiSumeragiParameters.admittedKeyAlgorithms.contains(algorithm.wireName))
+        let key = try SigningKey.native(algorithm: algorithm, privateKey: seed)
+        XCTAssertEqual(try key.publicKey(), publicKey)
+        XCTAssertEqual(try key.sign(message), signature)
+        XCTAssertTrue(try AigisSig2Sm3.verify(publicKey: publicKey, message: message, signature: signature))
+        XCTAssertFalse(try AigisSig2Sm3.verify(publicKey: publicKey, message: Data(), signature: signature))
+        let imported = try SigningKey.fromMultihashPrivateKey(Data([0x92, 0x80, 0xc0, 0x01, 0x20]) + seed)
+        XCTAssertEqual(try imported.publicKey(), publicKey)
+
+        let publicLiteral = CanonicalNorito.publicKeyMultihash(algorithm: algorithm, payload: publicKey)
+        XCTAssertTrue(publicLiteral.lowercased().hasPrefix("9180c001a00a"))
+        let resolverKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(algorithm.wireName + ":" + publicLiteral)
+        XCTAssertEqual(resolverKey.algorithm, algorithm)
+        XCTAssertEqual(resolverKey.publicKey, publicKey)
+        XCTAssertTrue(try ToriiIdentifierReceiptVerifier.verify(algorithm: algorithm, publicKey: publicKey,
+                                                               message: message, signature: signature))
+        XCTAssertEqual(try governancePublicKeyOrderV1(publicLiteral, codingPath: []).algorithm, 12)
+
+        let account = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm.wireName)
+        XCTAssertEqual(Data(try account.canonicalBytes().prefix(2)), Data([0x04, 0x11]))
+        XCTAssertEqual(try account.canonicalBytes(), try AccountIdBytes.singleKey(algorithm: algorithm.wireName, publicKey: publicKey).bytes)
+        let literal = try account.toI105(networkPrefix: 753)
+        XCTAssertEqual(try AccountAddress.fromI105(literal, expectedPrefix: 753).canonicalBytes(),
+                       try account.canonicalBytes())
+        XCTAssertTrue(AccountIdCodec.isCanonical(AccountIdCodec.encode(account)))
+        XCTAssertTrue(NoritoNativeBridge.shared.supportsTransactions(using: algorithm))
+    }
+
+    func testAigisSig2Sm3RejectsMalformedPublicCoefficientsAndSizes() throws {
+        var publicKey = Data(repeating: 0, count: AigisSig2Sm3.publicKeyLength)
+        publicKey[0] = 1
+        XCTAssertFalse(AigisSig2Sm3.isValidPublicKey(publicKey))
+        publicKey[32] = 236
+        XCTAssertTrue(AigisSig2Sm3.isValidPublicKey(publicKey))
+        XCTAssertFalse(AigisSig2Sm3.isValidPublicKey(publicKey.dropFirst()))
+        XCTAssertFalse(try AigisSig2Sm3.verify(publicKey: publicKey, message: Data(), signature: Data()))
+        publicKey[32] = 237
+        let literal = CanonicalNorito.publicKeyMultihash(algorithm: .aigisSig2Sm3, payload: publicKey)
+        XCTAssertFalse(AigisSig2Sm3.isValidPublicKey(publicKey))
+        XCTAssertThrowsError(try governancePublicKeyOrderV1(literal, codingPath: []))
+        XCTAssertThrowsError(try ToriiIdentifierReceiptVerifier.parsePublicKey(literal))
+        XCTAssertThrowsError(try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "aigis-sig2-sm3"))
+        XCTAssertThrowsError(try SigningKey.native(algorithm: .aigisSig2Sm3, privateKey: Data(repeating: 0, count: 31)))
+    }
+
     func testConcurrentPublicKeyAdmissionKeepsMixedInputsExact() async throws {
         let fixtureURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -260,30 +349,32 @@ final class SigningKeyTests: XCTestCase {
             from: Data(contentsOf: fixtureURL)
         )
 
+        // Every key byte string has a commitment. Parsing it does not admit the key.
         for vector in fixture.vectors {
             let publicKey = try XCTUnwrap(Data(hexString: vector.keyHex), vector.name)
-            let canonical = try XCTUnwrap(
-                Data(hexString: vector.singleCanonicalHex),
-                vector.name
-            )
             XCTAssertEqual(
                 Ed25519PublicKeyAdmission.isValidPublicKey(publicKey),
                 vector.valid,
                 vector.name
             )
-            if vector.valid {
-                let constructed = try AccountAddress.fromAccount(publicKey: publicKey)
-                XCTAssertEqual(try constructed.canonicalBytes(), canonical, vector.name)
-                XCTAssertNoThrow(try AccountAddress.fromCanonicalBytes(canonical), vector.name)
-            } else {
-                XCTAssertThrowsError(
-                    try AccountAddress.fromAccount(publicKey: publicKey),
-                    vector.name
-                ) { error in
-                    XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey, vector.name)
+            let canonical = try XCTUnwrap(Data(hexString: vector.singleCanonicalHex), vector.name)
+            let account = try AccountAddress.fromCanonicalBytes(canonical)
+            XCTAssertEqual(account.idBytes, try AccountIdBytes.singleKey(algorithm: "ed25519", publicKey: publicKey), vector.name)
+            XCTAssertEqual(try AccountAddress.fromI105(vector.singleI105), account, vector.name)
+            XCTAssertEqual(try account.toI105(chainDiscriminant: 753), vector.singleI105, vector.name)
+            if let malformed = vector.malformedI105 {
+                XCTAssertThrowsError(try AccountAddress.fromI105(malformed), vector.name) { error in
+                    XCTAssertEqual(error as? AccountAddressError, .checksumMismatch, vector.name)
                 }
+            }
+            if vector.valid {
+                let constructed = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
+                XCTAssertEqual(constructed, account, vector.name)
+                XCTAssertEqual(try constructed.canonicalBytes(), canonical, vector.name)
+            } else {
+                // An ID holds only a commitment, so construction is the one place a key is refused.
                 XCTAssertThrowsError(
-                    try AccountAddress.fromCanonicalBytes(canonical),
+                    try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519"),
                     vector.name
                 ) { error in
                     XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey, vector.name)
@@ -301,7 +392,7 @@ final class SigningKeyTests: XCTestCase {
         XCTAssertNotEqual(keySlice.startIndex, 0)
         XCTAssertTrue(Ed25519PublicKeyAdmission.isValidPublicKey(keySlice))
 
-        let address = try AccountAddress.fromAccount(publicKey: keySlice)
+        let address = try AccountAddress.fromAccount(publicKey: keySlice, algorithm: "ed25519")
         let canonical = try address.canonicalBytes()
         var framedAddress = Data([0xAA, 0xBB])
         framedAddress.append(canonical)
@@ -323,26 +414,6 @@ final class SigningKeyTests: XCTestCase {
             .addMember(algorithm: .ed25519, weight: 1, publicKey: mixedTorsion)
 
         XCTAssertThrowsError(try builder.build()) { error in
-            XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey)
-        }
-    }
-
-    func testCanonicalMultisigRejectsMixedTorsionEd25519Member() throws {
-        var canonical = try XCTUnwrap(Data(hexString:
-            "0A010100030003010001002068F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96" +
-            "01000100207EA0E3BD52E207C9D3B0EBA65C0704E66FCA2D8E165A175218B174FC4160E413" +
-            "0100020020884B8857F4EAA1613C61504DB34D4BEAF346517A0E31DE3CDDD4D9B4201D9D0B"
-        ))
-        let validFirstMember = try XCTUnwrap(
-            Data(hexString: "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96")
-        )
-        let mixedTorsion = try XCTUnwrap(
-            Data(hexString: "6AEBC0B955CE4A2F1344029986B775E6EA5C40F93F1112B86EC51678EB9DC0FB")
-        )
-        let memberRange = try XCTUnwrap(canonical.range(of: validFirstMember))
-        canonical.replaceSubrange(memberRange, with: mixedTorsion)
-
-        XCTAssertThrowsError(try AccountAddress.fromCanonicalBytes(canonical)) { error in
             XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey)
         }
     }
@@ -390,51 +461,52 @@ final class SigningKeyTests: XCTestCase {
             NoritoNativeBridge.shared.mldsaSupported,
             "ML-DSA bridge is unavailable in this environment."
         )
-        let keypair = try MlDsaKeypair.generate(suite: .mlDsa65)
-        let signingKey = try SigningKey.mldsa(keypair,
-                                              metadata: SigningMetadata(label: "mldsa"))
-        let message = Data("swift-ml-dsa".utf8)
-        let signature = try signingKey.sign(message)
-        let expectedLength = keypair.suite.parameters().signatureLength
-        XCTAssertEqual(signature.count, expectedLength)
+        for (suite, algorithm) in [(MlDsaSuite.mlDsa65, SigningAlgorithm.mlDsa), (.mlDsa87, .mlDsa87)] {
+            let keypair = try MlDsaKeypair.generate(suite: suite)
+            let signingKey = try SigningKey.mldsa(keypair,
+                                                  metadata: SigningMetadata(label: "mldsa"))
+            let message = Data("swift-ml-dsa".utf8)
+            let signature = try signingKey.sign(message)
+            let expectedLength = keypair.suite.parameters().signatureLength
+            XCTAssertEqual(signature.count, expectedLength)
 
-        guard let verified = NoritoNativeBridge.shared.verifyDetached(
-            algorithm: .mlDsa,
-            publicKey: try signingKey.publicKey(),
-            message: message,
-            signature: signature
-        ) else {
-            try failRequiredNativeTestCapability(
-                "ML-DSA verify bridge is unavailable in this environment."
+            guard let verified = NoritoNativeBridge.shared.verifyDetached(
+                algorithm: algorithm,
+                publicKey: try signingKey.publicKey(),
+                message: message,
+                signature: signature
+            ) else {
+                try failRequiredNativeTestCapability(
+                    "ML-DSA verify bridge is unavailable in this environment."
+                )
+            }
+            XCTAssertTrue(verified)
+
+            let otherKeypair = try MlDsaKeypair.generate(suite: suite)
+            let inconsistentKeypair = try MlDsaKeypair(
+                suite: suite,
+                publicKey: otherKeypair.publicKey,
+                secretKey: keypair.secretKey
             )
-        }
-        XCTAssertTrue(verified)
-
-        let otherKeypair = try MlDsaKeypair.generate(suite: .mlDsa65)
-        let inconsistentKeypair = try MlDsaKeypair(
-            suite: .mlDsa65,
-            publicKey: otherKeypair.publicKey,
-            secretKey: keypair.secretKey
-        )
-        XCTAssertThrowsError(try SigningKey.mldsa(inconsistentKeypair)) { error in
-            guard case MlDsaError.inconsistentKeypair = error else {
-                return XCTFail("inconsistent ML-DSA-65 keypair failed with unexpected error: \(error)")
+            XCTAssertThrowsError(try SigningKey.mldsa(inconsistentKeypair)) { error in
+                guard case MlDsaError.inconsistentKeypair = error else {
+                    return XCTFail("inconsistent ML-DSA keypair failed with unexpected error: \(error)")
+                }
             }
         }
     }
 
-    func testProtocolMlDsaSigningKeyRejectsNon65SuitesBeforeBridge() throws {
-        for suite in [MlDsaSuite.mlDsa44, .mlDsa87] {
-            let parameters = suite.parameters()
-            let keypair = try MlDsaKeypair(
-                suite: suite,
-                publicKey: Data(repeating: 0xA5, count: parameters.publicKeyLength),
-                secretKey: Data(repeating: 0x5A, count: parameters.secretKeyLength)
-            )
-            XCTAssertThrowsError(try SigningKey.mldsa(keypair)) { error in
-                guard case MlDsaError.unsupportedProtocolSuite = error else {
-                    return XCTFail("\(suite) failed with unexpected error: \(error)")
-                }
+    func testProtocolMlDsaSigningKeyRejectsMlDsa44BeforeBridge() throws {
+        let suite = MlDsaSuite.mlDsa44
+        let parameters = suite.parameters()
+        let keypair = try MlDsaKeypair(
+            suite: suite,
+            publicKey: Data(repeating: 0xA5, count: parameters.publicKeyLength),
+            secretKey: Data(repeating: 0x5A, count: parameters.secretKeyLength)
+        )
+        XCTAssertThrowsError(try SigningKey.mldsa(keypair)) { error in
+            guard case MlDsaError.unsupportedProtocolSuite = error else {
+                return XCTFail("\(suite) failed with unexpected error: \(error)")
             }
         }
     }
@@ -523,37 +595,6 @@ final class SigningKeyTests: XCTestCase {
         }
     }
 
-    func testStandaloneMlDsa87BindsTheFipsContext() throws {
-        try requireNativeTestCapability(
-            NoritoNativeBridge.shared.mldsaSupported,
-            "ML-DSA bridge is unavailable in this environment."
-        )
-        let pair = try MlDsaKeypair.generate(suite: .mlDsa87)
-        let context = Data("iroha:transaction:ml-dsa-87:authorization:v1".utf8)
-        let message = Data([0x51])
-        let signature = try pair.sign(message: message, context: context)
-        XCTAssertEqual(signature.count, 4627)
-        XCTAssertTrue(try MlDsaKeypair.verify(suite: .mlDsa87, publicKey: pair.publicKey,
-                                              message: message, signature: signature, context: context))
-        let other = try MlDsaKeypair.generate(suite: .mlDsa87)
-        XCTAssertFalse(try MlDsaKeypair.verify(suite: .mlDsa87, publicKey: other.publicKey,
-                                               message: message, signature: signature, context: context))
-        XCTAssertThrowsError(try MlDsaKeypair.verify(suite: .mlDsa87, publicKey: Data(pair.publicKey.dropLast()),
-                                                     message: message, signature: signature, context: context)) { error in
-            guard case MlDsaError.invalidKeyLength = error else {
-                return XCTFail("unexpected public key validation error: \(error)")
-            }
-        }
-        XCTAssertTrue(try pair.verify(message: message, signature: signature, context: context))
-        XCTAssertFalse(try pair.verify(message: message, signature: signature))
-        XCTAssertFalse(try pair.verify(message: Data([0x52]), signature: signature, context: context))
-        let limit = Data(repeating: 0x31, count: 255)
-        let emptySignature = try pair.sign(message: Data(), context: limit)
-        XCTAssertTrue(try pair.verify(message: Data(), signature: emptySignature, context: limit))
-        XCTAssertThrowsError(try pair.sign(message: message, context: limit + Data([1])))
-        XCTAssertThrowsError(try SigningKey.mldsa(pair))
-    }
-
     func testMlDsaVerifyRejectsMalformedSignaturesWhenBridgeAvailable() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.mldsaSupported,
@@ -592,7 +633,7 @@ final class SigningKeyTests: XCTestCase {
     }
 
     func testMultihashPrivateKeyMatchesKnownAuthority() throws {
-        let authorityId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let authorityId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         guard let privateKeyBytes = Data(hexString: "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53") else {
             return XCTFail("invalid multihash private key hex")
         }
@@ -601,11 +642,9 @@ final class SigningKeyTests: XCTestCase {
 
         let publicKey = try signingKey.publicKey()
         let address = try AccountAddress.parseEncoded(authorityId, expectedPrefix: 753)
-        guard let controller = address.singleControllerInfo() else {
-            return XCTFail("expected single-key controller in authority_id")
-        }
-        XCTAssertEqual(controller.algorithm, .ed25519)
-        XCTAssertEqual(controller.publicKey, publicKey)
+        // The authority holds no key: the derived key must commit to it.
+        XCTAssertEqual(address.singleKeyAlgorithm, .ed25519)
+        XCTAssertTrue(AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: publicKey), account: address))
     }
 
 }

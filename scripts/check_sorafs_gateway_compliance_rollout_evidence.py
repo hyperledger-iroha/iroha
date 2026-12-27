@@ -928,6 +928,13 @@ def validate_http_451_record(
     path: str,
     id_field: str,
 ) -> None:
+    """Validate a payload-free observation, not an HTTP response-body schema.
+
+    The observer first validates Torii's code/message/details envelope, then maps
+    code to error, details.reject_code to source and details.actual to
+    catalog_digest_hex. Raw bodies and human messages do not belong in evidence.
+    """
+
     expected = {
         id_field,
         "status_code",

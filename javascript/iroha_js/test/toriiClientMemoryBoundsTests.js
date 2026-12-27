@@ -136,7 +136,7 @@ export function registerToriiClientBoundedResponseTests({
         cancel() {
           cancelCalls += 1;
         },
-      });
+      }, { highWaterMark: 0 }); // Only signal once a reader requests bytes.
       const client = new ToriiClient(BASE_URL, {
         fetchImpl: async () => new Response(body, {
           status: 500,
@@ -267,14 +267,17 @@ export function registerToriiClientBoundedResponseTests({
   test("pipeline recovery caller abort cancels its bounded body read", async () => {
     const controller = new AbortController();
     let cancelled = false;
+    let markReadStarted;
+    const readStarted = new Promise((resolve) => { markReadStarted = resolve; });
     const body = new ReadableStream({
       pull() {
+        markReadStarted();
         return new Promise(() => {});
       },
       cancel() {
         cancelled = true;
       },
-    });
+    }, { highWaterMark: 0 });
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => new Response(body, {
         status: 200,
@@ -283,6 +286,7 @@ export function registerToriiClientBoundedResponseTests({
     });
 
     const pending = client.getPipelineRecovery(1, { signal: controller.signal });
+    await Promise.race([readStarted, pending]);
     const abortReason = new Error("custom recovery cancellation");
     controller.abort(abortReason);
     await assert.rejects(pending, (error) => error === abortReason);

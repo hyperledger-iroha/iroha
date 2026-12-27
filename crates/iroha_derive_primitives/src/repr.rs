@@ -1,6 +1,6 @@
 //! Parsing utilities for `#[repr(...)]` attributes shared across derive crates.
-use darling::{FromAttributes, error::Accumulator};
-use proc_macro2::{Delimiter, Span};
+use darling::{FromAttributes, error::Accumulator, util::SpannedValue};
+use proc_macro2::Delimiter;
 use syn::{
     Attribute, Meta, Token,
     parse::{Parse, ParseStream},
@@ -102,127 +102,86 @@ pub enum ReprAlignment {
     /// `repr(align(N))`
     Aligned(u32),
 }
-#[derive(Debug)]
 enum ReprToken {
-    Kind(ReprKind),
-    Alignment(ReprAlignment),
+    Kind(SpannedValue<ReprKind>),
+    Alignment(SpannedValue<ReprAlignment>),
 }
-#[derive(Debug)]
-struct SpannedReprToken {
-    span: Span,
-    token: ReprToken,
-}
-impl Parse for SpannedReprToken {
+
+impl Parse for ReprToken {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let (span, token) = input.step(|cursor| {
-            let Some((ident, after_token)) = cursor.ident() else {
+        input.step(|cursor| {
+            let Some((ident, mut rest)) = cursor.ident() else {
                 return Err(cursor.error("Expected repr kind"));
             };
-            let mut span = ident.span();
-            let repr_ident = ident.to_string();
-            if let Ok(primitive) = repr_ident.parse() {
-                return Ok((
-                    (span, ReprToken::Kind(ReprKind::Primitive(primitive))),
-                    after_token,
-                ));
-            }
-            match repr_ident.as_str() {
-                "C" => Ok(((span, ReprToken::Kind(ReprKind::C)), after_token)),
-                "transparent" => Ok(((span, ReprToken::Kind(ReprKind::Transparent)), after_token)),
-                "packed" => Ok((
-                    (span, ReprToken::Alignment(ReprAlignment::Packed)),
-                    after_token,
-                )),
+            let span = ident.span();
+            let token = match ident.to_string().as_str() {
+                "C" => Self::Kind(SpannedValue::new(ReprKind::C, span)),
+                "transparent" => Self::Kind(SpannedValue::new(ReprKind::Transparent, span)),
+                "packed" => Self::Alignment(SpannedValue::new(ReprAlignment::Packed, span)),
                 "align" => {
-                    let Some((inside_group, group_span, after_group)) =
-                        after_token.group(Delimiter::Parenthesis)
-                    else {
+                    let Some((inner, group, next)) = rest.group(Delimiter::Parenthesis) else {
                         return Err(cursor.error(
                             "Expected a number inside `repr(align(<number>))`, found `repr(align)`",
                         ));
                     };
-                    span = span.join(group_span.span()).unwrap_or(span);
-                    let alignment = syn::parse2::<syn::LitInt>(inside_group.token_stream())?;
-                    let alignment = alignment.base10_parse::<u32>()?;
-                    Ok((
-                        (
-                            span,
-                            ReprToken::Alignment(ReprAlignment::Aligned(alignment)),
-                        ),
-                        after_group,
+                    rest = next;
+                    let number = syn::parse2::<syn::LitInt>(inner.token_stream())?;
+                    let span = span.join(group.span()).unwrap_or(span);
+                    Self::Alignment(SpannedValue::new(
+                        ReprAlignment::Aligned(number.base10_parse()?),
+                        span,
                     ))
                 }
-                _ => Err(cursor.error("Unrecognized repr kind")),
-            }
-        })?;
-        Ok(SpannedReprToken { span, token })
+                name => {
+                    let primitive = name
+                        .parse()
+                        .map_err(|_| cursor.error("Unrecognized repr kind"))?;
+                    Self::Kind(SpannedValue::new(ReprKind::Primitive(primitive), span))
+                }
+            };
+            Ok((token, rest))
+        })
     }
 }
-#[derive(Debug)]
-struct ReprTokens(Vec<SpannedReprToken>);
-impl Parse for ReprTokens {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        Ok(Self(
-            Punctuated::<_, Token![,]>::parse_terminated(input)?
-                .into_iter()
-                .collect(),
-        ))
-    }
-}
+
 /// Parsed representation of a `#[repr(..)]` attribute.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Repr {
     /// Repr kind (None means `repr(Rust)`).
-    pub kind: Option<darling::util::SpannedValue<ReprKind>>,
+    pub kind: Option<SpannedValue<ReprKind>>,
     /// Repr alignment.
-    pub alignment: Option<darling::util::SpannedValue<ReprAlignment>>,
+    pub alignment: Option<SpannedValue<ReprAlignment>>,
 }
 impl FromAttributes for Repr {
     fn from_attributes(attrs: &[Attribute]) -> darling::Result<Self> {
         let mut result = Repr::default();
         let mut accumulator = Accumulator::default();
-        for attr in attrs {
-            if attr.path().is_ident("repr") {
-                match &attr.meta {
-                    Meta::Path(_) | Meta::NameValue(_) => accumulator.push(
-                        darling::Error::custom(
-                            "Unsupported repr shape, expected parenthesized list",
-                        )
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
+            let Meta::List(list) = &attr.meta else {
+                accumulator.push(
+                    darling::Error::custom("Unsupported repr shape, expected parenthesized list")
                         .with_span(attr),
-                    ),
-                    Meta::List(list) => {
-                        let Some(tokens) = accumulator.handle(
-                            syn::parse2::<ReprTokens>(list.tokens.clone()).map_err(Into::into),
-                        ) else {
-                            continue;
-                        };
-                        for SpannedReprToken { token, span } in tokens.0 {
-                            match token {
-                                ReprToken::Kind(kind) => {
-                                    if result.kind.is_some() {
-                                        accumulator.push(
-                                            darling::error::Error::custom("Duplicate repr kind")
-                                                .with_span(&span),
-                                        );
-                                    }
-                                    result.kind =
-                                        Some(darling::util::SpannedValue::new(kind, span));
-                                }
-                                ReprToken::Alignment(alignment) => {
-                                    if result.alignment.is_some() {
-                                        accumulator.push(
-                                            darling::error::Error::custom(
-                                                "Duplicate repr alignment",
-                                            )
-                                            .with_span(&span),
-                                        );
-                                    }
-                                    result.alignment =
-                                        Some(darling::util::SpannedValue::new(alignment, span));
-                                }
-                            }
-                        }
-                    }
+                );
+                continue;
+            };
+            // A malformed list contributes no partial specifiers to later attributes.
+            let parsed = list.parse_args_with(Punctuated::<ReprToken, Token![,]>::parse_terminated);
+            let Some(tokens) = accumulator.handle(parsed.map_err(Into::into)) else {
+                continue;
+            };
+            for token in tokens {
+                let duplicate = match token {
+                    ReprToken::Kind(kind) => result
+                        .kind
+                        .replace(kind)
+                        .map(|_| ("Duplicate repr kind", kind.span())),
+                    ReprToken::Alignment(alignment) => result
+                        .alignment
+                        .replace(alignment)
+                        .map(|_| ("Duplicate repr alignment", alignment.span())),
+                };
+                if let Some((message, span)) = duplicate {
+                    accumulator.push(darling::Error::custom(message).with_span(&span));
                 }
             }
         }
@@ -287,79 +246,92 @@ mod tests {
         );
         assert!(std::error::Error::source(&ParseReprPrimitiveError).is_none());
     }
-    #[derive(Debug)]
-    struct ExpectedRepr {
-        kind: Option<ReprKind>,
-        alignment: Option<ReprAlignment>,
-    }
     fn parse_repr(tokens: TokenStream) -> darling::Result<Repr> {
         let attrs = syn::Attribute::parse_outer.parse2(tokens).unwrap();
         Repr::from_attributes(&attrs)
     }
-    macro_rules! assert_repr_ok {
-        ($( #[$meta:meta] )* , $repr:expr) => {{
-            let repr = parse_repr(quote!( $( #[$meta] )* )).unwrap();
-            let expected: ExpectedRepr = $repr;
-            assert_eq!(
-                repr.kind.map(|v| *v.as_ref()),
-                expected.kind,
-                "repr kind mismatch"
-            );
-            assert_eq!(
-                repr.alignment.map(|v| *v.as_ref()),
-                expected.alignment,
-                "repr alignment mismatch"
-            );
-        }};
+    fn assert_repr(tokens: TokenStream, kind: Option<ReprKind>, alignment: Option<ReprAlignment>) {
+        let repr = parse_repr(tokens).unwrap();
+        assert_eq!(repr.kind.as_deref(), kind.as_ref());
+        assert_eq!(repr.alignment.as_deref(), alignment.as_ref());
     }
     #[test]
     fn parse_empty_repr() {
-        assert_repr_ok!(
-            #[repr()],
-            ExpectedRepr {
-                kind: None,
-                alignment: None,
-            }
-        );
+        assert_repr(quote!(#[repr()]), None, None);
     }
     #[test]
     fn parse_repr_c() {
-        assert_repr_ok!(
-            #[repr(C)],
-            ExpectedRepr {
-                kind: Some(ReprKind::C),
-                alignment: None,
-            }
-        );
+        assert_repr(quote!(#[repr(C)]), Some(ReprKind::C), None);
     }
     #[test]
     fn parse_repr_aligned() {
-        assert_repr_ok!(
-            #[repr(align(4))],
-            ExpectedRepr {
-                kind: None,
-                alignment: Some(ReprAlignment::Aligned(4)),
-            }
+        assert_repr(
+            quote!(#[repr(align(4))]),
+            None,
+            Some(ReprAlignment::Aligned(4)),
         );
     }
     #[test]
     fn parse_repr_primitive() {
-        assert_repr_ok!(
-            #[repr(u8)],
-            ExpectedRepr {
-                kind: Some(ReprKind::Primitive(ReprPrimitive::U8)),
-                alignment: None,
-            }
+        assert_repr(
+            quote!(#[repr(u8)]),
+            Some(ReprKind::Primitive(ReprPrimitive::U8)),
+            None,
         );
     }
     #[test]
     fn parse_repr_combined() {
-        assert_repr_ok!(
-            #[repr(C, align(8))],
-            ExpectedRepr {
-                kind: Some(ReprKind::C),
-                alignment: Some(ReprAlignment::Aligned(8)),
-            }
+        assert_repr(
+            quote!(#[repr(C, align(8))]),
+            Some(ReprKind::C),
+            Some(ReprAlignment::Aligned(8)),
         );
+    }
+    #[test]
+    fn combines_separate_attributes_and_ignores_other_paths() {
+        assert_repr(
+            quote! {
+                #[repr(transparent,)]
+                #[other::repr(C)]
+                #[repr(packed)]
+            },
+            Some(ReprKind::Transparent),
+            Some(ReprAlignment::Packed),
+        );
+    }
+    #[test]
+    fn rejects_entire_malformed_lists_and_reports_later_duplicates_in_order() {
+        let errors = parse_repr(quote! {
+            #[repr]
+            #[repr = "C"]
+            #[repr(C, unknown)]
+            #[repr(7)]
+            #[repr(align)]
+            #[repr(u16, packed)]
+            #[repr(C, align(4))]
+        })
+        .unwrap_err()
+        .flatten()
+        .into_iter()
+        .map(|error| error.to_string())
+        .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            [
+                "Unsupported repr shape, expected parenthesized list",
+                "Unsupported repr shape, expected parenthesized list",
+                "Unrecognized repr kind",
+                "Expected repr kind",
+                "Expected a number inside `repr(align(<number>))`, found `repr(align)`",
+                "Duplicate repr kind",
+                "Duplicate repr alignment",
+            ]
+        );
+    }
+    #[test]
+    fn alignment_requires_one_integer_that_fits_u32() {
+        for tokens in [quote!(), quote!(1, 2), quote!("4"), quote!(4294967296)] {
+            assert!(parse_repr(quote!(#[repr(align(#tokens))])).is_err());
+        }
     }
 }

@@ -24,6 +24,23 @@ fn change(value: u64) -> Parameter {
 }
 
 #[test]
+fn pq_beacon_policy_is_genesis_only() {
+    let state = state();
+    let mut block = state.block(header());
+    let tx = block.transaction();
+    let before = tx.world.parameters.get().clone();
+    let parameter = iroha_data_model::sumeragi_finality::pq_beacon_parameter_v1();
+    assert!(matches!(
+        tx.prepare_parameter_change(&Parameter::Custom(parameter), None, None),
+        Err(ParameterChangeError::Invalid(
+            "the PQ epoch beacon can only be selected by signed genesis"
+        ))
+    ));
+    assert!(before.same_version(tx.world.parameters.get()));
+    assert!(tx.world.external_event_buf.is_empty() && tx.world.internal_event_buf.is_empty());
+}
+
+#[test]
 fn installation_moves_exact_graph_and_both_events_without_allocation() {
     let state = state();
     let mut block = state.block(header());
@@ -759,4 +776,96 @@ fn native_fx_install_rejects_foreign_original_pool_without_mutation() {
     assert_eq!(tx.world.internal_event_buf, internal);
     drop(tx);
     assert!(original.same_version(target_block.world.parameters.get()));
+}
+
+#[test]
+fn staking_policy_change_requires_registered_custody() {
+    use crate::smartcontracts::isi::domain::monetary_test_support;
+    use iroha_data_model::{
+        Registrable as _,
+        account::{Account, AccountId},
+    };
+    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    monetary_test_support::install(&mut world);
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(header());
+    let tx = block.transaction();
+    let before = tx.world.parameters.get().clone();
+    let policy = |escrow: &AccountId, sink: &AccountId| {
+        let mut policy = monetary_test_support::staking();
+        policy.unbonding_delay_ms += 1;
+        policy.stake_escrow_account_id = escrow.clone();
+        policy.slash_sink_account_id = sink.clone();
+        Parameter::Custom(policy.into_custom_parameter().unwrap())
+    };
+    for (escrow, sink) in [(&*ALICE_ID, &*BOB_ID), (&*BOB_ID, &*ALICE_ID)] {
+        assert!(matches!(
+            tx.prepare_parameter_change(&policy(escrow, sink), None, None),
+            Err(ParameterChangeError::Invalid(
+                "staking policy names an unregistered escrow or slash sink"
+            ))
+        ));
+    }
+    tx.prepare_parameter_change(&policy(&ALICE_ID, &ALICE_ID), None, None)
+        .expect("registered custody may change its terms");
+    assert!(before.same_version(tx.world.parameters.get()));
+}
+
+#[test]
+fn staking_custody_check_defers_a_local_enrollment_refusal() {
+    use crate::{
+        smartcontracts::isi::domain::monetary_test_support,
+        state::asset_uid_enrollment::enrollment_key,
+    };
+    use iroha_data_model::{
+        Registrable as _, account::Account, asset::uid_enrollment::AssetUidEnrollmentV1,
+    };
+    use iroha_test_samples::ALICE_ID;
+    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    monetary_test_support::install(&mut world);
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut policy = monetary_test_support::staking();
+    policy.unbonding_delay_ms += 1;
+    policy.stake_escrow_account_id = ALICE_ID.clone();
+    policy.slash_sink_account_id = ALICE_ID.clone();
+    let row = AssetUidEnrollmentV1 {
+        asset_definition_id: policy.stake_asset_id.clone(),
+        activated_at_height: 1,
+    };
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    tx.world.smart_contract_state.insert(
+        enrollment_key(&row.asset_definition_id),
+        norito::to_bytes(&row).unwrap(),
+    );
+    // Rows that were read are a verdict: this custody has no enrollment.
+    let change = Parameter::Custom(policy.clone().into_custom_parameter().unwrap());
+    assert!(matches!(
+        tx.prepare_parameter_change(&change, None, None),
+        Err(ParameterChangeError::Invalid(
+            "staking policy names custody without an enabled enrollment"
+        ))
+    ));
+    assert!(!tx.is_execution_deferred());
+    // An exhausted local decoder is not: another node reads the same rows.
+    let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);
+    assert!(matches!(
+        norito::with_decode_limits_scope(limits, || tx.check_staking_custody_accounts(&policy)),
+        Err(ParameterChangeError::Deferred(_))
+    ));
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
 }

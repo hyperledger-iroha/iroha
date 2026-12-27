@@ -4,7 +4,8 @@ import java.util.Collections
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 
 private const val MAX_U32 = 0xffff_ffffL
-private const val DEFAULT_TRANSACTION_TTL_MS = 100_000L
+/** The Rust transaction builder's signature-bound lifetime when a caller omits it. */
+internal const val DEFAULT_TRANSACTION_TTL_MS = 100_000L
 
 /**
  * Representation of a transaction payload prior to Norito encoding.

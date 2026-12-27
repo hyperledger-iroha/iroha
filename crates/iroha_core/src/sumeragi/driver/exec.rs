@@ -52,6 +52,10 @@ use super::{
     traits::{PublicationDeferral, PublicationError},
 };
 
+#[cfg(test)]
+#[path = "native_append.rs"]
+pub(in crate::sumeragi) mod native_append;
+
 // Every execution queue retains its own preadmitted release custody. Shared wire
 // ingress admission and nested execution-graph funding have separate owners.
 
@@ -733,6 +737,7 @@ impl ExecSched {
         if self.halted.is_some() {
             return;
         }
+        super::audit::commit_queued(&qc);
         self.commits.push_back(Arc::new(Commit { block, qc }));
     }
 

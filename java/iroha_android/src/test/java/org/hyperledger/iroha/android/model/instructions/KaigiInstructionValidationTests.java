@@ -508,7 +508,7 @@ public final class KaigiInstructionValidationTests {
         () ->
             CreateKaigiInstruction.builder()
                 .setCallId("wonderland", "weekly-sync")
-                .setHost("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                .setHost("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
                 .addRelayManifestHop("relay-alpha@wonderland", "not!base64", 7)
                 .build(),
         "expected invalid create relay manifest hpke key to throw");
@@ -519,7 +519,7 @@ public final class KaigiInstructionValidationTests {
         () ->
             JoinKaigiInstruction.builder()
                 .setCallId("wonderland", "weekly-sync")
-                .setParticipant("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                .setParticipant("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
                 .setProofBase64("not!base64")
                 .build(),
         "expected invalid join proof base64 to throw");
@@ -530,7 +530,7 @@ public final class KaigiInstructionValidationTests {
         () ->
             LeaveKaigiInstruction.builder()
                 .setCallId("wonderland", "weekly-sync")
-                .setParticipant("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                .setParticipant("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
                 .setProofBase64("not!base64")
                 .build(),
         "expected invalid leave proof base64 to throw");

@@ -1,10 +1,13 @@
 //! Immutable, incarnation-bound archive records over the provider filesystem interface.
 
 use crate::kagemusha_wallet_archive_bytes_v1::PrivateArchiveBytes;
+#[cfg(test)]
 use std::io;
+#[cfg(test)]
 use zeroize::Zeroizing;
 
 use super::Error;
+#[cfg(test)]
 use crate::kagemusha_wallet_advance_v1::{
     KagemushaWalletCustodyDirV1 as Dir, KagemushaWalletEntryNameV1 as Name,
     KagemushaWalletFsV1 as Fs, KagemushaWalletSlotIdV1 as Slot,
@@ -57,6 +60,7 @@ pub enum ArchiveKey {
     PreparationDraft([u8; 32]),
 }
 
+#[cfg(test)]
 impl ArchiveKey {
     fn name(self) -> String {
         match self {
@@ -88,6 +92,12 @@ impl ArchiveKey {
 /// later than the next authority entry of its custody (Advance, archive checkpoint publication,
 /// collection, pruning, signing, the runtime capacity read) and the successful close of the
 /// call. Without an open call every `put` is durable on return.
+///
+/// The standalone filesystem test adapter cannot open private records in production.
+///
+/// ```compile_fail,E0432
+/// use iroha_core_zk::kagemusha_wallet_state_v1::FsArchive;
+/// ```
 pub trait ArchiveStore {
     /// Scheme and wallet incarnation to which every record is bound.
     fn binding(&self) -> ([u8; 32], [u8; 32]);
@@ -159,13 +169,15 @@ pub(super) struct Envelope {
 /// throughout a coordinator call; this raw filesystem trait cannot itself probe it.
 /// Checksums detect corruption; selected capsule authenticity still comes from the provider
 /// marker, and Ω authenticity from the native proof verification boundary.
-pub struct FsArchive<F> {
+#[cfg(test)]
+pub(super) struct FsArchive<F> {
     fs: F,
     directory: Dir,
     scheme_id: [u8; 32],
     wallet_id: [u8; 32],
 }
 
+#[cfg(test)]
 impl<F: Fs> FsArchive<F> {
     /// Bind to an already prepared slot archive. Does not create an enrollment or take a lock.
     ///
@@ -249,6 +261,7 @@ impl<F: Fs> FsArchive<F> {
     }
 }
 
+#[cfg(test)]
 impl<F: Fs> FsArchive<F> {
     /// Enumerate standalone archive records for explicit diagnostics only.
     ///
@@ -273,6 +286,7 @@ impl<F: Fs> FsArchive<F> {
     }
 }
 
+#[cfg(test)]
 impl<F: Fs> ArchiveStore for FsArchive<F> {
     fn remove(&mut self, key: ArchiveKey) -> Result<(), Error> {
         let name = key.name();
@@ -330,6 +344,7 @@ impl<F: Fs> ArchiveStore for FsArchive<F> {
     }
 }
 
+#[cfg(test)]
 fn parse_key(name: &str) -> Option<ArchiveKey> {
     let key = if name == "bootstrap-preparation.arc" {
         ArchiveKey::BootstrapPreparation

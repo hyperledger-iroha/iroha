@@ -86,8 +86,13 @@ fn replay_cursor_store_uses_journal_without_per_record_snapshot_rewrite() {
         "the constant-size journal entry must be durable"
     );
     drop(store);
-    let reopened = ReplayCursorStore::open(fixture.root).expect("recover journal");
+    let reopened = ReplayCursorStore::open(fixture.root.clone()).expect("recover journal");
     assert_replay_cursor_sequences(&reopened, &[(fixture.lane_epoch, 42)]);
+    let next = LaneEpoch::new(LaneId::new(2), fixture.lane_epoch.epoch + 1);
+    reopened.record(next, 7).expect("append after reopening");
+    drop(reopened);
+    let recovered = ReplayCursorStore::open(fixture.root).expect("recover both journal entries");
+    assert_replay_cursor_sequences(&recovered, &[(fixture.lane_epoch, 42), (next, 7)]);
 }
 #[test]
 fn replay_cursor_store_checkpoints_at_bounded_journal_interval() {
@@ -777,12 +782,14 @@ fn resolve_manifest_uses_provided_rent_policy() {
         .resolve(1_701_001_000)
         .expect("resolve manifest with custom rent policy");
     let request = &fixture.request;
-    let (gib, months) = rent_usage_from_request(request.total_size, &request.retention_policy)
-        .expect("rent usage should fit test inputs");
     let expected_quote = fixture
         .rent_policy
-        .quote(gib, months)
-        .expect("rent quote should compute for test inputs");
+        .quote_media(
+            request.total_size,
+            request.retention_policy.cold_retention_secs,
+        )
+        .unwrap();
+    assert!(expected_quote.base_rent < fixture.rent_policy.quote(1, 1).unwrap().base_rent);
     assert_eq!(artifacts.manifest.rent_quote, expected_quote);
 }
 #[test]
@@ -1081,6 +1088,18 @@ fn governance_metadata_accepts_matching_label_ciphertext() {
         MetadataEncryption::chacha20poly1305_with_label(Some("primary"))
     );
 }
+fn streaming_chunk_fixture_path(dir: &tempfile::TempDir) -> PathBuf {
+    let parent = dir
+        .path()
+        .canonicalize()
+        .expect("canonical chunk directory");
+    #[cfg(windows)]
+    let parent = iroha_fs::PrivateDirectory::open_or_create(parent.join("private"))
+        .expect("private streaming sink parent")
+        .path()
+        .to_path_buf();
+    parent.join("chunks")
+}
 #[test]
 fn streaming_chunk_ingest_matches_fixture() {
     let (request, canonical_payload) = sample_request_with_payload();
@@ -1089,11 +1108,7 @@ fn streaming_chunk_ingest_matches_fixture() {
         .expect("plan derivation succeeds");
     let mut streaming_store = ChunkStore::with_profile(chunk_profile);
     let chunk_dir = tempdir().expect("chunk dir");
-    let chunk_path = chunk_dir
-        .path()
-        .canonicalize()
-        .expect("canonical chunk directory")
-        .join("chunks");
+    let chunk_path = streaming_chunk_fixture_path(&chunk_dir);
     let mut payload_cursor: &[u8] = canonical_payload.as_slice();
     let stream_output = streaming_store
         .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, &chunk_path)
@@ -1198,11 +1213,7 @@ fn regenerate_da_ingest_fixtures() {
         .expect("plan derivation succeeds");
     let mut streaming_store = ChunkStore::with_profile(chunk_profile);
     let chunk_dir = tempdir().expect("chunk dir");
-    let chunk_path = chunk_dir
-        .path()
-        .canonicalize()
-        .expect("canonical chunk directory")
-        .join("chunks");
+    let chunk_path = streaming_chunk_fixture_path(&chunk_dir);
     let mut payload_cursor: &[u8] = canonical_payload.as_slice();
     let stream_output = streaming_store
         .ingest_plan_stream_to_directory(&plan, &mut payload_cursor, &chunk_path)
@@ -1288,12 +1299,16 @@ pub(super) fn zero_sequence_manifest_context_for(blob_class: BlobClass) -> Manif
     manifest_context_for_sequence(blob_class, 0)
 }
 fn manifest_context_for_sequence(blob_class: BlobClass, sequence: u64) -> ManifestFixtureContext {
-    let (mut request, canonical_payload) = sample_request_with_payload();
+    let mut request = sample_request();
     request.blob_class = blob_class;
     request.sequence = sequence;
-    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
-    let digest = request.signing_digest();
-    request.signatures[0].signature = checked_signature(keypair.private_key(), &digest);
+    resign_sample_request(&mut request);
+    manifest_for_signed_request(request)
+}
+
+/// Derive the ticket and manifest after the owner and signers have been set.
+pub(super) fn manifest_for_signed_request(request: DaIngestRequest) -> ManifestFixtureContext {
+    let canonical_payload = normalize_payload(&request).unwrap().into_vec();
     let chunk_store = build_chunk_store(&request, canonical_payload.as_slice());
     let metadata =
         encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");

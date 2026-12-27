@@ -10,7 +10,8 @@
   and the field sectors ``0``-``3``), the turn lanes it read (by the digit of
   their field lane), the kana lanes it read (``P0``, ``K0``, ``P1``, ``K1``), how
   many frames were read by tracking the previous pose, how many had a hidden
-  corner blossom and which field lanes merging recovered.
+  corner blossom and which field lanes merging recovered. Each capture reports
+  scan phase and guidance, with independent rank after a stream locks.
 * ``inspect`` reports what one image decodes to: the orientation, a hidden
   (inferred) corner blossom, the lens distortion, every lane, turn lane and kana
   lane, and the blur the turn reader fits.
@@ -25,19 +26,19 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
 
-from .decode import DecodeError, decode_frame
+from .decode import DecodeError, LaneResult, decode_frame
 from .kana import KANA_LANES, kana_packet, read_kana
 from .lanes import DECODE_ORDER
 from .pngio import read_luma, write_image
 from .render import RenderOptions, draw_list, render_frame
 from .session import ScanSession
-from .stream import AtomPacket, Beacon, LaneHeader, StreamEncoder, StreamError
+from .stream import LaneHeader, StreamEncoder, StreamError
 from .turns import observed_turns, read_turns, turn_packet
 
 __all__ = ["main"]
 
 _IMAGE_SUFFIXES = (".png", ".pgm", ".ppm")
-#: The default display rate of a Petal stream, in frames per second.
+#: Recovery rate used to timestamp files with no capture metadata.
 _DEFAULT_FPS = 12
 
 
@@ -49,7 +50,9 @@ def _encode(args: argparse.Namespace) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     systematic = encoder.systematic_frames()
-    frames = args.frames if args.frames is not None else max(4, 2 * systematic)
+    frames = args.frames
+    if frames is None:
+        frames = systematic + encoder.recommended_loop_frames()
     if not 1 <= frames <= 65_536:
         print("error: --frames must be within 1..=65536", file=sys.stderr)
         return 2
@@ -112,11 +115,11 @@ def _decode(args: argparse.Namespace) -> int:
         if outcome.kana:
             status += f" (kana lanes {outcome.kana})"
         progress = outcome.progress
+        summary = f"{outcome.phase.value} — {outcome.guidance}"
+        if progress.meta is not None:
+            summary = f"rank {progress.rank}/{progress.source_atoms}, {summary}"
         if not args.quiet:
-            print(
-                f"{path.name}: {status}{factor_note}; rank {progress.rank}/{progress.source_atoms}",
-                file=sys.stderr,
-            )
+            print(f"{path.name}: {status}{factor_note}; {summary}", file=sys.stderr)
         if outcome.completed is not None:
             completed = outcome.completed
             break
@@ -130,11 +133,8 @@ def _decode(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     if completed is None:
-        progress = session.progress()
-        print(
-            f"incomplete: rank {progress.rank}/{progress.source_atoms} after {len(paths)} frames",
-            file=sys.stderr,
-        )
+        unit = "frame" if stats.frames == 1 else "frames"
+        print(f"incomplete after {stats.frames} {unit}, {summary}", file=sys.stderr)
         return 1
     Path(args.output).write_bytes(completed.payload)
     print(
@@ -142,6 +142,17 @@ def _decode(args: argparse.Namespace) -> int:
         f"(kind {completed.meta.kind}, crc32c 0x{completed.meta.crc:08x})"
     )
     return 0
+
+
+def _print_lane(label: str, result: Optional[LaneResult], frame: Optional[int] = None) -> None:
+    if result is None:
+        print(f"{label}: not decoded")
+        return
+    suffix = "" if frame is None else f", frame {frame}"
+    print(
+        f"{label}: ok ({result.corrected} corrected, {result.erasures} erased{suffix}) "
+        f"{result.data.hex()}"
+    )
 
 
 def _inspect(args: argparse.Namespace) -> int:
@@ -172,16 +183,11 @@ def _inspect(args: argparse.Namespace) -> int:
         print(f"  {name}: ({px:.1f}, {py:.1f})")
     turns = read_turns(image, frame)
     turned = "".join(str(sector) for sector, result in enumerate(turns) if result is not None)
-    # the kana lanes are bound to the frame the square's lanes name
+    # Bind the kana lanes to lane D's frame, falling back to the first field packet.
     lane_d = frame.d_lane()
-    packets = list(frame.atom_packets())
-    if isinstance(lane_d, Beacon):
-        header: Optional[LaneHeader] = lane_d.header
-    elif isinstance(lane_d, AtomPacket):
-        header = lane_d.header
-    else:
-        header = packets[0].header if packets else None
-    kana = (None,) * len(KANA_LANES) if header is None else read_kana(image, frame, header)
+    packets = frame.atom_packets()
+    source = lane_d or (packets[0] if packets else None)
+    kana = () if source is None else read_kana(image, frame, source.header)
     read = "".join(lane.value for lane, result in zip(KANA_LANES, kana) if result is not None)
     print(
         f"lanes decoded: {frame.lanes or '-'}; "
@@ -194,47 +200,32 @@ def _inspect(args: argparse.Namespace) -> int:
         # the turn lanes are read up to a fitted blur of 2.5 canvas units
         print(f"turn blur: {observed.blur:g} canvas units")
     for lane in DECODE_ORDER:
-        result = frame.lane(lane)
+        _print_lane(f"lane {lane.letter}", frame.lane(lane))
+    for sector, result in enumerate(turns):
         if result is None:
-            print(f"lane {lane.letter}: not decoded")
-        else:
-            print(
-                f"lane {lane.letter}: ok ({result.corrected} corrected, {result.erasures} erased) "
-                f"{result.data.hex()}"
-            )
-    for sector, result in enumerate(turns):
-        if result is not None:
-            print(
-                f"turn lane {sector}: ok ({result.corrected} corrected, {result.erasures} erased) "
-                f"{result.data.hex()}"
-            )
-    for lane, found in zip(KANA_LANES, kana):
-        if found is not None:
-            result = found.result
-            print(
-                f"kana lane {lane.value}: ok ({result.corrected} corrected, {result.erasures} "
-                f"erased, frame {found.header.frame}) {result.data.hex()}"
-            )
-    if isinstance(lane_d, Beacon):
-        meta = lane_d.meta
-        print(
-            f"beacon: frame {lane_d.header.frame}, kind {meta.kind}, length {meta.length}, "
-            f"crc32c 0x{meta.crc:08x}"
-        )
-    for sector, result in enumerate(turns):
+            continue
+        _print_lane(f"turn lane {sector}", result)
         field = frame.fields[sector]
-        if result is not None and field is not None:
+        if field is not None:
             field_header = LaneHeader(field.data[0], (field.data[1] << 8) | field.data[2])
             packet = turn_packet(field_header, sector, result.data)
             if packet is not None:
                 packets.append(packet)
     for lane, found in zip(KANA_LANES, kana):
-        if found is not None:
-            packet = kana_packet(found.header, lane, found.result.data)
-            if packet is not None:
-                packets.append(packet)
+        if found is None:
+            continue
+        _print_lane(f"kana lane {lane.value}", found.result, found.header.frame)
+        packet = kana_packet(found.header, lane, found.result.data)
+        if packet is not None:
+            packets.append(packet)
+    beacon = frame.beacon()
+    if beacon is not None:
+        meta = beacon.meta
+        print(
+            f"beacon: frame {beacon.header.frame}, kind {meta.kind}, length {meta.length}, "
+            f"crc32c 0x{meta.crc:08x}"
+        )
     for packet in packets:
-        assert isinstance(packet, AtomPacket)
         last = packet.first_id + len(packet.atoms) - 1
         print(
             f"atoms: tag 0x{packet.header.tag:02x} frame {packet.header.frame} "
@@ -257,7 +248,7 @@ def _parser() -> argparse.ArgumentParser:
     encode.add_argument(
         "--frames",
         type=int,
-        help="number of frames (default: twice the systematic frames, at least 4)",
+        help="number of frames (default: systematic pass plus a full one-sector recovery loop)",
     )
     encode.add_argument(
         "--size",
@@ -286,7 +277,7 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=1000 // _DEFAULT_FPS,
         help="timestamp spacing between frames for the session timeouts "
-        f"(default {1000 // _DEFAULT_FPS}: the {_DEFAULT_FPS} fps display rate)",
+        f"(default {1000 // _DEFAULT_FPS}: the {_DEFAULT_FPS} fps recovery rate)",
     )
     decode.add_argument("--quiet", action="store_true", help="do not report every frame")
     decode.set_defaults(handler=_decode)

@@ -27,6 +27,17 @@ thread_local! {
 /// No address is dereferenced or retained beyond the borrow.
 #[inline]
 pub(crate) fn with_borrow<T>(bytes: &[u8], operation: impl FnOnce() -> T) -> T {
+    with_source_digest(bytes, None, operation)
+}
+
+/// Only the parent reader seeds this borrow, after the fresh original
+/// source has matched every byte of the earlier whole-input measurement.
+/// An already active borrow retains its own digest and controls.
+pub(super) fn with_source_digest<T>(
+    bytes: &[u8],
+    digest: Option<Hash>,
+    operation: impl FnOnce() -> T,
+) -> T {
     struct Restore<'a> {
         active: &'a Cell<Option<BorrowedSource>>,
         previous: Option<BorrowedSource>,
@@ -46,7 +57,7 @@ pub(crate) fn with_borrow<T>(bytes: &[u8], operation: impl FnOnce() -> T) -> T {
             previous: active.replace(Some(BorrowedSource {
                 address: bytes.as_ptr().addr(),
                 len: bytes.len(),
-                digest: None,
+                digest,
             })),
             active,
             _source: bytes,
@@ -81,6 +92,30 @@ fn hash_with(bytes: &[u8], compute: impl FnOnce(&[u8]) -> Hash) -> Hash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_digest_stays_bound_to_the_complete_borrow() {
+        let original = vec![1, 2, 3, 4, 5];
+        let copy = original.clone();
+        let digest = Hash::new(&original);
+        let observed = Cell::new(0);
+        let compute = |bytes: &[u8]| {
+            hash_with(bytes, |v| {
+                observed.set(observed.get() + 1);
+                Hash::new(v)
+            })
+        };
+        with_source_digest(&original, Some(digest), || {
+            assert_eq!(compute(&original), digest);
+            assert_eq!(observed.get(), 0);
+            assert_eq!(compute(&copy), digest);
+            assert_eq!(observed.get(), 1);
+            assert_eq!(compute(&original[..3]), Hash::new(&original[..3]));
+            assert_eq!(observed.get(), 2);
+        });
+        assert_eq!(compute(&original), digest);
+        assert_eq!(observed.get(), 3);
+    }
 
     #[test]
     fn only_complete_original_borrow_shares_a_single_digest() {

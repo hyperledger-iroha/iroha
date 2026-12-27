@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import net from "node:net";
+import { pathToFileURL } from "node:url";
 
 const SERVER_PATH = __SERVER_PATH__;
 const CHALLENGE_LOCK_PREFIX = "/state/auth/challenges/_meta/consume_locks/";
@@ -126,7 +127,7 @@ async function main() {
   const adapter = createAdapter();
   globalThis.__soracloudSharedStateAdapter = adapter;
   process.argv.push(`--port=${port}`);
-  await import(SERVER_PATH);
+  await import(pathToFileURL(SERVER_PATH).href);
   await waitForHealth(port);
 
   const challenge = await jsonRequest(port, "POST", "/api/auth/challenge", {

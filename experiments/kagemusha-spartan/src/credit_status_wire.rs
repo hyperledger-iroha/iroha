@@ -9,12 +9,19 @@ use crate::{
 };
 use iroha_pasta::poseidon;
 use std::sync::LazyLock;
+#[path = "exchange_report.rs"]
+mod exchange_report;
 #[path = "credit_status_later_send.rs"]
 pub(super) mod later_send;
 #[path = "credit_proof_codec.rs"]
 mod proof_codec;
 #[path = "credit_status_identity.rs"]
 mod status_identity;
+pub use exchange_report::{
+    AuthenticatedExchangeReport, ExchangeReportDelivery, ExchangeReportVerifier,
+    MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES, MAX_EXCHANGE_REPORT_PAYMENT_BYTES,
+    MAX_EXCHANGE_REPORT_REQUEST_BYTES,
+};
 
 const MAGIC: &[u8; 8] = b"KGSCST3\0";
 /// Wire v1 sections 2 and 6 allow 10,034 canonical bytes and 10,084 including IPM1 on NFC.
@@ -341,19 +348,26 @@ impl NativeEngine {
         payment: &VerifiedIncomingPayment,
         parameters: &AuthenticatedParameters,
     ) -> Result<VerifiedCreditStatus> {
-        self.verify_credit_status_evidence(wire, open_request, payment, parameters)
-            .map(|(status, _)| status)
+        self.verify_credit_status_evidence(
+            wire,
+            open_request,
+            payment,
+            parameters,
+            ReceiverDecisions::Discard,
+        )
+        .map(|(status, _)| status)
     }
 
     /// The same complete verification, also returning the receiver originals that the
     /// accepted projection authenticated: the Receive head of this Payment, or a later
     /// receiver Send head whose credit root covers it.
-    pub(crate) fn verify_credit_status_evidence(
+    pub(in crate::native) fn verify_credit_status_evidence(
         &self,
         wire: &[u8],
         open_request: &[u8],
         payment: &VerifiedIncomingPayment,
         parameters: &AuthenticatedParameters,
+        decisions: ReceiverDecisions<'_>,
     ) -> Result<(
         VerifiedCreditStatus,
         crate::native::sent_delivery::ReceiverEvidence,
@@ -362,7 +376,7 @@ impl NativeEngine {
         let mut bytes =
             payment_wire::decode_peer_payload(4, wire, MAX_PAYLOAD).map_err(Error::Rejected)?;
         if later_send::recognizes(bytes) {
-            return later_send::verify(self, bytes, payment, open_request, parameters)
+            return later_send::verify(self, bytes, payment, open_request, parameters, decisions)
                 .map(|verified| (verified.outcome, verified.evidence));
         }
         if take(&mut bytes, 8)? != MAGIC {
@@ -398,7 +412,7 @@ impl NativeEngine {
             .map_err(Error::Rejected)?;
         let decoded = carrier::decode_projected_pair(&trusted, &exact, &projection)
             .map_err(Error::Rejected)?;
-        let pair = verify_pair(&parameters.inner, full::RECEIVE, decoded)?;
+        let pair = decisions.verify(self, parameters, full::RECEIVE, decoded, &exact)?;
         // Every word below was an input of the decided pair or of the checked receipt.
         let profile: [Fp; 64] = projection
             .primary()

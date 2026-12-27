@@ -85,7 +85,7 @@ impl FinalizedFastpqSource {
         if let Err(error) = self.verify_current() {
             return Err((self, error.into()));
         }
-        let archive = match self.witness.admit_quantity_archive() {
+        let archive = match self.witness.admit_quantity_archive(None) {
             Ok(archive) => archive,
             Err(error) => return Err((self, FinalizedFastpqWorkError::Archive(error))),
         };

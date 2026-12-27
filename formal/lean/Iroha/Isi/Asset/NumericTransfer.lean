@@ -16,16 +16,23 @@ def transferClass : Effects := {fam := true, moves := true, burns := true, authz
 theorem prepareUser_within (a s t q) : (prepareUser a s t q).Within transferClass :=
   prepare_within transferClass rfl rfl _ _ _ _ _ _ _ _ (admit_within transferClass rfl rfl rfl rfl rfl a t.account (some (t.definition,q)))
 
+/-- The executor's `can_transfer_asset` before the handler: the holder may move its balance;
+anyone else needs a grant, whose lookup reads the authority's account
+(`authority_has_direct_permission`), so an unregistered authority is refused as not found. -/
+def transferOwner (w : W) (a : AccountId) (src : AssetKey) : Except Err AssetKey := do
+  check (a == src.account || w.ledger.account a) .notFound
+  resolvedOwner w a src
+
 def Transfer.exec (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) : Prog State Unit := do
   let dst := AssetKey.mk to src.definition .global
-  let _ ← read (fun w => resolvedOwner w a src)
+  let _ ← read (fun w => transferOwner w a src)
   let p ← prepare a src dst q false (ordinaryReceive a dst q) .payment none
   let hash ← read (fun w => lookup w.fam.callHash .policy)
   wrap a hash p
 
 def Transfer.Transition (a : AccountId) (src : AssetKey) (to : AccountId) (q : Nat) (w v : W) : Prop :=
   let dst := AssetKey.mk to src.definition .global
-  ∃ key p m hash, resolvedOwner w a src = .ok key ∧
+  ∃ key p m hash, transferOwner w a src = .ok key ∧
     Prepared a src dst q false (ordinaryReceive a dst q) .payment none w p m ∧
     lookup m.fam.callHash .policy = .ok hash ∧
     Transcript.Wrapped transcriptLens maintenanceLens a hash [p.toTranscript] (applyPlan p false) m () v
@@ -45,10 +52,13 @@ theorem Transfer.authority (a s t q w v) (h : (Transfer.exec a s t q).run w = .o
     ∃ k, Routing.resolve w.fam.routing w.ledger s = .ok k ∧ sourceAuthority w a k := by
   obtain ⟨k,_,_,_,hk,_⟩ := (Transfer.ok ..).mp h
   cases hr : Routing.resolve w.fam.routing w.ledger s with
-  | error e => simp [resolvedOwner,hr,Bind.bind,Except.bind] at hk
+  | error e =>
+    simp only [transferOwner,resolvedOwner,hr,check,Bind.bind,Except.bind] at hk
+    split at hk <;> simp_all
   | ok v =>
     refine ⟨v,rfl,?_⟩
-    cases hs : sourceAuthority w a v <;> simp_all [resolvedOwner,check,Bind.bind,Except.bind]
+    cases hs : sourceAuthority w a v <;>
+      simp_all [transferOwner,resolvedOwner,check,Bind.bind,Except.bind] <;> split at hk <;> simp_all
 
 /-- Admission can burn a configured creation fee. Supply conservation therefore includes all
 actually executed burns in the shared event trace. The principal itself has zero supply delta. -/
@@ -116,6 +126,8 @@ theorem Transfer.positive {a s t q w v} (ok : (Transfer.exec a s t q).run w = .o
 
 isi "iroha.transfer" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Transfer<Asset, Quantity, Account>",
+    "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovement {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(",
@@ -123,7 +135,9 @@ isi "iroha.transfer" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_privacy_reserve_allowance_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_transfer_asset(",
     "crates/iroha_core/src/smartcontracts/isi/account_admission.rs::pub(super) fn ensure_receiving_account(",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub(crate) fn ensure_receiving_id_was_not_given_up(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_numeric_asset_transfer_scope(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn record_payment(",
     "crates/iroha_core/src/retail_fee.rs::fn settle_balance_until(",
@@ -136,7 +150,17 @@ isi "iroha.transfer" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn prepare_outbound_asset_transfer_control_update(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn bucket_start_ms(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(super) fn prepare_retail_daily_usage_update(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub(crate) fn usage_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub(crate) fn put_usage(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn read_with<",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode_record<",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode_usage(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::impl norito::core::DecodeRecordFields<Usage",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn quantity(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::impl AdmittedUsage {",
+    "crates/iroha_primitives/src/numeric/prepared_quantity.rs::impl<E> DecodeField<0, BigInt> for NumericPlanFields",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn transfer_source_dataspace_hint(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
     "crates/iroha_core/src/retail_fee.rs::fn project(",
     "crates/iroha_core/src/retail_fee.rs::fn funds_available(",

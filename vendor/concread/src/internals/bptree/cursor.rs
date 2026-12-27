@@ -29,9 +29,11 @@ mod remove;
 pub(crate) use remove::remove_tracking_slots;
 
 /// One shared bound for planning, cursor construction and private checkpoints.
+#[inline]
 pub(crate) fn checked_next_generation(txid: u64) -> Option<u64> {
-    txid.checked_add(1)
-        .filter(|next| *next < (TXID_MASK >> TXID_SHF))
+    // Check the predecessor against the last legal generation. This rejects
+    // out-of-domain inputs (including u64::MAX) before the addition.
+    (txid < (TXID_MASK >> TXID_SHF) - 1).then(|| txid + 1)
 }
 
 /// Original node funding and bookkeeping selected before cursor construction.

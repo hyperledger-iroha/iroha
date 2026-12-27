@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.nexus
 
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.util.Collections
@@ -229,11 +230,11 @@ class NexusTransferInput @JvmOverloads constructor(
 }
 
 /** Canonical transaction payload to be signed by a wallet. */
-class NexusSignableTransaction @JvmOverloads constructor(
+class NexusSignableTransaction(
     payloadBytes: ByteArray,
     @JvmField val authority: String,
     signingPublicKey: ByteArray,
-    @JvmField val signatureAlgorithm: String = NEXUS_SIGNATURE_ALGORITHM_ED25519,
+    @JvmField val signatureAlgorithm: String,
 ) {
     private val ownedPayload: ByteArray = payloadBytes.copyOf()
 
@@ -250,7 +251,7 @@ class NexusSignableTransaction @JvmOverloads constructor(
 
     init {
         require(authority.isNotBlank()) { "authority must not be blank" }
-        requireNexusEd25519(signatureAlgorithm)
+        nexusSigningAlgorithm(signatureAlgorithm)
     }
 
     override fun equals(other: Any?): Boolean =
@@ -289,9 +290,9 @@ class NexusTransferDraft(
 }
 
 /** Wallet signature over [NexusSignableTransaction.payloadBytes]. */
-class NexusWalletSignature @JvmOverloads constructor(
+class NexusWalletSignature(
     signature: ByteArray,
-    @JvmField val algorithm: String = NEXUS_SIGNATURE_ALGORITHM_ED25519,
+    @JvmField val algorithm: String,
 ) {
     private val signatureBytes: ByteArray = signature.copyOf()
 
@@ -299,7 +300,7 @@ class NexusWalletSignature @JvmOverloads constructor(
     val signature: ByteArray get() = signatureBytes.copyOf()
 
     init {
-        requireNexusEd25519(algorithm)
+        nexusSigningAlgorithm(algorithm)
     }
 
     override fun equals(other: Any?): Boolean =
@@ -344,14 +345,9 @@ class NexusTransferReceipt @JvmOverloads constructor(
 private fun immutableStrings(values: Map<String, String>): Map<String, String> =
     Collections.unmodifiableMap(LinkedHashMap(values))
 
-private fun requireNexusEd25519(algorithm: String) {
-    if (algorithm != NEXUS_SIGNATURE_ALGORITHM_ED25519) {
-        throw NexusAppError(
-            "unsupported_signature_algorithm",
-            "Nexus signatures must use the canonical ed25519 algorithm",
-        )
-    }
-}
+internal fun nexusSigningAlgorithm(label: String): SigningAlgorithm =
+    SigningAlgorithm.entries.firstOrNull { it.wireName == label }
+        ?: throw NexusAppError("unsupported_signature_algorithm", "Unknown transaction signature algorithm: $label")
 
 private fun immutableStatusObject(values: Map<*, *>, depth: Int): Map<String, Any?> {
     require(depth < 64) { "finalStatus exceeds 64 levels of JSON nesting" }

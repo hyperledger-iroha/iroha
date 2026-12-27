@@ -231,37 +231,52 @@ public final class SorafsReferenceValidatorsTests {
     assert SorafsOrderbookSide.BID.bridgeCode() == 1;
     assert SorafsOrderbookTier.ARCHIVE.bridgeCode() == 3;
     assert SorafsOrderbookCancelReason.REPLACED.bridgeCode() == 4;
-    assert SorafsReferenceValidators.REQUIRED_BRIDGE_ABI_VERSION == 33;
+    assert SorafsReferenceValidators.REQUIRED_BRIDGE_ABI_VERSION == 34;
+    final int olderBridgeAbi = SorafsReferenceValidators.REQUIRED_BRIDGE_ABI_VERSION - 1;
+    final int newerBridgeAbi = SorafsReferenceValidators.REQUIRED_BRIDGE_ABI_VERSION + 1;
+    assert !SorafsReferenceValidators.isBridgeAbiSupported(olderBridgeAbi);
+    assert !SorafsReferenceValidators.isBridgeAbiSupported(newerBridgeAbi);
     assert !SorafsReferenceValidators.isBridgeAbiSupported(20);
     assert !SorafsReferenceValidators.isBridgeAbiSupported(23);
-    assert SorafsReferenceValidators.isBridgeAbiSupported(33);
+    assert !SorafsReferenceValidators.isBridgeAbiSupported(24);
+    assert !SorafsReferenceValidators.isBridgeAbiSupported(28);
+    assert !SorafsReferenceValidators.isBridgeAbiSupported(29);
+    assert SorafsReferenceValidators.isBridgeAbiSupported(34);
     assert !SorafsReferenceValidators.isBridgeAbiSupported(32);
     assert !SorafsReferenceValidators.isBridgeAbiSupported(31);
-    assert !SorafsReferenceValidators.isBridgeAbiSupported(34);
+    assert !SorafsReferenceValidators.isBridgeAbiSupported(33);
     assert !SorafsReferenceValidators.isBridgeAbiSupported(22);
     assert !SorafsReferenceValidators.isBridgeAbiSupported(21);
-    assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(33, false);
-    assert SorafsReferenceValidators.isGovernanceDagBridgeSupported(33, true);
+    assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(34, false);
+    assert SorafsReferenceValidators.isGovernanceDagBridgeSupported(34, true);
     assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(32, true);
-    assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(34, true);
+    assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(29, true);
+    assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(olderBridgeAbi, true);
+    assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(newerBridgeAbi, true);
     assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(27, false);
     assert !SorafsReferenceValidators.isGovernanceDagBridgeSupported(27, true);
-    assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(33, false);
-    assert SorafsReferenceValidators.isFixtureBundleBridgeSupported(33, true);
+    assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(34, false);
+    assert SorafsReferenceValidators.isFixtureBundleBridgeSupported(34, true);
     assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(32, true);
-    assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(34, true);
+    assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(29, true);
+    assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(olderBridgeAbi, true);
+    assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(newerBridgeAbi, true);
     assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(27, false);
     assert !SorafsReferenceValidators.isFixtureBundleBridgeSupported(27, true);
-    assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(33, false);
-    assert SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(33, true);
+    assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(34, false);
+    assert SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(34, true);
     assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(32, true);
-    assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(34, true);
+    assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(29, true);
+    assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(olderBridgeAbi, true);
+    assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(newerBridgeAbi, true);
     assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(27, false);
     assert !SorafsReferenceValidators.isGovernanceLogNodeBridgeSupported(27, true);
-    assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(33, false);
-    assert SorafsReferenceValidators.isAppealFinanceBridgeSupported(33, true);
+    assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(34, false);
+    assert SorafsReferenceValidators.isAppealFinanceBridgeSupported(34, true);
     assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(32, true);
-    assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(34, true);
+    assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(29, true);
+    assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(olderBridgeAbi, true);
+    assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(newerBridgeAbi, true);
     assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(27, false);
     assert !SorafsReferenceValidators.isAppealFinanceBridgeSupported(27, true);
     assert SorafsReferenceValidators.ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 == 256;
@@ -977,7 +992,7 @@ public final class SorafsReferenceValidatorsTests {
   private static void requireNativeBridge() {
     if (!SorafsReferenceValidators.isNativeAvailable()) {
       throw new AssertionError(
-          "ABI-33 connect_norito_bridge with all SoraFS reference symbols is required.");
+          "ABI-34 connect_norito_bridge with all SoraFS reference symbols is required.");
     }
   }
 

@@ -371,3 +371,53 @@ fn checked_field_spans_follow_codec_prefix_boundaries_and_reject_overflow() {
         Err(PrefixLengthError::RowCount)
     ));
 }
+
+#[test]
+fn fixed_lengths_ignore_hash_contents_and_preserve_scoped_work() {
+    use norito::core::{BoundedEncodeWorkError, EncodeWorkLimits, with_bounded_encode_work};
+    let flags = norito::core::default_encode_flags();
+    let _canonical = DecodeFlagsGuard::enter(flags);
+    let empty = SequencePayloadLength::new(flags).unwrap().len();
+    let limits = PrefixLengthLimits {
+        max_deltas: 1,
+        input_frame_ceiling_bytes: usize::MAX,
+        public_statement_ceiling_bytes: usize::MAX,
+    };
+    let batch = Hash::new(b"batch");
+    let authority = Hash::new(b"authority");
+    let initial = SourcePrefixFrameSizer::new(batch, authority, limits).unwrap();
+    let measured = FixedLengths::measure(authority, batch, empty, flags).unwrap();
+    let warm = SourcePrefixFrameSizer::new(authority, batch, limits).unwrap();
+    for sizer in [initial, warm] {
+        assert_eq!(sizer.input_fixed, measured.input);
+        assert_eq!(sizer.public_claim_fixed, measured.public_claim);
+        assert_eq!(sizer.statement_fixed, measured.statement);
+    }
+    {
+        let mut depth: Vec<_> = (0..norito::core::MAX_VALUE_NESTING_DEPTH)
+            .map(|_| norito::core::EncodeValueDepthGuard::enter().unwrap())
+            .collect();
+        depth.reverse();
+        assert!(matches!(
+            SourcePrefixFrameSizer::new(batch, authority, limits),
+            Err(PrefixLengthError::Codec(
+                norito::Error::NestingDepthExceeded { .. }
+            ))
+        ));
+    }
+    let no_work = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: 0,
+        max_operations: usize::MAX,
+        max_depth: 64,
+    };
+    let result = with_bounded_encode_work(no_work, || {
+        // The original transcript is measured before the quantity exemplar.
+        assert!(matches!(
+            SourcePrefixFrameSizer::new(batch, authority, limits),
+            Err(PrefixLengthError::Codec(_))
+        ));
+        Ok(())
+    });
+    assert!(matches!(result, Err(BoundedEncodeWorkError::Refused(_))));
+}

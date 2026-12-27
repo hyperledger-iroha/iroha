@@ -150,6 +150,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     #[test]
+    fn demo_transfer_uses_the_session_approved_key() {
+        main().expect("the wallet-approved session provides the transfer key");
+    }
+    #[test]
     fn demo_wallet_key_pair_uses_checked_ed25519_generation() {
         let key_pair = demo_wallet_key_pair().expect("checked demo wallet key generation");
         assert_eq!(
@@ -222,6 +226,8 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account_id.clone()),
+                // Standalone drafts do not receive the approved Connect session.
+                signing_public_key: Some(key_pair.public_key().clone()),
                 ..NexusAppConfig::new(ChainId::from("test-chain"), demo_network_id())
             },
             DemoConnectTransport {

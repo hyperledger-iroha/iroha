@@ -541,7 +541,7 @@ fn compiler_embeds_exact_nested_return_schema_in_cntr_and_manifest() {
             }
         }
     "#;
-    let (artifact, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+    let (artifact, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(source)
         .expect("compile nested return schema");
     let parsed = ivm::ProgramMetadata::parse(&artifact).expect("parse compiled artifact");
@@ -636,7 +636,7 @@ fn compiler_emits_self_describing_contract_artifact() {
             }
         }
     "#;
-    let (bytes, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+    let (bytes, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(src)
         .expect("compile contract");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse artifact");
@@ -691,7 +691,7 @@ fn contract_code_hash_binds_every_byte_of_compiled_deployable_image() {
             }
         }
     "#;
-    let bytes = kotodama_lang::compiler::Compiler::new_c10()
+    let bytes = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .expect("compile contract with CNTR, indexed literal, and code");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse compiled artifact");
@@ -721,7 +721,7 @@ fn sdk_code_readback_fixture_is_reproducible_and_admitted() {
     let source = include_str!("../../iroha/tests/fixtures/contract_code_readback/code_readback.ko");
     let artifact =
         include_bytes!("../../iroha/tests/fixtures/contract_code_readback/code_readback.to");
-    // The SDK fixture is a default (baseline) build admitted under the interface profile.
+    // The SDK fixture is a default ABI V1 build admitted under the interface profile.
     let rebuilt = kotodama_lang::compiler::Compiler::new()
         .compile_source(source)
         .expect("reproduce the checked-in SDK contract artifact");
@@ -922,7 +922,7 @@ fn public_entrypoint_descriptor_targets_authenticated_callable() {
             }
         }
     "#;
-    let bytes = kotodama_lang::compiler::Compiler::new_c10()
+    let bytes = kotodama_lang::compiler::Compiler::new()
         .compile_source(src)
         .expect("compile contract");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse artifact");
@@ -954,7 +954,7 @@ seiyaku ContractArtifactFixture { permission Entry;
 
 }
 "#;
-    let bytes = kotodama_lang::compiler::Compiler::new_c10()
+    let bytes = kotodama_lang::compiler::Compiler::new()
         .compile_source(src)
         .expect("compile artifact");
     let parsed = ivm::ProgramMetadata::parse(&bytes).expect("parse artifact");
@@ -1325,9 +1325,65 @@ fn verify_allows_read_only_helper_beside_a_mutating_entrypoint() {
         "a read-only helper must not inherit an unreachable sibling entrypoint's write effect",
     );
 }
+fn compile_default_contract() -> Vec<u8> {
+    kotodama_lang::compiler::Compiler::new()
+        .compile_source("seiyaku Check { view fn answer() authorize(anyone) -> bool { true } }")
+        .expect("compile default contract")
+}
+
+#[test]
+fn default_kotodama_contract_runs_through_all_default_apis() {
+    let bytes = compile_default_contract();
+    let profile = ivm::IvmProfileId::C10_ABI_V1;
+    let parsed = ivm::ProgramMetadata::parse(&bytes).expect("default metadata");
+    assert_eq!(parsed.header_len, 48);
+    assert_eq!(parsed.profile, profile);
+    let verified = ivm::verify_contract_artifact(&bytes).expect("default admission");
+    assert_eq!(verified.profile, profile);
+    assert_eq!(verified.code_offset, parsed.code_offset);
+    assert_eq!(verified.code_hash, ivm::contract_code_hash(&bytes));
+    ivm::IVM::validate_program(&bytes).expect("default validation");
+    let prepared =
+        ivm::prepare_contract(std::sync::Arc::from(bytes.as_slice())).expect("default preparation");
+    assert_eq!(prepared.profile_id(), profile);
+    assert_eq!(prepared.code_hash(), verified.code_hash);
+
+    let mut raw = ivm::IVM::new(u64::MAX);
+    raw.load_program(&bytes).expect("default loading");
+    let mut warm = ivm::IVM::new(u64::MAX);
+    warm.load_prepared(&prepared).expect("prepared loading");
+    for vm in [&mut raw, &mut warm] {
+        assert_eq!(vm.profile_id(), profile);
+        assert_eq!(vm.code_hash().as_slice(), verified.code_hash.as_ref());
+        vm.select_entrypoint("answer").expect("public root");
+        vm.run().expect("execute default contract");
+        assert_eq!(vm.public_call_result_word(0).unwrap(), 1);
+    }
+    assert_eq!(raw.remaining_gas(), warm.remaining_gas());
+}
+
+#[test]
+fn rejects_retired_49_byte_header_without_profile_fallback() {
+    let mut bytes = compile_default_contract();
+    // A vector-length byte before the cycle budget shifts both ABI fields and CNTR.
+    bytes[7..15].copy_from_slice(&1_000_000_u64.to_le_bytes());
+    bytes.insert(7, 0);
+    assert_eq!(&bytes[49..53], b"CNTR");
+    assert!(ivm::ProgramMetadata::parse_header(&bytes).is_err());
+    assert!(ivm::ProgramMetadata::parse(&bytes).is_err());
+    assert!(ivm::verify_contract_artifact(&bytes).is_err());
+    assert!(ivm::IVM::validate_program(&bytes).is_err());
+    assert!(ivm::prepare_contract(std::sync::Arc::from(bytes.as_slice())).is_err());
+    let mut vm = ivm::IVM::new(u64::MAX);
+    assert!(vm.load_program(&bytes).is_err());
+    for profile in ivm::IvmProfileId::IMPLEMENTED {
+        assert!(ivm::ProgramMetadata::parse_header_for_profile(&bytes, profile).is_err());
+        assert!(vm.load_program_for_profile(&bytes, profile).is_err());
+    }
+}
 #[test]
 fn strict_return_integrity_allows_nested_direct_calls_for_raw_and_prepared_loads() {
-    let bytes = kotodama_lang::compiler::Compiler::new_c10().compile_source(
+    let bytes = kotodama_lang::compiler::Compiler::new().compile_source(
         "seiyaku Calls { fn leaf() -> bool { true } fn middle() -> bool { leaf() } view fn main() authorize(anyone) -> bool { middle() } }"
     ).expect("compile nested table calls");
     let prepared =
@@ -1458,14 +1514,14 @@ fn verify_view_effect_analysis_follows_both_branch_arms() {
     );
 }
 #[test]
-fn verify_view_effect_analysis_decodes_scall_and_system_writes() {
+fn verify_view_effect_analysis_decodes_state_writes_with_different_scall_numbers() {
     let encodings = [
         (
-            "high-bit SCALL",
+            "SoraCloud SCALL",
             ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SORACLOUD_EMIT_STATE_MUTATION),
         ),
         (
-            "extended SYSTEM",
+            "STATE_SET SCALL",
             ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_STATE_SET),
         ),
     ];
@@ -1477,7 +1533,7 @@ fn verify_view_effect_analysis_decodes_scall_and_system_writes() {
             &[write, ivm::encoding::wide::encode_halt()],
         );
         let error = ivm::verify_contract_artifact(&bytes)
-            .expect_err("every syscall encoding must participate in view-effect validation");
+            .expect_err("every state-writing syscall must participate in view-effect validation");
         assert!(
             error
                 .to_string()

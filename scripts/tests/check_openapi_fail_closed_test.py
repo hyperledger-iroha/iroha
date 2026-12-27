@@ -575,6 +575,7 @@ def test_explorer_openapi_matches_dataspace_auth_and_history_cursor_contract() -
         {
             "IrohaCanonicalAccount": [],
             "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
             "IrohaCanonicalSignature": [],
             "IrohaCanonicalTimestampMs": [],
         },

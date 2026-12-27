@@ -28,7 +28,7 @@
 use iroha_data_model::bridge::SccpNetworkV1;
 use iroha_data_model::sccp::{
     inbound::SccpSourceProofBytesV1,
-    light_client::{SccpLcAdvanceBytesV1, SccpLcBootstrapV1},
+    light_client::{SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcHeadV1},
 };
 use iroha_sccp::{
     BeaconBlockHeader, BlsPublicKey, BlsSignature, CapellaExecutionPayloadHeader,
@@ -36,9 +36,9 @@ use iroha_sccp::{
     FinalityBranch, ForkSchedule, LightClientBootstrap, LightClientHeader, LightClientUpdate,
     NextSyncCommitteeBranch, NextSyncCommitteeProof, Root, SyncAggregate, SyncCommittee,
     ethereum_source::{
-        EthereumLogV1, EthereumNativeLightClientBootstrapV1, EthereumNativeLightClientUpdateV1,
-        EthereumNativeMptProofV1, EthereumReceiptV1, decode_execution_header, encode_receipt,
-        rlp_encode_bytes, rlp_encode_list, rlp_encode_u64, rlp_encode_uint_bytes,
+        EthereumNativeLightClientBootstrapV1, EthereumNativeLightClientUpdateV1,
+        EthereumNativeMptProofV1, decode_execution_header, rlp_encode_bytes, rlp_encode_list,
+        rlp_encode_u64, rlp_encode_uint_bytes,
     },
     light_client::{
         ethereum::{
@@ -56,12 +56,12 @@ use iroha_sccp::{
 use norito::json::Value;
 
 use super::{
-    AdvanceBudgetV1, BuildError, SourceChainBuilder, SourceEventRefV1, SourceEvidenceV1,
+    AdvanceBudgetV1, BuildError, Failures, SourceChainBuilder, SourceEventRefV1, SourceEvidenceV1,
     TairaLightClientView, backfill_bytes, fit_advance, plan_backfill,
 };
 use crate::{
-    BeaconClient, EvmClient,
-    evm::{BlockId, BlockTag, EvmBlock, EvmHeader, EvmReceipt, format_data},
+    BeaconClient, EvmClient, SourceSelection,
+    evm::{BlockId, BlockTag, EvmBlock, EvmHeader, format_data},
     http::MAX_JSON_RPC_BATCH,
 };
 
@@ -357,26 +357,6 @@ pub fn header_rlp(header: &EvmHeader) -> Vec<u8> {
     rlp_encode_list(&fields)
 }
 
-/// Re-encode `receipt` in its receipts-trie form.
-#[must_use]
-pub fn receipt_rlp(receipt: &EvmReceipt) -> Vec<u8> {
-    let parsed = EthereumReceiptV1 {
-        tx_type: receipt.tx_type,
-        success: receipt.status == Some(1),
-        cumulative_gas_used: receipt.cumulative_gas_used,
-        logs: receipt
-            .logs
-            .iter()
-            .map(|log| EthereumLogV1 {
-                address: log.address,
-                topics: log.topics.clone(),
-                data: log.data.clone(),
-            })
-            .collect(),
-    };
-    encode_receipt(&parsed, &receipt.logs_bloom)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Execution data shared with BSC
 // ---------------------------------------------------------------------------------------------
@@ -387,6 +367,11 @@ pub enum EthereumEventV1 {
     /// One `SccpTransferToTaira` log at this index within the receipt.
     TransferToTaira {
         /// Log index within the receipt.
+        log_index: u32,
+    },
+    /// An SCCP deployment rotation with its immediately preceding checkpoint.
+    Rotation {
+        /// Index of the rotation log within the receipt.
         log_index: u32,
     },
     /// A run of void logs within the receipt.
@@ -405,6 +390,9 @@ impl EthereumEventV1 {
         match self {
             Self::TransferToTaira { log_index } => {
                 EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index })
+            }
+            Self::Rotation { log_index } => {
+                EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index })
             }
             Self::Void {
                 first_log_index,
@@ -451,13 +439,13 @@ pub fn checked_header_rlp(block: &EvmBlock) -> Result<Vec<u8>, BuildError> {
 ///
 /// # Errors
 ///
-/// Any endpoint failure, a block that is not served, or a header that does not hash to its hash.
+/// Any endpoint failure, [`BuildError::NotServed`] for an unknown block, or a header that does
+/// not hash to its hash.
 pub fn evm_headers_at(execution: &EvmClient, numbers: &[u64]) -> Result<Vec<Vec<u8>>, BuildError> {
     let mut out = Vec::with_capacity(numbers.len());
     for chunk in numbers.chunks(MAX_JSON_RPC_BATCH) {
         for (number, block) in chunk.iter().zip(execution.blocks_by_number(chunk)?) {
-            let block = block
-                .ok_or_else(|| BuildError::Unavailable(format!("block {number} is not served")))?;
+            let block = block.ok_or_else(|| BuildError::NotServed(format!("block {number}")))?;
             if block.header.number != *number {
                 return Err(BuildError::Inconsistent(format!(
                     "asked for block {number}, got {}",
@@ -470,25 +458,41 @@ pub fn evm_headers_at(execution: &EvmClient, numbers: &[u64]) -> Result<Vec<Vec<
     Ok(out)
 }
 
+fn not_finalized(block: u64, finalized: u64) -> BuildError {
+    BuildError::NotServed(format!(
+        "block {block} is not finalized yet (finalized: {finalized})"
+    ))
+}
+
 /// The block of transaction `tx_hash` and the receipt proof of the transaction, from
 /// `execution`. The header must hash to the receipt's block hash and the block's receipts must
-/// rebuild its receipts root.
+/// rebuild its receipts root. A block above `finalized` is refused before its receipts, the
+/// expensive part, are read.
 ///
 /// # Errors
 ///
-/// Any endpoint failure, a transaction that is not mined, or an inconsistent response.
+/// Any endpoint failure, an inconsistent response, [`BuildError::NotServed`] for a block that no
+/// endpoint has or that is above `finalized`, or [`BuildError::Unavailable`] when no endpoint knows the transaction.
 pub fn evm_event_block(
     execution: &EvmClient,
     tx_hash: &[u8; 32],
     max_proof_bytes: usize,
+    finalized: Option<u64>,
 ) -> Result<EvmEventBlockV1, BuildError> {
     let receipt = execution
-        .transaction_receipt(tx_hash)?
-        .ok_or_else(|| BuildError::Unavailable("the transaction is not mined".into()))?;
+        .receipt_position(tx_hash)?
+        .ok_or_else(|| BuildError::Unavailable("no endpoint has the transaction mined".into()))?;
     let number = receipt.block_number;
+    if let Some(finalized) = finalized
+        && number > finalized
+    {
+        return Err(not_finalized(number, finalized));
+    }
     let block = execution
-        .block_by_number(BlockTag::Number(number))?
-        .ok_or_else(|| BuildError::Unavailable(format!("block {number} is not served")))?;
+        .transport()
+        .ask_each(|| execution.block_by_number(BlockTag::Number(number)))?
+        // One endpoint named the block, so another may name a block that exists.
+        .ok_or_else(|| BuildError::NotServed(format!("no endpoint has block {number}")))?;
     if block.header.hash != receipt.block_hash {
         return Err(BuildError::Inconsistent(format!(
             "block {number} is not the receipt's block; retry after the reorganization settles"
@@ -531,15 +535,18 @@ pub trait EthereumSource {
         count: u64,
     ) -> Result<Vec<EthereumNativeLightClientUpdateV1>, BuildError>;
 
-    /// The block of transaction `tx_hash` and the receipt proof of the transaction.
+    /// The block of transaction `tx_hash`, at most `finalized`, and the receipt proof of the
+    /// transaction.
     ///
     /// # Errors
     ///
-    /// Any endpoint failure, a transaction that is not mined, or an inconsistent response.
+    /// Any endpoint failure, a transaction that is not mined or not final, or an inconsistent
+    /// response.
     fn event_block(
         &self,
         tx_hash: &[u8; 32],
         max_proof_bytes: usize,
+        finalized: u64,
     ) -> Result<EvmEventBlockV1, BuildError>;
 
     /// Hash-checked execution header RLPs of blocks `first..=last`, ascending (empty when
@@ -569,22 +576,31 @@ pub trait EthereumSource {
 // Advance
 // ---------------------------------------------------------------------------------------------
 
-/// Build an advance from the stored committee period `stored_period`: the committee update of
-/// every period from it to the latest finality's period, oldest first, then the finality update,
+/// Build an advance of a light client at `head`: the committee update of every period from its
+/// newest stored one to the latest finality's period, oldest first, then the finality update,
 /// stepped to `budget`. A light client further behind than `budget` holds receives the oldest
 /// updates that fit; each teaches the committee the next one is signed by, so the following
 /// advances continue from the new head.
 ///
 /// # Errors
 ///
-/// Any source failure, or not even one update fitting `budget`.
+/// Any source failure, [`BuildError::UpToDate`] when the latest finality is not beyond `head`,
+/// or not even one update fitting `budget`.
 pub fn build_advance<S: EthereumSource + ?Sized>(
     source: &S,
-    stored_period: u64,
+    head: &SccpLcHeadV1,
     budget: AdvanceBudgetV1,
 ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
+    let stored_period = head.latest_set_id;
     let finality = source.finality_update()?;
     let behind = (finality.signature_slot / SLOTS_PER_PERIOD).saturating_sub(stored_period);
+    let finalized = finalized_anchor(&finality)?.number;
+    if behind == 0 && finalized <= head.latest_finalized.source_height {
+        return Err(BuildError::UpToDate(format!(
+            "no finalized block above the light client's {} (finalized: {finalized})",
+            head.latest_finalized.source_height
+        )));
+    }
     let wanted = behind.min(u64::try_from(budget.max_items).unwrap_or(u64::MAX));
     let mut updates = if wanted == 0 {
         Vec::new()
@@ -792,21 +808,22 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
         light_client.params.max_backfill_headers,
         ETHEREUM_MAX_BACKFILL_HEADERS,
     );
-    let block = source.event_block(tx_hash, light_client.params.max_proof_bytes as usize)?;
-    let selector = event.selector();
-    let mut failures = Vec::new();
-    // 1. The latest finality update.
     let finality = source.finality_update()?;
     let finalized = finalized_anchor(&finality)?;
+    let block = source.event_block(
+        tx_hash,
+        light_client.params.max_proof_bytes as usize,
+        finalized.number,
+    )?;
     if finalized.number < block.number {
-        return Err(BuildError::Unavailable(format!(
-            "block {} is not finalized yet (finalized: {})",
-            block.number, finalized.number
-        )));
+        return Err(not_finalized(block.number, finalized.number));
     }
+    let selector = event.selector();
+    let mut failures = Failures::default();
+    // 1. The latest finality update.
     let finality_period = finality.signature_slot / SLOTS_PER_PERIOD;
     if finality_period > light_client.head.latest_set_id {
-        failures.push(format!(
+        failures.state(format!(
             "the light client does not store the committee of period {finality_period} yet; \
              advance it first"
         ));
@@ -824,11 +841,13 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
                         )?,
                     });
                 }
-                Err(error) => failures.push(format!("{kind:?} from the finality update: {error}")),
+                Err(error) => {
+                    failures.build(format_args!("{kind:?} from the finality update"), &error);
+                }
             }
         }
         if finalized.number - block.number > profile.history_serve_window {
-            failures.push(format!(
+            failures.state(format!(
                 "block {} is more than {} blocks below the finalized block {}",
                 block.number, profile.history_serve_window, finalized.number
             ));
@@ -836,11 +855,11 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
     }
     // 2. The nearest retained checkpoint at or above the event block.
     let Some(checkpoint) = taira.checkpoint_covering(block.number)? else {
-        failures.push(format!(
+        failures.state(format!(
             "Taira retains no checkpoint at or above block {}",
             block.number
         ));
-        return Err(BuildError::Unavailable(failures.join("; ")));
+        return Err(failures.into_error());
     };
     let stored = EthereumAnchorPointV1 {
         number: checkpoint.data.source_height,
@@ -859,16 +878,16 @@ pub fn build_evidence<S: EthereumSource + ?Sized>(
                     proof: proof_bytes(anchor_at(stored.number), ancestry, &block, selector)?,
                 });
             }
-            Err(error) => failures.push(format!(
-                "{kind:?} from checkpoint {}: {error}",
-                stored.number
-            )),
+            Err(error) => failures.build(
+                format_args!("{kind:?} from checkpoint {}", stored.number),
+                &error,
+            ),
         }
     }
     // 3. Backfill segments from the checkpoint down to the event.
     let plan = plan_backfill(block.number, stored.number, max_headers, max_backfill)?;
     if plan.segments.is_empty() {
-        return Err(BuildError::Unavailable(failures.join("; ")));
+        return Err(failures.into_error());
     }
     let mut chain = vec![block.header.clone()];
     chain.extend(source.headers(block.number + 1, stored.number)?);
@@ -927,17 +946,6 @@ impl EthereumBuilder {
         self.profile = profile;
     }
 
-    /// Moves the beacon and the execution client to their next endpoints, for a caller whose
-    /// build failed on the data it was served or whose verification rejected what was built.
-    pub fn rotate_endpoints(&self) {
-        // Enumerate execution endpoints within each beacon endpoint, including mixed
-        // pairs. Lockstep rotation would miss healthy pairs when list lengths share factors.
-        self.execution.transport().rotate_preferred();
-        if self.execution.transport().endpoints().preferred() == 0 {
-            self.beacon.transport().rotate_preferred();
-        }
-    }
-
     fn schedule(&self) -> Result<ForkSchedule, BuildError> {
         self.profile
             .schedule()
@@ -958,6 +966,36 @@ impl EthereumBuilder {
         SccpLcBootstrapDataV1::Ethereum(bootstrap_from_beacon_json(&response)?)
             .to_bootstrap()
             .map_err(|error| BuildError::Inconsistent(format!("bootstrap frame: {error}")))
+    }
+}
+
+/// One selection per pair of a beacon and an execution endpoint, going through the beacon
+/// endpoints first, because an advance asks only those. Moving both lists on together would miss
+/// pairs when their lengths share a factor.
+impl SourceSelection for EthereumBuilder {
+    fn selections(&self) -> usize {
+        self.beacon
+            .transport()
+            .endpoints()
+            .selections()
+            .saturating_mul(self.execution.transport().endpoints().selections())
+    }
+
+    fn selection(&self) -> usize {
+        let beacon = self.beacon.transport().endpoints();
+        self.execution
+            .transport()
+            .endpoints()
+            .selection()
+            .saturating_mul(beacon.selections())
+            .saturating_add(beacon.selection())
+    }
+
+    fn select(&self, index: usize) {
+        let beacon = self.beacon.transport().endpoints();
+        let count = beacon.selections().max(1);
+        beacon.select(index % count);
+        self.execution.transport().endpoints().select(index / count);
     }
 }
 
@@ -992,8 +1030,9 @@ impl EthereumSource for EthereumBuilder {
         &self,
         tx_hash: &[u8; 32],
         max_proof_bytes: usize,
+        finalized: u64,
     ) -> Result<EvmEventBlockV1, BuildError> {
-        evm_event_block(&self.execution, tx_hash, max_proof_bytes)
+        evm_event_block(&self.execution, tx_hash, max_proof_bytes, Some(finalized))
     }
 
     fn headers(&self, first: u64, last: u64) -> Result<Vec<Vec<u8>>, BuildError> {
@@ -1040,18 +1079,6 @@ impl EthereumSource for EthereumBuilder {
 }
 
 impl SourceChainBuilder for EthereumBuilder {
-    fn source_attempts(&self) -> usize {
-        self.beacon
-            .transport()
-            .endpoints()
-            .len()
-            .saturating_mul(self.execution.transport().endpoints().len())
-    }
-
-    fn rotate_endpoints(&self) {
-        EthereumBuilder::rotate_endpoints(self);
-    }
-
     fn network(&self) -> SccpNetworkV1 {
         SccpNetworkV1::EthereumMainnet
     }
@@ -1063,10 +1090,10 @@ impl SourceChainBuilder for EthereumBuilder {
 
     fn advance(
         &self,
-        latest_set_id: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        build_advance(self, latest_set_id, budget)
+        build_advance(self, head, budget)
     }
 
     fn evidence(
@@ -1094,7 +1121,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rotating_moves_both_clients_to_their_next_endpoints() {
+    fn the_selections_are_all_pairs_of_endpoints() {
         use crate::builders::test_support::two_endpoint_transport;
 
         let mut builder = EthereumBuilder::new(
@@ -1113,15 +1140,13 @@ mod tests {
         builder.set_profile(selected);
         assert_eq!(builder.profile, selected);
         assert_eq!(preferred(&builder), (0, 0));
-        builder.rotate_endpoints();
-        assert_eq!(preferred(&builder), (0, 1));
-        builder.rotate_endpoints();
-        assert_eq!(preferred(&builder), (1, 0));
-        builder.rotate_endpoints();
-        assert_eq!(preferred(&builder), (1, 1));
-        builder.rotate_endpoints();
-        assert_eq!(preferred(&builder), (0, 0));
-        assert_eq!(builder.source_attempts(), 4);
+        assert_eq!(builder.selections(), 4);
+        // The next selection after a failed advance always asks another beacon endpoint.
+        for (index, pair) in [(1, (1, 0)), (2, (0, 1)), (3, (1, 1)), (4, (0, 0))] {
+            builder.select(index);
+            assert_eq!(preferred(&builder), pair);
+            assert_eq!(builder.selection(), index % 4);
+        }
     }
 
     #[test]
@@ -1153,6 +1178,10 @@ mod tests {
 
     #[test]
     fn events_map_to_verifier_selectors() {
+        assert_eq!(
+            EthereumEventV1::Rotation { log_index: 5 }.selector(),
+            EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 5 })
+        );
         assert_eq!(
             EthereumEventV1::TransferToTaira { log_index: 3 }.selector(),
             EthereumEventSelectorV1::TransferToTaira(EthereumLogRefV1 { log_index: 3 })

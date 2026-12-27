@@ -1,5 +1,7 @@
 //! Test helpers for explicit execution and authenticated native history fixtures.
 
+#[cfg(all(feature = "push", feature = "test-fixtures"))]
+pub use crate::push::parked_worker::verify_parked_push_worker;
 use iroha_config::parameters::defaults::zk::fastpq;
 use iroha_core::{
     queue::Queue,
@@ -23,9 +25,7 @@ use iroha_data_model::{
     },
     jurisdiction::JdgSignatureScheme,
     permission,
-    prelude::{
-        Account, Domain, ExposedPrivateKey, Grant, InstructionBox, Register, TransactionBuilder,
-    },
+    prelude::{Account, Domain, ExposedPrivateKey, Grant, InstructionBox, TransactionBuilder},
     smart_contract::{CONTRACT_DEPLOY_NONCE_METADATA_KEY, ContractAddress},
     sorafs::pricing::PricingScheduleRecord,
 };
@@ -88,6 +88,13 @@ pub fn signed_query_network_id() -> NetworkId {
 }
 fn checked_random_keypair(context: &str) -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_random()
+        .unwrap_or_else(|err| panic!("{context}: checked random key generation failed: {err}"))
+}
+/// Random Ed25519 key pair for a fixture account that signs transactions on the shared
+/// certified test chain. That chain's signed genesis admits Ed25519, secp256k1 and BLS-normal
+/// signers, not the ML-DSA default, so a default-algorithm signer is refused at admission.
+fn checked_random_ed25519_keypair(context: &str) -> iroha_crypto::KeyPair {
+    iroha_crypto::KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
         .unwrap_or_else(|err| panic!("{context}: checked random key generation failed: {err}"))
 }
 /// Deterministic BLS-normal node identity explicitly authored for Torii test fixtures.
@@ -243,23 +250,42 @@ pub fn finalize_committed_block(
         iroha_sumeragi::types::ControlWitness::default(),
     )
 }
-/// Build a minimal self-describing contract artifact containing a single HALT.
-///
-/// ABI V1 artifacts are stored and read on the frozen baseline engine, so the header, the CNTR
-/// ABI hash and the HALT all use the baseline profile; its header declares a positive cycle limit.
+/// Return Unit through the protected ABI V1 calling convention.
+pub(crate) fn unit_return_code() -> Vec<u8> {
+    use ivm_abi::{
+        encoding::wide,
+        instruction::wide::{arithmetic, control, memory},
+    };
+    [
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_ri(control::JALR, 0, 1, 0),
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect()
+}
+/// Build a self-describing ABI V1 contract with a single Unit-returning view.
+/// The ABI version may be overridden for rejection tests.
 pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
     let meta = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 10_000,
+        max_cycles: 0,
         abi_version,
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
         permissions: Vec::new(),
-        callables: Vec::new(),
+        callables: vec![ivm::call::EmbeddedCallableV1 {
+            entry_pc: 0,
+            frame_bytes: 0,
+            arguments: ivm::call::CallSchemaV1::empty(),
+            results: ivm::call::CallSchemaV1::unit(),
+        }],
         seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "torii-test-utils".to_owned(),
         abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
@@ -287,9 +313,9 @@ pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut out = meta.encode();
     out.extend_from_slice(&interface.encode_section());
-    out.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
+    out.extend_from_slice(&unit_return_code());
     out
 }
 /// Compute the hex-encoded contract code hash for a `.to` program.
@@ -298,8 +324,7 @@ pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
 pub fn contract_code_hash_hex(code_bytes: &[u8]) -> String {
     ivm::ProgramMetadata::parse_for_profile(
         code_bytes,
-        ivm::IvmProfileId::declared(code_bytes)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        ivm::IvmProfileId::declared(code_bytes).expect("known fixture profile"),
     )
     .expect("parse contract artifact");
     let h = ivm::contract_code_hash(code_bytes);
@@ -345,9 +370,12 @@ pub struct AuthorityCreds {
     /// Private key corresponding to the generated account id
     pub private_key: ExposedPrivateKey,
 }
-/// Generate a random authority with matching private key (domain `wonderland`).
+/// Generate a random Ed25519 authority with matching private key (domain `wonderland`).
+///
+/// The key is Ed25519 so the authority can sign on the shared certified test chain, whose
+/// signed genesis does not admit the ML-DSA default algorithm.
 pub fn random_authority() -> AuthorityCreds {
-    let kp = checked_random_keypair("random authority fixture");
+    let kp = checked_random_ed25519_keypair("random authority fixture");
     let account = AccountId::of(kp.public_key().clone());
     let private_key = ExposedPrivateKey(kp.private_key().clone());
     AuthorityCreds {
@@ -355,6 +383,21 @@ pub fn random_authority() -> AuthorityCreds {
         private_key,
     }
 }
+/// Record the key that a previous signed transaction leaves for draft quotes.
+#[cfg(test)]
+pub(crate) fn record_draft_controller(
+    world: &mut iroha_core::state::World,
+    id: &AccountId,
+    key: &KeyPair,
+) {
+    world
+        .insert_account_controller_for_testing(
+            id,
+            &iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        )
+        .expect("draft fixture key must match its account commitment");
+}
+
 /// Build a minimal world that contains the given authority account in `wonderland`.
 pub fn world_with_authority(authority: &AccountId) -> iroha_core::state::World {
     let domain_id: iroha_model_base::domain::DomainId =
@@ -421,9 +464,8 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
         .expect("verify contract artifact");
     let key_pair =
         KeyPair::from_private_key(private_key.0.clone()).expect("derive local deployment key pair");
-    assert_eq!(
-        key_pair.public_key(),
-        authority.expect_single_signatory(),
+    assert!(
+        authority.bind_signer_key(key_pair.public_key()).is_ok(),
         "local deployment key must match authority"
     );
     let hajimari_entrypoint = verified
@@ -502,7 +544,7 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
     let subject_permissions = subject_permissions.into_iter().collect::<Vec<_>>();
     let mut instructions = Vec::with_capacity(
         usize::try_from(chunk_count).expect("chunk count fits usize")
-            + 5
+            + 4
             + subject_permissions.len(),
     );
     for (index, chunk) in artifact.chunks(SMART_CONTRACT_CODE_CHUNK_BYTES).enumerate() {
@@ -537,9 +579,8 @@ pub fn enqueue_locally_signed_contract_deployment_with_permissions(
             manifest: scoped_manifest,
         }
     }));
-    instructions.push(InstructionBox::from(Register::account(Account::new(
-        contract_address.subject_id(),
-    ))));
+    // Deployment creates and binds the protocol subject. Only then can
+    // the subsequent grants name that account.
     instructions.push(InstructionBox::from(CommitContractDeployment {
         expected_deploy_nonce: deploy_nonce,
         contract_address: contract_address.clone(),
@@ -875,6 +916,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             query_fanout_max_working_set_bytes:
                 defaults::torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES,
             finality_max_working_set_bytes: defaults::torii::FINALITY_MAX_WORKING_SET_BYTES,
+            endpoint_execution_max_bytes: defaults::torii::ENDPOINT_EXECUTION_MAX_BYTES,
             sccp_history_cache_max_bytes: defaults::torii::SCCP_HISTORY_CACHE_MAX_BYTES,
             query_fanout_max_retained_bytes:
                 defaults::torii::QUERY_FANOUT_MAX_RETAINED_BYTES,
@@ -893,6 +935,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT,
             soracloud_public_max_response_bytes:
                 iroha_config::parameters::defaults::torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES,
+            soracloud_hosted_http: A::SoracloudHostedHttp::default(),
             soracloud_mutation_rate_per_account_origin_per_sec:
                 iroha_config::parameters::defaults::torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC
                     .and_then(std::num::NonZeroU32::new),
@@ -1173,7 +1216,7 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
             overlay_max_bytes: defaults::pipeline::OVERLAY_MAX_BYTES,
             overlay_chunk_instructions: defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
             gas: A::Gas {
-                tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_string(),
+                tech_account_id: defaults::pipeline::gas_tech_account(),
                 accepted_assets: Vec::new(),
                 units_per_gas: Vec::new(),
             },
@@ -1443,9 +1486,6 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
                 defaults::governance::PARLIAMENT_PUBLIC_FINDING_PHASE_BLOCKS,
             parliament_timed_ovn: A::ParliamentTimedOvn::default(),
             parliament_tle_key_lifecycle: A::ParliamentTleKeyLifecycle::default(),
-            parliament_tle_partial_release_signer_provider_handle: None,
-            parliament_tle_partial_release_signer_provider_revision: None,
-            parliament_tle_partial_release_signer_provider_policy_digest: None,
             rules_committee_size: defaults::governance::PARLIAMENT_RULES_COMMITTEE_SIZE,
             agenda_council_size: defaults::governance::PARLIAMENT_AGENDA_COUNCIL_SIZE,
             interest_panel_size: defaults::governance::PARLIAMENT_INTEREST_PANEL_SIZE,
@@ -1508,9 +1548,11 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
         crypto: A::Crypto::default(),
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
-            key_material: StreamingKeyMaterial::new(checked_random_keypair(
-                "minimal root streaming key fixture",
-            ))
+            // Streaming identities sign `KeyUpdate` frames and must be Ed25519.
+            key_material: StreamingKeyMaterial::new(
+                iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                    .expect("minimal root streaming key fixture"),
+            )
             .expect("streaming key material"),
             session_store_dir: PathBuf::from(defaults::streaming::SESSION_STORE_DIR),
             feature_bits: defaults::streaming::FEATURE_BITS,
@@ -1530,10 +1572,10 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
 }
 #[cfg(test)]
 mod tests {
-    use super::checked_random_keypair;
     use super::{
         TestDataDirGuard, apply_queued_in_one_block, contract_code_hash_hex, minimal_ivm_program,
     };
+    use super::{checked_random_ed25519_keypair, checked_random_keypair};
     use iroha_core::{
         queue::Queue,
         state::{StateReadOnly, World},
@@ -1663,17 +1705,28 @@ mod tests {
         );
     }
     #[test]
+    fn minimal_root_cfg_streaming_identity_is_ed25519_whatever_the_default() {
+        let cfg = super::mk_minimal_root_cfg();
+        assert_eq!(
+            cfg.streaming.key_material.identity().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
+    }
+    #[test]
     fn contract_code_hash_hex_matches_domain_separated_full_artifact_hash() {
         let code = minimal_ivm_program(1);
+        let admitted = ivm::verify_contract_artifact(&code).expect("valid Unit-returning view");
+        assert_eq!(admitted.profile, ivm::IvmProfileId::C10_ABI_V1);
         let expected = hex::encode(<[u8; 32]>::from(ivm::contract_code_hash(&code)));
         assert_eq!(contract_code_hash_hex(&code), expected);
     }
     #[test]
-    fn shared_random_fixture_helpers_emit_default_keys() {
+    fn shared_random_fixture_helpers_emit_expected_key_algorithms() {
+        // Transaction signers stay Ed25519: the shared test chain does not admit ML-DSA.
         let creds = super::random_authority();
         assert_eq!(
-            creds.account.expect_single_signatory().algorithm(),
-            iroha_crypto::Algorithm::default()
+            creds.account.single_key_algorithm(),
+            Ok(iroha_crypto::Algorithm::Ed25519)
         );
         let cfg = super::mk_minimal_root_cfg();
         assert_eq!(
@@ -1687,7 +1740,7 @@ mod tests {
     }
     #[test]
     fn apply_queued_in_one_block_preserves_native_chain_and_indexes() {
-        let keypair = checked_random_keypair("queued transaction signer fixture");
+        let keypair = checked_random_ed25519_keypair("queued transaction signer fixture");
         let authority = AccountId::new(keypair.public_key().clone());
         let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
         let chain_id: ChainId = "chain".parse().expect("chain id");

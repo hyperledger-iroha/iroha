@@ -6,7 +6,7 @@ theorem registry_preserved (h : (exec c m a i).run w = .ok ((),v)) :
     v.fam.localState = w.fam.localState := by
   obtain ⟨p,_,n,ha,_,_,_,_,_,_,_,_,mid,_,rfl⟩ := (ok ..).1 h
   cases m <;> simp only [Admitted] at ha
-  · rw [ha.2]; rfl
+  · rw [ha]; rfl
   · rw [ha]; rfl
 
 namespace Funding
@@ -36,6 +36,9 @@ isi "iroha.settlement" / "FundFxCorridorEscrow" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_fx_corridor_escrow_binding(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovement {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_corridor_registry(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_registry_references_escrow(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_registry_references_escrow_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset/uid_enrollment_movement.rs::fn ensure_uid_enrollment_movement("]
   model := exec
@@ -74,6 +77,9 @@ isi "iroha.settlement" / "RefundFxCorridorEscrow" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn resolve_fx_corridor_escrow_binding(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovement {",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericTransferPlan",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_corridor_registry(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_registry_references_escrow(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn fx_registry_references_escrow_asset(",
     "crates/iroha_core/src/smartcontracts/isi/asset/uid_enrollment_movement.rs::fn ensure_uid_enrollment_movement("]
   model := exec

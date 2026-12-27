@@ -1,14 +1,17 @@
 //! Native evidence framing, canonical pair order and required historical attribution.
 
+use iroha_allocation::{AllocationBudget, AllocationRefusal};
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::block::consensus::{
-    Evidence, EvidenceAttribution, EvidenceOffender, EvidencePenaltyStatus, EvidenceRecord,
-    RecordedEvidenceV1,
+    Evidence, EvidenceAttribution, EvidenceFrameError, EvidenceOffender, EvidencePenaltyStatus,
+    EvidenceRecord, RecordedEvidenceV1,
 };
-use iroha_data_model::consensus::{NposConsensusEffects, NposPenaltyActions};
+use iroha_data_model::consensus::{
+    NposConsensusEffects, NposEvidenceAdmissions, NposPenaltyActions,
+};
 use iroha_model_base::peer::PeerId;
 use iroha_sumeragi::{
-    message::{Evidence as NativeEvidence, MAX_EVIDENCE_FRAME_BYTES, Vote, VoteKind},
+    message::{CodecError, Evidence as NativeEvidence, MAX_EVIDENCE_FRAME_BYTES, Vote, VoteKind},
     types::{EpochId, Hash32, SIGNATURE_LEN, Signature},
 };
 use norito::codec::{DecodeAll, Encode};
@@ -28,7 +31,7 @@ fn native() -> NativeEvidence {
         signer: 2,
         sig: Signature([5; SIGNATURE_LEN]),
     };
-    let mut second = first;
+    let mut second = first.clone();
     second.block_hash = Hash32([6; 32]);
     NativeEvidence::VoteEquivocation(first, second)
 }
@@ -73,6 +76,247 @@ fn native_pair_constructor_is_order_independent_and_wire_is_strict() {
     assert!(Evidence::decode_all(&mut invalid.encode().as_slice()).is_err());
     assert!(norito::json::from_str::<Evidence>(&norito::json::to_json(&invalid).unwrap()).is_err());
     assert_eq!(evidence.native_frame(), evidence.native.as_slice());
+}
+
+#[test]
+fn native_pair_comparison_funds_both_exact_outputs_and_preserves_wire_order() {
+    let proof = Evidence::from_native(&native()).unwrap();
+    let ordered = proof.decode_native().unwrap();
+    let NativeEvidence::VoteEquivocation(first, second) = &ordered else {
+        panic!("vote pair")
+    };
+    let reversed = NativeEvidence::VoteEquivocation(second.clone(), first.clone());
+    let left = norito::canonical_frame_len(first).unwrap();
+    let right = norito::canonical_frame_len(second).unwrap();
+    let pool = AllocationBudget::new(left + right);
+    let blocker = pool.try_reserve_bytes(right + 1).unwrap();
+    for failure in [
+        Evidence::from_native_in(&ordered, &pool).unwrap_err(),
+        Evidence::decode_native_frame_in(proof.native_frame(), &pool).unwrap_err(),
+    ] {
+        assert!(
+            matches!(failure, EvidenceFrameError::Admission(AllocationRefusal::Capacity {
+            requested_bytes, reserved_bytes, release, ..
+        }) if requested_bytes == left && reserved_bytes == right + 1 && pool.is_source_of(&release))
+        );
+        assert_eq!(pool.reserved_bytes(), right + 1);
+    }
+    drop(blocker);
+    let blocker = pool.try_reserve_bytes(1).unwrap();
+    for failure in [
+        Evidence::from_native_in(&ordered, &pool).unwrap_err(),
+        Evidence::decode_native_frame_in(proof.native_frame(), &pool).unwrap_err(),
+    ] {
+        assert!(
+            matches!(failure, EvidenceFrameError::Admission(AllocationRefusal::Capacity {
+            requested_bytes, reserved_bytes, release, ..
+        }) if requested_bytes == right && reserved_bytes == left + 1 && pool.is_source_of(&release))
+        );
+        assert_eq!(pool.reserved_bytes(), 1);
+    }
+    drop(blocker);
+    let frame = Evidence::from_native_in(&reversed, &pool).unwrap();
+    assert_eq!(frame.as_slice(), proof.native_frame());
+    assert_eq!(pool.reserved_bytes(), proof.native_frame().len());
+    drop(frame);
+    assert_eq!(
+        Evidence::decode_native_frame_in(proof.native_frame(), &pool).unwrap(),
+        ordered
+    );
+    assert!(matches!(
+        Evidence::decode_native_frame_in(&reversed.encode().unwrap(), &pool),
+        Err(EvidenceFrameError::Codec(CodecError::Norito(_)))
+    ));
+    assert_eq!(pool.peak_reserved_bytes(), left + right);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn single_observation_funds_the_exact_final_wire_and_refunds_on_drop() {
+    use iroha_sumeragi::message::Defect;
+
+    let native = NativeEvidence::InvalidProposal {
+        proposal: Box::new(proposal(3)),
+        defect: Defect::MissingParentQc,
+    };
+    let original = native.encode().unwrap();
+    let size = original.len();
+    let pool = AllocationBudget::new(size);
+    let other = AllocationBudget::new(size);
+    let occupied = pool.try_reserve_bytes(1).unwrap();
+    assert!(matches!(
+        Evidence::from_native_in(&native, &pool),
+        Err(EvidenceFrameError::Admission(AllocationRefusal::Capacity {
+            requested_bytes, reserved_bytes: 1, release, ..
+        })) if requested_bytes == size && pool.is_source_of(&release)
+    ));
+    assert_eq!(pool.reserved_bytes(), 1);
+    drop(occupied);
+
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, size - 1, 64);
+    let refused =
+        norito::with_decode_limits_scope(limits, || Evidence::from_native_in(&native, &pool));
+    assert!(matches!(
+        refused,
+        Err(EvidenceFrameError::Codec(CodecError::Resource(original)))
+            if original.resource_error() == (norito::core::DecodeResourceError::TotalAllocationExceeded {
+                attempted: size as u64, limit: (size - 1) as u64
+            })
+    ));
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.peak_reserved_bytes(), 1);
+    let frame = Evidence::from_native_in(&native, &pool).unwrap();
+    assert!(frame.belongs_to(&pool));
+    assert!(!frame.belongs_to(&other));
+    assert_eq!(frame.as_slice(), original);
+    assert_eq!(pool.reserved_bytes(), size);
+    assert_eq!(pool.peak_reserved_bytes(), size);
+    let address = frame.as_slice().as_ptr();
+    let moved = frame;
+    assert_eq!(moved.as_slice().as_ptr(), address);
+    assert_eq!(
+        Evidence::decode_native_frame(moved.as_slice()).unwrap(),
+        native
+    );
+    assert!(format!("{moved:?}").contains(&format!("bytes: {size}")));
+    drop(moved);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+fn proposal(byte: u8) -> iroha_sumeragi::message::Proposal {
+    use iroha_sumeragi::{
+        message::{BlockHeader, Proposal},
+        types::ControlWitness,
+    };
+
+    let NativeEvidence::VoteEquivocation(vote, _) = native() else {
+        unreachable!()
+    };
+    Proposal {
+        instance: vote.instance,
+        height: vote.height,
+        view: 0,
+        header: BlockHeader {
+            instance: vote.instance,
+            epoch: vote.epoch,
+            height: vote.height,
+            origin_view: 0,
+            parent_hash: Hash32([7; 32]),
+            parent_result: Hash32([8; 32]),
+            payload_hash: Hash32([byte; 32]),
+            availability_digest: Hash32([10; 32]),
+            payload_len: 1,
+            proposer: vote.signer,
+            skipped_leaders: Vec::new(),
+            control_witness: ControlWitness::empty(),
+        },
+        justify: None,
+        parent_qc: None,
+        sig: vote.sig,
+    }
+}
+
+#[test]
+fn nested_pairs_preserve_each_exact_canonical_wire_in_both_orders() {
+    use iroha_sumeragi::{
+        message::{Qc, TimeoutVote},
+        types::{AggregateSignature, Bitmap},
+    };
+
+    let NativeEvidence::VoteEquivocation(first, second) = native() else {
+        unreachable!()
+    };
+    let qc = |vote: &Vote| Qc {
+        kind: vote.kind,
+        instance: vote.instance,
+        epoch: vote.epoch,
+        height: vote.height,
+        view: vote.view,
+        block_hash: vote.block_hash,
+        result: vote.result,
+        signers: Bitmap::from_indices(4, [1, 2, 3]).unwrap(),
+        agg_sig: AggregateSignature([17; SIGNATURE_LEN]),
+    };
+    let timeout = |high_pqc| {
+        Box::new(TimeoutVote {
+            instance: first.instance,
+            epoch: first.epoch,
+            height: first.height,
+            view: first.view,
+            high_pqc,
+            signer: first.signer,
+            sig: first.sig.clone(),
+        })
+    };
+    let pool = AllocationBudget::new(MAX_EVIDENCE_FRAME_BYTES);
+    for (pair, reversed) in [
+        (
+            NativeEvidence::ProposalEquivocation(Box::new(proposal(1)), Box::new(proposal(2))),
+            NativeEvidence::ProposalEquivocation(Box::new(proposal(2)), Box::new(proposal(1))),
+        ),
+        (
+            NativeEvidence::TimeoutEquivocation(timeout(None), timeout(Some(qc(&first)))),
+            NativeEvidence::TimeoutEquivocation(timeout(Some(qc(&first))), timeout(None)),
+        ),
+        (
+            NativeEvidence::ConflictingCertificates(qc(&first), qc(&second)),
+            NativeEvidence::ConflictingCertificates(qc(&second), qc(&first)),
+        ),
+    ] {
+        let expected = Evidence::from_native(&pair).unwrap();
+        let canonical = expected.decode_native().unwrap();
+        assert!(canonical == pair || canonical == reversed);
+        assert_eq!(canonical.encode().unwrap(), expected.native_frame());
+        for input in [&pair, &reversed] {
+            let frame = Evidence::from_native_in(input, &pool).unwrap();
+            assert_eq!(frame.as_slice(), expected.native_frame());
+            assert_eq!(pool.reserved_bytes(), frame.as_slice().len());
+            assert_eq!(
+                Evidence::decode_native_frame_in(frame.as_slice(), &pool).unwrap(),
+                canonical
+            );
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn native_pair_logical_limit_precedes_pool_admission_and_keeps_its_original_cause() {
+    let proof = Evidence::from_native(&native()).unwrap();
+    let pair = proof.decode_native().unwrap();
+    let NativeEvidence::VoteEquivocation(first, second) = &pair else {
+        panic!("vote pair")
+    };
+    let left = norito::canonical_frame_len(first).unwrap();
+    let total = left + norito::canonical_frame_len(second).unwrap();
+    let pool = AllocationBudget::new(left);
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, total - 1, 64);
+    let failure =
+        norito::with_decode_limits_scope(limits, || Evidence::from_native_in(&pair, &pool))
+            .unwrap_err();
+    let EvidenceFrameError::Codec(CodecError::Resource(original)) = failure else {
+        panic!("the right-frame logical refusal must precede pool admission")
+    };
+    assert_eq!(
+        original.resource_error(),
+        norito::core::DecodeResourceError::TotalAllocationExceeded {
+            attempted: total as u64,
+            limit: (total - 1) as u64,
+        }
+    );
+    assert_eq!(pool.peak_reserved_bytes(), left);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let empty = AllocationBudget::new(0);
+    for malformed in [&[][..], &proof.native_frame()[1..]] {
+        let ordinary = Evidence::decode_native_frame(malformed).unwrap_err();
+        let Err(EvidenceFrameError::Codec(original)) =
+            Evidence::decode_native_frame_in(malformed, &empty)
+        else {
+            panic!("malformed framing must fail before allocating a pair")
+        };
+        assert_eq!(ordinary.to_string(), original.to_string());
+    }
+    assert_eq!(empty.peak_reserved_bytes(), 0);
 }
 
 fn assert_original_depth_refusal(error: norito::Error, depth: usize, limit: usize) {
@@ -229,9 +473,9 @@ fn native_effects_require_parent_service_and_both_vectors_and_reject_retired_slo
     assert!(empty.is_empty());
     let effects = NposConsensusEffects {
         parent_service_commit_qc: None,
-        evidence_admissions: vec![
+        evidence_admissions: NposEvidenceAdmissions::from_untrusted(vec![
             Evidence::from_native(&native()).expect("original native admission"),
-        ],
+        ]),
         penalty_actions: NposPenaltyActions::default(),
     };
     assert!(!effects.is_empty());

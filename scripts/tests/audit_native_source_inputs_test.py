@@ -1,6 +1,7 @@
 """Native source containment failure controls; no mocked build qualifies an artifact."""
 import io
 import json
+import re
 import tarfile
 from pathlib import Path
 import subprocess
@@ -11,6 +12,178 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import audit_native_source_inputs as audit
+import run_mobile_hermetic_command as hermetic
+
+
+def runtime_trust_build(tmp_path, monkeypatch, selection, directory='debug'):
+    """One successful bridge build whose generator wrote the selection under target/<directory>."""
+    monkeypatch.setattr(audit, 'ROOT', tmp_path)
+    root = tmp_path / 'crates' / 'connect_norito_bridge'
+    root.mkdir(parents=True)
+    census = {root / 'Cargo.toml', root / 'build.rs'}
+    for path in census:
+        path.touch()
+    out = tmp_path / 'target' / directory / 'build/connect_norito_bridge-aabbccdd/out'
+    out.mkdir(parents=True)
+    output = out / 'kagemusha_wallet_runtime_trust.rs'
+    output.write_text(
+        '// Immutable public authority and key selected by the native artifact build owner.\n'
+        'const INSTALLED_RUNTIME_TRUST: Option<(RuntimeAuthority, [u8; 32])> = '
+        f'{selection};\n'
+    )
+    package_id = f'path+file://{root}#connect_norito_bridge@1'
+    events = [
+        dict(reason='build-script-executed', package_id=package_id, out_dir=str(out), cfgs=[], env=[]),
+        dict(reason='compiler-artifact', package_id=package_id, manifest_path=str(root / 'Cargo.toml'),
+             target=dict(kind=['custom-build'], src_path=str(root / 'build.rs')), features=[], filenames=[]),
+    ]
+    return events, census, output
+
+
+BUILD_SCRIPT = Path(__file__).resolve().parents[2] / 'crates/connect_norito_bridge/build.rs'
+MATCH_START = 'let (authority, value) = match (authority, value) {'
+
+
+def split_arms(match_body):
+    """The (pattern, expression) of every arm, with each run of white space as one space."""
+    tokens = re.findall(r'"(?:[^"\\]|\\.)*"|//[^\n]*|=>|[A-Za-z0-9_]+|\s+|.', match_body)
+    arms, depth, parts, side = [], 0, ['', ''], 0
+    def finish():
+        if side:
+            arms.append(tuple(' '.join(part.split()) for part in parts))
+    for token in tokens:
+        if token.startswith('//'):
+            continue
+        if token == '=>' and depth == 0:
+            assert side == 0, f'two arrows in one arm: {parts}'
+            side = 1
+            continue
+        block = side and depth == 0 and parts[1].strip().endswith('}')
+        if depth == 0 and side and (token == ',' or block and token.strip()):
+            finish()
+            parts, side = ['', ''], 0
+            if token == ',':
+                continue
+        depth += (token in '([{') - (token in ')]}') if len(token) == 1 else 0
+        parts[side] += token
+    finish()
+    assert depth == 0 and (side or not parts[0].strip()), f'unfinished arm: {parts}'
+    return arms
+
+
+def build_script_authorities(source=None):
+    """The authority name and variant of every arm of the bridge build script's selection.
+
+    An arm, or any other way to select an authority, that is not understood here is an error.
+    """
+    source = BUILD_SCRIPT.read_text() if source is None else source
+    body = source[source.index('fn parse_wallet_runtime_trust('):source.index('fn wallet_runtime_trust()')]
+    before, match_body = body.split(MATCH_START)
+    assert before.rstrip().endswith("&'static str> {"), 'a selection before the match'
+    match_body, after = match_body.split('\n    };\n', 1)
+    assert re.findall(r'\bOk\(.*', after) == ['Ok(Some((authority, key)))'], 'a selection after the match'
+    assert not re.search(r'\b(let|if|match) [^=]*\bauthority\b', after), 'the selected authority is changed'
+    arms, (last, refusal) = split_arms(match_body), ('_', r'return Err\(".*"\)')
+    assert arms[0] == ('(None, None)', 'return Ok(None)')
+    assert arms[-1][0] == last and re.fullmatch(refusal, arms[-1][1]), arms[-1]
+    authorities = {}
+    for pattern, expression in arms[1:-1]:
+        names = re.fullmatch(r'\( ?Some\(((?:"[^"]+"(?: \| )?)+)\), Some\(value\),? ?\)', pattern)
+        variant = re.fullmatch(r'(?:\{ )?\( ?"([A-Za-z0-9]+)", value,? ?\)(?: \})?', expression)
+        assert names and variant, f'unknown arm form: {pattern} => {expression}'
+        for name in re.findall(r'"([^"]+)"', names[1]):
+            assert name not in authorities, f'{name} is selected twice'
+            authorities[name] = variant[1]
+    assert authorities
+    return authorities
+
+
+def with_arm(arm, before='        _ => return Err('):
+    source = BUILD_SCRIPT.read_text()
+    assert source.count(before) == 1
+    return source.replace(before, arm + before)
+
+
+@pytest.mark.parametrize('arm', [
+    '        (Some("new-v1"), Some(value)) => ("NewV1", value),\n',
+    '        (Some("new-v1"), Some(value)) => {\n            ("NewV1", value)\n        }\n',
+    '        (Some("new-v1"), Some(value)) => { ("NewV1", value) },\n',
+    '        (\n            Some("new-v1"),\n            Some(value),\n        ) => (\n'
+    '            "NewV1",\n            value,\n        ), // => ("Other", value)\n',
+])
+def test_an_added_authority_is_seen_in_every_arm_form(arm):
+    authorities = build_script_authorities(with_arm(arm))
+    assert authorities == {**build_script_authorities(), 'new-v1': 'NewV1'}
+    # This is the comparison that the drift test makes.
+    assert set(authorities.values()) != audit.ANDROID_WALLET_RUNTIME_SELECTIONS
+
+
+def test_an_added_name_of_a_known_authority_is_seen():
+    changed = BUILD_SCRIPT.read_text().replace('Some("boi-taira-v1"), Some(value)',
+                                               'Some("boi-taira-v1" | "boi"), Some(value)', 1)
+    assert build_script_authorities(changed) == {**build_script_authorities(), 'boi': 'BoiTairaV1'}
+
+
+@pytest.mark.parametrize('source', [
+    with_arm('        (Some(NEW), Some(value)) => ("NewV1", value),\n'),
+    with_arm('        (Some(name), Some(value)) if name == "new-v1" => ("NewV1", value),\n'),
+    with_arm('        (Some("new-v1"), Some(value)) => new_authority(value),\n'),
+    with_arm('        (Some("new-v1"), Some(value)) => {\n            log();\n            ("NewV1", value)\n        }\n'),
+    with_arm('        (Some("new-v1"), Some(value)) => return select("NewV1", value),\n'),
+    with_arm('        (Some("boi-taira-v1"), Some(value)) => ("NewV1", value),\n'),
+    with_arm('    if authority == Some("new-v1") {\n        return Ok(None);\n    }\n', '    ' + MATCH_START),
+    with_arm('    let authority = rename(authority);\n', '    let mut key = [0_u8; 32];\n'),
+    with_arm('    if value == "1" {\n        return Ok(Some(("NewV1", [1; 32])));\n    }\n', '    let mut key = [0_u8; 32];\n'),
+], ids=['constant', 'guard', 'call', 'statements', 'early-return', 'twice', 'before', 'renamed', 'after'])
+def test_a_selection_in_an_unknown_form_is_an_error(source):
+    with pytest.raises(AssertionError):
+        build_script_authorities(source)
+
+
+def test_runtime_trust_selections_are_exactly_those_the_build_owners_can_make():
+    authorities = build_script_authorities()
+    assert set(authorities.values()) == audit.ANDROID_WALLET_RUNTIME_SELECTIONS
+    for profile, selections in [('android-cargo', audit.ANDROID_WALLET_RUNTIME_SELECTIONS),
+                                ('android-armv7-diagnostic-cargo', audit.ANDROID_WALLET_RUNTIME_SELECTIONS),
+                                ('apple-ios-device', audit.WALLET_RUNTIME_SELECTIONS),
+                                ('apple-ios-simulator', audit.WALLET_RUNTIME_SELECTIONS),
+                                ('apple-macos', audit.WALLET_RUNTIME_SELECTIONS)]:
+        accepted = set()
+        for authority, variant in authorities.items():
+            try:
+                hermetic.wallet_runtime_authority(authority, profile=profile)
+            except RuntimeError:
+                continue
+            accepted.add(variant)
+        assert accepted == selections, profile
+
+
+@pytest.mark.parametrize('authority', sorted(audit.ANDROID_WALLET_RUNTIME_SELECTIONS))
+@pytest.mark.parametrize('directory', [
+    'debug', 'aarch64-apple-ios/release', 'aarch64-apple-ios-sim/release', 'aarch64-apple-darwin/release',
+    'x86_64-unknown-linux-gnu/release', 'aarch64-linux-android/release',
+    'armv7-linux-androideabi/release', 'x86_64-linux-android/release', 'lane/aarch64-linux-android/release',
+])
+def test_generated_runtime_trust_matches_supported_build_authorities(tmp_path, monkeypatch, authority, directory):
+    events, census, output = runtime_trust_build(
+        tmp_path, monkeypatch, f'Some((RuntimeAuthority::{authority}, {[3] * 32}))', directory)
+    if authority == 'BoiTairaV2' and 'android' not in directory:
+        with pytest.raises(ValueError, match='BoiTairaV2 is built for Android only'):
+            audit.canonical_generated_inputs(events, census)
+    else:
+        recorded = audit.canonical_generated_inputs(events, census)[output]
+        assert recorded['publicInputSelectionFromGeneratedOutput'] == {
+            'authority': authority, 'publicKeyHex': '03' * 32,
+        }
+
+
+@pytest.mark.parametrize('directory', ['debug', 'aarch64-linux-android/release'])
+@pytest.mark.parametrize('authority', ['BpngTairaV7', 'BoiTairaV3', 'boi-taira-v2', 'BoiTairaV2 '])
+def test_generated_runtime_trust_refuses_unknown_authorities(tmp_path, monkeypatch, authority, directory):
+    events, census, _ = runtime_trust_build(
+        tmp_path, monkeypatch, f'Some((RuntimeAuthority::{authority}, {[3] * 32}))', directory)
+    with pytest.raises(ValueError, match='Unknown canonical runtime trust selection'):
+        audit.canonical_generated_inputs(events, census)
 
 
 @pytest.mark.parametrize('stem', ['build', 'main'])
@@ -26,10 +199,10 @@ def test_custom_build_mapping_binds_only_selected_source_owner_and_bytes(tmp_pat
     depfile = Path(str(compiled) + '.d')
     alias.write_bytes(b'inert original build executable')
     compiled.write_bytes(alias.read_bytes())
-    depfile.write_text(f'{compiled}: {source}\n')
+    depfile.write_text(f'{depfile}: {source}\n\n{compiled}: {source}\n')
     # A tempting same-directory sibling must never enter the selected closure.
     (owner / 'build_script_build-0000000000000000.d').write_text('/other: /unrelated.rs\n')
-    message = {'target': {'kind': ['custom-build'], 'name': target_name, 'src_path': str(source)},
+    message = {'reason': 'compiler-artifact', 'target': {'kind': ['custom-build'], 'crate_types': ['bin'], 'name': target_name, 'src_path': str(source)},
                'filenames': [str(alias)]}
     if mutation == 'target':
         message['target']['name'] = 'build-script-unrelated'
@@ -471,6 +644,151 @@ def test_cross_build_with_only_target_sha2_uses_locked_standalone_host_lane(tmp_
 
 
 @pytest.fixture
+def custom_build_artifact(tmp_path, monkeypatch):
+    root = tmp_path / 'workspace'
+    monkeypatch.setattr(audit, 'ROOT', root)
+    source = root / 'crates/build-support/script.rs'
+    source.parent.mkdir(parents=True)
+    source.write_text('fn main() {}')
+    manifest = root / 'crates/ordinary_tool/bins/Cargo.toml'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('[package]\nname = "ordinary_tool"\nversion = "0.1.0"\n'
+                        'build = "../../build-support/script.rs"\n')
+    alias = manifest.parent / '../../build-support/script.rs'
+    def arrange(name='build-script-script', external=False):
+        profile = tmp_path / 'fixed-target/debug' if external else root / 'target/debug'
+        directory = profile / 'build/ordinary_tool-1234567890abcdef'
+        directory.mkdir(parents=True)
+        output = directory / name
+        companion = directory / (name.replace('-', '_') + '-1234567890abcdef')
+        depfile = companion.with_suffix('.d')
+        output.write_bytes(b'selected custom-build executable')
+        companion.write_bytes(output.read_bytes())
+        selected_source = alias.with_name(name.removeprefix('build-script-') + '.rs')
+        selected_source.write_bytes(source.read_bytes())
+        dependency = str(selected_source.relative_to(root))
+        depfile.write_text(''.join(str(path) + ': ' + dependency + '\n\n'
+                                   for path in [depfile, companion])
+                           + dependency + ':\n# env-dep:SDKROOT=/sdk\n')
+        event = {'reason': 'compiler-artifact', 'manifest_path': str(manifest),
+                 'package_id': 'path+file://' + str(manifest.parent) + '#ordinary_tool@0.1.0',
+                 'target': {'name': name, 'kind': ['custom-build'], 'crate_types': ['bin'],
+                            'src_path': str(selected_source)}, 'filenames': [str(output)]}
+        return SimpleNamespace(event=event, output=output, companion=companion,
+                               depfile=depfile, source=selected_source.resolve(), dependency=dependency)
+    return arrange
+
+
+@pytest.mark.parametrize('name', ['build-script-build', 'build-script-script', 'build-script-custom_build'])
+def test_custom_build_target_selects_exact_normalized_family(custom_build_artifact, name):
+    selected = custom_build_artifact(name)
+    assert audit.artifact_depfiles(selected.event) == {selected.depfile}
+    assert audit.inputs(selected.depfile) == [selected.source]
+
+
+def test_custom_build_can_use_an_external_fixed_target_directory(custom_build_artifact):
+    selected = custom_build_artifact(external=True)
+    assert not selected.output.is_relative_to(audit.ROOT)
+    assert audit.artifact_depfiles(selected.event) == {selected.depfile}
+
+
+def test_custom_build_never_selects_neighboring_depfile_families(custom_build_artifact):
+    selected = custom_build_artifact('build-script-build')
+    for name in ['build_script_build-fedcba0987654321.d', 'build-script-build.d', 'arbitrary.d']:
+        selected.depfile.with_name(name).write_text('unrelated invalid depfile')
+    assert audit.artifact_depfiles(selected.event) == {selected.depfile}
+    selected.depfile.unlink()
+    with pytest.raises(ValueError, match='Missing native Cargo output'):
+        audit.artifact_depfiles(selected.event)
+
+
+@pytest.mark.parametrize('change', ['bytes', 'missing', 'different_hash', 'symlink'])
+def test_custom_build_companion_must_match_selected_executable(custom_build_artifact, change):
+    selected = custom_build_artifact()
+    if change == 'bytes':
+        selected.companion.write_bytes(b'x' * selected.output.stat().st_size)
+    elif change == 'different_hash':
+        selected.companion.rename(selected.companion.with_name('build_script_script-fedcba0987654321'))
+    else:
+        selected.companion.unlink()
+        if change == 'symlink':
+            selected.companion.symlink_to(selected.output)
+    with pytest.raises(ValueError):
+        audit.artifact_depfiles(selected.event)
+
+
+@pytest.mark.parametrize('change', ['wrong_target', 'wrong_source', 'different_inputs',
+                                  'extra_rule', 'duplicate_rule', 'missing', 'symlink'])
+def test_custom_build_depfile_binds_exact_outputs_and_source(custom_build_artifact, change):
+    selected = custom_build_artifact()
+    text = selected.depfile.read_text()
+    other = selected.source.with_name('other.rs')
+    other.write_text('fn main() { println!("other"); }')
+    if change == 'wrong_target':
+        text = text.replace(str(selected.companion) + ': ', str(selected.output) + ': ')
+    elif change == 'wrong_source':
+        text = text.replace(selected.dependency, str(other))
+    elif change == 'different_inputs':
+        text = text.replace(str(selected.companion) + ': ' + selected.dependency,
+                            str(selected.companion) + ': ' + str(other))
+    elif change in {'extra_rule', 'duplicate_rule'}:
+        target = selected.output if change == 'extra_rule' else selected.companion
+        text += str(target) + ': ' + selected.dependency + '\n'
+    else:
+        selected.depfile.unlink()
+        if change == 'symlink':
+            original = selected.depfile.with_name('original.d')
+            original.write_text(text)
+            selected.depfile.symlink_to(original)
+    if change not in {'missing', 'symlink'}:
+        selected.depfile.write_text(text)
+    with pytest.raises(ValueError):
+        audit.artifact_depfiles(selected.event)
+
+
+@pytest.mark.parametrize('change', ['wrong_name', 'invalid_name', 'extra_kind', 'wrong_type',
+                                  'extra_filename', 'non_family_directory', 'symlink_output'])
+def test_custom_build_event_must_describe_selected_target(custom_build_artifact, change):
+    selected = custom_build_artifact()
+    if change == 'wrong_name':
+        selected.event['target']['name'] = 'build-script-other'
+    elif change == 'invalid_name':
+        selected.event['target']['name'] = '../script'
+    elif change == 'extra_kind':
+        selected.event['target']['kind'].append('bin')
+    elif change == 'wrong_type':
+        selected.event['target']['crate_types'] = ['lib']
+    elif change == 'extra_filename':
+        selected.event['filenames'].append(str(selected.companion))
+    elif change == 'non_family_directory':
+        moved = selected.output.parent.with_name('ordinary_tool-not-a-cargo-hash')
+        selected.output.parent.rename(moved)
+        selected.event['filenames'] = [str(moved / selected.output.name)]
+    else:
+        selected.output.unlink()
+        selected.output.symlink_to(selected.companion)
+    with pytest.raises(ValueError):
+        audit.artifact_depfiles(selected.event)
+
+
+def test_missing_local_depfile_diagnostic_identifies_package_and_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, 'ROOT', tmp_path)
+    manifest = str(tmp_path / 'crates/ordinary_tool/Cargo.toml')
+    package = 'path+file://' + str(tmp_path / 'crates/ordinary_tool') + '#ordinary_tool@0.1.0'
+    events = [{'reason': 'compiler-artifact', 'package_id': package, 'manifest_path': manifest,
+               'target': {'name': 'ordinary_tool', 'kind': ['lib'], 'crate_types': ['rlib']},
+               'filenames': [str(tmp_path / 'target/debug/deps/libordinary_tool-1234.rlib')]},
+              {'reason': 'build-finished', 'success': True}]
+    cargo_json = tmp_path / 'cargo.jsonl'
+    cargo_json.write_text(''.join(json.dumps(event) + '\n' for event in events))
+    monkeypatch.setattr(sys, 'argv', ['audit_native_source_inputs.py', '--cargo-json', str(cargo_json),
+                                    '--output', str(tmp_path / 'audit.json')])
+    with pytest.raises(ValueError, match='No exact depfile') as error:
+        audit.main()
+    assert package in str(error.value) and manifest in str(error.value)
+
+
+@pytest.fixture
 def native_artifact(tmp_path, monkeypatch):
     root = tmp_path / 'workspace'
     monkeypatch.setattr(audit, 'ROOT', root)
@@ -657,7 +975,7 @@ def test_native_mapping_failure_prevents_a_passing_audit_output(selected, monkey
 def kotodama_generator(selected):
     root = selected.root / 'crates/kotodama_lang'
     # Explicit expected originals: do not derive the fixture from the allowlist.
-    originals = ['Cargo.toml', 'build.rs', 'grammar/v1.lex',
+    originals = ['Cargo.toml', 'build.rs', 'grammar/v1.lex', 'src/i18n/generator.rs',
                  'src/i18n/translations/messages.v1.tsv',
                  'src/assets/diagnostics_v1/diagnostic_explanations_v1.tsv',
                  'src/assets/diagnostics_v1/compile_fail_cases_v1.tsv',
@@ -670,7 +988,7 @@ def kotodama_generator(selected):
     out = selected.root / 'target/debug/build/kotodama_lang-1234abcd/out'
     out.mkdir(parents=True)
     outputs = [out / name for name in ('kotodama_diagnostic_explanations.rs',
-               'kotodama_i18n_v1_offsets.bin', 'kotodama_v1_lexical.rs')]
+               'kotodama_i18n_v1.rs', 'kotodama_v1_lexical.rs')]
     for path in outputs:
         path.write_bytes(('actual generated fixture: ' + path.name).encode())
     package = 'path+file://' + str(root) + '#2.0.0-rc.2.0'
@@ -702,7 +1020,7 @@ def test_kotodama_exact_outputs_bind_all_generator_originals(selected, kotodama_
 
 
 @pytest.mark.parametrize('missing', [
-    'Cargo.toml', 'build.rs', 'grammar/v1.lex', 'src/i18n/translations/messages.v1.tsv',
+    'Cargo.toml', 'build.rs', 'grammar/v1.lex', 'src/i18n/generator.rs', 'src/i18n/translations/messages.v1.tsv',
     'src/assets/diagnostics_v1/diagnostic_explanations_v1.tsv',
     'src/assets/diagnostics_v1/compile_fail_cases_v1.tsv',
     'src/assets/diagnostics_v1/secret_reject_cases_v1.tsv',
@@ -945,3 +1263,288 @@ def test_private_module_admission_rejects_retired_and_unreviewed_versions(select
         audit.external_generated_inputs([
             {'reason': 'build-script-executed',
              'package_id': f'registry+https://github.com/rust-lang/crates.io-index#{name}@{version}'}])
+
+
+@pytest.fixture
+def reviewed_external_generator(selected, tmp_path, monkeypatch):
+    """Archive-backed fixtures with explicit producer inputs, independent of policy."""
+    def arrange(name):
+        versions = {'mime_guess': '2.0.5', 'rustversion': '1.0.23'}
+        version = versions[name]
+        root = tmp_path / f'cargo/registry/src/index-fixture/{name}-{version}'
+        if name == 'mime_guess':
+            inputs = ['Cargo.toml', 'build.rs', 'src/mime_types.rs']
+            generated, filename, source = b'', 'mime_types_generated.rs', 'build.rs'
+        else:
+            inputs = ['Cargo.toml', 'build/build.rs', 'build/rustc.rs']
+            generated = (b'crate::version::Version {\n    minor: 93,\n    patch: 1,\n'
+                         b'    channel: crate::version::Channel::Stable,\n}\n')
+            filename, source = 'version.expr', 'build/build.rs'
+        archive = root.parents[2] / f'cache/index-fixture/{name}-{version}.crate'
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, 'w:gz') as package:
+            for relative in inputs:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = b'zebra\nable able\t' if relative.startswith('words/') else relative.encode()
+                path.write_bytes(data)
+                info = tarfile.TarInfo(f'{name}-{version}/{relative}')
+                info.size = len(data)
+                package.addfile(info, io.BytesIO(data))
+        checksum = audit.sha(archive)
+        (selected.root / 'Cargo.lock').write_text('[[package]]\nname = "' + name + '"\nversion = "'
+            + version + '"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            + 'checksum = "' + checksum + '"\n')
+        out = selected.root / f'target/debug/build/{name}-1234abcd/out'
+        out.mkdir(parents=True)
+        output = out / filename
+        output.write_bytes(generated)
+        package_id = f'registry+https://github.com/rust-lang/crates.io-index#{name}@{version}'
+        events = [
+            {'reason': 'build-script-executed', 'package_id': package_id, 'out_dir': str(out),
+             'cfgs': [], 'env': [['MIME_TYPES_GENERATED_PATH', str(output)]] if name == 'mime_guess' else []},
+            {'reason': 'compiler-artifact', 'package_id': package_id,
+             'manifest_path': str(root / 'Cargo.toml'),
+             'target': {'kind': ['custom-build'], 'src_path': str(root / source)},
+             'features': [], 'filenames': []},
+        ]
+        compiler = tmp_path / 'rustc-fixture'
+        compiler.write_bytes(b'actual compiler executable fixture')
+        compiler.chmod(0o700)
+        monkeypatch.setenv('RUSTC', str(compiler))
+        verbose = ('rustc 1.93.1 (01f6ddf75 2026-02-11)\nbinary: rustc\n'
+                   'commit-hash: 01f6ddf7588f42ae2d7eb0a2f21d44e8e96674cf\n'
+                   'commit-date: 2026-02-11\nhost: aarch64-apple-darwin\n'
+                   'release: 1.93.1\nLLVM version: 21.1.8\n')
+        identity = {'path': str(compiler), 'sha256': audit.sha(compiler), 'versionVerbose': verbose}
+        cargo_json = tmp_path / 'successful-cargo.jsonl'
+        cargo_json.write_text('\n'.join(json.dumps(event) for event in events)
+                              + '\n' + json.dumps({'reason': 'build-finished', 'success': True}) + '\n')
+        selected.args.cargo_json = cargo_json
+        selected.args.cargo_json_sha256 = audit.sha(cargo_json)
+        evidence = tmp_path / 'compiler-evidence.json'
+        evidence.write_text(json.dumps({'schema': 'iroha-rustc-build-evidence-v1',
+                                       'before': identity, 'after': identity, 'cargoJsonSha256': audit.sha(cargo_json)}))
+        def execute(command, **kwargs):
+            assert command == [str(compiler), '--version', '--verbose']
+            assert kwargs['cwd'] == selected.root
+            return subprocess.CompletedProcess(command, 0, verbose, '')
+        monkeypatch.setattr(audit.subprocess, 'run', execute)
+        selected.args.rustc_evidence = evidence
+        selected.depfile.write_text(selected.depfile.read_text().rstrip() + ' ' + str(output) + '\n')
+        return SimpleNamespace(root=root, originals=inputs, archive=archive, output=output,
+                               events=events, checksum=checksum, compiler=compiler, evidence=evidence,
+                               verbose=verbose, identity=identity, cargo_json=cargo_json)
+    return arrange
+
+
+@pytest.mark.parametrize('name', ['mime_guess', 'rustversion'])
+def test_reviewed_generators_bind_every_archive_original_and_exact_output(selected, reviewed_external_generator, name):
+    item = reviewed_external_generator(name)
+    selected.run(item.events)
+    result = json.loads(selected.args.output.read_text())
+    assert result['passed'] and result['omittedCanonicalInputs'] == []
+    [record] = result['externalDependencyGeneratedInputs']
+    assert record['cargoLockChecksum'] == record['registryArchiveSha256'] == item.checksum
+    assert {Path(row['path']) for row in record['maintainedGeneratorInputs']} == {
+        item.root / relative for relative in item.originals}
+    if name == 'rustversion':
+        evidence = record['compilerEvidence']
+        assert evidence['before'] == evidence['after'] == item.identity
+        assert evidence['evidenceSha256'] == audit.sha(item.evidence)
+    else:
+        assert 'compilerEvidence' not in record
+
+
+@pytest.mark.parametrize('name,relative', [
+    ('mime_guess', 'Cargo.toml'), ('mime_guess', 'build.rs'), ('mime_guess', 'src/mime_types.rs'),
+    ('rustversion', 'Cargo.toml'), ('rustversion', 'build/build.rs'), ('rustversion', 'build/rustc.rs'),
+])
+def test_reviewed_producer_original_cannot_differ_from_archive(reviewed_external_generator, name, relative):
+    item = reviewed_external_generator(name)
+    (item.root / relative).write_text('changed producer input')
+    with pytest.raises(ValueError, match='differs from pinned registry archive'):
+        audit.external_generated_inputs(item.events, rustc_evidence=item.evidence, cargo_json=item.cargo_json)
+
+
+@pytest.mark.parametrize('name', ['mime_guess', 'rustversion'])
+def test_reviewed_generator_rejects_changed_output_and_unreviewed_siblings(selected, reviewed_external_generator, name):
+    item = reviewed_external_generator(name)
+    original = item.output.read_bytes()
+    item.output.write_bytes(original + b' ')
+    with pytest.raises(ValueError, match='Unexpected'):
+        audit.external_generated_inputs(item.events, rustc_evidence=item.evidence, cargo_json=item.cargo_json)
+    item.output.write_bytes(original)
+    sibling = item.output.with_name('unreviewed.rs')
+    sibling.write_text('not reviewed')
+    selected.depfile.write_text(selected.depfile.read_text().rstrip() + ' ' + str(sibling) + '\n')
+    with pytest.raises(SystemExit, match='1'):
+        selected.run(item.events)
+    assert json.loads(selected.args.output.read_text())['omittedCanonicalInputs'] == [str(sibling)]
+
+
+@pytest.mark.parametrize('feature', ['rev-mappings', 'phf', 'default', 'unknown'])
+def test_mime_feature_branches_require_separate_producer_review(reviewed_external_generator, feature):
+    item = reviewed_external_generator('mime_guess')
+    item.events[1]['features'] = [feature]
+    with pytest.raises(ValueError, match='Unreviewed mime_guess generator feature'):
+        audit.external_generated_inputs(item.events)
+
+
+def test_rustversion_evidence_cannot_choose_an_executable(reviewed_external_generator, monkeypatch):
+    item = reviewed_external_generator('rustversion')
+    other = item.compiler.with_name('other')
+    other.write_bytes(item.compiler.read_bytes())
+    other.chmod(0o700)
+    record = json.loads(item.evidence.read_text())
+    for field in ('before', 'after'):
+        record[field]['path'] = str(other)
+    item.evidence.write_text(json.dumps(record))
+    monkeypatch.setattr(audit.subprocess, 'run', lambda *a, **k: pytest.fail('untrusted command'))
+    with pytest.raises(ValueError, match='selected rustc'):
+        audit.rustversion_compiler_evidence(item.evidence, item.cargo_json)
+
+
+def test_rustversion_resolves_default_toolchain_behind_proxy(reviewed_external_generator, monkeypatch):
+    item = reviewed_external_generator('rustversion')
+    monkeypatch.delenv('RUSTC')
+    toolchain = item.compiler.parent / 'toolchain'
+    compiler = toolchain / 'bin' / ('rustc.exe' if audit.os.name == 'nt' else 'rustc')
+    compiler.parent.mkdir(parents=True)
+    item.compiler.rename(compiler)
+    record = json.loads(item.evidence.read_text())
+    for field in ('before', 'after'):
+        record[field]['path'] = str(compiler)
+    item.evidence.write_text(json.dumps(record))
+
+    def run(command, **kwargs):
+        if command == ['rustc', '--print', 'sysroot']:
+            return subprocess.CompletedProcess(command, 0, str(toolchain) + '\n', '')
+        assert command == [str(compiler), '--version', '--verbose']
+        return subprocess.CompletedProcess(command, 0, item.verbose, '')
+
+    monkeypatch.setattr(audit.subprocess, 'run', run)
+    generated, _ = audit.rustversion_compiler_evidence(item.evidence, item.cargo_json)
+    assert generated == audit.rustversion_generated_bytes(item.verbose)
+
+
+@pytest.mark.parametrize('change', ['absent', 'before-after', 'bytes', 'version', 'schema', 'symlink'])
+def test_rustversion_requires_matching_build_compiler_evidence(reviewed_external_generator, monkeypatch, change):
+    item = reviewed_external_generator('rustversion')
+    evidence = item.evidence
+    if change == 'absent':
+        evidence = None
+    elif change == 'bytes':
+        item.compiler.write_bytes(b'changed compiler')
+    elif change == 'version':
+        monkeypatch.setattr(audit.subprocess, 'run', lambda *a, **k:
+            subprocess.CompletedProcess(a[0], 0, item.verbose.replace('1.93.1', '1.93.2'), ''))
+    elif change == 'symlink':
+        evidence = evidence.with_name('linked-evidence.json')
+        evidence.symlink_to(item.evidence)
+    else:
+        record = json.loads(evidence.read_text())
+        if change == 'before-after':
+            record['after']['sha256'] = '00' * 32
+        else:
+            record['schema'] = 'unreviewed'
+        evidence.write_text(json.dumps(record))
+    with pytest.raises(ValueError):
+        audit.external_generated_inputs(item.events, rustc_evidence=evidence, cargo_json=item.cargo_json)
+
+
+@pytest.mark.parametrize('change', ['duplicate-builder', 'wrong-source', 'wrong-manifest', 'source-link',
+                                  'output-link', 'archive-link', 'archive-checksum'])
+def test_nested_rustversion_source_has_exact_package_binding(selected, reviewed_external_generator, change):
+    item = reviewed_external_generator('rustversion')
+    if change == 'duplicate-builder':
+        item.events.append(item.events[1])
+    elif change == 'wrong-source':
+        item.events[1]['target']['src_path'] = str(item.root / 'build/rustc.rs')
+    elif change == 'wrong-manifest':
+        item.events[1]['manifest_path'] = str(item.root / 'build/build.rs')
+    elif change == 'archive-checksum':
+        item.archive.write_bytes(b'changed archive')
+    else:
+        path = {'source-link': item.root / 'build/rustc.rs', 'output-link': item.output,
+                'archive-link': item.archive}[change]
+        actual = path.with_name(path.name + '.original')
+        path.rename(actual)
+        path.symlink_to(actual)
+    with pytest.raises(ValueError):
+        audit.external_generated_inputs(item.events, rustc_evidence=item.evidence, cargo_json=item.cargo_json)
+
+
+@pytest.mark.parametrize('name', ['mime_guess', 'rustversion'])
+def test_reviewed_external_output_drift_prevents_audit_result(selected, reviewed_external_generator, monkeypatch, name):
+    item = reviewed_external_generator(name)
+    def changed(_tool):
+        item.output.write_bytes(b'changed after initial validation')
+        return selected.digest, selected.watched
+    monkeypatch.setattr(audit, 'actual_snapshot', changed)
+    with pytest.raises(ValueError, match='changed during audit'):
+        selected.run(item.events)
+    assert not selected.args.output.exists()
+
+
+@pytest.mark.parametrize('release,channel', [('1.93.1', 'Stable'), ('1.94.0-beta.2', 'Beta'),
+                                           ('1.94.0-dev', 'Dev'), ('1.94.0-nightly', 'Dev')])
+def test_rustversion_renderer_matches_pinned_channel_forms(release, channel):
+    version = f'rustc {release}\nbinary: rustc\nrelease: {release}\n'
+    minor, patch = (93, 1) if channel == 'Stable' else (94, 0)
+    expected = (f'crate::version::Version {{\n    minor: {minor},\n    patch: {patch},\n'
+                f'    channel: crate::version::Channel::{channel},\n}}\n').encode()
+    assert audit.rustversion_generated_bytes(version) == expected
+
+
+def test_rustversion_renderer_matches_pinned_nightly_date_shape():
+    version = 'rustc 1.94.0-nightly (abcdef012 2026-03-09)\nrelease: 1.94.0-nightly\n'
+    expected = (b'crate::version::Version {\n    minor: 94,\n    patch: 0,\n'
+                b'    channel: crate::version::Channel::Nightly(\n'
+                b'        crate::date::Date {\n            year: 2026,\n'
+                b'            month: 3,\n            day: 9,\n        },\n    ),\n}\n')
+    assert audit.rustversion_generated_bytes(version) == expected
+
+
+@pytest.mark.parametrize('version', ['', 'clippy 1.93.1\n',
+    'rustc 2.0.0\nrelease: 2.0.0\n', 'rustc 1.999999.1\nrelease: 1.999999.1\n',
+    'rustc 1.93.1\nrelease: 1.93.2\n', 'rustc 1.93.1-unknown\nrelease: 1.93.1-unknown\n'])
+def test_rustversion_renderer_refuses_unreviewed_or_inconsistent_versions(version):
+    with pytest.raises(ValueError):
+        audit.rustversion_generated_bytes(version)
+
+
+@pytest.mark.parametrize('change', ['missing', 'different', 'stale-digest'])
+def test_rustversion_evidence_binds_exact_successful_cargo_json(reviewed_external_generator, change):
+    item = reviewed_external_generator('rustversion')
+    cargo_json = item.cargo_json
+    if change == 'missing':
+        cargo_json = None
+    elif change == 'different':
+        cargo_json = cargo_json.with_name('unrelated-successful-cargo.jsonl')
+        cargo_json.write_text('{"reason":"build-finished","success":true}\n')
+    else:
+        record = json.loads(item.evidence.read_text())
+        record['cargoJsonSha256'] = '00' * 32
+        item.evidence.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='Cargo JSON|cargo-json'):
+        audit.external_generated_inputs(item.events, rustc_evidence=item.evidence, cargo_json=cargo_json)
+
+
+def test_rustversion_cargo_json_drift_prevents_audit_result(selected, reviewed_external_generator, monkeypatch):
+    item = reviewed_external_generator('rustversion')
+    def changed(_tool):
+        item.cargo_json.write_text(item.cargo_json.read_text() + ' ')
+        return selected.digest, selected.watched
+    monkeypatch.setattr(audit, 'actual_snapshot', changed)
+    with pytest.raises(ValueError, match='changed during audit'):
+        selected.run(item.events)
+    assert not selected.args.output.exists()
+
+
+def test_cargo_json_drift_after_main_selection_is_rejected(selected, reviewed_external_generator):
+    item = reviewed_external_generator('rustversion')
+    item.cargo_json.write_text(item.cargo_json.read_text() + ' ')
+    with pytest.raises(ValueError, match='Cargo JSON changed after artifact selection'):
+        selected.run(item.events)
+    assert not selected.args.output.exists()

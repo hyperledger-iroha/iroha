@@ -129,7 +129,13 @@ impl<'a> BudgetLayers<'a> {
         }
         false
     }
-    fn get(self, index: usize) -> Option<&'a ActiveDecodeBudgetLayer> {
+    #[inline]
+    pub(super) fn sequence_ceiling(self) -> u64 {
+        self.head
+            .map_or(u64::MAX, |head| head.tightest.sequence_elements)
+    }
+    #[inline]
+    pub(super) fn get(self, index: usize) -> Option<&'a ActiveDecodeBudgetLayer> {
         if let Some(head) = self.head
             && head.count <= VISIBLE_LAYERS
         {

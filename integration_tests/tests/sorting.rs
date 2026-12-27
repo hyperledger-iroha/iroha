@@ -38,12 +38,6 @@ fn sorting_account_public_key_fixture_uses_checked_randomness() {
 #[test]
 fn correct_pagination_assets_after_creating_new_one() {
     const N_ASSETS: usize = 12;
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: pagination test gated by issue #4786. Set IROHA_RUN_IGNORED=1 to run."
-        );
-        return;
-    }
     let Some((network, _rt)) = start_network(
         NetworkBuilder::new(),
         stringify!(correct_pagination_assets_after_creating_new_one),

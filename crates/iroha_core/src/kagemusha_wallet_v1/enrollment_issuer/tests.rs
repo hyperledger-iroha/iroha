@@ -253,7 +253,9 @@ fn fixture() -> (
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let parent = PrivateDirectory::open(temp.path()).unwrap();
+    // A Windows temporary directory inherits its DACL. Create the issuer
+    // parent with private custody before writing any journal data.
+    let parent = PrivateDirectory::open_or_create(temp.path().join("private")).unwrap();
     let scope = [71; 32];
     let mut journal = EnrollmentJournalV1::initialize(
         &parent,
@@ -284,7 +286,7 @@ fn fixture() -> (
     let config = Arc::new(KagemushaEnrollmentIssuer {
         revision: 1,
         scope,
-        journal_dir: temp.path().join("issuer"),
+        journal_dir: parent.path().join("issuer"),
         request_timeout: std::time::Duration::from_secs(5),
         max_inflight: 16,
         providers: vec![KagemushaEnrollmentProvider {

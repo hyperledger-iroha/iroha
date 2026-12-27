@@ -5,7 +5,7 @@ mod ingest;
 mod persistence;
 pub mod pin_intents;
 #[cfg(any(feature = "app_api", test))]
-mod rs16;
+use sorafs_car::da_commitments as rs16;
 #[cfg(feature = "app_api")]
 mod source;
 mod spool;
@@ -38,6 +38,9 @@ impl DaIngestAdmissionSnapshot {
     /// Return whether the snapshot authorizes an exact producer scope.
     #[must_use]
     pub(crate) fn authorizes(&self, owner: &AccountId, lane_id: LaneId, epoch: u64) -> bool {
+        if iroha_data_model::taikai::TaikaiStreamBindingV1::is_stream_epoch(epoch) {
+            return false;
+        }
         let Some(policy) = self.policy.as_ref() else {
             return false;
         };
@@ -50,6 +53,10 @@ impl DaIngestAdmissionSnapshot {
     /// Return whether the snapshot retains an exact active replay window.
     #[must_use]
     pub(crate) fn retains(&self, lane_id: LaneId, epoch: u64) -> bool {
+        // A change to the generic DA producer policy cannot reset a paid stream's cursor.
+        if iroha_data_model::taikai::TaikaiStreamBindingV1::is_stream_epoch(epoch) {
+            return true;
+        }
         let Some(policy) = self.policy.as_ref() else {
             return false;
         };
@@ -117,5 +124,44 @@ fn storage_class_label(class: StorageClass) -> &'static str {
         StorageClass::Hot => "hot",
         StorageClass::Warm => "warm",
         StorageClass::Cold => "cold",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_data_model::da::ingest::DaIngestAdmissionLaneV1;
+    use iroha_test_samples::ALICE_ID;
+
+    #[test]
+    fn generic_policy_cannot_grant_or_retire_paid_streams() {
+        let lane = LaneId::SINGLE;
+        let incarnation = iroha_crypto::Hash::new(b"lane");
+        let stream = 0xfa00_0000_0000_0001;
+        let mut snapshot = DaIngestAdmissionSnapshot {
+            policy: None,
+            active_incarnations: BTreeMap::from([(lane, incarnation)]),
+        };
+        assert!(snapshot.retains(lane, stream));
+        assert!(!snapshot.retains(lane, 1));
+        assert!(!snapshot.authorizes(&ALICE_ID, lane, stream));
+        snapshot.policy = Some(DaIngestAdmissionPolicyV1 {
+            version: DaIngestAdmissionPolicyV1::VERSION,
+            revision: 1,
+            expected_previous_policy_hash: None,
+            lanes: vec![DaIngestAdmissionLaneV1 {
+                lane_id: lane,
+                lane_incarnation: incarnation,
+                producers: vec![ALICE_ID.clone()],
+                current_epoch: stream,
+                grace_epoch: Some(1),
+            }],
+        });
+        assert!(snapshot.authorizes(&ALICE_ID, lane, 1));
+        assert!(!snapshot.authorizes(&ALICE_ID, lane, stream));
+        assert!(snapshot.retains(lane, stream));
+        snapshot.active_incarnations.clear();
+        assert!(!snapshot.retains(lane, 1));
+        assert!(snapshot.retains(lane, stream));
     }
 }

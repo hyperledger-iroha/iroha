@@ -3,16 +3,16 @@
   "dataspace": 11,
   "activation_epoch": 4096,
   "governance": {
-    "issuer": "sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A",
+    "issuer": "soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316",
     "evidence_ticket": "gov-2026-01-15-cbdc-wholesale",
     "quorum": 5
   },
   "validators": [
-    "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-    "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
-    "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-    "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
-    "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+    "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+    "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+    "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+    "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
   ],
   "validator_quorum": 3,
   "protected_namespaces": [
@@ -23,18 +23,18 @@
     "class": "A",
     "quorum": 8,
     "attesters": [
-      "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
-      "sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
-      "sorauﾛ1NfｺｷﾘcﾙｦEﾑgsKti4Zﾘ6HKｳZCﾅｸｼ16fvSｲymｶｻﾘﾎ29JNWE",
-      "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
-      "sorauﾛ1NksﾂJZﾐLﾂTｸjﾖrUphCSﾎ8Wﾉｽﾏﾁﾓr3ﾑLｾﾇﾋYqwﾌﾉX11YBV",
-      "sorauﾛ1Nﾀｾhjｾ7pZaG9L7ｴmBnｸbﾖ9ヰsｳ4dqmﾅｺmﾁﾎ24CｳｵEAE9L4",
-      "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-      "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-      "sorauﾛ1Nﾉﾏ2ｽﾍﾈdmcLfDBwoｽﾘｼoF5sHeｶdｶQbﾈxGVヰ8tCﾎ4P4KX7",
-      "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-      "sorauﾛ1PGEﾈHvNyｽヰX6uZｹbヰskiwbtﾓﾄヱNuｿuk9sﾙﾒﾌﾃヰｷ8YTGTS",
-      "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+      "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
+      "soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
+      "soraQﾌﾔfowﾐﾘｼﾈsLehﾓﾜﾎﾘciｴEﾀU2EﾎｱﾙPXwﾙ8HxｴﾍｹRyPGﾖeBtb3RﾉHﾁUﾂﾀXuE3PKN5E",
+      "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
+      "soraQｹYﾕtbBRdｽﾁpHGBﾍZGﾙp7ﾖﾃﾋDﾐｸ1zｶivdﾆYﾈﾂｻﾑX4pHﾅﾖwxBoanErﾂﾆtﾓｲmNS939U",
+      "soraQｹq7Ehｾx7ﾒDﾊSヰDｷﾕtxuﾓﾅrﾕnoｿhﾐﾏNukｿcxWｶﾎｹM5BﾕCWｹqu1uﾄyﾊztｷTｹU9SYLU",
+      "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+      "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+      "soraQﾌﾛ6ﾏnｷqBﾔﾑﾍzKﾛﾓﾉZﾅLeTﾕbｺfﾉﾐNK3Nzﾍｸ8ﾕMﾛｹ2cUﾇ5hKfﾍQﾉﾔﾆ2ｴ1Jt4VSKCWM",
+      "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+      "soraQｺUPﾆgrヰ3S3ﾂYｴﾔiﾁrﾓｶkfkｴNヱnﾍdヰｷｲｳF6mjﾇﾃﾕﾂYnﾚｷnﾃ5ﾁoﾔgdiｱﾂ4ﾆｿY9125B",
+      "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
     ],
     "rotation_epochs": 96
   },

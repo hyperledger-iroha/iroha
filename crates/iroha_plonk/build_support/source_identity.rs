@@ -115,6 +115,7 @@ fn source_tree(
     root: &Path,
     directory: &Path,
     entries: &mut BTreeMap<String, Entry>,
+    enumerated_roots: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<(), String> {
     let metadata = match fs::symlink_metadata(directory) {
         Ok(metadata) => metadata,
@@ -124,13 +125,19 @@ fn source_tree(
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err("native source root is not a regular directory".to_owned());
     }
+    // Revalidate each root's kind even when its exact path was already scanned.
+    // Missing roots are never recorded, and recursive children do not populate
+    // this set: separately declared nested roots retain their own enumeration.
+    if enumerated_roots.is_some_and(|roots| !roots.insert(directory.to_owned())) {
+        return Ok(());
+    }
     let children = fs::read_dir(directory).map_err(|_| "unreadable native source directory")?;
     for child in children {
         let child = child.map_err(|_| "incomplete native source directory")?;
         let path = child.path();
         let metadata = fs::symlink_metadata(&path).map_err(|_| "missing native source input")?;
         if metadata.is_dir() {
-            source_tree(root, &path, entries)?;
+            source_tree(root, &path, entries, None)?;
         } else {
             let name = native_relative_name(
                 path.strip_prefix(root)
@@ -153,12 +160,20 @@ fn source_tree(
 }
 
 fn required_source_roots(root: &Path, entries: &mut BTreeMap<String, Entry>) -> Result<(), String> {
-    source_tree(root, &root.join(".cargo"), entries)?;
+    source_tree(root, &root.join(".cargo"), entries, None)?;
+    // This set belongs to one inventory only; the closing inventory scans anew.
+    let mut enumerated_roots = BTreeSet::new();
     // Native owners can also live under vendor, nested accelerators or an SDK
     // directory. Ownership wins over the surrounding non-native directory.
     for package in package_roots(entries) {
-        source_tree(root, &root.join(&package).join("src"), entries)?;
-        source_tree(root, &root.join(&package).join("build_support"), entries)?;
+        for leaf in ["src", "build_support"] {
+            source_tree(
+                root,
+                &root.join(&package).join(leaf),
+                entries,
+                Some(&mut enumerated_roots),
+            )?;
+        }
     }
     let crates = root.join("crates");
     let metadata = match fs::symlink_metadata(&crates) {
@@ -177,8 +192,14 @@ fn required_source_roots(root: &Path, entries: &mut BTreeMap<String, Entry>) -> 
             return Err("crate directory traverses a symlink".to_owned());
         }
         if metadata.is_dir() {
-            source_tree(root, &package.path().join("src"), entries)?;
-            source_tree(root, &package.path().join("build_support"), entries)?;
+            for leaf in ["src", "build_support"] {
+                source_tree(
+                    root,
+                    &package.path().join(leaf),
+                    entries,
+                    Some(&mut enumerated_roots),
+                )?;
+            }
         }
     }
     Ok(())
@@ -429,13 +450,24 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
             return Err("duplicate source inventory path".to_owned());
         }
     }
+    // The generated Swift output is represented only by the exact link.
+    // A materialized Windows checkout or an absent tracked link cannot bind it.
+    if entries
+        .get(SWIFT_OUTPUT_LINK)
+        .is_some_and(|entry| !matches!(entry, Entry::Link))
+    {
+        return Err("source symlink changed kind".to_owned());
+    }
     // Git's cached inventory still names intentional, unstaged deletions. Bind
     // the files that actually exist, just as for an already staged deletion,
     // while retaining old paths for the surviving-source reference check below.
     let mut all = entries.clone();
     for (name, entry) in &all {
         if !matches!(entry, Entry::DocsGitlink(_))
-            && !matches!(name.as_str(), "Cargo.toml" | "Cargo.lock" | GENERATED)
+            && !matches!(
+                name.as_str(),
+                "Cargo.toml" | "Cargo.lock" | GENERATED | SWIFT_OUTPUT_LINK
+            )
             && !EXTERNAL_INPUTS.contains(&name.as_str())
             && tracked_input_absent(root, name)?
         {
@@ -460,6 +492,23 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
 fn frame(hash: &mut Sha256, bytes: &[u8]) {
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
+}
+
+fn source_link_target<'a>(name: &str, target: &'a Path) -> Result<&'a str, String> {
+    let raw = target.to_str().ok_or("non-UTF8 source symlink")?;
+    if name != SWIFT_OUTPUT_LINK {
+        return Ok(raw);
+    }
+    // Git for Windows writes native separators. Only this exact generated
+    // output link has a known Git spelling. Never normalize arbitrary targets.
+    #[cfg(windows)]
+    let expected = r"..\dist\NoritoBridge.xcframework";
+    #[cfg(not(windows))]
+    let expected = SWIFT_OUTPUT_TARGET;
+    if raw != expected {
+        return Err("changed generated Swift bridge symlink".to_owned());
+    }
+    Ok(SWIFT_OUTPUT_TARGET)
 }
 
 fn regular_file(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata), String> {
@@ -499,10 +548,13 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
     let mut observed_links = Vec::new();
     for (name, entry) in &entries {
         let path = root.join(name);
-        if !matches!(entry, Entry::DocsGitlink(_)) {
-            if matches!(entry, Entry::File) {
-                watched_paths.insert(path.clone());
-            }
+        if matches!(entry, Entry::File) {
+            watched_paths.insert(path.clone());
+        }
+        // Regular files, including generated DATA, validate their entire path
+        // in regular_file below. Links must validate their parent separately
+        // because their final component is intentionally allowed to redirect.
+        if matches!(entry, Entry::Link) {
             let parent = path.parent().ok_or("source input has no parent")?;
             if parent.canonicalize().map_err(|_| "missing source parent")? != parent {
                 return Err("source parent traverses a symlink".to_owned());
@@ -549,17 +601,12 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
             }
             Entry::Link => {
                 let target = fs::read_link(&path).map_err(|_| "source symlink changed kind")?;
-                let target_name = target.to_str().ok_or("non-UTF8 source symlink")?;
+                let target_name = source_link_target(name, &target)?;
                 frame(&mut hash, b"symlink");
                 frame(&mut hash, target_name.as_bytes());
-                if name == SWIFT_OUTPUT_LINK {
-                    // This exact shipped-output link is not a mathematical input.
-                    // Following it would hash the newly linked native library into
-                    // its own source identity. Bind its spelling, never its target.
-                    if target_name != SWIFT_OUTPUT_TARGET {
-                        return Err("changed generated Swift bridge symlink".to_owned());
-                    }
-                } else {
+                // Following the generated output would hash the newly linked
+                // native library into its own source identity.
+                if name != SWIFT_OUTPUT_LINK {
                     let resolved = path
                         .canonicalize()
                         .map_err(|_| "unresolved source symlink")?;
@@ -583,7 +630,7 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
         }
     }
     for (path, target) in observed_links {
-        if fs::read_link(path).ok().as_ref() != Some(&target) {
+        if fs::read_link(path).ok().as_deref().map(Path::as_os_str) != Some(target.as_os_str()) {
             return Err("source symlink changed during identity computation".to_owned());
         }
     }
@@ -628,8 +675,43 @@ pub fn supported_target(arch: &str, os: &str, width: &str, endian: &str) -> bool
 mod native_path_tests {
     //! Host paths share canonical census spelling without weakening Git admission.
 
-    use super::{native_relative_name, relative_name, relative_reference};
+    use super::{
+        SWIFT_OUTPUT_LINK, SWIFT_OUTPUT_TARGET, native_relative_name, relative_name,
+        relative_reference, source_link_target,
+    };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_the_exact_native_swift_link_maps_to_its_git_spelling() {
+        let native = PathBuf::from("..")
+            .join("dist")
+            .join("NoritoBridge.xcframework");
+        assert_eq!(
+            source_link_target(SWIFT_OUTPUT_LINK, &native).unwrap(),
+            SWIFT_OUTPUT_TARGET
+        );
+        assert_eq!(
+            source_link_target("other", &native).unwrap(),
+            native.to_str().unwrap()
+        );
+        for raw in [
+            r"..\dist/NoritoBridge.xcframework",
+            "../dist/./NoritoBridge.xcframework",
+            r"..\dist\.\NoritoBridge.xcframework",
+            "../dist//NoritoBridge.xcframework",
+            r"..\dist\\NoritoBridge.xcframework",
+            if cfg!(windows) {
+                SWIFT_OUTPUT_TARGET
+            } else {
+                r"..\dist\NoritoBridge.xcframework"
+            },
+        ] {
+            assert!(
+                source_link_target(SWIFT_OUTPUT_LINK, Path::new(raw)).is_err(),
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn native_components_preserve_case_and_use_git_separators() {
@@ -912,5 +994,170 @@ mod owner_lookup_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod source_root_tests {
+    use super::*;
+
+    struct SourceRoot(PathBuf);
+
+    impl SourceRoot {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "iroha-source-root-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for SourceRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_roots_recheck_kind_and_missing_roots_are_retried() {
+        let root = SourceRoot::new();
+        let directory = root.0.join("native");
+        let mut entries = BTreeMap::new();
+        let mut enumerated = BTreeSet::new();
+        source_tree(&root.0, &directory, &mut entries, Some(&mut enumerated)).unwrap();
+        assert!(!enumerated.contains(&directory));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("input.bin"), b"input").unwrap();
+        source_tree(&root.0, &directory, &mut entries, Some(&mut enumerated)).unwrap();
+        assert!(enumerated.contains(&directory));
+        assert!(matches!(entries.get("native/input.bin"), Some(Entry::File)));
+
+        let retained = root.0.join("retained");
+        fs::rename(&directory, &retained).unwrap();
+        fs::write(&directory, b"not a directory").unwrap();
+        assert!(source_tree(&root.0, &directory, &mut entries, Some(&mut enumerated)).is_err());
+        fs::remove_file(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&retained, &directory).unwrap();
+            assert!(source_tree(&root.0, &directory, &mut entries, Some(&mut enumerated)).is_err());
+        }
+    }
+
+    #[test]
+    fn exact_root_dedup_does_not_prune_separately_requested_nested_roots() {
+        let root = SourceRoot::new();
+        let directory = root.0.join("native");
+        let nested = directory.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("first.bin"), b"first").unwrap();
+        let mut entries = BTreeMap::new();
+        let mut enumerated = BTreeSet::new();
+        source_tree(&root.0, &directory, &mut entries, Some(&mut enumerated)).unwrap();
+        assert!(!enumerated.contains(&nested));
+        fs::write(nested.join("second.bin"), b"second").unwrap();
+        source_tree(&root.0, &nested, &mut entries, Some(&mut enumerated)).unwrap();
+        assert!(enumerated.contains(&nested));
+        assert!(matches!(
+            entries.get("native/nested/second.bin"),
+            Some(Entry::File)
+        ));
+    }
+
+    fn repeated_root_traversal_oracle(
+        root: &Path,
+        entries: &mut BTreeMap<String, Entry>,
+    ) -> Result<(), String> {
+        source_tree(root, &root.join(".cargo"), entries, None)?;
+        for package in package_roots(entries) {
+            source_tree(root, &root.join(&package).join("src"), entries, None)?;
+            source_tree(
+                root,
+                &root.join(&package).join("build_support"),
+                entries,
+                None,
+            )?;
+        }
+        let crates = root.join("crates");
+        let metadata = match fs::symlink_metadata(&crates) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("unreadable crates directory".to_owned()),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("crates directory is not a regular directory".to_owned());
+        }
+        for package in fs::read_dir(&crates).map_err(|_| "unreadable crates directory")? {
+            let package = package.map_err(|_| "incomplete crates directory")?;
+            let metadata =
+                fs::symlink_metadata(package.path()).map_err(|_| "missing crate directory")?;
+            if metadata.file_type().is_symlink() {
+                return Err("crate directory traverses a symlink".to_owned());
+            }
+            if metadata.is_dir() {
+                source_tree(root, &package.path().join("src"), entries, None)?;
+                source_tree(root, &package.path().join("build_support"), entries, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicated_root_membership_matches_repeated_traversal_oracle() {
+        let root = SourceRoot::new();
+        let write = |name: &str| {
+            let path = root.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"input").unwrap();
+        };
+        let mut initial = BTreeMap::new();
+        for manifest in [
+            "crates/known/Cargo.toml",
+            "crates/known/nested/Cargo.toml",
+            "crates/known/src/inner/Cargo.toml",
+            "crates/missing_roots/Cargo.toml",
+            "vendor/native/Cargo.toml",
+        ] {
+            write(manifest);
+            initial.insert(manifest.to_owned(), Entry::File);
+        }
+        for path in [
+            ".cargo/ignored_config.toml",
+            "crates/known/src/ignored_input.bin",
+            "crates/known/build_support/ignored_recipe.rs",
+            "crates/known/nested/src/ignored_input.bin",
+            "crates/known/nested/build_support/ignored_recipe.rs",
+            "crates/known/src/inner/src/ignored_input.bin",
+            "crates/known/src/inner/build_support/ignored_recipe.rs",
+            "crates/unknown/src/ignored_input.bin",
+            "crates/unknown/build_support/ignored_recipe.rs",
+            "vendor/native/src/ignored_input.bin",
+            "vendor/native/build_support/ignored_recipe.rs",
+        ] {
+            write(path);
+        }
+        let compare = || {
+            let mut expected = initial.clone();
+            repeated_root_traversal_oracle(&root.0, &mut expected).unwrap();
+            let mut actual = initial.clone();
+            required_source_roots(&root.0, &mut actual).unwrap();
+            assert!(
+                actual == expected,
+                "required native source membership changed"
+            );
+        };
+        compare();
+        write("crates/missing_roots/src/ignored_new.bin");
+        write("crates/new_unknown/build_support/ignored_recipe.rs");
+        compare();
+        fs::remove_file(root.0.join("crates/known/src/ignored_input.bin")).unwrap();
+        fs::remove_dir_all(root.0.join("crates/unknown")).unwrap();
+        compare();
     }
 }

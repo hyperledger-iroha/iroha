@@ -58,7 +58,7 @@ templates and deployment-specific lane catalog before staging artifacts.
 Run:
 
 ```bash
-python3 scripts/run_release_pipeline.py --help
+python3 -I -S scripts/run_release_pipeline.py --help
 scripts/build_release_bundle.sh --help
 scripts/build_release_image.sh --help
 ```
@@ -71,7 +71,11 @@ build:
 - an absolute, reviewed `git-cliff` executable and its SHA-256
 - reviewed prebuilt binaries for every mandatory Linux/macOS/Windows bundle
   target
-- an absolute, reviewed `zstd` executable and its SHA-256
+- an absolute, reviewed `zstd` executable and its SHA-256. For macOS builds
+  that load `@loader_path/../lib/libzstd.1.dylib`, use the resolved executable
+  path and supply the independently reviewed library digest with
+  `--trusted-zstd-dylib-sha256`. The archive builder checks both files,
+  copies them into a private prefix and rechecks both after compression.
 - reviewed prebuilt Linux binaries for both `linux/amd64` and `linux/arm64`
   image platforms
 - digest-pinned builder and runtime images
@@ -96,7 +100,7 @@ matrix arguments are intentionally represented by named placeholders so they
 cannot be mistaken for reviewed values:
 
 ```bash
-python3 scripts/run_release_pipeline.py \
+python3 -I -S scripts/run_release_pipeline.py \
   --version <X.Y.Z> \
   --source-commit <FULL_COMMIT> \
   --source-date-epoch <EPOCH> \
@@ -108,7 +112,7 @@ python3 scripts/run_release_pipeline.py \
   --external-signer <ABSOLUTE_AUTHENTICATED_EXTERNAL_SOFTWARE_SIGNER_ADAPTER> \
   --signing-public-key <RAW_ED25519_PUBLIC_KEY_FILE> \
   --trusted-signing-fingerprint <REVIEWED_SHA256> \
-  --release-manifest-verifier <ABSOLUTE_REVIEWED_SORAFS_VALIDATE> \
+  --release-manifest-verifier <ABSOLUTE_REVIEWED_IROHA> \
   --trusted-release-manifest-verifier-sha256 <REVIEWED_SHA256> \
   --publish-target iroha3=<REVIEWED_TARGET_URI>
 ```
@@ -137,7 +141,13 @@ root is supplied. Review at least:
 ## 5. Verify the closed artifact set
 
 The pipeline runs `ci/release_bundle_inventory.sh` for every mandatory bundle
-target. For a direct or diagnostic bundle build, run:
+target. Both commands require Python 3.11+ and `zstd`. Pass an absolute path
+with `--zstd` as the coordinator does, or use `zstd` on `PATH`. They execute
+native binaries. Before checking downloaded bundles, verify the signed manifest
+and artifact digests as described in
+[`release_artifact_selection.md`](release_artifact_selection.md).
+Use the original archive filename. For a direct or diagnostic bundle build,
+run the following commands on a matching host.
 
 ```bash
 ci/release_bundle_smoke.sh <iroha3-bundle>
@@ -147,13 +157,16 @@ ci/release_bundle_inventory.sh \
   <iroha3-bundle>
 ```
 
-The inventory verifies the bundle layout, executable inventory, profile metadata,
-version, checksums, and basic `iroha3d --version`/`kagami --help` execution.
-Treat each target-specific matrix as part of the aggregate inventory.
-
-Follow the artifact-to-profile verification procedure in
-[`release_artifact_selection.md`](release_artifact_selection.md) before
-unpacking or loading a candidate.
+The inventory checks the archive layout, Nexus configuration templates,
+profile metadata, executable formats and CPU architecture. It records SHA-256
+digests. Each deployment must supply its own signed genesis and expected hash.
+Matching hosts run `iroha3d --version`, `iroha --help` and `kagami --help`.
+Other hosts report `native_probes = not_run_foreign_target`. Use
+`ci/release_bundle_smoke.sh` on a matching host for execution evidence.
+The smoke command fails on a foreign target.
+On Windows use native Python from the checkout with
+`python -I -B -S ci/release_bundle.py smoke <iroha3-bundle>`.
+Use `inventory` with the same inventory flags for a JSON report.
 
 ## 6. Authenticate the aggregate manifest
 

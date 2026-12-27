@@ -78,7 +78,7 @@ fn budget() -> BootstrapBudget {
         stream_owned_residue_bytes: 1_622_016,
         stream_metadata_bytes: 1 << 20,
         // Independent successor replay: only public-scalar multiply work changes.
-        canonical_arithmetic_units: 102_490_880,
+        canonical_arithmetic_units: 98_657_024,
         scalar_word_operations: 7_559_680,
     }
 }
@@ -204,7 +204,7 @@ fn f257_both_banks_preserve_full_ring_phases_through_two_square_refresh_cycles()
     );
     assert_eq!(plan.output_shape().level(), 3);
     assert_eq!(plan.payload().stream_owned_residue_bytes, 1_622_016);
-    assert_eq!(plan.payload().canonical_arithmetic_units, 102_490_880);
+    assert_eq!(plan.payload().canonical_arithmetic_units, 98_657_024);
     assert_eq!(plan.payload().scalar_word_operations, 7_559_680);
     let at_two = profile.plan_switch_down(plan.output_shape()).unwrap();
     assert_eq!(

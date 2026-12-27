@@ -341,9 +341,10 @@ fn actual_local_pairs_preserve_permission_authorization_and_denial_before_role_e
             )
         );
         for authorized in [false, true] {
-            let caller =
-                AccountId::parse_encoded("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-                    .unwrap();
+            let caller = AccountId::parse_encoded(
+                "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            )
+            .unwrap();
             let mut wsv = MockWorldStateView::new();
             wsv.add_account_unchecked(caller.clone());
             if authorized {

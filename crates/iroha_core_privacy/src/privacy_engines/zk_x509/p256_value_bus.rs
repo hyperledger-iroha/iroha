@@ -3292,6 +3292,26 @@ pub fn evaluate_p256_value_bus_stark_residues_over_field_v1<A: PolynomialAirFiel
     fixed: &[A; P256_VALUE_BUS_STARK_FIXED_WIDTH_V1],
     challenges: P256ValueBusChallengesV1,
 ) -> Result<Vec<A>, P256ValueBusErrorV1> {
+    value_bus_residue_prefix_v1::<A, P256_VALUE_BUS_STARK_CONSTRAINT_COUNT_V1>(
+        current,
+        next,
+        current_aux,
+        next_aux,
+        fixed,
+        challenges,
+    )
+}
+
+/// Reserve the complete caller-selected row width after validation. Only the native
+/// prefix is emitted here, with its own unchanged count check.
+pub(super) fn value_bus_residue_prefix_v1<A: PolynomialAirFieldV1, const CAPACITY: usize>(
+    current: &[A; P256_VALUE_BUS_STARK_BASE_WIDTH_V1],
+    next: &[A; P256_VALUE_BUS_STARK_BASE_WIDTH_V1],
+    current_aux: &[A; P256_VALUE_BUS_STARK_AUX_WIDTH_V1],
+    next_aux: &[A; P256_VALUE_BUS_STARK_AUX_WIDTH_V1],
+    fixed: &[A; P256_VALUE_BUS_STARK_FIXED_WIDTH_V1],
+    challenges: P256ValueBusChallengesV1,
+) -> Result<Vec<A>, P256ValueBusErrorV1> {
     challenges.validate()?;
     if current
         .iter()
@@ -3303,18 +3323,20 @@ pub fn evaluate_p256_value_bus_stark_residues_over_field_v1<A: PolynomialAirFiel
     {
         return Err(P256ValueBusErrorV1::Range);
     }
-    let mut residues = Vec::with_capacity(P256_VALUE_BUS_STARK_CONSTRAINT_COUNT_V1);
+    const {
+        assert!(CAPACITY >= P256_VALUE_BUS_STARK_CONSTRAINT_COUNT_V1);
+    }
+    let mut residues = Vec::with_capacity(CAPACITY);
     for slot in 0..P256_VALUE_BUS_FACTORS_PER_PACKED_ROW_V1 {
         let base_offset = stark_base_offset_v1(slot);
         let fixed_offset = stark_fixed_offset_v1(slot);
-        let mut packed = A::ZERO;
-        for bit in 0..P256_VALUE_BUS_LIMBS_V1 {
-            let value = current[base_offset + STARK_BASE_BITS + bit];
-            residues.push(value.mul(value.sub(A::ONE)));
-            packed = packed.add(value.mul(A::from_base(F(1_u64 << bit))));
+        let bits_start = base_offset + STARK_BASE_BITS;
+        let bits = &current[bits_start..bits_start + P256_VALUE_BUS_LIMBS_V1];
+        for &bit in bits {
+            residues.push(bit.mul(bit.sub(A::ONE)));
         }
         let value = current[base_offset + STARK_BASE_VALUE];
-        residues.push(value.sub(packed));
+        residues.push(value.sub(A::pack_bits_v1(bits)));
         residues.push(fixed[fixed_offset + STARK_FIXED_PADDING].mul(value));
         for bit in 0..P256_VALUE_BUS_LIMBS_V1 {
             residues.push(

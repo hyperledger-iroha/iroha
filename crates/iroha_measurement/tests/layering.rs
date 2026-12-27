@@ -17,6 +17,7 @@ const PERMITTED_WORKSPACE_CLOSURE: &[&str] = &[
     "iroha_schema_derive",
     "norito",
     "norito_derive",
+    "norito_derive_syntax",
 ];
 
 fn crates_directory() -> PathBuf {

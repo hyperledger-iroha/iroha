@@ -44,12 +44,8 @@ fn bytes_key_record(payload: &[u8]) -> Vec<u8> {
     norito::encode_canonical(&record).expect("encode canonical key record")
 }
 fn load_metadata(vm: &mut IVM) {
-    vm.load_program_for_profile(
-        &ProgramMetadata::default().encode(),
-        ivm::IvmProfileId::declared(&ProgramMetadata::default().encode())
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load metadata");
+    vm.load_program(&ProgramMetadata::default().encode())
+        .expect("load metadata");
     assert_eq!(vm.abi_version(), 1, "default metadata should set ABI v1");
     assert!(
         ivm::syscalls::is_syscall_allowed(vm.syscall_policy(), syscalls::SYSCALL_JSON_ENCODE),
@@ -57,7 +53,7 @@ fn load_metadata(vm: &mut IVM) {
     );
 }
 fn load_state_map_metadata(vm: &mut IVM, name: &str, key: EmbeddedStateType) {
-    use ivm_abi::baseline::{
+    use ivm_abi::{
         encoding::wide,
         instruction::wide::{arithmetic, control, memory},
     };
@@ -104,24 +100,17 @@ fn load_state_map_metadata(vm: &mut IVM, name: &str, key: EmbeddedStateType) {
         error_messages: Vec::new(),
         error_types: Vec::new(),
     };
-    // The CNTR binds the ABI V1 (baseline) surface hash, so the contract is a baseline artifact:
-    // the 49-byte baseline header with a positive cycle bound and the baseline encodings.
-    let mut artifact = ProgramMetadata {
-        max_cycles: 1_000,
-        ..ProgramMetadata::default()
-    }
-    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut artifact = ProgramMetadata::default().encode();
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
         wide::encode_store(memory::STORE64, 12, 0, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
         wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
         wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
-    vm.load_program_for_profile(&artifact, ivm::IvmProfileId::BASELINE_ABI_V1)
+    vm.load_program_for_profile(&artifact, ivm::IvmProfileId::C10_ABI_V1)
         .expect("load schema-bound StateMap metadata");
 }
 #[test]

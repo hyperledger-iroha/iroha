@@ -56,12 +56,7 @@ impl<'a> SyscallQuote<'a> {
     }
 
     pub(super) fn check_register_index(self, index: usize) -> Result<(), VMError> {
-        if index
-            >= match self.vm.engine() {
-                crate::IvmEngine::C10 => crate::parallel::REGISTER_COUNT,
-                crate::IvmEngine::Baseline => crate::registers::BASELINE_REGISTER_COUNT,
-            }
-        {
+        if index >= crate::parallel::REGISTER_COUNT {
             return Err(VMError::Trap(VmTrap::RegisterOutOfBounds));
         }
         Ok(())
@@ -76,7 +71,7 @@ impl<'a> SyscallQuote<'a> {
     /// Read a public register in the register geometry of this program.
     pub fn public_register(self, index: usize) -> Result<u64, VMError> {
         self.ensure_public_register(index)?;
-        Ok(self.vm.register(index))
+        Ok(self.vm.syscall_argument(index))
     }
 
     /// Read the checked TLV header and extent without hashing or copying the payload.

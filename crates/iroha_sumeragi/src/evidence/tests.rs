@@ -107,25 +107,25 @@ fn vote_conflicts_bind_all_signed_values_and_original_signer() {
     let fixture = Fixture::new();
     let first = fixture.vote(3);
     let second = fixture.vote(4);
-    let proof = Evidence::VoteEquivocation(first, second);
+    let proof = Evidence::VoteEquivocation(first.clone(), second.clone());
     let result = fixture.verify(&proof).unwrap();
     assert_eq!(result.offenders.ones().collect::<Vec<_>>(), [1]);
     assert!(!result.safety_violation());
     assert_eq!(result.height(), 2);
     assert_eq!(result.offenders().count_ones(), 1);
-    let mut forged = second;
+    let mut forged = second.clone();
     forged.sig.0[0] ^= 1;
     assert!(matches!(
-        fixture.verify(&Evidence::VoteEquivocation(first, forged)),
+        fixture.verify(&Evidence::VoteEquivocation(first.clone(), forged)),
         Err(EvidenceError::Signature(_))
     ));
     let mut other_signer = second;
     other_signer.signer = 2;
     assert_eq!(
-        fixture.verify(&Evidence::VoteEquivocation(first, other_signer)),
+        fixture.verify(&Evidence::VoteEquivocation(first.clone(), other_signer)),
         Err(EvidenceError::NotConflicting)
     );
-    let unsigned = first;
+    let unsigned = first.clone();
     assert_eq!(
         fixture.verify(&Evidence::VoteEquivocation(first, unsigned)),
         Err(EvidenceError::NotConflicting)

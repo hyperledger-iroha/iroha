@@ -9,7 +9,7 @@ import { normalizeGovernanceProposalWireV1 } from "../src/governanceProposalV1.j
 
 test("SCCP stranded releases preserve canonical recipients, u128 amounts and UTF-8 memo boundaries", () => {
   const recipient = AccountAddress.fromAccount({
-    publicKey: Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex"),
+    algorithm: "ed25519", publicKey: Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex"),
   }).toI105();
   const network = { network: "bsc_mainnet", profile: null };
   const value = { kind: "SccpRouteGovernance", payload: { proposal: {

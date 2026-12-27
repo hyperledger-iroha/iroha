@@ -194,7 +194,7 @@ pub(crate) struct Invocation {
 }
 pub(super) fn setup_exempt(selector: u32) -> bool {
     matches!(selector, 8..=10 | 12..=14 | 16..=18 | 20..=22 | 24 | 26 | 29 | 33 | 37 | 38 | 40
-        | 42..=45 | 47 | 50 | 52 | 55 | 57 | 58)
+        | 42..=45 | 47 | 50 | 52 | 55 | 57 | 58 | 60)
 }
 impl Invocation {
     /// Every executable exchange route admits its actual Core child before owner waits.

@@ -54,16 +54,25 @@ def _kill_and_reap_verifier(process: subprocess.Popen[bytes]) -> bool:
     deadline = time.monotonic() + VERIFIER_CLEANUP_TIMEOUT_SECS
 
     def kill_group() -> bool:
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            elif process.poll() is None:  # pragma: no cover - POSIX release host
-                process.kill()
-        except ProcessLookupError:
-            return True
-        except OSError:
-            return False
-        return True
+        while True:
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                elif process.poll() is None:  # pragma: no cover - POSIX release host
+                    process.kill()
+                return True
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                # macOS answers this while the last members of the group exit, and until our
+                # exited child is reaped. A member that we may not signal stays, so its
+                # refusal lasts until the deadline.
+                if time.monotonic() >= deadline:
+                    return False
+            except OSError:
+                return False
+            process.poll()
+            time.sleep(0.01)
 
     try:
         signal_ok = kill_group()

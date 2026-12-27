@@ -13,7 +13,8 @@ fn retail_test_reserve_account() -> AccountId {
     AccountId::new(key.public_key().clone())
 }
 
-fn retail_cap_test_state() -> (State, AssetDefinitionId, AssetId, AssetId, AccountId) {
+pub(in crate::smartcontracts::isi::asset) fn retail_cap_test_state()
+-> (State, AssetDefinitionId, AssetId, AssetId, AccountId) {
     let domain_id = wonderland_domain_id();
     let domain = Domain::new(domain_id.clone()).build(&ALICE_ID);
     let carol_key = KeyPair::try_from_seed(vec![0xC1; 32], Algorithm::Ed25519)
@@ -62,7 +63,7 @@ fn retail_cap_test_state() -> (State, AssetDefinitionId, AssetId, AssetId, Accou
     )
 }
 
-fn seed_test_retail_policy(
+pub(in crate::smartcontracts::isi::asset) fn seed_test_retail_policy(
     stx: &mut StateTransaction<'_, '_>,
     definition_id: &AssetDefinitionId,
     cap: u32,
@@ -217,6 +218,50 @@ fn retail_debit_rejects_unbound_source_and_receiver() {
 }
 
 #[test]
+fn native_amx_day_admission_checks_both_original_parties_and_existing_usage_without_writes() {
+    use super::super::isi::admit_native_amx_delivery;
+    use iroha_data_model::sumeragi_amx::AmxTransferLegV1;
+
+    let (state, definition, source, alternate_source, carol) = retail_cap_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
+    block.admit_fastpq_source_for_testing(Hash::prehashed([0xD8; Hash::LENGTH]));
+    let mut stx = block.transaction();
+    stx.current_dataspace_id = Some(DataSpaceId::new(7));
+    stx.world.current_dataspace_id = Some(DataSpaceId::new(7));
+    seed_test_call_hash(&mut stx, 0xD8);
+    let mut leg = AmxTransferLegV1 {
+        source: alternate_source,
+        destination: BOB_ID.clone(),
+        retail_assessment: None,
+        amount: 2_u32.into(),
+    };
+    seed_test_retail_policy(&mut stx, &definition, 5, &[(carol.clone(), [0xA1; 32])]);
+    let error = admit_native_amx_delivery(&mut stx, &leg).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no issuer-signed identity binding")
+    );
+    seed_test_retail_policy(
+        &mut stx,
+        &definition,
+        5,
+        &[
+            (ALICE_ID.clone(), [0xA1; 32]),
+            (carol, [0xA1; 32]),
+            (BOB_ID.clone(), [0xB1; 32]),
+        ],
+    );
+    Transfer::asset_quantity(source, 3_u32, BOB_ID.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .unwrap();
+    assert!(admit_native_amx_delivery(&mut stx, &leg).unwrap());
+    assert!(admit_native_amx_delivery(&mut stx, &leg).unwrap());
+    leg.amount = 3_u32.into();
+    assert!(!admit_native_amx_delivery(&mut stx, &leg).unwrap());
+}
+
+#[test]
 fn retail_day_usage_is_shared_across_two_source_accounts() {
     let (state, definition, source, alternate_source, carol) = retail_cap_test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
@@ -322,6 +367,67 @@ fn atomic_batch_rejects_two_accounts_sharing_one_identity() {
 }
 
 #[test]
+fn sccp_retail_batch_rechecks_and_advances_the_original_usage_pair_once() {
+    let (state, definition, source, alternate, carol) = retail_cap_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
+    block.admit_fastpq_source_for_testing(Hash::prehashed([0xE4; Hash::LENGTH]));
+    let mut stx = block.transaction();
+    let space = DataSpaceId::new(7);
+    stx.current_dataspace_id = Some(space);
+    stx.world.current_dataspace_id = Some(space);
+    seed_test_call_hash(&mut stx, 0xE4);
+    seed_test_retail_policy(
+        &mut stx,
+        &definition,
+        5,
+        &[
+            (ALICE_ID.clone(), [0xA1; 32]),
+            (carol.clone(), [0xA1; 32]),
+            (BOB_ID.clone(), [0xB1; 32]),
+        ],
+    );
+    stx.world.add_account_permission(
+        &ALICE_ID,
+        Permission::from(
+            iroha_executor_data_model::permission::asset::CanTransferAsset {
+                asset: alternate.clone(),
+            },
+        ),
+    );
+    let key = RetailDailyUsageKeyV1 {
+        asset_definition_id: definition.clone(),
+        physical_dataspace: space,
+        identity: RetailIdentityCommitmentV1 { digest: [0xA1; 32] },
+        utc_day_start_ms: 86_400_000,
+    };
+    stx.world.smart_contract_state.insert(
+        retail_state::usage_key(&key),
+        norito::encode_canonical(&(key.clone(), Quantity::one())).unwrap(),
+    );
+    TransferAssetBatch::new(vec![
+        TransferAssetBatchEntry::with_leg_id(
+            "first",
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            definition.clone(),
+            2_u32,
+        ),
+        TransferAssetBatchEntry::with_leg_id("second", carol, BOB_ID.clone(), definition, 2_u32),
+    ])
+    .execute(&ALICE_ID, &mut stx)
+    .unwrap();
+    assert_eq!(asset_balance_or_zero(&stx, &source), Quantity::from(8_u32));
+    assert_eq!(
+        asset_balance_or_zero(&stx, &alternate),
+        Quantity::from(8_u32)
+    );
+    assert_eq!(
+        retail_state::usage_for_exact(stx.world(), &key).unwrap(),
+        Some(Quantity::from(5_u32))
+    );
+}
+
+#[test]
 fn retail_governed_direct_mint_and_burn_fail_before_mutation() {
     let (state, definition, source, _, _) = retail_cap_test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
@@ -367,8 +473,7 @@ fn policy_revision_cannot_be_used_to_reset_the_same_identity_day_usage() {
     )
     .expect("initial debit preflight")
     .expect("installed policy");
-    retail_state::put_usage(&mut stx.world, &first.key, &first.after)
-        .expect("test-only canonical usage write");
+    retail_state::put_usage(&mut stx.world, &first.after).expect("test-only canonical usage write");
 
     // A forged revision, even with a matching rewritten marker and bindings,
     // is rejected because first-release policy installation is immutable.
@@ -384,7 +489,7 @@ fn policy_revision_cannot_be_used_to_reset_the_same_identity_day_usage() {
     .expect_err("revision cannot reset DAY usage");
     assert!(error.to_string().contains("first-release policy revision"));
     assert_eq!(
-        retail_state::usage_for_exact(stx.world(), &first.key).expect("retained usage"),
+        retail_state::usage_for_exact(stx.world(), first.after.key()).expect("retained usage"),
         Some(Quantity::from(3_u32))
     );
 }

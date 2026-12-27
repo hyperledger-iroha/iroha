@@ -1,9 +1,9 @@
 //! Native, permissionless session lifecycle with wallet-bound funding and proof-only payouts.
 use super::{Error, Execute};
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
-use iroha_crypto::{Algorithm, Hash, Signature, derive_non_signing_ed25519_public_key};
+use iroha_crypto::{Algorithm, Hash, Signature};
 use iroha_data_model::{
-    IntoKeyValue, NetworkId,
+    IntoKeyValue,
     account::{Account, AccountId},
     asset::{AssetDefinitionId, AssetId},
     execution_proofs::{ExecutionProofEnvelopeV1, ExecutionProofVerificationV1},
@@ -11,9 +11,13 @@ use iroha_data_model::{
     isi::game::*,
 };
 use iroha_model_base::metadata::Metadata;
-use iroha_primitives::numeric::{MAX_DECIMAL_SCALE, Numeric, Quantity, RoundingMode};
+#[cfg(test)]
+use iroha_primitives::numeric::Numeric;
+use iroha_primitives::numeric::{MAX_DECIMAL_SCALE, Quantity};
 use mv::storage::StorageReadOnly;
 use norito::codec::Encode;
+#[path = "game_arena.rs"]
+pub mod arena;
 #[path = "game_items.rs"]
 pub(crate) mod items;
 #[path = "game_resources.rs"]
@@ -47,21 +51,7 @@ impl VerifiedGameMovement {
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvariantViolation(message.into().into())
 }
-/// Derive custody without ever deriving a signing scalar.
-pub fn game_custody_account_v1(
-    network: &NetworkId,
-    session: &Hash,
-    asset: &AssetDefinitionId,
-) -> AccountId {
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        b"iroha:game:custody:v1",
-        &[
-            network.as_bytes(),
-            session.as_ref(),
-            asset.to_string().as_bytes(),
-        ],
-    ))
-}
+pub use iroha_data_model::game::game_custody_account_v1;
 /// Check one exact custody key or funded-wallet reference count.
 pub(crate) fn retained_game_account(world: &impl WorldReadOnly, account: &AccountId) -> bool {
     world.game_custody_by_account().get(account).is_some()
@@ -77,19 +67,138 @@ pub(crate) fn retained_game_asset(world: &impl WorldReadOnly, asset: &AssetDefin
         .get(asset)
         .is_some_and(|count| *count != 0)
 }
-fn get(st: &StateTransaction<'_, '_>, id: &Hash) -> Result<GameSessionRecordV1, Error> {
-    st.world
-        .game_sessions
-        .get(id)
-        .cloned()
-        .ok_or_else(|| invalid("session does not exist"))
+fn replay_selected(world: &impl WorldReadOnly) -> bool {
+    crate::runtime::stock_replay::selected(world.runtime_selection())
 }
+
+fn stock_admission_open(st: &StateTransaction<'_, '_>) -> bool {
+    let selection = st.world.runtime_selection();
+    iroha_data_model::runtime::STOCK_REPLAY_WIRE_IDS
+        .iter()
+        .all(|wire| {
+            selection
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == *wire)
+                .is_some_and(|binding| {
+                    [binding.interface, binding.implementation]
+                        .iter()
+                        .all(|id| {
+                            crate::runtime::blocking_restriction(selection, id, st.block_height())
+                                .is_none()
+                        })
+                })
+        })
+}
+
+pub(super) fn get(st: &StateTransaction<'_, '_>, id: &Hash) -> Result<ReplayGameSessionV1, Error> {
+    let session = if replay_selected(&st.world) {
+        st.world.replay_game_sessions.get(id).cloned()
+    } else {
+        st.world
+            .game_sessions
+            .get(id)
+            .filter(|row| row.profile_id != stock_replay_profile_id_v1())
+            .cloned()
+            .map(Into::into)
+    }
+    .ok_or_else(|| invalid("session does not exist"))?;
+    if session.profile_id != session.manifest.profile_id {
+        return Err(invalid("session profile differs from its manifest"));
+    }
+    Ok(session)
+}
+/// The transaction layer authenticates the authority's committed account key.
+/// Any ML-DSA-65 account may relay Stock evidence, including nonparticipants.
+fn check_authority(manifest: &GameManifestV1, authority: &AccountId) -> Result<(), Error> {
+    if manifest.profile_id == stock_replay_profile_id_v1()
+        && authority.single_key_algorithm() != Ok(Algorithm::MlDsa)
+    {
+        return Err(invalid("Stock requires a single-key ML-DSA-65 account"));
+    }
+    Ok(())
+}
+/// Stock uses the exact state-dependent replay relation at settlement. No
+/// standalone proof, resource reservation or NFT wager is authorized here.
+/// Resolve the fee asset from the original consensus policy only on entry.
+/// Changes to later fee policy must never obstruct settlement or refunds.
+fn check_stock_asset(
+    st: &StateTransaction<'_, '_>,
+    manifest: &GameManifestV1,
+    asset: &AssetDefinitionId,
+) -> Result<(), Error> {
+    if manifest.profile_id == stock_replay_profile_id_v1()
+        && (manifest.payout_policy != GamePayoutPolicyV1::EqualWinnersOrRefund
+            || &crate::executor::root_fees::execution_custody_policy(st)?.fee_asset_id != asset)
+    {
+        return Err(invalid(
+            "Stock stakes require the ledger fee asset and equal winners or refund",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the prospective Stock roster before any debit. In particular a
+/// controller reused as a gameplay key must not leave an unstartable lobby.
+fn check_stock_admission(
+    session: &ReplayGameSessionV1,
+    entrant: &GameParticipantV1,
+) -> Result<(), Error> {
+    crate::execution_proofs::validate_game_manifest_v1(&session.manifest)
+        .map_err(|e| invalid(format!("compiled Stock manifest rejected: {e}")))?;
+    if session.profile_id != stock_replay_profile_id_v1()
+        || session.manifest.profile_id != session.profile_id
+        || session.manifest_hash
+            != game_message_hash_v1(&session.network_id, "session-manifest", &session.manifest)
+        || session.custody
+            != game_custody_account_v1(
+                &session.network_id,
+                &session.session_id,
+                &session.asset_definition,
+            )
+        || session.participants.len() >= usize::from(session.manifest.max_participants)
+        || !session.payout_claims.is_empty()
+    {
+        return Err(invalid(
+            "Stock funding terms differ from the original lobby",
+        ));
+    }
+    let mut admission = GameAdmissionBodyV1::from_replay_session(session);
+    admission.participants.push(GameAdmissionParticipantV1 {
+        account: entrant.account.clone(),
+        input_key: entrant.input_key.clone(),
+        application_data: entrant.application_data.clone(),
+    });
+    admission
+        .validate_for_manifest(&session.manifest)
+        .map_err(invalid)?;
+    let mut pool = Quantity::zero();
+    for player in &admission.participants {
+        crate::execution_proofs::validate_game_participant_v1(
+            &session.manifest,
+            &player.application_data,
+        )
+        .map_err(|e| invalid(format!("compiled Stock participant rejected: {e}")))?;
+    }
+    for _ in &session.participants {
+        pool = pool
+            .checked_add(&session.stake)
+            .map_err(|_| invalid("Stock pool overflow"))?;
+    }
+    if pool != session.liability {
+        return Err(invalid(
+            "Stock lobby liability differs from admitted stakes",
+        ));
+    }
+    Ok(())
+}
+
 fn next_deadline(st: &StateTransaction<'_, '_>, blocks: u64) -> Result<u64, Error> {
     st.block_height()
         .checked_add(blocks)
         .ok_or_else(|| invalid("session deadline height overflow"))
 }
-fn active_slots(session: &GameSessionRecordV1) -> Vec<usize> {
+fn active_slots(session: &ReplayGameSessionV1) -> Vec<usize> {
     session
         .participants
         .iter()
@@ -98,21 +207,26 @@ fn active_slots(session: &GameSessionRecordV1) -> Vec<usize> {
         .collect()
 }
 fn verify_signature(
+    manifest: &GameManifestV1,
     key: &iroha_crypto::PublicKey,
     signature: &Signature,
-    hash: &Hash,
+    message: &[u8],
 ) -> Result<(), Error> {
-    if key.algorithm() != Algorithm::Ed25519 || signature.payload().len() != 64 {
-        return Err(invalid("session signatures require canonical Ed25519"));
+    let algorithm = manifest.gameplay_algorithm();
+    if key.try_algorithm().ok() != Some(algorithm)
+        || signature.payload().len() != algorithm.signature_payload_len()
+    {
+        return Err(invalid(
+            "session signature does not match its execution profile",
+        ));
     }
-    signature
-        .verify(key, hash.as_ref())
+    super::helpers::verify_signature_for_signer(signature, key, message)
         .map_err(|_| invalid("invalid session gameplay signature"))
 }
 fn verify_joint(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     signatures: &[GameSlotSignatureV1],
-    hash: &Hash,
+    message: &[u8],
 ) -> Result<(), Error> {
     // Removed participants may still own a winning claim. Their signature remains
     // necessary for optional checkpoints; forced progress never needs it.
@@ -129,27 +243,15 @@ fn verify_joint(
             ));
         }
         verify_signature(
+            &session.manifest,
             &session.participants[slot].input_key,
             &signature.signature,
-            hash,
+            message,
         )?;
     }
     Ok(())
 }
-/// Hash the exact chain-selected history, not a relayer-provided projection.
-pub fn game_dispute_root_v1(session: &GameSessionRecordV1) -> Hash {
-    game_message_hash_v1(
-        &session.network_id,
-        "dispute-history",
-        &(
-            session.session_id,
-            session.epoch,
-            session.checkpoint.as_ref().map(|c| c.checkpoint),
-            session.transcript_anchors.clone(),
-            session.forced_batches.clone(),
-        ),
-    )
-}
+pub use iroha_data_model::game::replay_game_dispute_root_v1;
 fn changed_reference_count(current: Option<&u32>, add: bool) -> Result<u32, Error> {
     let current = current.copied().unwrap_or_default();
     if add {
@@ -159,7 +261,7 @@ fn changed_reference_count(current: Option<&u32>, add: bool) -> Result<u32, Erro
     }
     .ok_or_else(|| invalid("game retention reference count overflow or underflow"))
 }
-pub(crate) fn referenced_game_wallets(session: &GameSessionRecordV1) -> Vec<AccountId> {
+pub(crate) fn referenced_game_wallets(session: &ReplayGameSessionV1) -> Vec<AccountId> {
     if (!session.item_stakes.is_empty() || !session.resources.is_empty())
         && !matches!(session.phase, GamePhaseV1::Settled | GamePhaseV1::Cancelled)
     {
@@ -191,9 +293,20 @@ pub(crate) fn referenced_game_wallets(session: &GameSessionRecordV1) -> Vec<Acco
 /// Update only the at-most-32 participant keys affected by this transition.
 fn update_session_indexes(
     st: &mut StateTransaction<'_, '_>,
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
 ) -> Result<(), Error> {
-    let old = st.world.game_sessions.get(&session.session_id);
+    let predecessor;
+    let old = if replay_selected(&st.world) {
+        st.world.replay_game_sessions.get(&session.session_id)
+    } else {
+        predecessor = st
+            .world
+            .game_sessions
+            .get(&session.session_id)
+            .cloned()
+            .map(Into::into);
+        predecessor.as_ref()
+    };
     if old.is_some_and(|old| {
         old.custody != session.custody || old.asset_definition != session.asset_definition
     }) {
@@ -290,12 +403,12 @@ fn update_session_indexes(
     }
     Ok(())
 }
-fn save(st: &mut StateTransaction<'_, '_>, mut session: GameSessionRecordV1) -> Result<(), Error> {
+fn save(st: &mut StateTransaction<'_, '_>, mut session: ReplayGameSessionV1) -> Result<(), Error> {
     session.revision = session
         .revision
         .checked_add(1)
         .ok_or_else(|| invalid("session revision overflow"))?;
-    session.dispute_root = game_dispute_root_v1(&session);
+    session.dispute_root = replay_game_dispute_root_v1(&session);
     update_session_indexes(st, &session)?;
     st.world.emit_events(Some(
         iroha_data_model::events::data::game::GameSessionEventV1 {
@@ -309,12 +422,20 @@ fn save(st: &mut StateTransaction<'_, '_>, mut session: GameSessionRecordV1) -> 
             terminal_at_height: session.terminal_at_height,
         },
     ));
-    st.world.game_sessions.insert(session.session_id, session);
+    if replay_selected(&st.world) {
+        st.world
+            .replay_game_sessions
+            .insert(session.session_id, session);
+    } else {
+        st.world
+            .game_sessions
+            .insert(session.session_id, session.try_into().map_err(invalid)?);
+    }
     Ok(())
 }
 fn validate_checkpoint(
-    session: &GameSessionRecordV1,
-    checkpoint: &SignedGameCheckpointV1,
+    session: &ReplayGameSessionV1,
+    checkpoint: &SignedStockCheckpointV1,
 ) -> Result<(), Error> {
     let cp = &checkpoint.checkpoint;
     let tick_in_range = (session.next_tick..=session.manifest.max_ticks).contains(&cp.tick);
@@ -336,14 +457,35 @@ fn validate_checkpoint(
     {
         return Err(invalid("conflicting session checkpoint at same tick"));
     }
+    if session.profile_id == stock_replay_profile_id_v1() {
+        if session.pending_certificate.is_some()
+            || checkpoint.replay.is_empty()
+            || checkpoint.replay.len() > GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1
+        {
+            return Err(invalid(
+                "Stock checkpoint requires a bounded replay and no pending controls",
+            ));
+        }
+        verify_joint(
+            session,
+            &checkpoint.signatures,
+            &stock::stock_checkpoint_message_v1(session, checkpoint),
+        )?;
+        crate::execution_proofs::validate_stock_checkpoint_v1(session, checkpoint)
+            .map_err(|error| invalid(format!("invalid Stock checkpoint: {error}")))?;
+        return Ok(());
+    }
+    if !checkpoint.replay.is_empty() {
+        return Err(invalid("unexpected checkpoint replay for this profile"));
+    }
     verify_joint(
         session,
         &checkpoint.signatures,
-        &game_message_hash_v1(&session.network_id, "checkpoint", cp),
+        game_message_hash_v1(&session.network_id, "checkpoint", cp).as_ref(),
     )
 }
 fn validate_frontier(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     checkpoint: &GameCheckpointV1,
     frontier: &GameCommitmentSetV1,
 ) -> Result<(), Error> {
@@ -361,11 +503,88 @@ fn validate_frontier(
     verify_joint(
         session,
         &frontier.signatures,
-        &game_commitment_set_hash_v1(&session.network_id, frontier),
+        game_commitment_set_hash_v1(&session.network_id, frontier).as_ref(),
     )
 }
+/// The certificate covers every original slot. A removed Stock slot cannot
+/// contribute a commitment or reveal to a later forced batch.
+fn frontier_commitments(
+    session: &ReplayGameSessionV1,
+    frontier: &GameCommitmentSetV1,
+) -> Vec<Option<Hash>> {
+    let stock = session.profile_id == stock_replay_profile_id_v1();
+    frontier
+        .commitments
+        .iter()
+        .zip(&session.participants)
+        .map(|(commitment, player)| (!stock || player.dnf_at_tick.is_none()).then_some(*commitment))
+        .collect()
+}
+/// Revalidate retained Stock evidence before a restored session can authorize transitions.
+pub(crate) fn validate_restored_game_history(session: &ReplayGameSessionV1) -> Result<(), String> {
+    if session.profile_id != stock_replay_profile_id_v1() {
+        if session
+            .checkpoint
+            .as_ref()
+            .is_some_and(|signed| !signed.replay.is_empty())
+        {
+            return Err("unexpected checkpoint replay for this profile".into());
+        }
+        return Ok(());
+    }
+    if session.revision == 0
+        || (session.phase == GamePhaseV1::Settled) != session.verification_id.is_some()
+        || session.dispute_root != replay_game_dispute_root_v1(session)
+    {
+        return Err("invalid restored Stock revision, receipt or dispute commitment".into());
+    }
+    if matches!(session.phase, GamePhaseV1::Lobby | GamePhaseV1::Cancelled) {
+        if session.checkpoint.is_some()
+            || session.pending_certificate.is_some()
+            || session.next_tick != 0
+            || session.epoch != 0
+            || !session.input_commitments.is_empty()
+            || !session.input_reveals.is_empty()
+            || !session.transcript_anchors.is_empty()
+            || !session.forced_batches.is_empty()
+            || session
+                .participants
+                .iter()
+                .any(|player| player.dnf_at_tick.is_some())
+            || session.result.is_some()
+            || session.verification_id.is_some()
+            || (session.phase == GamePhaseV1::Lobby && session.roster_hash != Hash::new([]))
+        {
+            return Err("unstarted Stock session contains gameplay evidence".into());
+        }
+        return Ok(());
+    }
+    let signed = session
+        .checkpoint
+        .as_ref()
+        .ok_or("started Stock session lacks a checkpoint")?;
+    if signed.replay.len() > GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1 {
+        return Err("restored Stock checkpoint replay exceeds its bound".into());
+    }
+    if let Some(frontier) = &session.pending_certificate {
+        validate_frontier(session, &signed.checkpoint, frontier)
+            .map_err(|error| format!("invalid restored Stock frontier: {error}"))?;
+        if session.next_tick != frontier.start_tick
+            || !matches!(
+                session.phase,
+                GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint | GamePhaseV1::ForcedReveal
+            )
+            || (session.phase == GamePhaseV1::ForcedReveal
+                && session.input_commitments != frontier_commitments(session, frontier))
+        {
+            return Err("restored Stock frontier differs from selected controls".into());
+        }
+    }
+    crate::execution_proofs::validate_retained_stock_history_v1(session)
+        .map_err(|error| format!("invalid restored Stock history: {error}"))
+}
 fn validate_invitation(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     wallet: &AccountId,
     input_key: &iroha_crypto::PublicKey,
     application_data: &[u8],
@@ -374,15 +593,17 @@ fn validate_invitation(
     match (&session.manifest.access, invitation) {
         (GameAccessV1::Public, None) => Ok(()),
         (GameAccessV1::Invite(key), Some(signature)) => verify_signature(
+            &session.manifest,
             key,
             signature,
-            &game_invitation_hash_v1(
+            game_invitation_hash_v1(
                 &session.network_id,
                 session.session_id,
                 wallet,
                 input_key,
                 application_data,
-            ),
+            )
+            .as_ref(),
         ),
         _ => Err(invalid("session invitation missing or not applicable")),
     }
@@ -424,13 +645,27 @@ impl Execute for OpenGameSessionV1 {
                 "invalid session rules, positive stake, or bounded join deadline",
             ));
         }
-        if st.world.game_sessions.get(&self.session_id).is_some() {
+        let selected = replay_selected(&st.world);
+        if self.manifest.profile_id == stock_replay_profile_id_v1() && !stock_admission_open(st) {
+            return Err(invalid("Stock replay is not selected"));
+        }
+        if if selected {
+            st.world
+                .replay_game_sessions
+                .get(&self.session_id)
+                .is_some()
+        } else {
+            st.world.game_sessions.get(&self.session_id).is_some()
+        } {
             return Err(invalid("session id already used"));
         }
+        check_authority(&self.manifest, authority)?;
         if let GameAccessV1::Invite(key) = &self.manifest.access
-            && key.algorithm() != Algorithm::Ed25519
+            && key.try_algorithm().ok() != Some(self.manifest.gameplay_algorithm())
         {
-            return Err(invalid("session invitation key must use Ed25519"));
+            return Err(invalid(
+                "session invitation key does not match its execution profile",
+            ));
         }
         st.world.account(authority)?;
         crate::execution_proofs::validate_game_manifest_v1(&self.manifest)
@@ -438,6 +673,7 @@ impl Execute for OpenGameSessionV1 {
         let payout_scale = if self.stake.is_zero() {
             0
         } else {
+            check_stock_asset(st, &self.manifest, &self.asset_definition)?;
             if st
                 .world
                 .asset_definition(&self.asset_definition)?
@@ -471,7 +707,7 @@ impl Execute for OpenGameSessionV1 {
             .into_key_value();
             st.world.accounts.insert(id, value);
         }
-        let session = GameSessionRecordV1 {
+        let session = ReplayGameSessionV1 {
             version: 1,
             network_id: network,
             session_id: self.session_id,
@@ -514,6 +750,7 @@ impl Execute for JoinGameSessionV1 {
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         // The endpoint that displays a lobby cannot authorize a different debit.
         // Compare the wallet-signed terms before all admission and funding work.
         if self.expected_manifest_hash != session.manifest_hash
@@ -536,7 +773,17 @@ impl Execute for JoinGameSessionV1 {
         let profile =
             crate::execution_proofs::compiled_execution_profile_v1(&session.profile_id)
                 .ok_or_else(|| invalid("execution profile is not compiled in this runtime"))?;
-        if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {
+        if profile.profile_id == stock_replay_profile_id_v1() {
+            if !stock_admission_open(st) {
+                return Err(invalid("Stock admission is restricted"));
+            }
+            if !self.resources.is_empty() || session.network_id != *st.network_id() {
+                return Err(invalid("Stock requires local fungible-only admission"));
+            }
+            if !session.stake.is_zero() {
+                check_stock_asset(st, &session.manifest, &session.asset_definition)?;
+            }
+        } else if (!session.stake.is_zero() || !self.resources.is_empty()) && !profile.qualified {
             return Err(invalid(
                 "execution proof profile has not passed qualification; funding disabled",
             ));
@@ -547,7 +794,7 @@ impl Execute for JoinGameSessionV1 {
             || session.participants.len() >= usize::from(session.manifest.max_participants)
             || self.application_data.len()
                 > usize::from(session.manifest.max_participant_data_bytes)
-            || self.input_key.algorithm() != Algorithm::Ed25519
+            || self.input_key.try_algorithm().ok() != Some(session.manifest.gameplay_algorithm())
             || session
                 .participants
                 .iter()
@@ -573,6 +820,9 @@ impl Execute for JoinGameSessionV1 {
             application_data: self.application_data,
             dnf_at_tick: None,
         };
+        if profile.profile_id == stock_replay_profile_id_v1() {
+            check_stock_admission(&session, &participant)?;
+        }
         let equipment = resources::prepare_admission(st, &session, &participant, &self.resources)?;
         let liability = session
             .liability
@@ -600,10 +850,11 @@ impl Execute for JoinGameSessionV1 {
 impl Execute for StartGameSessionV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::Lobby
             || session.participants.len() < usize::from(session.manifest.min_participants)
             || (session.participants.len() < usize::from(session.manifest.max_participants)
@@ -613,8 +864,10 @@ impl Execute for StartGameSessionV1 {
                 "session starts when its participant limit is reached or join deadline has passed",
             ));
         }
-        let admission = GameAdmissionBodyV1::from_session(&session);
-        admission.validate().map_err(invalid)?;
+        let admission = GameAdmissionBodyV1::from_replay_session(&session);
+        admission
+            .validate_for_manifest(&session.manifest)
+            .map_err(invalid)?;
         session.roster_hash =
             game_roster_hash_v1(&session.network_id, &session.session_id, &admission);
         let state_root = crate::execution_proofs::initial_game_state_root_v1(
@@ -632,7 +885,7 @@ impl Execute for StartGameSessionV1 {
                 dnf_events: Vec::new(),
             },
         );
-        session.checkpoint = Some(SignedGameCheckpointV1 {
+        session.checkpoint = Some(SignedStockCheckpointV1 {
             checkpoint: GameCheckpointV1 {
                 session_id: session.session_id,
                 epoch: session.epoch,
@@ -642,6 +895,7 @@ impl Execute for StartGameSessionV1 {
                 terminal: false,
             },
             signatures: Vec::new(),
+            replay: Vec::new(),
         });
         session.phase = GamePhaseV1::Playing;
         session.deadline_height = next_deadline(st, 300)?;
@@ -653,79 +907,111 @@ impl Execute for StartGameSessionV1 {
 impl Execute for CommitGameCheckpointV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let mut session = get(st, &self.session_id)?;
-        if !matches!(
-            session.phase,
-            GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint | GamePhaseV1::ForcedCommit
-        ) || (session.phase == GamePhaseV1::SelectingCheckpoint
-            && st.block_height() > session.deadline_height)
-        {
-            return Err(invalid("session checkpoint phase is sealed"));
-        }
-        if session.phase == GamePhaseV1::ForcedCommit {
-            // Resumption must certify newly resolved controls in a new epoch. A
-            // pre-dispute certificate must never restart the same deadline cycle.
-            let tick = self.checkpoint.checkpoint.tick;
-            if tick != session.next_tick
-                || !session.forced_batches.last().is_some_and(|batch| {
-                    batch
-                        .start_tick
-                        .checked_add(u32::from(session.manifest.batch_ticks))
-                        == Some(tick)
-                        && batch.epoch.checked_add(1) == Some(session.epoch)
-                })
-                || session
-                    .checkpoint
-                    .as_ref()
-                    .is_some_and(|old| tick <= old.checkpoint.tick)
-                || session.input_commitments.iter().any(Option::is_some)
-            {
-                return Err(invalid(
-                    "session resumption must certify a newly completed forced batch",
-                ));
-            }
-        }
-        validate_checkpoint(&session, &self.checkpoint)?;
-        if let Some(frontier) = &self.frontier {
-            validate_frontier(&session, &self.checkpoint.checkpoint, frontier)?;
-        }
-        if let Some(old) = &session.pending_certificate
-            && self.checkpoint.checkpoint.tick == old.start_tick
-            && self.frontier.as_ref() != Some(old)
-        {
-            return Err(invalid(
-                "certified pending controls cannot be discarded or replaced",
-            ));
-        }
-        session.next_tick = self.checkpoint.checkpoint.tick;
-        session.checkpoint = Some(self.checkpoint);
-        session.pending_certificate = self.frontier;
-        if session.phase == GamePhaseV1::ForcedCommit {
-            session.phase = GamePhaseV1::Playing;
-            session.deadline_height = next_deadline(st, 300)?;
-        }
-        // A challenge window always remains fixed even when a terminal certificate arrives.
-        if session.phase == GamePhaseV1::Playing
-            && session
+        commit_checkpoint(
+            st,
+            authority,
+            CommitStockCheckpointV1::new(self.session_id, self.checkpoint.into(), self.frontier),
+            false,
+        )
+    }
+}
+impl Execute for CommitStockCheckpointV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        st: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        commit_checkpoint(st, authority, self, true)
+    }
+}
+
+fn commit_checkpoint(
+    st: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    incoming: CommitStockCheckpointV1,
+    stock: bool,
+) -> Result<(), Error> {
+    let mut session = get(st, &incoming.session_id)?;
+    if stock != (session.profile_id == stock_replay_profile_id_v1())
+        || (stock && !replay_selected(&st.world))
+    {
+        return Err(invalid(
+            "checkpoint instruction does not match selected game profile",
+        ));
+    }
+    check_authority(&session.manifest, authority)?;
+    if !matches!(
+        session.phase,
+        GamePhaseV1::Playing | GamePhaseV1::SelectingCheckpoint | GamePhaseV1::ForcedCommit
+    ) || (session.phase == GamePhaseV1::SelectingCheckpoint
+        && st.block_height() > session.deadline_height)
+    {
+        return Err(invalid("session checkpoint phase is sealed"));
+    }
+    if session.phase == GamePhaseV1::ForcedCommit {
+        // Resumption must certify newly resolved controls in a new epoch. A
+        // pre-dispute certificate must never restart the same deadline cycle.
+        let tick = incoming.checkpoint.checkpoint.tick;
+        if tick != session.next_tick
+            || !session.forced_batches.last().is_some_and(|batch| {
+                batch
+                    .start_tick
+                    .checked_add(u32::from(session.manifest.batch_ticks))
+                    == Some(tick)
+                    && batch.epoch.checked_add(1) == Some(session.epoch)
+            })
+            || session
                 .checkpoint
                 .as_ref()
-                .is_some_and(|c| c.checkpoint.terminal)
+                .is_some_and(|old| tick <= old.checkpoint.tick)
+            || session.input_commitments.iter().any(Option::is_some)
         {
-            session.phase = GamePhaseV1::AwaitingProof;
+            return Err(invalid(
+                "session resumption must certify a newly completed forced batch",
+            ));
         }
-        save(st, session)
     }
+    validate_checkpoint(&session, &incoming.checkpoint)?;
+    if let Some(frontier) = &incoming.frontier {
+        validate_frontier(&session, &incoming.checkpoint.checkpoint, frontier)?;
+    }
+    if let Some(old) = &session.pending_certificate
+        && incoming.checkpoint.checkpoint.tick == old.start_tick
+        && incoming.frontier.as_ref() != Some(old)
+    {
+        return Err(invalid(
+            "certified pending controls cannot be discarded or replaced",
+        ));
+    }
+    session.next_tick = incoming.checkpoint.checkpoint.tick;
+    session.checkpoint = Some(incoming.checkpoint);
+    session.pending_certificate = incoming.frontier;
+    if session.phase == GamePhaseV1::ForcedCommit {
+        session.phase = GamePhaseV1::Playing;
+        session.deadline_height = next_deadline(st, 300)?;
+    }
+    // A challenge window always remains fixed even when a terminal certificate arrives.
+    if session.phase == GamePhaseV1::Playing
+        && session
+            .checkpoint
+            .as_ref()
+            .is_some_and(|c| c.checkpoint.terminal)
+    {
+        session.phase = GamePhaseV1::AwaitingProof;
+    }
+    save(st, session)
 }
 impl Execute for ChallengeGameSessionV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::Playing || self.epoch != session.epoch {
             return Err(invalid("session challenge is stale or already active"));
         }
@@ -737,13 +1023,15 @@ impl Execute for ChallengeGameSessionV1 {
             return Err(invalid("DNF participant cannot restart play"));
         }
         verify_signature(
+            &session.manifest,
             &participant.input_key,
             &self.signature,
-            &game_message_hash_v1(
+            game_message_hash_v1(
                 &session.network_id,
                 "challenge",
                 &(session.session_id, session.epoch, self.slot),
-            ),
+            )
+            .as_ref(),
         )?;
         session.phase = GamePhaseV1::SelectingCheckpoint;
         session.deadline_height = next_deadline(st, GAME_CHECKPOINT_WINDOW_BLOCKS_V1)?;
@@ -753,11 +1041,12 @@ impl Execute for ChallengeGameSessionV1 {
 impl Execute for CommitGameInputsV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let input = self.input;
         let mut session = get(st, &input.session_id)?;
+        check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedCommit
             || st.block_height() > session.deadline_height
             || input.epoch != session.epoch
@@ -776,9 +1065,10 @@ impl Execute for CommitGameInputsV1 {
             return Err(invalid("DNF slot has no gameplay authority"));
         }
         verify_signature(
+            &session.manifest,
             &participant.input_key,
             &input.signature,
-            &game_input_message_hash_v1(&session.network_id, &input),
+            game_input_message_hash_v1(&session.network_id, &input).as_ref(),
         )?;
         if session.input_commitments[slot].is_some_and(|old| old != input.commitment) {
             return Err(invalid("session input commitment cannot be replaced"));
@@ -797,11 +1087,12 @@ impl Execute for CommitGameInputsV1 {
 impl Execute for RevealGameInputsV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let input = self.reveal;
         let mut session = get(st, &input.session_id)?;
+        check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::ForcedReveal
             || st.block_height() > session.deadline_height
             || input.epoch != session.epoch
@@ -842,7 +1133,7 @@ impl Execute for RevealGameInputsV1 {
 }
 fn advance_batch(
     st: &StateTransaction<'_, '_>,
-    session: &mut GameSessionRecordV1,
+    session: &mut ReplayGameSessionV1,
     expired: bool,
 ) -> Result<(), Error> {
     let mut dnf_slots = Vec::new();
@@ -905,10 +1196,11 @@ fn advance_batch(
 impl Execute for AdvanceGameDeadlineV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         if st.block_height() <= session.deadline_height {
             return Err(invalid("session deadline has not expired"));
         }
@@ -925,8 +1217,7 @@ impl Execute for AdvanceGameDeadlineV1 {
                 {
                     session.phase = GamePhaseV1::AwaitingProof;
                 } else if let Some(frontier) = &session.pending_certificate {
-                    session.input_commitments =
-                        frontier.commitments.iter().copied().map(Some).collect();
+                    session.input_commitments = frontier_commitments(&session, frontier);
                     session.phase = GamePhaseV1::ForcedReveal;
                     session.deadline_height = next_deadline(st, GAME_INPUT_WINDOW_BLOCKS_V1)?;
                 } else {
@@ -950,55 +1241,7 @@ fn winner_amounts(
     recipient_count: usize,
     scale: u32,
 ) -> Result<Vec<Quantity>, Error> {
-    if recipient_count == 0
-        || recipient_count > GAME_MAX_PARTICIPANTS_V1
-        || scale > MAX_DECIMAL_SCALE
-        || pool.scale() > scale
-    {
-        return Err(invalid(
-            "session payout recipient count or precision is invalid",
-        ));
-    }
-    if recipient_count == 1 {
-        return Ok(vec![pool.clone()]);
-    }
-    let share = pool
-        .try_mul_div_decimal_round(
-            &Numeric::one(),
-            &Numeric::from(recipient_count as u64),
-            scale,
-            RoundingMode::Floor,
-        )
-        .map_err(|_| invalid("session payout division overflow"))?;
-    let quantum = Quantity::try_from_numeric(
-        Numeric::try_new(1_u32, scale)
-            .map_err(|_| invalid("session payout quantum cannot be represented"))?,
-    )
-    .map_err(|_| invalid("session payout quantum cannot be represented"))?;
-    let mut remaining = pool.clone();
-    let mut amounts = vec![share; recipient_count];
-    for amount in &amounts {
-        remaining = remaining
-            .checked_sub(amount)
-            .map_err(|_| invalid("session payout liability underflow"))?;
-    }
-    for amount in &mut amounts {
-        if remaining.is_zero() {
-            break;
-        }
-        remaining = remaining
-            .checked_sub(&quantum)
-            .map_err(|_| invalid("session payout remainder is below its frozen quantum"))?;
-        *amount = amount
-            .checked_add(&quantum)
-            .map_err(|_| invalid("session payout residual unit overflow"))?;
-    }
-    if !remaining.is_zero() {
-        return Err(invalid(
-            "session payout remainder exceeds one unit per winner",
-        ));
-    }
-    Ok(amounts)
+    iroha_data_model::game::game_winner_amounts_v1(pool, recipient_count, scale).map_err(invalid)
 }
 /// Reject otherwise legal large stakes whose fractional winnings cannot be represented.
 /// This bounded admission check runs before custody can receive any entry funds.
@@ -1036,7 +1279,7 @@ fn refund_amounts(stake: &Quantity, pool: &Quantity, count: usize) -> Result<Vec
 }
 /// Recompute immutable closed-session awards when rebuilding skipped custody guards.
 pub(crate) fn expected_game_awards_v1(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
 ) -> Result<Vec<(u8, Quantity)>, Error> {
     let refund = match session.phase {
         GamePhaseV1::Cancelled => true,
@@ -1091,7 +1334,7 @@ pub(crate) fn expected_game_awards_v1(
 }
 fn payout(
     st: &mut StateTransaction<'_, '_>,
-    session: &mut GameSessionRecordV1,
+    session: &mut ReplayGameSessionV1,
     recipients: &[usize],
     refund: bool,
 ) -> Result<(), Error> {
@@ -1151,13 +1394,15 @@ fn payout(
     Ok(())
 }
 fn validate_statement(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     proof: &ExecutionProofEnvelopeV1,
     outcome: &GameOutcomeV1,
 ) -> Result<(), Error> {
     let statement = &proof.statement;
-    let admission = GameAdmissionBodyV1::from_session(session);
-    admission.validate().map_err(invalid)?;
+    let admission = GameAdmissionBodyV1::from_replay_session(session);
+    admission
+        .validate_for_manifest(&session.manifest)
+        .map_err(invalid)?;
     if session.roster_hash
         != game_roster_hash_v1(&session.network_id, &session.session_id, &admission)
     {
@@ -1206,23 +1451,61 @@ fn validate_statement(
 impl Execute for SettleGameSessionV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let mut session = get(st, &self.session_id)?;
-        if !matches!(
-            session.phase,
-            GamePhaseV1::AwaitingProof | GamePhaseV1::ForcedCommit | GamePhaseV1::ForcedReveal
-        ) {
-            return Err(invalid(
-                "session history selection is not sealed for terminal proof",
-            ));
-        }
-        validate_statement(&session, &self.proof, &self.outcome)?;
+        settle_session(st, authority, self, false)
+    }
+}
+impl Execute for SettleStockSessionV1 {
+    fn execute(
+        self,
+        authority: &AccountId,
+        st: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        settle_session(
+            st,
+            authority,
+            SettleGameSessionV1::new(self.session_id, self.proof, self.outcome),
+            true,
+        )
+    }
+}
+fn settle_session(
+    st: &mut StateTransaction<'_, '_>,
+    authority: &AccountId,
+    incoming: SettleGameSessionV1,
+    stock: bool,
+) -> Result<(), Error> {
+    let mut session = get(st, &incoming.session_id)?;
+    if stock != (session.profile_id == stock_replay_profile_id_v1())
+        || (stock && !replay_selected(&st.world))
+    {
+        return Err(invalid(
+            "settlement instruction does not match selected game profile",
+        ));
+    }
+    check_authority(&session.manifest, authority)?;
+    if !matches!(
+        session.phase,
+        GamePhaseV1::AwaitingProof | GamePhaseV1::ForcedCommit | GamePhaseV1::ForcedReveal
+    ) {
+        return Err(invalid(
+            "session history selection is not sealed for terminal proof",
+        ));
+    }
+    validate_statement(&session, &incoming.proof, &incoming.outcome)?;
+    if session.profile_id == stock_replay_profile_id_v1() {
+        crate::execution_proofs::verify_stock_settlement_v1(
+            &session,
+            &incoming.proof,
+            &incoming.outcome,
+        )
+    } else {
         crate::execution_proofs::verify_game_proof_for_history_v1(
-            &self.proof,
+            &incoming.proof,
             &session.manifest,
-            &self.outcome,
+            &incoming.outcome,
             crate::execution_proofs::GameProofHistoryV1 {
                 checkpoint: session.checkpoint.as_ref().map(|c| &c.checkpoint),
                 anchors: &session.transcript_anchors,
@@ -1231,33 +1514,39 @@ impl Execute for SettleGameSessionV1 {
                 epoch: session.epoch,
             },
         )
-        .map_err(|e| invalid(format!("execution proof rejected: {e}")))?;
-        let recipients = if self.outcome.winner_slots.is_empty() {
-            (0..session.participants.len()).collect::<Vec<_>>()
-        } else {
-            self.outcome
-                .winner_slots
-                .iter()
-                .map(|s| usize::from(*s))
-                .collect()
-        };
-        let item_payouts = items::prepare_item_payouts(st, &session, &self.outcome.winner_slots)?;
-        let verification_id = retain_execution_verification(st, &self.proof);
-        payout(
-            st,
-            &mut session,
-            &recipients,
-            self.outcome.winner_slots.is_empty(),
-        )?;
-        items::apply_item_payouts(st, &mut session, item_payouts);
-        session.verification_id = Some(verification_id);
-        session.terminal_at_height = Some(st.block_height());
-        session.phase = GamePhaseV1::Settled;
-        session.result = Some(self.outcome);
-        save(st, session)
     }
+    .map_err(|e| invalid(format!("execution proof rejected: {e}")))?;
+    let recipients = if incoming.outcome.winner_slots.is_empty() {
+        (0..session.participants.len()).collect::<Vec<_>>()
+    } else {
+        incoming
+            .outcome
+            .winner_slots
+            .iter()
+            .map(|s| usize::from(*s))
+            .collect()
+    };
+    let item_payouts = items::prepare_item_payouts(st, &session, &incoming.outcome.winner_slots)?;
+    let verification_id = retain_execution_verification(st, &incoming.proof);
+    payout(
+        st,
+        &mut session,
+        &recipients,
+        incoming.outcome.winner_slots.is_empty(),
+    )?;
+    items::apply_item_payouts(st, &mut session, item_payouts);
+    session.verification_id = Some(verification_id);
+    session.terminal_at_height = Some(st.block_height());
+    session.phase = GamePhaseV1::Settled;
+    session.result = Some(incoming.outcome);
+    save(st, session)
 }
 fn register_compiled_profile(st: &mut StateTransaction<'_, '_>, id: Hash) -> Result<(), Error> {
+    if id == stock_replay_profile_id_v1() && !stock_admission_open(st) {
+        return Err(invalid(
+            "Stock profile registration requires open admission",
+        ));
+    }
     let profile = crate::execution_proofs::compiled_execution_profile_v1(&id)
         .ok_or_else(|| invalid("profile is not a compiled immutable execution relation"))?;
     if let Some(existing) = st.world.execution_proof_profiles.get(&id) {
@@ -1327,10 +1616,11 @@ impl Execute for VerifyExecutionProofV1 {
 impl Execute for ExpireGameSessionV1 {
     fn execute(
         self,
-        _authority: &AccountId,
+        authority: &AccountId,
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
         if session.phase != GamePhaseV1::Lobby
             || st.block_height() <= session.deadline_height
             || session.participants.len() >= usize::from(session.manifest.min_participants)
@@ -1345,8 +1635,10 @@ impl Execute for ExpireGameSessionV1 {
         items::apply_item_payouts(st, &mut session, item_payouts);
         session.phase = GamePhaseV1::Cancelled;
         session.terminal_at_height = Some(st.block_height());
-        let admission = GameAdmissionBodyV1::from_session(&session);
-        admission.validate().map_err(invalid)?;
+        let admission = GameAdmissionBodyV1::from_replay_session(&session);
+        admission
+            .validate_for_manifest(&session.manifest)
+            .map_err(invalid)?;
         session.roster_hash =
             game_roster_hash_v1(&session.network_id, &session.session_id, &admission);
         save(st, session)
@@ -1360,6 +1652,8 @@ impl Execute for ClaimGamePayoutV1 {
         st: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let mut session = get(st, &self.session_id)?;
+        check_authority(&session.manifest, authority)?;
+        check_authority(&session.manifest, &self.destination)?;
         let owner = session
             .participants
             .get(usize::from(self.slot))
@@ -1411,10 +1705,44 @@ impl crate::prelude::ValidSingularQuery for iroha_data_model::query::game::FindG
         &self,
         state: &impl StateReadOnly,
     ) -> Result<GameSessionRecordV1, iroha_data_model::query::error::QueryExecutionFail> {
-        state
-            .world()
-            .game_sessions()
-            .get(&self.session_id)
+        use crate::smartcontracts::isi::query::own_singular_query_value;
+        let absent = || {
+            iroha_data_model::query::error::QueryExecutionFail::Find(
+                iroha_data_model::query::error::FindError::GameSession(self.session_id),
+            )
+        };
+        let world = state.world();
+        if replay_selected(world) {
+            let row = world
+                .replay_game_sessions()
+                .get(&self.session_id)
+                .filter(|row| row.profile_id != stock_replay_profile_id_v1())
+                .ok_or_else(absent)?;
+            own_singular_query_value(row)?
+                .try_into()
+                .map_err(|_| absent())
+        } else {
+            own_singular_query_value(
+                world
+                    .game_sessions()
+                    .get(&self.session_id)
+                    .ok_or_else(absent)?,
+            )
+        }
+    }
+}
+
+impl crate::prelude::ValidSingularQuery
+    for iroha_data_model::query::game::FindReplayGameSessionById
+{
+    fn execute(
+        &self,
+        state: &impl StateReadOnly,
+    ) -> Result<ReplayGameSessionV1, iroha_data_model::query::error::QueryExecutionFail> {
+        let world = state.world();
+        replay_selected(world)
+            .then(|| world.replay_game_sessions().get(&self.session_id))
+            .flatten()
             .ok_or_else(|| {
                 iroha_data_model::query::error::QueryExecutionFail::Find(
                     iroha_data_model::query::error::FindError::GameSession(self.session_id),
@@ -1456,18 +1784,27 @@ mod tests {
         state::{State, World},
     };
     use iroha_crypto::{HashOf, KeyPair};
-    use iroha_data_model::Registrable;
-    use iroha_data_model::{block::BlockHeader, execution_proofs::RaceTrackV1};
+    use iroha_data_model::{
+        NetworkId, Registrable, block::BlockHeader, execution_proofs::RaceTrackV1,
+    };
     use iroha_model_base::domain::DomainId;
 
-    pub(super) fn seed_session(st: &mut StateTransaction<'_, '_>, session: GameSessionRecordV1) {
+    pub(super) fn seed_session(st: &mut StateTransaction<'_, '_>, session: ReplayGameSessionV1) {
         update_session_indexes(st, &session).unwrap();
-        st.world.game_sessions.insert(session.session_id, session);
+        if replay_selected(&st.world) {
+            st.world
+                .replay_game_sessions
+                .insert(session.session_id, session);
+        } else {
+            st.world
+                .game_sessions
+                .insert(session.session_id, session.try_into().unwrap());
+        }
     }
     pub(super) fn key(slot: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![slot + 1; 32], Algorithm::Ed25519).unwrap()
     }
-    fn fixture() -> GameSessionRecordV1 {
+    pub(super) fn fixture() -> ReplayGameSessionV1 {
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([3; 32]),
         ));
@@ -1485,7 +1822,7 @@ mod tests {
                 dnf_at_tick: None,
             })
             .collect::<Vec<_>>();
-        let mut session = GameSessionRecordV1 {
+        let mut session = ReplayGameSessionV1 {
             version: 1,
             network_id: network,
             session_id,
@@ -1534,13 +1871,13 @@ mod tests {
         refresh_fixture_admission(&mut session);
         session
     }
-    fn refresh_fixture_admission(session: &mut GameSessionRecordV1) {
+    pub(super) fn refresh_fixture_admission(session: &mut ReplayGameSessionV1) {
         session.manifest_hash =
             game_message_hash_v1(&session.network_id, "session-manifest", &session.manifest);
         session.roster_hash = game_roster_hash_v1(
             &session.network_id,
             &session.session_id,
-            &GameAdmissionBodyV1::from_session(session),
+            &GameAdmissionBodyV1::from_replay_session(session),
         );
     }
     fn state() -> State {
@@ -1550,13 +1887,13 @@ mod tests {
             LiveQueryStore::start_test(),
         )
     }
-    pub(super) fn payout_state(first_balance: Quantity) -> (State, GameSessionRecordV1, AccountId) {
+    pub(super) fn payout_state(first_balance: Quantity) -> (State, ReplayGameSessionV1, AccountId) {
         payout_state_with_domain(first_balance, None)
     }
     fn payout_state_with_domain(
         first_balance: Quantity,
         owning_domain: Option<DomainId>,
-    ) -> (State, GameSessionRecordV1, AccountId) {
+    ) -> (State, ReplayGameSessionV1, AccountId) {
         use iroha_data_model::{
             asset::{Asset, AssetBalancePolicy, AssetDefinition},
             domain::Domain,
@@ -1617,7 +1954,7 @@ mod tests {
     }
     pub(super) fn fund_payout_fixture(
         st: &mut StateTransaction<'_, '_>,
-        session: &mut GameSessionRecordV1,
+        session: &mut ReplayGameSessionV1,
     ) {
         session.network_id = *st.network_id();
         session.custody = game_custody_account_v1(
@@ -1639,7 +1976,7 @@ mod tests {
         seed_session(st, session.clone());
         st.tx_call_hash = Some(Hash::new(b"native-game-claim-fixture"));
     }
-    fn fix_test_awards(st: &mut StateTransaction<'_, '_>, session: &mut GameSessionRecordV1) {
+    fn fix_test_awards(st: &mut StateTransaction<'_, '_>, session: &mut ReplayGameSessionV1) {
         // Exercise the exact post-verification payout stage independently from
         // the costly native proof tests. No unverified proof is admitted here.
         payout(st, session, &[0, 1], false).unwrap();
@@ -1654,7 +1991,7 @@ mod tests {
     }
     fn assert_domain_cannot_consume_game_reserve(
         st: &mut StateTransaction<'_, '_>,
-        session: &GameSessionRecordV1,
+        session: &ReplayGameSessionV1,
         domain: &DomainId,
     ) {
         let before = get(st, &session.session_id).unwrap();
@@ -2128,10 +2465,10 @@ mod tests {
         BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 1_000, 0)
     }
     fn signed_checkpoint(
-        session: &GameSessionRecordV1,
+        session: &ReplayGameSessionV1,
         tick: u32,
         terminal: bool,
-    ) -> SignedGameCheckpointV1 {
+    ) -> SignedStockCheckpointV1 {
         let checkpoint = GameCheckpointV1 {
             session_id: session.session_id,
             epoch: session.epoch,
@@ -2151,11 +2488,516 @@ mod tests {
                 ),
             })
             .collect();
-        SignedGameCheckpointV1 {
+        SignedStockCheckpointV1 {
             checkpoint,
             signatures,
+            replay: Vec::new(),
         }
     }
+    #[test]
+    fn stock_replay_is_dormant_until_cutover_and_never_uses_the_original_wire() {
+        use crate::prelude::ValidSingularQuery;
+        use iroha_data_model::query::game::{FindGameSessionById, FindReplayGameSessionById};
+        use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
+        let stock = stock_session();
+        let session_id = stock.session_id;
+        let first = &stock.participants[0].account;
+        let ordinary = FindGameSessionById { session_id };
+        let replay = FindReplayGameSessionById { session_id };
+        let open = OpenGameSessionV1::new(
+            session_id,
+            stock.manifest.clone(),
+            stock.asset_definition.clone(),
+            Quantity::zero(),
+            10,
+        );
+        let mut state = state();
+        {
+            let mut block = state.block(header());
+            let mut st = block.transaction();
+            assert!(
+                open.clone()
+                    .execute(first, &mut st)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Stock replay is not selected")
+            );
+            assert!(register_compiled_profile(&mut st, stock.profile_id).is_err());
+            assert!(
+                st.world
+                    .execution_proof_profiles
+                    .get(&stock.profile_id)
+                    .is_none()
+            );
+            let generic = fixture();
+            seed_session(&mut st, generic.clone());
+            assert_eq!(
+                ordinary.execute(&st).unwrap(),
+                generic.clone().try_into().unwrap()
+            );
+            st.world.replay_game_sessions.insert(session_id, generic);
+            assert!(
+                replay.execute(&st).is_err(),
+                "staged rows must be invisible"
+            );
+        }
+        crate::runtime::stock_replay::install_for_test(&mut state.world);
+        let mut block = state.block(header());
+        let mut st = block.transaction();
+        let generic = fixture();
+        seed_session(&mut st, generic.clone());
+        assert_eq!(
+            ordinary.execute(&st).unwrap(),
+            generic.clone().try_into().unwrap()
+        );
+        assert_eq!(replay.execute(&st).unwrap(), generic);
+        assert!(
+            CommitStockCheckpointV1::new(session_id, signed_checkpoint(&generic, 1, false), None)
+                .execute(first, &mut st)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        seed_session(&mut st, stock.clone());
+        assert!(
+            CommitGameCheckpointV1::new(
+                session_id,
+                signed_checkpoint(&generic, 1, false).try_into().unwrap(),
+                None
+            )
+            .execute(first, &mut st)
+            .unwrap_err()
+            .to_string()
+            .contains("does not match")
+        );
+        assert!(ordinary.execute(&st).is_err());
+        assert_eq!(replay.execute(&st).unwrap(), stock);
+        assert!(stock_admission_open(&st));
+        register_compiled_profile(&mut st, stock.profile_id).unwrap();
+        let request: iroha_data_model::isi::InstructionBox =
+            CommitStockCheckpointV1::new(session_id, signed_checkpoint(&generic, 1, false), None)
+                .into();
+        let definition = st
+            .world
+            .runtime_selection()
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == CommitStockCheckpointV1::WIRE_ID)
+            .unwrap()
+            .implementation;
+        for (restriction, allowed) in [
+            (RestrictionV1::AdmissionClosed(1), true),
+            (RestrictionV1::CompletionOnly(1), true),
+            (RestrictionV1::Disabled(1), false),
+        ] {
+            let selection = st.world.runtime_selection.get_mut();
+            selection
+                .restrictions
+                .retain(|entry| entry.definition != definition);
+            selection.restrictions.push(RestrictionEntryV1 {
+                definition,
+                restriction,
+            });
+            selection.restrictions.sort_by_key(|entry| entry.definition);
+            assert!(!stock_admission_open(&st));
+            assert!(register_compiled_profile(&mut st, stock.profile_id).is_err());
+            assert_eq!(
+                crate::runtime::resolve_executing(&st, &request).is_ok(),
+                allowed
+            );
+        }
+        assert_eq!(
+            get(&st, &session_id).unwrap(),
+            stock,
+            "closure must preserve the selected layout"
+        );
+    }
+    fn stock_key(seed: u8) -> KeyPair {
+        // Slot zero is a valid signer. Its deterministic seed must still be nonzero.
+        let mut material = vec![0x80; 32];
+        material[0] = seed;
+        KeyPair::try_from_seed(material, Algorithm::MlDsa).unwrap()
+    }
+
+    fn stock_session() -> ReplayGameSessionV1 {
+        let mut session = fixture();
+        session.profile_id = stock_replay_profile_id_v1();
+        session.manifest.profile_id = session.profile_id;
+        session.manifest.application_id = stock::stock_application_id_v1();
+        for (participant, slot) in session.participants.iter_mut().zip(0_u8..) {
+            participant.account = AccountId::new(stock_key(32 + slot).public_key().clone());
+            participant.input_key = stock_key(slot).public_key().clone();
+        }
+        refresh_fixture_admission(&mut session);
+        session
+    }
+
+    #[test]
+    fn stock_admission_checks_pool_and_separate_controller_before_debit() {
+        let mut lobby = stock_session();
+        lobby.phase = GamePhaseV1::Lobby;
+        let entrant = lobby.participants.pop().unwrap();
+        lobby.liability = lobby.stake.clone();
+        lobby.manifest_hash =
+            game_message_hash_v1(&lobby.network_id, "session-manifest", &lobby.manifest);
+        check_stock_admission(&lobby, &entrant).unwrap();
+        let mut shared = entrant.clone();
+        shared.account = AccountId::new(shared.input_key.clone());
+        assert!(check_stock_admission(&lobby, &shared).is_err());
+        let mut wrong = lobby.clone();
+        wrong.custody = entrant.account.clone();
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+        wrong = lobby.clone();
+        wrong.liability = Quantity::zero();
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+        wrong = lobby.clone();
+        wrong.manifest.application_id = Hash::new(b"different application");
+        wrong.manifest_hash =
+            game_message_hash_v1(&wrong.network_id, "session-manifest", &wrong.manifest);
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+        wrong = lobby;
+        wrong.profile_id = crate::execution_proofs::race_profile_id_v1();
+        assert!(check_stock_admission(&wrong, &entrant).is_err());
+    }
+
+    #[test]
+    fn stock_invitation_requires_the_profile_key_and_exact_authorized_join() {
+        let mut session = stock_session();
+        let issuer = stock_key(66);
+        session.manifest.access = GameAccessV1::Invite(issuer.public_key().clone());
+        let invited = &session.participants[0];
+        let wallet = &invited.account;
+        let input = &invited.input_key;
+        let digest =
+            game_invitation_hash_v1(&session.network_id, session.session_id, wallet, input, &[0]);
+        let signed = Signature::new(issuer.private_key(), digest.as_ref());
+        validate_invitation(&session, wallet, input, &[0], Some(&signed)).unwrap();
+        assert!(validate_invitation(&session, wallet, input, &[1], Some(&signed)).is_err());
+        assert!(validate_invitation(&session, wallet, input, &[0], None).is_err());
+        session.manifest.access = GameAccessV1::Invite(key(10).public_key().clone());
+        let ed = Signature::new(key(10).private_key(), digest.as_ref());
+        assert!(validate_invitation(&session, wallet, input, &[0], Some(&ed)).is_err());
+    }
+
+    #[test]
+    fn stock_challenge_and_forced_input_allow_independent_pq_relayers_only() {
+        let mut state = state();
+        crate::runtime::stock_replay::install_for_test(&mut state.world);
+        let mut block = state.block(header());
+        let mut st = block.transaction();
+        let mut session = stock_session();
+        seed_session(&mut st, session.clone());
+        let relayer = AccountId::new(stock_key(75).public_key().clone());
+        let ed_relayer = AccountId::new(key(20).public_key().clone());
+        assert!(check_authority(&session.manifest, &session.custody).is_err());
+        let digest = game_message_hash_v1(
+            &session.network_id,
+            "challenge",
+            &(session.session_id, session.epoch, 0_u8),
+        );
+        let challenge = ChallengeGameSessionV1 {
+            session_id: session.session_id,
+            epoch: session.epoch,
+            slot: 0,
+            signature: Signature::new(stock_key(0).private_key(), digest.as_ref()),
+        };
+        assert!(challenge.clone().execute(&ed_relayer, &mut st).is_err());
+        assert_eq!(get(&st, &session.session_id).unwrap(), session);
+        challenge.execute(&relayer, &mut st).unwrap();
+        session = get(&st, &session.session_id).unwrap();
+        assert_eq!(session.phase, GamePhaseV1::SelectingCheckpoint);
+        session.phase = GamePhaseV1::ForcedCommit;
+        seed_session(&mut st, session.clone());
+        let mut input = GameInputCommitmentV1 {
+            session_id: session.session_id,
+            epoch: session.epoch,
+            start_tick: session.next_tick,
+            slot: 0,
+            commitment: Hash::new(b"forced controls"),
+            signature: Signature::from_bytes(&[]),
+        };
+        let message = game_input_message_hash_v1(&session.network_id, &input);
+        for wrong in [key(0), stock_key(1), stock_key(32)] {
+            input.signature = Signature::new(wrong.private_key(), message.as_ref());
+            assert!(
+                CommitGameInputsV1::new(input.clone())
+                    .execute(&relayer, &mut st)
+                    .is_err()
+            );
+        }
+        input.signature = Signature::new(stock_key(0).private_key(), message.as_ref());
+        assert!(
+            CommitGameInputsV1::new(input.clone())
+                .execute(&ed_relayer, &mut st)
+                .is_err()
+        );
+        assert_eq!(get(&st, &session.session_id).unwrap(), session);
+        let commitment = input.commitment;
+        CommitGameInputsV1::new(input)
+            .execute(&relayer, &mut st)
+            .unwrap();
+        assert_eq!(
+            get(&st, &session.session_id).unwrap().input_commitments,
+            vec![Some(commitment), None]
+        );
+    }
+
+    #[test]
+    fn stock_checkpoint_binds_replay_and_full_message_before_simulation() {
+        let mut session = stock_session();
+        let mut signed = signed_checkpoint(&session, 6, false);
+        signed.replay = vec![1, 2, 3];
+        let message = stock::stock_checkpoint_message_v1(&session, &signed);
+        assert!(verify_joint(&session, &signed.signatures, &message).is_err());
+        for slot in &mut signed.signatures {
+            slot.signature = Signature::new(stock_key(slot.slot).private_key(), &message);
+        }
+        verify_joint(&session, &signed.signatures, &message).unwrap();
+        assert!(verify_joint(&session, &signed.signatures, &message[..32]).is_err());
+        assert!(
+            validate_checkpoint(&session, &signed).is_err(),
+            "signatures cannot authorize an invalid replay"
+        );
+        signed.replay[0] ^= 1;
+        let changed = stock::stock_checkpoint_message_v1(&session, &signed);
+        assert!(verify_joint(&session, &signed.signatures, &changed).is_err());
+        signed.replay[0] ^= 1;
+        let mut frontier = GameCommitmentSetV1 {
+            session_id: session.session_id,
+            epoch: session.epoch,
+            start_tick: signed.checkpoint.tick,
+            parent_transcript_root: signed.checkpoint.transcript_root,
+            commitments: vec![Hash::new(b"a"), Hash::new(b"b")],
+            signatures: Vec::new(),
+        };
+        let frontier_message = game_commitment_set_hash_v1(&session.network_id, &frontier);
+        frontier.signatures = (0..2)
+            .map(|slot| GameSlotSignatureV1 {
+                slot,
+                signature: Signature::new(stock_key(slot).private_key(), frontier_message.as_ref()),
+            })
+            .collect();
+        validate_frontier(&session, &signed.checkpoint, &frontier).unwrap();
+        session.participants[1].dnf_at_tick = Some(0);
+        assert_eq!(
+            frontier_commitments(&session, &frontier),
+            vec![Some(frontier.commitments[0]), None]
+        );
+        session.pending_certificate = Some(frontier.clone());
+        let error = validate_checkpoint(&session, &signed).unwrap_err();
+        assert!(error.to_string().contains("no pending controls"));
+        frontier.signatures[0].signature =
+            Signature::new(key(0).private_key(), frontier_message.as_ref());
+        assert!(validate_frontier(&session, &signed.checkpoint, &frontier).is_err());
+        let generic = fixture();
+        let mut ordinary = signed_checkpoint(&generic, 6, false);
+        ordinary.replay.push(1);
+        assert!(validate_checkpoint(&generic, &ordinary).is_err());
+    }
+
+    fn advance_stock_deadline(
+        st: &mut StateTransaction<'_, '_>,
+        session_id: Hash,
+        relayer: &AccountId,
+    ) {
+        let height = get(st, &session_id).unwrap().deadline_height + 1;
+        // Advance the test block clock only. All retained session data passes through native ISIs.
+        st._curr_block = BlockHeader::new(height.try_into().unwrap(), None, None, height * 1000, 0);
+        AdvanceGameDeadlineV1::new(session_id)
+            .execute(relayer, st)
+            .unwrap();
+    }
+
+    #[test]
+    fn stock_nonparticipant_settles_forced_dnf_from_genesis_or_signed_frontier() {
+        use iroha_data_model::domain::Domain;
+        for publish_prefix in [false, true] {
+            let template = stock_session();
+            let session_id = template.session_id;
+            let first = &template.participants[0].account;
+            let relayer = AccountId::new(stock_key(76).public_key().clone());
+            let ed = AccountId::new(key(20).public_key().clone());
+            let accounts = template
+                .participants
+                .iter()
+                .map(|p| &p.account)
+                .chain([&relayer, &ed])
+                .map(|id| Account::new(id.clone()).build(first))
+                .collect::<Vec<_>>();
+            let mut world = World::with_assets(
+                [Domain::new(DomainId::try_new("session", "universal").unwrap()).build(first)],
+                accounts,
+                [],
+                [],
+                [],
+            );
+            crate::runtime::stock_replay::install_for_test(&mut world);
+            let state = State::new_for_testing(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
+            let mut block = state.block(header());
+            let mut st = block.transaction();
+            let open = OpenGameSessionV1::new(
+                session_id,
+                template.manifest.clone(),
+                template.asset_definition.clone(),
+                Quantity::zero(),
+                10,
+            );
+            assert!(open.clone().execute(&ed, &mut st).is_err());
+            open.execute(first, &mut st).unwrap();
+            let lobby = get(&st, &session_id).unwrap();
+            validate_restored_game_history(&lobby).unwrap();
+            for player in &template.participants {
+                let join = JoinGameSessionV1 {
+                    session_id,
+                    input_key: player.input_key.clone(),
+                    application_data: player.application_data.clone(),
+                    resources: Vec::new(),
+                    invitation: None,
+                    expected_manifest_hash: lobby.manifest_hash,
+                    expected_asset_definition: lobby.asset_definition.clone(),
+                    expected_stake: Quantity::zero(),
+                };
+                assert!(join.clone().execute(&ed, &mut st).is_err());
+                let mut wrong_key = join.clone();
+                wrong_key.input_key = key(7).public_key().clone();
+                assert!(wrong_key.execute(&player.account, &mut st).is_err());
+                join.execute(&player.account, &mut st).unwrap();
+            }
+            let stake_item = StakeGameItemV1::new(
+                session_id,
+                "skin$session.universal".parse().unwrap(),
+                lobby.manifest_hash,
+            );
+            assert!(
+                stake_item
+                    .execute(first, &mut st)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Stock does not accept NFT")
+            );
+            StartGameSessionV1::new(session_id)
+                .execute(&relayer, &mut st)
+                .unwrap();
+            let started = get(&st, &session_id).unwrap();
+            validate_restored_game_history(&started).unwrap();
+            let mut malformed_lobby = lobby.clone();
+            malformed_lobby.checkpoint.clone_from(&started.checkpoint);
+            assert!(validate_restored_game_history(&malformed_lobby).is_err());
+            let reveal = GameInputRevealV1 {
+                session_id,
+                epoch: 0,
+                start_tick: if publish_prefix { 6 } else { 0 },
+                slot: 0,
+                payload: [1_u8, 0].repeat(6),
+                salt: Hash::new(b"fresh test controls"),
+            };
+            let commitment = game_input_commitment_v1(&started.network_id, &reveal);
+            if publish_prefix {
+                let replay = vec![1; 12];
+                let mut signed = SignedStockCheckpointV1 {
+                    checkpoint: crate::execution_proofs::derive_stock_checkpoint_v1(
+                        &started, &replay,
+                    )
+                    .unwrap(),
+                    signatures: vec![],
+                    replay,
+                };
+                let sign = |message: &[u8]| {
+                    (0..2)
+                        .map(|slot| GameSlotSignatureV1 {
+                            slot,
+                            signature: Signature::new(stock_key(slot).private_key(), message),
+                        })
+                        .collect::<Vec<_>>()
+                };
+                signed.signatures = sign(&stock::stock_checkpoint_message_v1(&started, &signed));
+                let mut frontier = GameCommitmentSetV1 {
+                    session_id,
+                    epoch: 0,
+                    start_tick: 6,
+                    parent_transcript_root: signed.checkpoint.transcript_root,
+                    commitments: vec![commitment, Hash::new(b"unrevealed")],
+                    signatures: vec![],
+                };
+                frontier.signatures =
+                    sign(game_commitment_set_hash_v1(&started.network_id, &frontier).as_ref());
+                CommitStockCheckpointV1::new(session_id, signed, Some(frontier))
+                    .execute(&relayer, &mut st)
+                    .unwrap();
+                let mut retained = get(&st, &session_id).unwrap();
+                validate_restored_game_history(&retained).unwrap();
+                retained
+                    .pending_certificate
+                    .as_mut()
+                    .unwrap()
+                    .signatures
+                    .reverse();
+                assert!(validate_restored_game_history(&retained).is_err());
+            }
+            advance_stock_deadline(&mut st, session_id, &relayer);
+            advance_stock_deadline(&mut st, session_id, &relayer);
+            if !publish_prefix {
+                let mut input = GameInputCommitmentV1 {
+                    session_id,
+                    epoch: 0,
+                    start_tick: 0,
+                    slot: 0,
+                    commitment,
+                    signature: Signature::from_bytes(&[]),
+                };
+                input.signature = Signature::new(
+                    stock_key(0).private_key(),
+                    game_input_message_hash_v1(&started.network_id, &input).as_ref(),
+                );
+                CommitGameInputsV1::new(input)
+                    .execute(&relayer, &mut st)
+                    .unwrap();
+                advance_stock_deadline(&mut st, session_id, &relayer);
+            }
+            RevealGameInputsV1 { reveal }
+                .execute(&relayer, &mut st)
+                .unwrap();
+            validate_restored_game_history(&get(&st, &session_id).unwrap()).unwrap();
+            advance_stock_deadline(&mut st, session_id, &relayer);
+            let selected = get(&st, &session_id).unwrap();
+            assert_eq!(selected.phase, GamePhaseV1::AwaitingProof);
+            assert_eq!(selected.forced_batches[0].dnf_slots, vec![1]);
+            let (proof, outcome) =
+                crate::execution_proofs::derive_stock_settlement_v1(&selected).unwrap();
+            assert_eq!(outcome.winner_slots, vec![0]);
+            assert!(
+                SettleGameSessionV1::new(session_id, proof.clone(), outcome.clone())
+                    .execute(&relayer, &mut st)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match")
+            );
+            let settlement = SettleStockSessionV1::new(session_id, proof, outcome.clone());
+            let request: iroha_data_model::isi::InstructionBox = settlement.clone().into();
+            assert_eq!(
+                crate::runtime::obligations::step(&request, &st.world),
+                Some(crate::runtime::obligations::Step::Complete)
+            );
+            assert!(settlement.clone().execute(&ed, &mut st).is_err());
+            let mut changed = settlement.clone();
+            changed.proof.proof_bytes[4] ^= 1;
+            assert!(changed.execute(&relayer, &mut st).is_err());
+            assert_eq!(get(&st, &session_id).unwrap(), selected);
+            settlement.clone().execute(&relayer, &mut st).unwrap();
+            let closed = get(&st, &session_id).unwrap();
+            assert_eq!(closed.phase, GamePhaseV1::Settled);
+            assert_eq!(crate::runtime::obligations::step(&request, &st.world), None);
+            assert_eq!(closed.result.as_ref(), Some(&outcome));
+            assert!(closed.verification_id.is_some());
+            validate_restored_game_history(&closed).unwrap();
+            assert!(settlement.execute(&relayer, &mut st).is_err());
+        }
+    }
+
     #[test]
     fn joint_checkpoint_rejects_missing_duplicate_wrong_domain_and_stale_signature() {
         let mut session = fixture();
@@ -2208,7 +3050,7 @@ mod tests {
         assert!(
             CommitGameCheckpointV1 {
                 session_id: session.session_id,
-                checkpoint: checkpoint.clone(),
+                checkpoint: checkpoint.clone().try_into().unwrap(),
                 frontier: None
             }
             .execute(&authority, &mut st)
@@ -2220,7 +3062,7 @@ mod tests {
         );
         CommitGameCheckpointV1 {
             session_id: session.session_id,
-            checkpoint,
+            checkpoint: checkpoint.clone().try_into().unwrap(),
             frontier: Some(frontier),
         }
         .execute(&authority, &mut st)
@@ -2343,7 +3185,7 @@ mod tests {
         assert!(
             CommitGameCheckpointV1 {
                 session_id: session.session_id,
-                checkpoint,
+                checkpoint: checkpoint.clone().try_into().unwrap(),
                 frontier: None
             }
             .execute(&relayer, &mut st)
@@ -2572,8 +3414,8 @@ mod tests {
         let mut rewritten = resolved.clone();
         rewritten.transcript_anchors.clear();
         assert_ne!(
-            game_dispute_root_v1(&resolved),
-            game_dispute_root_v1(&rewritten)
+            replay_game_dispute_root_v1(&resolved),
+            replay_game_dispute_root_v1(&rewritten)
         );
     }
     #[test]
@@ -2995,6 +3837,7 @@ mod tests {
         let mut session = fixture();
         session.verification_id = Some(Hash::new(b"verified-execution-reference"));
         session.terminal_at_height = Some(123);
+        let session: GameSessionRecordV1 = session.try_into().unwrap();
         crate::private_settlement::global_state::tests::assert_private_settlement_frame_v1(
             &session,
             "iroha_data_model::game::GameSessionRecordV1",
@@ -3100,7 +3943,7 @@ mod tests {
         assert!(retained_game_account(&st.world, &first.custody));
         assert!(retained_game_account(&st.world, &second.custody));
     }
-    fn index_world(session: &GameSessionRecordV1) -> World {
+    fn index_world(session: &ReplayGameSessionV1) -> World {
         index_world_with_policy(session, iroha_data_model::asset::AssetBalancePolicy::Global)
     }
     #[test]
@@ -3110,7 +3953,7 @@ mod tests {
         let session = fixture();
         let world = || {
             let mut world = index_world(&session);
-            world.game_sessions = [(session.session_id, session.clone())]
+            world.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
                 .into_iter()
                 .collect();
             world
@@ -3141,7 +3984,9 @@ mod tests {
             amount: Quantity::one(),
             remaining: Quantity::one(),
         });
-        changed.game_sessions = [(session.session_id, award)].into_iter().collect();
+        changed.game_sessions = [(session.session_id, award.try_into().unwrap())]
+            .into_iter()
+            .collect();
         assert_ne!(
             baseline,
             hash(changed),
@@ -3151,7 +3996,7 @@ mod tests {
         let mut reserve = session.clone();
         reserve.liability = Quantity::from(3_u32);
         let mut changed = index_world(&reserve);
-        changed.game_sessions = [(session.session_id, session.clone())]
+        changed.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
             .into_iter()
             .collect();
         assert_ne!(
@@ -3202,7 +4047,7 @@ mod tests {
         );
     }
     fn index_world_with_policy(
-        session: &GameSessionRecordV1,
+        session: &ReplayGameSessionV1,
         policy: iroha_data_model::asset::AssetBalancePolicy,
     ) -> World {
         use iroha_data_model::{
@@ -3244,7 +4089,7 @@ mod tests {
             &session,
             iroha_data_model::asset::AssetBalancePolicy::DataspaceRestricted,
         );
-        world.game_sessions = [(session.session_id, session.clone())]
+        world.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
             .into_iter()
             .collect();
         assert!(
@@ -3397,7 +4242,7 @@ mod tests {
     fn skipped_game_indexes_rebuild_from_authoritative_records_and_reject_wrong_custody() {
         let session = fixture();
         let mut world = index_world(&session);
-        world.game_sessions = [(session.session_id, session.clone())]
+        world.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
             .into_iter()
             .collect();
         world.rebuild_game_session_indexes().unwrap();
@@ -3421,7 +4266,9 @@ mod tests {
         );
         let mut altered = session.clone();
         altered.custody = session.participants[0].account.clone();
-        world.game_sessions = [(session.session_id, altered)].into_iter().collect();
+        world.game_sessions = [(session.session_id, altered.try_into().unwrap())]
+            .into_iter()
+            .collect();
         assert!(world.rebuild_game_session_indexes().is_err());
     }
     #[test]
@@ -3450,11 +4297,13 @@ mod tests {
                 }
             }
             refresh_fixture_admission(&mut session);
-            GameAdmissionBodyV1::from_session(&session)
+            GameAdmissionBodyV1::from_replay_session(&session)
                 .validate()
                 .unwrap();
             let mut world = index_world(&session);
-            world.game_sessions = [(session.session_id, session)].into_iter().collect();
+            world.game_sessions = [(session.session_id, session.try_into().unwrap())]
+                .into_iter()
+                .collect();
             let error = world.rebuild_game_session_indexes().unwrap_err();
             assert!(
                 error.contains("roster is impossible"),
@@ -3467,7 +4316,7 @@ mod tests {
         let session = fixture();
         for missing in [&session.custody, &session.participants[1].account] {
             let mut world = index_world(&session);
-            world.game_sessions = [(session.session_id, session.clone())]
+            world.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
                 .into_iter()
                 .collect();
             world.rebuild_game_session_indexes().unwrap();
@@ -3507,7 +4356,7 @@ mod tests {
             })
             .collect();
         let mut world = index_world(&session);
-        world.game_sessions = [(session.session_id, session.clone())]
+        world.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
             .into_iter()
             .collect();
         world.rebuild_game_session_indexes().unwrap();
@@ -3528,7 +4377,7 @@ mod tests {
         .into_iter()
         .collect();
 
-        world.game_sessions = [(session.session_id, session.clone())]
+        world.game_sessions = [(session.session_id, session.clone().try_into().unwrap())]
             .into_iter()
             .collect();
         world.rebuild_game_session_indexes().unwrap();
@@ -3556,7 +4405,9 @@ mod tests {
                 4 => altered.result = None,
                 _ => unreachable!(),
             }
-            world.game_sessions = [(altered.session_id, altered)].into_iter().collect();
+            world.game_sessions = [(altered.session_id, altered.try_into().unwrap())]
+                .into_iter()
+                .collect();
             assert!(world.rebuild_game_session_indexes().is_err());
             assert_eq!(
                 world
@@ -3578,7 +4429,9 @@ mod tests {
     fn restored_game_indexes_reject_bad_liabilities_and_duplicate_authorities_atomically() {
         let valid = fixture();
         let mut world = index_world(&valid);
-        world.game_sessions = [(valid.session_id, valid.clone())].into_iter().collect();
+        world.game_sessions = [(valid.session_id, valid.clone().try_into().unwrap())]
+            .into_iter()
+            .collect();
         world.rebuild_game_session_indexes().unwrap();
 
         let mut variants = Vec::new();
@@ -3621,7 +4474,9 @@ mod tests {
         variants.push(altered);
 
         for altered in variants {
-            world.game_sessions = [(altered.session_id, altered)].into_iter().collect();
+            world.game_sessions = [(altered.session_id, altered.try_into().unwrap())]
+                .into_iter()
+                .collect();
             assert!(world.rebuild_game_session_indexes().is_err());
             assert_eq!(
                 world
@@ -3651,7 +4506,9 @@ mod tests {
             remaining: Quantity::zero(),
         }];
         world.assets = mv::storage::Storage::default();
-        world.game_sessions = [(closed.session_id, closed)].into_iter().collect();
+        world.game_sessions = [(closed.session_id, closed.try_into().unwrap())]
+            .into_iter()
+            .collect();
         world.rebuild_game_session_indexes().unwrap();
         assert!(world.game_account_references.view().iter().next().is_none());
         assert!(world.game_asset_references.view().iter().next().is_none());

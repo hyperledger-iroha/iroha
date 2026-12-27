@@ -15,11 +15,10 @@ const SKIPPED_DIRECTORIES = new Set([
   "node_modules",
 ]);
 const TEXT_EXTENSIONS = new Set([".cjs", ".js", ".json", ".md", ".mjs", ".ts"]);
-const DEFAULT_I105_PREFIX = ["sora", "u"].join("");
-const DEFAULT_I105_LITERAL_PATTERN = new RegExp(
-  `${DEFAULT_I105_PREFIX}[\\p{L}\\p{N}\\uFF61-\\uFF9F]{40,}`,
-  "gu",
-);
+const I105_ALPHABET =
+  "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" +
+  "ｲﾛﾊﾆﾎﾍﾄﾁﾘﾇﾙｦﾜｶﾖﾀﾚｿﾂﾈﾅﾗﾑｳヰﾉｵｸﾔﾏｹﾌｺｴﾃｱｻｷﾕﾒﾐｼヱﾋﾓｾｽ";
+const DEFAULT_I105_LITERAL_PATTERN = new RegExp(`sora[${I105_ALPHABET}]{40,}`, "gu");
 
 function* packageTextFiles(directory) {
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {

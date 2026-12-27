@@ -268,11 +268,11 @@ fn first_reserve_name_probe_refuses_appeared_names_and_retries_fresh_without_chi
     assert!(!present.unwrap());
     assert_eq!(opens, 0, "presence observation must not lock a child");
     assert!(purpose.entries(1).unwrap().is_empty());
-    std::fs::remove_dir(purpose.path()).unwrap();
+    purpose.remove_empty().unwrap();
     let inventory = ServiceChildInventory::begin(&parent).unwrap();
     let appeared = network.ensure_child("appeared-purpose").unwrap();
     assert!(inventory.initial_reserve_policy_absent().is_err());
-    std::fs::remove_dir(appeared.path()).unwrap();
+    appeared.remove_empty().unwrap();
     assert!(
         ServiceChildInventory::begin(&parent)
             .unwrap()

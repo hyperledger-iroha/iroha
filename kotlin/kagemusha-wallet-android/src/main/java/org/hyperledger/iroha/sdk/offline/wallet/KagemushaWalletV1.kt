@@ -4,6 +4,7 @@ package org.hyperledger.iroha.sdk.offline.wallet
 
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicLong
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLoadSelectionV1
 
 /** Native failure; -4 means the authenticated operation/Λ/Ω artifact loader is unavailable. */
 class KagemushaWalletExceptionV1(
@@ -392,6 +393,11 @@ class KagemushaWalletV1 internal constructor(handle: Long) : Closeable, Kagemush
         if (retained.status == 32) return null
         return setup(retained.feeClaimInput(beneficiary)).feeClaimOriginal()
     }
+    /** Convert an already held Payment and completed Request for the historical beneficiary.
+     * Native checks their exact bindings. This reads no retained fee claim and submits nothing. */
+    fun heldFeeClaimTransport(payment: ByteArray, request: ByteArray, beneficiary: ByteArray): ByteArray =
+        setup(KagemushaWalletSetupInputV1(60, first = payment, second = request, third = beneficiary)).feeClaimOriginal()
+
     /** Protected native Load epoch, retaining older committees for delayed receipts. */
     fun epochProgress(): KagemushaWalletEpochProgressV1 =
         KagemushaWalletEpochProgressV1(setup(KagemushaWalletSetupInputV1(52)))
@@ -491,15 +497,20 @@ class KagemushaWalletV1 internal constructor(handle: Long) : Closeable, Kagemush
 /** JNI declarations share the current authenticated native library loader. */
 internal object KagemushaWalletNativeV1 {
     @JvmStatic external fun revision(): Int
-    @JvmStatic external fun openBegin(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, asset: ByteArray): KagemushaWalletCallV1?
-    @JvmStatic external fun openFinish(runtime: Long, signature: ByteArray): KagemushaWalletCallV1?
+    /** Native intake ceilings in bytes, epoch certificate in the high u32 and ledger finality in the low u32. */
+    @JvmStatic external fun finalityBounds(): Long
+    /** [accountPublicKey] is the account's 32-byte Ed25519 key; Native checks it against [account]. */
+    @JvmStatic external fun openBeginWithAccountKey(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, accountPublicKey: ByteArray, asset: ByteArray): KagemushaWalletCallV1?
+    /** Native refuses a key other than the one begin retained before verifying [signature]. */
+    @JvmStatic external fun openFinishWithAccountKey(runtime: Long, accountPublicKey: ByteArray, signature: ByteArray): KagemushaWalletCallV1?
     @JvmStatic external fun openCancel(runtime: Long): Int
     @JvmStatic external fun close(handle: Long): Int
     @JvmStatic external fun beginExchange(handle: Long): KagemushaWalletCallV1?
     @JvmStatic external fun endExchange(handle: Long, exchangeId: Long): KagemushaWalletCallV1?
     @JvmStatic external fun activity(handle: Long, foreground: Int, charging: Int): Int
     @JvmStatic external fun call(handle: Long, operation: Int, first: ByteArray, second: ByteArray): KagemushaWalletCallV1?
-    @JvmStatic external fun enrollment(runtime: Long, selector: Int, first: ByteArray, second: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1?
+    /** [accountPublicKey] is exactly 32 bytes for selectors 0, 1, 5, 8 and 12 and empty otherwise. */
+    @JvmStatic external fun enrollmentWithAccountKey(runtime: Long, selector: Int, first: ByteArray, second: ByteArray, accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1?
     /** Native closed E1 refusal table: holder class 1 Phone, 2 App, 3 Attempt, 4 Account, or -1. */
     @JvmStatic external fun enrollmentRefusal(code: Int, android: Boolean): Int
     @JvmStatic external fun setup(handle: Long, exchangeId: Long, setupId: ByteArray, selector: Int, amountLow: Long, amountHigh: Long, token: Long, first: ByteArray, second: ByteArray, third: ByteArray): KagemushaWalletCallV1?
@@ -535,7 +546,7 @@ internal class KagemushaWalletOperationInputV1(
     private val originals: List<ByteArray>
     init {
         val limits = when (selector) {
-            0 -> intArrayOf(512, 256 * 1024, 0)
+            0 -> intArrayOf(512, ToriiKagemushaWalletLoadSelectionV1.FINALITY_MAXIMUM_BYTES, 0)
             2 -> intArrayOf(10_034, 1_024, 10_034)
             3, 4 -> intArrayOf(1_024, 10_034, 0)
             5 -> intArrayOf(65_536 * 34 + 512, 10_034, 0)

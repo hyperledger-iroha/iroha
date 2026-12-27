@@ -1,32 +1,17 @@
 //! Payload streams: the sender-side [`StreamEncoder`] and the receiver-side
 //! [`StreamAssembler`].
 //!
-//! Every frame carries a handful of fountain atoms, one lane at a time: each
-//! of the four field lanes five atoms, and lane `D` one atom — except on every
-//! fourth frame (`frame % 4 == 0`), when lane `D` carries the stream *beacon*
-//! instead, so a receiver can join at any frame within a fraction of a second.
-//! Atom ids run contiguously over the atoms actually sent (see
-//! [`first_atom_id`]). Any single readable lane is useful on its own. On top of
-//! every field lane, the turns of its lit petals carry four more atoms from the
-//! repair range (see [`crate::turns`]), so a sharp camera reads up to 37 atoms
-//! (592 bytes) from the square. The katakana bands above and below the square add
-//! eight atoms each (see [`crate::kana`]): up to 53 atoms (848 bytes) a frame.
-//!
-//! Lane data layouts (all big-endian):
-//!
-//! * every lane starts with `tag:u8, frame:u16`; `tag` is the low byte of the
-//!   payload CRC-32C.
-//! * field lanes and non-beacon `D`: `atoms…` (16 bytes each).
-//! * beacon `D`: `version:u8, kind:u8, len:u24, crc:u32`, zero padded.
-//! * turn lanes: `atoms… check:u32`, where the check binds the atoms to the header
-//!   of the field lane they ride on.
-//! * kana lanes: `atoms… check:u32`, where the check binds the atoms to the stream
-//!   tag, the frame and the lane.
+//! Each frame carries 19 field atoms. The fifth slot in a rotating sector
+//! carries a checked beacon, so the rings can disappear without losing lock.
+//! Lane `D` repeats the beacon every fourth frame and carries one atom
+//! otherwise. Atom ids are contiguous over these data slots. The turns
+//! and katakana bands each carry up to 16 more repair atoms, for at most
+//! 52 atoms (832 bytes) per frame. All integers are big-endian.
 
 use std::collections::VecDeque;
 
 use crate::crc::crc32c;
-use crate::fountain::{Atom, FountainDecoder, encode_atom, split_payload};
+use crate::fountain::{Atom, FountainDecoder, RepairTable, split_payload};
 use crate::kana::{KanaKind, KanaLane, encode_kana_lane, kana_data, kana_first_id};
 use crate::lanes::{
     ATOM_LEN, ATOMS_PER_FRAME, D_ATOMS, D_DATA, FIELD_ATOMS, FIELD_DATA, FrameCells,
@@ -35,8 +20,8 @@ use crate::lanes::{
 use crate::layout::{KANA_BANDS, SECTORS};
 use crate::turns::{TURN_ATOMS, encode_turn_lane, turn_data, turn_first_id};
 
-/// Version/profile byte of the beacon: format version 5, layout profile 0.
-pub const FORMAT_VERSION: u8 = 0x50;
+/// Version/profile byte of the beacon: format version 6, layout profile 0.
+pub const FORMAT_VERSION: u8 = 0x60;
 /// Largest payload a beacon can describe (`u24`).
 pub const MAX_PAYLOAD_LEN: usize = (1 << 24) - 1;
 /// Default receiver payload limit; override with [`AssemblerLimits`].
@@ -44,7 +29,15 @@ pub const DEFAULT_MAX_PAYLOAD_LEN: usize = 65_536;
 /// A beacon replaces the lane-`D` atom on frames divisible by this interval.
 pub const BEACON_INTERVAL: u16 = 4;
 
-const BEACON_BODY_LEN: usize = 9;
+const BEACON_META_LEN: usize = 9;
+
+/// The last slot of this sector carries the field beacon. The slow rotation
+/// covers every sector even when the camera always samples the same phase
+/// of a four-frame cycle.
+#[must_use]
+pub const fn field_beacon_sector(frame: u16) -> u8 {
+    3 - ((frame ^ (frame >> 2)) & 3) as u8
+}
 
 /// Whether `frame` carries the beacon in lane `D`.
 #[must_use]
@@ -52,7 +45,7 @@ pub const fn is_beacon_frame(frame: u16) -> bool {
     frame.is_multiple_of(BEACON_INTERVAL)
 }
 
-/// Fountain atoms carried by `frame`.
+/// Field and ring fountain atoms carried by `frame` (excluding turns and kana).
 #[must_use]
 pub const fn atoms_in_frame(frame: u16) -> usize {
     if is_beacon_frame(frame) {
@@ -78,8 +71,11 @@ pub fn first_atom_id(frame: u16) -> u32 {
 pub fn lane_first_id(lane: Lane, frame: u16) -> u32 {
     let base = first_atom_id(frame);
     match lane {
-        Lane::Field(sector) => base + u32::from(sector) * FIELD_ATOMS as u32,
-        Lane::D => base + (SECTORS * FIELD_ATOMS) as u32,
+        Lane::Field(sector) => {
+            base + u32::from(sector) * FIELD_ATOMS as u32
+                - u32::from(sector > field_beacon_sector(frame))
+        }
+        Lane::D => base + (SECTORS * FIELD_ATOMS - 1) as u32,
     }
 }
 
@@ -151,6 +147,8 @@ pub struct Beacon {
 /// Atoms read from one lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtomPacket {
+    /// Checked beacon sharing this field lane, when present.
+    pub beacon: Option<Beacon>,
     /// Lane header.
     pub header: LaneHeader,
     /// Fountain id of the first atom; the rest follow consecutively.
@@ -185,19 +183,69 @@ fn parse_atoms(lane: Lane, data: &[u8], header: LaneHeader, count: usize) -> Ato
         })
         .collect();
     AtomPacket {
+        beacon: None,
         header,
         first_id: lane_first_id(lane, header.frame),
         atoms,
     }
 }
 
-/// Parses the data bytes of a field lane.
-#[must_use]
-pub fn parse_atom_lane(lane: Lane, data: &[u8]) -> Option<AtomPacket> {
-    if lane == Lane::D || data.len() != lane.data_len() {
+/// Bind the stream identity to both the outer header and its physical lane.
+fn beacon_check(header: LaneHeader, lane: Lane, meta: &[u8]) -> [u8; 4] {
+    let mut bytes = [0; LANE_HEADER_LEN + 1 + BEACON_META_LEN];
+    bytes[0] = header.tag;
+    bytes[1..3].copy_from_slice(&header.frame.to_be_bytes());
+    bytes[3] = match lane {
+        Lane::Field(sector) => sector,
+        Lane::D => SECTORS as u8,
+    };
+    bytes[4..].copy_from_slice(meta);
+    crc32c(&bytes).to_be_bytes()
+}
+
+fn beacon_body(header: LaneHeader, lane: Lane, meta: StreamMeta) -> Atom {
+    let mut body = [0; ATOM_LEN];
+    body[0] = FORMAT_VERSION;
+    body[1] = meta.kind;
+    body[2..5].copy_from_slice(&meta.len.to_be_bytes()[1..]);
+    body[5..9].copy_from_slice(&meta.crc.to_be_bytes());
+    let check = beacon_check(header, lane, &body[..BEACON_META_LEN]);
+    body[9..13].copy_from_slice(&check);
+    body
+}
+
+fn parse_beacon(header: LaneHeader, lane: Lane, body: &[u8]) -> Option<Beacon> {
+    if body[0] != FORMAT_VERSION
+        || body[13..] != [0; 3]
+        || body[9..13] != beacon_check(header, lane, &body[..BEACON_META_LEN])
+    {
         return None;
     }
-    Some(parse_atoms(lane, data, parse_header(data), FIELD_ATOMS))
+    let meta = StreamMeta {
+        kind: body[1],
+        len: u32::from_be_bytes([0, body[2], body[3], body[4]]),
+        crc: u32::from_be_bytes([body[5], body[6], body[7], body[8]]),
+    };
+    (meta.len != 0 && meta.tag() == header.tag).then_some(Beacon { header, meta })
+}
+
+/// Parses a field lane, rejecting a damaged scheduled beacon along with its atoms.
+#[must_use]
+pub fn parse_atom_lane(lane: Lane, data: &[u8]) -> Option<AtomPacket> {
+    let Lane::Field(sector) = lane else {
+        return None;
+    };
+    if usize::from(sector) >= SECTORS || data.len() != FIELD_DATA {
+        return None;
+    }
+    let header = parse_header(data);
+    if sector != field_beacon_sector(header.frame) {
+        return Some(parse_atoms(lane, data, header, FIELD_ATOMS));
+    }
+    let beacon = parse_beacon(header, lane, &data[FIELD_DATA - ATOM_LEN..])?;
+    let mut packet = parse_atoms(lane, data, header, FIELD_ATOMS - 1);
+    packet.beacon = Some(beacon);
+    Some(packet)
 }
 
 /// Parses the data bytes of lane `D`.
@@ -207,25 +255,96 @@ pub fn parse_d_lane(data: &[u8]) -> Option<DLane> {
         return None;
     }
     let header = parse_header(data);
-    if !is_beacon_frame(header.frame) {
-        return Some(DLane::Atoms(parse_atoms(Lane::D, data, header, D_ATOMS)));
+    if is_beacon_frame(header.frame) {
+        parse_beacon(header, Lane::D, &data[LANE_HEADER_LEN..]).map(DLane::Beacon)
+    } else {
+        Some(DLane::Atoms(parse_atoms(Lane::D, data, header, D_ATOMS)))
     }
-    let body = &data[LANE_HEADER_LEN..];
-    if body[0] != FORMAT_VERSION {
-        return None;
+}
+
+/// Automatic playback holds each opening card for at least five 60 Hz refreshes.
+pub const OPENING_FPS: u16 = 12;
+/// Recovery cards stay visible for at least six refreshes.
+pub const RECOVERY_FPS: u16 = 10;
+const CYCLE: usize = 16;
+const DISPLAY_HZ: u32 = 60;
+const OPENING_TICKS: u32 = DISPLAY_HZ / OPENING_FPS as u32;
+const RECOVERY_TICKS: u32 = DISPLAY_HZ / RECOVERY_FPS as u32;
+const HOLD_INTERVAL: u32 = 4;
+
+/// A sender's timing relative to the beginning of playback. Counter wrap does
+/// not restart the opening pass. The atom schedule is independent of timing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Playback {
+    opening: u32,
+    fixed_fps: Option<f64>,
+}
+
+impl Playback {
+    /// Constant-rate playback, for a transport with an explicit frame rate.
+    ///
+    /// # Panics
+    /// Panics if the rate is non-positive or non-finite.
+    #[must_use]
+    pub fn fixed(fps: f64) -> Self {
+        assert!(fps.is_finite() && fps > 0.0);
+        Self {
+            opening: 0,
+            fixed_fps: Some(fps),
+        }
     }
-    let len = u32::from_be_bytes([0, body[2], body[3], body[4]]);
-    if len == 0 {
-        return None;
+
+    /// Number of frames shown before switching to the recovery rate.
+    #[must_use]
+    pub const fn opening_frames(self) -> u32 {
+        self.opening
     }
-    Some(DLane::Beacon(Beacon {
-        header,
-        meta: StreamMeta {
-            kind: body[1],
-            len,
-            crc: u32::from_be_bytes([body[5], body[6], body[7], body[8]]),
-        },
-    }))
+
+    /// Time from playback start to the start of a frame, in seconds.
+    #[must_use]
+    pub fn seconds_at(self, index: u32) -> f64 {
+        if let Some(fps) = self.fixed_fps {
+            return f64::from(index) / fps;
+        }
+        // One extra refresh every fourth card shifts the sampling phase
+        // even for cameras capturing at a divisor of the display rate.
+        let n = index.min(self.opening);
+        let ticks = f64::from(OPENING_TICKS) * f64::from(n)
+            + f64::from(RECOVERY_TICKS) * f64::from(index - n)
+            + f64::from(index / HOLD_INTERVAL);
+        ticks / f64::from(DISPLAY_HZ)
+    }
+
+    /// Zero-based frame index at the specified elapsed time. Select a card
+    /// using `start_frame.wrapping_add(index as u16)`.
+    #[must_use]
+    pub fn frame_at(self, seconds: f64) -> u32 {
+        let index = if let Some(fps) = self.fixed_fps {
+            (seconds * fps) as u32
+        } else {
+            // Undo the change in base duration at the pass boundary.
+            // Counting the longer holds at their average cost estimates
+            // the index within one card. Check the precise deadlines below.
+            let ticks = seconds * f64::from(DISPLAY_HZ);
+            let (elapsed, duration) = if seconds < self.seconds_at(self.opening) {
+                (ticks, OPENING_TICKS)
+            } else {
+                (
+                    ticks + f64::from(self.opening * (RECOVERY_TICKS - OPENING_TICKS)),
+                    RECOVERY_TICKS,
+                )
+            };
+            (elapsed * f64::from(HOLD_INTERVAL) / f64::from(duration * HOLD_INTERVAL + 1)) as u32
+        };
+        // Use exact deadlines to resolve partial groups and floating-point ties.
+        if self.seconds_at(index) > seconds {
+            index.saturating_sub(1)
+        } else if self.seconds_at(index.saturating_add(1)) <= seconds {
+            index.saturating_add(1)
+        } else {
+            index
+        }
+    }
 }
 
 /// Sender side: turns one payload into an endless sequence of frames.
@@ -233,6 +352,7 @@ pub fn parse_d_lane(data: &[u8]) -> Option<DLane> {
 pub struct StreamEncoder {
     meta: StreamMeta,
     source: Vec<Atom>,
+    repairs: RepairTable,
 }
 
 impl StreamEncoder {
@@ -247,13 +367,15 @@ impl StreamEncoder {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(StreamError::PayloadTooLarge);
         }
+        let source = split_payload(payload);
         Ok(Self {
             meta: StreamMeta {
                 kind,
                 len: payload.len() as u32,
                 crc: crc32c(payload),
             },
-            source: split_payload(payload),
+            repairs: RepairTable::new(&source),
+            source,
         })
     }
 
@@ -266,18 +388,36 @@ impl StreamEncoder {
     /// Frames needed to send every source atom once (no losses, no repair).
     #[must_use]
     pub fn systematic_frames(&self) -> usize {
-        let mut frames = 0usize;
-        let mut atoms = 0usize;
-        while atoms < self.source.len() {
-            atoms += atoms_in_frame(frames as u16);
-            frames += 1;
+        // A prefix of n cards carries floor(79*n/4) source slots because
+        // the ring beacon occupies the first slot in each four-card cycle.
+        let cycle = usize::from(BEACON_INTERVAL);
+        (self.source.len() * cycle).div_ceil(ATOMS_PER_FRAME * cycle - D_ATOMS)
+    }
+
+    /// Give cameras at least five 60 Hz refreshes per opening card and
+    /// six per recovery card, plus an extra refresh every fourth card.
+    #[must_use]
+    pub fn playback(&self) -> Playback {
+        Playback {
+            opening: self.systematic_frames() as u32,
+            fixed_fps: None,
         }
-        frames
+    }
+
+    /// Recovery frames for a finite export. For automatic playback add
+    /// [`Playback::opening_frames`] to this budget.
+    ///
+    /// Each sector supplies at least four atoms per frame. Budget 16 extra
+    /// equations for fountain overhead and round up to a whole beacon cycle.
+    /// A live display should continue advancing its counter instead of looping.
+    #[must_use]
+    pub fn recommended_loop_frames(&self) -> usize {
+        (self.source.len() + 16).div_ceil(CYCLE * (FIELD_ATOMS - 1)) * CYCLE
     }
 
     fn atoms(&self, first_id: u32, count: usize) -> Vec<u8> {
         (0..count as u32)
-            .flat_map(|i| encode_atom(&self.source, self.meta.crc, first_id + i))
+            .flat_map(|i| self.repairs.atom(&self.source, self.meta.crc, first_id + i))
             .collect()
     }
 
@@ -295,15 +435,22 @@ impl StreamEncoder {
             debug_assert_eq!(data.len(), lane.data_len());
             data
         };
-        let fields = Lane::FIELDS
-            .map(|lane| build(lane, self.atoms(lane_first_id(lane, frame), FIELD_ATOMS)));
+        let fields = Lane::FIELDS.map(|lane| {
+            let carries_beacon = lane == Lane::Field(field_beacon_sector(frame));
+            let mut body = self.atoms(
+                lane_first_id(lane, frame),
+                FIELD_ATOMS - usize::from(carries_beacon),
+            );
+            if carries_beacon {
+                body.extend_from_slice(&beacon_body(lane_header, lane, self.meta));
+            }
+            build(lane, body)
+        });
         let d = if is_beacon_frame(frame) {
-            let mut body = vec![FORMAT_VERSION, self.meta.kind];
-            body.extend_from_slice(&self.meta.len.to_be_bytes()[1..]);
-            body.extend_from_slice(&self.meta.crc.to_be_bytes());
-            body.resize(D_DATA - LANE_HEADER_LEN, 0);
-            debug_assert!(body.len() >= BEACON_BODY_LEN);
-            build(Lane::D, body)
+            build(
+                Lane::D,
+                beacon_body(lane_header, Lane::D, self.meta).to_vec(),
+            )
         } else {
             build(Lane::D, self.atoms(lane_first_id(Lane::D, frame), D_ATOMS))
         };
@@ -337,7 +484,8 @@ impl StreamEncoder {
         }
     }
 
-    /// The transmitted codewords of `frame`.
+    /// The lane codewords of `frame`. Turn words are the 90-byte cores.
+    /// [`FrameCells::set_turns`] adds parity according to each sector's lit cells.
     #[must_use]
     pub fn words(&self, frame: u16) -> LaneData {
         let data = self.lane_data(frame);
@@ -413,7 +561,7 @@ impl LaneData {
 pub struct AssemblerLimits {
     /// Largest payload the receiver accepts.
     pub max_payload_len: usize,
-    /// Atoms buffered while waiting for the first beacon.
+    /// Distinct (tag, id, atom) triples buffered while waiting for the first beacon.
     pub max_pending_atoms: usize,
 }
 
@@ -464,7 +612,7 @@ pub struct StreamAssembler {
     limits: AssemblerLimits,
     active: Option<Active>,
     pending: VecDeque<(u8, u32, Atom)>,
-    conflicting: Option<(StreamMeta, u8)>,
+    conflicting: Option<(StreamMeta, u16)>,
     completed: Option<Completed>,
     atoms_received: u32,
     integrity_failures: u32,
@@ -539,7 +687,7 @@ impl StreamAssembler {
         }
     }
 
-    /// Offers a beacon read from lane `D`.
+    /// Offers a checked ring or field beacon.
     pub fn push_beacon(&mut self, beacon: &Beacon) {
         let meta = beacon.meta;
         if meta.len == 0 || meta.len as usize > self.limits.max_payload_len {
@@ -549,35 +697,62 @@ impl StreamAssembler {
             None => self.start(meta),
             Some(active) if active.meta == meta => self.conflicting = None,
             Some(_) => {
-                // A different stream: switch only after two consecutive sightings.
-                let seen = match self.conflicting {
-                    Some((candidate, n)) if candidate == meta => n + 1,
-                    _ => 1,
-                };
-                if seen >= 2 {
+                // A field and the rings on one card give only one sighting.
+                let frame = beacon.header.frame;
+                if matches!(self.conflicting, Some((candidate, previous)) if candidate == meta && previous != frame)
+                {
                     self.start(meta);
                 } else {
-                    self.conflicting = Some((meta, seen));
+                    self.conflicting = Some((meta, frame));
                 }
             }
         }
     }
 
-    /// Offers atoms read from a lane.
+    /// Offers atoms read from a lane, including its field beacon if present.
     pub fn push_atoms(&mut self, packet: &AtomPacket) {
+        self.push_packets(None, std::slice::from_ref(packet));
+    }
+
+    /// Process one capture's identity before its atoms even with a zero pending limit.
+    /// A torn capture may contain several counters. Give the rings precedence
+    /// and never mix a conflicting checked identity into the current stream.
+    pub(crate) fn push_packets(&mut self, ring: Option<Beacon>, packets: &[AtomPacket]) -> bool {
+        if let Some(beacon) = ring.or_else(|| packets.iter().find_map(|p| p.beacon)) {
+            self.push_beacon(&beacon);
+            if self.progress().meta != Some(beacon.meta) {
+                return false;
+            }
+        }
+        for packet in packets {
+            if packet
+                .beacon
+                .is_some_and(|b| Some(b.meta) != self.progress().meta)
+            {
+                continue;
+            }
+            self.push_packet_atoms(packet);
+        }
+        true
+    }
+
+    fn push_packet_atoms(&mut self, packet: &AtomPacket) {
         for (index, atom) in packet.atoms.iter().enumerate() {
             let id = packet.first_id + index as u32;
             match &self.active {
                 Some(active) if active.meta.tag() == packet.header.tag => self.add_atom(id, *atom),
                 Some(_) => {}
                 None => {
-                    if self.limits.max_pending_atoms == 0 {
+                    // Several camera captures can see the same lane before the rings read.
+                    // An exact repeat must not evict an independent atom or refresh its age.
+                    let entry = (packet.header.tag, id, *atom);
+                    if self.limits.max_pending_atoms == 0 || self.pending.contains(&entry) {
                         continue;
                     }
                     if self.pending.len() >= self.limits.max_pending_atoms {
                         self.pending.pop_front();
                     }
-                    self.pending.push_back((packet.header.tag, id, *atom));
+                    self.pending.push_back(entry);
                 }
             }
         }
@@ -654,15 +829,128 @@ mod tests {
         let mut expected = 0u32;
         for frame in 0..=70u16 {
             assert_eq!(first_atom_id(frame), expected, "frame {frame}");
-            expected += atoms_in_frame(frame) as u32;
+            for sector in 0..4 {
+                assert_eq!(lane_first_id(Lane::Field(sector), frame), expected);
+                expected += 5 - u32::from(field_beacon_sector(frame) == sector);
+            }
+            assert_eq!(lane_first_id(Lane::D, frame), expected);
+            expected += u32::from(!is_beacon_frame(frame));
         }
-        assert_eq!(atoms_in_frame(0), 20);
-        assert_eq!(atoms_in_frame(1), 21);
+        assert_eq!(atoms_in_frame(0), 19);
+        assert_eq!(atoms_in_frame(1), 20);
         assert_eq!(lane_first_id(Lane::Field(0), 4), first_atom_id(4));
         assert_eq!(lane_first_id(Lane::Field(3), 5), first_atom_id(5) + 15);
-        assert_eq!(lane_first_id(Lane::D, 5), first_atom_id(5) + 20);
+        assert_eq!(lane_first_id(Lane::D, 5), first_atom_id(5) + 19);
         // the frame counter wraps on a beacon frame, so ids repeat cleanly
         assert!(is_beacon_frame(0) && 65_536u32.is_multiple_of(u32::from(BEACON_INTERVAL)));
+    }
+
+    #[test]
+    fn beacon_reaches_every_sector_even_when_sampling_every_fourth_frame() {
+        for phase in 0..4 {
+            let mut sectors = [false; SECTORS];
+            for frame in (phase..16).step_by(4) {
+                sectors[usize::from(field_beacon_sector(frame))] = true;
+            }
+            assert_eq!(sectors, [true; SECTORS]);
+        }
+        let encoder = StreamEncoder::new(&payload(500, 3), 4).unwrap();
+        for frame in (0..16).chain([u16::MAX]) {
+            let card = encoder.lane_data(frame);
+            let sector = field_beacon_sector(frame);
+            let lane = Lane::Field(sector);
+            let field = card.lane(lane);
+            let packet = parse_atom_lane(lane, field).unwrap();
+            assert_eq!(packet.beacon.unwrap().meta, encoder.meta());
+            assert_eq!(packet.atoms.len(), 4);
+            for index in FIELD_DATA - ATOM_LEN..FIELD_DATA {
+                let mut damaged = field.to_vec();
+                damaged[index] ^= 1;
+                assert!(parse_atom_lane(lane, &damaged).is_none());
+            }
+            let mut wrong = field.to_vec();
+            wrong[1] ^= 1; // same sector, different high counter byte
+            assert!(parse_atom_lane(lane, &wrong).is_none());
+            if is_beacon_frame(frame) {
+                wrong.copy_from_slice(field);
+                wrong[FIELD_DATA - ATOM_LEN..].copy_from_slice(&card.d[LANE_HEADER_LEN..]);
+                assert!(parse_atom_lane(lane, &wrong).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn systematic_pass_ends_on_the_first_card_with_enough_source_slots() {
+        for atoms in [1, 19, 20, 39, 40, 59, 60, 79, 80, 762, 4096] {
+            let encoder = StreamEncoder::new(&vec![0; atoms * ATOM_LEN - 1], 0).unwrap();
+            let frames = encoder.systematic_frames() as u16;
+            assert!((first_atom_id(frames - 1) as usize) < atoms);
+            assert!(first_atom_id(frames) as usize >= atoms);
+        }
+    }
+
+    #[test]
+    fn playback_preserves_every_deadline_through_transition_and_wrap() {
+        let encoder = StreamEncoder::new(&payload(12_182, 3), 2).unwrap();
+        let auto = encoder.playback();
+        assert_eq!(auto.opening_frames(), 39);
+        for (i, ticks) in [
+            (0, 0),
+            (3, 15),
+            (4, 21),
+            (16, 84),
+            (38, 199),
+            (39, 204),
+            (40, 211),
+            (43, 229),
+            (247, 1504),
+        ] {
+            assert!((auto.seconds_at(i) - f64::from(ticks) / 60.0).abs() < 1e-12);
+        }
+        assert_eq!(auto.frame_at(0.349), 3);
+        assert_eq!(auto.frame_at(0.35), 4);
+        assert_eq!(auto.frame_at(3.399), 38);
+        assert_eq!(auto.frame_at(3.4), 39);
+        assert_eq!(auto.frame_at(3.516), 39);
+        assert_eq!(auto.frame_at(3.517), 40);
+        assert_eq!(Playback::fixed(30.0).frame_at(1.0), 30);
+        assert_eq!(Playback::fixed(12.0).frame_at(1.0), 12);
+        for plan in [
+            auto,
+            Playback::fixed(15.0),
+            Playback::fixed(30.0),
+            StreamEncoder::new(&[7; 65_536], 0).unwrap().playback(),
+            StreamEncoder::new(&[8], 0).unwrap().playback(),
+        ] {
+            for index in 1..=65_550 {
+                let boundary = plan.seconds_at(index);
+                assert_eq!(plan.frame_at(boundary), index);
+                assert_eq!(plan.frame_at(boundary - 0.000_001), index - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn slow_cameras_get_clean_exposures_during_both_passes() {
+        let playback = StreamEncoder::new(&payload(12_182, 3), 2)
+            .unwrap()
+            .playback();
+        // A full 33 ms exposure plus 20 ms of rolling readout must fit
+        // inside a single card. Sweep one camera period in 100 steps.
+        for fps in [6, 8, 10, 12, 15, 20, 24, 30] {
+            for pass in [0, playback.opening_frames()] {
+                for phase in 0..100 {
+                    let clean = (0..2 * fps)
+                        .filter(|&i| {
+                            let start = playback.seconds_at(pass)
+                                + (f64::from(i) + f64::from(phase) / 100.0) / f64::from(fps);
+                            playback.frame_at(start) == playback.frame_at(start + 0.053)
+                        })
+                        .count();
+                    assert!(clean >= 2, "{fps} fps, pass {pass}, phase {phase}: {clean}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -680,12 +968,11 @@ mod tests {
     }
 
     #[test]
-    fn any_single_lane_is_enough_given_a_beacon() {
+    fn any_single_base_lane_can_acquire_and_finish() {
         let data = payload(400, 22);
         let encoder = StreamEncoder::new(&data, 1).unwrap();
         for lane in Lane::ALL {
             let mut assembler = StreamAssembler::new(AssemblerLimits::default());
-            feed_frame(&mut assembler, &encoder, 0, &[Lane::D]);
             for frame in 0..400u16 {
                 feed_frame(&mut assembler, &encoder, frame, &[lane]);
                 if assembler.progress().complete {
@@ -709,13 +996,70 @@ mod tests {
         let mut assembler = StreamAssembler::new(AssemblerLimits::default());
         // frames 1..: no beacon among them until frame 4
         for frame in 1..4u16 {
-            feed_frame(&mut assembler, &encoder, frame, &Lane::ALL);
+            let lanes: Vec<_> = Lane::ALL
+                .into_iter()
+                .filter(|&l| l != Lane::Field(field_beacon_sector(frame)))
+                .collect();
+            feed_frame(&mut assembler, &encoder, frame, &lanes);
         }
         assert!(assembler.progress().meta.is_none());
-        for frame in 4..encoder.systematic_frames() as u16 + 4 {
+        for frame in 4..encoder.systematic_frames() as u16 + 8 {
             feed_frame(&mut assembler, &encoder, frame, &Lane::ALL);
         }
         assert_eq!(assembler.take_completed().expect("complete").payload, data);
+    }
+
+    #[test]
+    fn repeated_reads_before_the_beacon_preserve_distinct_atoms() {
+        let data = payload(10 * ATOM_LEN, 23);
+        let encoder = StreamEncoder::new(&data, 3).unwrap();
+        let mut assembler = StreamAssembler::new(AssemblerLimits {
+            max_pending_atoms: 10,
+            ..AssemblerLimits::default()
+        });
+        // The camera sees the second sector twice while the rings are obscured.
+        feed_frame(
+            &mut assembler,
+            &encoder,
+            0,
+            &[Lane::Field(0), Lane::Field(1), Lane::Field(1)],
+        );
+        assert_eq!(assembler.progress().atoms_received, 0);
+        feed_frame(&mut assembler, &encoder, 0, &[Lane::D]);
+        assert_eq!(assembler.progress().rank, 10);
+        assert_eq!(assembler.progress().atoms_received, 10);
+        assert_eq!(assembler.take_completed().unwrap().payload, data);
+    }
+
+    #[test]
+    fn pending_atoms_match_on_tag_id_and_content_without_refreshing_fifo_order() {
+        let mut assembler = StreamAssembler::new(AssemblerLimits {
+            max_pending_atoms: 3,
+            ..AssemblerLimits::default()
+        });
+        let mut packet = AtomPacket {
+            beacon: None,
+            header: LaneHeader { tag: 1, frame: 0 },
+            first_id: 0,
+            atoms: vec![[1; ATOM_LEN]],
+        };
+        assembler.push_atoms(&packet);
+        packet.first_id = 1;
+        assembler.push_atoms(&packet);
+        packet.first_id = 0;
+        assembler.push_atoms(&packet);
+        packet.header.tag = 2;
+        assembler.push_atoms(&packet);
+        packet.atoms[0][0] = 3;
+        assembler.push_atoms(&packet);
+        assert_eq!(
+            assembler.pending,
+            [
+                (1, 1, [1; ATOM_LEN]),
+                (2, 0, [1; ATOM_LEN]),
+                (2, 0, packet.atoms[0]),
+            ]
+        );
     }
 
     #[test]
@@ -747,7 +1091,10 @@ mod tests {
         assert_eq!(assembler.progress().meta, Some(first.meta()));
         feed_frame(&mut assembler, &second, 0, &[Lane::D]);
         assert_eq!(assembler.progress().meta, Some(first.meta()));
-        feed_frame(&mut assembler, &second, 4, &[Lane::D]);
+        // Both copies and another identical capture still count as one sighting.
+        feed_frame(&mut assembler, &second, 0, &[Lane::Field(3), Lane::D]);
+        assert_eq!(assembler.progress().meta, Some(first.meta()));
+        feed_frame(&mut assembler, &second, 1, &[Lane::Field(2)]);
         assert_eq!(assembler.progress().meta, Some(second.meta()));
     }
 
@@ -761,7 +1108,11 @@ mod tests {
         });
         // atoms before any beacon are dropped, not buffered
         for frame in 1..4u16 {
-            feed_frame(&mut assembler, &encoder, frame, &Lane::ALL);
+            let lanes: Vec<_> = Lane::ALL
+                .into_iter()
+                .filter(|&l| l != Lane::Field(field_beacon_sector(frame)))
+                .collect();
+            feed_frame(&mut assembler, &encoder, frame, &lanes);
         }
         feed_frame(&mut assembler, &encoder, 4, &[Lane::D]);
         assert_eq!(assembler.progress().rank, 0);
@@ -787,6 +1138,7 @@ mod tests {
         feed_frame(&mut assembler, &encoder, 0, &[Lane::D, Lane::Field(1)]);
         // atom 0 arrives with a valid header but a wrong body
         assembler.push_atoms(&AtomPacket {
+            beacon: None,
             header: LaneHeader {
                 tag: encoder.meta().tag(),
                 frame: 0,
@@ -825,6 +1177,21 @@ mod tests {
     }
 
     #[test]
+    fn beacon_rejects_inconsistent_tags_and_nonzero_padding() {
+        let encoder = StreamEncoder::new(&payload(77, 9), 3).unwrap();
+        let d = encoder.lane_data(0).d;
+        for index in [0, 11].into_iter().chain(12..D_DATA) {
+            let mut bad = d.clone();
+            bad[index] ^= 1;
+            assert!(parse_d_lane(&bad).is_none(), "beacon byte {index}");
+        }
+        // On other frames all 16 bytes after the header belong to the atom.
+        let mut d = encoder.lane_data(1).d;
+        d[11..].fill(0xFF);
+        assert!(matches!(parse_d_lane(&d), Some(DLane::Atoms(_))));
+    }
+
+    #[test]
     fn beacon_roundtrip_through_lane_d() {
         let encoder = StreamEncoder::new(&payload(77, 9), 3).unwrap();
         let d = encoder.lane_data(512).d;
@@ -834,11 +1201,12 @@ mod tests {
         assert_eq!(beacon.meta, encoder.meta());
         assert_eq!(beacon.header.frame, 512);
         assert!(parse_d_lane(&d[..11]).is_none());
-        // the retired formats 1 (katakana tiles), 2 (unturned petals) and 3 (no bands) are
-        // refused
-        for retired in [0x10, 0x20, 0x30] {
+        // A retired format is refused even with a valid check over its version byte.
+        for retired in [0x10, 0x20, 0x30, 0x40, 0x50] {
             let mut bad = d.clone();
             bad[3] = retired;
+            let check = beacon_check(beacon.header, Lane::D, &bad[3..12]);
+            bad[12..16].copy_from_slice(&check);
             assert!(parse_d_lane(&bad).is_none());
         }
         // non-beacon frames carry an atom instead

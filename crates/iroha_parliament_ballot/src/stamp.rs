@@ -359,7 +359,7 @@ mod tests {
     use super::*;
     use crate::{
         entropy::ScriptedEntropy,
-        test_support::{AYE_0, FIXTURE_BALLOTS, fixture_authorization, scoped_context},
+        test_support::{AYE_0, fixture_authorization, scoped_context, verified_fixture},
     };
 
     fn threads(count: usize) -> NonZeroUsize {
@@ -493,7 +493,7 @@ mod tests {
     fn the_wallet_start_nonce_comes_from_the_entropy_source() {
         let context = scoped_context();
         let authorization = fixture_authorization(AYE_0);
-        let pinned = FIXTURE_BALLOTS[AYE_0].nonce;
+        let pinned = verified_fixture(AYE_0).nonce;
         // Starting at the pinned nonce, lane zero finds it on its first candidate.
         let mut entropy = ScriptedEntropy::new([Some(pinned.to_vec())]);
         let mined = mine_stamp_with(

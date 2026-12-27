@@ -2,8 +2,9 @@
 """Pin ordinary Cargo outputs for capture without changing their cache aliases.
 
 Callers must hold their maintained Cargo profile and lane locks. Single-link
-inputs retain the generic custody contract. A published debug/release binary may
-also have exactly its conventional deps/<crate_name>-<16hex> hardlink. Both names and
+inputs retain the generic custody contract. Published debug/release binaries and
+the disposable devnet's local-release tools may have exactly their
+conventional deps/<crate_name>-<16hex> hardlink. Both names and
 parent directories remain pinned and revalidated; captured evidence stays
 single-link. This module never modifies a Cargo file or consumes signing inputs.
 """
@@ -17,7 +18,29 @@ from pathlib import Path
 import re
 import stat
 
-import release_artifact_contract as contract
+if __package__:
+    from . import release_artifact_contract as contract
+else:
+    import release_artifact_contract as contract
+
+
+# Shared public testnet and rehearsal node features. The shipping build also
+# requests its dedicated signer binary. Test fault injection stays separate.
+TAIRA_NODE_FEATURES = (
+    "iroha_torii/zk-proof-tags",
+    "irohad/telegram-alerts",
+    "irohad/profiling-endpoint",
+)
+
+# Build, capture and retained evidence must cover the same executables. Torii
+# launches the sanitizer beside its daemon without a separate CLI invocation.
+DEVNET_BINARIES = {
+    "kagami": "iroha_kagami",
+    "iroha3d_taira": "irohad",
+    "iroha": "iroha_cli",
+    "sorafs-node": "sorafs_node",
+    "attachment_sanitizer": "iroha_torii",
+}
 
 
 @dataclass(frozen=True)
@@ -45,11 +68,16 @@ def _directory(info):
     return tuple(getattr(info, field) for field in ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid'))
 
 
-@contextlib.contextmanager
 def _pair(path: Path, max_size: int):
     _need(path.is_absolute() and path.parent.name in ('debug', 'release')
           and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', path.name),
           'Cargo hardlink source must be the canonical published debug/release binary')
+    return _pinned_pair(path, max_size)
+
+
+@contextlib.contextmanager
+def _pinned_pair(path: Path, max_size: int):
+    """Pin one caller-approved profile's exact published and hashed names."""
     with contextlib.ExitStack() as held:
         source, named, profile = contract._open_anchored_regular(path.parent, path.name)
         held.callback(os.close, source); held.callback(os.close, profile)
@@ -114,6 +142,26 @@ def _digest(source, size):
         digest.update(block)
     _need(total == size, 'Cargo source size changed during capture')
     return digest.hexdigest()
+
+
+def capture_devnet_pair(path: Path, *, output=None):
+    """Validate a local devnet pair for removal or copy it to a fresh file."""
+    _need(path.is_absolute() and path.parent.name == 'local-release'
+          and path.name in DEVNET_BINARIES,
+          'expected a published local-release devnet executable')
+    with _pinned_pair(path, 4 * 1024**3) as (source, info, *_):
+        if output is None:
+            return
+        expected = _digest(source, info.st_size)
+        os.lseek(source, 0, os.SEEK_SET)
+        remaining = info.st_size
+        while remaining:
+            block = os.read(source, min(remaining, 1024 * 1024))
+            _need(block and output.write(block) == len(block), 'short devnet binary copy')
+            remaining -= len(block)
+        output.flush()
+        _need(_digest(source, info.st_size) == expected, 'Cargo source changed during devnet copy')
+        return expected
 
 
 def cargo_hash_path(path: Path, *, max_size: int):

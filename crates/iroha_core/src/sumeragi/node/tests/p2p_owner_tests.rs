@@ -115,6 +115,7 @@ fn inputs(
         key_pair: chain.keys[0].clone(),
         beacon_signer: None,
         config: NodeConfig {
+            role: iroha_config::parameters::actual::NodeRole::Validator,
             records_dir: dir.join("records"),
             installation_log: dir.join("keys/installation.log"),
             bodies_dir: dir.join("bodies"),
@@ -125,6 +126,20 @@ fn inputs(
         observer: Arc::new(LogObserver),
         driver: DriverConfig::default(),
     }
+}
+
+#[test]
+fn observer_refuses_fresh_key_assertion_before_installation() {
+    let chain = chain(4, 200);
+    let (_, _, prepared) = prepared_root(&chain);
+    let dir = tempfile::tempdir().unwrap();
+    let mut inputs = inputs(&chain, dir.path(), IrohaNetwork::closed_for_tests());
+    inputs.config.role = NodeRole::Observer;
+    assert!(inputs.config.assert_fresh_key);
+    assert!(
+        matches!(prepared.start(inputs), Err(NodeError::Input(detail)) if detail.contains("observer"))
+    );
+    assert!(!dir.path().join("records").exists());
 }
 
 #[test]

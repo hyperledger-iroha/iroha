@@ -359,9 +359,10 @@ fn det_l33_verified_sync_donor_survives_saturated_history() {
     h.deliver_key(stale[1].clone(), response(foreign));
     assert_eq!(h.core.wants[&bh].sync_responder.as_ref(), Some(&donor));
     assert_eq!(h.core.status().footprint.sync_bytes, bytes_before);
-    let keys: Vec<_> = std::iter::once(h.signers[0].public_key().clone())
-        .chain(members.iter().take(h.q() - 1).cloned())
-        .collect();
+    // An alternate certificate of the same value: this node never voted at these heights, so
+    // one carrying its Commit would be an uncovered own signature (SR46), and with n = 4 the
+    // q other members are the only honest signer set; they certify the value again at view 1.
+    let keys: Vec<_> = members.iter().take(h.q()).cloned().collect();
     let mut alternate = entries;
     for (entry, body) in alternate.iter_mut().zip([&first, &second]) {
         let height = body.header().height;
@@ -370,11 +371,11 @@ fn det_l33_verified_sync_donor_survives_saturated_history() {
             &committee,
             VoteKind::Commit,
             height,
-            0,
+            1,
             (h.bh(body), result_of(body)),
             &keys,
         );
-        assert_ne!(entry.commit_qc.signers, qc.signers);
+        assert_ne!(entry.commit_qc.view, qc.view);
         entry.commit_qc = qc;
     }
     let out = h.deliver_key(replacement.clone(), response(alternate));
@@ -513,12 +514,14 @@ fn det_l34_deferred_sync_donor_failure_refetches_current_height() {
     );
     h.deliver_key(source.clone(), response(entries.clone()));
     let initial_bytes = h.core.status().footprint.sync_bytes;
-    let mut keys = vec![h.signers[0].public_key().clone()];
-    keys.extend(
-        h.others(h.q() - 1, &[])
-            .into_iter()
-            .map(|index| h.key_at(index)),
-    );
+    // An alternate certificate of the same value: this node never voted at these heights, so
+    // one carrying its Commit would be an uncovered own signature (SR46), and with n = 4 the
+    // q other members are the only honest signer set; they certify the value again at view 1.
+    let keys: Vec<_> = h
+        .others(h.q(), &[])
+        .into_iter()
+        .map(|index| h.key_at(index))
+        .collect();
     let mut alternate = entries.clone();
     for (entry, body) in alternate.iter_mut().zip(&bodies) {
         let height = body.header().height;
@@ -527,11 +530,11 @@ fn det_l34_deferred_sync_donor_failure_refetches_current_height() {
             &committee,
             VoteKind::Commit,
             height,
-            0,
+            1,
             (h.bh(body), result_of(body)),
             &keys,
         );
-        assert_ne!(entry.commit_qc.signers, qc.signers);
+        assert_ne!(entry.commit_qc.view, qc.view);
         entry.commit_qc = qc;
     }
     h.deliver_key(donor.clone(), response(alternate.clone()));

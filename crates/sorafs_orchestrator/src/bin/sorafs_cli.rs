@@ -6,6 +6,8 @@ mod deploy_da;
 mod deploy_prepared;
 #[path = "sorafs_cli/deploy_publication.rs"]
 mod deploy_publication;
+#[path = "sorafs_cli/fetch_context.rs"]
+mod fetch_context;
 #[path = "sorafs_cli/fetch_spool.rs"]
 mod fetch_spool;
 #[path = "sorafs_cli/pdp.rs"]
@@ -194,6 +196,9 @@ const REPUTATION_HEADER_ACCOUNT: &str = "X-Iroha-Account";
 const REPUTATION_HEADER_SIGNATURE: &str = "X-Iroha-Signature";
 const REPUTATION_HEADER_TIMESTAMP_MS: &str = "X-Iroha-Timestamp-Ms";
 const REPUTATION_HEADER_NONCE: &str = "X-Iroha-Nonce";
+/// Single-key signer of a canonical request (`specs/account_id_commitment.md`
+/// section 6.3).
+const REPUTATION_HEADER_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
 fn parse_u32_arg(flag: &str, raw: &str, context: &str) -> Result<u32, String> {
     require_canonical_unsigned_decimal(flag, raw, context)?;
     raw.parse::<u32>()
@@ -352,7 +357,24 @@ fn run() -> Result<(), String> {
                 _ => Err(usage()),
             }
         }
-        "deploy" => deploy(args.collect()),
+        "deploy" => {
+            let args = args.collect();
+            #[cfg(windows)]
+            {
+                // The default 1 MiB MSVC main stack overflows while authenticating
+                // signed genesis. Keep checkpoint verification and all subsequent
+                // deployment work on the same thread, including its network guard.
+                std::thread::Builder::new()
+                    .name("sorafs-deploy".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || deploy(args))
+                    .map_err(|error| format!("failed to start deployment: {error}"))?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            #[cfg(not(windows))]
+            deploy(args)
+        }
         "da-recover" => recover_da::run(args.collect()),
         "fetch" => fetch_gateway(args.collect()),
         "pdp" => pdp::run(args.collect()),
@@ -484,7 +506,10 @@ fn run() -> Result<(), String> {
                 _ => Err(governance_usage()),
             }
         }
-        "--help" | "-h" | "help" => Err(usage()),
+        "--help" | "-h" | "help" if args.next().is_none() => {
+            println!("{}", usage());
+            Ok(())
+        }
         _ => Err(usage()),
     }
 }
@@ -1628,6 +1653,7 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
     let mut segment_start_pts: Option<u64> = None;
     let mut segment_duration: Option<u32> = None;
     let mut wallclock_unix_ms: Option<u64> = None;
+    let mut da_chunk_size = sorafs_car::taikai::DEFAULT_DA_CHUNK_SIZE;
     let mut manifest_hash_hex: Option<String> = None;
     let mut storage_ticket_hex: Option<String> = None;
     let mut ingest_latency_ms: Option<u32> = None;
@@ -1696,6 +1722,10 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
                     value,
                     "sorafs_cli taikai bundle",
                 )?);
+            }
+            "--da-chunk-size" => {
+                da_chunk_size =
+                    parse_u32_arg("--da-chunk-size", value, "sorafs_cli taikai bundle")?;
             }
             "--manifest-hash" => manifest_hash_hex = Some(value.to_string()),
             "--storage-ticket" => storage_ticket_hex = Some(value.to_string()),
@@ -1818,6 +1848,7 @@ fn taikai_bundle(raw_args: Vec<String>) -> Result<(), String> {
         envelope_out: &envelope_path,
         indexes_out: indexes_out.as_deref(),
         ingest_metadata_out: ingest_metadata_out.as_deref(),
+        da_chunk_size,
         manifest_hash: manifest_digest,
         storage_ticket,
         event_id: TaikaiEventId::new(event_name),
@@ -1985,6 +2016,7 @@ fn render_taikai_summary_value(inputs: &TaikaiBundleInputs, summary: &BundleSumm
     insert_value!(ingest["segment_start_pts"] = inputs.segment_start_pts);
     insert_value!(ingest["segment_duration"] = inputs.segment_duration);
     insert_value!(ingest["wallclock_unix_ms"] = inputs.wallclock_unix_ms);
+    insert_value!(ingest["da_chunk_size"] = summary.da_chunk_size);
     insert_value!(ingest["manifest_hash"] = inputs.manifest_hash_hex.clone());
     insert_value!(ingest["storage_ticket"] = inputs.storage_ticket_hex.clone());
     if let Some(latency) = inputs.ingest_latency_ms {
@@ -2992,7 +3024,8 @@ fn usage() -> String {
   sorafs_cli da-recover --gateway=URL [--gateway=URL...] --cid=BASE32 --manifest-hash=HEX --output=PATH
   sorafs_cli deploy (--payload=PATH | --da-source=TICKET_DIRECTORY | --prepared-package=PATH --prepared-package-blake3-hex=HEX32) --client-config=PATH --finality-checkpoint=PATH [--provider-url=URL...] [--client-deadline-secs=N] [--stage-providers=N] [--torii-url=URL] [--name=NAME] [--out-dir=PATH] [--gateway-base-url=URL] [--no-peer-discovery] [--summary-out=PATH]
   sorafs_cli car pack --input=PATH --car-out=PATH [--chunker-handle=HANDLE] [--plan-out=PATH] [--summary-out=PATH]
-  sorafs_cli manifest build --summary=PATH --manifest-out=PATH [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--pin-retention-epoch=EPOCH] [--metadata key=value]
+  sorafs_cli manifest build --summary=PATH --manifest-out=PATH --pin-retention-epoch=UNIX_SECS [--manifest-json-out=PATH] [--pin-min-replicas=N] [--pin-storage-class=hot|warm|cold] [--metadata key=value]
+    Offline manifests require a positive absolute retention epoch beyond the intended replication deadline. Deploy derives a future expiry for immediate publication; stored artifacts do not refresh their expiry.
   sorafs_cli manifest submit --manifest=PATH --torii-url=URL --network-id=NETWORK_ID (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --authority=ACCOUNT [--network-prefix=U16] (--private-key=KEY | --private-key-file=PATH) [--alias-namespace=NS --alias-name=NAME --alias-proof=PATH] [--successor-of=HEX] [--summary-out=PATH] [--response-out=PATH]
   sorafs_cli manifest proposal --manifest=PATH (--chunk-plan=PATH | --chunk-digest-sha3=HEX) --proposal-out=PATH [--successor-of=HEX] [--alias-hint=TEXT]
   sorafs_cli manifest retire-instruction --manifest-digest-hex=HEX32 [--reason=TEXT]
@@ -3009,7 +3042,7 @@ fn usage() -> String {
   sorafs_cli por export --torii-url=URL --out=PATH [--start-epoch=N --end-epoch=N] [--limit=N] [--max-bytes=N] [--cursor=OPAQUE]
   sorafs_cli por report --torii-url=URL --week=YYYY-Www [--format=markdown|json]
   sorafs_cli proxy set-mode --orchestrator-config=PATH --mode=bridge|metadata-only [--json-out=PATH] [--config-out=PATH] [--dry-run]
-  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]
+  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--da-chunk-size=BYTES] [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]
   sorafs_cli moderation validate-repro --manifest=PATH [--format=json|norito]
   sorafs_cli moderation validate-corpus --manifest=PATH [--format=json|norito]
   sorafs_cli moderation registry-serve --state=PATH [--listen=HOST:PORT] [--max-body-bytes=N] [--snapshot-limit=N]
@@ -3052,12 +3085,12 @@ fn reputation_usage() -> String {
 }
 fn fetch_usage() -> String {
     "Usage:
-  sorafs_cli fetch --plan=PATH --manifest-id=HEX --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [additional --provider entries...] [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--local-proxy-manifest-out=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION]"
+  sorafs_cli fetch --plan=PATH --manifest-id=HEX --provider name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64 [additional --provider entries...] [--chunker-handle=HANDLE] [--manifest-envelope=BASE64] [--manifest-report=PATH|-] [--manifest-cid=HEX] [--client-id=ID] [--telemetry-region=REGION] [--rollout-phase=canary|ramp|default] [--transport-policy=soranet-first|soranet-strict|direct-only] [--transport-policy-override=soranet-first|soranet-strict|direct-only] [--anonymity-policy=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--anonymity-policy-override=anon-guard-pq|anon-majority-pq|anon-strict-pq] [--write-mode=read-only|upload-pq-only] [--scoreboard-out=PATH] [--scoreboard-now=UNIX_SECS] [--telemetry-source-label=LABEL] [--profile=warm|cold] [--orchestrator-config=PATH] [--output=PATH] [--json-out=PATH] [--local-proxy-mode=bridge|metadata-only] [--local-proxy-norito-spool=PATH] [--local-proxy-manifest-out=PATH] [--max-peers=N] [--retry-budget=N] [--expected-cache-version=VERSION]\n\n--manifest-envelope carries the exact council-approval JSON in canonical base64. --manifest-cid is lowercase hex of the canonical 36-byte CIDv1. --manifest-report derives the CID from the digest-bound manifest_b64."
         .to_string()
 }
 fn taikai_usage() -> String {
     "Usage:
-  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]"
+  sorafs_cli taikai bundle --payload=PATH --car-out=PATH --envelope-out=PATH --event-id=NAME --stream-id=NAME --rendition-id=NAME --track-kind=video|audio|data --codec=CODEC --bitrate-kbps=KBPS --segment-sequence=N --segment-start-pts=N --segment-duration=N --wallclock-unix-ms=N --manifest-hash=HEX --storage-ticket=HEX [--da-chunk-size=BYTES] [--indexes-out=PATH] [--ingest-metadata-out=PATH] [--summary-out=PATH] [--resolution=WxH] [--audio-layout=mono|stereo|5.1|7.1|custom:<label>] [--ingest-latency-ms=N] [--live-edge-drift-ms=N] [--ingest-node-id=ID] [--metadata-json=PATH]"
         .to_string()
 }
 #[derive(Clone, Copy)]
@@ -3314,11 +3347,11 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
         } else if let Some(rest) = arg.strip_prefix("--chunker-handle=") {
             chunker_handle_hint = Some(rest.trim().to_string());
         } else if let Some(rest) = arg.strip_prefix("--manifest-envelope=") {
-            manifest_envelope = Some(rest.trim().to_string());
+            manifest_envelope = Some(rest.to_string());
         } else if let Some(rest) = arg.strip_prefix("--manifest-report=") {
             manifest_report_source = Some(JsonSource::from_arg(rest)?);
         } else if let Some(rest) = arg.strip_prefix("--manifest-cid=") {
-            manifest_cid_hex = Some(rest.trim().to_ascii_lowercase());
+            manifest_cid_hex = Some(rest.to_string());
         } else if let Some(rest) = arg.strip_prefix("--expected-cache-version=") {
             let trimmed = rest.trim();
             if trimmed.is_empty() {
@@ -3349,7 +3382,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 "`--transport-policy` must be one of soranet-first|soranet-strict|direct-only"
                     .to_string()
             })?;
-            transport_policy = Some(parsed);
+            if transport_policy.replace(parsed).is_some() {
+                return Err("duplicate --transport-policy".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--anonymity-policy=") {
             if rest.is_empty() {
                 return Err("`--anonymity-policy` must not be empty".into());
@@ -3366,7 +3401,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             let parsed = WriteModeHint::parse(rest).ok_or_else(|| {
                 "`--write-mode` must be one of read-only|upload-pq-only".to_string()
             })?;
-            write_mode = Some(parsed);
+            if write_mode.replace(parsed).is_some() {
+                return Err("duplicate --write-mode".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--transport-policy-override=") {
             if rest.is_empty() {
                 return Err("`--transport-policy-override` must not be empty".into());
@@ -3375,7 +3412,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 "`--transport-policy-override` must be one of soranet-first|soranet-strict|direct-only"
                     .to_string()
             })?;
-            transport_policy_override = Some(parsed);
+            if transport_policy_override.replace(parsed).is_some() {
+                return Err("duplicate --transport-policy-override".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--anonymity-policy-override=") {
             if rest.is_empty() {
                 return Err("`--anonymity-policy-override` must not be empty".into());
@@ -3411,9 +3450,13 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 "`--profile` must be one of warm|cold for `sorafs_cli fetch`".to_string()
             })?;
             cache_profile = Some(parsed);
-        } else if let Some(rest) = arg.strip_prefix("--orchestrator-config=") {
-            orchestrator_config_source = Some(JsonSource::from_arg(rest)?);
-        } else if let Some(rest) = arg.strip_prefix("--policy=") {
+        } else if let Some(rest) = arg
+            .strip_prefix("--orchestrator-config=")
+            .or_else(|| arg.strip_prefix("--policy="))
+        {
+            if orchestrator_config_source.is_some() {
+                return Err("duplicate --orchestrator-config".into());
+            }
             orchestrator_config_source = Some(JsonSource::from_arg(rest)?);
         } else if let Some(rest) = arg.strip_prefix("--output=") {
             output_path = Some(PathBuf::from(rest));
@@ -3449,12 +3492,12 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             }
             let normalized = trimmed.to_ascii_lowercase();
             match normalized.as_str() {
-                "public" | "authenticated" => {
+                "public" => {
                     local_proxy_kaigi_policy_override = Some(normalized);
                 }
                 _ => {
                     return Err(
-                        "`--local-proxy-kaigi-policy` must be `public` or `authenticated`".into(),
+                        "`--local-proxy-kaigi-policy` must be `public` for file delivery".into(),
                     );
                 }
             }
@@ -3470,17 +3513,27 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             ));
         }
     }
+    let mut orchestrator_config = if let Some(source) = orchestrator_config_source {
+        let value = source.read()?;
+        orchestrator_config_from_json(&value)
+            .map_err(|err| format!("failed to parse orchestrator config JSON: {err}"))?
+    } else {
+        OrchestratorConfig::default()
+    };
+    // Refuse before a CLI flag can overwrite a stricter requirement in the file.
+    if orchestrator_config.requires_established_route()
+        || transport_policy
+            .unwrap_or_default()
+            .requires_established_route(transport_policy_override, write_mode.unwrap_or_default())
+    {
+        return Err(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired.to_string());
+    }
     let plan_source = plan_source
         .ok_or_else(|| "missing required `--plan=PATH` for `sorafs_cli fetch`".to_string())?;
     let manifest_id_hex = manifest_id_hex
         .ok_or_else(|| "missing required `--manifest-id=HEX` for `sorafs_cli fetch`".to_string())?;
     if manifest_id_hex.len() != 64 || !manifest_id_hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("`--manifest-id` must be a 32-byte hex string".to_string());
-    }
-    if let Some(cid) = &manifest_cid_hex
-        && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err("`--manifest-cid` must be a 32-byte hex string".to_string());
     }
     if provider_inputs.is_empty() {
         return Err("provide at least one `--provider` entry".to_string());
@@ -3490,35 +3543,29 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
     } else {
         None
     };
-    if let Some(report) = manifest_report.as_ref() {
-        if manifest_envelope.is_none()
-            && let Some(encoded) = report.get("manifest_b64").and_then(Value::as_str)
-            && !encoded.trim().is_empty()
-        {
-            manifest_envelope = Some(encoded.trim().to_string());
-        }
-        if manifest_cid_hex.is_none()
-            && let Some(cid) = report.get("manifest_id_hex").and_then(Value::as_str)
-        {
-            manifest_cid_hex = Some(cid.trim().to_ascii_lowercase());
-        }
-    }
     let plan_json = plan_source.read()?;
     let plan_with_handle = build_plan_from_specs(&plan_json, chunker_handle_hint.as_deref())?;
     let plan = plan_with_handle.plan;
     let chunker_handle = plan_with_handle.chunker_handle;
-    let gateway_config = GatewayFetchConfig {
-        manifest_id_hex: manifest_id_hex.clone(),
-        chunker_handle: chunker_handle.clone(),
-        manifest_envelope_b64: manifest_envelope.clone(),
-        client_id: client_id.clone(),
-        expected_manifest_cid_hex: manifest_cid_hex.clone(),
-        blinded_cid_b64: None,
-        salt_epoch: None,
-        expected_cache_version: expected_cache_version.clone(),
-    };
+    let mut gateway_config = fetch_context::gateway_config(
+        &manifest_id_hex,
+        &chunker_handle,
+        &sorafs_car::compute_chunk_plan_digest_sha3(&plan.chunks),
+        manifest_envelope.as_deref(),
+        manifest_cid_hex.as_deref(),
+        manifest_report.as_ref(),
+    )?;
+    gateway_config.client_id = client_id.clone();
+    gateway_config.expected_cache_version = expected_cache_version.clone();
+    let manifest_cid_hex = gateway_config.expected_manifest_cid_hex.clone();
     let context = GatewayFetchContext::new(gateway_config.clone(), provider_inputs.clone())
         .map_err(|err| format!("failed to construct gateway context: {err}"))?;
+    for skipped in context.skipped_providers() {
+        eprintln!(
+            "warning: provider `{}` is not used: {}",
+            skipped.name, skipped.reason
+        );
+    }
     let context_providers = context.providers();
     if context_providers.is_empty() {
         return Err("gateway context did not expose any providers".to_string());
@@ -3557,13 +3604,6 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
         })
         .collect();
     let telemetry_snapshot = TelemetrySnapshot::default();
-    let mut orchestrator_config = if let Some(source) = orchestrator_config_source {
-        let value = source.read()?;
-        orchestrator_config_from_json(&value)
-            .map_err(|err| format!("failed to parse orchestrator config JSON: {err}"))?
-    } else {
-        OrchestratorConfig::default()
-    };
     if let Some(path) = scoreboard_out {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -3627,26 +3667,6 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 extension: Some("norito".to_string()),
             });
         }
-        if matches!(proxy_cfg.proxy_mode, ProxyMode::Bridge) && proxy_cfg.kaigi_bridge.is_none() {
-            proxy_cfg.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
-                spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
-                extension: Some("norito".to_string()),
-                room_policy: Some("public".to_string()),
-            });
-        }
-        if let Some(policy) = local_proxy_kaigi_policy_override.clone() {
-            let bridge = proxy_cfg
-                .kaigi_bridge
-                .get_or_insert_with(|| ProxyKaigiBridgeConfig {
-                    spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
-                    extension: Some("norito".to_string()),
-                    room_policy: None,
-                });
-            bridge.room_policy = Some(policy);
-            if bridge.extension.is_none() {
-                bridge.extension = Some("norito".to_string());
-            }
-        }
         if let Some(spool) = local_proxy_kaigi_spool_override.clone() {
             let bridge = proxy_cfg
                 .kaigi_bridge
@@ -3660,12 +3680,19 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
                 bridge.extension = Some("norito".to_string());
             }
         }
-    } else if local_proxy_mode_override.is_some() || local_proxy_spool_override.is_some() {
-        return Err("`--local-proxy-mode`, `--local-proxy-norito-spool`, `--local-proxy-kaigi-spool`, and `--local-proxy-kaigi-policy` require `local_proxy` in the orchestrator config".to_string());
-    } else if local_proxy_kaigi_spool_override.is_some()
+        if let Some(policy) = local_proxy_kaigi_policy_override {
+            let bridge = proxy_cfg
+                .kaigi_bridge
+                .as_mut()
+                .ok_or("Kaigi file delivery requires an explicit Kaigi spool directory")?;
+            bridge.room_policy = Some(policy);
+        }
+    } else if local_proxy_mode_override.is_some()
+        || local_proxy_spool_override.is_some()
+        || local_proxy_kaigi_spool_override.is_some()
         || local_proxy_kaigi_policy_override.is_some()
     {
-        return Err("`--local-proxy-kaigi-spool` and `--local-proxy-kaigi-policy` require `local_proxy` in the orchestrator config".to_string());
+        return Err("`--local-proxy-mode`, `--local-proxy-norito-spool`, `--local-proxy-kaigi-spool`, and `--local-proxy-kaigi-policy` require `local_proxy` in the orchestrator config".to_string());
     }
     let local_proxy_snapshot = orchestrator_config.local_proxy.clone();
     if local_proxy_manifest_out.is_some() {
@@ -3805,12 +3832,9 @@ fn fetch_gateway(raw_args: Vec<String>) -> Result<(), String> {
             }
             if let Some(bridge) = proxy_cfg.kaigi_bridge.as_ref() {
                 insert_value!(obj["local_proxy_kaigi_spool"] = bridge.spool_dir.clone());
-                let policy = bridge
-                    .room_policy
-                    .as_deref()
-                    .unwrap_or("public")
-                    .to_string();
-                insert_value!(obj["local_proxy_kaigi_policy"] = policy);
+                if let Some(policy) = bridge.room_policy.as_ref() {
+                    insert_value!(obj["local_proxy_kaigi_policy"] = policy.clone());
+                }
             }
         }
     }
@@ -5577,7 +5601,8 @@ fn write_moderation_runner_bundle(spec: ModerationRunnerBundleSpec) -> Result<()
     write_text(&env_path, env.as_bytes())?;
     let run_script = moderation_runner_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
-    set_executable_if_supported(&run_path)?;
+    #[cfg(unix)]
+    set_executable(&run_path)?;
     let systemd = moderation_runner_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
     write_text(&systemd_path, systemd.as_bytes())?;
     let launchd = moderation_runner_bundle_launchd_plist(&spec, &bundle_dir, &run_path);
@@ -5875,7 +5900,8 @@ fn write_moderation_committee_bundle(spec: ModerationCommitteeBundleSpec) -> Res
     let run_script =
         moderation_committee_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
-    set_executable_if_supported(&run_path)?;
+    #[cfg(unix)]
+    set_executable(&run_path)?;
     let systemd =
         moderation_committee_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
     write_text(&systemd_path, systemd.as_bytes())?;
@@ -6063,18 +6089,15 @@ fn xml_escape(value: &str) -> String {
     }
     out
 }
-fn set_executable_if_supported(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut permissions = fs::metadata(path)
-            .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)
-            .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))?;
-    }
-    Ok(())
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))
 }
 #[derive(Clone, Debug)]
 struct ModerationCanaryDeploymentContext {
@@ -10210,6 +10233,18 @@ fn load_moderation_runner_for_current_executable(
     LoadedModerationRunnerV1::load_verified(manifest, artifact_root, observed_runner_hash)
         .map_err(|error| format!("failed to load verified moderation runner: {error}"))
 }
+fn moderation_decode_limits(byte_limit: usize) -> norito::DecodeLimits {
+    // Even a single ML-DSA-65 result carries more than 4096 elements
+    // across its key and signature. The largest supported signature must
+    // also fit as one byte sequence. Keep every input's allocation cap.
+    norito::DecodeLimits::new(
+        MODERATION_RUNNER_MAX_NOTES_BYTES.max(iroha_crypto::ML_DSA_87_SIGNATURE_BYTES),
+        byte_limit,
+        byte_limit,
+        byte_limit,
+        32,
+    )
+}
 fn load_moderation_repro_manifest(
     manifest_path: &Path,
     format: &str,
@@ -10232,7 +10267,7 @@ fn load_moderation_repro_manifest(
                 .map_err(|_| "moderation manifest limit does not fit usize".to_string())?;
             norito::decode_from_bytes_with_limits(
                 &bytes,
-                norito::DecodeLimits::new(1024, byte_limit, 4096, byte_limit, 32),
+                moderation_decode_limits(byte_limit),
             )
             .map_err(|err| {
                 format!(
@@ -10268,7 +10303,7 @@ fn load_moderation_trust_policy(
                 .map_err(|_| "moderation trust-policy limit does not fit usize".to_string())?;
             let policy: ModerationTrustPolicyV1 = norito::decode_from_bytes_with_limits(
                 &bytes,
-                norito::DecodeLimits::new(4096, byte_limit, 4096, byte_limit, 32),
+                moderation_decode_limits(byte_limit),
             )
             .map_err(|error| {
                 format!(
@@ -10396,11 +10431,11 @@ fn decode_moderation_signed_result(
     }
     let byte_limit = usize::try_from(MODERATION_SIGNED_RESULT_MAX_BYTES)
         .map_err(|_| "signed moderation result limit does not fit usize".to_string())?;
-    let result: ModerationSignedScreeningResultV1 = norito::decode_from_bytes_with_limits(
-        bytes,
-        norito::DecodeLimits::new(4096, byte_limit, 4096, byte_limit, 32),
-    )
-    .map_err(|error| format!("failed to decode signed moderation result {context}: {error}"))?;
+    let result: ModerationSignedScreeningResultV1 =
+        norito::decode_from_bytes_with_limits(bytes, moderation_decode_limits(byte_limit))
+            .map_err(|error| {
+                format!("failed to decode signed moderation result {context}: {error}")
+            })?;
     let canonical = to_bytes(&result)
         .map_err(|error| format!("failed to re-encode signed moderation result: {error}"))?;
     if canonical != bytes {
@@ -10710,6 +10745,13 @@ fn moderation_honey_audit(raw_args: Vec<String>) -> Result<(), String> {
     };
     let context = GatewayFetchContext::new(gateway_config, provider_inputs)
         .map_err(|err| format!("failed to construct gateway context: {err}"))?;
+    // The probe reports on every named provider, so none may be left out.
+    if let Some(skipped) = context.skipped_providers().first() {
+        return Err(format!(
+            "cannot probe provider `{}`: {}",
+            skipped.name, skipped.reason
+        ));
+    }
     let providers = context.providers();
     if providers.is_empty() {
         return Err("gateway context did not expose any providers".to_string());
@@ -11537,6 +11579,29 @@ mod manifest_tests {
         };
     }
     #[test]
+    fn manifest_build_requires_positive_absolute_retention_before_output() {
+        let temp = TempDir::new().unwrap();
+        let root = canonical_temp_path(&temp);
+        let manifest = root.join("manifest.to");
+        let json = root.join("manifest.json");
+        let arguments = vec![
+            format!("--summary={}", root.join("absent-summary.json").display()),
+            format!("--manifest-out={}", manifest.display()),
+            format!("--manifest-json-out={}", json.display()),
+        ];
+        let missing = manifest_build(arguments.clone()).unwrap_err();
+        assert!(missing.contains("missing required `--pin-retention-epoch=UNIX_SECS`"));
+        let mut zero = arguments;
+        zero.push("--pin-retention-epoch=0".to_owned());
+        assert!(
+            manifest_build(zero)
+                .unwrap_err()
+                .contains("positive absolute Unix seconds")
+        );
+        assert!(!manifest.exists());
+        assert!(!json.exists());
+    }
+    #[test]
     fn write_text_creates_parent_and_writes_bytes() {
         let temp = TempDir::new().expect("tempdir");
         let temp_path = temp.path().canonicalize().expect("canonical tempdir");
@@ -12042,6 +12107,36 @@ mod manifest_tests {
             body,
         }
     }
+    #[test]
+    fn moderation_signed_norito_inputs_fit_their_individual_and_cumulative_limits() {
+        let temp = TempDir::new().unwrap();
+        let path = canonical_temp_path(&temp).join("moderation.to");
+        let governance = iroha_crypto::KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87)
+            .expect("ML-DSA-87 signer");
+        let mut manifest = signed_moderation_repro_manifest_fixture();
+        manifest.signatures[0].public_key = governance.public_key().clone();
+        manifest.signatures[0].signature =
+            iroha_crypto::SignatureOf::try_new(governance.private_key(), &manifest.body).unwrap();
+        fs::write(&path, to_bytes(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            load_moderation_repro_manifest(&path, "norito", "test").unwrap(),
+            manifest
+        );
+        let runner = iroha_crypto::KeyPair::try_random().unwrap();
+        let policy =
+            signed_trust_policy_fixture(&manifest, &governance, &[&runner], 1, 1_800_000_120);
+        let bytes = to_bytes(&policy).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            load_moderation_trust_policy(&path, "norito", "test").unwrap(),
+            policy
+        );
+        let tight = moderation_decode_limits(1);
+        assert!(
+            norito::decode_from_bytes_with_limits::<ModerationTrustPolicyV1>(&bytes, tight)
+                .is_err()
+        );
+    }
     fn moderation_signed_runner_fixture_service()
     -> (ModerationRunnerService, TempDir, ModerationReproManifestV1) {
         let manifest = signed_moderation_repro_manifest_fixture();
@@ -12345,7 +12440,8 @@ mod manifest_tests {
         let runner_service = moderation_runner_fixture_service(manifest.clone());
         let now_unix = moderation_trusted_now_unix().expect("trusted time");
         let governance = iroha_crypto::KeyPair::try_random().expect("governance key");
-        let runner_a = iroha_crypto::KeyPair::try_random().expect("runner a");
+        let runner_a = iroha_crypto::KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87)
+            .expect("runner a");
         let runner_b = iroha_crypto::KeyPair::try_random().expect("runner b");
         let policy = signed_trust_policy_fixture(
             &manifest,
@@ -13950,6 +14046,11 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
                 let epoch: u64 = value
                     .parse()
                     .map_err(|err| format!("invalid --pin-retention-epoch value: {err}"))?;
+                if epoch == 0 {
+                    return Err(
+                        "--pin-retention-epoch must be positive absolute Unix seconds".to_owned(),
+                    );
+                }
                 pin_retention_epoch = Some(epoch);
             }
             "--metadata" => {
@@ -13970,6 +14071,10 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
     })?;
     let manifest_out = manifest_out.ok_or_else(|| {
         "missing required `--manifest-out=PATH` for `sorafs_cli manifest build`".to_string()
+    })?;
+    let pin_retention_epoch = pin_retention_epoch.ok_or_else(|| {
+        "missing required `--pin-retention-epoch=UNIX_SECS` for `sorafs_cli manifest build`"
+            .to_owned()
     })?;
     let summary_json = summary_source.read()?;
     let summary_obj = summary_json
@@ -14025,7 +14130,7 @@ fn manifest_build(raw_args: Vec<String>) -> Result<(), String> {
     let pin_policy = PinPolicy {
         min_replicas: pin_min_replicas.unwrap_or(1),
         storage_class: pin_storage_class.unwrap_or_default(),
-        retention_epoch: pin_retention_epoch.unwrap_or(86_400),
+        retention_epoch: pin_retention_epoch,
     };
     let mut builder = ManifestBuilder::new()
         .root_cid(root_cid)
@@ -14758,11 +14863,14 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
 }
 struct ReputationRequestAuth {
     account_header_value: String,
+    /// `X-Iroha-Public-Key`, the signing key's strict padded base64.
+    public_key_header_value: String,
     network_id: NetworkId,
     key_pair: KeyPair,
 }
 struct ReputationRequestHeaders<'a> {
     account_header_value: &'a str,
+    public_key_header_value: &'a str,
     signature_base64: String,
     timestamp_ms: u64,
     nonce: String,
@@ -14822,19 +14930,30 @@ fn load_reputation_request_auth(
     let key_pair = KeyPair::from_private_key(private_key).map_err(|_| {
         format!("failed to derive the reputation authentication key for `{context}`")
     })?;
-    let signatory = account.try_signatory().ok_or_else(|| {
-        format!("`--auth-account` must identify a single-key account for `{context}`")
-    })?;
-    if signatory != key_pair.public_key() {
-        return Err(format!(
-            "`--auth-private-key-file` does not control `--auth-account` for `{context}`"
-        ));
+    // The private key must be the single key of the account
+    // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+    // section 6.2).
+    match account.bind_signer_key(key_pair.public_key()) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(format!(
+                "`--auth-account` must identify a single-key account for `{context}`"
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "`--auth-private-key-file` does not control `--auth-account` for `{context}`"
+            ));
+        }
     }
     let account_header_value = account
         .to_canonical_hex()
         .map_err(|_| format!("failed to encode `--auth-account` for `{context}`"))?;
+    let public_key_header_value = canonical_request_public_key_header(key_pair.public_key())
+        .map_err(|error| format!("{error} for `{context}`"))?;
     Ok(ReputationRequestAuth {
         account_header_value,
+        public_key_header_value,
         network_id,
         key_pair,
     })
@@ -14863,7 +14982,7 @@ fn parse_reputation_auth_account(raw: &str, context: &str) -> Result<AccountId, 
     let account = address
         .to_account_id()
         .map_err(|_| format!("failed to decode `--auth-account` for `{context}`"))?;
-    if account.try_signatory().is_none() {
+    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
         return Err(format!(
             "`--auth-account` must identify a single-key account for `{context}`"
         ));
@@ -15048,6 +15167,19 @@ where
         .map_err(|_| "OS RNG failed while signing reputation request".to_owned())?;
     Ok(BASE64_URL_SAFE_NO_PAD.encode(nonce))
 }
+/// The `X-Iroha-Public-Key` value of a canonical request that `signer` signs:
+/// strict padded base64 of the key's canonical bytes without the algorithm
+/// tag. Torii requires it beside every signature and never derives a key from
+/// the account (`specs/account_id_commitment.md` section 6.3).
+fn canonical_request_public_key_header(signer: &PublicKey) -> Result<String, String> {
+    let (_, payload) = signer
+        .try_to_bytes()
+        .map_err(|_| "canonical request public key is malformed".to_owned())?;
+    if payload.len() > iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES {
+        return Err("canonical request public key exceeds the V1 bound".to_owned());
+    }
+    Ok(BASE64_STANDARD.encode(payload))
+}
 fn reputation_request_headers_with_rng_at<'a, R>(
     auth: &'a ReputationRequestAuth,
     endpoint: &Url,
@@ -15065,6 +15197,7 @@ where
         .map_err(|_| "failed to sign reputation request".to_owned())?;
     Ok(ReputationRequestHeaders {
         account_header_value: &auth.account_header_value,
+        public_key_header_value: &auth.public_key_header_value,
         signature_base64: BASE64_STANDARD.encode(signature.payload()),
         timestamp_ms,
         nonce,
@@ -15100,8 +15233,17 @@ fn send_reputation_request(
     endpoint: &Url,
     auth: &ReputationRequestAuth,
 ) -> Result<reqwest::blocking::Response, String> {
+    reputation_request(client, endpoint, auth)?
+        .send()
+        .map_err(|_| "reputation request failed".to_owned())
+}
+fn reputation_request(
+    client: &HttpClient,
+    endpoint: &Url,
+    auth: &ReputationRequestAuth,
+) -> Result<reqwest::blocking::RequestBuilder, String> {
     let headers = reputation_request_headers(auth, endpoint)?;
-    client
+    let request = client
         .get(endpoint.clone())
         .header("Accept", "application/json")
         .header(ACCEPT_ENCODING, "identity")
@@ -15112,8 +15254,11 @@ fn send_reputation_request(
             headers.timestamp_ms.to_string(),
         )
         .header(REPUTATION_HEADER_NONCE, headers.nonce)
-        .send()
-        .map_err(|_| "reputation request failed".to_owned())
+        .header(
+            REPUTATION_HEADER_PUBLIC_KEY,
+            headers.public_key_header_value,
+        );
+    Ok(request)
 }
 fn reject_duplicate_reputation_option(
     seen: &mut BTreeSet<String>,
@@ -19843,6 +19988,8 @@ mod tests {
             account_header_value: account
                 .to_canonical_hex()
                 .expect("encode reputation authentication header"),
+            public_key_header_value: canonical_request_public_key_header(key_pair.public_key())
+                .expect("encode reputation authentication key header"),
             network_id: fixture_reputation_network_id(),
             key_pair,
         }
@@ -20257,6 +20404,46 @@ mod tests {
         assert_eq!(header.as_bytes(), header_value.as_bytes());
     }
     #[test]
+    fn canonical_request_public_key_header_is_padded_base64_of_the_untagged_key() {
+        let public_key: PublicKey =
+            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+                .parse()
+                .expect("fixture public key");
+        assert_eq!(
+            canonical_request_public_key_header(&public_key).expect("Ed25519 key header"),
+            "zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM="
+        );
+        let ml_dsa = KeyPair::from_seed(vec![0x62; 32], Algorithm::MlDsa);
+        let header =
+            canonical_request_public_key_header(ml_dsa.public_key()).expect("ML-DSA-65 header");
+        assert_eq!(header.len(), 2_604);
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(header)
+                .expect("strict padded base64"),
+            ml_dsa.public_key().to_bytes().1
+        );
+    }
+    #[test]
+    fn reputation_request_names_its_signing_key() {
+        let client = reputation_http_client().expect("hardened reputation client");
+        let endpoint =
+            Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("endpoint");
+        let auth = fixture_reputation_auth(0x34, 369);
+        let expected = auth.public_key_header_value.clone();
+        let request = reputation_request(&client, &endpoint, &auth)
+            .expect("signed reputation request")
+            .build()
+            .expect("valid reputation request");
+        let sent: Vec<_> = request
+            .headers()
+            .get_all(REPUTATION_HEADER_PUBLIC_KEY)
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect();
+        assert_eq!(sent, [expected.into_bytes()]);
+    }
+    #[test]
     fn reputation_auth_uses_fresh_nonce_and_signature_for_each_poll() {
         let auth = fixture_reputation_auth(0x32, 369);
         let first_endpoint =
@@ -20423,6 +20610,23 @@ mod tests {
         ])
         .expect_err("account aliases are retired");
         assert!(error.contains("exact canonical I105 literal"));
+    }
+    #[test]
+    fn reputation_auth_account_must_be_single_key() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let key = fixture_keypair(0x44);
+        let member = MultisigMember::new(key.public_key().clone(), 1).expect("multisig member");
+        let multisig =
+            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
+        let literal = multisig
+            .to_i105_for_discriminant(753)
+            .expect("multisig literal");
+        let error = parse_reputation_auth_account(&literal, "test reputation request")
+            .expect_err("a multisig account must fail");
+        assert_eq!(
+            error,
+            "`--auth-account` must identify a single-key account for `test reputation request`"
+        );
     }
     #[test]
     fn reputation_auth_private_key_must_match_the_account() {

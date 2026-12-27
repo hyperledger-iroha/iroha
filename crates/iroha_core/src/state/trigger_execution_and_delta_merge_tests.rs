@@ -793,22 +793,12 @@ fn ivm_trigger_respects_the_remaining_block_gas() {
     let mut raw = Vec::new();
     // Two one-gas ADD instructions exceed the single unit of block gas left to the trigger.
     raw.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_rr(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADD,
-            3,
-            1,
-            2,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_rr(ivm_abi::instruction::wide::arithmetic::ADD, 3, 1, 2)
+            .to_le_bytes(),
     );
     raw.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_rr(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADD,
-            3,
-            1,
-            2,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_rr(ivm_abi::instruction::wide::arithmetic::ADD, 3, 1, 2)
+            .to_le_bytes(),
     );
     raw.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let bytecode = IvmBytecode::from_compiled(assemble_ivm_header(&raw));
@@ -960,7 +950,7 @@ fn generic_trigger_resolution_retains_original_allocation_refusal() {
 /// Retain an explicit component window from the original signed epoch and unchanged caps.
 /// World-only fixture publication does not advance native history or the production schedule.
 /// This helper supplies no new authority, boundary decision or lag-two parameter change.
-fn seed_trigger_component_window(
+pub(super) fn seed_trigger_component_window(
     block: &mut StateBlock<'_>,
 ) -> core::result::Result<(), crate::sumeragi::schedule::ScheduleError> {
     let retained = crate::sumeragi::schedule::test_support::retain_same_epoch_component_window(
@@ -1198,10 +1188,11 @@ fn contract_query_cache_isolated_and_reuses_owned_runtime() {
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
     let state = State::new(World::default(), kura, query_handle);
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
@@ -1235,11 +1226,17 @@ fn contract_query_cache_isolated_and_reuses_owned_runtime() {
         states: Vec::new(),
     };
     program.extend_from_slice(&interface.encode_section());
-    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::unit_return());
     let code_hash = ivm::contract_code_hash(&program);
-    let first = state
-        .prepare_contract_query_program(code_hash, &program)
-        .expect("cold preparation");
+    use crate::smartcontracts::ivm::cache::{IvmCache, PreparedContractCache};
+    let budget = iroha_allocation::AllocationBudget::new(128 * 1024 * 1024);
+    let prepared = PreparedContractCache::with_execution_budget(1, budget.clone());
+    let cache =
+        parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(1, prepared.clone()));
+    assert!(!budget.same_pool(&state.ivm_execution_budget()));
+    let world = state.world_view();
+    let first =
+        IvmCache::prepare_query(&cache, &world, code_hash, &program).expect("cold preparation");
     let allocation = {
         let mut runtime = first
             .checkout_runtime(GAS_LIMIT, ivm::Memory::HEAP_MAX_SIZE)
@@ -1258,9 +1255,8 @@ fn contract_query_cache_isolated_and_reuses_owned_runtime() {
     };
     // A trusted content-addressed hit neither reads nor reparses the byte
     // slice. The empty slice makes accidental fallback validation fail.
-    let second = state
-        .prepare_contract_query_program(code_hash, &[])
-        .expect("content-addressed hit");
+    let second =
+        IvmCache::prepare_query(&cache, &world, code_hash, &[]).expect("content-addressed hit");
     let runtime = second
         .checkout_runtime(GAS_LIMIT, ivm::Memory::HEAP_MAX_SIZE)
         .expect("warm runtime");
@@ -1282,8 +1278,8 @@ fn contract_query_cache_isolated_and_reuses_owned_runtime() {
         &[0]
     );
     drop(runtime);
-    let summary_stats = state.contract_query_ivm_cache_stats();
-    let prepared_stats = state.contract_query_prepared_cache_stats();
+    let summary_stats = cache.lock().stats();
+    let prepared_stats = prepared.stats();
     assert_eq!(summary_stats.metadata_misses, 1);
     assert_eq!(summary_stats.metadata_hits, 1);
     assert_eq!(prepared_stats.runtime_misses, 1);

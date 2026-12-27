@@ -348,11 +348,13 @@ impl Relation<Gf256> for VoteRelation {
         );
         // (VC): O_C[t] + sum_{i<S} p_i * C_i[t]; the degree-two multiplexer is
         // aligned to the degree of the output by the backend's addition.
-        for t in 0..COMMITMENT_BITS {
-            let selected = multiplex(cs, &public.list, t, &products);
-            let constraint = cs.add(scratch.state()[t], selected);
+        let mut selected = Zeroizing::new(vec![cs.zero(); COMMITMENT_BITS]);
+        multiplex(cs, &public.list, &products, &mut selected);
+        for (output, selected) in scratch.state().iter().zip(selected.iter()) {
+            let constraint = cs.add(*output, *selected);
             cs.constrain(constraint);
         }
+        drop(selected);
         emit_transitions(
             cs,
             &mut scratch,

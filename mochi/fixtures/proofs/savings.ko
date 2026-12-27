@@ -41,6 +41,11 @@ seiyaku Savings {
         requires(amount > 0, SavingsError::NotPositive)
         requires(balances.get(source).unwrap_or(0) >= amount, SavingsError::Insufficient)
         ensures(total == old(total))
+        ensures(implies(source != destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0)) - amount))
+        ensures(implies(source != destination, balances.get(destination).unwrap_or(0) == old(balances.get(destination).unwrap_or(0)) + amount))
+        ensures(implies(source == destination, balances.get(source).unwrap_or(0) == old(balances.get(source).unwrap_or(0))))
+        ensures(forall(AccountId other: implies(other != source && other != destination,
+            balances.get(other) == old(balances.get(other)))))
     {
         balances[source] = balances.get(source).unwrap_or(0) - amount;
         balances[destination] = balances.get(destination).unwrap_or(0) + amount;

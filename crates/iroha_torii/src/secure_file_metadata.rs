@@ -391,16 +391,77 @@ mod windows {
     }
 
     fn sample(file: &File) -> io::Result<(fs::Metadata, FileInformation)> {
-        let information_before = information(file)?;
-        let metadata = file.metadata()?;
-        let information_after = information(file)?;
-        if information_before != information_after {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file metadata changed while it was sampled",
-            ));
+        sample_with(file, information)
+    }
+
+    fn sample_with(
+        file: &File,
+        mut inspect: impl FnMut(&File) -> io::Result<FileInformation>,
+    ) -> io::Result<(fs::Metadata, FileInformation)> {
+        let mut before = inspect(file)?;
+        for _ in 0..4 {
+            let metadata = file.metadata()?;
+            let after = inspect(file)?;
+            if before == after {
+                return Ok((metadata, after));
+            }
+            // Creating an unrelated sibling updates a shared ancestor's write time.
+            // Retry on the retained directory only for that change. A file revision
+            // or a change to any other attribute remains an immediate refusal.
+            if !before.is_direct_directory()
+                || (FileInformation {
+                    last_write_time: after.last_write_time,
+                    ..before
+                }) != after
+            {
+                break;
+            }
+            before = after;
         }
-        Ok((metadata, information_after))
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file metadata changed while it was sampled",
+        ))
+    }
+
+    #[test]
+    fn metadata_sampling_requires_a_stable_pair_and_retries_only_directory_write_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = from_path(dir.path()).unwrap();
+        let file = File::create(dir.path().join("file")).unwrap();
+        let sample_changed = |handle: &File, always: bool| {
+            let mut calls = 0;
+            let result = sample_with(handle, |file| {
+                let mut info = information(file)?;
+                if calls == 0 || always && calls % 2 == 0 {
+                    info.last_write_time.low ^= 1;
+                }
+                calls += 1;
+                Ok(info)
+            });
+            (result.is_ok(), calls)
+        };
+        assert_eq!(
+            sample_changed(&directory._identity_handle, false),
+            (true, 3)
+        );
+        assert_eq!(
+            sample_changed(&directory._identity_handle, true),
+            (false, 5)
+        );
+        assert_eq!(sample_changed(&file, false), (false, 2));
+        let mut first = true;
+        assert!(
+            sample_with(&directory._identity_handle, |file| {
+                let mut info = information(file)?;
+                if first {
+                    info.number_of_links += 1;
+                    first = false;
+                }
+                Ok(info)
+            })
+            .is_err()
+        );
     }
 
     pub(crate) fn from_file(file: &File) -> io::Result<SecureMetadata> {

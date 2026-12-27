@@ -3,8 +3,19 @@ import Iroha.Isi.Asset.Checked
 /-! Implicit receiving-account admission. The fee branch is an explicit program argument:
 the Rust owner calls the embedded numeric transfer or checked burn kernel before creating
 the account. This file proves the admission caller's contract for any such implementation.
-Account and role events are omitted. Cache invalidation is represented as a dirty account. -/
+Account and role events are omitted. Cache invalidation is represented as a dirty account.
+The destination is admitted by its class alone and no controller record is read or written:
+a multisig or protocol ID is never created implicitly, and a single-key ID needs the committed
+policy to admit the algorithm assigned to its clear curve. -/
 namespace Iroha.Isi.Asset.Admission
+
+/-- `AccountId::class`; a single-key ID carries the algorithm assigned to its clear curve
+(`none`: an unassigned curve). -/
+inductive AccountClass where
+  | singleKey (algorithm : Option Nat)
+  | multisig
+  | protocol
+  deriving DecidableEq, Inhabited
 
 structure Fee where
   definition : AssetDefId
@@ -24,7 +35,7 @@ structure State where
   policy : Except Err (Option Policy)
   createdTx : Nat
   createdBlock : Nat
-  controllerKeys : AccountId → List (Option Nat)
+  accountClass : AccountId → AccountClass
   allowedAlgorithms : Except Err (List Nat)
   complianceRole : RoleId
   /-- Outer absence means unsupported profile. Inner absence means unselected service. -/
@@ -32,9 +43,13 @@ structure State where
   referenceClosure : Nat
   implicitMetadata : AccountId → Bool
   permissionCacheDirty : AccountId → Bool
+  /-- `ensure_receiving_id_was_not_given_up`: the persisted rekey history names the ID as a predecessor.
+  History that cannot be read is an error. Constant `false` until the root selects typed Kaigi calls. -/
+  givenUp : AccountId → Except Err Bool := fun _ => .ok false
 
 def prepare (s : State) (authz : Authz) (destination : AccountId)
     (hint : Option (AssetDefId × Nat)) : Except Err Policy := do
+  check (!(← s.givenUp destination))
   let p := (← s.policy).getD {}
   check p.implicitReceive
   if let some (d,q) := hint then check ((p.minimum d).all (· ≤ q))
@@ -43,10 +58,19 @@ def prepare (s : State) (authz : Authz) (destination : AccountId)
   if let some r := p.role then
     let _ ← lookup (authz.rolePerms r)
   let allowed ← s.allowedAlgorithms
-  for key in s.controllerKeys destination do
+  match s.accountClass destination with
+  | .multisig => throw .policy
+  | .protocol => throw .policy
+  | .singleKey key =>
     let algorithm ← lookup key .malformed
     check (allowed.contains algorithm)
   return p
+
+/-- Nobody can register an ID that a rekey gave up by sending it something, once the root selects typed
+Kaigi calls. -/
+theorem given_up_refused {s : State} {z : Authz} {d : AccountId} {hint : Option (AssetDefId × Nat)}
+    (h : s.givenUp d = .ok true) : prepare s z d hint = .error .policy := by
+  simp [prepare, h, check, Bind.bind, Except.bind]
 
 def protectedToken (p : Perm) : Bool :=
   ["CanCompleteSorafsReplicationOrder","CanSetSorafsReservePolicy",

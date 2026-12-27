@@ -40,6 +40,7 @@ use std::{
 pub(in crate::sumeragi) mod read;
 #[path = "store/recovery.rs"]
 mod recovery;
+pub(in crate::sumeragi) mod retirement;
 use read::{LaneBodyRead, RestoreFrame, certified_source, record_error};
 pub use recovery::LaneStoreOpen;
 
@@ -174,7 +175,7 @@ impl core::fmt::Debug for FileLaneBlockStore {
             .finish_non_exhaustive()
     }
 }
-fn frame_name(height: u64) -> String {
+pub(in crate::sumeragi) fn frame_name(height: u64) -> String {
     format!("{height:020}.{FRAME_SUFFIX}")
 }
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -466,6 +467,7 @@ impl FileLaneBlockStore {
                     return Ok(Some(CommittedLaneBlock {
                         block_hash: pending.read.qc.block_hash,
                         result: pending.read.qc.result,
+                        payload_len: pending.read.body.header().payload_len,
                         batch,
                     }));
                 }

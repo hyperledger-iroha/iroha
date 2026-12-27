@@ -244,13 +244,7 @@ fn settlement_proofs(
     bad_sigma_claim_sha256: [u8; 32],
 ) {
     assert!(!output.exists());
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    directory.create(output).unwrap();
+    let directory = create_export_directory(output);
     let mut verifier = native(setup);
     let Action::Unload(claim) = &instruction.action else {
         panic!("exact original Unload instruction")
@@ -339,11 +333,7 @@ fn settlement_proofs(
         "settlement.json",
         norito::json::to_json(&receipt).unwrap().as_bytes(),
     );
-    File::open(output).unwrap().sync_all().unwrap();
-    File::open(output.parent().unwrap())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    sync_export_directory(directory);
 }
 
 #[test]

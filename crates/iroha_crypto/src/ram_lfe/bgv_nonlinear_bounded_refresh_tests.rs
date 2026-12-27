@@ -298,9 +298,13 @@ fn refreshed_bounded_preserves_64_distinct_ordered_outputs_and_independent_full_
         preparation_scratch_bytes: RamLfeBgvNonlinearShapeV1::Bounded.preparation_scratch_bytes(),
         owned_residue_bytes: 1_146_880,
     };
-    let plan =
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &physical_refresh_schedule(), budget)
-            .expect("complete fixed physical schedule before any private preparation");
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(
+        &profile,
+        precision,
+        &physical_refresh_schedule(),
+        budget,
+    )
+    .expect("complete fixed physical schedule before any private preparation");
     assert_eq!(plan.prepared_refresh_plans(), 21);
     assert_eq!(plan.operations().bootstrap_calls, 357);
     assert_eq!(plan.operations().ciphertext_products, 320);

@@ -208,16 +208,13 @@ def check_sources() -> list[str]:
     return problems
 
 
-def write_root() -> None:
-    """Regenerate `Iroha.lean` so that it imports every instruction module."""
+def root_module() -> str:
+    """Return the text of `Iroha.lean`, which imports every instruction module."""
     lines = ["import Iroha.Core.Witness"]
     for path in lean_modules():
         module = ".".join(path.relative_to(LEAN).with_suffix("").parts)
         lines.append(f"import {module}")
-    text = "\n".join(lines) + "\n"
-    root = LEAN / "Iroha.lean"
-    if not root.exists() or root.read_text(encoding="utf-8") != text:
-        root.write_text(text, encoding="utf-8")
+    return "\n".join(lines) + "\n"
 
 
 def export_entries(build: bool) -> list[dict]:
@@ -417,12 +414,20 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--check", action="store_true", help="verify without writing (default)")
-    parser.add_argument("--refresh", action="store_true", help="rewrite pinned digests and the report")
+    parser.add_argument("--refresh", action="store_true", help="rewrite Iroha.lean, the pinned digests and the report")
     parser.add_argument("--no-build", action="store_true", help="use the already built Lean project")
     options = parser.parse_args(argv)
     problems = check_sources()
     registered = registered_wire_ids()
-    write_root()
+    root = LEAN / "Iroha.lean"
+    current_root = root.read_text(encoding="utf-8") if root.exists() else None
+    if current_root != root_module():
+        if options.refresh:
+            root.write_text(root_module(), encoding="utf-8")
+        else:
+            problems.append(
+                "formal/lean/Iroha.lean does not import exactly the instruction modules; run with --refresh"
+            )
     entries = export_entries(build=not options.no_build)
     problems += coverage_problems(entries, registered, boxed_variants())
     anchors: dict[str, dict] = {}

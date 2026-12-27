@@ -38,11 +38,12 @@ fn header() -> BlockHeader {
 }
 
 fn program() -> Vec<u8> {
-    let mut bytes = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut bytes = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
-    bytes.extend(ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    bytes.extend(ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     bytes
 }
 

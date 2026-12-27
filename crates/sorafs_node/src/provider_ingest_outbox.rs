@@ -454,8 +454,14 @@ pub enum ProviderIngestFailureClassV1 {
     BindingMismatch,
     /// Governed completion-signer policy changed or was revoked.
     SignerPolicyChanged,
+    /// Local storage had no room for the payload. The job waits without a charge.
+    StorageFull,
 }
 impl ProviderIngestFailureClassV1 {
+    /// Whether the job waits for a condition that no attempt of its own can change.
+    const fn is_uncounted_wait(self) -> bool {
+        matches!(self, Self::SourceUnavailable | Self::StorageFull)
+    }
     const fn is_source_retryable(self) -> bool {
         matches!(
             self,
@@ -463,6 +469,7 @@ impl ProviderIngestFailureClassV1 {
                 | Self::SourceRejected
                 | Self::LeaseExpired
                 | Self::StorageRejected
+                | Self::StorageFull
         )
     }
     const fn is_retry_exhaustible(self) -> bool {
@@ -488,6 +495,9 @@ pub enum ProviderIngestCancellationReasonV1 {
     OrderCompletedByOther,
     /// The manifest was retired.
     ManifestRetired,
+    /// A later complete provider assignment interval no longer lists this order.
+    /// A strictly later assignment can admit the same content again.
+    AssignmentWithdrawn,
 }
 /// Opaque runtime identity owning one source lease.
 #[derive(
@@ -808,6 +818,10 @@ pub struct ProviderIngestSourceClaimV1 {
     authorization: FinalizedProviderIngestAuthorizationV1,
 }
 impl ProviderIngestSourceClaimV1 {
+    /// One-based durable claim generation. Lease renewal retains the same generation.
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
     /// Stable job identity.
     #[must_use]
     pub const fn job_id(&self) -> [u8; 32] {
@@ -953,6 +967,26 @@ pub enum ProviderIngestDeliveryStateV1 {
         observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
     },
 }
+impl ProviderIngestDeliveryStateV1 {
+    /// Whether a worker may claim this job's source at `now_ms`.
+    pub(crate) fn awaits_source_at(&self, now_ms: u64) -> bool {
+        match self {
+            Self::PendingSource { .. } => true,
+            Self::RetryScheduled {
+                next_attempt_at_ms: due,
+                ..
+            }
+            | Self::SourceClaimed {
+                lease_expires_at_ms: due,
+                ..
+            } => now_ms >= *due,
+            Self::LocalStored { .. }
+            | Self::FinalizedCompleted { .. }
+            | Self::Cancelled { .. }
+            | Self::DeadLetter { .. } => false,
+        }
+    }
+}
 /// Payload-free status row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderIngestStatusV1 {
@@ -1041,6 +1075,42 @@ fn validate_completion_authority(
     }
     Ok(())
 }
+/// Heap-owned authority with the inline V1 checkpoint payload. The normal
+/// `Box<T>` codec adds a length prefix, which is absent from this field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveCompletionAuthority(Box<ProviderIngestCompletionAuthorityV1>);
+
+impl AsRef<ProviderIngestCompletionAuthorityV1> for ActiveCompletionAuthority {
+    fn as_ref(&self) -> &ProviderIngestCompletionAuthorityV1 {
+        &self.0
+    }
+}
+
+impl norito::SerializePayload for ActiveCompletionAuthority {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        self.as_ref().serialize(writer)
+    }
+
+    fn encoded_len_hint(&self) -> Option<usize> {
+        self.as_ref().encoded_len_hint()
+    }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        self.as_ref().encoded_len_exact()
+    }
+}
+
+impl<'de> norito::DeserializePayload<'de> for ActiveCompletionAuthority {
+    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
+        Self::try_deserialize(archived).expect("canonical completion authority")
+    }
+
+    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, norito::Error> {
+        let value = ProviderIngestCompletionAuthorityV1::try_deserialize(archived.cast())?;
+        norito::core::try_box_for_decode(value).map(Self)
+    }
+}
+
 /// Current finalized observation used to reconcile a prepared full completion authority.
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub(crate) enum ProviderIngestCompletionAuthorityObservationV1 {
@@ -1049,8 +1119,16 @@ pub(crate) enum ProviderIngestCompletionAuthorityObservationV1 {
     /// The finalized policy resolver proves no eligible signer policy exists.
     Missing,
     /// Exact active finalized provider owner, completion signer and policy.
-    Active(ProviderIngestCompletionAuthorityV1),
+    Active(ActiveCompletionAuthority),
 }
+
+impl ProviderIngestCompletionAuthorityObservationV1 {
+    /// Retain the exact finalized authority for subsequent reconciliation.
+    pub(crate) fn active(value: ProviderIngestCompletionAuthorityV1) -> Self {
+        Self::Active(ActiveCompletionAuthority(Box::new(value)))
+    }
+}
+
 /// Exact evidence and timing inputs required to expire one exposed completion.
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderIngestExposedCompletionExpiryV1<'a> {
@@ -2542,6 +2620,13 @@ impl ProviderIngestOutbox {
         self.persist_candidate(&mut state, candidate)?;
         Ok(ProviderIngestEnqueueResultV1::Inserted { job_id })
     }
+    /// Failures that one active job has been charged with.
+    #[cfg(test)]
+    pub(crate) fn source_attempts(&self, job_id: [u8; 32]) -> u32 {
+        let state = self.lock_state().expect("outbox state");
+        let position = active_position(&state.checkpoint, job_id).expect("active job");
+        state.checkpoint.active[position].source_attempts
+    }
     /// Atomically claim the next eligible source job in admission sequence.
     #[cfg(test)]
     pub fn claim_next_source(
@@ -2791,6 +2876,37 @@ impl ProviderIngestOutbox {
         now_ms: u64,
         observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
     ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
+        self.defer_source(
+            claim,
+            now_ms,
+            observed_finalized_cursor,
+            ProviderIngestFailureClassV1::SourceUnavailable,
+        )
+    }
+    /// Persist "this node has no room for the payload" without consuming the retry budget.
+    ///
+    /// A full disk or quota says nothing about the assignment. Garbage collection or the
+    /// operator can make room at any time before the finalized order deadline.
+    pub fn defer_source_storage_full(
+        &self,
+        claim: &ProviderIngestSourceClaimV1,
+        now_ms: u64,
+        observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
+    ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
+        self.defer_source(
+            claim,
+            now_ms,
+            observed_finalized_cursor,
+            ProviderIngestFailureClassV1::StorageFull,
+        )
+    }
+    fn defer_source(
+        &self,
+        claim: &ProviderIngestSourceClaimV1,
+        now_ms: u64,
+        observed_finalized_cursor: ProviderIngestFinalizedCursorV1,
+        failure_class: ProviderIngestFailureClassV1,
+    ) -> Result<ProviderIngestRetryOutcomeV1, ProviderIngestOutboxError> {
         observed_finalized_cursor.validate()?;
         let mut state = self.lock_state()?;
         let mut candidate = state.checkpoint.clone();
@@ -2809,7 +2925,7 @@ impl ProviderIngestOutbox {
             .ok_or(ProviderIngestOutboxError::TimestampOverflow)?;
         candidate.active[position].state = StoredProviderIngestStateV1::RetryScheduled {
             next_attempt_at_ms,
-            failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
+            failure_class,
         };
         self.persist_candidate(&mut state, candidate)?;
         Ok(ProviderIngestRetryOutcomeV1::RetryScheduled {
@@ -3119,7 +3235,7 @@ impl ProviderIngestOutbox {
         let observation_changed = observe_finalized_completion_authority(
             completion,
             Some(current_provider_owner),
-            &ProviderIngestCompletionAuthorityObservationV1::Active(current_authority.clone()),
+            &ProviderIngestCompletionAuthorityObservationV1::active(current_authority.clone()),
             observed_finalized_cursor,
         )?;
         let lineage_changed = completion.authority_owner.as_ref() != Some(current_provider_owner)
@@ -3175,7 +3291,7 @@ impl ProviderIngestOutbox {
         observe_finalized_completion_authority(
             completion,
             Some(&context.expected_authority.provider_owner),
-            &ProviderIngestCompletionAuthorityObservationV1::Active(
+            &ProviderIngestCompletionAuthorityObservationV1::active(
                 context.expected_authority.clone(),
             ),
             context.baseline_finalized_cursor,
@@ -3309,6 +3425,7 @@ impl ProviderIngestOutbox {
             ProviderIngestCompletionAuthorityObservationV1::NotChecked => true,
             ProviderIngestCompletionAuthorityObservationV1::Missing => false,
             ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                let policy = policy.as_ref();
                 validate_completion_authority(policy)?;
                 policy == &signing_context.expected_authority
             }
@@ -3324,7 +3441,7 @@ impl ProviderIngestOutbox {
                 ProviderIngestCompletionAuthorityObservationV1::Active(policy)
                     if completion.authority_owner.as_ref()
                         == Some(&signing_context.expected_authority.provider_owner)
-                        && completion.authority_floor.as_ref() == Some(policy)
+                        && completion.authority_floor.as_ref() == Some(policy.as_ref())
                         && !completion.authority_successor_required =>
                 {
                     if authority_observation_changed {
@@ -3370,6 +3487,7 @@ impl ProviderIngestOutbox {
                             completion.authority_successor_required = true;
                         }
                         ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                            let policy = policy.as_ref();
                             let same_latched_owner =
                                 completion.authority_owner.as_ref() == Some(owner);
                             validate_authority_progress(
@@ -3387,6 +3505,7 @@ impl ProviderIngestOutbox {
                 }
                 Some(owner) => match current_authority {
                     ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                        let policy = policy.as_ref();
                         let same_latched_owner = completion.authority_owner.as_ref() == Some(owner);
                         validate_authority_progress(
                             same_latched_owner
@@ -3437,6 +3556,7 @@ impl ProviderIngestOutbox {
         let (next_authority_floor, authority_successor_required) = if owner_matches {
             match current_authority {
                 ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                    let policy = policy.as_ref();
                     validate_authority_progress(
                         Some(signing_context.expected_authority.clone()),
                         true,
@@ -3508,6 +3628,8 @@ impl ProviderIngestOutbox {
     /// This is safe after a worker task is aborted because signer-only claims
     /// cannot submit. A live claim remains protected until twice the source
     /// lease TTL, which is longer than the default resolver-plus-signer budget.
+    /// A job whose last attempt this was needs a terminal slot. While none is
+    /// free it keeps its interrupted claim, and every other job still recovers.
     pub fn recover_expired_completion_signing(
         &self,
         now_ms: u64,
@@ -3544,6 +3666,7 @@ impl ProviderIngestOutbox {
                 &candidate.active[position].authorization,
                 observed_finalized_cursor,
             )?;
+            let interrupted = candidate.active[position].clone();
             let attempts = {
                 let completion = local_completion_mut(&mut candidate.active[position])?;
                 if !durable::recover_interrupted_signing(completion) {
@@ -3559,9 +3682,8 @@ impl ProviderIngestOutbox {
                     consume_bounded_attempt(completion.attempts, self.policy.max_attempts)?;
                 completion.attempts
             };
-            recovered = recovered.saturating_add(1);
             if attempts >= self.policy.max_attempts {
-                move_active_to_dead_letter(
+                match move_active_to_dead_letter(
                     &mut candidate,
                     position,
                     attempts,
@@ -3569,9 +3691,17 @@ impl ProviderIngestOutbox {
                     ProviderIngestFailureClassV1::SignerUnavailable,
                     observed_finalized_cursor,
                     self.policy,
-                )?;
+                ) {
+                    Ok(()) => recovered = recovered.saturating_add(1),
+                    Err(error) if error.is_full() => {
+                        candidate.active[position] = interrupted;
+                        position += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
                 continue;
             }
+            recovered = recovered.saturating_add(1);
             let next_attempt_at_ms = retry_at(now_ms, attempts, self.policy)?;
             let completion = local_completion_mut(&mut candidate.active[position])?;
             completion.next_attempt_at_ms = next_attempt_at_ms;
@@ -3962,6 +4092,7 @@ impl ProviderIngestOutbox {
                     let same_latched_owner = completion.authority_owner.as_ref() == Some(owner);
                     match current_authority {
                         ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                            let policy = policy.as_ref();
                             validate_authority_progress(
                                 if same_latched_owner {
                                     completion.authority_floor.clone()
@@ -4583,6 +4714,86 @@ impl ProviderIngestOutbox {
             .sort_by_key(|entry| entry.authorization.job_id);
         self.persist_candidate(&mut state, candidate)
     }
+    /// Reconcile the exact interval (after, through] of a validated provider
+    /// projection. Absence proves withdrawal of this local assignment only.
+    /// A newer projection can reassign the provider, but never revive a signed
+    /// transaction, old source lease or prior admission anchor. An order listed
+    /// without a job identity failed validation: it is neither withdrawn nor
+    /// reassigned.
+    pub(crate) fn reconcile_assignment_interval(
+        &self,
+        cursor: ProviderIngestFinalizedCursorV1,
+        provider: [u8; 32],
+        after: Option<[u8; 32]>,
+        through: Option<[u8; 32]>,
+        present: &std::collections::BTreeMap<[u8; 32], Option<[u8; 32]>>,
+        terminal_rows: usize,
+    ) -> Result<usize, ProviderIngestOutboxError> {
+        let mut state = self.lock_state()?;
+        validate_retained_finalized_snapshot(&state.checkpoint, Some(cursor))?;
+        let in_interval = |authorization: &FinalizedProviderIngestAuthorizationV1| {
+            authorization.provider_id == provider
+                && after.is_none_or(|id| id < authorization.order_id)
+                && through.is_none_or(|id| authorization.order_id <= id)
+        };
+        let withdrawn = |entry: &StoredActiveProviderIngestV1| {
+            in_interval(&entry.authorization)
+                && entry.authorization.finalized_height() < cursor.height
+                && !present.contains_key(&entry.authorization.order_id)
+        };
+        let reassigned = |entry: &StoredTerminalProviderIngestV1| {
+            in_interval(&entry.authorization)
+                && matches!(
+                    &entry.outcome,
+                    StoredProviderIngestTerminalOutcomeV1::Cancelled {
+                        reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+                        observed_finalized_cursor,
+                    } if observed_finalized_cursor.height < cursor.height
+                )
+                && present.get(&entry.authorization.order_id)
+                    == Some(&Some(entry.authorization.job_id))
+        };
+        if !state.checkpoint.active.iter().any(withdrawn)
+            && !state.checkpoint.terminal.iter().any(reassigned)
+        {
+            return Ok(0);
+        }
+        let mut candidate = state.checkpoint.clone();
+        candidate.terminal.retain(|entry| !reassigned(entry));
+        prune_terminal_entries(&mut candidate, cursor.height, self.policy);
+        // Reserve space for explicit completions and cancellations on this
+        // page first. Never evict a protected tombstone to make room.
+        let room = self
+            .policy
+            .max_terminal_entries
+            .saturating_sub(candidate.terminal.len())
+            .saturating_sub(terminal_rows);
+        let mut cancelled = 0;
+        let active = std::mem::take(&mut candidate.active);
+        for entry in active {
+            if cancelled < room && withdrawn(&entry) {
+                candidate.terminal.push(StoredTerminalProviderIngestV1 {
+                    sequence: entry.sequence,
+                    authorization: entry.authorization,
+                    outcome: StoredProviderIngestTerminalOutcomeV1::Cancelled {
+                        reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+                        observed_finalized_cursor: cursor,
+                    },
+                });
+                cancelled += 1;
+            } else {
+                candidate.active.push(entry);
+            }
+        }
+        if cancelled != 0 || state.checkpoint.terminal.len() != candidate.terminal.len() {
+            candidate
+                .terminal
+                .sort_by_key(|entry| entry.authorization.job_id);
+            self.persist_candidate(&mut state, candidate)?;
+        }
+        Ok(cancelled)
+    }
+
     /// Deterministically prune only governed terminal tombstones.
     #[cfg(test)]
     pub fn prune_terminal(
@@ -5289,9 +5500,10 @@ fn validate_completion_submission_authority(
     if observation.provider_owner.as_ref() != Some(current_provider_owner) {
         return Err(ProviderIngestOutboxError::InvalidSigningContext);
     }
-    if observation.completion_authority
-        != ProviderIngestCompletionAuthorityObservationV1::Active(current_authority.clone())
-    {
+    if !matches!(
+        &observation.completion_authority,
+        ProviderIngestCompletionAuthorityObservationV1::Active(value) if value.as_ref() == current_authority
+    ) {
         return Err(ProviderIngestOutboxError::SignerPolicyRollback);
     }
     Ok(())
@@ -5421,6 +5633,7 @@ fn observe_finalized_completion_authority(
     cursor.validate()?;
     if let ProviderIngestCompletionAuthorityObservationV1::Active(authority) = completion_authority
     {
+        let authority = authority.as_ref();
         validate_completion_authority(authority)?;
         if provider_owner != Some(&authority.provider_owner) {
             return Err(ProviderIngestOutboxError::InvalidFinalizedAuthorityObservation);
@@ -5514,6 +5727,7 @@ fn validate_finalized_completion_authority_observation(
     if let ProviderIngestCompletionAuthorityObservationV1::Active(policy) =
         &observation.completion_authority
     {
+        let policy = policy.as_ref();
         validate_completion_authority(policy)
             .map_err(|_| ProviderIngestOutboxError::InvalidCheckpoint)?;
         if observation.provider_owner.as_ref() != Some(&policy.provider_owner) {
@@ -6050,9 +6264,8 @@ fn validate_active_state(
             next_attempt_at_ms,
             failure_class,
         } => {
-            // A job can wait for its first admitted source before any fetch has failed.
-            if (entry.source_attempts == 0
-                && *failure_class != ProviderIngestFailureClassV1::SourceUnavailable)
+            // A job can wait for its first admitted source, or for room, before any attempt failed.
+            if (entry.source_attempts == 0 && !failure_class.is_uncounted_wait())
                 || *next_attempt_at_ms == 0
                 || !failure_class.is_source_retryable()
             {
@@ -6234,6 +6447,7 @@ fn validate_unexposed_completion_authority_observation(
         ProviderIngestCompletionAuthorityObservationV1::NotChecked => true,
         ProviderIngestCompletionAuthorityObservationV1::Missing => false,
         ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+            let policy = policy.as_ref();
             policy == &context.expected_authority
         }
     };
@@ -6486,6 +6700,75 @@ pub enum ProviderIngestOutboxError {
     /// A prior uncertain write poisoned all further mutation/readback.
     #[error("provider-ingest outbox durability is poisoned")]
     DurabilityPoisoned,
+}
+impl ProviderIngestOutboxError {
+    /// Whether a bound of the outbox, not the requested change, refused it.
+    pub(crate) fn is_full(&self) -> bool {
+        matches!(self, Self::CapacityExhausted | Self::CheckpointTooLarge)
+    }
+    /// Whether the outbox itself, not one of its jobs, cannot be used.
+    pub(crate) fn concerns_whole_outbox(&self) -> bool {
+        match self {
+            Self::InvalidPolicy
+            | Self::CanonicalEncoding(_)
+            | Self::Checkpoint(_)
+            | Self::CheckpointBusy
+            | Self::InvalidCheckpoint
+            | Self::InvalidCheckpointProviderBinding
+            | Self::CheckpointProviderIdentityMismatch
+            | Self::CheckpointProviderUnavailable
+            | Self::CheckpointProviderRejected
+            | Self::CheckpointProviderBusy
+            | Self::CheckpointProviderResponseLost
+            | Self::CheckpointProviderTimeout
+            | Self::CheckpointCasUnchanged
+            | Self::CheckpointAuthorityAmbiguous
+            | Self::InvalidSealedCheckpoint
+            | Self::CheckpointRollback
+            | Self::CheckpointFork
+            | Self::SequenceExhausted
+            | Self::StateUnavailable
+            | Self::DurabilityUncertain
+            | Self::DurabilityPoisoned => true,
+            Self::InvalidAuthorization
+            | Self::CheckpointTooLarge
+            | Self::CapacityExhausted
+            | Self::IdempotencyConflict
+            | Self::AdmissionEvidenceConflict
+            | Self::OrderBindingConflict
+            | Self::UnknownJob
+            | Self::InvalidClaimOwner
+            | Self::LeaseAlreadyHeld
+            | Self::LeaseGenerationExhausted
+            | Self::InvalidSourceClaim
+            | Self::SourceClaimExpired
+            | Self::RetryNotDue
+            | Self::InvalidFailureClass
+            | Self::InvalidManifestId
+            | Self::AttemptOverflow
+            | Self::RetryExhausted
+            | Self::TimestampOverflow
+            | Self::InvalidRuntimeTimestamp
+            | Self::InvalidFinalizedCursor
+            | Self::InvalidFinalizedBlockTime
+            | Self::StaleFinalizedCursor
+            | Self::FinalizedSnapshotConflict
+            | Self::InvalidFinalizedAuthorityObservation
+            | Self::FinalizedAuthorityConflict
+            | Self::InvalidSignedTransaction
+            | Self::InvalidSigningContext
+            | Self::InvalidSignerPolicy
+            | Self::SignerPolicyRollback
+            | Self::InvalidSigningClaim
+            | Self::SigningGenerationExhausted
+            | Self::TransactionHashMismatch
+            | Self::InvalidCompletionEvidence
+            | Self::InvalidCancellationEvidence
+            | Self::InvalidTransition
+            | Self::AlreadyTerminal
+            | Self::InvalidPageLimit => false,
+        }
+    }
 }
 impl From<DeliveryTransitionError> for ProviderIngestOutboxError {
     fn from(error: DeliveryTransitionError) -> Self {
@@ -7364,6 +7647,44 @@ mod tests {
         assert!(sparse_policy.is_valid());
     }
     #[test]
+    fn completion_observation_preserves_direct_authority_payload_in_every_layout() {
+        use ProviderIngestCompletionAuthorityObservationV1 as Observation;
+        use norito::core::{Encoder, SerializePayload, WireLayout, WireLayoutGuard};
+
+        let authority = fixture_authority(&completed_by(0xA0), signer_policy(2));
+        assert!(size_of::<Observation>() < size_of::<ProviderIngestCompletionAuthorityV1>());
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _guard = WireLayoutGuard::enter(layout);
+            for (tag, observation) in [
+                (0, Observation::NotChecked),
+                (1, Observation::Missing),
+                (2, Observation::active(authority.clone())),
+            ] {
+                let mut expected = Vec::new();
+                let mut encoder = Encoder::for_buffer(&mut expected);
+                norito::core::write_enum_tag(&mut encoder, tag).unwrap();
+                if tag == 2 {
+                    norito::core::write_len_prefixed(&mut encoder, &authority).unwrap();
+                }
+                let mut actual = Vec::new();
+                observation
+                    .serialize(&mut Encoder::for_buffer(&mut actual))
+                    .unwrap();
+                assert_eq!(actual, expected, "layout {layout:?} tag {tag}");
+                if let Some(exact) = observation.encoded_len_exact() {
+                    assert_eq!(exact, expected.len());
+                }
+                let (decoded, used) =
+                    norito::core::decode_field_canonical::<Observation>(&expected).unwrap();
+                assert_eq!(decoded, observation);
+                assert_eq!(used, expected.len());
+                expected.pop();
+                assert!(norito::core::decode_field_canonical::<Observation>(&expected).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn repeated_unchecked_authority_observation_is_idempotent() {
         let owner = completed_by(0xA0);
         let mut completion = StoredCompletionDeliveryV1::default();
@@ -7686,6 +8007,207 @@ mod tests {
             [cursor(9)],
             "a terminal job no longer pins its admission anchor"
         );
+    }
+    #[test]
+    fn a_full_store_waits_like_a_missing_source() {
+        let policy = ProviderIngestOutboxPolicyV1 {
+            max_attempts: 1,
+            ..policy()
+        };
+        let directory = tempdir().unwrap();
+        let path = checkpoint_path(&directory);
+        let authorization = authorization(0x55, 7);
+        let job = authorization.job_id();
+        let outbox = ProviderIngestOutbox::open(&path, policy).unwrap();
+        outbox.enqueue(authorization).unwrap();
+        let claim = outbox.claim_source(job, owner(1), 100, cursor(7)).unwrap();
+        outbox
+            .defer_source_storage_full(&claim, 101, cursor(7))
+            .unwrap();
+        drop(outbox);
+        let outbox = ProviderIngestOutbox::open(&path, policy).unwrap();
+        assert!(matches!(
+            outbox.status(job).unwrap().state,
+            ProviderIngestDeliveryStateV1::RetryScheduled {
+                attempts: 0,
+                failure_class: ProviderIngestFailureClassV1::StorageFull,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn a_source_is_awaited_only_when_its_job_is_due() {
+        let claimed = ProviderIngestDeliveryStateV1::SourceClaimed {
+            attempts: 0,
+            generation: 1,
+            lease_expires_at_ms: 10,
+        };
+        let scheduled = ProviderIngestDeliveryStateV1::RetryScheduled {
+            attempts: 1,
+            next_attempt_at_ms: 10,
+            failure_class: ProviderIngestFailureClassV1::SourceRejected,
+        };
+        for state in [claimed, scheduled] {
+            assert!(!state.awaits_source_at(9) && state.awaits_source_at(10));
+        }
+        assert!(ProviderIngestDeliveryStateV1::PendingSource { attempts: 0 }.awaits_source_at(1));
+        assert!(
+            !ProviderIngestDeliveryStateV1::Cancelled {
+                reason: ProviderIngestCancellationReasonV1::OrderExpired,
+                observed_finalized_cursor: cursor(8),
+            }
+            .awaits_source_at(u64::MAX)
+        );
+    }
+    #[test]
+    fn one_job_without_a_terminal_slot_does_not_stop_signing_recovery() {
+        let policy = ProviderIngestOutboxPolicyV1 {
+            max_terminal_entries: 1,
+            max_attempts: 1,
+            ..policy()
+        };
+        let outbox = ProviderIngestOutbox::in_memory(policy).unwrap();
+        // The only terminal slot is taken.
+        let ended = authorization(0x60, 7);
+        outbox.enqueue(ended.clone()).unwrap();
+        observe_finalized(&outbox, cursor(8));
+        outbox
+            .reconcile_finalized_cancellation(
+                ended.clone(),
+                cancellation_evidence(
+                    &ended,
+                    ProviderIngestCancellationReasonV1::ManifestRetired,
+                    8,
+                ),
+            )
+            .unwrap();
+        // Two signing claims are interrupted, and both have used their last attempt.
+        let jobs = [authorization(0x61, 7), authorization(0x62, 7)];
+        for job in &jobs {
+            enqueue_and_store_local(&outbox, job, 100);
+            let transaction = signed_completion(job, 8, 8);
+            claim_for_transaction(&outbox, job.job_id(), &transaction, 8, 102, cursor(8));
+        }
+        assert_eq!(
+            outbox.recover_expired_completion_signing(10_000, cursor(8)),
+            Ok(0)
+        );
+        for job in &jobs {
+            assert!(matches!(
+                outbox.status(job.job_id()).unwrap().state,
+                ProviderIngestDeliveryStateV1::LocalStored {
+                    completion: ProviderIngestCompletionStateV1::Signing { .. },
+                    ..
+                }
+            ));
+        }
+        // The slot is free again once its retention has passed.
+        let later = cursor(8 + policy.terminal_retention_blocks + 1);
+        observe_finalized(&outbox, later);
+        assert_eq!(
+            outbox.recover_expired_completion_signing(10_001, later),
+            Ok(1)
+        );
+    }
+    #[test]
+    fn only_outbox_wide_failures_stop_a_scan() {
+        for error in [
+            ProviderIngestOutboxError::Checkpoint("disk".to_owned()),
+            ProviderIngestOutboxError::CheckpointProviderUnavailable,
+            ProviderIngestOutboxError::StateUnavailable,
+            ProviderIngestOutboxError::DurabilityPoisoned,
+        ] {
+            assert!(error.concerns_whole_outbox() && !error.is_full(), "{error}");
+        }
+        for error in [
+            ProviderIngestOutboxError::OrderBindingConflict,
+            ProviderIngestOutboxError::InvalidManifestId,
+            ProviderIngestOutboxError::InvalidTransition,
+        ] {
+            assert!(
+                !error.concerns_whole_outbox() && !error.is_full(),
+                "{error}"
+            );
+        }
+        for error in [
+            ProviderIngestOutboxError::CapacityExhausted,
+            ProviderIngestOutboxError::CheckpointTooLarge,
+        ] {
+            assert!(error.is_full() && !error.concerns_whole_outbox(), "{error}");
+        }
+    }
+    #[test]
+    fn missing_assignment_releases_only_older_admissions_in_the_authenticated_interval() {
+        let outbox = ProviderIngestOutbox::in_memory(policy()).unwrap();
+        for order in 1..=4 {
+            outbox.enqueue(authorization(order, 7)).unwrap();
+        }
+        observe_finalized(&outbox, cursor(8));
+        let retained = authorization(3, 8);
+        let rows =
+            std::collections::BTreeMap::from([(retained.order_id(), Some(retained.job_id()))]);
+        let reconcile = |head| {
+            outbox.reconcile_assignment_interval(
+                cursor(head),
+                retained.provider_id(),
+                Some([1; 32]),
+                Some([3; 32]),
+                &rows,
+                0,
+            )
+        };
+        assert_eq!(
+            reconcile(7),
+            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
+        );
+        assert_eq!(reconcile(8).unwrap(), 1);
+        assert_eq!(reconcile(8).unwrap(), 0);
+        assert_eq!(outbox.active_admission_cursors().unwrap().len(), 3);
+        let returned = authorization(2, 9);
+        assert!(matches!(
+            outbox.status(returned.job_id()).unwrap().state,
+            ProviderIngestDeliveryStateV1::Cancelled {
+                reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+                ..
+            }
+        ));
+        observe_finalized(&outbox, cursor(9));
+        // Listed but not valid: no evidence to withdraw or to revive the job.
+        let unusable = std::collections::BTreeMap::from([(returned.order_id(), None)]);
+        assert_eq!(
+            outbox
+                .reconcile_assignment_interval(
+                    cursor(9),
+                    returned.provider_id(),
+                    Some([1; 32]),
+                    Some([2; 32]),
+                    &unusable,
+                    0,
+                )
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            outbox.status(returned.job_id()).unwrap().state,
+            ProviderIngestDeliveryStateV1::Cancelled { .. }
+        ));
+        let rows =
+            std::collections::BTreeMap::from([(returned.order_id(), Some(returned.job_id()))]);
+        outbox
+            .reconcile_assignment_interval(
+                cursor(9),
+                returned.provider_id(),
+                Some([1; 32]),
+                Some([2; 32]),
+                &rows,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            outbox.enqueue(returned.clone()).unwrap(),
+            ProviderIngestEnqueueResultV1::Inserted { .. }
+        ));
+        assert_eq!(outbox.authorization(returned.job_id()).unwrap(), returned);
     }
     #[test]
     fn stable_job_identity_excludes_advancing_admission_cursor() {
@@ -8460,7 +8982,7 @@ mod tests {
             .invalidate_stale_completion_authority(
                 job_id,
                 Some(&completion_owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                     &completion_owner,
                     signer_policy(1),
                 )),
@@ -9819,7 +10341,7 @@ mod tests {
                 .invalidate_stale_completion_authority(
                     job_id,
                     Some(&owner),
-                    &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                    &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                         &owner,
                         signer_policy(1),
                     )),
@@ -9837,7 +10359,7 @@ mod tests {
                 Some(StoredFinalizedCompletionAuthorityObservationV1 {
                     cursor: cursor(9),
                     provider_owner: Some(owner.clone()),
-                    completion_authority: ProviderIngestCompletionAuthorityObservationV1::Active(
+                    completion_authority: ProviderIngestCompletionAuthorityObservationV1::active(
                         fixture_authority(&owner, signer_policy(1))
                     ),
                 })
@@ -9899,7 +10421,7 @@ mod tests {
                     .invalidate_stale_completion_authority(
                         job_id,
                         Some(&owner),
-                        &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                        &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                             &owner,
                             signer_policy(1)
                         )),
@@ -9913,7 +10435,7 @@ mod tests {
             let changed_policy = if index == 0 {
                 ProviderIngestCompletionAuthorityObservationV1::Missing
             } else {
-                ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                     &owner,
                     signer_policy(2),
                 ))
@@ -9993,6 +10515,7 @@ mod tests {
                         assert!(retained.authority_successor_required);
                     }
                     ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                        let policy = policy.as_ref();
                         assert_eq!(retained.authority_floor.as_ref(), Some(policy));
                         assert!(!retained.authority_successor_required);
                     }
@@ -10249,7 +10772,7 @@ mod tests {
             outbox.invalidate_stale_completion_authority(
                 job_id,
                 Some(&owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                     &owner,
                     signer_policy(1)
                 )),
@@ -10921,6 +11444,77 @@ mod tests {
     }
 
     #[test]
+    fn active_completion_authority_keeps_inline_bytes_and_charges_retained_storage() {
+        use norito::{DeserializePayload as _, SerializePayload as _};
+
+        #[derive(NoritoSerialize)]
+        enum InlineObservation {
+            #[codec(index = 2)]
+            Active(ProviderIngestCompletionAuthorityV1),
+        }
+
+        let key = KeyPair::try_from_seed(vec![8; 32], Algorithm::Ed25519).unwrap();
+        let value = fixture_authority(&AccountId::new(key.public_key().clone()), signer_policy(1));
+        let observation = ProviderIngestCompletionAuthorityObservationV1::active(value.clone());
+        let ProviderIngestCompletionAuthorityObservationV1::Active(stored) = &observation else {
+            unreachable!()
+        };
+        assert_eq!(stored.as_ref(), &value);
+        assert_eq!(stored.encoded_len_hint(), value.encoded_len_hint());
+        assert_eq!(stored.encoded_len_exact(), value.encoded_len_exact());
+        let reference = InlineObservation::Active(value.clone());
+        for flags in (0..=norito::core::supported_header_flags())
+            .filter(|flags| norito::core::validate_header_flags(*flags).is_ok())
+        {
+            let _caller = norito::core::DecodeFlagsGuard::enter(flags);
+            let encoded = norito::codec::encode_with_header_flags(&observation);
+            assert_eq!(encoded, norito::codec::encode_with_header_flags(&reference));
+            let (bytes, actual) = encoded;
+            let _flags = norito::core::DecodeFlagsGuard::enter(actual);
+            let (decoded, used) = norito::core::decode_field_canonical::<
+                ProviderIngestCompletionAuthorityObservationV1,
+            >(&bytes)
+            .unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(decoded, observation);
+        }
+
+        let bytes = norito::core::to_bytes(&value).unwrap();
+        let view = norito::core::from_bytes::<ProviderIngestCompletionAuthorityV1>(&bytes).unwrap();
+        let broad = norito::canonical_decode_limits(bytes.len());
+        norito::core::with_payload_ctx_flags(view.bytes(), view.flags(), || {
+            let archived = view.archived();
+            let (inline, usage) = norito::core::with_decode_limits_measured(broad, || {
+                ProviderIngestCompletionAuthorityV1::try_deserialize(archived)
+            });
+            assert_eq!(inline.unwrap(), value);
+            let expected = usage.total_allocated_bytes()
+                + norito::core::owned_box_allocation_bytes::<ProviderIngestCompletionAuthorityV1>();
+            let limit = |bytes| {
+                norito::DecodeLimits::new(
+                    broad.max_sequence_elements(),
+                    broad.max_field_bytes(),
+                    broad.max_total_elements(),
+                    bytes,
+                    broad.max_nesting_depth(),
+                )
+            };
+            let decoded = norito::with_decode_limits_scope(limit(expected), || {
+                ActiveCompletionAuthority::deserialize(archived.cast())
+            });
+            assert_eq!(&decoded, stored);
+            let error = norito::with_decode_limits_scope(limit(expected - 1), || {
+                ActiveCompletionAuthority::try_deserialize(archived.cast())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, norito::Error::TotalAllocationExceeded { attempted, .. }
+                if attempted == u64::try_from(expected).unwrap())
+            );
+        });
+    }
+
+    #[test]
     fn full_authority_floor_rejects_same_policy_key_swap_and_same_cut_conflict() {
         let outbox = ProviderIngestOutbox::in_memory(policy()).unwrap();
         let authorization = authorization(0xE2, 7);
@@ -10958,7 +11552,7 @@ mod tests {
             observe_finalized_completion_authority(
                 &mut observation,
                 Some(&original.provider_owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(changed.clone()),
+                &ProviderIngestCompletionAuthorityObservationV1::active(changed.clone()),
                 cursor(8)
             ),
             Err(ProviderIngestOutboxError::FinalizedAuthorityConflict)
@@ -11015,7 +11609,7 @@ mod tests {
                 .invalidate_stale_completion_authority(
                     job,
                     Some(&original.provider_owner),
-                    &ProviderIngestCompletionAuthorityObservationV1::Active(rotated.clone()),
+                    &ProviderIngestCompletionAuthorityObservationV1::active(rotated.clone()),
                     104,
                     cursor(9)
                 )

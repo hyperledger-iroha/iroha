@@ -1,0 +1,104 @@
+name: Isolated Rust test builds
+
+on:
+  schedule:
+    - cron: "23 5 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  NORITO_SKIP_BINDINGS_SYNC: "1"
+  TEST_NETWORK_TMP_DIR: /tmp
+
+jobs:
+  ci_image:
+    uses: ./.github/workflows/ci_image_preflight.yml
+
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      standard: ${{ steps.plan.outputs.standard }}
+      swap: ${{ steps.plan.outputs.swap }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - name: Check lane ownership against every workspace member
+        id: plan
+        run: python3 scripts/rust_ci.py isolated-tests --matrix >> "$GITHUB_OUTPUT"
+
+  standard:
+    name: Isolated tests (${{ matrix.lane }})
+    needs: [ci_image, inventory]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.inventory.outputs.standard) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - name: Install CMake for the bundled libopus build
+        if: matrix.lane == 'foundation'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=cmake-3.31.12-linux-x86_64.tar.gz
+          curl --fail --location --silent --show-error --retry 3 --output "$archive" \
+            "https://github.com/Kitware/CMake/releases/download/v3.31.12/$archive"
+          echo "0dc2e9a6860f06bf10bd8fadc03e35d9eeb4df46e33763a7e480e987758f385c  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          printf '%s\n' "$RUNNER_TEMP/${archive%.tar.gz}/bin" >> "$GITHUB_PATH"
+      - name: Install native font libraries for Mochi
+        if: matrix.lane == 'services'
+        run: bash ci/install_arch_fontconfig.sh
+      - name: Compile tests with one Cargo invocation per package
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: python3 scripts/rust_ci.py isolated-tests --packages "$PACKAGES"
+
+  swap:
+    name: Isolated tests (${{ matrix.lane }})
+    needs: [ci_image, inventory]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.inventory.outputs.swap) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/start-core-test-container
+        with:
+          image: ${{ needs.ci_image.outputs.image }}
+      - name: Compile tests with one Cargo invocation per package
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: >-
+          docker exec --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
+          --env NORITO_SKIP_BINDINGS_SYNC iroha-core-tests
+          python3 scripts/rust_ci.py isolated-tests --packages "$PACKAGES"

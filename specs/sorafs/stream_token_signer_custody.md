@@ -42,9 +42,11 @@ and its scope without prescribing the operator's key-storage implementation.
   schedules bounded native callback recovery without enabling unrelated services. Each background
   tick completes native finality, policy, permission and pending-prefix preparation. An empty
   prefix leaves that tick unsigned. An exact single-record prefix owned by the live foreground
-  admission can also defer the background check. The foreground still performs its own signed
-  checks, delivery and acknowledgement. Every other nonempty prefix follows normal signed
-  recovery. Each tick rechecks the current prefix and authority.
+  admission can also defer the background check. Pre-admission recovery may skip
+  only an empty prefix. Every pending foreground admission still requires a signed
+  prefix check, delivery and acknowledgement. The final Serving check authenticates
+  the caller's acknowledgement and lease together. See the
+  [range lifecycle](stream_token_range_lifecycle.md) for the exact sequence.
 - `admission_operation_timeout_ms` defaults to 30,000 and accepts 1–60,000. One
   absolute monotonic deadline begins before the admission worker queue and covers
   native transactions, callbacks, acknowledgements and final serving confirmation.

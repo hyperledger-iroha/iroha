@@ -472,7 +472,7 @@ fn exponent_union_security_bits_v1(terms: &[u16]) -> Option<u16> {
     weighted_exponent_union_security_bits_v1(&terms)
 }
 /// Conservative paired-configuration factor for the conditional interactive argument.
-/// Each local configuration has agreement > 7/16 and degree/domain <= 9/64.
+/// Each local configuration has agreement >= 7/16 and degree/domain <= 9/64.
 /// The elementary incidence bound gives L < 6; eight per domain leaves slack.
 #[cfg(test)]
 const JOINT_CONFIGURATION_BOUND_V1: u16 = 8;
@@ -665,8 +665,8 @@ fn validate_soundness_certificate_payload_v1(
     {
         return None;
     }
-    // TODO: supply the concrete joint round-by-round/Fiat-Shamir reduction.
-    // The interactive 157-bit ledger above is only the proposed RBR target.
+    // TODO(X.3): check the concrete hash dependency graph and adaptive hiding
+    // against the conditional argument in specs/zk_x509_joint_private_relation.md.
     // This work-security arithmetic is conditional on that separate proof;
     // numerical success does not establish it. Runtime admission reports the missing
     // construction directly and does not consult this diagnostic pin.
@@ -1251,6 +1251,42 @@ mod tests {
             None
         );
         assert_eq!(weighted_exponent_union_security_bits_v1(&[]), None);
+    }
+
+    #[test]
+    fn joint_first_round_local_buses_fit_the_configuration_allowance() {
+        use crate::privacy_engines::zk_x509::{
+            der_stark::{ZK_X509_DER_STARK_BUS_LANES_V1, ZK_X509_DER_STARK_TRACE_SIZE_V1},
+            io_air::{IO_PERMUTATION_LANES_V1, ZK_X509_IO_FIXED_CAPACITY_ROWS_V1},
+            projection_air::{ZK_X509_PROJECTION_COPY_LANES_V1, ZK_X509_PROJECTION_TRACE_SIZE_V1},
+        };
+        // Independently charge the DER stack, SET pair and two RFC joins,
+        // the byte lookup's table and two queries, I/O, copy and compaction.
+        // This checks their proposed degree budgets, not tuple semantics.
+        let certificate = canonical_soundness_certificate_v1(TEST_PROFILE_DIGEST);
+        assert_eq!(
+            [
+                usize::from(certificate.rfc_challenge_lanes),
+                ZK_X509_DER_STARK_BUS_LANES_V1,
+                IO_PERMUTATION_LANES_V1,
+                ZK_X509_PROJECTION_COPY_LANES_V1,
+            ],
+            [4; 4]
+        );
+        let der = ZK_X509_DER_STARK_TRACE_SIZE_V1 as u128;
+        let numerator = u128::from(certificate.rfc_relation_count)
+            * u128::from(certificate.rfc_event_bound).pow(4)
+            + 4 * der.pow(4)
+            + (3 * der).pow(4)
+            + (ZK_X509_IO_FIXED_CAPACITY_ROWS_V1 as u128).pow(4)
+            + 2 * (ZK_X509_PROJECTION_TRACE_SIZE_V1 as u128).pow(4);
+        // Round p-1 down to a multiple of 2^56 so both sides fit u128.
+        let lower = u128::from(certificate.goldilocks_modulus - 1) >> 56;
+        assert!(numerator < lower.pow(4) << (4 * 56 - 173));
+        assert!(
+            numerator * u128::from(JOINT_PAIRED_CONFIGURATION_BOUND_V1)
+                < lower.pow(4) << (4 * 56 - 164)
+        );
     }
 
     #[test]

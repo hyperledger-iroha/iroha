@@ -386,13 +386,16 @@ fn derive_nonzero_verange_setup_seed(candidate: &[u8; 32]) -> [u8; 32] {
     }
     seed
 }
+/// The bounded account-ID literal of a VeRange authority and the bytes of its one Ed25519
+/// key. The caller passes the key it derived the authority from; it must bind the authority.
 fn bounded_ed25519_authority_v1(
     authority: &AccountId,
+    public_key: &PublicKey,
     label: &str,
 ) -> Result<(String, Vec<u8>), String> {
     let public_key = authority
-        .try_signatory()
-        .ok_or_else(|| format!("VeRange {label} authority is not single-signature"))?;
+        .bind_signer_key(public_key)
+        .map_err(|error| format!("VeRange {label} key does not bind its authority: {error}"))?;
     let (algorithm, public_key_bytes) = public_key
         .try_to_bytes()
         .map_err(|error| format!("cannot expose VeRange {label} public key: {error}"))?;
@@ -414,11 +417,13 @@ fn bounded_ed25519_authority_v1(
     }
     Ok((account_id, public_key_bytes.to_vec()))
 }
-fn verange_setup_authority_v1(candidate: &[u8; 32]) -> Result<AccountId, String> {
+/// The candidate-bound VeRange qualification setup authority and its key.
+fn verange_setup_authority_v1(candidate: &[u8; 32]) -> Result<(AccountId, PublicKey), String> {
     let seed = Zeroizing::new(derive_nonzero_verange_setup_seed(candidate));
     let private_key = PrivateKey::from_bytes(Algorithm::Ed25519, seed.as_ref())
         .map_err(|error| format!("cannot derive VeRange qualification setup identity: {error}"))?;
-    Ok(AccountId::new(PublicKey::from(private_key)))
+    let public_key = PublicKey::from(private_key);
+    Ok((AccountId::new(public_key.clone()), public_key))
 }
 fn verange_setup_identity_binding_v1(
     candidate: &[u8; 32],
@@ -439,15 +444,16 @@ fn verange_setup_identity_binding_v1(
 }
 fn verange_public_admission_artifacts_v1(
     authority: &AccountId,
+    authority_public_key: &PublicKey,
     policy_id: [u8; 32],
     candidate: &[u8; 32],
     asset_definition_id: &AssetDefinitionId,
 ) -> Result<VeRangePublicAdmissionArtifactsV1, String> {
     let (authority_account_id, public_key_bytes) =
-        bounded_ed25519_authority_v1(authority, "action")?;
-    let setup_authority = verange_setup_authority_v1(candidate)?;
+        bounded_ed25519_authority_v1(authority, authority_public_key, "action")?;
+    let (setup_authority, setup_public_key) = verange_setup_authority_v1(candidate)?;
     let (setup_authority_account_id, setup_public_key_bytes) =
-        bounded_ed25519_authority_v1(&setup_authority, "qualification setup")?;
+        bounded_ed25519_authority_v1(&setup_authority, &setup_public_key, "qualification setup")?;
     let compiled =
         compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::VeRangeTransparentRangeV1)
             .map_err(|error| format!("native VeRange compiled profile is unavailable: {error}"))?;
@@ -617,7 +623,8 @@ fn build_response(request: BuildActionRequestV1) -> Result<BuildActionResponseV1
     let counterparty_key =
         PrivateKey::from_bytes(Algorithm::Ed25519, counterparty_seed.as_ref())
             .map_err(|error| format!("cannot derive action-driver counterparty key: {error}"))?;
-    let authority = AccountId::new(PublicKey::from(private_key.clone()));
+    let authority_public_key = PublicKey::from(private_key.clone());
+    let authority = AccountId::new(authority_public_key.clone());
     let counterparty = AccountId::new(PublicKey::from(counterparty_key));
     let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
         Hash::prehashed(network_id_bytes),
@@ -636,6 +643,7 @@ fn build_response(request: BuildActionRequestV1) -> Result<BuildActionResponseV1
         .then(|| {
             verange_public_admission_artifacts_v1(
                 &authority,
+                &authority_public_key,
                 policy_seed,
                 &candidate,
                 &asset_definition_id,
@@ -850,14 +858,19 @@ mod tests {
     #[test]
     fn verange_public_setup_binds_identity_asset_and_native_profile() {
         let candidate = [0x11; 32];
-        let authority = verange_setup_authority_v1(&[0x22; 32]).unwrap();
+        let (authority, authority_public_key) = verange_setup_authority_v1(&[0x22; 32]).unwrap();
         let asset = AssetDefinitionId::derive_from_components(
             iroha_model_base::domain::DomainId::try_new("privacy", "universal").unwrap(),
             "range_value".parse().unwrap(),
         );
-        let artifacts =
-            verange_public_admission_artifacts_v1(&authority, [0x33; 32], &candidate, &asset)
-                .unwrap();
+        let artifacts = verange_public_admission_artifacts_v1(
+            &authority,
+            &authority_public_key,
+            [0x33; 32],
+            &candidate,
+            &asset,
+        )
+        .unwrap();
         let profile_bytes = hex::decode(&artifacts.compiled_profile_norito_hex).unwrap();
         let profile: PrivacyCompiledProfileSnapshotV1 =
             norito::decode_from_bytes(&profile_bytes).unwrap();
@@ -888,7 +901,10 @@ mod tests {
         );
         assert_eq!(
             requirements.setup_authority_account_id,
-            verange_setup_authority_v1(&candidate).unwrap().to_string()
+            verange_setup_authority_v1(&candidate)
+                .unwrap()
+                .0
+                .to_string()
         );
         assert_eq!(
             requirements.setup_identity_binding_sha256,
@@ -930,6 +946,18 @@ mod tests {
         );
     }
     #[test]
+    fn verange_authority_key_must_bind_its_account() {
+        let (authority, authority_public_key) = verange_setup_authority_v1(&[0x22; 32]).unwrap();
+        let (_, other_public_key) = verange_setup_authority_v1(&[0x23; 32]).unwrap();
+        let (literal, key_bytes) =
+            bounded_ed25519_authority_v1(&authority, &authority_public_key, "action").unwrap();
+        assert_eq!(literal, authority.to_string());
+        assert_eq!(key_bytes, authority_public_key.to_bytes().1.to_vec());
+        let error =
+            bounded_ed25519_authority_v1(&authority, &other_public_key, "action").unwrap_err();
+        assert!(error.contains("does not bind its authority"), "{error}");
+    }
+    #[test]
     fn verange_setup_identity_is_candidate_only() {
         let candidate = [0x11; 32];
         let different_candidate = [0x22; 32];
@@ -938,12 +966,15 @@ mod tests {
         assert_ne!(network_id_before, network_id_after);
         let before = verange_setup_authority_v1(&candidate)
             .expect("derive candidate-bound setup identity")
+            .0
             .to_string();
         let after = verange_setup_authority_v1(&candidate)
             .expect("rederive setup identity after NetworkId change")
+            .0
             .to_string();
         let substituted = verange_setup_authority_v1(&different_candidate)
             .expect("derive another candidate setup identity")
+            .0
             .to_string();
         assert_eq!(before, after);
         assert_ne!(before, substituted);

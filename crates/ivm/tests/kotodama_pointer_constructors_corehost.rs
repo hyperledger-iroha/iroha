@@ -10,12 +10,12 @@ fn kotodama_set_account_detail_with_constructors() {
         seiyaku SetAccountDetail { permission FixtureAccess;
         kotoage fn main() authorize(FixtureAccess) {
           // Use a valid AccountId multihash form for Iroha v2
-          ledger::account::set_metadata(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), key: Name::parse("cursor"), value: Json::parse("{\"x\":1}"));
+          ledger::account::set_metadata(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), key: Name::parse("cursor"), value: Json::parse("{\"x\":1}"));
         }
         }
     "#;
     // Use default compiler options (no forced VECTOR bit)
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler.compile_source(src).expect("compile kotodama");
     // Allow ample cycles so the program can mirror TLVs and perform the syscall.
     let mut vm = IVM::new(u64::MAX);

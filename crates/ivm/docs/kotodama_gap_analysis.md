@@ -81,11 +81,12 @@ Hard parser budgets are part of the release contract: 1 MiB of UTF-8 source,
 Recursive value types, recursive calls, `while`, and unproved loop bounds fail
 closed.
 
-Every artifact carries a positive `max_cycles` value in its hash-covered
-execution header. The chain's `ivm_max_cycles_upper_bound` is a mandatory
+The hash-covered header carries a positive `max_cycles` trace bound for ZK
+artifacts and zero for ordinary execution. The caller supplies the gas budget
+in both modes. The chain's `ivm_max_cycles_upper_bound` is a mandatory
 non-zero field (default `1_000_000`) of the committed
-`pipeline_validity_policy_v1` parameter, used by admission and every execution
-path. An authorized `SetParameter` changes it from the next block and a zero
+`pipeline_validity_policy_v1` parameter. Admission and execution enforce this
+ceiling on ZK trace bounds. An authorized `SetParameter` changes it from the next block and a zero
 value is rejected; neither a node configuration file nor an environment
 variable can set it.
 

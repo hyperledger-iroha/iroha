@@ -701,7 +701,12 @@ get fun `test recovery child storage without mandatory receipts reference fails 
                 },
             }),
         );
-        expect(sent).toHaveFailedTx<SccpRecoveryConfirm>({ to: target, exitCode: 9 });
+        if (i == 0) {
+            // the wallet returns the value of a refused message that cannot bounce
+            expectRefusedWithoutBounce<SccpRecoveryConfirm>(sent, target, 9);
+        } else {
+            expect(sent).toHaveFailedTx<SccpRecoveryConfirm>({ to: target, exitCode: 9 });
+        }
         expect(recoveryAccountData(target).hash()).toEqual(missing.hash());
         i += 1;
     }

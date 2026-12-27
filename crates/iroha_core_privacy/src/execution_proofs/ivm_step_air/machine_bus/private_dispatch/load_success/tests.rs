@@ -715,6 +715,7 @@ fn native_program(body: &[u32], frame_bytes: u32) -> Program {
 }
 fn native(program: &Program, gas: u64) -> ivm::IVM {
     let mut vm = ivm::IVM::new(gas);
+    vm.attach_access_logs();
     vm.load_prepared(program.artifact()).unwrap();
     vm.set_zk_trace_enabled(true);
     assert_eq!(vm.pc(), u64::from(program.first_pc));

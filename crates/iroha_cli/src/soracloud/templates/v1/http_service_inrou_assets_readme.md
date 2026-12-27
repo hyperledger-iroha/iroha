@@ -6,7 +6,10 @@ Place the boot assets for this hosted HTTP service here before deploy:
 - `x86_64/rootfs.ext4`: Debian slim guest root filesystem image for `x86_64`
 - `aarch64/vmlinux`: Linux kernel image for native `aarch64` guests
 - `aarch64/rootfs.ext4`: Debian slim guest root filesystem image for `aarch64`
-- optional `x86_64/initrd.img` and `aarch64/initrd.img`
+
+A guest that needs an initrd also takes `initrd.img` in the same directory. Set
+`initrd_image_path` for that guest image in `container_manifest.json`. A staged
+initrd that the manifest does not name is an error.
 
 The generated container manifest references these runtime member paths:
 

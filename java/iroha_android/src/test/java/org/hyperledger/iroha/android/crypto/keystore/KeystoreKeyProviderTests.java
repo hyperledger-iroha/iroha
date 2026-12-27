@@ -203,10 +203,14 @@ public final class KeystoreKeyProviderTests {
     final AttestationVerifier verifier =
         verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
 
-    assertAttestationFails(() -> provider.verifyAttestation("alias", verifier));
+    for (final Class<?> owner :
+        List.of(IrohaKeyManager.KeyProvider.class, KeystoreKeyProvider.class, IrohaKeyManager.class)) {
+      assert Arrays.stream(owner.getMethods())
+          .noneMatch(m -> m.getName().equals("verifyAttestation") && m.getParameterCount() < 3)
+          : owner.getName() + " must require an explicit challenge";
+    }
     assertAttestationFails(() -> provider.verifyAttestation("alias", verifier, null));
     assertAttestationFails(() -> provider.verifyAttestation("alias", verifier, new byte[0]));
-    assertAttestationFails(() -> manager.verifyAttestation("alias", verifier));
     assertAttestationFails(() -> manager.verifyAttestation("alias", verifier, null));
     assertAttestationFails(() -> manager.verifyAttestation("alias", verifier, new byte[0]));
 

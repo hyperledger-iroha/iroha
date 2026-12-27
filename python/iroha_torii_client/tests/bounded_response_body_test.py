@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import sys
 from pathlib import Path
 from typing import Optional
 
 import pytest
+import requests
 from sumeragi_exact_json_test_support import StubResponse
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +36,44 @@ def test_exact_size_body_is_returned_and_the_response_closed(
 
     assert _read_bounded_response_body(response, MAXIMUM_BYTES, "probe") == body
     assert response.was_closed is True
+
+
+@pytest.mark.parametrize("content_length", ["1", "3"])
+@pytest.mark.parametrize("encoding", [None, "identity"])
+def test_length_mismatch_rejects_an_otherwise_valid_body(
+    content_length: str, encoding: Optional[str]
+) -> None:
+    response = _response(b"{}", content_length)
+    if encoding:
+        response.headers["Content-Encoding"] = encoding
+    with pytest.raises(ValueError, match="Content-Length"):
+        _read_bounded_response_body(response, MAXIMUM_BYTES, "probe")
+    assert response.was_closed
+
+
+def test_compressed_length_is_independent_of_the_decoded_body_bound() -> None:
+    for size in (MAXIMUM_BYTES, MAXIMUM_BYTES + 1):
+        body = b" " * size
+        # Requests iter_content yields the decoded body.
+        response = _response(body, str(len(gzip.compress(body))))
+        response.headers["Content-Encoding"] = "gzip"
+        if size == MAXIMUM_BYTES:
+            assert _read_bounded_response_body(response, MAXIMUM_BYTES, "probe") == body
+        else:
+            with pytest.raises(ValueError, match="byte size bound"):
+                _read_bounded_response_body(response, MAXIMUM_BYTES, "probe")
+        assert response.was_closed
+
+
+@pytest.mark.parametrize(("method", "status"), [("HEAD", 200), ("GET", 304), ("GET", 204)])
+def test_response_without_a_body_does_not_require_representation_bytes(
+    method: str, status: int
+) -> None:
+    response = _response(b"", str(MAXIMUM_BYTES + 1) if status != 204 else "42")
+    response.request = requests.Request(method, "https://torii.example").prepare()
+    response.status_code = status
+    assert _read_bounded_response_body(response, MAXIMUM_BYTES, "probe") == b""
+    assert response.was_closed
 
 
 @pytest.mark.parametrize(

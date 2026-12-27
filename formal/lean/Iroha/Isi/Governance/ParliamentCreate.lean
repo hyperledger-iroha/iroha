@@ -20,7 +20,7 @@ structure Proposal where
   retained : Bool
   /-- Canonical certificate-only record: no standalone state, operator bound. -/
   certificateOnly : Bool
-  /-- Payout-runtime or SCCP preflight. -/
+  /-- Payout-runtime preflight for accepted proposal kinds. -/
   preflight : Bool
   /-- `attempt_expected_head` succeeded. -/
   head : Bool
@@ -60,7 +60,9 @@ def createChecks (ch : Chain) (who : AccountId) (p : Proposal) (seq : Nat) (w : 
    (seq == 0 || prev.isSome, .notFound), (prev.all (fun a => retryable a.status), .policy),
    (prev.all (fun a => decide (a.redraws < maxRedraws)), .policy),
    (p.certificateOnly && (s.hosts p.content).any (fun h => h.bound && h.status == expected), .policy),
-   (p.preflight, .policy), ((s.attempts (ch.attemptId p.content seq)).isNone, .alreadyExists),
+   -- The current binding-ballot predicate returns false. Even a retained
+   -- route proposal must pass this gate again at every attempt.
+   (!p.sccp, .policy), (p.preflight, .policy), ((s.attempts (ch.attemptId p.content seq)).isNone, .alreadyExists),
    (ch.epochLength.any (fun l => decide (2 ≤ l)), .policy), (p.head, .policy),
    (ch.attemptId p.content seq != 0 && p.content != 0, .malformed), (decide (ch.pulseDelay ≠ 0), .policy),
    (pipelineOk p.required, .malformed)]
@@ -98,6 +100,13 @@ theorem authority {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), 
     (by simp [createChecks])
   simpa using this
 
+/-- Stored SCCP proposals can never create timed-OVN attempts. Only anonymous ballots supply s0.
+The genesis operator enacts a proposal directly and creates no Parliament attempt. -/
+theorem ballot_required {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w')) :
+    p.sccp = false := by
+  have check := ((ok_iff ..).1 h).1 (!p.sccp, .policy) (by simp [createChecks])
+  simpa using check
+
 /-- An attempt is created once, for a retained proposal, after its exact predecessor ended without
 enactment, and starts fresh. -/
 theorem fresh {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w')) :
@@ -123,12 +132,13 @@ theorem fresh {ch who p seq w w'} (h : (exec ch who p seq).run w = .ok ((), w'))
   exact ⟨q, hq, by simpa [hq] using h₃, by simpa [hq] using h₄⟩
 
 isi "iroha.governance.parliament.attempt.create.v1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CreateParliamentGovernanceAttemptV1", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn create_parliament_host_attempt(", "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(", "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CreateParliamentGovernanceAttemptV1", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn create_parliament_host_attempt(",
+    "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(", "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [fresh]
+  invariant := [fresh, ballot_required]
 
 end CreateParliamentGovernanceAttempt
 

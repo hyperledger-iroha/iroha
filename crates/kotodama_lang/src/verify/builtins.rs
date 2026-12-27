@@ -19,7 +19,7 @@ use kotodama_surface::builtins::{Builtin, PointerConstructor};
 use kotodama_verify::rational::BigInt;
 use kotodama_verify::{
     rational::Rational,
-    term::{Arena, FormulaId, Poly},
+    term::{Arena, FormulaId, MapId, Poly},
 };
 use std::collections::BTreeSet;
 
@@ -108,6 +108,140 @@ pub(super) fn is_view_method(method: &ContractMethod) -> bool {
     )
 }
 
+/// Only flat arguments and flat results are compared across an import boundary.
+/// The binding identifies the exact imported artifact and public ordinal.
+pub(super) struct CallSignature {
+    pub(super) code_hash: iroha_crypto::Hash,
+    pub(super) binding: Vec<u8>,
+    pub(super) view: bool,
+    pub(super) arguments: Vec<Type>,
+    pub(super) result: Type,
+}
+
+pub(super) fn call_signature(method: &ContractMethod) -> Option<CallSignature> {
+    use crate::semantic::contract_imports::schema_type;
+    let scalar = |ty: &Type| {
+        matches!(
+            ty,
+            Type::AccountId
+                | Type::AssetDefinitionId
+                | Type::Bytes
+                | Type::Name
+                | Type::Int
+                | Type::Bool
+                | Type::Quantity
+                | Type::Decimal
+        )
+    };
+    use iroha_data_model::smart_contract::manifest::EntryPointKind;
+    let descriptor = method.descriptor();
+    if !matches!(
+        descriptor.kind,
+        EntryPointKind::View | EntryPointKind::Kotoage
+    ) {
+        return None;
+    }
+    let mut arguments = Vec::new();
+    if let Some(schema) = &descriptor.argument_schema {
+        for field in &schema.fields {
+            let ty = schema_type(&field.ty).ok()?;
+            if !scalar(&ty) {
+                return None;
+            }
+            arguments.push(ty);
+        }
+    }
+    let result = schema_type(descriptor.return_schema.as_ref()?).ok()?;
+    if !scalar(&result)
+        && !matches!(&result, Type::Tuple(items) if !items.is_empty() && items.iter().all(scalar))
+    {
+        return None;
+    }
+    let binding = ivm_abi::contract_call::ContractCallBindingV1 {
+        code_hash: method.contract.code_hash,
+        entrypoint: method.entrypoint,
+    }
+    .to_bytes()
+    .ok()?;
+    Some(CallSignature {
+        code_hash: method.contract.code_hash,
+        binding,
+        view: is_view_method(method),
+        arguments,
+        result,
+    })
+}
+
+/// One deterministic imported call at a fixed context. The input includes
+/// the complete ordered effect prefix, including on refusal. On
+/// success the call is itself an effect, even if its result is discarded.
+/// This is a comparison of the caller, never a summary of child balances.
+pub(super) fn nested_call(
+    machine: &mut Machine<'_>,
+    state: &mut State,
+    signature: &CallSignature,
+    values: &[Value],
+) -> Modelled<Value> {
+    // Caller storage is checked at return. Its local updates are private to
+    // the caller under contract address scoping and the host's active-address
+    // guard. This abstraction does not apply to shared or reentrant storage.
+    use super::state::Receiver;
+    let receiver = Receiver::Only(
+        signature.code_hash,
+        values
+            .first()
+            .ok_or_else(|| Unsupported::new("missing receiver"))?
+            .scalar()?
+            .clone(),
+    );
+    let ledger = &state.durable.ledger;
+    if !machine.is_exact() || (!ledger.dispatchable && ledger.receiver != receiver) {
+        return Err(Unsupported::new(
+            "a nested call outside the supported transfer, view or single-receiver prefix",
+        ));
+    }
+    // The ordered prefix is an input even to refusals and ignored views.
+    // Earlier mutations can affect provisional child state. Repeated calls
+    // require the same address and code hash on every nonempty joined arm.
+    machine.repeated_calls |= !ledger.dispatchable;
+    let next_receiver = ledger.receiver.meet(&receiver);
+    let label = format!("nested_call:{}", hex::encode(&signature.binding));
+    let prefix = state.durable.ledger.queued.clone();
+    let mut trace = vec![prefix.clone()];
+    for value in values {
+        value.leaves(&mut machine.arena, &mut trace)?;
+    }
+    let predicate = machine
+        .arena
+        .predicate(&format!("accepts:{label}/{}", trace.len()));
+    let condition = machine.arena.pred(predicate, trace.clone());
+    machine.condition(
+        state,
+        condition,
+        Failure::NestedCall {
+            binding: Some(signature.binding.clone()),
+            inputs: trace.clone(),
+        },
+    );
+    let mut inputs = vec![Value::Scalar(prefix.clone())];
+    inputs.extend_from_slice(values);
+    let result = machine.opaque(state, &label, &inputs, &signature.result)?;
+    if !signature.view {
+        // Post-call principal and NFT projections are unknown. Executable
+        // host reads still use the invocation snapshot. The effect trace is
+        // sufficient to replay the child under the same authorization.
+        state.durable.ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
+        state.durable.ledger.queued = prefix;
+    }
+    state.durable.ledger.receiver = next_receiver;
+    // record_child already includes its predecessor as the first argument.
+    state
+        .durable
+        .ledger
+        .record_child(&mut machine.arena, &label, &trace[1..], signature.view);
+    Ok(result)
+}
+
 // ----- syntactic effects ------------------------------------------------------------------------
 
 /// Visit every expression of a block.
@@ -152,6 +286,40 @@ pub(super) fn expr_may_call_intrinsic(
 }
 
 /// Visit every call of a block with its target and arguments.
+/// Whether public entry checks may change durable state, lists or the ledger before the function's
+/// `old` is taken: they call something other than the check itself and pure intrinsics, or contain
+/// a block, whose statements may write.
+pub(super) fn entry_checks_may_have_effects(statements: &[TypedStatement]) -> bool {
+    let mut effects = false;
+    for statement in statements {
+        for_each_in_statement(statement, &mut |expr| {
+            effects |= match expr.kind() {
+                ExprKind::Call { target, .. } | ExprKind::NamedCall { target, .. } => !matches!(
+                    target,
+                    CallTarget::Builtin(Builtin::Require)
+                        | CallTarget::Intrinsic(
+                            CompilerIntrinsic::IsSome
+                                | CompilerIntrinsic::IsOk
+                                | CompilerIntrinsic::IsNone
+                                | CompilerIntrinsic::IsErr
+                                | CompilerIntrinsic::UnwrapOr
+                                | CompilerIntrinsic::UnwrapErrOr
+                                | CompilerIntrinsic::ListLen
+                                | CompilerIntrinsic::ListGet
+                                | CompilerIntrinsic::ListContains
+                        )
+                ),
+                ExprKind::If { .. }
+                | ExprKind::IfLet { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::ListComprehension { .. } => true,
+                _ => false,
+            };
+        });
+    }
+    effects
+}
+
 pub(super) fn visit_calls(block: &TypedBlock, visit: &mut dyn FnMut(&CallTarget, &[TypedExpr])) {
     for_each_expr(block, &mut |expr| {
         if let ExprKind::Call { target, args, .. } | ExprKind::NamedCall { target, args, .. } =
@@ -179,7 +347,8 @@ fn for_each_in_statement(statement: &TypedStatement, visit: &mut dyn FnMut(&Type
         TypedStatement::Return(None)
         | TypedStatement::Break
         | TypedStatement::Continue
-        | TypedStatement::Prove(_) => {}
+        | TypedStatement::Prove(_)
+        | TypedStatement::Ghost { .. } => {}
         TypedStatement::If {
             cond,
             then_branch,
@@ -418,6 +587,14 @@ pub(super) fn may_change_state(block: &TypedBlock, effectful: &BTreeSet<String>)
     for_each_statement(block, &mut |statement| {
         found |= matches!(statement, TypedStatement::MapSet { .. });
     });
+    found || calls_with_effects(block, effectful)
+}
+
+/// A plain field assignment or map write changes storage only. Still visit
+/// every expression, including arguments and keys of such writes. Imports,
+/// instructions and unmodelled host effects always invalidate a ledger frame.
+pub(super) fn calls_with_effects(block: &TypedBlock, effectful: &BTreeSet<String>) -> bool {
+    let mut found = false;
     for_each_expr(block, &mut |expr| {
         if let ExprKind::Call { target, .. } | ExprKind::NamedCall { target, .. } = expr.kind() {
             found |= match target {
@@ -483,7 +660,7 @@ pub(super) fn has_local_specification(block: &TypedBlock) -> bool {
     let mut found = false;
     for_each_statement(block, &mut |statement| {
         found |= match statement {
-            TypedStatement::Prove(_) => true,
+            TypedStatement::Prove(_) | TypedStatement::Ghost { .. } => true,
             TypedStatement::For { invariants, .. }
             | TypedStatement::ForEachMap { invariants, .. } => !invariants.is_empty(),
             _ => false,
@@ -667,6 +844,12 @@ pub(super) fn apply(
         }
         return Ok((state, value));
     }
+    if machine.is_exact() && builtin == Builtin::TriggerEvent {
+        // The reserved input is absent outside a trigger execution. Unlike
+        // ordinary context fields this read may fault before any JSON access.
+        let value = function(machine, &mut state, builtin, values, &expr.ty)?;
+        return Ok((state, value));
+    }
     if is_context(builtin) {
         let label = builtin.source_name();
         let value = machine.opaque(&mut state, label, &[], &expr.ty)?;
@@ -676,12 +859,39 @@ pub(super) fn apply(
         }
         return Ok((state, value));
     }
+    if machine.is_exact() && builtin == Builtin::QueryGetAssetDefinition {
+        if expr.ty != asset_definition_result() || values.len() != 1 {
+            return Err(Unsupported::new(
+                "unexpected asset-definition query signature",
+            ));
+        }
+        let value = function(machine, &mut state, builtin, values, &expr.ty)?;
+        return Ok((state, value));
+    }
     if is_function(builtin) {
         let label = function_label(builtin, args);
         let value = labelled_function(machine, &mut state, builtin, &label, values, &expr.ty)?;
         return Ok((state, value));
     }
     if is_diagnostic(builtin) {
+        return Ok((state, Value::Unit));
+    }
+    if machine.is_exact()
+        && matches!(
+            builtin,
+            Builtin::GrantPermission | Builtin::RevokePermission
+        )
+    {
+        // Expressions can appear in named-argument order. The evaluated
+        // values already follow the declaration (account, permission).
+        let kind = args
+            .iter()
+            .find(|arg| matches!(arg.ty, Type::Name | Type::Json))
+            .ok_or_else(|| Unsupported::new("a permission without a name or JSON token"))?;
+        if expr.ty != Type::Unit {
+            return Err(Unsupported::new("a permission call with a result"));
+        }
+        queue_permission(machine, &mut state, builtin, &kind.ty, values)?;
         return Ok((state, Value::Unit));
     }
     if moves_no_value(builtin) && machine.is_exact() {
@@ -734,6 +944,44 @@ pub(super) fn apply(
             supply(machine, &mut state, values, builtin == Builtin::MintAsset)?;
             Ok((state, Value::Unit))
         }
+        Builtin::RegisterAsset if !machine.is_exact() => {
+            // LifecycleDefinition.{ordinary,direct}_conserves: registration
+            // itself neither issues principal nor changes existing holdings.
+            // CoreHost's SYSCALL_REGISTER_ASSET always requests Global. Only
+            // a committed registration establishes that policy, and only for
+            // the registered id. Do not assume freshness or a zero argument
+            // balance in this projection (which excludes network charges).
+            let partitioned = state
+                .durable
+                .ledger
+                .restricted(&mut machine.arena, values[0].scalar()?);
+            state.commit.push(machine.arena.not(partitioned));
+            // The frontend folds the two words and checks string literals
+            // with the same validator as the registration decoder.
+            if !matches!(args[1].kind(), ExprKind::String(name)
+                if iroha_data_model::asset::definition::validate_asset_name(name).is_ok())
+            {
+                machine.may_fault(
+                    &state,
+                    ObligationKind::Presence,
+                    "the asset display name is valid",
+                );
+            }
+            queue(machine, state, builtin, values, expr)
+        }
+        Builtin::UnregisterAsset if !machine.is_exact() => {
+            // Unregistration can retire a whole incarnation. Keep only the
+            // synchronous absence that CoreHost sees in the pending queue.
+            let definition = values[0].scalar()?.clone();
+            let mut ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
+            ledger.transfer_scope = machine.arena.store(
+                state.durable.ledger.transfer_scope,
+                vec![definition],
+                Poly::zero(),
+            );
+            state.durable.ledger = ledger;
+            Ok((state, Value::Unit))
+        }
         Builtin::NftTransferAsset => {
             nft_transfer(machine, &mut state, values)?;
             Ok((state, Value::Unit))
@@ -754,7 +1002,7 @@ pub(super) fn apply(
                 return queue(machine, state, builtin, values, expr);
             }
             if effects.emits_instructions || effects.host_side_effects {
-                state.durable.ledger = Ledger::arbitrary(&mut machine.arena, &mut machine.fresh);
+                state.durable.ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
             }
             let value = machine.unknown(&mut state, &expr.ty, builtin.source_name())?;
             Ok((state, value))
@@ -769,10 +1017,12 @@ const fn queues_one_instruction(builtin: Builtin) -> bool {
         Builtin::SetAccountMetadata
             | Builtin::NftSetMetadata
             | Builtin::NftBurnAsset
+            | Builtin::RegisterAsset
             | Builtin::RegisterDomain
             | Builtin::UnregisterDomain
             | Builtin::GrantRole
             | Builtin::RevokeRole
+            | Builtin::SetTriggerEnabled
     )
 }
 
@@ -801,6 +1051,27 @@ pub(super) fn queue_instruction(
     builtin: Builtin,
     values: &[Value],
 ) -> Modelled<()> {
+    if builtin == Builtin::RegisterAsset {
+        let [definition, name, _, _, _] = values else {
+            return Err(Unsupported::new("an incomplete asset registration"));
+        };
+        // Spec and mintability are folded by semantic analysis. A dynamic
+        // display name may still be refused by the host's UTF-8/name check.
+        accepted(
+            machine,
+            state,
+            "asset_display_name",
+            std::slice::from_ref(name),
+            "the asset display name is valid".to_owned(),
+        )?;
+        // CoreHost::transfer_balance_policy scans this queue in reverse.
+        // Even before settlement it can find the new global definition.
+        state.durable.ledger.transfer_scope = machine.arena.store(
+            state.durable.ledger.transfer_scope,
+            vec![definition.scalar()?.clone()],
+            Poly::int(1),
+        );
+    }
     let mut leaves = Vec::new();
     for value in values {
         value.leaves(&mut machine.arena, &mut leaves)?;
@@ -810,6 +1081,65 @@ pub(super) fn queue_instruction(
         .ledger
         .queue(&mut machine.arena, builtin.source_name(), &leaves);
     Ok(())
+}
+
+/// Keep both the operation and the token encoding in the instruction label.
+/// A Name always denotes a permission. A JSON token may fail to decode.
+/// Comparing the exact input is conservative even when distinct encodings
+/// happen to produce the same permission.
+pub(super) fn queue_permission(
+    machine: &mut Machine<'_>,
+    state: &mut State,
+    builtin: Builtin,
+    kind: &Type,
+    values: &[Value],
+) -> Modelled<()> {
+    let [account, token] = values else {
+        return Err(Unsupported::new(
+            "a permission call needs an account and a token",
+        ));
+    };
+    let encoding = match kind {
+        Type::Name => "Name",
+        Type::Json => {
+            accepted(
+                machine,
+                state,
+                "decode_permission_json",
+                std::slice::from_ref(token),
+                "the permission JSON decodes".to_owned(),
+            )?;
+            "Json"
+        }
+        _ => return Err(Unsupported::new("an unknown permission token encoding")),
+    };
+    state.durable.ledger.queue(
+        &mut machine.arena,
+        &format!("{}<{encoding}>", builtin.source_name()),
+        &[account.scalar()?.clone(), token.scalar()?.clone()],
+    );
+    Ok(())
+}
+
+/// The seven words in Iroha's prepare_asset_definition_view, including both
+/// nested option handles. Check the typed source against this ABI independently
+/// of the compiler's layout. During a comparison the host query snapshot and
+/// authority are fixed. Refusal, absence and the contents of each field are
+/// otherwise unconstrained functions of the queried ID.
+pub(super) fn asset_definition_result() -> Type {
+    Type::Option(Box::new(Type::Struct {
+        name: "kotodama::AssetDefinitionView".into(),
+        fields: vec![
+            ("id".into(), Type::AssetDefinitionId),
+            ("name".into(), Type::String),
+            ("description".into(), Type::Option(Box::new(Type::String))),
+            ("owned_by".into(), Type::AccountId),
+            ("total_quantity".into(), Type::Quantity),
+            ("numeric_scale".into(), Type::Option(Box::new(Type::Int))),
+            ("metadata".into(), Type::Json),
+        ]
+        .into(),
+    }))
 }
 
 /// A deterministic function of its arguments, refused on the arguments it does not accept.
@@ -904,7 +1234,7 @@ fn accepted(
 ) -> Modelled<()> {
     let mut leaves = Vec::new();
     for value in values {
-        value.leaves(&mut machine.arena, &mut leaves)?;
+        Machine::contents(state, value)?.leaves(&mut machine.arena, &mut leaves)?;
     }
     let predicate = machine
         .arena
@@ -936,9 +1266,13 @@ pub(super) fn account_balance(
     values: &[Value],
     ty: &Type,
 ) -> Modelled<Value> {
+    let title = "the balance can be read from the invocation snapshot";
     if machine.is_exact() {
-        let title = "the balance can be read".to_owned();
-        accepted(machine, state, "account_balance", values, title)?;
+        accepted(machine, state, "account_balance", values, title.to_owned())?;
+    } else {
+        // A missing account or definition, or a denied query, can trap.
+        // A registration in the queue cannot satisfy a snapshot query.
+        machine.may_fault(state, ObligationKind::Presence, title);
     }
     let account = values[0].scalar()?.clone();
     let definition = values[1].scalar()?.clone();
@@ -948,7 +1282,7 @@ pub(super) fn account_balance(
         .select(observed, vec![account, definition.clone()]);
     let nonnegative = machine.arena.le(&Poly::zero(), &read);
     state.path.push(nonnegative);
-    let restricted = restricted(machine, &definition);
+    let restricted = machine.observed.restricted(&mut machine.arena, &definition);
     // Constant while the invocation runs, like every ledger read.
     let other = machine.opaque(state, "restricted_balance", values, ty)?;
     let value = machine.arena.ite(restricted, other.scalar()?.clone(), read);
@@ -999,10 +1333,27 @@ pub(super) fn nonzero(machine: &mut Machine<'_>, state: &mut State, divisor: &Po
     );
 }
 
-/// The definition keeps one balance partition per data space.
-fn restricted(machine: &mut Machine<'_>, definition: &Poly) -> FormulaId {
-    let predicate = machine.arena.predicate("asset_definition.restricted");
-    machine.arena.pred(predicate, vec![definition.clone()])
+/// The handler can infer a partition from ambient state or account bindings.
+/// Each such choice is unconstrained. A proof must cover every routing choice.
+fn routed_space(machine: &mut Machine<'_>) -> Poly {
+    let mark = machine.fresh.mark();
+    let name = machine.fresh.name("ledger.routed_space");
+    machine.fresh.abstracted_since(mark);
+    Poly::term(machine.arena.var(&name, SCALAR_SORT))
+}
+
+/// Debit before reading the destination, including when the two keys alias.
+fn move_principal(
+    arena: &mut Arena,
+    before: MapId,
+    from: Vec<Poly>,
+    to: Vec<Poly>,
+    amount: &Poly,
+) -> MapId {
+    let held = arena.select(before, from.clone());
+    let debited = arena.store(before, from, held.sub(amount));
+    let received = arena.select(debited, to.clone());
+    arena.store(debited, to, received.add(amount))
 }
 
 /// Transfer of an asset: source, destination, definition, amount and, if named, data space.
@@ -1015,30 +1366,64 @@ pub(super) fn transfer(
     let destination = values[1].scalar()?.clone();
     let definition = values[2].scalar()?.clone();
     let amount = values[3].scalar()?.clone();
+    // CoreHost resolves the definition policy and transfer scope before
+    // enqueueing. An unavailable definition, or a restricted definition
+    // with no explicit dataspace, traps even on a path that later rejects.
+    // Prior registrations and successful children can change this lookup.
+    let title = "the asset definition has an available transfer scope";
+    if machine.is_exact() {
+        let mut lookup = vec![
+            Value::Scalar(state.durable.ledger.queued.clone()),
+            Value::Scalar(definition.clone()),
+        ];
+        lookup.extend_from_slice(&values[4..]);
+        accepted(machine, state, "transfer_scope", &lookup, title.to_owned())?;
+    } else {
+        let scope = machine.arena.select(
+            state.durable.ledger.transfer_scope,
+            vec![definition.clone()],
+        );
+        let available = if values.len() == 4 {
+            machine.arena.eq(&scope, &Poly::int(1))
+        } else {
+            machine.arena.lt(&Poly::zero(), &scope)
+        };
+        machine.may_fault_unless(state, ObligationKind::Presence, title, available);
+        // Synchronous success is known before settlement, including on
+        // paths that will return an outer Err and drop the queued effect.
+        state.path.push(available);
+    }
     queue_instruction(machine, state, Builtin::TransferAsset, values)?;
-    let restricted = restricted(machine, &definition);
-    let global = machine.arena.not(restricted);
+    let ledger = &mut state.durable.ledger;
+    let restricted = ledger.restricted(&mut machine.arena, &definition);
     let positive = machine.arena.lt(&Poly::zero(), &amount);
     state.commit.push(positive);
-    if values.len() < 5 {
-        // A restricted definition without a data space is refused.
-        state.commit.push(global);
-    }
-    let before = state.durable.ledger.balance;
     let from = vec![source, definition.clone()];
     let to = vec![destination, definition];
     // Whether the source held enough depends on charges outside the modelled effects, so it is not
     // a fact about them.
-    let held = machine.arena.select(before, from.clone());
-    let debited = machine.arena.store(before, from, held.sub(&amount));
-    let received = machine.arena.select(debited, to.clone());
-    let moved = machine.arena.store(debited, to, received.add(&amount));
-    // A restricted definition moves its data space partition, never the global balance.
-    state.durable.ledger.balance = if values.len() < 5 {
-        moved
+    if let Some(space) = values.get(4) {
+        let global = move_principal(
+            &mut machine.arena,
+            ledger.balance,
+            from.clone(),
+            to.clone(),
+            &amount,
+        );
+        ledger.balance = machine.arena.map_ite(restricted, ledger.balance, global);
+        // The syscall fixes only the source scope. The destination of a
+        // Transfer<Asset, Quantity, Account> is a bare account. On a
+        // universal route the handler may resolve a different partition.
+        let mut from = from;
+        let mut to = to;
+        from.push(space.scalar()?.clone());
+        to.push(routed_space(machine));
+        let moved = move_principal(&mut machine.arena, ledger.partition, from, to, &amount);
+        ledger.partition = machine.arena.map_ite(restricted, moved, ledger.partition);
     } else {
-        machine.arena.map_ite(restricted, before, moved)
-    };
+        state.commit.push(machine.arena.not(restricted));
+        ledger.balance = move_principal(&mut machine.arena, ledger.balance, from, to, &amount);
+    }
     Ok(())
 }
 
@@ -1058,25 +1443,34 @@ pub(super) fn supply(
         Builtin::BurnAsset
     };
     queue_instruction(machine, state, builtin, values)?;
-    let restricted = restricted(machine, &definition);
     let ledger = state.durable.ledger.clone();
-    let key = vec![account, definition.clone()];
+    let restricted = ledger.restricted(&mut machine.arena, &definition);
+    let mut key = vec![account, definition.clone()];
     let held = machine.arena.select(ledger.balance, key.clone());
     let total = machine
         .arena
         .select(ledger.supply, vec![definition.clone()]);
-    let (next_held, next_total) = if mint {
+    let delta = if mint {
         let positive = machine.arena.lt(&Poly::zero(), &amount);
         state.commit.push(positive);
-        (held.add(&amount), total.add(&amount))
+        amount
     } else {
-        (held.sub(&amount), total.sub(&amount))
+        amount.neg()
     };
-    let balance = machine.arena.store(ledger.balance, key, next_held);
-    state.durable.ledger.balance = machine.arena.map_ite(restricted, ledger.balance, balance);
-    state.durable.ledger.supply = machine
+    let balance = machine
         .arena
-        .store(ledger.supply, vec![definition], next_total);
+        .store(ledger.balance, key.clone(), held.add(&delta));
+    state.durable.ledger.balance = machine.arena.map_ite(restricted, ledger.balance, balance);
+    key.push(routed_space(machine));
+    let held = machine.arena.select(ledger.partition, key.clone());
+    let partition = machine.arena.store(ledger.partition, key, held.add(&delta));
+    state.durable.ledger.partition = machine
+        .arena
+        .map_ite(restricted, partition, ledger.partition);
+    state.durable.ledger.supply =
+        machine
+            .arena
+            .store(ledger.supply, vec![definition], total.add(&delta));
     Ok(())
 }
 
@@ -1106,7 +1500,10 @@ pub(super) fn rounded(
         // The scale and the size of the result are outside the logic.
         machine.may_fault(state, ObligationKind::Arithmetic, &title);
     }
-    if machine.is_exact() {
+    // Converting a canonical decimal to a whole number cannot overflow.
+    // Scale zero returns the signed mantissa and at positive scale even
+    // rounding away from zero never increases its magnitude.
+    if divides && machine.is_exact() {
         accepted(machine, state, label, values, title)?;
     }
     machine.opaque(state, label, values, ty)

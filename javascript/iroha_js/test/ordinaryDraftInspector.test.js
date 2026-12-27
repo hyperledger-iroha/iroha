@@ -79,7 +79,7 @@ for (const [name, inspect] of [
   });
 }
 
-for (const name of ["VerifyExecutionProofV1", "SettleGameSessionV1"]) {
+for (const name of ["VerifyExecutionProofV1", "SettleGameSessionV1", "SettleStockSessionV1"]) {
   test(`ordinary draft inspector rejects standalone large ${name} while the general inspector preserves its execution corridor`, () => {
     const proof = structuredClone(fixture.vectors.find((row) => row.name === "ExecutionProofEnvelopeV1").value);
     proof.proof_bytes = new Array(1024 * 1024 + 1).fill(1);

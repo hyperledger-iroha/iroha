@@ -94,10 +94,12 @@ partial effects.
 | `authority` | `AccountId` | Transaction authority. |
 | `public_key_hex` | `Option<String>` | Detached Ed25519 submit path. |
 | `signature_b64` | `Option<String>` | Detached Ed25519 signature over `signing_message_b64`. |
+| `transaction_payload_b64` | `Option<String>` | Exact prepared payload. Required together with `public_key_hex` and `signature_b64` for detached submission. |
 | `contract_address` | `Option<ContractAddress>` | Canonical target address. |
 | `contract_alias` | `Option<ContractAlias>` | Stable alias target. |
 | `entrypoint` | `String` | Required. Must resolve to a `kotoage` declaration. |
 | `payload` | `Option<IrohaJson>` | Optional Norito JSON payload normalized against the manifest schema. |
+| `metadata` | `Metadata` | Optional caller metadata covered by the transaction signature. Reserved contract and validation-fee keys are rejected. |
 | `creation_time_ms` | `Option<u64>` | Exact caller timestamp when supplied; otherwise Core network time used by admission. Detached submission preserves the prepared timestamp. |
 | `transaction_ttl_ms` | `Option<u64>` | Optional positive transaction TTL embedded in the signed payload. |
 | `fee_payment` | `FeePaymentIntent` | Required typed payer selection, exact sponsor program/revision when sponsored, charge maxima, and positive gas bound. |
@@ -107,6 +109,13 @@ transaction `gas_limit` fields are rejected. Torii runs the same Core fee quote
 used by `POST /v1/fees/quote`, retains the requested payer, exact program
 revision, and gas bound, and replaces only the charge maxima before returning
 the unsigned payload. Detached clients sign that exact quoted payload.
+
+For a first call, Torii can quote a draft using the verified
+`X-Iroha-Public-Key` when the request signer is the single-key transaction
+authority and the key binds directly to that account. Drafts requested by
+relayers, off-chain signing keys or multisig members require a recorded
+authority controller. Request authentication never replaces the transaction
+signature.
 
 An omitted creation time uses the same Core network clock as transaction
 admission, rather than the server wall clock. An explicit timestamp is never

@@ -40,6 +40,8 @@ internal class EnrollmentProbeConfiguration(
     val role = row.text("role")
     val requiredStage = row.text("requiredStage")
     val account: ByteArray
+    /** The account's 32-byte Ed25519 public key, pinned beside the account original. */
+    val accountPublicKey: ByteArray
     val requestId: ByteArray
     val catalog: Map<String, EnrollmentProbePin>
     val catalogDigest: String
@@ -52,13 +54,16 @@ internal class EnrollmentProbeConfiguration(
             "activated", "loaded", "sent", "received", "folded", "unloaded")
     }
     init {
-        probeRequire(row.keys == setOf("version", "actor", "role", "requiredStage", "account", "catalog"))
+        probeRequire(row.keys == setOf("version", "actor", "role", "requiredStage", "account", "accountPublicKey", "catalog"))
         probeRequire(row.text("version") == "1" && role in setOf("A", "B", "C") && requiredStage in stages)
         uuid(run); uuid(invocation); uuid(actor)
         probeRequire(packageName.startsWith("org.hyperledger.iroha.kagemusha.enrollmentprobe."))
         val accountPin = EnrollmentProbePin(row["account"] as? JsonObject ?: throw EnrollmentProbeFailure("input"))
         probeRequire(accountPin.path.startsWith("catalog/"))
         account = files.pinned(accountPin, 4096); probeRequire(account.isNotEmpty())
+        val keyPin = EnrollmentProbePin(row["accountPublicKey"] as? JsonObject ?: throw EnrollmentProbeFailure("input"))
+        probeRequire(keyPin.path.startsWith("catalog/") && keyPin.path != accountPin.path)
+        accountPublicKey = files.pinned(keyPin, 32); probeRequire(accountPublicKey.size == 32)
         val entries = row["catalog"] as? JsonArray ?: throw EnrollmentProbeFailure("input")
         val rows = entries.map { EnrollmentProbePin(it as? JsonObject ?: throw EnrollmentProbeFailure("input")) }
         probeRequire(rows.size in 1..4096 && rows.all { it.path.startsWith("catalog/") } &&
@@ -66,6 +71,7 @@ internal class EnrollmentProbeConfiguration(
         catalog = rows.associateBy { it.path }
         probeRequire(catalog[accountPin.path]?.sha256 == accountPin.sha256 &&
             catalog[accountPin.path]?.size == accountPin.size)
+        probeRequire(catalog[keyPin.path]?.sha256 == keyPin.sha256 && catalog[keyPin.path]?.size == keyPin.size)
         val names = listOf("app-manifest.bin", "envelope.bin", "wallet-runtime.bin", "verifier-pack.bin",
             "producer-inventory.bin", "signed-genesis.bin", "registration-source.bin", "app-policy.bin",
             "enrollment-policy.bin")
@@ -79,7 +85,8 @@ internal class EnrollmentProbeConfiguration(
         requestId = java.security.MessageDigest.getInstance("SHA-256").digest(
             "kagemusha-device-enrollment:$actor:${EnrollmentProbeFiles.digest(account)}".toByteArray(Charsets.UTF_8))
         identity = probeJson("run" to run, "actor" to actor, "role" to role,
-            "accountSHA256" to EnrollmentProbeFiles.digest(account), "catalogSHA256" to catalogDigest,
+            "accountSHA256" to EnrollmentProbeFiles.digest(account),
+            "accountPublicKeySHA256" to EnrollmentProbeFiles.digest(accountPublicKey), "catalogSHA256" to catalogDigest,
             "applicationNamespace" to packageName, "requestIDSHA256" to EnrollmentProbeFiles.digest(requestId))
     }
     fun verifyCatalog() {

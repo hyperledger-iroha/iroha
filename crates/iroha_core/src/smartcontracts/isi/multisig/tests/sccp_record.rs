@@ -8,6 +8,7 @@ use crate::smartcontracts::isi::sccp::{
     escrow,
     test_support::{
         ONE_XOR, install_outbound_route, outbound_record, outbound_sender, set_xor_balance,
+        with_signed_record_block,
     },
 };
 use iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id;
@@ -37,10 +38,14 @@ fn install_multisig_sender(
     signatories: BTreeMap<AccountId, u8>,
     quorum: NonZeroU16,
 ) -> AccountId {
-    let spec = MultisigSpec::new(signatories, quorum, nonzero!(60_000_u64));
-    let multisig = AccountId::new_multisig(multisig_policy_from_spec(&spec).unwrap());
+    let spec = spec_with_ttl(signatories, quorum.get(), nonzero!(60_000_u64));
+    let multisig = spec.account_id();
     bind_scope(tx);
-    for account in spec.signatories.keys().chain(core::iter::once(&multisig)) {
+    for account in spec
+        .member_accounts()
+        .keys()
+        .chain(core::iter::once(&multisig))
+    {
         if tx.world.accounts.get(account).is_none() {
             tx.world.accounts.insert(
                 account.clone(),
@@ -53,10 +58,19 @@ fn install_multisig_sender(
     }
     install_outbound_route(tx, 100 * ONE_XOR);
     set_xor_balance(tx, &multisig, 10 * ONE_XOR);
+    // The policy's only stored copy is the controller record
+    // (`specs/account_id_commitment.md` section 7.3).
+    tx.world
+        .record_account_controller(
+            &multisig,
+            &AccountController::multisig(spec.policy().clone()),
+        )
+        .unwrap();
     persist_multisig_account_state(
         tx,
         None,
-        &MultisigAccountState::new(multisig.clone(), None, spec),
+        &MultisigAccountState::new(multisig.clone(), None, spec.transaction_ttl_ms),
+        spec.policy(),
     )
     .unwrap();
     multisig
@@ -72,21 +86,20 @@ fn assert_recorded_from(tx: &StateTransaction<'_, '_>, multisig: &AccountId) {
                 multisig.clone()
             ))
             .map(|value| value.as_ref().clone()),
-        Some(escrow::xor_quantity(8 * ONE_XOR).unwrap())
+        Some(escrow::unit_quantity(8 * ONE_XOR).unwrap())
     );
 }
 
 #[test]
 fn signed_multisig_approval_records_and_opaque_paths_cannot() {
     // Instruction execution needs the immutable root scope of an original signed genesis.
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
-        2,
-        2_000,
-        |block, signer1, _, _| record_through_signed_multisig(block, signer1),
-    );
+    with_signed_record_block(record_through_signed_multisig);
 }
 
 fn record_through_signed_multisig(block: &mut crate::state::StateBlock<'_>, signer1: &AccountId) {
+    // Bind the payout fixture's signer here. Its commitment cannot supply
+    // the member key, and this test must also work in isolation.
+    assert_eq!(signer1, &signatory(55));
     let signer2 = signatory(72);
     let proposal_call = Hash::prehashed([0xE1; Hash::LENGTH]);
     let approval_call = Hash::prehashed([0xE2; Hash::LENGTH]);
@@ -144,76 +157,72 @@ fn record_through_signed_multisig(block: &mut crate::state::StateBlock<'_>, sign
 fn signed_transactions_record_through_multisig_end_to_end() {
     // The complete signed-transaction executor admits the propose and approve transactions;
     // the approval that reaches quorum records from the multisig account.
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
-        2,
-        2_000,
-        |block, authority, _, _| {
-            let network_id = block.network_id;
-            let key_pair = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);
-            assert_eq!(*authority, new_account_id(&key_pair));
-            // The signed authority alone carries quorum weight, so its own signed
-            // transactions both propose and approve.
-            let multisig = {
-                let mut tx = block.transaction_for_callback_testing();
-                let multisig = install_multisig_sender(
+    with_signed_record_block(|block, authority| {
+        let network_id = block.network_id;
+        let key_pair = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);
+        assert_eq!(*authority, new_account_id(&key_pair));
+        // The signed authority alone carries quorum weight, so its own signed
+        // transactions both propose and approve.
+        let multisig = {
+            let mut tx = block.transaction_for_callback_testing();
+            let multisig = install_multisig_sender(
+                &mut tx,
+                authority,
+                BTreeMap::from([(authority.clone(), 2), (signatory(73), 1)]),
+                nonzero!(2_u16),
+            );
+            tx.apply();
+            multisig
+        };
+        let instructions: Vec<InstructionBox> = vec![outbound_record(2, [0x22; 20]).into()];
+        let steps: [InstructionBox; 2] = [
+            MultisigPropose::new(
+                multisig.clone(),
+                test_nonce(&HashOf::new(&instructions.clone())),
+                instructions.clone(),
+                None,
+            )
+            .into(),
+            MultisigApprove::new(
+                multisig.clone(),
+                test_id(&network_id, &multisig.clone(), &HashOf::new(&instructions)),
+                HashOf::new(&instructions),
+            )
+            .into(),
+        ];
+        for (step, instruction) in steps.into_iter().enumerate() {
+            let signed = iroha_data_model::transaction::TransactionBuilder::new(
+                block.network_id,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(
+                    Vec::new(),
+                    NonZeroU64::new(100_000_000),
+                ),
+            )
+            .with_executable(Executable::Instructions(vec![instruction].into()))
+            .sign(key_pair.private_key());
+            let call = Hash::from(signed.hash_as_entrypoint());
+            let mut tx = block.transaction_for_fastpq_testing(call);
+            bind_scope(&mut tx);
+            Executor::Initial
+                .execute_transaction(
                     &mut tx,
                     authority,
-                    BTreeMap::from([(authority.clone(), 2), (signatory(73), 1)]),
-                    nonzero!(2_u16),
-                );
-                tx.apply();
-                multisig
-            };
-            let instructions: Vec<InstructionBox> = vec![outbound_record(2, [0x22; 20]).into()];
-            let steps: [InstructionBox; 2] = [
-                MultisigPropose::new(
-                    multisig.clone(),
-                    test_nonce(&HashOf::new(&instructions.clone())),
-                    instructions.clone(),
-                    None,
+                    &signed,
+                    &mut crate::smartcontracts::ivm::cache::IvmCache::new(),
                 )
-                .into(),
-                MultisigApprove::new(
-                    multisig.clone(),
-                    test_id(&network_id, &multisig.clone(), &HashOf::new(&instructions)),
-                    HashOf::new(&instructions),
-                )
-                .into(),
-            ];
-            for (step, instruction) in steps.into_iter().enumerate() {
-                let signed = iroha_data_model::transaction::TransactionBuilder::new(
-                    block.network_id,
-                    authority.clone(),
-                    iroha_data_model::transaction::FeePaymentIntent::authority(
-                        Vec::new(),
-                        NonZeroU64::new(100_000_000),
-                    ),
-                )
-                .with_executable(Executable::Instructions(vec![instruction].into()))
-                .sign(key_pair.private_key());
-                let call = Hash::from(signed.hash_as_entrypoint());
-                let mut tx = block.transaction_for_fastpq_testing(call);
-                bind_scope(&mut tx);
-                Executor::Initial
-                    .execute_transaction(
-                        &mut tx,
-                        authority,
-                        &signed,
-                        &mut crate::smartcontracts::ivm::cache::IvmCache::new(),
-                    )
-                    .map_err(crate::execution_attempt::expect_completed_rejection)
-                    .expect("signed multisig transaction");
-                if step == 0 {
-                    assert!(outbound_sender(&*tx.world, 0).is_none());
-                } else {
-                    assert_recorded_from(&tx, &multisig);
-                }
-                tx.complete_direct_callbacks(call)
-                    .expect("complete the signed transaction's callbacks");
-                tx.apply();
+                .map_err(crate::execution_attempt::expect_completed_rejection)
+                .expect("signed multisig transaction");
+            if step == 0 {
+                assert!(outbound_sender(&*tx.world, 0).is_none());
+            } else {
+                assert_recorded_from(&tx, &multisig);
             }
-            let tx = block.transaction_for_callback_testing();
-            assert_recorded_from(&tx, &multisig);
-        },
-    );
+            tx.complete_direct_callbacks(call)
+                .expect("complete the signed transaction's callbacks");
+            tx.apply();
+        }
+        let tx = block.transaction_for_callback_testing();
+        assert_recorded_from(&tx, &multisig);
+    });
 }

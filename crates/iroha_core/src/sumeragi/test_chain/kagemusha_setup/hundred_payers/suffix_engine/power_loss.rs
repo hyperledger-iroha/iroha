@@ -71,17 +71,23 @@ impl EngineDevice for PowerLossDevice {
             read_config(),
             MemoryBudget::DEFAULT,
         );
+        // The wallet presents the account's key with the account original and again at finish.
+        let account_public_key = self.fixture.account_public_key();
         let pending = runtime
             .begin(
                 &self.frames[0],
                 &self.frames[1],
                 &self.frames[2],
+                &account_public_key,
                 &self.frames[3],
             )
             .unwrap();
         let challenge = pending.challenge().to_vec();
         pending
-            .finish(&engineering::sign(&self.fixture, &challenge))
+            .finish(
+                &account_public_key,
+                &engineering::sign(&self.fixture, &challenge),
+            )
             .unwrap()
     }
 

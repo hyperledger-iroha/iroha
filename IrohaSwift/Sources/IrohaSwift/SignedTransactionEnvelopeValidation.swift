@@ -3,7 +3,8 @@ import Foundation
 extension IrohaSDK {
     /// Authenticate a retained envelope before submitting or reconciling its exact bytes.
     ///
-    /// The canonical decoder verifies the inner signature against the payload's authority.
+    /// The canonical decoder verifies the inner signature under the authority witness it binds
+    /// to the payload's authority.
     /// This additionally binds every retained envelope field to that payload, the selected
     /// network and the expected account. No signature, timestamp or transaction is rebuilt.
     public func requireCanonicalSignedEnvelope(

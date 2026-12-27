@@ -247,7 +247,7 @@ fn soracloud_response_frame_gas_boundary_precedes_state_observation() -> Result<
             temp_dir.path().to_path_buf(),
             committed_entries.clone(),
         );
-        // SCALLX uses five gas; HALT has zero cost.
+        // SCALL uses five gas; HALT has zero cost.
         let mut vm = IVM::new(5 + reserve);
         vm.load_code(&code)?;
         let request_ptr = vm.alloc_input_tlv(&request_tlv)?;

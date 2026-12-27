@@ -35,9 +35,13 @@ use std::{
 mod callees;
 mod lists;
 mod pages;
+mod private;
+mod progress;
 
 /// Largest number of simultaneous symbolic outcomes of one function.
 const MAX_OUTCOMES: usize = 256;
+/// Bound the additional work when the ordinary exact entry run overflowed.
+const MAX_RETRY_CHECKS: usize = 4096;
 /// Deepest unfolding of private functions.
 const MAX_CALL_DEPTH: usize = 64;
 /// Iterations a loop without an invariant is unrolled at most.
@@ -52,6 +56,12 @@ pub enum ObligationKind {
     Ensures,
     /// A seiyaku invariant.
     Invariant,
+    /// A two-state property of every ordinary state-changing entry.
+    Transition,
+    /// A ranking function is nonincreasing, with strict descent on designated calls.
+    Progress,
+    /// Every positive-rank state allows the driver to return successfully.
+    DriverReturn,
     /// A private callee's `requires`.
     Precondition,
     /// A loop invariant before the loop.
@@ -79,6 +89,9 @@ impl ObligationKind {
         match self {
             Self::Ensures => "ensures",
             Self::Invariant => "invariant",
+            Self::Transition => "transition",
+            Self::Progress => "progress",
+            Self::DriverReturn => "driver-return",
             Self::Precondition => "precondition",
             Self::LoopEntry => "loop-entry",
             Self::LoopStep => "loop-step",
@@ -97,6 +110,9 @@ impl ObligationKind {
         match self {
             Self::Ensures => "a postcondition",
             Self::Invariant => "a seiyaku invariant",
+            Self::Transition => "a transition property",
+            Self::Progress => "progress toward rank zero",
+            Self::DriverReturn => "a successful driver return whenever work remains",
             Self::Precondition => "a precondition",
             Self::LoopEntry => "a loop invariant at loop entry",
             Self::LoopStep => "a loop invariant after an iteration",
@@ -136,6 +152,13 @@ pub(super) enum Failure {
     },
     /// The operation faults.
     Fault(String),
+    /// Require the same invocation on failure, even if neither path returns.
+    /// Some identifies an import. None is the separately verified private
+    /// callable (at most one per comparison) and cannot match an import.
+    NestedCall {
+        binding: Option<Vec<u8>>,
+        inputs: Vec<Poly>,
+    },
 }
 
 /// A condition without which an exact execution does not continue.
@@ -180,10 +203,18 @@ impl Flow {
 pub(super) struct Machine<'p> {
     pub(super) program: &'p TypedProgram,
     functions: HashMap<&'p str, &'p TypedFunction>,
+    private: Option<private::Invocation<'p>>,
     effectful: BTreeSet<String>,
+    /// Effectful private summaries known to leave the effect ledger intact.
+    pub(super) storage_only: BTreeSet<String>,
     pub(super) arena: Arena,
     pub(super) fresh: Fresh,
     pub(super) pending: Vec<Pending>,
+    /// Return paths before assuming any postcondition, separated by the outer Result.
+    pub(super) success_paths: Vec<FormulaId>,
+    pub(super) rollback_paths: Vec<FormulaId>,
+    /// Type facts for fresh durable state after calls with abstract effects.
+    pub(super) post_state_facts: BTreeSet<FormulaId>,
     level: Level,
     /// Durable scalars may be absent: the code that declares them has not run yet.
     migrating: bool,
@@ -199,6 +230,31 @@ pub(super) struct Machine<'p> {
     /// Execute what the program does instead of what its specification says about it: calls are
     /// unfolded, loops unrolled, and anything with more than one possible result is refused.
     exact: bool,
+    /// In the last bytecode enumeration pass, also combine complementary
+    /// private exits with different arithmetic facts or state updates.
+    pub(super) join_exits: bool,
+    /// The initial exact execution itself needed private return joins.
+    pub(super) source_retry: bool,
+    /// One fresh attempt can join different queues after the source
+    /// check budget was exhausted by private returns with distinct effects.
+    pub(super) join_effects: bool,
+    split_ledger: bool,
+    /// Exact execution reached another call after a mutating child.
+    pub(super) repeated_calls: bool,
+    /// Permit private list joins during exact retries.
+    pub(super) private_lists: bool,
+    /// Mutating callers may need individual numeric fields after a join.
+    /// Views retain only shape and must reject every payload observation.
+    pub(super) track_rows: bool,
+    /// Even with private returns joined, independent early exits from
+    /// bounded loops can overflow the outcome budget.
+    pub(super) join_breaks: bool,
+    /// Keep decisions on state-changing value returns explicit while the
+    /// bytecode runner records deductions made at arithmetic branches.
+    pub(super) guarded_returns: bool,
+    /// The final pass after store joins can meet at the option tag of a
+    /// conditional deletion. Keep its source replay policy for comparison.
+    pub(super) join_deletes: bool,
     /// Conditions met by exact execution, in order.
     pub(super) checks: Vec<Check>,
     /// Handle of the next list this machine allocates.
@@ -209,6 +265,12 @@ pub(super) struct Machine<'p> {
     list_poppers: BTreeSet<String>,
     /// Proved specifications of the seiyaku this one calls.
     pub(super) callees: Vec<super::CalleeSpecification>,
+    /// Check public methods at arbitrary points in a queued transaction.
+    pub(super) queued_ledger: bool,
+    /// A positive universal assumption includes facts scoped to its binder.
+    pub(super) has_quantified_reads: bool,
+    /// Retry a summary chain with admitted reads at the intermediate state.
+    pub(super) project_reads: bool,
 }
 
 pub(super) type Outcomes = Vec<(State, Value)>;
@@ -226,10 +288,15 @@ impl<'p> Machine<'p> {
         Self {
             program,
             functions,
+            private: None,
             effectful,
+            storage_only: BTreeSet::new(),
             arena,
             fresh,
             pending: Vec::new(),
+            success_paths: Vec::new(),
+            rollback_paths: Vec::new(),
+            post_state_facts: BTreeSet::new(),
             level: Level::Contracts,
             migrating: false,
             returns: Vec::new(),
@@ -238,6 +305,16 @@ impl<'p> Machine<'p> {
             observed,
             call_depth: 0,
             exact: false,
+            join_exits: false,
+            source_retry: false,
+            join_effects: false,
+            split_ledger: false,
+            repeated_calls: false,
+            private_lists: false,
+            track_rows: false,
+            join_breaks: false,
+            guarded_returns: false,
+            join_deletes: false,
             checks: Vec::new(),
             next_list: 0,
             list_mutators: lists::functions_calling(program, &lists::mutates_receiver),
@@ -245,6 +322,9 @@ impl<'p> Machine<'p> {
                 intrinsic == CompilerIntrinsic::ListPop
             }),
             callees: Vec::new(),
+            queued_ledger: false,
+            has_quantified_reads: false,
+            project_reads: false,
         }
     }
 
@@ -280,14 +360,26 @@ impl<'p> Machine<'p> {
 
     /// Report an operation that may fault for reasons the logic does not express.
     pub(super) fn may_fault(&mut self, state: &State, kind: ObligationKind, title: &str) {
+        let impossible = self.arena.falsity();
+        self.may_fault_unless(state, kind, title, impossible);
+    }
+
+    /// A sufficient condition for host acceptance. Failing to establish it
+    /// leaves the obligation open because the host inputs are abstract.
+    pub(super) fn may_fault_unless(
+        &mut self,
+        state: &State,
+        kind: ObligationKind,
+        title: &str,
+        condition: FormulaId,
+    ) {
         if self.level == Level::NoFaults {
-            let impossible = self.arena.falsity();
             self.pending.push(Pending {
                 kind,
                 title: title.to_owned(),
                 source: None,
                 assumptions: state.path.clone(),
-                goal: impossible,
+                goal: condition,
                 conclusive: false,
                 iteration: None,
             });
@@ -310,7 +402,7 @@ impl<'p> Machine<'p> {
         self.return_types = vec![function.ret_ty.clone().unwrap_or(Type::Unit)];
         if matches!(kind, FunctionKind::Kotoage | FunctionKind::View) {
             let program = self.program;
-            for invariant in &program.invariants {
+            for invariant in program.invariants.iter().filter(|i| !i.transition) {
                 let fact = self.clause(&invariant.clause, &state, None)?;
                 state.path.push(fact);
             }
@@ -341,7 +433,8 @@ impl<'p> Machine<'p> {
             }
             prefix = next;
         }
-        // The error of a check can leave the function before its body starts.
+        // The frontend excludes early returns in both arguments. Still check any
+        // such exit if an independently constructed typed program contains one.
         for (state, value) in self.returns.pop().unwrap_or_default() {
             self.entry = Some(origin.clone());
             self.exit(function, &origin, state, value)?;
@@ -368,7 +461,25 @@ impl<'p> Machine<'p> {
         let durable = if function.modifiers.kind == FunctionKind::Hajimari {
             Durable::initial(&mut self.arena, &mut self.fresh, self.program, &mut facts)?
         } else {
-            Durable::arbitrary(&mut self.arena, &mut self.fresh, self.program, &mut facts)?
+            // A private summary must hold after any caller prefix. Its `old` ledger
+            // includes queued effects. Executable reads still use self.observed.
+            let queued = self.queued_ledger
+                && matches!(
+                    function.modifiers.kind,
+                    FunctionKind::Kotoage | FunctionKind::View
+                );
+            let ledger = if function.modifiers.kind == FunctionKind::Private || queued {
+                Ledger::unrestricted
+            } else {
+                Ledger::arbitrary
+            };
+            Durable::arbitrary(
+                &mut self.arena,
+                &mut self.fresh,
+                self.program,
+                &mut facts,
+                ledger,
+            )?
         };
         let mut state = State {
             locals: BTreeMap::new(),
@@ -400,6 +511,47 @@ impl<'p> Machine<'p> {
         Ok(state)
     }
 
+    /// Discover the literals and check coverage of the entire source before
+    /// running any bytecode. Only an enumeration limit merits a fresh attempt.
+    /// Recreate even the entry values: no path, check, fresh name or literal
+    /// from an interrupted call may influence the next execution.
+    pub(super) fn exact_entry(&mut self, function: &'p TypedFunction) -> Modelled<State> {
+        let mut entry = self.entry_state(function)?;
+        while let Err(reason) = self.run_exactly(function, entry.clone()) {
+            let effects = self.source_retry && self.split_ledger && reason == Self::retry_limit();
+            // Keep ordinary list paths while they fit. A dense conditional
+            // row needlessly entangles the indices of short independent
+            // scans. Retry with rows only after ordinary joins are exhausted.
+            let exhausted = self.join_effects
+                || (!effects
+                    && (self.join_breaks
+                        || (self.join_exits && !self.source_retry)
+                        || reason != Self::outcome_limit()));
+            let mutates_list = self.list_mutators.contains(&function.name);
+            let rows = exhausted
+                && !self.private_lists
+                && Self::enumeration_limit(&reason)
+                && mutates_list
+                && function.modifiers.kind == FunctionKind::Kotoage;
+            if exhausted && !rows {
+                return Err(reason);
+            }
+            let joining_loops = self.source_retry && !effects && !rows;
+            *self = self.fresh_machine();
+            self.join_exits = true;
+            self.source_retry = true;
+            self.join_breaks = joining_loops;
+            self.track_rows = rows;
+            self.private_lists =
+                self.track_rows || (mutates_list && function.modifiers.kind == FunctionKind::View);
+            self.join_effects = effects || self.private_lists;
+            self.join_deletes = self.join_effects;
+            entry = self.entry_state(function)?;
+        }
+        self.checks.clear();
+        Ok(entry)
+    }
+
     /// Every successful outcome of a function from an entry state.
     pub(super) fn run_exactly(
         &mut self,
@@ -413,7 +565,21 @@ impl<'p> Machine<'p> {
         let tail = self.block_from(entry, &function.body, 0);
         let mut outcomes = self.returns.pop().unwrap_or_default();
         outcomes.extend(tail?);
+        self.check_retry_budget()?;
         Self::limit(outcomes)
+    }
+
+    fn retry_limit() -> Unsupported {
+        Unsupported::new(format!(
+            "the source retry has more than {MAX_RETRY_CHECKS} checks"
+        ))
+    }
+
+    fn check_retry_budget(&self) -> Modelled<()> {
+        if self.source_retry && self.checks.len() > MAX_RETRY_CHECKS {
+            return Err(Self::retry_limit());
+        }
+        Ok(())
     }
 
     /// Truth of a condition, if it is known. Exact execution also uses the facts of its path, so it
@@ -426,7 +592,7 @@ impl<'p> Machine<'p> {
             return Some(false);
         }
         if self.exact {
-            decided(&self.arena, path, condition)
+            decide_path(&self.arena, path, condition, self.join_effects)
         } else {
             None
         }
@@ -459,33 +625,62 @@ impl<'p> Machine<'p> {
         } else {
             exits.push(state);
         }
-        for state in exits {
+        for (index, state) in exits.into_iter().enumerate() {
+            if public {
+                // Feasibility is about a source return. It does not assume that the
+                // host will authorize or settle any queued instructions.
+                let path = self.arena.and(state.path.clone());
+                if index == 0 {
+                    self.success_paths.push(path);
+                } else {
+                    self.rollback_paths.push(path);
+                }
+            }
             for clause in &function.spec.ensures {
                 self.goal(ObligationKind::Ensures, clause, &state, Some(&value), None)?;
             }
-            if matches!(
-                kind,
-                FunctionKind::Kotoage | FunctionKind::Hajimari | FunctionKind::Kaizen
-            ) {
+            // A failed activation leaves the hook pending and ordinary entries blocked.
+            // Its postconditions still see rollback above. Only a completed activation
+            // establishes the invariant for later calls.
+            if kind == FunctionKind::Kotoage
+                || (index == 0 && matches!(kind, FunctionKind::Hajimari | FunctionKind::Kaizen))
+            {
                 let program = self.program;
                 for invariant in &program.invariants {
-                    self.goal(
-                        ObligationKind::Invariant,
-                        &invariant.clause,
-                        &state,
-                        None,
-                        Some(&format!("{}: {}", invariant.name, invariant.clause.text)),
-                    )?;
+                    if invariant.transition && kind != FunctionKind::Kotoage {
+                        continue;
+                    }
+                    let property = if invariant.transition {
+                        ObligationKind::Transition
+                    } else {
+                        ObligationKind::Invariant
+                    };
+                    self.state_goal(property, invariant, &state)?;
+                    if kind == FunctionKind::Kotoage && invariant.progress_driver.is_some() {
+                        self.progress_step(invariant, function, origin, &state, index == 0)?;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    /// The invariants hold in the state before any code has run.
-    pub(super) fn verify_initial_invariants(&mut self) -> Modelled<()> {
+    /// Establish the invariants when activation runs no hook. A first deployment
+    /// starts empty. A replacement retains typed values, with no fact from the
+    /// previous program or the new program's fresh-deployment initializer.
+    pub(super) fn verify_activation_invariants(&mut self, retained: bool) -> Modelled<()> {
         let mut facts = Vec::new();
-        let durable = Durable::initial(&mut self.arena, &mut self.fresh, self.program, &mut facts)?;
+        let durable = if retained {
+            Durable::arbitrary(
+                &mut self.arena,
+                &mut self.fresh,
+                self.program,
+                &mut facts,
+                Ledger::arbitrary,
+            )?
+        } else {
+            Durable::initial(&mut self.arena, &mut self.fresh, self.program, &mut facts)?
+        };
         let state = State {
             locals: BTreeMap::new(),
             handles: BTreeMap::new(),
@@ -495,19 +690,28 @@ impl<'p> Machine<'p> {
             commit: Vec::new(),
         };
         let program = self.program;
-        for invariant in &program.invariants {
-            self.goal(
-                ObligationKind::Invariant,
-                &invariant.clause,
-                &state,
-                None,
-                Some(&format!("{}: {}", invariant.name, invariant.clause.text)),
-            )?;
+        for invariant in program.invariants.iter().filter(|i| !i.transition) {
+            self.state_goal(ObligationKind::Invariant, invariant, &state)?;
         }
         Ok(())
     }
 
     // ----- obligations ----------------------------------------------------------------------
+
+    fn state_goal(
+        &mut self,
+        kind: ObligationKind,
+        invariant: &crate::semantic::TypedInvariant,
+        state: &State,
+    ) -> Modelled<()> {
+        let suffix = if invariant.progress_driver.is_some() {
+            " >= 0"
+        } else {
+            ""
+        };
+        let title = format!("{}: {}{suffix}", invariant.name, invariant.clause.text);
+        self.goal(kind, &invariant.clause, state, None, Some(&title))
+    }
 
     /// Evaluate a clause in a state, adding the facts its reads rely on to that state's path.
     fn clause(
@@ -518,6 +722,7 @@ impl<'p> Machine<'p> {
     ) -> Modelled<FormulaId> {
         let entry = self.entry.clone().unwrap_or_else(|| state.clone());
         let mut context = SpecContext::new(state, &entry, result);
+        context.assuming(&clause.condition);
         let value = self.spec(&clause.condition, &mut context)?;
         let formula = value.boolean()?;
         let facts = context.into_facts();
@@ -540,7 +745,9 @@ impl<'p> Machine<'p> {
         let value = self.spec(&clause.condition, &mut context)?;
         let goal = value.boolean()?;
         let mut assumptions = state.path.clone();
-        assumptions.extend(state.commit.iter().copied());
+        if !context.settlement {
+            assumptions.extend(state.commit.iter().copied());
+        }
         assumptions.extend(context.into_facts());
         self.pending.push(Pending {
             kind,
@@ -583,11 +790,15 @@ impl<'p> Machine<'p> {
         }
     }
 
+    fn outcome_limit() -> Unsupported {
+        Unsupported::new(format!(
+            "the function has more than {MAX_OUTCOMES} distinct symbolic outcomes"
+        ))
+    }
+
     fn limit<T>(items: Vec<T>) -> Modelled<Vec<T>> {
         if items.len() > MAX_OUTCOMES {
-            return Err(Unsupported::new(format!(
-                "the function has more than {MAX_OUTCOMES} distinct symbolic outcomes"
-            )));
+            return Err(Self::outcome_limit());
         }
         Ok(items)
     }
@@ -621,6 +832,7 @@ impl<'p> Machine<'p> {
             let source = block.statement_source(index);
             let mut next = Vec::new();
             for state in core::mem::take(&mut flow.normal) {
+                self.check_retry_budget()?;
                 let step = self.statement(state, statement, source)?;
                 next.extend(step.normal);
                 flow.breaks.extend(step.breaks);
@@ -797,7 +1009,9 @@ impl<'p> Machine<'p> {
                     for (mut state, value) in self.eval(state, value)? {
                         let mut parts = Vec::new();
                         key.key(&mut self.arena, &mut parts)?;
-                        let updated = state.map(&name)?.set(&mut self.arena, &parts, &value)?;
+                        // A map stores the contents of the lists in a value.
+                        let stored = Self::contents(&state, &value)?;
+                        let updated = state.map(&name)?.set(&mut self.arena, &parts, &stored)?;
                         let durable = state.durable_name(&name);
                         state.durable.maps.insert(durable, updated);
                         out.push(state);
@@ -805,7 +1019,19 @@ impl<'p> Machine<'p> {
                 }
                 Flow::normal(out)
             }
-            TypedStatement::Prove(_) if self.exact => Flow::normal(vec![state]),
+            TypedStatement::Prove(_) | TypedStatement::Ghost { .. } if self.exact => {
+                Flow::normal(vec![state])
+            }
+            TypedStatement::Ghost { name, value } => {
+                let mut state = state;
+                let entry = self.entry.clone().unwrap_or_else(|| state.clone());
+                let mut cx = SpecContext::new(&state, &entry, None);
+                let captured = self.spec(&value.condition, &mut cx)?;
+                let facts = cx.into_facts();
+                state.path.extend(facts);
+                state.locals.insert(name.clone(), captured);
+                Flow::normal(vec![state])
+            }
             TypedStatement::Prove(clause) => {
                 // The statement holds whenever execution reaches it, so it must not rest on facts
                 // that only hold when the queued effects apply.
@@ -958,6 +1184,27 @@ impl<'p> Machine<'p> {
         for state in &mut done {
             state.locals.retain(|name, _| outer.contains(name));
         }
+        // A fully unrolled loop can have multiple independent exits per
+        // iteration. Join only complementary outcomes. All checks retain
+        // their own prefixes. On a numeric list retry, State::merge selects
+        // both the length and each field of the same allocated cells.
+        if ((self.join_breaks && (2..=MAX_UNROLLED + 1).contains(&done.len()))
+            || ((self.track_rows || self.private.is_some())
+                && (2..=MAX_OUTCOMES).contains(&done.len())))
+            && done.iter().all(|s| {
+                s.durable == done[0].durable
+                    && (if self.track_rows {
+                        s.lists.keys().eq(done[0].lists.keys())
+                    } else {
+                        s.lists == done[0].lists
+                    })
+                    && s.locals.keys().eq(done[0].locals.keys())
+            })
+        {
+            let mut outcomes: Outcomes = done.into_iter().map(|s| (s, Value::Unit)).collect();
+            self.join_private_exits(&mut outcomes);
+            done = outcomes.into_iter().map(|(s, _)| s).collect();
+        }
         Ok(Flow::normal(Self::limit(done)?))
     }
 
@@ -997,6 +1244,20 @@ impl<'p> Machine<'p> {
                         return Err(Unsupported::new("a loop bound is not constant"));
                     }
                     let mut flow = self.scoped(state, body)?;
+                    // A fully enumerated iteration can have several break sites.
+                    // Keep the ordinary per-loop outcome cap. Only compress
+                    // completed exits within this iteration when they exceed
+                    // its share of a MAX_UNROLLED scan. The normal paths and
+                    // every earlier failure keep their original guards.
+                    if self.join_effects
+                        && self.repeated_calls
+                        && flow.breaks.len() > MAX_OUTCOMES / MAX_UNROLLED
+                    {
+                        let mut exits: Outcomes =
+                            flow.breaks.drain(..).map(|s| (s, Value::Unit)).collect();
+                        self.join_private_exits(&mut exits);
+                        done.extend(exits.into_iter().map(|(s, _)| s));
+                    }
                     done.append(&mut flow.breaks);
                     let mut ends = flow.normal;
                     ends.append(&mut flow.continues);
@@ -1060,8 +1321,14 @@ impl<'p> Machine<'p> {
         }
         if touches_durable {
             let mut facts = Vec::new();
-            arbitrary.durable =
-                Durable::arbitrary(&mut self.arena, &mut self.fresh, self.program, &mut facts)?;
+            // Earlier iterations or the prefix before this loop may have queued effects.
+            arbitrary.durable = Durable::arbitrary(
+                &mut self.arena,
+                &mut self.fresh,
+                self.program,
+                &mut facts,
+                Ledger::unrestricted,
+            )?;
             arbitrary.path.extend(facts);
         }
         let iteration = self.fresh.abstracted_since(mark);
@@ -1252,15 +1519,13 @@ impl<'p> Machine<'p> {
                 }
                 out
             }
-            ExprKind::NumericTryCast { .. } if self.exact => {
-                return Err(Unsupported::new(
-                    "a recoverable numeric conversion is not compared with bytecode",
-                ));
-            }
             ExprKind::NumericTryCast { expr: inner } => {
                 let Type::Result(target, error) = resolve_struct_type(&expr.ty) else {
                     return Err(Unsupported::new("a recoverable cast without a Result type"));
                 };
+                if *target != Type::Quantity || !matches!(inner.ty, Type::Int | Type::Decimal) {
+                    return Err(Unsupported::new("an unmodelled recoverable conversion"));
+                }
                 let mut out = Vec::new();
                 for (state, value) in self.eval(state, inner)? {
                     let units = self.to_units(&inner.ty, value.scalar()?);
@@ -1276,7 +1541,6 @@ impl<'p> Machine<'p> {
                         .find(|variant| variant.name == "NegativeQuantity")
                         .ok_or_else(|| Unsupported::new("an unknown numeric error"))?;
                     let error = Value::Scalar(Poly::int(i64::from(negative.code)));
-                    let _ = &target;
                     out.push((
                         state,
                         Value::Result {
@@ -2004,23 +2268,50 @@ impl<'p> Machine<'p> {
     ) -> Modelled<Outcomes> {
         match target {
             CallTarget::User(name) => self.user_call(state, name, args, order),
-            CallTarget::Contract(_) if self.exact => Err(Unsupported::new(
-                "a call to another seiyaku is not compared with bytecode",
-            )),
+            CallTarget::Contract(method) if self.exact => {
+                let signature = builtins::call_signature(method)
+                    .ok_or_else(|| Unsupported::new("a nested call outside the flat ABI"))?;
+                if expr.ty != signature.result
+                    || args.len() != signature.arguments.len() + 1
+                    || args[1..]
+                        .iter()
+                        .zip(&signature.arguments)
+                        .any(|(arg, ty)| &arg.ty != ty)
+                {
+                    return Err(Unsupported::new("a nested call with a different signature"));
+                }
+                let ordered: Vec<_> = order.iter().map(|i| &args[*i]).collect();
+                let mut out = Vec::new();
+                for (mut state, values) in self.eval_all(state, &ordered)? {
+                    // Evaluate named expressions in source order, then compare
+                    // the table in declared parameter order, receiver first.
+                    let mut slots = vec![Value::Unit; args.len()];
+                    for (&slot, value) in order.iter().zip(values) {
+                        slots[slot] = value;
+                    }
+                    slots[0].scalar()?;
+                    let value = builtins::nested_call(self, &mut state, &signature, &slots)?;
+                    out.push((state, value));
+                }
+                Ok(out)
+            }
             CallTarget::Contract(method) => {
                 let ordered: Vec<&TypedExpr> = order.iter().map(|index| &args[*index]).collect();
                 let view = builtins::is_view_method(method);
                 let mut out = Vec::new();
                 let mut arguments = Vec::new();
+                let mut priors = Vec::new();
                 for (mut state, values) in self.eval_all(state, &ordered)? {
+                    priors.push(state.durable.ledger.clone());
                     if !view {
-                        state.durable.ledger = Ledger::arbitrary(&mut self.arena, &mut self.fresh);
+                        state.durable.ledger =
+                            Ledger::unrestricted(&mut self.arena, &mut self.fresh);
                     }
                     let value = self.unknown(&mut state, &expr.ty, "contract_result")?;
                     out.push((state, value));
                     arguments.push(values);
                 }
-                self.callee_clauses(out, method, order, &arguments)
+                self.callee_clauses(out, method, order, &arguments, &priors)
             }
             CallTarget::Intrinsic(intrinsic) => {
                 self.intrinsic(state, *intrinsic, args, order, expr)
@@ -2077,7 +2368,10 @@ impl<'p> Machine<'p> {
     ) -> Modelled<Value> {
         let mut leaves = Vec::new();
         for value in values {
-            if value.leaves(&mut self.arena, &mut leaves).is_err() {
+            // A function of a list is one of its contents.
+            let leaved = Self::contents(state, value)
+                .and_then(|contents| contents.leaves(&mut self.arena, &mut leaves));
+            if leaved.is_err() {
                 return self.unknown(state, ty, label);
             }
         }
@@ -2137,6 +2431,28 @@ impl<'p> Machine<'p> {
             for (slot, value) in value_slots.iter().zip(values) {
                 locals.insert(function.param_types[*slot].name.clone(), value);
             }
+            if self
+                .private
+                .as_ref()
+                .is_some_and(|inv| inv.helper.name == name)
+            {
+                // Argument evaluation above follows source order. The key
+                // follows the ABI, including calls with reordered labels.
+                let inputs = function
+                    .param_types
+                    .iter()
+                    .map(|p| {
+                        locals
+                            .get(&p.name)
+                            .cloned()
+                            .ok_or_else(|| Unsupported::new("missing private argument"))
+                    })
+                    .collect::<Modelled<Vec<_>>>()?;
+                let mut state = state;
+                let result = self.source_private(&mut state, &inputs)?;
+                out.push((state, result));
+                continue;
+            }
             let saved_locals = state.locals.clone();
             let saved_handles = state.handles.clone();
             let mut inner = state;
@@ -2183,7 +2499,96 @@ impl<'p> Machine<'p> {
         let mut outcomes = self.returns.pop().unwrap_or_default();
         self.call_depth -= 1;
         outcomes.extend(tail?);
+        // A private scalar selector can return early from one arm and
+        // fall through the other. Collapse exactly complementary final
+        // decisions only when *all* remaining state agrees, including
+        // commit conditions and pending effects. Fault checks already
+        // carry their own prefixes and are not combined here.
+        if self.exact
+            && let [(a, Value::Scalar(x)), (b, Value::Scalar(y))] = outcomes.as_slice()
+            && let (Some((&yes, left)), Some((&no, right))) =
+                (a.path.split_last(), b.path.split_last())
+            && self.arena.not(yes) == no
+            && left == right
+        {
+            let mut a = a.clone();
+            let mut b = b.clone();
+            a.path.pop();
+            b.path.pop();
+            if a == b {
+                let selected = self.arena.ite(yes, x.clone(), y.clone());
+                return Ok(vec![(a, Value::Scalar(selected))]);
+            }
+        }
+        if self.exact && self.join_exits && outcomes.len() <= 32 {
+            self.join_private_exits(&mut outcomes);
+        }
         Self::limit(outcomes)
+    }
+
+    /// Replace disjoint outcomes by their guarded union. A common prefix
+    /// alone is insufficient: the first different facts must be opposites.
+    /// Suffix constraints still apply on their own arms, and fault checks
+    /// retain their original prefixes. Prefer the last (deepest) exits.
+    fn join_private_exits(&mut self, outcomes: &mut Outcomes) {
+        'again: while outcomes.len() > 1 {
+            // Return order need not follow nesting order. A shallow join
+            // can hide the shared guard of two exits with different queues.
+            let deepest = if self.join_effects && !self.private_lists {
+                outcomes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, (a, _))| outcomes[i + 1..].iter().map(move |(b, _)| (a, b)))
+                    .filter_map(|(a, b)| {
+                        let pos = a.path.iter().zip(&b.path).position(|(p, q)| p != q)?;
+                        (self.arena.not(a.path[pos]) == b.path[pos]).then_some(pos)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            for i in (0..outcomes.len() - 1).rev() {
+                let (a, x) = &outcomes[i];
+                for j in (i + 1..outcomes.len()).rev() {
+                    let (b, y) = &outcomes[j];
+                    let Some(pos) = a.path.iter().zip(&b.path).position(|(p, q)| p != q) else {
+                        continue;
+                    };
+                    let guard = a.path[pos];
+                    if pos < deepest
+                        || self.arena.not(guard) != b.path[pos]
+                        || (self.guarded_returns
+                            && !matches!(x, Value::Unit)
+                            && a.durable != b.durable)
+                        || a.handles != b.handles
+                    {
+                        continue;
+                    }
+                    let ledger_differs = a.durable.ledger != b.durable.ledger;
+                    if !self.join_effects && (a.commit != b.commit || ledger_differs) {
+                        self.split_ledger |= ledger_differs;
+                        continue;
+                    }
+                    // Commit predicates are distinct from the path. Only
+                    // their identical prefix may remain unconditional.
+                    let common = a
+                        .commit
+                        .iter()
+                        .zip(&b.commit)
+                        .take_while(|(p, q)| p == q)
+                        .count();
+                    if let Ok(value) = Value::ite(&mut self.arena, guard, x, y)
+                        && let Ok(state) = State::merge(&mut self.arena, guard, (pos, common), a, b)
+                    {
+                        outcomes.remove(j);
+                        outcomes[i] = (state, value);
+                        continue 'again;
+                    }
+                }
+            }
+            break;
+        }
     }
 
     /// Use a private function through its clauses.
@@ -2226,8 +2631,21 @@ impl<'p> Machine<'p> {
         let mark = self.fresh.mark();
         if self.effectful.contains(&function.name) {
             let mut facts = Vec::new();
-            state.durable =
-                Durable::arbitrary(&mut self.arena, &mut self.fresh, self.program, &mut facts)?;
+            state.durable = Durable::arbitrary(
+                &mut self.arena,
+                &mut self.fresh,
+                self.program,
+                &mut facts,
+                Ledger::unrestricted,
+            )?;
+            state.durable.ledger = if self.storage_only.contains(&function.name) {
+                // Keep the caller's projected ledger, including all earlier queued operations.
+                before.durable.ledger.clone()
+            } else {
+                // The callee's effects can leave the projected ledger below zero.
+                Ledger::unrestricted(&mut self.arena, &mut self.fresh)
+            };
+            self.post_state_facts.extend(facts.iter().copied());
             state.path.extend(facts);
         }
         // The callee reaches only the lists its arguments reach.
@@ -2247,6 +2665,7 @@ impl<'p> Machine<'p> {
         self.fresh.abstracted_since(mark);
         for clause in &function.spec.ensures {
             let mut context = SpecContext::new(&state, &before, Some(&value));
+            context.assuming(&clause.condition);
             let formula = self.spec(&clause.condition, &mut context)?.boolean()?;
             let mut parts = context.into_facts();
             parts.push(formula);
@@ -2387,6 +2806,9 @@ impl<'p> Machine<'p> {
                     let (some, payload) =
                         state.map(&name)?.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
+                    // A read has lists of its own.
+                    let ty = state.map(&name)?.value.clone();
+                    let payload = self.materialize(&mut state, &ty, payload)?;
                     out.push((
                         state,
                         Value::Option {
@@ -2402,7 +2824,8 @@ impl<'p> Machine<'p> {
                 for (mut state, values) in self.eval_declared(state, args, order)? {
                     let mut leaves = Vec::new();
                     for value in &values {
-                        value.leaves(&mut self.arena, &mut leaves)?;
+                        // An event holds the contents of its lists.
+                        Self::contents(&state, value)?.leaves(&mut self.arena, &mut leaves)?;
                     }
                     state
                         .durable
@@ -2420,6 +2843,9 @@ impl<'p> Machine<'p> {
                     .map(|(state, _)| (state, Value::Unit))
                     .collect())
             }
+            // The receiver is its address. The authenticated call binding
+            // carries the type and ordinal independently of the address.
+            I::ContractAt if self.exact && args.len() == 1 => self.eval(state, &args[0]),
             I::ContractAt => {
                 let exprs: Vec<&TypedExpr> = args.iter().collect();
                 self.opaque_call(state, "contract_at", &exprs, &expr.ty)
@@ -2435,6 +2861,46 @@ impl<'p> Machine<'p> {
             | I::ListTrySet
             | I::ListTryPush
             | I::ListPop => self.list_intrinsic(state, intrinsic, args, expr),
+            I::StatePage | I::StateTake if self.exact => {
+                // The host's page of the map's positions, the continuation and the limit
+                // (`exec/pages.rs`); the bytecode reads the same one.
+                let name = typed_state_handle_name(&args[0])
+                    .ok_or_else(|| Unsupported::new("a scan of a computed StateMap"))?;
+                let take = intrinsic == I::StateTake;
+                let mut out = Vec::new();
+                for (state, values) in self.eval_all(state, &[&args[1], &args[2]])? {
+                    let Value::Option { some, payload } = &values[0] else {
+                        return Err(Unsupported::new(
+                            "a page continuation that is not an Option",
+                        ));
+                    };
+                    let limit = values[1]
+                        .scalar()?
+                        .as_constant()
+                        .filter(|limit| limit.is_integer())
+                        .and_then(|limit| u8::try_from(limit.numer()).ok())
+                        .ok_or_else(|| Unsupported::new("a page limit that is not constant"))?;
+                    let cursor = payload.scalar().ok().cloned();
+                    let ty = &expr.ty;
+                    out.extend(self.choose(
+                        state,
+                        *some,
+                        |machine, mut state| {
+                            let cursor = cursor.as_ref().ok_or_else(|| {
+                                Unsupported::new("a page continuation that is not a cursor")
+                            })?;
+                            let page =
+                                machine.page(&mut state, &name, (Some(cursor), limit), take, ty)?;
+                            Ok(vec![(state, page)])
+                        },
+                        |machine, mut state| {
+                            let page = machine.page(&mut state, &name, (None, limit), take, ty)?;
+                            Ok(vec![(state, page)])
+                        },
+                    )?);
+                }
+                Ok(out)
+            }
             I::StatePage | I::StateTake => {
                 // A bounded scan returns some of the current entries; which ones and in which
                 // order are not modelled, except that a page from the first key without a
@@ -2444,17 +2910,9 @@ impl<'p> Machine<'p> {
                     let mark = self.fresh.mark();
                     let value = self.unknown(&mut state, &expr.ty, "page")?;
                     self.fresh.abstracted_since(mark);
-                    let items = match (&value, intrinsic) {
-                        (Value::Product(fields), I::StatePage) => fields.first().cloned(),
-                        _ => Some(value.clone()),
-                    };
                     let limit = values[1].scalar()?.clone();
-                    if let Some(items) = items {
-                        self.page_entries(&mut state, &args[0], &limit, &items)?;
-                    }
-                    if intrinsic == I::StatePage {
-                        self.page_completeness(&mut state, &args[0], (&values[0], &limit), &value)?;
-                    }
+                    let take = intrinsic == I::StateTake;
+                    self.page_said(&mut state, &args[0], (&values[0], &limit), &value, take)?;
                     out.push((state, value));
                 }
                 Ok(out)
@@ -2579,6 +3037,8 @@ impl<'p> Machine<'p> {
                     let (present, value) =
                         state.map(&name)?.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
+                    let ty = state.map(&name)?.value.clone();
+                    let value = self.materialize(&mut state, &ty, value)?;
                     out.extend(self.choose(
                         state,
                         present,
@@ -2586,8 +3046,9 @@ impl<'p> Machine<'p> {
                         |machine, state| {
                             let mut out = Vec::new();
                             for (mut state, value) in machine.eval(state, &args[2])? {
+                                let stored = Self::contents(&state, &value)?;
                                 let updated =
-                                    state.map(&name)?.set(&mut machine.arena, &parts, &value)?;
+                                    state.map(&name)?.set(&mut machine.arena, &parts, &stored)?;
                                 let durable = state.durable_name(&name);
                                 state.durable.maps.insert(durable, updated);
                                 out.push((state, value));
@@ -2609,9 +3070,30 @@ impl<'p> Machine<'p> {
                     let map = state.map(&name)?.clone();
                     let (some, payload) = map.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
-                    let removed = map.remove(&mut self.arena, &parts);
+                    // An absent key already has zero presence and zero
+                    // payload. Keep the original map as well as its scan
+                    // positions when the current path decides absence.
+                    let removed = match self.known(&state.path, some) {
+                        Some(false) => map.clone(),
+                        Some(true) => map.remove(&mut self.arena, &parts),
+                        // The compiler issues a delete only on membership.
+                        // Select the entire map, including the scan position,
+                        // so later reads see precisely that branch's state.
+                        None if self.exact => {
+                            let removed = map.remove(&mut self.arena, &parts);
+                            super::state::SymMap::ite(&mut self.arena, some, &removed, &map)
+                        }
+                        None => {
+                            let mut removed = map.remove(&mut self.arena, &parts);
+                            removed.positions =
+                                self.arena
+                                    .ite(some, removed.positions, map.positions.clone());
+                            removed
+                        }
+                    };
                     let durable = state.durable_name(&name);
                     state.durable.maps.insert(durable, removed);
+                    let payload = self.materialize(&mut state, &map.value, payload)?;
                     out.push((
                         state,
                         Value::Option {
@@ -2642,6 +3124,15 @@ fn written(durable: &str) -> String {
 
 /// Truth of a formula under path facts, if they decide it.
 pub(super) fn decided(arena: &Arena, path: &[FormulaId], formula: FormulaId) -> Option<bool> {
+    decide_path(arena, path, formula, false)
+}
+
+fn decide_path(
+    arena: &Arena,
+    path: &[FormulaId],
+    formula: FormulaId,
+    chains: bool,
+) -> Option<bool> {
     let mut decisions = Decisions::new();
     let mut pending: Vec<FormulaId> = path.to_vec();
     while let Some(fact) = pending.pop() {
@@ -2649,7 +3140,28 @@ pub(super) fn decided(arena: &Arena, path: &[FormulaId], formula: FormulaId) -> 
             return Some(true);
         }
         match arena.formula(fact) {
-            FormulaNode::And(parts) => pending.extend(parts.iter().copied()),
+            FormulaNode::And(parts) => {
+                pending.extend(parts.iter().copied());
+                // ite(g, b, false) is (¬g ∨ b) ∧ g. After deciding g,
+                // short-circuit evaluation may ask for b alone. Both
+                // premises must be present in this very conjunction.
+                // Longer chains flatten the guard into the remaining
+                // conjuncts. Demand the exact suffix, never just a common
+                // term. All premises are from this single positive fact.
+                if chains || parts.len() == 2 {
+                    for (i, clause) in parts.iter().enumerate() {
+                        if let FormulaNode::Or(terms) = arena.formula(*clause)
+                            && let [negative, consequent] = terms.as_slice()
+                            && let FormulaNode::Not(guard) = arena.formula(*negative)
+                            && (parts[i + 1..] == [*guard]
+                                || (chains
+                                    && matches!(arena.formula(*guard), FormulaNode::And(rest) if **rest == parts[i+1..])))
+                        {
+                            pending.push(*consequent);
+                        }
+                    }
+                }
+            }
             FormulaNode::Not(inner) if *inner == formula => return Some(false),
             FormulaNode::Not(inner) if is_atom(arena, *inner) => {
                 decisions.insert(*inner, false);
@@ -2689,5 +3201,69 @@ pub(super) fn project(value: Value, index: usize) -> Modelled<Value> {
     match value {
         Value::Product(mut fields) if index < fields.len() => Ok(fields.swap_remove(index)),
         _ => Err(Unsupported::new("projection of a value without that field")),
+    }
+}
+
+/// Nonnegative integer upper bound by structural induction. Accept
+/// nonnegative literals, a conditional and a conditional plus one. Cache
+/// both arms of shared subexpressions and reject overly deep expressions.
+pub(super) fn upper_len(arena: &Arena, len: &Poly) -> Option<usize> {
+    fn high(
+        arena: &Arena,
+        len: &Poly,
+        memo: &mut BTreeMap<kotodama_verify::term::TermId, usize>,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth > 512 {
+            return None;
+        }
+        if let Some(n) = len.as_constant() {
+            return n
+                .is_integer()
+                .then(|| usize::try_from(n.numer()).ok())
+                .flatten();
+        }
+        let (id, inc) = if let Some(id) = len.as_term() {
+            (id, 0)
+        } else {
+            (len.sub(&Poly::int(1)).as_term()?, 1)
+        };
+        if let Some(k) = memo.get(&id) {
+            return k.checked_add(inc);
+        }
+        let kotodama_verify::term::TermNode::Ite { then, els, .. } = arena.term(id) else {
+            return None;
+        };
+        let k = high(arena, then, memo, depth + 1)?.max(high(arena, els, memo, depth + 1)?);
+        memo.insert(id, k);
+        k.checked_add(inc)
+    }
+    high(arena, len, &mut BTreeMap::new(), 0)
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::{Arena, decide_path, decided};
+
+    #[test]
+    fn only_the_complete_positive_suffix_exposes_a_short_circuit_value() {
+        let mut arena = Arena::new();
+        let a = arena.bool_var("mark");
+        let b = arena.bool_var("index");
+        let c = arena.bool_var("recent");
+        let extra = arena.bool_var("earlier");
+        let ab = arena.implies(a, b);
+        let guard = arena.and(vec![ab, a]);
+        let rule = arena.implies(guard, c);
+        let whole = arena.and(vec![extra, rule, guard]);
+        let partial = arena.and(vec![extra, rule, a]);
+        let wrong = arena.and(vec![rule, extra, ab]);
+        let denied = arena.not(whole);
+        assert_eq!(decide_path(&arena, &[whole], c, true), Some(true));
+        assert_eq!(decide_path(&arena, &[whole], b, true), Some(true));
+        assert_eq!(decided(&arena, &[whole], c), None);
+        for fact in [partial, wrong, denied] {
+            assert_eq!(decide_path(&arena, &[fact], c, true), None);
+        }
     }
 }

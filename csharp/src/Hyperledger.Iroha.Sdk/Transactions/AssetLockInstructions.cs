@@ -362,7 +362,7 @@ public sealed record class CancelAssetLockInstruction : TransactionInstruction
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(
             buffer,
-            new JsonWriterOptions { Indented = true }))
+            new JsonWriterOptions { Indented = true, NewLine = "\n" }))
         {
             writer.WriteStartObject();
             if (envelope)

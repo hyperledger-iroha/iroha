@@ -100,6 +100,31 @@ fn persisted_root_decode_refusal_retains_original_validation_cut_for_retry() {
         captured_history > history_baseline,
         "the original authenticated history remains funded by its execution pool"
     );
+    // Keep the authenticated history live. Only the two comparison outputs
+    // need new preparation credit when rechecking this persisted proof.
+    let NativeEvidence::ConflictingCertificates(left, _) = proof.decode_native().unwrap() else {
+        panic!("expected the certified conflict");
+    };
+    let first =
+        norito::core::to_bytes_bounded(&left, iroha_sumeragi::message::MAX_EVIDENCE_FRAME_BYTES)
+            .unwrap()
+            .len();
+    let pool = state.evidence_preparation_budget();
+    let held = pool
+        .try_reserve_bytes(pool.limit_bytes() - captured)
+        .unwrap();
+    let expected = pool.try_reserve_bytes(first).unwrap_err();
+    let result = validate_persisted_records(state);
+    assert!(
+        matches!(&result,
+            Err(EvidenceAdmissionError::Preparation(EvidencePreparationError::Admission(actual)))
+                if actual == &expected),
+        "HC922 persisted comparison must preserve the first original pool refusal: {result:?}"
+    );
+    assert!(state.native_evidence_admission.lock().restore.is_some());
+    assert_eq!(history_budget.reserved_bytes(), captured_history);
+    drop(held);
+    assert_eq!(pool.reserved_bytes(), captured);
     let limits = policy_field_ceiling(state, &proof);
     for _ in 0..2 {
         let refusal = with_decode_limits_scope(limits, || validate_persisted_records(state))

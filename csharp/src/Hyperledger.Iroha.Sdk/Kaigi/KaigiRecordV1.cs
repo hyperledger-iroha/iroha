@@ -199,7 +199,7 @@ internal static class KaigiRecordJsonV1
         else if (value.ValueKind == JsonValueKind.Array)
             foreach (var child in value.EnumerateArray()) RequireUniqueRecursive(child);
     }
-    private static Dictionary<string, JsonElement> Object(JsonElement value, params string[] fields)
+    internal static Dictionary<string, JsonElement> Object(JsonElement value, params string[] fields)
     {
         if (value.ValueKind != JsonValueKind.Object) throw new ArgumentException("Kaigi JSON requires an object.");
         var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -214,10 +214,10 @@ internal static class KaigiRecordJsonV1
         if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > maximum) throw new ArgumentException("Invalid or oversized Kaigi JSON array.");
         return value.EnumerateArray().ToArray();
     }
-    private static string String(JsonElement value) => value.ValueKind == JsonValueKind.String ? value.GetString()! : throw new ArgumentException("Kaigi JSON requires a string.");
+    internal static string String(JsonElement value) => value.ValueKind == JsonValueKind.String ? value.GetString()! : throw new ArgumentException("Kaigi JSON requires a string.");
     private static string? OptionalString(JsonElement value) => value.ValueKind == JsonValueKind.Null ? null : String(value);
-    private static ulong U64(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetUInt64(out var number) ? number : throw new ArgumentException("Kaigi JSON requires a u64 integer.");
-    private static uint U32(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetUInt32(out var number) ? number : throw new ArgumentException("Kaigi JSON requires a u32 integer.");
-    private static ulong? OptionalU64(JsonElement value) => value.ValueKind == JsonValueKind.Null ? null : U64(value);
+    internal static ulong U64(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetUInt64(out var number) ? number : throw new ArgumentException("Kaigi JSON requires a u64 integer.");
+    internal static uint U32(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetUInt32(out var number) ? number : throw new ArgumentException("Kaigi JSON requires a u32 integer.");
+    internal static ulong? OptionalU64(JsonElement value) => value.ValueKind == JsonValueKind.Null ? null : U64(value);
     private static uint? OptionalU32(JsonElement value) => value.ValueKind == JsonValueKind.Null ? null : U32(value);
 }

@@ -13,4 +13,6 @@ public enum CurveId : byte
     Gost512A = 13,
     Gost512B = 14,
     Sm2 = 15,
+    MlDsa87 = 16,
+    AigisSig2Sm3 = 17,
 }

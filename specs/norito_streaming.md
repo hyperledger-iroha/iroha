@@ -217,7 +217,7 @@ captures the key points so implementers can line them up with the codec spec.
 - Shipping streaming QUIC is temporarily fail-closed before endpoint creation.
   `StreamingServer::bind` and `StreamingClient::connect` return a transport
   configuration error pending complete qualification of locked quinn-proto
-  0.11.18. This dependency fixes the known memory and panic paths; local
+  0.11.19. This dependency fixes the known memory and panic paths; local
   DATAGRAM and stream tests remain component requalification evidence.
 - Streaming QUIC is fail-closed on server identity. `StreamingServer` exposes
   the fingerprint of its self-signed leaf certificate, and callers must
@@ -281,7 +281,7 @@ captures the key points so implementers can line them up with the codec spec.
   lock, so frames cannot cross the policy transition under a stale limit. A
   continuously drained, count-and-byte-bounded application inbox bounds frames
   once the pump receives them. That implementation and its DATAGRAM-on tests
-  exercise private requalification. Locked `quinn-proto` 0.11.18 charges
+  exercise private requalification. Locked `quinn-proto` 0.11.19 charges
   the dependency-owned queues by payload plus fixed per-entry overhead. Private
   DATAGRAM transport requires receive and send buffers large enough for a
   maximum payload plus one entry; incomplete or out-of-range geometry fails.
@@ -415,81 +415,53 @@ lists.
 
 ### Kaigi Sessions
 
-Kaigi provides paid, real-time audio/video rooms on the Sora Nexus. Hosts
-can orchestrate sessions entirely through ISIs, and every transition consumes
-gas deterministically:
+Kaigi records meeting rights and usage reports. The [authorization and
+retained-state contract](kaigi_privacy_design.md) defines admission, proof
+inputs, time bounds and relay checks. [Typed calls](kaigi_sessions.md) add
+certified membership, media keys and payment for acknowledged service. The Rust SDK
+encrypts their [media](soranet/kaigi_over_soranet.md#media-keys-and-rooms) and can carry it
+over a [SoraNet relay and hub](soranet/kaigi_over_soranet.md) or any other transport.
 
-- `CreateKaigi` registers a call under a domain with host-provided billing
-  metadata (`gas_rate_per_minute`, optional billing account, capacity limits).
-  Initial relay manifests pass the same future-expiry, configured-allowlist,
-  registration, and HPKE-key checks as later manifest replacements.
-- `JoinKaigi`/`LeaveKaigi` manage participant rosters while enforcing the
-  configured capacity caps and host authorization.
-- `EndKaigi` freezes the session and stamps a closing timestamp between call
-  creation and the current block time; subsequent roster, usage,
-  relay-manifest, and relay-health mutations are rejected.
-- `RecordKaigiUsage` appends metered segments so billing totals (duration and
-  gas) accumulate inside the call record. Counter overflow rejects the segment
-  instead of silently clamping an accepted usage record.
-- `RegisterKaigiRelay` creates or rotates one validated relay descriptor under
-  a global 500-entry bound. Exact duplicate registrations are event-free
-  no-ops. `UnregisterKaigiRelay` removes the descriptor and retained health
-  feedback for that active account-ID lineage; existing manifests keep their
-  pinned hop keys, while future manifest admission rejects the retired relay.
-- `ReportKaigiRelayHealth` retains only monotonically newer observations per
-  relay. Reports beyond the current block time and older observations reject;
-  every non-identical equal-timestamp report rejects, including reports from a
-  different call. Exact duplicates succeed without rewriting state or emitting
-  events. Feedback is diagnostic and does not override relay governance or
-  manifest admission.
-- The ledger emits compact `KaigiRosterSummary`, `KaigiRelayManifestUpdated`,
-  `KaigiUsageSummary`, `KaigiRelayUnregistered`, and `KaigiStatusChanged`
-  domain events for successful changes. Reserved metadata mutation events stay
-  internal to trigger processing, so public subscribers can monitor sessions
-  without receiving the full stored payloads.
+- `CreateKaigi` fixes the host, reporting rate, room policy and capacity. The
+  call expires 24 hours after creation. A scheduled start is advisory.
+- Authenticated rooms require one host invitation for each participant-signed
+  join. Public rooms permit self-join unless the host removed the participant.
+  Hosts can cancel invitations and remove members. Both proof modes expose
+  account identities on the ledger.
+- Before expiry, the host ends the session at block time. From expiry any
+  registered account can finalize the call at its exact deadline by submitting
+  `EndKaigi` with only the call ID. Finalization releases account dependencies.
+- The host reports duration and the difference between successive cumulative
+  charges, rounded up once at the original per-minute rate. Totals use checked
+  arithmetic. No asset transfer or independent metering follows from a report.
+- Relay registration grants an operator-renewable one-hour lease. Every hop
+  must remain authorized through manifest expiry, within the call lifetime.
+  Active, unexpired routes pin the descriptor key. Feedback is diagnostic,
+  requires a current registration and cannot be backdated across reports.
+- Public subscribers receive compact roster, usage, relay and status summaries.
+  Reserved metadata changes stay internal to trigger processing.
 
-### CLI Helpers
+### CLI helpers
 
-Operators can curate Kaigi calls directly from the CLI:
+Select the indicated signer's configuration for each command. This example
+uses an authenticated transparent call with a rate of 750 units per minute.
 
 ```bash
-# Register a session
-iroha app kaigi create --domain streaming.universal --call-name daily --host <i105-account-id> \
-  --privacy-mode transparent --room-policy public \
-  --relay-manifest manifests/torii.json
-
-# Join/leave flows for participants
-iroha app kaigi join --domain streaming.universal --call-name daily --participant <i105-account-id>
-iroha app kaigi leave --domain streaming.universal --call-name daily --participant <i105-account-id>
-
-# Record billable usage (milliseconds + gas)
-iroha app kaigi record-usage --domain streaming.universal --call-name daily \
+iroha --config host.toml app kaigi create --domain streaming.universal --call-name daily \
+  --host "$HOST" --privacy-mode transparent --room-policy authenticated --gas-rate-per-minute 750
+iroha --config host.toml app kaigi invite --domain streaming.universal --call-name daily --participant "$MEMBER"
+iroha --config member.toml app kaigi join --domain streaming.universal --call-name daily --participant "$MEMBER"
+iroha --config host.toml app kaigi record-usage --domain streaming.universal --call-name daily \
   --duration-ms 120000 --billed-gas 1500
+iroha --config member.toml app kaigi leave --domain streaming.universal --call-name daily --participant "$MEMBER"
+iroha --config host.toml app kaigi end --domain streaming.universal --call-name daily
 ```
 
-Each subcommand feeds the standard CLI submission pipeline, so flags like
-`--metadata-json` and hex proofs integrate with existing transaction handling.
-
-Calls are materialised as deterministic entries in the hosting domain’s
-metadata using the key prefix `kaigi__<name>`. Each record stores the host,
-participant list, accumulated usage, and arbitrary metadata for downstream
-applications. Because the records live alongside canonical `DomainEvent`
-metadata updates, downstream indexers can subscribe to standard metadata events
-to monitor call creation, join/leave churn, and usage reporting.
-Hosts record the intended viewer policy via `--room-policy`. Public rooms map
-to the reserved `stream.kaigi.public` category and authenticated rooms to the
-reserved authenticated category. These remain on-chain intent only: V1 disables
-all token-bearing filesystem exit publication/catalog admission until RouteOpen
-binds a cryptographic viewer credential and authoritative segment proof and the
-producer supports durable revocation. A caller-provided flag is never authority.
-When omitted, rooms default to requiring authentication.
-Hosts may optionally advertise a `scheduled_start_ms`, which is preserved
-alongside the actual `created_at_ms` timestamp recorded at admission time.
-Sessions can opt into `privacy_mode = ZkRosterV1`, replacing the on-ledger
-participant list with commitment/nullifier sets and attaching an optional
-`relay_manifest` (presently stored as a compact Norito JSON blob) that
-describes the onion-routing path for control/data channels. Transparent
-deployments keep the classic roster while new privacy fields remain empty.
+The host uses `revoke` with the same arguments as `invite` to withdraw a grant
+or evict a member. For a proof-bearing private action supply the signer's own
+`--secret-file`. A first private join also needs the original host via `--host`.
+The same commands work for both kinds of call. A baseline record lives under
+`kaigi__<name>` in protected domain metadata, and a typed call in `world.kaigi_calls`.
 
 ## Tests
 
@@ -731,7 +703,8 @@ Operators enable bundled mode in four repeatable steps:
    `bundled_gpu_handle_rejects_cpu_viewers`
    (`integration_tests/tests/streaming/mod.rs`) keep the multi-viewer normalization story
    honest—run them when changing capability bits to ensure CPU-only and GPU-only publishers still
-   treat each viewer independently.
+   treat each viewer independently. The tests that need a GPU publisher are ignored by default;
+   run them with `--features norito/codec-gpu-metal` (or `norito/codec-gpu-cuda`) and `-- --ignored`.
 3. **Fleet rollout.** Roll the config through the remaining nodes, watching the
    `bundle_tables_checksum` metric and `streaming_encode_*` / `streaming_decode_*`
    counters for regressions. Update the operator runbook with the selected

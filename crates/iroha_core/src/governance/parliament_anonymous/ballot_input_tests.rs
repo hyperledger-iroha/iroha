@@ -111,11 +111,11 @@ const FIXTURES: [Fixture; 5] = [
 /// `print_fixture_stamp_targets` prints; the `mine_fixture_stamp` example of
 /// `iroha_parliament_ballot` finds one.
 const STAMPS: [u64; 5] = [
-    320_215_013,
-    2_641_794,
-    351_904_051,
-    153_063_640,
-    123_913_680,
+    1_101_099_917,
+    88_060_810,
+    7_044_663,
+    597_593_914,
+    154_566_946,
 ];
 
 /// Byte of the proof flipped in a forged fixture.
@@ -231,9 +231,21 @@ fn torii_opening_files() -> [(&'static str, Vec<u8>); 4] {
     )
     .unwrap();
     let target = StampTargetV1::for_ballot(&choice, board.context().context()).unwrap();
-    // Mined from zero against the signed-origin proof. All 28 work bits are checked again.
-    let nonce = AdmissionNonceV1::new(nonce(53_752_413));
-    assert!(target.accepts(&nonce));
+    // Keep the public nonce beside the generated files so it can be re-mined and
+    // checked with the same test binary after a signed fixture input changes.
+    let offset = std::fs::read_to_string(torii_opening_directory().join("stamp-offset.txt"))
+        .expect("Torii opening stamp offset")
+        .trim()
+        .parse::<u64>()
+        .expect("decimal Torii opening stamp offset");
+    let nonce = AdmissionNonceV1::new(nonce(offset));
+    assert_eq!(target.difficulty_bits(), 28);
+    assert!(
+        target.accepts(&nonce),
+        "Torii opening payload_digest={} difficulty_bits={} offset={offset}",
+        hex::encode(target.payload_digest().as_bytes()),
+        target.difficulty_bits()
+    );
     [
         (
             "attempt.nrt",
@@ -770,6 +782,34 @@ fn the_block_budget_charges_one_reservation_and_the_copied_bytes_per_ballot() {
         check(&rows, &[&ballots[0], &ballots[1]]),
         Err(BallotBudgetErrorV1::Bytes { limit })
     );
+}
+
+#[test]
+fn a_small_actual_context_cannot_take_another_reserved_proposal_slot() {
+    let (mut rows, _) = deliberating();
+    let limit = iroha_data_model::parameter::ParliamentBallotParametersV1::MIN_VERIFIER_INPUT_BYTES;
+    rows.ballot_budget = Some((8, 2 * limit - 1));
+    let state = rows.state();
+    let view = state.view();
+    let world = view.world();
+    let mut full = BallotBlockBudgetV1::of(world.parameters()).unwrap();
+    let mut honest = full.for_proposal();
+    assert_eq!(full.proposal_slots(), 1);
+    let one = verifier_input_bytes(
+        |scope| world.parliament_anonymous_boards().get(scope),
+        &envelope(AYE_0),
+    )
+    .unwrap();
+    assert!(2 * one < 2 * limit - 1);
+    full.charge(one).unwrap();
+    full.charge(one).unwrap();
+    honest.charge(one).unwrap();
+    let remaining = honest;
+    assert!(matches!(
+        honest.charge(one),
+        Err(BallotBudgetErrorV1::Reservations { .. })
+    ));
+    assert_eq!(honest, remaining);
 }
 
 #[test]

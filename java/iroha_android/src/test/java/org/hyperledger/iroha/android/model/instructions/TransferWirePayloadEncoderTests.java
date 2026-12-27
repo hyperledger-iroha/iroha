@@ -3,9 +3,14 @@
 
 package org.hyperledger.iroha.android.model.instructions;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Map;
 import org.hyperledger.iroha.android.address.AccountAddress;
-import org.hyperledger.iroha.android.crypto.MlDsaPublicKeyAdmission;
+import org.hyperledger.iroha.android.client.JsonParser;
 import org.hyperledger.iroha.android.model.InstructionBox;
 import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.hyperledger.iroha.android.client.TairaTestnetProfile;
@@ -33,9 +38,9 @@ public final class TransferWirePayloadEncoderTests {
     encodeAssetTransferRejectsMalformedScopeSuffix();
     decodeAssetTransferRejectsUnsupportedDiscriminant();
     decodeAccountIdRejectsTrailingBytes();
-    encodeAssetTransferAcceptsMlDsaI105WhenCurveSupportEnabled();
-    encodeAssetTransferAcceptsGostI105WhenCurveSupportEnabled();
-    encodeAssetTransferAcceptsSm2I105WhenCurveSupportEnabled();
+    encodeAssetTransferAcceptsMlDsaI105();
+    encodeAssetTransferAcceptsGostI105();
+    encodeAssetTransferAcceptsSm2I105();
     System.out.println("[IrohaAndroid] TransferWirePayloadEncoder tests passed.");
   }
 
@@ -232,54 +237,69 @@ public final class TransferWirePayloadEncoderTests {
     assert threw : "AccountId payloads with trailing bytes must be rejected";
   }
 
-  private static void encodeAssetTransferAcceptsMlDsaI105WhenCurveSupportEnabled()
-      throws Exception {
-    assertI105CurveAccepted(
-        "ml-dsa",
-        AccountAddress.CurveSupportConfig.builder().allowMlDsa(true).build(),
-        (byte) 0x11);
+  private static void encodeAssetTransferAcceptsMlDsaI105() throws Exception {
+    assertI105CurveAccepted("ml-dsa");
   }
 
-  private static void encodeAssetTransferAcceptsGostI105WhenCurveSupportEnabled()
-      throws Exception {
-    assertI105CurveAccepted(
-        "gost256a",
-        AccountAddress.CurveSupportConfig.builder().allowGost(true).build(),
-        (byte) 0x22);
+  private static void encodeAssetTransferAcceptsGostI105() throws Exception {
+    assertI105CurveAccepted("gost3410-2012-256-paramset-a");
   }
 
-  private static void encodeAssetTransferAcceptsSm2I105WhenCurveSupportEnabled()
-      throws Exception {
-    assertI105CurveAccepted(
-        "sm2",
-        AccountAddress.CurveSupportConfig.builder().allowSm2(true).build(),
-        (byte) 0x33);
+  private static void encodeAssetTransferAcceptsSm2I105() throws Exception {
+    assertI105CurveAccepted("sm2");
   }
 
-  private static void assertI105CurveAccepted(
-      final String algorithm,
-      final AccountAddress.CurveSupportConfig curveSupport,
-      final byte keyFill)
-      throws Exception {
-    final int keyLength =
-        "ml-dsa".equals(algorithm) ? MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH : 32;
-    final byte[] key = filledKey(keyFill, keyLength);
-    final String definitionAddress = TestAssetDefinitionIds.PRIMARY;
-    final String i105AccountId;
+  /** Uses the real public key that Rust published for this algorithm. */
+  private static void assertI105CurveAccepted(final String algorithm) throws Exception {
+    final Map<String, Object> entry = accountFixture(algorithm);
+    final AccountAddress address =
+        AccountAddress.fromAccount(unhex((String) entry.get("public_key_hex")), algorithm);
+    assert entry.get("canonical_address_hex").equals(hex(address.canonicalBytes()))
+        : algorithm + " key must give the account commitment that Rust published";
 
-    AccountAddress.configureCurveSupport(curveSupport);
-    try {
-      final AccountAddress address = AccountAddress.fromAccount(key, algorithm);
-      i105AccountId = address.toI105(TairaTestnetProfile.I105_DISCRIMINANT);
-      final InstructionBox box =
-          TransferWirePayloadEncoder.encodeAssetTransfer(
-              definitionAddress + "#" + i105AccountId, "10", i105AccountId);
+    final String i105AccountId = address.toI105(TairaTestnetProfile.I105_DISCRIMINANT);
+    final InstructionBox box =
+        TransferWirePayloadEncoder.encodeAssetTransfer(
+            TestAssetDefinitionIds.PRIMARY + "#" + i105AccountId, "10", i105AccountId);
 
-      assert wirePayloadBytes(box).length > 0
-          : "I105 " + algorithm + " account ids must encode transfer payloads";
-    } finally {
-      AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
+    assert wirePayloadBytes(box).length > 0
+        : "I105 " + algorithm + " account ids must encode transfer payloads";
+    assert i105AccountId.equals(
+            TransferWirePayloadEncoder.decodeAssetTransferPayload(
+                    wirePayloadBytes(box), TairaTestnetProfile.I105_DISCRIMINANT)
+                .destinationAccountId())
+        : algorithm + " destination must round-trip";
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> accountFixture(final String name) throws Exception {
+    Path cursor = Paths.get("").toAbsolutePath();
+    while (cursor != null) {
+      final Path candidate = cursor.resolve("fixtures/account/multisig_wire_v1.json");
+      if (Files.isRegularFile(candidate)) {
+        final Map<String, Object> fixture =
+            (Map<String, Object>)
+                JsonParser.parse(
+                    new String(Files.readAllBytes(candidate), StandardCharsets.UTF_8));
+        for (final Object item : (Iterable<?>) fixture.get("positive")) {
+          final Map<String, Object> entry = (Map<String, Object>) item;
+          if (name.equals(entry.get("name"))) {
+            return entry;
+          }
+        }
+        throw new AssertionError("account fixture has no case " + name);
+      }
+      cursor = cursor.getParent();
     }
+    throw new AssertionError("fixtures/account/multisig_wire_v1.json was not found");
+  }
+
+  private static byte[] unhex(final String value) {
+    final byte[] bytes = new byte[value.length() / 2];
+    for (int index = 0; index < bytes.length; index++) {
+      bytes[index] = (byte) Integer.parseInt(value.substring(2 * index, 2 * index + 2), 16);
+    }
+    return bytes;
   }
 
   private static byte[] wirePayloadBytes(final InstructionBox box) {
@@ -287,12 +307,6 @@ public final class TransferWirePayloadEncoderTests {
       throw new AssertionError("expected wire payload");
     }
     return wirePayload.payloadBytes();
-  }
-
-  private static byte[] filledKey(final byte fill, final int length) {
-    final byte[] key = new byte[length];
-    Arrays.fill(key, fill);
-    return key;
   }
 
   private static String tairaAccountId(final int seed) {

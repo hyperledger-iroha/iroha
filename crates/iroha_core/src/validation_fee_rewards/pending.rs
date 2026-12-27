@@ -58,9 +58,9 @@ pub fn pending_fee_reward(
         account: account.clone(),
         asset,
         amount: quantity(amount_minor, 9)?,
+        expected_claim_sequence: claim_sequence(world, &binding, &original)?.next,
         beneficiary_id: original,
         beneficiary_revision: owner.revision,
-        expected_claim_sequence: state.next_claim,
         lifecycle_seal: binding
             .lifecycle_seal()
             .map_err(|error| fail(error.to_string()))?,
@@ -121,7 +121,10 @@ mod tests {
             .unwrap();
             assert_eq!(pending.amount, quantity(7, 9).unwrap());
             assert_eq!(pending.beneficiary_id, original);
-            assert_eq!(pending.expected_claim_sequence, 3);
+            assert_eq!(
+                pending.expected_claim_sequence, 0,
+                "unrelated receipts do not consume this beneficiary's sequence"
+            );
             assert_eq!(pending.lifecycle_seal, binding.lifecycle_seal().unwrap());
             assert!(!pending.claimable);
             let encoded = norito::to_bytes(&pending).unwrap();

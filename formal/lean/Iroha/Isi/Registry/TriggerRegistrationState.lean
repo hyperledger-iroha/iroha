@@ -103,7 +103,6 @@ structure State where
   depth : Nat
   metadataBound : Option UInt64
   cadence : UInt64
-  fuel : UInt64
   cycleBound : UInt64
   output : OutputPolicy
   ironwoodGroups : List (List (Nat × Bool))

@@ -18,10 +18,7 @@ import {
 const TEXT_MUST_BE_A_NON_EMPTY_STRING = " must be a non-empty string";
 const TEXT_MUST_BE_A_CANONICAL_BASE58_ASSET_DEFINITION_ID = " must be a canonical Base58 asset definition id";
 const TEXT_MUST_BE_A_CANONICAL_I105_ACCOUNT_ID = " must be a canonical I105 account id";
-const TEXT_DOMAIN_DATASPACE_FORM = "<domain>.<dataspace> form";
-const TEXT_DATASPACE_OR_NAME = "<dataspace> or <name>";
 const TEXT_MUST_BE_AN_EVEN_LENGTH_HEXADECIMAL_STRING = " must be an even-length hexadecimal string";
-const TEXT_MUST_USE_NAME = " must use <name>";
 
 
 export { ValidationError, ValidationErrorCode };
@@ -51,6 +48,23 @@ export function canonicalizeMultihashHex(value, name) {
 
 /** Format a public key with lowercase varints and uppercase key bytes, as on the Rust wire. */
 export function canonicalPublicKeyMultihashHex(value, name) {
+  return publicKeyMultihashParts(value, name).canonical;
+}
+
+/** Read the exact Rust wire spelling, with minimal varints for both code and length. */
+export function parseCanonicalPublicKeyMultihash(value, name) {
+  const { canonical, bytes, fnEnd, lenEnd, payload } = publicKeyMultihashParts(value, name);
+  if (
+    canonical !== value ||
+    (fnEnd > 0 && bytes[fnEnd] === 0) ||
+    (lenEnd > fnEnd + 1 && bytes[lenEnd] === 0)
+  ) {
+    fail(ValidationErrorCode.INVALID_MULTIHASH, `${name} must be a canonical public key`, name);
+  }
+  return { multicodec: decodeVarint(bytes, 0, fnEnd, name), payload };
+}
+
+function publicKeyMultihashParts(value, name) {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length % 2 !== 0) {
     fail(
@@ -125,7 +139,7 @@ export function canonicalPublicKeyMultihashHex(value, name) {
   const lenHex = bytes.subarray(fnEnd + 1, lenEnd + 1).toString(HEX_ENCODING);
   const payloadHex = payload.toString(HEX_ENCODING).toUpperCase();
 
-  return `${fnHex}${lenHex}${payloadHex}`;
+  return { canonical: `${fnHex}${lenHex}${payloadHex}`, bytes, fnEnd, lenEnd, payload };
 }
 
 export function normalizeIdentifierInput(value, normalization, name = "identifier") {
@@ -487,6 +501,15 @@ export function tryNormalizeAssetDefinitionId(value, name = "asset_definition_id
   }
 }
 
+/** Read one exact asset balance suffix. Zero is a valid data space ID. */
+export function parseAssetBalanceScope(scope) {
+  if (typeof scope !== "string") return null;
+  const match = /^dataspace:(0|[1-9][0-9]{0,19})$/u.exec(scope);
+  if (!match) return null;
+  const id = BigInt(match[1]);
+  return id <= 0xffff_ffff_ffff_ffffn ? id : null;
+}
+
 export function normalizeAssetHoldingId(value, name) {
   const raw = assertString(value, name).trim();
   if (raw.length === 0) {
@@ -506,30 +529,32 @@ export function normalizeAssetHoldingId(value, name) {
   if (scope === undefined) {
     return `${normalizedAssetId}#${normalizedAccountId}`;
   }
-  const scopeMatch = /^dataspace:(\d+)$/.exec(scope);
-  if (!scopeMatch) {
+  if (parseAssetBalanceScope(scope) === null) {
     fail(
       ValidationErrorCode.INVALID_ASSET_ID,
       `${name}.scope must use 'dataspace:<id>' when present`,
       name,
     );
   }
-  return `${normalizedAssetId}#${normalizedAccountId}#dataspace:${scopeMatch[1]}`;
+  return `${normalizedAssetId}#${normalizedAccountId}#${scope}`;
 }
 
 export function composeAssetHoldingId(assetId, accountId, dataspaceId, name = "asset_holding_id") {
   const normalizedAssetId = normalizeAssetDefinitionId(assetId, `${name}.assetId`);
   const normalizedAccountId = normalizeAccountId(accountId, `${name}.accountId`);
-  const scope = String(dataspaceId ?? "").trim();
-  if (!scope) return `${normalizedAssetId}#${normalizedAccountId}`;
-  if (!/^\d+$/.test(scope)) {
+  if (dataspaceId === null || dataspaceId === undefined) {
+    return `${normalizedAssetId}#${normalizedAccountId}`;
+  }
+  const exact = typeof dataspaceId === "string" || Number.isSafeInteger(dataspaceId);
+  const scope = exact ? `dataspace:${dataspaceId}` : null;
+  if (parseAssetBalanceScope(scope) === null) {
     fail(
       ValidationErrorCode.INVALID_ASSET_ID,
-      `${name}.scope must use decimal digits when present`,
+      `${name}.scope must be an exact unsigned 64-bit decimal data space ID`,
       `${name}.scope`,
     );
   }
-  return `${normalizedAssetId}#${normalizedAccountId}#dataspace:${scope}`;
+  return `${normalizedAssetId}#${normalizedAccountId}#${scope}`;
 }
 
 export function extractAssetDefinitionId(value, name = "asset_id") {
@@ -612,63 +637,27 @@ export function normalizeToriiAccountReference(value, name = "account_id") {
   return tryNormalizeI105AccountId(literal, name) ?? "";
 }
 
-function normalizeAliasScope(scope, name, separator) {
-  const parts = scope.split(".");
-  if (parts.length === 0 || parts.length > 2) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  for (const part of parts) {
-    if (!ALIAS_SCOPE_SEGMENT_PATTERN.test(part)) {
-      fail(
-        ValidationErrorCode.INVALID_STRING,
-        `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-        name,
-      );
-    }
-  }
-  return parts.join(".");
+function isAliasScope(scope) {
+  const parts = scope.split(".", 3);
+  return parts.length <= 2 && parts.every((part) => ALIAS_SCOPE_SEGMENT_PATTERN.test(part));
 }
 
 function normalizeScopedAlias(value, name, separator, options = {}) {
-  const raw = assertString(value, name).trim();
-  if (raw.length === 0 || /\s/.test(raw)) {
+  const alias = assertString(value, name).trim().toLowerCase();
+  const [local, scope, extra] = alias.split(separator, 3);
+  if (
+    !local || !scope || extra !== undefined || /\s/.test(alias) ||
+    !ALIAS_LOCAL_PATTERN.test(local) ||
+    (options.rejectI105Local && tryNormalizeI105AccountId(local, `${name}.local`)) ||
+    !isAliasScope(scope)
+  ) {
     fail(
       ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
+      `${name} must use <name>${separator}<dataspace> or <name>${separator}<domain>.<dataspace> form`,
       name,
     );
   }
-  const firstIndex = raw.indexOf(separator);
-  const lastIndex = raw.lastIndexOf(separator);
-  if (firstIndex <= 0 || firstIndex !== lastIndex || lastIndex >= raw.length - 1) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  const local = raw.slice(0, firstIndex).trim().toLowerCase();
-  const scope = raw.slice(lastIndex + 1).trim().toLowerCase();
-  if (!ALIAS_LOCAL_PATTERN.test(local)) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  if (options.rejectI105Local && tryNormalizeI105AccountId(local, `${name}.local`)) {
-    fail(
-      ValidationErrorCode.INVALID_STRING,
-      `${name}${TEXT_MUST_USE_NAME}${separator}${TEXT_DATASPACE_OR_NAME}${separator}${TEXT_DOMAIN_DATASPACE_FORM}`,
-      name,
-    );
-  }
-  const normalizedScope = normalizeAliasScope(scope, name, separator);
-  return `${local}${separator}${normalizedScope}`;
+  return alias;
 }
 
 export function normalizeAccountAliasFqn(value, name = "alias_fqn") {

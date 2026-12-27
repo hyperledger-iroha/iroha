@@ -296,6 +296,7 @@ class DaToriiClient private constructor(builder: Builder) : AutoCloseable {
         private val AUTH_HEADERS = setOf(
             CanonicalRequestSigner.HEADER_ACCOUNT, CanonicalRequestSigner.HEADER_SIGNATURE,
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS, CanonicalRequestSigner.HEADER_NONCE,
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY,
         )
         private const val REQUEST_MAX_BYTES = 64 * 1024
         private const val RESPONSE_MAX_BYTES = 8 * 1024 * 1024

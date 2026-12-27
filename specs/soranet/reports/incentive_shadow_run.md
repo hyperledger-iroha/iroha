@@ -1,158 +1,128 @@
 ---
-title: SoraNet Relay Incentive Shadow Simulation
-summary: Methodology and tooling for 60-day relay incentive shadow runs across live telemetry.
+title: SoraNet Relay Incentive Shadow Run
+summary: How to run, sign and verify the 60-day relay incentive shadow run.
 ---
 
 # Overview
 
-To promote relay incentives safely, the economics and networking teams must replay long
-telemetry windows and verify that payout weights remain fair, resistant to latency regressions,
-and resilient to DoS strategies. The `iroha app sorafs incentives service shadow-run` command
-replays Norito-encoded telemetry snapshots against the treasury reward engine and
-produces fairness diagnostics without minting on-ledger payouts.
+A shadow run calculates the payout of every approved relay epoch in a window. It
+uses the same signed reports and the same reward engine as the payout daemon, but
+it changes no ledger and issues nothing. Sora Parliament needs a signed 60-day
+shadow run before it can enable automatic payouts.
 
-This report captures the simulation workflow and the artefacts required to publish
-the mandatory **60-day shadow run** before enabling automated payouts.
+**No qualifying shadow run exists yet.** The retained
+[fixture](#illustrative-fixture) is an example of a report, not evidence.
 
 ## Prerequisites
 
-- A fresh incentives state initialised with the production reward configuration
-  (`iroha app sorafs incentives service init ...`).
-- A daemon config JSON mapping relay fingerprints to beneficiary accounts and bond entries
-  (see `DaemonConfigFile` in `crates/iroha_cli/src/commands/sorafs.rs`).
-- A telemetry spool directory containing Norito-encoded `RelayEpochMetricsV1`
-  snapshots named `relay-<hex>-epoch-<n>.to`. These are the snapshots emitted by the
-  orchestrator metrics log (`RewardConfig::metrics_log_path`).
-- Optional output directory for writing the generated JSON report.
+- The approved budget digest from independently authenticated governance records.
+- The approved reward configuration. Its payout routes decide which relay epochs
+  must be present. Without an approval, use a candidate configuration together with
+  the digest from `budget-digest`. Such a run tests the parameters only.
+- A directory with one [closed relay epoch](../relay_incentive_plan.md#closed-epoch-acceptance)
+  named `relay-<hex>-epoch-<n>.to` for every approved relay and epoch in the window.
+  Relay telemetry and the orchestrator metrics log are not accepted.
 
-## Running the Shadow Simulation
+Epochs are 3,600 seconds long, so 60 days are 1,440 epochs per relay. One report
+can cover up to 1,000,000 relay epochs.
+
+## Running the shadow run
 
 ```bash
 iroha app sorafs incentives service shadow-run \
-  --state artifacts/incentives/shadow_state.json \
-  --config configs/sorafs/shadow_daemon.json \
-  --metrics-dir telemetry/soranet/relay_metrics \
-  --report-out reports/soranet/incentive_shadow_run.json \
-  --pretty
+  --approved-budget "$APPROVED_BUDGET" \
+  --config reward_config.json \
+  --first-epoch "$FIRST" --last-epoch "$LAST" \
+  --metrics-dir closed \
+  --report-out shadow_run.json
 ```
 
 The command:
 
-1. Replays every metrics snapshot in the directory (sorted by epoch and relay).
-2. Evaluates the reward calculator using the supplied bond entries and beneficiaries.
-3. Emits a fairness report capturing payout distribution, warning/suspended epochs,
-   and per-relay averages.
-4. Leaves the on-disk state untouched unless you explicitly persist it with the usual
-   `process` command.
+1. Lists every relay epoch that the approved routes require in the window.
+2. Verifies the auditor signature, the measurements and the schedule of each report.
+3. Calculates the score and payout with the reward engine and again with the
+   independent implementation in `reward_recompute.rs`.
+4. With `--state <ledger>`, compares each calculated payout with the payout that the
+   ledger records.
+5. Prints the report. It exits with an error and writes no file unless the report
+   is clean.
 
-> ⚠️ **NOTE:** Run the simulation against a clone of the incentives state to keep
-> replayed payouts separate from production accounting.
+A report is clean when these four lists are empty:
 
-## Sample Output (synthetic data)
+| List | Content |
+|---|---|
+| `missing` | Required relay epochs without a report. |
+| `rejected` | Reports that fail verification, belong to another epoch or relay, or for which the two calculations differ. |
+| `unexpected` | Other `.to` files in the directory, except reports with a valid name from outside the window. |
+| `ledger_differences` | With `--state`, payouts of the window that the ledger lacks, records differently than the signed evidence, or records without an approved route in this budget. |
 
-```json
-{
-  "processed_payouts": 3,
-  "total_relays": 2,
-  "total_payout_nanos": 450000000000,
-  "gini_coefficient": 0.044444444444444446,
-  "top_relay_share": 0.5555555555555556,
-  "zero_score_epochs": 0,
-  "warning_epochs": 1,
-  "suspended_epochs": 0,
-  "average_availability_per_mille": 983.3333333333334,
-  "average_bandwidth_per_mille": 933.3333333333334,
-  "relays": [
-    {
-      "relay_id_hex": "2121212121212121212121212121212121212121212121212121212121212121",
-      "epochs": 2,
-      "payout_nanos": 250000000000,
-      "average_payout_nanos": 125000000000.0,
-      "average_score_per_mille": 960.0,
-      "average_availability_per_mille": 986.0,
-      "average_bandwidth_per_mille": 900.0,
-      "warning_epochs": 1,
-      "suspended_epochs": 0,
-      "zero_score_epochs": 0
-    },
-    {
-      "relay_id_hex": "4343434343434343434343434343434343434343434343434343434343434343",
-      "epochs": 1,
-      "payout_nanos": 200000000000,
-      "average_payout_nanos": 200000000000.0,
-      "average_score_per_mille": 1000.0,
-      "average_availability_per_mille": 944.0,
-      "average_bandwidth_per_mille": 1000.0,
-      "warning_epochs": 0,
-      "suspended_epochs": 0,
-      "zero_score_epochs": 0
-    }
-  ],
-  "skipped_missing_config": 0,
-  "skipped_missing_bond": 0,
-  "skipped_duplicate": 0,
-  "errors": []
-}
+The report also holds the budget digest, network, window, tool version, the BLAKE3
+digest of every input file, the score, payout and skip reason of every epoch, the
+totals per relay, the Gini coefficient and the largest relay's share. All values are
+integers. Nothing depends on the time of the run, so the same inputs and tool version
+always give the same bytes.
+
+Use `--state` with the staging ledger. `service reconcile` proves that the payments equal
+the ledger, and only this comparison proves that the ledger equals the signed evidence.
+The report names the ledger by its digest, so keep the exact file for verification.
+
+A clean report proves that the inputs are complete and the arithmetic is right. It
+does not judge whether the distribution is fair, whether the auditor's uptime and
+compliance verdicts are true, or whether latency suffered. Those need a separate
+analysis.
+
+## Signing and verification
+
+The operator signs a clean report with the key of the client configuration. The same
+command signs [reconciliation](../relay_incentive_plan.md#reconciliation) reports.
+
+```bash
+iroha --config operator.toml app sorafs incentives service sign-report \
+  --report shadow_run.json --signature-out shadow_run.sig
 ```
 
-The example above uses synthetic telemetry bundled with the CLI tests; real runs
-must be carried out on the 60-day production spool to validate fairness and
-latency behaviour. The report highlights warning epochs and provides a quick
-view of payout skew (via the Gini coefficient and top-share percentage).
+The signature is a hexadecimal line over the BLAKE3 derive-key digest of the report
+with the context `iroha.soranet.reward-report.v1`.
 
-## Production 60-Day Replay (2025-10-01 -> 2025-11-29)
+A reviewer obtains the signer's public key independently and repeats the run:
 
-The first production replay used commit `9f84f3c7d6ab4d42f3c917e62c13a2ec7fd1f034`
-and the live telemetry window `2025-10-01_2025-11-29`. The signed artefacts live
-under `fixtures/documentation/soranet_incentive_shadow_run.{json,pub,sig}` and capture
-360 processed payouts across the six active relays.
+```bash
+iroha app sorafs incentives service shadow-run \
+  --approved-budget "$APPROVED_BUDGET" \
+  --config reward_config.json \
+  --first-epoch "$FIRST" --last-epoch "$LAST" \
+  --metrics-dir closed \
+  --verify-report shadow_run.json --signature shadow_run.sig \
+  --public-key "$SIGNER_PUBLIC_KEY"
+```
 
-**Key metrics**
+Verification succeeds only if the recalculated report is clean and identical to the
+file and the signature belongs to that key. A signature alone never passes, because
+the inputs are always checked again. For a reconciliation report, add the same three
+options to the original `reconcile` command. If the shadow run used `--state`, repeat that
+option with the same ledger file.
 
-- Total payouts: 5,160 XOR (gini coefficient 0.121, top relay share 23.26%).
-- No telemetry gaps: `skipped_missing_config|bond|duplicate == 0` and the
-  engine produced zero recoverable errors.
-- Nine warning epochs and three suspensions were recorded; compliance penalties
-  reduced payouts for the affected relays as expected, while other relays held
-  availability above 94%.
+## Before requesting approval
 
-**Per-relay summary**
+- Retain the signed reports, the approved configuration, the shadow-run report, its
+  signature and the signer's public key.
+- Reconcile the payouts of the staging ledger and sign that report as well.
+- Add a short analysis of the distribution and of warning, suspended and low-confidence
+  epochs.
 
-| Relay (`relay_id_hex`) | Epochs | Payout (XOR) | Avg Payout (XOR) | Avg Score (%) | Avg Availability (%) | Avg Bandwidth (%) | Warning Epochs | Suspended Epochs | Zero-Score Epochs |
-|------------------------|--------|--------------|------------------|---------------|----------------------|-------------------|----------------|------------------|-------------------|
-| `1111...1111`          | 60     | 1200         | 20.00            | 98.24         | 99.24                | 94.86             | 2              | 0                | 0                 |
-| `2222...2222`          | 60     | 980          | 16.33            | 97.63         | 98.71                | 93.64             | 1              | 0                | 0                 |
-| `3333...3333`          | 60     | 860          | 14.33            | 96.37         | 97.53                | 91.27             | 0              | 1                | 1                 |
-| `4444...4444`          | 60     | 780          | 13.00            | 95.16         | 96.48                | 90.51             | 2              | 1                | 1                 |
-| `5555...5555`          | 60     | 720          | 12.00            | 94.48         | 95.82                | 89.68             | 1              | 0                | 0                 |
-| `6666...6666`          | 60     | 620          | 10.33            | 93.12         | 94.05                | 87.23             | 3              | 2                | 2                 |
+## Illustrative fixture
 
-The shadow-run JSON also encodes the `RelayRewardIteration` diagnostics that feed
-the Grafana deck in `dashboards/grafana/soranet_incentives.json` so governance
-can correlate payouts with alert history. The attestation bundle (`*.pub`/`*.sig`)
-locks the report to the metrics spool and daemon configuration used for the run.
+`fixtures/documentation/soranet_incentive_shadow_run.{json,pub,sig}` shows an early
+report format with synthetic values. **It is not evidence of a shadow run, and nothing
+in the repository reads it.** The current tools neither write nor verify this format.
 
-## Next Steps
+Its values do not fit together, which rules out a real replay:
 
-- Align the telemetry collector to emit rolling 60-day logs and archive them under
-  `telemetry/soranet/relay_metrics`.
-- Archive each production replay beside this document (`fixtures/documentation/`), commit
-  the JSON + detached signature, and update this report with a short fairness
-  analysis before requesting automation approvals. The current artefact lives at
-  `fixtures/documentation/soranet_incentive_shadow_run.json` with the detached Ed25519
-  signature `fixtures/documentation/soranet_incentive_shadow_run.sig`. Verify it with:
+- The summary counts three suspended epochs, while the relay rows add up to four.
+- The payouts do not follow from the scores and the base reward.
+- Epoch numbers 18120–18179 fall in 2019 if counted in days, not in the stated window
+  of October and November 2025.
 
-  ```bash
-  base64 -d -i fixtures/documentation/soranet_incentive_shadow_run.sig -o /tmp/shadow.sig
-  openssl pkeyutl -verify -pubin \
-    -inkey fixtures/documentation/soranet_incentive_shadow_run.pub \
-    -rawin \
-    -in fixtures/documentation/soranet_incentive_shadow_run.json \
-    -sigfile /tmp/shadow.sig
-  ```
-
-  The `report_metadata.git_revision` field inside the JSON captures the workspace commit used for
-  the run; the PEM public key shipped beside the artefact (`fixtures/documentation/soranet_incentive_shadow_run.pub`)
-  is dedicated to these shadow-run attestations.
-- Feed the resulting JSON into Grafana or notebooks to correlate payout variance with
-  latency alerts and DoS probes.
+The detached signature covers the JSON file, so the file stays unchanged. It shows only
+that the holder of the enclosed key signed these bytes.

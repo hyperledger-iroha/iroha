@@ -3,37 +3,19 @@ package org.hyperledger.iroha.sdk.offline.petal
 /**
  * Petal payload streams: frame schedule, lane layouts and parsers.
  *
- * Every frame carries a handful of fountain atoms, one lane at a time: each of
- * the four field lanes five atoms, and lane `D` one atom — except on every
- * fourth frame (`frame % 4 == 0`), when lane `D` carries the stream *beacon*
- * instead, so a receiver can join at any frame within a fraction of a second.
- * Atom ids run contiguously over the atoms actually sent (see [firstAtomId]).
- * Any single readable lane is useful on its own. On top of every field lane,
- * the turns of its lit petals carry four more atoms from the repair range (see
- * [PetalTurns]), so a sharp camera reads up to 37 atoms (592 bytes) from the
- * square. The katakana bands above and below the square add eight atoms each
- * (see [PetalKana]): up to 53 atoms (848 bytes) a frame.
+ * The field lanes carry 19 fountain atoms. One rotating sector uses its last
+ * slot for a beacon. Lane `D` adds another atom or repeats the beacon every
+ * fourth frame. Petal turns and katakana bands each add 16 repair atoms for
+ * a total of up to 52 atoms (832 bytes) per frame.
  *
- * Lane data layouts (all big-endian):
- *
- * * every lane but the turn and kana lanes starts with `tag:u8, frame:u16`;
- *   `tag` is the low byte of the payload CRC-32C.
- * * field lanes and non-beacon `D`: `atoms…` (16 bytes each).
- * * beacon `D`: `version:u8, kind:u8, len:u24, crc:u32`, zero padded.
- * * turn lanes: `atoms… check:u32`, where the check binds the atoms to the
- *   header of the field lane they ride on.
- * * kana lanes: `atoms… check:u32`, where the check binds the atoms to the
- *   stream tag, the frame and the lane.
- *
- * Frame numbers are `u16` values (`0..65535`) and wrap.
+ * Field and `D` lanes begin with `tag:u8, frame:u16`. The tag is the low byte
+ * of the payload CRC-32C. A beacon contains `version:u8, kind:u8, len:u24,
+ * crc:u32, check:u32` and three zero bytes. All integers are big-endian. The
+ * check covers the header, lane number and beacon metadata.
  */
 object PetalStream {
-    /**
-     * Version/profile byte of the beacon: format version 5, layout profile 0. Beacons of the
-     * retired formats 3 (`0x30`, no katakana bands), 2 (`0x20`, unturned petals) and 1 (`0x10`,
-     * katakana tiles only) are refused.
-     */
-    const val FORMAT_VERSION = 0x50
+    /** Beacon format version 6, layout profile 0. */
+    const val FORMAT_VERSION = 0x60
 
     /** Largest payload a beacon can describe (`u24`). */
     const val MAX_PAYLOAD_LEN = (1 shl 24) - 1
@@ -50,6 +32,10 @@ object PetalStream {
     /** Whether [frame] carries the beacon in lane `D`. */
     @JvmStatic
     fun isBeaconFrame(frame: Int): Boolean = checkFrame(frame) % BEACON_INTERVAL == 0
+
+    /** Sector whose last slot carries the field beacon. */
+    @JvmStatic
+    fun fieldBeaconSector(frame: Int): Int = 3 - ((checkFrame(frame) xor (frame ushr 2)) and 3)
 
     /** Fountain atoms carried by [frame]. */
     @JvmStatic
@@ -76,17 +62,22 @@ object PetalStream {
     internal fun laneFirstId(lane: PetalLane, frame: Int): Int {
         val base = firstAtomId(frame)
         return if (lane.isField) {
-            base + lane.sector * PetalLanes.FIELD_ATOMS
+            base + lane.sector * PetalLanes.FIELD_ATOMS - if (lane.sector > fieldBeaconSector(frame)) 1 else 0
         } else {
-            base + PetalLayout.SECTORS * PetalLanes.FIELD_ATOMS
+            base + PetalLayout.SECTORS * PetalLanes.FIELD_ATOMS - 1
         }
     }
 
-    /** Parses the data bytes of a field lane; `null` for lane `D` or a length mismatch. */
+    /** Parses a field lane and rejects the entire lane if its beacon is invalid. */
     @JvmStatic
     fun parseAtomLane(lane: PetalLane, data: ByteArray): PetalAtomPacket? {
         if (!lane.isField || data.size != lane.dataLength) return null
-        return parseAtoms(lane, data, parseHeader(data), PetalLanes.FIELD_ATOMS)
+        val header = parseHeader(data)
+        if (lane.sector != fieldBeaconSector(header.frame)) {
+            return parseAtoms(lane, data, header, PetalLanes.FIELD_ATOMS)
+        }
+        val beacon = parseBeacon(lane, data, header) ?: return null
+        return parseAtoms(lane, data, header, PetalLanes.FIELD_ATOMS - 1, beacon)
     }
 
     /** Parses the data bytes of lane `D`; `null` for a malformed beacon or length. */
@@ -97,21 +88,55 @@ object PetalStream {
         if (!isBeaconFrame(header.frame)) {
             return PetalDLane(null, parseAtoms(PetalLane.D, data, header, PetalLanes.D_ATOMS))
         }
-        val body = PetalLanes.LANE_HEADER_LEN
-        if ((data[body].toInt() and 0xFF) != FORMAT_VERSION) return null
+        return PetalDLane(parseBeacon(PetalLane.D, data, header) ?: return null, null)
+    }
+
+    private fun beaconCheck(lane: PetalLane, data: ByteArray): Int {
+        val body = data.size - PetalLanes.ATOM_LEN
+        val bytes = ByteArray(PetalLanes.LANE_HEADER_LEN + 1 + 9)
+        data.copyInto(bytes, 0, 0, PetalLanes.LANE_HEADER_LEN)
+        bytes[PetalLanes.LANE_HEADER_LEN] = if (lane.isField) lane.sector.toByte() else 4
+        data.copyInto(bytes, PetalLanes.LANE_HEADER_LEN + 1, body, body + 9)
+        return PetalCrc32c.compute(bytes)
+    }
+
+    private fun parseBeacon(lane: PetalLane, data: ByteArray, header: PetalLaneHeader): PetalBeacon? {
+        val body = data.size - PetalLanes.ATOM_LEN
+        if (u8(data, body) != FORMAT_VERSION || header.tag != u8(data, body + 8)) return null
+        for (index in body + 13 until data.size) if (data[index].toInt() != 0) return null
         val length = (u8(data, body + 2) shl 16) or (u8(data, body + 3) shl 8) or u8(data, body + 4)
-        if (length == 0) return null
-        val crc = (u8(data, body + 5) shl 24) or (u8(data, body + 6) shl 16) or
-            (u8(data, body + 7) shl 8) or u8(data, body + 8)
-        return PetalDLane(PetalBeacon(header, PetalStreamMeta(u8(data, body + 1), length, crc)), null)
+        if (length == 0 || readInt(data, body + 9) != beaconCheck(lane, data)) return null
+        return PetalBeacon(header, PetalStreamMeta(u8(data, body + 1), length, readInt(data, body + 5)))
+    }
+
+    private fun readInt(data: ByteArray, at: Int): Int = (u8(data, at) shl 24) or
+        (u8(data, at + 1) shl 16) or (u8(data, at + 2) shl 8) or u8(data, at + 3)
+
+    /** Fills the last slot in a zero-initialized lane. */
+    internal fun writeBeacon(lane: PetalLane, data: ByteArray, meta: PetalStreamMeta) {
+        var at = data.size - PetalLanes.ATOM_LEN
+        data[at++] = FORMAT_VERSION.toByte()
+        data[at++] = meta.kind.toByte()
+        data[at++] = (meta.length ushr 16).toByte()
+        data[at++] = (meta.length ushr 8).toByte()
+        data[at++] = meta.length.toByte()
+        for (shift in 24 downTo 0 step 8) data[at++] = (meta.crc ushr shift).toByte()
+        val check = beaconCheck(lane, data)
+        for (shift in 24 downTo 0 step 8) data[at++] = (check ushr shift).toByte()
     }
 
     private fun parseHeader(data: ByteArray): PetalLaneHeader =
         PetalLaneHeader(u8(data, 0), (u8(data, 1) shl 8) or u8(data, 2))
 
-    private fun parseAtoms(lane: PetalLane, data: ByteArray, header: PetalLaneHeader, count: Int): PetalAtomPacket {
+    private fun parseAtoms(
+        lane: PetalLane,
+        data: ByteArray,
+        header: PetalLaneHeader,
+        count: Int,
+        beacon: PetalBeacon? = null,
+    ): PetalAtomPacket {
         val atoms = data.copyOfRange(PetalLanes.LANE_HEADER_LEN, PetalLanes.LANE_HEADER_LEN + count * PetalLanes.ATOM_LEN)
-        return PetalAtomPacket(header, laneFirstId(lane, header.frame), atoms)
+        return PetalAtomPacket(header, laneFirstId(lane, header.frame), atoms, beacon)
     }
 
     private fun u8(data: ByteArray, index: Int): Int = data[index].toInt() and 0xFF
@@ -119,6 +144,69 @@ object PetalStream {
     internal fun checkFrame(frame: Int): Int {
         require(frame in 0..MAX_FRAME) { "frame number must be 0..65535" }
         return frame
+    }
+}
+
+/**
+ * Live playback deadlines relative to the first displayed counter.
+ * Counter wrap does not restart the faster opening pass.
+ */
+class PetalPlayback private constructor(val openingFrames: Int, private val fixedFps: Double?) {
+    internal constructor(openingFrames: Int) : this(openingFrames, null)
+
+    /** Display rate for the individual card at [index], including every fourth longer hold. */
+    fun framesPerSecond(index: Long): Double {
+        fixedFps?.let { return it }
+        val ticks = if (index < openingFrames) 5 else 6
+        return 60.0 / (ticks + if (index % 4L == 3L) 1 else 0)
+    }
+
+    /** Elapsed seconds at the start of zero-based frame [index]. */
+    fun secondsAt(index: Long): Double {
+        val i = index.coerceAtLeast(0L)
+        fixedFps?.let { return i / it }
+        val n = minOf(i, openingFrames.toLong())
+        // An extra tick every fourth card shifts the camera sampling phase
+        // across the transition to recovery and through counter wrap.
+        return (5.0 * n + 6.0 * (i - n) + i / 4) / 60.0
+    }
+
+    /** Zero-based playback index at an elapsed time, before wrapping the counter. */
+    fun frameAt(seconds: Double): Long {
+        if (!seconds.isFinite() || seconds <= 0.0) return 0L
+        // Four cards occupy 21 opening ticks or 25 recovery ticks. Each
+        // opening card saved one tick against the recovery schedule.
+        val estimate = when {
+            fixedFps != null -> seconds * fixedFps
+            seconds < secondsAt(openingFrames.toLong()) -> seconds * 60.0 * 4 / 21
+            else -> (seconds * 60.0 + openingFrames) * 4 / 25
+        }
+        val index = estimate.coerceAtMost(1e15).toLong()
+        return when {
+            secondsAt(index) > seconds -> (index - 1).coerceAtLeast(0L)
+            secondsAt(index + 1) <= seconds -> index + 1
+            else -> index
+        }
+    }
+
+    /** The wire counter at a playback index, relative to any starting counter. */
+    @JvmOverloads
+    fun counterAt(index: Long, startFrame: Int = 0): Int =
+        (PetalStream.checkFrame(startFrame) + index.toInt()) and PetalStream.MAX_FRAME
+
+    companion object {
+        /** Peak opening rate, five refreshes on a 60 Hz screen. */
+        const val OPENING_FPS = 12.0
+
+        /** Peak recovery rate, six refreshes on a 60 Hz screen. */
+        const val RECOVERY_FPS = 10.0
+
+        /** Constant-rate playback for an explicit display rate. */
+        @JvmStatic
+        fun fixed(framesPerSecond: Double): PetalPlayback {
+            require(framesPerSecond.isFinite() && framesPerSecond > 0.0) { "display rate must be finite and positive" }
+            return PetalPlayback(0, framesPerSecond)
+        }
     }
 }
 
@@ -192,6 +280,8 @@ class PetalAtomPacket internal constructor(
     val firstId: Int,
     /** Atoms back to back; owned by the packet. */
     private val atomBytes: ByteArray,
+    /** The checked beacon from the last slot of a rotating field lane. */
+    val beacon: PetalBeacon? = null,
 ) {
     init {
         require(atomBytes.size % PetalLanes.ATOM_LEN == 0) { "atoms are ${PetalLanes.ATOM_LEN} bytes" }
@@ -224,9 +314,10 @@ class PetalAtomPacket internal constructor(
     internal fun atomByte(index: Int, byte: Int): Byte = atomBytes[index * PetalLanes.ATOM_LEN + byte]
 
     override fun equals(other: Any?): Boolean = other is PetalAtomPacket && header == other.header &&
-        firstId == other.firstId && atomBytes.contentEquals(other.atomBytes)
+        firstId == other.firstId && beacon == other.beacon && atomBytes.contentEquals(other.atomBytes)
 
-    override fun hashCode(): Int = 31 * (31 * header.hashCode() + firstId) + atomBytes.contentHashCode()
+    override fun hashCode(): Int =
+        31 * (31 * (31 * header.hashCode() + firstId) + atomBytes.contentHashCode()) + (beacon?.hashCode() ?: 0)
 }
 
 /** What lane `D` carried: exactly one of [beacon] and [atoms] is non-null. */
@@ -338,7 +429,7 @@ class PetalStreamEncoder(payload: ByteArray, kind: Int) {
     /** Stream identity. */
     val meta: PetalStreamMeta
 
-    private val source: ByteArray
+    private val source: LongArray
     private val k: Int
 
     init {
@@ -347,7 +438,7 @@ class PetalStreamEncoder(payload: ByteArray, kind: Int) {
         require(kind in 0..0xFF) { "payload kind must be a byte" }
         meta = PetalStreamMeta(kind, payload.size, PetalCrc32c.compute(payload))
         k = meta.sourceAtoms
-        source = payload.copyOf(k * PetalLanes.ATOM_LEN)
+        source = PetalFountain.packSource(payload)
     }
 
     /** Frames needed to send every source atom once (no losses, no repair). */
@@ -361,26 +452,25 @@ class PetalStreamEncoder(payload: ByteArray, kind: Int) {
         frames
     }
 
+    /** Show one systematic pass at up to 12 fps, then send new counters at up to 10 fps. */
+    val playback = PetalPlayback(systematicFrames)
+
     /** The data bytes of every lane of [frame] (`0..65535`), turn and kana lanes included. */
     fun laneData(frame: Int): PetalFrameLanes {
         PetalStream.checkFrame(frame)
         val mask = IntArray(PetalFountain.maskLength(k))
         val fields = Array(PetalLayout.SECTORS) { sector ->
             val lane = PetalLane.field(sector)
-            laneBytes(lane, frame).also { fillAtoms(it, PetalStream.laneFirstId(lane, frame), PetalLanes.FIELD_ATOMS, mask) }
+            val carriesBeacon = sector == PetalStream.fieldBeaconSector(frame)
+            laneBytes(lane, frame).also {
+                val count = PetalLanes.FIELD_ATOMS - if (carriesBeacon) 1 else 0
+                fillAtoms(it, PetalStream.laneFirstId(lane, frame), count, mask)
+                if (carriesBeacon) PetalStream.writeBeacon(lane, it, meta)
+            }
         }
         val d = laneBytes(PetalLane.D, frame)
         if (PetalStream.isBeaconFrame(frame)) {
-            var at = PetalLanes.LANE_HEADER_LEN
-            d[at++] = PetalStream.FORMAT_VERSION.toByte()
-            d[at++] = meta.kind.toByte()
-            d[at++] = (meta.length ushr 16).toByte()
-            d[at++] = (meta.length ushr 8).toByte()
-            d[at++] = meta.length.toByte()
-            d[at++] = (meta.crc ushr 24).toByte()
-            d[at++] = (meta.crc ushr 16).toByte()
-            d[at++] = (meta.crc ushr 8).toByte()
-            d[at] = meta.crc.toByte()
+            PetalStream.writeBeacon(PetalLane.D, d, meta)
         } else {
             fillAtoms(d, PetalStream.laneFirstId(PetalLane.D, frame), PetalLanes.D_ATOMS, mask)
         }

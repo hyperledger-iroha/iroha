@@ -13,6 +13,8 @@ use crate::kura::{KuraInstanceIdentity, SecureMetadata, secure_file_metadata};
 struct JournalFile {
     file: File,
     metadata: SecureMetadata,
+    #[cfg(windows)]
+    published_reader: bool,
 }
 
 struct PendingWrite {
@@ -75,7 +77,12 @@ impl RetainedGeometryJournal {
             .map(|file| -> Result<JournalFile> {
                 let metadata = secure_file_metadata::from_file(&file)
                     .map_err(|error| Error::IO(error, namespace.data_path.clone()))?;
-                Ok(JournalFile { file, metadata })
+                Ok(JournalFile {
+                    file,
+                    metadata,
+                    #[cfg(windows)]
+                    published_reader: false,
+                })
             })
             .transpose()?;
         let current_len = current.as_ref().map_or(0, |current| current.metadata.len());
@@ -293,10 +300,64 @@ impl RetainedGeometryJournal {
         Ok(())
     }
 
-    /// Recheck this original completed file/absence without another write or reopen.
+    /// Keep the published file for State's final authentication without blocking
+    /// the next Windows writer. Both handles must identify the same private file
+    /// while the original still excludes writes. A refusal leaves that owner intact.
+    #[cfg(windows)]
+    pub(super) fn retain_published_reader(&mut self, kura: &Kura) -> Result<()> {
+        self.reauthenticate_current(kura)?;
+        let Some(current) = &mut self.current else {
+            // An unchanged, unconfigured catalog may have no physical journal.
+            return Ok(());
+        };
+        let path = &self.namespace.data_path;
+        let owner = Kura::native_evidence_parent(&self.namespace, path)?;
+        let io_error = |error| Error::IO(error, path.clone());
+        let before = iroha_fs::FileSnapshot::private_journal(&current.file).map_err(io_error)?;
+        let reader = owner
+            .open_regular_optional(JOURNAL_FILE_NAME)
+            .map_err(io_error)?
+            .ok_or_else(|| io_error(ErrorKind::NotFound.into()))?;
+        if iroha_fs::FileSnapshot::private_journal(&reader).map_err(io_error)? != before {
+            return Err(self.error("published geometry reader does not identify the original"));
+        }
+        Self::verify_bytes(&reader, &self.current_bytes[..self.current_len], path)?;
+        owner
+            .require_same_lock(JOURNAL_FILE_NAME, &reader)
+            .map_err(io_error)?;
+        if iroha_fs::FileSnapshot::private_journal(&reader).map_err(io_error)? != before
+            || iroha_fs::FileSnapshot::private_journal(&current.file).map_err(io_error)? != before
+        {
+            return Err(self.error("published geometry journal changed during reader handoff"));
+        }
+        current.file = reader;
+        current.published_reader = true;
+        Ok(())
+    }
+
+    /// Recheck the completed original or its captured absence without replacing it.
     pub(super) fn reauthenticate_current(&self, kura: &Kura) -> Result<()> {
         if !self.kura.matches(kura) || self.pending.is_some() || self.renamed {
             return Err(self.error("retained geometry journal is foreign or still pending"));
+        }
+        #[cfg(windows)]
+        if let Some(current) = self.current.as_ref().filter(|file| file.published_reader) {
+            // The retained reader allows successor writers between checks. Exclude
+            // writes and deletion during this check, including the full byte read.
+            let path = &self.namespace.data_path;
+            let owner = Kura::native_evidence_parent(&self.namespace, path)?;
+            let io_error = |error| Error::IO(error, path.clone());
+            let guard = owner
+                .open_retained_regular_optional(JOURNAL_FILE_NAME)
+                .map_err(io_error)?
+                .ok_or_else(|| io_error(ErrorKind::NotFound.into()))?;
+            if iroha_fs::FileSnapshot::private_journal(guard.file()).map_err(io_error)?
+                != iroha_fs::FileSnapshot::private_journal(&current.file).map_err(io_error)?
+            {
+                return Err(self.error("published geometry journal is no longer the original"));
+            }
+            self.verify_current()?;
+            return guard.revalidate().map_err(io_error);
         }
         self.verify_current()
     }
@@ -545,7 +606,12 @@ impl RetainedGeometryJournal {
         let file = pending
             .file
             .ok_or_else(|| self.error("completed geometry journal lost its original"))?;
-        self.current = Some(JournalFile { file, metadata });
+        self.current = Some(JournalFile {
+            file,
+            metadata,
+            #[cfg(windows)]
+            published_reader: false,
+        });
         self.current_len = bytes.len();
         self.current_bytes[..bytes.len()].copy_from_slice(bytes);
         self.renamed = false;

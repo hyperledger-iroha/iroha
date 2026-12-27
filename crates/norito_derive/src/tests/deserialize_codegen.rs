@@ -6,6 +6,12 @@ fn compact(tokens: TokenStream2) -> String {
         .filter(|ch| !ch.is_whitespace())
         .collect()
 }
+fn serialize(input: &DeriveInput, archived: bool) -> TokenStream2 {
+    expand_serialize(input, archived).expect("valid derive input")
+}
+fn deserialize(input: &DeriveInput) -> TokenStream2 {
+    expand_deserialize(input).expect("valid derive input")
+}
 /// Codegen tokens that belong only to the retired packed layouts.
 const RETIRED_LAYOUT_TOKENS: [&str; 17] = [
     "use_packed_struct",
@@ -26,6 +32,16 @@ const RETIRED_LAYOUT_TOKENS: [&str; 17] = [
     "__packed_data_len",
     "__expected_bitset",
 ];
+
+#[test]
+fn tape_adapter_defers_specialization_and_keeps_the_checked_reader() {
+    let input = syn::parse_quote! { struct Envelope<T> { body: T } };
+    let adapter = compact(derive_fast_from_json_fallback(&input));
+    assert!(adapter.contains("#[inline]fnparse("));
+    assert!(adapter.contains("Self:norito::json::JsonDeserialize"));
+    assert!(adapter.contains("{w.deserialize_value()}"));
+}
+
 #[test]
 fn context_field_paths_delegate_copy_and_context_setup_to_core() {
     let struct_input: DeriveInput = syn::parse_quote! {
@@ -33,43 +49,22 @@ fn context_field_paths_delegate_copy_and_context_setup_to_core() {
             opaque: Opaque,
         }
     };
-    let Data::Struct(struct_data) = &struct_input.data else {
-        unreachable!("test input is a struct");
-    };
-    let struct_expansion = compact(derive_struct_deserialize(
-        &struct_input.ident,
-        &struct_input.generics,
-        &struct_data.fields,
-        &struct_input.attrs,
-    ));
+    let struct_expansion = compact(deserialize(&struct_input));
     let tuple_input: DeriveInput = syn::parse_quote! {
         struct Tuple(Opaque);
     };
-    let Data::Struct(tuple_data) = &tuple_input.data else {
-        unreachable!("test input is a struct");
-    };
-    let tuple_expansion = compact(derive_struct_deserialize(
-        &tuple_input.ident,
-        &tuple_input.generics,
-        &tuple_data.fields,
-        &tuple_input.attrs,
-    ));
+    let tuple_expansion = compact(deserialize(&tuple_input));
     let enum_input: DeriveInput = syn::parse_quote! {
         enum Message {
             Tuple(Opaque, u64),
             Named { values: Vec<u32> },
         }
     };
-    let Data::Enum(enum_data) = &enum_input.data else {
-        unreachable!("test input is an enum");
-    };
-    let enum_expansion = compact(derive_enum_deserialize(
-        &enum_input.ident,
-        &enum_input.generics,
-        enum_data,
-        &enum_input.attrs,
-    ));
+    let enum_expansion = compact(deserialize(&enum_input));
     for expansion in [&struct_expansion, &tuple_expansion, &enum_expansion] {
+        assert!(expansion.contains("#[inline]fndeserialize("));
+        assert!(expansion.contains("::try_deserialize(archived)"));
+        assert!(!expansion.contains("#[inline]fntry_deserialize("));
         assert!(
             expansion.contains(
                 "norito::core::decode_context_field_canonical::<Opaque>(__archived,&mutoffset)"
@@ -160,35 +155,13 @@ fn binary_codegen_emits_only_the_length_prefixed_layout() {
         },
     ];
     for input in inputs {
-        let (serialize, deserialize) = match &input.data {
-            Data::Struct(data) => (
-                derive_struct_serialize(
-                    &input.ident,
-                    &input.generics,
-                    &data.fields,
-                    &input.attrs,
-                    true,
-                ),
-                derive_struct_deserialize(
-                    &input.ident,
-                    &input.generics,
-                    &data.fields,
-                    &input.attrs,
-                ),
-            ),
-            Data::Enum(data) => (
-                derive_enum_serialize(&input.ident, &input.generics, data, &input.attrs, true),
-                derive_enum_deserialize(&input.ident, &input.generics, data, &input.attrs),
-            ),
-            Data::Union(_) => unreachable!("test inputs are structs or enums"),
-        };
-        let serialize = compact(serialize);
+        let serialize = compact(serialize(&input, true));
         assert!(
             serialize.contains("norito::core::write_len_prefixed(writer,"),
             "{name} fields must stream into length-prefixed frames",
             name = input.ident,
         );
-        for expansion in [serialize, compact(deserialize)] {
+        for expansion in [serialize, compact(deserialize(&input))] {
             for retired in RETIRED_LAYOUT_TOKENS {
                 assert!(
                     !expansion.contains(retired),
@@ -209,15 +182,7 @@ fn binary_default_attributes_do_not_generate_missing_field_fallbacks() {
             marker: u64,
         }
     };
-    let Data::Struct(struct_data) = &struct_input.data else {
-        unreachable!("test input is a struct");
-    };
-    let struct_expansion = compact(derive_struct_deserialize(
-        &struct_input.ident,
-        &struct_input.generics,
-        &struct_data.fields,
-        &struct_input.attrs,
-    ));
+    let struct_expansion = compact(deserialize(&struct_input));
     let enum_input: DeriveInput = syn::parse_quote! {
         enum Message {
             Values {
@@ -228,15 +193,7 @@ fn binary_default_attributes_do_not_generate_missing_field_fallbacks() {
             },
         }
     };
-    let Data::Enum(enum_data) = &enum_input.data else {
-        unreachable!("test input is an enum");
-    };
-    let enum_expansion = compact(derive_enum_deserialize(
-        &enum_input.ident,
-        &enum_input.generics,
-        enum_data,
-        &enum_input.attrs,
-    ));
+    let enum_expansion = compact(deserialize(&enum_input));
     for expansion in [&struct_expansion, &enum_expansion] {
         assert!(
             expansion.contains("decode_context_field_canonical::<"),
@@ -260,16 +217,7 @@ fn ordinary_struct_fields_use_counted_length_streaming() {
             other: String,
         }
     };
-    let Data::Struct(data) = &input.data else {
-        unreachable!();
-    };
-    let expansion = compact(derive_struct_serialize(
-        &input.ident,
-        &input.generics,
-        &data.fields,
-        &input.attrs,
-        true,
-    ));
+    let expansion = compact(serialize(&input, true));
     assert_eq!(expansion.matches("write_len_prefixed(").count(), 2);
     assert!(!expansion.contains("write_len_prefixed_exact("));
     assert!(expansion.contains("EncodeValueDepthGuard::enter()"));
@@ -294,19 +242,7 @@ fn generated_serializers_use_two_argument_field_writers_without_scratch_buffers(
         },
     ];
     for input in inputs {
-        let expansion = compact(match &input.data {
-            Data::Struct(data) => derive_struct_serialize(
-                &input.ident,
-                &input.generics,
-                &data.fields,
-                &input.attrs,
-                true,
-            ),
-            Data::Enum(data) => {
-                derive_enum_serialize(&input.ident, &input.generics, data, &input.attrs, true)
-            }
-            Data::Union(_) => unreachable!("test inputs are structs or enums"),
-        });
+        let expansion = compact(serialize(&input, true));
         assert!(expansion.contains("write_len_prefixed(writer,"));
         for forbidden in ["SmallBuf", "__norito_tmp", "__buf", "Vec::new()"] {
             assert!(
@@ -329,36 +265,57 @@ fn ordinary_enum_fields_use_counted_length_streaming() {
             Named { payload: Vec<u8> },
         }
     };
-    let Data::Enum(data) = &input.data else {
-        unreachable!();
-    };
-    let expansion = compact(derive_enum_serialize(
-        &input.ident,
-        &input.generics,
-        data,
-        &input.attrs,
-        true,
-    ));
+    let expansion = compact(serialize(&input, true));
     assert_eq!(expansion.matches("add_framed_field_len(").count(), 4);
     assert!(expansion.matches("write_len_prefixed(").count() >= 2);
     assert!(!expansion.contains("write_len_prefixed_exact("));
     assert!(expansion.contains("EncodeValueDepthGuard::enter()"));
 }
+
+#[test]
+fn enum_patterns_and_constructors_keep_skipped_fields_in_place() {
+    let input: DeriveInput = syn::parse_quote! {
+        enum Message<Cache> {
+            Unit,
+            EmptyTuple(),
+            EmptyNamed {},
+            Tuple(u8, #[norito(skip)] Cache, u16),
+            Named { r#type: u8, #[norito(skip)] cache: Cache, last: u16 },
+        }
+    };
+    let encoded = compact(serialize(&input, false));
+    let decoded = compact(deserialize(&input));
+    for shape in [
+        "Self::Unit",
+        "Self::EmptyTuple()",
+        "Self::EmptyNamed{}",
+        "Self::Tuple(field0,field1,field2)",
+        "Self::Named{r#type,cache,last}",
+    ] {
+        assert_eq!(encoded.matches(shape).count(), 3, "{shape}");
+        assert_eq!(decoded.matches(shape).count(), 1, "{shape}");
+    }
+    for skipped in ["field1", "cache"] {
+        assert_eq!(encoded.matches(&format!("let_={skipped};")).count(), 3);
+        assert!(decoded.contains(&format!("let{skipped}=Default::default();")));
+    }
+    assert!(!encoded.contains("Cache:"));
+    assert!(decoded.contains("Cache:Default"));
+    assert!(!decoded.contains("Cache:norito::"));
+    assert_eq!(encoded.matches("write_len_prefixed(writer,").count(), 4);
+    assert_eq!(encoded.matches("add_framed_field_len(").count(), 8);
+    assert_eq!(
+        decoded.matches("decode_context_field_canonical::<").count(),
+        4
+    );
+}
+
 #[test]
 fn unit_enum_lengths_and_writes_use_the_declared_wire_indices() {
     let input: DeriveInput = syn::parse_quote! {
         enum Tags { A, #[codec(index = 255)] B, C = 32_768 }
     };
-    let Data::Enum(data) = &input.data else {
-        unreachable!()
-    };
-    let expansion = compact(derive_enum_serialize(
-        &input.ident,
-        &input.generics,
-        data,
-        &input.attrs,
-        true,
-    ));
+    let expansion = compact(serialize(&input, true));
     assert_eq!(
         expansion.matches("EncodeValueDepthGuard::enter()").count(),
         2
@@ -378,16 +335,7 @@ fn enum_byte_array_lengths_use_the_raw_wire_width() {
             Named { digest: [u8; 32] },
         }
     };
-    let Data::Enum(data) = &input.data else {
-        unreachable!();
-    };
-    let expansion = compact(derive_enum_serialize(
-        &input.ident,
-        &input.generics,
-        data,
-        &input.attrs,
-        true,
-    ));
+    let expansion = compact(serialize(&input, true));
     assert_eq!(
         expansion.matches("core::mem::size_of_val(field0)").count(),
         3,
@@ -421,15 +369,7 @@ fn payload_and_frame_derives_share_reconstruction_without_identity_bounds() {
     ] {
         let input: DeriveInput = input;
         // Both public derive spellings call this same payload generator.
-        let tokens = match &input.data {
-            Data::Struct(data) => {
-                derive_struct_deserialize(&input.ident, &input.generics, &data.fields, &input.attrs)
-            }
-            Data::Enum(data) => {
-                derive_enum_deserialize(&input.ident, &input.generics, data, &input.attrs)
-            }
-            Data::Union(_) => unreachable!(),
-        };
+        let tokens = deserialize(&input);
         let payload: syn::File = syn::parse2(tokens).expect("valid payload implementation");
         assert_eq!(payload.items.len(), 1);
         let payload_source = compact(quote!(#payload));
@@ -464,19 +404,7 @@ fn serialization_derives_differ_only_by_the_requested_archived_alias() {
         syn::parse_quote! { enum Record<T> { Unit, Value(T), Named { value: T } } },
     ] {
         let mut input: DeriveInput = input;
-        let generate = |input: &DeriveInput, archived| match &input.data {
-            Data::Struct(data) => derive_struct_serialize(
-                &input.ident,
-                &input.generics,
-                &data.fields,
-                &input.attrs,
-                archived,
-            ),
-            Data::Enum(data) => {
-                derive_enum_serialize(&input.ident, &input.generics, data, &input.attrs, archived)
-            }
-            Data::Union(_) => unreachable!(),
-        };
+        let generate = |input: &DeriveInput, archived| serialize(input, archived);
         let payload: syn::File = syn::parse2(generate(&input, false)).expect("valid payload impl");
         let archived: syn::File =
             syn::parse2(generate(&input, true)).expect("valid alias and impl");
@@ -523,15 +451,7 @@ fn enum_byte_array_fields_use_the_exact_raw_field_helper() {
             Values(Vec<u16>),
         }
     };
-    let Data::Enum(data) = &input.data else {
-        unreachable!("test input is an enum");
-    };
-    let expansion = compact(derive_enum_deserialize(
-        &input.ident,
-        &input.generics,
-        data,
-        &input.attrs,
-    ));
+    let expansion = compact(deserialize(&input));
     assert_eq!(
         expansion
             .matches("decode_context_framed_byte_array::<{2}>(__archived,&mutoffset)?")
@@ -544,4 +464,37 @@ fn enum_byte_array_fields_use_the_exact_raw_field_helper() {
     assert!(
         expansion.contains("decode_context_field_canonical::<Vec<u16>>(__archived,&mutoffset)")
     );
+}
+
+#[test]
+fn only_records_of_one_byte_array_declare_the_byte_record_view() {
+    let declared: [DeriveInput; 4] = [
+        syn::parse_quote! { struct Id([u8; 32]); },
+        syn::parse_quote! { struct Id { digest: [u8; 32] } },
+        syn::parse_quote! { struct Id<const N: usize>([u8; N]); },
+        syn::parse_quote! { struct Id { #[norito(skip)] local: u32, digest: [u8; 32] } },
+    ];
+    for input in declared {
+        let expansion = compact(serialize(&input, false));
+        assert!(
+            expansion.contains("fn__norito_byte_record()"),
+            "{expansion}"
+        );
+        assert!(expansion.contains("ByteRecord{len:"), "{expansion}");
+    }
+    // Any other shape has other bytes between two elements.
+    let others: [DeriveInput; 8] = [
+        syn::parse_quote! { struct Unit; },
+        syn::parse_quote! { struct Pair([u8; 32], [u8; 32]); },
+        syn::parse_quote! { struct Tagged { digest: [u8; 32], tag: u8 } },
+        syn::parse_quote! { struct Words([u16; 32]); },
+        syn::parse_quote! { struct Alias(Digest); },
+        syn::parse_quote! { struct Flat { #[norito(flatten)] digest: [u8; 32] } },
+        syn::parse_quote! { struct Skipped { #[norito(skip)] digest: [u8; 32] } },
+        syn::parse_quote! { enum Choice { Digest([u8; 32]) } },
+    ];
+    for input in others {
+        let expansion = compact(serialize(&input, false));
+        assert!(!expansion.contains("__norito_byte_record"), "{expansion}");
+    }
 }

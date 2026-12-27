@@ -88,7 +88,7 @@ public sealed class ToriiIdentifierPolicyBindingTests
     {
         ["policy_id"] = "email#retail",
         ["program_id"] = "identifier_lookup_retail",
-        ["owner"] = "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+        ["owner"] = "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
         ["active"] = true,
         ["normalization"] = "email_address",
         ["resolver_public_key"] = "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",

@@ -675,6 +675,7 @@ mod tests {
         let recorder = DiagnosticMemoryAccessRecorder::try_new(1, &budget).unwrap();
         recorder.begin_run(false).unwrap();
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         memory
             .install_diagnostic_access_recorder(recorder.shared())
             .unwrap();
@@ -711,6 +712,7 @@ mod tests {
         let recorder = DiagnosticMemoryAccessRecorder::try_new(0, &budget).unwrap();
         recorder.begin_run(false).unwrap();
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         memory
             .install_diagnostic_access_recorder(recorder.shared())
             .unwrap();
@@ -1098,6 +1100,7 @@ mod tests {
                     .unwrap(),
             );
             let mut vm = IVM::new(10_000);
+            vm.attach_access_logs();
             vm.load_prepared(&contract).unwrap();
             vm.memory.clear_tracking();
             let budget = budget_for_rows(4);
@@ -1181,6 +1184,7 @@ mod tests {
     #[test]
     fn unprepared_decoder_keeps_read_set_and_labels_fetch() {
         let mut memory = Memory::new();
+        memory.attach_access_logs();
         let word = wide::encode_halt();
         memory.load_code(&word.to_le_bytes()).unwrap();
         let budget = budget_for_rows(4);

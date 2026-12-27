@@ -8,6 +8,7 @@ import java.nio.file.Paths
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
 import org.hyperledger.iroha.sdk.client.JsonEncoder
@@ -623,7 +624,7 @@ class AliasSetupModelsTest {
             null,
             50_000,
         )
-        val receipt = AccountOnboardingPlanReceiptV1(body, "03".repeat(32), "AA")
+        val receipt = AccountOnboardingPlanReceiptV1(body, "03".repeat(32), "AA", accountKey(0x11))
         val encoded = JsonEncoder.encode(receipt.toJsonMap()).toByteArray(StandardCharsets.UTF_8)
         assertEquals(receipt, AccountOnboardingJsonParser.parseReceipt(encoded))
         val binding = PreparedOperationBindingV1(
@@ -649,10 +650,12 @@ class AliasSetupModelsTest {
         assertEquals(64, claim.semanticHashHex().length)
         val faucetPolicy = AccountFaucetPolicyV1(
             account(0x11),
+            accountKey(0x11),
             asset(),
             KotodamaQuantity.parseCanonical("5"),
         )
         assertEquals(account(0x11), faucetPolicy.faucetAuthority)
+        assertEquals(accountKey(0x11), faucetPolicy.faucetAuthorityPublicKey)
         assertEquals(asset(), faucetPolicy.assetDefinitionId)
         assertEquals("5", faucetPolicy.amount.toString())
         assertFailsWith<IllegalArgumentException> {
@@ -671,10 +674,10 @@ class AliasSetupModelsTest {
             AccountFaucetClaimV1(account(0x22), BigInteger.ONE, "00".repeat(33))
         }
         assertFailsWith<IllegalArgumentException> {
-            AccountFaucetPolicyV1(account(0x11), asset(), KotodamaQuantity.parseCanonical("0"))
+            AccountFaucetPolicyV1(account(0x11), accountKey(0x11), asset(), KotodamaQuantity.parseCanonical("0"))
         }
         assertFailsWith<IllegalArgumentException> {
-            AccountFaucetPolicyV1(account(0x11), "not-an-asset", KotodamaQuantity.parseCanonical("5"))
+            AccountFaucetPolicyV1(account(0x11), accountKey(0x11), "not-an-asset", KotodamaQuantity.parseCanonical("5"))
         }
 
         val sponsorProgram = FeeSponsorProgramId(account(0x11), "public-reset")
@@ -812,6 +815,7 @@ class AliasSetupModelsTest {
             onboardingBody(authority, OTHER_NETWORK_ID),
             receipt.planHash,
             receipt.signature,
+            receipt.authorityPublicKey,
         )
         assertFalse(AccountOnboardingReceiptVerifier.verify(tampered, body.networkId, authority))
 
@@ -840,6 +844,108 @@ class AliasSetupModelsTest {
     }
 
     @Test
+    fun onboardingReceiptRefusesAForgedAuthorityKeyByItsBinding() {
+        val signer = Ed25519PrivateKeyParameters(ByteArray(32) { 0x51.toByte() }, 0)
+        val authority = AccountAddress.fromAccount(signer.generatePublicKey().encoded, "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        val body = onboardingBody(authority)
+        // The forged key signs the right body, so its signature verifies under the forged key:
+        // only the binding of the carried key to body.authority can refuse it.
+        val forger = Ed25519PrivateKeyParameters(ByteArray(32) { 0x52.toByte() }, 0)
+        val forged = signedOnboardingReceipt(body, forger)
+        assertEquals(encodePublicKeyMultihash(0x01, forger.generatePublicKey().encoded), forged.authorityPublicKey)
+        assertTrue(
+            AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
+                AccountAddress.fromAccount(forger.generatePublicKey().encoded, "ed25519")
+                    .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT),
+                forged.authorityPublicKey,
+                AccountOnboardingReceiptVerifier.canonicalHash(body),
+                forged.signature,
+            ),
+        )
+        assertFalse(AccountOnboardingReceiptVerifier.verify(forged, body.networkId, authority))
+        assertFalse(
+            AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
+                authority,
+                forged.authorityPublicKey,
+                AccountOnboardingReceiptVerifier.canonicalHash(body),
+                forged.signature,
+            ),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            AccountOnboardingReceiptVerifier.requireValid(forged, body.networkId, authority)
+        }
+    }
+
+    @Test
+    fun onboardingReceiptChecksItsSignatureOnlyUnderTheBoundKey() {
+        val signer = Ed25519PrivateKeyParameters(ByteArray(32) { 0x51.toByte() }, 0)
+        val authority = AccountAddress.fromAccount(signer.generatePublicKey().encoded, "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        val body = onboardingBody(authority)
+        val receipt = signedOnboardingReceipt(body, signer)
+        assertTrue(AccountOnboardingReceiptVerifier.verify(receipt, body.networkId, authority))
+        // The bound key with a signature by another key.
+        val otherSignature = signedOnboardingReceipt(
+            body,
+            Ed25519PrivateKeyParameters(ByteArray(32) { 0x52.toByte() }, 0),
+        ).signature
+        assertFalse(
+            AccountOnboardingReceiptVerifier.verify(
+                AccountOnboardingPlanReceiptV1(body, receipt.planHash, otherSignature, receipt.authorityPublicKey),
+                body.networkId,
+                authority,
+            ),
+        )
+    }
+
+    @Test
+    fun onboardingReceiptCarriesItsAuthorityKeyAfterTheSignature() {
+        val signer = Ed25519PrivateKeyParameters(ByteArray(32) { 0x51.toByte() }, 0)
+        val authority = AccountAddress.fromAccount(signer.generatePublicKey().encoded, "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        val receipt = signedOnboardingReceipt(onboardingBody(authority), signer)
+        assertEquals(
+            listOf("body", "plan_hash", "signature", "authority_public_key"),
+            receipt.toJsonMap().keys.toList(),
+        )
+        val encoded = JsonEncoder.encode(receipt.toJsonMap())
+        assertEquals(receipt, AccountOnboardingJsonParser.parseReceipt(encoded.toByteArray(StandardCharsets.UTF_8)))
+
+        @Suppress("UNCHECKED_CAST")
+        val withoutKey = (JsonParser.parse(encoded) as Map<String, Any?>).filterKeys { it != "authority_public_key" }
+        val missing = assertFailsWith<IllegalStateException> {
+            AccountOnboardingJsonParser.parseReceipt(JsonEncoder.encode(withoutKey).toByteArray(StandardCharsets.UTF_8))
+        }
+        assertEquals("account onboarding receipt is missing fields: authority_public_key", missing.message)
+        val nonCanonical = receipt.authorityPublicKey.substring(0, 6) + receipt.authorityPublicKey.substring(6).lowercase()
+        assertFailsWith<IllegalArgumentException> {
+            AccountOnboardingPlanReceiptV1(receipt.body, receipt.planHash, receipt.signature, nonCanonical)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AccountOnboardingPlanReceiptV1(receipt.body, receipt.planHash, receipt.signature, "ed25519:" + receipt.authorityPublicKey)
+        }
+    }
+
+    @Test
+    fun faucetPolicyBindsItsAuthorityKeyAtConstruction() {
+        val forged = assertFailsWith<IllegalArgumentException> {
+            AccountFaucetPolicyV1(account(0x11), accountKey(0x12), asset(), KotodamaQuantity.parseCanonical("5"))
+        }
+        assertEquals("faucet policy authority key is invalid: the signer key does not match the account", forged.message)
+        // The binding runs before the amount check: a forged key with a zero amount reports the key.
+        val forgedZero = assertFailsWith<IllegalArgumentException> {
+            AccountFaucetPolicyV1(account(0x11), accountKey(0x12), asset(), KotodamaQuantity.parseCanonical("0"))
+        }
+        assertEquals(forged.message, forgedZero.message)
+        assertFailsWith<IllegalArgumentException> {
+            AccountFaucetPolicyV1(account(0x11), "not-a-key", asset(), KotodamaQuantity.parseCanonical("5"))
+        }
+        val policy = AccountFaucetPolicyV1(account(0x11), accountKey(0x11), asset(), KotodamaQuantity.parseCanonical("5"))
+        assertEquals(accountKey(0x11), policy.faucetAuthorityPublicKey)
+    }
+
+    @Test
     fun publicOperationBindingUsesSignedReceiptAndRejectsSubstitution() {
         val signer = Ed25519PrivateKeyParameters(ByteArray(32) { 0x51.toByte() }, 0)
         val authority = AccountAddress.fromAccount(signer.generatePublicKey().encoded, "ed25519")
@@ -857,7 +963,7 @@ class AliasSetupModelsTest {
         }
         assertFailsWith<IllegalArgumentException> {
             PreparedOperationBindingV1.onboarding(
-                AccountOnboardingPlanReceiptV1(receipt.body, receipt.planHash, "00".repeat(64)),
+                AccountOnboardingPlanReceiptV1(receipt.body, receipt.planHash, "00".repeat(64), receipt.authorityPublicKey),
                 requestId,
                 50_000,
             )
@@ -954,7 +1060,12 @@ class AliasSetupModelsTest {
         }.concatToString()
         assertFalse(
             AccountOnboardingReceiptVerifier.verify(
-                AccountOnboardingPlanReceiptV1(receipt.body, receipt.planHash, tamperedSignature),
+                AccountOnboardingPlanReceiptV1(
+                    receipt.body,
+                    receipt.planHash,
+                    tamperedSignature,
+                    receipt.authorityPublicKey,
+                ),
                 receipt.body.networkId,
                 receipt.body.authority,
             ),
@@ -1091,7 +1202,12 @@ class AliasSetupModelsTest {
         val signer = Ed25519Signer()
         signer.init(true, privateKey)
         signer.update(hash, 0, hash.size)
-        return AccountOnboardingPlanReceiptV1(body, hex(hash), hex(signer.generateSignature()))
+        return AccountOnboardingPlanReceiptV1(
+            body,
+            hex(hash),
+            hex(signer.generateSignature()),
+            encodePublicKeyMultihash(0x01, privateKey.generatePublicKey().encoded),
+        )
     }
 
     private fun guard(): AliasQuoteGuardV1 = AliasQuoteGuardV1(
@@ -1107,6 +1223,8 @@ class AliasSetupModelsTest {
     private fun account(fill: Int): String = AccountAddress
         .fromAccount(TestEd25519Keys.publicKey(fill), "ed25519")
         .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+
+    private fun accountKey(fill: Int): String = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(fill))
 
     private fun asset(): String {
         val bytes = ByteArray(16) { it.toByte() }

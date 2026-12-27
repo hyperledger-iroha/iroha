@@ -55,7 +55,7 @@ impl DaProofPolicyBundle {
     /// Construct current untrusted transport with its exact ordered policy hash.
     #[must_use]
     pub fn new(policies: Vec<DaProofPolicy>) -> Self {
-        let policy_hash = super::hash_policies(&policies);
+        let policy_hash = super::hash_policies(&policies).expect("DA proof policies must encode");
         Self::from_untrusted_parts(Self::VERSION_V1, policy_hash, policies)
     }
     /// Construct exact untrusted fields without correcting their claims.
@@ -89,6 +89,13 @@ impl DaProofPolicyBundle {
     #[must_use]
     pub fn policy_hash(&self) -> Hash {
         self.parts().policy_hash
+    }
+    /// Recompute the internal hash of the ordered policies without cloning them.
+    ///
+    /// # Errors
+    /// Returns the original refusal of the canonical policy encoding.
+    pub fn try_recompute_policy_hash(&self) -> Result<Hash, norito::Error> {
+        super::hash_policies(&self.parts().policies)
     }
     /// Borrow every original policy and alias without cloning or mutable escape.
     /// An explicit clone of a borrowed policy allocates a separate untrusted graph;

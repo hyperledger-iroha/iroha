@@ -4,7 +4,7 @@ The theorems named here are statements about the models in `Iroha/Isi/Runtime/`.
 
 ## A registered obligation over a retired implementation stops block production
 
-**Not reproduced.** It needs governance to disable and then retire an implementation that an active one
+**Pending** on 2026-12-02 at `09fb4c9460`. The earlier investigation did not observe a contrary executor outcome. It needs governance to disable and then retire an implementation that an active one
 may still invoke. Release additions do declare invocations (`runtime/catalog/service_addition.rs:168`),
 so the precondition is possible, but no certified chain was driven to it. The existing retirement test
 `governed_retirement_records_last_use_effective_floor_original_proof_and_permanent_exclusion` is the

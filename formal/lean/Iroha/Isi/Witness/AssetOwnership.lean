@@ -15,7 +15,7 @@ open Iroha Iroha.Isi.Asset
 def owners0 : Ownership.State :=
   ⟨⟨fun k => if k = 3 then some alice else none, fun a k => a == alice && k == 3⟩,
    ⟨fun d => if d = def1 then some alice else none, fun a d => a == alice && d == def1⟩,
-   fun _ => none⟩
+   fun _ => none, none⟩
 
 def ownerWorld : World Ownership.State := ⟨ledger0, emptyAuthz, owners0⟩
 

@@ -100,11 +100,11 @@ impl RetainedRoot {
             || epoch.network_id != self.pins.network_id
             || epoch.mode != mode
             || actual_roster != roster
-            || genesis
-                .external_transactions()
-                .next()
-                .and_then(|tx| tx.authority().try_signatory())
-                != Some(&self.pins.genesis_public_key)
+            || genesis.external_transactions().next().is_none_or(|tx| {
+                tx.authority()
+                    .bind_signer_key(&self.pins.genesis_public_key)
+                    .is_err()
+            })
         {
             return Err(eyre!(
                 "public genesis scope, committee, mode or signer differs from independent pins"

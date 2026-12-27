@@ -109,12 +109,12 @@ enum Compare {
     Gte,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Kind {
-    Word(String),
-    Quoted(String),
+#[derive(Debug, PartialEq, Eq)]
+enum Kind<'a> {
+    Word(&'a str),
+    Quoted(&'a str),
     Str(String),
-    Number(String),
+    Number(&'a str),
     Compare(Compare),
     Minus,
     LParen,
@@ -126,13 +126,13 @@ enum Kind {
     End,
 }
 
-#[derive(Debug, Clone)]
-struct Token {
-    kind: Kind,
+#[derive(Debug)]
+struct Token<'a> {
+    kind: Kind<'a>,
     start: usize,
 }
 
-impl Kind {
+impl Kind<'_> {
     fn describe(&self) -> String {
         match self {
             Self::Word(word) => format!("`{word}`"),
@@ -188,15 +188,14 @@ impl<'a> Lexer<'a> {
         FilterSyntaxError::at(self.input, offset, message)
     }
 
-    fn tokens(mut self) -> Result<Vec<Token>, FilterSyntaxError> {
+    fn tokens(mut self) -> Result<Vec<Token<'a>>, FilterSyntaxError> {
         let mut out = Vec::new();
         loop {
             let token = self.next_token()?;
-            let end = token.kind == Kind::End;
-            out.push(token);
-            if end {
+            if token.kind == Kind::End {
                 return Ok(out);
             }
+            out.push(token);
         }
     }
 
@@ -205,7 +204,7 @@ impl<'a> Lexer<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn next_token(&mut self) -> Result<Token, FilterSyntaxError> {
+    fn next_token(&mut self) -> Result<Token<'a>, FilterSyntaxError> {
         while let Some(byte) = self.peek_byte(0) {
             if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
                 self.position += 1;
@@ -220,7 +219,7 @@ impl<'a> Lexer<'a> {
                 start,
             });
         };
-        let single = |kind: Kind, lexer: &mut Self| {
+        let single = |kind: Kind<'a>, lexer: &mut Self| {
             lexer.position += 1;
             Ok(Token { kind, start })
         };
@@ -331,7 +330,7 @@ impl<'a> Lexer<'a> {
                     ));
                 }
                 Ok(Token {
-                    kind: Kind::Word(self.input[start..end].to_owned()),
+                    kind: Kind::Word(&self.input[start..end]),
                     start,
                 })
             }
@@ -350,7 +349,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn number(&mut self) -> Result<Token, FilterSyntaxError> {
+    fn number(&mut self) -> Result<Token<'a>, FilterSyntaxError> {
         let start = self.position;
         let mut end = start;
         if self.bytes.get(end) == Some(&b'-') {
@@ -390,12 +389,12 @@ impl<'a> Lexer<'a> {
         }
         self.position = end;
         Ok(Token {
-            kind: Kind::Number(self.input[start..end].to_owned()),
+            kind: Kind::Number(&self.input[start..end]),
             start,
         })
     }
 
-    fn string(&mut self, quote: u8) -> Result<Token, FilterSyntaxError> {
+    fn string(&mut self, quote: u8) -> Result<Token<'a>, FilterSyntaxError> {
         let start = self.position;
         let mut out = String::new();
         let mut chars = self.input[start + 1..].char_indices();
@@ -481,7 +480,7 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| self.error(at, "unpaired UTF-16 surrogate in `\\u` escape"))
     }
 
-    fn quoted_segment(&mut self) -> Result<Token, FilterSyntaxError> {
+    fn quoted_segment(&mut self) -> Result<Token<'a>, FilterSyntaxError> {
         let start = self.position;
         let Some(length) = self.input[start + 1..].find('`') else {
             return Err(self.error(start, "unterminated backtick-quoted field name"));
@@ -498,7 +497,7 @@ impl<'a> Lexer<'a> {
         }
         self.position = start + length + 2;
         Ok(Token {
-            kind: Kind::Quoted(segment.to_owned()),
+            kind: Kind::Quoted(segment),
             start,
         })
     }
@@ -506,43 +505,40 @@ impl<'a> Lexer<'a> {
 
 struct Parser<'a> {
     input: &'a str,
-    tokens: Vec<Token>,
-    position: usize,
+    tokens: std::vec::IntoIter<Token<'a>>,
     nesting: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str, allow_minus: bool) -> Result<Self, FilterSyntaxError> {
+        // Lex the whole input first so lexical errors retain precedence.
         let tokens = Lexer::new(input, allow_minus).tokens()?;
         Ok(Self {
             input,
-            tokens,
-            position: 0,
+            tokens: tokens.into_iter(),
             nesting: 0,
         })
     }
 
-    fn peek(&self) -> &Token {
-        &self.tokens[self.position.min(self.tokens.len() - 1)]
+    fn peek(&self) -> &Kind<'a> {
+        self.tokens
+            .as_slice()
+            .first()
+            .map_or(&Kind::End, |token| &token.kind)
     }
 
-    fn peek_kind_at(&self, ahead: usize) -> &Kind {
-        &self.tokens[(self.position + ahead).min(self.tokens.len() - 1)].kind
+    fn advance(&mut self) -> Token<'a> {
+        self.tokens.next().unwrap_or(Token {
+            kind: Kind::End,
+            start: self.input.len(),
+        })
     }
 
-    fn advance(&mut self) -> Token {
-        let token = self.peek().clone();
-        if token.kind != Kind::End {
-            self.position += 1;
-        }
-        token
-    }
-
-    fn error_at(&self, token: &Token, message: impl Into<String>) -> FilterSyntaxError {
+    fn error_at(&self, token: &Token<'_>, message: impl Into<String>) -> FilterSyntaxError {
         FilterSyntaxError::at(self.input, token.start, message)
     }
 
-    fn enter(&mut self, token: &Token) -> Result<(), FilterSyntaxError> {
+    fn enter(&mut self, token: &Token<'_>) -> Result<(), FilterSyntaxError> {
         self.nesting += 1;
         if self.nesting > PARSE_MAX_NESTING {
             return Err(self.error_at(token, "filter nests too deeply"));
@@ -552,11 +548,11 @@ impl<'a> Parser<'a> {
 
     fn filter(&mut self) -> Result<FilterExpr, FilterSyntaxError> {
         let first = self.and()?;
-        if !self.peek().kind.is_keyword("or") {
+        if !self.peek().is_keyword("or") {
             return Ok(first);
         }
         let mut operands = vec![first];
-        while self.peek().kind.is_keyword("or") {
+        while self.peek().is_keyword("or") {
             self.advance();
             operands.push(self.and()?);
         }
@@ -565,11 +561,11 @@ impl<'a> Parser<'a> {
 
     fn and(&mut self) -> Result<FilterExpr, FilterSyntaxError> {
         let first = self.unary()?;
-        if !self.peek().kind.is_keyword("and") {
+        if !self.peek().is_keyword("and") {
             return Ok(first);
         }
         let mut operands = vec![first];
-        while self.peek().kind.is_keyword("and") {
+        while self.peek().is_keyword("and") {
             self.advance();
             operands.push(self.unary()?);
         }
@@ -577,7 +573,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<FilterExpr, FilterSyntaxError> {
-        if self.peek().kind.is_keyword("not") {
+        if self.peek().is_keyword("not") {
             let token = self.advance();
             self.enter(&token)?;
             let inner = self.unary()?;
@@ -588,27 +584,24 @@ impl<'a> Parser<'a> {
     }
 
     fn primary(&mut self) -> Result<FilterExpr, FilterSyntaxError> {
-        let token = self.peek().clone();
+        let token = self.advance();
         match &token.kind {
             Kind::LParen => {
-                self.advance();
                 self.enter(&token)?;
                 let inner = self.filter()?;
                 self.nesting -= 1;
                 self.expect_close(&Kind::RParen, &token)?;
                 Ok(inner)
             }
-            Kind::Word(_)
-                if token.kind.is_keyword("exists") && *self.peek_kind_at(1) == Kind::LParen =>
-            {
-                self.advance();
+            Kind::Word(_) if token.kind.is_keyword("exists") && self.peek() == &Kind::LParen => {
                 let open = self.advance();
-                let field = self.path()?;
+                let first = self.advance();
+                let field = self.path(&first)?;
                 self.expect_close(&Kind::RParen, &open)?;
                 Ok(FilterExpr::Exists(field))
             }
             Kind::Word(_) | Kind::Quoted(_) => {
-                let field = self.path()?;
+                let field = self.path(&token)?;
                 self.predicate(field)
             }
             Kind::Str(_) | Kind::Number(_) => Err(self.error_at(
@@ -623,7 +616,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_close(&mut self, close: &Kind, open: &Token) -> Result<(), FilterSyntaxError> {
+    fn expect_close(
+        &mut self,
+        close: &Kind<'_>,
+        open: &Token<'_>,
+    ) -> Result<(), FilterSyntaxError> {
         let token = self.advance();
         if token.kind == *close {
             return Ok(());
@@ -643,33 +640,32 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn path(&mut self) -> Result<FieldPath, FilterSyntaxError> {
-        let first = self.advance();
-        let mut path = match &first.kind {
+    fn path(&mut self, first: &Token<'_>) -> Result<FieldPath, FilterSyntaxError> {
+        let mut path = match first.kind {
             Kind::Word(word) => {
                 if let Some(keyword) = first.kind.keyword() {
                     return Err(self.error_at(
-                        &first,
+                        first,
                         format!(
                             "expected a field name, found the keyword `{keyword}`; quote a field with this name as `{word}` in backticks"
                         ),
                     ));
                 }
-                word.clone()
+                word.to_owned()
             }
-            Kind::Quoted(segment) => segment.clone(),
-            other => {
+            Kind::Quoted(segment) => segment.to_owned(),
+            ref other => {
                 return Err(self.error_at(
-                    &first,
+                    first,
                     format!("expected a field name, found {}", other.describe()),
                 ));
             }
         };
-        while self.peek().kind == Kind::Dot {
+        while self.peek() == &Kind::Dot {
             self.advance();
             let segment = self.advance();
             match segment.kind {
-                Kind::Word(ref word) | Kind::Quoted(ref word) => {
+                Kind::Word(word) | Kind::Quoted(word) => {
                     path.push('.');
                     path.push_str(word);
                 }
@@ -687,7 +683,7 @@ impl<'a> Parser<'a> {
         let field = FieldPath(path);
         field
             .validate()
-            .map_err(|err| self.error_at(&first, err.to_string()))?;
+            .map_err(|err| self.error_at(first, err.to_string()))?;
         Ok(field)
     }
 
@@ -762,22 +758,19 @@ impl<'a> Parser<'a> {
         };
         let mut values = Vec::new();
         loop {
-            if self.peek().kind == close {
+            if self.peek() == &close {
+                let end = self.advance();
                 if values.is_empty() {
-                    return Err(self.error_at(self.peek(), "value lists must not be empty"));
+                    return Err(self.error_at(&end, "value lists must not be empty"));
                 }
-                self.advance();
                 return Ok(values);
             }
             values.push(self.literal()?);
-            let separator = self.peek().clone();
-            match separator.kind {
-                Kind::Comma => {
-                    self.advance();
-                }
-                ref kind if *kind == close => {}
-                _ => return self.expect_close(&close, &open).map(|()| values),
+            if self.peek() != &Kind::Comma {
+                self.expect_close(&close, &open)?;
+                return Ok(values);
             }
+            self.advance();
         }
     }
 
@@ -785,11 +778,11 @@ impl<'a> Parser<'a> {
         let token = self.advance();
         match token.kind {
             Kind::Str(text) => Ok(Value::String(text)),
-            Kind::Number(raw) => Ok(number_value(&raw)),
+            Kind::Number(raw) => Ok(number_value(raw)),
             ref kind if kind.is_keyword("true") => Ok(Value::Bool(true)),
             ref kind if kind.is_keyword("false") => Ok(Value::Bool(false)),
             ref kind if kind.is_keyword("null") => Ok(Value::Null),
-            Kind::Word(ref word) => Err(self.error_at(
+            Kind::Word(word) => Err(self.error_at(
                 &token,
                 format!(
                     "expected a literal value, found `{word}`; quote text values, e.g. \"{word}\""
@@ -803,7 +796,7 @@ impl<'a> Parser<'a> {
     }
 
     fn finish(&mut self) -> Result<(), FilterSyntaxError> {
-        let token = self.peek().clone();
+        let token = self.advance();
         if token.kind == Kind::End {
             return Ok(());
         }
@@ -887,14 +880,13 @@ pub fn parse_sort(text: &str) -> Result<Vec<SortKey>, FilterSyntaxError> {
     let mut parser = Parser::new(text, true)?;
     let mut keys: Vec<SortKey> = Vec::new();
     loop {
-        let token = parser.peek().clone();
-        let order = if token.kind == Kind::Minus {
-            parser.advance();
-            Order::Desc
+        let token = parser.advance();
+        let (key, order) = if token.kind == Kind::Minus {
+            let first = parser.advance();
+            (parser.path(&first)?, Order::Desc)
         } else {
-            Order::Asc
+            (parser.path(&token)?, Order::Asc)
         };
-        let key = parser.path()?;
         if keys.iter().any(|existing| existing.key == key) {
             return Err(parser.error_at(&token, format!("sort key `{key}` appears more than once")));
         }
@@ -909,7 +901,7 @@ pub fn parse_sort(text: &str) -> Result<Vec<SortKey>, FilterSyntaxError> {
         match next.kind {
             Kind::End => return Ok(keys),
             Kind::Comma => {}
-            Kind::Word(ref word)
+            Kind::Word(word)
                 if word.eq_ignore_ascii_case("asc") || word.eq_ignore_ascii_case("desc") =>
             {
                 return Err(parser.error_at(
@@ -1236,6 +1228,19 @@ mod tests {
 
         assert!(parse_err("").message.contains("expected a filter"));
         assert!(parse_err("and = 1").message.contains("keyword `and`"));
+    }
+
+    #[test]
+    fn lexical_errors_precede_syntax_errors_and_end_offsets_include_whitespace() {
+        let input = "a = bare and b = 'open";
+        let error = parse_err(input);
+        assert_eq!(error.offset, input.find('\'').unwrap());
+        assert!(error.message.contains("unterminated string"));
+
+        let input = "a in [1, 2,  \n ";
+        assert_eq!(parse_err(input).offset, input.len());
+        let sort = "name, -  ";
+        assert_eq!(parse_sort(sort).unwrap_err().offset, sort.len());
     }
 
     #[test]

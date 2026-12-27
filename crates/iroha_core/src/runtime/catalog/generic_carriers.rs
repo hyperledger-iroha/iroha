@@ -43,7 +43,7 @@ impl ReleaseCatalog {
             HostProfileDescriptorV1 {
                 abi_version: 1,
                 abi_hash: ivm::IvmProfileId::C10_GENERIC_CARRIER.abi_hash(),
-                metering: ivm::gas::schedule_hash_for(ivm::IvmEngine::C10).into(),
+                metering: ivm::gas::schedule_hash().into(),
             },
         ))?;
         let field = WORLD_FIELDS
@@ -143,7 +143,7 @@ mod tests {
         assert!(implementation.writes.contains(&storage));
         assert_eq!(
             implementation.entrypoint,
-            EntrypointV1::Instructions(vec![addition.interfaces[wire]])
+            EntrypointV1::Instructions(vec![addition.interfaces[wire]].into())
         );
         // A stage-only successor is a real governed change, and leaves the current
         // kernel, host profiles and existing storage identities untouched.
@@ -229,12 +229,8 @@ mod tests {
             panic!("host descriptor");
         };
         assert_eq!(host.abi_version, 1);
-        assert_ne!(host.abi_hash, BASELINE_HOST_PROFILE_ABI_HASH);
         assert_ne!(host.abi_hash, ivm::IvmProfileId::C10_ABI_V1.abi_hash());
-        assert_eq!(
-            host.metering,
-            <[u8; 32]>::from(ivm::gas::schedule_hash_for(ivm::IvmEngine::C10))
-        );
+        assert_eq!(host.metering, <[u8; 32]>::from(ivm::gas::schedule_hash()));
         assert_eq!(
             catalog.definitions[&profile.host].id().unwrap(),
             profile.host

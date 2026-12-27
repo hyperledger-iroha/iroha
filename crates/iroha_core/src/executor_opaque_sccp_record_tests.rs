@@ -2,20 +2,19 @@
 //!
 //! A top-level signed `RecordSccpMessage` records, both as an `Instructions` executable and as
 //! a `Batch` instruction item. A user-registered trigger, a raw IVM program registering a
-//! trigger, a supplied IVM-proved replay and a trigger's native instruction group cannot derive
-//! one.
+//! trigger and a trigger's native instruction group cannot derive one.
 
 use super::Executor;
 use crate::{
-    pipeline::overlay::IvmProvedReplay,
     smartcontracts::{
         isi::{
             sccp::test_support::{
                 ONE_XOR, install_outbound_route, outbound_record, outbound_sender, set_xor_balance,
+                with_signed_record_block,
             },
             triggers::set::SetReadOnly as _,
         },
-        ivm::{cache::IvmCache, host::QueuedEffect},
+        ivm::cache::IvmCache,
     },
     state::{StateBlock, StateTransaction},
     tx::TransactionRejectionReason,
@@ -29,8 +28,8 @@ use iroha_data_model::{
     isi::{InstructionBox, Register, SetKeyValue},
     sccp::escrow::sccp_taira_xor_asset_definition_id,
     transaction::{
-        Executable, ExecutableBatchItem, FeePaymentIntent, IvmBytecode, IvmProved,
-        SignedTransaction, TransactionBuilder,
+        Executable, ExecutableBatchItem, FeePaymentIntent, IvmBytecode, SignedTransaction,
+        TransactionBuilder,
     },
     trigger::{
         Trigger, TriggerId,
@@ -51,25 +50,21 @@ fn signer(seed: u8) -> KeyPair {
 /// Run `test` on a post-genesis block where live SCCP accepts an Ethereum record and the
 /// signed authority holds 10 XOR and may register its own triggers.
 fn with_record_fixture(test: impl FnOnce(&mut StateBlock<'_>, &AccountId)) {
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
-        2,
-        2_000,
-        |block, authority, _, _| {
-            assert_eq!(*authority, AccountId::new(signer(55).public_key().clone()));
-            let mut tx = block.transaction_for_callback_testing();
-            tx.world.add_account_permission(
-                authority,
-                iroha_executor_data_model::permission::trigger::CanRegisterTrigger {
-                    authority: authority.clone(),
-                }
-                .into(),
-            );
-            install_outbound_route(&mut tx, 100 * ONE_XOR);
-            set_xor_balance(&mut tx, authority, 10 * ONE_XOR);
-            tx.apply();
-            test(block, authority);
-        },
-    );
+    with_signed_record_block(|block, authority| {
+        assert_eq!(*authority, AccountId::new(signer(55).public_key().clone()));
+        let mut tx = block.transaction_for_callback_testing();
+        tx.world.add_account_permission(
+            authority,
+            iroha_executor_data_model::permission::trigger::CanRegisterTrigger {
+                authority: authority.clone(),
+            }
+            .into(),
+        );
+        install_outbound_route(&mut tx, 100 * ONE_XOR);
+        set_xor_balance(&mut tx, authority, 10 * ONE_XOR);
+        tx.apply();
+        test(block, authority);
+    });
 }
 
 fn signed(
@@ -106,7 +101,7 @@ fn assert_unrecorded(tx: &StateTransaction<'_, '_>, authority: &AccountId) {
     assert!(outbound_sender(&*tx.world, 0).is_none());
     assert_eq!(
         xor_balance(tx, authority),
-        Some(crate::smartcontracts::isi::sccp::escrow::xor_quantity(10 * ONE_XOR).unwrap())
+        Some(crate::smartcontracts::isi::sccp::escrow::unit_quantity(10 * ONE_XOR).unwrap())
     );
 }
 
@@ -167,7 +162,7 @@ fn top_level_signed_record_executes() {
             assert_eq!(outbound_sender(&*tx.world, 0), Some(authority.clone()));
             assert_eq!(
                 xor_balance(&tx, authority),
-                Some(crate::smartcontracts::isi::sccp::escrow::xor_quantity(8 * ONE_XOR).unwrap())
+                Some(crate::smartcontracts::isi::sccp::escrow::unit_quantity(8 * ONE_XOR).unwrap())
             );
         }
     });
@@ -277,79 +272,6 @@ fn raw_ivm_trigger_registration_cannot_carry_a_record() {
             );
             assert_unrecorded(&tx, authority);
         }
-    });
-}
-
-#[test]
-fn supplied_proved_replay_cannot_derive_a_record() {
-    with_record_fixture(|block, authority| {
-        let instructions: Vec<InstructionBox> = vec![outbound_record(2, [0x22; 20]).into()];
-        // As in the monetary-staking regression, this exercises strict replay consumption
-        // only; the supplied overlay is no substitute proof.
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
-            ..ivm::ProgramMetadata::default()
-        });
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
-        let signed = signed(
-            block,
-            authority,
-            Executable::IvmProved(IvmProved {
-                bytecode: IvmBytecode::from_compiled(program),
-                overlay: instructions.clone().into(),
-                events_commitment: Hash::new(b"supplied events"),
-                gas_policy_commitment: Hash::new(b"supplied gas policy"),
-            }),
-        );
-        let call = Hash::from(signed.hash_as_entrypoint());
-        let replay = IvmProvedReplay {
-            queued: instructions
-                .iter()
-                .cloned()
-                .map(|instruction| QueuedEffect {
-                    payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
-                        instruction,
-                    ),
-                    authority: authority.clone(),
-                    contract_runtime_context: None,
-                    entrypoint_authorization: None,
-                })
-                .collect(),
-            completed_axt: Vec::new(),
-            durable_state_overlay: BTreeMap::new(),
-            durable_state_authorizations: BTreeMap::new(),
-            access_log: None,
-            gas_used: 40_000,
-        };
-        let mut tx = block.transaction_for_fastpq_testing(call);
-        bind_scope(&mut tx);
-        tx.current_tx_hash = Some(signed.hash());
-        tx.tx_call_hash = Some(call);
-        tx.begin_execution_effect_budget(&signed).unwrap();
-        tx.last_tx_gas_used = replay.gas_used;
-        tx.record_execution_fee_instructions(replay.queued.len(), replay.gas_used)
-            .unwrap();
-        let error = Executor::Initial
-            .execute_metered_instructions(
-                &mut tx,
-                authority,
-                &signed,
-                &instructions,
-                (Some(replay), None, None),
-                crate::executor::InstructionFeeContext {
-                    tx_bytes_len: 0,
-                    gas_limit_md: Some(GAS),
-                    require_gas_limit: true,
-                    gas_asset_opt: None,
-                    fee_sponsor: None,
-                    skip_nexus_fee: true,
-                },
-                None,
-            )
-            .expect_err("a supplied replay must not manufacture a signed record");
-        assert_signed_only_rejection(&error);
-        tx.finish_execution_effect_budget().unwrap();
-        assert_unrecorded(&tx, authority);
     });
 }
 

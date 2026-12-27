@@ -1,11 +1,27 @@
-//! Private adjacent-chunk masks for the canonical X509 quotient decomposition.
+//! Private adjacent-chunk masks shared by the X509 and note-profile quotient decompositions.
 //!
 //! With stride s and independent `T_i` of degree below h, replace `Q_i` by
 //! `Q_i` + X^s `T_i` - T_{i-1}. The recomposed quotient is unchanged, while each
 //! chunk stays below the original FRI cap D by choosing s = D - h. Here h is
-//! the number of FRI queries plus the one extension-field DEEP query.
-//! TODO: complete the joint mixed-native-domain transcript hiding argument,
-//! including adaptive openings, full FRI terminals, and construction failures.
+//! the number of FRI queries plus the DEEP query and, for every note profile
+//! (IPS1, PQS1, APZ1, APX1), one reserved unopened coefficient.
+//!
+//! For a note profile, fix the verifier's coins and at most 137 distinct opening points.
+//! Evaluation of each 138-coefficient Fp4 boundary polynomial is onto at these
+//! points. At each point the three independent shifts span the kernel of the
+//! four-block recomposition, so the replies are uniform conditional on its
+//! AIR-determined sum. Trace and auxiliary masks supply 976 base coefficients
+//! for at most 280 scalar disclosures per column. The independent 18,431-term
+//! FRI offset covers the entire divided-difference polynomial space. Sampling
+//! the masked polynomial once also simulates its folds and 144-coefficient
+//! terminal. The offset replies at queried points are implied by that joint view.
+//! See `specs/private_settlement.md`, “Private-note proof profile”, for the counts
+//! and the outstanding adaptive Fiat–Shamir and unsalted Merkle argument.
+//! `boundary_masks_make_block_answers_uniform_given_their_sum` checks the onto claim by
+//! exact rank over the quartic field.
+//! TODO: complete the joint mixed-native-domain transcript hiding argument for every
+//! note profile, including adaptive repeated proofs, full FRI terminals and construction
+//! failures, and obtain independent review.
 
 use crate::privacy_engines::aggregate_stark::{
     AggregateProofLayoutV1, AggregateStarkErrorV1 as Error, AggregateStarkParametersV1,
@@ -30,11 +46,20 @@ impl QuotientChunkGeometryV1 {
             layout.fri_degree_cap(parameters)?,
             parameters.composition_degree_chunks,
             parameters.query_count,
+            usize::from(parameters.masked_note_quotient_v1()),
         )
     }
 
-    fn from_dimensions_v1(cap: usize, chunks: usize, queries: usize) -> Result<Self, Error> {
-        let masks = queries.checked_add(1).ok_or(Error::InvalidLayout)?;
+    fn from_dimensions_v1(
+        cap: usize,
+        chunks: usize,
+        queries: usize,
+        unopened_reserve: usize,
+    ) -> Result<Self, Error> {
+        let masks = queries
+            .checked_add(1)
+            .and_then(|opened| opened.checked_add(unopened_reserve))
+            .ok_or(Error::InvalidLayout)?;
         let stride = cap
             .checked_sub(masks)
             .filter(|s| *s >= masks)
@@ -68,8 +93,7 @@ mod prover {
         aggregate_stark::map_transparent_error_v1,
         transparent_stark::{
             GOLDILOCKS_GENERATOR_V1, GoldilocksFieldV1 as F, GoldilocksFp4V1 as E,
-            goldilocks_fp4_evaluate_coset_v1, goldilocks_fp4_ifft_v1, goldilocks_primitive_root_v1,
-            random_goldilocks_fp4_v1,
+            goldilocks_fp4_ifft_v1, goldilocks_primitive_root_v1, random_goldilocks_fp4_v1,
         },
     };
     use rand::TryRng;
@@ -177,15 +201,29 @@ mod prover {
             log: u8,
             rng: &mut R,
         ) -> Result<Vec<Vec<E>>, Error> {
+            let chunks = PrivateTableV1::new(
+                self.blinded_subgroup_coefficients_v1(evaluations, log, rng)?,
+                erase_chunks,
+            );
+            super::super::aggregate_stark::evaluate_composition_coefficients_v1(&chunks, log)
+        }
+
+        /// Coefficients of each blinded chunk, suitable for both commitment and DEEP division.
+        pub(crate) fn blinded_subgroup_coefficients_v1<R: TryRng>(
+            self,
+            evaluations: Vec<E>,
+            input_log: u8,
+            rng: &mut R,
+        ) -> Result<Vec<Vec<E>>, Error> {
             // Adopt the original private allocation before any fallible check.
             let mut coefficients = PrivateTableV1::new(evaluations, erase_fields);
             let rows = 1usize
-                .checked_shl(u32::from(log))
+                .checked_shl(u32::from(input_log))
                 .ok_or(Error::InvalidLayout)?;
             if coefficients.len() != rows || coefficients.iter().any(|v| !v.is_canonical()) {
                 return Err(Error::InvalidLayout);
             }
-            let root = goldilocks_primitive_root_v1(log).map_err(map_transparent_error_v1)?;
+            let root = goldilocks_primitive_root_v1(input_log).map_err(map_transparent_error_v1)?;
             goldilocks_fp4_ifft_v1(&mut coefficients, root).map_err(map_transparent_error_v1)?;
             let shift = F(GOLDILOCKS_GENERATOR_V1)
                 .inv()
@@ -198,24 +236,14 @@ mod prover {
             let mut chunks = PrivateTableV1::new(self.split_v1(&coefficients)?, erase_chunks);
             drop(coefficients);
             self.blind_v1(&mut chunks, rng)?;
-            let mut output = PrivateTableV1::new(Vec::new(), erase_chunks);
-            output
-                .try_reserve_exact(self.chunks)
-                .map_err(|_| Error::AllocationFailure)?;
-            for chunk in &*chunks {
-                output.push(
-                    goldilocks_fp4_evaluate_coset_v1(chunk, rows, root, F(GOLDILOCKS_GENERATOR_V1))
-                        .map_err(map_transparent_error_v1)?,
-                );
-            }
-            Ok(output.into_vec())
+            Ok(chunks.into_vec())
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::privacy_engines::zk_x509::private_table::inspection;
+        use crate::privacy_engines::private_table::inspection;
         use rand::SeedableRng;
         use rand_chacha::ChaCha12Rng;
 
@@ -244,13 +272,15 @@ mod prover {
 
         #[test]
         fn fixed_profile_strides_preserve_degree_caps_and_quotient_capacity() {
-            for (cap, chunks, stride, maximum) in
-                [(589_824, 6, 589_687, 3_158_433), (9_216, 4, 9_079, 34_851)]
-            {
+            for (cap, chunks, reserve, stride, maximum) in [
+                (589_824, 6, 0, 589_687, 3_158_433),
+                (9_216, 4, 0, 9_079, 34_851),
+                (18_432, 4, 1, 18_294, 53_052),
+            ] {
                 let geometry =
-                    QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, 136).unwrap();
+                    QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, 136, reserve).unwrap();
                 assert_eq!(geometry.stride_v1(), stride);
-                assert_eq!(geometry.masks, 137);
+                assert_eq!(geometry.masks, 137 + reserve);
                 assert_eq!(stride + geometry.masks, cap);
                 assert!(maximum < stride * chunks);
             }
@@ -263,14 +293,16 @@ mod prover {
                 (9216, 4, usize::MAX),
                 (usize::MAX, 4, 136),
             ] {
-                assert!(QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, queries).is_err());
+                assert!(
+                    QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, queries, 0).is_err()
+                );
             }
             assert_eq!(QuotientChunkGeometryV1::mask_scratch_bytes_v1(), 32);
         }
 
         #[test]
         fn adjacent_masks_cancel_in_every_coefficient_with_distinct_private_randomness() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for nonzero in [false, true] {
                 let coefficients: Vec<_> = (0..geometry.stride * geometry.chunks)
                     .map(|index| if nonzero { value(index) } else { E::ZERO })
@@ -310,9 +342,150 @@ mod prover {
             }
         }
 
+        /// Rank over the quartic field by Gaussian elimination.
+        fn rank(mut rows: Vec<Vec<E>>) -> usize {
+            let width = rows.first().map_or(0, Vec::len);
+            let mut rank = 0;
+            for column in 0..width {
+                let Some(pivot) = (rank..rows.len()).find(|&row| rows[row][column] != E::ZERO)
+                else {
+                    continue;
+                };
+                rows.swap(rank, pivot);
+                let inverse = rows[rank][column].inv().unwrap();
+                let pivot_row = rows[rank]
+                    .iter()
+                    .map(|value| value.mul(inverse))
+                    .collect::<Vec<_>>();
+                for row in rows.iter_mut().skip(rank + 1) {
+                    let factor = row[column];
+                    if factor != E::ZERO {
+                        for (value, pivot_value) in row.iter_mut().zip(&pivot_row) {
+                            *value = value.sub(factor.mul(*pivot_value));
+                        }
+                    }
+                }
+                rows[rank] = pivot_row;
+                rank += 1;
+            }
+            rank
+        }
+        /// `count - 1` distinct points of the 2^17 evaluation coset and one quartic point off it.
+        fn opening_points(count: usize) -> Vec<E> {
+            let log = 17;
+            let root = goldilocks_primitive_root_v1(log).unwrap();
+            let shift = F(GOLDILOCKS_GENERATOR_V1);
+            let mut points = (0..count - 1)
+                .map(|index| E::from_base(shift.mul(root.pow((index * 997 + 5) as u128))))
+                .collect::<Vec<_>>();
+            let deep = E::canonical([11, 13, 17, 19]).unwrap();
+            assert_ne!(deep.pow(1 << log), E::from_base(shift.pow(1 << log)));
+            points.push(deep);
+            points
+        }
+        /// Answers of the first `chunks - 1` blocks of the zero quotient at `points`, after
+        /// one independent blinding by the production code; checks that the last block is
+        /// fixed by the recomposition.
+        fn zero_quotient_answers(
+            geometry: QuotientChunkGeometryV1,
+            points: &[E],
+            rng: &mut ChaCha12Rng,
+        ) -> Vec<E> {
+            let mut chunks = PrivateTableV1::new(geometry.split_v1(&[]).unwrap(), erase_chunks);
+            geometry.blind_v1(&mut chunks, rng).unwrap();
+            let mut answers = Vec::new();
+            for point in points {
+                let values = chunks
+                    .iter()
+                    .map(|chunk| evaluate(chunk, *point))
+                    .collect::<Vec<_>>();
+                let sum = values
+                    .iter()
+                    .enumerate()
+                    .fold(E::ZERO, |sum, (index, value)| {
+                        sum.add(value.mul(point.pow((index * geometry.stride) as u128)))
+                    });
+                assert_eq!(sum, E::ZERO, "the masks cancel in the recomposition");
+                answers.extend_from_slice(&values[..geometry.chunks - 1]);
+            }
+            answers
+        }
+
+        // The answers of all four blocks at k distinct opening points are an affine image of
+        // the 3h mask coefficients, constrained only by the k AIR-determined sums. If the
+        // linear part has rank 3k, uniform masks make the 3k free answers uniform: the
+        // disclosed blocks carry no information beyond their sum. Samples of the production
+        // blinding of the zero quotient span that image.
+        #[test]
+        fn boundary_masks_make_block_answers_uniform_given_their_sum() {
+            // Reduced profile with the note reserve: 5 queries, h = 7, stride 57.
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(64, 4, 5, 1).unwrap();
+            assert_eq!((geometry.stride, geometry.masks), (57, 7));
+            let mut rng = ChaCha12Rng::from_seed([0x5b; 32]);
+            // 5 queries and one DEEP point: onto. h points: still onto. One more point than
+            // mask coefficients: the answers become dependent.
+            for (points, expected) in [(6, 18), (7, 21), (8, 21)] {
+                let points = opening_points(points);
+                let samples = (0..3 * geometry.masks + 4)
+                    .map(|_| zero_quotient_answers(geometry, &points, &mut rng))
+                    .collect::<Vec<_>>();
+                assert_eq!(rank(samples), expected);
+            }
+        }
+
+        // The production note geometry (cap 18,432, 136 queries, reserve 1): the blinding
+        // writes T_i at the top of block i and -T_i at the bottom of block i + 1 and nothing
+        // else, so at a point x the free answers are (x^s T0, x^s T1 - T0, x^s T2 - T1). Their
+        // map from the 414 mask coefficients has rank 3 * 137 at 136 coset points and one DEEP
+        // point.
+        #[test]
+        fn production_note_boundary_masks_are_onto_at_every_opening() {
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(18_432, 4, 136, 1).unwrap();
+            let (stride, masks) = (geometry.stride, geometry.masks);
+            assert_eq!((stride, masks), (18_294, 138));
+            let mut chunks = PrivateTableV1::new(geometry.split_v1(&[]).unwrap(), erase_chunks);
+            geometry
+                .blind_v1(&mut chunks, &mut ChaCha12Rng::from_seed([0x5c; 32]))
+                .unwrap();
+            for (index, chunk) in chunks.iter().enumerate() {
+                for (degree, value) in chunk.iter().enumerate() {
+                    let top = index + 1 < geometry.chunks && degree >= stride;
+                    let bottom = index > 0 && degree < masks;
+                    if top {
+                        assert_eq!(*value, chunks[index + 1][degree - stride].neg());
+                    } else if !bottom {
+                        assert_eq!(*value, E::ZERO, "block {index} coefficient {degree}");
+                    }
+                }
+            }
+            let points = opening_points(137);
+            let mut rows = Vec::new();
+            for point in &points {
+                let powers = (0..masks)
+                    .scan(E::ONE, |power, _| {
+                        let current = *power;
+                        *power = power.mul(*point);
+                        Some(current)
+                    })
+                    .collect::<Vec<_>>();
+                let shifted = point.pow(stride as u128);
+                for block in 0..geometry.chunks - 1 {
+                    let mut row = vec![E::ZERO; (geometry.chunks - 1) * masks];
+                    for (term, power) in powers.iter().enumerate() {
+                        row[block * masks + term] = shifted.mul(*power);
+                        if block > 0 {
+                            row[(block - 1) * masks + term] = power.neg();
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            assert_eq!(rank(rows), 3 * points.len());
+        }
+
         #[test]
         fn canonical_split_keeps_last_admitted_coefficient_and_refuses_hidden_tail() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             let mut coefficients = vec![E::ZERO; geometry.stride * geometry.chunks + 3];
             coefficients[geometry.stride * geometry.chunks - 1] = value(7);
             let chunks = geometry.split_v1(&coefficients).unwrap();
@@ -335,7 +508,7 @@ mod prover {
 
         #[test]
         fn private_coefficient_values_do_not_change_chunk_geometry_or_mask_consumption() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for length in [0, 1, geometry.stride + 1, geometry.stride * geometry.chunks] {
                 let zero = vec![E::ZERO; length];
                 let dense: Vec<_> = (0..length).map(value).collect();
@@ -370,7 +543,7 @@ mod prover {
 
         #[test]
         fn invalid_chunk_owners_are_rejected_before_entropy_or_private_mutation() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for malformed in 0..3 {
                 let mut chunks = geometry.split_v1(&[value(7)]).unwrap();
                 match malformed {
@@ -426,7 +599,7 @@ mod prover {
 
         #[test]
         fn private_owners_clear_after_success_partial_entropy_failure_and_unwind() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for failure in [None, Some(false), Some(true)] {
                 let (outcome, observations) = inspection::observe_v1(|| {
                     std::panic::catch_unwind(|| {
@@ -463,7 +636,7 @@ mod prover {
 
         #[test]
         fn coset_split_recomposes_at_all_rows_and_rejects_forbidden_degree() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             let root = goldilocks_primitive_root_v1(6).unwrap();
             let shift = F(GOLDILOCKS_GENERATOR_V1);
             let coefficients: Vec<_> = (0..48).map(value).collect();

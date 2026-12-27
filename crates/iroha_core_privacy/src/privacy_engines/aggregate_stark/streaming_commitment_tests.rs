@@ -107,6 +107,53 @@ fn bounded_tiles_match_scalar_tree_all_queries_extremes_and_multi_tile_boundarie
 }
 
 #[test]
+fn grouped_tiles_keep_global_coordinates_clear_slots_and_reject_interior_duplicates() {
+    let rows = 2 * TILE_ROWS;
+    let values = leaves(rows);
+    let tree = PrivacyOuterMerkleTreeV1::from_leaves(values.clone(), context(), NODE).unwrap();
+    // An untouched first tile may group all six lower levels. A second tile
+    // whose last sixteen leaves are opened needs its first sibling at level 4.
+    let queries = (rows - 16..rows).collect::<Vec<_>>();
+    let expected = canonical_multiproof_frontier_v1(&tree, rows, &queries).unwrap();
+    for workers in [1, 4] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                for duplicate in [false, true] {
+                    let mut acc = accumulator(rows, &queries);
+                    if duplicate {
+                        let position = acc.frontier_positions[&(4, (rows >> 4) - 2)];
+                        acc.frontier[position] = Some(values[0]);
+                    }
+                    let mut tile = DigestTileV1::new(TILE_ROWS).unwrap();
+                    for (index, chunk) in values.chunks_exact(TILE_ROWS).enumerate() {
+                        tile.0.copy_from_slice(chunk);
+                        let result = append_tile_v1(&mut acc, &mut tile.0);
+                        if duplicate && index == 1 {
+                            assert_eq!(result, Err(AggregateStarkErrorV1::InternalInvariant));
+                            assert_eq!(acc.next_leaf, TILE_ROWS);
+                            break;
+                        }
+                        result.unwrap();
+                        assert!(
+                            tile.0[1..]
+                                .iter()
+                                .all(|v| *v == PrivacyOuterDigestV1::default())
+                        );
+                    }
+                    if !duplicate {
+                        let actual = acc.finish().unwrap();
+                        assert_eq!(actual.root, tree.root());
+                        assert_eq!(actual.frontier, expected);
+                    }
+                }
+            });
+    }
+}
+
+#[test]
 fn malformed_alignment_missing_duplicate_and_trailing_frontiers_fail_closed() {
     let values = leaves(8);
     for count in [0, 3, 9] {

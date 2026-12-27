@@ -40,11 +40,14 @@ mod public_artifact_tests {
             MultisigMember::new(signer_two.public_key().clone(), 1)
                 .expect("second manifest signer"),
         ];
-        let authority = AccountId::new_multisig(
-            MultisigPolicy::new(1, members).expect("manifest publisher multisig policy"),
-        );
-        Register::account(Account::new(authority.clone()))
-            .expect_execute(&ALICE_ID, &mut stx, "register manifest authority");
+        let policy = MultisigPolicy::new(1, members).expect("manifest publisher multisig policy");
+        let authority = AccountId::new_multisig(policy.clone());
+        // A multisig registration reveals its policy (`specs/account_id_commitment.md`
+        // section 7.3).
+        Register::account(Account::new(authority.clone()).with_controller(Some(
+            iroha_data_model::account::AccountController::multisig(policy),
+        )))
+        .expect_execute(&ALICE_ID, &mut stx, "register manifest authority");
         let (artifact, unsigned_manifest) = minimal_contract_artifact();
         let code_hash = unsigned_manifest.code_hash.expect("manifest code hash");
         stx.world.contract_code.insert(iroha_data_model::smart_contract::ContractArtifactId::new(iroha_model_base::topology::DataSpaceId::UNIVERSAL, code_hash), artifact);

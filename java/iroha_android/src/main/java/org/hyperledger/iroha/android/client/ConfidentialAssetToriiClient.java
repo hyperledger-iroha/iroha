@@ -132,7 +132,9 @@ public final class ConfidentialAssetToriiClient {
       if (candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_ACCOUNT)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_SIGNATURE)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_TIMESTAMP_MS)
-          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)) {
+          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)
+          || candidate.equalsIgnoreCase(
+              org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.HEADER_PUBLIC_KEY)) {
         throw new IllegalArgumentException(
             "canonical request headers must be supplied only through canonicalAuth");
       }

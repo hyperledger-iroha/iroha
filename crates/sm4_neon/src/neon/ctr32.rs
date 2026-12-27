@@ -70,7 +70,14 @@ pub fn xor_ctr32_groups(
         return None;
     }
     // SAFETY: the runtime check above establishes NEON support.
-    unsafe { xor_groups(key, prefix, first, groups) };
+    unsafe {
+        let (pairs, tail) = groups.as_chunks_mut::<2>();
+        if let [pair] = pairs {
+            xor_one_pair(key, prefix, first, pair, tail.first_mut());
+        } else {
+            xor_groups(key, prefix, first, groups);
+        }
+    }
     Some(blocks)
 }
 
@@ -84,15 +91,58 @@ fn block_count(first: u32, groups: usize) -> Option<u32> {
     Some(blocks)
 }
 
+#[inline]
 #[target_feature(enable = "neon")]
-fn xor_groups(key: &[u8; 16], prefix: &[u8; 12], first: u32, groups: &mut [[u8; 64]]) {
+fn counter_words(prefix: &[u8; 12], first: u32) -> ([uint32x4_t; 3], uint32x4_t) {
     let (words, _) = prefix.as_chunks::<4>();
     let prefix: [uint32x4_t; 3] =
         core::array::from_fn(|i| vdupq_n_u32(u32::from_be_bytes(words[i])));
     // SAFETY: the literal array holds four consecutive u32 values.
-    let mut counters = vaddq_u32(vdupq_n_u32(first), unsafe {
+    let counters = vaddq_u32(vdupq_n_u32(first), unsafe {
         vld1q_u32([0, 1, 2, 3].as_ptr())
     });
+    (prefix, counters)
+}
+
+// Keep the reusable expanded schedule out of the single-pair frame.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn xor_one_pair(
+    key: &[u8; 16],
+    prefix: &[u8; 12],
+    first: u32,
+    pair: &mut [[u8; 64]; 2],
+    tail: Option<&mut [u8; 64]>,
+) {
+    let (prefix, counters) = counter_words(prefix, first);
+    let tables = sbox_tables();
+    let [first, second] = pair;
+    let mut left = [prefix[0], prefix[1], prefix[2], counters];
+    let mut right = [
+        prefix[0],
+        prefix[1],
+        prefix[2],
+        vaddq_u32(counters, vdupq_n_u32(4)),
+    ];
+    for key in round_keys(key) {
+        let key = vdupq_n_u32(key);
+        left = round_words(left, key, &tables);
+        right = round_words(right, key, &tables);
+    }
+    left.reverse();
+    right.reverse();
+    xor_transposed(first.as_chunks_mut::<16>().0, left);
+    xor_transposed(second.as_chunks_mut::<16>().0, right);
+    if let Some(last) = tail {
+        let counters = vaddq_u32(counters, vdupq_n_u32(8));
+        let mask = encrypt_group(key, [prefix[0], prefix[1], prefix[2], counters]);
+        xor_transposed(last.as_chunks_mut::<16>().0, mask);
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn xor_groups(key: &[u8; 16], prefix: &[u8; 12], first: u32, groups: &mut [[u8; 64]]) {
+    let (prefix, mut counters) = counter_words(prefix, first);
     let (pairs, tail) = groups.as_chunks_mut::<2>();
     if !pairs.is_empty() {
         let tables = sbox_tables();
@@ -100,6 +150,8 @@ fn xor_groups(key: &[u8; 16], prefix: &[u8; 12], first: u32, groups: &mut [[u8; 
         for (word, round_key) in expanded.iter_mut().zip(round_keys(key)) {
             *word = round_key;
         }
+        // Keep the bulk round loop over the expanded slice: LLVM generates a slower
+        // register allocation when this loop is generalized over the key iterator.
         for [first, second] in pairs {
             let mut left = [prefix[0], prefix[1], prefix[2], counters];
             let mut right = [

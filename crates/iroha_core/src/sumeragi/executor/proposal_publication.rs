@@ -39,29 +39,40 @@ impl Worker<'_> {
         height: u64,
         view_number: u64,
     ) -> Result<BuiltPayload, PublicationError> {
-        let (scope, time, original_admission) =
-            if let Some(original) = self.completed_payload.as_ref() {
-                (
-                    original.scope,
-                    original.creation_time,
-                    original.proposal_admission.clone(),
-                )
-            } else if let Some(original) = self.payload_build.as_ref() {
-                (
-                    original.scope,
-                    original.job.source().block.header().creation_time(),
-                    original.proposal_admission.clone(),
-                )
+        // Equal bytes can be the output of a new admission of the same signed input.
+        // Bind both the signing receipt and the lease to this exact completed allocation.
+        let (scope, time, slot, pending_inputs) = if let Some(original) = self
+            .completed_payload
+            .as_mut()
+            .filter(|original| std::ptr::eq(original.payload.as_slice(), payload.as_slice()))
+        {
+            (
+                original.scope,
+                original.creation_time,
+                &mut original.proposal_admission,
+                Some(&original.pending_inputs),
+            )
+        } else if let Some(original) = self.payload_build.as_mut().filter(|original| {
+            let source = original.job.source();
+            original.job.owns_output(&payload)
+                && (source.block.network_entrypoint_count() == 0 || source.pending_inputs.is_some())
+        }) {
+            (
+                original.scope,
+                original.job.source().block.header().creation_time(),
+                &mut original.proposal_admission,
+                original.job.source().pending_inputs.as_ref(),
+            )
+        } else {
+            // Queue expiry or withdrawal during encoding retires this source.
+            // It cannot authorize publication, but ordinary churn is not a fault.
+            let reason = "completed proposal input custody retired before admission".into();
+            return Err(if cfg!(all(test, sumeragi_core_mutation = "HC380")) {
+                PublicationError::RecoveryRequired(reason)
             } else {
-                // Queue expiry or withdrawal during encoding retires this source.
-                // It cannot authorize publication, but ordinary churn is not a fault.
-                let reason = "completed proposal input custody retired before admission".into();
-                return Err(if cfg!(all(test, sumeragi_core_mutation = "HC380")) {
-                    PublicationError::RecoveryRequired(reason)
-                } else {
-                    PublicationError::Retryable(reason)
-                });
-            };
+                PublicationError::Retryable(reason)
+            });
+        };
         let view = self.state.try_view_once().map_err(PublicationError::from)?;
         if scope.height != height
             || scope.view != view_number
@@ -71,46 +82,65 @@ impl Worker<'_> {
                 "completed proposal parent changed before admission".into(),
             ));
         }
-        if let Some(admission) = original_admission {
-            return Ok(BuiltPayload { payload, admission });
+        let budget = self.state.ivm_execution_budget();
+        if slot.is_none() {
+            let parent = scope.parent.ok_or_else(|| {
+                PublicationError::RecoveryRequired(
+                    "completed proposal has no authenticated parent".into(),
+                )
+            })?;
+            let instance = crate::sumeragi::certified_chain::authenticated_instance(&view)
+                .map_err(|error| error.map_rejection(|error| error.to_string()))?;
+            let scheduled = view
+                .world()
+                .consensus_schedule()
+                .ready(height)
+                .map_err(|error| PublicationError::RecoveryRequired(error.to_string()))?;
+            let epoch = schedule::core_epoch(&scheduled.epoch)
+                .map_err(|error| PublicationError::RecoveryRequired(error.to_string()))?
+                .id;
+            *slot = Some(proposal_admission::capture(
+                ProposalSource {
+                    instance,
+                    epoch,
+                    height,
+                    view: view_number,
+                    parent_hash: parent.core_hash(),
+                    parent_result: parent.result(),
+                    block_hash: None,
+                },
+                &payload,
+                time,
+                &self.context.time_source,
+                &budget,
+                pending_inputs
+                    .cloned()
+                    .map(proposal_admission::SigningInputs::Global),
+            )?);
         }
-        let parent = scope.parent.ok_or_else(|| {
-            PublicationError::RecoveryRequired(
-                "completed proposal has no authenticated parent".into(),
-            )
-        })?;
-        let instance = crate::sumeragi::certified_chain::CertifiedChain::new(&view)
-            .map_err(|error| error.map_rejection(|error| error.to_string()))?
-            .instance();
-        let scheduled = view
-            .world()
-            .consensus_schedule()
-            .ready(height)
-            .map_err(|error| PublicationError::RecoveryRequired(error.to_string()))?;
-        let epoch = schedule::core_epoch(&scheduled.epoch)
-            .map_err(|error| PublicationError::RecoveryRequired(error.to_string()))?
-            .id;
-        let admission = proposal_admission::capture(
-            ProposalSource {
-                instance,
-                epoch,
-                height,
-                view: view_number,
-                parent_hash: parent.core_hash(),
-                parent_result: parent.result(),
-                block_hash: None,
-            },
-            &payload,
-            time,
-            &self.context.time_source,
-            &self.state.ivm_execution_budget(),
-        )?;
-        drop(view);
-        if let Some(original) = self.completed_payload.as_mut() {
-            original.proposal_admission = Some(admission.clone());
-        } else if let Some(original) = self.payload_build.as_mut() {
-            original.proposal_admission = Some(admission.clone());
+        // Recheck after encoding and receipt acquisition, even on a cached lend. A
+        // publisher in progress retains the original admission for the same retry.
+        if let Some(lease) = pending_inputs
+            && !cfg!(all(test, sumeragi_core_mutation = "HC841"))
+        {
+            let current = match self.queue.as_ref() {
+                Some(queue) if lease.belongs_to(&budget) => queue
+                    .pending_payload_lease_wait(self.state, &view, lease)
+                    .map_err(|release| {
+                        PublicationError::Deferred(PublicationDeferral::PublicationBusy(release))
+                    })?
+                    .is_some(),
+                _ => false,
+            };
+            if !current {
+                drop(view);
+                self.retire_completed_payload(height);
+                return Err(PublicationError::Retryable(
+                    "original Queue admission retired before proposal publication".into(),
+                ));
+            }
         }
+        let admission = slot.as_ref().expect("original admission captured").clone();
         Ok(BuiltPayload { payload, admission })
     }
 
@@ -141,9 +171,8 @@ impl Worker<'_> {
                 "proposal recovery awaits its exact original parent".into(),
             ));
         }
-        let instance = crate::sumeragi::certified_chain::CertifiedChain::new(&view)
-            .map_err(|error| error.map_rejection(|error| error.to_string()))?
-            .instance();
+        let instance = crate::sumeragi::certified_chain::authenticated_instance(&view)
+            .map_err(|error| error.map_rejection(|error| error.to_string()))?;
         let config = view
             .world()
             .consensus_schedule()
@@ -240,6 +269,7 @@ impl Worker<'_> {
             decoded.header().creation_time(),
             &self.context.time_source,
             &budget,
+            None,
         )?;
         original.admission = Some(admission.clone());
         Ok(admission)

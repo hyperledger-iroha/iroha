@@ -205,17 +205,8 @@ impl<'view, 'state> CommittedLoadReceipts<'view, 'state> {
         request: &Digest,
     ) -> Result<KagemushaWalletLoadReceiptV1> {
         let key = storage::issuance_key(*scheme, *wallet, *request);
-        let bytes = self
-            .view
-            .world
-            .kagemusha_wallet_ledger
-            .get(&key)
-            .ok_or(Error::Unavailable)?;
-        if bytes.len() > self.record_bytes {
-            return Err(Error::Unavailable);
-        }
-        validate_row(&key, bytes)?;
-        let issuance: Issuance = storage::decode(bytes, bytes.len())?;
+        let issuance =
+            committed_issuance(self.view, &key, self.record_bytes)?.ok_or(Error::Unavailable)?;
         if &issuance.payer != payer {
             return Err(Error::Binding);
         }

@@ -1,5 +1,6 @@
 //! Genuine native certification and refused original-descriptor issuance, without a State borrow.
 
+use crate::unit_test_support::archive::NamespaceChange;
 use std::{cell::Cell, fs, path::PathBuf};
 
 use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBufferError};
@@ -136,43 +137,6 @@ fn proof_identity(
     }
 }
 
-struct ReplacedNamespace {
-    original: PathBuf,
-    retained: PathBuf,
-    replaced: Cell<bool>,
-}
-impl ReplacedNamespace {
-    fn new(chain: &CertifiedTestChain) -> Self {
-        let original = chain.kura().store_root().join("native-contexts");
-        let retained = chain.kura().store_root().join("issued-original-namespace");
-        assert!(!retained.exists());
-        Self {
-            original,
-            retained,
-            replaced: Cell::new(false),
-        }
-    }
-    fn replace(&self) {
-        assert!(!self.replaced.replace(true));
-        fs::rename(&self.original, &self.retained).unwrap();
-        fs::create_dir(&self.original).unwrap();
-    }
-    fn restore(&self) {
-        assert!(self.replaced.get());
-        fs::remove_dir(&self.original).unwrap();
-        fs::rename(&self.retained, &self.original).unwrap();
-        self.replaced.set(false);
-    }
-}
-impl Drop for ReplacedNamespace {
-    fn drop(&mut self) {
-        if self.replaced.get() {
-            let _ = fs::remove_dir(&self.original);
-            let _ = fs::rename(&self.retained, &self.original);
-        }
-    }
-}
-
 #[test]
 fn owned_issuer_retains_first_refused_archive_descriptor_after_original_view_drop() {
     // Keep retired fixture generations from refunding the exact State pool
@@ -250,8 +214,29 @@ fn owned_issuer_retains_first_refused_archive_descriptor_after_original_view_dro
     drop(view);
 
     let retained_path = archive.with_extension("issued-original");
-    fs::rename(&archive, &retained_path).unwrap();
-    fs::write(&archive, vec![0; original_file.len()]).unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::rename(&archive, &retained_path).unwrap();
+        fs::write(&archive, vec![0; original_file.len()]).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // The first refused poll must already pin both the name and the bytes.
+        assert_eq!(
+            fs::rename(&archive, &retained_path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            fs::write(&archive, vec![0; original_file.len()])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert!(!retained_path.try_exists().unwrap());
+        assert_eq!(fs::read(&archive).unwrap(), original_file);
+    }
     drop(pressure);
     let baseline = budget.reserved_bytes();
     assert!(matches!(original.poll().unwrap(), Poll::Pending));
@@ -291,8 +276,12 @@ fn owned_issuer_retains_first_refused_archive_descriptor_after_original_view_dro
     // The archive frame, projection and issued certificate retire at their normal owner
     // drops; native prefix internals remain a separate accounting boundary.
     drop(original);
+    #[cfg(not(windows))]
     fs::remove_file(&archive).unwrap();
+    #[cfg(windows)]
+    fs::rename(&archive, &retained_path).unwrap();
     fs::rename(&retained_path, &archive).unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), original_file);
 }
 
 #[test]
@@ -316,12 +305,13 @@ fn owned_issuer_preserves_partial_frame_and_same_pool_without_an_extra_poll() {
         .try_reserve_bytes(budget.limit_bytes() - before_issue)
         .unwrap();
     let mut issued = None;
+    let namespace = read.namespace_check_allocations();
     let allocations =
         crate::test_allocations::allocations_during(|| issued = Some(read.try_issue()));
     let Issued::Acquired(mut original) = issued.unwrap().unwrap() else {
         panic!("previously acquired prefix must move without a new poll");
     };
-    assert_eq!(allocations, 0);
+    assert_eq!(allocations, 2 * namespace, "only the two detach checks");
     assert_eq!(original.acquired_frame().unwrap().len(), length);
     assert_eq!(original.acquired_frame().unwrap().as_ptr(), pointer);
     assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
@@ -414,7 +404,7 @@ fn owned_issuer_carries_final_namespace_refusal_without_rebuilding_completed_gra
     // while this test measures source admission, refusal and owner refunds.
     let _retirement_pin = crossbeam_epoch::pin();
     let (chain, tx, _) = committed_source(1);
-    let replacement = ReplacedNamespace::new(&chain);
+    let replacement = NamespaceChange::new(&chain);
     let view = chain.state().view();
     let budget = chain.state().ivm_execution_budget();
     let observed = Cell::new(None);
@@ -437,7 +427,7 @@ fn owned_issuer_carries_final_namespace_refusal_without_rebuilding_completed_gra
         panic!("a final namespace refusal remains explicit during ownership transfer");
     };
     assert!(
-        matches!(cause, Error::Archive(NativeContextArchiveError::Io(ref error)) if error.kind() == std::io::ErrorKind::Other && error.to_string() == "native context record identity changed")
+        matches!(cause, Error::Archive(NativeContextArchiveError::Io(ref error)) if NamespaceChange::refused(error))
     );
     assert_eq!(budget.reserved_bytes(), retained);
     let PortableProof::Completed(Some(proof)) = &original.source.portable else {
@@ -456,10 +446,11 @@ fn owned_issuer_carries_final_namespace_refusal_without_rebuilding_completed_gra
         .unwrap();
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
     let mut completed = None;
+    let namespace = original.source.namespace_check_allocations();
     let allocations = norito::with_decode_limits_scope(limits, || {
         crate::test_allocations::allocations_during(|| completed = Some(original.complete()))
     });
-    assert_eq!(allocations, 0);
+    assert_eq!(allocations, 3 * namespace, "only the three delivery checks");
     let proof = completed.unwrap().unwrap().unwrap();
     assert_eq!(proof_identity(&proof), observed.get().unwrap());
     assert!(proof.belongs_to(&budget));
@@ -512,7 +503,21 @@ fn owned_issuer_retains_original_decoder_refusal_and_rejects_substituted_carrier
             "archive differs from the certified carrier or original pool"
         ))
     ));
+    #[cfg(not(windows))]
     fs::write(&archive, original_file).unwrap();
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            fs::write(&archive, &original_file)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            fs::read(&archive).unwrap(),
+            original.acquired_frame().unwrap()
+        );
+    }
     assert!(matches!(
         original.complete(),
         Err(Error::Source(
@@ -521,6 +526,11 @@ fn owned_issuer_retains_original_decoder_refusal_and_rejects_substituted_carrier
     ));
     assert_eq!(original.acquired_frame().unwrap().as_ptr(), pointer);
     assert!(original.source.budget.same_pool(&budget));
+    #[cfg(windows)]
+    {
+        drop(original);
+        fs::write(&archive, original_file).unwrap();
+    }
 }
 
 #[test]

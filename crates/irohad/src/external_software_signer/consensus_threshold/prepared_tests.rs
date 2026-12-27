@@ -1,7 +1,14 @@
 // Exact current/pending custody persistence through the native credential corridor.
 
-#[test]
-fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restart() {
+fn pending_seven_seat_fixture(
+    network_id: NetworkId,
+    budget: &AllocationBudget,
+    local_peer: &iroha_model_base::peer::PeerId,
+) -> (
+    iroha_data_model::nexus::ValidatorCommitteeTransitionV1,
+    BeaconFixtureV1,
+    u16,
+) {
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::nexus::{
         ValidatorCommitteeCredentialsV1, ValidatorCommitteePreparationV1,
@@ -10,8 +17,6 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
     use iroha_data_model::sumeragi::epoch::InstalledBeaconEpochBindingV1;
     use iroha_model_base::peer::PeerId;
 
-    let budget = test_credential_budget();
-    let network_id = network_id_v1(0xC1);
     let mut keys = (1..=7_u8)
         .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).unwrap())
         .collect::<Vec<_>>();
@@ -20,16 +25,14 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
         .iter()
         .map(|key| PeerId::new(key.public_key().clone()))
         .collect::<Vec<_>>();
-    let local_peer = beacon_fixture_roster_v1(4)[0].clone();
     let pending_seat = u16::try_from(
         peers
             .iter()
-            .position(|peer| peer == &local_peer)
-            .expect("incumbent must be in the target committee")
+            .position(|peer| peer == local_peer)
+            .expect("local peer must be in the target committee")
             + 1,
     )
     .unwrap();
-    let incumbent = beacon_fixture_v1(network_id, 0x81, &budget);
     let preparation = ValidatorCommitteePreparationV1 {
         version: 1,
         network_id,
@@ -84,7 +87,7 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
         validated: validate_global_threshold_beacon_session_v1(
             &pending_record,
             &beacon_binding_v1(&pending_record),
-            &budget,
+            budget,
         )
         .unwrap(),
         record: pending_record,
@@ -99,9 +102,91 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
             },
         }),
         readiness: vec![],
+        pq_readiness: Vec::new(),
         outcome: None,
     };
     transition.validate().unwrap();
+    (transition, pending, pending_seat)
+}
+
+#[test]
+fn prepared_custody_emits_authenticated_admission_for_joining_seat() {
+    use super::provisioning_command::encode_seat_admission;
+    use iroha_core::beacon::verify_global_threshold_beacon_seat_readiness_v1;
+    use iroha_data_model::nexus::ValidatorCommitteeOperationV1;
+
+    let budget = test_credential_budget();
+    let network_id = network_id_v1(0xC1);
+    let incumbent = beacon_fixture_roster_v1(4);
+    let local = beacon_fixture_roster_v1(7)
+        .into_iter()
+        .rfind(|peer| !incumbent.contains(peer))
+        .unwrap();
+    let (transition, pending, seat) = pending_seven_seat_fixture(network_id, &budget, &local);
+    let share = |index| {
+        RuntimeGlobalBeaconShareProvisioningV1::new(
+            pending.validated.clone(),
+            index,
+            Zeroizing::new(*pending.components),
+        )
+    };
+    let target = share(seat);
+    let _credential = prepare_global_beacon_transition_credential_v1(
+        None,
+        HANDLE,
+        1,
+        &transition,
+        &local,
+        &target,
+        &budget,
+    )
+    .unwrap();
+    let json = encode_seat_admission(&transition, target).unwrap();
+    // committee-submit reads one bare operation, then signs its custom parameter.
+    let operation: ValidatorCommitteeOperationV1 = norito::json::from_slice(&json).unwrap();
+    assert_eq!(norito::json::to_vec(&operation).unwrap(), json);
+    let envelope = operation.into_custom_parameter();
+    let Some(ValidatorCommitteeOperationV1::AdmitSeat(command)) =
+        ValidatorCommitteeOperationV1::from_custom_parameter(&envelope).unwrap()
+    else {
+        panic!("expected a single AdmitSeat operation")
+    };
+    assert_eq!(
+        command.transition_id,
+        transition.preparation.transition_id().unwrap()
+    );
+    assert_eq!(command.target_epoch, transition.preparation.target_epoch);
+    assert_eq!(command.readiness.validator_index, u32::from(seat - 1));
+    assert_eq!(command.readiness.beacon.signer_index, seat);
+    let context = transition
+        .readiness_context(command.readiness.validator_index)
+        .unwrap();
+    verify_global_threshold_beacon_seat_readiness_v1(
+        &pending.validated,
+        &transition.preparation.generation(),
+        &context,
+        &command.readiness.beacon,
+    )
+    .unwrap();
+    for invalid in [0, 8, if seat == 1 { 2 } else { 1 }] {
+        assert!(encode_seat_admission(&transition, share(invalid)).is_err());
+    }
+    let mut foreign = transition.clone();
+    foreign.credentials.as_mut().unwrap().beacon.transcript_hash[0] ^= 1;
+    assert!(encode_seat_admission(&foreign, share(seat)).is_err());
+}
+
+#[test]
+fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restart() {
+    use iroha_data_model::sumeragi::epoch::InstalledBeaconEpochBindingV1;
+    use iroha_model_base::peer::PeerId;
+
+    let budget = test_credential_budget();
+    let network_id = network_id_v1(0xC1);
+    let local_peer = beacon_fixture_roster_v1(4)[0].clone();
+    let incumbent = beacon_fixture_v1(network_id, 0x81, &budget);
+    let (transition, pending, pending_seat) =
+        pending_seven_seat_fixture(network_id, &budget, &local_peer);
     let provisioning = vec![RuntimeGlobalBeaconShareProvisioningV1::new(
         incumbent.validated.clone(),
         1,
@@ -269,6 +354,90 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
     );
     assert_eq!(Hash::new(old.as_slice()), old_digest);
     drop(held);
+    // Starting from a previous two-session frame must not append a
+    // third session. A retained generation can outlive many cancelled
+    // attempts without surrendering its active share.
+    let other = beacon_fixture_v1(network_id, 0x82, &budget);
+    let active = InstalledBeaconEpochBindingV1 {
+        session_id: incumbent.record.session_id,
+        transcript_hash: incumbent.record.transcript_hash,
+    };
+    let generation = incumbent.record.adaptive_dkg.session.authority_generation;
+    let mut inventory =
+        decode_global_beacon_credential_shares_v1(&old, &network_id, binding, &budget).unwrap();
+    inventory.push(RuntimeGlobalBeaconShareProvisioningV1::new(
+        other.validated.clone(),
+        1,
+        other.components,
+    ));
+    let prior_digest =
+        global_beacon_partial_signer_inventory_digest_v1(network_id, &inventory).unwrap();
+    let prior_catalog = beacon_catalog_v1(prior_digest);
+    let prior_binding = prior_catalog.iter().next().unwrap();
+    let prior = beacon_credential_fixture_v1(
+        network_id,
+        HANDLE,
+        REVISION,
+        prior_digest,
+        inventory,
+        &budget,
+    )
+    .unwrap();
+    let prior_hash = Hash::new(prior.as_slice());
+    let mut inventory =
+        decode_global_beacon_credential_shares_v1(&prior, &network_id, prior_binding, &budget)
+            .unwrap();
+    let select = |shares: &mut Vec<_>, peer: &PeerId, index, current, number, height| {
+        super::provisioning_command::retain_certified_incumbent(
+            shares, peer, index, current, number, height,
+        )
+    };
+    let cut = transition.preparation.selection_height;
+    assert!(select(&mut inventory, &local_peer, Some(1), active, generation, 0).is_err());
+    assert!(
+        select(
+            &mut inventory,
+            &local_peer,
+            Some(1),
+            active,
+            generation + 1,
+            cut
+        )
+        .is_err()
+    );
+    assert!(select(&mut inventory, &local_peer, None, active, generation, cut).is_err());
+    assert!(
+        select(
+            &mut inventory,
+            &beacon_fixture_roster_v1(4)[1],
+            Some(1),
+            active,
+            generation,
+            cut
+        )
+        .is_err()
+    );
+    assert_eq!(inventory.len(), 2);
+    select(
+        &mut inventory,
+        &local_peer,
+        Some(1),
+        active,
+        generation,
+        cut,
+    )
+    .unwrap();
+    assert_eq!(inventory.len(), 1);
+    let rotated = super::prepared::prepare_global_beacon_transition_from_retained_v1(
+        Some((inventory.as_slice(), prior_binding)),
+        HANDLE,
+        REVISION + 1,
+        &transition,
+        &local_peer,
+        &pending_original,
+        &budget,
+    )
+    .expect("only the authenticated incumbent and next target are needed");
     let from_originals = super::prepared::prepare_global_beacon_transition_from_retained_v1(
         Some((retained_once.as_slice(), binding)),
         HANDLE,
@@ -292,6 +461,11 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
     )
     .unwrap();
     assert_eq!(Hash::new(old.as_slice()), old_digest);
+    assert_eq!(Hash::new(prior.as_slice()), prior_hash);
+    assert_eq!(
+        rotated.credential.as_slice(),
+        from_originals.credential.as_slice()
+    );
     assert_eq!(
         from_originals.credential.as_slice(),
         prepared.credential.as_slice()

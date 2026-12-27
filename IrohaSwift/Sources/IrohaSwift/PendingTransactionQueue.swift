@@ -3,6 +3,7 @@ import Foundation
 /// Recorded transaction plus metadata persisted by a `PendingTransactionQueue`.
 public struct PendingTransactionRecord: Codable, Sendable {
     public let envelope: SignedTransactionEnvelope
+    /// Wall-clock time when the caller archived this envelope, in milliseconds since the Unix epoch.
     public let enqueuedAtMs: UInt64
 
     public init(envelope: SignedTransactionEnvelope, enqueuedAtMs: UInt64? = nil) {
@@ -11,7 +12,8 @@ public struct PendingTransactionRecord: Codable, Sendable {
     }
 
     private static func nowMs() -> UInt64 {
-        IrohaSDK.defaultCreationTimeMs()
+        // The signing clock includes a skew allowance that would age new queue entries.
+        UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
     }
 }
 

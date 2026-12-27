@@ -285,6 +285,37 @@ mod tests {
         }
     }
     #[test]
+    fn single_and_repeated_pairs_can_end_on_the_last_counter() {
+        if !is_supported() {
+            return;
+        }
+        let (key, seed) = render_case(0x6b);
+        let prefix: [u8; 12] = seed[..12].try_into().unwrap();
+        for count in [2, 3, 4, 5] {
+            let blocks = (4 * count) as u32;
+            let first = u32::MAX - (blocks - 1);
+            let mut groups = [[0u8; 64]; 5];
+            let data = &mut groups[..count];
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &prefix, first, data),
+                Some(blocks)
+            );
+            for (i, actual) in data.as_flattened().as_chunks::<16>().0.iter().enumerate() {
+                let mut counter = [0; 16];
+                counter[..12].copy_from_slice(&prefix);
+                counter[12..].copy_from_slice(&(first + i as u32).to_be_bytes());
+                assert_eq!(*actual, sm4_scalar_encrypt(&key, &counter));
+            }
+            let before = groups;
+            assert_eq!(
+                super::xor_ctr32_groups(&key, &prefix, first + 1, &mut groups[..count]),
+                None
+            );
+            assert_eq!(groups, before);
+        }
+    }
+
+    #[test]
     fn ctr32_groups_match_scalar_at_carries_and_the_final_counter() {
         if !is_supported() {
             return;

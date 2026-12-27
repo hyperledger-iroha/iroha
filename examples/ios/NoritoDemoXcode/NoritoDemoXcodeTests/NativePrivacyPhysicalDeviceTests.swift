@@ -18,15 +18,15 @@ final class NativePrivacyPhysicalDeviceTests: XCTestCase {
       userInfo: [NSLocalizedDescriptionKey: "Select an actual iOS device; simulators are not physical evidence."])
     #else
     XCTAssertTrue(NoritoNativeBridge.shared.isAvailable, "The packaged native bridge must load")
-    XCTAssertEqual(try nativeRevision("connect_norito_bridge_abi_version"), 33)
+    XCTAssertEqual(try nativeRevision("connect_norito_bridge_abi_version"), 34)
     XCTAssertEqual(try nativeRevision("connect_norito_confidential_prover_revision_v1"), 1)
     #endif
   }
 
-  func testLoadedAbi33AndConfidentialRevision() async throws {
+  func testLoadedAbiAndConfidentialRevision() async throws {
     let abi = try nativeRevision("connect_norito_bridge_abi_version")
     let revision = try nativeRevision("connect_norito_confidential_prover_revision_v1")
-    XCTAssertEqual(abi, 33)
+    XCTAssertEqual(abi, 34)
     XCTAssertEqual(revision, 1)
     let device = await MainActor.run {
       (UIDevice.current.model, UIDevice.current.systemName, UIDevice.current.systemVersion)
@@ -35,25 +35,18 @@ final class NativePrivacyPhysicalDeviceTests: XCTestCase {
       "model": device.0, "system": device.1, "systemVersion": device.2])
   }
 
-  func testNativeX25519AgreementAndMlDsaTamperRejection() throws {
-    let alice = try ConnectCrypto.generateKeyPair()
-    let bob = try ConnectCrypto.generateKeyPair()
-    XCTAssertEqual(alice.publicKey.count, 32)
-    XCTAssertEqual(bob.publicKey.count, 32)
-    XCTAssertEqual(try ConnectCrypto.publicKey(fromPrivateKey: alice.privateKey), alice.publicKey)
-    XCTAssertEqual(try ConnectCrypto.publicKey(fromPrivateKey: bob.privateKey), bob.publicKey)
-    let session = Data((1...32).map(UInt8.init))
-    let first = try ConnectCrypto.deriveDirectionKeys(localPrivateKey: alice.privateKey,
-      peerPublicKey: bob.publicKey, sessionID: session)
-    let second = try ConnectCrypto.deriveDirectionKeys(localPrivateKey: bob.privateKey,
-      peerPublicKey: alice.publicKey, sessionID: session)
-    XCTAssertEqual(first.appToWallet.count, 32)
-    XCTAssertEqual(first.walletToApp.count, 32)
-    XCTAssertTrue(first.appToWallet == second.appToWallet)
-    XCTAssertTrue(first.walletToApp == second.walletToApp)
-    XCTAssertTrue(first.appToWallet != first.walletToApp)
-    XCTAssertThrowsError(try ConnectCrypto.deriveDirectionKeys(localPrivateKey: alice.privateKey,
-      peerPublicKey: Data(repeating: 0, count: 32), sessionID: session))
+  func testNativeMlKem768AgreementAndMlDsaTamperRejection() throws {
+    let app = try ConnectCrypto.generateKeyPair()
+    XCTAssertEqual(app.publicKey.count, 1184)
+    XCTAssertEqual(app.privateKey.count, 2400)
+    XCTAssertEqual(try ConnectCrypto.publicKey(fromPrivateKey: app.privateKey), app.publicKey)
+    let session = Data(repeating: 0x37, count: 32)
+    let wallet = try ConnectCrypto.encapsulate(appPublicKey: app.publicKey, sessionID: session)
+    let keys = try ConnectCrypto.decapsulate(privateKey: app.privateKey, walletCiphertext: wallet.walletCiphertext, sessionID: session)
+    XCTAssertEqual(keys.appToWallet, wallet.keys.appToWallet)
+    XCTAssertEqual(keys.walletToApp, wallet.keys.walletToApp)
+    XCTAssertNotEqual(keys.appToWallet, keys.walletToApp)
+    XCTAssertThrowsError(try ConnectCrypto.encapsulate(appPublicKey: Data(repeating: 0, count: 1184), sessionID: session))
 
     let keypair = try MlDsaKeypair.generate(suite: .mlDsa65)
     let message = Data("physical-native-privacy-control".utf8)
@@ -68,8 +61,8 @@ final class NativePrivacyPhysicalDeviceTests: XCTestCase {
     changedSignature[0] ^= 1
     let changedSignatureVerified = try keypair.verify(message: message, signature: changedSignature)
     XCTAssertFalse(changedSignatureVerified)
-    retain("native-crypto", ["x25519AppKeyAgrees": first.appToWallet == second.appToWallet,
-      "x25519WalletKeyAgrees": first.walletToApp == second.walletToApp, "mlDsaSuite": "ML-DSA-65",
+    retain("native-crypto", ["mlKemAppKeyAgrees": keys.appToWallet == wallet.keys.appToWallet,
+      "mlKemWalletKeyAgrees": keys.walletToApp == wallet.keys.walletToApp, "mlDsaSuite": "ML-DSA-65",
       "signatureBytes": signature.count, "signatureVerified": verified,
       "tamperedMessageVerified": changedMessageVerified, "tamperedSignatureVerified": changedSignatureVerified])
   }

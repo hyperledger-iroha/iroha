@@ -13,14 +13,14 @@ def alice : AccountId := ⟨1⟩
 def bob : AccountId := ⟨2⟩
 
 /-- An active production HKDF program owned by alice; its commitment 11 carries digests (1,2,3). -/
-def prog : Program := ⟨5, alice, .hkdf, false, .hkdf, 11, 21, 22, true, 0⟩
+def prog : Program := ⟨5, alice, .hkdf, false, .hkdf, 11, .invalid, ⟨21, true⟩, ⟨22, true⟩, true, 0⟩
 
 /-- An active non-phone policy over that program. -/
 def pol : Policy := ⟨7, false, false, alice, false, 5, none, true, 0⟩
 
 /-- Bob has the UAID 40 and no identifier yet. -/
 def st : State :=
-  { nowMs := 1000, network := 1, phoneProgram := 99
+  { nowMs := 1000, network := 1, isTaira := false, phoneProgram := 99
     accounts := fun a => if a = bob then some ⟨some 40, []⟩ else none
     programs := [(5, prog)], policies := [(7, pol)], claims := [], opaqueUaids := [] }
 
@@ -40,5 +40,23 @@ def receipt : Receipt :=
 /-- The policy owner claims identifier 1077 for bob. -/
 theorem claim_succeeds : (ClaimId.exec C alice bob receipt).succeeds w = true := by decide +kernel
 witness "identity::ClaimIdentifier" := claim_succeeds
+
+/-- A BFV policy admitted on Taira cannot issue identifier claims there. -/
+theorem claim_stays_production :
+    let g := { prog with
+      backend := .bfvAffine, commitmentBackend := .bfvAffine
+      publicParameters := .affine true true true }
+    let s := { st with isTaira := true }
+    let r := { receipt with execution := { receipt.execution with backend := .bfvAffine } }
+    g.validForChain s.isTaira = true ∧
+    (ClaimId.exec C alice bob receipt).succeeds { w with fam := s } = true ∧
+    (ClaimId.exec C alice bob r).succeeds { w with fam := { s with programs := [(5, g)] } } = false := by
+  decide +kernel
+
+/-- Even a positive signature oracle cannot admit a claim under a rejected resolver key. -/
+theorem claim_requires_admitted_resolver :
+    (ClaimId.exec C alice bob receipt).succeeds
+      { w with fam := { st with programs := [(5, { prog with resolver := ⟨21, false⟩ })] } } = false := by
+  decide +kernel
 
 end Iroha.Isi.Witness.IdentityClaim

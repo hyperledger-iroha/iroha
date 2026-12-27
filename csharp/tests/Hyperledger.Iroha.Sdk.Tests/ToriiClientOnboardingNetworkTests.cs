@@ -20,6 +20,7 @@ public sealed partial class ToriiClientTests
             },
             PlanHash = "unreached",
             Signature = "unreached",
+            AuthorityPublicKey = "unreached",
         };
         using var handler = new RecordingHandler(_ =>
             throw new InvalidOperationException("wrong-network onboarding receipt reached HTTP dispatch"));

@@ -7,7 +7,7 @@ pub enum Command {
     AbiHash(AbiHashArgs),
     /// Print the canonical syscall list (min or markdown table)
     Syscalls(SyscallsArgs),
-    /// Generate a minimal manifest (`code_hash` + `abi_hash`) from a compiled .to file
+    /// Verify a compiled .to contract and print its minimal manifest (`code_hash` + `abi_hash`)
     ManifestGen(ManifestGenArgs),
 }
 #[derive(clap::Args, Debug)]
@@ -74,6 +74,71 @@ fn hex_upper(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CONTRACT: &[u8] =
+        include_bytes!("../../iroha/tests/fixtures/contract_code_readback/code_readback.to");
+
+    #[test]
+    fn manifest_gen_matches_the_compiler_manifest() {
+        let expected: iroha_data_model::smart_contract::manifest::ContractManifest =
+            norito::json::from_str(include_str!(
+                "../../iroha/tests/fixtures/contract_code_readback/code_readback.manifest.json"
+            ))
+            .unwrap();
+        assert_eq!(
+            minimal_manifest(CONTRACT).unwrap(),
+            norito::json!({
+                "manifest": {
+                    "code_hash": (hex::encode(expected.code_hash.unwrap().as_ref())),
+                    "abi_hash": (hex::encode(expected.abi_hash.unwrap().as_ref()))
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn manifest_gen_preserves_the_verified_named_profile() {
+        use kotodama_lang::compiler::{Compiler, CompilerOptions};
+
+        let policy = ivm::SyscallPolicy::AbiV1RuntimeLifecycle;
+        let artifact = Compiler::new_with_options(CompilerOptions {
+            host_policy: policy,
+            ..CompilerOptions::default()
+        })
+        .compile_source("seiyaku Named { view fn read() authorize(anyone) -> int { 1 } }")
+        .unwrap();
+        let manifest = minimal_manifest(&artifact).unwrap();
+        assert_eq!(
+            manifest["manifest"]["abi_hash"].as_str().unwrap(),
+            hex::encode(ivm::syscalls::compute_abi_hash(policy))
+        );
+    }
+
+    #[test]
+    fn manifest_gen_rejects_invalid_code_and_generic_programs() {
+        let mut tampered = CONTRACT.to_vec();
+        let start = ivm::ProgramMetadata::parse(CONTRACT).unwrap().code_offset;
+        tampered[start..start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        ivm::ProgramMetadata::parse(&tampered).expect("metadata remains valid");
+        assert!(minimal_manifest(&tampered).is_err());
+
+        let mut generic = ivm::ProgramMetadata::default().encode();
+        generic.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+        ivm::ProgramMetadata::parse(&generic).expect("generic program has a valid header");
+        assert!(minimal_manifest(&generic).is_err());
+    }
+
+    #[test]
+    fn manifest_gen_rejects_unknown_and_mismatched_descriptors() {
+        use ivm_abi::metadata::{HEADER_ABI_HASH_OFFSET, HEADER_SIZE};
+
+        let mut artifact = CONTRACT.to_vec();
+        for hash in [[0; 32], ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE.abi_hash()] {
+            artifact[HEADER_ABI_HASH_OFFSET..HEADER_SIZE].copy_from_slice(&hash);
+            assert!(minimal_manifest(&artifact).is_err());
+        }
+    }
+
     #[test]
     fn policy_parsing_variants() {
         assert!(matches!(parse_policy("v1"), Ok(ivm::SyscallPolicy::AbiV1)));
@@ -126,40 +191,23 @@ impl Run for SyscallsArgs {
 }
 #[derive(clap::Args, Debug)]
 pub struct ManifestGenArgs {
-    /// Path to compiled IVM bytecode (.to)
+    /// Path to a compiled IVM contract (.to) with an embedded interface
     #[arg(long, value_name = "PATH")]
     file: std::path::PathBuf,
 }
 impl Run for ManifestGenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bytes = std::fs::read(&self.file)?;
-        // The manifest names the ABI descriptor the artifact declares; an artifact that declares
-        // no implemented profile is checked against the interface profile and rejected.
-        let profile = ivm::IvmProfileId::declared(&bytes)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        let parsed = ivm::ProgramMetadata::parse_for_profile(&bytes, profile)
-            .map_err(|_| eyre::eyre!("failed to parse IVM header"))?;
-        let meta = parsed.metadata;
-        if meta.abi_version != 1 {
-            return Err(eyre::eyre!(
-                "unsupported abi_version {}; first release requires 1",
-                meta.abi_version
-            ));
-        }
-        let code_hash = ivm::contract_code_hash(&bytes);
-        let abi_hash: [u8; 32] = profile.abi_hash();
-        // Build a small JSON object for convenience
-        let mut manifest = norito::json::Map::new();
-        manifest.insert(
-            "code_hash".into(),
-            norito::json::Value::String(hex_lower(code_hash.as_ref())),
-        );
-        manifest.insert(
-            "abi_hash".into(),
-            norito::json::Value::String(hex_lower(&abi_hash)),
-        );
-        let mut top = norito::json::Map::new();
-        top.insert("manifest".into(), norito::json::Value::Object(manifest));
-        context.print_data(&norito::json::Value::Object(top))
+        let bytes = crate::contracts::load_code_bytes(Some(&self.file), None)?;
+        context.print_data(&minimal_manifest(&bytes)?)
     }
+}
+
+fn minimal_manifest(bytes: &[u8]) -> Result<norito::json::Value> {
+    let verified = ivm::verify_contract_artifact_with_declared_profile(bytes)?;
+    Ok(norito::json!({
+        "manifest": {
+            "code_hash": (hex_lower(verified.code_hash.as_ref())),
+            "abi_hash": (hex_lower(verified.abi_hash.as_ref()))
+        }
+    }))
 }

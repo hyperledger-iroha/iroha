@@ -18,7 +18,7 @@ from iroha_torii_client.election_tally import (
 )
 
 _NETWORK_ID = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
-_ACCOUNT_ID = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+_ACCOUNT_ID = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
 
 def payload(tally=None):
@@ -92,6 +92,7 @@ def auth(signed):
         signer=lambda message: signed.append(message) or bytes([0x44]) * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="python-election-tally-test",
+        public_key=bytes(32),
     )
 
 

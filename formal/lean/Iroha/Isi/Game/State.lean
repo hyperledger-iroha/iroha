@@ -37,6 +37,7 @@ structure NftTables where
   domainRefs : Nat → Nat
 
 structure State (A : Type) where
+  /-- Logical rows of the selected storage definition. Staged copies are invisible to handlers. -/
   sessions : Nat → Option Session
   /-- `game_custody_by_account`. -/
   custodyOf : AccountId → Option Nat
@@ -75,6 +76,16 @@ structure Crypto where
   emptyHash : Nat
   initialTranscript : Nat → Nat
   checkpointHash : Nat → Checkpoint → Nat
+  /-- Immutable identifier of the compiled Stock relation. -/
+  stockProfile : Nat
+  /-- Whether an account commits to a single ML-DSA-65 key. -/
+  stockWallet : AccountId → Bool
+  inputAccount : Key → AccountId
+  /-- SHA3-384 on the network, manifest, original roster, checkpoint and input prefix. -/
+  stockCheckpointHash : Nat → Manifest → Admission → Checkpoint → Bytes → Nat
+  validStockPrefix : Session → Checkpoint → Bytes → Bool
+  /-- Exact settlement relation on every field of the selected ledger source. -/
+  verifyStockReplay : Proof → Session → Outcome → Bool
   frontierHash : Nat → Nat → Nat → Nat → Nat → List Nat → Nat
   challengeHash : Nat → Nat → Nat → Nat → Nat
   inputHash : Nat → Nat → Nat → Nat → Nat → Nat → Nat
@@ -99,27 +110,77 @@ structure Crypto where
   verifyHistory : Proof → Manifest → Outcome → History → Bool
   verifyExecution : Proof → Bool
 
+/-- Projection of the root's committed replay binding and its effective admission restrictions. -/
+inductive StockAccess where
+  | dormant
+  | admitting
+  | restricted
+  deriving DecidableEq
+
+/-- Entry terms can change between blocks without rewriting an admitted session. -/
+structure EntryPolicy where
+  /-- The original committed root policy's fee asset. Absence precludes a paid Stock entry. -/
+  asset : Option AssetDefId
+  stock : StockAccess
+
 /-- Block context. -/
 structure Ctx (A : Type) where
   height : Nat
   network : Nat
   crypto : Crypto
   kernel : Kernel A
+  /-- Authenticated submitter for permissionless transitions. -/
+  relayer : AccountId
+  policy : EntryPolicy
 
 /-- The custody balance key: V1 game stakes are globally scoped. -/
 def custodyKey (s : Session) : AssetKey := ⟨s.custody, s.asset, .global⟩
 def walletKey (a : AccountId) (s : Session) : AssetKey := ⟨a, s.asset, .global⟩
 
-/-- `verify_signature`. -/
-def Crypto.signed (c : Crypto) (k : Key) (s : Sig) (h : Nat) : Bool :=
-  k.ed25519 && decide (s.length = 64) && c.verify k s h
+def Crypto.suite (c : Crypto) (profile : Nat) : GameSuite :=
+  if profile = c.stockProfile then .mlDsa65 else .ed25519
+
+def Crypto.authority (c : Crypto) (profile : Nat) (who : AccountId) : Bool :=
+  profile != c.stockProfile || c.stockWallet who
+
+def Ctx.mayRelay {A : Type} (ctx : Ctx A) (s : Session) : Bool :=
+  s.profile == s.manifest.profile && ctx.crypto.authority s.profile ctx.relayer
+
+def Crypto.accessOk (c : Crypto) (m : Manifest) : Bool :=
+  match m.access with
+  | .anyone => true
+  | .invite k => k.suite == c.suite m.profile
+
+/-- The immutable admission projection is validated at entry, start, closure and restore. -/
+def Crypto.admitted (c : Crypto) (s : Session) : Bool :=
+  s.profile == s.manifest.profile && c.accessOk s.manifest && s.admission.valid c.sizes &&
+  (s.profile != c.stockProfile || (s.items.isEmpty && s.resources.isEmpty)) &&
+  s.players.all fun p =>
+    p.key.suite == c.suite s.profile && c.authority s.profile p.account &&
+    (s.profile != c.stockProfile || s.players.all fun q => q.account != c.inputAccount p.key)
+
+/-- `verify_signature`. The execution profile selects exactly one algorithm and length. -/
+def Crypto.signed (c : Crypto) (profile : Nat) (k : Key) (s : Sig) (h : Nat) : Bool :=
+  k.suite == c.suite profile &&
+  decide (s.length = if profile = c.stockProfile then 3309 else 64) &&
+  c.verify k s h
+
+theorem Crypto.stock_signature (c : Crypto) (k : Key) (s : Sig) (h : Nat) :
+    c.signed c.stockProfile k s h = true ↔
+      k.suite = .mlDsa65 ∧ s.length = 3309 ∧ c.verify k s h = true := by
+  simp [Crypto.signed, Crypto.suite, Bool.and_eq_true, and_assoc]
+
+theorem Ctx.stock_relayer {A : Type} (ctx : Ctx A) (s : Session)
+    (hp : s.profile = ctx.crypto.stockProfile) (hm : s.profile = s.manifest.profile) :
+    ctx.mayRelay s = true ↔ ctx.crypto.stockWallet ctx.relayer = true := by
+  simp [Ctx.mayRelay, Crypto.authority, ← hm, hp]
 
 /-- `verify_joint`: every original participant signs, in slot order. -/
-def Crypto.joint (c : Crypto) (players : List Participant) (sigs : List SlotSig) (h : Nat) : Bool :=
+def Crypto.joint (c : Crypto) (profile : Nat) (players : List Participant) (sigs : List SlotSig) (h : Nat) : Bool :=
   decide (sigs.length = players.length) && decide (0 < players.length) &&
   (List.range players.length).all fun i =>
     match sigs[i]?, players[i]? with
-    | some g, some p => decide (g.slot = i) && c.signed p.key g.sig h
+    | some g, some p => decide (g.slot = i) && c.signed profile p.key g.sig h
     | _, _ => false
 
 /-- `next_deadline`. -/

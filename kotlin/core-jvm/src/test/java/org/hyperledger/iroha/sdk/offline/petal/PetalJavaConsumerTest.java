@@ -138,7 +138,17 @@ final class PetalJavaConsumerTest {
     assertNotNull(skipped.get(2));
     final PetalObservedTurns observed = PetalTurns.observedTurns(luma, decoded);
     assertNotNull(observed);
-    assertEquals(4 * PetalTurns.TURN_CARRIERS, observed.getCarriers().size());
+    final boolean[] lit = encoder.cells(5).petals();
+    int observedCount = 0;
+    for (int sector = 0; sector < 4; sector++) {
+      final int[] cells = PetalTurns.physicalCarriers(lit, sector);
+      assertNotNull(cells);
+      assertEquals(PetalTurns.TURN_CARRIERS, PetalTurns.carriers(lit, sector).length);
+      for (int cell : cells) {
+        assertEquals(cell, observed.getCarriers().get(observedCount++).getCell());
+      }
+    }
+    assertEquals(observedCount, observed.getCarriers().size());
     assertEquals(Integer.MIN_VALUE, PetalTurns.TURN_ID_BASE);
     assertEquals(90, PetalTurns.TURN_WORD);
     // a session with time to spare reads a shown frame's bands and turn lanes on its first capture,

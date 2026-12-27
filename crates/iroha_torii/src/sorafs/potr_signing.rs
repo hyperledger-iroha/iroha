@@ -405,6 +405,7 @@ impl PotrAdmissionMaterialResolverV1 for PotrAdmissionRegistryResolverV1 {
         let admission = self
             .registry
             .entry(&provider_id)
+            .map_err(|_| PotrAdmissionReaderError::Unavailable)?
             .ok_or(PotrAdmissionReaderError::Revoked)?;
         if admission.envelope_digest() != &admission_envelope_digest {
             return Err(PotrAdmissionReaderError::Refused);

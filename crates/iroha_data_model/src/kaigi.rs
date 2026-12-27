@@ -4,6 +4,7 @@ pub mod authorization;
 pub mod participation;
 /// Exact canonical Pasta field encodings used by Kaigi authorization.
 pub mod scalar;
+pub mod session;
 use crate::account::AccountId;
 use derive_more::Display;
 use getset::Getters;
@@ -32,6 +33,8 @@ pub const KAIGI_STALE_ROSTER_ROOT_ERROR_V1: &str =
 /// Clients match it to re-prove against the new state, so it is stable wire text.
 pub const KAIGI_STALE_USAGE_CONTEXT_ERROR_V1: &str =
     "Kaigi usage differs from authenticated call, host, root, segment or billed tuple";
+/// Maximum lifetime of a call from ledger creation, independent of host availability.
+pub const KAIGI_CALL_LIFETIME_MS_V1: u64 = 24 * 60 * 60 * 1_000;
 /// Domain separation tag for Kaigi roster commitment leaves.
 const KAIGI_ROSTER_LEAF_TAG: &[u8] = b"iroha:kaigi:roster:leaf:v1\x00";
 /// Seed used for the deterministic empty Kaigi roster root.
@@ -40,6 +43,8 @@ const KAIGI_ROSTER_EMPTY_SEED: &[u8] = b"iroha:kaigi:roster:empty:v1\x00";
 pub const KAIGI_RELAY_MANIFEST_MIN_HOPS_V1: usize = 3;
 /// Maximum relay hops accepted by the first-release Kaigi onion route.
 pub const KAIGI_RELAY_MANIFEST_MAX_HOPS_V1: usize = 8;
+/// Lifetime of the route lease granted by a relay operator's signed registration, in milliseconds.
+pub const KAIGI_RELAY_LEASE_MS_V1: u64 = 60 * 60 * 1_000;
 /// Maximum HPKE key descriptor size that SDKs accept before submission.
 ///
 /// This bounds the wire carrier for every suite, including any later hybrid. Native
@@ -261,7 +266,7 @@ impl KaigiId {
 pub enum KaigiPrivacyMode {
     /// Participants are stored explicitly.
     Transparent,
-    /// Participants use commitments/nullifiers for roster privacy.
+    /// A separate secret authorizes membership actions. Identities stay ledger-visible.
     ZkRosterV1,
 }
 /// Room access policy that determines viewer authentication requirements.
@@ -283,9 +288,10 @@ pub enum KaigiPrivacyMode {
 #[norito(tag = "policy", content = "state")]
 #[norito(reuse_archived)]
 pub enum KaigiRoomPolicy {
-    /// Viewers may join without presenting authentication tokens.
+    /// Registered accounts may sign their own join without an invitation.
     Public,
-    /// Viewers must authenticate before the relay forwards traffic.
+    /// The host must invite the account before it can sign its own join.
+    /// A media transport must independently authenticate viewers.
     #[default]
     Authenticated,
 }
@@ -376,7 +382,8 @@ pub struct KaigiRelayManifest {
     pub hops: Vec<KaigiRelayHop>,
     /// Timestamp after which the manifest must be refreshed.
     ///
-    /// Admission requires this value to be strictly after the current block time.
+    /// Admission requires this value to be strictly after the current block time
+    /// and no later than the earliest operator lease expiry among all hops.
     pub expiry_ms: u64,
 }
 /// Relay registration descriptor persisted in domain metadata.
@@ -545,7 +552,7 @@ pub struct NewKaigi {
     /// [`KAIGI_MAX_PARTICIPANTS_V1`] inclusive. `None` uses that protocol maximum.
     #[getset(get = "pub")]
     pub max_participants: Option<u32>,
-    /// Gas rate charged per minute of call time (host provided).
+    /// Agreed rate for cumulative host-reported usage. No asset transfer is implied.
     #[getset(get = "pub")]
     pub gas_rate_per_minute: u64,
     /// Optional per-call metadata for additional signalling.
@@ -679,11 +686,32 @@ pub struct KaigiRecord {
     pub segments_recorded: u32,
     /// Participants currently associated with the call; the host is always implicit and absent.
     pub participants: Vec<AccountId>,
-    /// Additional participant metadata (keyed by participant id) for future expansion.
+    /// Account-scoped metadata. The host's map includes native admission decisions.
     #[norito(json = "crate::json_helpers::account_metadata_map")]
     pub participant_metadata: BTreeMap<AccountId, Metadata>,
 }
+/// Cumulative reporting units, rounding up once after aggregating all segments.
+/// Returns `None` if the total would overflow the ledger counter.
+#[must_use]
+pub fn kaigi_cumulative_gas_v1(rate_per_minute: u64, duration_ms: u64) -> Option<u64> {
+    let product = u128::from(duration_ms) * u128::from(rate_per_minute);
+    u64::try_from(product.div_ceil(60_000)).ok()
+}
+
 impl KaigiRecord {
+    /// Exclusive cutoff for mutations other than finalization, measured by committed block time.
+    #[must_use]
+    pub fn expires_at_ms(&self) -> u64 {
+        self.created_at_ms.saturating_add(KAIGI_CALL_LIFETIME_MS_V1)
+    }
+
+    /// Quote a cumulative host report, rounding fractions up once across all segments.
+    /// Returns `None` if the result cannot be represented by the protocol counter.
+    #[must_use]
+    pub fn cumulative_usage_gas(&self, duration_ms: u64) -> Option<u64> {
+        kaigi_cumulative_gas_v1(self.gas_rate_per_minute, duration_ms)
+    }
+
     /// Construct a call record from a [`NewKaigi`] template.
     #[must_use]
     pub fn from_new(template: &NewKaigi, created_at_ms: u64) -> Self {
@@ -824,6 +852,19 @@ pub fn kaigi_relay_metadata_key(
     let key = format!("kaigi_relay__{}", relay_account_key_fragment(relay_id));
     Name::from_str(&key)
 }
+/// Protected home-domain key for the relay operator's absolute lease expiry in milliseconds.
+///
+/// # Errors
+///
+/// Returns [`iroha_model_base::error::ParseError`] if the composed key violates [`Name`] rules.
+pub fn kaigi_relay_lease_key(
+    relay_id: &AccountId,
+) -> Result<Name, iroha_model_base::error::ParseError> {
+    Name::from_str(&format!(
+        "kaigi_relay_lease__{}",
+        relay_account_key_fragment(relay_id)
+    ))
+}
 /// Helper used for storing Kaigi relay health feedback in domain metadata.
 ///
 /// The suffix is a digest of the complete canonical account identity, so both
@@ -934,6 +975,30 @@ mod tests {
             HpkeSuite::Kyber1024AuthPsk.suite_id()
         );
     }
+    #[test]
+    fn expiry_and_cumulative_usage_have_exact_integer_boundaries() {
+        let mut template = NewKaigi::with_defaults(
+            KaigiId::new(
+                DomainId::try_new("kaigi", "universal").unwrap(),
+                "rate".parse().unwrap(),
+            ),
+            checked_account_id(),
+        );
+        template.gas_rate_per_minute = 3;
+        let mut record = KaigiRecord::from_new(&template, 5);
+        assert_eq!(record.expires_at_ms(), 86_400_005);
+        assert_eq!(kaigi_cumulative_gas_v1(0, u64::MAX), Some(0));
+        assert_eq!(record.cumulative_usage_gas(0), Some(0));
+        assert_eq!(record.cumulative_usage_gas(1), Some(1));
+        assert_eq!(record.cumulative_usage_gas(20_000), Some(1));
+        assert_eq!(record.cumulative_usage_gas(20_001), Some(2));
+        record.created_at_ms = u64::MAX - 1;
+        record.gas_rate_per_minute = u64::MAX;
+        assert_eq!(record.expires_at_ms(), u64::MAX);
+        assert_eq!(record.cumulative_usage_gas(60_000), Some(u64::MAX));
+        assert_eq!(record.cumulative_usage_gas(60_001), None);
+    }
+
     #[test]
     fn empty_roster_root_is_the_constant_sdks_publish() {
         assert_eq!(
@@ -1402,14 +1467,14 @@ mod tests {
         let key = kaigi_relay_feedback_key(&relay).expect("feedback key");
         let digest = relay_account_key_fragment(&relay);
         assert_eq!(key.as_ref(), format!("kaigi_relay_feedback__{digest}"));
+        let lease_key = kaigi_relay_lease_key(&relay).expect("lease key");
+        assert_eq!(lease_key.as_ref(), format!("kaigi_relay_lease__{digest}"));
     }
     #[test]
     fn relay_keys_support_multisig_account_identity() {
-        let member = crate::account::MultisigMember::new(
-            checked_account_id().expect_single_signatory().clone(),
-            1,
-        )
-        .expect("valid multisig member");
+        let member =
+            crate::account::MultisigMember::new(checked_random_keypair().public_key().clone(), 1)
+                .expect("valid multisig member");
         let policy =
             crate::account::MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
         let relay = AccountId::new_multisig(policy);

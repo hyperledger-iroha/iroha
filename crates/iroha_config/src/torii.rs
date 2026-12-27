@@ -180,14 +180,8 @@ impl From<&'_ base::SoranetVpn> for SoranetVpnSummary {
             .expect("soranet_vpn.exit_class must be standard|low-latency|high-security");
         Self {
             enabled: value.enabled,
-            cell_size_bytes: value.cell_size_bytes,
             flow_label_bits: value.flow_label_bits,
-            cover_to_data_per_mille: value.cover_to_data_per_mille,
-            max_cover_burst: value.max_cover_burst,
-            heartbeat_ms: value.heartbeat_ms,
-            jitter_ms: value.jitter_ms,
             padding_budget_ms: value.padding_budget_ms,
-            guard_refresh_secs: value.guard_refresh.as_secs(),
             lease_secs: u64::from(lease_secs),
             dns_push_interval_secs: value.dns_push_interval.as_secs(),
             exit_class: exit_class.as_label().to_string(),

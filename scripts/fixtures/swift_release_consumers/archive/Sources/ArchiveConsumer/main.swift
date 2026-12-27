@@ -51,7 +51,7 @@ func verify(message: [UInt8], publicKey: UnsafePointer<UInt8>, publicKeyLength: 
 }
 
 func runNativeSmoke() throws {
-    try require(connect_norito_bridge_abi_version() == 33, "The ZIP did not expose native ABI 33.")
+    try require(connect_norito_bridge_abi_version() == 34, "The ZIP did not expose native ABI 34.")
 
     // This deterministic seed is a public smoke fixture, never an operational signer.
     let seed = [UInt8](repeating: 0x71, count: 32)
@@ -109,33 +109,31 @@ func runNativeSmoke() throws {
                 && emptyDigest == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
                 "Native BLAKE3(empty) did not match the maintained known-answer vector.")
 
-    var appPublic = [UInt8](repeating: 0, count: 32)
-    var appPrivate = [UInt8](repeating: 0, count: 32)
-    var walletPublic = [UInt8](repeating: 0, count: 32)
-    var walletPrivate = [UInt8](repeating: 0, count: 32)
-    try require(connect_norito_connect_generate_keypair(&appPublic, &appPrivate) == 0
-                && connect_norito_connect_generate_keypair(&walletPublic, &walletPrivate) == 0,
+    var appPublic = [UInt8](repeating: 0, count: 1184)
+    var appPrivate = [UInt8](repeating: 0, count: 2400)
+    try require(connect_norito_connect_mlkem768_keypair(&appPublic, 1184, &appPrivate, 2400) == 0,
                 "Native Connect key generation failed.")
-    var derivedPublic = [UInt8](repeating: 0, count: 32)
-    try require(connect_norito_connect_public_from_private(appPrivate, &derivedPublic) == 0
-                && derivedPublic == appPublic, "Native Connect public-key derivation disagreed.")
+    var derivedPublic = [UInt8](repeating: 0, count: 1184)
+    try require(connect_norito_connect_mlkem768_public_from_private(appPrivate, 2400, &derivedPublic, 1184) == 0
+                && derivedPublic == appPublic, "Application public-key extraction disagreed.")
     let session = [UInt8](repeating: 0x3E, count: 32)
+    var ciphertext = [UInt8](repeating: 0, count: 1088)
     var appSend = [UInt8](repeating: 0, count: 32)
     var appReceive = [UInt8](repeating: 0, count: 32)
     var walletReceive = [UInt8](repeating: 0, count: 32)
     var walletSend = [UInt8](repeating: 0, count: 32)
-    try require(connect_norito_connect_derive_keys(appPrivate, walletPublic, session, &appSend, &appReceive) == 0
-                && connect_norito_connect_derive_keys(walletPrivate, appPublic, session, &walletReceive, &walletSend) == 0
+    try require(connect_norito_connect_mlkem768_encapsulate(appPublic, 1184, session, 32, &ciphertext, 1088, &walletReceive, 32, &walletSend, 32) == 0
+                && connect_norito_connect_mlkem768_decapsulate(appPrivate, 2400, ciphertext, 1088, session, 32, &appSend, 32, &appReceive, 32) == 0
                 && appSend == walletReceive && appReceive == walletSend && appSend != appReceive,
                 "Native Connect peers did not agree on distinct directional keys.")
-    let zeroPeer = [UInt8](repeating: 0, count: 32)
-    try require(connect_norito_connect_derive_keys(appPrivate, zeroPeer, session, &appSend, &appReceive) != 0,
-                "Native Connect accepted an all-zero peer key.")
+    let zeroKey = [UInt8](repeating: 0, count: 1184)
+    try require(connect_norito_connect_mlkem768_encapsulate(zeroKey, 1184, session, 32, &ciphertext, 1088, &walletReceive, 32, &walletSend, 32) != 0,
+                "Native Connect accepted an all-zero encapsulation key.")
 }
 
 do {
     try runNativeSmoke()
-    print("PASS: SwiftPM ZIP Release native ABI 33, Ed25519 signing, BLAKE3 and Connect agreement")
+    print("PASS: SwiftPM ZIP Release native ABI 34, Ed25519 signing, BLAKE3 and Connect agreement")
 } catch {
     FileHandle.standardError.write(Data("FAIL: SwiftPM ZIP native smoke: \(error)\n".utf8))
     exit(1)

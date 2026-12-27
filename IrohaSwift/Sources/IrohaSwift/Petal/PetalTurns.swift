@@ -11,13 +11,14 @@ import Foundation
 /// it moves no light toward its neighbours and the field lanes read as before;
 /// a camera that resolves the petals' shapes also reads the sector's turn lane.
 ///
-/// The turn lane of a sector is one Reed–Solomon codeword, RS(90, 68),
-/// XOR-whitened: four fountain atoms from the repair range (ids from
+/// Each turn lane starts with an XOR-whitened RS(90, 68) codeword containing
+/// four fountain atoms from the repair range (ids from
 /// ``idBase``, see ``turnFirstID(frame:sector:)``) and a CRC-32C check that
 /// binds them to the stream tag, frame and sector of the field lane they ride
 /// on (``turnCheck(_:sector:atoms:)``). Carrier `j` shows bits `2j` and
 /// `2j + 1` of the transmitted codeword (most significant bit first) as a
-/// Gray-coded position (``turnPosition(_:)``). A sector with fewer than
+/// Gray-coded position (``turnPosition(_:)``). Every four additional lit petals
+/// carry one more Reed–Solomon parity byte, up to 16. A sector with fewer than
 /// ``carriersPerSector`` lit petals turns none (about one sector in 60,000).
 ///
 /// ``readTurns(_:frame:skip:)`` reads the turn lanes of a decoded capture:
@@ -32,14 +33,19 @@ public enum PetalTurns {
     public static let positions = 4
     /// Bits one carrier shows.
     public static let bitsPerCarrier = 2
-    /// Carrier petals of a sector.
+    /// Carrier petals of a sector's core word.
     public static let carriersPerSector = 360
-    /// Codeword length of a turn lane in bytes.
+    /// Length of a turn lane's core word in bytes.
     public static let wordLength = carriersPerSector * bitsPerCarrier / 8
-    /// Parity bytes of a turn lane.
+    /// Parity bytes in the core word of a turn lane.
     public static let parityLength = 22
     /// Data bytes of a turn lane: the atoms, then their check.
     public static let dataLength = wordLength - parityLength
+    /// Maximum number of extra parity bytes that can follow the core turn word.
+    public static let extraParity = 16
+    static let maxWord = wordLength + extraParity
+    static let maxCarriers = maxWord * 4
+
     /// Atoms carried by each turn lane.
     public static let atomCount = 4
     /// Bytes of the check that closes a turn lane's data.
@@ -98,16 +104,27 @@ public enum PetalTurns {
     /// ``carrierOrder(_:)``, or `nil` when fewer are lit (or the sector or the
     /// map is out of shape).
     public static func carriers(_ petals: [Bool], sector: Int) -> [Int]? {
+        orderedCarriers(petals, sector: sector, limit: carriersPerSector)
+    }
+
+    /// All carrier cells in display order, including complete extra parity bytes when they fit.
+    public static func physicalCarriers(_ petals: [Bool], sector: Int) -> [Int]? {
+        orderedCarriers(petals, sector: sector, limit: maxCarriers)
+    }
+
+    private static func orderedCarriers(_ petals: [Bool], sector: Int, limit: Int) -> [Int]? {
         guard (0..<PetalLayout.sectors).contains(sector), petals.count >= PetalLayout.fieldCells else {
             return nil
         }
         var chosen: [Int] = []
-        chosen.reserveCapacity(carriersPerSector)
+        chosen.reserveCapacity(limit)
         for cell in carrierOrders[sector] where petals[cell] {
             chosen.append(cell)
-            if chosen.count == carriersPerSector { return chosen }
+            if chosen.count == limit { break }
         }
-        return nil
+        guard chosen.count >= carriersPerSector else { return nil }
+        chosen.removeLast(chosen.count % 4)
+        return chosen
     }
 
     /// Fountain id of the first of the ``atomCount`` atoms the turn lane of
@@ -180,16 +197,39 @@ public enum PetalTurns {
         (0..<whitenings.count).contains(sector) ? whitenings[sector] : makeWhitening(sector)
     }
 
-    private static let whitenings = (0..<PetalLayout.sectors).map(makeWhitening)
+    private static let extendedMasks = (0..<PetalLayout.sectors).map { makeWhitening($0, length: maxWord) }
+    private static let whitenings = extendedMasks.map { Array($0.prefix(wordLength)) }
 
-    private static func makeWhitening(_ sector: Int) -> [UInt8] {
+    private static func makeWhitening(_ sector: Int, length: Int = wordLength) -> [UInt8] {
         var rng = PetalXorshift32(seed: 0x5452_4E30 &+ UInt32(truncatingIfNeeded: sector))
-        return (0..<wordLength).map { _ in rng.nextByte() }
+        return (0..<length).map { _ in rng.nextByte() }
     }
 
     private static let code = PetalReedSolomon(validatedParityLength: parityLength)
 
-    /// Encodes turn lane data into the transmitted (whitened) codeword.
+    private static let extendedCode = PetalReedSolomon(validatedParityLength: parityLength + extraParity)
+
+    // Dividing the core symbols by D(x) = ∏(x ⊕ α^j) over the 16 extra locations
+    // embeds RS(90,68) in RS(106,68) without changing any displayed core bits.
+    private static let scale: [UInt8] = (0..<wordLength).map { i in
+        let x = PetalGF256.exp(maxWord - 1 - i)
+        var d: UInt8 = 1
+        for j in 0..<extraParity { d = PetalGF256.mul(d, x ^ PetalGF256.exp(j)) }
+        return d
+    }
+    private static let inverseScale = scale.map(PetalGF256.inv)
+
+    /// Appends whitened parity to the core. Only the complete bytes that fit are displayed.
+    static func extendedWord(sector: Int, core: [UInt8]) -> [UInt8] {
+        let mask = extendedMasks[sector]
+        let scaled = (0..<dataLength).map { PetalGF256.mul(core[$0] ^ mask[$0], inverseScale[$0]) }
+        var word = extendedCode.encodeValidated(scaled)
+        word.replaceSubrange(0..<wordLength, with: core)
+        for i in wordLength..<maxWord { word[i] ^= mask[i] }
+        return word
+    }
+
+    /// Encodes turn lane data into the transmitted (whitened) core codeword.
     ///
     /// - Throws: ``PetalCodecError/invalidShape`` unless `data` is exactly
     ///   ``dataLength`` bytes.
@@ -302,10 +342,6 @@ public enum PetalTurns {
         /// Cells of one template table.
         static let templateCells = templateSide * templateSide
 
-        /// `a` (along) of every grid point.
-        let gridA: UnsafeMutablePointer<Double>
-        /// `b` (across) of every grid point.
-        let gridB: UnsafeMutablePointer<Double>
         /// The window Gaussian at every grid point.
         let gridWeight: UnsafeMutablePointer<Double>
         /// The template of every blur, ``templateCells`` values each, row `j`
@@ -314,9 +350,8 @@ public enum PetalTurns {
         /// Per blur, the kernels of the four turn positions on the grid, at
         /// `(blur * positions + position) * gridPoints + point`.
         let kernels: UnsafeMutablePointer<Double>
-        /// Sine and cosine of every turn angle.
-        let turnSin: UnsafeMutablePointer<Double>
-        let turnCos: UnsafeMutablePointer<Double>
+        /// The same kernels before weighting, used as the centres of the blur models.
+        let models: UnsafeMutablePointer<Double>
         /// The cells within ``neighbourDistance`` of every field cell (itself
         /// excluded), in index order: entries `nearStart[c]..<nearStart[c + 1]`
         /// of `nearCell`, with their centres in cell `c`'s outward frame
@@ -377,14 +412,16 @@ public enum PetalTurns {
             }
             self.templates = Self.table(templates)
             var kernels = [Double](repeating: 0, count: blurs.count * positions * gridPoints)
+            var models = [Double](repeating: 0, count: kernels.count)
             for blur in blurs.indices {
                 let template = self.templates + blur * Self.templateCells
                 for position in 0..<positions {
                     let (s, c) = (turnSin[position], turnCos[position])
                     for point in 0..<gridPoints {
                         let (a, b) = (gridA[point], gridB[point])
-                        kernels[(blur * positions + position) * gridPoints + point] =
-                            gridWeight[point] * Self.at(template, a * c + b * s, -a * s + b * c)
+                        let index = (blur * positions + position) * gridPoints + point
+                        models[index] = Self.at(template, a * c + b * s, -a * s + b * c)
+                        kernels[index] = gridWeight[point] * models[index]
                     }
                 }
             }
@@ -417,12 +454,9 @@ public enum PetalTurns {
                 }
                 nearStart.append(nearCell.count)
             }
-            self.gridA = Self.table(gridA)
-            self.gridB = Self.table(gridB)
             self.gridWeight = Self.table(gridWeight)
             self.kernels = Self.table(kernels)
-            self.turnSin = Self.table(turnSin)
-            self.turnCos = Self.table(turnCos)
+            self.models = Self.table(models)
             self.nearStart = Self.table(nearStart)
             nearCount = nearCell.count
             self.nearCell = Self.table(nearCell)
@@ -493,7 +527,12 @@ public enum PetalTurns {
     /// codeword decodes, with 0, 2, 5, 7 or 11 of its least confident bytes
     /// erased (a byte's confidence is the smallest lead of its four carriers'
     /// turns), into data whose ``turnCheck(_:sector:atoms:)`` matches its
-    /// sector's field lane header. Returns the lane data (atoms and check) per
+    /// sector's field lane header. If the core fails, try the extended word with
+    /// missing parity marked as erasures. For directional blur, retries remove
+    /// the mean score of each position within each of four arcs. A final trial
+    /// increases neighbour subtraction only when the resulting leads are
+    /// consistent. Correction and erasure counts exclude
+    /// the missing suffix. Returns the lane data (atoms and check) per
     /// sector, sector 0 first (always four entries). A short `skip` list skips
     /// nothing beyond it.
     public static func readTurns(
@@ -509,13 +548,20 @@ public enum PetalTurns {
             }) else { return }
             for sector in 0..<PetalLayout.sectors where !skip[sector] {
                 guard let range = reading.ranges[sector], let header = reading.headers[sector] else { continue }
-                var word = [UInt8](repeating: 0, count: wordLength)
-                var confidence = [Double](repeating: .greatestFiniteMagnitude, count: wordLength)
+                var word = [UInt8](repeating: 0, count: range.count / 4)
+                var confidence = [Double](repeating: .greatestFiniteMagnitude, count: word.count)
                 for (j, carrier) in range.enumerated() {
                     word[j / 4] |= turnLabel(workspace.positions[carrier]) << (6 - 2 * (j % 4))
                     confidence[j / 4] = PetalNumeric.minNum(confidence[j / 4], workspace.leads[carrier])
                 }
                 results[sector] = decodeTurnWord(sector: sector, header: header, word: word, confidence: confidence)
+                    ?? recoverCentered(
+                        sector: sector, header: header, cells: workspace.cells + range.lowerBound,
+                        scores: workspace.finalScores + positions * range.lowerBound, count: range.count
+                    )
+                    ?? recoverSharpened(
+                        sector: sector, header: header, workspace: workspace, range: range, fitted: reading.fitted
+                    )
             }
         }
         return results
@@ -544,36 +590,137 @@ public enum PetalTurns {
         return observed
     }
 
-    /// Tries Reed–Solomon with 0, 2, 5, 7 and 11 of the least confident bytes
-    /// erased (ties keep byte order) and accepts the first result whose check
-    /// matches.
+    /// Tries the core first, then the available extension. An incomplete suffix of the
+    /// extended word is a known erasure on every attempt and costs no confidence budget.
     static func decodeTurnWord(
         sector: Int,
         header: PetalLaneHeader,
         word: [UInt8],
         confidence: [Double]
     ) -> PetalLaneResult? {
-        let keys = confidence.map(PetalNumeric.totalOrderKey)
-        // Stable ascending sort under total order (Rust `sort_by`).
-        let order = word.indices.sorted { a, b in
-            keys[a] != keys[b] ? keys[a] < keys[b] : a < b
-        }
-        let nsym = parityLength
-        // Rust `Vec::dedup`: drop consecutive repeats.
-        var schedule: [Int] = []
-        for erasures in [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2] where schedule.last != erasures {
-            schedule.append(erasures)
-        }
-        for erasures in schedule {
-            let positions = Array(order.prefix(erasures))
-            var trial = word
-            // zero the erased bytes so stale values cannot leak through
+        let order = rankedBytes(confidence)
+        let core = Array(word.prefix(wordLength))
+        let coreOrder = order.filter { $0 < wordLength }
+        for count in [0, parityLength / 8, parityLength / 4, parityLength / 3, parityLength / 2] {
+            let positions = Array(coreOrder.prefix(count))
+            var trial = core
             for position in positions { trial[position] = 0 }
             guard let (data, corrected) = try? decodeTurnLaneCounted(sector: sector, trial, erasures: positions) else {
                 continue
             }
             if turnPacket(header, sector: sector, data: data) != nil {
-                return PetalLaneResult(data: data, corrected: corrected, erasures: positions.count)
+                return PetalLaneResult(data: data, corrected: corrected, erasures: count)
+            }
+        }
+        guard word.count > wordLength else { return nil }
+        return decodeExtension(sector: sector, header: header, word: word, order: order, trial: .extended)
+    }
+
+    private static func rankedBytes(_ confidence: [Double]) -> [Int] {
+        let keys = confidence.map(PetalNumeric.totalOrderKey)
+        return confidence.indices.sorted { a, b in
+            keys[a] != keys[b] ? keys[a] < keys[b] : a < b
+        }
+    }
+
+    /// Only a failed sector needs the scores before neighbour subtraction. Recompute
+    /// them from the same windows at the same blur, with one sector of scratch.
+    /// No pixels are resampled and no corrected positions or raw leads change.
+    private static func recoverSharpened(
+        sector: Int, header: PetalLaneHeader, workspace: Workspace, range: Range<Int>, fitted: Int
+    ) -> PetalLaneResult? {
+        let blur = min(fitted + 1, blurs.count - 1)
+        let kernels = Tables.shared.kernels + blur * positions * gridPoints
+        let scores = workspace.sharpenedScores
+        for (i, index) in range.enumerated() {
+            let row = scores + positions * i
+            _ = decide(workspace.windows + gridPoints * index, kernels, scores: row)
+            for k in 0..<positions {
+                row[k] = 1.875 * workspace.finalScores[positions * index + k] - 0.875 * row[k]
+            }
+        }
+        return recoverCentered(
+            sector: sector, header: header, cells: workspace.cells + range.lowerBound,
+            scores: scores, count: range.count, sharpened: true
+        )
+    }
+
+    /// Directional blur can favour a particular turn over a short arc. Remove each
+    /// position's mean score within the arc, leaving the raw decisions and fit intact.
+    static func recoverCentered(
+        sector: Int,
+        header: PetalLaneHeader,
+        cells: UnsafePointer<Int>,
+        scores: UnsafePointer<Double>,
+        count: Int,
+        sharpened: Bool = false
+    ) -> PetalLaneResult? {
+        var arcs = [Int](repeating: 0, count: count)
+        var counts = [Int](repeating: 0, count: 4)
+        var means = [Double](repeating: 0, count: 4 * positions)
+        for i in 0..<count {
+            let (band, slot) = PetalLayout.cellBandSlot(cells[i])
+            let arc = ((2 * slot + band % 2) * 8 / PetalLayout.bandSlots[band]) % 4
+            arcs[i] = arc
+            counts[arc] += 1
+            for k in 0..<positions { means[positions * arc + k] += scores[positions * i + k] }
+        }
+        for k in means.indices { means[k] /= Double(max(1, counts[k / positions])) }
+        var word = [UInt8](repeating: 0, count: count / 4)
+        var confidence = [Double](repeating: .greatestFiniteMagnitude, count: word.count)
+        var sum = 0.0
+        var squared = 0.0
+        for i in 0..<count {
+            let at = positions * i
+            let mean = positions * arcs[i]
+            let (position, lead) = pickTurn(
+                scores[at] - means[mean], scores[at + 1] - means[mean + 1],
+                scores[at + 2] - means[mean + 2], scores[at + 3] - means[mean + 3]
+            )
+            word[i / 4] |= turnLabel(position) << (6 - 2 * (i % 4))
+            confidence[i / 4] = PetalNumeric.minNum(confidence[i / 4], lead)
+            if sharpened {
+                sum += lead
+                squared += lead * lead
+            }
+        }
+        // Stronger subtraction can amplify noise. Require consistent leads
+        // before spending the final Reed–Solomon attempt.
+        if sharpened && !(sum > 0 && 4 * sum * sum >= 3 * Double(count) * squared) { return nil }
+        return decodeExtension(
+            sector: sector, header: header, word: word, order: rankedBytes(confidence),
+            trial: sharpened ? .sharpened : .centered
+        )
+    }
+
+    private enum TurnTrial { case extended, centered, sharpened }
+
+    /// Each re-centred word has its own confidence ranking and bounded trials.
+    private static func decodeExtension(
+        sector: Int, header: PetalLaneHeader, word: [UInt8], order: [Int], trial: TurnTrial
+    ) -> PetalLaneResult? {
+        let mask = extendedMasks[sector]
+        var scaled = [UInt8](repeating: 0, count: maxWord)
+        for i in word.indices {
+            let raw = word[i] ^ mask[i]
+            scaled[i] = i < wordLength ? PetalGF256.mul(raw, inverseScale[i]) : raw
+        }
+        let missing = Array(word.count..<maxWord)
+        let nsym = word.count - dataLength
+        let schedule: [Int]
+        switch trial {
+        case .extended: schedule = [0, nsym / 8, nsym / 4, nsym / 3, nsym / 2]
+        case .centered: schedule = [0, nsym / 4, nsym / 2]
+        case .sharpened: schedule = [nsym / 4]
+        }
+        for count in schedule {
+            let erased = missing + order.prefix(count)
+            var trial = scaled
+            for position in order.prefix(count) { trial[position] = 0 }
+            guard let corrected = try? extendedCode.decode(&trial, erasures: erased) else { continue }
+            let data = (0..<dataLength).map { PetalGF256.mul(trial[$0], scale[$0]) }
+            if turnPacket(header, sector: sector, data: data) != nil {
+                return PetalLaneResult(data: data, corrected: max(0, corrected - missing.count), erasures: count)
             }
         }
         return nil
@@ -594,11 +741,11 @@ public enum PetalTurns {
     }
 
     /// Working memory of the reader, reused across captures so that a read
-    /// allocates next to nothing: the windows of up to 1,440 carriers (about
-    /// 2 MB) and the per-cell maps.
+    /// allocates next to nothing: the windows of up to 1,696 carriers (about
+    /// 2.3 MB) and the per-cell maps.
     final class Workspace {
         /// Carriers of four sectors at most.
-        static let capacity = PetalLayout.sectors * carriersPerSector
+        static let capacity = PetalLayout.sectors * maxCarriers
         /// Carriers the warp is fitted on, at most.
         static let sampleCapacity = (capacity + sampleStep - 1) / sampleStep
 
@@ -613,9 +760,13 @@ public enum PetalTurns {
         /// The turn position and lead decided for every carrier.
         let positions = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
         let leads = UnsafeMutablePointer<Double>.allocate(capacity: capacity)
-        /// Per carrier, its best turn position under the blur being fitted
-        /// (-1 until decided).
-        let turnOf = UnsafeMutablePointer<Int8>.allocate(capacity: capacity)
+        let finalScores = UnsafeMutablePointer<Double>.allocate(capacity: capacity * PetalTurns.positions)
+        let sharpenedScores = UnsafeMutablePointer<Double>.allocate(capacity: maxCarriers * PetalTurns.positions)
+        /// Per blur and carrier, its first turn decision, or −1 for a window
+        /// outside the blur sample and its neighbours.
+        let turnOf = UnsafeMutablePointer<Int8>.allocate(capacity: capacity * blurs.count)
+        /// The two ten-coefficient polynomials used to sample shifted windows.
+        let fit = UnsafeMutablePointer<Double>.allocate(capacity: 20)
         /// One window.
         let scratch = UnsafeMutablePointer<Double>.allocate(capacity: gridPoints)
         /// The modelled window of one carrier.
@@ -631,7 +782,10 @@ public enum PetalTurns {
             windows.initialize(repeating: 0, count: Self.capacity * gridPoints)
             positions.initialize(repeating: 0, count: Self.capacity)
             leads.initialize(repeating: 0, count: Self.capacity)
-            turnOf.initialize(repeating: -1, count: Self.capacity)
+            finalScores.initialize(repeating: 0, count: Self.capacity * PetalTurns.positions)
+            sharpenedScores.initialize(repeating: 0, count: maxCarriers * PetalTurns.positions)
+            turnOf.initialize(repeating: -1, count: Self.capacity * blurs.count)
+            fit.initialize(repeating: 0, count: 20)
             scratch.initialize(repeating: 0, count: gridPoints)
             model.initialize(repeating: 0, count: gridPoints)
             samples.initialize(repeating: 0, count: 4 * Self.sampleCapacity)
@@ -644,7 +798,10 @@ public enum PetalTurns {
             windows.deallocate()
             positions.deallocate()
             leads.deallocate()
+            finalScores.deallocate()
+            sharpenedScores.deallocate()
             turnOf.deallocate()
+            fit.deallocate()
             scratch.deallocate()
             model.deallocate()
             samples.deallocate()
@@ -671,12 +828,13 @@ public enum PetalTurns {
     /// fitted blur reaches ``blurLimit``.
     ///
     /// 1. The lit petals of the decoded sectors come from their field lanes,
-    ///    and the carriers of each from ``carriers(_:sector:)``.
+    ///    and the carriers of each from ``physicalCarriers(_:sector:)``.
     /// 2. The pose's smooth error: for every carrier in steps of
     ///    ``sampleStep``, the window is sampled at its cell centre and
     ///    normalised, and its centroid turned into a canvas offset; a cubic
-    ///    fitted to the offsets over the canvas moves every carrier's window,
-    ///    which is then sampled and normalised.
+    ///    fitted to the offsets over the canvas moves every carrier's window.
+    ///    Shifted windows are sampled and normalised on first use so a frame
+    ///    beyond the blur limit needs only the sample and its neighbours.
     /// 3. The blur: for every carrier in steps of ``sampleStep``, the model of
     ///    the petal at its best turn plus its lit neighbours (within
     ///    ``neighbourDistance``) at theirs (each decided on its own window,
@@ -713,8 +871,7 @@ public enum PetalTurns {
                 lit[bits[bit]] = (word[bit / 8] >> (7 - bit % 8)) & 1 == 1
             }
         }
-        // the carriers of every decoded sector, sector by sector in carrier order: the first
-        // `carriersPerSector` lit cells, or none
+        // Truncate to complete bytes in carrier order. A partial core carries nothing.
         var ranges = [Range<Int>?](repeating: nil, count: sectors)
         var count = 0
         for sector in 0..<sectors where headers[sector] != nil {
@@ -722,9 +879,10 @@ public enum PetalTurns {
             for cell in carrierOrders[sector] where lit[cell] {
                 cells[count] = cell
                 count += 1
-                if count - start == carriersPerSector { break }
+                if count - start == maxCarriers { break }
             }
-            guard count - start == carriersPerSector else {
+            count -= (count - start) % 4
+            guard count - start >= carriersPerSector else {
                 count = start
                 continue
             }
@@ -740,7 +898,9 @@ public enum PetalTurns {
     /// runner-up's (ties: the lower position). The four scores are summed in
     /// grid order, each in its own accumulator.
     @inline(__always)
-    static func decide(_ window: UnsafePointer<Double>, _ kernels: UnsafePointer<Double>) -> (position: UInt8, lead: Double) {
+    static func decide(
+        _ window: UnsafePointer<Double>, _ kernels: UnsafePointer<Double>, scores: UnsafeMutablePointer<Double>? = nil
+    ) -> (position: UInt8, lead: Double) {
         let k1 = kernels + gridPoints
         let k2 = kernels + 2 * gridPoints
         let k3 = kernels + 3 * gridPoints
@@ -755,6 +915,17 @@ public enum PetalTurns {
             s2 += x * k2[point]
             s3 += x * k3[point]
         }
+        if let scores {
+            scores[0] = s0
+            scores[1] = s1
+            scores[2] = s2
+            scores[3] = s3
+        }
+        return pickTurn(s0, s1, s2, s3)
+    }
+
+    @inline(__always)
+    private static func pickTurn(_ s0: Double, _ s1: Double, _ s2: Double, _ s3: Double) -> (UInt8, Double) {
         var best = 0
         var bestScore = s0
         if s1 > bestScore { best = 1; bestScore = s1 }
@@ -1042,26 +1213,24 @@ extension PetalTurns.Workspace {
             offsetsY[sampled] = a * s + b * c
             sampled += 1
         }
-        withUnsafeTemporaryAllocation(of: Double.self, capacity: 20) { fit in
-            let fitX = fit.baseAddress!
-            let fitY = fitX + 10
-            T.fitCubic(sampledX, sampledY, offsetsX, count: sampled, into: fitX)
-            T.fitCubic(sampledX, sampledY, offsetsY, count: sampled, into: fitY)
-            for index in 0..<count {
-                let cell = cells[index]
-                let x = PetalLayout.cellCenterX[cell]
-                let y = PetalLayout.cellCenterY[cell]
-                let window = windows + index * points
-                T.sampleWindow(
-                    image,
-                    pose,
-                    cell: cell,
-                    shiftX: T.evalCubic(fitX, x, y),
-                    shiftY: T.evalCubic(fitY, x, y),
-                    into: window
-                )
-                T.normalise(window)
-            }
+        let fitX = fit
+        let fitY = fit + 10
+        T.fitCubic(sampledX, sampledY, offsetsX, count: sampled, into: fitX)
+        T.fitCubic(sampledX, sampledY, offsetsY, count: sampled, into: fitY)
+        func sample(_ index: Int) {
+            let cell = cells[index]
+            let x = PetalLayout.cellCenterX[cell]
+            let y = PetalLayout.cellCenterY[cell]
+            let window = windows + index * points
+            T.sampleWindow(
+                image,
+                pose,
+                cell: cell,
+                shiftX: T.evalCubic(fitX, x, y),
+                shiftY: T.evalCubic(fitY, x, y),
+                into: window
+            )
+            T.normalise(window)
         }
         // the blur under which a sample of the carriers, each at its best turn with its lit
         // neighbours at theirs, explains the windows best
@@ -1071,23 +1240,28 @@ extension PetalTurns.Workspace {
         for blur in T.blurs.indices {
             let template = tables.templates + blur * T.Tables.templateCells
             let kernels = tables.kernels + blur * kernelBlock
-            turnOf.update(repeating: -1, count: count)
+            let models = tables.models + blur * kernelBlock
+            let turns = turnOf + blur * count
+            turns.update(repeating: -1, count: count)
+            // Every blur uses the same sampled carriers and lit neighbours.
+            // The first pass fills their windows. Later passes reuse them.
+            func turn(_ carrier: Int) -> Int {
+                if turns[carrier] < 0 {
+                    if blur == 0 { sample(carrier) }
+                    turns[carrier] = Int8(T.decide(windows + carrier * points, kernels).position)
+                }
+                return Int(turns[carrier])
+            }
             var score = 0.0
             for index in stride(from: 0, to: count, by: T.sampleStep) {
-                let position = turn(of: index, kernels)
-                let s = tables.turnSin[position]
-                let c = tables.turnCos[position]
-                for point in 0..<points {
-                    let a = tables.gridA[point]
-                    let b = tables.gridB[point]
-                    model[point] = T.Tables.at(template, a * c + b * s, -a * s + b * c)
-                }
+                let position = turn(index)
+                model.update(from: models + position * points, count: points)
                 let cell = cells[index]
                 for near in tables.nearStart[cell]..<tables.nearStart[cell + 1] {
                     let other = Int(tables.nearCell[near])
                     if !lit[other] { continue }
                     let carrier = Int(carrierOf[other])
-                    let angle = carrier < 0 ? 0.0 : T.turnAngle(UInt8(turn(of: carrier, kernels)))
+                    let angle = carrier < 0 ? 0.0 : T.turnAngle(UInt8(turn(carrier)))
                     T.addNeighbour(
                         model,
                         template,
@@ -1122,8 +1296,16 @@ extension PetalTurns.Workspace {
         let blur = min(fitted + 1, T.blurs.count - 1)
         let template = tables.templates + blur * T.Tables.templateCells
         let kernels = tables.kernels + blur * kernelBlock
+        // Reuse the winning kernel's first decisions. Only final decisions,
+        // after neighbour subtraction, contribute leads to the lane check.
+        let initial = turnOf + blur * count
         for index in 0..<count {
-            (positions[index], leads[index]) = T.decide(windows + index * points, kernels)
+            if initial[index] < 0 {
+                sample(index)
+                positions[index] = T.decide(windows + index * points, kernels).position
+            } else {
+                positions[index] = UInt8(initial[index])
+            }
         }
         for index in 0..<count {
             scratch.update(from: windows + index * points, count: points)
@@ -1143,19 +1325,9 @@ extension PetalTurns.Workspace {
                     sign: -1.0
                 )
             }
-            (positions[index], leads[index]) = T.decide(scratch, kernels)
+            (positions[index], leads[index]) = T.decide(scratch, kernels, scores: finalScores + T.positions * index)
         }
         return fitted
-    }
-
-    /// The best turn position of carrier `carrier`'s own window under
-    /// `kernels`, decided once per blur.
-    @inline(__always)
-    private func turn(of carrier: Int, _ kernels: UnsafePointer<Double>) -> Int {
-        if turnOf[carrier] < 0 {
-            turnOf[carrier] = Int8(PetalTurns.decide(windows + carrier * PetalTurns.gridPoints, kernels).position)
-        }
-        return Int(turnOf[carrier])
     }
 }
 

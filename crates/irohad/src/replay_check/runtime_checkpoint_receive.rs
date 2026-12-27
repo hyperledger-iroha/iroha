@@ -294,6 +294,9 @@ impl HttpCheckpointTransport {
 }
 
 impl CheckpointTransport for HttpCheckpointTransport {
+    fn deadline(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
         let response = self.request("", None)?;
         let value: PackageDescriptorV1 = self.json(response)?;

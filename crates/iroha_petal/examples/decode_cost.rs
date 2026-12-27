@@ -20,7 +20,7 @@ use iroha_petal::decode::{DecodeOptions, decode, field_evidence, merge_fields, t
 use iroha_petal::image::{Luma, Rgb};
 use iroha_petal::kana::read_kana;
 use iroha_petal::layout::{FINDER_CENTERS, SECTORS, SQUARE_TOP};
-use iroha_petal::render::{RenderOptions, render};
+use iroha_petal::render::{RenderOptions, StreamRenderer};
 use iroha_petal::sim::{CaptureConfig, capture, fit_to_frame};
 use iroha_petal::stream::StreamEncoder;
 use iroha_petal::turns::read_turns;
@@ -70,16 +70,14 @@ fn main() {
     let mut rng = iroha_petal::prng::Xorshift32::new(7);
     let payload: Vec<u8> = (0..12_182).map(|_| rng.next_byte()).collect();
     let encoder = StreamEncoder::new(&payload, 3).expect("payload fits a stream");
+    let renderer = StreamRenderer::new(&RenderOptions {
+        size: SIZE,
+        supersample: 2,
+        ..RenderOptions::default()
+    });
     let options = DecodeOptions::default();
     let shown = |frame: u16, covered: bool| {
-        let source = render(
-            &encoder.cells(frame),
-            &RenderOptions {
-                size: SIZE,
-                supersample: 2,
-                ..RenderOptions::default()
-            },
-        );
+        let source = renderer.render(&encoder.cells(frame));
         if covered { thumb(source) } else { source }
     };
     let modern_720p = CaptureConfig {

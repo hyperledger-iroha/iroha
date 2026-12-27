@@ -27,7 +27,9 @@ required-features = ["dev-tools"]
 [dependencies]
 iroha_fs.workspace = true
 norito = { workspace = true, default-features = false, features = ["json"] }
-sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+# The bundle streams through Digest::update, without the std::io::Write adapter.
+# Keep digest features shared with the node's SHA-2 consumers.
+sha2 = { version = "0.10.9", default-features = false }
 hex = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, optional = true, features = ["process", "io-util", "macros"] }
 

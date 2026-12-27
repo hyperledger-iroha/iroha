@@ -19,6 +19,7 @@ pub(super) struct AdmissionPosition {
 #[derive(Default)]
 pub(super) struct FreshAdmissions {
     frontier: Option<u64>,
+    sweep_tip: Option<u64>,
     cursor: Option<AdmissionPosition>,
     selected: Option<AdmissionPosition>,
 }
@@ -31,6 +32,17 @@ impl FreshAdmissions {
             return observed_tip;
         }
         frontier
+    }
+
+    /// Keep one traversal finite even under continuous growth. A capacity refusal
+    /// keeps the original fresh frontier, but the next complete sweep must reach
+    /// pending obligations that were ahead of the source at restart.
+    pub(super) fn sweep_tip(&mut self, observed_tip: u64) -> u64 {
+        let fresh = self.frontier(observed_tip);
+        if cfg!(all(test, sumeragi_daemon_mutation = "DAMX103")) {
+            return fresh;
+        }
+        fresh.max(*self.sweep_tip.get_or_insert(observed_tip))
     }
 
     /// Select fresh ready work before reserving capacity or beginning expiry observation.
@@ -93,6 +105,7 @@ impl FreshAdmissions {
     /// traversal and continues servicing all original pending work. Call only after the entire
     /// captured source interval was visited, never after a source read refusal or partial pass.
     pub(super) fn finish_sweep(&mut self) -> bool {
+        self.sweep_tip = None;
         if self.selected.is_some() && !cfg!(all(test, sumeragi_daemon_mutation = "HC488")) {
             return false;
         }
@@ -221,6 +234,43 @@ mod tests {
         assert_eq!(owner.completed, [restored]);
         assert_eq!(owner.admissions, [first]);
         assert_eq!(owner.pending, Some((first, 0)));
+    }
+
+    #[test]
+    fn restart_reaches_pending_original_beyond_refused_fresh_frontier() {
+        let waiting = position(2, 0, 1);
+        let restored = position(3, 0, 2);
+        let mut planner = FreshAdmissions::default();
+        let mut owner = OneSlot {
+            pending: Some((restored, 22)),
+            ..OneSlot::default()
+        };
+        // A cold source first exposes H2. The only destination slot belongs to
+        // an H3 carrier that still needs two authenticated observation turns.
+        for sweep in 0..4 {
+            let observed = 2 + sweep;
+            let tip = planner.sweep_tip(observed);
+            assert_eq!(planner.frontier(observed), 2);
+            assert_eq!(planner.sweep_tip(observed + 100), tip, "one finite sweep");
+            owner.visit(&mut planner, waiting);
+            assert!(!planner.consider(position(3, 1, 3), true));
+            if restored.height <= tip && owner.pending.is_some_and(|(held, _)| held == restored) {
+                owner.visit(&mut planner, restored);
+                owner.service();
+            }
+            let ended = planner.finish_sweep();
+            if sweep < 3 {
+                assert!(!ended);
+            }
+        }
+        assert_eq!(
+            owner.completed,
+            [restored],
+            "restart must service a restored carrier beyond the refused fresh frontier"
+        );
+        assert_eq!(owner.admissions, [waiting]);
+        assert_eq!(owner.pending, Some((waiting, 0)));
+        assert_eq!(planner.frontier(9), 9);
     }
 
     #[test]

@@ -75,6 +75,21 @@ def test_index_opens_actual_original_bytes_without_an_execution_claim(tmp_path):
     assert not hasattr(index, "qualified") and not hasattr(index, "passed")
 
 
+@pytest.mark.parametrize("version", ["1.2.3-0", "1.2.3-01rc.0+001", "1.2.3-rc--2+build--7"])
+def test_index_preserves_canonical_package_versions(version):
+    value, _ = index_value()
+    value["consumers"][0]["version"] = version
+    assert parse(value).consumer("javascript").version == version
+
+
+@pytest.mark.parametrize("version", ["1.2.3-01", "1.2.3-rc.01", "1.2.3-rc..2", "1.2.3+meta."])
+def test_index_rejects_noncanonical_package_versions(version):
+    value, _ = index_value()
+    value["consumers"][0]["version"] = version
+    with pytest.raises(index_owner.IndexError, match="canonical SemVer"):
+        parse(value)
+
+
 @pytest.mark.parametrize("mutation", ["schema", "candidate", "manifest", "consumer", "order", "missing", "duplicate",
                                      "version", "bool_size", "zero_size", "digest", "extra", "unconsumed", "path",
                                      "inputs", "format", "execution", "same_artifact", "kotlin_version", "kotlin_join"])

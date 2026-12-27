@@ -1,3 +1,4 @@
+//! Check every borrowed AoS enum row against its encoder input.
 #![no_main]
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -22,7 +23,7 @@ fn arbitrary_string_cap(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Resul
     Ok(s)
 }
 fuzz_target!(|rows: Vec<Row>| {
-    use norito::columnar::{AosEnumRef, EnumBorrow};
+    use norito::columnar::EnumBorrow;
     let rows = rows.into_iter().take(128).collect::<Vec<_>>();
     let borrowed: Vec<(u64, EnumBorrow<'_>, bool)> = rows
         .iter()
@@ -36,11 +37,7 @@ fuzz_target!(|rows: Vec<Row>| {
     assert_eq!(view.len(), borrowed.len());
     for (i, (id, payload, flag)) in borrowed.iter().enumerate() {
         assert_eq!(view.id(i), *id);
-        match (payload, view.payload(i).expect("payload")) {
-            (EnumBorrow::Name(s), AosEnumRef::Name(ns)) => assert_eq!(*s, ns),
-            (EnumBorrow::Code(v), AosEnumRef::Code(cv)) => assert_eq!(*v, cv),
-            _ => panic!("variant mismatch"),
-        }
+        assert_eq!(view.payload(i).expect("payload"), *payload);
         assert_eq!(view.flag(i), *flag);
     }
 });

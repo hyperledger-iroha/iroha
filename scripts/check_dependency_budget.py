@@ -13,6 +13,8 @@ may explicitly include the selected root's development dependency closure.
 Prerequisites are Python 3.11+ or the repository's pinned ``tomli`` backport.
 No environment variables are required. The default is read-only; only the
 explicit ``--write-baseline`` option updates the selected JSON configuration.
+Normal enforcement requires a reviewed lowercase SHA-256 manifest fingerprint;
+explicit baseline refresh may initialize or repair that fingerprint.
 """
 
 from __future__ import annotations
@@ -580,7 +582,21 @@ def measure_scope(
     return metrics, required, declared
 
 
-def load_budget_config(path: Path) -> dict[str, Any]:
+def _valid_manifest_fingerprint(value: Any) -> bool:
+    """Recognize the exact lowercase SHA-256 format emitted by this checker."""
+
+    return (
+        isinstance(value, str)
+        and len(value) == 71
+        and value.startswith("sha256:")
+        and all(character in "0123456789abcdef" for character in value[7:])
+    )
+
+
+def load_budget_config(
+    path: Path, *, allow_unreviewed_baseline: bool = False
+) -> dict[str, Any]:
+    """Load a complete budget, allowing baseline initialization only on request."""
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -629,6 +645,16 @@ def load_budget_config(path: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"scope `{scope_name}` limit `{metric}` must be a non-negative integer"
                 )
+    baseline = config.get("baseline")
+    fingerprint = (
+        baseline.get("manifest_fingerprint") if isinstance(baseline, dict) else None
+    )
+    if not allow_unreviewed_baseline and not _valid_manifest_fingerprint(fingerprint):
+        raise ValueError(
+            "baseline.manifest_fingerprint must be a lowercase sha256 digest "
+            "(sha256: followed by 64 hexadecimal characters); "
+            "use --write-baseline only after reviewing the dependency changes"
+        )
     return config
 
 
@@ -677,10 +703,11 @@ def build_source_report(
     baseline_fingerprint = (
         baseline.get("manifest_fingerprint") if isinstance(baseline, dict) else None
     )
-    if (
-        baseline_fingerprint is not None
-        and baseline_fingerprint != graph.manifest_fingerprint
-    ):
+    if not _valid_manifest_fingerprint(baseline_fingerprint):
+        violations.append(
+            "reviewed dependency baseline is missing a valid lowercase sha256 manifest fingerprint"
+        )
+    elif baseline_fingerprint != graph.manifest_fingerprint:
         violations.append(
             "manifest fingerprint differs from the reviewed dependency baseline: "
             f"{graph.manifest_fingerprint} != {baseline_fingerprint}"
@@ -982,7 +1009,9 @@ def run_resolved_mode(args: argparse.Namespace) -> int:
 
 def run_source_mode(args: argparse.Namespace) -> int:
     try:
-        config = load_budget_config(args.config)
+        config = load_budget_config(
+            args.config, allow_unreviewed_baseline=args.write_baseline
+        )
         graph = load_manifest_graph(args.manifest_path)
         report, violations = build_source_report(graph, config)
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:

@@ -284,6 +284,56 @@ fn monetary_binary_rejects_truncation_and_wrong_schema() {
 }
 
 #[test]
+fn staking_plans_require_whole_xor_minor_units() {
+    let mut plan = plan();
+    let recipient = plan.destination_asset.account().clone();
+    let mut claim = PublicLaneFeeRewardClaimV1 {
+        lifecycle_seal: [1; 32],
+        beneficiary_id: recipient.clone(),
+        beneficiary_revision: 0,
+        source_asset: plan.source_asset.clone(),
+        destination_asset: plan.destination_asset.clone(),
+        amount: plan.amount.clone(),
+        expected_claim_sequence: 0,
+    };
+    for (amount, valid) in [
+        ("0.000000001", true),
+        ("1.000000001", true),
+        ("0.0000000001", false),
+        ("1.0000000001", false),
+    ] {
+        plan.amount = amount.parse().unwrap();
+        claim.amount = plan.amount.clone();
+        assert_eq!(plan.has_canonical_shape(), valid, "{amount}");
+        assert_eq!(claim.has_canonical_shape(&recipient), valid, "{amount}");
+    }
+}
+
+#[test]
+fn monetary_plan_requires_global_balances_for_every_operation() {
+    let mut plan = plan();
+    let global = plan.source_asset.clone();
+    let scoped = AssetId::with_scope(
+        global.definition().clone(),
+        global.account().clone(),
+        AssetBalanceScope::Dataspace(iroha_model_base::topology::DataSpaceId::new(42)),
+    );
+    for condition in preconditions(1) {
+        plan.precondition = condition;
+        for source in [&global, &scoped] {
+            for destination in [&global, &scoped] {
+                plan.source_asset = source.clone();
+                plan.destination_asset = destination.clone();
+                assert_eq!(
+                    plan.has_canonical_shape(),
+                    source == &global && destination == &global
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn monetary_plan_preserves_exact_boundary_checks_and_closed_json() {
     let mut plan = plan();
     assert!(plan.has_canonical_shape());

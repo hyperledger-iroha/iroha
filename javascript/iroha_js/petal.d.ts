@@ -1,5 +1,5 @@
 /**
- * Petal Stream: the Sakura-storm optical transport (a streaming visual code), format 5.
+ * Petal Stream: the Sakura-storm optical transport (a streaming visual code), format 6.
  *
  * A sender shows a sequence of frames; a camera reads them and a payload is
  * reassembled. Every frame is a portrait card of 1024 x 1668 design units: a
@@ -7,12 +7,12 @@
  * frame carries independent lanes, each one Reed-Solomon codeword over
  * GF(256): the ring dots (lane `D`), the four sectors of a field of 3,376
  * petals, each lit or dark (lanes `F0`-`F3`), on top of each field lane the
- * turns of its first 360 lit petals, 0, 45, 90 or 135 degrees about their
- * centres (turn lanes `T0`-`T3`, named by the digit of their field lane), and
+ * turns of its first 360 lit petals and up to 64 extra petals for parity
+ * (turn lanes `T0`-`T3`, named by the digit of their field lane), and
  * in each band the polarity (light or dark, lanes `P0`, `P1`) and the
  * katakana (one of sixteen, lanes `K0`, `K1`) of its 298 data tiles. Lanes
- * carry fountain-coded 16-byte atoms; lane `D` carries the stream beacon on
- * every fourth frame.
+ * carry fountain-coded 16-byte atoms. Every frame has a checked beacon in
+ * one field sector. Lane `D` repeats the beacon every fourth frame.
  *
  * This subpath is a port of the `iroha_petal` Rust reference: the encoder is
  * bit-exact (shared fixtures) and the decoder follows the reference step by
@@ -166,7 +166,7 @@ export interface PetalLaneSize {
   readonly wordLen: number;
   readonly parityLen: number;
   readonly dataLen: number;
-  /** Atoms carried (lane `D` carries the beacon instead on beacon frames). */
+  /** Atom slots, including the slot occupied by a beacon when present. */
   readonly atoms: number;
 }
 
@@ -177,11 +177,11 @@ export const PETAL_LANES: { readonly [lane in PetalLane]: PetalLaneSize };
 export const PETAL_STREAM: {
   readonly atomLen: 16;
   readonly laneHeaderLen: 3;
-  readonly atomsPerFrame: 21;
+  readonly atomsPerFrame: 20;
   /** Cells at the end of every sector that carry no bit (they stay dark). */
   readonly spareSectorCells: 4;
-  /** Beacon version byte: format version 5, layout profile 0 (`0x50`; `0x30`, `0x20` and `0x10` are refused). */
-  readonly formatVersion: 80;
+  /** Format 6, layout profile 0. */
+  readonly formatVersion: 96;
   readonly beaconInterval: 4;
   readonly maxPayloadLen: 16777215;
   readonly defaultMaxPayloadLen: 65536;
@@ -190,8 +190,9 @@ export const PETAL_STREAM: {
 
 /**
  * The turn lanes `T0`-`T3`. The first `carriers` lit petals of a sector (in its carrier order)
- * each show `bits` bits as one of `positions` turns; the lane is one codeword of `wordLen` bytes
+ * each show `bits` bits as one of `positions` turns. The core codeword has `wordLen` bytes
  * (`parityLen` parity), whose `dataLen` data bytes are `atoms` atoms and a `checkLen`-byte check.
+ * Up to 16 additional parity bytes each use four more lit petals.
  */
 export const PETAL_TURNS: {
   readonly positions: 4;
@@ -268,15 +269,17 @@ export interface PetalPalette {
   readonly background: PetalRgb;
   /** Finders, the petals inside the `天` and the light katakana tiles. */
   readonly light: PetalRgb;
-  /** Sakura pink of the ring dots, of the petals outside the `天` and of the glyphs on dark tiles. */
+  /** Finder accents, petals outside the `天`, innermost dots and dark-tile glyphs. */
   readonly pink: PetalRgb;
+  /** Outermost ring dots and dark-tile glyphs. */
+  readonly ice: PetalRgb;
   /** The faint `天` drawn under the petals. */
   readonly backdrop: PetalRgb;
   /** Glyphs on light katakana tiles. */
   readonly ink: PetalRgb;
 }
 
-/** Default palette: background (0,0,0), light (250,235,244), pink (245,175,208), backdrop (25,24,24), ink (20,4,14). */
+/** Default palette for the Sakura finders, field, rings and katakana bands. */
 export const PETAL_PALETTE: PetalPalette;
 
 /** Decoder tuning. */
@@ -294,7 +297,7 @@ export const PETAL_DEFAULT_DECODE_OPTIONS: Required<PetalDecodeOptions>;
 export interface PetalAssemblerLimits {
   /** Largest payload accepted (default 65536). */
   readonly maxPayloadLen?: number;
-  /** Atoms buffered while waiting for the first beacon (default 512; zero buffers nothing). */
+  /** Distinct atoms buffered while waiting for the first beacon (default 512, zero buffers nothing). */
   readonly maxPendingAtoms?: number;
 }
 
@@ -320,9 +323,11 @@ export interface PetalResolvedScanLimits {
 export const PETAL_DEFAULT_SCAN_LIMITS: PetalResolvedScanLimits;
 /** How long (in milliseconds) a scan session tracks a code from its last decoded pose (500). */
 export const PETAL_TRACK_WINDOW_MS: number;
+/** Milliseconds without rank growth after locking before the scan reports a stall. */
+export const PETAL_STALL_MS: 1500;
 /**
- * The time a scan session's capture may take in milliseconds, turn lanes included, for a capture
- * whose bands read a lane to try the turn lanes too: a 30 fps camera's frame time (1000 / 30).
+ * Baseline budget in milliseconds for reading turns alongside the bands (1000 / 30).
+ * Tracking can raise it after two slow intervals and again after three steady intervals.
  */
 export const PETAL_CAPTURE_BUDGET_MS: number;
 
@@ -506,7 +511,7 @@ export class PetalFrameCells {
   readonly turns: Uint8Array;
   /** The glyph (0-15) each of the 612 katakana tiles shows, in {@link kanaTiles} order. */
   readonly kanaGlyphs: Uint8Array;
-  /** Whether each of the 612 katakana tiles is light (`1`: filled, glyph in ink) or dark (`0`: glyph in pink). */
+  /** Whether each of the 612 katakana tiles is light (`1`, glyph in ink) or dark (`0`, glyph in the row colour). */
   readonly kanaLight: Uint8Array;
   /**
    * Builds the cells from the transmitted codewords of lane `D` and the four field lanes, with
@@ -515,11 +520,11 @@ export class PetalFrameCells {
    */
   static fromWords(d: PetalBytes, fields: PetalSectors<PetalBytes>): PetalFrameCells;
   /**
-   * Turns the carriers of every sector to show its transmitted turn codeword (sector 0 first); a
+   * Places four core words in sector order, adding parity to spare lit petals. A
    * sector with too few lit petals stays unturned.
    */
   setTurns(words: PetalSectors<PetalBytes>): void;
-  /** Packs the turns of the carriers of sector `sector` into its turn codeword; `null` without carriers. */
+  /** Packs the 90-byte core word of sector `sector`, or `null` without enough carriers. */
   turnWord(sector: number): Uint8Array | null;
   /**
    * Shows the transmitted kana codewords (`P0`, `K0`, `P1`, `K1`) on the data tiles of both bands:
@@ -602,6 +607,8 @@ export interface PetalAtomPacket {
   readonly header: PetalLaneHeader;
   readonly firstId: number;
   readonly atoms: readonly Uint8Array[];
+  /** Checked beacon when this packet came from the rotating field sector. */
+  readonly beacon?: PetalBeacon | null;
 }
 
 /** What lane `D` carried. */
@@ -643,13 +650,15 @@ export interface PetalCompleted {
 
 /** Whether `frame` carries the beacon in lane `D` (every fourth frame). */
 export function isBeaconFrame(frame: number): boolean;
-/** Fountain atoms carried by `frame` (20 on beacon frames, otherwise 21). */
+/** Sector carrying the checked field beacon, from 0 through 3. */
+export function fieldBeaconSector(frame: number): number;
+/** Field and ring atoms carried by `frame` (19 with a ring beacon, otherwise 20). */
 export function atomsInFrame(frame: number): number;
 /** Fountain id of the first atom of `frame`. */
 export function firstAtomId(frame: number): number;
 /** Fountain id of the first atom `lane` carries in `frame`: field lanes in sector order, then `D`. */
 export function laneFirstId(lane: PetalLane, frame: number): number;
-/** Parses the data bytes of a field lane; `null` for lane `D` or a wrong length. */
+/** Parse a field packet. Reject lane `D`, a wrong length or a malformed field beacon with `null`. */
 export function parseAtomLane(lane: PetalLane, data: PetalBytes): PetalAtomPacket | null;
 /** Parses the data bytes of lane `D`; `null` for malformed data. */
 export function parseDLane(data: PetalBytes): PetalDLane | null;
@@ -664,6 +673,8 @@ export class PetalStreamEncoder {
   readonly meta: PetalStreamMeta;
   /** Frames needed to send every source atom once in the field lanes and lane `D`. */
   systematicFrames(): number;
+  /** Recommended count for finite exports. Live players keep advancing the counter. */
+  recommendedLoopFrames(): number;
   /** Data bytes of every lane of `frame` (reduced modulo 65536), turn and kana lanes included. */
   laneData(frame: number): PetalLaneWords;
   /** Transmitted codewords of `frame`. */
@@ -681,8 +692,9 @@ export class PetalStreamAssembler {
   progress(): PetalProgress;
   /** Takes the completed payload, if any. */
   takeCompleted(): PetalCompleted | null;
-  /** Offers a beacon; a different stream replaces the active one after two consecutive sightings. */
+  /** A new stream takes over after consecutive matching beacons with different frame counters. */
   pushBeacon(beacon: PetalBeacon): void;
+  /** Consumes the packet’s checked field beacon before its atoms when present. */
   pushAtoms(packet: PetalAtomPacket): void;
   pushDLane(lane: PetalDLane): void;
 }
@@ -707,7 +719,7 @@ export function turnPosition(label: number): number;
  */
 export function carrierOrder(sector: number): number[];
 /**
- * The carriers of sector `sector` under the lit map `petals` (one flag per field cell): the first
+ * The core carriers of sector `sector` under the lit map `petals` (one flag per field cell): the first
  * 360 lit cells in {@link carrierOrder}, or `null` when fewer are lit.
  */
 export function carriers(petals: ArrayLike<number | boolean>, sector: number): number[] | null;
@@ -758,9 +770,12 @@ export interface PetalTurnFrame {
  * following a smooth correction of the pose fitted to the carriers' centroids; the blur is fitted
  * to the carriers and their lit neighbours (none is read from a fitted blur of 3.2 units on), and
  * each carrier takes the turn whose template matches best once its lit neighbours are
- * subtracted. A lane passes when its codeword decodes with 0, 2, 5, 7 or 11 of its least
- * confident bytes erased into data whose check matches its sector's field lane header. Returns
- * the lane data (atoms and check) per sector.
+ * subtracted. The reader tries the core first and on failure includes available supplementary
+ * parity. A failed read gets up to three further attempts after correcting angular bias.
+ * If those fail, consistent turn margins allow one last attempt with stronger neighbour
+ * subtraction using the same samples. Every attempt requires a check matching the sector's
+ * field lane header. Correction and erasure counts exclude omitted parity. Returns the lane
+ * data (atoms and check) per sector.
  */
 export function readTurns(
   image: PetalLumaLike,
@@ -842,9 +857,11 @@ export interface PetalKanaFrame {
  * under `header` (the stream tag and frame its lanes name). The square's pose, extended beyond the
  * square, places every tile; each band's pilots are found by a small search, pick the band's blur
  * and set the light and dark levels, and an affine shift fitted to their offsets moves every tile.
- * A lane passes when its codeword decodes, with 0, 1/8, 1/4, 1/3 or 1/2 of its parity bytes' worth of
- * its least confident bytes erased, into data whose check matches `header`'s frame, the frame after
- * it or the frame before it. Returns `P0`, `K0`, `P1`, `K1`.
+ * The Reed-Solomon word and CRC must both pass for the square's frame or a neighbouring frame.
+ * A failed polarity read gets a new threshold from the visible data tiles.
+ * A failed glyph lane can use a verified polarity word to rank all glyph candidates.
+ * A final attempt can sample just the tile interiors. Both retries must match the
+ * polarity frame exactly. Returns `P0`, `K0`, `P1`, `K1`.
  */
 export function readKana(
   image: PetalLumaLike,
@@ -1050,12 +1067,12 @@ export function locate(image: PetalLumaLike): PetalFinderQuad | null;
 
 /** A lane that passed its Reed-Solomon check. */
 export interface PetalLaneResult {
-  /** Lane data bytes (header and atoms, or the beacon). */
+  /** Decoded lane bytes, including any header, atoms and beacon. */
   readonly data: Uint8Array;
   /**
-   * Byte positions the Reed-Solomon decoder rewrote: the erased bytes plus any
-   * errors it found among the others (a measure of how close the lane was to
-   * failing).
+   * Byte positions rewritten by error and erasure correction. For a
+   * binary glyph solve this counts the distinct bytes changed from
+   * the optical predictions, with zero byte erasures.
    */
   readonly corrected: number;
   /** Bytes passed to the decoder as erasures. */
@@ -1088,12 +1105,12 @@ export class PetalDecodedFrame {
   letters(): string;
   /** What lane `D` carried, when it decoded. */
   dLane(): PetalDLane | null;
-  /** The beacon, when lane `D` decoded on a beacon frame. */
+  /** A checked beacon from the rings or the rotating field sector. */
   beacon(): PetalBeacon | null;
   /** Atom packets from every lane that decoded (the field lanes, then `D`). */
   atomPackets(): PetalAtomPacket[];
-  /** Offers everything this frame carries to `assembler`. */
-  feed(assembler: PetalStreamAssembler): void;
+  /** Offers this frame's packets. Skip supplemental lanes on false, which signals a declined beacon. */
+  feed(assembler: PetalStreamAssembler): boolean;
 }
 
 /** What one capture shows of a frame's petal field: the normalised level of every field cell. */
@@ -1110,8 +1127,9 @@ export class PetalFieldEvidence {
  * (reported in `inferredCorner`); orientations are ranked by the ring gates. Every petal is
  * thresholded per codeword and colour class; while field lanes stay unread the pose is searched
  * for lens distortion, and lanes the finder levels cannot read (shadows, glare, banding,
- * veiling light) are read again from local levels. An orientation is accepted when lane `D` or
- * a field lane decodes.
+ * veiling light) are retried with local contrast correction or subtraction of light from
+ * nearby petals, whichever separates lit and dark cells better. An orientation is accepted
+ * when lane `D` or a field lane decodes.
  *
  * @throws {PetalError} `unsupported_image` (a side below 48 pixels, more than
  *   `maxPixels` pixels or inconsistent data), `no_finders` or `no_orientation`
@@ -1160,9 +1178,10 @@ export function fieldEvidence(
 ): PetalFieldEvidence | null;
 
 /**
- * The field lanes read from the cell-by-cell mean of several captures of one shown frame (local
- * read included); sectors flagged in `skip` are not read. The caller checks that every evidence
- * comes from the same shown frame: a lane read here names its frame in its own header.
+ * The field lanes read from the cell-by-cell mean of several captures of one shown frame,
+ * including the same retries as a single capture. Sectors flagged in `skip` are not read.
+ * The caller verifies that all evidence comes from the same shown frame. Each lane
+ * names its frame in its own header.
  */
 export function mergeFields(
   evidence: readonly PetalFieldEvidence[],
@@ -1203,13 +1222,20 @@ export interface PetalDrawCircle {
   readonly r: number;
 }
 
-/** A corner finder: fill `core` and `petals` with the light colour, then `notches` with the background. */
+/** A lit ring dot, with its ring's colour. */
+export interface PetalDrawDot extends PetalDrawCircle {
+  readonly fill: PetalRgb;
+}
+
+/** Fill the core and petals with light, the notches with background, then the accents with pink. */
 export interface PetalDrawFinder {
   readonly x: number;
   readonly y: number;
   readonly core: PetalDrawCircle;
   readonly petals: readonly PetalDrawCircle[];
   readonly notches: readonly PetalDrawCircle[];
+  /** Centre and five smaller discs along the petal axes. */
+  readonly accents: readonly PetalDrawCircle[];
 }
 
 /** The faint `天`: its lattice squares, filled with the backdrop colour and clipped to the disc. */
@@ -1273,7 +1299,7 @@ export interface PetalDrawTile {
   readonly light: boolean;
   /** The tile's fill: the light colour, or `null` for a dark tile (not filled). */
   readonly fill: PetalRgb | null;
-  /** The colour of its glyph's strokes: ink on a light tile, pink on a dark one. */
+  /** Glyph strokes use ink on a light tile and the row's pink-to-ice colour on a dark one. */
   readonly ink: PetalRgb;
 }
 
@@ -1295,7 +1321,7 @@ export interface PetalDrawList {
   readonly petal: PetalDrawPetalShape;
   readonly petals: readonly PetalDrawPetal[];
   /** Lit ring dots (radius 9), gate dots included. */
-  readonly dots: readonly PetalDrawCircle[];
+  readonly dots: readonly PetalDrawDot[];
   readonly tile: PetalDrawTileShape;
   /** Every katakana tile of both bands in tile order: fill the light ones, then stroke every glyph. */
   readonly kanaTiles: readonly PetalDrawTile[];
@@ -1355,8 +1381,15 @@ export type PetalWork =
   | { readonly kind: "bands"; readonly count: number }
   | { readonly kind: "turns" };
 
+/** Current state of an optical transfer. */
+export type PetalScanPhase = "searching" | "synchronizing" | "receiving" | "stalled" | "complete";
+
 /** The result of offering one camera frame. */
 export interface PetalScanOutcome {
+  /** A verified transfer is complete. A locked scan without rank growth for 1500 ms is stalled. */
+  readonly phase: PetalScanPhase;
+  /** Suggested English framing guidance. Use `phase` for localized text. */
+  readonly guidance: string;
   /**
    * Why the frame produced nothing, when it did not. `no_orientation` means a
    * code was located but no lane could be read (too far, too blurry).
@@ -1379,8 +1412,8 @@ export interface PetalScanOutcome {
 export class PetalScanSession {
   /**
    * `workCost` says what a part of a capture costs in milliseconds, given the milliseconds it took;
-   * by default the measured time (`performance.now()`). A model's costs in its place make the
-   * session's choices repeatable, as tests do.
+   * by default the measured time (`performance.now()`). Turn timing excludes
+   * the one-time table build. A fixed model makes these choices repeatable.
    */
   constructor(limits?: PetalScanLimits, workCost?: (work: PetalWork, measuredMs: number) => number);
   readonly limits: PetalResolvedScanLimits;
@@ -1391,10 +1424,12 @@ export class PetalScanSession {
   /**
    * Offers one camera luma plane captured at monotonic time `nowMs`. While the last decoded pose
    * is at most {@link PETAL_TRACK_WINDOW_MS} old, the code is first tracked from it. The katakana
-   * bands are read first, each once per shown frame; the turn lanes on top of the decoded field
-   * lanes are tried, each once per shown frame, when the bands read no kana lane or when the
-   * capture's work and the last turn try fit in {@link PETAL_CAPTURE_BUDGET_MS} (otherwise a
-   * capture whose bands read leaves its frame's turn lanes to the next capture). After tries that
+   * bands are tried before turns, once per shown frame. Verification skips any remaining layers.
+   * With no kana read, turns are tried immediately. Otherwise the baseline
+   * {@link PETAL_CAPTURE_BUDGET_MS} can grow to 90% of the shorter of two consecutive
+   * capture gaps when tracking succeeds. Three steady gaps can raise it to 95% of the
+   * shortest minus their spread, capped at 180 ms. A longer turn read can use
+   * spare time from an adjacent capture that skipped turns. After tries that
    * read nothing the session passes over up to eight captures before it tries again, with separate
    * counts for the bands and the turn lanes.
    */
@@ -1427,10 +1462,12 @@ export function petalScanSize(width: number, height: number, maxSide?: number): 
 /** Options of {@link PetalStreamPlayer}. */
 export interface PetalStreamPlayerOptions {
   /** Usually a {@link PetalStreamEncoder}. */
-  readonly encoder: { cells(frame: number): PetalFrameCells };
+  readonly encoder: { cells(frame: number): PetalFrameCells; systematicFrames?(): number };
   readonly context: PetalCanvasContext;
   /**
-   * Frames per second (default 12). Keep it at or below half the camera frame rate.
+   * Fixed frames per second. Omit for an opening pass at up to 12 fps
+   * followed by up to 10 fps, with one extra 60 Hz tick every fourth card.
+   * Encoders without `systematicFrames()` default to a fixed 12 fps.
    */
   readonly fps?: number;
   /** Drawn width of the card in pixels (default: the widest card the canvas holds). */
@@ -1486,6 +1523,8 @@ export interface PetalCameraScannerOptions {
   readonly maxSide?: number;
   /** Stop once a payload completed (default `true`). */
   readonly stopOnComplete?: boolean;
+  /** Optional framing status and progress meter. The meter is indeterminate until a beacon is read. */
+  readonly feedback?: { readonly status: HTMLElement; readonly progress: HTMLProgressElement };
   /**
    * Called after every analysed frame with its outcome and the session's counters
    * (`stats.inferred` grows while a corner blossom is hidden).
@@ -1501,8 +1540,9 @@ export interface PetalCameraScannerOptions {
 }
 
 /**
- * Reads a stream from a camera: frames come from `requestVideoFrameCallback`
- * (or `requestAnimationFrame`), are downsized on an offscreen canvas,
+ * Reads a ready camera frame on the first paint, then uses `requestVideoFrameCallback`
+ * (or `requestAnimationFrame` with playback counters to avoid redundant reads).
+ * Frames are downsized on an offscreen canvas,
  * converted to Rec. 601 luma and fed to a {@link PetalScanSession} (which tracks the code from
  * frame to frame and reads it with one corner blossom hidden).
  *

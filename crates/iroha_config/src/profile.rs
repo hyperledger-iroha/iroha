@@ -43,27 +43,28 @@ const POLICY_DIGEST_DOMAIN: &[u8] = b"iroha:config:profile:policy-digest:v1\0";
 ///
 /// One account per base profile holds the gas technical account, the fee sink, the sponsor-vault
 /// custody, the stake escrow and the slash sink, as Kagami's per-genesis gas-custody account did.
-/// It is `derive_non_signing_ed25519_public_key(PROTOCOL_CUSTODY_ACCOUNT_DOMAIN, &[profile id])`,
-/// so no signing key exists for it; the profile's genesis monetary recipes must equal
+/// Its protocol commitment uses the base profile ID in the custody domain.
+/// The profile's genesis monetary recipes must equal
 /// [`protocol_custody_account`].
-pub const PROTOCOL_CUSTODY_ACCOUNT_DOMAIN: &[u8] = b"iroha:config:profile:protocol-custody:v1";
+pub const PROTOCOL_CUSTODY_ACCOUNT_DOMAIN: &[u8] =
+    iroha_data_model::account::protocol_domains::PROFILE_PROTOCOL_CUSTODY.as_bytes();
 
 /// The keyless protocol custody account of a base profile (see
 /// [`PROTOCOL_CUSTODY_ACCOUNT_DOMAIN`]). Profiles that extend a base use the base's account.
 #[must_use]
 pub fn protocol_custody_account(base: ProfileId) -> iroha_data_model::account::AccountId {
-    iroha_data_model::account::AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        PROTOCOL_CUSTODY_ACCOUNT_DOMAIN,
+    iroha_data_model::account::AccountId::protocol(
+        iroha_data_model::account::protocol_domains::PROFILE_PROTOCOL_CUSTODY,
         &[base.as_str().as_bytes()],
-    ))
+    )
 }
 
 /// Derivation domain of a profile's keyless role accounts ([`KeylessRole`]).
 ///
-/// Each role account is `derive_non_signing_ed25519_public_key(KEYLESS_ROLE_ACCOUNT_DOMAIN,
-/// &[profile id, role configuration key])`, so no signing key exists for it and every role has
-/// its own account. The profile's literals must equal [`keyless_role_account`].
-pub const KEYLESS_ROLE_ACCOUNT_DOMAIN: &[u8] = b"iroha:config:profile:keyless-role:v1";
+/// Each protocol account commits to the profile ID and the role configuration key.
+/// The profile's literals must equal [`keyless_role_account`].
+pub const KEYLESS_ROLE_ACCOUNT_DOMAIN: &[u8] =
+    iroha_data_model::account::protocol_domains::PROFILE_KEYLESS_ROLE.as_bytes();
 
 /// An account role a profile fixes to a keyless account instead of a signing key.
 ///
@@ -127,10 +128,10 @@ pub fn keyless_role_account(
     base: ProfileId,
     role: KeylessRole,
 ) -> iroha_data_model::account::AccountId {
-    iroha_data_model::account::AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        KEYLESS_ROLE_ACCOUNT_DOMAIN,
+    iroha_data_model::account::AccountId::protocol(
+        iroha_data_model::account::protocol_domains::PROFILE_KEYLESS_ROLE,
         &[base.as_str().as_bytes(), role.config_key().as_bytes()],
-    ))
+    )
 }
 
 /// Per-node keys a profile node file may set, as dotted paths. An entry also admits every key

@@ -644,16 +644,16 @@ mod tests {
                 issued_at_ms: 1_000,
                 expires_at_ms: 61_000,
             };
-            MusubiSeedIngressReceiptV1 {
-                approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+            {
+                let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                     public_key: key.public_key().clone(),
                     signature: SignatureOf::try_from_hash(
                         key.private_key(),
                         payload.signing_hash(),
                     )
                     .unwrap(),
-                }],
-                payload,
+                }];
+                MusubiSeedIngressReceiptV1::new(payload, approvals, None)
             }
         };
         let receipt = signed_receipt(binding.clone());

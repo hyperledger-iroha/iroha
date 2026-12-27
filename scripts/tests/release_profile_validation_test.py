@@ -284,6 +284,7 @@ def test_release_manifest_values_are_passed_as_data(tmp_path: Path, script: Path
             str(tmp_path / "archive.tar.zst"),
             hashlib.sha256(b"archive").hexdigest(),
             "bb" * 32,
+            "dd" * 32,
             "cc" * 32,
             "packaged",
         ]
@@ -348,6 +349,10 @@ def test_release_manifest_values_are_passed_as_data(tmp_path: Path, script: Path
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["features"] == unusual
     assert manifest["profile"] == "iroha3"
+    if script == RELEASE_SCRIPTS[0]:
+        assert manifest["compressor"]["sha256"] == "bb" * 32
+        assert manifest["compressor"]["dylib_sha256"] == "dd" * 32
+        assert manifest["prebuilt_provenance_sha256"] == "cc" * 32
     artifact = manifest["artifacts"][0]
     expected_artifact_fields = (
         {"file", "sha256", "size"}
@@ -803,9 +808,8 @@ def test_official_tag_workflow_is_candidate_only_and_cannot_publish() -> None:
             "      - name: Set up Docker Buildx\n",
         ),
         (
-            '          docker tag "iroha-release-candidate:${TAG}" ',
-            '          docker push "iroha-release-candidate:${TAG}"\n'
-            '          docker tag "iroha-release-candidate:${TAG}" ',
+            '        run: bash scripts/check_docker_compose.sh "iroha-release-candidate:${TAG}"',
+            '        run: docker push "iroha-release-candidate:${TAG}"',
         ),
     ),
 )
@@ -1362,6 +1366,8 @@ def test_release_pipeline_dry_run_uses_complete_bundle_target_matrix(
         "--skip-cbdc-rollout-check",
         "--dry-run",
     ]
+    if sys.platform == "darwin":
+        command.extend(["--trusted-zstd-dylib-sha256", "d" * 64])
     for target in targets:
         command.extend(
             [
@@ -1379,6 +1385,9 @@ def test_release_pipeline_dry_run_uses_complete_bundle_target_matrix(
     assert result.returncode == 0, result.stderr
     assert "--trusted-cuda-key-sha256" not in result.stdout
     assert result.stdout.count("--prebuilt-bin-dir") == 5
+    assert result.stdout.count("--zstd /reviewed/zstd") == 10
+    if sys.platform == "darwin":
+        assert result.stdout.count("--trusted-zstd-dylib-sha256") == 5
     for target in targets:
         assert target in result.stdout
     for name in (
@@ -1397,6 +1406,57 @@ def release_workspace_path() -> Iterator[Path]:
     """Supply an owned directory only to the evidence publication fixture."""
     with owned_release_workspace("release-evidence-") as directory:
         yield directory
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS loader-relative zstd")
+@pytest.mark.parametrize("case", ("valid", "missing", "wrong", "redirected", "modified"))
+def test_zstd_dylib_private_copy_and_custody(release_workspace_path: Path, case: str) -> None:
+    root = release_workspace_path
+    stage = root / "stage"
+    stage.mkdir()
+    (stage / "input").write_bytes(b"deterministic input")
+    (stage / "input").chmod(0o644)
+    zstd = root / "reviewed/bin/zstd"
+    zstd.parent.mkdir(parents=True)
+    lib = root / "reviewed/lib/libzstd.1.6.0.dylib"
+    lib.parent.mkdir()
+    lib.write_bytes(b"fixture library")
+    if case != "missing":
+        target = lib
+        if case == "redirected":
+            target = root / "foreign"
+            target.write_bytes(lib.read_bytes())
+        lib.with_name("libzstd.1.dylib").symlink_to(target)
+    zstd.write_text(
+        "#!/usr/bin/env python3\n"
+        "from pathlib import Path\n"
+        "import os, shutil, sys\n"
+        "lib = Path(__file__).parent.parent / 'lib/libzstd.1.dylib'\n"
+        "assert not lib.is_symlink() and lib.read_bytes() == b'fixture library'\n"
+        "if os.environ['LIB_CASE'] == 'modified': lib.write_bytes(b'changed')\n"
+        "shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\n"
+    )
+    zstd.chmod(0o755)
+    output = root / "fixture.tar.zst"
+    pin = hashlib.sha256(lib.read_bytes()).hexdigest()
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", ISOLATED_RELEASE_TOOL,
+         REPO_ROOT / "scripts/build_release_tar_zst.py", "--stage-root", stage,
+         "--prefix", "fixture", "--file", "input", "--output", output,
+         "--source-date-epoch", "1", "--zstd", zstd, "--trusted-zstd-sha256",
+         hashlib.sha256(zstd.read_bytes()).hexdigest(), "--trusted-zstd-dylib-sha256",
+         "a" * 64 if case == "wrong" else pin],
+        env=dict(os.environ, LIB_CASE=case), capture_output=True, text=True, check=False,
+    )
+    if case == "valid":
+        assert result.returncode == 0, result.stderr
+        with tarfile.open(output, "r:") as archive:
+            assert archive.extractfile("fixture/input").read() == b"deterministic input"
+    else:
+        assert result.returncode != 0
+        assert "dylib" in result.stderr
+        assert not output.exists()
+    assert lib.read_bytes() == b"fixture library"
 
 
 def test_release_pipeline_closes_evidence_before_manifest_inventory(
@@ -1449,6 +1509,7 @@ def test_release_pipeline_closes_evidence_before_manifest_inventory(
     assert not evidence_stage.exists()
     assert not (release_root / ".evidence-normalized").exists()
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    assert inventory["compressor"] == {"sha256": zstd_digest, "dylib_sha256": None}
     assert inventory["file_count"] == 1
     assert inventory["files"][0]["path"] == "evidence/orderbook/summary.json"
     with tarfile.open(archive, "r:") as handle:
@@ -1681,13 +1742,12 @@ def test_release_artifact_selection_documents_current_matrix_names() -> None:
 
 
 def test_release_bundle_gates_require_canonical_nexus_metadata() -> None:
-    for relative in (
-        "ci/release_bundle_smoke.sh",
-        "ci/release_bundle_inventory.sh",
-    ):
-        source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        assert '"iroha3"' in source
-        assert '"nexus"' in source
+    for command in ("smoke", "inventory"):
+        gate = (REPO_ROOT / "ci" / f"release_bundle_{command}.sh").read_text()
+        assert f'--stdin {command} "$@" < "$ci_dir/release_bundle.py"' in gate
+    source = (REPO_ROOT / "ci/release_bundle.py").read_text()
+    assert 'meta.get("profile") != "iroha3"' in source
+    assert 'meta.get("config") != "nexus"' in source
 
 
 def test_sorafs_release_gate_runs_generic_release_signing_guard() -> None:

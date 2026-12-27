@@ -6,37 +6,62 @@ class PetalPalette @JvmOverloads constructor(
     val background: Int,
     /** Finders, the petals inside the `天` and the light katakana tiles. */
     val light: Int,
-    /** Sakura pink of the ring dots, of the petals outside the `天` and of the glyphs on dark tiles. */
+    /** Outer field petals, blossom accents and the start of the ring and glyph gradients. */
     val pink: Int,
-    /** The faint `天` drawn under the petals (a tenth of the light colour). */
+    /** The faint `天` drawn under the petals. */
     val backdrop: Int,
     /** Glyphs on light katakana tiles. */
-    val ink: Int = 0x14040E,
+    val ink: Int = 0x110320,
+    /** Outer ring and the farthest rows of dark katakana tiles. */
+    val ice: Int = 0x88DEFF,
 ) {
     init {
-        require(listOf(background, light, pink, backdrop, ink).all { it in 0..0xFF_FFFF }) { "palette colours are 0xRRGGBB" }
+        require(listOf(background, light, pink, backdrop, ink, ice).all { it in 0..0xFF_FFFF }) { "palette colours are 0xRRGGBB" }
     }
 
     override fun equals(other: Any?): Boolean = other is PetalPalette && background == other.background &&
-        light == other.light && pink == other.pink && backdrop == other.backdrop && ink == other.ink
+        light == other.light && pink == other.pink && backdrop == other.backdrop && ink == other.ink && ice == other.ice
 
-    override fun hashCode(): Int = 31 * (31 * (31 * (31 * background + light) + pink) + backdrop) + ink
+    override fun hashCode(): Int = 31 * (31 * (31 * (31 * (31 * background + light) + pink) + backdrop) + ink) + ice
+
+    private val rings = IntArray(PetalLayout.RING_COUNT) { gradient(it, PetalLayout.RING_COUNT - 1) }
+    private val rows = IntArray(PetalLayout.KANA_ROWS) { gradient(it, PetalLayout.KANA_ROWS - 1) }
+
+    /** Colour of lit dots on [ring], from the inner ring outwards. */
+    fun ringColor(ring: Int): Int = rings[ring]
+
+    /** Colour of a glyph on a dark tile, counting rows from the square outwards. */
+    fun darkGlyphColor(rowFromSquare: Int): Int = rows[rowFromSquare]
+
+    private fun gradient(step: Int, steps: Int): Int {
+        fun channel(shift: Int): Int {
+            val start = (pink ushr shift) and 0xFF
+            val end = (ice ushr shift) and 0xFF
+            return (start * (steps - step) + end * step + steps / 2) / steps
+        }
+        return (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
+    }
 
     companion object {
-        /**
-         * Black background, `(250, 235, 244)` light, `(245, 175, 208)` pink, `(25, 24, 24)` backdrop
-         * and `(20, 4, 14)` ink.
-         */
+        /** The reference palette with sakura-to-ice rings and katakana bands. */
         @JvmField
-        val DEFAULT = PetalPalette(0x000000, 0xFAEBF4, 0xF5AFD0, 0x191818, 0x14040E)
+        val DEFAULT = PetalPalette(0x000000, 0xFFEEFF, 0xFFA8D8, 0x260A4E)
     }
+}
+
+private const val STAMEN_DISTANCE = 26.0
+private const val STAMEN_RADIUS = 6.0
+
+internal fun rowFromSquare(tile: Int): Int {
+    val row = PetalLayout.TILE_ROW[tile]
+    return if (PetalLayout.TILE_BAND[tile] == 0) PetalLayout.KANA_ROWS - 1 - row else row
 }
 
 /** Software rendering options. */
 class PetalRenderOptions @JvmOverloads constructor(
     /** Output width in pixels; the card is [PetalRenderer.cardHeightPx] pixels tall. */
     val size: Int = 1024,
-    /** Samples per pixel side for anti-aliasing (`1..4`). */
+    /** Samples per pixel side (`1..4`). Narrow katakana use their own coverage grid. */
     val supersample: Int = 3,
     /** Colours. */
     val palette: PetalPalette = PetalPalette.DEFAULT,
@@ -65,10 +90,26 @@ class PetalRenderOptions @JvmOverloads constructor(
  * faint backdrop of the `天` itself, so the character shows through the storm of
  * petals. Above and below that square, the card's two bands show rows of katakana
  * tiles (see [PetalKana]): a light tile filled light with its glyph in ink, a dark
- * tile black with its glyph in pink. Platform code may draw with its own 2D API
+ * tile black with its glyph shaded from pink to ice. Platform code may draw with its own 2D API
  * from a [PetalDrawList] as long as geometry, turns, glyphs and polarity match.
  */
 object PetalRenderer {
+    // Bound the cache to one width and palette. Only the immutable masks
+    // and colours are shared between render calls.
+    private class BandPlan(val width: Int, val palette: PetalPalette) {
+        val raster = PetalKanaRaster(width.toDouble(), 0.0, 0.0, palette)
+    }
+
+    @Volatile
+    private var plan: BandPlan? = null
+
+    private fun raster(size: Int, palette: PetalPalette): PetalKanaRaster? {
+        if (!PetalKanaRaster.supports(size.toDouble())) return null
+        val current = plan
+        if (current != null && current.width == size && current.palette == palette) return current.raster
+        return BandPlan(size, palette).also { plan = it }.raster
+    }
+
     /** Height in pixels of a card rendered [size] pixels wide: `size · 1668 / 1024`, rounded. */
     @JvmStatic
     fun cardHeightPx(size: Int): Int {
@@ -115,7 +156,21 @@ object PetalRenderer {
         val data = ByteArray(size * height * 3)
         val n = s * s
         val tile = DoubleArray(3)
+        val bands = if (top == 0.0) null else raster(size, palette)
+        val edge = top * size / PetalLayout.CANVAS
         for (py in 0 until height) {
+            // Keep square boundary rows at the original supersampling.
+            if (bands != null && (py + 1 <= edge || py >= edge + size)) {
+                if (palette.background != 0) {
+                    var at = py * size * 3
+                    repeat(size) {
+                        data[at++] = (palette.background ushr 16).toByte()
+                        data[at++] = (palette.background ushr 8).toByte()
+                        data[at++] = palette.background.toByte()
+                    }
+                }
+                continue
+            }
             for (px in 0 until size) {
                 var r = 0
                 var g = 0
@@ -140,6 +195,7 @@ object PetalRenderer {
                 data[at + 2] = ((b + n / 2) / n).toByte()
             }
         }
+        bands?.render(cells, size, data)
         return PetalRgb.wrap(size, height, data)
     }
 
@@ -157,7 +213,7 @@ object PetalRenderer {
         return if (cells.kanaLightView[tile]) {
             if (inked) palette.ink else palette.light
         } else {
-            if (inked) palette.pink else palette.background
+            if (inked) palette.darkGlyphColor(rowFromSquare(tile)) else palette.background
         }
     }
 
@@ -200,12 +256,24 @@ object PetalRenderer {
         return -1
     }
 
+    /** Pink details entirely inside the solid silhouette of each finder. */
+    private fun finderAccent(dx: Double, dy: Double): Boolean {
+        if (dx * dx + dy * dy <= PetalLayout.FINDER_CORE * PetalLayout.FINDER_CORE) return true
+        for (petal in 0 until PetalLayout.FINDER_PETALS) {
+            val x = dx - STAMEN_DISTANCE * PetalLayout.PETAL_COS[petal]
+            val y = dy - STAMEN_DISTANCE * PetalLayout.PETAL_SIN[petal]
+            if (x * x + y * y <= STAMEN_RADIUS * STAMEN_RADIUS) return true
+        }
+        return false
+    }
+
     private fun shade(cells: PetalFrameCells, petals: BooleanArray, axes: Axes, palette: PetalPalette, x: Double, y: Double): Int {
         // finders
         for (finder in 0 until 4) {
             val dx = x - PetalLayout.finderCenterX(finder)
             val dy = y - PetalLayout.finderCenterY(finder)
             if (Math.sqrt(dx * dx + dy * dy) <= PetalLayout.FINDER_OUTER) {
+                if (finderAccent(dx, dy)) return palette.pink
                 return if (PetalLayout.finderLit(dx, dy)) palette.light else palette.background
             }
         }
@@ -224,7 +292,7 @@ object PetalRenderer {
             val angle = PetalLayout.TAU * slot.toDouble() / slots.toDouble()
             val ex = dx - ringRadius * StrictMath.cos(angle)
             val ey = dy - ringRadius * StrictMath.sin(angle)
-            if (Math.sqrt(ex * ex + ey * ey) <= PetalLayout.DOT_RADIUS) return palette.pink
+            if (Math.sqrt(ex * ex + ey * ey) <= PetalLayout.DOT_RADIUS) return palette.ringColor(ring)
         }
         // petals, then the faint 天 under them
         if (radius <= PetalLayout.BACKDROP_RADIUS) {
@@ -244,6 +312,18 @@ class PetalCircle(
     val y: Double,
     /** Radius. */
     val radius: Double,
+)
+
+/** A lit ring dot, filled with [PetalPalette.ringColor]. */
+class PetalDot internal constructor(
+    /** Centre `x`. */
+    val x: Double,
+    /** Centre `y`. */
+    val y: Double,
+    /** Radius. */
+    val radius: Double,
+    /** Ring index from the inside out. */
+    val ring: Int,
 )
 
 /** An axis-aligned rectangle in canvas design units. */
@@ -287,9 +367,12 @@ class PetalDrawTile internal constructor(
     val y: Double,
     /** The glyph it shows (`0..15`, see [PetalGlyphs]). */
     val glyph: Int,
-    /** Whether the tile is light (filled, glyph in ink) rather than dark (glyph in pink). */
+    /** Whether the tile is light (filled, glyph in ink). */
     val light: Boolean,
-)
+) {
+    /** Row index from the square outwards, shared by the two mirrored bands. */
+    val rowFromSquare: Int = rowFromSquare(tile)
+}
 
 /**
  * A platform-neutral vector description of one frame for native 2D canvases.
@@ -301,7 +384,8 @@ class PetalDrawTile internal constructor(
  *
  * 1. fill the card with [PetalPalette.background];
  * 2. fill [finderDiscs] (centre disc and five petals per finder) with
- *    [PetalPalette.light], then [finderNotches] with the background colour;
+ *    [PetalPalette.light], then [finderNotches] with the background colour,
+ *    and [finderAccents] with [PetalPalette.pink];
  * 3. fill [backdropCells] with [PetalPalette.backdrop], clipped to the disc of
  *    radius [BACKDROP_RADIUS] around the canvas centre (a circular clip is fine);
  * 4. fill every one of [petals] in [petalColor], antialiased: an ellipse centred
@@ -311,13 +395,13 @@ class PetalDrawTile internal constructor(
  *    centred [PETAL_NOTCH_DISTANCE] along the axis from the petal centre). The
  *    notch must be drawn: it tells a petal from one turned by half a turn, and
  *    the turn reader's templates include it;
- * 5. fill [dots] with [PetalPalette.pink];
+ * 5. fill [dots] with [PetalPalette.ringColor] for their ring;
  * 6. for every one of [kanaTiles]: a light tile is a square of side [KANA_TILE]
  *    with corners rounded to radius [KANA_CORNER], filled with
  *    [PetalPalette.light]; then the tile's glyph is stroked along
  *    [kanaGlyphStrokes] (polylines in tile-local units from the tile's top-left
  *    corner, round caps and joins, width [KANA_STROKE_WIDTH]) in
- *    [PetalPalette.ink] on a light tile and [PetalPalette.pink] on a dark one.
+ *    [glyphColor] for that tile.
  *    Every stroke lies inside its rounded tile, so no clip is needed.
  *
  * The finder and backdrop lists, the petal, dot and tile shapes are shared
@@ -330,20 +414,22 @@ class PetalDrawList private constructor(
     val finderDiscs: List<PetalCircle>,
     /** Petal-tip notches, filled with the background colour after [finderDiscs]. */
     val finderNotches: List<PetalCircle>,
+    /** Pink overlays, a core and five stamens per finder. */
+    val finderAccents: List<PetalCircle>,
     /** The `#` cells of the `天` lattice, filled with the backdrop colour inside [BACKDROP_RADIUS]. */
     val backdropCells: List<PetalRect>,
     /** Lit petals in field cell order. */
     val petals: List<PetalDrawPetal>,
-    /** Lit ring dots (gates included), filled with the pink colour. */
-    val dots: List<PetalCircle>,
+    /** Lit ring dots (gates included), filled with the colour of each ring. */
+    val dots: List<PetalDot>,
     /** Every katakana tile of both bands, in tile order. */
     val kanaTiles: List<PetalDrawTile>,
 ) {
     /** Colour of [petal]: light inside the `天`, pink outside. */
     fun petalColor(petal: PetalDrawPetal): Int = if (petal.light) palette.light else palette.pink
 
-    /** Colour of [tile]'s glyph: ink on a light tile, pink on a dark one. */
-    fun glyphColor(tile: PetalDrawTile): Int = if (tile.light) palette.ink else palette.pink
+    /** Ink on a light tile, the row's gradient colour on a dark one. */
+    fun glyphColor(tile: PetalDrawTile): Int = if (tile.light) palette.ink else palette.darkGlyphColor(tile.rowFromSquare)
 
     companion object {
         /** Canvas side in design units. */
@@ -395,11 +481,12 @@ class PetalDrawList private constructor(
 
         private val FINDER_DISCS: List<PetalCircle>
         private val FINDER_NOTCHES: List<PetalCircle>
+        private val FINDER_ACCENTS: List<PetalCircle>
         private val BACKDROP_CELLS: List<PetalRect>
 
         /** The unturned petal of every field cell and the dot of every ring slot, shared by all lists. */
         private val CELL_PETALS: Array<PetalDrawPetal>
-        private val SLOT_DOTS: Array<PetalCircle>
+        private val SLOT_DOTS: Array<PetalDot>
 
         /**
          * The turned petals (turn `t` of cell `c` at `3c + t − 1`), shared by all lists and made on
@@ -413,10 +500,13 @@ class PetalDrawList private constructor(
         init {
             val discs = ArrayList<PetalCircle>()
             val notches = ArrayList<PetalCircle>()
+            val accents = ArrayList<PetalCircle>()
             for (finder in 0 until 4) {
                 val fx = PetalLayout.finderCenterX(finder)
                 val fy = PetalLayout.finderCenterY(finder)
-                discs += PetalCircle(fx, fy, PetalLayout.FINDER_CORE)
+                val core = PetalCircle(fx, fy, PetalLayout.FINDER_CORE)
+                discs += core
+                accents += core
                 for (petal in 0 until PetalLayout.FINDER_PETALS) {
                     val cos = PetalLayout.PETAL_COS[petal]
                     val sin = PetalLayout.PETAL_SIN[petal]
@@ -425,6 +515,7 @@ class PetalDrawList private constructor(
                         fy + PetalLayout.FINDER_PETAL_DISTANCE * sin,
                         PetalLayout.FINDER_PETAL_RADIUS,
                     )
+                    accents += PetalCircle(fx + STAMEN_DISTANCE * cos, fy + STAMEN_DISTANCE * sin, STAMEN_RADIUS)
                     notches += PetalCircle(
                         fx + PetalLayout.FINDER_OUTER * cos,
                         fy + PetalLayout.FINDER_OUTER * sin,
@@ -434,6 +525,7 @@ class PetalDrawList private constructor(
             }
             FINDER_DISCS = java.util.Collections.unmodifiableList(discs)
             FINDER_NOTCHES = java.util.Collections.unmodifiableList(notches)
+            FINDER_ACCENTS = java.util.Collections.unmodifiableList(accents)
             val backdrop = ArrayList<PetalRect>()
             for (row in 0 until PetalLayout.MASK_GRID) {
                 for (column in 0 until PetalLayout.MASK_GRID) {
@@ -458,10 +550,11 @@ class PetalDrawList private constructor(
                 val slots = PetalLayout.ringSlots(ring)
                 val radius = PetalLayout.ringRadius(ring)
                 val angle = PetalLayout.TAU * PetalLayout.SLOT_INDEX[flat].toDouble() / slots.toDouble()
-                PetalCircle(
+                PetalDot(
                     PetalLayout.CENTER + radius * StrictMath.cos(angle),
                     PetalLayout.CENTER + radius * StrictMath.sin(angle),
                     PetalLayout.DOT_RADIUS,
+                    ring,
                 )
             }
         }
@@ -488,7 +581,7 @@ class PetalDrawList private constructor(
             val turns = cells.turnView
             val petals = ArrayList<PetalDrawPetal>(PetalLayout.FIELD_CELLS / 2)
             for (cell in 0 until PetalLayout.FIELD_CELLS) if (lit[cell]) petals += petal(cell, turns[cell].toInt())
-            val dots = ArrayList<PetalCircle>()
+            val dots = ArrayList<PetalDot>()
             for (flat in 0 until PetalLayout.TOTAL_SLOTS) if (cells.isDotLit(flat)) dots += SLOT_DOTS[flat]
             val glyphs = cells.kanaGlyphView
             val light = cells.kanaLightView
@@ -503,6 +596,7 @@ class PetalDrawList private constructor(
                 palette,
                 FINDER_DISCS,
                 FINDER_NOTCHES,
+                FINDER_ACCENTS,
                 BACKDROP_CELLS,
                 java.util.Collections.unmodifiableList(petals),
                 java.util.Collections.unmodifiableList(dots),

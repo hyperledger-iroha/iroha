@@ -42,7 +42,7 @@ def ctl0 : Controls.State :=
 
 def maint0 : Maintenance.State :=
   ⟨ctl0, 5, 1, fun _ => .ok none, .ok none, fun _ _ => .ok none, noHashes, noEvidence, .ok none,
-    fun _ => .ok none, noIdx, [], []⟩
+    fun _ => .ok none, noIdx, [], [], ⟨none, fun _ => false, fun _ => 0⟩⟩
 
 def maintWorld : World Maintenance.State := ⟨ledger0, emptyAuthz, maint0⟩
 

@@ -1,0 +1,239 @@
+--- a/src/multiproof/initial.rs
++++ b/src/multiproof/initial.rs
+@@ -21,11 +21,15 @@
+ use super::{Common, Compressed, E, F};
+ use crate::suite::Config;
+
++#[cfg(test)]
++mod check;
++
+ /// Evaluate the backend's opening combination once per distinct hinted row.
+ /// No challenge derived from a provisional FRI cap is used here.
+ pub(super) fn combined(
+     proof: &Compressed,
+     common: &Common,
++    tensor: &plonky2::plonk::tensor::Plan<E>,
+     zeta: E,
+     alpha: E,
+ ) -> Result<BTreeMap<usize, E>> {
+@@ -91,7 +95,7 @@
+             })
+         })
+     };
+-    let instance = FriInstanceInfo::<F, 2> {
++    let mut instance = FriInstanceInfo::<F, 2> {
+         oracles: widths
+             .into_iter()
+             .enumerate()
+@@ -111,7 +115,7 @@
+             },
+         ],
+     };
+-    let claims = FriOpenings::<F, 2> {
++    let mut claims = FriOpenings::<F, 2> {
+         batches: vec![
+             FriOpeningBatch {
+                 values: [
+@@ -129,6 +133,7 @@
+             },
+         ],
+     };
++    tensor.apply(&mut instance, &mut claims)?;
+     let reduced = PrecomputedReducedOpenings::from_os_and_alpha(&claims, alpha);
+     let root = F::primitive_root_of_unity(bits);
+     let mut result = BTreeMap::new();
+@@ -202,7 +207,7 @@
+         let alpha = challenges.fri_challenges.fri_alpha;
+         let indices = &challenges.fri_challenges.fri_query_indices;
+         let proof = compress(&p, indices, common, true)?;
+-        let values = combined(&proof, common, zeta, alpha)?;
++        let values = combined(&proof, common, &challenges.tensor, zeta, alpha)?;
+         for (&index, round) in indices
+             .iter()
+             .zip(&p.proof.opening_proof.query_round_proofs)
+@@ -212,16 +217,16 @@
+         }
+
+         for bad in [E::ZERO, E::ONE, E::from(F::coset_shift())] {
+-            assert!(combined(&proof, common, bad, alpha).is_err());
+-        }
+-        assert!(combined(&proof, common, zeta, E::ZERO).is_err());
++            assert!(combined(&proof, common, &challenges.tensor, bad, alpha).is_err());
++        }
++        assert!(combined(&proof, common, &challenges.tensor, zeta, E::ZERO).is_err());
+         let first = indices[0];
+         let mut repeated = proof.clone();
+         let q = &mut repeated.proof.opening_proof.query_round_proofs;
+         q.indices.fill(first);
+         q.initial_trees_proofs.retain(|&i, _| i == first);
+         assert_eq!(
+-            combined(&repeated, common, zeta, alpha)?,
++            combined(&repeated, common, &challenges.tensor, zeta, alpha)?,
+             BTreeMap::from([(first, values[&first])])
+         );
+         for fault in 0..9 {
+@@ -240,7 +245,7 @@
+                     .0
+                     .clear(),
+             }
+-            assert!(combined(&bad, common, zeta, alpha).is_err());
++            assert!(combined(&bad, common, &challenges.tensor, zeta, alpha).is_err());
+         }
+         Ok(())
+     }
+--- a/src/multiproof/replay.rs
++++ b/src/multiproof/replay.rs
+@@ -182,7 +182,13 @@
+         let fri = challenges.fri_challenges;
+         let indices = &fri.fri_query_indices;
+         let mut proof = compress(&p, indices, common, true)?;
+-        let mut known = initial::combined(&proof, common, challenges.plonk_zeta, fri.fri_alpha)?;
++        let mut known = initial::combined(
++            &proof,
++            common,
++            &challenges.tensor,
++            challenges.plonk_zeta,
++            fri.fri_alpha,
++        )?;
+         for (level, beta) in fri.fri_betas.into_iter().enumerate() {
+             let expected = &p.proof.opening_proof.commit_phase_merkle_caps[level];
+             proof.proof.opening_proof.commit_phase_merkle_caps[level].0[0] = HashOut::ZERO;
+--- a/src/multiproof.rs
++++ b/src/multiproof.rs
+@@ -314,6 +314,7 @@
+     let mut known = initial::combined(
+         &compressed,
+         common,
++        &challenges.tensor,
+         challenges.plonk_zeta,
+         challenges.fri_challenges.fri_alpha,
+     )?;
+--- a/src/recursive/compact/quotient.rs
++++ b/src/recursive/compact/quotient.rs
+@@ -1,7 +1,7 @@
+ //! Recover one extension word per PLONK quotient identity at zeta.
+ //! The pinned backend keeps its vanishing evaluation private. Use its
+ //! public filtered gates and reducers for the no-lookup wallet profile.
+-//! This only reconstructs the transcript. The unmodified backend still
++//! This only reconstructs the transcript. The verifier still
+ //! checks every identity, the FRI openings and the cyclic verifier key.
+
+ use anyhow::{Result, ensure};
+@@ -10,7 +10,7 @@
+     hash::hash_types::HashOut,
+     plonk::{
+         plonk_common::{eval_l_0, reduce_with_powers, reduce_with_powers_multi},
+-        proof::{OpeningSet, ProofChallenges},
++        proof::{OpeningSet, PlonkPrefix},
+         vars::EvaluationVars,
+     },
+ };
+@@ -41,7 +41,7 @@
+ pub(super) fn complete(
+     common: &Common,
+     openings: &mut OpeningSet<F, 2>,
+-    challenges: &ProofChallenges<F, 2>,
++    challenges: &PlonkPrefix<F, 2>,
+     public_hash: HashOut<F>,
+ ) -> Result<()> {
+     let z = challenges.plonk_zeta;
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -450,14 +450,13 @@
+         })
+     }
+
+-    // qp-plonky2 draws zeta *before* observing PLONK openings. Discard all
+-    // subsequent challenges from this pass. Only the full restored transcript
+-    // may determine proof of work and query positions.
++    // Stop before any PLONK claims are absorbed. Only the restored transcript
++    // may determine the tensor projections, proof of work and query positions.
+     fn restore_evaluations(&self, p: &mut Proof) -> Result<()> {
+         let common = &self.data.common;
+         let public_hash = p.get_public_inputs_hash();
+         let challenges =
+-            p.get_challenges(public_hash, &self.data.verifier_only.circuit_digest, common)?;
++            p.plonk_prefix(public_hash, &self.data.verifier_only.circuit_digest, common);
+         let zeta = challenges.plonk_zeta;
+         let oracle = self.public_oracle()?;
+         // Share one vector [1, zeta, ...] across the columns. This avoids
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -74,7 +74,7 @@
+     // The backend digest does not commit the source of the gate constraints.
+     // Bind the pinned suite and relation version, and separate the inactive key.
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT"
++        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT/TENSOR-BASIS-1"
+             .to_vec();
+     domain.push(role);
+     domain.into_iter().map(F::from_canonical_u8).collect()
+--- a/src/suite/serializer.rs
++++ b/src/suite/serializer.rs
+@@ -9,11 +9,14 @@
+     },
+ };
+
++use plonky2::plonk::dot::DotGate;
++
+ use super::thirds::PhaseGate;
+ use crate::F;
+
+ const BACKEND: u8 = 0;
+ const POSEIDON2: u8 = 2;
++const DOT: u8 = 3;
+
+ /// Codec for the pinned wallet's verifier gates, including all three Poseidon2 rows.
+ pub(crate) struct WalletGates;
+@@ -27,6 +30,7 @@
+         match buf.read_u8()? {
+             BACKEND => DefaultGateSerializer.read_gate(buf, common),
+             POSEIDON2 => Ok(GateRef::new(PhaseGate::deserialize(buf, common)?)),
++            DOT => Ok(GateRef::new(DotGate::<2>::deserialize(buf, common)?)),
+             _ => Err(IoError),
+         }
+     }
+@@ -39,6 +43,9 @@
+     ) -> IoResult<()> {
+         if gate.0.as_any().is::<PhaseGate>() {
+             buf.write_u8(POSEIDON2)?;
++            gate.0.serialize(buf, common)
++        } else if gate.0.as_any().is::<DotGate<2>>() {
++            buf.write_u8(DOT)?;
+             gate.0.serialize(buf, common)
+         } else {
+             buf.write_u8(BACKEND)?;
+@@ -64,13 +71,14 @@
+         let common = builder.build_with_options::<Config>(false).common;
+         let gates = [
+             GateRef::new(NoopGate),
++            GateRef::new(DotGate::<2>),
+             GateRef::new(PhaseGate::First),
+             GateRef::new(PhaseGate::Middle),
+             GateRef::new(PhaseGate::Last),
+         ];
+-        assert_ne!(gates[1], gates[2]);
+-        assert_ne!(gates[1], gates[3]);
+-        assert_ne!(gates[2], gates[3]);
++        for (i, gate) in gates.iter().enumerate() {
++            assert!(!gates[..i].contains(gate));
++        }
+         let mut bytes = Vec::new();
+         for gate in &gates {
+             WalletGates.write_gate(&mut bytes, gate, &common).unwrap();
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -839,11 +839,11 @@
+         let bytes = original.public_setup()?;
+         let expected: [u8; 48] = Sha384::digest(&bytes).into();
+         let pin = original.key_id();
+-        // Computed with the unmodified backend. This also checks the mobile
++        // Pinned for the tensor study only. This also checks the mobile
+         // copy cycles, constants, sigma commitments and recursive geometry.
+         assert_eq!(
+             pin.map(|byte| format!("{byte:02x}")).concat(),
+-            "7807752b31e0ec9440fb8cc436b3a07e639f35771aba99be7cece81144246233"
++            "51ec577dd70a38cecbfb3ac609091a8e495e517568ded6230254c104d9008773"
+         );
+         let mut changed = bytes.clone();
+         let last = changed.len() - 1;

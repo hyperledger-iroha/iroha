@@ -440,11 +440,7 @@ public sealed partial class ToriiClient
                 expectedNetworkId,
                 $"{context}.domain");
 
-            var decodedAuthority = ToriiSubmitValidation.RequireCanonicalAuthority(authority);
-            var expectedAuthority = AccountAddress
-                .Parse(authorityAccountId)
-                .ControllerBytes();
-            if (!decodedAuthority.AsSpan().SequenceEqual(expectedAuthority))
+            if (ToriiSubmitValidation.RequireCanonicalAuthority(authority) != AccountAddress.Parse(authorityAccountId))
             {
                 throw new JsonException($"{context} changed the requested authority.");
             }

@@ -27,6 +27,15 @@ The command-local optimization affects only the primitive implementation's
 build profile. It does not change parameters, byte encodings, or verification
 policy. `ordering_hash.json` separately pins the public BLAKE2b ordering hash.
 
+`transfer_ordering.norito.hex` is an independent 414-byte compact Norito
+frame for the two sorted `StateTransition` rows. It was assembled from
+the UUID for `xor#fixture.universal`, the sample Alice and Bob Ed25519
+public keys committed as [50-byte account IDs](../../../../specs/account_id_commitment.md),
+and their little-endian balances (1,000 to 925 and 75 to 150). Each
+`FastpqBalanceKeyV1` frame occupies 132 bytes. Both rows use transfer
+tag 32. The ordering digest covers `fastpq:v1:ordering` followed by the
+complete frame. Keep this reference independent of the hash fixture writer.
+
 `public_frames.json` contains 45 complete frames captured before separating
 Norito payload serialization from explicit frame identity. It covers the Fp4
 scalar, public IO, all six operation variants, and a transition batch at root,

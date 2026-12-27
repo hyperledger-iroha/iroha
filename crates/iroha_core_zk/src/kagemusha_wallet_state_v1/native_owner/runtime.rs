@@ -287,6 +287,10 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     /// Admit originals or recover the SAME retained original intake/account challenge.
     /// A new nonce is sampled only for an actual first successful begin. Retained failed
     /// begin and pending phases accept exactly their original DATA, never a replacement.
+    /// `account_public_key` is the account's 32-byte Ed25519 key: a first begin and a
+    /// retried failed begin check it against the decoded account in the section 6.5 order
+    /// (`specs/account_id_commitment.md`), and a pending challenge checks it the same way
+    /// and requires the key it retained.
     /// # Errors
     /// Returns the exact runtime phase and its actual provider/source/original store.
     #[expect(
@@ -298,6 +302,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
         credential: &[u8],
         certificates: &[u8],
         account: &[u8],
+        account_public_key: &[u8; 32],
         asset: &[u8],
     ) -> Result<PendingNativeWalletOpenV1<F, P, S>, NativeOpenFailureV1<F, P, S>> {
         let Self {
@@ -313,7 +318,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
         let pending =
             match custody {
                 RuntimeCustodyV1::BeginFailed(failed) => {
-                    if !failed.matches_originals(proposed) {
+                    if !failed.matches_originals(proposed, account_public_key) {
                         return Err(NativeOpenFailureV1 {
                             runtime: Self {
                                 custody: RuntimeCustodyV1::BeginFailed(failed),
@@ -331,7 +336,21 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
                     failed.retry()
                 }
                 RuntimeCustodyV1::Pending(pending) => {
-                    if !pending.matches_originals(proposed) {
+                    if let Err(error) = pending.require_account_key(account_public_key) {
+                        return Err(NativeOpenFailureV1 {
+                            runtime: Self {
+                                custody: RuntimeCustodyV1::Pending(pending),
+                                installed,
+                                sources,
+                                genesis,
+                                originals,
+                                read,
+                                budget,
+                            },
+                            error: error.into(),
+                        });
+                    }
+                    if !pending.matches_originals(proposed, account_public_key) {
                         return Err(NativeOpenFailureV1 {
                             runtime: Self {
                                 custody: RuntimeCustodyV1::Pending(pending),
@@ -372,6 +391,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
                     credential,
                     certificates,
                     account,
+                    account_public_key,
                     asset,
                 ),
                 RuntimeCustodyV1::Shared(handle) => {
@@ -392,6 +412,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
                         credential,
                         certificates,
                         account,
+                        account_public_key,
                         asset,
                     )
                 }
@@ -477,10 +498,19 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
         self.pending.challenge()
     }
 
-    /// Compare original transport DATA without changing this actual challenge/source.
+    /// Run the section 6.5 checks on a key presented again for this challenge and require
+    /// the key begin retained; neither key is trusted alone.
+    /// # Errors
+    /// `intake::Error::Authority("existing single Ed25519 account")` for any refused key.
+    pub fn require_account_key(&self, account_public_key: &[u8; 32]) -> Result<(), intake::Error> {
+        self.pending.require_account_key(account_public_key)
+    }
+
+    /// Compare original transport DATA and the account key without changing this actual
+    /// challenge/source.
     #[must_use]
-    pub fn matches_originals(&self, proposed: [&[u8]; 4]) -> bool {
-        self.pending.matches_originals(proposed)
+    pub fn matches_originals(&self, proposed: [&[u8]; 4], account_public_key: &[u8; 32]) -> bool {
+        self.pending.matches_originals(proposed, account_public_key)
     }
 
     /// Explicitly abandon this challenge and preserve custody for a fresh begin.
@@ -499,8 +529,11 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     }
 
     /// Consume the account challenge and initialize the actual native operation owner.
+    /// `account_public_key` passes the section 6.5 checks and must be the key begin
+    /// retained before the signature is verified under it.
     /// # Errors
-    /// An account/source refusal retains the SAME Pending/challenge and original store.
+    /// An account key, account or source refusal retains the SAME Pending/challenge and
+    /// original store.
     /// Later coordinator initialization failures retain current custody/source ownership;
     /// their admitted/partial activation metadata recovery remains a separate contract.
     #[expect(
@@ -509,6 +542,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
     )]
     pub fn finish(
         self,
+        account_public_key: &[u8; 32],
         signature: &[u8],
     ) -> Result<NativeWalletCoordinatorV1<F, P, S>, NativeOpenFailureV1<F, P, S>> {
         let Self {
@@ -520,7 +554,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1, S: OriginalSourceV1 +
             read,
             budget,
         } = self;
-        let admitted = match pending.finish(signature) {
+        let admitted = match pending.finish(account_public_key, signature) {
             Ok(admitted) => admitted,
             Err(failure) => {
                 let (pending, error) = failure.into_parts();

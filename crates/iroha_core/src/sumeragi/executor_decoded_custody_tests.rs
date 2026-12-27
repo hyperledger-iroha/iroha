@@ -546,6 +546,86 @@ fn same_source_same_pool_distinct_prepared_signature_owner_is_refused_at_both_bo
 }
 
 #[test]
+fn original_evidence_owner_required_at_lend_and_validation_return() {
+    use crate::sumeragi::test_chain::Signers;
+    use iroha_data_model::{block::consensus::Evidence, consensus::NposEvidenceAdmissions};
+    use iroha_sumeragi::types::Hash32;
+
+    publication_tests::with_worker(|chain, worker, _blocks, events| {
+        let carrier = publication_tests::proposal(chain, worker);
+        let mut proposal = payload::decode(carrier.payload().as_slice()).unwrap();
+        let mut effects = proposal
+            .npos_consensus_effects()
+            .cloned()
+            .unwrap_or_default();
+        // Two real, conflicting certificates supply the canonical nested frame.
+        // This case exercises decoding only and never admits an offence.
+        let conflict = iroha_sumeragi::message::Evidence::ConflictingCertificates(
+            chain.commit_qc(2, Hash32([1; 32]), Hash32([2; 32]), Signers::Quorum),
+            chain.commit_qc(2, Hash32([3; 32]), Hash32([4; 32]), Signers::LastThree),
+        );
+        effects.evidence_admissions =
+            NposEvidenceAdmissions::from_untrusted(vec![Evidence::from_native(&conflict).unwrap()]);
+        proposal.set_npos_consensus_effects(Some(effects));
+        let bytes = payload::encode(&proposal).unwrap();
+        let mut header = carrier.header().clone();
+        header.payload_hash = payload_hash(&**worker.context.crypto.as_ref().unwrap(), &bytes);
+        header.payload_len = u32::try_from(bytes.len()).unwrap();
+        let block = chain.author_payload(header, bytes);
+        let budget = worker.state.ivm_execution_budget();
+        let mut attempt = original_attempt(worker, &block);
+        let original = attempt.original_decoded(&budget).unwrap().clone();
+        let source = block.payload().charged_source(&budget).unwrap();
+        let mut second =
+            iroha_data_model::block::PreparedSignedBlockSignaturesDecode::new(&budget).unwrap();
+        let independently_decoded = payload::decode_prepared(source, &mut second).unwrap();
+        let mut substituted = original.clone();
+        let mut effects = original.npos_consensus_effects().unwrap().clone();
+        effects.evidence_admissions = independently_decoded
+            .npos_consensus_effects()
+            .unwrap()
+            .evidence_admissions
+            .clone();
+        assert!(effects.evidence_admissions.admitted_to(&budget));
+        substituted.set_npos_consensus_effects(Some(effects));
+        assert_eq!(
+            substituted.encode_wire().unwrap(),
+            original.encode_wire().unwrap()
+        );
+        assert!(original.same_signature_custody(&substituted));
+        assert!(
+            attempt
+                .decoder
+                .retains_npos_evidence_custody(source, &original)
+                .unwrap()
+        );
+        assert!(
+            !attempt
+                .decoder
+                .retains_npos_evidence_custody(source, &substituted)
+                .unwrap()
+        );
+        attempt.decoded = Some(substituted);
+        let held = budget.reserved_bytes();
+        assert!(
+            matches!(attempt.original_decoded(&budget), Err(payload::PayloadError::SignatureCustodyInvariant(ref reason)) if reason == "completed proposal lost its original evidence custody"),
+            "HC919 a separate evidence owner must fail original lend"
+        );
+        let substituted = attempt.decoded.take().unwrap();
+        assert!(
+            matches!(attempt.retain_validation_return(substituted, &budget), Err(PublicationError::RecoveryRequired(ref reason)) if reason == "returned proposal lost its original evidence custody")
+        );
+        assert!(matches!(
+            attempt.returned_refusal,
+            Some(ReturnedDecodedRefusal::SourceMismatch)
+        ));
+        assert_eq!(budget.reserved_bytes(), held);
+        assert!(events.try_recv().is_err());
+        assert_eq!(worker.state.view().height(), 1);
+    });
+}
+
+#[test]
 fn same_wire_distinct_action_owner_is_refused_at_original_lend_and_validation_return() {
     use iroha_data_model::consensus::{NposConsensusEffects, NposPenaltyActions};
     publication_tests::with_worker(|chain, worker, _blocks, events| {

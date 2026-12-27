@@ -512,9 +512,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -833,9 +833,9 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -895,6 +895,16 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
+name = "graviola"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc0377ccc5ef095424121430046e475cf06658e23475b1af526655cfad0b86b2"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.3",
+]
 
 [[package]]
 name = "group"
@@ -1148,6 +1158,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_aigis"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "sm3",
+ "sm3-neon",
+ "zeroize",
+]
+
+[[package]]
 name = "iroha_allocation"
 version = "2.0.0-rc.2.0"
 
@@ -1175,12 +1194,15 @@ dependencies = [
  "elliptic-curve",
  "fastpq_isi",
  "fiat-crypto",
+ "graviola",
  "group 0.13.0",
  "hex",
  "hex-literal",
  "hkdf",
+ "iroha_aigis",
  "iroha_allocation",
  "iroha_fhe",
+ "iroha_fs",
  "iroha_primitives",
  "iroha_schema",
  "k256",
@@ -1285,6 +1307,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_fs"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "rustix",
+ "windows-sys",
+ "zeroize",
+]
+
+[[package]]
 name = "iroha_macro"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -1297,7 +1328,6 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "icu_normalizer",
  "idna",
- "iroha_allocation",
  "iroha_crypto",
  "iroha_data_model_derive",
  "iroha_primitives",
@@ -1377,8 +1407,7 @@ name = "iroha_schema_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "darling",
- "iroha_derive",
- "manyhow",
+ "norito_derive_syntax",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -1389,6 +1418,7 @@ name = "iroha_sumeragi"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "iroha_allocation",
+ "iroha_crypto",
  "iroha_primitives",
  "iroha_schema",
  "norito",
@@ -1609,8 +1639,16 @@ dependencies = [
 name = "norito_derive"
 version = "2.0.0-rc.2.0"
 dependencies = [
+ "norito_derive_syntax",
  "proc-macro2",
  "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "norito_derive_syntax"
+version = "2.0.0-rc.2.0"
+dependencies = [
  "syn 3.0.9",
 ]
 
@@ -2178,6 +2216,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sm3"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da6a89ba31723d185fd7413b98c576a575f356d9b84729d8ecb6ead60000a5b6"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
+name = "sm3-neon"
+version = "0.1.0"
+
+[[package]]
 name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2222,6 +2273,7 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "blake3",
  "hkdf",
+ "keccak 0.2.2",
  "ml-dsa",
  "ml-kem",
  "rand 0.10.3",
@@ -2502,9 +2554,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -2746,6 +2798,7 @@ dependencies = [
  "ff 0.14.0",
  "getrandom 0.4.3",
  "group 0.14.0",
+ "hashbrown 0.17.1",
  "iroha_data_model",
  "iroha_pasta",
  "norito",

@@ -188,13 +188,21 @@ struct PosManifestStatus: Identifiable {
   }
 }
 
+/// Reads displayed fields exclusively from the canonical, Ed25519-signed V1 payload.
+///
+/// The envelope carries the operator's Ed25519 key next to its signature, outside the signed
+/// payload. The key must be the operator's own (`AccountId::new(key) == operator`,
+/// `specs/account_id_commitment.md` section 6.2) before the signature is verified under it; the
+/// key is never read out of the operator's account ID.
 enum PosManifestLoader {
   static let manifestWarningWindow: TimeInterval = 7 * 24 * 3600
   static let rotationWarningWindow: TimeInterval = 3 * 24 * 3600
+  static let operatorKeyMismatch = "manifest operator key does not match the operator"
 
   private struct Envelope: Decodable {
-    let payload_base64: String
+    let operator_public_key: String
     let operator_signature: String
+    let payload_base64: String
   }
 
   static func loadManifest(bundle: Bundle = .main) throws -> PosProvisionManifest {
@@ -208,18 +216,22 @@ enum PosManifestLoader {
     guard data.count <= 65_536 else { throw invalid("manifest exceeds its byte bound") }
     let decoder = JSONDecoder()
     let envelope = try decoder.decode(Envelope.self, from: data)
-    guard envelope.operator_signature.count == 128,
-          envelope.operator_signature.utf8.allSatisfy({
-            (48...57).contains($0) || (97...102).contains($0)
-          }),
+    let lowercaseHex: (String) -> Bool = { value in
+      value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+    }
+    guard envelope.operator_public_key.count == 64,
+          lowercaseHex(envelope.operator_public_key),
+          let operatorKey = Data(hexString: envelope.operator_public_key),
+          envelope.operator_signature.count == 128,
+          lowercaseHex(envelope.operator_signature),
           let signature = Data(hexString: envelope.operator_signature),
           let payload = Data(base64Encoded: envelope.payload_base64),
           payload.base64EncodedString() == envelope.payload_base64 else {
-      throw invalid("manifest signature or payload encoding is not canonical")
+      throw invalid("manifest key, signature or payload encoding is not canonical")
     }
-    // The two-field envelope has one exact ASCII encoding. This also rejects
+    // The three-field envelope has one exact ASCII encoding. This also rejects
     // duplicate keys and unsigned copies of any signed manifest field.
-    let canonicalEnvelope = "{\"operator_signature\":\"\(envelope.operator_signature)\",\"payload_base64\":\"\(envelope.payload_base64)\"}\n"
+    let canonicalEnvelope = "{\"operator_public_key\":\"\(envelope.operator_public_key)\",\"operator_signature\":\"\(envelope.operator_signature)\",\"payload_base64\":\"\(envelope.payload_base64)\"}\n"
     guard data == Data(canonicalEnvelope.utf8) else {
       throw invalid("manifest envelope is not canonical")
     }
@@ -239,15 +251,23 @@ enum PosManifestLoader {
           }) else {
       throw invalid("manifest signed payload is not canonical")
     }
-    let account = try AccountAddress.fromI105(manifest.operatorId, expectedPrefix: nil)
-    let canonical = try account.canonicalBytes()
-    // Native account admission owns the address layout. This example requires
-    // its fixed V1 single Ed25519 controller, never a raw-key or multisig alias.
-    guard canonical.count == 36,
-          canonical.prefix(4) == Data([0x02, 0x00, 0x01, 0x20]) else {
-      throw invalid("manifest operator requires a canonical single Ed25519 account")
+    let operatorAccount = try AccountAddress.fromI105(manifest.operatorId, expectedPrefix: nil)
+      .canonicalBytes()
+    // The carried key binds the operator before any signature is verified under
+    // it: the account of the Ed25519 key is the operator, byte for byte. That
+    // also refuses a multisig or non-Ed25519 operator.
+    let keyAccount: Data
+    do {
+      keyAccount = try AccountAddress.fromAccount(
+        publicKey: operatorKey, algorithm: SigningAlgorithm.ed25519.wireName
+      ).canonicalBytes()
+    } catch {
+      throw invalid(operatorKeyMismatch)
     }
-    let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: canonical.dropFirst(4))
+    guard keyAccount == operatorAccount else {
+      throw invalid(operatorKeyMismatch)
+    }
+    let publicKey = try Curve25519.Signing.PublicKey(rawRepresentation: operatorKey)
     guard publicKey.isValidSignature(signature, for: payload) else {
       throw invalid("manifest signature verification failed")
     }

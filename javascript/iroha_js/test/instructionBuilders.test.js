@@ -145,14 +145,32 @@ baseTest("governance V1 selectors share the exact bounded unreserved grammar", (
 });
 
 baseTest("all governance instruction builders reject selector aliases", () => {
+  const proof = {
+    backend: "pipa-r/pasta",
+    proof: Buffer.from("proof"),
+    verifyingKeyRef: { backend: "pipa-r/pasta", name: "vk_governance" },
+  };
   const cases = [
     () => buildCastZkBallotInstruction({ electionId: "a/b", proof: "AA==" }),
     () => buildCastPlainBallotInstruction({
       referendumId: ".hidden", owner: ACCOUNT_ID, amount: "1", durationBlocks: 50, direction: "aye",
     }),
-    () => buildCreateElectionInstruction({ electionId: "a%2Fb" }),
-    () => buildSubmitBallotInstruction({ electionId: "a".repeat(129) }),
-    () => buildFinalizeElectionInstruction({ electionId: "..", tally: [0, 0] }),
+    () => buildCreateElectionInstruction({
+      electionId: "a%2Fb",
+      options: 2,
+      eligibleRoot: Buffer.alloc(32, 0x09),
+      startTs: 100,
+      endTs: 200,
+      ballotVerifyingKey: "pipa-r/pasta:vk_ballot",
+      tallyVerifyingKey: "pipa-r/pasta:vk_tally",
+    }),
+    () => buildSubmitBallotInstruction({
+      electionId: "a".repeat(129),
+      ciphertext: Buffer.from("encrypted"),
+      ballotProof: proof,
+      nullifier: Buffer.alloc(32, 0x06),
+    }),
+    () => buildFinalizeElectionInstruction({ electionId: "..", tally: [0, 0], tallyProof: proof }),
   ];
   for (const build of cases) {
     assert.throws(build, /must be 1-128 RFC 3986 unreserved ASCII/);
@@ -239,17 +257,7 @@ function canonicalizeClone(value) {
 }
 
 function canonicalizeAccountIdUsingNorito(accountId) {
-  const encoded = noritoEncodeInstruction({
-    Register: {
-      Account: {
-        id: accountId,
-        label: null,
-        uaid: null,
-        opaque_ids: [],
-        metadata: {},
-      },
-    },
-  }, 753);
+  const encoded = noritoEncodeInstruction(buildRegisterAccountInstruction({ accountId }), 753);
   const decoded = noritoDecodeInstruction(encoded, 753);
   return canonicalizeValue(decoded).Register.Account.id;
 }
@@ -279,7 +287,7 @@ const ACCOUNT_SIGNATORY =
 const SEED_11_ED25519_PUBLIC_KEY_HEX =
   "D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737";
 const ACCOUNT_PUBLIC_KEY = hexToBytes(ACCOUNT_SIGNATORY.slice(6));
-const ACCOUNT_ADDRESS = AccountAddress.fromAccount({ publicKey: ACCOUNT_PUBLIC_KEY,
+const ACCOUNT_ADDRESS = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ACCOUNT_PUBLIC_KEY,
 });
 const ACCOUNT_ID = ACCOUNT_ADDRESS.toI105(SORA_I105_DISCRIMINANT);
 const ACCOUNT_ID_INPUT = ACCOUNT_ID;
@@ -300,7 +308,7 @@ const RWA_ID_INPUT =
 const SAMPLE_PUBLIC_KEY = hexToBytes(
   "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201",
 );
-const SAMPLE_ACCOUNT_ADDRESS = AccountAddress.fromAccount({ publicKey: SAMPLE_PUBLIC_KEY,
+const SAMPLE_ACCOUNT_ADDRESS = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: SAMPLE_PUBLIC_KEY,
 });
 const SAMPLE_ACCOUNT_I105_LITERAL = SAMPLE_ACCOUNT_ADDRESS.toI105(SORA_I105_DISCRIMINANT);
 const SAMPLE_ACCOUNT_COMPRESSED_LITERAL = SAMPLE_ACCOUNT_ADDRESS.toI105(SORA_I105_DISCRIMINANT);
@@ -1206,6 +1214,9 @@ test("buildRegisterAccountInstruction defaults metadata and validates", () => {
   });
   const account = instruction.Register.Account;
   assert.equal(account.id, ACCOUNT_ID_CANONICAL);
+  // `NewAccount.controller` is a required JSON field; null reveals no controller.
+  assert.equal(Object.hasOwn(account, "controller"), true);
+  assert.equal(account.controller, null);
   assert.deepEqual(account.metadata, {});
   assert.equal(account.label ?? null, null);
   assert.equal(account.uaid ?? null, null);
@@ -1312,7 +1323,7 @@ test("buildSetAssetDefinitionAliasInstruction supports clearing aliases", () => 
 const RELAY_ACCOUNT_ID = ACCOUNT_ID_CANONICAL;
 const THIRD_RELAY_ACCOUNT_ID = exportedNormalizeAccountId(
   AccountAddress.fromAccount({
-    publicKey: hexToBytes(SEED_11_ED25519_PUBLIC_KEY_HEX),
+    algorithm: "ed25519", publicKey: hexToBytes(SEED_11_ED25519_PUBLIC_KEY_HEX),
   }).toI105(SORA_I105_DISCRIMINANT),
 );
 const KAIGI_RELAY_PUBLIC_KEYS_HEX = Object.freeze([
@@ -1357,7 +1368,7 @@ function normalizedKaigiRelayHops() {
 function maximumKaigiRelayHops() {
   return KAIGI_RELAY_PUBLIC_KEYS_HEX.map((publicKey, index) => ({
     relayId: exportedNormalizeAccountId(
-      AccountAddress.fromAccount({ publicKey: hexToBytes(publicKey) }).toI105(
+      AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: hexToBytes(publicKey) }).toI105(
         SORA_I105_DISCRIMINANT,
       ),
     ),
@@ -4666,13 +4677,110 @@ test("buildFinalizeElectionInstruction serializes tally entries", () => {
   assert.deepEqual(payload.tally, [1, 2]);
 });
 
+function proofAttachmentElection(overrides = {}) {
+  return buildFinalizeElectionInstruction({
+    electionId: "elec-1",
+    tally: [1, 0],
+    tallyProof: {
+      backend: "pipa-r/pasta",
+      proof: Buffer.from("proof"),
+      verifyingKeyRef: { backend: "pipa-r/pasta", name: "vk_tally" },
+      ...overrides,
+    },
+  });
+}
+
+baseTest("proof attachment verifier ids use the exact Rust portable grammar", () => {
+  const validName = "pipa-r/pasta::tally_v1";
+  const instruction = proofAttachmentElection({
+    verifyingKeyRef: { backend: "pipa-r/pasta", name: validName },
+  });
+  assert.equal(instruction.zk.FinalizeElection.tally_proof.vk_ref.name, validName);
+
+  for (const name of [
+    "",
+    "Uppercase",
+    " leading",
+    "trailing ",
+    "_leading",
+    "trailing_",
+    "a..b",
+    "a//b",
+    "a:::b",
+    "a/:b",
+    "a:/b",
+    "a/.b",
+    "a./b",
+    "a:.b",
+    "a.:b",
+    "é",
+    "a".repeat(257),
+  ]) {
+    assert.throws(
+      () => proofAttachmentElection({ verifyingKeyRef: { backend: "pipa-r/pasta", name } }),
+      /portable verifier-key registry grammar/,
+      name,
+    );
+  }
+  assert.throws(
+    () => proofAttachmentElection({ verifyingKeyRef: "pipa-r/pasta:vk_tally" }),
+    /must be a plain object/,
+  );
+});
+
+baseTest("proof attachment enforces the complete ProofBox budget by arithmetic", () => {
+  const backend = "pipa-r/pasta";
+  const maxProofBytes = proofBoxMaxProofBytes(backend);
+  assert.equal(proofBoxEncodedLength(backend, maxProofBytes), PROOF_BOX_MAX_ENCODED_BYTES);
+  assert.equal(proofBoxEncodedLength(backend, maxProofBytes + 1), PROOF_BOX_MAX_ENCODED_BYTES + 1);
+
+  assert.throws(
+    () => proofAttachmentElection({ proof: new Array(maxProofBytes + 1) }),
+    /complete 67108864-byte ProofBox limit/,
+  );
+});
+
+baseTest("proof attachment accepts only exact canonical base64 proof text", () => {
+  const valid = proofAttachmentElection({ proof: "cHJvb2Y=" });
+  assert.deepEqual(
+    valid.zk.FinalizeElection.tally_proof.proof.bytes,
+    Array.from(Buffer.from("proof")),
+  );
+  for (const proof of ["", "cHJvb2Y=\n", "AB==", "cHJvb2Y"]) {
+    assert.throws(() => proofAttachmentElection({ proof }), /canonical standard base64/);
+  }
+});
+
+baseTest("proof attachment commitments and envelope hashes fail closed", () => {
+  const proof = Buffer.from([1, 2, 3]);
+  const envelopeHash = Array.from(blake2b256(proof));
+  envelopeHash[31] |= 1;
+  const valid = proofAttachmentElection({
+    proof,
+    verifyingKeyCommitment: Buffer.alloc(32, 0x11),
+    envelopeHash,
+  });
+  assert.deepEqual(valid.zk.FinalizeElection.tally_proof.envelope_hash, envelopeHash);
+
+  for (const overrides of [
+    { verifyingKeyCommitment: Buffer.alloc(32) },
+    { envelopeHash: Buffer.alloc(32) },
+    { envelopeHash: Buffer.alloc(32, 0x77) },
+  ]) {
+    assert.throws(
+      () => proofAttachmentElection({ proof, ...overrides }),
+      /must be non-zero|must match the proof bytes/,
+    );
+  }
+});
+
 baseTest("proof attachments support lane privacy merkle witnesses", () => {
   const leaf = Buffer.alloc(32, 1);
   const sibling = Buffer.alloc(32, 2);
   const result = buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: new Uint8Array([1, 2, 3]),
       verifyingKeyRef: { backend: "lane/privacy", name: "vk_lane_privacy" },
@@ -4705,7 +4813,7 @@ baseTest("lane proof JSON uses exact native tuples and canonical hash literals",
   const build = (commitmentId) => buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: Buffer.of(1, 2, 3),
       verifyingKeyRef: { backend: "lane/privacy", name: "vk_lane_privacy" },
@@ -4768,7 +4876,7 @@ baseTest("proof attachments reject empty lane privacy merkle paths", () => {
       buildFinalizeElectionInstruction({
         electionId: "elec-1",
         tally: [1, 0],
-        proof: {
+        tallyProof: {
           backend: "lane/privacy",
           proof: new Uint8Array([1, 2, 3]),
           verifyingKeyRef: { backend: "lane/privacy", name: "vk_lane_privacy" },
@@ -4810,7 +4918,7 @@ baseTest("proof attachments reject malformed and impossible lane Merkle witnesse
         buildFinalizeElectionInstruction({
           electionId: "elec-1",
           tally: [1, 0],
-          proof: {
+          tallyProof: {
             backend: "lane/privacy",
             proof: new Uint8Array([1, 2, 3]),
             verifyingKeyRef: {
@@ -4829,7 +4937,7 @@ baseTest("native Norito adapter rejects non-canonical lane HashOf markers", () =
   const instruction = buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: new Uint8Array([1, 2, 3]),
       verifyingKeyRef: {
@@ -4927,7 +5035,7 @@ baseTest("native ProofAttachment adapter rejects invalid ids and extra tails", (
   const instruction = buildFinalizeElectionInstruction({
     electionId: "elec-1",
     tally: [1, 0],
-    proof: {
+    tallyProof: {
       backend: "lane/privacy",
       proof: proofBytes,
       verifyingKeyRef: {
@@ -5271,7 +5379,7 @@ baseTest("direct homes stay exact through Native draft views, signed inspection,
     assert.throws(() => transaction.signQuotedTransactionPayload({ networkId: common.networkId,
       payload: lossy, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1) }));
     const collision = structuredClone(draft.payload);
-    collision.metadata.marker = "__iroha-direct-dataspace-instruction-0__";
+    collision.metadata.marker = "__iroha-exact-u64-instruction-0__";
     assert.throws(() => transaction.signQuotedTransactionPayload({ networkId: common.networkId,
       payload: collision, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1) }),
     /marker collision/u);

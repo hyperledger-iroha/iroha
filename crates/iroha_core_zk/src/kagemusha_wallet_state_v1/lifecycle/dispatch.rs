@@ -15,6 +15,13 @@ pub use projection::CreditProjectionV1;
 
 use super::super::capacity::{FROZEN_BOUND, PLAN_BOUND};
 
+// Only private receipt reconciliation may inspect a previous Send without
+// publishing its Payment. All delivery and retry paths require authority.
+enum BoundRead {
+    Delivery,
+    ArchiveSource,
+}
+
 // Only the actual review owner supplies either reviewed admission. Retained preparation
 // admission can never create a binding or replace the selected plan's source/choices.
 #[derive(Clone, Copy)]
@@ -511,6 +518,7 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         capsule: &[u8; 32],
         commitment: &[u8; 32],
         operation: &[u8; 32],
+        purpose: BoundRead,
     ) -> Result<Option<Completion>, Error> {
         Ok(match self.custody.lookup(operation)? {
             Lookup::Retained(retained) => {
@@ -525,7 +533,16 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
                         "prepared retained private/public binding",
                     ));
                 }
-                self.require_retained_output(operation, &retained)?;
+                match purpose {
+                    BoundRead::Delivery => self.require_retained_output(operation, &retained)?,
+                    BoundRead::ArchiveSource => {
+                        if self.verify_retained_output(operation, &retained)?
+                            != KagemushaWalletOperationKindV1::Send
+                        {
+                            return Err(Error::WitnessLost("Archive source is not a Send"));
+                        }
+                    }
+                }
                 Some(Completion::Complete(retained.record.output))
             }
             Lookup::Archived(tombstone) => {
@@ -555,7 +572,8 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         commitment: &[u8; 32],
         operation: &[u8; 32],
     ) -> Result<Option<Completion>, Error> {
-        let completion = self.retry_bound_operation(capsule, commitment, operation)?;
+        let completion =
+            self.retry_bound_operation(capsule, commitment, operation, BoundRead::Delivery)?;
         if completion != Some(Completion::Archived) {
             return Ok(completion);
         }
@@ -885,6 +903,7 @@ impl<C: Custody, A: ArchiveStore, N: NativePreparation> Coordinator<C, A, N> {
                 ));
             }
             self.require_fresh_work()?;
+            self.require_operation_authority(request.kind())?;
             Some(self.scheduler.payment())
         };
         let (mut selected, mut manifest) = self.sync_manifest()?;

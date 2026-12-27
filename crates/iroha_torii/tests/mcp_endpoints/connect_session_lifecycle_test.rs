@@ -17,7 +17,7 @@ async fn mcp_jsonrpc_connect_session_lifecycle_dispatches_routes() {
                 "name": "iroha.connect.session.create",
                 "arguments": {
                     "network_id": (network_id),
-                    "app_pk": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU",
+                    "app_pk": (base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [85u8; 1184])),
                     "nonce": "VlZWVlZWVlZWVlZWVlZWVg"
                 }
             }

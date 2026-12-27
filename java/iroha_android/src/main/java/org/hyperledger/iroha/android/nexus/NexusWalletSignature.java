@@ -8,10 +8,6 @@ public final class NexusWalletSignature {
   private final byte[] signature;
   private final String algorithm;
 
-  public NexusWalletSignature(final byte[] signature) {
-    this(signature, NexusAppClient.SIGNATURE_ALGORITHM_ED25519);
-  }
-
   public NexusWalletSignature(final byte[] signature, final String algorithm) {
     this.signature = NexusModelUtils.copy(Objects.requireNonNull(signature, "signature"));
     this.algorithm = NexusModelUtils.requireNonBlank(algorithm, "algorithm");

@@ -19,12 +19,17 @@ impl Validators {
             clients.len() == 4,
             "four validator observations are required"
         );
-        let key: ExposedPrivateKey =
-            fs::read_to_string(directory.join("runtime/operator-signer.key"))?
+        let operator = {
+            let bytes = iroha_fs::read_private(
+                directory.join("runtime/operator-signer.key"),
+                iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES,
+            )?;
+            let key: ExposedPrivateKey = std::str::from_utf8(&bytes)?
                 .trim()
                 .parse()
                 .map_err(|_| eyre!("invalid fixture operator signing key"))?;
-        let operator = KeyPair::from_private_key(key.0)?;
+            KeyPair::from_private_key(key.0)?
+        };
         let mut seats = Vec::with_capacity(4);
         for (index, client) in clients.iter().enumerate() {
             let peer = config(&directory.join(format!("peer{index}.toml")))?

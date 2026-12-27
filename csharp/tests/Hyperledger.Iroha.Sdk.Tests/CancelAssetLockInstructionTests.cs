@@ -11,7 +11,7 @@ public sealed class CancelAssetLockInstructionTests
 {
     private const string NetworkIdLiteral = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private const string AccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string MerchantEscrowId =
         "hash:996264C84790C64086AAB0EF693A1D33EC18FC0B1C1229774C461A00939A6687#F2BD";
     private const string AppealFinanceCanonicalNoritoHex =
@@ -45,7 +45,7 @@ public sealed class CancelAssetLockInstructionTests
               }
             }
 
-            """,
+            """.ReplaceLineEndings("\n"),
             Encoding.UTF8.GetString(instruction.EncodeInstructionJson()));
 
         var payload = new FixedFieldReader(
@@ -83,6 +83,10 @@ public sealed class CancelAssetLockInstructionTests
         Assert.Equal(norito, fromNorito.EncodeNorito());
 
         var json = expected.EncodePayloadJson();
+        Assert.Equal(
+            "{\n  \"escrow_id\": \"" + MerchantEscrowId
+            + "\",\n  \"expected_remaining_amount\": \"1.25\"\n}\n",
+            Encoding.UTF8.GetString(json));
         var fromJson = CancelAssetLockInstruction.DecodePayloadJson(json);
         Assert.Equal(expected.EscrowId, fromJson.EscrowId);
         Assert.Equal(

@@ -46,6 +46,67 @@ const OPERATOR_READS = [
   ["/v1/runtime/upgrades", (client) => client.listRuntimeUpgrades()],
 ];
 
+test("operator abort skips signing and prevents dispatch after late signatures", {
+  timeout: 5_000,
+}, async () => {
+  let signed = 0;
+  let fetched = 0;
+  let release;
+  const signature = new Promise((resolve) => { release = resolve; });
+  let start;
+  const signing = new Promise((resolve) => { start = resolve; });
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: new OperatorSigningContext(NETWORK_ID, {
+      publicKey: PUBLIC_KEY_MULTIHASH,
+      sign: () => {
+        signed += 1;
+        start();
+        return signature;
+      },
+    }),
+    fetchImpl: async () => { fetched += 1; return new Response("[]"); },
+  });
+  const reason = new Error("cancel operator read");
+  const cancelled = new AbortController();
+  cancelled.abort(reason);
+  await assert.rejects(client.listPeers({ signal: cancelled.signal }), (error) => error === reason);
+  assert.equal(signed, 0);
+
+  const controller = new AbortController();
+  const pending = client.listPeers({ signal: controller.signal });
+  await Promise.race([signing, pending]);
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+  release(Buffer.alloc(64, 0x42));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(signed, 1);
+  assert.equal(fetched, 0);
+});
+
+test("operator deadline bounds the signer and Fetch without a retry", {
+  timeout: 5_000,
+}, async () => {
+  for (const stall of ["sign", "fetch"]) {
+    let signed = 0;
+    let fetched = 0;
+    const client = new ToriiClient(BASE_URL, {
+      timeoutMs: 15,
+      maxRetries: 3,
+      operatorSigningContext: new OperatorSigningContext(NETWORK_ID, {
+        publicKey: PUBLIC_KEY_MULTIHASH,
+        sign: () => {
+          signed += 1;
+          return stall === "sign" ? new Promise(() => {}) : Buffer.alloc(64, 0x42);
+        },
+      }),
+      fetchImpl: () => { fetched += 1; return new Promise(() => {}); },
+    });
+    await assert.rejects(client.getSumeragiStatus(), /timed out/u);
+    assert.equal(signed, 1);
+    assert.equal(fetched, stall === "sign" ? 0 : 1);
+  }
+});
+
 for (const [path, invoke] of OPERATOR_READS) {
   test(`${path} signs one exact-network empty-body GET`, async () => {
     const calls = [];

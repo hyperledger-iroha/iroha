@@ -30,7 +30,8 @@
 //! positive-membership reader: it refuses an unresolved identity instead of asserting absence,
 //! because the skipped non-reveal bodies and their variant tags do not authenticate absence.
 //!
-//! Every byte comes from one exact window of the durable slot (`NativeFrameRead::read_window`).
+//! Every byte comes from one exact window of the durable slot. The SCCP header selector
+//! groups its windows inside one journal fence for each original successor.
 //! A window is charged only to the caller's physical frame pool and released before the next,
 //! and all windows together are charged to the caller's history byte allowance. Decoded pieces
 //! charge the caller's cumulative decoder context. A piece larger than the caller's frame pool
@@ -261,9 +262,14 @@ struct BlockLayout {
     certificate: Span,
 }
 
+enum WindowSource<'a> {
+    Independent(crate::kura::NativeFrameRead<'a>),
+    Fenced(crate::kura::NativeFrameWindows<'a>),
+}
+
 /// Bounded windows of one admitted original frame slot.
 struct FrameWindows<'a> {
-    source: crate::kura::NativeFrameRead<'a>,
+    source: WindowSource<'a>,
     height: u64,
     expected: HashOf<BlockHeader>,
     pool: &'a iroha_allocation::AllocationBudget,
@@ -280,46 +286,51 @@ impl<'a> FrameWindows<'a> {
         expected: HashOf<BlockHeader>,
         work: &'a mut SourceWork,
     ) -> Result<Self, ReadError> {
-        Self::open_with_pool(history, index, height, expected, &history.budget, work)
-    }
-
-    fn open_with_pool(
-        history: &'a CanonicalHistorySource<'_>,
-        index: NonZeroUsize,
-        height: u64,
-        expected: HashOf<BlockHeader>,
-        pool: &'a iroha_allocation::AllocationBudget,
-        work: &'a mut SourceWork,
-    ) -> Result<Self, ReadError> {
-        if history.kura.is_canonical_body_missing(index) {
-            return Err(missing(height, expected));
-        }
-        let source = history
-            .kura
-            .native_frame_read(height, expected)
-            .map_err(|error| storage_error(height, expected, error))?
-            .ok_or_else(|| missing(height, expected))?;
+        let source = Self::open_source(history, index, height, expected)?;
         Ok(Self {
-            source,
+            source: WindowSource::Independent(source),
             height,
             expected,
-            pool,
+            pool: &history.budget,
             work,
         })
     }
 
+    fn open_source(
+        history: &'a CanonicalHistorySource<'_>,
+        index: NonZeroUsize,
+        height: u64,
+        expected: HashOf<BlockHeader>,
+    ) -> Result<crate::kura::NativeFrameRead<'a>, ReadError> {
+        if history.kura.is_canonical_body_missing(index) {
+            return Err(missing(height, expected));
+        }
+        history
+            .kura
+            .native_frame_read(height, expected)
+            .map_err(|error| storage_error(height, expected, error))?
+            .ok_or_else(|| missing(height, expected))
+    }
+
     fn wire_len(&self) -> u64 {
-        self.source.wire_len()
+        match &self.source {
+            WindowSource::Independent(source) => source.wire_len(),
+            WindowSource::Fenced(source) => source.wire_len(),
+        }
     }
 
     /// Read exactly `span` into one window charged to the caller's frame pool.
     fn read(&mut self, span: Span) -> Result<crate::kura::NativeFrameBytes, ReadError> {
         self.work.bytes(span.len)?;
         let len = usize::try_from(span.len).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
-        self.source
-            .read_window(self.wire_len(), span.offset, len, self.pool)
-            .map_err(|error| storage_error(self.height, self.expected, error))?
-            .ok_or_else(|| missing(self.height, self.expected))
+        match &mut self.source {
+            WindowSource::Independent(source) => {
+                source.read_window(source.wire_len(), span.offset, len, self.pool)
+            }
+            WindowSource::Fenced(source) => source.read_window(span.offset, len),
+        }
+        .map_err(|error| storage_error(self.height, self.expected, error))?
+        .ok_or_else(|| missing(self.height, self.expected))
     }
 
     /// Read at most `lead` fixed bytes plus one compact length at `offset`, within `bound`.
@@ -427,14 +438,12 @@ impl<'a> FrameWindows<'a> {
     /// Decode only this selected piece under its prepaid finite limits; source metadata
     /// retains the outer caller's limits instead of inheriting a smaller piece's limits.
     fn decode_bounded<T>(
-        &mut self,
-        span: Span,
+        bytes: crate::kura::NativeFrameBytes,
         limits: norito::DecodeLimits,
     ) -> Result<T, ReadError>
     where
         T: for<'de> norito::core::DeserializePayload<'de> + norito::core::SerializePayload,
     {
-        let bytes = self.read(span)?;
         norito::core::classify_decode_attempt(|| {
             norito::with_decode_limits(limits, || {
                 norito::codec::decode_adaptive::<T>(bytes.as_slice())
@@ -536,17 +545,34 @@ impl<'a> FrameWindows<'a> {
         Ok((whole, part))
     }
 
-    /// Spans of the `SignedBlock` record after checking the version byte and Norito header.
-    fn layout(&mut self) -> Result<BlockLayout, ReadError> {
+    fn head_span(wire_len: u64) -> Result<Span, ReadError> {
         let head_len = norito::core::Header::SIZE
             .checked_add(size_of::<u8>())
             .ok_or_else(|| invalid("frame head overflows"))?;
         let head_len = u64::try_from(head_len).map_err(|_| invalid("frame head overflows"))?;
+        Span {
+            offset: 0,
+            len: wire_len,
+        }
+        .within(0, head_len)
+    }
+
+    /// Spans of the `SignedBlock` record after checking the version byte and Norito header.
+    fn layout(&mut self) -> Result<BlockLayout, ReadError> {
+        let head = self.read(Self::head_span(self.wire_len())?)?;
+        self.layout_with_head(head)
+    }
+
+    fn layout_with_head(
+        &mut self,
+        head: crate::kura::NativeFrameBytes,
+    ) -> Result<BlockLayout, ReadError> {
         let frame = Span {
             offset: 0,
             len: self.wire_len(),
         };
-        let head = self.read(frame.within(0, head_len)?)?;
+        let head_len =
+            u64::try_from(head.as_slice().len()).map_err(|_| invalid("frame head overflows"))?;
         let (&version, header) = head
             .as_slice()
             .split_first()
@@ -1145,41 +1171,70 @@ impl CanonicalHistorySource<'_> {
             max_bytes: (2 * MAX_COMMIT_CERTIFICATE_BYTES_V1) as u64,
         };
         work.block()?;
-        let mut frame =
-            FrameWindows::open_with_pool(self, height, source_height, expected, pool, &mut work)?;
-        if frame.wire_len() > MAX_FINALITY_BLOCK_BYTES as u64 {
+        let source = FrameWindows::open_source(self, height, source_height, expected)?;
+        if source.wire_len() > MAX_FINALITY_BLOCK_BYTES as u64 {
             return Err(invalid("original successor frame exceeds its finite bound"));
         }
-        let layout = frame.layout()?;
         let reserve = |bytes| {
             pool.try_reserve_bytes(bytes).map_err(|original| {
                 ReadError::Execution(ExecutionAttemptError::Deferred(original.into()))
             })
         };
-        let [iroha_header] = frame.fields::<1>(layout.payload)?;
-        let iroha_header_len =
-            usize::try_from(iroha_header.len).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
-        let iroha_header_limits = norito::canonical_decode_limits(iroha_header_len);
-        let header_charge = reserve(iroha_header_limits.max_total_allocated_bytes())?;
-        let original_header = frame.decode_bounded(iroha_header, iroha_header_limits)?;
-        frame.authenticate_header(original_header)?;
-        drop(header_charge);
-        let certificate = frame.option(layout.certificate)?.ok_or_else(|| {
-            chain_error(&ChainReadError::MissingCertificate {
-                height: source_height,
-            })
-        })?;
-        let fields = frame.exact_fields::<4>(certificate)?;
-        if fields[0].len > MAX_COMMIT_CERTIFICATE_BYTES_V1 as u64 {
-            return Err(invalid(
-                "original consensus header exceeds its finite bound",
-            ));
-        }
-        let encoded_len =
-            usize::try_from(fields[0].len).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
-        let encoded_limits = norito::canonical_decode_limits(encoded_len);
-        let _encoded_charge = reserve(encoded_limits.max_total_allocated_bytes())?;
-        let bytes: Vec<u8> = frame.decode_bounded(fields[0], encoded_limits)?;
+        // All thirteen ranges belong to the same successor. Prepay the first
+        // window and keep one journal fence around the exact remaining probes.
+        // Decode the native header only after Kura confirms the final slot image.
+        let head = FrameWindows::head_span(source.wire_len())?;
+        work.bytes(head.len)?;
+        let head_len =
+            usize::try_from(head.len).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+        let (encoded, _encoded_charge, encoded_limits) = source
+            .with_windows(
+                source.wire_len(),
+                head.offset,
+                head_len,
+                pool,
+                |windows, head| {
+                    let mut frame = FrameWindows {
+                        source: WindowSource::Fenced(windows),
+                        height: source_height,
+                        expected,
+                        pool,
+                        work: &mut work,
+                    };
+                    let layout = frame.layout_with_head(head)?;
+                    let [iroha_header] = frame.fields::<1>(layout.payload)?;
+                    let iroha_header_len = usize::try_from(iroha_header.len)
+                        .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+                    let iroha_header_limits = norito::canonical_decode_limits(iroha_header_len);
+                    let header_charge = reserve(iroha_header_limits.max_total_allocated_bytes())?;
+                    let original_header = FrameWindows::decode_bounded(
+                        frame.read(iroha_header)?,
+                        iroha_header_limits,
+                    )?;
+                    frame.authenticate_header(original_header)?;
+                    drop(header_charge);
+                    let certificate = frame.option(layout.certificate)?.ok_or_else(|| {
+                        chain_error(&ChainReadError::MissingCertificate {
+                            height: source_height,
+                        })
+                    })?;
+                    let fields = frame.exact_fields::<4>(certificate)?;
+                    if fields[0].len > MAX_COMMIT_CERTIFICATE_BYTES_V1 as u64 {
+                        return Err(invalid(
+                            "original consensus header exceeds its finite bound",
+                        ));
+                    }
+                    let encoded_len = usize::try_from(fields[0].len)
+                        .map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
+                    let encoded_limits = norito::canonical_decode_limits(encoded_len);
+
+                    let encoded_charge = reserve(encoded_limits.max_total_allocated_bytes())?;
+                    Ok((frame.read(fields[0])?, encoded_charge, encoded_limits))
+                },
+            )
+            .map_err(|error| storage_error(source_height, expected, error))?
+            .ok_or_else(|| missing(source_height, expected))??;
+        let bytes: Vec<u8> = FrameWindows::decode_bounded(encoded, encoded_limits)?;
         let limits = norito::canonical_decode_limits(bytes.len());
         let charge = reserve(limits.max_total_allocated_bytes())?;
         let header = norito::core::classify_decode_attempt(|| {

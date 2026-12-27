@@ -760,6 +760,58 @@ fn det_amx_handoff_keeps_previous_epoch() {
 }
 
 #[test]
+fn det_amx_stale_handoff_requires_the_exact_authenticated_boundary() {
+    let chain = epochs();
+    let crypto = crypto();
+    let mut tracker = chain.tracker();
+    let boundary = chain.handoff(0);
+    let last = boundary.header.height;
+    let early = chain.certify(0, last - 1, boundary.records.clone(), 0);
+    let certify = |context: EpochContext| {
+        chain.certify(
+            0,
+            last,
+            vec![Record::Epoch {
+                next: context.epoch,
+                committee: context.committee,
+            }],
+            0,
+        )
+    };
+    let mut invalid = chain.context(1);
+    invalid.epoch.last_height = invalid.epoch.first_height;
+    assert_eq!(
+        tracker.handoff(&crypto, &certify(invalid)),
+        Err(ProofError::Handoff)
+    );
+    assert_eq!(tracker.handoff(&crypto, &early), Err(ProofError::Handoff));
+    assert_eq!(tracker.handoff(&crypto, &boundary), Ok(true));
+    let advanced = tracker.clone();
+
+    // Each proof has a genuine quorum and result binding under the previous committee.
+    let mut different_epoch = chain.context(1);
+    different_epoch.epoch.leader_seed = chain.context(2).epoch.leader_seed;
+    let mut different_committee = chain.context(1);
+    different_committee.committee = chain.context(2).committee;
+    for proof in [
+        early,
+        decision_proof(&chain, Hash32([6; 32]), Outcome::Abort, last),
+        certify(different_epoch),
+        certify(different_committee),
+    ] {
+        assert_eq!(tracker.verify(&crypto, &proof), Ok(proof.header.height));
+        assert_eq!(
+            tracker.handoff(&crypto, &proof),
+            Err(ProofError::Handoff),
+            "a previous-epoch certificate alone cannot prove a stale handoff"
+        );
+        assert_eq!(tracker, advanced);
+    }
+    assert_eq!(tracker.handoff(&crypto, &boundary), Ok(false));
+    assert_eq!(tracker, advanced);
+}
+
+#[test]
 fn amx_result_binds_every_record_in_order() {
     let base = Hash32([1; 32]);
     let a = Record::Decision {

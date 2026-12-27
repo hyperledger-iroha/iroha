@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check a public nginx candidate in the observed host's full native context.
 
-Requires Python 3, native nginx/awk, and an explicit pinned MacStadium SSH route.
+Requires Python 3, native nginx/awk and the pinned OVH Linux x86_64 SSH route
+with noninteractive sudo to the observed edge service account.
 The controller reads only the public plan, candidate and source. Existing nginx
 configuration and TLS keys stay on their host: only awk/nginx consume them.
 No activation, reload, credential transfer or environment override is supported.
@@ -153,8 +154,8 @@ def validate_plan(value: object) -> dict:
     require(isinstance(value, dict) and set(value) == {
         "schema", "provider", "host_kind", "deployment_reference", "native",
         "candidate", "renderer_source"}, "plan_fields")
-    require(value["schema"] == PLAN_SCHEMA and value["provider"] == "macstadium-dublin"
-            and value["host_kind"] in {"macos", "linux"}, "approved_host_required")
+    require(value["schema"] == PLAN_SCHEMA and value["provider"] == "ovh"
+            and value["host_kind"] == "linux", "approved_host_required")
     for name in ("deployment_reference", "renderer_source"):
         reference = value[name]
         require(isinstance(reference, dict) and set(reference) == {"path", "sha256"}, "reference_fields")
@@ -168,7 +169,8 @@ def validate_plan(value: object) -> dict:
     native = value["native"]
     require(isinstance(native, dict) and set(native) == {
         "nginx", "awk", "main", "directory", "owner_uid", "trusted_group_gids"}, "native_fields")
-    require(type(native["owner_uid"]) is int and isinstance(native["trusted_group_gids"], list)
+    require(type(native["owner_uid"]) is int and 0 < native["owner_uid"] < 2**32 - 1
+            and isinstance(native["trusted_group_gids"], list)
             and all(type(gid) is int and gid >= 0 for gid in native["trusted_group_gids"]), "native_owner")
     file_keys = {"device", "inode", "uid", "gid", "mode", "links", "size", "mtime_ns", "ctime_ns"}
     for name in ("nginx", "awk", "main", "directory"):
@@ -281,8 +283,9 @@ def remote_check(request: dict, operation=None, *, existing_publication=False) -
     try:
         native = request["native"]
         owner, groups = native["owner_uid"], set(native["trusted_group_gids"])
-        need(os.geteuid() == owner and request["host_kind"] ==
-             ("macos" if sys.platform == "darwin" else "linux"), "host_owner_changed")
+        host = os.uname()
+        need(request["host_kind"] == "linux" and host.sysname == "Linux" and host.machine == "x86_64"
+             and type(owner) is int and 0 < owner == os.geteuid() == os.getuid(), "host_owner_changed")
         candidate = base64.b64decode(request["candidate_base64"], validate=True)
         need(0 < len(candidate) <= 1048576 and hashlib.sha256(candidate).hexdigest() ==
              request["candidate_sha256"], "candidate_digest_changed")
@@ -431,6 +434,27 @@ def admit_receipt(receipt: object, exit_code: int, plan: dict) -> dict:
     return receipt
 
 
+def edge_route(deployment: dict, retry) -> list[str]:
+    """Select the fixed edge sudo launcher on the same pinned OVH SSH connection."""
+    require(isinstance(deployment, dict) and deployment.get("provider") == "ovh"
+            and deployment.get("schema") in {"taira.runtime-deployment.v1", "taira.runtime-deployment.v2"}
+            and deployment.get("public_origin") == "https://taira.sora.org"
+            and {"guest_ssh", "edge_ssh"} <= deployment.keys()
+            and not {"backing_ssh", "backing_path"} & deployment.keys(), "approved_host_required")
+    routes = deployment["guest_ssh"], deployment["edge_ssh"]
+    require(not any(word in json.dumps(routes).lower()
+                    for word in ("macstadium", "vultr", "amazonaws", "aws.amazon")), "banned_provider")
+    _, edge = retry.validate_ovh_routes(*routes)
+    return edge
+
+
+def run_edge_ssh(argv: list[str], program: bytes, timeout: int) -> subprocess.CompletedProcess:
+    """Pass public code on stdin and leave the admitted sudo command unchanged."""
+    ssh_env = {key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}
+    return subprocess.run(argv, input=program, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=ssh_env, timeout=timeout)
+
+
 def check(plan: dict) -> dict:
     """Reuse the approved fixed SSH transport and emit only a closed public receipt."""
     import taira_retry
@@ -438,10 +462,7 @@ def check(plan: dict) -> dict:
     validate_plan(plan)
     deployment = json.loads(taira_retry.public_record(
         plan["deployment_reference"]["path"], plan["deployment_reference"]["sha256"]))
-    route = deployment["backing_ssh" if plan["host_kind"] == "macos" else "guest_ssh"]
-    require(not any(word in json.dumps(route).lower() for word in ("vultr", "amazonaws", "aws.amazon")),
-            "banned_provider")
-    argv = taira_retry.validate_ssh(route)
+    argv = edge_route(deployment, taira_retry)
     candidate_path = Path(plan["candidate"]["path"])
     info = candidate_path.lstat()
     require(info.st_uid == plan["candidate"]["owner_uid"] and info.st_nlink == 1, "candidate_owner_changed")
@@ -451,8 +472,7 @@ def check(plan: dict) -> dict:
     request = dict(host_kind=plan["host_kind"], native=plan["native"],
                    candidate_sha256=plan["candidate"]["sha256"], candidate_base64=base64.b64encode(candidate).decode(),
                    renderer_source_sha256=plan["renderer_source"]["sha256"])
-    result = subprocess.run(argv, input=remote_program(request), stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=80)
+    result = run_edge_ssh(argv, remote_program(request), timeout=80)
     require(len(result.stdout) <= 65536, "receipt_size_bound")
     try:
         receipt = json.loads(result.stdout)

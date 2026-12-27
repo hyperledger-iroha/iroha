@@ -103,9 +103,30 @@ pub(crate) fn serialize_block_bounded<
     store: &block_field::StorageField<'_, K, V, M>,
     out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
 ) -> Result<(), json::BoundedJsonError> {
+    serialize_maps_bounded(store.original_undo_entries(), store.iter(), out)
+}
+
+/// Stream the exact committed and undo maps without materializing binary wrappers.
+pub(crate) fn serialize_bounded<
+    K: mv::Key + Encode,
+    V: mv::Value + Encode,
+    M: mv::storage::StorageMode<K, V>,
+>(
+    store: &Storage<K, V, M>,
+    out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
+) -> Result<(), json::BoundedJsonError> {
+    let snapshot = store.snapshot();
+    serialize_maps_bounded(snapshot.revert_map().iter(), snapshot.current().iter(), out)
+}
+
+fn serialize_maps_bounded<'a, K: mv::Key + Encode, V: mv::Value + Encode>(
+    revert: impl Iterator<Item = (&'a K, &'a Option<V>)>,
+    current: impl Iterator<Item = (&'a K, &'a V)>,
+    out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
+) -> Result<(), json::BoundedJsonError> {
     use json::JsonWriteSink as _;
     out.push_str("{\"revert\":[")?;
-    for (index, (key, value)) in store.original_undo_entries().enumerate() {
+    for (index, (key, value)) in revert.enumerate() {
         if index != 0 {
             out.push(',')?;
         }
@@ -120,7 +141,7 @@ pub(crate) fn serialize_block_bounded<
         out.push('}')?;
     }
     out.push_str("],\"blocks\":[")?;
-    for (index, (key, value)) in store.iter().enumerate() {
+    for (index, (key, value)) in current.enumerate() {
         if index != 0 {
             out.push(',')?;
         }

@@ -53,6 +53,7 @@ isi "iroha.settlement" / "SetFxCorridorPolicy" where
     "crates/iroha_core/src/state/parameter_publication.rs::fn install_parameter_change(",
     "crates/iroha_core/src/pipeline_gas_policy/ingress.rs::fn prepare_parameter_with_cadence(",
     "crates/iroha_data_model/src/isi/settlement.rs::pub fn invariant_error(&self)",
+    "crates/iroha_data_model/src/isi/settlement.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/isi/settlement.rs::pub fn fx_corridor_escrow_account_id_v1("]
   model := setPolicy
   characterization := [setPolicy_ok]

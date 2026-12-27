@@ -57,6 +57,8 @@ CONTEXT_KEYS = [
     "collateral_reason_code",
     "plan_execution_order",
     "plan_atomicity",
+    "reported_return",
+    "native_payment",
 ]
 
 
@@ -2941,10 +2943,10 @@ class IsoAuditNotaryAdapterTest(unittest.TestCase):
             index = with_digest(index, ADAPTER.INDEX_DIGEST_FIELD)
             rewrite_export_from_index(export_dir, index, store_dir)
 
-        def status_history_current_timestamp_mismatch(export_dir, index, store_dir):
+        def status_history_after_record_update(export_dir, index, store_dir):
             def mutate(source):
                 source["status_history"][-1]["updated_at_ms"] = (
-                    source["updated_at_ms"] - 1
+                    source["updated_at_ms"] + 1
                 )
 
             rewrite_digest_correct_record_source(export_dir, index, store_dir, mutate)
@@ -3010,9 +3012,9 @@ class IsoAuditNotaryAdapterTest(unittest.TestCase):
                 "metadata.profile_id does not match audit index record",
             ),
             (
-                "status_history_current_timestamp_mismatch",
-                status_history_current_timestamp_mismatch,
-                "status_history does not end at current updated_at_ms",
+                "status_history_after_record_update",
+                status_history_after_record_update,
+                "status_history extends beyond the record updated_at_ms",
             ),
             (
                 "status_history_timestamp_moves_backwards",

@@ -470,6 +470,34 @@ pub struct ReplicationOrderV1 {
     pub metadata: Vec<CapacityMetadataEntry>,
 }
 impl ReplicationOrderV1 {
+    /// A separate order for one lost copy. The ticket can authorize only one order.
+    /// Its ID is in the manual namespace and commits to the original manifest.
+    #[must_use]
+    pub fn recovery_id(manifest: &[u8; 32], ticket: &str) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new_derive_key("iroha.sorafs.replica.recovery.v1");
+        hash.update(manifest);
+        hash.update(ticket.as_bytes());
+        let mut id = *hash.finalize().as_bytes();
+        id[0] &= 0x7f;
+        id
+    }
+
+    /// Recognize the exact supplemental order shape. Authority to issue it comes
+    /// from the failed or escalated repair ticket in finalized State.
+    #[must_use]
+    pub fn recovery_ticket(&self) -> Option<&str> {
+        let [entry] = self.metadata.as_slice() else {
+            return None;
+        };
+        (entry.key == "sorafs.repair_ticket"
+            && crate::repair::RepairTicketId::is_valid_str(&entry.value)
+            && self.order_id == Self::recovery_id(&self.manifest_digest, &entry.value)
+            && self.target_replicas == 1
+            && self.assignments.len() == 1
+            && self.assignments[0].lane.is_none())
+        .then_some(entry.value.as_str())
+    }
+
     /// Validates the replication order structure.
     pub fn validate(&self) -> Result<(), ReplicationOrderValidationError> {
         if self.version != REPLICATION_ORDER_VERSION_V1 {
@@ -1895,6 +1923,25 @@ mod tests {
                 ..
             })
         ));
+    }
+    #[test]
+    fn recovery_ticket_commits_to_one_manifest_and_one_spare() {
+        let mut order = base_replication_order();
+        order.target_replicas = 1;
+        order.assignments.truncate(1);
+        order.assignments[0].lane = None;
+        order.metadata = vec![CapacityMetadataEntry {
+            key: "sorafs.repair_ticket".into(),
+            value: "REP-LOST-1".into(),
+        }];
+        order.order_id = ReplicationOrderV1::recovery_id(&order.manifest_digest, "REP-LOST-1");
+        assert_eq!(order.order_id[0] & 0x80, 0);
+        assert_eq!(order.recovery_ticket(), Some("REP-LOST-1"));
+        order.manifest_digest[1] ^= 1;
+        assert!(order.recovery_ticket().is_none());
+        order.manifest_digest[1] ^= 1;
+        order.target_replicas = 2;
+        assert!(order.recovery_ticket().is_none());
     }
     #[test]
     fn replication_order_validation_checks_assignments() {

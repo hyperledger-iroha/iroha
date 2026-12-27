@@ -62,7 +62,10 @@ endpoint. Existing public-reset preparation can produce the same profile through
   transaction. Catalog writes require exact `CanSetParameters` authorization.
   Public control-plane reads, the separate allowlisted operator credential and
   owner-scoped account and transaction reads cover deployment observations;
-  the owner does not need access to unrelated ledger data.
+  the owner does not need access to unrelated ledger data. After the restricted
+  alias is bound, repeat preflight reads the exact signer's account and effective
+  permissions on the global root. This grants no access to the private namespace
+  or balances. Independent private roots still require their own read grants.
 - `apply` resumes that plan through catalog registration, ownership grant and
   paid namespace registration. Catalog execution atomically creates its native
   fixed-lane policy; the lane activates at the catalog height plus two. Control
@@ -101,12 +104,24 @@ Each signed payload and dispatch claim is retained before submission; a timeout
 or missing response resumes observation of that same transaction. Partial or
 changed retained evidence fails closed.
 
+`dataspace apply --catalog-ttl-ms MILLISECONDS` sets a positive lifetime for the
+catalog transaction before the fee quote and signature. The network's governed
+transaction limit applies. Omission uses the SDK default for a new transaction
+and preserves an existing signature on resume. An explicit value must match the
+retained catalog lifetime. Bootstrap and alias lifetimes remain unchanged.
+
 Each invocation shares one `--timeout-ms` budget (default 180000) across reads,
 dispatch, waits and verification. Preflight retains verified history in the
 operation's `preflight-finality/` directory, even before a plan exists. After a
 timeout, rerun the same command with the same definition, trust and state. It
 reauthenticates the retained proofs locally and fetches their successors; the
 cache never replaces genesis-anchored verification.
+Completion opens each validator’s finality check at its last acknowledged
+applied height. A successful attestation below the observed committed height
+fails verification. Only an exact request-bound `TipChanged` response permits
+a fresh attestation attempt within the same deadline. A `ConflictingState`
+response remains terminal. The closing check uses the authenticated opening height.
+
 Success requires independently anchored
 certificate history, exact transaction inclusion and execution commitment, and
 all four validators' current state. It also requires the expected native lane

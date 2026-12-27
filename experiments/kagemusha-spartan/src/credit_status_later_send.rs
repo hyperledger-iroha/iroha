@@ -148,6 +148,7 @@ pub(super) fn verify(
     original: &VerifiedIncomingPayment,
     request: &[u8],
     parameters: &AuthenticatedParameters,
+    decisions: ReceiverDecisions<'_>,
 ) -> Result<Accepted> {
     use num_bigint::BigUint;
     original.require_parameters(parameters)?;
@@ -213,7 +214,7 @@ pub(super) fn verify(
     let pair_digest = *blake3::hash(&pair).as_bytes();
     let decoded =
         carrier::decode_projected_pair(&profile, &pair, &projection).map_err(Error::Rejected)?;
-    let decided = verify_pair(&parameters.inner, full::SEND, decoded)?;
+    let decided = decisions.verify(engine, parameters, full::SEND, decoded, &pair)?;
     // Every evidence word was an input of the decided pair or of the checked receipt.
     let words: [Fp; 64] = projection
         .primary()
@@ -332,7 +333,14 @@ fn checked_frame(
     let (wire, pair_len, maximum) = pack_frame(later, opening, outcome, parameters)?;
     let payload =
         payment_wire::decode_peer_payload(4, &wire, MAX_PAYLOAD).map_err(Error::Rejected)?;
-    let checked = verify(engine, payload, original, request, parameters)?;
+    let checked = verify(
+        engine,
+        payload,
+        original,
+        request,
+        parameters,
+        ReceiverDecisions::Discard,
+    )?;
     if checked.pair_digest != *blake3::hash(later.exact_pair()).as_bytes()
         || checked.statement != *later.statement()
         || checked.outcome != outcome

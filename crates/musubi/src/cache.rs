@@ -2615,6 +2615,24 @@ mod tests {
         MusubiCache::open(temp.path().join("user-cache")).expect("open fixture cache")
     }
     #[test]
+    fn cache_fixture_matches_the_packaged_archive_commitment() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fixture = fixture(&temp, "archive-commitment");
+        assert_eq!(
+            fixture.commitment,
+            fixture
+                .car
+                .archive_commitment()
+                .expect("archive commitment")
+        );
+        let descriptor = fixture.car.commitments().descriptor();
+        assert_eq!(
+            decode_cached_artifact_descriptor_v1(&descriptor.encode())
+                .expect("canonical artifact descriptor"),
+            *descriptor
+        );
+    }
+    #[test]
     fn cache_metadata_decoders_use_fixed_payload_free_corruption_reasons() {
         let temp = tempfile::tempdir().expect("tempdir");
         let fixture = fixture(&temp, "metadata-decode");

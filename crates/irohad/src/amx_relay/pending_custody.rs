@@ -87,6 +87,12 @@ pub(super) struct PendingKey {
 }
 
 impl PendingKey {
+    /// The caller must hold the original observation lease and establish the
+    /// pre-sign Prepare grant refusal. Only an unused ordinary slot can yield.
+    pub(super) fn can_defer_unsigned_prepare(&self, progress: &Progress) -> bool {
+        matches!(self.kind, PendingKind::Carrier) && matches!(progress, Progress::Reserved)
+    }
+
     fn handoff_group(&self) -> Option<(Digest32, Hash, Hash)> {
         match self.kind {
             PendingKind::Carrier => None,
@@ -598,6 +604,59 @@ impl PendingCustody {
         }))
     }
 
+    // Only the disposable first-carrier probe calls this. Check the signed
+    // record on disk without inventing a second custody wire format. The
+    // ordinary runner still imports the native checkpoint on restart.
+    #[cfg(any(test, feature = "test-network-disposable-broker"))]
+    pub(super) fn check_interrupted_publication(
+        &self,
+        plan: Digest32,
+        operation: &iroha::workflow::TransactionOperationV1,
+    ) -> Result<()> {
+        use iroha::workflow::TransactionStateV1 as State;
+        let _lock = self.acquire()?;
+        let inventory = self.inventory()?;
+        let [key] = inventory.pending.as_slice() else {
+            return Err(CustodyError::Binding);
+        };
+        if key.source_plan != plan || key.kind != PendingKind::Carrier {
+            return Err(CustodyError::Binding);
+        }
+        let saved = self
+            .recorded(&Slot::Pending(key.clone()))?
+            .ok_or(CustodyError::Binding)?;
+        match (operation.state, saved.progress) {
+            (
+                State::Planned
+                | State::Prepared
+                | State::Proving
+                | State::ReadyToSign
+                | State::Signed,
+                Progress::Reserved,
+            ) => Ok(()),
+            (State::Submitting | State::Pending, Progress::SignedCarrier { identity })
+                if operation.current_identity() == Some(identity) =>
+            {
+                Ok(())
+            }
+            (
+                State::Finalized,
+                Progress::Carrier {
+                    identity,
+                    target_height,
+                },
+            ) if operation.current_identity() == Some(identity)
+                && saved.height == Some(target_height)
+                && matches!(operation.attempts.as_slice(), [only] if only.evidence.as_ref().is_some_and(|ev|
+                        ev.kind == iroha::workflow::AttemptEvidenceKindV1::Applied
+                            && ev.block_height == Some(target_height))) =>
+            {
+                Ok(())
+            }
+            _ => Err(CustodyError::Binding),
+        }
+    }
+
     pub(super) fn load(&self, slot: &Slot) -> Result<Option<LoadedProgress>> {
         let Some((digest, body)) = self.read_body(&self.name(slot)?)? else {
             return Ok(None);
@@ -1044,8 +1103,10 @@ impl PendingCustody {
         Ok(domain_digest(DIGEST_DOMAIN, &[&bytes]))
     }
 
-    /// Route completion boundary only, after its original engine result is durable and the
-    /// final exact outcome/effect has been independently checked. Never call from `outcome()`.
+    /// Retire after a durable route result and independent outcome/effect verification.
+    /// A pre-sign Prepare grant refusal may also return an identity-free ordinary
+    /// reservation under its original lease. The unsigned journal and approval floor
+    /// survive, and retry must reserve again. Never call from `outcome()`.
     /// A rejected carrier alone does not complete its business obligation or authorize retry.
     pub(super) fn retire_after_durable_route_result(
         &self,

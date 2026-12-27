@@ -8,7 +8,7 @@ use std::{env, fs, path::Path};
 
 const CFG: &str = "sumeragi_p2p_mutation";
 const ENV: &str = "SUMERAGI_P2P_MUTATION";
-const IDS: &[&str] = &["NET1"];
+const IDS: &[&str] = &["NET1", "HC840"];
 
 fn main() {
     let values = IDS

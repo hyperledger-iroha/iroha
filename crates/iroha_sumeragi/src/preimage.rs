@@ -213,11 +213,13 @@ pub fn echo_preimage(instance: &Hash32, epoch: &EpochId, nonce: u64, height: u64
 }
 
 /// Preimage of `qc_digest(c)` (§3.3): `TAG_QC ‖ c.kind ‖ I ‖ E ‖ be64(c.height) ‖ be64(c.view) ‖
-/// c.block_hash ‖ c.result ‖ be32(len(c.signers)) ‖ c.signers ‖ c.agg_sig`.
+/// c.block_hash ‖ c.result ‖ be32(len(c.signers)) ‖ c.signers ‖ be32(len(c.agg_sig)) ‖ c.agg_sig`.
 // SPEC: `I` in qc_digest / tc_digest is taken from the certificate's own `instance` field (every
 // verified certificate has `instance == I`) (Appendix E, E13).
 pub fn qc_digest_preimage(qc: &Qc) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TAG_QC.len() + 1 + 32 + 16 + 64 + 4 + 8 + 96);
+    let mut out = Vec::with_capacity(
+        TAG_QC.len() + 1 + 32 + 16 + 64 + 4 + 8 + 4 + qc.agg_sig.as_bytes().len(),
+    );
     out.extend_from_slice(TAG_QC);
     out.push(qc.kind.byte());
     put_round(&mut out, &qc.instance, &qc.epoch, qc.height, qc.view);
@@ -225,7 +227,8 @@ pub fn qc_digest_preimage(qc: &Qc) -> Vec<u8> {
     out.extend_from_slice(qc.result.as_bytes());
     put_len32(&mut out, qc.signers.as_bytes().len());
     out.extend_from_slice(qc.signers.as_bytes());
-    out.extend_from_slice(&qc.agg_sig.0);
+    put_len32(&mut out, qc.agg_sig.as_bytes().len());
+    out.extend_from_slice(qc.agg_sig.as_bytes());
     out
 }
 
@@ -235,9 +238,11 @@ pub fn qc_digest(crypto: &dyn Crypto, qc: &Qc) -> Hash32 {
 }
 
 /// Preimage of `tc_digest(t)` (§3.3): `TAG_TC ‖ I ‖ E ‖ be64(t.height) ‖ be64(t.view) ‖
-/// be32(len(t.entries)) ‖ [be32(idx) ‖ enc(hq)]… ‖ t.agg_sig ‖ opt(t.high_pqc.map(qc_digest))`.
+/// be32(len(t.entries)) ‖ [be32(idx) ‖ enc(hq)]… ‖ be32(len(t.agg_sig)) ‖ t.agg_sig ‖ opt(t.high_pqc.map(qc_digest))`.
 pub fn tc_digest_preimage(crypto: &dyn Crypto, tc: &TimeoutCert) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TAG_TC.len() + 32 + 16 + 4 + tc.entries.len() * 13 + 96 + 33);
+    let mut out = Vec::with_capacity(
+        TAG_TC.len() + 32 + 16 + 4 + tc.entries.len() * 13 + 4 + tc.agg_sig.as_bytes().len() + 33,
+    );
     out.extend_from_slice(TAG_TC);
     put_round(&mut out, &tc.instance, &tc.epoch, tc.height, tc.view);
     put_len32(&mut out, tc.entries.len());
@@ -245,7 +250,8 @@ pub fn tc_digest_preimage(crypto: &dyn Crypto, tc: &TimeoutCert) -> Vec<u8> {
         out.extend_from_slice(&entry.signer.to_be_bytes());
         enc_view(&mut out, entry.hq);
     }
-    out.extend_from_slice(&tc.agg_sig.0);
+    put_len32(&mut out, tc.agg_sig.as_bytes().len());
+    out.extend_from_slice(tc.agg_sig.as_bytes());
     let high = tc.high_pqc.as_ref().map(|qc| qc_digest(crypto, qc));
     opt_digest(&mut out, high.as_ref());
     out
@@ -686,14 +692,14 @@ mod tests {
         assert_eq!(hex(&qc_pre), GOLDEN_QC_PREIMAGE);
         assert_eq!(
             qc_digest(&crypto, &qc).to_string(),
-            "3829668bed13775ef7e2e7420bc08ad3cbe755ad39a2296086a081dc0ac39f38"
+            "a7a26f1abdbdcc0b52c8ab8027dbd9f80a059959a3985c8d1b5b693463d4afb0"
         );
         let tc = golden_tc();
         let tc_pre = tc_digest_preimage(&crypto, &tc);
         assert_eq!(hex(&tc_pre), GOLDEN_TC_PREIMAGE);
         assert_eq!(
             tc_digest(&crypto, &tc).to_string(),
-            "8ec0784d9af32fb1f4d8da411972f008227c31fe01107e987452ff9313464df6"
+            "7697c5a0aa49f29d47d84705387f16f27ecb4bccb89d7ed0ddfb76b408b63069"
         );
         let tc_none = TimeoutCert {
             high_pqc: None,
@@ -717,7 +723,7 @@ mod tests {
         );
         assert_eq!(
             att_digest(&crypto, Some(&tc), Some(&qc)).to_string(),
-            "e4052eae246a84845a0effee595f8b4e30f6b139992463a8cc86afa049183260"
+            "7ef70ca29f7a2d2c8fcfcc4ddd6edb36cd2a36134741f20a4ed2c3c8bb6e723b"
         );
         assert_eq!(
             att_digest(&crypto, None, None).to_string(),
@@ -857,6 +863,6 @@ mod tests {
         );
     }
 
-    const GOLDEN_QC_PREIMAGE: &str = "73756d65726167692f71630211111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e00000000000000007000000000000000122222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333000000010b555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555";
-    const GOLDEN_TC_PREIMAGE: &str = "73756d65726167692f746311111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0000000000000000700000000000000020000000300000000000000000101000000000000000100000003010000000000000001666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666013829668bed13775ef7e2e7420bc08ad3cbe755ad39a2296086a081dc0ac39f38";
+    const GOLDEN_QC_PREIMAGE: &str = "73756d65726167692f71630211111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e00000000000000007000000000000000122222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333000000010b00000060555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555";
+    const GOLDEN_TC_PREIMAGE: &str = "73756d65726167692f746311111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e00000000000000007000000000000000200000003000000000000000001010000000000000001000000030100000000000000010000006066666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666601a7a26f1abdbdcc0b52c8ab8027dbd9f80a059959a3985c8d1b5b693463d4afb0";
 }

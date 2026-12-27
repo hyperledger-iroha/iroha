@@ -111,7 +111,7 @@ fn c10_restore_authenticates_original_manifest_and_binding_at_both_cuts() {
     use iroha_data_model::{ivm_c10::ContractManifestC10V1, smart_contract::ContractArtifactId};
     use iroha_model_base::topology::DataSpaceId;
 
-    let (bytes, embedded) = kotodama_lang::compiler::Compiler::new_c10()
+    let (bytes, embedded) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
             "seiyaku Stored { view fn amount() authorize(anyone) -> int { return 4; } }",
         )

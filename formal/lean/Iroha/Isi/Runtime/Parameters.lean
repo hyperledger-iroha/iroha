@@ -1,4 +1,4 @@
-import Iroha.Isi.Runtime.Common
+import Iroha.Isi.VotingUpgrade
 
 /-! Tables and shared checks of SetParameter. Custom payloads are naturals with typed projections;
 their canonical decoding and the complete parameter-graph admission are parameters. Configuration
@@ -78,6 +78,8 @@ structure State where
   height : Nat
   /-- `block_hashes.is_empty()`. -/
   noHistory : Bool
+  /-- The original signed Global genesis header, entrypoint and input index match this transaction. -/
+  authenticatedGlobalInput : Bool
   sumeragi : Sumeragi
   block : Block
   transaction : TxKey → Nat
@@ -103,6 +105,35 @@ structure State where
   /-- One-use direct genesis source of the candidate-testing policy: payload and authority. -/
   candidate : Option (Nat × AccountId)
   callback : Bool
+  /-- `asset_uid_enrollment::require_active_beneficial` on the Global bucket of an asset and account:
+  enrollment does not govern the asset, or the account has an enabled enrollment. -/
+  beneficial : AssetDefId → AccountId → Bool
+
+/-- Projection of the authenticated validator epoch for the executing block. -/
+structure VotingEpoch where
+  network : Nat
+  index : Nat
+  npos : Bool
+  incumbent : VotingUpgrade.Suite
+
+structure VotingInputs where
+  network : Nat
+  /-- The ready schedule at this height, absent if unavailable or invalid. -/
+  ready : Nat → Option VotingEpoch
+  /-- Closed payload decoding. Order geometry is checked separately, including for prior orders. -/
+  decode : Nat → Option VotingUpgrade.Order
+  /-- The unique payload token for the exact JSON string `"v1"`. -/
+  pqV1 : Nat
+
+/-- The qualified attempt latency, committed fast-pause hold, and canonical default payloads
+used by `check_continuity`. Qualification against the executing world is an input. -/
+structure SccpService where
+  bound : Nat
+  hold : Nat
+  defaultPolicy : String → Nat
+
+def SccpService.covered (q : SccpService) : Bool :=
+  q.bound != 0 && decide (q.bound < u64Max) && decide (q.bound ≤ q.hold)
 
 structure Env where
   /-- Admission of the complete successor parameter graph. -/
@@ -115,13 +146,34 @@ structure Env where
   codeCap : Nat → Option Nat
   cadence : Nat → Option Nat
   fee : Nat → Option FeePolicy
+  /-- Decode the canonical I105 account from the SCCP operator custom parameter. -/
+  operatorAccount : Nat → Option AccountId
+  /-- Decode the staking asset, escrow and slash sink of a `PublicLaneStakingPolicy` payload. -/
+  stakingCustody : Nat → Option (AssetDefId × AccountId × AccountId)
+  /-- Validate the proposed root policy in the executing selection. A signed
+  private root with sponsorship selected requires distinct sink and vault accounts. -/
   feeScopeOk : Nat → Nat → Bool
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool
-  /-- Typed decoding and transition of every other typed identity, from its committed predecessor. -/
+  /-- Typed decoding and transition of every other typed identity, from its committed predecessor.
+  On a root founded with `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1`,
+  `runtime_sorafs_reliability_foundation_v1`, `runtime_citizen_referenda_foundation_v1`,
+  `runtime_sccp_citizen_referenda_foundation_v1`, `runtime_npos_election_foundation_v1`,
+  `runtime_commission_only_foundation_v1`, `runtime_axt_source_receipts_foundation_v1` or any other
+  name that `names_global_foundation` accepts, this includes, for that name, the original
+  `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.
+  The Rust caller supplies that authenticated context. A later governed activation leaves the
+  same name subject to ordinary custom parameter admission. The accounts that a staking policy
+  names are checked by `stakingGuards`. -/
   typedOk : String → State → Option Nat → Nat → Bool
   /-- The private-settlement update with its schedule height set to the executing height. -/
   schedule : Nat → Nat → Nat
+  voting : VotingInputs
+  qualified : State → Option SccpService
+
+/-- Genesis can assemble the signed inputs in either order. -/
+def protectedService (e : Env) (s : State) : Option SccpService :=
+  if s.height == 1 || !s.sccp then none else e.qualified s
 
 def canSet : Perm := ⟨"CanSetParameters", []⟩
 def canSetHijiri : Perm := ⟨"CanSetHijiriParameters", []⟩

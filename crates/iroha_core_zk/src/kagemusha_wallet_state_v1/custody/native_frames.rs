@@ -127,6 +127,12 @@ impl KagemushaWalletAdvanceCapsuleV1 for NativeCapsuleV1 {
             Self::Suffix(_) => None,
         }
     }
+    fn issues_payment(&self) -> bool {
+        match self {
+            Self::Ordinary(value) => value.issues_payment(),
+            Self::Suffix(_) => false,
+        }
+    }
     fn capacity_class(&self) -> KagemushaWalletCapacityClassV1 {
         match self {
             Self::Ordinary(v) => v.capacity_class(),

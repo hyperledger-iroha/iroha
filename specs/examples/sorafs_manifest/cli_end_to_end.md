@@ -1,109 +1,111 @@
 ---
-title: "SoraFS Manifest CLI End-to-End Example"
+title: "SoraFS manifest CLI end-to-end example"
 ---
 
-# SoraFS Manifest CLI End-to-End Example
+# SoraFS manifest CLI end-to-end example
 
-This example walks through publishing a documentation build to SoraFS using the
-`sorafs_manifest_builder` CLI together with the deterministic chunking fixtures
-described in the SoraFS Architecture RFC. The flow covers manifest generation,
-expectation checks, fetch-plan validation, and proof-of-retrieval rehearsal so
-teams can embed the same steps in CI.
+Run the first three steps in the same Bash session from the repository root.
+They use the [201-byte CI payload](../../../fixtures/sorafs_manifest/ci_sample/payload.txt),
+the Rust workspace and OpenSSL. They require no running node. The final section
+describes a separate, authorized registry operation.
 
-## Prerequisites
+## 1. Build the signed manifest and CAR
 
-- Workspace cloned and toolchain ready (`cargo`, `rustc`).
-- Fixtures from `fixtures/sorafs_chunker` available so expectation values can be
-  derived (for production runs, pull the values from the migration ledger entry
-  associated with the artifact).
-- Sample payload directory to publish (this example uses `docs/book`).
-
-## Step 1 — Generate manifest, CAR, signatures, and fetch plan
+Use a fresh output directory and a disposable Ed25519 seed for this local
+exercise. The builder reads exactly 32 raw bytes from an owner-only file and
+rejects symlinks in its path. The subshell removes the seed on exit.
 
 ```bash
-cargo run -p sorafs_car --bin sorafs_manifest_builder -- docs/book \
-  --manifest-out target/sorafs/docs.manifest \
-  --manifest-signatures-out target/sorafs/docs.manifest_signatures.json \
-  --car-out target/sorafs/docs.car \
-  --chunk-fetch-plan-out target/sorafs/docs.fetch_plan.json \
-  --car-digest=<expected-full-carv2-blake3-hex> \
-  --car-size=429391872 \
-  --root-cid=f40101d0cfa9be459f4a4ba4da51990b75aef262ef546270db0e42d37728755d \
-  --dag-codec=0x71 \
-  --chunker-profile=sorafs.sf1@1.0.0
+sample=fixtures/sorafs_manifest/ci_sample
+out=$(mktemp -d) &&
+out=$(cd "$out" && pwd -P) &&
+(
+  set -eu
+  umask 077
+  trap 'rm -f "$out/council.seed"' EXIT
+  openssl rand -out "$out/council.seed" 32
+  cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- \
+    "$sample/payload.txt" \
+    --chunker-profile=sorafs.sf1@1.0.0 --retention-epoch=86400 \
+    --council-signing-key-file="$out/council.seed" \
+    --plan="$sample/chunk_plan.json" \
+    --car-digest=ae5bb8b4a865ad70cbc10cbfebf5e401c5f50d94daf566bceba915c9133c71b7 \
+    --car-size=576 --dag-codec=0x71 \
+    --root-cid=01711f20afa75d37145ffadc47028831f40f884dd75630d4dc633e5661369db9c7a0d3f0 \
+    --manifest-out="$out/manifest.to" \
+    --manifest-signatures-out="$out/approval.json" \
+    --car-out="$out/payload.car" --chunk-fetch-plan-out="$out/plan.json" \
+    --por-proof=0:0:0 --por-proof-out="$out/proof.json" \
+    --json-out="$out/build.json"
+  cmp "$sample/payload.car" "$out/payload.car"
+)
 ```
 
-The `<expected-full-carv2-blake3-hex>` value is the lowercase BLAKE3-256 digest
-of the complete canonical CARv2 archive (pragma, header, embedded CARv1 payload,
-and index). Do not substitute the separate SF1 chunk-plan SHA3-256 digest.
+The [CAR summary](../../../fixtures/sorafs_manifest/ci_sample/car_summary.json)
+records the size, root CID and BLAKE3 digest of the entire CARv2 archive.
+The [fetch plan](../../../fixtures/sorafs_manifest/ci_sample/chunk_plan.json)
+commits to the raw payload and its ordered chunk ranges. The builder checks
+both sets of expectations. Stop if any command fails.
 
-The command:
+The embedded council signature covers the digest of the manifest with its
+signature list removed. The separate approval in `approval.json` signs the
+final manifest digest. The disposable key changes the signed manifest on
+each run. It has no authority on a deployed network.
 
-- Streams the payload through `ChunkProfile::DEFAULT`.
-- Emits a CARv2 archive plus the strict `sorafs.chunk_fetch_plan.v1` object,
-  binding the ordered chunk ranges to the complete-payload BLAKE3 digest.
-- Builds a `ManifestV1` record, verifies manifest signatures (if provided), and
-  writes the envelope.
-- Enforces expectation flags so the run fails if bytes drift.
+## 2. Verify a proof of retrievability
 
-## Step 2 — Verify outputs with chunk store + PoR rehearsal
+Rebuild the chunk store from the original payload and verify the builder's
+proof for chunk 0, segment 0, leaf 0 against the resulting tree root.
 
 ```bash
 cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- \
-  target/sorafs/docs.car \
-  --manifest target/sorafs/docs.manifest \
-  --report-out target/sorafs/docs.manifest_report.json \
-  --por-json-out target/sorafs/docs.por.json
+  --profile=sorafs.sf1@1.0.0 --por-proof-verify="$out/proof.json" \
+  --json-out="$out/store.json" --por-json-out="$out/tree.json" \
+  "$sample/payload.txt"
 ```
 
-This replays the CAR through the deterministic chunk store, derives the
-Proof-of-Retrievability sampling tree, and emits a manifest report suitable for
-governance review.
+A successful check reports `"por_proof_verified": true` in `store.json`.
 
-## Step 3 — Simulate multi-provider retrieval
+## 3. Reassemble the payload
+
+The local provider serves raw payload bytes. Fetch offsets refer to those
+bytes, while the CAR includes additional headers, blocks and an index.
+This fixture has one chunk. Use a larger payload with separate provider
+copies to exercise scheduling across multiple providers.
 
 ```bash
-cargo run -p sorafs_car --bin sorafs_fetch -- \
-  --plan=target/sorafs/docs.fetch_plan.json \
-  --provider=primary=target/sorafs/docs.car \
-  --chunk-receipts-out=target/sorafs/docs.chunk_receipts.json \
-  --json-out=target/sorafs/docs.fetch_report.json
+cargo run -p sorafs_car --features cli --bin sorafs_fetch -- \
+  --plan="$out/plan.json" --manifest="$out/manifest.to" \
+  --provider=primary="$sample/payload.txt" --allow-implicit-provider-metadata \
+  --output="$out/assembled.txt" --chunk-receipts-out="$out/receipts.json" \
+  --json-out="$out/fetch.json" &&
+  cmp "$sample/payload.txt" "$out/assembled.txt"
 ```
 
-For CI environments, provide separate payload paths per provider (e.g., mounted
-fixtures) to exercise range scheduling and failure handling.
+The manifest lets the fetcher validate the plan and reconstruct the CAR
+commitments. The final comparison checks every recovered payload byte.
+Keep the reports in `$out` for inspection or remove the temporary outputs
+after the rehearsal.
 
-## Step 4 — Record ledger entry
+## Register a separately authorized manifest
 
-Log the publication in `specs/sorafs/migration_ledger.md`, capturing:
-
-- Manifest CID, CAR digest, and council signature hash.
-- Status (`Draft`, `Staging`, `Pinned`).
-- Links to CI runs or governance tickets.
-
-## Step 5 — Pin via governance tooling (when registry is live)
-
-Once the Pin Registry is deployed (Milestone M2 in the migration roadmap),
-submit the manifest through the CLI:
+Registration submits a fee-paying transaction. Use a configured `iroha`
+client for the intended network, a funded account and a canonical manifest
+that meets the network's pin policy. Its retention epoch must be later
+than the submission block's Unix timestamp in seconds. The fixture's
+`86400` is only for local replay. Set `RELEASE_MANIFEST` to the artifact
+path and `MANIFEST_DIGEST`
+to its final 64-character lowercase hexadecimal digest. Keep the disposable
+fixture and its approval local.
 
 ```bash
-cargo run -p sorafs_car --bin sorafs_manifest_builder -- docs/book \
-  --plan=target/sorafs/docs.fetch_plan.json \
-  --manifest-out target/sorafs/docs.manifest \
-  --manifest-signatures-in target/sorafs/docs.manifest_signatures.json \
-  --chunker-profile=sorafs.sf1@1.0.0 \
-  --council-signature-file <signer_hex>:path/to/signature.bin
-
-cargo run -p sorafs_cli --bin sorafs_pin -- propose \
-  --manifest target/sorafs/docs.manifest \
-  --manifest-signatures target/sorafs/docs.manifest_signatures.json
+iroha --fee-payer authority app sorafs pin register --manifest "$RELEASE_MANIFEST"
+iroha app sorafs pin show --digest "$MANIFEST_DIGEST"
 ```
 
-The proposal identifier and subsequent approval transaction hashes should be
-captured in the migration ledger entry for auditability.
-
-## Cleanup
-
-Artifacts under `target/sorafs/` can be archived or uploaded to staging nodes.
-Keep the manifest, signatures, CAR, and payload-bound fetch plan together so downstream
-operators and SDK teams can validate the deployment deterministically.
+Check the registry status after the transaction commits. If council approval
+is required, the pin starts in `Pending`. A separate `ApprovePinManifest`
+instruction must carry the council envelope for the registered digest.
+Otherwise the pin starts in `Approved`. Retain the manifest, CAR, fetch
+plan and approval evidence with the release records. The
+[migration ledger](../../sorafs/migration_ledger.md) tracks rollout milestones.

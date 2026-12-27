@@ -1,6 +1,8 @@
 name: Kotodama performance gate
 
 on:
+  push:
+    branches: [main]
   pull_request:
     paths:
       - ".github/workflows/kotodama_perf.yml"
@@ -15,6 +17,7 @@ on:
       - "crates/iroha_data_model_derive/**"
       - "crates/norito/**"
       - "crates/norito_derive/**"
+      - "crates/norito_derive_syntax/**"
       - "crates/kotodama_lang/Cargo.toml"
       - "crates/kotodama_lang/src/**"
       - "crates/kotodama_surface/Cargo.toml"
@@ -41,6 +44,7 @@ on:
       - "scripts/ivm_artifacts.tsv"
       - "pytests/scripts/check_kotodama_perf_test.py"
       - "pytests/scripts/kotodama_baseline_rustc_test.py"
+      - "pytests/scripts/sdk_ci_workflow_test.py"
       - "pytests/scripts/check_kotodama_docs_test.py"
       - "pytests/scripts/regenerate_kotodama_goldens_test.py"
       - "**/*.ko"
@@ -54,7 +58,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: kotodama-perf-${{ github.event.pull_request.number || github.ref }}
+  # Preserve every main push while coalescing updates to a pull request.
+  group: kotodama-perf-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -97,6 +102,7 @@ jobs:
           npm test --prefix javascript/iroha_js
 
   javascript-provenance-platforms:
+    if: github.event_name != 'push'
     name: JavaScript native provenance (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -117,8 +123,31 @@ jobs:
         run: npm ci --ignore-scripts --prefix javascript/iroha_js
       - name: Enforce platform-selected provenance tests with zero skips
         run: npm run test:native-provenance --prefix javascript/iroha_js
+      - name: Verify Windows publication, packed exports and clean npm installation
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: javascript/iroha_js
+        run: |
+          set -euo pipefail
+          node scripts/build-dist.mjs
+          # One file for each call: Node exits 0 when only some of several files exist.
+          for test_file in \
+            test/buildDistConcurrency.test.js test/copyNative.test.js \
+            test/scripts/npm-command.test.js test/scripts/record-release-provenance.test.js
+          do
+            node --test --test-name-pattern='staged file sync|native publication replaces|Windows npm tasks|host npm|recordReleaseProvenance|same-source publication|every publication failpoint|failed first publication' "$test_file"
+          done
+          for test_file in test/packageSurface.test.js \
+            test/canonicalRequest.browser.package.test.js test/classedRace.browser.package.test.js \
+            test/gameProofWorker.browser.package.test.js test/ivmArtifact.package.test.js \
+            test/privacyX509.package.test.js test/transactionCodec.package.test.js test/packageTypes.test.js
+          do
+            node --test "$test_file"
+          done
+          node scripts/package-install-smoke.mjs
 
   representative-regression:
+    if: github.event_name != 'push'
     name: Measure representative performance
     needs: prepare-candidate
     # All three authenticated references and the candidate are measured on this VM.
@@ -572,6 +601,7 @@ jobs:
           retention-days: 90
 
   prepare-candidate:
+    if: github.event_name != 'push'
     name: Prepare candidate benchmark (${{ matrix.lane }})
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -623,6 +653,7 @@ jobs:
         run: echo "${LANE}_id=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
 
   release-artifacts:
+    if: github.event_name != 'push'
     needs: representative-regression
     runs-on: ubuntu-24.04
     timeout-minutes: 360
@@ -680,7 +711,7 @@ jobs:
     # Preserve the original required check across both runner allocations.
     name: representative-regression
     needs: [representative-regression, release-artifacts]
-    if: ${{ always() }}
+    if: ${{ always() && github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

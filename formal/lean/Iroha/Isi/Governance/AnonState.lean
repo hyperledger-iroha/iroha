@@ -4,7 +4,7 @@ import Iroha.Isi.Governance.ParliamentState
 # The anonymous Parliament family: state and reducer steps
 
 `AnonymousParliamentAttemptStateV1` as far as transactions read and write it
-(`governance/parliament_anonymous/{deliberation,election,credentials}.rs`). The positioned
+(`governance/parliament_anonymous/{deliberation,election,capacity,credentials}.rs`). The positioned
 block-start pass, which draws, seals, opens, closes and enacts, is not a transaction. Bodies,
 statuses, seats and quorums are those of the plain family.
 -/
@@ -74,6 +74,7 @@ structure Policy where
   /-- `binding_ballot_policies(tier)` succeeds. -/
   ballots : Nat → Bool
   target : Body → Nat
+  alternateCap : Body → Nat
 
 structure Attempt where
   id : Nat
@@ -95,6 +96,8 @@ structure Attempt where
   /-- Newest first. -/
   generations : List Generation
   bodies : Table Body BodyState
+  /-- Canonical Norito frame length of the retained proposal, including provenance. -/
+  proposalBytes : Nat
 
 abbrev Step := List (Bool × Err) × Attempt
 
@@ -108,6 +111,82 @@ def terminal : Status → Bool
 def Attempt.isActive (a : Attempt) (id : Nat) : Bool := a.id == id && a.status == .active
 
 def binding (b : Body) : Bool := b == .policy || b == .confirmation
+
+/-! ## V1 attempt transcript reservation
+
+The input is the validated, frozen role table. Its ten roles with at most 1,000 seats
+and 1,000 alternates each keep all products within u32. We compare the sums before
+charging, equivalent to checked subtraction from the 16 MiB cap. Frame lengths are
+observations of the canonical encoder. A local codec refusal produces no transition. -/
+namespace Capacity
+
+def maxBytes : Nat := 16 * 1024 * 1024
+def maxCandidates : Nat := 65536
+def generationBytes : Nat := 16 * 1024
+def fullSnapshot : Nat := generationBytes + 64 * maxCandidates
+
+structure Budget where
+  spent : Nat
+  required : Nat
+  deriving DecidableEq
+
+def Budget.room (b : Budget) : Bool := decide (b.spent + b.required ≤ maxBytes)
+
+def invitations (p : Policy) (b : Body) : Nat := p.target b + p.alternateCap b
+
+/-- Before Confirmation an entire extra draw is reserved, even if no current
+ordinary election will require it. -/
+def drawBytes (p : Policy) (confirmation : Bool) : Nat :=
+  fullSnapshot + ((p.required.filter (fun b => (b == .confirmation) == confirmation)).map
+    (fun b => 192 * invitations p b)).sum
+
+def initial (p : Policy) (proposalBytes : Nat) : Option Budget :=
+  let roles := (p.required.map fun b =>
+    16 * 1024 + p.target b * (if binding b then 128 else 448)).sum
+  let start : Budget := ⟨proposalBytes + 128 * 1024 + roles,
+    drawBytes p false + drawBytes p true⟩
+  if start.room then some start else none
+
+def charge (p : Policy) (g : Generation) : Nat :=
+  generationBytes + 64 * g.candidates.length + (g.elections.map fun e =>
+    192 * min g.candidates.length (invitations p e.body)).sum
+
+def requiredFor (p : Policy) (previous : Budget) (g : Generation) : Nat :=
+  if g.elections.head?.any (·.body == .confirmation)
+  then drawBytes p true else previous.required
+
+/-- Process oldest first despite the model's newest-first list. A small draw
+cannot be admitted just because its own charge would fit the remaining bytes. -/
+def reserve (p : Policy) (proposalBytes : Nat) : List Generation → Option Budget
+  | [] => initial p proposalBytes
+  | g :: gs => do
+    let previous ← reserve p proposalBytes gs
+    let required := requiredFor p previous g
+    let spent := previous.spent + charge p g
+    if previous.spent + required ≤ maxBytes ∧ g.candidates.length ≤ maxCandidates ∧
+        (∀ e ∈ g.elections, e.body ∈ p.required) ∧ spent ≤ maxBytes
+    then some ⟨spent, required⟩ else none
+
+/-- Every accepted prefix has both the full reservation before the newest
+draw and the actual charge afterwards. No failed generation is released. -/
+theorem reserved_prefix {p bytes g gs current} (h : reserve p bytes (g :: gs) = some current) :
+    ∃ previous, reserve p bytes gs = some previous ∧
+      previous.spent + requiredFor p previous g ≤ maxBytes ∧ g.candidates.length ≤ maxCandidates ∧
+      current.spent = previous.spent + charge p g ∧ current.spent ≤ maxBytes ∧
+      current.required = requiredFor p previous g := by
+  cases old : reserve p bytes gs with
+  | none => simp [reserve, old] at h
+  | some previous =>
+    simp only [reserve, old, bind, Option.bind] at h
+    split at h
+    · rename_i fits
+      cases h
+      exact ⟨previous, rfl, fits.1, fits.2.1, rfl, fits.2.2.2, rfl⟩
+    · contradiction
+
+end Capacity
+
+def Attempt.reservation (a : Attempt) := Capacity.reserve a.policy a.proposalBytes a.generations
 
 /-- `randomness_redraws_used`. -/
 def Attempt.redraws (a : Attempt) : Nat :=
@@ -137,12 +216,21 @@ def Attempt.failed (a : Attempt) : List (Body × Nat) :=
   a.policy.required.filterMap fun b => (a.active b).bind fun x =>
     if noRoster x.1 x.2 then some (b, x.2.sequence) else none
 
-/-- `pending_exhaustion`. -/
+/-- `exhaustion_sequence` on the prospective transcript, including the latest draw.
+A zero threshold exhausts every failed body. An invalid prefix aborts registration. -/
+def Attempt.exhaustionSequence (a : Attempt) : Option Nat := do
+  let budget ← a.reservation
+  if a.redraws ≤ u32Max then
+    some (if !budget.room || decide (a.policy.maxRedraws ≤ a.redraws) then 0
+          else a.policy.maxRetries)
+  else none
+
+/-- `pending_exhaustion`. Only an active attempt's latest capacity evidence
+requests a block-start rejection. The registration itself leaves it active. -/
 def Attempt.exhausted (a : Attempt) : Bool :=
   a.status == .active && a.generations.head?.any fun g =>
     (match g.status with | .evidence _ => true | _ => false) &&
-    g.elections.any (fun e => decide (a.policy.maxRetries ≤ e.sequence) ||
-      decide (a.policy.maxRedraws ≤ a.redraws))
+    a.exhaustionSequence.any (fun limit => g.elections.any (fun e => decide (limit ≤ e.sequence)))
 
 /-- `register_generation`; `electionId` is the pure derivation. -/
 def registerGeneration (electionId : Nat → Body → Nat → Nat) (a : Attempt) (bodies : List (Body × Nat))
@@ -152,11 +240,13 @@ def registerGeneration (electionId : Nat → Body → Nat → Nat) (a : Attempt)
   let g : Generation := ⟨h, a.nextSlot h, cs, bodies.map (fun b =>
     ⟨b.1, b.2, electionId a.id b.1 b.2, [], [], [], [], none⟩),
     if evidence then .evidence now else .awaiting⟩
+  let next := { a with
+    riskLocked := a.riskLocked || bodies.any (·.1 == .policy)
+    generations := g :: a.generations }
   ([(h != 0, .malformed), (snapshot, .policy), (!cs.isEmpty || evidence, .policy), (a.redrawOk, .policy),
     (decide (1 ≤ a.policy.cadence ∧ a.nextSlot h + 1 ≤ u64Max), .arithmetic),
     (bodies.all (fun b => decide (b.2 ≤ a.policy.maxRetries) && a.policy.required.contains b.1 &&
       (evidence || decide (1 ≤ a.policy.target b.1 ∧ h < a.nextSlot h))), .policy),
-    (!locks || a.policy.ballots a.risk, .policy)],
-   { a with riskLocked := a.riskLocked || bodies.any (·.1 == .policy), generations := g :: a.generations })
+    (!locks || a.policy.ballots a.risk, .policy), (next.exhaustionSequence.isSome, .policy)], next)
 
 end Iroha.Isi.Governance.Anonymous

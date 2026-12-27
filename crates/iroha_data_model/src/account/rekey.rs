@@ -332,14 +332,6 @@ pub struct AccountRekeyRecord {
     pub active_account_id: AccountId,
     /// Historical concrete account ids retained for continuity and audit trails.
     pub previous_account_ids: Vec<AccountId>,
-    /// Current single-key signatory when the active account is directly key-controlled.
-    ///
-    /// Multisig-controlled accounts do not expose a single signatory, so this remains `None`
-    /// for alias-backed multisig identities.
-    #[norito(required)]
-    pub active_signatory: Option<PublicKey>,
-    /// Historical single-key signatories retained for audit trails.
-    pub previous_signatories: Vec<PublicKey>,
     /// Typed provenance for every transition in `previous_account_ids`.
     ///
     /// Its length must exactly match `previous_account_ids`; records without history carry an
@@ -360,10 +352,8 @@ impl AccountRekeyRecord {
     pub fn new(label: AccountAlias, active_account_id: AccountId) -> Self {
         Self {
             label,
-            active_signatory: active_account_id.try_signatory().cloned(),
             active_account_id,
             previous_account_ids: Vec::new(),
-            previous_signatories: Vec::new(),
             transition_provenance: Vec::new(),
         }
     }
@@ -386,21 +376,14 @@ impl AccountRekeyRecord {
             return Ok(self.clone());
         }
         self.validate_transition_provenance()?;
-        let active_signatory = next_account_id.try_signatory().cloned();
         let mut previous_account_ids = self.previous_account_ids.clone();
         previous_account_ids.push(self.active_account_id.clone());
         let mut transition_provenance = self.transition_provenance.clone();
         transition_provenance.push(provenance);
-        let mut previous_signatories = self.previous_signatories.clone();
-        if let Some(active_signatory) = self.active_signatory.as_ref() {
-            previous_signatories.push(active_signatory.clone());
-        }
         Ok(Self {
             label: self.label.clone(),
             active_account_id: next_account_id,
             previous_account_ids,
-            active_signatory,
-            previous_signatories,
             transition_provenance,
         })
     }
@@ -553,7 +536,10 @@ mod rekey_record_tests {
         let record = AccountRekeyRecord::new(alias(), account_id());
         let value = norito::json::to_value(&record).expect("serialize current rekey record");
         let object = value.as_object().expect("rekey record JSON object");
-        assert!(object.contains_key("active_signatory"));
+        // The signatory fields left the record at the flip (section 6.10):
+        // the IDs' own records resolve the controllers.
+        assert!(!object.contains_key("active_signatory"));
+        assert!(!object.contains_key("previous_signatories"));
         assert_eq!(
             object
                 .get("transition_provenance")
@@ -561,7 +547,7 @@ mod rekey_record_tests {
                 .map(Vec::len),
             Some(0)
         );
-        for field in ["active_signatory", "transition_provenance"] {
+        for field in ["active_account_id", "transition_provenance"] {
             let mut missing = value.clone();
             missing
                 .as_object_mut()

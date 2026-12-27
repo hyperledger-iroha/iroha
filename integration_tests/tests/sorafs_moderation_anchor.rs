@@ -873,6 +873,10 @@ async fn assert_exact_first_post_deadline_anchor(
             "peer {index} anchor timestamp differs from its committed header"
         );
         ensure!(
+            block.header().prev_block_hash() == Some(previous.hash()),
+            "peer {index} anchor does not extend its retained predecessor"
+        );
+        ensure!(
             previous.header().creation_time().as_millis()
                 <= u128::from(registration_deadline_unix_ms),
             "peer {index} retained an earlier committed post-deadline block before the anchor"
@@ -1046,6 +1050,9 @@ fn four_peer_moderation_challenge_settlements_converge_and_conserve_bonds() -> R
 async fn four_peer_moderation_challenge_settlements_converge_and_conserve_bonds_impl() -> Result<()>
 {
     init_instruction_registry();
+    // The public circuit and its deterministic parameters do not depend on the appeal.
+    // Set them up before starting the validators and opening registration.
+    sorafs_manifest::pop_credentials::pop_membership_verifier_material_v1()?.validate()?;
     let voting_asset_id: AssetDefinitionId =
         iroha_config::parameters::defaults::governance::voting_asset_id()
             .parse()
@@ -1126,9 +1133,10 @@ async fn four_peer_moderation_challenge_settlements_converge_and_conserve_bonds_
     )
     .await?;
 
-    // Two independently generated membership proofs and their signed admission checks must
-    // finish within the real registration window, including on debug/CI hardware.
-    let registration_deadline_unix_ms = unix_time_ms()?.saturating_add(180_000);
+    // The signed intake fixes the registration deadline, and the challenge binds
+    // the committed snapshot. Allow ten minutes for both real presentations,
+    // their native checks and the two read barriers on a loaded debug host.
+    let registration_deadline_unix_ms = unix_time_ms()?.saturating_add(600_000);
     let intake = settlement_appeal_intake(registration_deadline_unix_ms, policy_digest);
     let acceptance_deadline_unix_ms = intake.acceptance_deadline_unix_ms;
     let commit_deadline_unix_ms = intake.commit_deadline_unix_ms;
@@ -1184,28 +1192,28 @@ async fn four_peer_moderation_challenge_settlements_converge_and_conserve_bonds_
     let verifier_context = sorafs_moderation_pop_verifier_context_v1(appeal.intake_digest);
     let presentation_binding =
         sorafs_moderation_pop_presentation_binding_v1(appeal.intake_digest, &CARPENTER_ID)?;
-    let proof = material.proof(
-        challenge,
-        &verifier_context,
-        presentation_binding,
-        appeal.submitted_at_unix_ms / 1_000,
-    );
+    let second_binding =
+        sorafs_moderation_pop_presentation_binding_v1(appeal.intake_digest, &BOB_ID)?;
+    // Both recipients use the same committed challenge. Join both blocking
+    // provers before submitting any eligibility transaction, even on failure.
+    let material = std::sync::Arc::new(material);
+    let epoch = appeal.submitted_at_unix_ms / 1_000;
+    let present = |binding| {
+        let material = std::sync::Arc::clone(&material);
+        let context = verifier_context.clone();
+        tokio::task::spawn_blocking(move || material.proof(challenge, &context, binding, epoch))
+    };
+    let (proof, second_proof) =
+        tokio::join!(present(presentation_binding), present(second_binding));
+    let proof = proof.wrap_err("create Carpenter's moderation presentation")?;
+    let second_proof = second_proof.wrap_err("create Bob's moderation presentation")?;
     ensure!(
         proof.challenge_digest == challenge
             && proof.verifier_context == verifier_context
             && proof.presentation_binding_digest == presentation_binding,
         "fixture PoP proof must bind the admitted appeal, shared context and Carpenter"
     );
-    let second_binding =
-        sorafs_moderation_pop_presentation_binding_v1(appeal.intake_digest, &BOB_ID)?;
-    // The prover validates its newly generated transcript against the requested recipient.
-    // This is a second valid presentation of one credential, not an edited proof envelope.
-    let second_proof = material.proof(
-        challenge,
-        &verifier_context,
-        second_binding,
-        appeal.submitted_at_unix_ms / 1_000,
-    );
+    // Each genuine presentation was verified against its own recipient.
     ensure!(
         second_binding != presentation_binding
             && second_proof.presentation_binding_digest == second_binding
@@ -1372,8 +1380,6 @@ async fn four_peer_moderation_challenge_settlements_converge_and_conserve_bonds_
             .all(|appeal| appeal.sortition_anchor == Some(anchor)),
         "four peers did not retain one byte-identical settlement sortition anchor"
     );
-    assert_exact_first_post_deadline_anchor(&network, anchor, registration_deadline_unix_ms)
-        .await?;
     submit_instructions(
         &bob,
         [FinalizeSorafsModerationSortition::new(
@@ -1609,7 +1615,9 @@ async fn four_peer_moderation_challenge_settlements_converge_and_conserve_bonds_
         },
     )
     .await?;
-    Ok(())
+    // The four peers agreed on the anchor before sortition. Replay its immutable
+    // history after settlement so those reads cannot consume a juror's acceptance window.
+    assert_exact_first_post_deadline_anchor(&network, anchor, registration_deadline_unix_ms).await
 }
 
 #[test]

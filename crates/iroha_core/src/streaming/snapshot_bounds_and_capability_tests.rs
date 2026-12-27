@@ -160,7 +160,7 @@ fn snapshot_persist_roundtrip() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let snapshot_path = dir.path().join("sessions.norito");
     let publisher_keys = checked_random_ed25519_keypair();
-    let viewer_keys = checked_random_keypair();
+    let viewer_keys = checked_random_ed25519_keypair();
     let publisher_peer = make_peer(&publisher_keys, 17001);
     let viewer_peer = make_peer(&viewer_keys, 17002);
     let session_id = hash_with(0x55);
@@ -251,7 +251,7 @@ fn snapshot_load_promotes_temp_file() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let snapshot_path = dir.path().join("sessions.norito");
     let publisher_keys = checked_random_ed25519_keypair();
-    let viewer_keys = checked_random_keypair();
+    let viewer_keys = checked_random_ed25519_keypair();
     let publisher_peer = make_peer(&publisher_keys, 18001);
     let viewer_peer = make_peer(&viewer_keys, 18002);
     let session_id = hash_with(0x5A);

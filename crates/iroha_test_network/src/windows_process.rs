@@ -55,6 +55,7 @@ mod tests {
     fn current_process_is_alive_and_idle_is_not_a_permit_owner() {
         assert_eq!(pid_alive(std::process::id()), Some(true));
         assert_eq!(pid_alive(0), None);
+        assert!(!crate::process_has_exited(0));
     }
 
     #[test]
@@ -72,10 +73,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "launched with a parent-owned stdin pipe by the process lifetime test"]
     fn process_child() {
-        if std::env::var_os(CHILD_ENV).is_none() {
-            return;
-        }
+        assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("1"));
         let mut input = Vec::new();
         std::io::stdin()
             .read_to_end(&mut input)
@@ -89,6 +89,7 @@ mod tests {
     fn original_child_changes_from_alive_to_dead_even_with_exit_code_259() {
         let mut child = Command::new(std::env::current_exe().expect("test executable"))
             .args([
+                "--ignored",
                 "--exact",
                 "windows_process::tests::process_child",
                 "--nocapture",
@@ -100,10 +101,12 @@ mod tests {
             .spawn()
             .expect("start native child");
         assert_eq!(pid_alive(child.id()), Some(true));
+        assert!(!crate::process_has_exited(child.id()));
         drop(child.stdin.take());
         assert_eq!(child.wait().expect("native child exit").code(), Some(259));
         // Child retains its original process handle, so the PID still names
         // that terminated object for this observation, without PID reuse.
         assert_eq!(pid_alive(child.id()), Some(false));
+        assert!(crate::process_has_exited(child.id()));
     }
 }

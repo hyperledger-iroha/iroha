@@ -2,7 +2,9 @@ import Iroha.Isi.Registry.SignatorySafety
 
 /-! Catalog entries for AddSignatory, RemoveSignatory and SetAccountQuorum. Controller keys, key
 ordering, account derivation and canonical encodings are inputs; role and account events are
-omitted. The authority reads project the alias tables that the identity change later writes. -/
+omitted. The authority reads project the alias tables that the identity change later writes. The
+native record projects the policy of the account's controller record, its only stored copy, and the
+TTL of its native state; the identity change also records the controller of the new identity. -/
 namespace Iroha.Isi.Registry
 open Iroha.Isi.Account.Rekey
 open Iroha.Isi.Account.Rekey.Whole (Codec)
@@ -50,6 +52,13 @@ theorem record {c who target key} {w v : World State} (h : (exec c who target ke
   obtain ⟨a,b,d,e⟩ := Signatory.edited_add he
   exact ⟨r,hr,hn,b,d,a,e,q1,q2⟩
 
+theorem referenda {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v)) :
+    ∃ r, Signatory.prepared c (.add key) (Signatory.wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) :=
+  Signatory.referenda h
+
 theorem objects {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v))
     (exact : Ownership.Exact w.fam.whole.owners) : Ownership.Exact v.fam.whole.owners := Signatory.objects h exact
 
@@ -71,10 +80,11 @@ isi "iroha.instruction.v1::transparent::AddSignatory" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for AddSignatory {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_policy_from_spec(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_with_signatory(",
+    "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_quorum_reachable(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_signatories_are_single(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn write_rekeyed_controller_record(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn load_multisig_account_state_optional(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
@@ -87,7 +97,7 @@ isi "iroha.instruction.v1::transparent::AddSignatory" where
   effects := [within]
   authority := [authority, foreign_needs_token]
   conservation := [conservation, balances]
-  invariant := [record, objects, records, backed]
+  invariant := [record, objects, records, referenda, backed]
   property := [stranded_counterexample]
 
 end AddSignatory
@@ -134,6 +144,13 @@ theorem record {c who target key} {w v : World State} (h : (exec c who target ke
   obtain ⟨a,b,d,e⟩ := Signatory.edited_remove he
   exact ⟨r,hr,hn,a,b,d,e,q1,q2⟩
 
+theorem referenda {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v)) :
+    ∃ r, Signatory.prepared c (.remove key) (Signatory.wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) :=
+  Signatory.referenda h
+
 theorem objects {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v))
     (exact : Ownership.Exact w.fam.whole.owners) : Ownership.Exact v.fam.whole.owners := Signatory.objects h exact
 
@@ -155,10 +172,11 @@ isi "iroha.instruction.v1::transparent::RemoveSignatory" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for RemoveSignatory {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_policy_from_spec(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_without_signatory(",
+    "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_quorum_reachable(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_signatories_are_single(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn write_rekeyed_controller_record(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn load_multisig_account_state_optional(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
@@ -170,7 +188,7 @@ isi "iroha.instruction.v1::transparent::RemoveSignatory" where
   effects := [within]
   authority := [authority, foreign_needs_token]
   conservation := [conservation, balances]
-  invariant := [record, objects, records, backed]
+  invariant := [record, objects, records, referenda, backed]
   property := [stranded_counterexample]
 
 end RemoveSignatory
@@ -215,6 +233,13 @@ theorem record {c who target q nz} {w v : World State} (h : (exec c who target q
   have hq : r.next.spec.quorum = q := by rw [eq]
   exact ⟨r,hr,hn,eq,hq ▸ q2⟩
 
+theorem referenda {c who target q nz} {w v : World State} (h : (exec c who target q nz).run w = .ok ((),v)) :
+    ∃ r, Signatory.prepared c (.quorum q nz) (Signatory.wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) :=
+  Signatory.referenda h
+
 theorem objects {c who target q nz} {w v : World State} (h : (exec c who target q nz).run w = .ok ((),v))
     (exact : Ownership.Exact w.fam.whole.owners) : Ownership.Exact v.fam.whole.owners := Signatory.objects h exact
 
@@ -236,10 +261,11 @@ isi "iroha.instruction.v1::transparent::SetAccountQuorum" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for SetAccountQuorum {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_policy_from_spec(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_with_threshold(",
+    "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_quorum_reachable(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_signatories_are_single(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn write_rekeyed_controller_record(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn load_multisig_account_state_optional(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
@@ -250,7 +276,7 @@ isi "iroha.instruction.v1::transparent::SetAccountQuorum" where
   effects := [within]
   authority := [authority, foreign_needs_token]
   conservation := [conservation, balances]
-  invariant := [record, objects, records, backed]
+  invariant := [record, objects, records, referenda, backed]
   property := [stranded_counterexample]
 
 end SetAccountQuorum

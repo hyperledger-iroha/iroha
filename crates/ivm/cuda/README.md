@@ -40,10 +40,12 @@ measure a toolkit image or establish device qualification.
 Python release owners read only the closed source literal through stable source
 custody, derive both expected pins from it and compare retained source/prebuilt
 identities. They do not authenticate a second PTX/signature format. Docker and Nix
-perform a thirteen-file regular/non-symlink inventory preflight only; Rust owns
-cryptographic admission. Shipping CUDA rejects current absence. The closed
-prebuilt V1 `acceleration` record retains its exact three fields and macOS
-no-CUDA invariant.
+accept either zero or all thirteen regular, direct bundle files. Rust owns
+cryptographic admission. A CPU-only release requires the source selection
+`None` and absence of all PTX and provenance files. Linux and Windows retain
+the `cuda` driver feature and record both CUDA pins as null in the signed
+prebuilt V1 `acceleration` record. macOS retains its Metal feature selection.
+CUDA image and hardware qualification always require a reviewed bundle.
 
 The generation digest is SHA-256 over
 `ivm-cuda-ptx-generation-v1\0` followed, in pinned family order, by each
@@ -192,7 +194,7 @@ the WSL system directory); Windows restricts `nvcuda.dll` lookup to System32.
 Missing drivers and missing symbols return CUDA errors and preserve CPU fallback.
 The driverless CI job exercises real dynamic loading with a small test library,
 builds `cust`, and proves that public bindings start without a driver. See
-[`vendor/cust_raw/UPSTREAM.md`](../../../../vendor/cust_raw/UPSTREAM.md).
+[`vendor/cust_raw/UPSTREAM.md`](../../../vendor/cust_raw/UPSTREAM.md).
 
 TODO: qualify complete ordinary default-target packaging after the PTX and signed
 provenance gates pass. Do not enable default CUDA before those artifacts exist.

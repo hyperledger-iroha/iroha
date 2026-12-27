@@ -16,9 +16,12 @@ pub(super) use reset_context::{
 #[cfg(any(target_os = "linux", test))]
 pub(super) use reset_context::{ResetArtifactIntentV1, validate_topology_intent};
 
-pub(super) fn topology_canary_request(bytes: &[u8]) -> Result<AccountOnboardingPlanRequestV1> {
+/// The intent's canary onboarding request and the canary public key text that binds it.
+pub(super) fn topology_canary_request(
+    bytes: &[u8],
+) -> Result<(AccountOnboardingPlanRequestV1, String)> {
     let (intent, _guard) = decode_reset_topology_intent(bytes)?;
-    Ok(intent.canary_onboarding_request)
+    Ok((intent.canary_onboarding_request, intent.canary_public_key))
 }
 
 /// Actual local inputs whose derived identities are written into the inventory.
@@ -47,7 +50,7 @@ pub(super) struct LocalInputs {
     /// Four pre-rendered FD200 units using --config-file beacon.toml, in validator order.
     #[arg(long, value_name = "PATH", num_args = 4)]
     beacon_validator_unit: Vec<PathBuf>,
-    /// Independently native-captured capability for the Mac edge owner.
+    /// Independently native-captured capability for the OVH edge owner.
     #[arg(long, value_name = "PATH")]
     native_edge_capability: PathBuf,
     /// Independently approved known-hosts; draft host pins must already match.
@@ -124,7 +127,9 @@ pub(super) fn prepare_beacon_inputs(args: &PrepareBeaconInputs) -> Result<()> {
             "public raw genesis manifest changed after bundle validation"
         ));
     }
-    if public.canary_onboarding_request != intent.canary_onboarding_request {
+    if public.canary_onboarding_request != intent.canary_onboarding_request
+        || public.canary_public_key.to_string() != intent.canary_public_key
+    {
         return Err(eyre!("topology canary differs from native public bundle"));
     }
     let slots = intent
@@ -382,6 +387,16 @@ pub(super) fn inherited_signing_key(_: u32, _: &PublicKey) -> Result<KeyPair> {
 }
 
 pub(super) fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_private_bounded(path, bytes, MAX_JSON_BYTES)
+}
+
+/// Check the caller's artifact bound before publication and again on the pinned file.
+pub(super) fn write_new_private_bounded(path: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    if bytes.is_empty() || u64::try_from(bytes.len())? > limit {
+        return Err(eyre!(
+            "release output is empty or exceeds its {limit}-byte bound"
+        ));
+    }
     validate_absolute_normal_path(path, "release output")?;
     let parent = path
         .parent()
@@ -396,7 +411,7 @@ pub(super) fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|_| eyre!("cannot publish fresh release output"))?;
     File::open(parent)?.sync_all()?;
     let pinned = pin_owner_private_file(path, "release output")?;
-    if zeroize::Zeroizing::new(pinned_bytes(&pinned, MAX_JSON_BYTES)?).as_slice() != bytes {
+    if zeroize::Zeroizing::new(pinned_bytes(&pinned, limit)?).as_slice() != bytes {
         return Err(eyre!(
             "published release output differs from the retained bytes"
         ));

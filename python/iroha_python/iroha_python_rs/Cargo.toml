@@ -13,7 +13,9 @@ name = "iroha_python_rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true }
+iroha_parliament_ballot = { workspace = true }
 iroha_crypto = { path = "../../../crates/iroha_crypto", features = ["node-crypto", "gost", "sm"], default-features = false }
 iroha_data_model = { path = "../../../crates/iroha_data_model", features = ["application-model"], default-features = false }
 iroha_primitives = { path = "../../../crates/iroha_primitives" }
@@ -39,7 +41,6 @@ hex = "0.4.3"
 base64 = { workspace = true }
 sha2 = "0.11.1"
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
-x25519-dalek = "3.0.0"
 futures = { workspace = true }
 blake3 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

@@ -21,26 +21,31 @@ pub(crate) mod execution;
 pub(crate) mod generic_carriers;
 pub mod ironwood;
 pub mod keyed_state;
+pub mod layout_upgrade;
 pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
 pub mod migration;
-pub(crate) mod mldsa87_transaction;
-pub use mldsa87_transaction::transaction_authorization_geometry;
-pub(crate) mod mldsa87_transaction_key_state;
 pub(crate) mod multisig_registration;
 pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
 pub(crate) mod native_game_capture;
 pub(crate) mod obligations;
+mod parliament_candidate_activation;
 pub(crate) mod restricted_dataspace_read;
 pub(crate) mod retirement;
+pub mod soracloud_service_permission;
 pub(crate) mod sorafs_authority;
+mod sorafs_reliability;
+pub mod stock_replay;
+pub use sorafs_reliability::sorafs_reliability_enabled;
 /// The owner-authorized, all-four-certified one-time Taira SoraFS transition.
 pub mod sorafs_repair;
 pub mod state_row_permission;
 pub mod state_scope_permission;
 pub mod taira_activation;
+pub mod taira_keyed_state;
+pub mod taira_parliament_bootstrap;
 pub mod taira_read_scope;
 
 use iroha_data_model::runtime::{
@@ -49,8 +54,26 @@ use iroha_data_model::runtime::{
 };
 use mv::storage::Storage;
 
-pub use catalog::{CatalogError, ReleaseCatalog, release_catalog};
+pub use catalog::citizen_referenda::citizen_referenda_enabled;
+pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
+pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
+pub(crate) use catalog::single_rebind::{
+    commission_only_registration, inrou_watermarks_enabled, nomination_weighted_election,
+};
+pub use catalog::{
+    CatalogError, ReleaseCatalog, commission_only_genesis_parameter, release_catalog,
+};
 pub use retirement::source_ownership;
+
+/// Selection to sign in an original child foundation recipe. This grants no
+/// authority to install the recipe on an already running root.
+///
+/// # Errors
+/// The release cannot construct or identify its exact child foundation.
+pub fn child_foundation_selection_id()
+-> Result<iroha_data_model::runtime::definition::SelectionId, CatalogError> {
+    Ok(release_catalog()?.child_foundation()?.0.id()?)
+}
 
 /// The definitions a new World is founded with: the baseline's.
 ///
@@ -113,7 +136,17 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::RUNTIME_RETIREMENT.module
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
-        || through == catalog::additions::MLDSA87_TRANSACTION_KEYS.module
+        || through == catalog::additions::SCCP_RISK.module
+        || through == catalog::additions::KAIGI_SESSIONS.module
+        || through == catalog::additions::NPOS_ELECTION.module
+        || through == catalog::additions::INROU_WATERMARKS.module
+        || through == catalog::additions::STAKING_COMMISSION.module
+        || through == catalog::additions::PRIVATE_SPONSORSHIP.module
+        || through == catalog::additions::CITIZEN_REFERENDA.module
+        || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
+        || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
+        || through == catalog::additions::SORAFS_RELIABILITY.module
     {
         &catalog.additions[last..=last]
     } else {
@@ -121,11 +154,26 @@ pub fn activate_additions_for_testing(
     };
     for addition in additions {
         let current = block.runtime_selection.get().clone();
+        if addition.module == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
+            && private_settlement_padding_enabled(&current).map_err(|error| error.to_string())?
+        {
+            continue;
+        }
         if current.active.contains(&addition.implementation)
+            || (addition.module == catalog::additions::PARLIAMENT_ANONYMOUS.module
+                && parliament_anonymous_installed(&current)?)
             || (addition.module == catalog::additions::IVM_C10.module
                 && catalog::ivm_c10::selected(&current))
             || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module
-                || addition.module == catalog::additions::MULTISIG_REGISTRATION.module)
+                || addition.module == catalog::additions::SCCP_RISK.module
+                || addition.module == catalog::additions::KAIGI_SESSIONS.module
+                || addition.module == catalog::additions::NPOS_ELECTION.module
+                || addition.module == catalog::additions::INROU_WATERMARKS.module
+                || addition.module == catalog::additions::STAKING_COMMISSION.module
+                || addition.module == catalog::additions::PRIVATE_SPONSORSHIP.module
+                || addition.module == catalog::additions::CITIZEN_REFERENDA.module
+                || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
+                || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
                 && addition.rebinds.keys().all(|wire| {
                     current.bindings.iter().any(|binding| {
                         binding.wire_id == *wire
@@ -133,17 +181,6 @@ pub fn activate_additions_for_testing(
                                 == Some(addition.module)
                     })
                 }))
-            || (addition.module == catalog::additions::MLDSA87_TRANSACTION_KEYS.module
-                && catalog
-                    .service_enabled(
-                        current.services_profile,
-                        iroha_data_model::transaction::mldsa87::SERVICE_NAME,
-                        iroha_crypto::Hash::new(
-                            iroha_data_model::transaction::mldsa87::SERVICE_CLOSURE,
-                        )
-                        .into(),
-                    )
-                    .map_err(|error| error.to_string())?)
             || (addition.module == catalog::additions::SORAFS_AUTHORITY.module
                 && sorafs_authority_enabled(&current).map_err(|error| error.to_string())?)
         {
@@ -156,6 +193,17 @@ pub fn activate_additions_for_testing(
         let applied = change
             .apply(&current, &published)
             .map_err(|error| error.to_string())?;
+        catalog::private_sponsorship::check_transition(&block, &current, &applied.selection)
+            .map_err(|error| error.to_string())?;
+        catalog::private_settlement_padding::check_transition(&block, &current, &applied.selection)
+            .map_err(|error| error.to_string())?;
+        if addition.module == catalog::additions::SORAFS_RELIABILITY.module {
+            for (key, value) in
+                sorafs_reliability::check_transition(&block, &current, &applied.selection, 0)?
+            {
+                block.smart_contract_state.insert(key, value);
+            }
+        }
         for (definition, descriptor) in applied.published {
             block.runtime_definitions.insert(definition, descriptor);
         }
@@ -295,21 +343,27 @@ pub(crate) fn uninstalled_world_members(
 }
 
 /// Candidate modules for [`draft_addition`]: the additions of this release in activation order,
-/// then the keyed State profile, the typed committed parameters and the content-publishing
-/// permission. Drafting still refuses a candidate whose execution custody is incomplete.
+/// then keyed State, its AXT source receipt service, committed parameters and permissions.
+/// Drafting still refuses a candidate whose execution custody is incomplete.
 ///
 /// # Errors
 /// The catalog cannot be built (a build defect).
 pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
-    Ok(release_catalog()?
+    let catalog = release_catalog()?;
+    let verifiers: std::collections::BTreeSet<_> =
+        catalog.sccp_verifiers().map(|(name, _, _)| name).collect();
+    Ok(catalog
         .additions
         .iter()
         .map(|addition| addition.module)
+        .chain(verifiers)
         .chain([
             iroha_data_model::runtime::keyed_state::PROFILE_NAME,
+            iroha_data_model::runtime::axt_source_receipts::MODULE,
             catalog::parameters::MODULE,
             catalog::child_retirement::MODULE,
             content_publish_permission::MODULE,
+            soracloud_service_permission::MODULE,
             state_scope_permission::MODULE,
         ])
         .collect())
@@ -391,6 +445,15 @@ fn draft_addition_for_selection(
             qualification,
         );
     }
+    if module == soracloud_service_permission::MODULE {
+        return soracloud_service_permission::activation(
+            world.runtime_selection(),
+            &published,
+            network,
+            effective_height,
+            qualification,
+        );
+    }
     if module == content_publish_permission::MODULE {
         return content_publish_permission::activation(
             world.runtime_selection(),
@@ -415,6 +478,16 @@ fn draft_addition_for_selection(
             module: module.into(),
             reason: error.to_string(),
         })?;
+    catalog::private_sponsorship::check_transition(
+        world,
+        world.runtime_selection(),
+        &successor.selection,
+    )?;
+    catalog::private_settlement_padding::check_transition(
+        world,
+        world.runtime_selection(),
+        &successor.selection,
+    )?;
     if catalog::unqualified_native_activation(
         world.runtime_selection(),
         &successor.selection,
@@ -517,11 +590,7 @@ pub(crate) fn resolve_executing(
         || {
             if let Some(step) = execution::native_step(state_transaction, instruction) {
                 Some(step)
-            } else if mldsa87_transaction_key_state::completes_enrollment(
-                state_transaction,
-                instruction,
-            ) || obligations::registry::captures_executing(state_transaction, instruction)
-            {
+            } else if obligations::registry::captures_executing(state_transaction, instruction) {
                 Some(obligations::Step::Complete)
             } else {
                 obligations::step(instruction, &state_transaction.world)
@@ -741,7 +810,7 @@ pub(crate) fn validate_privacy_world_storage_v1(
 ///
 /// Deprecation never stops execution. [`resolve`] still lets a live obligation's continuations or
 /// completions through admission closure and completion-only ([`obligations::Step::runs_under`]).
-fn blocking_restriction(
+pub(crate) fn blocking_restriction(
     selection: &RootSelectionV1,
     definition: &DefinitionId,
     height: u64,

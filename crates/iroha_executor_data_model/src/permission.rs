@@ -11,7 +11,7 @@ pub use iroha_executor_data_model_derive::Permission;
 use iroha_model_base::name::Name;
 use iroha_schema::{Ident, IntoSchema};
 use norito::json::{JsonDeserializeOwned, JsonSerialize};
-use std::{format, string::String, vec::Vec};
+use std::{format, string::String};
 /// Used to check if the permission token is owned by the account.
 pub trait Permission: JsonSerialize + JsonDeserializeOwned + IntoSchema {
     /// Permission id, according to [`IntoSchema`].
@@ -499,7 +499,9 @@ pub mod query {
         ///
         /// Only an existing [`CanReadAllLedgerData`] holder may grant or revoke
         /// this capability. Its holder cannot delegate it. It grants no generic
-        /// private query, full-block carrier, event-stream or write authority.
+        /// private query, block-wire route, event-stream or write authority, but
+        /// every originals response embeds a finality attestation that carries
+        /// the complete genesis and tip blocks.
         #[derive(Copy)]
         pub struct CanReadCertifiedOriginals;
     }

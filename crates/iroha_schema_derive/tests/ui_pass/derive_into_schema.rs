@@ -49,6 +49,45 @@ pub struct WithRequiredJsonOption {
 #[derive(iroha_schema::TypeId)]
 struct Marker<T>(std::marker::PhantomData<T>);
 
+#[derive(IntoSchema)]
+struct Buffer<'a, const N: usize>
+where
+    'a: 'static,
+{
+    _bytes: [u8; N],
+    #[codec(skip)]
+    _lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+impl Trait for u8 {
+    type Assoc = u32;
+}
+
+#[derive(IntoSchema)]
+pub enum Tree<T: Trait> {
+    Leaf(T),
+    Branch(Vec<(Tree<T>, T::Assoc)>),
+    #[codec(skip)]
+    Cache(std::marker::PhantomData<T>),
+}
+
+#[derive(IntoSchema)]
+#[schema(bounds = "T: IntoSchema")]
+pub enum ExplicitBounds<T> {
+    Cached {
+        #[norito(default, rename = "wire-key")]
+        value: T,
+        #[codec(skip)]
+        cache: std::marker::PhantomData<T>,
+    },
+}
+
 pub fn main() {
     assert_eq!(<Marker<u8> as iroha_schema::TypeId>::id(), "Marker<u8>");
+    let tree = Tree::<u8>::schema();
+    assert!(tree.contains_key::<Vec<(Tree<u8>, u32)>>());
+    assert!(ExplicitBounds::<u8>::schema().contains_key::<u8>());
+    let schema = Buffer::<'static, 3>::schema();
+    assert!(schema.contains_key::<Buffer<'static, 3>>());
+    assert!(schema.contains_key::<[u8; 3]>());
 }

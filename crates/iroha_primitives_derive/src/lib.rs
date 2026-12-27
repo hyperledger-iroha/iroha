@@ -29,6 +29,9 @@ pub fn socket_addr(input: TokenStream) -> Result<TokenStream> {
 }
 /// Convenience macro to concisely construct a `Numeric`
 ///
+/// The canonical mantissa must fit a signed 512-bit integer and the scale
+/// must not exceed 28 after removing trailing fractional zeroes.
+///
 /// # Examples
 /// ```
 /// # use iroha_primitives_derive::numeric;
@@ -36,6 +39,7 @@ pub fn socket_addr(input: TokenStream) -> Result<TokenStream> {
 ///
 /// let a = numeric!(42);
 /// let b = numeric!(12.3);
+/// assert_eq!(numeric!(12.30000000000000000000000000000), b);
 /// ```
 #[manyhow]
 #[proc_macro]

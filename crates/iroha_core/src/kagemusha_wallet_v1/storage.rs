@@ -198,6 +198,10 @@ pub fn validate_row(key: &KagemushaWalletLedgerKeyV1, bytes: &[u8]) -> Result<()
             }
             Ok(())
         }
+        super::redemption::OUTSTANDING
+        | super::redemption::PAID_UNLOAD
+        | super::redemption::PAID_FEE
+        | super::redemption::POSITIVE => super::redemption::validate_index_row(key, bytes),
         _ => Err(Error::Binding),
     }
 }
@@ -222,17 +226,60 @@ pub(super) struct ReserveOwner {
     pub asset: Digest,
 }
 fn custody_namespace() -> Digest {
-    *iroha_crypto::Hash::new(b"iroha:kagemusha:ledger-custody-index:v1\0").as_ref()
+    static NAMESPACE: std::sync::LazyLock<Digest> = std::sync::LazyLock::new(|| {
+        *iroha_crypto::Hash::new(b"iroha:kagemusha:ledger-custody-index:v1\0").as_ref()
+    });
+    *NAMESPACE
 }
 pub(super) fn reserve_key(
     id: &iroha_data_model::asset::AssetId,
 ) -> Result<KagemushaWalletLedgerKeyV1> {
-    let encoded = encode(id)?;
+    // The key covers a complete Norito frame. Preserve the caller's layout,
+    // refusals and work charges whenever the ordinary encoder is required.
+    let mut frame = [0; 256];
+    let owned;
+    let encoded = if norito::core::unmetered_encode_root()
+        && norito::core::effective_decode_flags().is_none()
+        && let Ok(Some(len)) = norito::core::try_canonical_frame_into_scratch(id, &mut frame)
+    {
+        &frame[..len]
+    } else {
+        owned = encode(id)?;
+        owned.as_slice()
+    };
     let digest =
-        *iroha_crypto::Hash::new_from_chunks(&[b"iroha:kagemusha:reserve-asset:v1\0", &encoded])
+        *iroha_crypto::Hash::new_from_chunks(&[b"iroha:kagemusha:reserve-asset:v1\0", encoded])
             .as_ref();
     Ok(key(RESERVE, custody_namespace(), digest))
 }
+#[cfg(test)]
+#[test]
+fn reserve_key_binds_the_full_frame_and_preserves_ambient_layout() {
+    let asset = iroha_data_model::asset::AssetId::new(
+        iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+        iroha_test_samples::ALICE_ID.clone(),
+    );
+    let expected = || {
+        let encoded = encode(&asset).unwrap();
+        let namespace =
+            *iroha_crypto::Hash::new(b"iroha:kagemusha:ledger-custody-index:v1\0").as_ref();
+        let digest = *iroha_crypto::Hash::new_from_chunks(&[
+            b"iroha:kagemusha:reserve-asset:v1\0",
+            &encoded,
+        ])
+        .as_ref();
+        key(RESERVE, namespace, digest)
+    };
+    let ordinary = expected();
+    assert_eq!(reserve_key(&asset).unwrap(), ordinary);
+    let alternate = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+    {
+        let _guard = norito::core::DecodeFlagsGuard::enter(alternate);
+        assert_eq!(reserve_key(&asset).unwrap(), expected());
+    }
+    assert_eq!(reserve_key(&asset).unwrap(), ordinary);
+}
+
 pub(super) fn reserve_account_key(account: &AccountId) -> Result<KagemushaWalletLedgerKeyV1> {
     Ok(key(
         RESERVE_ACCOUNT,
@@ -257,18 +304,95 @@ pub(super) fn is_reference_key(key: &KagemushaWalletLedgerKeyV1) -> bool {
     matches!(key.components().0, RESERVE_ACCOUNT | RESERVE_ASSET)
 }
 
+// Issuances are grouped by (scheme, wallet) but ordered by request, not
+// ordinal. Reuse one bitmap. Each issued Load costs at least two retained
+// rows (receipt and event path), so the actual cut bounds the allocation
+// and the total clearing work, even if a wallet declares a huge next_load.
+struct LoadOrdinals {
+    wallet: Option<KagemushaWalletLedgerKeyV1>,
+    remaining: usize,
+    seen: Vec<u8>,
+}
+
+impl LoadOrdinals {
+    fn record(
+        &mut self,
+        wallet: KagemushaWalletLedgerKeyV1,
+        next_load: u128,
+        ordinal: u128,
+    ) -> Result<()> {
+        if ordinal >= next_load {
+            return Err(Error::Binding);
+        }
+        if self.wallet != Some(wallet) {
+            if self.wallet.is_some_and(|previous| previous > wallet) {
+                return Err(Error::Binding);
+            }
+            let count = usize::try_from(next_load).map_err(|_| Error::Binding)?;
+            self.remaining = self.remaining.checked_sub(count).ok_or(Error::Binding)?;
+            let bytes = count.div_ceil(8);
+            self.seen.clear();
+            self.seen
+                .try_reserve_exact(bytes)
+                .map_err(|_| Error::Unavailable)?;
+            self.seen.resize(bytes, 0);
+            self.wallet = Some(wallet);
+        }
+        let index = usize::try_from(ordinal).map_err(|_| Error::Binding)?;
+        let byte = self.seen.get_mut(index / 8).ok_or(Error::Binding)?;
+        let bit = 1u8 << (index % 8);
+        if *byte & bit != 0 {
+            return Err(Error::Binding);
+        }
+        *byte |= bit;
+        Ok(())
+    }
+}
+
 /// Validate one complete snapshot generation, including the permanent reserve indexes.
-/// The caller's lookup must refer to exactly the same generation as the iterator. Only
-/// registration reference counts are accumulated; historical issuance/proof bytes are not cloned.
+/// The iterator must be in canonical key order and the lookup must refer to exactly
+/// that generation. Unique in-range ordinals bound each wallet's count by next_load.
+/// Equality of the registration totals then proves every wallet's history is complete.
 pub fn validate_snapshot<'a>(
-    rows: impl Iterator<Item = (&'a KagemushaWalletLedgerKeyV1, &'a Vec<u8>)>,
+    rows: impl ExactSizeIterator<Item = (&'a KagemushaWalletLedgerKeyV1, &'a Vec<u8>)>,
     lookup: impl Fn(&KagemushaWalletLedgerKeyV1) -> Option<&'a [u8]>,
 ) -> Result<()> {
     let mut expected = std::collections::BTreeMap::<KagemushaWalletLedgerKeyV1, u64>::new();
     let mut actual_count = 0_usize;
+    let mut ordinals = LoadOrdinals {
+        wallet: None,
+        remaining: rows.len() / 2,
+        seen: Vec::new(),
+    };
+    let mut reconstruction = super::redemption::Reconstruction::default();
+    let mut adopted_origin = None;
     for (row_key, bytes) in rows {
-        validate_row(row_key, bytes)?;
-        let (kind, scheme, asset, _) = row_key.components();
+        let (kind, scheme, asset, entry) = row_key.components();
+        if kind == super::adopted::KIND {
+            // A companion is never a valid standalone instruction row.
+            // The earlier issuance must have consumed these exact bytes.
+            if lookup(&issuance_key(scheme, asset, entry)).is_none()
+                || lookup(row_key) != Some(bytes.as_slice())
+            {
+                return Err(Error::Binding);
+            }
+            continue;
+        }
+        if kind == ISSUANCE
+            && let Some(proof) = lookup(&super::adopted::key(row_key))
+        {
+            let row: Issuance = decode(bytes, bytes.len())?;
+            let origin = super::adopted::validate_pair(row_key, &row, proof, &lookup)?;
+            if adopted_origin
+                .replace(origin)
+                .is_some_and(|previous| previous != origin)
+            {
+                return Err(Error::Binding);
+            }
+        } else {
+            validate_row(row_key, bytes)?;
+        }
+        reconstruction.record(row_key, bytes, &lookup)?;
         match kind {
             super::artifacts::KIND => {
                 let value: super::artifacts::VerifierInstallation =
@@ -296,11 +420,10 @@ pub fn validate_snapshot<'a>(
                 let encoded = lookup(&wallet_key).ok_or(Error::Unavailable)?;
                 validate_row(&wallet_key, encoded)?;
                 let wallet: WalletRecord = decode(encoded, WALLET_CAP)?;
-                if wallet.asset != issuance.body.asset_digest
-                    || wallet.next_load <= issuance.body.ordinal
-                {
+                if wallet.asset != issuance.body.asset_digest {
                     return Err(Error::Binding);
                 }
+                ordinals.record(wallet_key, wallet.next_load, issuance.body.ordinal)?;
             }
             REGISTRATION => {
                 let registration: Registration = decode(bytes, bytes.len())?;
@@ -347,5 +470,5 @@ pub fn validate_snapshot<'a>(
             return Err(Error::Binding);
         }
     }
-    Ok(())
+    reconstruction.finish()
 }

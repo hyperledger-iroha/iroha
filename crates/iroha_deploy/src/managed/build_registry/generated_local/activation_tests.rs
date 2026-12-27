@@ -105,6 +105,22 @@ fn enrolled(
 }
 
 #[test]
+fn discovery_freshness_covers_the_complete_read_but_never_extends_the_deadline() {
+    let before = Instant::now();
+    let (first_proof, observed_at, observed_utc) =
+        measure_discovery(before + Duration::from_secs(10), || Ok(Instant::now())).unwrap();
+    assert!(observed_at >= before && observed_at <= first_proof);
+    assert!(observed_utc > 0);
+    assert!(measure_discovery::<()>(before, || panic!("expired before discovery")).is_err());
+    assert!(
+        measure_discovery::<()>(before + Duration::from_secs(10), || {
+            Err(invalid("incomplete provider set"))
+        })
+        .is_err()
+    );
+}
+
+#[test]
 fn activation_discovery_scope_deadline_and_carrier_mismatch_make_no_http() {
     let _resources = crate::managed::native_test_guard();
     let (_temporary, prepared, enrollment) = enrolled(2);

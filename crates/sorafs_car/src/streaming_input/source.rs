@@ -17,8 +17,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Fixed acquisition buffer; chunk boundaries never depend on it.
-const READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum reusable acquisition buffer. Chunk boundaries are independent of read size.
+const READ_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// A native source, its canonical plan and its per-file digests.
 pub struct SourceCarInput {
@@ -56,7 +56,7 @@ impl SourceCarInput {
             return Err(invalid("source must be a regular file or directory"));
         };
         payload.revalidate()?;
-        let (plan, file_digests) = plan_files(profile, files, &mut payload)?;
+        let (plan, file_digests) = plan_files::<true>(profile, files, &mut payload)?;
         payload.revalidate()?;
         payload.rewind()?;
         plan.validate_for_ingest().map_err(invalid)?;
@@ -66,6 +66,54 @@ impl SourceCarInput {
             file_digests,
             is_directory,
         })
+    }
+}
+
+impl CarBuildPlan {
+    /// Derive the canonical plan in one pass over the concatenated bytes of the ordered files.
+    ///
+    /// The inventory supplies only paths and sizes. Chunk ranges are recomputed independently
+    /// for each file, including empty files. A single unnamed file represents a raw payload.
+    /// Reads exactly the declared length and probes one more byte to verify EOF.
+    ///
+    /// # Errors
+    /// Rejects invalid profiles, noncanonical paths, inventories outside the streaming or plan
+    /// limits, short or trailing payloads, and reader errors.
+    pub fn from_payload_reader(
+        profile: ChunkProfile,
+        files: Vec<FilePlan>,
+        reader: &mut impl Read,
+    ) -> io::Result<Self> {
+        ensure_car_plan_profile(profile).map_err(invalid)?;
+        ensure_plan_file_count(files.len()).map_err(invalid)?;
+        if files.is_empty() {
+            return Err(invalid("source inventory contains no files"));
+        }
+        let mut length = 0_u64;
+        let mut previous: Option<&[String]> = None;
+        for file in &files {
+            if files.len() != 1 || !file.path.is_empty() {
+                validate_path(&file.path).map_err(invalid)?;
+            }
+            if previous
+                .is_some_and(|path| path >= file.path.as_slice() || file.path.starts_with(path))
+            {
+                return Err(invalid(
+                    "source paths must be strictly ordered without file/directory conflicts",
+                ));
+            }
+            previous = Some(&file.path);
+            length = length
+                .checked_add(file.size)
+                .filter(|length| *length <= MAX_STREAMING_INPUT_BYTES)
+                .ok_or_else(|| invalid("source payload exceeds the 4 GiB limit"))?;
+        }
+        let (plan, _) = plan_files::<false>(profile, files, reader)?;
+        if io::copy(&mut reader.take(1), &mut io::sink())? != 0 {
+            return Err(invalid("source payload contains trailing bytes"));
+        }
+        plan.validate().map_err(invalid)?;
+        Ok(plan)
     }
 }
 
@@ -312,7 +360,7 @@ impl Inventory {
 }
 
 /// Chunk every file independently, exactly as the eager planner does, in one bounded pass.
-fn plan_files(
+fn plan_files<const FILE_DIGESTS: bool>(
     profile: ChunkProfile,
     mut files: Vec<FilePlan>,
     payload: &mut impl Read,
@@ -327,21 +375,28 @@ fn plan_files(
     let mut chunks = Vec::new();
     chunks.try_reserve_exact(maximum_chunks).map_err(invalid)?;
     let mut file_digests = Vec::new();
-    file_digests
-        .try_reserve_exact(files.len())
-        .map_err(invalid)?;
+    if FILE_DIGESTS {
+        file_digests
+            .try_reserve_exact(files.len())
+            .map_err(invalid)?;
+    }
+    let largest_file = files.iter().map(|file| file.size).max().unwrap_or(0);
+    let mut buffer = vec![0_u8; largest_file.min(READ_BUFFER_BYTES as u64) as usize];
     let mut payload_digest = blake3::Hasher::new();
     let mut base = 0_u64;
     for file in &mut files {
         file.first_chunk = chunks.len();
-        file_digests.push(chunk_file(
+        if let Some(digest) = chunk_file::<FILE_DIGESTS>(
             profile,
             payload,
             base,
             file.size,
             &mut payload_digest,
             &mut chunks,
-        )?);
+            &mut buffer,
+        )? {
+            file_digests.push(digest);
+        }
         file.chunk_count = chunks.len() - file.first_chunk;
         base = base
             .checked_add(file.size)
@@ -359,19 +414,19 @@ fn plan_files(
     ))
 }
 
-/// Append one file's chunks and return its content digest.
-fn chunk_file(
+/// Append one file's chunks and compute the extra file digest only for native source acquisition.
+fn chunk_file<const FILE_DIGESTS: bool>(
     profile: ChunkProfile,
     payload: &mut impl Read,
     base: u64,
     size: u64,
     payload_digest: &mut blake3::Hasher,
     chunks: &mut Vec<CarChunk>,
-) -> io::Result<[u8; 32]> {
+    buffer: &mut [u8],
+) -> io::Result<Option<[u8; 32]>> {
     let mut chunker = Chunker::try_with_profile(profile).map_err(invalid)?;
-    let mut file_digest = blake3::Hasher::new();
+    let mut file_digest = FILE_DIGESTS.then(blake3::Hasher::new);
     let mut chunk_digest = blake3::Hasher::new();
-    let mut buffer = [0_u8; READ_BUFFER_BYTES];
     let mut consumed = 0_u64;
     let mut boundaries = Vec::new();
     while consumed < size {
@@ -379,7 +434,9 @@ fn chunk_file(
         let bytes = &mut buffer[..count];
         payload.read_exact(bytes)?;
         payload_digest.update(bytes);
-        file_digest.update(bytes);
+        if let Some(digest) = &mut file_digest {
+            digest.update(bytes);
+        }
         boundaries.clear();
         chunker.feed(bytes, |boundary| boundaries.push(boundary));
         let mut cursor = 0_usize;
@@ -405,7 +462,7 @@ fn chunk_file(
     for boundary in boundaries.iter().filter(|boundary| boundary.length != 0) {
         push_chunk(chunks, base, boundary, &chunk_digest)?;
     }
-    Ok(file_digest.finalize().into())
+    Ok(file_digest.map(|digest| digest.finalize().into()))
 }
 
 fn push_chunk(

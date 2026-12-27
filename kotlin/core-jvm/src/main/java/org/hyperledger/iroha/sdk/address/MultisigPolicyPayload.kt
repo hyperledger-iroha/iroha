@@ -5,7 +5,7 @@ class MultisigPolicyPayload private constructor(
     @JvmField val threshold: Int,
     members: List<MultisigMemberPayload>,
 ) {
-    private val _members: List<MultisigMemberPayload> = members.toList()
+    private val _members: List<MultisigMemberPayload> = java.util.Collections.unmodifiableList(members.toList())
 
     val members: List<MultisigMemberPayload> get() = _members
 

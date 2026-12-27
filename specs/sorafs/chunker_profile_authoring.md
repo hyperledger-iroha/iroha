@@ -121,34 +121,32 @@ can re-run them without guesswork.
 
 ### Manifest / PoR Confirmation
 
-After regenerating fixtures, run the full manifest pipeline to ensure CAR
-metadata and PoR proofs remain consistent:
+Use the [local publication example](../examples/sorafs_manifest/cli_end_to_end.md)
+to check the reference SF-1 payload, CAR, proof and fetch plan. For a different
+registered profile, use its own representative payload and expectations.
+Set `PROFILE_HANDLE` to the canonical handle and `PAYLOAD` to the file to test.
+Set `RETENTION_EPOCH` and `COUNCIL_SIGNING_KEY_FILE` as described in the
+[manifest pipeline](manifest_pipeline.md). Use a disposable key for local tests.
 
 ```bash
-# Validate chunk metadata + PoR with the new profile
+out=$(mktemp -d)
 cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- \
-  --profile=sorafs.sf2@1.0.0 \
-  --json-out=- --por-json-out=- fixtures/sorafs_chunker/input.bin
+  --profile="$PROFILE_HANDLE" --json-out="$out/store.json" \
+  --por-json-out="$out/por.json" "$PAYLOAD"
 
-# Generate manifest + CAR and capture chunk fetch specs
-cargo run -p sorafs_car --bin sorafs_manifest_builder -- \
-  fixtures/sorafs_chunker/input.bin \
-  --chunker-profile=sorafs.sf2@1.0.0 \
-  --chunk-fetch-plan-out=chunk_plan.json \
-  --manifest-out=sf2.manifest \
-  --car-out=sf2.car \
-  --json-out=sf2.report.json
+cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- \
+  "$PAYLOAD" --chunker-profile="$PROFILE_HANDLE" \
+  --retention-epoch="$RETENTION_EPOCH" --council-signing-key-file="$COUNCIL_SIGNING_KEY_FILE" \
+  --chunk-fetch-plan-out="$out/plan.json" --manifest-out="$out/manifest.to" \
+  --car-out="$out/payload.car" --json-out="$out/report.json"
 
-# Re-run using the saved fetch plan (guards against stale offsets)
-cargo run -p sorafs_car --bin sorafs_manifest_builder -- \
-  fixtures/sorafs_chunker/input.bin \
-  --chunker-profile=sorafs.sf2@1.0.0 \
-  --plan=chunk_plan.json --json-out=-
+cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- \
+  "$PAYLOAD" --chunker-profile="$PROFILE_HANDLE" \
+  --retention-epoch="$RETENTION_EPOCH" --council-signing-key-file="$COUNCIL_SIGNING_KEY_FILE" \
+  --plan="$out/plan.json" --json-out="$out/replay.json"
 ```
 
-Replace the input file with any representative corpus used by your fixtures
-(e.g., the 1 GiB deterministic stream) and attach the resulting digests to the
-proposal.
+Compare the report digests and attach the results to the proposal.
 
 ## Proposal Template
 

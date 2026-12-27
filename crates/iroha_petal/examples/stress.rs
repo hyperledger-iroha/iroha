@@ -29,7 +29,7 @@ use iroha_petal::decode::{DecodeOptions, decode};
 use iroha_petal::image::Luma;
 use iroha_petal::kana::{KanaLane, read_kana};
 use iroha_petal::layout::SQUARE_TOP;
-use iroha_petal::render::{RenderOptions, render};
+use iroha_petal::render::{RenderOptions, StreamRenderer};
 use iroha_petal::sim::{CaptureConfig, capture, fit_to_frame};
 use iroha_petal::stream::StreamEncoder;
 use iroha_petal::turns::read_turns;
@@ -172,6 +172,11 @@ fn main() {
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 11).to_le_bytes()[0])
         .collect();
     let encoder = StreamEncoder::new(&payload, 2).expect("payload");
+    let renderer = StreamRenderer::new(&RenderOptions {
+        size: 768,
+        supersample: 2,
+        ..RenderOptions::default()
+    });
     let cameras: [(&str, CaptureConfig, f64); 3] = [
         ("modern 720p", CaptureConfig::modern(), 15.0),
         ("legacy 720p", CaptureConfig::legacy(), 15.0),
@@ -197,14 +202,7 @@ fn main() {
                                     .expect("trial fits u64")
                                     .wrapping_mul(0x9E37_79B9_7F4A_7C15));
                             let frame = rng.frame();
-                            let mut source = render(
-                                &encoder.cells(frame),
-                                &RenderOptions {
-                                    size: 768,
-                                    supersample: 2,
-                                    ..RenderOptions::default()
-                                },
-                            );
+                            let mut source = renderer.render(&encoder.cells(frame));
                             let corner = trial % 4;
                             if let Stress::Corner(value) = stress {
                                 let (cx, cy) = iroha_petal::layout::FINDER_CENTERS[corner];
@@ -301,11 +299,16 @@ fn main() {
                                         }
                                     }
                                 }
+                                let base_bytes = f
+                                    .atom_packets()
+                                    .iter()
+                                    .map(|p| 16 * p.atoms.len())
+                                    .sum::<usize>();
                                 let mut t = tally.lock().expect("tally");
                                 t[0] += usize::from(d || fields > 0);
                                 t[1] += usize::from(d);
                                 t[2] += fields;
-                                t[3] += 80 * fields + 64 * turns + 12 * usize::from(d) + kana_bytes;
+                                t[3] += base_bytes + 64 * turns + kana_bytes;
                                 t[4] += turns;
                                 t[5] += kana;
                                 t[6] += kana_bytes;

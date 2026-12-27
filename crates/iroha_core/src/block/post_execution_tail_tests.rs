@@ -333,3 +333,96 @@ fn common_tail_prefix_receipt_aliases_are_one_to_one() {
     assert!(fixture_network_receipt_owners(&[external.clone(), external.clone()]).is_err());
     assert!(fixture_network_receipt_owners(&[external, reveal]).is_err());
 }
+
+#[test]
+fn sealed_expiry_refusal_after_first_read_defers_the_whole_tail() {
+    use crate::block::tests::{
+        component_chain, sealed_set_key_entrypoints, state_with_transaction_policy,
+    };
+    use iroha_data_model::transaction::signed::{
+        SealedTransactionCommitmentPayload, SignedSealedTransactionCommitment,
+    };
+    use iroha_model_base::chain::ChainId;
+    let (authority, keys) = gen_account_in("wonderland");
+    let mut chain = component_chain(state_with_transaction_policy(
+        &ChainId::from("sealed-expiry"),
+        &authority,
+        false,
+        false,
+    ));
+    let state = chain.state().clone();
+    let mut commitments = [
+        Hash::new(b"first"),
+        Hash::new(b"second"),
+        Hash::new(b"live"),
+    ];
+    commitments.sort_by_key(|hash| hex::encode(hash.as_ref()));
+    let entries = commitments
+        .iter()
+        .enumerate()
+        .map(|(index, &commitment)| {
+            // The second record has a longer payload field than the first.
+            let payload = SealedTransactionCommitmentPayload::new(
+                state.network_id,
+                authority.clone(),
+                commitment,
+                3,
+                if index == 2 { 4 } else { 3 },
+                (index == 1).then_some(nonzero!(1_u64)),
+            );
+            TransactionEntrypoint::SealedCommitment(SignedSealedTransactionCommitment::sign(
+                payload,
+                keys.private_key(),
+            ))
+        })
+        .collect();
+    chain.commit_entrypoints(entries);
+    chain.commit(Vec::new());
+    // An unrelated transaction still has to finalize expiry.
+    let source = chain.proposal(None, Vec::new());
+    let routes = [crate::queue::RoutingDecision::new(
+        LaneId::new(0),
+        DataSpaceId::UNIVERSAL,
+    )];
+    let mut block = state.block(source.header());
+    let (_, probe) = sealed_set_key_entrypoints(
+        state.network_id,
+        &authority,
+        &keys,
+        3,
+        4,
+        "probe".parse().unwrap(),
+    );
+    let TransactionEntrypoint::SealedReveal(reveal) = probe else {
+        unreachable!()
+    };
+    let read = |block: &StateBlock<'_>, idx: usize| {
+        let mut probe = reveal.clone();
+        probe.commitment = commitments[idx];
+        crate::tx::sealed_reveal_execution_key(block, &probe)
+    };
+    let pending =
+        |block: &StateBlock<'_>| [0, 1, 2].map(|idx| read(block, idx).unwrap().0 != u64::MAX);
+    assert_eq!(pending(&block), [true; 3]);
+    let budget = (0..1024)
+        .map(|bytes| {
+            norito::DecodeLimits::new(usize::MAX, bytes, usize::MAX, usize::MAX, usize::MAX)
+        })
+        .find(|&limit| norito::with_decode_limits_scope(limit, || read(&block, 0).is_ok()))
+        .expect("first record fits the field limit");
+    norito::with_decode_limits_scope(budget, || {
+        read(&block, 0).expect("first expired record fits");
+        assert!(read(&block, 1).unwrap_err().decode_refusal().is_some());
+    });
+    let finish = |state: &mut StateBlock<'_>| {
+        ValidBlock::finalize_common_execution_metadata(&source, state, &routes, None, None)
+    };
+    let result = norito::with_decode_limits_scope(budget, || finish(&mut block));
+    assert_eq!(pending(&block), [true; 3], "partial removal on refusal");
+    assert!(
+        matches!(result, Err(BlockValidationError::ExecutionDeferred(original))
+        if original.decode_refusal().is_some())
+    );
+    finish(&mut block).expect("retry after the allowance clears");
+    assert_eq!(pending(&block), [false, false, true]);
+}

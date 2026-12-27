@@ -3,3 +3,7 @@ extends = "base.toml"
 [nexus.atomic_private_settlement]
 sidecar_max_records = 512
 sidecar_max_total_bytes = 6_442_450_944
+sidecar_max_unbound_records_per_sponsor = 48
+sidecar_max_unbound_bytes_per_sponsor = 603_979_776
+max_inflight_requests = 64
+max_inflight_requests_per_account = 12

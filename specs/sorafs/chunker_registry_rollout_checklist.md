@@ -33,17 +33,17 @@ Inspect the registry and candidate profile metadata:
 
 ```bash
 cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- --list-profiles
+PROFILE_HANDLE=sorafs.sf1@1.0.0  # Replace with the registered candidate handle.
 cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- \
-  --promote-profile=<handle> --json-out=-
-cargo run -p sorafs_car --bin sorafs_manifest_builder -- \
-  --chunker-profile=<handle> --json-out=-
+  --promote-profile="$PROFILE_HANDLE" --json-out=-
+cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- --list-chunker-profiles
 ```
 
 For PoR coverage, replay a representative payload with proof sampling:
 
 ```bash
 cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_store -- ./payload.bin \
-  --profile=<handle> --json-out=- --por-json-out=- --por-sample=8
+  --profile="$PROFILE_HANDLE" --json-out=- --por-json-out=- --por-sample=8
 ```
 
 ## Review Packet
@@ -52,7 +52,7 @@ Attach the following to the governance or PR review thread:
 
 - Proposal JSON and council envelope placeholder.
 - Determinism report and fixture digests.
-- Output from `--list-profiles` and `--promote-profile=<handle>`.
+- Output from `--list-profiles` and `--promote-profile="$PROFILE_HANDLE"`.
 - Manifest builder output showing the selected profile id, canonical handle, and
   aliases.
 - PoR sample output and proof verification result.

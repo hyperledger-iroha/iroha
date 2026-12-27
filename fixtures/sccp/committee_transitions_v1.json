@@ -6668,6 +6668,11 @@
           "expected": {
             "events": [
               {
+                "event": "SccpCheckpointed",
+                "header": "0x60e0615762520cb75918eb0b12cc5bd2aea5455d508b762aca2737d1f36148d7",
+                "height": 1060
+              },
+              {
                 "event": "SccpCommitteeRotated",
                 "generation": 6,
                 "root": "0xf9551f11b169f436b1154ea0c2fb8bf95e42024a4f11194ee85aaba8c7ac6452",

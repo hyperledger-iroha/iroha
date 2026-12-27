@@ -688,6 +688,65 @@ fn alias_result_filter_never_publishes_partial_output_after_original_scope_refus
     );
 }
 #[test]
+fn permission_json_refusals_only_retry_local_failures() {
+    use norito::json::{Error as JsonError, JsonObjectKeyOwned};
+
+    // The inner decoder owns the ceiling it derives from its input. A caller
+    // with the same ceiling must not turn that completed failure into a retry.
+    let key = iroha_test_samples::ALICE_ID.to_string();
+    let limits =
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, key.len(), usize::MAX);
+    let nested = || {
+        norito::with_decode_limits_scope(limits, || {
+            AccountId::from_json_key_text(&key).unwrap_err()
+        })
+    };
+    let error = nested();
+    assert!(matches!(
+        error,
+        JsonError::DecodeResource(
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit, .. }
+        ) if limit == key.len() as u64
+    ));
+    let observed = norito::with_decode_limits_scope(limits, || {
+        norito::core::classify_decode_attempt(|| {
+            let inner = nested();
+            assert!(matches!(inner, JsonError::ScopedDecodeResource(_)));
+            Ok(torii_permission_json_error("decoding", inner))
+        })
+        .unwrap()
+    });
+    assert_eq!(observed.into_response().status(), StatusCode::BAD_REQUEST);
+    for input in [error, JsonError::DecodeResourceLimit] {
+        assert_eq!(
+            torii_permission_json_error("decoding", input)
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for local in [
+        JsonError::AllocationFailed,
+        JsonError::DecodeResource(norito::core::DecodeResourceError::AllocationFailed {
+            bytes: 64,
+        }),
+    ] {
+        assert_eq!(
+            torii_permission_json_error("decoding", local)
+                .into_response()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let invalid = norito::json::parse_value("{").unwrap_err();
+    assert_eq!(
+        torii_permission_json_error("encoding", invalid)
+            .into_response()
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+#[test]
 fn exact_alias_route_grant_decoder_defers_original_payload_and_retries() {
     let dataspace = DataSpaceId::new(42);
     let alias = iroha_data_model::alias_setup::ResolvedAccountAliasV1::new(
@@ -714,6 +773,26 @@ fn exact_alias_route_grant_decoder_defers_original_payload_and_retries() {
             iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded
         )))
     ));
+    let observed = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            norito::core::classify_decode_attempt(|| {
+                Ok(torii_exact_alias_permission_matches_route(
+                    &permission,
+                    dataspace,
+                    &request,
+                ))
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(
+        observed
+            .expect_err("a local refusal must not deny the grant")
+            .into_response()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     assert_eq!(permission.payload().as_ref(), bytes);
     assert!(torii_exact_alias_permission_matches_route(&permission, dataspace, &request).unwrap());
     assert!(
@@ -1362,6 +1441,10 @@ async fn fee_quote_returns_exact_routing_observation_and_fixed_point_intent() {
     .expect("build exact unsigned quote payload");
     let body = norito::json::to_vec(&FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness: iroha_data_model::account::AuthorityWitness::try_from_key(
+            caller_keypair.public_key(),
+        )
+        .expect("caller witness"),
     })
     .expect("encode exact fee quote request");
     let method = axum::http::Method::POST;
@@ -1397,6 +1480,69 @@ async fn fee_quote_returns_exact_routing_observation_and_fixed_point_intent() {
     ));
 }
 #[tokio::test]
+async fn fee_quote_requires_the_transaction_witness_even_for_an_authenticated_caller() {
+    use iroha_data_model::account::AuthorityWitness;
+
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let signer = checked_torii_test_ed25519_keypair(0x9d, "fee quote caller");
+    let foreign = checked_torii_test_ed25519_keypair(0x9e, "unrelated key");
+    let caller = AccountId::new(signer.public_key().clone());
+    let app = mk_app_state_for_tests_with_world(world_with_account(&caller));
+    let payload = TransactionBuilder::new(
+        *app.state.network_id_ref(),
+        caller.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([iroha_data_model::isi::Log::new(
+        iroha_data_model::Level::INFO,
+        "quote witness".to_owned(),
+    )])
+    .into_payload()
+    .unwrap();
+    let request = FeeQuoteRequest {
+        payload,
+        authority_witness: AuthorityWitness::try_from_key(foreign.public_key()).unwrap(),
+    };
+    let mut missing = norito::json::to_value(&request).unwrap();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("authority_witness")
+        .unwrap();
+    for (body, status) in [
+        (
+            norito::json::to_vec(&missing).unwrap(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            norito::json::to_vec(&request).unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let method = axum::http::Method::POST;
+        let uri: axum::http::Uri = "/v1/fees/quote".parse().unwrap();
+        let headers = signed_app_headers(&caller, &signer, &method, &uri, &body);
+        let response = handler_fee_quote(
+            State(app.clone()),
+            method,
+            uri,
+            headers,
+            axum::body::Bytes::from(body),
+        )
+        .await
+        .expect("typed invalid fee intent response")
+        .into_response();
+        assert_eq!(response.status(), status);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let envelope: ErrorEnvelope = norito::decode_from_bytes(&body).unwrap();
+        let fee = envelope.details.unwrap().fee.unwrap();
+        assert_eq!(fee.code, FeeRejectionCode::InvalidFeeIntent.as_str());
+        assert!(!fee.retryable);
+    }
+}
+#[tokio::test]
 async fn fee_quote_accepts_an_absent_authority_that_self_registers_first() {
     let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
     let caller_keypair =
@@ -1419,6 +1565,10 @@ async fn fee_quote_accepts_an_absent_authority_that_self_registers_first() {
     .expect("build self-registering unsigned quote payload");
     let body = norito::json::to_vec(&FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness: iroha_data_model::account::AuthorityWitness::try_from_key(
+            caller_keypair.public_key(),
+        )
+        .expect("caller witness"),
     })
     .expect("encode self-registering fee quote request");
     let method = axum::http::Method::POST;
@@ -2137,7 +2287,7 @@ async fn alias_planner_and_recipient_reads_authenticate_before_parsing() {
 #[tokio::test]
 async fn retail_recipient_lookup_preserves_requested_account_literal_for_bank_lookup() {
     const PK2_RECIPIENT_LOOKUP_ACCOUNT: &str =
-        "sorauﾛ1Nﾅ9XﾂﾜｶPTCﾈﾜ1ﾌｲ3wF4ZxnjAeEﾆｷgYN1ｶﾕｷkAﾔﾋUWP59S";
+        "soraQｹｶNｲUｵ4CFyｹﾐｱ9ｺXﾛﾆヰｽﾄaｸ7ｻoxｽｾﾙﾗgｴYcB8ErxHｺyｦrﾇdrﾗﾇ4VｻsVJﾖvL64BFP";
     const PK2_RECIPIENT_LOOKUP_ALIAS: &str = "bright-brook-5859@ubl.sbp";
     let target = AccountId::parse_encoded(PK2_RECIPIENT_LOOKUP_ACCOUNT)
         .expect("pk2 recipient account fixture must parse");
@@ -3164,7 +3314,7 @@ fn exact_alias_request_dtos_reject_unknown_fields() {
     );
     assert!(
             norito::json::from_slice::<routing::AliasLookupByAccountRequestDto>(
-                r#"{"account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","cursor":"enumerate"}"#
+                r#"{"account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","cursor":"enumerate"}"#
                     .as_bytes(),
             )
             .is_err()
@@ -3258,7 +3408,7 @@ async fn alias_lookup_by_account_output_is_sorted_and_bounded() {
         is_primary: false,
     };
     let response = alias_lookup_by_account_ok(
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         vec![
             item("zeta@universal".to_owned()),
             item("alpha@universal".to_owned()),
@@ -3285,7 +3435,7 @@ async fn alias_lookup_by_account_output_is_sorted_and_bounded() {
         .collect();
     assert!(matches!(
         alias_lookup_by_account_ok(
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             oversized,
             "on_chain"
         ),

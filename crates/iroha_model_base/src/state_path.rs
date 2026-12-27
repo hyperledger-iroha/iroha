@@ -40,6 +40,15 @@ impl StatePath {
                 "`StatePath` exceeds the 16384-byte UTF-8 limit",
             ));
         }
+        // Native ledger keys usually contain only printable ASCII. Check
+        // the entire allowed subset in one byte pass. Any other input uses
+        // the ordered Unicode checks below, preserving error precedence.
+        if candidate
+            .bytes()
+            .all(|byte| matches!(byte, b'!'..=b'~') && !matches!(byte, b'@' | b'#' | b'$'))
+        {
+            return Ok(());
+        }
         if candidate.chars().any(char::is_control) {
             return Err(ParseError::new(
                 "Unicode control characters are not allowed in `StatePath` constructs",
@@ -293,6 +302,31 @@ mod tests {
             ["root/02", "root/10", "root/2"]
         );
     }
+    #[test]
+    fn printable_native_paths_preserve_ascii_rules_and_error_priority() {
+        for byte in 0..=127_u8 {
+            let ch = char::from(byte);
+            let key = format!("fee/{ch}/aB092f");
+            let allowed = !ch.is_control() && !ch.is_whitespace() && !matches!(ch, '@' | '#' | '$');
+            assert_eq!(
+                StatePath::validate_canonical(&key).is_ok(),
+                allowed,
+                "{key:?}"
+            );
+        }
+        for (key, first) in [
+            ("@ #\u{2066}\n", "\n"),
+            ("# \u{2066}", "\u{2066}"),
+            ("@ ", " "),
+        ] {
+            assert_eq!(
+                StatePath::validate_canonical(key).unwrap_err().reason(),
+                StatePath::validate_canonical(first).unwrap_err().reason(),
+            );
+        }
+        assert!(StatePath::validate_canonical("fee/残高/é").is_ok());
+    }
+
     #[test]
     fn rejects_empty_whitespace_controls_bidi_and_reserved_identifier_separators() {
         for invalid in [

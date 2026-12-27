@@ -1,14 +1,13 @@
 package org.hyperledger.iroha.sdk.sorafs
 
+import org.hyperledger.iroha.sdk.json.JsonWriter.writeArray
+import org.hyperledger.iroha.sdk.json.JsonWriter.writeString
+
 /** Minimal JSON writer for the SoraFS helpers. */
 internal object JsonWriter {
 
     @JvmStatic
-    fun encode(value: Any?): String {
-        val builder = StringBuilder()
-        write(builder, value)
-        return builder.toString()
-    }
+    fun encode(value: Any?): String = buildString { write(this, value) }
 
     @JvmStatic
     fun encodeBytes(value: Any?): ByteArray =
@@ -18,11 +17,11 @@ internal object JsonWriter {
     private fun write(builder: StringBuilder, value: Any?) {
         when (value) {
             null -> builder.append("null")
-            is String -> writeString(builder, value)
+            is String -> writeString(value, builder)
             is Number -> builder.append(value)
             is Boolean -> builder.append(if (value) "true" else "false")
             is Map<*, *> -> writeObject(builder, value as Map<String, Any>)
-            is Iterable<*> -> writeArray(builder, value.iterator())
+            is Iterable<*> -> writeArray(value, builder) { write(builder, it) }
             else -> {
                 if (value.javaClass.isArray) {
                     throw IllegalArgumentException("array values are not supported: ${value.javaClass}")
@@ -37,7 +36,7 @@ internal object JsonWriter {
         val iterator = map.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            writeString(builder, entry.key)
+            writeString(entry.key, builder)
             builder.append(':')
             write(builder, entry.value)
             if (iterator.hasNext()) {
@@ -45,38 +44,5 @@ internal object JsonWriter {
             }
         }
         builder.append('}')
-    }
-
-    private fun writeArray(builder: StringBuilder, iterator: Iterator<*>) {
-        builder.append('[')
-        var first = true
-        while (iterator.hasNext()) {
-            if (!first) builder.append(',') else first = false
-            write(builder, iterator.next())
-        }
-        builder.append(']')
-    }
-
-    private fun writeString(builder: StringBuilder, value: String) {
-        builder.append('"')
-        for (c in value) {
-            when (c) {
-                '"' -> builder.append("\\\"")
-                '\\' -> builder.append("\\\\")
-                '\b' -> builder.append("\\b")
-                '\u000C' -> builder.append("\\f")
-                '\n' -> builder.append("\\n")
-                '\r' -> builder.append("\\r")
-                '\t' -> builder.append("\\t")
-                else -> {
-                    if (c < '\u0020') {
-                        builder.append("\\u%04x".format(c.code))
-                    } else {
-                        builder.append(c)
-                    }
-                }
-            }
-        }
-        builder.append('"')
     }
 }

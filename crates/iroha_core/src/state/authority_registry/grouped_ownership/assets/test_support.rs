@@ -1,12 +1,7 @@
 //! Real balance fixtures and independent original-row work equations.
 use super::*;
 use crate::test_allocations::allocations_during;
-use iroha_data_model::{
-    IntoKeyValue,
-    account::{Account, AccountController},
-    asset::Asset,
-    prelude::Registrable,
-};
+use iroha_data_model::{IntoKeyValue, account::Account, asset::Asset, prelude::Registrable};
 use iroha_test_samples::{ALICE_ID, BOB_ID};
 use mv::storage::{Storage, StorageReadOnly};
 
@@ -113,17 +108,8 @@ impl Geometry for DomainId {
 }
 impl Geometry for AccountId {
     fn units(&self) -> u64 {
-        match self.controller() {
-            AccountController::Single(key) => 2 + key.input_payload_len() as u64,
-            AccountController::Multisig(policy) => {
-                12 + policy.members().len() as u64
-                    + policy
-                        .members()
-                        .iter()
-                        .map(|m| 3 + m.public_key().input_payload_len() as u64)
-                        .sum::<u64>()
-            }
-        }
+        // An account ID is the fixed 50-byte commitment of every class.
+        iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64
     }
 }
 impl Geometry for AssetId {

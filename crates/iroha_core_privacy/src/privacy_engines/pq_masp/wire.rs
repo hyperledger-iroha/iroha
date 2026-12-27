@@ -87,6 +87,9 @@ pub const PQ_MASP_AUTHORIZATION_WIRE_KAT_SHA256_V1: [u8; 32] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PqMaspAuthorizationProofRefV1<'a> {
     /// Canonical ML-DSA-65 public key.
+    // TODO: ZK-AUDIT-38. This public key and its digest in the statement let observers link every
+    // spend that uses the same key. Unlinkable spends need in-relation authorization against
+    // the note's committed digest and no public key.
     pub(crate) public_key: &'a [u8],
     /// Canonical ML-DSA-65 detached signature.
     pub(crate) signature: &'a [u8],
@@ -1070,14 +1073,43 @@ mod tests {
             PQ_MASP_AUTHORIZATION_WIRE_KAT_SHA256_V1,
             "canonical PQ-MASP PQA1 authorization wire changed"
         );
-        let verified = verify_pq_masp_authorization_v1(
-            statement_digest,
+        let second_statement = PrivacyStatementDigestV1::new(raw(34));
+        let second_inner = b"another inner proof";
+        let second_wire = authorize_pq_masp_stark_proof_v1(
+            second_statement,
             consensus_binding_digest,
             key_digest,
-            &encoded,
+            authorization_keys.secret_key(),
+            second_inner,
+            HedgedRngSeed::from_entropy(raw(38)),
         )
-        .expect("verify authorization");
-        assert_eq!(verified.stark_proof, stark_proof);
+        .expect("authorize second statement");
+
+        for (statement, wire, inner) in [
+            (statement_digest, &encoded, stark_proof.as_slice()),
+            (second_statement, &second_wire, second_inner.as_slice()),
+        ] {
+            let verified = verify_pq_masp_authorization_v1(
+                statement,
+                consensus_binding_digest,
+                key_digest,
+                wire,
+            )
+            .expect("verify authorization");
+            assert_eq!(verified.public_key, authorization_keys.public_key());
+            assert_eq!(verified.signature.len(), ML_DSA_65_SIGNATURE_BYTES_V1);
+            assert_eq!(verified.stark_proof, inner);
+            // Account for every byte. Only the opaque inner proof can contain quotient openings.
+            let expected = [
+                b"PQA1".as_slice(),
+                &u32::try_from(inner.len()).unwrap().to_be_bytes(),
+                authorization_keys.public_key(),
+                verified.signature,
+                inner,
+            ]
+            .concat();
+            assert_eq!(wire, &expected);
+        }
         let mut mutations = Vec::new();
         let mut bad_magic = encoded.clone();
         bad_magic[0] ^= 1;

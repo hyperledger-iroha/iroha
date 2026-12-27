@@ -9,7 +9,10 @@
 //! [`ContainmentV1`], and a running network that adopts the foundation records its trust anchor
 //! as an [`AdoptionRecordV1`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
 use iroha_crypto::{Hash, PrivateKey, PublicKey, Signature};
 use iroha_model_base::topology::DataSpaceId;
@@ -213,7 +216,7 @@ pub struct ChangeSetV1 {
     pub predecessor: SelectionId,
     /// The exact selection the change produces.
     pub successor: SelectionId,
-    /// First height executed under the successor.
+    /// First height at which the successor may take effect.
     pub effective_height: u64,
     /// Definitions published by this change, sorted by unique identity.
     pub publish: Vec<DefinitionDescriptorV1>,
@@ -492,6 +495,10 @@ impl ChangeSetV1 {
 }
 
 /// A validator's statement that its release executes a change set's exact successor selection.
+///
+/// Support is a property of the validator's release, so the statement names the validator, never
+/// the committee: it keeps counting while its validator is a member of the committee activation
+/// reads, across committee changes (§6, "Attest").
 #[derive(
     Clone,
     Debug,
@@ -518,10 +525,6 @@ pub struct SupportAttestationV1 {
     pub predecessor: SelectionId,
     /// Exact successor selection.
     pub successor: SelectionId,
-    /// [`committee_digest`] of the committee the attestation is bound to; a committee change
-    /// requires fresh attestations.
-    #[norito(json = "crate::json_helpers::fixed_bytes_hex")]
-    pub committee: [u8; 32],
     /// Height of the checkpoint the validator tested the release on.
     pub tested_checkpoint: u64,
     /// First height at which the attestation counts.
@@ -603,14 +606,19 @@ impl SupportAttestationV1 {
         })
     }
 
-    /// Whether the attestation counts for `change_set` at `height` under the committee whose
-    /// digest is `committee`.
+    /// Whether this statement covers every height of the nonempty interval `[start, end)`.
     #[must_use]
-    pub fn counts_for(&self, change_set: ChangeSetId, height: u64, committee: [u8; 32]) -> bool {
+    pub fn covers(&self, change_set: ChangeSetId, start: u64, end: u64) -> bool {
         self.change_set == change_set
-            && self.committee == committee
-            && self.valid_from <= height
-            && height < self.valid_until
+            && start < end
+            && self.valid_from <= start
+            && end <= self.valid_until
+    }
+
+    /// Whether the attestation counts for `change_set` at `height`.
+    #[must_use]
+    pub fn counts_for(&self, change_set: ChangeSetId, height: u64) -> bool {
+        self.change_set == change_set && self.valid_from <= height && height < self.valid_until
     }
 }
 
@@ -629,7 +637,8 @@ impl SignedSupportAttestationV1 {
 
 /// Identity of a committee as a set of members: `H(COMMITTEE_DOMAIN ‖ canonical member keys in
 /// key order)`. The leader order the consensus derives within one committee does not change it;
-/// any change of membership does, so attestations are given again (§6, "Activate").
+/// any change of membership does. The adoption record binds the adopting committee by it (§13);
+/// support attestations do not.
 ///
 /// # Errors
 /// The keys cannot be encoded.
@@ -642,8 +651,22 @@ pub fn committee_digest(committee: &[PublicKey]) -> Result<[u8; 32], LifecycleSi
     Ok(Hash::new_from_chunks(&[COMMITTEE_DOMAIN, &bytes]).into())
 }
 
+/// Whether `member` has a valid attestation for `change_set` that counts at `height`.
+fn member_supports(
+    member: &PublicKey,
+    attestations: &[SignedSupportAttestationV1],
+    change_set: ChangeSetId,
+    height: u64,
+) -> bool {
+    attestations.iter().any(|signed| {
+        signed.attestation.validator == *member
+            && signed.attestation.counts_for(change_set, height)
+            && signed.verify().is_ok()
+    })
+}
+
 /// Whether every member of `committee` has a valid attestation for `change_set` that counts at
-/// `height` and is bound to exactly this committee.
+/// `height`. An attestation given while its validator sat in an earlier committee still counts.
 ///
 /// Readiness comes from all `n` validators, never a quorum (§6.4).
 #[must_use]
@@ -653,16 +676,25 @@ pub fn committee_supports(
     change_set: ChangeSetId,
     height: u64,
 ) -> bool {
-    let Ok(digest) = committee_digest(committee) else {
-        return false;
-    };
-    committee.iter().all(|member| {
-        attestations.iter().any(|signed| {
-            signed.attestation.validator == *member
-                && signed.attestation.counts_for(change_set, height, digest)
-                && signed.verify().is_ok()
-        })
-    })
+    committee
+        .iter()
+        .all(|member| member_supports(member, attestations, change_set, height))
+}
+
+/// The members of `committee`, in committee order, without a valid attestation for
+/// `change_set` that counts at `height`: exactly the members [`committee_supports`] waits for.
+#[must_use]
+pub fn missing_supporters(
+    committee: &[PublicKey],
+    attestations: &[SignedSupportAttestationV1],
+    change_set: ChangeSetId,
+    height: u64,
+) -> Vec<PublicKey> {
+    committee
+        .iter()
+        .filter(|member| !member_supports(member, attestations, change_set, height))
+        .cloned()
+        .collect()
 }
 
 /// The trust anchor of a network that adopted the foundation at a checkpoint (§13).
@@ -1495,11 +1527,11 @@ pub const fn activatable(kind: DefinitionKind) -> bool {
 #[norito_schema(name = "iroha_data_model::runtime::lifecycle::ChangeSetStatusV1")]
 #[norito(tag = "kind", content = "content")]
 pub enum ChangeSetStatusV1 {
-    /// Approved; it applies at its effective height once every validator supports it.
+    /// Approved and awaiting activation within its support window.
     Scheduled,
     /// Applied at this height.
     Activated(u64),
-    /// Its effective height passed without complete, current support or notice; it never applies.
+    /// Permanently lapsed at this height.
     Lapsed(u64),
     /// Governance withdrew it at this height, before activation.
     Cancelled(u64),
@@ -1532,6 +1564,8 @@ pub struct ChangeSetRecordV1 {
     pub approved_ms: u64,
     /// The notice policy in force when the proposal was admitted (§6, "Notice").
     pub notice: RuntimeNoticeV1,
+    /// Number of eligible heights from the effective height, frozen when scheduled.
+    pub support_window_blocks: NonZeroU64,
     /// The latest attestation of each validator, sorted by validator key.
     pub attestations: Vec<SignedSupportAttestationV1>,
 }
@@ -1563,6 +1597,28 @@ pub struct RuntimeNoticeV1 {
 }
 
 impl ChangeSetRecordV1 {
+    /// Exclusive end of the support window. Admission rejects an unrepresentable end.
+    #[must_use]
+    pub fn support_window_end(&self) -> Option<u64> {
+        self.change_set
+            .effective_height
+            .checked_add(self.support_window_blocks.get())
+    }
+
+    /// Whether `height` falls in the frozen window. An overflowing window admits no height.
+    #[must_use]
+    pub fn in_support_window(&self, height: u64) -> bool {
+        self.change_set.effective_height <= height
+            && self.support_window_end().is_some_and(|end| height < end)
+    }
+
+    /// For an already due change, whether the next height is still inside the window.
+    #[must_use]
+    pub fn has_later_height(&self, height: u64) -> bool {
+        self.support_window_end()
+            .is_some_and(|end| height.saturating_add(1) < end)
+    }
+
     /// Whether the committed block time `now_ms` satisfies the frozen notice.
     #[must_use]
     pub fn notice_elapsed(&self, now_ms: u64) -> bool {
@@ -1592,7 +1648,7 @@ impl ChangeSetRecordV1 {
 #[norito_schema(name = "iroha_data_model::runtime::lifecycle::RuntimeUpgradeActionV1")]
 #[norito(tag = "kind", content = "content")]
 pub enum RuntimeUpgradeActionV1 {
-    /// Schedule a change set at its effective height.
+    /// Schedule a change set for activation from its effective height.
     Schedule(ChangeSetV1),
     /// Withdraw a scheduled change set before it takes effect.
     Cancel(ChangeSetId),

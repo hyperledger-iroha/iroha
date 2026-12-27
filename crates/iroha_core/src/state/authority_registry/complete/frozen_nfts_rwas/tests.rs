@@ -692,22 +692,22 @@ fn exact_raw_shapes_and_independent_work_callbacks_cover_both_complete_images() 
     freeze(&mut block);
     let n = OriginalNfts::retain(&block).unwrap();
     let r = OriginalRwas::retain(&block).unwrap();
-    assert_eq!(nft_work(&n), 720);
-    assert_eq!(rwa_work(&r), 1464);
+    assert_eq!(nft_work(&n), 848);
+    assert_eq!(rwa_work(&r), 1592);
     assert_eq!(
-        capture_nfts(&block, limits(), 719).err(),
+        capture_nfts(&block, limits(), 847).err(),
         Some(LeafError::GroupedOwnership(
             GroupedOwnershipError::WorkLimit
         ))
     );
     assert_eq!(
-        capture_rwas(&block, limits(), 1463).err(),
+        capture_rwas(&block, limits(), 1591).err(),
         Some(LeafError::GroupedOwnership(
             GroupedOwnershipError::WorkLimit
         ))
     );
-    assert!(capture_nfts(&block, limits(), 720).unwrap().is_some());
-    assert!(capture_rwas(&block, limits(), 1464).unwrap().is_some());
+    assert!(capture_nfts(&block, limits(), 848).unwrap().is_some());
+    assert!(capture_rwas(&block, limits(), 1592).unwrap().is_some());
     let state = self::state(initial());
     let mut block = state.block(header());
     change(&mut block.world);

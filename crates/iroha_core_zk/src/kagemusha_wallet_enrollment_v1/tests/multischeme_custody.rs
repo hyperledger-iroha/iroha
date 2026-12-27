@@ -38,6 +38,7 @@ fn begin_request(f: &Fixture, current: &mut Owner, id: &[u8; 32]) -> [u8; 32] {
             .begin(
                 id,
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .unwrap(),
@@ -146,7 +147,7 @@ fn enrollment_owner_new_scheme_preserves_old_apple_custody_and_resumes_exact_att
     let mut current = owner(&next, &d);
     let message = begin_request(&next, &mut current, &NEW_REQUEST);
     let EnrollmentProgressV1::Evidence { slot, .. } = current
-        .authorize(&sign(&next, &message))
+        .authorize(&next.account_public_key(), &sign(&next, &message))
         .expect("fresh scheme enrollment alongside intact old Apple custody")
     else {
         panic!("new enrollment reaches its own evidence step")
@@ -166,8 +167,10 @@ fn enrollment_owner_new_scheme_preserves_old_apple_custody_and_resumes_exact_att
 
     let mut resumed = owner(&next, &d);
     let message = begin_request(&next, &mut resumed, &NEW_REQUEST);
-    assert!(matches!(resumed.authorize(&sign(&next, &message)).unwrap(),
-        EnrollmentProgressV1::Evidence { slot: same, .. } if same == slot));
+    assert!(
+        matches!(resumed.authorize(&next.account_public_key(), &sign(&next, &message)).unwrap(),
+        EnrollmentProgressV1::Evidence { slot: same, .. } if same == slot)
+    );
     assert_eq!(
         resumed
             .test_provider()
@@ -203,8 +206,9 @@ fn enrollment_owner_new_scheme_accepts_fresh_setup_beside_completed_old_e6() {
     let old_key = d.platform.key_of(&old_slot).unwrap();
     let mut current = owner(&next, &d);
     let message = begin_request(&next, &mut current, &NEW_REQUEST);
-    let EnrollmentProgressV1::Evidence { slot, .. } =
-        current.authorize(&sign(&next, &message)).unwrap()
+    let EnrollmentProgressV1::Evidence { slot, .. } = current
+        .authorize(&next.account_public_key(), &sign(&next, &message))
+        .unwrap()
     else {
         panic!("new Android enrollment reaches evidence")
     };
@@ -214,8 +218,10 @@ fn enrollment_owner_new_scheme_accepts_fresh_setup_beside_completed_old_e6() {
     d.fs.restart();
     let mut resumed = owner(&next, &d);
     let message = begin_request(&next, &mut resumed, &NEW_REQUEST);
-    assert!(matches!(resumed.authorize(&sign(&next, &message)).unwrap(),
-        EnrollmentProgressV1::Evidence { slot: same, .. } if same == slot));
+    assert!(
+        matches!(resumed.authorize(&next.account_public_key(), &sign(&next, &message)).unwrap(),
+        EnrollmentProgressV1::Evidence { slot: same, .. } if same == slot)
+    );
     drop(resumed);
     let mut old_reopened = owner(&old, &d);
     dispatch(&old, &mut old_reopened);
@@ -325,7 +331,12 @@ fn enrollment_owner_corrupt_foreign_custody_never_becomes_an_ignored_inventory_e
         let next = next_scheme(true);
         let mut current = owner(&next, &d);
         let message = begin_request(&next, &mut current, &NEW_REQUEST);
-        assert!(current.authorize(&sign(&next, &message)).is_err(), "{case}");
+        assert!(
+            current
+                .authorize(&next.account_public_key(), &sign(&next, &message))
+                .is_err(),
+            "{case}"
+        );
         assert_files_preserved(&d, &before);
         assert_eq!(d.platform.key_of(&old_slot), Some(old_key));
         d.platform.with(|s| {
@@ -353,7 +364,9 @@ fn enrollment_owner_current_phase_cannot_be_relabelled_as_foreign_inventory() {
     let mut current = owner(&next, &d);
     let message = begin_request(&next, &mut current, &NEW_REQUEST);
     assert!(
-        current.authorize(&sign(&next, &message)).is_err(),
+        current
+            .authorize(&next.account_public_key(), &sign(&next, &message))
+            .is_err(),
         "a foreign-labelled Phase does not override current intent custody"
     );
     assert_files_preserved(&d, &before);
@@ -383,7 +396,11 @@ fn enrollment_owner_current_preintent_preserves_generation_policy_beside_foreign
         d.platform.with(|s| {
             s.monotonic_script = [Ok(1000), Err(KagemushaWalletUnavailableV1::Busy)].into()
         });
-        assert!(current.authorize(&sign(&next, &message)).is_err());
+        assert!(
+            current
+                .authorize(&next.account_public_key(), &sign(&next, &message))
+                .is_err()
+        );
         let phase = current
             .test_provider()
             .enrollment_phase(&NEW_REQUEST)
@@ -402,7 +419,9 @@ fn enrollment_owner_current_preintent_preserves_generation_policy_beside_foreign
         d.fs.restart();
         let mut resumed = owner(&next, &d);
         let message = begin_request(&next, &mut resumed, &NEW_REQUEST);
-        let progress = resumed.authorize(&sign(&next, &message)).unwrap();
+        let progress = resumed
+            .authorize(&next.account_public_key(), &sign(&next, &message))
+            .unwrap();
         if policy == KagemushaWalletKeyGenerationPolicyV1::DefinitiveAbsence {
             assert!(
                 matches!(progress, EnrollmentProgressV1::Evidence { slot, .. } if slot == phase.binding.slot)
@@ -430,8 +449,10 @@ fn enrollment_owner_current_preintent_preserves_generation_policy_beside_foreign
             drop(resumed);
             let mut fresh = owner(&next, &d);
             let message = begin_request(&next, &mut fresh, &[13; 32]);
-            assert!(matches!(fresh.authorize(&sign(&next, &message)).unwrap(),
-                EnrollmentProgressV1::Evidence { slot, .. } if slot != phase.binding.slot && slot != old_slot.0));
+            assert!(
+                matches!(fresh.authorize(&next.account_public_key(), &sign(&next, &message)).unwrap(),
+                EnrollmentProgressV1::Evidence { slot, .. } if slot != phase.binding.slot && slot != old_slot.0)
+            );
         }
         assert_files_preserved(&d, &before);
         assert_eq!(d.platform.key_of(&old_slot), Some(old_key));
@@ -474,7 +495,9 @@ fn enrollment_owner_foreign_profile_must_match_its_signed_platform_policy() {
     let mut current = owner(&next, &d);
     let message = begin_request(&next, &mut current, &NEW_REQUEST);
     assert!(
-        current.authorize(&sign(&next, &message)).is_err(),
+        current
+            .authorize(&next.account_public_key(), &sign(&next, &message))
+            .is_err(),
         "a foreign phase cannot rewrite the signed hardware policy"
     );
     assert_files_preserved(&d, &before);
@@ -533,8 +556,9 @@ fn enrollment_owner_completed_foreign_wallet_does_not_block_current_intake() {
     let next = next_scheme(false);
     let mut current = owner(&next, &d);
     let message = begin_request(&next, &mut current, &NEW_REQUEST);
-    let EnrollmentProgressV1::Evidence { slot, .. } =
-        current.authorize(&sign(&next, &message)).unwrap()
+    let EnrollmentProgressV1::Evidence { slot, .. } = current
+        .authorize(&next.account_public_key(), &sign(&next, &message))
+        .unwrap()
     else {
         panic!("new enrollment reaches E4")
     };
@@ -581,6 +605,7 @@ fn enrollment_owner_completed_foreign_wallet_does_not_block_current_intake() {
             .begin(
                 &NEW_REQUEST,
                 &norito::encode_canonical(&next.account).unwrap(),
+                &next.account_public_key(),
                 &norito::encode_canonical(&next.asset).unwrap(),
             )
             .unwrap(),

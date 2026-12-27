@@ -73,6 +73,40 @@ fn assert_route_deferred(result: &Result<RoutingDecision, RoutingResolveError>) 
 }
 
 #[test]
+fn direct_transfer_routing_defers_either_account_read_before_global_placement() {
+    let (mut world, owner, alias, _, _) = original_account_world();
+    let (other, _) = gen_account_in("routing_other_account");
+    let (id, account) = Account::new(other.clone()).build(&other).into_key_value();
+    world.accounts.insert(id, account);
+    let definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("cash", "universal").unwrap(),
+        "coin".parse().unwrap(),
+    );
+    world.asset_definitions.insert(
+        definition.clone(),
+        AssetDefinition::numeric(definition.clone(), "coin", AssetBalancePolicy::Global, None)
+            .build(&owner),
+    );
+    let view = world.view();
+    assert_original_sns_refusal(&view, &alias);
+    for (from, to) in [(&owner, &other), (&other, &owner)] {
+        let source = AssetId::of(definition.clone(), from.clone());
+        let resolve = || {
+            transfer_targets_with_world(&source, to, Some(view.dataspace_catalog()), &view, Some(0))
+        };
+        let expected = (BTreeSet::from([DataSpaceId::UNIVERSAL]), true);
+        assert_eq!(resolve().unwrap(), expected);
+        let refused = without_decode_allocation(resolve);
+        assert!(
+            matches!(&refused, Err(RoutingResolveError::Deferred(reason))
+                if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+            "{refused:?}"
+        );
+        assert_eq!(resolve().unwrap(), expected);
+    }
+}
+
+#[test]
 fn original_account_target_refusal_never_selects_the_default_route() {
     // This is the supported original-World fallback, before its derived directory exists.
     let (world, owner, alias, original, _) = original_account_world();
@@ -148,21 +182,87 @@ fn original_signed_account_matcher_refusal_is_not_a_mismatch_or_panic() {
 }
 
 #[test]
+fn fifo_literal_reuses_only_completed_unmetered_parses_of_the_same_pattern() {
+    let (owner, _) = gen_account_in("fifo_owner");
+    let (other, _) = gen_account_in("fifo_other");
+    let first = owner.to_string();
+    let second = other.to_string();
+    let mut slot = AccountLiteral::default();
+    let digits = std::alloc::Layout::array::<u8>(65).unwrap();
+    let (cold, refused) = crate::test_allocations::refuse_one_layout_during(digits, || {
+        match_account_literal(&first, &owner, Some(&mut slot))
+    });
+    assert!(refused);
+    assert_eq!(
+        cold.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::AllocationUnavailable
+    );
+    assert!(slot.0.is_none());
+    assert!(!match_account_literal(&first, &other, Some(&mut slot)).unwrap());
+    let (warm, refused) = crate::test_allocations::refuse_one_layout_during(digits, || {
+        match_account_literal(&first, &owner, Some(&mut slot))
+    });
+    assert!(
+        !refused,
+        "a repeated FIFO rule must not allocate I105 digits again"
+    );
+    assert!(warm.unwrap());
+    let refused =
+        without_decode_allocation(|| match_account_literal(&first, &owner, Some(&mut slot)));
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+    );
+    assert!(match_account_literal(&second, &other, Some(&mut slot)).unwrap());
+    assert!(!match_account_literal(&first, &other, Some(&mut slot)).unwrap());
+}
+
+#[test]
 fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
+    use iroha_data_model::account::address::AccountAddressError;
+    use norito::json::JsonDeserialize as _;
+
     let (owner, _) = gen_account_in("canonical_routing_original");
     let encoded = owner.to_string();
-    let producer = without_decode_allocation(|| AccountAddress::parse_encoded(&encoded, None));
-    assert!(
-        matches!(
-            producer,
-            Err(
-                iroha_data_model::account::address::AccountAddressError::DecodeResource(
-                    norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
-                )
-            )
-        ),
-        "{producer:?}"
+    // Both the plain address parser and the JSON reader charge conversion
+    // scratch. A scoped refusal must leave the routing decision open for retry.
+    let parse = || AccountAddress::parse_encoded(&encoded, None);
+    assert!(matches!(
+        without_decode_allocation(parse),
+        Err(AccountAddressError::DecodeResource(
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+        ))
+    ));
+    assert_eq!(parse().unwrap().to_account_id().unwrap(), owner);
+    let matches = || account_matches_literal_or_encoded(&encoded, &owner);
+    let (refused, observed) = crate::test_allocations::refuse_one_layout_during(
+        std::alloc::Layout::array::<u8>(65).unwrap(),
+        matches,
     );
+    assert!(observed, "single-key I105 digit allocation");
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::AllocationUnavailable
+    );
+    assert!(matches().unwrap());
+    let literal = norito::json::Value::String(encoded.clone());
+    let refused = without_decode_allocation(|| {
+        let resource = AccountId::json_from_value(&literal)
+            .unwrap_err()
+            .into_core_error()
+            .decode_resource_error()
+            .expect("account literal scratch refused");
+        assert!(matches!(
+            resource,
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+        ));
+        account_pattern_refusal(AccountAddressError::DecodeResource(resource))
+    });
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+    );
+    assert_eq!(AccountId::json_from_value(&literal).unwrap(), owner);
     let policy = LaneRoutingPolicy {
         rules: vec![LaneRoutingRule {
             lane: LaneId::SINGLE,
@@ -179,11 +279,8 @@ fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
     let lanes = catalog_with_lanes(&[LaneId::SINGLE]);
     let route = || resolve_query_routing_decision(&policy, &lanes, &catalog, &owner, None);
     let expected = route().unwrap();
-    let refused = catch_unwind(AssertUnwindSafe(|| without_decode_allocation(route)));
+    assert_route_deferred(&without_decode_allocation(route));
     assert_eq!(route().unwrap(), expected);
-    assert_route_deferred(
-        &refused.expect("canonical account matching must return the read refusal"),
-    );
     for malformed in ["", "not-an-encoded-account", "0x00"] {
         assert_eq!(
             (without_decode_allocation(|| account_matches_literal_or_encoded(malformed, &owner)))
@@ -380,12 +477,18 @@ fn original_wildcard_and_instruction_matchers_preserve_refusal_and_short_circuit
 
 #[test]
 fn fallible_rule_selection_keeps_first_match_and_skips_inapplicable_query_rules() {
-    let (owner, _) = gen_account_in("first_rule_owner");
-    let canonical = LaneRoutingRule {
+    let (world, owner, alias, _, _) = original_account_world();
+    let view = world.view();
+    let catalog = DataSpaceCatalog::default();
+    assert_original_sns_refusal(&view, &alias);
+    let matches = |rule: &LaneRoutingRule| {
+        query_rule_matches_with_world(rule, &owner, &catalog, &view, Some(0))
+    };
+    let alias_rule = LaneRoutingRule {
         lane: LaneId::SINGLE,
         dataspace: None,
         matcher: LaneRoutingMatcher {
-            account: Some(owner.to_string()),
+            account: Some("holder@universal".into()),
             instruction: None,
             description: None,
         },
@@ -399,27 +502,20 @@ fn fallible_rule_selection_keeps_first_match_and_skips_inapplicable_query_rules(
             description: None,
         },
     };
-    let rules = vec![catch_all, canonical];
-    let selected = without_decode_allocation(|| {
-        first_matching_rule(&rules, |rule| query_rule_matches(rule, &owner, None))
-    })
-    .unwrap()
-    .unwrap();
+    let rules = vec![catch_all, alias_rule];
+    let selected = without_decode_allocation(|| first_matching_rule(&rules, matches))
+        .unwrap()
+        .unwrap();
     assert!(std::ptr::eq(selected, &raw const rules[0]));
     let mut instruction_only = rules[1].clone();
     instruction_only.matcher.instruction = Some("transfer".into());
+    assert!(!without_decode_allocation(|| matches(&instruction_only)).unwrap());
+    let retry = || first_matching_rule(&rules[1..], matches);
     assert_eq!(
-        (without_decode_allocation(|| query_rule_matches(&instruction_only, &owner, None)))
-            .as_ref()
-            .expect("the operation must complete successfully"),
-        &(false)
+        without_decode_allocation(retry).unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
     );
-    assert!(
-        without_decode_allocation(
-            || first_matching_rule(&rules[1..], |rule| query_rule_matches(rule, &owner, None))
-        )
-        .is_err()
-    );
+    assert!(std::ptr::eq(retry().unwrap().unwrap(), &raw const rules[1]));
 }
 
 #[test]
@@ -473,6 +569,22 @@ fn original_native_policy_account_matcher_retains_refusal_before_route_selection
     .expect("canonical signature and original signed network admission");
     let inputs = snapshot.inputs(view.world());
     assert_eq!(inputs.route(&tx, 2).unwrap(), Some(LaneId::SINGLE));
+    let mut literal = AccountLiteral::default();
+    let mut scan = || {
+        matchers_match_with_world(
+            Some("holder@universal"),
+            None,
+            &tx,
+            &view.nexus().dataspace_catalog,
+            view.world(),
+            Some(0),
+            Some(&mut literal),
+        )
+    };
+    assert!(scan().unwrap());
+    assert!(without_decode_allocation(&mut scan).is_err());
+    assert!(scan().unwrap());
+    assert!(literal.0.is_none(), "alias answers are never literal IDs");
     assert_original_sns_refusal(view.world(), &alias);
     let result = without_decode_allocation(|| inputs.route(&tx, 2));
     assert_eq!(

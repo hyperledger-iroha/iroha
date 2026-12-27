@@ -27,7 +27,7 @@ RUST_TERMINAL_FIELDS = frozenset({
 })
 SUCCESS_RESULT_FIELDS = frozenset({
     "version", "protocol", "request_id", "invocation_nonce", "request_sha256",
-    "commit", "participants", "mandatory_signed_rs16_da",
+    "commit", "participants", "mandatory_signed_rs16_da_rbc",
     "signed_rs16_da_observations", "authenticated_private_settlement_route_control",
     "process_inventory", "payload",
 })

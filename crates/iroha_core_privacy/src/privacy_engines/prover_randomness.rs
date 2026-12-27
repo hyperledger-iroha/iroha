@@ -8,7 +8,8 @@ use rand::{TryCryptoRng, TryRng};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
-const HEALTH_PREFIX_BYTES_V1: usize = 64;
+/// The first checked reservoir block is replayed to the proof sampler.
+pub(super) const HEALTH_PREFIX_BYTES_V1: usize = 64;
 const HEALTH_HALF_BYTES_V1: usize = HEALTH_PREFIX_BYTES_V1 / 2;
 const PROHIBITED_PERIODS_V1: [usize; 6] = [1, 2, 4, 8, 16, 32];
 /// Canonical producer policy committed by every curve-engine manifest.
@@ -95,6 +96,18 @@ impl Drop for DestinationZeroizeGuardV1<'_> {
         }
     }
 }
+/// Expose caller bytes only after the complete entropy transform succeeds.
+/// An ordinary error or an unwind erases the entire destination.
+pub(super) fn guarded_entropy_write_v1<E>(
+    destination: &mut [u8],
+    write: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut guard = DestinationZeroizeGuardV1::new(destination);
+    write(guard.destination)?;
+    guard.disarm();
+    Ok(())
+}
+
 fn core_unavailable_error_v1() -> ProverRandomnessErrorV1 {
     ProverRandomnessErrorV1::Unavailable
 }

@@ -427,6 +427,17 @@ fn base_model_frames_match_pre_extraction_goldens() {
 }
 
 #[test]
+#[ignore = "explicit capture of the retained public base-model frames"]
+fn capture_current_base_model_frames() {
+    // The fixture also keeps the private chain records, which
+    // `iroha_model_base::chain` checks; this prints the 175 public ones.
+    eprintln!(
+        "BASE_MODEL_CAPTURE={}",
+        json::to_json(&current_frames()).expect("encode current base-model frames")
+    );
+}
+
+#[test]
 fn base_model_fixture_address_context_is_scoped() {
     let _outer_context = ChainDiscriminantGuard::enter(42);
     let frames = current_frames();

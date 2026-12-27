@@ -122,15 +122,43 @@ fn original_parent_service_context_retains_signed_dataspace_scope() {
     assert_eq!((predecessor.height(), parent.height()), (2, 3));
     let input_parent = parent.block().clone();
     preparation
-        .prepare_producer_copy(&view, &input_parent)
+        .prepare_producer_copy(&view, &input_parent, None)
         .unwrap();
     let reader = CertifiedChain::new_for_parent_service(&view).unwrap();
     assert_eq!(
         preparation.proposal_original(&view, &input_parent).unwrap(),
         reader
-            .parent_service_proposal_original(&input_parent)
+            .parent_service_proposal_original(&input_parent, None)
             .unwrap()
     );
+}
+
+#[test]
+fn a_parent_service_preparation_serves_only_the_parent_cut_it_prepared() {
+    let mut chain = chain(SumeragiRootScope::Global);
+    let mut preparation = ParentServicePreparation::default();
+    {
+        let view = chain.state().view();
+        assert!(preparation.is_unprepared());
+        assert!(!preparation.serves(&view, 3), "nothing prepared");
+        preparation.prepare(&view, 3).unwrap();
+        assert!(!preparation.is_unprepared());
+        assert!(preparation.serves(&view, 3));
+        assert!(!preparation.serves(&view, 2), "another parent height");
+    }
+    chain.commit_at(4_000, Vec::new());
+    let view = chain.state().view();
+    assert!(
+        !preparation.serves(&view, 3),
+        "the cut moved past its parent"
+    );
+    assert!(
+        !preparation.serves(&view, 4),
+        "its reads belong to the old parent"
+    );
+    let mut fresh = ParentServicePreparation::default();
+    fresh.prepare(&view, 4).unwrap();
+    assert!(fresh.serves(&view, 4));
 }
 
 #[test]

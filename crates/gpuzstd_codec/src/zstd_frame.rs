@@ -2,10 +2,13 @@
 
 use crate::{
     GpuZstdSequence,
-    fse::{self, FseCTable, FseDTable},
+    backend::MIN_MATCH,
+    bitstream::{BitWriter, BitstreamError},
+    fse::{self, FseCTable},
     huffman::{self, HuffmanError, HuffmanTable},
 };
-use std::sync::OnceLock;
+use std::{io::Read, sync::OnceLock};
+
 /// Invalid frame input, output capacity or entropy coding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZstdEncodeError {
@@ -33,31 +36,20 @@ impl From<fse::FseError> for ZstdEncodeError {
 pub enum ZstdDecodeError {
     /// The frame structure, sequence data or checksum is invalid.
     InvalidInput,
-    /// The frame uses a coding mode this decoder does not implement.
+    /// A dictionary is required. GPU frames are self-contained.
     Unsupported,
-    /// Huffman literal decoding failed.
-    Huffman(HuffmanError),
-    /// Finite-state entropy decoding failed.
-    Fse(fse::FseError),
+    /// The decoded payload exceeds the caller's limit.
+    Capacity,
 }
-impl From<HuffmanError> for ZstdDecodeError {
-    fn from(err: HuffmanError) -> Self {
-        ZstdDecodeError::Huffman(err)
-    }
-}
-impl From<fse::FseError> for ZstdDecodeError {
-    fn from(err: fse::FseError) -> Self {
-        ZstdDecodeError::Fse(err)
-    }
-}
+
 const ZSTD_MAGICNUMBER: u32 = 0xFD2FB528;
 const ZSTD_WINDOWLOG_ABSOLUTEMIN: u8 = 10;
 const MAX_LL: usize = 35;
 const MAX_ML: usize = 52;
-const MAX_OFF: usize = 31;
 const DEFAULT_MAX_OFF: usize = 28;
+// Explicit offsets store offset + 3 using the code's leading bit and its extra bits.
+const MAX_OFFSET: u32 = ((1 << (DEFAULT_MAX_OFF + 1)) - 1) - 3;
 const LONGNBSEQ: usize = 0x7F00;
-const MIN_MATCH: u32 = 3;
 const LL_BITS: [u8; MAX_LL + 1] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
     12, 13, 14, 15, 16,
@@ -66,11 +58,20 @@ const ML_BITS: [u8; MAX_ML + 1] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
 ];
-const OF_BASE: [u32; MAX_OFF + 1] = [
-    0, 1, 1, 5, 0xD, 0x1D, 0x3D, 0x7D, 0xFD, 0x1FD, 0x3FD, 0x7FD, 0xFFD, 0x1FFD, 0x3FFD, 0x7FFD,
-    0xFFFD, 0x1FFFD, 0x3FFFD, 0x7FFFD, 0xFFFFD, 0x1FFFFD, 0x3FFFFD, 0x7FFFFD, 0xFFFFFD, 0x1FFFFFD,
-    0x3FFFFFD, 0x7FFFFFD, 0xFFFFFFD, 0x1FFFFFFD, 0x3FFFFFFD, 0x7FFFFFFD,
-];
+const LL_BASE: [u32; MAX_LL + 1] = length_bases(LL_BITS);
+const ML_BASE: [u32; MAX_ML + 1] = length_bases(ML_BITS);
+
+// A code with n extra bits covers exactly 2^n consecutive lengths.
+const fn length_bases<const N: usize>(widths: [u8; N]) -> [u32; N] {
+    let mut bases = [0; N];
+    let mut i = 1;
+    while i < N {
+        bases[i] = bases[i - 1] + (1 << widths[i - 1]);
+        i += 1;
+    }
+    bases
+}
+
 const LL_DEFAULT_NORM: [i16; MAX_LL + 1] = [
     4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
     -1, -1, -1, -1,
@@ -98,15 +99,13 @@ const ML_CODE: [u8; 128] = [
     42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
     42, 42, 42, 42, 42, 42,
 ];
-#[derive(Debug, Clone, Copy)]
-struct SeqDef {
-    lit_len: u32,
-    match_len: u32,
-    offset: u32,
-}
+const MAX_BLOCK_SIZE: usize = 128 * 1024;
+
 /// Assemble one deterministic frame from input bytes and per-chunk GPU sequences.
 ///
-/// Returns an error when chunk metadata, sequence bounds or coding capacity are invalid.
+/// Offsets and counts partition the sequence buffer in chunk order. Each
+/// match must refer to earlier bytes of the same chunk, and a literal-only
+/// record, when present, must be last. Blocks are limited to 128 KiB.
 pub fn encode_frame(
     input: &[u8],
     chunk_size: usize,
@@ -115,808 +114,252 @@ pub fn encode_frame(
     sequences: &[GpuZstdSequence],
     checksum: bool,
 ) -> Result<Vec<u8>, ZstdEncodeError> {
-    if chunk_size == 0 {
+    if chunk_size == 0 || chunk_size.min(input.len()) > MAX_BLOCK_SIZE {
         return Err(ZstdEncodeError::InvalidInput);
     }
-    let expected_chunks = input.len().div_ceil(chunk_size);
-    if counts.len() != expected_chunks || offsets.len() != expected_chunks {
+    let chunks = input.chunks(chunk_size);
+    let count = chunks.len();
+    if counts.len() != count || offsets.len() != count {
         return Err(ZstdEncodeError::InvalidInput);
     }
+
     let mut out = Vec::with_capacity(input.len().saturating_add(64));
-    let header = encode_frame_header(input.len(), chunk_size, checksum)?;
-    out.extend_from_slice(&header);
+    write_frame_header(&mut out, input.len(), chunk_size, checksum);
     if input.is_empty() {
-        let block = encode_block(&[], &[])?;
-        write_block(&mut out, &block, true)?;
-        if checksum {
-            let hash = xxh32(input);
-            out.extend_from_slice(&hash.to_le_bytes());
-        }
-        return Ok(out);
+        write_block(&mut out, &Block::Raw(&[]), true);
     }
-    let chunk_count = counts.len();
-    for chunk_idx in 0..chunk_count {
-        let start = chunk_idx * chunk_size;
-        let end = (start + chunk_size).min(input.len());
-        let count = counts[chunk_idx] as usize;
-        let offset = offsets[chunk_idx] as usize;
-        if start >= end {
-            continue;
+    let mut consumed = 0;
+    for (i, chunk) in chunks.enumerate() {
+        if offsets[i] as usize != consumed {
+            return Err(ZstdEncodeError::InvalidInput);
         }
-        let seq_slice = sequences
-            .get(offset..offset.saturating_add(count))
+        let end = consumed
+            .checked_add(counts[i] as usize)
             .ok_or(ZstdEncodeError::InvalidInput)?;
-        let block = encode_block(&input[start..end], seq_slice)?;
-        let last_block = chunk_idx + 1 == chunk_count;
-        write_block(&mut out, &block, last_block)?;
+        let seqs = sequences
+            .get(consumed..end)
+            .ok_or(ZstdEncodeError::InvalidInput)?;
+        let block = encode_block(chunk, seqs)?;
+        write_block(&mut out, &block, i + 1 == count);
+        consumed = end;
+    }
+    if consumed != sequences.len() {
+        return Err(ZstdEncodeError::InvalidInput);
     }
     if checksum {
-        let hash = xxh32(input);
-        out.extend_from_slice(&hash.to_le_bytes());
+        out.extend_from_slice(&xxh32(input).to_le_bytes());
     }
     Ok(out)
 }
-/// Decode a frame, rejecting malformed data and unsupported coding modes.
+
+/// Decode exactly one self-contained Zstd frame, including its checksum if present.
 pub fn decode_frame(input: &[u8]) -> Result<Vec<u8>, ZstdDecodeError> {
-    let mut idx = 0usize;
-    if input.len() < 5 {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let magic = read_u32_le(input, &mut idx)?;
-    if magic != ZSTD_MAGICNUMBER {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let desc = read_u8(input, &mut idx)?;
-    let dict_id = desc & 0x3;
-    let checksum_flag = ((desc >> 2) & 0x1) != 0;
-    let reserved = ((desc >> 3) & 0x1) != 0;
-    let single_segment = ((desc >> 5) & 0x1) != 0;
-    let fcs_code = desc >> 6;
-    if reserved {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    if dict_id != 0 {
-        return Err(ZstdDecodeError::Unsupported);
-    }
-    let mut window_size = 0u64;
-    if !single_segment {
-        let window_desc = read_u8(input, &mut idx)?;
-        let window_log = (window_desc >> 3).saturating_add(ZSTD_WINDOWLOG_ABSOLUTEMIN);
-        let window_base = window_desc & 0x7;
-        if window_log < ZSTD_WINDOWLOG_ABSOLUTEMIN {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        window_size = (1u64 << window_log) + ((window_base as u64) << window_log.saturating_sub(3));
-    }
-    let content_size = match fcs_code {
-        0 => {
-            if single_segment {
-                Some(read_u8(input, &mut idx)? as usize)
-            } else {
-                None
-            }
-        }
-        1 => {
-            let val = read_u16_le(input, &mut idx)? as usize;
-            Some(val + 256)
-        }
-        2 => Some(read_u32_le(input, &mut idx)? as usize),
-        3 => {
-            let val = read_u64_le(input, &mut idx)?;
-            if val > usize::MAX as u64 {
-                return Err(ZstdDecodeError::InvalidInput);
-            }
-            Some(val as usize)
-        }
-        _ => return Err(ZstdDecodeError::InvalidInput),
-    };
-    if single_segment {
-        window_size = content_size.ok_or(ZstdDecodeError::InvalidInput)? as u64;
-    }
-    let mut output = Vec::with_capacity(content_size.unwrap_or(0));
-    loop {
-        if idx + 3 > input.len() {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let header = read_u24_le(input, &mut idx)?;
-        let last = (header & 1) != 0;
-        let block_type = (header >> 1) & 0x3;
-        let block_size = (header >> 3) as usize;
-        match block_type {
-            0 => {
-                if idx + block_size > input.len() {
-                    return Err(ZstdDecodeError::InvalidInput);
-                }
-                let block_payload = &input[idx..idx + block_size];
-                idx += block_size;
-                output.extend_from_slice(block_payload);
-            }
-            1 => {
-                if idx >= input.len() {
-                    return Err(ZstdDecodeError::InvalidInput);
-                }
-                let byte = input[idx];
-                idx += 1;
-                output.extend(std::iter::repeat_n(byte, block_size));
-            }
-            2 => {
-                if idx + block_size > input.len() {
-                    return Err(ZstdDecodeError::InvalidInput);
-                }
-                let block_payload = &input[idx..idx + block_size];
-                idx += block_size;
-                decode_compressed_block(block_payload, &mut output, window_size)?
-            }
-            _ => return Err(ZstdDecodeError::Unsupported),
-        }
-        if last {
-            break;
-        }
-    }
-    if checksum_flag {
-        if idx + 4 > input.len() {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let expected = read_u32_le(input, &mut idx)?;
-        let actual = xxh32(&output);
-        if expected != actual {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-    }
-    if idx != input.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    if let Some(expected) = content_size
-        && output.len() != expected
+    decode_frame_with_limit(input, usize::MAX)
+}
+
+/// Decode a single standard frame, reading at most one byte beyond the output
+/// limit to distinguish a full buffer from an oversized payload. Never reserve
+/// memory based on an unverified frame content size.
+pub fn decode_frame_with_limit(input: &[u8], limit: usize) -> Result<Vec<u8>, ZstdDecodeError> {
+    use ZstdDecodeError::{Capacity, InvalidInput, Unsupported};
+
+    if !input.starts_with(&ZSTD_MAGICNUMBER.to_le_bytes())
+        || zstd::zstd_safe::find_frame_compressed_size(input) != Ok(input.len())
     {
-        return Err(ZstdDecodeError::InvalidInput);
+        return Err(InvalidInput);
     }
-    Ok(output)
-}
-fn encode_frame_header(
-    src_size: usize,
-    chunk_size: usize,
-    checksum: bool,
-) -> Result<Vec<u8>, ZstdEncodeError> {
-    let window_log = (chunk_size as u32).next_power_of_two().trailing_zeros() as u8;
-    let window_size = 1u64 << window_log;
-    let single_segment = (src_size as u64) <= window_size;
-    let fcs_code = if src_size < 256 {
-        0
-    } else if src_size < 65536 + 256 {
-        1
-    } else if src_size < 0xFFFF_FFFF {
-        2
-    } else {
-        3
-    };
-    let mut out = Vec::with_capacity(14);
-    out.extend_from_slice(&ZSTD_MAGICNUMBER.to_le_bytes());
-    let mut desc = 0u8;
-    if checksum {
-        desc |= 1 << 2;
+    if zstd::zstd_safe::get_dict_id_from_frame(input).is_some() {
+        return Err(Unsupported);
     }
-    if single_segment {
-        desc |= 1 << 5;
+    let decoder = zstd::Decoder::with_buffer(input).map_err(|_| InvalidInput)?;
+    let mut decoded = Vec::new();
+    decoder
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|_| InvalidInput)?;
+    if decoded.len() > limit {
+        return Err(Capacity);
     }
-    desc |= (fcs_code as u8) << 6;
-    out.push(desc);
-    if !single_segment {
-        let win_desc = (window_log - ZSTD_WINDOWLOG_ABSOLUTEMIN) << 3;
-        out.push(win_desc);
-    }
-    match fcs_code {
-        0 => {
-            if single_segment {
-                out.push(src_size as u8);
-            }
-        }
-        1 => {
-            let size = (src_size - 256) as u16;
-            out.extend_from_slice(&size.to_le_bytes());
-        }
-        2 => {
-            out.extend_from_slice(&(src_size as u32).to_le_bytes());
-        }
-        3 => {
-            out.extend_from_slice(&(src_size as u64).to_le_bytes());
-        }
-        _ => return Err(ZstdEncodeError::InvalidInput),
-    }
-    Ok(out)
-}
-fn decode_compressed_block(
-    data: &[u8],
-    output: &mut Vec<u8>,
-    window_size: u64,
-) -> Result<(), ZstdDecodeError> {
-    let (literals, lit_consumed) = decode_literal_section(data)?;
-    if lit_consumed > data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let seq_data = &data[lit_consumed..];
-    let (sequences, seq_consumed) = decode_sequence_section(seq_data)?;
-    if lit_consumed + seq_consumed != data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let mut lit_pos = 0usize;
-    for seq in sequences {
-        let lit_len = seq.lit_len as usize;
-        let match_len = seq.match_len as usize;
-        let offset = seq.offset as usize;
-        if lit_pos + lit_len > literals.len() {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        output.extend_from_slice(&literals[lit_pos..lit_pos + lit_len]);
-        lit_pos += lit_len;
-        if match_len == 0 {
-            continue;
-        }
-        if offset == 0 || offset > output.len() {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        if window_size > 0 && offset as u64 > window_size {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        for _ in 0..match_len {
-            let idx = output
-                .len()
-                .checked_sub(offset)
-                .ok_or(ZstdDecodeError::InvalidInput)?;
-            let byte = output[idx];
-            output.push(byte);
-        }
-    }
-    if lit_pos > literals.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    output.extend_from_slice(&literals[lit_pos..]);
-    Ok(())
-}
-fn decode_literal_section(data: &[u8]) -> Result<(Vec<u8>, usize), ZstdDecodeError> {
-    if data.is_empty() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let first = data[0];
-    let h_type = first & 0x3;
-    match h_type {
-        0 => decode_raw_literals(data),
-        1 => decode_rle_literals(data),
-        2 => decode_huffman_literals(data),
-        _ => Err(ZstdDecodeError::Unsupported),
-    }
-}
-fn decode_raw_literals(data: &[u8]) -> Result<(Vec<u8>, usize), ZstdDecodeError> {
-    let (lit_size, header_size) = decode_raw_rle_header(data)?;
-    if data.len() < header_size + lit_size {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    Ok((
-        data[header_size..header_size + lit_size].to_vec(),
-        header_size + lit_size,
-    ))
-}
-fn decode_rle_literals(data: &[u8]) -> Result<(Vec<u8>, usize), ZstdDecodeError> {
-    let (lit_size, header_size) = decode_raw_rle_header(data)?;
-    if data.len() < header_size + 1 {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let byte = data[header_size];
-    Ok((vec![byte; lit_size], header_size + 1))
-}
-fn decode_raw_rle_header(data: &[u8]) -> Result<(usize, usize), ZstdDecodeError> {
-    if data.is_empty() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let size_format = (data[0] >> 2) & 0x3;
-    let header_size = match size_format {
-        0 => 1,
-        1 => 2,
-        3 => 3,
-        _ => return Err(ZstdDecodeError::Unsupported),
-    };
-    if data.len() < header_size {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let val = read_le_value(data, 0, header_size)?;
-    let lit_size = (val >> 4) as usize;
-    Ok((lit_size, header_size))
-}
-fn decode_huffman_literals(data: &[u8]) -> Result<(Vec<u8>, usize), ZstdDecodeError> {
-    let size_format = (data[0] >> 2) & 0x3;
-    let (header_size, single_stream, lit_size, c_lit_size) = match size_format {
-        0 | 1 => {
-            if data.len() < 3 {
-                return Err(ZstdDecodeError::InvalidInput);
-            }
-            let val = read_le_value(data, 0, 3)?;
-            let lit_size = ((val >> 4) & 0x3FF) as usize;
-            let c_lit_size = ((val >> 14) & 0x3FF) as usize;
-            let single_stream = size_format == 0;
-            (3, single_stream, lit_size, c_lit_size)
-        }
-        2 => {
-            if data.len() < 4 {
-                return Err(ZstdDecodeError::InvalidInput);
-            }
-            let val = read_le_value(data, 0, 4)?;
-            let lit_size = ((val >> 4) & 0x3FFF) as usize;
-            let c_lit_size = ((val >> 18) & 0x3FFF) as usize;
-            (4, false, lit_size, c_lit_size)
-        }
-        3 => {
-            if data.len() < 5 {
-                return Err(ZstdDecodeError::InvalidInput);
-            }
-            let val = read_le_value(data, 0, 4)?;
-            let extra = data[4] as u64;
-            let lit_size = ((val >> 4) & 0x3FFFF) as usize;
-            let c_lit_low = (val >> 22) & 0x3FF;
-            let c_lit_size = (c_lit_low | (extra << 10)) as usize;
-            (5, false, lit_size, c_lit_size)
-        }
-        _ => return Err(ZstdDecodeError::Unsupported),
-    };
-    let total = header_size + c_lit_size;
-    if data.len() < total {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let section = &data[header_size..total];
-    let (table, header_len) = parse_huffman_header(section)?;
-    let encoded = &section[header_len..];
-    let literals = if single_stream {
-        decode_huffman_stream(encoded, &table, lit_size)?
-    } else {
-        if encoded.len() < 6 {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let s0 = u16::from_le_bytes([encoded[0], encoded[1]]) as usize;
-        let s1 = u16::from_le_bytes([encoded[2], encoded[3]]) as usize;
-        let s2 = u16::from_le_bytes([encoded[4], encoded[5]]) as usize;
-        let mut offset = 6usize;
-        if encoded.len() < offset + s0 + s1 + s2 {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let s3 = encoded.len() - offset - s0 - s1 - s2;
-        let segment_size = lit_size.div_ceil(4);
-        let seg_lens = [
-            segment_size,
-            segment_size,
-            segment_size,
-            lit_size.saturating_sub(segment_size * 3),
-        ];
-        let mut out = Vec::with_capacity(lit_size);
-        let streams = [s0, s1, s2, s3];
-        for (seg_idx, seg_len) in seg_lens.iter().enumerate() {
-            let seg_size = streams[seg_idx];
-            let seg = &encoded[offset..offset + seg_size];
-            let decoded = decode_huffman_stream(seg, &table, *seg_len)?;
-            out.extend_from_slice(&decoded);
-            offset += seg_size;
-        }
-        out
-    };
-    Ok((literals, total))
-}
-fn parse_huffman_header(data: &[u8]) -> Result<(HuffmanTable, usize), ZstdDecodeError> {
-    if data.is_empty() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let header = data[0];
-    if header < 128 {
-        return Err(ZstdDecodeError::Unsupported);
-    }
-    let max_symbol = (header as usize).saturating_sub(127);
-    if max_symbol == 0 || max_symbol >= 256 {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let weight_bytes = (max_symbol + 2) / 2;
-    if data.len() < 1 + weight_bytes {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let mut lengths = [0u8; 256];
-    let mut max_weight = 0u8;
-    let mut sym = 0usize;
-    for byte in &data[1..1 + weight_bytes] {
-        let hi = byte >> 4;
-        let lo = byte & 0xF;
-        if sym <= max_symbol {
-            max_weight = max_weight.max(hi);
-            lengths[sym] = hi;
-            sym += 1;
-        }
-        if sym <= max_symbol {
-            max_weight = max_weight.max(lo);
-            lengths[sym] = lo;
-            sym += 1;
-        }
-    }
-    if max_weight == 0 {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let mut decoded_lengths = [0u8; 256];
-    for (idx, &weight) in lengths.iter().enumerate() {
-        if weight == 0 {
-            decoded_lengths[idx] = 0;
-        } else {
-            decoded_lengths[idx] = max_weight
-                .checked_add(1)
-                .and_then(|v| v.checked_sub(weight))
-                .ok_or(ZstdDecodeError::InvalidInput)?;
-        }
-    }
-    Ok((
-        HuffmanTable {
-            lengths: decoded_lengths,
-            codes: [0u64; 256],
-            max_len: max_weight,
-        },
-        1 + weight_bytes,
-    ))
-}
-fn decode_huffman_stream(
-    encoded: &[u8],
-    table: &HuffmanTable,
-    out_len: usize,
-) -> Result<Vec<u8>, ZstdDecodeError> {
-    if out_len == 0 {
-        return Ok(Vec::new());
-    }
-    let decoded = huffman::decode_literals(encoded, table, out_len)?;
     Ok(decoded)
 }
-fn decode_sequence_section(data: &[u8]) -> Result<(Vec<SeqDef>, usize), ZstdDecodeError> {
-    if data.is_empty() {
-        return Err(ZstdDecodeError::InvalidInput);
+
+fn write_frame_header(out: &mut Vec<u8>, size: usize, chunk_size: usize, checksum: bool) {
+    // A window descriptor starts at 1 KiB even when the caller uses smaller chunks.
+    let window = chunk_size
+        .clamp(1 << ZSTD_WINDOWLOG_ABSOLUTEMIN, MAX_BLOCK_SIZE)
+        .next_power_of_two();
+    let single = size <= window;
+    let size_code = match size {
+        0..=255 => 0,
+        256..=65791 => 1,
+        _ if size < u32::MAX as usize => 2,
+        _ => 3,
+    };
+    out.extend_from_slice(&ZSTD_MAGICNUMBER.to_le_bytes());
+    out.push((size_code << 6) | (u8::from(single) << 5) | (u8::from(checksum) << 2));
+    if !single {
+        out.push((window.ilog2() as u8 - ZSTD_WINDOWLOG_ABSOLUTEMIN) << 3);
     }
-    let (nb_seq, mut consumed) = decode_nb_seq(data)?;
-    if nb_seq == 0 {
-        return Ok((Vec::new(), consumed));
+    match size_code {
+        0 if single => out.push(size as u8),
+        0 => {}
+        1 => out.extend_from_slice(&((size - 256) as u16).to_le_bytes()),
+        2 => out.extend_from_slice(&(size as u32).to_le_bytes()),
+        _ => out.extend_from_slice(&(size as u64).to_le_bytes()),
     }
-    if consumed >= data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let seq_desc = data[consumed];
-    consumed += 1;
-    if seq_desc != 0 {
-        return Err(ZstdDecodeError::Unsupported);
-    }
-    let bitstream = &data[consumed..];
-    let sequences = decode_sequences_bitstream(nb_seq, bitstream)?;
-    Ok((sequences, data.len()))
 }
-fn decode_nb_seq(data: &[u8]) -> Result<(usize, usize), ZstdDecodeError> {
-    let first = data[0];
-    if first < 128 {
-        return Ok((first as usize, 1));
-    }
-    if first < 0xFF {
-        if data.len() < 2 {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let high = (first as usize - 0x80) << 8;
-        let low = data[1] as usize;
-        return Ok((high | low, 2));
-    }
-    if data.len() < 3 {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let adj = u16::from_le_bytes([data[1], data[2]]) as usize;
-    Ok((LONGNBSEQ + adj, 3))
-}
-fn decode_sequences_bitstream(
-    nb_seq: usize,
-    bitstream: &[u8],
-) -> Result<Vec<SeqDef>, ZstdDecodeError> {
-    if nb_seq == 0 {
-        return Ok(Vec::new());
-    }
-    let bit_len = bitstream_end_mark_len(bitstream)?;
-    let mut reader = BitReaderRev::new(bitstream, bit_len);
-    let ll_table = default_ll_dtable()?;
-    let ml_table = default_ml_dtable()?;
-    let of_table = default_of_dtable()?;
-    let ll_table_size = 1u32 << ll_table.table_log;
-    let ml_table_size = 1u32 << ml_table.table_log;
-    let of_table_size = 1u32 << of_table.table_log;
-    let mut state_ll = reader.read_bits(ll_table.table_log as u32)? as u32 + ll_table_size;
-    let mut state_of = reader.read_bits(of_table.table_log as u32)? as u32 + of_table_size;
-    let mut state_ml = reader.read_bits(ml_table.table_log as u32)? as u32 + ml_table_size;
-    let ll_base = ll_base_table();
-    let ml_base = ml_base_table();
-    let mut out = Vec::with_capacity(nb_seq);
-    for idx in 0..nb_seq {
-        let ll_entry = fse_decode_entry(&ll_table, state_ll)?;
-        let ml_entry = fse_decode_entry(&ml_table, state_ml)?;
-        let of_entry = fse_decode_entry(&of_table, state_of)?;
-        let ll_symbol = ll_entry.symbol;
-        let ml_symbol = ml_entry.symbol;
-        let of_symbol = of_entry.symbol;
-        if ll_symbol as usize > MAX_LL || ml_symbol as usize > MAX_ML {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        if of_symbol as usize > DEFAULT_MAX_OFF {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let ll_bits = LL_BITS[ll_symbol as usize] as u32;
-        let ml_bits = ML_BITS[ml_symbol as usize] as u32;
-        let of_bits = of_symbol as u32;
-        let ll_extra = reader.read_bits(ll_bits)? as u32;
-        let ml_extra = reader.read_bits(ml_bits)? as u32;
-        let of_extra = reader.read_bits(of_bits)? as u32;
-        let lit_len = ll_base[ll_symbol as usize].saturating_add(ll_extra);
-        let ml_base_val = ml_base[ml_symbol as usize];
-        let match_len = ml_base_val
-            .saturating_add(ml_extra)
-            .saturating_add(MIN_MATCH);
-        if of_symbol < 2 {
-            return Err(ZstdDecodeError::Unsupported);
-        }
-        let offset = OF_BASE[of_symbol as usize].saturating_add(of_extra);
-        out.push(SeqDef {
-            lit_len,
-            match_len,
-            offset,
-        });
-        if idx + 1 != nb_seq {
-            fse_update_state(&ll_table, &mut reader, &mut state_ll, ll_entry)?;
-            fse_update_state(&ml_table, &mut reader, &mut state_ml, ml_entry)?;
-            fse_update_state(&of_table, &mut reader, &mut state_of, of_entry)?;
-        }
-    }
-    Ok(out)
-}
+
 #[derive(Debug)]
-enum Block {
-    Raw(Vec<u8>),
+enum Block<'a> {
+    Raw(&'a [u8]),
     Rle { byte: u8, len: usize },
     Compressed(Vec<u8>),
 }
-fn encode_block(input: &[u8], sequences: &[GpuZstdSequence]) -> Result<Block, ZstdEncodeError> {
-    if input.is_empty() {
-        return Ok(Block::Raw(Vec::new()));
-    }
+fn encode_block<'a>(
+    input: &'a [u8],
+    sequences: &[GpuZstdSequence],
+) -> Result<Block<'a>, ZstdEncodeError> {
+    let (literals, seqs) = collect_literals_and_seqs(input, sequences)?;
     if input.iter().all(|b| *b == input[0]) {
         return Ok(Block::Rle {
             byte: input[0],
             len: input.len(),
         });
     }
-    let (literals, seqs) = collect_literals_and_seqs(input, sequences)?;
-    let literal_section = build_literal_section(&literals)?;
-    let sequence_section = build_sequence_section(&seqs)?;
-    let mut compressed = Vec::with_capacity(literal_section.len() + sequence_section.len());
-    compressed.extend_from_slice(&literal_section);
-    compressed.extend_from_slice(&sequence_section);
+    let mut compressed = build_literal_section(&literals)?;
+    write_sequence_section(&mut compressed, seqs)?;
     if compressed.len() >= input.len() {
-        return Ok(Block::Raw(input.to_vec()));
+        return Ok(Block::Raw(input));
     }
     Ok(Block::Compressed(compressed))
 }
-fn collect_literals_and_seqs(
+
+fn collect_literals_and_seqs<'a>(
     input: &[u8],
-    sequences: &[GpuZstdSequence],
-) -> Result<(Vec<u8>, Vec<SeqDef>), ZstdEncodeError> {
+    sequences: &'a [GpuZstdSequence],
+) -> Result<(Vec<u8>, &'a [GpuZstdSequence]), ZstdEncodeError> {
+    use ZstdEncodeError::InvalidInput;
+
     let mut literals = Vec::new();
-    let mut seqs = Vec::new();
     let mut pos = 0usize;
-    for seq in sequences {
-        let lit_len = seq.lit_len as usize;
-        if pos + lit_len > input.len() {
-            return Err(ZstdEncodeError::InvalidInput);
+    for (index, seq) in sequences.iter().enumerate() {
+        if seq.reserved != 0 || seq.lit_len as usize > input.len() - pos {
+            return Err(InvalidInput);
         }
-        literals.extend_from_slice(&input[pos..pos + lit_len]);
-        pos += lit_len;
+        let end = pos + seq.lit_len as usize;
+        literals.extend_from_slice(&input[pos..end]);
+        pos = end;
         if seq.match_len == 0 {
-            if pos != input.len() {
-                return Err(ZstdEncodeError::InvalidInput);
+            if seq.offset != 0 || pos != input.len() || index + 1 != sequences.len() {
+                return Err(InvalidInput);
             }
-            break;
+            return Ok((literals, &sequences[..index]));
         }
-        let match_len = seq.match_len as usize;
-        if pos + match_len > input.len() {
-            return Err(ZstdEncodeError::InvalidInput);
+
+        // Each kernel matches within one chunk. Compare against the original
+        // input so overlapping matches are checked without expanding a copy.
+        let start = pos.checked_sub(seq.offset as usize).ok_or(InvalidInput)?;
+        let len = seq.match_len as usize;
+        if seq.offset == 0
+            || seq.match_len < MIN_MATCH
+            || len > input.len() - pos
+            || input[start..start + len] != input[pos..pos + len]
+        {
+            return Err(InvalidInput);
         }
-        seqs.push(SeqDef {
-            lit_len: seq.lit_len,
-            match_len: seq.match_len,
-            offset: seq.offset,
-        });
-        pos += match_len;
+        pos += len;
     }
     if pos != input.len() {
-        return Err(ZstdEncodeError::InvalidInput);
+        return Err(InvalidInput);
     }
-    Ok((literals, seqs))
+    Ok((literals, sequences))
 }
+
 fn build_literal_section(literals: &[u8]) -> Result<Vec<u8>, ZstdEncodeError> {
-    if literals.is_empty() {
-        return write_raw_literals(literals);
+    let size = literals.len();
+    let rle = size > 0 && literals.iter().all(|&b| b == literals[0]);
+    // Direct weight descriptions cover symbols through 128. Larger alphabets
+    // would need FSE-compressed weights, so skip constructing a table for them.
+    if size == 0 || rle || literals.iter().any(|&symbol| symbol > 128) {
+        return Ok(plain_literals(literals, rle));
     }
-    if literals.iter().all(|b| *b == literals[0]) {
-        return write_rle_literals(literals[0], literals.len());
+    let table = huffman::build_table_for_input(literals)?;
+    if table.max_len > 11 {
+        return Ok(plain_literals(literals, false));
     }
-    let lh_size = 3 + (literals.len() >= 1024) as usize + (literals.len() >= 16 * 1024) as usize;
-    let huf = match huffman::build_table_for_input(literals) {
-        Ok(table) => table,
-        Err(_) => return write_raw_literals(literals),
+
+    let (format, width) = match size {
+        0..1024 => (0, 10),
+        1024..16384 => (2, 14),
+        _ => (3, 18),
     };
-    if huf.max_len == 0 || huf.max_len > 11 {
-        return write_raw_literals(literals);
-    }
-    let header = match huffman_weights_header(&huf) {
-        Ok(header) => header,
-        Err(_) => return write_raw_literals(literals),
-    };
-    let huf_data = if literals.len() < 1024 {
-        huffman::encode_with_table(literals, &huf)?
+    let header_len = (4 + width * 2) / 8;
+    let mut out = vec![0; header_len];
+    write_weights(&mut out, &table)?;
+    if format == 0 {
+        out.extend_from_slice(&huffman::encode_with_table(literals, &table)?);
     } else {
-        encode_huffman_4x(literals, &huf)?
-    };
-    let c_lit_size = header.len() + huf_data.len();
-    if lh_size == 4 && c_lit_size >= (1 << 14) {
-        return write_raw_literals(literals);
+        // Four streams share a table. The jump table stores the first three lengths.
+        let jump = out.len();
+        out.resize(jump + 6, 0);
+        for (i, segment) in literals.chunks(size.div_ceil(4)).enumerate() {
+            let stream = huffman::encode_with_table(segment, &table)?;
+            if i < 3 {
+                let len = u16::try_from(stream.len()).map_err(|_| ZstdEncodeError::Capacity)?;
+                out[jump + i * 2..jump + i * 2 + 2].copy_from_slice(&len.to_le_bytes());
+            }
+            out.extend_from_slice(&stream);
+        }
     }
-    if lh_size == 5 && c_lit_size >= (1 << 18) {
-        return write_raw_literals(literals);
+    let encoded_size = out.len() - header_len;
+    // A large weight table can outweigh a short literal run. Keep the matches
+    // in that case. A smaller encoded size always fits the same field width.
+    if encoded_size >= size {
+        return Ok(plain_literals(literals, false));
     }
-    let mut out = Vec::with_capacity(lh_size + c_lit_size);
-    write_literal_header(
-        &mut out,
-        2,
-        literals.len(),
-        c_lit_size,
-        literals.len() < 1024,
-    )?;
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&huf_data);
+    let header = 2 | (format << 2) | ((size as u64) << 4) | ((encoded_size as u64) << (4 + width));
+    out[..header_len].copy_from_slice(&header.to_le_bytes()[..header_len]);
     Ok(out)
 }
-fn write_literal_header(
-    out: &mut Vec<u8>,
-    h_type: u8,
-    lit_size: usize,
-    c_lit_size: usize,
-    single_stream: bool,
-) -> Result<(), ZstdEncodeError> {
-    let lh_size = 3 + (lit_size >= 1024) as usize + (lit_size >= 16 * 1024) as usize;
-    match lh_size {
-        3 => {
-            let lhc = (h_type as u32)
-                + ((u32::from(!single_stream)) << 2)
-                + ((lit_size as u32) << 4)
-                + ((c_lit_size as u32) << 14);
-            out.extend_from_slice(&lhc.to_le_bytes()[..3]);
-        }
-        4 => {
-            let lhc =
-                (h_type as u32) + (2 << 2) + ((lit_size as u32) << 4) + ((c_lit_size as u32) << 18);
-            out.extend_from_slice(&lhc.to_le_bytes());
-        }
-        5 => {
-            let lhc =
-                (h_type as u32) + (3 << 2) + ((lit_size as u32) << 4) + ((c_lit_size as u32) << 22);
-            let bytes = lhc.to_le_bytes();
-            out.extend_from_slice(&bytes);
-            out.push((c_lit_size as u32 >> 10) as u8);
-        }
-        _ => return Err(ZstdEncodeError::InvalidInput),
+
+/// Raw and RLE literals have identical size fields and differ only in the
+/// low type bit and the number of payload bytes.
+fn plain_literals(literals: &[u8], rle: bool) -> Vec<u8> {
+    let size = literals.len() as u32;
+    let (header, header_len) = match size {
+        0..=31 => (size << 3, 1),
+        32..=4095 => ((size << 4) | 4, 2),
+        _ => ((size << 4) | 12, 3),
+    };
+    let payload = if rle { &literals[..1] } else { literals };
+    let mut out = Vec::with_capacity(header_len + payload.len());
+    out.extend_from_slice(&(header | u32::from(rle)).to_le_bytes()[..header_len]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn write_weights(out: &mut Vec<u8>, table: &HuffmanTable) -> Result<(), ZstdEncodeError> {
+    let last = table
+        .lengths
+        .iter()
+        .rposition(|&len| len != 0)
+        .ok_or(ZstdEncodeError::InvalidInput)?;
+    if !(1..=128).contains(&last) {
+        return Err(ZstdEncodeError::InvalidInput);
+    }
+    // The decoder infers the final weight. A spare low nibble is always zero.
+    out.push(127 + last as u8);
+    let weight = |len: u8| if len == 0 { 0 } else { table.max_len + 1 - len };
+    for pair in table.lengths[..last].chunks(2) {
+        out.push((weight(pair[0]) << 4) | weight(pair.get(1).copied().unwrap_or(0)));
     }
     Ok(())
 }
-fn write_raw_literals(literals: &[u8]) -> Result<Vec<u8>, ZstdEncodeError> {
-    let size = literals.len();
-    let header_size = 1 + (size > 31) as usize + (size > 4095) as usize;
-    let mut out = Vec::with_capacity(header_size + size);
-    match header_size {
-        1 => out.push((size as u8) << 3),
-        2 => {
-            let val = (1 << 2) + ((size as u32) << 4);
-            out.extend_from_slice(&(val as u16).to_le_bytes());
-        }
-        3 => {
-            let val = (3 << 2) + ((size as u32) << 4);
-            out.extend_from_slice(&val.to_le_bytes()[..3]);
-        }
-        _ => return Err(ZstdEncodeError::InvalidInput),
-    }
-    out.extend_from_slice(literals);
-    Ok(out)
-}
-fn write_rle_literals(byte: u8, len: usize) -> Result<Vec<u8>, ZstdEncodeError> {
-    let header_size = 1 + (len > 31) as usize + (len > 4095) as usize;
-    let mut out = Vec::with_capacity(header_size + 1);
-    match header_size {
-        1 => out.push(1 + ((len as u8) << 3)),
-        2 => {
-            let val = 1 + (1 << 2) + ((len as u32) << 4);
-            out.extend_from_slice(&(val as u16).to_le_bytes());
-        }
-        3 => {
-            let val = 1 + (3 << 2) + ((len as u32) << 4);
-            out.extend_from_slice(&val.to_le_bytes()[..3]);
-        }
-        _ => return Err(ZstdEncodeError::InvalidInput),
-    }
-    out.push(byte);
-    Ok(out)
-}
-fn huffman_weights_header(table: &HuffmanTable) -> Result<Vec<u8>, ZstdEncodeError> {
-    let max_symbol = table
-        .lengths
-        .iter()
-        .rposition(|&v| v > 0)
-        .ok_or(ZstdEncodeError::InvalidInput)?;
-    if max_symbol == 0 {
-        return Err(ZstdEncodeError::InvalidInput);
-    }
-    let table_log = table.max_len as i16;
-    let mut weights = Vec::with_capacity(max_symbol + 2);
-    for sym in 0..=max_symbol {
-        let len = table.lengths[sym] as i16;
-        let weight = if len == 0 { 0 } else { table_log + 1 - len };
-        if !(0..=15).contains(&weight) {
-            return Err(ZstdEncodeError::InvalidInput);
-        }
-        weights.push(weight as u8);
-    }
-    let mut out = Vec::with_capacity((max_symbol + 2) / 2 + 1);
-    let header = 128u16 + (max_symbol as u16 - 1);
-    if header > u8::MAX as u16 {
-        return Err(ZstdEncodeError::InvalidInput);
-    }
-    out.push(header as u8);
-    let mut idx = 0;
-    while idx <= max_symbol {
-        let hi = weights[idx];
-        let lo = if idx < max_symbol {
-            weights[idx + 1]
-        } else {
-            0
-        };
-        out.push((hi << 4) | lo);
-        idx += 2;
-    }
-    Ok(out)
-}
-fn encode_huffman_4x(literals: &[u8], table: &HuffmanTable) -> Result<Vec<u8>, ZstdEncodeError> {
-    if literals.len() < 12 {
-        return Err(ZstdEncodeError::InvalidInput);
-    }
-    let segment_size = literals.len().div_ceil(4);
-    let mut segments = [
-        &literals[0..0],
-        &literals[0..0],
-        &literals[0..0],
-        &literals[0..0],
-    ];
-    let mut start = 0;
-    for segment in segments.iter_mut().take(3) {
-        let end = (start + segment_size).min(literals.len());
-        *segment = &literals[start..end];
-        start = end;
-    }
-    segments[3] = &literals[start..];
-    let mut streams = Vec::with_capacity(4);
-    for seg in segments.iter() {
-        let stream = huffman::encode_with_table(seg, table)?;
-        if stream.is_empty() || stream.len() > u16::MAX as usize {
-            return Err(ZstdEncodeError::InvalidInput);
-        }
-        streams.push(stream);
-    }
-    let mut out = Vec::with_capacity(6 + streams.iter().map(|s| s.len()).sum::<usize>());
-    for stream in streams.iter().take(3) {
-        let size = stream.len() as u16;
-        out.extend_from_slice(&size.to_le_bytes());
-    }
-    for stream in streams {
-        out.extend_from_slice(&stream);
-    }
-    Ok(out)
-}
-fn build_sequence_section(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeError> {
-    let mut out = Vec::new();
+
+fn write_sequence_section(
+    out: &mut Vec<u8>,
+    seqs: &[GpuZstdSequence],
+) -> Result<(), ZstdEncodeError> {
     let nb_seq = seqs.len();
     if nb_seq < 128 {
         out.push(nb_seq as u8);
@@ -928,419 +371,132 @@ fn build_sequence_section(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeError> {
         let adj = (nb_seq - LONGNBSEQ) as u16;
         out.extend_from_slice(&adj.to_le_bytes());
     }
-    if nb_seq == 0 {
-        return Ok(out);
+    if nb_seq != 0 {
+        out.push(0);
+        out.extend_from_slice(&encode_sequences_bitstream(seqs)?);
     }
-    out.push(0);
-    let bitstream = encode_sequences_bitstream(seqs)?;
-    out.extend_from_slice(&bitstream);
-    Ok(out)
+    Ok(())
 }
-fn encode_sequences_bitstream(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeError> {
-    let ll_table = default_ll_table()?;
-    let ml_table = default_ml_table()?;
-    let of_table = default_of_table()?;
-    let ll_base = ll_base_table();
-    let ml_base = ml_base_table();
-    let mut ll_codes = Vec::with_capacity(seqs.len());
-    let mut ml_codes = Vec::with_capacity(seqs.len());
-    let mut of_codes = Vec::with_capacity(seqs.len());
-    let mut of_bases = Vec::with_capacity(seqs.len());
-    for seq in seqs {
-        let ll_code = ll_code(seq.lit_len);
-        let ml_base_val = seq
-            .match_len
-            .checked_sub(MIN_MATCH)
-            .ok_or(ZstdEncodeError::InvalidInput)?;
-        let ml_code = ml_code(ml_base_val);
-        let of_base = seq
-            .offset
-            .checked_add(3)
-            .ok_or(ZstdEncodeError::InvalidInput)?;
-        let of_code = of_code(of_base);
-        if of_code as usize > DEFAULT_MAX_OFF {
+fn encode_sequences_bitstream(seqs: &[GpuZstdSequence]) -> Result<Vec<u8>, ZstdEncodeError> {
+    // Invalid matches take precedence over capacity errors during reverse emission.
+    if seqs
+        .iter()
+        .any(|seq| seq.match_len < MIN_MATCH || seq.offset > MAX_OFFSET)
+    {
+        return Err(ZstdEncodeError::InvalidInput);
+    }
+    let [ll_table, ml_table, of_table] = default_tables()?;
+    let mut writer = BitWriter::with_capacity(seqs.len().saturating_mul(8).saturating_add(8));
+    let mut states = None;
+    for seq in seqs.iter().rev() {
+        let match_base = seq.match_len - MIN_MATCH;
+        let offset_base = seq.offset + 3;
+        let ll = ll_code(seq.lit_len) as usize;
+        let ml = ml_code(match_base) as usize;
+        let of = offset_base.ilog2() as usize;
+        if ll > MAX_LL || ml > MAX_ML || seq.lit_len < LL_BASE[ll] || match_base < ML_BASE[ml] {
             return Err(ZstdEncodeError::InvalidInput);
         }
-        ll_codes.push(ll_code as u16);
-        ml_codes.push(ml_code as u16);
-        of_codes.push(of_code as u16);
-        of_bases.push(of_base);
-    }
-    let mut writer = ZstdBitWriter::with_capacity(seqs.len().saturating_mul(8).saturating_add(8));
-    let last = seqs.len() - 1;
-    let mut state_ll = fse_init_state2(&ll_table, ll_codes[last]);
-    let mut state_ml = fse_init_state2(&ml_table, ml_codes[last]);
-    let mut state_of = fse_init_state2(&of_table, of_codes[last]);
-    let last_seq = seqs[last];
-    let ll_bits = LL_BITS[ll_codes[last] as usize] as u32;
-    let ml_bits = ML_BITS[ml_codes[last] as usize] as u32;
-    let of_bits = of_codes[last] as u32;
-    writer.add_bits(last_seq.lit_len as u64, ll_bits)?;
-    writer.add_bits((last_seq.match_len - MIN_MATCH) as u64, ml_bits)?;
-    writer.add_bits(of_bases[last] as u64, of_bits)?;
-    for idx in (0..last).rev() {
-        let ll_code = ll_codes[idx];
-        let ml_code = ml_codes[idx];
-        let of_code = of_codes[idx];
-        fse_encode_symbol(&mut writer, &of_table, &mut state_of, of_code)?;
-        fse_encode_symbol(&mut writer, &ml_table, &mut state_ml, ml_code)?;
-        fse_encode_symbol(&mut writer, &ll_table, &mut state_ll, ll_code)?;
-        let seq = seqs[idx];
-        let ll_bits = LL_BITS[ll_code as usize] as u32;
-        let ml_bits = ML_BITS[ml_code as usize] as u32;
-        let of_bits = of_code as u32;
-        let ml_base_val = seq
-            .match_len
-            .checked_sub(MIN_MATCH)
-            .ok_or(ZstdEncodeError::InvalidInput)?;
-        let ll_base_val = ll_base[ll_code as usize];
-        let ml_base_val_min = ml_base[ml_code as usize];
-        if seq.lit_len < ll_base_val || ml_base_val < ml_base_val_min {
-            return Err(ZstdEncodeError::InvalidInput);
+
+        // The last sequence seeds the three states. Every sequence writes
+        // its extra bits in the same order, including the seed.
+        if let Some((state_ll, state_ml, state_of)) = &mut states {
+            fse_encode_symbol(&mut writer, of_table, state_of, of)?;
+            fse_encode_symbol(&mut writer, ml_table, state_ml, ml)?;
+            fse_encode_symbol(&mut writer, ll_table, state_ll, ll)?;
+        } else {
+            states = Some((
+                ll_table.initial_state(ll),
+                ml_table.initial_state(ml),
+                of_table.initial_state(of),
+            ));
         }
-        writer.add_bits(seq.lit_len as u64, ll_bits)?;
-        writer.add_bits(ml_base_val as u64, ml_bits)?;
-        writer.add_bits(of_bases[idx] as u64, of_bits)?;
+        writer
+            .write_low_bits(seq.lit_len.into(), LL_BITS[ll].into())
+            .map_err(sequence_write_error)?;
+        writer
+            .write_low_bits(match_base.into(), ML_BITS[ml].into())
+            .map_err(sequence_write_error)?;
+        writer
+            .write_low_bits(offset_base.into(), of as u32)
+            .map_err(sequence_write_error)?;
     }
-    fse_flush_state(&mut writer, &ml_table, state_ml)?;
-    fse_flush_state(&mut writer, &of_table, state_of)?;
-    fse_flush_state(&mut writer, &ll_table, state_ll)?;
-    writer.close()
+    let (state_ll, state_ml, state_of) = states.ok_or(ZstdEncodeError::InvalidInput)?;
+    fse_flush_state(&mut writer, ml_table, state_ml)?;
+    fse_flush_state(&mut writer, of_table, state_of)?;
+    fse_flush_state(&mut writer, ll_table, state_ll)?;
+    writer.finish_zstd().map_err(sequence_write_error)
 }
-fn write_block(out: &mut Vec<u8>, block: &Block, last: bool) -> Result<(), ZstdEncodeError> {
+
+fn write_block(out: &mut Vec<u8>, block: &Block<'_>, last: bool) {
     let (block_type, content_len, content) = match block {
-        Block::Raw(data) => (0u8, data.len(), data.as_slice()),
+        Block::Raw(data) => (0u8, data.len(), *data),
         Block::Rle { byte, len } => (1u8, *len, std::slice::from_ref(byte)),
         Block::Compressed(data) => (2u8, data.len(), data.as_slice()),
     };
-    if content_len >= (1 << 21) {
-        return Err(ZstdEncodeError::InvalidInput);
-    }
-    let mut header = (content_len as u32) << 3;
-    header |= (block_type as u32) << 1;
-    if last {
-        header |= 1;
-    }
+    let header = ((content_len as u32) << 3) | ((block_type as u32) << 1) | u32::from(last);
     out.extend_from_slice(&header.to_le_bytes()[..3]);
     out.extend_from_slice(content);
-    Ok(())
 }
+
 fn ll_code(lit_len: u32) -> u32 {
     if lit_len > 63 {
-        highbit32(lit_len) + 19
+        lit_len.ilog2() + 19
     } else {
         LL_CODE[lit_len as usize] as u32
     }
 }
 fn ml_code(ml_base: u32) -> u32 {
     if ml_base > 127 {
-        highbit32(ml_base) + 36
+        ml_base.ilog2() + 36
     } else {
         ML_CODE[ml_base as usize] as u32
     }
 }
-fn of_code(offset: u32) -> u32 {
-    highbit32(offset)
+
+// The default Zstd tables are immutable and shared by all blocks.
+fn default_tables() -> Result<&'static [FseCTable; 3], fse::FseError> {
+    static TABLES: OnceLock<Result<[FseCTable; 3], fse::FseError>> = OnceLock::new();
+    TABLES
+        .get_or_init(|| {
+            Ok([
+                fse::build_encoder(&LL_DEFAULT_NORM, MAX_LL, LL_DEFAULT_NORM_LOG)?,
+                fse::build_encoder(&ML_DEFAULT_NORM, MAX_ML, ML_DEFAULT_NORM_LOG)?,
+                fse::build_encoder(&OF_DEFAULT_NORM, DEFAULT_MAX_OFF, OF_DEFAULT_NORM_LOG)?,
+            ])
+        })
+        .as_ref()
+        .map_err(|&err| err)
 }
-fn highbit32(value: u32) -> u32 {
-    31 - value.leading_zeros()
-}
-fn ll_base_table() -> &'static [u32] {
-    static BASE: OnceLock<Vec<u32>> = OnceLock::new();
-    BASE.get_or_init(|| build_base_table(MAX_LL as u32, ll_code, 1 << 16))
-}
-fn ml_base_table() -> &'static [u32] {
-    static BASE: OnceLock<Vec<u32>> = OnceLock::new();
-    BASE.get_or_init(|| build_base_table(MAX_ML as u32, ml_code, 1 << 16))
-}
-fn build_base_table(max_code: u32, code_fn: fn(u32) -> u32, max_value: u32) -> Vec<u32> {
-    let mut base = vec![0u32; (max_code + 1) as usize];
-    let mut seen = vec![false; (max_code + 1) as usize];
-    for value in 0..=max_value {
-        let code = code_fn(value) as usize;
-        if code < base.len() && !seen[code] {
-            base[code] = value;
-            seen[code] = true;
-        }
+
+fn sequence_write_error(err: BitstreamError) -> ZstdEncodeError {
+    match err {
+        BitstreamError::NoSpace => ZstdEncodeError::Capacity,
+        _ => ZstdEncodeError::InvalidInput,
     }
-    base
 }
-fn default_ll_table() -> Result<FseCTable, ZstdEncodeError> {
-    static TABLE: OnceLock<Result<FseCTable, ZstdEncodeError>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (ct, _) = fse::build_tables(&LL_DEFAULT_NORM, MAX_LL, LL_DEFAULT_NORM_LOG)
-                .map_err(ZstdEncodeError::Fse)?;
-            Ok(ct)
-        })
-        .clone()
-}
-fn default_ml_table() -> Result<FseCTable, ZstdEncodeError> {
-    static TABLE: OnceLock<Result<FseCTable, ZstdEncodeError>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (ct, _) = fse::build_tables(&ML_DEFAULT_NORM, MAX_ML, ML_DEFAULT_NORM_LOG)
-                .map_err(ZstdEncodeError::Fse)?;
-            Ok(ct)
-        })
-        .clone()
-}
-fn default_of_table() -> Result<FseCTable, ZstdEncodeError> {
-    static TABLE: OnceLock<Result<FseCTable, ZstdEncodeError>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (ct, _) = fse::build_tables(&OF_DEFAULT_NORM, DEFAULT_MAX_OFF, OF_DEFAULT_NORM_LOG)
-                .map_err(ZstdEncodeError::Fse)?;
-            Ok(ct)
-        })
-        .clone()
-}
-fn default_ll_dtable() -> Result<FseDTable, ZstdDecodeError> {
-    static TABLE: OnceLock<Result<FseDTable, ZstdDecodeError>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (_, dt) = fse::build_tables(&LL_DEFAULT_NORM, MAX_LL, LL_DEFAULT_NORM_LOG)?;
-            Ok(dt)
-        })
-        .clone()
-}
-fn default_ml_dtable() -> Result<FseDTable, ZstdDecodeError> {
-    static TABLE: OnceLock<Result<FseDTable, ZstdDecodeError>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (_, dt) = fse::build_tables(&ML_DEFAULT_NORM, MAX_ML, ML_DEFAULT_NORM_LOG)?;
-            Ok(dt)
-        })
-        .clone()
-}
-fn default_of_dtable() -> Result<FseDTable, ZstdDecodeError> {
-    static TABLE: OnceLock<Result<FseDTable, ZstdDecodeError>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            let (_, dt) =
-                fse::build_tables(&OF_DEFAULT_NORM, DEFAULT_MAX_OFF, OF_DEFAULT_NORM_LOG)?;
-            Ok(dt)
-        })
-        .clone()
-}
-fn fse_init_state2(ct: &FseCTable, symbol: u16) -> u32 {
-    let tt = ct.symbol_tt[symbol as usize];
-    let nb_bits_out = (tt.delta_nb_bits + (1 << 15)) >> 16;
-    let value = (nb_bits_out << 16).wrapping_sub(tt.delta_nb_bits);
-    let idx = ((value >> nb_bits_out) as i32 + tt.delta_find_state) as usize;
-    ct.state_table[idx] as u32
-}
+
 fn fse_encode_symbol(
-    writer: &mut ZstdBitWriter,
+    writer: &mut BitWriter,
     ct: &FseCTable,
     state: &mut u32,
-    symbol: u16,
+    symbol: usize,
 ) -> Result<(), ZstdEncodeError> {
-    let tt = ct.symbol_tt[symbol as usize];
-    let nb_bits_out = (*state + tt.delta_nb_bits) >> 16;
-    writer.add_bits(*state as u64, nb_bits_out)?;
-    let next = ((*state >> nb_bits_out) as i32 + tt.delta_find_state) as usize;
-    *state = ct.state_table[next] as u32;
+    let (next, nb_bits_out) = ct.transition(*state, symbol)?;
+    writer
+        .write_low_bits((*state).into(), nb_bits_out)
+        .map_err(sequence_write_error)?;
+    *state = next;
     Ok(())
 }
 fn fse_flush_state(
-    writer: &mut ZstdBitWriter,
+    writer: &mut BitWriter,
     ct: &FseCTable,
     state: u32,
 ) -> Result<(), ZstdEncodeError> {
-    writer.add_bits(state as u64, ct.table_log as u32)?;
-    Ok(())
-}
-fn fse_decode_entry(table: &FseDTable, state: u32) -> Result<fse::DecodeEntry, ZstdDecodeError> {
-    let table_size = 1u32 << table.table_log;
-    if state < table_size {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let idx = (state - table_size) as usize;
-    table
-        .decode
-        .get(idx)
-        .copied()
-        .ok_or(ZstdDecodeError::InvalidInput)
-}
-fn fse_update_state(
-    table: &FseDTable,
-    reader: &mut BitReaderRev<'_>,
-    state: &mut u32,
-    entry: fse::DecodeEntry,
-) -> Result<(), ZstdDecodeError> {
-    let bits = reader.read_bits(entry.nb_bits as u32)? as u32;
-    let table_size = 1u32 << table.table_log;
-    *state = entry.new_state + bits + table_size;
-    Ok(())
-}
-fn bitstream_end_mark_len(data: &[u8]) -> Result<u32, ZstdDecodeError> {
-    if data.is_empty() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let last = *data.last().ok_or(ZstdDecodeError::InvalidInput)?;
-    if last == 0 {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let highest = 7u32.saturating_sub(last.leading_zeros());
-    let total_bits = (data.len().saturating_sub(1) as u32)
-        .saturating_mul(8)
-        .saturating_add(highest + 1);
-    total_bits
-        .checked_sub(1)
-        .ok_or(ZstdDecodeError::InvalidInput)
-}
-fn read_u8(data: &[u8], idx: &mut usize) -> Result<u8, ZstdDecodeError> {
-    if *idx >= data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let val = data[*idx];
-    *idx += 1;
-    Ok(val)
-}
-fn read_u16_le(data: &[u8], idx: &mut usize) -> Result<u16, ZstdDecodeError> {
-    if *idx + 2 > data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let val = u16::from_le_bytes([data[*idx], data[*idx + 1]]);
-    *idx += 2;
-    Ok(val)
-}
-fn read_u32_le(data: &[u8], idx: &mut usize) -> Result<u32, ZstdDecodeError> {
-    if *idx + 4 > data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let val = u32::from_le_bytes([data[*idx], data[*idx + 1], data[*idx + 2], data[*idx + 3]]);
-    *idx += 4;
-    Ok(val)
-}
-fn read_u64_le(data: &[u8], idx: &mut usize) -> Result<u64, ZstdDecodeError> {
-    if *idx + 8 > data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let val = u64::from_le_bytes([
-        data[*idx],
-        data[*idx + 1],
-        data[*idx + 2],
-        data[*idx + 3],
-        data[*idx + 4],
-        data[*idx + 5],
-        data[*idx + 6],
-        data[*idx + 7],
-    ]);
-    *idx += 8;
-    Ok(val)
-}
-fn read_u24_le(data: &[u8], idx: &mut usize) -> Result<u32, ZstdDecodeError> {
-    if *idx + 3 > data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let val = u32::from_le_bytes([data[*idx], data[*idx + 1], data[*idx + 2], 0]);
-    *idx += 3;
-    Ok(val)
-}
-fn read_le_value(data: &[u8], offset: usize, len: usize) -> Result<u64, ZstdDecodeError> {
-    if offset + len > data.len() {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let mut out = 0u64;
-    for i in 0..len {
-        out |= (data[offset + i] as u64) << (i * 8);
-    }
-    Ok(out)
-}
-struct BitReaderRev<'a> {
-    data: &'a [u8],
-    bit_pos: u32,
-}
-impl<'a> BitReaderRev<'a> {
-    fn new(data: &'a [u8], bit_len: u32) -> Self {
-        Self {
-            data,
-            bit_pos: bit_len,
-        }
-    }
-    fn read_bits(&mut self, bits: u32) -> Result<u64, ZstdDecodeError> {
-        if bits > 56 {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        if bits == 0 {
-            return Ok(0);
-        }
-        if bits > self.bit_pos {
-            return Err(ZstdDecodeError::InvalidInput);
-        }
-        let mut value = 0u64;
-        for i in 0..bits {
-            self.bit_pos -= 1;
-            let idx = self.bit_pos;
-            let byte_idx = (idx >> 3) as usize;
-            let bit_idx = idx & 7;
-            if byte_idx >= self.data.len() {
-                return Err(ZstdDecodeError::InvalidInput);
-            }
-            let bit = (self.data[byte_idx] >> bit_idx) & 1;
-            let shift = bits - 1 - i;
-            value |= (bit as u64) << shift;
-        }
-        Ok(value)
-    }
-}
-struct ZstdBitWriter {
-    buffer: u64,
-    bit_count: u32,
-    out: Vec<u8>,
-    max_bytes: usize,
-}
-impl ZstdBitWriter {
-    fn with_capacity(max_bytes: usize) -> Self {
-        Self {
-            buffer: 0,
-            bit_count: 0,
-            out: Vec::with_capacity(max_bytes.min(128)),
-            max_bytes,
-        }
-    }
-    fn add_bits(&mut self, value: u64, bits: u32) -> Result<(), ZstdEncodeError> {
-        if bits > 56 {
-            return Err(ZstdEncodeError::InvalidInput);
-        }
-        if bits == 0 {
-            return Ok(());
-        }
-        let masked = if bits == 64 {
-            value
-        } else {
-            value & ((1u64 << bits) - 1)
-        };
-        self.buffer |= masked << self.bit_count;
-        self.bit_count += bits;
-        while self.bit_count >= 8 {
-            self.push_byte()?;
-        }
-        Ok(())
-    }
-    fn close(mut self) -> Result<Vec<u8>, ZstdEncodeError> {
-        self.add_bits(1, 1)?;
-        if self.bit_count > 0 {
-            if self.out.len() >= self.max_bytes {
-                return Err(ZstdEncodeError::Capacity);
-            }
-            self.out.push((self.buffer & 0xFF) as u8);
-            self.buffer = 0;
-            self.bit_count = 0;
-        }
-        Ok(self.out)
-    }
-    fn push_byte(&mut self) -> Result<(), ZstdEncodeError> {
-        if self.out.len() >= self.max_bytes {
-            return Err(ZstdEncodeError::Capacity);
-        }
-        self.out.push((self.buffer & 0xFF) as u8);
-        self.buffer >>= 8;
-        self.bit_count -= 8;
-        Ok(())
-    }
+    writer
+        .write_low_bits(state.into(), ct.table_log.into())
+        .map_err(sequence_write_error)
 }
 fn xxh32(data: &[u8]) -> u32 {
     xxh64(data) as u32
@@ -1540,6 +696,144 @@ mod tests {
         let offsets = vec![0u32];
         (seqs, counts, offsets)
     }
+    #[test]
+    fn length_bases_match_every_code_boundary() {
+        for (code, &base) in LL_BASE.iter().enumerate() {
+            assert_eq!(ll_code(base) as usize, code);
+            assert_eq!(ll_code(base + (1 << LL_BITS[code]) - 1) as usize, code);
+        }
+        for (code, &base) in ML_BASE.iter().enumerate() {
+            assert_eq!(ml_code(base) as usize, code);
+            assert_eq!(ml_code(base + (1 << ML_BITS[code]) - 1) as usize, code);
+        }
+    }
+
+    #[test]
+    fn default_tables_are_shared_across_blocks() {
+        let tables = default_tables().unwrap();
+        assert!(std::ptr::eq(tables, default_tables().unwrap()));
+        assert_eq!(tables.each_ref().map(|t| t.table_log), [6, 6, 5]);
+    }
+
+    #[test]
+    fn sequence_stream_preserves_extra_bits_and_state_order() {
+        let seq = GpuZstdSequence {
+            lit_len: 3,
+            match_len: 29,
+            offset: 3,
+            reserved: 0,
+        };
+        assert_eq!(
+            encode_sequences_bitstream(&[seq]).unwrap(),
+            [0xde, 0x6e, 0x08]
+        );
+        for count in [1, 2, 17] {
+            let payload = b"abcabcabcabcabcabcabcabcabcabcab".repeat(count);
+            let frame = encode_frame(
+                &payload,
+                1024,
+                &[count as u32],
+                &[0],
+                &vec![seq; count],
+                false,
+            )
+            .unwrap();
+            assert_eq!(decode_frame(&frame).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn literal_tail_is_excluded_from_the_borrowed_match_slice() {
+        let seqs = [
+            GpuZstdSequence {
+                lit_len: 3,
+                match_len: 3,
+                offset: 3,
+                reserved: 0,
+            },
+            GpuZstdSequence {
+                lit_len: 1,
+                ..Default::default()
+            },
+        ];
+        let (literals, matches) = collect_literals_and_seqs(b"abcabc!", &seqs).unwrap();
+        assert_eq!(literals, b"abc!");
+        assert!(std::ptr::eq(matches, &seqs[..1]));
+        let mut block = vec![0x10, b'a', b'b'];
+        write_sequence_section(&mut block, &[]).unwrap();
+        assert_eq!(block, [0x10, b'a', b'b', 0]);
+    }
+
+    #[test]
+    fn compressed_frame_matches_golden_bytes_and_decodes_with_zstd() {
+        // All three fields have extra bits, so the frame checks their on-wire order.
+        let payload: Vec<_> = (0..53).map(|i| 200 + i % 3).collect();
+        let seq = GpuZstdSequence {
+            lit_len: 17,
+            match_len: 36,
+            offset: 3,
+            reserved: 0,
+        };
+        let frame = encode_frame(&payload, 1024, &[1], &[0], &[seq], false).unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x35, 0xbd, 0, 0, 0x88, 0xc8, 0xc9, 0xca, 0xc8, 0xc9,
+                0xca, 0xc8, 0xc9, 0xca, 0xc8, 0xc9, 0xca, 0xc8, 0xc9, 0xca, 0xc8, 0xc9, 1, 0, 0x4b,
+                0xba, 0x25,
+            ]
+        );
+        assert_eq!(zstd::decode_all(frame.as_slice()).unwrap(), payload);
+    }
+
+    #[test]
+    fn sequence_bitstream_errors_keep_frame_diagnostics() {
+        assert_eq!(
+            sequence_write_error(BitstreamError::NoSpace),
+            ZstdEncodeError::Capacity
+        );
+        assert_eq!(
+            sequence_write_error(BitstreamError::InvalidBits),
+            ZstdEncodeError::InvalidInput
+        );
+        for (lit_len, match_len, offset) in [
+            (0, 2, 1),
+            (0, 3, u32::MAX),
+            (0, 3, 1 << 29),
+            (1 << 17, 3, 1),
+            (0, 3 + (1 << 17), 1),
+        ] {
+            assert_eq!(
+                encode_sequences_bitstream(&[GpuZstdSequence {
+                    lit_len,
+                    match_len,
+                    offset,
+                    reserved: 0,
+                }]),
+                Err(ZstdEncodeError::InvalidInput)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_match_precedes_reverse_writer_capacity_error() {
+        let mut seqs = [GpuZstdSequence {
+            lit_len: 65536,
+            match_len: 65539,
+            offset: 1 << 28,
+            reserved: 0,
+        }; 13];
+        assert_eq!(
+            encode_sequences_bitstream(&seqs),
+            Err(ZstdEncodeError::Capacity)
+        );
+        seqs[0].match_len = 2;
+        assert_eq!(
+            encode_sequences_bitstream(&seqs),
+            Err(ZstdEncodeError::InvalidInput)
+        );
+    }
+
     #[test]
     fn encode_frame_roundtrip_no_matches() {
         let payload = b"zstd frame no matches payload";

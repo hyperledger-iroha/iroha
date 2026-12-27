@@ -451,7 +451,7 @@ where
     /// The drain errors of [`Self::drain_archive`], reconciliation, callback or
     /// protected-storage errors. A failed final probe supersedes the callback answer, so
     /// eviction never masquerades as missing private data.
-    pub fn with_archive<T>(
+    pub(crate) fn with_archive<T>(
         &mut self,
         slot: &Slot,
         operation: impl FnOnce(&KagemushaWalletArchiveAccessV1<'_, F>) -> Result<T, Error>,

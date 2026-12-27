@@ -209,7 +209,6 @@ fn runtime_support_signature_cannot_be_repurposed_as_adoption() {
         change_set: ChangeSetId([9; 32]),
         predecessor: SelectionId([8; 32]),
         successor: record.selection,
-        committee: record.committee,
         tested_checkpoint: record.height,
         valid_from: 43,
         valid_until: 90,

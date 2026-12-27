@@ -16,9 +16,9 @@ public enum KagemushaWalletEnrollmentRefusalClassV1: Int32, CaseIterable, Sendab
 }
 
 /// One closed E1 refusal reason (design §2.4; Rust `KagemushaWalletEnrollmentRefusalV1`).
-/// The raw value is the stable `u16` wire code that the issuer reports and BPNG Core relays
-/// unchanged; there is no free-text substitute. A refusal never states that a phone is
-/// compromised: it names the first admission check that failed.
+/// The service relays the issuer's stable `u16` wire code unchanged. Free text cannot
+/// replace it. A refusal names the first admission check that failed and never
+/// states that a phone is compromised.
 ///
 /// Native owns the table. ``init(relayedCode:)`` admits a relayed code only when Native's
 /// table and this projection agree; zero, unknown and Android-only codes are protocol
@@ -85,11 +85,11 @@ public enum KagemushaWalletEnrollmentRefusalV1: UInt16, CaseIterable, Sendable {
   /// 11 and 12). After issuance these only withhold E6 delivery.
   public var isEligibility: Bool { holderClass == .account }
 
-  /// Admit one code that BPNG Core relayed for this SDK's Apple App Attest evidence.
+  /// Admit one code that the service relayed for this SDK's Apple App Attest evidence.
   ///
   /// Native's closed table decides first; this typed projection must agree with it.
   /// - Throws: ``KagemushaWalletErrorV1/invalidInput`` for zero, unknown and Android-only
-  ///   codes; ``KagemushaWalletErrorV1/bridgeUnavailable`` without the ABI-33 Native table;
+  ///   codes; ``KagemushaWalletErrorV1/bridgeUnavailable`` without the ABI-34 Native table;
   ///   ``KagemushaWalletErrorV1/invalidNativeOutput`` if Native and this projection disagree.
   public init(relayedCode code: UInt16) throws {
     try self.init(relayedCode: code, nativeClass: kagemushaWalletEnrollmentRefusalNativeV1())
@@ -108,7 +108,7 @@ public enum KagemushaWalletEnrollmentRefusalV1: UInt16, CaseIterable, Sendable {
 
 typealias KagemushaWalletEnrollmentRefusalSymbolV1 = @convention(c) (UInt16, UInt8) -> Int32
 
-/// Resolve Native's closed E1 refusal table, a pure ABI-33 lookup without handle or state.
+/// Resolve Native's closed E1 refusal table, a pure ABI-34 lookup without handle or state.
 func kagemushaWalletEnrollmentRefusalNativeV1() throws -> (UInt16, UInt8) -> Int32 {
   guard
     let table = NoritoNativeBridge.shared.resolveNativeSymbol(

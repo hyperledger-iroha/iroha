@@ -1,0 +1,2584 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -9,12 +9,10 @@
+ mod approvals;
+ mod auth;
+ mod authorization;
+-mod codec;
+ pub mod grant;
+ mod history;
+ pub mod journal;
+ mod money;
+-mod multiproof;
+ mod recursive;
+ mod relation;
+ mod suite;
+@@ -23,7 +21,7 @@
+ pub use auth::Key;
+ pub use wallet::{Identity, Settlement, Wallet, verify_transfer};
+
+-pub use recursive::{Engine, MAX_SETUP, Verifier};
++pub use recursive::{Engine, Verifier};
+
+ fn digest_bytes(value: relation::Digest) -> [u8; 32] {
+     use plonky2::field::types::PrimeField64;
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,10 +1,10 @@
+ //! Local proof runner. All keys are generated in RAM. Only public records leave the process.
+ use anyhow::{Context, Result, bail, ensure};
+ use kagemusha_pq_recursive::{
+-    Engine, Identity, Key, MAX_SETUP, Settlement, Verifier, Wallet,
++    Engine, Identity, Key, Settlement, Verifier, Wallet,
+     grant::{self, AuthoritySet, Grant},
+ };
+-use sha2::{Digest, Sha256, Sha384};
++use sha2::{Digest, Sha256};
+ use std::{
+     env,
+     fs::{self, File},
+@@ -53,6 +53,7 @@
+     fee: u128,
+ ) -> Result<Leg> {
+     let request = timed("request", || b.request(payer, amount, fee))?;
++    let seq = (a.sequence(), b.sequence());
+     let before = (a.balance(), b.balance());
+     let payment = timed("send", || a.send(&request, payee, amount, fee))?;
+     let credit = timed("receive", || b.receive(&payment))?;
+@@ -70,6 +71,10 @@
+             == Some(before.0)
+     );
+     ensure!(b.balance().checked_sub(amount) == Some(before.1));
++    ensure!((a.sequence(), b.sequence()) == (seq.0 + 1, seq.1 + 1));
++    ensure!(b.receipt(&payment) == Some(credit.as_slice()));
++    ensure!(b.receive(&payment).is_err() && a.acknowledge(&credit).is_err());
++    ensure!((a.sequence(), b.sequence()) == (seq.0 + 1, seq.1 + 1));
+     Ok(Leg {
+         request,
+         payment,
+@@ -77,8 +82,7 @@
+     })
+ }
+
+-fn run(engine: &Engine, dir: Option<&Path>) -> Result<()> {
+-    engine.prepare_residues()?;
++fn run(engine: &Engine, dir: &Path) -> Result<()> {
+     let keys = [
+         Key::generate()?,
+         Key::generate()?,
+@@ -131,11 +135,19 @@
+     ensure!((a.balance(), b.balance()) == (90, 10));
+     let second = timed("leg_2", || transfer(&mut b, &mut a, 1, 0, 4, 1))?;
+     ensure!((a.balance(), b.balance()) == (94, 5));
++    // Alice now spends directly from the return credit. Both wallets
++    // remain live, so this Send cannot start from a second Load.
++    ensure!((a.sequence(), b.sequence()) == (3, 2));
++    let third = timed("leg_3", || transfer(&mut a, &mut b, 0, 1, 3, 0))?;
++    ensure!((a.balance(), b.balance()) == (91, 8));
++    ensure!((a.sequence(), b.sequence()) == (4, 3));
+     let exit0 = timed("redeem_0", || a.redeem())?;
+     let exit1 = timed("redeem_1", || b.redeem())?;
+     ensure!((a.balance(), b.balance()) == (0, 0));
++    ensure!((a.sequence(), b.sequence()) == (5, 4));
++    println!("exit0_bytes={} exit1_bytes={}", exit0.len(), exit1.len());
+     reconcile(engine, &grant, &exit0, &exit1)?;
+-    if let Some(dir) = dir {
++    {
+         fs::create_dir(dir)?;
+         for (name, data) in [
+             ("pins", public.as_flattened()),
+@@ -146,12 +158,16 @@
+             ("request2", &second.request),
+             ("payment2", &second.payment),
+             ("credit2", &second.credit),
++            ("request3", &third.request),
++            ("payment3", &third.payment),
++            ("credit3", &third.credit),
+             ("exit0", &exit0),
+             ("exit1", &exit1),
+         ] {
+-            File::create_new(dir.join(format!("{name}.bin")))?.write_all(data)?;
++            let mut file = File::create_new(dir.join(format!("{name}.bin")))?;
++            file.write_all(data)?;
++            file.sync_all()?;
+         }
+-        engine.write_residues(dir)?;
+     }
+     Ok(())
+ }
+@@ -163,10 +179,11 @@
+     exit1: &[u8],
+ ) -> Result<Settlement<'a>> {
+     let mut book = Settlement::new(engine, g)?;
+-    ensure!(timed("settle_0", || book.settle(exit0))? == (0, 94));
+-    ensure!(timed("settle_1", || book.settle(exit1))? == (1, 5));
++    ensure!(timed("settle_0", || book.settle(exit0))? == (0, 91));
++    ensure!(timed("settle_1", || book.settle(exit1))? == (1, 8));
+     ensure!(book.remaining() == 1 && book.settle(exit0).is_err() && book.settle(exit1).is_err());
+-    println!("reserve=100 payout_0=94 payout_1=5 fee_retained=1 replay_rejected=true");
++    ensure!(book.remaining() == 1);
++    println!("reserve=100 payout_0=91 payout_1=8 fee_retained=1 replay_rejected=true");
+     Ok(book)
+ }
+
+@@ -181,29 +198,14 @@
+
+ // Recheck the exported test session, whose public roster is supplied by the test.
+ // An application must get its trust anchors independently.
+-fn audit(engine: &Verifier, dir: &Path, packed_only: bool) -> Result<()> {
+-    engine.prepare_residues()?;
++fn audit(engine: &Verifier, dir: &Path) -> Result<()> {
+     let bytes = read(dir, "pins")?;
+     let (public, rest) = bytes.as_chunks::<1952>();
+     ensure!(rest.is_empty());
+     let pins = AuthoritySet::new(public.try_into()?)?;
+     let grant = Grant::verify(&pins, scope(), engine.key_id(), 100, &read(dir, "grant")?)?;
+-    let check = || {
+-        engine.verify_packed_exchange(
+-            &grant,
+-            [&read(dir, "request1")?, &read(dir, "request2")?],
+-            [
+-                &read(dir, "packed-payment1")?,
+-                &read(dir, "packed-payment2")?,
+-            ],
+-            &read(dir, "packed-credit2")?,
+-        )
+-    };
+-    if packed_only {
+-        return check();
+-    }
+     let book = reconcile(engine, &grant, &read(dir, "exit0")?, &read(dir, "exit1")?)?;
+-    for (index, expected) in [(1, (0, 1, 10, 0)), (2, (1, 0, 4, 1))] {
++    for (index, expected) in [(1, (0, 1, 10, 0)), (2, (1, 0, 4, 1)), (3, (0, 1, 3, 0))] {
+         let request = read(dir, &format!("request{index}"))?;
+         let payment = read(dir, &format!("payment{index}"))?;
+         let credit = read(dir, &format!("credit{index}"))?;
+@@ -211,9 +213,14 @@
+             book.covered_transfer(&request, &payment, &credit)? == expected,
+             "wrong terms"
+         );
+-        println!("verified_leg={index}");
+-    }
+-    check()
++        println!(
++            "verified_leg={index} request_bytes={} payment_bytes={} credit_bytes={}",
++            request.len(),
++            payment.len(),
++            credit.len()
++        );
++    }
++    Ok(())
+ }
+
+ fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+@@ -231,20 +238,10 @@
+     Ok(out)
+ }
+
+-fn approved(file: &str, sha384: &str, pin: &str) -> Result<Verifier> {
+-    timed("open_setup", || {
+-        let mut bytes = Vec::new();
+-        File::open(file)?
+-            .take((MAX_SETUP + 1) as u64)
+-            .read_to_end(&mut bytes)?;
+-        Verifier::from_approved(&bytes, parse_hex(sha384)?, parse_hex(pin)?)
+-    })
+-}
+-
+ fn report(engine: &Verifier, counts: &[usize]) {
+     let pin = engine.key_id().map(|x| format!("{x:02x}")).concat();
+     println!(
+-        "pin={pin} rows={} proof_bytes={} workers={} gates={counts:?}",
++        "pin={pin} rows={} proof_limit_bytes={} workers={} gates={counts:?}",
+         engine.rows(),
+         engine.proof_bytes(),
+         rayon::current_num_threads()
+@@ -254,75 +251,19 @@
+ fn execute() -> Result<()> {
+     let args = env::args().skip(1).collect::<Vec<_>>();
+     let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
+-    let (engine, counts) = match arguments.as_slice() {
+-        ["columns", pin, file, hash, output] => {
+-            let verifier = approved(file, hash, pin)?;
+-            let columns = timed("export_columns", || {
+-                verifier.export_public_columns(parse_hex(hash)?)
+-            })?;
+-            let digest: [u8; 48] = Sha384::digest(&columns).into();
+-            let mut out = File::create_new(output)?;
+-            out.write_all(&columns)?;
+-            out.sync_all()?;
+-            println!(
+-                "columns_sha384={} columns_bytes={}",
+-                digest.map(|x| format!("{x:02x}")).concat(),
+-                columns.len()
+-            );
+-            return Ok(());
++    // The pin is supplied independently of the test roster. Rebuild the
++    // complete local verifier in every process. No peer-selected setup.
++    match arguments.as_slice() {
++        ["pin"] => {}
++        ["run", pin, "1", path] | ["verify", pin, path] => {
++            parse_hex::<32>(pin)?;
++            if arguments[0] == "run" {
++                ensure!(!Path::new(path).try_exists()?, "output already exists");
++            }
+         }
+-        [
+-            mode @ ("verify" | "verify-packed"),
+-            pin,
+-            path,
+-            file,
+-            hash,
+-            columns,
+-            checksum,
+-        ] => {
+-            let verifier = approved(file, hash, pin)?;
+-            timed("install_columns", || {
+-                let mut bytes = Vec::new();
+-                File::open(columns)?
+-                    .take((Verifier::MAX_PUBLIC_COLUMNS + 1) as u64)
+-                    .read_to_end(&mut bytes)?;
+-                verifier.install_public_columns(&bytes, parse_hex(checksum)?, parse_hex(hash)?)
+-            })?;
+-            report(&verifier, &[]);
+-            return timed("verify_public", || {
+-                audit(&verifier, Path::new(path), *mode == "verify-packed")
+-            });
+-        }
+-        ["verify", pin, path, file, hash] => {
+-            let verifier = approved(file, hash, pin)?;
+-            report(&verifier, &[]);
+-            return timed("verify_public", || audit(&verifier, Path::new(path), false));
+-        }
+-        ["run", pin, _, _, file, hash, extra @ ..] if matches!(extra.len(), 0 | 2) => {
+-            let verifier = approved(file, hash, pin)?;
+-            let engine = timed("build_prover", || {
+-                if let [columns, checksum] = extra {
+-                    let mut bytes = Vec::new();
+-                    File::open(columns)?
+-                        .take((Verifier::MAX_PUBLIC_COLUMNS + 1) as u64)
+-                        .read_to_end(&mut bytes)?;
+-                    verifier.install_public_columns(
+-                        &bytes,
+-                        parse_hex(checksum)?,
+-                        parse_hex(hash)?,
+-                    )?;
+-                }
+-                Engine::from_verifier(verifier)
+-            })?;
+-            (engine, Vec::new())
+-        }
+-        [] | ["pin"] | ["prepare", _, _] | ["run", _, _, _] | ["verify", _, _] => {
+-            timed("compile", Engine::compile_with_stats)?
+-        }
+-        _ => bail!(
+-            "expected pin, prepare PIN FILE, run PIN ROUNDS NEW_DIR [SETUP SHA384 [COLUMNS SHA384]], columns PIN SETUP SHA384 OUTPUT, verify PIN DIR [SETUP SHA384 [COLUMNS SHA384]], verify-packed PIN DIR SETUP SHA384 COLUMNS SHA384, or no arguments"
+-        ),
+-    };
++        _ => bail!("expected pin, run PIN 1 NEW_DIR or verify PIN DIR"),
++    }
++    let (engine, counts) = timed("compile", Engine::compile_with_stats)?;
+     report(&engine, &counts);
+     if let Some(expected) = arguments.get(1) {
+         ensure!(
+@@ -332,32 +273,9 @@
+     }
+     match arguments.as_slice() {
+         ["pin"] => Ok(()),
+-        ["prepare", _, file] => {
+-            let bytes = engine.public_setup()?;
+-            let digest: [u8; 48] = Sha384::digest(&bytes).into();
+-            Verifier::from_approved(&bytes, digest, engine.key_id())?;
+-            File::create_new(file)?.write_all(&bytes)?;
+-            println!(
+-                "setup_sha384={} setup_bytes={}",
+-                digest.map(|x| format!("{x:02x}")).concat(),
+-                bytes.len()
+-            );
+-            Ok(())
+-        }
+-        ["run", _, rounds, path, ..] => {
+-            let n = rounds.parse::<usize>()?;
+-            ensure!((1..=10).contains(&n));
+-            let dir = Path::new(path);
+-            ensure!(!dir.try_exists()?, "output already exists");
+-            for i in 1..=n {
+-                println!("round={i}");
+-                timed("round", || run(&engine, (i == 1).then_some(dir)))?;
+-            }
+-            Ok(())
+-        }
+-        ["verify", _, path] => timed("verify_public", || audit(&engine, Path::new(path), false)),
+-        [] => timed("round", || run(&engine, None)),
+-        _ => bail!("unexpected command"),
++        ["run", _, "1", path] => timed("round", || run(&engine, Path::new(path))),
++        ["verify", _, path] => timed("verify_public", || audit(&engine, Path::new(path))),
++        _ => bail!("unexpected arguments"),
+     }
+ }
+
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -1,31 +1,18 @@
+-//! Canonical Norito projection of an active proof. Derive the queries
+-//! from the original transcript, restore the exact backend proof, and hand
+-//! it to the same cyclic verifier as a locally produced proof.
+-
+-use super::{Config, F, Proof, Verifier, WIDTH, codec};
++//! Canonical compact transport for a cyclic proof. The caller authenticates
++//! the complete compact bytes and verifies the enclosed proof under the
++//! installed cyclic key. The key never comes from a transfer frame.
++use super::{F, WIDTH};
+ use crate::{
+     auth::Domain,
+     digest_bytes,
+     grant::decode_digest,
+     history::{COUNT, EVENTS, WALLETS},
+-    multiproof,
+     relation::{BOOT, Digest, LOAD, RECEIVE, REDEEM, SEND, Statement, credit_tag, event_digest},
+     wire,
+ };
+ use anyhow::{Context, Result, ensure};
+ use norito::{DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize};
+-use plonky2::{
+-    field::{
+-        extension::{Extendable, FieldExtension},
+-        types::{Field, PrimeField64},
+-    },
+-    fri::verifier::fri_verify_proof_of_work,
+-    hash::hash_types::NUM_HASH_OUT_ELTS,
+-    util::serialization::Write,
+-};
+-use rayon::prelude::*;
+-
+-mod quotient;
++use plonky2::field::types::Field;
+
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+ #[norito_schema(name = "iroha::kagemusha_pq::CompactProofV1")]
+@@ -41,7 +28,44 @@
+ // The end of the compact transcript is root || slot:2,seq:3,op:3 || tag.
+ const STATEMENT_BYTES: usize = HEAD_BYTES + 1 + HEAD_BYTES;
+ const _: () = assert!(WALLETS == 4 && EVENTS == 8 && COUNT == u32::BITS as usize);
+-type E = <F as Extendable<2>>::Extension;
++const MARKER: &[u8] = b"KP/CYCLE/1";
++// The standalone compact argument is a single field in a redemption.
++const LIMIT: usize = 1 << 20;
++
++/// Project exactly the monetary statement. The verifier owns the suffix.
++pub(super) fn enclose(public: &[F], raw: &[u8]) -> Result<Vec<u8>> {
++    ensure!((1..=LIMIT).contains(&raw.len()), "cyclic opening size");
++    let full = CompactProofV1::project(MARKER.to_vec(), public, raw.to_vec())?;
++    let bytes = norito::encode_canonical(&full)?;
++    ensure!(bytes.len() <= LIMIT, "cyclic argument size");
++    Ok(bytes)
++}
++
++fn decode(bytes: &[u8]) -> Result<CompactProofV1> {
++    let n = bytes.len();
++    ensure!((1..=LIMIT).contains(&n), "cyclic argument size");
++    let full: CompactProofV1 =
++        norito::decode_canonical_with_limits(bytes, DecodeLimits::new(n, n, n, 4 * n + 4096, 8))?;
++    ensure!(
++        full.version == 1
++            && full.transcript.len() == MARKER.len() + STATEMENT_BYTES
++            && full.transcript.starts_with(MARKER)
++            && !full.openings.is_empty(),
++        "unexpected cyclic proof profile"
++    );
++    Ok(full)
++}
++
++/// Check all public words and canonical form before the cryptographic decoder.
++pub(super) fn separate(bytes: &[u8]) -> Result<(Vec<F>, Vec<u8>)> {
++    let full = decode(bytes)?;
++    let public = full.statement()?;
++    ensure!(
++        enclose(&public, &full.openings)? == bytes,
++        "noncanonical cyclic statement"
++    );
++    Ok((public, full.openings))
++}
+
+ /// Information known independently of the incoming transfer. A credit is
+ /// always decoded against its verified debit and the original signed quote.
+@@ -126,12 +150,10 @@
+     /// Project a complete signed CompactProofV1 into the bounded transfer
+     /// frame. The active head is always new, so the head vector is nonempty.
+     pub(crate) fn pack(self, proof: &[u8], signature: &[u8]) -> Result<Vec<u8>> {
+-        let n = proof.len();
+-        let limits = DecodeLimits::new(n, n, n, 4 * n + 4096, 8);
+-        let full: CompactProofV1 = norito::decode_canonical_with_limits(proof, limits)?;
++        let full = decode(proof)?;
+         let projection = self.projection(full.occupied)?;
+         ensure!(
+-            full.version == 1 && full.transcript.ends_with(&projection.suffix),
++            full.transcript.ends_with(&projection.suffix),
+             "transfer statement mismatch"
+         );
+         full.statement()?;
+@@ -176,7 +198,7 @@
+             ..
+         } = wire::TransferFrameV1::unpack(self.domain(), bytes, limit)?;
+         ensure!(
+-            transcript.len() + openings.len() + STATEMENT_BYTES <= limit,
++            transcript == MARKER && transcript.len() + openings.len() + STATEMENT_BYTES <= limit,
+             "oversized transfer proof"
+         );
+         let projection = self.projection(occupied)?;
+@@ -213,28 +235,6 @@
+     }
+ }
+
+-// The profile marker is part of the ML-DSA signing input. Decode it
+-// only through the explicit packed verifier. The control decoder is unchanged.
+-const PACKED: &[u8] = b"KP/RETURN/RESIDUE4/1";
+-
+-pub(super) fn enclose(public: &[F], opening: &[u8]) -> Result<Vec<u8>> {
+-    let full = CompactProofV1::project(PACKED.to_vec(), &public[..WIDTH], opening.to_vec())?;
+-    Ok(norito::encode_canonical(&full)?)
+-}
+-
+-pub(super) fn separate(bytes: &[u8]) -> Result<(Vec<F>, Vec<u8>)> {
+-    let n = bytes.len();
+-    ensure!((1..=200 * 1024).contains(&n));
+-    let full: CompactProofV1 =
+-        norito::decode_canonical_with_limits(bytes, DecodeLimits::new(n, n, n, 4 * n + 4096, 8))?;
+-    let public = full.statement()?;
+-    ensure!(
+-        enclose(&public, &full.openings)? == bytes,
+-        "noncanonical packed statement or profile"
+-    );
+-    Ok((public, full.openings))
+-}
+-
+ impl CompactProofV1 {
+     // The history contains the current head as well as the predecessor
+     // needed to derive the event. Reject any inconsistent local projection.
+@@ -327,538 +327,9 @@
+     }
+ }
+
+-// This private wire profile has 22 queries on a 2^21-point domain.
+-// Index hints replace three 32-byte caps. They are never authoritative.
+-// Pack in transcript order including repetitions, least significant bit
+-// first, then the all-rows salt predicate and one required zero bit.
+-const POSITIONS: usize = 22;
+-const DEPTH: usize = 21;
+-const FOLD_ROOT_BYTES: usize = 3 * NUM_HASH_OUT_ELTS * 8;
+-const FINAL_BYTES: usize = 8 * 16;
+-const HINT_BYTES: usize = (POSITIONS * DEPTH + 1).div_ceil(8);
+-const PAIRED: u8 = 1 << (POSITIONS * DEPTH % 8);
+-
+-fn pack_hints(indices: &[usize], paired: bool) -> Result<[u8; HINT_BYTES]> {
+-    ensure!(indices.len() == POSITIONS, "wrong private query count");
+-    let mut bytes = [0; HINT_BYTES];
+-    for (i, &index) in indices.iter().enumerate() {
+-        ensure!(index < 1 << DEPTH, "private query out of range");
+-        for bit in 0..DEPTH {
+-            let pos = i * DEPTH + bit;
+-            bytes[pos / 8] |= (((index >> bit) & 1) as u8) << (pos % 8);
+-        }
+-    }
+-    if paired {
+-        bytes[HINT_BYTES - 1] |= PAIRED;
+-    }
+-    Ok(bytes)
+-}
+-
+-fn unpack_hints(bytes: &[u8; HINT_BYTES]) -> Result<([usize; POSITIONS], bool)> {
+-    let indices = std::array::from_fn(|i| {
+-        let mut index = 0;
+-        for bit in 0..DEPTH {
+-            let pos = i * DEPTH + bit;
+-            index |= usize::from((bytes[pos / 8] >> (pos % 8)) & 1) << bit;
+-        }
+-        index
+-    });
+-    let paired = bytes[HINT_BYTES - 1] & PAIRED != 0;
+-    ensure!(
+-        pack_hints(&indices, paired)? == *bytes,
+-        "noncanonical private query hints"
+-    );
+-    Ok((indices, paired))
+-}
+-
+-// Lower bound before any public-cache access. All three private oracles
+-// share a binary tree shape. At each level the occupied parents have
+-// exactly twice as many child slots. Each unoccupied slot costs one hash.
+-fn initial_bytes(indices: &[usize; POSITIONS], row_words: usize) -> usize {
+-    let mut nodes = indices.to_vec();
+-    nodes.sort_unstable();
+-    nodes.dedup();
+-    let rows = nodes.len();
+-    let mut siblings = 0;
+-    for _ in 0..DEPTH {
+-        let children = nodes.len();
+-        nodes.iter_mut().for_each(|i| *i >>= 1);
+-        nodes.dedup();
+-        siblings += 2 * nodes.len() - children;
+-    }
+-    rows * row_words * 8 + siblings * 3 * HEAD_BYTES
+-}
+-
+-struct Layout {
+-    wires_start: usize,
+-    prefix: usize,
+-    queries: usize,
+-    // Offset of the fixed eight-byte public input count in a raw proof.
+-    proof_end: usize,
+-}
+-
+-impl Layout {
+-    // The last PLONK claims before the fold caps are two groups of eight
+-    // quotient evaluations. Retain only Q_1 through Q_7 in each group.
+-    fn claims(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+-        let stride = 16 * quotient::CHUNKS;
+-        let start = self.prefix - FOLD_ROOT_BYTES - quotient::GROUPS * stride;
+-        std::iter::once(self.wires_start..start).chain((0..quotient::GROUPS).map(move |i| {
+-            let offset = start + i * stride;
+-            offset + 16..offset + stride
+-        }))
+-    }
+-}
+-
+-impl Verifier {
+-    // Pinned backend order: caps and PLONK openings, queries, final polynomial,
+-    // grinding witness, PI count, statement prefix, history and verifier words.
+-    fn layout(&self) -> Result<Layout> {
+-        let params = &self.data.common.fri_params;
+-        ensure!(
+-            params.config.cap_height == 0
+-                && params.lde_bits() == DEPTH
+-                && params.reduction_arity_bits == [4, 4, 4]
+-                && params.degree_bits == 15
+-                && params.config.num_query_rounds == POSITIONS
+-                && params.leaf_hiding,
+-            "unexpected private opening profile"
+-        );
+-        let fri = &self.base.proof.opening_proof;
+-        ensure!(
+-            fri.commit_phase_merkle_caps.len() == 3
+-                && fri
+-                    .commit_phase_merkle_caps
+-                    .iter()
+-                    .all(|cap| cap.len() == 1)
+-                && fri.final_poly.coeffs.len() == 8,
+-            "unexpected FRI transcript shape"
+-        );
+-        let mut rows = Vec::new();
+-        rows.write_fri_query_rounds::<F, Config, 2>(&fri.query_round_proofs)
+-            .map_err(anyhow::Error::msg)?;
+-        let n = self.data.common.num_public_inputs;
+-        ensure!(
+-            n >= WIDTH && n == self.base.public_inputs.len(),
+-            "wrong local proof geometry"
+-        );
+-        let tail = 16 * fri.final_poly.coeffs.len() + 16 + 8 * n;
+-        let prefix = self
+-            .length
+-            .checked_sub(tail + rows.len())
+-            .context("invalid local proof layout")?;
+-        // The three PLONK caps precede the constant and sigma evaluations.
+-        // These quadratic-extension words are public functions of zeta.
+-        let caps_end =
+-            3 * 8 * NUM_HASH_OUT_ELTS * self.data.verifier_only.constants_sigmas_cap.len();
+-        let wires_start = caps_end + 16 * self.data.common.sigmas_range().end;
+-        let common = &self.data.common;
+-        let quotients = quotient::GROUPS * quotient::CHUNKS;
+-        ensure!(
+-            common.config.num_challenges == quotient::GROUPS
+-                && common.quotient_degree_factor == quotient::CHUNKS
+-                && common.num_lookup_polys == 0
+-                && common.num_lookup_selectors == 0
+-                && common.luts.is_empty()
+-                && self.base.proof.openings.quotient_polys.len() == quotients
+-                && wires_start + 16 * quotients + FOLD_ROOT_BYTES <= prefix,
+-            "invalid local opening layout"
+-        );
+-        Ok(Layout {
+-            wires_start,
+-            prefix,
+-            queries: rows.len(),
+-            proof_end: self.length - 8 * (1 + n),
+-        })
+-    }
+-
+-    // Stop before any PLONK claims are absorbed. Only the restored transcript
+-    // may determine the tensor projections, proof of work and query positions.
+-    fn restore_evaluations(&self, p: &mut Proof) -> Result<()> {
+-        let common = &self.data.common;
+-        let public_hash = p.get_public_inputs_hash();
+-        let challenges =
+-            p.plonk_prefix(public_hash, &self.data.verifier_only.circuit_digest, common);
+-        let zeta = challenges.plonk_zeta;
+-        let oracle = self.public_oracle()?;
+-        // Share one vector [1, zeta, ...] across the columns. This avoids
+-        // allocating a degree-sized extension polynomial for every column.
+-        let powers: Vec<_> = zeta.powers().take(common.degree()).collect();
+-        let values: Vec<_> = oracle
+-            .polynomials
+-            .par_iter()
+-            .map(|poly| {
+-                poly.coeffs
+-                    .iter()
+-                    .zip(&powers)
+-                    .map(|(&c, x)| FieldExtension::<2>::scalar_mul(x, c))
+-                    .sum::<E>()
+-            })
+-            .collect();
+-        let openings = &mut p.proof.openings;
+-        openings
+-            .constants
+-            .copy_from_slice(&values[common.constants_range()]);
+-        openings
+-            .plonk_sigmas
+-            .copy_from_slice(&values[common.sigmas_range()]);
+-        quotient::complete(common, openings, &challenges, public_hash)
+-    }
+-
+-    fn verifier_words(&self) -> Vec<u8> {
+-        let vk = &self.data.verifier_only;
+-        vk.circuit_digest
+-            .elements
+-            .into_iter()
+-            .chain(
+-                vk.constants_sigmas_cap
+-                    .0
+-                    .iter()
+-                    .flat_map(|hash| hash.elements),
+-            )
+-            .flat_map(|x| x.to_canonical_u64().to_le_bytes())
+-            .collect()
+-    }
+-
+-    fn queries(&self, p: &Proof) -> Result<(Vec<usize>, Vec<E>)> {
+-        let common = &self.data.common;
+-        let challenges = p.get_challenges(
+-            p.get_public_inputs_hash(),
+-            &self.data.verifier_only.circuit_digest,
+-            common,
+-        )?;
+-        fri_verify_proof_of_work::<F, 2>(
+-            challenges.fri_challenges.fri_pow_response,
+-            &common.config.fri_config,
+-        )?;
+-        // Exclude degenerate openings before verifier division. Both
+-        // zeta and zeta times a trace root share these subgroup memberships.
+-        let z = challenges.plonk_zeta;
+-        let bits = common.fri_params.lde_bits();
+-        ensure!(
+-            z != E::ZERO
+-                && challenges.fri_challenges.fri_alpha != E::ZERO
+-                && z.exp_power_of_2(common.degree_bits()) != E::ONE
+-                && z.exp_power_of_2(bits)
+-                    != <E as FieldExtension<2>>::from_basefield(
+-                        F::coset_shift().exp_power_of_2(bits)
+-                    ),
+-            "singular evaluation point"
+-        );
+-        let fri = challenges.fri_challenges;
+-        Ok((fri.fri_query_indices, fri.fri_betas))
+-    }
+-
+-    /// Only locally produced and verified proofs are encoded.
+-    pub(crate) fn compact(&self, p: &Proof) -> Result<Vec<u8>> {
+-        let l = self.layout()?;
+-        let raw = p.to_bytes();
+-        ensure!(
+-            p.public_inputs.len() == self.data.common.num_public_inputs
+-                && raw.len() == self.length
+-                && raw.ends_with(&self.verifier_words()),
+-            "wrong active proof"
+-        );
+-        let (indices, betas) = self.queries(p)?;
+-        let (paired, openings) = multiproof::encode(p, &indices, &self.data.common, &betas)?;
+-        let mut transcript = pack_hints(&indices, paired)?.to_vec();
+-        for range in l.claims() {
+-            transcript.extend_from_slice(&raw[range]);
+-        }
+-        let skip = if multiproof::rebuild_final(&self.data.common, &indices) {
+-            FINAL_BYTES
+-        } else {
+-            0
+-        };
+-        transcript.extend_from_slice(&raw[l.prefix + l.queries + skip..l.proof_end]);
+-        let wire = CompactProofV1::project(transcript, &p.public_inputs[..WIDTH], openings)?;
+-        let bytes = norito::encode_canonical(&wire)?;
+-        ensure!(bytes.len() <= self.length, "compact proof exceeds bound");
+-        Ok(bytes)
+-    }
+-
+-    pub(super) fn expand(&self, bytes: &[u8]) -> Result<Proof> {
+-        ensure!(
+-            (1..=self.length).contains(&bytes.len()),
+-            "compact proof length"
+-        );
+-        let n = bytes.len();
+-        let limits = DecodeLimits::new(n, n, n, 4 * n + 4096, 8);
+-        let wire: CompactProofV1 = norito::decode_canonical_with_limits(bytes, limits)?;
+-        let l = self.layout()?;
+-        let (hints, body) = wire
+-            .transcript
+-            .split_first_chunk::<HINT_BYTES>()
+-            .context("missing query positions")?;
+-        let (indices, paired) = unpack_hints(hints)?;
+-        let skip = if multiproof::rebuild_final(&self.data.common, &indices) {
+-            FINAL_BYTES
+-        } else {
+-            0
+-        };
+-        let suffix_start = l.prefix + l.queries + skip;
+-        let claims_len: usize = l.claims().map(|range| range.len()).sum();
+-        ensure!(
+-            wire.version == 1
+-                && body.len() == claims_len + (l.proof_end - suffix_start) + STATEMENT_BYTES,
+-            "invalid compact transcript"
+-        );
+-        let statement = wire.statement()?;
+-
+-        // The pinned template fixes every dimension before reading the
+-        // sparse openings. Its placeholder roots never select any challenge.
+-        let mut raw = self.base.to_bytes();
+-        let (mut values, suffix) = body[..body.len() - STATEMENT_BYTES].split_at(claims_len);
+-        let rows = &self
+-            .base
+-            .proof
+-            .opening_proof
+-            .query_round_proofs
+-            .first()
+-            .context("missing query template")?
+-            .initial_trees_proof
+-            .evals_proofs;
+-        let width = rows.iter().skip(1).map(|(row, _)| row.len()).sum::<usize>();
+-        let omitted = if paired {
+-            2 * plonky2::fri::oracle::SALT_SIZE
+-        } else {
+-            0
+-        };
+-        let row_words = width
+-            .checked_sub(omitted)
+-            .context("invalid private row template")?;
+-        ensure!(
+-            wire.openings.len().is_multiple_of(8)
+-                && wire.openings.len() >= initial_bytes(&indices, row_words),
+-            "truncated or misaligned private openings"
+-        );
+-        for range in l.claims() {
+-            let (part, rest) = values.split_at(range.len());
+-            raw[range].copy_from_slice(part);
+-            values = rest;
+-        }
+-        raw[suffix_start..l.proof_end].copy_from_slice(suffix);
+-        // Retain only the independently pinned template's public count.
+-        raw.truncate(l.proof_end + 8);
+-        raw.write_field_vec(&statement)
+-            .map_err(anyhow::Error::msg)?;
+-        raw.extend_from_slice(&self.verifier_words());
+-        let mut p = codec::decode(&raw, &self.data.common, &self.base)?;
+-        // The hints address fixed data and a bounded sparse reconstruction.
+-        // finish() must replay and compare every position before decompression.
+-        self.restore_fixed(&mut p, &indices)?;
+-        let mut input = wire.openings.as_slice();
+-        let compressed =
+-            multiproof::restore_roots(&mut p, &indices, &self.data.common, paired, &mut input)?;
+-        self.restore_evaluations(&mut p)?;
+-        multiproof::finish(
+-            &mut p,
+-            compressed,
+-            &self.data.common,
+-            self.data.verifier_only.circuit_digest,
+-            input,
+-        )?;
+-        ensure!(self.compact(&p)? == bytes, "noncanonical compact proof");
+-        Ok(p)
+-    }
+-}
+-
+-#[cfg(test)]
+-pub(crate) fn test_transport(verifier: &Verifier, p: &Proof) -> Result<Vec<u8>> {
+-    // Even with an updated outer file digest, an attacker cannot attach
+-    // different constants to the pinned circuit or exchange the two roles.
+-    let active = &verifier.data.verifier_only;
+-    crate::multiproof::decision(p.clone(), &verifier.data.common, active)?;
+-    let mut altered = active.clone();
+-    altered.constants_sigmas_cap.0[0].elements[0] += F::ONE;
+-    assert!(super::setup::check_role(&altered, 1, &verifier.data.common).is_err());
+-    assert!(super::setup::check_role(active, 0, &verifier.data.common).is_err());
+-    verifier.prepare_public_columns()?;
+-    let good = verifier.compact(p)?;
+-    let (restored, _) = verifier.read(&good)?;
+-    assert_eq!(restored.to_bytes(), p.to_bytes());
+-    assert!(good.len() < verifier.proof_bytes());
+-    assert!(verifier.read(&p.to_bytes()).is_err());
+-    assert!(verifier.read(&good[..good.len() - 1]).is_err());
+-    let mut extra = good.clone();
+-    extra.push(0);
+-    assert!(verifier.read(&extra).is_err());
+-    let mut wrong = p.clone();
+-    wrong.public_inputs[WIDTH] += F::ONE;
+-    assert!(verifier.compact(&wrong).is_err());
+-    let parse = || norito::decode_canonical::<CompactProofV1>(&good);
+-    let reject = |v: &CompactProofV1| -> Result<()> {
+-        assert!(verifier.read(&norito::encode_canonical(v)?).is_err());
+-        Ok(())
+-    };
+-    let layout = verifier.layout()?;
+-    let raw = p.to_bytes();
+-    let mut frame = parse()?;
+-    let omitted = 16 * (p.proof.openings.constants.len() + p.proof.openings.plonk_sigmas.len());
+-    let caps_end = 3 * HEAD_BYTES;
+-    assert_eq!(layout.wires_start - caps_end, omitted);
+-    let (indices, _) = verifier.queries(p)?;
+-    let skip = if multiproof::rebuild_final(&verifier.data.common, &indices) {
+-        FINAL_BYTES
+-    } else {
+-        0
+-    };
+-    assert_eq!(
+-        frame.transcript.len() + caps_end - HINT_BYTES
+-            + omitted
+-            + 32
+-            + layout.queries
+-            + FOLD_ROOT_BYTES
+-            + skip,
+-        layout.proof_end + STATEMENT_BYTES
+-    );
+-    assert_eq!(8 * (1 + WIDTH - 4 * COUNT) - STATEMENT_BYTES, 95);
+-    assert_eq!(frame.statement()?, p.public_inputs[..WIDTH]);
+-    // Reintroducing the original count and expanded statement would make
+-    // the same proof representable twice. Require the compact form.
+-    let start = frame.transcript.len() - STATEMENT_BYTES;
+-    let roots_at = HINT_BYTES + layout.claims().map(|range| range.len()).sum::<usize>();
+-    // Even correct Q_0(zeta) claims must never have explicit encodings.
+-    // A change to a retained coefficient must fail full verification.
+-    let end = layout.prefix - FOLD_ROOT_BYTES;
+-    let stride = 16 * quotient::CHUNKS;
+-    for i in 1..=quotient::GROUPS {
+-        let at = roots_at - i * (stride - 16);
+-        let original = end - i * stride;
+-        let mut redundant = parse()?;
+-        redundant
+-            .transcript
+-            .splice(at..at, raw[original..original + 16].iter().copied());
+-        reject(&redundant)?;
+-        let mut changed = parse()?;
+-        changed.transcript[at] ^= 1;
+-        reject(&changed)?;
+-    }
+-    let mut roots = parse()?;
+-    roots.transcript.splice(
+-        roots_at..roots_at,
+-        raw[layout.prefix - FOLD_ROOT_BYTES..layout.prefix]
+-            .iter()
+-            .copied(),
+-    );
+-    reject(&roots)?;
+-    if skip != 0 {
+-        let mut coeffs = parse()?;
+-        let offset = layout.prefix + layout.queries;
+-        coeffs.transcript.splice(
+-            roots_at..roots_at,
+-            raw[offset..offset + skip].iter().copied(),
+-        );
+-        reject(&coeffs)?;
+-    }
+-    let mut explicit = parse()?;
+-    explicit.transcript.truncate(start);
+-    explicit
+-        .transcript
+-        .extend_from_slice(&raw[layout.proof_end..layout.proof_end + 8 * (1 + WIDTH - 4 * COUNT)]);
+-    reject(&explicit)?;
+-    let mut bad_code = parse()?;
+-    bad_code.transcript[start + HEAD_BYTES] |= 7;
+-    reject(&bad_code)?;
+-    let mut bad_tag = parse()?;
+-    bad_tag.transcript[start + HEAD_BYTES + 1] ^= 1;
+-    reject(&bad_tag)?;
+-    // An explicit copy of the omitted evaluations, even the correct ones,
+-    // must never be accepted as a second encoding.
+-    frame.transcript.splice(
+-        HINT_BYTES..HINT_BYTES,
+-        raw[caps_end..layout.wires_start].iter().copied(),
+-    );
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.transcript[HINT_BYTES] ^= 1;
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.transcript[0] ^= 1;
+-    reject(&frame)?;
+-    for bit in [PAIRED, 128] {
+-        let mut frame = parse()?;
+-        frame.transcript[HINT_BYTES - 1] ^= bit;
+-        reject(&frame)?;
+-    }
+-    let mut frame = parse()?;
+-    frame.openings[8 * verifier.data.common.config.num_wires] ^= 1;
+-    reject(&frame)?;
+-    let mut arbitrary = p.clone();
+-    arbitrary.proof.openings.constants.fill(E::ZERO);
+-    arbitrary.proof.openings.plonk_sigmas.fill(E::ZERO);
+-    for group in arbitrary
+-        .proof
+-        .openings
+-        .quotient_polys
+-        .chunks_exact_mut(quotient::CHUNKS)
+-    {
+-        group[0] += E::ONE;
+-    }
+-    verifier.restore_evaluations(&mut arbitrary)?;
+-    assert_eq!(arbitrary, *p);
+-    let mut frame = parse()?;
+-    frame.occupied = 0;
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.heads[..HEAD_BYTES].fill(0);
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.transcript[..8].fill(255);
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.openings.pop();
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.openings.extend_from_slice(&[0; 8]);
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.openings[..8].fill(255);
+-    reject(&frame)?;
+-    let mut frame = parse()?;
+-    frame.openings[0] ^= 1;
+-    let forged = norito::encode_canonical(&frame)?;
+-    assert!(verifier.read(&forged).is_err());
+-    Ok(forged)
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-
+-    #[test]
+-    fn initial_opening_size_counts_unique_positions_and_shared_paths() {
+-        let mut ids = [0; POSITIONS];
+-        assert_eq!(initial_bytes(&ids, 83), 83 * 8 + DEPTH * 96);
+-        ids[6] = 1;
+-        assert_eq!(initial_bytes(&ids, 83), 2 * 83 * 8 + (DEPTH - 1) * 96);
+-        ids[6] = (1 << DEPTH) - 1;
+-        assert_eq!(initial_bytes(&ids, 91), 2 * 91 * 8 + 2 * (DEPTH - 1) * 96);
+-        ids[1] = ids[6];
+-        assert_eq!(initial_bytes(&ids, 83), 2 * 83 * 8 + 2 * (DEPTH - 1) * 96);
+-    }
+-
+-    #[test]
+-    fn hints_preserve_order_repetitions_and_exact_padding() -> Result<()> {
+-        let mut positions = [0; POSITIONS];
+-        positions[0] = (1 << DEPTH) - 1;
+-        positions[2] = 1;
+-        positions[POSITIONS - 1] = positions[0];
+-        for paired in [false, true] {
+-            let mut raw = pack_hints(&positions, paired)?;
+-            assert_eq!(raw.len(), 58);
+-            assert_eq!(&raw[..6], &[255, 255, 31, 0, 0, 4]);
+-            assert_eq!(raw[57], if paired { 127 } else { 63 });
+-            assert_eq!(unpack_hints(&raw)?, (positions, paired));
+-            raw[57] |= 128;
+-            assert!(unpack_hints(&raw).is_err());
+-        }
+-        assert!(pack_hints(&positions[1..], true).is_err());
+-        positions[0] += 1;
+-        assert!(pack_hints(&positions, true).is_err());
+-        Ok(())
+-    }
+-
+     // Exercise the projection independently of the expensive verifier.
+     // Wallet tests recover the exact signed contents of real cyclic proofs.
+     #[test]
+@@ -872,14 +343,14 @@
+         let head = |i| Digest {
+             elements: [F::from_canonical_usize(i + 1); 4],
+         };
+-        let signature = [0x5a; crate::approvals::SIZE];
++        let key = crate::Key::generate()?;
+         let payment = Transfer::Payment {
+             root,
+             sender: 0,
+             tag,
+         };
+         let fixture = |occupied: u32, tag: Digest, code: u8| {
+-            let mut transcript = vec![42; 128];
++            let mut transcript = MARKER.to_vec();
+             transcript.extend_from_slice(&digest_bytes(root));
+             transcript.push(code);
+             transcript.extend_from_slice(&digest_bytes(tag));
+@@ -901,6 +372,7 @@
+             let occupied = 0x107 | (known << 24);
+             let full = fixture(occupied, tag, (2 << 3) | SEND as u8);
+             let signed = norito::encode_canonical(&full)?;
++            let signature = key.sign(Domain::Payment, &[&signed])?;
+             let frame = payment.pack(&signed, &signature)?;
+             let (restored, sent, sig) = payment.unpack(&frame, signed.len())?;
+             assert_eq!(restored, signed);
+@@ -918,6 +390,7 @@
+                 (3 << 6) | (2 << 3) | RECEIVE as u8,
+             );
+             let signed = norito::encode_canonical(&full)?;
++            let signature = key.sign(Domain::Credit, &[&signed])?;
+             let frame = credit.pack(&signed, &signature)?;
+             let (restored, received, sig) = credit.unpack(&frame, signed.len())?;
+             assert_eq!(restored, signed);
+@@ -1029,6 +502,14 @@
+                 );
+                 assert_eq!(wire.heads.len(), n * HEAD_BYTES);
+                 assert_eq!(wire.statement()?, inputs);
++                // Round trip a byte sequence through the framing layer only.
++                let raw = digest_bytes(tag);
++                let bytes = enclose(&inputs, &raw)?;
++                assert_eq!(separate(&bytes)?, (inputs, raw.to_vec()));
++                let mut mismatched = decode(&bytes)?;
++                mismatched.transcript[0] ^= 1;
++                assert!(separate(&norito::encode_canonical(&mismatched)?).is_err());
++                assert!(separate(&bytes[..bytes.len() - 1]).is_err());
+             }
+         }
+         Ok(())
+--- a/src/recursive/packed/circuit.rs
++++ b/src/recursive/packed/circuit.rs
+@@ -1,14 +1,6 @@
+-//! Verify two independently packed Send proofs inside a genuine return Receive.
+-//! Only the pinned key and public polynomial commitment are circuit constants.
+-//! The Receive is terminal. It has a separate verifier and cannot replace a
+-//! cyclic wallet proof.
++//! Parent verification with the cyclic key or the constant empty-relation key.
+ use super::*;
+-use crate::{
+-    B,
+-    authorization::Signature,
+-    codec,
+-    relation::{Inputs, Opening as Owner, RECEIVE, Step, WIDTH},
+-};
++use crate::B;
+ use plonky2::{
+     fri::{
+         proof::FriProofTarget,
+@@ -29,14 +21,14 @@
+ type Transcript = RecursiveChallenger<F, H, 2>;
+ mod top;
+ use top::{Assignment, Top, Visits};
+-struct Parent {
++pub(in crate::recursive) struct Parent {
+     trees: [Top; 7],
+     public: Vec<Target>,
+     fields: Vec<Target>,
+     tail: FriProofTarget<2>,
+ }
+ impl Parent {
+-    fn set(
++    pub(in crate::recursive) fn set(
+         &self,
+         pw: &mut PartialWitness<F>,
+         public: &[F],
+@@ -187,21 +179,12 @@
+     }
+ }
+
+-fn constrain(b: &mut B, v: &Verifier, fixed: Digest, public: Vec<Target>) -> Parent {
+-    let data = &v.data;
+-    let common = &data.common;
+-    let key = &data.verifier_only;
+-    let suffix = key
+-        .circuit_digest
+-        .elements
+-        .into_iter()
+-        .chain(key.constants_sigmas_cap.0.iter().flat_map(|h| h.elements))
+-        .collect::<Vec<_>>();
+-    assert_eq!(public.len(), WIDTH + suffix.len());
+-    for (&t, value) in public[WIDTH..].iter().zip(suffix) {
+-        let expected = b.constant(value);
+-        b.connect(t, expected);
+-    }
++pub(in crate::recursive) fn constrain(
++    b: &mut B,
++    common: &Common,
++    [key, fixed]: [Hash; 2],
++    public: Vec<Target>,
++) -> Parent {
+     let fields = b.add_virtual_targets(wire::WORDS - fri::WORDS);
+     let mut read = Reader(fields.clone().into_iter());
+     let [wire, products, quotient] = std::array::from_fn(|_| read.digest());
+@@ -209,13 +192,7 @@
+         .map(|_| ExtensionTarget([read.next(), read.next()]))
+         .collect();
+     let pi = b.hash_n_to_hash_no_pad::<H>(public.clone());
+-    // The ordered commitments and statement hashes are public so a separate
+-    // verifier can match the exact signed pair used in this comparison.
+-    for hash in [pi, wire, products, quotient] {
+-        b.register_public_inputs(&hash.elements);
+-    }
+     let mut c = Transcript::new(b);
+-    let fixed = b.constant_hash(fixed);
+     c.observe_elements(
+         &b.constants(
+             &DOMAIN
+@@ -225,7 +202,7 @@
+                 .collect::<Vec<_>>(),
+         ),
+     );
+-    for h in [b.constant_hash(key.circuit_digest), fixed, pi, wire] {
++    for h in [key, fixed, pi, wire] {
+         c.observe_hash(&h);
+     }
+     let betas = c.get_n_challenges(b, 2);
+@@ -316,100 +293,3 @@
+         tail,
+     }
+ }
+-
+-fn build(v: &Verifier, fixed: Digest) -> (B, Inputs, [Parent; 2]) {
+-    let mut b = super::super::builder(2);
+-    let [own, peer] =
+-        std::array::from_fn(|_| b.add_virtual_targets(v.data.common.num_public_inputs));
+-    for (slot, parent) in [&own, &peer].into_iter().enumerate() {
+-        let send = b.constant(F::from_canonical_u32(SEND));
+-        let index = b.constant(F::from_canonical_usize(slot));
+-        b.connect(parent[crate::relation::OP], send);
+-        b.connect(parent[crate::relation::SLOT], index);
+-    }
+-    let step = Inputs::new(&mut b);
+-    let (sender_active, receive) = step.constrain(&mut b, &own, &peer);
+-    b.assert_one(sender_active.target);
+-    b.assert_one(receive.target);
+-    let relation = b.num_gates();
+-    let own = constrain(&mut b, v, fixed, own);
+-    let first = b.num_gates();
+-    let peer = constrain(&mut b, v, fixed, peer);
+-    let count = b.num_gates();
+-    eprintln!(
+-        "packed_relation={relation} own_rows={} peer_rows={} total_unpadded={count}",
+-        first - relation,
+-        count - first
+-    );
+-    (b, step, [own, peer])
+-}
+-
+-fn statement(received: &[F], pair: [(&[F], &Packed); 2]) -> Result<Vec<F>> {
+-    let s = Statement::parse(received)?;
+-    ensure!(s.op == RECEIVE && s.slot == 0);
+-    let mut out = received[..WIDTH].to_vec();
+-    for (i, (public, p)) in pair.into_iter().enumerate() {
+-        let s = Statement::parse(public)?;
+-        ensure!(s.op == SEND && s.slot as usize == i);
+-        out.extend(H::hash_no_pad(public).elements);
+-        for cap in p.caps {
+-            out.extend(cap.elements);
+-        }
+-    }
+-    Ok(out)
+-}
+-
+-pub(super) fn prove(
+-    v: &Verifier,
+-    fixed: Digest,
+-    pair: [(&[F], &Packed); 2],
+-    received: &[F],
+-    owner: &Owner,
+-    step: &Step,
+-    signature: &Signature,
+-) -> Result<Vec<u8>> {
+-    let expected = statement(received, pair)?;
+-    let (builder, inputs, targets) = build(v, fixed);
+-    let mut pw = PartialWitness::new();
+-    inputs.set(&mut pw, owner, step, signature)?;
+-    for (target, (public, p)) in targets.iter().zip(pair) {
+-        let indices = super::verify(v, fixed, public, p)?;
+-        target.set(&mut pw, public, p, &indices)?;
+-    }
+-    let data = builder.build::<Config>();
+-    eprintln!(
+-        "packed_receive_rows={} packed_receive_key={:?}",
+-        data.common.degree(),
+-        data.verifier_only.circuit_digest.elements
+-    );
+-    let proof = data.prove(pw)?;
+-    ensure!(proof.public_inputs == expected);
+-    let bytes = proof.to_bytes();
+-    data.verify(codec::decode_from_common(&bytes, &data.common)?)?;
+-    eprintln!("packed_receive_raw_bytes={}", bytes.len());
+-    wire::wrap(&bytes)
+-}
+-
+-pub(super) fn verify(
+-    v: &Verifier,
+-    fixed: Digest,
+-    pair: [(&[F], &Packed); 2],
+-    received: &[F],
+-    bytes: &[u8],
+-) -> Result<()> {
+-    let expected = statement(received, pair)?;
+-    let raw = wire::unwrap(bytes)?;
+-    let verifier = build(v, fixed).0.build_verifier::<Config>();
+-    let proof = codec::decode_from_common(&raw, &verifier.common)?;
+-    ensure!(
+-        proof.public_inputs == expected,
+-        "mismatched signed return or Send parents"
+-    );
+-    verifier.verify(proof)?;
+-    eprintln!(
+-        "verified_packed_receive_rows={} verified_receive_bytes={}",
+-        verifier.common.degree(),
+-        bytes.len()
+-    );
+-    Ok(())
+-}
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -1,14 +1,6 @@
+-//! Independent, degree-bounded commitments for the two Sends consumed by
+-//! the return Receive. Each proof uses a fresh blinded trace and authenticates
+-//! the PLONK quotient and the same ten tensor functionals as the fold profile.
+-//! TODO: replace the inner verifier only after closing the packed fixed point
+-//! and providing a full hiding and knowledge-soundness argument.
+-use super::{Common, Config, Engine, Verifier};
+-use crate::{
+-    F,
+-    relation::{SEND, Statement},
+-    suite::H,
+-};
++//! Interleaved phase commitments and native verification for every node of the cycle.
++use super::{Common, Config, Data, Key};
++use crate::{F, suite::H};
+ use anyhow::{Context, Result, ensure};
+ use plonky2::{
+     field::{
+@@ -39,7 +31,7 @@
+     util::reverse_bits,
+ };
+ use rayon::prelude::*;
+-use std::{sync::Mutex, time::Instant};
++use std::time::Instant;
+ mod circuit;
+ mod fri;
+ #[cfg(test)]
+@@ -48,11 +40,15 @@
+ mod tree;
+ mod wire;
+
+-use table::{Panel, lanes, point, slot};
++pub(super) use circuit::{Parent, constrain};
++pub(super) use table::Panel;
++use table::{lanes, point, slot};
++pub(super) use wire::LIMIT;
+ type Digest = HashOut<F>;
+ type E = QuadraticExtension<F>;
+ type Fs = Challenger<F, H>;
+ type Batch = PolynomialBatch<F, Config, 2>;
++pub(super) use Packed as Argument;
+ const N: usize = 32768;
+ const D: usize = 4 * N;
+ const BITS: usize = 23;
+@@ -63,14 +59,16 @@
+ const Z: usize = 30;
+ const GROUPS: usize = 42;
+ const QUERIES: usize = 22;
+-const DOMAIN: &[u8] = b"KP/RESIDUE4/MASK/1";
++const DOMAIN: &[u8] = b"KP/CYCLE4/MASK/1";
+ const _: () = assert!(tree::CHUNK == D);
+
++#[derive(Clone)]
+ struct Opening {
+     row: Vec<F>,
+     siblings: Vec<Digest>,
+ }
+-struct Packed {
++#[derive(Clone)]
++pub(crate) struct Packed {
+     caps: [Digest; 3],
+     claims: Vec<E>,
+     queries: Vec<Vec<Opening>>,
+@@ -200,14 +198,18 @@
+     out
+ }
+
+-fn prove(engine: &Engine, fixed: &Panel, pw: PartialWitness<F>, expected: &[F]) -> Result<Packed> {
++pub(super) fn prove(
++    circuit: &Data,
++    fixed: &Panel,
++    pw: PartialWitness<F>,
++) -> Result<(Vec<F>, Packed)> {
+     let now = Instant::now();
+-    let data = &engine.data.prover_only;
+-    let common = &engine.data.common;
++    let data = &circuit.prover_only;
++    let common = &circuit.common;
+     let witness = generate_partial_witness(pw, data, common)?;
+-    ensure!(witness.get_targets(&data.public_inputs) == expected);
++    let expected = witness.get_targets(&data.public_inputs);
+     let witness = witness.full_witness();
+-    let (mut c, pi) = start(common, data.circuit_digest, fixed.root(), expected)?;
++    let (mut c, pi) = start(common, data.circuit_digest, fixed.root(), &expected)?;
+     let wires = (0..53)
+         .into_par_iter()
+         .map(|j| PolynomialValues::new((0..N).map(|i| witness.get_wire(i, j)).collect()).ifft())
+@@ -267,14 +269,23 @@
+         queries: queries?,
+         tail,
+     };
+-    verify(&engine.verifier, fixed.root(), expected, &result)?;
++    verify(
++        common,
++        [data.circuit_digest, fixed.root()],
++        &expected,
++        &result,
++    )?;
+     eprintln!("packed_verified_ms={}", now.elapsed().as_millis());
+-    Ok(result)
+-}
+-
+-fn verify(v: &Verifier, fixed: Digest, public: &[F], p: &Packed) -> Result<Vec<usize>> {
+-    let common = &v.data.common;
+-    let (mut c, pi) = start(common, v.data.verifier_only.circuit_digest, fixed, public)?;
++    Ok((expected, result))
++}
++
++pub(super) fn verify(
++    common: &Common,
++    [key, fixed]: Key,
++    public: &[F],
++    p: &Packed,
++) -> Result<Vec<usize>> {
++    let (mut c, pi) = start(common, key, fixed, public)?;
+     let [wire, products, quotient] = p.caps;
+     c.observe_hash::<H>(wire);
+     let betas = c.get_n_challenges(2);
+@@ -355,240 +366,19 @@
+     Ok(indices)
+ }
+
+-use std::{fs::File, io::Write, path::Path};
+-#[derive(Default)]
+-struct Records {
+-    sends: Vec<(Vec<F>, Vec<u8>)>,
+-    checked: Vec<Vec<F>>,
+-    received: Option<Vec<F>>,
+-    paired: Option<Vec<u8>>,
+-    payments: Vec<Vec<u8>>,
+-    credit: Option<Vec<u8>>,
+-}
+-pub(super) struct Study {
+-    fixed: Panel,
+-    records: Mutex<Records>,
+-}
+-impl Study {
+-    pub(super) fn record(&self, public: &[F], received: bool) -> Result<()> {
+-        let mut state = self
+-            .records
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("record lock"))?;
+-        if received {
+-            ensure!(state.received.as_deref().is_none_or(|v| v == public));
+-            state.received = Some(public.to_vec());
+-        } else if !state.checked.iter().any(|x| x == public) {
+-            ensure!(state.checked.len() < 2);
+-            state.checked.push(public.to_vec());
+-        }
+-        Ok(())
+-    }
+-    pub(super) fn generate(
+-        &self,
+-        engine: &Engine,
+-        pw: PartialWitness<F>,
+-        public: &[F],
+-    ) -> Result<()> {
+-        let candidate = prove(engine, &self.fixed, pw, public)?;
+-        let bytes = candidate.encode()?;
+-        let decoded = Packed::decode(&bytes)?;
+-        verify(engine, self.fixed.root(), public, &decoded)?;
+-        let mut state = self
+-            .records
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("record lock"))?;
+-        ensure!(state.sends.len() < 2);
+-        state.sends.push((public.to_vec(), bytes));
+-        Ok(())
+-    }
+-    pub(super) fn bind_parents(
+-        &self,
+-        v: &Verifier,
+-        [own, peer]: [&[F]; 2],
+-        received: &[F],
+-        owner: &crate::relation::Opening,
+-        step: &crate::relation::Step,
+-        signature: &crate::authorization::Signature,
+-    ) -> Result<()> {
+-        let mut state = self
+-            .records
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("record lock"))?;
+-        if state.sends.len() == 2 {
+-            ensure!(state.paired.is_none() && state.sends[0].0 == own && state.sends[1].0 == peer);
+-            let p = Packed::decode(&state.sends[0].1)?;
+-            let q = Packed::decode(&state.sends[1].1)?;
+-            state.paired = Some(circuit::prove(
+-                v,
+-                self.fixed.root(),
+-                [(own, &p), (peer, &q)],
+-                received,
+-                owner,
+-                step,
+-                signature,
+-            )?);
+-        }
+-        Ok(())
+-    }
+-}
+-
+-impl Verifier {
+-    /// Build the separate public packed fixed oracle from approved coefficients.
+-    pub fn prepare_residues(&self) -> Result<()> {
+-        if let Some(study) = self.packed.get() {
+-            *study
+-                .records
+-                .lock()
+-                .map_err(|_| anyhow::anyhow!("record lock"))? = Records::default();
+-            return Ok(());
+-        }
+-        let fixed = Panel::commit(0, &self.public_oracle()?.polynomials)?;
+-        eprintln!("packed_fixed={:?}", fixed.root().elements);
+-        self.packed
+-            .set(Study {
+-                fixed,
+-                records: Mutex::default(),
+-            })
+-            .map_err(|_| anyhow::anyhow!("duplicate preparation"))
+-    }
+-    // The two compared signatures cover the same authorized transition,
+-    // each with its own exact proof bytes. Never sign a second state.
+-    pub(crate) fn sign_residue_send(
+-        &self,
+-        public: &[F],
+-        seal: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+-    ) -> Result<()> {
+-        let Some(study) = self.packed.get() else {
+-            return Ok(());
++#[cfg(test)]
++impl Packed {
++    pub(crate) fn change_path(&mut self, fold: bool) {
++        let path = if fold {
++            &mut self.tail.proof.query_round_proofs.last_mut().unwrap().steps[2]
++                .merkle_proof
++                .siblings
++        } else {
++            &mut self.queries.last_mut().unwrap()[1].siblings
+         };
+-        let mut state = study
+-            .records
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("record lock"))?;
+-        let (expected, raw) = state
+-            .sends
+-            .get(state.payments.len())
+-            .context("missing packed Send")?;
+-        ensure!(public == expected);
+-        let proof = super::compact::enclose(public, raw)?;
+-        let frame = seal(&proof)?;
+-        println!(
+-            "packed_send_proof_bytes={} signed_packed_payment_bytes={}",
+-            proof.len(),
+-            frame.len()
+-        );
+-        state.payments.push(frame);
+-        Ok(())
+-    }
+-    pub(crate) fn sign_residue_return(
+-        &self,
+-        public: &[F],
+-        seal: impl FnOnce(&[u8], &[u8]) -> Result<Vec<u8>>,
+-    ) -> Result<()> {
+-        let Some(study) = self.packed.get() else {
+-            return Ok(());
+-        };
+-        let mut state = study
+-            .records
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("record lock"))?;
+-        // Only the return Receive has two Send parents in this workload.
+-        if state.payments.len() == 1 {
+-            return Ok(());
+-        }
+-        ensure!(state.payments.len() == 2 && state.credit.is_none());
+-        let raw = state.paired.as_deref().context("missing return")?;
+-        let proof = super::compact::enclose(public, raw)?;
+-        let frame = seal(&state.payments[1], &proof)?;
+-        println!(
+-            "packed_credit_proof_bytes={} signed_packed_credit_bytes={}",
+-            proof.len(),
+-            frame.len()
+-        );
+-        state.credit = Some(frame);
+-        Ok(())
+-    }
+-    /// Export the signed comparison records. Raw proofs are for the independent
+-    /// size reader only. Verification consumes the signed frames directly.
+-    pub fn write_residues(&self, dir: &Path) -> Result<()> {
+-        let study = self.packed.get().context("missing panel")?;
+-        let state = study
+-            .records
+-            .lock()
+-            .map_err(|_| anyhow::anyhow!("record lock"))?;
+-        ensure!(state.sends.len() == 2 && state.payments.len() == 2 && state.received.is_some());
+-        let write = |name: &str, bytes: &[u8]| -> Result<()> {
+-            let mut file = File::create_new(dir.join(name))?;
+-            file.write_all(bytes)?;
+-            file.sync_all()?;
+-            Ok(())
+-        };
+-        write(
+-            "packed-credit2.bin",
+-            state.credit.as_deref().context("missing signed return")?,
+-        )?;
+-        for (i, (public, bytes)) in state.sends.iter().enumerate() {
+-            ensure!(state.checked.get(i).is_some_and(|s| s == public));
+-            write(&format!("packed-payment{}.bin", i + 1), &state.payments[i])?;
+-            write(&format!("packed{}.norito", i + 1), bytes)?;
+-        }
+-        Ok(())
+-    }
+-
+-    /// Verify the arguments extracted from three authenticated transfers.
+-    /// Reconstruct the cyclic key suffix exclusively from approved data.
+-    pub(crate) fn verify_residues(
+-        &self,
+-        payments: [&[u8]; 2],
+-        credit: &[u8],
+-    ) -> Result<[Statement; 3]> {
+-        let study = self.packed.get().context("missing panel")?;
+-        let vk = &self.data.verifier_only;
+-        let decode = |bytes: &[u8]| -> Result<(Vec<F>, Vec<u8>)> {
+-            let (mut public, raw) = super::compact::separate(bytes)?;
+-            public.extend(vk.circuit_digest.elements);
+-            public.extend(vk.constants_sigmas_cap.0.iter().flat_map(|h| h.elements));
+-            ensure!(public.len() == self.data.common.num_public_inputs);
+-            Ok((public, raw))
+-        };
+-        let parent = |bytes: &[u8]| -> Result<(Vec<F>, Packed)> {
+-            let (public, raw) = decode(bytes)?;
+-            let packed = Packed::decode(&raw)?;
+-            verify(self, study.fixed.root(), &public, &packed)?;
+-            Ok((public, packed))
+-        };
+-        let (own, first) = parent(payments[0])?;
+-        let (peer, second) = parent(payments[1])?;
+-        let (received, proof) = decode(credit)?;
+-        // Full replay also requires the packed statements to equal the
+-        // independently authenticated, settled control statements.
+-        {
+-            let state = study
+-                .records
+-                .lock()
+-                .map_err(|_| anyhow::anyhow!("record lock"))?;
+-            if !state.checked.is_empty() || state.received.is_some() {
+-                ensure!(
+-                    state.checked.len() == 2
+-                        && state.checked[0] == own
+-                        && state.checked[1] == peer
+-                        && state.received.as_ref() == Some(&received),
+-                    "control statement mismatch"
+-                );
+-            }
+-        }
+-        circuit::verify(
+-            self,
+-            study.fixed.root(),
+-            [(&own, &first), (&peer, &second)],
+-            &received,
+-            &proof,
+-        )?;
+-        Ok([
+-            Statement::parse(&own)?,
+-            Statement::parse(&peer)?,
+-            Statement::parse(&received)?,
+-        ])
+-    }
+-}
++        path.last_mut().unwrap().elements[0] += F::ONE;
++    }
++    pub(crate) fn change_cap(&mut self) {
++        self.caps[0].elements[0] += F::ONE;
++    }
++}
+--- a/src/recursive/packed/table.rs
++++ b/src/recursive/packed/table.rs
+@@ -120,14 +120,14 @@
+     result
+ }
+
+-pub(super) struct Panel {
++pub(in crate::recursive) struct Panel {
+     pub(super) polynomials: Vec<Vec<F>>,
+     key: Option<ChaCha20Rng>,
+     tree: Tree,
+ }
+
+ impl Panel {
+-    pub(super) fn commit(phase: usize, raw: &[PolynomialCoeffs<F>]) -> Result<Self> {
++    pub(in crate::recursive) fn commit(phase: usize, raw: &[PolynomialCoeffs<F>]) -> Result<Self> {
+         let start = OFFSETS[phase];
+         let offset = [0, 47, 100, 110][phase];
+         // Building the public fixed tree is deterministic and needs no entropy.
+@@ -176,7 +176,7 @@
+         })
+     }
+
+-    pub(super) fn root(&self) -> Digest {
++    pub(in crate::recursive) fn root(&self) -> Digest {
+         self.tree.root()
+     }
+
+--- a/src/recursive/packed/wire.rs
++++ b/src/recursive/packed/wire.rs
+@@ -1,15 +1,15 @@
+-//! Canonical, fixed-shape Norito profile for one additional parent argument.
++//! Canonical, fixed-shape Norito profile for one cyclic argument.
+ use super::*;
+ use norito::{DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize};
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::ResidueOpeningV1")]
++#[norito_schema(name = "iroha::kagemusha_pq::CycleOpeningV1")]
+ struct Frame {
+     version: u8,
+     words: Vec<u8>,
+ }
+ pub(super) const WORDS: usize =
+     12 + 2 * CLAIMS + QUERIES * (GROUPS + 3 * SALT + 4 * BITS * 4) + fri::WORDS;
+-pub(super) const LIMIT: usize = WORDS * 8 + 256;
++pub(in crate::recursive) const LIMIT: usize = WORDS * 8 + 256;
+
+ impl Packed {
+     pub(super) fn fields(&self) -> Vec<F> {
+@@ -32,7 +32,7 @@
+         assert_eq!(out.len(), WORDS);
+         out
+     }
+-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
++    pub(in crate::recursive) fn encode(&self) -> Result<Vec<u8>> {
+         let words = self
+             .fields()
+             .into_iter()
+@@ -42,7 +42,7 @@
+         ensure!(bytes.len() <= LIMIT);
+         Ok(bytes)
+     }
+-    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
++    pub(in crate::recursive) fn decode(bytes: &[u8]) -> Result<Self> {
+         ensure!((8 * WORDS..=LIMIT).contains(&bytes.len()));
+         let frame: Frame = norito::decode_canonical_with_limits(
+             bytes,
+@@ -108,30 +108,3 @@
+     .unwrap();
+     assert!(Packed::decode(&bytes).is_err());
+ }
+-
+-#[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::ResidueReceiveV1")]
+-struct Receive {
+-    version: u8,
+-    proof: Vec<u8>,
+-}
+-
+-pub(super) const RECEIVE_LIMIT: usize = 192 * 1024;
+-
+-pub(super) fn wrap(proof: &[u8]) -> Result<Vec<u8>> {
+-    let bytes = norito::encode_canonical(&Receive {
+-        version: 1,
+-        proof: proof.to_vec(),
+-    })?;
+-    ensure!(bytes.len() <= RECEIVE_LIMIT);
+-    Ok(bytes)
+-}
+-
+-pub(super) fn unwrap(bytes: &[u8]) -> Result<Vec<u8>> {
+-    let n = RECEIVE_LIMIT;
+-    ensure!(!bytes.is_empty() && bytes.len() <= n);
+-    let v: Receive =
+-        norito::decode_canonical_with_limits(bytes, DecodeLimits::new(n, n, n, 4 * n, 6))?;
+-    ensure!(v.version == 1 && !v.proof.is_empty() && wrap(&v.proof)? == bytes);
+-    Ok(v.proof)
+-}
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -1,59 +1,83 @@
+-//! A single cyclic proof verifies the holder's last proof and, on Receive, the sender's proof.
+-//! Only a fixed key compiled here is available in place of an absent parent.
+-
++//! Two-parent cyclic wallet. Every state from bootstrap through redemption
++//! uses the same public statement and the same polynomial opening verifier.
+ use crate::{
+-    B, F, codec,
++    B, F,
++    authorization::Signature,
++    digest_bytes,
+     relation::{BOOT, Inputs, Opening, RECEIVE, Statement, Step, WIDTH},
+-    suite::{Config, config},
++    suite::{Config, H, config},
+ };
+ use anyhow::{Result, bail, ensure};
+ use plonky2::{
+     field::types::Field,
+-    gates::noop::NoopGate,
+-    iop::{
+-        target::BoolTarget,
+-        witness::{PartialWitness, WitnessWrite},
+-    },
++    gates::{constant::ConstantGate, gate::GateRef, noop::NoopGate},
++    hash::hash_types::{HashOut, HashOutTarget},
++    iop::witness::{PartialWitness, WitnessWrite},
+     plonk::{
+-        circuit_data::{
+-            CircuitData, CommonCircuitData, VerifierCircuitTarget, VerifierOnlyCircuitData,
+-        },
+-        proof::{ProofWithPublicInputs, ProofWithPublicInputsTarget},
++        circuit_data::{CircuitData, CommonCircuitData},
++        config::Hasher,
+     },
+ };
+-
+-use std::sync::{Arc, OnceLock};
++use std::sync::OnceLock;
+
+ mod compact;
+-mod packed;
++pub(crate) mod packed;
+ pub(crate) use compact::Transfer;
+-mod fixed;
+-#[cfg(test)]
+-pub(crate) use compact::test_transport;
+-mod setup;
+-pub use setup::MAX_SETUP;
+-
+-type VerificationData = plonky2::plonk::circuit_data::VerifierCircuitData<F, Config, 2>;
+-pub(crate) type Proof = ProofWithPublicInputs<F, Config, 2>;
+-type Parent = ProofWithPublicInputsTarget<2>;
++use packed::{Argument, Panel, Parent};
++
+ type Data = CircuitData<F, Config, 2>;
+ type Common = CommonCircuitData<F, 2>;
+-type Key = VerifierOnlyCircuitData<Config, 2>;
++type Key = [HashOut<F>; 2];
++type KeyTarget = [HashOutTarget; 2];
++
++#[derive(Clone)]
++pub(crate) struct Proof {
++    pub(crate) public_inputs: Vec<F>,
++    pub(crate) argument: Argument,
++}
+
+ struct Targets {
+     step: Inputs,
+-    own: Parent,
+-    peer: Parent,
+-    key: VerifierCircuitTarget,
+-}
+-
+-/// Locally compiled trusted proof parameters and the inactive-parent proof.
++    parents: [Parent; 2],
++    key: KeyTarget,
++}
++
++struct Relation {
++    data: Data,
++    fixed: Panel,
++}
++
++impl Relation {
++    fn compile(builder: B, common: &Common) -> Result<Self> {
++        let data = builder.build::<Config>();
++        ensure!(
++            &data.common == common,
++            "geometry changed after key substitution"
++        );
++        let fixed = Panel::commit(0, &data.prover_only.constants_sigmas_commitment.polynomials)?;
++        Ok(Self { data, fixed })
++    }
++    fn key(&self) -> Key {
++        [self.data.verifier_only.circuit_digest, self.fixed.root()]
++    }
++    fn prove(&self, witness: PartialWitness<F>) -> Result<Proof> {
++        let (public_inputs, argument) = packed::prove(&self.data, &self.fixed, witness)?;
++        Ok(Proof {
++            public_inputs,
++            argument,
++        })
++    }
++}
++
++/// A transparent, locally compiled recursive prover. The inactive proof is
++/// created lazily and never obtained from a counterparty.
+ pub struct Engine {
+-    data: Arc<Data>,
++    active: Relation,
++    inactive: Relation,
++    empty: OnceLock<Result<Proof, String>>,
+     targets: Targets,
+     verifier: Verifier,
+ }
+-
+ impl std::ops::Deref for Engine {
+     type Target = Verifier;
+     fn deref(&self) -> &Verifier {
+@@ -61,259 +85,233 @@
+     }
+ }
+
+-/// A pinned verification context. No spending secrets. A standalone verifier
+-/// lazily reconstructs and keeps the public constants and copy constraints.
++/// The pinned circuit geometry, its digest and the independently committed
++/// public columns. Verification uses no history storage.
+ pub struct Verifier {
+-    packed: OnceLock<packed::Study>,
+-    data: VerificationData,
+-    base_key: Key,
+-    base: Proof,
+-    length: usize,
+-    fixed: OnceLock<Result<fixed::Source, &'static str>>,
+-}
+-
+-fn circuit_domain(role: u8) -> Vec<F> {
+-    // The backend digest does not commit the source of the gate constraints.
+-    // Bind the pinned suite and relation version, and separate the inactive key.
+-    let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/WALLET-1/QP-1.6.0/P2-OVERWRITE/ZK-22-6-1-CAP0-R40-W53-THIRDS7-STATEMENT65-ZETA-FRI444-SEED-QUARTET-LAMPORT8-INTENT/TENSOR-BASIS-1/ROTATED-FRI-1"
+-            .to_vec();
+-    domain.push(role);
+-    domain.into_iter().map(F::from_canonical_u8).collect()
++    common: Common,
++    key: Key,
+ }
+
+ fn builder(role: u8) -> B {
+     let mut b = B::new(config());
+-    b.set_domain_separator(circuit_domain(role));
++    let mut domain =
++        b"IROHA-KAGEMUSHA-PQ/CYCLIC-RESIDUE/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
++    domain.push(role);
++    b.set_domain_separator(domain.into_iter().map(F::from_canonical_u8).collect());
+     b
+ }
+
+-fn blank(common: Option<&Common>, degree: usize) -> B {
++fn blank(shape: Option<&Common>, degree: usize) -> B {
+     let mut b = builder(0);
+-    if let Some(c) = common {
++    if let Some(c) = shape {
+         for gate in &c.gates {
+             b.add_gate_to_gate_set(gate.clone());
+         }
+     }
+-    // Leave space for the blinders the ZK builder appends before power-of-two padding.
+     while b.num_gates() <= degree / 2 {
+         b.add_gate(NoopGate, vec![]);
+     }
++    b.add_virtual_public_input_arr::<WIDTH>();
++    b.add_virtual_hashes_public_input(2);
+     b
+ }
+
+-fn base_builder(common: Option<&Common>, degree: usize) -> B {
+-    let mut b = blank(common, degree);
+-    b.add_virtual_public_input_arr::<WIDTH>();
+-    b.add_verifier_data_public_inputs();
+-    b
+-}
+-
+-fn verify_parent(
+-    b: &mut B,
+-    p: &Parent,
+-    needed: BoolTarget,
+-    key: &VerifierCircuitTarget,
+-    base: &VerifierCircuitTarget,
+-    common: &Common,
+-) {
+-    // The public verifier key of every active child is constrained to the parent's.
+-    // The external verifier checks the top-level key against its own compilation.
+-    let words = key
+-        .circuit_digest
+-        .elements
+-        .into_iter()
+-        .chain(key.constants_sigmas_cap.0.iter().flat_map(|h| h.elements));
+-    assert_eq!(
+-        p.public_inputs.len(),
+-        WIDTH + 4 + key.constants_sigmas_cap.0.len() * 4
+-    );
+-    for (&inner, outer) in p.public_inputs[WIDTH..].iter().zip(words) {
+-        b.conditional_assert_eq(needed.target, inner, outer);
+-    }
+-    let selected = b.select_verifier_data(needed, key, base);
+-    b.verify_proof::<Config>(p, &selected, common);
+-}
+-
+-fn build_step(common: &Common, base: Option<&Key>) -> (B, Targets) {
++fn step(common: &Common, inactive: Option<Key>) -> (B, Targets) {
+     let mut b = builder(1);
+-    b.add_gate_to_gate_set(plonky2::gates::gate::GateRef::new(
+-        plonky2::gates::constant::ConstantGate::new(config().num_constants),
+-    ));
+-    let own = b.add_virtual_proof_with_pis(common);
+-    let peer = b.add_virtual_proof_with_pis(common);
++    b.add_gate_to_gate_set(GateRef::new(ConstantGate::new(config().num_constants)));
++    let [own, peer] = std::array::from_fn(|_| b.add_virtual_targets(WIDTH + 8));
+     let step = Inputs::new(&mut b);
+-    let (needs_own, needs_peer) = step.constrain(&mut b, &own.public_inputs, &peer.public_inputs);
+-    let key = b.add_verifier_data_public_inputs();
+-    let inactive = match base {
+-        Some(vk) => b.constant_verifier_data(vk),
+-        // Used only to size the circuit. No provisional verifier or proof is returned.
+-        None => b.add_virtual_verifier_data(common.config.fri_config.cap_height),
++    let (a, p) = step.constrain(&mut b, &own, &peer);
++    let key = std::array::from_fn(|_| b.add_virtual_hash_public_input());
++    let base = match inactive {
++        Some(known) => known.map(|h| b.constant_hash(h)),
++        None => std::array::from_fn(|_| b.add_virtual_hash()),
+     };
+-    verify_parent(&mut b, &own, needs_own, &key, &inactive, common);
+-    verify_parent(&mut b, &peer, needs_peer, &key, &inactive, common);
+-    (
+-        b,
+-        Targets {
+-            step,
+-            own,
+-            peer,
+-            key,
+-        },
+-    )
++    let parents = [(a, own), (p, peer)].map(|(needed, public)| {
++        // The parent cannot supply a new verifier or a different packed fixed
++        // oracle. Inactive statements have the unique zero public input.
++        let off = b.not(needed);
++        let zero = b.zero();
++        for &word in &public[..WIDTH] {
++            b.conditional_assert_eq(off.target, word, zero);
++        }
++        for (&word, active) in public[WIDTH..]
++            .iter()
++            .zip(key.iter().flat_map(|h| h.elements))
++        {
++            let expected = b.mul(needed.target, active);
++            b.connect(word, expected);
++        }
++        let selected = std::array::from_fn(|i| HashOutTarget {
++            elements: std::array::from_fn(|j| {
++                b.select(needed, key[i].elements[j], base[i].elements[j])
++            }),
++        });
++        packed::constrain(&mut b, common, selected, public)
++    });
++    (b, Targets { step, parents, key })
+ }
+
+ impl Engine {
+-    /// Build both recursive verifiers and a fixed empty relation at identical geometry.
+-    /// Common data are derived locally, never from payment bytes.
++    /// Recompile the unique fixed point from the locally approved program.
+     pub fn compile() -> Result<Self> {
+-        let (engine, _) = Self::compile_with_stats()?;
+-        Ok(engine)
+-    }
+-
+-    /// As [Self::compile], returning the actual gate counts of each sizing pass.
++        Ok(Self::compile_with_stats()?.0)
++    }
++
++    /// Report actual gate counts before circuit finalization for each sizing pass.
+     pub fn compile_with_stats() -> Result<(Self, Vec<usize>)> {
+-        let mut sizes = Vec::new();
+-        let mut shape = base_builder(None, 1 << 14)
++        let mut common = blank(None, 1 << 14)
+             .build_with_options::<Config>(false)
+             .common;
++        let mut counts = Vec::new();
+         for _ in 0..6 {
+-            let (b, _) = build_step(&shape, None);
+-            sizes.push(b.num_gates());
++            let (b, _) = step(&common, None);
++            counts.push(b.num_gates());
++            let measured = b.build_with_options::<Config>(false).common;
++            eprintln!(
++                "cycle_gate_count={} rows={} constants={} inputs={}",
++                counts.last().unwrap(),
++                measured.degree(),
++                measured.num_constants,
++                measured.num_public_inputs
++            );
+             ensure!(
+-                b.num_gates() < 1 << 16,
+-                "recursive circuit exceeded the local gate bound"
++                measured.degree() == 32768 && measured.num_public_inputs == WIDTH + 8,
++                "unexpected cycle size"
+             );
+-            let measured = b.build_with_options::<Config>(false).common;
+-            ensure!(
+-                measured.degree() <= 1 << 16,
+-                "recursive proof exceeded the padded row bound"
+-            );
+-            if measured != shape {
+-                shape = measured;
++            if common != measured {
++                common = measured;
+                 continue;
+             }
+-            let (base_key, base) = {
+-                let base = base_builder(Some(&shape), shape.degree()).build::<Config>();
+-                ensure!(
+-                    base.common == shape,
+-                    "different inactive verifier shape {sizes:?} base degree={} gates={:?} target={} gates={:?}",
+-                    base.common.degree(),
+-                    base.common.gates,
+-                    shape.degree(),
+-                    shape.gates
+-                );
+-                let mut pw = PartialWitness::new();
+-                for &t in &base.prover_only.public_inputs {
+-                    pw.set_target(t, F::ZERO)?;
+-                }
+-                let proof = base.prove(pw)?;
+-                base.verify(proof.clone())?;
+-                (base.verifier_only, proof)
++            ensure!(
++                common.num_constants == 7
++                    && common.num_partial_products == 4
++                    && common.quotient_degree_factor == 8
++            );
++            let inactive = Relation::compile(blank(Some(&common), common.degree()), &common)?;
++            let (b, targets) = step(&common, Some(inactive.key()));
++            counts.push(b.num_gates());
++            let active = Relation::compile(b, &common)?;
++            ensure!(active.key() != inactive.key());
++            let verifier = Verifier {
++                common,
++                key: active.key(),
+             };
+-            let (builder, targets) = build_step(&shape, Some(&base_key));
+-            sizes.push(builder.num_gates());
+-            let data = builder.build::<Config>();
+-            ensure!(
+-                data.verifier_only != base_key,
+-                "inactive and active keys coincide"
+-            );
+-            ensure!(
+-                data.common == shape,
+-                "recursive geometry changed after pinning the empty verifier"
+-            );
+-            let data = Arc::new(data);
+             return Ok((
+                 Self {
+-                    verifier: Verifier {
+-                        packed: OnceLock::new(),
+-                        data: data.verifier_data(),
+-                        base_key,
+-                        length: base.to_bytes().len(),
+-                        fixed: OnceLock::from(Ok(fixed::Source::Shared(data.clone()))),
+-                        base,
+-                    },
+-                    data,
++                    active,
++                    inactive,
++                    empty: OnceLock::new(),
+                     targets,
++                    verifier,
+                 },
+-                sizes,
++                counts,
+             ));
+         }
+-        bail!("recursive circuit shape did not stabilize")
+-    }
+-}
+-
+-impl Verifier {
+-    /// Exact padded circuit rows, including witness masking.
+-    pub fn rows(&self) -> usize {
+-        self.data.common.degree()
+-    }
+-
+-    /// Fixed raw proof length, excluding transport and signatures.
+-    pub fn proof_bytes(&self) -> usize {
+-        self.length
+-    }
+-
+-    /// Circuit digest for approval and pinning across processes.
+-    pub fn key_id(&self) -> [u8; 32] {
+-        crate::digest_bytes(self.data.verifier_only.circuit_digest)
+-    }
+-
+-    pub(crate) fn verify(&self, p: &Proof) -> Result<Statement> {
+-        self.data.verify_cyclic(p.clone())?;
+-        Statement::parse(&p.public_inputs)
+-    }
+-
+-    pub(crate) fn read(&self, bytes: &[u8]) -> Result<(Proof, Statement)> {
+-        let p = self.expand(bytes)?;
+-        let statement = self.verify(&p)?;
+-        if let Some(study) = self.packed.get()
+-            && (statement.op == crate::relation::SEND
+-                || (statement.op == RECEIVE && statement.slot == 0))
+-        {
+-            study.record(&p.public_inputs, statement.op == RECEIVE)?;
+-        }
+-        Ok((p, statement))
+-    }
+-}
+-
+-impl Engine {
++        bail!("cycle did not reach a fixed point")
++    }
++
++    fn empty(&self) -> Result<&Proof> {
++        self.empty
++            .get_or_init(|| {
++                let create = || -> Result<Proof> {
++                    let mut pw = PartialWitness::new();
++                    for &t in &self.inactive.data.prover_only.public_inputs {
++                        pw.set_target(t, F::ZERO)?;
++                    }
++                    let p = self.inactive.prove(pw)?;
++                    ensure!(p.public_inputs.iter().all(|&x| x == F::ZERO));
++                    Ok(p)
++                };
++                create().map_err(|e| format!("{e:#}"))
++            })
++            .as_ref()
++            .map_err(|e| anyhow::anyhow!("{}", e))
++    }
++
+     pub(crate) fn prove(
+         &self,
+         owner: &Opening,
+         step: &Step,
+         previous: Option<&Proof>,
+         incoming: Option<&Proof>,
+-        signature: &crate::authorization::Signature,
++        signature: &Signature,
+     ) -> Result<Proof> {
+         ensure!(
+             previous.is_some() == (step.op != BOOT) && incoming.is_some() == (step.op == RECEIVE),
+             "wrong parent count"
+         );
+         let mut pw = PartialWitness::new();
+-        let t = &self.targets;
+-        t.step.set(&mut pw, owner, step, signature)?;
+-        pw.set_verifier_data_target(&t.key, &self.data.verifier_only)?;
+-        pw.set_proof_with_pis_target(&t.own, previous.unwrap_or(&self.base))?;
+-        pw.set_proof_with_pis_target(&t.peer, incoming.unwrap_or(&self.base))?;
+-        let send =
+-            (step.op == crate::relation::SEND && self.packed.get().is_some()).then(|| pw.clone());
+-        let proof = self.data.prove(pw)?;
++        self.targets.step.set(&mut pw, owner, step, signature)?;
++        for (t, h) in self.targets.key.iter().zip(self.key) {
++            pw.set_hash_target(*t, h)?;
++        }
++        for (target, p) in self.targets.parents.iter().zip([previous, incoming]) {
++            let (proof, key) = match p {
++                Some(proof) => {
++                    self.check_key(proof)?;
++                    (proof, self.key)
++                }
++                None => (self.empty()?, self.inactive.key()),
++            };
++            // Reconstruct the exact private frontier needed by the in-circuit
++            // verifier. Only the native prover observes this assignment.
++            let indices = packed::verify(&self.common, key, &proof.public_inputs, &proof.argument)?;
++            target.set(&mut pw, &proof.public_inputs, &proof.argument, &indices)?;
++        }
++        let proof = self.active.prove(pw)?;
+         self.verify(&proof)?;
+-        if let Some(study) = self.packed.get() {
+-            if let Some(inputs) = send {
+-                study.generate(self, inputs, &proof.public_inputs)?;
+-            } else if let (Some(own), Some(peer)) = (previous, incoming) {
+-                study.bind_parents(
+-                    self,
+-                    [&own.public_inputs, &peer.public_inputs],
+-                    &proof.public_inputs,
+-                    owner,
+-                    step,
+-                    signature,
+-                )?;
+-            }
+-        }
+         Ok(proof)
+     }
+ }
++
++impl Verifier {
++    /// Rows in the locally derived circuit including blinders.
++    pub fn rows(&self) -> usize {
++        self.common.degree()
++    }
++    /// Upper bound for a canonical proof including all 32 history heads.
++    pub fn proof_bytes(&self) -> usize {
++        packed::LIMIT + 2048
++    }
++    /// The grant and independent pin bind both the program and packed columns.
++    pub fn key_id(&self) -> [u8; 32] {
++        digest_bytes(H::hash_no_pad(
++            &self.key.iter().flat_map(|h| h.elements).collect::<Vec<_>>(),
++        ))
++    }
++    fn check_key(&self, p: &Proof) -> Result<()> {
++        ensure!(
++            p.public_inputs.len() == WIDTH + 8
++                && p.public_inputs[WIDTH..]
++                    .iter()
++                    .copied()
++                    .eq(self.key.iter().flat_map(|h| h.elements)),
++            "wrong recursive key"
++        );
++        Ok(())
++    }
++    pub(crate) fn verify(&self, p: &Proof) -> Result<Statement> {
++        self.check_key(p)?;
++        packed::verify(&self.common, self.key, &p.public_inputs, &p.argument)?;
++        Statement::parse(&p.public_inputs)
++    }
++    pub(crate) fn compact(&self, p: &Proof) -> Result<Vec<u8>> {
++        self.check_key(p)?;
++        let encoded = compact::enclose(&p.public_inputs[..WIDTH], &p.argument.encode()?)?;
++        ensure!(encoded.len() <= self.proof_bytes());
++        Ok(encoded)
++    }
++    pub(crate) fn read(&self, bytes: &[u8]) -> Result<(Proof, Statement)> {
++        ensure!(bytes.len() <= self.proof_bytes());
++        let (mut public_inputs, raw) = compact::separate(bytes)?;
++        public_inputs.extend(self.key.iter().flat_map(|h| h.elements));
++        let p = Proof {
++            public_inputs,
++            argument: Argument::decode(&raw)?,
++        };
++        let statement = self.verify(&p)?;
++        ensure!(self.compact(&p)? == bytes);
++        Ok((p, statement))
++    }
++}
+--- a/src/suite.rs
++++ b/src/suite.rs
+@@ -21,9 +21,7 @@
+
+ use crate::F;
+
+-mod serializer;
+ mod thirds;
+-pub(crate) use serializer::WalletGates;
+
+ /// Goldilocks with a quadratic extension and a common native and recursive hash.
+ #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -272,18 +272,6 @@
+     )
+     .context("payment substitution or invalid credit")?;
+     let (_, received) = engine.read(&proof)?;
+-    check_received(grant, t, sent, sent_approvals, bound, received)
+-}
+-
+-fn check_received(
+-    grant: &Grant,
+-    t: &Terms,
+-    sent: &Statement,
+-    sent_approvals: &Approvals,
+-    bound: Authenticated,
+-    received: Statement,
+-) -> Result<Statement> {
+-    let recipient = t.recipient;
+     ensure!(
+         received.op == RECEIVE
+             && received.root == grant.root()
+@@ -303,75 +291,6 @@
+     );
+     bound.verify(grant, &received, Delivery::Credit(sent_approvals))?;
+     Ok(received)
+-}
+-
+-const PACKED_LIMIT: usize = 200 * 1024;
+-
+-impl Verifier {
+-    /// Authenticate the two quoted packed Sends and terminal credit in this
+-    /// diagnostic. This method cannot credit, redeem or settle a payment.
+-    pub fn verify_packed_exchange(
+-        &self,
+-        grant: &Grant,
+-        requests: [&[u8]; 2],
+-        payments: [&[u8]; 2],
+-        credit: &[u8],
+-    ) -> Result<()> {
+-        ensure!(grant.circuit() == self.key_id(), "unexpected grant circuit");
+-        let terms = [
+-            Terms::parse(grant, requests[0])?,
+-            Terms::parse(grant, requests[1])?,
+-        ];
+-        let authenticate = |i: usize, expected: (u32, u32, u128, u128)| {
+-            let t = &terms[i];
+-            ensure!(
+-                (t.sender, t.recipient, t.amount, t.fee) == expected,
+-                "unexpected test terms"
+-            );
+-            authenticate_transfer(
+-                &grant.entry(t.sender)?.key,
+-                t.payment(grant),
+-                requests[i],
+-                payments[i],
+-                PACKED_LIMIT,
+-            )
+-        };
+-        let (own_auth, own) = authenticate(0, (0, 1, 10, 0))?;
+-        let (peer_auth, peer) = authenticate(1, (1, 0, 4, 1))?;
+-        // Derive the credit signing input from the exact authenticated debit.
+-        let (_, sent, _) = terms[1].payment(grant).unpack(payments[1], PACKED_LIMIT)?;
+-        let (receipt_auth, receipt) = authenticate_transfer(
+-            &grant.entry(terms[1].recipient)?.key,
+-            terms[1].credit(&sent),
+-            payments[1],
+-            credit,
+-            PACKED_LIMIT,
+-        )?;
+-        let [first, second, received] = self.verify_residues([&own, &peer], &receipt)?;
+-        ensure!(second == sent);
+-        for (state, t) in [(&first, &terms[0]), (&second, &terms[1])] {
+-            ensure!(
+-                state.op == SEND
+-                    && state.root == grant.root()
+-                    && state.slot == t.sender
+-                    && state.tag == t.tag(grant),
+-                "packed debit mismatch"
+-            );
+-        }
+-        own_auth.verify(grant, &first, terms[0].delivery())?;
+-        let approved = peer_auth.verify(grant, &second, terms[1].delivery())?;
+-        check_received(grant, &terms[1], &second, &approved, receipt_auth, received)?;
+-        println!(
+-            "verified_packed_payments={},{} verified_packed_credit={} standalone_proofs={},{},{}",
+-            payments[0].len(),
+-            payments[1].len(),
+-            credit.len(),
+-            own.len(),
+-            peer.len(),
+-            receipt.len()
+-        );
+-        Ok(())
+-    }
+ }
+
+ /// Check a public transcript under locally pinned verification data. Returns
+@@ -648,18 +567,6 @@
+         let payment = t
+             .payment(self.grant)
+             .pack(&compact, approvals.signature()?)?;
+-        // Same authorized Send and quote, separately signed comparison frame.
+-        // This does not advance the wallet or consume another Lamport leaf.
+-        self.engine
+-            .sign_residue_send(&proof.public_inputs, |packed| {
+-                let signed = self.approvals.seal(
+-                    t.delivery(),
+-                    &self.key,
+-                    &state,
+-                    &[&Sha384::digest(request), packed],
+-                )?;
+-                t.payment(self.grant).pack(packed, signed.signature()?)
+-            })?;
+         let pending = Pending {
+             terms: t,
+             payment: payment.clone(),
+@@ -735,26 +642,6 @@
+             &[&Sha384::digest(payment), &compact],
+         )?;
+         let status = t.credit(&sent).pack(&compact, approvals.signature()?)?;
+-        self.engine
+-            .sign_residue_return(&proof.public_inputs, |packed_payment, packed| {
+-                let (auth, _) = authenticate_transfer(
+-                    &self.grant.entry(t.sender)?.key,
+-                    t.payment(self.grant),
+-                    self.requested
+-                        .as_deref()
+-                        .context("missing reserved quote")?,
+-                    packed_payment,
+-                    PACKED_LIMIT,
+-                )?;
+-                let debit = auth.verify(self.grant, &sent, t.delivery())?;
+-                let signed = self.approvals.seal(
+-                    Delivery::Credit(&debit),
+-                    &self.key,
+-                    &state,
+-                    &[&Sha384::digest(packed_payment), packed],
+-                )?;
+-                t.credit(&sent).pack(packed, signed.signature()?)
+-            })?;
+         self.credits
+             .push((Sha384::digest(payment).into(), status.clone()));
+         self.requested = None;
+@@ -948,55 +835,9 @@
+     #[test]
+     fn proved_payment_rejects_changed_ancestors_and_settlement_forks() -> Result<()> {
+         use sha2::Sha384;
+-        let original = Engine::compile()?;
+-        let bytes = original.public_setup()?;
+-        let expected: [u8; 48] = Sha384::digest(&bytes).into();
+-        let pin = original.key_id();
+-        // Pinned for the rotated FRI study. This also checks the mobile
+-        // copy cycles, constants, sigma commitments and recursive geometry.
+-        assert_eq!(
+-            pin.map(|byte| format!("{byte:02x}")).concat(),
+-            "10817542bd94221cadba620b59d945509565f198d2abff327b3f0691e6cebb3c"
+-        );
+-        let mut changed = bytes.clone();
+-        let last = changed.len() - 1;
+-        changed[last] ^= 1;
+-        assert!(Verifier::from_approved(&changed, expected, pin).is_err());
+-        assert!(Verifier::from_approved(&bytes, expected, [0; 32]).is_err());
+-        assert!(Verifier::from_approved(&bytes[..last], expected, pin).is_err());
+-        assert!(Verifier::from_approved(&vec![0; crate::MAX_SETUP + 1], expected, pin).is_err());
+-        let public = Verifier::from_approved(&bytes, expected, pin)?;
+-        assert_eq!(public.public_setup()?, bytes);
+-        let cached = Verifier::from_approved(&bytes, expected, pin)?;
+-        {
+-            let columns = original.export_public_columns(expected)?;
+-            let checksum: [u8; 48] = Sha384::digest(&columns).into();
+-            assert!(
+-                cached
+-                    .install_public_columns(&columns, [0; 48], expected)
+-                    .is_err()
+-            );
+-            assert!(
+-                cached
+-                    .install_public_columns(&columns, checksum, [0; 48])
+-                    .is_err()
+-            );
+-            assert!(
+-                cached
+-                    .install_public_columns(&columns[..columns.len() - 1], checksum, expected)
+-                    .is_err()
+-            );
+-            cached.install_public_columns(&columns, checksum, expected)?;
+-            assert!(
+-                cached
+-                    .install_public_columns(&columns, checksum, expected)
+-                    .is_err()
+-            );
+-            assert_eq!(cached.export_public_columns(expected)?, columns);
+-        }
+-        drop(original);
+-        let engine = Engine::from_verifier(Verifier::from_approved(&bytes, expected, pin)?)?;
+-        assert_eq!(engine.key_id(), pin);
++        let engine = Engine::compile()?;
++        let pin = engine.key_id();
++        let public: &Verifier = &engine;
+         let keys = [
+             Key::generate()?,
+             Key::generate()?,
+@@ -1091,18 +932,7 @@
+         // previous proof. Exercise both the initial and the fold tree.
+         for fold in [false, true] {
+             let mut changed = a.proof.clone();
+-            let path = changed
+-                .proof
+-                .opening_proof
+-                .query_round_proofs
+-                .last_mut()
+-                .unwrap();
+-            let siblings = if fold {
+-                &mut path.steps[2].merkle_proof.siblings
+-            } else {
+-                &mut path.initial_trees_proof.evals_proofs[1].1.siblings
+-            };
+-            siblings.last_mut().unwrap().elements[0] += F::ONE;
++            changed.argument.change_path(fold);
+             assert!(
+                 engine
+                     .prove(
+@@ -1195,7 +1025,7 @@
+         // Sign a modified proof with the correct key to exercise proof rejection
+         // independently of the detached signature verifier.
+         let mut altered = a.proof.clone();
+-        altered.proof.wires_cap.0[0].elements[0] += F::ONE;
++        altered.argument.change_cap();
+         let terms = Terms::parse(&grant, &request)?;
+         let debit = terms.payment(&grant);
+         let parts = transfer_fields(debit, &request, &payment, engine.proof_bytes())?;
+@@ -1224,7 +1054,7 @@
+             &a.key,
+             debit,
+             &parts[0],
+-            &crate::recursive::test_transport(&public, &a.proof)?,
++            &engine.compact(&altered)?,
+             &parts[2],
+         )?;
+         authenticate_transfer(
+@@ -1329,7 +1159,7 @@
+             (0, 1, 10, 1)
+         );
+         assert_eq!(
+-            verify_transfer(&cached, &grant, &request, &payment, &credit)?,
++            verify_transfer(public, &grant, &request, &payment, &credit)?,
+             (0, 1, 10, 1)
+         );
+         // Keep both real proofs, change only the signed Request prefix and
+@@ -1370,7 +1200,7 @@
+         let note_b = b.redeem()?;
+         let note_a = a.redeem()?;
+         crate::journal::test_recovery(
+-            &public,
++            public,
+             &grant,
+             &note_a,
+             &note_b,
+@@ -1380,7 +1210,7 @@
+         assert_eq!(a.redemption_note(), Some(note_a.as_slice()));
+         assert!(a.redeem().is_err());
+         assert!(b.request(0, 10, 0).is_err());
+-        let mut book = Settlement::new(&public, &grant)?;
++        let mut book = Settlement::new(public, &grant)?;
+         assert_eq!(book.settle(&note_b)?, (1, 10));
+         // Sufficient reserve for either continuation. The fork must still fail.
+         assert_eq!(book.remaining(), 190);
+--- a/examples/settlement.rs
++++ b/examples/settlement.rs
+@@ -1,4 +1,4 @@
+-//! Offline reconciliation with an independently approved public setup,
++//! Offline reconciliation with an independently pinned local circuit,
+ //! issuer roster, grant, scope and reserve. No wallet keys or ledger access.
+ //! The caller must keep the latest committed checkpoint independently.
+
+@@ -6,7 +6,7 @@
+
+ use anyhow::{Result, bail, ensure};
+ use kagemusha_pq_recursive::{
+-    MAX_SETUP, Verifier,
++    Engine,
+     grant::{AuthoritySet, Grant, MAX_GRANT, PublicKey},
+     journal::Journal,
+ };
+@@ -48,8 +48,6 @@
+ fn execute(args: &[&str]) -> Result<()> {
+     let [
+         circuit,
+-        setup,
+-        setup_sha,
+         roster,
+         roster_sha,
+         scope,
+@@ -61,7 +59,7 @@
+     ] = args
+     else {
+         bail!(
+-            "expected CIRCUIT SETUP SETUP_SHA384 ROSTER ROSTER_SHA384 SCOPE RESERVE GRANT GRANT_SHA384 BOOK OPERATION"
++            "expected CIRCUIT ROSTER ROSTER_SHA384 SCOPE RESERVE GRANT GRANT_SHA384 BOOK OPERATION"
+         );
+     };
+     let reserve = amount.parse::<u128>()?;
+@@ -78,7 +76,8 @@
+     authenticated(&allocation, grant_sha)?;
+     let key = pin(circuit)?;
+     let grant = Grant::verify(&authorities, pin(scope)?, key, reserve, &allocation)?;
+-    let verifier = Verifier::from_approved(&read(setup, MAX_SETUP)?, pin(setup_sha)?, key)?;
++    let verifier = Engine::compile()?;
++    ensure!(verifier.key_id() == key, "unapproved circuit");
+     let book = match operation {
+         ["init"] => Journal::create(dir, &verifier, &grant)?,
+         ["record", checkpoint, note] => {

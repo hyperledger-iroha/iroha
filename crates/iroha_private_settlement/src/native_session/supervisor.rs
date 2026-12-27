@@ -92,13 +92,12 @@ async fn execute(
                 Err(error) => NativePrivateSettlementOutcome::error(error),
             }
         }
-        NativePrivateSettlementCommand::Run => match operation.run(&options).await {
-            Ok(result) => NativePrivateSettlementOutcome::Verified {
-                outcome: Box::new(result.outcome),
-                progress: Some(result.progress),
-            },
-            Err(error) => NativePrivateSettlementOutcome::error(error),
-        },
+        NativePrivateSettlementCommand::Run => {
+            NativePrivateSettlementOutcome::terminal(operation.run(&options).await)
+        }
+        NativePrivateSettlementCommand::Abort(reason) => {
+            NativePrivateSettlementOutcome::terminal(operation.abort(reason, &options).await)
+        }
         NativePrivateSettlementCommand::Recover => match operation.recover(&options).await {
             Ok(result) => match result.outcome {
                 Some(outcome) => NativePrivateSettlementOutcome::Verified {

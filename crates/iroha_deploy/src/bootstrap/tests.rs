@@ -71,6 +71,7 @@ pub fn discovered(checkpoint: &SumeragiFinalityCheckpoint) -> NativeBootstrap {
             network_id: checkpoint.network_id(),
             network_prefix: 753,
             authority: iroha_data_model::account::AccountId::new(key(81).public_key().clone()),
+            authority_public_key: key(81).public_key().clone(),
             asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
             amount: 25_000_u64.into(),
         },
@@ -487,6 +488,36 @@ fn network_metadata_admits_numeric_loopback_development_but_refuses_insecure_rem
         data.torii_roots = vec![root.into()];
         data.peers.clear();
         assert!(validate_metadata(&data).is_err());
+    }
+}
+
+#[test]
+fn network_metadata_accepts_ml_dsa_and_rejects_invalid_peer_bindings() {
+    let mut fixture = NativeFinalityFixture::start_pq("ml-dsa-bootstrap");
+    fixture.certify(fixture.block_with_submitted_work(fixture.next_header()));
+    let checkpoint = fixture.checkpoint();
+    let data = metadata(&checkpoint);
+    assert_eq!(
+        data.peers[0].node_id.public_key().try_algorithm().unwrap(),
+        Algorithm::MlDsa
+    );
+    let bootstrap = authenticated(data.clone(), &checkpoint);
+    assert_eq!(bootstrap.metadata(), &data);
+
+    let mut duplicate = data.clone();
+    duplicate.peers.push(data.peers[0].clone());
+    let mut unsupported = data.clone();
+    unsupported.peers[0].node_id =
+        iroha_model_base::peer::PeerId::new(key(99).public_key().clone());
+    let mut foreign = data;
+    foreign.peers[0].torii_root = "https://foreign.example/".into();
+    for invalid in [duplicate, unsupported, foreign] {
+        assert!(matches!(
+            validate_metadata(&invalid),
+            Err(BootstrapError::Invalid(
+                "invalid selected committee endpoint binding"
+            ))
+        ));
     }
 }
 

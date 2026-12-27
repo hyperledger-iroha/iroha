@@ -14,12 +14,36 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Component, Path, PathBuf, Prefix},
     sync::Mutex,
 };
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Check the original spelling before the native owner creates any directories.
+/// A disk prefix and its root separator together identify the volume root.
+fn normalized_drive_root(path: &Path) -> bool {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return false;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || parts.next() != Some(Component::RootDir)
+    {
+        return false;
+    }
+    let mut spelling = prefix.as_os_str().to_owned();
+    spelling.push("\\");
+    let mut normalized = PathBuf::from(spelling);
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return false;
+        };
+        normalized.push(name);
+    }
+    normalized.file_name().is_some() && normalized.as_os_str() == path.as_os_str()
 }
 
 /// Full native metadata observations; this is observation, never private-file authority.
@@ -74,6 +98,14 @@ impl NativeArchive {
         maximum_bytes: u64,
         maximum_entries: usize,
     ) -> io::Result<Self> {
+        if !normalized_drive_root(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "archive requires a normalized non-root local drive path",
+            ));
+        }
+        // OwnerDirectory opens the complete drive root and retains each direct
+        // ancestor. A bare C: or \\?\C: prefix is never a directory to inspect.
         let root = OwnerDirectory::open_or_create(root)?;
         let mut directories = Vec::with_capacity(children.len());
         for &(name, suffix) in children {
@@ -766,6 +798,18 @@ pub(in crate::query) fn read(path: &Path, maximum: u64) -> io::Result<Vec<u8>> {
         Ok(bytes) => final_check.map(|()| bytes),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(test)]
+pub(in crate::query) fn assert_drive_spellings(open: impl Fn(&Path) -> FileIdentity) {
+    let temporary = tempfile::tempdir().unwrap();
+    let verbatim = std::fs::canonicalize(temporary.path()).unwrap();
+    let ordinary = Path::new(verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let identity = FileMetadata::symlink_metadata(&verbatim)
+        .unwrap()
+        .identity();
+    assert_eq!(open(ordinary), identity);
+    assert_eq!(open(&verbatim), identity);
 }
 
 #[cfg(test)]

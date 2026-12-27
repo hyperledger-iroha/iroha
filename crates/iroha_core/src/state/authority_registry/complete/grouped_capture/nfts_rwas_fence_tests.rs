@@ -25,7 +25,7 @@ fn nft_held_encoding_result_retains_three_native_and_final_state_fences() {
     for changed in 0..6 {
         let state = state();
         let generation = state.state_view_generation();
-        let checked = CheckedNfts::capture(&state.world, 732).unwrap();
+        let checked = CheckedNfts::capture(&state.world, 848).unwrap();
         let snapshot = CanonicalTableLeafSet::paired_table_from_rows(
             "world.nfts",
             LeafLimits {
@@ -71,7 +71,7 @@ fn rwa_held_encoding_result_retains_four_native_and_final_state_fences() {
     for changed in 0..7 {
         let state = state();
         let generation = state.state_view_generation();
-        let checked = CheckedRwas::capture(&state.world, 1482).unwrap();
+        let checked = CheckedRwas::capture(&state.world, 1592).unwrap();
         let snapshot = CanonicalTableLeafSet::paired_table_from_rows(
             "world.rwas",
             LeafLimits {

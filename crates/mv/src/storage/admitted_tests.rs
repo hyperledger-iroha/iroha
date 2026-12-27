@@ -464,6 +464,85 @@ fn refused_admitted_acquisition_signals_only_the_original_released_writer() {
 }
 
 #[test]
+fn untouched_prepaid_counter_exhaustion_poison_survives_caught_apply() {
+    let budget = AllocationBudget::new(16 << 20);
+    let storage =
+        Storage::<u64, u64, Prepaid<ClosedPolicy>>::try_new_admitted(budget.clone()).unwrap();
+    let result = storage.try_with_admitted_block(|block| {
+        let mut initial = block.try_transaction_admitted().unwrap();
+        initial.try_insert_admitted(7, 10).unwrap();
+        initial.apply();
+        block.applied_transactions = u64::MAX;
+        let child = block.try_transaction_admitted().unwrap();
+        assert!(child.touched_entries().next_back().is_none());
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.apply()));
+        assert!(failed.is_err());
+        assert!(block.failed);
+        assert_eq!(block.applied_transactions, u64::MAX);
+        Err::<(), _>(())
+    });
+    assert!(matches!(result, Err(AdmittedBlockError::Callback(()))));
+    assert!(storage.view().get(&7).is_none());
+    drop(storage);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn prepaid_sparse_pair_keeps_reads_rollback_and_application_counts_under_pressure() {
+    let budget = AllocationBudget::new(16 << 20);
+    let storage =
+        Storage::<u64, u64, Prepaid<ClosedPolicy>>::try_new_admitted(budget.clone()).unwrap();
+    storage
+        .try_with_admitted_block(|block| {
+            let mut initial = block.try_transaction_admitted().unwrap();
+            initial.try_insert_admitted(7, 10).unwrap();
+            initial.apply();
+            assert_eq!(block.applied_transactions, 1);
+            let occupied = budget.reserved_bytes();
+            let hold = budget
+                .try_reserve_bytes(budget.limit_bytes() - occupied)
+                .unwrap();
+            for i in 0..8_u64 {
+                let child = block.try_transaction_admitted().unwrap();
+                assert_eq!(child.get(&7), Some(&10));
+                assert_eq!(child.get_before_transaction(&7), Some(&10));
+                assert_eq!(child.get_before_block(&7), None);
+                assert_eq!(child.touched_entries().len(), 0);
+                assert!(matches!(
+                    &child.changes,
+                    block::TransactionChanges::Unopened(Some(_))
+                ));
+                if i % 2 == 0 {
+                    child.apply();
+                } else {
+                    drop(child);
+                }
+                assert_eq!(block.applied_transactions, 2 + i / 2);
+            }
+            let mut child = block.try_transaction_admitted().unwrap();
+            assert_eq!(child.try_insert_admitted(7, 20).unwrap_err().0, (7, 20));
+            assert_eq!(child.touched_entries().len(), 0);
+            assert!(matches!(
+                &child.changes,
+                block::TransactionChanges::Admitted(..)
+            ));
+            assert_eq!(child.get(&7), Some(&10));
+            drop(hold);
+            assert_eq!(budget.reserved_bytes(), occupied);
+            assert_eq!(child.try_insert_admitted(7, 20).unwrap(), Some(10));
+            drop(child);
+            assert_eq!(block.applied_transactions, 5);
+            assert_eq!(block.get(&7), Some(&10));
+            assert_eq!(budget.reserved_bytes(), occupied);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(storage.view().get(&7), Some(&10));
+    drop(storage);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn prepaid_removal_matches_transaction_and_block_preimages_across_abort_and_rebalance() {
     use std::collections::{BTreeMap, BTreeSet};
 

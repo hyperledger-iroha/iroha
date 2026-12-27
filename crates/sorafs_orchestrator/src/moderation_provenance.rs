@@ -39,10 +39,6 @@ mod native;
 #[cfg(any(unix, windows))]
 const MAX_PROVENANCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(unix, windows))]
-const MAX_PROVENANCE_STRING_BYTES: usize = 4096;
-#[cfg(any(unix, windows))]
-const MAX_PROVENANCE_SEQUENCE_ELEMENTS: usize = MODERATION_PROVENANCE_MAX_ENTRIES_V1;
-#[cfg(any(unix, windows))]
 const MAX_PROVENANCE_DECODE_DEPTH: usize = 64;
 #[cfg(any(unix, windows))]
 const TEMPFILE_ATTEMPTS: u64 = 64;
@@ -449,24 +445,35 @@ fn read_log(
     decode_log(path, &bytes).map(Some)
 }
 #[cfg(any(unix, windows))]
-fn decode_log(
+fn decode_bounded_log(
     path: &Path,
     bytes: &[u8],
 ) -> Result<ModerationProvenanceLogV1, ModerationProvenanceStoreError> {
     let allocation_limit = usize::try_from(MAX_PROVENANCE_FILE_BYTES)
         .expect("64 MiB provenance limit fits usize on supported targets");
+    // A signature is itself a byte sequence. The log still enforces its
+    // separate entry limit in validate_chain. Norito charges each nested
+    // element at least one byte of the allocation budget.
     let limits = DecodeLimits::new(
-        MAX_PROVENANCE_STRING_BYTES,
+        MODERATION_PROVENANCE_MAX_ENTRIES_V1.max(iroha_crypto::ML_DSA_87_SIGNATURE_BYTES),
         allocation_limit,
-        MAX_PROVENANCE_SEQUENCE_ELEMENTS,
+        allocation_limit,
         allocation_limit,
         MAX_PROVENANCE_DECODE_DEPTH,
     );
-    let log: ModerationProvenanceLogV1 = norito::decode_from_bytes_with_limits(bytes, limits)
-        .map_err(|error| ModerationProvenanceStoreError::Decode {
+    norito::decode_from_bytes_with_limits(bytes, limits).map_err(|error| {
+        ModerationProvenanceStoreError::Decode {
             path: path.to_path_buf(),
             reason: error.to_string(),
-        })?;
+        }
+    })
+}
+#[cfg(any(unix, windows))]
+fn decode_log(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<ModerationProvenanceLogV1, ModerationProvenanceStoreError> {
+    let log = decode_bounded_log(path, bytes)?;
     let canonical = norito::to_bytes(&log)
         .map_err(|error| ModerationProvenanceStoreError::Encode(error.to_string()))?;
     if canonical.as_slice() != bytes {
@@ -477,12 +484,11 @@ fn decode_log(
     log.validate_chain()?;
     Ok(log)
 }
-#[cfg(unix)]
-fn persist_log(
+#[cfg(any(unix, windows))]
+fn encode_log(
     path: &Path,
-    parent: &ValidatedParent,
     log: &ModerationProvenanceLogV1,
-) -> Result<(), ModerationProvenanceStoreError> {
+) -> Result<Vec<u8>, ModerationProvenanceStoreError> {
     log.validate_chain()?;
     let bytes = norito::to_bytes(log)
         .map_err(|error| ModerationProvenanceStoreError::Encode(error.to_string()))?;
@@ -496,6 +502,22 @@ fn persist_log(
             reason: "encoded segment exceeds the durable file bound".to_string(),
         });
     }
+    // An encoded segment can fit on disk but exceed the reader's allocation
+    // budget. Refuse it before either platform can replace the previous log.
+    if decode_bounded_log(path, &bytes)? != *log {
+        return Err(ModerationProvenanceStoreError::NonCanonical(
+            path.to_path_buf(),
+        ));
+    }
+    Ok(bytes)
+}
+#[cfg(unix)]
+fn persist_log(
+    path: &Path,
+    parent: &ValidatedParent,
+    log: &ModerationProvenanceLogV1,
+) -> Result<(), ModerationProvenanceStoreError> {
+    let bytes = encode_log(path, log)?;
     verify_parent(parent)?;
     let filename = path
         .file_name()
@@ -591,16 +613,15 @@ fn unsafe_path(path: &Path, reason: impl Into<String>) -> ModerationProvenanceSt
         reason: reason.into(),
     }
 }
-#[cfg(all(test, unix))]
-mod tests {
+#[cfg(all(test, any(unix, windows)))]
+mod codec_tests {
     use super::*;
     use iroha_crypto::{KeyPair, SignatureOf};
     use iroha_data_model::sorafs::moderation::{
         MODERATION_SIGNED_RESULT_VERSION_V1, ModerationSignedScreeningBodyV1,
         ModerationSignedScreeningResultV1,
     };
-    use tempfile::TempDir;
-    fn signed_payload(timestamp: u64) -> ModerationProvenancePayloadV1 {
+    pub(super) fn signed_payload(timestamp: u64) -> ModerationProvenancePayloadV1 {
         let keypair = KeyPair::try_random().expect("keypair");
         let mut body = ModerationSignedScreeningBodyV1 {
             schema_version: MODERATION_SIGNED_RESULT_VERSION_V1,
@@ -628,6 +649,34 @@ mod tests {
             signature,
         })
     }
+    #[test]
+    fn signed_entries_roundtrip_and_publication_obeys_reader_limits() {
+        let path = Path::new("provenance.to");
+        let mut log = ModerationProvenanceLogV1::new([1; 16]).unwrap();
+        for timestamp in [100, 101] {
+            log.append(signed_payload(timestamp), timestamp + 1)
+                .unwrap();
+        }
+        let bytes = encode_log(path, &log).unwrap();
+        assert_eq!(decode_log(path, &bytes).unwrap(), log);
+        // The enclosing caller can still impose tighter limits. Neither a
+        // reader nor a publisher may admit the same segment in that scope.
+        let tight = DecodeLimits::new(1, bytes.len(), bytes.len(), bytes.len(), 64);
+        for error in [
+            norito::with_decode_limits_scope(tight, || decode_log(path, &bytes)).unwrap_err(),
+            norito::with_decode_limits_scope(tight, || encode_log(path, &log)).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, ModerationProvenanceStoreError::Decode { .. }),
+                "{error}"
+            );
+        }
+    }
+}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{codec_tests::signed_payload, *};
+    use tempfile::TempDir;
     #[test]
     fn store_persists_canonical_hash_chain_across_reopen() {
         let directory = TempDir::new().expect("tempdir");

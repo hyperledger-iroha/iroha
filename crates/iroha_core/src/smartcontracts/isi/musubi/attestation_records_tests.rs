@@ -354,7 +354,7 @@ fn borrowed_attestations_preserve_multisig_controller_membership_and_threshold()
         ],
     )
     .unwrap();
-    let owner = AccountId::new_multisig(policy);
+    let owner = AccountId::new_multisig(policy.clone());
     change_borrowed_attestation_record(&mut world, key, 0, |record| {
         record.attestation.payload.binding.completed_by = owner.clone();
         record
@@ -364,17 +364,21 @@ fn borrowed_attestations_preserve_multisig_controller_membership_and_threshold()
             .completion_authority
             .completion_signer = owner;
         let digest = record.attestation.payload.signing_hash();
-        record.attestation.approvals = [&first, &second]
+        let mut approvals: Vec<_> = [&first, &second]
             .into_iter()
             .map(|signer| MusubiProviderBundleVerificationApprovalV1 {
                 public_key: signer.public_key().clone(),
                 signature: SignatureOf::try_from_hash(signer.private_key(), digest).unwrap(),
             })
             .collect();
-        record
-            .attestation
-            .approvals
-            .sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        approvals.sort_by(|left, right| left.public_key.cmp(&right.public_key));
+        // A multisig completion signer's attestation carries its policy after the
+        // approvals (`specs/account_id_commitment.md` section 6.2).
+        record.attestation = MusubiProviderBundleVerificationAttestationV1::new(
+            record.attestation.payload.clone(),
+            approvals,
+            Some(policy),
+        );
     });
     {
         let view = world.view();

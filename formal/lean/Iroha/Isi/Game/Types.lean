@@ -9,10 +9,14 @@ namespace Iroha.Isi.Game
 
 abbrev Bytes := List Nat
 
-/-- A public key with the one algorithm fact the handlers test. -/
+/-- Unsupported algorithms stay distinct from both accepted signature suites. -/
+inductive GameSuite where
+  | ed25519 | mlDsa65 | other
+  deriving DecidableEq, Repr, Inhabited
+
 structure Key where
   id : Nat
-  ed25519 : Bool
+  suite : GameSuite
   deriving DecidableEq, Repr, Inhabited
 
 structure Sig where
@@ -68,6 +72,7 @@ structure SlotSig where
 structure SignedCheckpoint where
   body : Checkpoint
   sigs : List SlotSig
+  replay : Bytes
   deriving DecidableEq, Repr
 
 structure Frontier where
@@ -239,11 +244,11 @@ structure Sizes where
   resourceSet : List Resource → Bool
   clause : Clause → Bool
 
-/-- `GameAdmissionBodyV1::validate`. -/
+/-- Profile-independent geometry. `Crypto.admitted` checks the exact signature suite. -/
 def Admission.valid (z : Sizes) (a : Admission) : Bool :=
   decide (a.players.length ≤ 32) && decide (a.wagers.length ≤ 32) &&
   decide (a.resources.length ≤ 128) &&
-  a.players.all (fun p => z.account p.1 && decide (p.2.2.length ≤ 4096) && p.2.1.ed25519) &&
+  a.players.all (fun p => z.account p.1 && decide (p.2.2.length ≤ 4096)) &&
   decide (a.players.map (·.1)).Nodup && decide (a.players.map (·.2.1)).Nodup &&
   a.wagers.all (fun x => z.nft x.2.1 && decide (x.1 < a.players.length)) &&
   decide ((a.wagers.map (·.1)).Pairwise (· < ·)) &&

@@ -23,8 +23,8 @@
 //! an unavailable load probe keeps its sample position and is never zero.
 //!
 //! - **CPU source.** Process CPU time from
-//!   `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` (nanosecond resolution on
-//!   macOS and Linux), read before and after each proof. The line names the
+//!   `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` on Unix or `GetProcessTimes`
+//!   on Windows, read before and after each proof. The line names the
 //!   source (`cpu_source=`).
 //! - **Load.** `vm.loadavg` (macOS) or `/proc/loadavg` (Linux). A series is
 //!   marked low-load only if every sample stayed below [`MAX_GATE_LOAD`];
@@ -67,7 +67,10 @@ const LARGE_RUNS: usize = 8;
 /// The 1-minute load average at or above which a series is not low-load.
 const MAX_GATE_LOAD: f64 = 4.0;
 /// The CPU time source, as printed.
+#[cfg(unix)]
 const CPU_SOURCE: &str = "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)";
+#[cfg(windows)]
+const CPU_SOURCE: &str = "GetProcessTimes";
 
 /// Whether this is an optimized build without debug assertions (the
 /// measurements refuse to run otherwise).
@@ -76,6 +79,7 @@ fn release_build() -> bool {
 }
 
 /// Process CPU time of this process in milliseconds (all threads).
+#[cfg(unix)]
 fn process_cpu_ms() -> f64 {
     let time = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
     assert!(time.tv_sec >= 0 && (0..1_000_000_000).contains(&time.tv_nsec));
@@ -86,8 +90,18 @@ fn process_cpu_ms() -> f64 {
     ms
 }
 
+#[cfg(windows)]
+fn process_cpu_ms() -> f64 {
+    let sample = iroha_measurement::probe::ProcessSnapshot::capture()
+        .expect("native process CPU and peak working set are required");
+    std::time::Duration::from_nanos(sample.cpu_ns).as_secs_f64() * 1_000.0
+}
+
 /// The 1-minute load average, if the platform reports one.
 fn load1() -> Option<f64> {
+    if cfg!(windows) {
+        return None;
+    }
     if cfg!(target_os = "linux") {
         let text = std::fs::read_to_string("/proc/loadavg").ok()?;
         return text.split_whitespace().next()?.parse().ok();
@@ -482,16 +496,29 @@ fn summaries_and_probes() {
     assert_eq!(release_build(), !cfg!(debug_assertions));
     assert!(summary(&[]).iter().all(|value| value.is_nan()));
     assert_eq!(format_summary(&[2.0, 1.0]), "1.0/1.0/2.0/2.0");
-    // The CPU clock advances with work and has sub-millisecond resolution.
+    // Windows accounts process time in scheduler ticks. Keep working until
+    // the native clock advances, with a bounded wait for a broken probe.
     let start = process_cpu_ms();
+    let wall = Instant::now();
     let mut x = 1_u64;
-    for i in 0..2_000_000_u64 {
-        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(i);
-    }
+    let spent = loop {
+        for i in 0..2_000_000_u64 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        let elapsed = process_cpu_ms() - start;
+        if elapsed != 0.0 || !cfg!(windows) || wall.elapsed().as_secs() >= 2 {
+            break elapsed;
+        }
+    };
     assert_ne!(x, 0);
-    let spent = process_cpu_ms() - start;
     assert!(spent > 0.0, "{spent}");
     assert!(load1().is_none_or(|load| load >= 0.0));
+    #[cfg(windows)]
+    {
+        assert_eq!(CPU_SOURCE, "GetProcessTimes");
+        assert!(load1().is_none());
+    }
     let mut series = Series {
         wall: vec![1.0, 2.0],
         cpu: vec![1.0, 2.0],

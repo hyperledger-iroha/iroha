@@ -14,8 +14,7 @@ family starts from a set that is consistent by itself:
   bound against the defining expression of its constant or committed default in
   the data-model source and against `specs/zk_resource_contract.json`; the
   definite dispatch rows and the outcome-unknown evidence against
-  `crates/iroha/src/client/transaction_dispatch_error.rs` and
-  `crates/iroha/src/client.rs`;
+  `crates/iroha_payment/src/transaction_dispatch_error.rs`;
 * the contract's own shape: the call order and stages of the design memo, the
   fifteen shared error codes, the fields every bound error carries, the two
   provisional artifacts and their records, one default finality mode that is
@@ -57,9 +56,7 @@ FIXTURES = "fixtures/zk/operation_v1"
 REDUCER = "fixtures/zk/workflow_v1/state_machine.json"
 SPEC = "specs/zk_operation_contract.md"
 RESOURCE_CONTRACT = "specs/zk_resource_contract.json"
-DISPATCH_SOURCE = "crates/iroha/src/client/transaction_dispatch_error.rs"
-CLIENT_SOURCE = "crates/iroha/src/client.rs"
-SOURCES = (DISPATCH_SOURCE, CLIENT_SOURCE)
+DISPATCH_SOURCE = "crates/iroha_payment/src/transaction_dispatch_error.rs"
 
 PROVISIONAL_NOTE = "Provisional, pending plan-author review"
 ONE_CALL = "execute_operation"
@@ -580,30 +577,29 @@ class Checker:
             self.problem(DISPATCH_SOURCE, "DEFINITE_DISPATCH_ROWS cannot be read")
         elif rows != expected:
             self.problem(where, "definite_rows differ from DEFINITE_DISPATCH_ROWS of the submission owner")
-        client = self.read(CLIENT_SOURCE) or ""
         unknown = dispatch.get("outcome_unknown_evidence", {})
         expected_unknown = {
-            "envelope_code": string_constant(client, "TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_ENVELOPE_CODE"),
-            "reject_code": string_constant(client, "TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_REJECT_CODE"),
+            "envelope_code": string_constant(source, "TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_ENVELOPE_CODE"),
+            "reject_code": string_constant(source, "TRANSACTION_DISPATCH_OUTCOME_UNKNOWN_REJECT_CODE"),
             "identity_headers": [
-                string_constant(client, "TRANSACTION_ENTRYPOINT_HASH_HEADER"),
-                string_constant(client, "SIGNED_TRANSACTION_HASH_HEADER"),
+                string_constant(source, "TRANSACTION_ENTRYPOINT_HASH_HEADER"),
+                string_constant(source, "SIGNED_TRANSACTION_HASH_HEADER"),
             ],
         }
         for key, value in expected_unknown.items():
             if unknown.get(key) != value:
-                self.problem(where, f"outcome-unknown evidence `{key}` differs from {CLIENT_SOURCE}")
+                self.problem(where, f"outcome-unknown evidence `{key}` differs from {DISPATCH_SOURCE}")
         if unknown.get("status") != 503 or unknown.get("class") != "ambiguous":
             self.problem(where, "outcome-unknown evidence must be HTTP 503 and classified ambiguous")
         if any(row[2] == unknown.get("reject_code") for row in rows):
             self.problem(where, "an outcome-unknown claim must never be a definite row")
-        bound = rust_definition(client, "TRANSACTION_SUBMISSION_RESPONSE_MAX_BYTES")
+        bound = rust_definition(source, "TRANSACTION_SUBMISSION_RESPONSE_MAX_BYTES")
         try:
-            maximum = evaluate(bound, client) if bound is not None else None
+            maximum = evaluate(bound, source) if bound is not None else None
         except (SyntaxError, ValueError):
             maximum = None
         if maximum is None or dispatch.get("max_response_bytes") != maximum:
-            self.problem(where, f"max_response_bytes differs from {CLIENT_SOURCE}")
+            self.problem(where, f"max_response_bytes differs from {DISPATCH_SOURCE}")
         closure = ids(dispatch.get("identity_closure", []))
         for rule in ("no_clock_closes_an_identity", "identical_bytes_only"):
             if rule not in closure:

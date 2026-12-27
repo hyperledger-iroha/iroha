@@ -1066,9 +1066,7 @@ fn assert_captured_identity(
     );
     assert_eq!(identity.artifact_bytes, u64::try_from(bytes.len()).unwrap());
     assert_ne!(identity.artifact_digest, identity.inner_bundle_digest);
-    let FastpqCommitmentDescriptionV1::OrderedCompactAir(roots) = &identity.commitments else {
-        panic!("quantity artifact must retain complete ordered AIR commitments")
-    };
+    let FastpqCommitmentDescriptionV1::OrderedCompactAir(roots) = &identity.commitments;
     assert_eq!(roots.segment_count, 2);
     assert_eq!(roots.segment_air_row_roots.len(), 2);
     assert_eq!(roots.segment_air_row_roots, verified.air_row_roots());

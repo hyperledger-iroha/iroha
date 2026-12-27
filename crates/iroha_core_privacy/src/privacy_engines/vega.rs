@@ -928,7 +928,7 @@ pub fn verify_mdl_figure9_v1(
 fn validate_vega_transaction_context_v1(
     context: &VegaPrivacyActionTransactionContextV1,
 ) -> Result<(), VegaPrivacyActionBuildErrorV1> {
-    if context.authority.try_signatory().is_none() {
+    if context.authority.class() != iroha_data_model::account::AccountClass::SingleKey {
         return Err(VegaPrivacyActionBuildErrorV1::UnsupportedAuthority);
     }
     if context.creation_time.as_millis() > u128::from(u64::MAX) {
@@ -1054,14 +1054,18 @@ fn validate_vega_signing_authority_v1(
     authority: &AccountId,
     private_key: &PrivateKey,
 ) -> Result<(), VegaPrivacyActionBuildErrorV1> {
-    let expected = authority
-        .try_signatory()
-        .ok_or(VegaPrivacyActionBuildErrorV1::UnsupportedAuthority)?;
+    use iroha_data_model::account::SignerKeyError;
+
     let derived = IrohaPublicKey::from(private_key.clone());
-    if expected != &derived {
-        return Err(VegaPrivacyActionBuildErrorV1::AuthorityKeyMismatch);
+    match authority.bind_signer_key(&derived) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => {
+            Err(VegaPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        }
+        Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+            Err(VegaPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        }
     }
-    Ok(())
 }
 #[derive(Clone, Copy)]
 struct VegaPrivacyActionIntegrityV1 {
@@ -1762,6 +1766,45 @@ mod tests {
     fn transaction_key(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("fixed Vega transaction key")
+    }
+    fn multisig_authority(member: &KeyPair) -> AccountId {
+        AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        )
+    }
+    #[test]
+    fn transaction_context_refuses_a_multisig_authority() {
+        assert_eq!(
+            validate_vega_transaction_context_v1(&action_context()),
+            Ok(())
+        );
+        let mut multisig = action_context();
+        multisig.authority = multisig_authority(&transaction_key(0x41));
+        assert_eq!(
+            validate_vega_transaction_context_v1(&multisig),
+            Err(VegaPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        );
+    }
+    #[test]
+    fn signing_authority_binds_the_derived_key_and_refuses_multisig_first() {
+        let key = transaction_key(0x41);
+        let authority = AccountId::new(key.public_key().clone());
+        assert_eq!(
+            validate_vega_signing_authority_v1(&authority, key.private_key()),
+            Ok(())
+        );
+        assert_eq!(
+            validate_vega_signing_authority_v1(&authority, transaction_key(0x42).private_key()),
+            Err(VegaPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        );
+        assert_eq!(
+            validate_vega_signing_authority_v1(&multisig_authority(&key), key.private_key()),
+            Err(VegaPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        );
     }
     fn action_context() -> VegaPrivacyActionTransactionContextV1 {
         let key_pair = transaction_key(0x41);

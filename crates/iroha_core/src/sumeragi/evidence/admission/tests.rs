@@ -82,8 +82,13 @@ fn admission_owner_retains_exact_key_and_original_signer_replay_fences() {
         matches!(AdmissionRead::capture(state, &state.view(), generation, 4, &[proof]), Err(EvidenceAdmissionError::Invalid(reason)) if reason == "evidence is already committed")
     );
     let mut read = AdmissionRead::capture(state, &state.view(), generation, 4, &[other]).unwrap();
+    let mut replay = None;
     assert!(
-        matches!(read.complete(), Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer"))
+        matches!(read.complete_observing_replay(&mut replay), Err(EvidenceAdmissionError::Invalid(reason)) if reason.contains("original signer"))
+    );
+    assert!(
+        replay.is_none(),
+        "a root replay cannot retire a pending lane frame"
     );
 }
 
@@ -105,6 +110,47 @@ fn admission_owner_cannot_capture_an_identical_foreign_state_view_or_odd_generat
             EvidencePreparationError::OriginalHistoryPending
         ))
     ));
+}
+
+#[test]
+fn stale_caller_cannot_retire_newer_admission_or_restore_work() {
+    let mut chain = super::super::tests::chain();
+    let old = chain.state().state_view_generation();
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let generation = state.state_view_generation();
+    assert_ne!(old, generation);
+    let proof = Evidence::from_native(&super::super::tests::conflict(&chain, 2)).unwrap();
+    let mut cache = AdmissionCache {
+        pending: Some(
+            AdmissionRead::capture(state, &state.view(), generation, 3, &[proof]).unwrap(),
+        ),
+        restore: Some(
+            super::super::restoration::RestorationRead::prepare_for_testing(state).unwrap(),
+        ),
+    };
+    assert!(matches!(
+        cache.retain_generation(state, old),
+        Err(EvidenceAdmissionError::Preparation(
+            EvidencePreparationError::OriginalHistoryPending
+        ))
+    ));
+    cache.retain_generation(state, generation).unwrap();
+    assert_eq!(cache.pending.as_ref().unwrap().generation, generation);
+    assert!(
+        cache
+            .restore
+            .as_ref()
+            .unwrap()
+            .belongs_to_generation(generation)
+    );
+
+    chain.commit(Vec::new());
+    let state = chain.state();
+    cache
+        .retain_generation(state, state.state_view_generation())
+        .unwrap();
+    assert!(cache.pending.is_none() && cache.restore.is_none());
 }
 
 #[test]
@@ -137,6 +183,176 @@ fn state_admission_cache_refuses_contention_without_blocking_empty_carriers() {
         state.evidence_preparation_budget().reserved_bytes(),
         baseline
     );
+}
+
+// A follower can retain a verified batch after refusing the final record shell,
+// then publish a different carrier without those reports. Two distinct signers
+// leave enough original credit for a single new proposal after retirement.
+#[inline(never)]
+fn retain_refused_parent_read(chain: &crate::sumeragi::test_chain::CertifiedTestChain) -> usize {
+    let state = chain.state();
+    let generation = state.state_view_generation();
+    let carrier = state.view().native_execution_tip().unwrap().height() + 1;
+    let mut proofs = [0, 3].map(|signer| {
+        Evidence::from_native(&super::super::tests::vote_pair(chain, signer, 4)).unwrap()
+    });
+    proofs.sort_unstable_by_key(evidence_key);
+    let preparation = state.evidence_preparation_budget();
+    let before = preparation.reserved_bytes();
+    let mut read =
+        AdmissionRead::capture(state, &state.view(), generation, carrier, &proofs).unwrap();
+    let execution = state.ivm_execution_budget();
+    let blocker = execution
+        .try_reserve_bytes(execution.limit_bytes() - execution.reserved_bytes())
+        .unwrap();
+    assert!(matches!(
+        read.complete(),
+        Err(EvidenceAdmissionError::Preparation(
+            EvidencePreparationError::Admission(
+                iroha_allocation::AllocationRefusal::Capacity { .. }
+            )
+        ))
+    ));
+    assert!(
+        state
+            .native_evidence_admission
+            .lock()
+            .pending
+            .replace(read)
+            .is_none()
+    );
+    drop(blocker);
+    let retained = preparation.reserved_bytes() - before;
+    assert!(retained > 0);
+    retained
+}
+
+#[test]
+fn due_penalty_retires_obsolete_admission_before_funding_parent_snapshot() {
+    use crate::sumeragi::penalties::PenaltyApplier;
+    use iroha_data_model::{block::BlockHeader, consensus::NposPenaltyAction};
+
+    let _epoch = crossbeam_epoch::pin();
+    let mut chain = super::super::tests::chain();
+    chain.commit(Vec::new());
+    let native = super::super::tests::conflict(&chain, 2);
+    let key = evidence_key(&Evidence::from_native(&native).unwrap());
+    assert!(observe(chain.state(), &native).unwrap());
+    chain.commit(Vec::new());
+    // H3 recorded the original intersection of signers 1 and 2. A different
+    // batch (0 and 3) is refused on that parent, then H4 is published without it.
+    let retained = retain_refused_parent_read(&chain);
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let parent = state.view().native_execution_tip().unwrap();
+    assert_eq!(parent.height(), 4);
+    let header = BlockHeader::new(
+        std::num::NonZeroU64::new(5).unwrap(),
+        Some(parent.iroha_hash()),
+        None,
+        parent.creation_time_ms() + 1_000,
+        0,
+    );
+    let budget = state.evidence_preparation_budget();
+    assert!(state.native_evidence_admission.lock().pending.is_some());
+    let blocker = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    let result = PenaltyApplier::new(state, None).derive_npos_penalty_actions(&header);
+    if let Err(error) = &result {
+        assert!(matches!(
+            error.downcast_ref::<EvidencePreparationError>(),
+            Some(EvidencePreparationError::Admission(
+                iroha_allocation::AllocationRefusal::Capacity { .. }
+            ))
+        ));
+    }
+    assert!(
+        result.is_ok(),
+        "HC956 due penalty must reclaim obsolete admission custody before parent capture"
+    );
+    let (actions, _index) = result.unwrap();
+    assert!(matches!(
+        actions.as_slice(),
+        [NposPenaltyAction::MarkConsensusEvidenceApplied(mark)]
+            if mark.evidence_key == key && mark.height == 5
+    ));
+    assert!(state.native_evidence_admission.lock().pending.is_none());
+    drop(actions);
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes() - retained);
+    drop(blocker);
+}
+
+#[test]
+fn proposal_retires_obsolete_admission_before_funding_pending_frames() {
+    use std::{
+        sync::{
+            Arc, Weak,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Probe(Weak<State>, AtomicUsize);
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            let state = self.0.upgrade().unwrap();
+            if state
+                .native_evidence_admission
+                .try_lock()
+                .is_some_and(|cache| cache.pending.is_none())
+            {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let _epoch = crossbeam_epoch::pin();
+    let mut chain = super::super::tests::chain();
+    chain.commit(Vec::new());
+    let old = chain.state().state_view_generation();
+    let retained = retain_refused_parent_read(&chain);
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let generation = state.state_view_generation();
+    assert_ne!(old, generation);
+    let native = super::super::tests::vote_pair(&chain, 1, 5);
+    let proof = Evidence::from_native(&native).unwrap();
+    assert!(observe(state, &native).unwrap());
+    let budget = state.evidence_preparation_budget();
+    // Both original pools must notify only after unlocking the cache.
+    let probe = Arc::new(Probe(Arc::downgrade(state), AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+    let registrations = [budget, &state.ivm_execution_budget()].map(|pool| {
+        let mut registration = crate::unit_test_support::release_registration(pool);
+        let iroha_allocation::AllocationRefusal::Capacity { release, .. } =
+            pool.try_reserve_bytes(pool.limit_bytes()).unwrap_err()
+        else {
+            panic!("original admission custody must occupy this pool");
+        };
+        assert_eq!(registration.poll_wait(&release, &mut cx), Poll::Pending);
+        registration
+    });
+    let blocker = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    assert!(matches!(
+        pending_evidence_admissions(state, 3, old),
+        Err(EvidenceAdmissionError::Preparation(
+            EvidencePreparationError::OriginalHistoryPending
+        ))
+    ));
+    assert!(state.native_evidence_admission.lock().pending.is_some());
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
+    let selected = pending_evidence_admissions(state, 4, generation).unwrap();
+    assert_eq!(selected.as_slice(), &[proof]);
+    assert_eq!(probe.1.load(Ordering::Relaxed), 2);
+    assert!(state.native_evidence_admission.lock().pending.is_none());
+    drop(selected);
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes() - retained);
+    drop(blocker);
+    drop(registrations);
 }
 
 #[test]
@@ -477,9 +693,14 @@ fn genuine_closed_sccp_record_coexists_with_native_batch_and_original_replay_fen
     ] {
         let mut record = original.clone();
         record.penalty_status = status;
-        let mut rows = state.world.consensus_evidence.block();
-        rows.insert(key, record);
-        rows.commit();
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|rows| {
+                rows.try_insert_admitted(key, record)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
         let before = state.evidence_preparation_budget().reserved_bytes();
         let generation = state.state_view_generation();
         let mut read = AdmissionRead::capture(
@@ -521,9 +742,14 @@ fn genuine_closed_sccp_record_coexists_with_native_batch_and_original_replay_fen
     read.complete().unwrap();
     let admitted = read.finish().unwrap();
     let native = admitted.as_slice()[0].record(&proof, 3, 0, 3_000).unwrap();
-    let mut rows = state.world.consensus_evidence.block();
-    rows.insert(evidence_key(&proof), native);
-    rows.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|rows| {
+            rows.try_insert_admitted(evidence_key(&proof), native)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     drop(admitted);
     assert!(
         matches!(AdmissionRead::capture(state, &state.view(), state.state_view_generation(), 3,

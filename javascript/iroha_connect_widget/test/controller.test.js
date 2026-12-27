@@ -195,6 +195,22 @@ test("disconnect closes the session once, deletes it and reports an app disconne
   assert.equal(events.filter(([type]) => type === "disconnected").length, 1);
 });
 
+test("disconnect waits for the SDK's close delivery before deleting the session", async () => {
+  const { controller, fake } = createController();
+  const pending = controller.connect();
+  await waitFor(() => controller.state.status === "awaiting");
+  fake.sessions[0].approve();
+  await pending;
+  let release;
+  fake.sessions[0].close = () => new Promise(resolve => { release = resolve; });
+  const disconnecting = controller.disconnect("done");
+  assert.equal(controller.state.status, "idle");
+  assert.equal(fake.calls.delete.length, 0);
+  release();
+  await disconnecting;
+  assert.equal(fake.calls.delete.length, 1);
+});
+
 test("signing requires an approved session and delegates to the wallet", async () => {
   const { controller, fake } = createController();
   assert.throws(() => controller.signTransaction(Uint8Array.of(1)), { code: "not_connected" });

@@ -192,7 +192,14 @@ fn native_ordering_lane_uses_independently_resolved_physical_policy() {
             unreachable!()
         };
         let mut tx = block.transaction();
-        StateBlock::validate_stateful_admission(signed, &mut tx, native, &(token), None).unwrap();
+        StateBlock::validate_stateful_admission(
+            &crate::executor::ExecutionFeeInput::new(signed),
+            &mut tx,
+            native,
+            &(token),
+            None,
+        )
+        .unwrap();
         assert_eq!(tx.current_lane_id, Some(LaneId::new(1)));
         assert_eq!(tx.current_dataspace_id, Some(DataSpaceId::UNIVERSAL));
     });
@@ -404,6 +411,14 @@ fn original_source_hash_order_and_carrier_are_required() {
         assert!(owner.get(&source, 2).is_err());
         assert!(owner.get(&foreign, 0).is_err());
         assert!(owner.get(&foreign, 1).is_err());
+        let mut other_view = source.clone();
+        let mut header = other_view.header();
+        header.set_view_change_index(header.view_change_index() + 1);
+        other_view.replace_header_for_testing(header);
+        assert_eq!(
+            owner.validate_carrier(&other_view),
+            Err("physical policy owner belongs to another carrier")
+        );
         // Original owner capture is write-once even with the same valid source.
         let mut owner = block.network_policy_routes.take().unwrap();
         let retained_rows = owner.rows.as_slice().len();
@@ -630,7 +645,13 @@ fn missing_governed_and_private_physical_manifests_cannot_use_native_number_coll
             };
             let mut tx = block.transaction();
             assert!(matches!(
-                StateBlock::validate_stateful_admission(signed, &mut tx, native, &(token), None),
+                StateBlock::validate_stateful_admission(
+                    &crate::executor::ExecutionFeeInput::new(signed),
+                    &mut tx,
+                    native,
+                    &(token),
+                    None
+                ),
                 Err(TransactionRejectionReason::Validation(_))
             ));
             assert_eq!(tx.current_lane_id, Some(native.lane_id));

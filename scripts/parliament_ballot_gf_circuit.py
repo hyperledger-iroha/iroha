@@ -17,9 +17,15 @@ import re
 
 
 FIELD = "crates/iroha_zkp_vole/src/field.rs"
+ACCEL = "crates/iroha_zkp_vole/src/field/accel.rs"
+FIELD_DELTA = "docs/validation/parliament_ballot_resource_bindings_20261220/field-source-delta.json"
 HISTORICAL_FIELD_SHA256 = "df65fd59ae7970752ec71c18212e3aee09fc8f498068dff29e3ac23da9d5e3a8"
-# The sole reviewed change from the historical field source is this lint
-# expectation on the generic byte decoder. No arithmetic or decoder body changed.
+# The compared source gained one inline hint on each addition operator.
+REVIEWED_INLINE_HINTS = tuple(
+    f"            #[allow(clippy::{lint})]\n            #[inline]\n            fn {name}("
+    for lint, name in (("suspicious_arithmetic_impl", "add"), ("suspicious_op_assign_impl", "add_assign"))
+)
+# The previous source differed from the historical source by this attribute.
 REVIEWED_LINT_ATTRIBUTE = '''    #[expect(
         clippy::chunks_exact_to_as_chunks,
         reason = "a trait's associated const cannot parameterize `as_chunks` in a default method"
@@ -27,7 +33,9 @@ REVIEWED_LINT_ATTRIBUTE = '''    #[expect(
 '''
 ACCOUNTING = "docs/validation/parliament_ballot_ideal_sampler_accounting/report.json"
 PINS = {
-    FIELD: "6bd8298d50a513d29979928f964dcfd3f7de3d12f1950203673d694ad8ca2b1a",
+    FIELD: "fe41c3a8b0fa1a1ab345e26a39201f101a0f3fe6b375544e68b503b8d32a3d8b",
+    ACCEL: "dd38650d39ca70632c92eda57181ce0033bba369a40f80169755146ec8fab943",
+    FIELD_DELTA: "ada49ef2495bb6c2a0e7762ce816724f8ca3fb948e64537caf170b9a2050a1ec",
     ACCOUNTING: "32f13e842ac39f7f3c3d08ae2135a8ebdffd442acc776002e2229c36610ad043",
     "specs/parliament_ballot_b6_ideal_sampler_accounting.md": "c022d1f76360dfe4bdd6934fe352d5d87e7b9f63df3828608230f759cb1e22c5",
     "specs/parliament_ballot_b6_oracle_log_circuit.md": "de33b603bfc281238b348f082a2316a645f1d236894e7837ee95078ddbc1d673",
@@ -217,30 +225,45 @@ def source_geometry(source):
     return found
 
 
-def field_source_correspondence(source):
-    """Prove exact historical bytes after removing the one reviewed lint attribute.
-
-    This permits no generic comment stripping or semantic normalization. The
-    historical accounting remains historical; only its field interface is used.
-    """
-    require(source.count(REVIEWED_LINT_ATTRIBUTE) == 1,
+def field_source_correspondence(source, delta_bytes):
+    """Check exact current, compared, pre-acceleration and historical source identities."""
+    current = hashlib.sha256(source.encode()).hexdigest()
+    require(current == PINS[FIELD], "field source differs beyond the reviewed changes")
+    require(hashlib.sha256(delta_bytes).hexdigest() == PINS[FIELD_DELTA],
+            "field source comparison changed")
+    delta = json.loads(delta_bytes)
+    compared = source
+    for hint in REVIEWED_INLINE_HINTS:
+        require(compared.count(hint) == 1, "reviewed field inline hint differs")
+        compared = compared.replace(hint, hint.replace("            #[inline]\n", ""), 1)
+    require(hashlib.sha256(compared.encode()).hexdigest() == delta["current_sha256"],
+            "field comparison source differs")
+    lines = compared.splitlines(keepends=True)
+    for hunk in reversed(delta["replacements"]):
+        lines[hunk["start"]:hunk["end"]] = hunk["previous"]
+    previous = "".join(lines)
+    require(hashlib.sha256(previous.encode()).hexdigest() == delta["previous_sha256"],
+            "pre-acceleration source differs")
+    require(previous.count(REVIEWED_LINT_ATTRIBUTE) == 1,
             "reviewed field lint attribute differs")
-    historical = source.replace(REVIEWED_LINT_ATTRIBUTE, "", 1).encode()
+    historical = previous.replace(REVIEWED_LINT_ATTRIBUTE, "", 1).encode()
     require(hashlib.sha256(historical).hexdigest() == HISTORICAL_FIELD_SHA256,
             "field source differs beyond reviewed lint attribute")
     return {"historical_sha256": HISTORICAL_FIELD_SHA256,
-            "current_sha256": hashlib.sha256(source.encode()).hexdigest(),
-            "change": "One Clippy expectation on BinaryField::vec_from_bytes; all other bytes identical.",
+            "current_sha256": current,
+            "compared_sha256": delta["current_sha256"],
+            "previous_sha256": delta["previous_sha256"],
+            "change": "Two addition inline hints, pinned field dispatch, inlining, tests and the earlier decoder lint attribute.",
             "historical_accounting_requalified": False}
 
 
 def report(root):
-    """Bind four selected inputs, then report the exact three kernel resources."""
+    """Bind the selected inputs, then report the three kernel resources."""
     root = Path(root).resolve()
     before = verify_sources(root)
     field_source = (root / FIELD).read_text()
     fields = source_geometry(field_source)
-    correspondence = field_source_correspondence(field_source)
+    correspondence = field_source_correspondence(field_source, (root / FIELD_DELTA).read_bytes())
     previous = json.loads((root / ACCOUNTING).read_text())
     require(previous["source_sha256_before"][FIELD] == HISTORICAL_FIELD_SHA256
             and previous["source_sha256_after"][FIELD] == HISTORICAL_FIELD_SHA256,
@@ -261,7 +284,7 @@ def report(root):
         "field_source_correspondence": correspondence,
         "kernels": entries,
         "exclusions": [
-            "This four-input inventory is not a complete compiler/dependency or historical-accounting closure.",
+            "This six-input inventory is not a complete compiler/dependency or historical-accounting closure.",
             "Inputs, output and work must be disjoint wire regions; equal operand values are allowed, aliased registers are not.",
             "Source basis labels are preserved jointly; their reduced state may change through entanglement with z.",
             "Zero initialization, sampling, addressing, source-field creation and whole-program history/cleanup are not priced.",

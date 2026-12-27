@@ -513,13 +513,22 @@ impl KuraPublicationLease<'_> {
 }
 
 impl RawGeometryAttempt {
+    // Rollback and fixture surrender have no later State authentication.
+    // Release exclusive journal handles before announcing a free claim.
+    fn finish_without_catalog(&mut self) {
+        debug_assert!(!self.has_pending_journal_write());
+        self.target = None;
+        self.maintenance.writer = None;
+        self.claim.finish();
+    }
+
     #[cfg(test)]
     pub(super) fn surrender_structural_fixture(&mut self) {
         // Old storage fixtures inspect a durable FilesApplied image separately
         // from their explicit catalog/recovery call. No pending write is ever
         // surrendered, and production callers have no access to this adapter.
         if !self.has_pending_journal_write() && self.phase == RawGeometryPhase::FilesApplied {
-            self.claim.finish();
+            self.finish_without_catalog();
         }
     }
 
@@ -941,6 +950,14 @@ impl RawGeometryAttempt {
                 "lane geometry publication failed after journal replacement for test injection",
             ));
         }
+        // Windows excludes other writers for the lifetime of a mutable journal
+        // handle. Retain the same object for reauthentication across lease drops.
+        #[cfg(windows)]
+        if let Some(target) = &mut self.target {
+            target.retain_published_reader(kura)?;
+        } else if let Some(writer) = &mut self.maintenance.writer {
+            writer.retain_published_reader(kura)?;
+        }
         self.phase = RawGeometryPhase::CatalogPublished;
         self.claim.finish();
         Ok(())
@@ -1023,7 +1040,7 @@ impl RawGeometryAttempt {
         }
         if self.phase == RawGeometryPhase::Captured {
             self.phase = RawGeometryPhase::RolledBack;
-            self.claim.finish();
+            self.finish_without_catalog();
             return Ok(());
         }
         if self.phase == RawGeometryPhase::Maintenance {
@@ -1067,7 +1084,7 @@ impl RawGeometryAttempt {
             *kura.lane_storage_entries.lock() = entries;
         }
         self.phase = RawGeometryPhase::RolledBack;
-        self.claim.finish();
+        self.finish_without_catalog();
         Ok(())
     }
 }

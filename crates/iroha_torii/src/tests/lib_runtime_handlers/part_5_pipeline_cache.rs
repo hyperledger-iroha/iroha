@@ -337,6 +337,119 @@ fn pipeline_status_cache_pending_blocks_prune_by_ttl_and_capacity() {
     assert!(cache.pending_blocks.get(&height_b).is_some());
 }
 
+// Cache-only fixtures need a distinct transaction per row. make_signed_block varies
+// the header height, but its transaction does not bind that height.
+fn pipeline_cache_keys(
+    height: u64,
+) -> (NonZeroU64, HashOf<BlockHeader>, HashOf<SignedTransaction>) {
+    (
+        NonZeroU64::new(height).unwrap(),
+        HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())),
+        HashOf::from_untyped_unchecked(Hash::new(height.to_be_bytes())),
+    )
+}
+
+#[test]
+fn pipeline_status_cache_prunes_mixed_ages_and_reinserted_keys() {
+    let ttl = Duration::from_secs(10);
+    let cache = PipelineStatusCache::with_limits(3, ttl);
+    let base = Instant::now();
+    let now = base + ttl;
+    let record = |index, observed_at| {
+        let (height, block_hash, hash) = pipeline_cache_keys(index);
+        cache.record_entry_inner(
+            hash,
+            PipelineStatusEntry::at_time(PipelineStatusKind::Queued, None, None, observed_at),
+        );
+        cache.record_pending_block(
+            height,
+            PendingBlockStatus {
+                kind: PipelineStatusKind::Committed,
+                block_hash,
+                observed_at,
+                deferred: None,
+            },
+        );
+    };
+    let (height, _, hash) = pipeline_cache_keys(5);
+    record(5, base);
+    assert!(cache.remove_entry_by_hash(&hash));
+    assert!(cache.remove_pending_by_height(height));
+    record(5, now);
+    record(1, base);
+    record(2, base + Duration::from_secs(1));
+    cache.prune(now);
+    // At the exact TTL boundary nothing expires. A stale marker for 5 remains.
+    assert_eq!(cache.entries.len(), 3);
+    assert_eq!(cache.pending_blocks.len(), 3);
+    record(4, base + Duration::from_secs(3));
+    record(3, base + Duration::from_secs(2));
+    cache.prune(now + Duration::from_millis(1));
+    // 1 expired, 2 yielded to capacity, and 5 survived its old marker.
+    for i in 1..=5 {
+        let (height, _, hash) = pipeline_cache_keys(i);
+        assert_eq!(cache.lookup(&hash).is_some(), i >= 3);
+        assert_eq!(cache.pending_blocks.contains_key(&height), i >= 3);
+    }
+    assert_eq!(cache.entry_count.load(AtomicOrdering::Relaxed), 3);
+    assert_eq!(cache.pending_count.load(AtomicOrdering::Relaxed), 3);
+    assert_eq!(cache.entry_order.lock().len(), 3);
+    assert_eq!(cache.pending_order.lock().len(), 3);
+}
+
+#[test]
+fn pipeline_status_cache_capacity_recovery_keeps_the_oldest_live_marker() {
+    let cache = PipelineStatusCache::with_limits(1, Duration::ZERO);
+    let now = Instant::now();
+    let entries = DashMap::new();
+    entries.insert(1, now);
+    let count = AtomicUsize::new(2);
+    let mut order = VecDeque::from([(now, 1)]);
+    cache.prune_index(
+        now,
+        &entries,
+        &count,
+        &mut order,
+        &AtomicBool::new(false),
+        |at| {
+            // Model a concurrent removal on another shard after the initial count check.
+            count.fetch_sub(1, AtomicOrdering::Relaxed);
+            *at
+        },
+    );
+    assert_eq!(count.load(AtomicOrdering::Relaxed), 1);
+    assert!(entries.contains_key(&1));
+    assert_eq!(order, [(now, 1)]);
+}
+
+#[test]
+fn pipeline_status_cache_compacts_removed_keys_at_zero_ttl() {
+    let cache = PipelineStatusCache::with_limits(2, Duration::ZERO);
+    let base = Instant::now();
+    let (_, _, hash) = pipeline_cache_keys(1);
+    let live = base + Duration::from_secs(1);
+    for i in 0..1_100 {
+        cache.record_entry_inner(
+            hash,
+            PipelineStatusEntry::at_time(
+                PipelineStatusKind::Queued,
+                None,
+                None,
+                if i % 2 == 0 { base } else { live },
+            ),
+        );
+        assert!(cache.remove_entry_by_hash(&hash));
+    }
+    cache.record_entry_inner(
+        hash,
+        PipelineStatusEntry::at_time(PipelineStatusKind::Queued, None, None, live),
+    );
+    cache.prune(live + Duration::from_secs(1));
+    assert_eq!(cache.lookup(&hash).unwrap().observed_at, live);
+    assert_eq!(*cache.entry_order.lock(), [(live, hash)]);
+    assert_eq!(cache.entry_count.load(AtomicOrdering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn original_history_pool_refusal_preserves_pending_status_and_refuses_visibility_and_health()
 {
@@ -448,8 +561,14 @@ async fn original_history_pool_refusal_preserves_pending_status_and_refuses_visi
             StatusCode::TOO_MANY_REQUESTS
         );
     }
+    let endpoint = app.endpoint_execution.budget();
+    let endpoint_held = endpoint
+        .try_reserve_bytes(endpoint.limit_bytes() - endpoint.reserved_bytes())
+        .unwrap();
     assert_eq!(
-        routing::handle_version(app.state.clone()).await.status(),
+        routing::handle_version(&app.endpoint_execution, app.state.clone())
+            .await
+            .status(),
         StatusCode::TOO_MANY_REQUESTS,
         "latest-version read cannot report missing genesis under capacity pressure"
     );
@@ -469,6 +588,14 @@ async fn original_history_pool_refusal_preserves_pending_status_and_refuses_visi
             StatusCode::TOO_MANY_REQUESTS
         );
     }
+    drop(endpoint_held);
+    assert_eq!(
+        routing::handle_version(&app.endpoint_execution, app.state.clone())
+            .await
+            .status(),
+        StatusCode::OK,
+        "a released endpoint can read history while State and Explorer are occupied"
+    );
     drop(occupied);
     drop(occupied_cold);
     let outcome = owner

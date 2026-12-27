@@ -11,6 +11,14 @@
 //!
 //! - **Selected SoraFS authorities.** Granted heads, pending proposals and unprocessed leases
 //!   retain the exact selected authority services and original completion closure.
+//! - **Priced private settlement bundles** (`crate::private_swap`). A bundle whose priced Prepare
+//!   is registered and that has neither completed nor been released
+//!   (`world.priced_settlement_bundles`): its note-pool resources and its swap pool's exclusion
+//!   key stay locked until the Commit record that completes it or, after its expiry, its release.
+//! - **Atomic private settlement bundles** (`crate::private_settlement`). A bundle whose
+//!   all-Prepare barrier is registered and that neither Finalize, Abort nor expiry has released
+//!   (`world.private_settlement_lock_counts`). Its nullifiers, outputs, recipients and append
+//!   capacity stay reserved until one of them runs.
 //!
 //! A restriction never removes settlement authority (§7.1):
 //!
@@ -62,6 +70,29 @@
 //! completions are native and invoke no IVM contract, so unlike controlled locks they retain no
 //! host profile.
 //!
+//! **Priced settlement steps.** Recording a Commit certificate of a registered priced bundle and
+//! releasing the bundle after its expiry complete it. Any fee-paying account may run either, and
+//! neither adds exposure: a record carries a certificate its committee already signed, the last
+//! one applies exactly the registered legs and pool transition, and a release returns exactly the
+//! registered locks. Registering a priced Prepare is new work. Both continuations are native and
+//! invoke no IVM contract. Until each registration captures its own completion closure, the
+//! predecessor's bindings of both continuations stay pinned while a bundle is registered.
+//!
+//! **Atomic settlement steps.** Finalize and Abort of a registered atomic bundle complete it:
+//! Finalize applies exactly the registered legs against the Prepare locks and Abort returns
+//! exactly those locks, so neither adds exposure, and both run under closed admission and
+//! completion-only. Registering an all-Prepare barrier is new work. Expiry is a block-start
+//! release that needs no binding. Both completions are native and invoke no IVM contract; the
+//! predecessor's bindings of both stay pinned while a bundle is registered.
+//!
+//! **KAGEMUSHA ledger steps.** The `KagemushaWalletLedgerV1` instruction carries issuance and redemption
+//! ([`kagemusha_ledger_step`]): registering a reserve, installing a verifier pack, activating a
+//! wallet and issuing a Load are new work, and every other action completes issued exposure, so
+//! completion-only stops new Loads without stopping redemption. The Spartan Unload completes an
+//! installed scheme's reserve. Ordinary issuance pins the ledger completion graph until
+//! the selected producer's authenticated count reaches zero. Earlier unattributed issuance
+//! conservatively retains that graph. The separate Spartan transition check still applies.
+//!
 //! **Registered obligations.** An account, or the account that controls a contract's lifecycle,
 //! registers an obligation with the kernel ([`registry`]): the record in
 //! `world.runtime_obligations` commits to the exact instructions that complete it and captures
@@ -94,12 +125,15 @@ use iroha_data_model::{
         escrow_control::{
             CancelControlledAssetLockV1, DrawdownControlledAssetLockV1, ExpireControlledAssetLockV1,
         },
+        private_settlement::{AbortAtomicPrivateSettlementV1, FinalizeAtomicPrivateSettlementV1},
+        private_swap::{RecordPricedSettlementCommitV1, ReleaseExpiredPricedSettlementV1},
         sumeragi_amx::{
             ExpireAmxV1, RelayAmxHandoffV1, RelayAmxPreparedV1, RelayGlobalAmxHandoffV1,
             SettleAmxV1,
         },
         wire_id_of,
     },
+    nexus::{PricedBundleIdV1, PricedBundleStateV1},
     runtime::{
         definition::{
             BindingV1, DefinitionDescriptorV1, DefinitionId, DefinitionLookup, RestrictionV1,
@@ -322,22 +356,146 @@ pub fn amx_step(instruction: &InstructionBox) -> Option<(AmxParticipation, Step)
     Some((participation, Step::Complete))
 }
 
+/// The priced bundle `instruction` continues and how (`crate::private_swap`): the bundle of the
+/// Commit certificate it records, or the bundle it releases after expiry. Both complete it.
+/// Registering a priced Prepare starts new work, and every other instruction acts on no priced
+/// bundle.
+pub fn priced_settlement_step(instruction: &InstructionBox) -> Option<(PricedBundleIdV1, Step)> {
+    let instruction = instruction.as_any();
+    if let Some(record) = instruction.downcast_ref::<RecordPricedSettlementCommitV1>() {
+        return Some((record.certificate.body.bundle_id, Step::Complete));
+    }
+    instruction
+        .downcast_ref::<ReleaseExpiredPricedSettlementV1>()
+        .map(|release| (release.bundle_id, Step::Complete))
+}
+
+/// The atomic private settlement bundle `instruction` completes (`crate::private_settlement`):
+/// the bundle a Finalize carrier settles or an Abort carrier terminates. Both complete it.
+/// Registering an all-Prepare barrier starts new work, and every other instruction acts on no
+/// atomic bundle.
+pub fn atomic_settlement_step(instruction: &InstructionBox) -> Option<(iroha_crypto::Hash, Step)> {
+    let instruction = instruction.as_any();
+    if let Some(finalize) = instruction.downcast_ref::<FinalizeAtomicPrivateSettlementV1>() {
+        return Some((finalize.commit_bundle.manifest.bundle_id, Step::Complete));
+    }
+    instruction
+        .downcast_ref::<AbortAtomicPrivateSettlementV1>()
+        .map(|abort| (abort.manifest.bundle_id, Step::Complete))
+}
+
+/// How a KAGEMUSHA ledger action affects its scheme's reserve (`crate::kagemusha_wallet_v1`).
+///
+/// `KagemushaWalletLedgerV1` carries issuance and redemption on one wire, so a restriction of its
+/// definition sees each action through this classification. Registering a reserve, installing a
+/// verifier pack, activating a wallet and issuing a Load start new work: they add exposure. Every
+/// other action completes exposure already issued, or protects a holder on the way to completing
+/// it, and adds none: Unload, its native-suffix stages and ClaimFee pay a retained claim at most
+/// once; CloseLoads fixes a retiring wallet's last Load; Abandon ends an unused enrollment; and the
+/// three Retain actions keep the immutable certificate, credential and Request that Unload and
+/// ClaimFee verify against. The ledger handler still checks the registered reserve, wallet and
+/// claim, so the classification changes no monetary rule: it only lets completion-only run them.
+pub fn kagemusha_ledger_step(instruction: &InstructionBox) -> Option<Step> {
+    use iroha_data_model::isi::kagemusha_wallet::{
+        KagemushaWalletLedgerActionV1 as Action, KagemushaWalletLedgerV1,
+    };
+    let ledger = instruction
+        .as_any()
+        .downcast_ref::<KagemushaWalletLedgerV1>()?;
+    match ledger.action {
+        Action::Register { .. }
+        | Action::InstallVerifierPack { .. }
+        | Action::Activate(_)
+        | Action::IssueLoad { .. } => None,
+        Action::Abandon(_)
+        | Action::CloseLoads(_)
+        | Action::Unload(_)
+        | Action::ClaimFee(_)
+        | Action::RetainCertificate { .. }
+        | Action::RetainCredential { .. }
+        | Action::RetainRequest(_)
+        | Action::SuffixUnloadBegin { .. }
+        | Action::SuffixUnloadAppend { .. }
+        | Action::SuffixUnloadFinalize { .. } => Some(Step::Complete),
+    }
+}
+
 /// How `instruction` acts on a live obligation of `world`, if it does.
 pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
+    if let Some(settlement) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::game::SettleStockSessionV1>()
+    {
+        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
+        return (super::stock_replay::selected(world.runtime_selection.get())
+            && world
+                .replay_game_sessions
+                .get(&settlement.session_id)
+                .is_some_and(|session| {
+                    session.profile_id == stock_replay_profile_id_v1()
+                        && matches!(
+                            session.phase,
+                            GamePhaseV1::AwaitingProof
+                                | GamePhaseV1::ForcedCommit
+                                | GamePhaseV1::ForcedReveal
+                        )
+                }))
+        .then_some(Step::Complete);
+    }
+    if let Some(checkpoint) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::game::CommitStockCheckpointV1>(
+    ) {
+        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
+        // This certificate only protects already admitted stakes. It cannot open a
+        // lobby, add a player or increase exposure. The handler still checks every signature.
+        return (super::stock_replay::selected(world.runtime_selection.get())
+            && world
+                .replay_game_sessions
+                .get(&checkpoint.session_id)
+                .is_some_and(|session| {
+                    session.profile_id == stock_replay_profile_id_v1()
+                        && matches!(
+                            session.phase,
+                            GamePhaseV1::Playing
+                                | GamePhaseV1::ForcedCommit
+                                | GamePhaseV1::SelectingCheckpoint
+                        )
+                }))
+        .then_some(Step::Complete);
+    }
     if let Some(request) = instruction.as_any().downcast_ref::<
         iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
     >() {
         return crate::kagemusha_wallet_v1::spartan::completes_reserve(world, request)
             .then_some(Step::Complete);
     }
+    if let Some(step) = kagemusha_ledger_step(instruction) {
+        return Some(step);
+    }
     if let Some((escrow_id, step)) = escrow_step(instruction) {
         return world
             .asset_escrows
             .get(&escrow_id)
             .is_some_and(|record| is_live(record.status))
+            .then_some(step);
+    }
+    if let Some((bundle_id, step)) = priced_settlement_step(instruction) {
+        return matches!(
+            world.priced_settlement_bundles.get(&bundle_id),
+            Some(PricedBundleStateV1::Registered(_))
+        )
+        .then_some(step);
+    }
+    if let Some((bundle_id, step)) = atomic_settlement_step(instruction) {
+        // A bundle is registered while its staged Prepare locks are counted.
+        return world
+            .private_settlement_lock_counts
+            .get(&bundle_id)
+            .is_some()
             .then_some(step);
     }
     if let Some(step) = content_step(instruction, world) {
@@ -382,7 +540,8 @@ fn content_step(
 
     let content = super::content_publish_permission::selected(world.runtime_selection.get());
     let scoped = super::state_scope_permission::selected(world.runtime_selection.get());
-    if !content && !scoped {
+    let service = super::soracloud_service_permission::selected(world.runtime_selection.get());
+    if !content && !scoped && !service {
         return None;
     }
     let raw = instruction.as_any();
@@ -402,6 +561,7 @@ fn content_step(
             _ => None,
         })?;
     (((content && revoke.object.name() == super::content_publish_permission::NAME)
+        || (service && revoke.object.name() == super::soracloud_service_permission::NAME)
         || (scoped && revoke.object.name() == super::state_scope_permission::NAME))
         && world
             .account_permissions
@@ -499,6 +659,20 @@ const AMX_DECISION_COMPLETIONS: [&str; 3] = [
 const AMX_SETTLEMENT_COMPLETIONS: [&str; 2] =
     [SettleAmxV1::WIRE_ID, RelayGlobalAmxHandoffV1::WIRE_ID];
 
+/// Wire IDs of the two continuations of a registered priced bundle: its Commit records and its
+/// release after expiry.
+const PRICED_SETTLEMENT_COMPLETIONS: [&str; 2] = [
+    RecordPricedSettlementCommitV1::WIRE_ID,
+    ReleaseExpiredPricedSettlementV1::WIRE_ID,
+];
+
+/// Wire IDs of the two completions of a registered atomic private settlement bundle: Finalize
+/// and Abort. Expiry is a block-start release and needs no binding.
+const ATOMIC_SETTLEMENT_COMPLETIONS: [&str; 2] = [
+    FinalizeAtomicPrivateSettlementV1::WIRE_ID,
+    AbortAtomicPrivateSettlementV1::WIRE_ID,
+];
+
 /// Live obligations whose completion needs the same instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -508,11 +682,31 @@ enum Class {
     AmxDecision,
     /// AMX escrows a participant has not settled.
     AmxSettlement,
+    /// Registered priced private settlement bundles.
+    // TODO: capture each registration's completion closure by definition id when it registers,
+    // as the selected native AMX capture does (`super::native_amx_capture`): the bundle as the
+    // obligation, both Commit records and the release as its bounded continuations, with its
+    // verifier, authority, storage and budget definitions and persistence and closure-gap
+    // checks. A change set could then rebind the continuations beside the retained code; until
+    // then the predecessor graph of both continuations stays pinned, as for uncaptured escrows.
+    PricedSettlement,
+    /// Registered atomic private settlement bundles, which hold staged Prepare locks.
+    // TODO: capture each registration's completion closure when it registers, as for priced
+    // bundles above; until then the predecessor graph of Finalize and Abort stays pinned.
+    AtomicSettlement,
+    OrdinaryRedemption,
 }
 
 impl Class {
     /// Every class, in the order [`stranded`] checks them.
-    const ALL: [Self; 3] = [Self::Escrow, Self::AmxDecision, Self::AmxSettlement];
+    const ALL: [Self; 6] = [
+        Self::Escrow,
+        Self::AmxDecision,
+        Self::AmxSettlement,
+        Self::PricedSettlement,
+        Self::AtomicSettlement,
+        Self::OrdinaryRedemption,
+    ];
 
     /// The kind of the class's obligations and what they await.
     const fn kind(self) -> (ObligationKindV1, &'static str) {
@@ -520,6 +714,17 @@ impl Class {
             Self::Escrow => (ObligationKindV1::Escrow, ""),
             Self::AmxDecision => (ObligationKindV1::AmxParticipation, " awaiting a decision"),
             Self::AmxSettlement => (ObligationKindV1::AmxParticipation, " awaiting settlement"),
+            Self::PricedSettlement => (
+                ObligationKindV1::Escrow,
+                " held by priced private settlement bundles",
+            ),
+            Self::OrdinaryRedemption => {
+                (ObligationKindV1::Escrow, " held for KAGEMUSHA redemption")
+            }
+            Self::AtomicSettlement => (
+                ObligationKindV1::Escrow,
+                " held by atomic private settlement bundles",
+            ),
         }
     }
 
@@ -529,11 +734,17 @@ impl Class {
             Self::Escrow => escrow_completions(),
             Self::AmxDecision => AMX_DECISION_COMPLETIONS.to_vec(),
             Self::AmxSettlement => AMX_SETTLEMENT_COMPLETIONS.to_vec(),
+            Self::PricedSettlement => PRICED_SETTLEMENT_COMPLETIONS.to_vec(),
+            Self::AtomicSettlement => ATOMIC_SETTLEMENT_COMPLETIONS.to_vec(),
+            Self::OrdinaryRedemption => {
+                vec![iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID]
+            }
         }
     }
 
     /// Whether the completions' native code can invoke IVM contracts, so the predecessor's
-    /// admitted host profiles stay executable too: controlled locks can, AMX cannot.
+    /// admitted host profiles stay executable too: controlled locks can, AMX and private
+    /// settlement cannot.
     const fn invokes_contracts(self) -> bool {
         matches!(self, Self::Escrow)
     }
@@ -565,6 +776,11 @@ pub struct LiveObligations {
     amx_decisions: usize,
     /// AMX escrows this root holds as a participant and has not settled.
     amx_settlements: usize,
+    /// Registered priced private settlement bundles, which hold note-pool locks.
+    priced_bundles: usize,
+    /// Registered atomic private settlement bundles, which hold staged Prepare locks.
+    atomic_bundles: usize,
+    ordinary_redemption: bool,
     /// Selected SoraFS authority custody and pending Parliament certificates.
     sorafs_authorities: usize,
     /// The distinct completion closures of the live obligations registered through the kernel,
@@ -588,8 +804,9 @@ impl LiveObligations {
         self
     }
 
-    /// The custody and participation obligations of `world`: escrows, native game transfers, AMX and
-    /// selected SoraFS authorities. [`Self::with_registered`] adds the registered ones.
+    /// The custody and participation obligations of `world`: escrows, native game transfers, AMX,
+    /// selected SoraFS authorities and registered priced bundles. [`Self::with_registered`] adds the
+    /// obligations registered through the kernel.
     pub(crate) fn of(world: &crate::state::WorldTransaction<'_, '_>) -> Self {
         let sorafs_authorities =
             if super::sorafs_authority_enabled(world.runtime_selection.get()).ok() == Some(true) {
@@ -643,6 +860,13 @@ impl LiveObligations {
                         && super::native_escrow_capture::pins_predecessor(world, id)
                 })
                 .count(),
+            priced_bundles: world
+                .priced_settlement_bundles
+                .iter()
+                .filter(|(_, state)| matches!(state, PricedBundleStateV1::Registered(_)))
+                .count(),
+            atomic_bundles: world.private_settlement_lock_counts.len(),
+            ordinary_redemption: crate::kagemusha_wallet_v1::redemption::live(world),
             ..amx
         }
     }
@@ -665,6 +889,9 @@ impl LiveObligations {
                 .filter(|entry| entry.decided.is_none())
                 .count(),
             amx_settlements: participant.map_or(0, unsettled_escrows),
+            priced_bundles: 0,
+            atomic_bundles: 0,
+            ordinary_redemption: false,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }
@@ -777,6 +1004,9 @@ impl LiveObligations {
             Class::Escrow => self.escrows,
             Class::AmxDecision => self.amx_decisions,
             Class::AmxSettlement => self.amx_settlements,
+            Class::PricedSettlement => self.priced_bundles,
+            Class::AtomicSettlement => self.atomic_bundles,
+            Class::OrdinaryRedemption => self.ordinary_redemption as usize,
         }
     }
 }
@@ -801,8 +1031,24 @@ impl LiveObligations {
             captured_game: Vec::new(),
             amx_decisions: decisions,
             amx_settlements: settlements,
+            priced_bundles: 0,
+            atomic_bundles: 0,
+            ordinary_redemption: false,
             sorafs_authorities: 0,
             registered: Vec::new(),
+        }
+    }
+
+    /// How many registered priced bundles are live.
+    pub(crate) const fn priced_bundles(&self) -> usize {
+        self.priced_bundles
+    }
+
+    /// `bundles` registered atomic private settlement bundles and nothing else.
+    pub(crate) fn with_atomic_bundles(bundles: usize) -> Self {
+        Self {
+            atomic_bundles: bundles,
+            ..Self::default()
         }
     }
 }
@@ -840,7 +1086,7 @@ fn binding<'a>(selection: &'a RootSelectionV1, wire_id: &str) -> Option<&'a Bind
 
 /// Whether `selection` binds `wire_id` to an interface and an implementation it executes: both
 /// retained and neither disabled. Closed admission and completion-only still execute.
-pub(super) fn executable(selection: &RootSelectionV1, wire_id: &str) -> bool {
+pub(crate) fn executable(selection: &RootSelectionV1, wire_id: &str) -> bool {
     binding(selection, wire_id).is_some_and(|bound| {
         executes(selection, bound.interface) && executes(selection, bound.implementation)
     })

@@ -41,7 +41,7 @@ def _output_stage(root: Path, suffix: str = "A1b2C3d4") -> Path:
 def _artifact_and_manifest() -> tuple[bytes, dict[str, object]]:
     abi_hash = bytes.fromhex("ab" * 32)
     artifact = bytearray(b"IVM\0")
-    artifact.extend((1, 1, 0, 0))
+    artifact.extend((1, 1, 0))
     artifact.extend((0).to_bytes(8, "little"))
     artifact.append(1)
     artifact.extend(abi_hash)
@@ -118,10 +118,33 @@ def test_semantic_expectation_derives_only_platform_independent_fields() -> None
     assert MODULE._semantic_expectation(artifact, manifest) == {
         "code_hash_hex": MODULE._contract_hash(artifact),
         "abi_hash_hex": "ab" * 32,
-        "header_len": 49,
-        "code_offset": 58,
+        "header_len": 48,
+        "code_offset": 57,
         "entrypoint_count": 1,
     }
+
+
+def test_semantic_expectation_accepts_a_nonzero_c10_trace_bound() -> None:
+    artifact, manifest = _artifact_and_manifest()
+    changed = bytearray(artifact)
+    changed[6] = 1
+    changed[7:15] = (255).to_bytes(8, "little")
+    artifact = bytes(changed)
+    manifest["code_hash"] = f"hash:{MODULE._contract_hash(artifact).upper()}#1234"
+    assert MODULE._semantic_expectation(artifact, manifest)["header_len"] == 48
+
+
+@pytest.mark.parametrize(("mode", "bound"), [(0, 1), (1, 0), (2, 0), (3, 1)])
+def test_semantic_expectation_rejects_bad_c10_trace_metadata(
+    mode: int,
+    bound: int,
+) -> None:
+    artifact, manifest = _artifact_and_manifest()
+    changed = bytearray(artifact)
+    changed[6] = mode
+    changed[7:15] = bound.to_bytes(8, "little")
+    with pytest.raises(MODULE.FixtureError, match="unsupported execution metadata"):
+        MODULE._semantic_expectation(bytes(changed), manifest)
 
 
 def test_fixture_document_has_no_host_tool_or_binary_identity() -> None:

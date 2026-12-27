@@ -25,6 +25,7 @@ import org.hyperledger.iroha.sdk.client.transport.TransportResponse;
 import org.hyperledger.iroha.sdk.core.model.ContractInvocation;
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys;
 import org.junit.jupiter.api.Test;
 
 /** Java applications use the Kotlin-owned authenticated contract preparation API. */
@@ -57,7 +58,7 @@ public final class ContractCallJavaConsumerTest {
     final String nonce = "java-contract-prepare";
     final ToriiCanonicalRequestAuth auth =
         new ToriiCanonicalRequestAuth(
-            authority, RequestSigner.ed25519(key.getPrivate()), timestamp, nonce);
+            authority, RequestSigner.ed25519(key.getPrivate()), timestamp, nonce, TestEd25519Keys.rawPublicKey(key.getPublic()));
 
     assertThrows(
         CompletionException.class,
@@ -82,7 +83,7 @@ public final class ContractCallJavaConsumerTest {
 
     final KeyPair foreign = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
     final ToriiCanonicalRequestAuth foreignAuth = new ToriiCanonicalRequestAuth(
-        account(foreign), RequestSigner.ed25519(foreign.getPrivate()), timestamp, nonce);
+        account(foreign), RequestSigner.ed25519(foreign.getPrivate()), timestamp, nonce, TestEd25519Keys.rawPublicKey(foreign.getPublic()));
     assertThrows(
         IllegalArgumentException.class,
         () -> transport.prepareContractCall(

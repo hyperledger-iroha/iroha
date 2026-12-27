@@ -608,7 +608,8 @@ public final class HttpClientTransportExactReadTests {
         "alice@universal",
         HttpClientTransportExactReadTests::signPrivacyRequest,
         Long.valueOf(1_700_000_000_000L),
-        nonce);
+        nonce,
+        org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
   }
 
   private static KeyPair generatePrivacyKeyPair() {

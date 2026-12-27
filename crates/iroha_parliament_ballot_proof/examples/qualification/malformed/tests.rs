@@ -84,6 +84,7 @@ fn outcome_and_summary_preserve_rejection_classes_and_extrema() {
         incremental_peak_bytes: 10,
         allocation_calls: 4,
         allocated_bytes: 40,
+        scheduling: Usage::default(),
     });
     let summary = summarize_metrics("test", &metrics);
     assert_eq!(

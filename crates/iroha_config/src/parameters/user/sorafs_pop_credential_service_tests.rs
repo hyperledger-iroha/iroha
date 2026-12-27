@@ -7,8 +7,8 @@ fn ed25519_public_hex(seed: u8) -> String {
 fn valid_config() -> SorafsPopCredentialService {
     SorafsPopCredentialService {
         enabled: true,
-        issuer_state_dir: PathBuf::from("/var/lib/iroha/sorafs/pop/issuer"),
-        wallet_state_dir: PathBuf::from("/var/lib/iroha/sorafs/pop/wallet"),
+        issuer_state_dir: absolute_fixture_path("var/lib/iroha/sorafs/pop/issuer"),
+        wallet_state_dir: absolute_fixture_path("var/lib/iroha/sorafs/pop/wallet"),
         issuer_policy_digest_hex: Some("41".repeat(32)),
         issuer_id: Some("pop-issuer-sora-foundation".to_owned()),
         issuer_signer_handle: Some("software://sorafs/pop-credentials/primary".to_owned()),

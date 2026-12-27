@@ -19,7 +19,11 @@ impl<K: Key, V: Value, A, M: StorageMode<K, V>> Detached<K, V, A, M> {
     /// A retained absent preimage stays absent; an untouched key comes from the
     /// original private current tree. Replacement is already reflected in those
     /// trees, so this never consults the discarded tip or a fresh State view.
-    pub fn get_before_block(&self, key: &K) -> Option<&V> {
+    pub fn get_before_block<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         match self.revert.get(key) {
             Some(previous) => previous.as_ref(),
             None => self.blocks.get(key),

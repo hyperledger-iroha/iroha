@@ -62,41 +62,57 @@ pub fn serialize_block(world: &WorldBlock<'_>, out: &mut String) {
     serialize_fields!(world, out, serialize_block);
 }
 
+// Both committed snapshots and frozen overlays must use the same service
+// inventory and exact MV framing. Only the borrowed storage accessor differs.
+macro_rules! bounded_service_fields {
+    ($world:expr, $out:expr, $serialize:ident) => {{
+        bounded_service_fields!(@fields $world, $out, $serialize;
+            store capacity_fee_ledger,
+            store capacity_disputes,
+            store provider_credit_ledger,
+            cell sorafs_pricing,
+            store soradns_directory_records,
+            store soradns_directory_pending,
+            store soradns_directory_history,
+            store soradns_directory_prev_of,
+            store soradns_directory_revocations,
+            store soradns_release_signers,
+            cell soradns_directory_latest,
+            cell soradns_rotation_policy,
+            cell soradns_last_publish_ms,
+            cell soradns_history_len,
+        )
+    }};
+    (@fields $world:expr, $out:expr, $serialize:ident; $($kind:ident $field:ident,)*) => {{
+        use json::JsonWriteSink as _;
+        $(
+            $out.push_str(concat!(",\"", stringify!($field), "\":"))?;
+            bounded_service_fields!(@one $kind, $world, $out, $serialize, $field)?;
+        )*
+        Ok(())
+    }};
+    (@one cell, $world:expr, $out:expr, $serialize:ident, $field:ident) => {
+        $out.value(&$world.$field)
+    };
+    (@one store, $world:expr, $out:expr, $serialize:ident, $field:ident) => {
+        snapshot_storage::$serialize(&$world.$field, $out)
+    };
+}
+
 /// Append exact service envelopes through the bounded checkpoint destination.
 pub(crate) fn serialize_block_bounded(
     world: &WorldBlock<'_>,
     out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
 ) -> Result<(), json::BoundedJsonError> {
-    use json::JsonWriteSink as _;
-    macro_rules! stores { ($($field:ident),*) => {$(
-        out.push_str(concat!(",\"", stringify!($field), "\":"))?;
-        snapshot_storage::serialize_block_bounded(&world.$field, out)?;
-    )*}; }
-    macro_rules! cells { ($($field:ident),*) => {$(
-        out.push_str(concat!(",\"", stringify!($field), "\":"))?;
-        out.value(&world.$field)?;
-    )*}; }
-    stores!(
-        capacity_fee_ledger,
-        capacity_disputes,
-        provider_credit_ledger
-    );
-    cells!(sorafs_pricing);
-    stores!(
-        soradns_directory_records,
-        soradns_directory_pending,
-        soradns_directory_history,
-        soradns_directory_prev_of,
-        soradns_directory_revocations,
-        soradns_release_signers
-    );
-    cells!(
-        soradns_directory_latest,
-        soradns_rotation_policy,
-        soradns_last_publish_ms,
-        soradns_history_len
-    );
-    Ok(())
+    bounded_service_fields!(world, out, serialize_block_bounded)
+}
+
+/// Append the same envelopes directly from the committed State.
+pub(crate) fn serialize_bounded(
+    world: &World,
+    out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
+) -> Result<(), json::BoundedJsonError> {
+    bounded_service_fields!(world, out, serialize_bounded)
 }
 
 fn invalid(message: impl Into<String>) -> json::Error {

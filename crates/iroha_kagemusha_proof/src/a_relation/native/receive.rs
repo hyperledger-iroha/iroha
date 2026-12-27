@@ -9,62 +9,59 @@
 //! hard predecessor/Q proof and all selected deciding claims; it never replaces a
 //! soft failure with acceptance.
 
-mod circuit;
-pub use circuit::PredicateInputs;
-mod session;
-
-#[cfg(test)]
-mod tests;
-
-pub use circuit::StageCircuit;
-pub use session::{
-    ACheckpoint, CheckpointKind, CheckpointLayout, Prover, RetainedSession, Session, Terminal,
-    WCheckpoint,
-};
-
-use core::fmt;
-use std::sync::Arc;
-
 use ff::{Field, PrimeField};
-use iroha_pasta::{
-    Ep, EpAffine, Eq, EqAffine, Fp, Fq, msm::MemoryBudget, poseidon::hash_with_domain,
+use group::CurveAffine;
+use iroha_pasta::{CancellationToken, Ep, EpAffine, Eq, EqAffine, Fp, Fq, msm::MemoryBudget};
+use iroha_plonk::{
+    VerifyingKey,
+    cs::InstanceType,
+    frontend::{Error as LayoutError, Layouter},
+    pcs::ipa::PinnedParams,
+    transcript::generator_coordinates,
 };
-use iroha_plonk::{DescriptorBinding, VerifyingKey, cs::InstanceType, pcs::ipa::PinnedParams};
 use iroha_plonk_gadgets::{bytes::p_bytes_native, statement::foreign_limbs};
-use iroha_plonk_recursion::{
-    AccumulatorT, FoldConfig, FoldInput, create_fold, obligation::ledger::Variant,
-    verifier::VerifierPlan,
-};
+use iroha_plonk_recursion::{AccumulatorT, FoldInput, K, obligation::ledger::Variant};
 
-use super::support::{
-    self, active_context, exact_context, frame, internal_public, mode_words, object_digest,
-    omega_instances, opening_pallas_cancellable, opening_vesta_cancellable, push_pallas,
-    q_sigma_part, select_pallas_cancellable, select_vesta_cancellable, stage_digest,
-    terminal_digest, vesta_words,
+pub use super::staged::{PredecessorInput, QInput, TERMINAL_RANGE_BUSES, Terminal};
+use super::{
+    Error,
+    cells::StageConfig,
+    staged::{self, Incoming, StagedRelation},
+    support::{
+        active_context, check_hard_own_receipt_slot, decide_exported_selection, decided_selection,
+        exact_context, frame, mode_words, object_digest, push_pallas, q_sigma_part, vesta_words,
+    },
 };
 use crate::{
     a_relation::{
-        AProofPlan, QProofPlan,
+        AProofPlan, LINEAGE_FIELDS,
         context::{ContextObjectSpec, ContextPlan},
+        incoming_transport::IncomingTransportPlan,
         own::OwnPolicy,
         receive::{
             MAX_OMEGA_RAW_BYTES, MAX_SIGMA_RAW_BYTES, PAYMENT_PROOF_BUDGET,
             PAYMENT_RAW_PROOF_BUDGET, ReceiveStagePlan,
         },
+        schedule::compiled::OperationSchedule,
     },
     admin_sigma::StateWitness,
-    circuit::{PrefixMode, RelationShape},
     operation_relation::objects::ObjectKind,
     q_sigma::{QSigmaPlan, native::IncomingMode},
-    tree::IndexedInsert,
+    tree::{IndexedInsert, IndexedLeaf},
     witness::{NativeStep, SigmaRelation, StepWitness},
 };
-use circuit::Stage;
+
+mod circuit;
+pub use circuit::PredicateInputs;
+
+#[cfg(test)]
+#[path = "receive/original/tests.rs"]
+mod original_tests;
+#[cfg(test)]
+mod tests;
 
 /// Internal A circuits use the fixed tagged-four range layout.
 pub const INTERNAL_RANGE_BUSES: usize = 4;
-/// The operation terminal uses the common tagged-three catalog layout.
-pub const TERMINAL_RANGE_BUSES: usize = 3;
 /// Five A stages separated by four authenticated W continuations.
 pub const A_STAGE_COUNT: usize = 5;
 /// Exact internal wrapper count for the fixed Receive owner sequence.
@@ -72,87 +69,22 @@ pub const W_STAGE_COUNT: usize = A_STAGE_COUNT - 1;
 /// Maximum combined original Omega/public and sigma bytes within Payment.
 pub const MAX_PAYMENT_ORIGINAL_BYTES: usize = PAYMENT_RAW_PROOF_BUDGET;
 
-/// Native source/artifact/proof error. No failure changes monetary state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Original local checkpoint read refusal; no invalid-input or proof verdict completed.
-    DecodeResource(norito::core::DecodeLocalRefusal),
-    /// Explicit cancellation; no proof failure or burn verdict is produced.
-    Cancelled,
-    /// An installed key, descriptor, parameter set or fixed schedule differs.
-    Artifact,
-    /// Exact source shape, canonical claim or admitted envelope is invalid.
-    Input,
-    /// A hard proof or selected accumulator fails full verification.
-    Proof,
-    /// Circuit assignment or proving fails.
-    Prover,
-}
-impl From<super::proving::Error> for Error {
-    fn from(error: super::proving::Error) -> Self {
-        match error {
-            super::proving::Error::Cancelled => Self::Cancelled,
-            super::proving::Error::Artifact => Self::Artifact,
-            super::proving::Error::Prover => Self::Prover,
-        }
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "native Receive: {self:?}")
-    }
-}
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::DecodeResource(original) => Some(original),
-            _ => None,
-        }
-    }
-}
-impl From<norito::core::DecodeAttemptError> for Error {
-    fn from(error: norito::core::DecodeAttemptError) -> Self {
-        error
-            .into_local_refusal()
-            .map_or(Self::Input, Self::DecodeResource)
-    }
-}
-impl Error {
-    /// Whether the operation was cancelled instead of proving an invalid input.
-    pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled)
-    }
-}
-
-impl From<support::Error> for Error {
-    fn from(error: support::Error) -> Self {
-        match error {
-            support::Error::Cancelled => Self::Cancelled,
-            support::Error::Input => Self::Input,
-            support::Error::Proof => Self::Proof,
-        }
-    }
-}
-
-/// Original verified Q proof and its exact descriptor-shaped public columns.
-#[derive(Clone, Debug)]
-pub struct QInput {
-    /// Original unframed proof bytes.
-    pub proof: Vec<u8>,
-    /// Exact public columns; result and mode exports remain circuit-bound.
-    pub instances: Vec<Vec<Fq>>,
-}
-
-/// Hard predecessor proof and both original full-k16 transported claims.
-#[derive(Clone, Debug)]
-pub struct PredecessorInput {
-    /// Descriptor-sized unframed proof.
-    pub proof: Vec<u8>,
-    /// Canonical Pallas accumulator bytes.
-    pub pallas: [u8; 544],
-    /// Canonical Vesta accumulator bytes.
-    pub vesta: [u8; 544],
-}
+/// Immutable complete five-stage Receive metadata, pinned by artifact installation.
+pub type Plan = staged::Plan<Relation>;
+/// Checked hard originals coupled to this exact full-envelope owner plan.
+pub type Prepared = staged::Prepared<Relation>;
+/// Actual fixed-profile Receive A circuit; its metadata comes only from the installed plan.
+pub type StageCircuit = staged::Stage<Relation>;
+/// Installed A1–A5 and W0–W3 verifier metadata for the complete Receive owner schedule.
+pub type Prover = staged::Prover<Relation>;
+/// Source-bound Receive session.
+pub type Session<'a> = staged::Session<'a, Relation>;
+/// Verified Receive preparation detached between fold calls.
+pub type RetainedSession = staged::RetainedSession<Relation>;
+/// Fully verified Receive A checkpoint.
+pub type ACheckpoint = staged::ACheckpoint<Relation>;
+/// Fully verified Receive W checkpoint.
+pub type WCheckpoint = staged::WCheckpoint<Relation>;
 
 /// Complete Receive state transition and exact depth32 map routes.
 #[derive(Clone, Debug)]
@@ -218,15 +150,24 @@ pub struct Inputs {
     pub incoming: IncomingWitness,
 }
 
-/// Immutable complete five-stage Receive metadata, pinned by artifact installation.
+/// Fixed owners of one installed Receive or renewed Receive.
 #[derive(Clone, Debug)]
-pub struct Plan {
-    stage: ReceiveStagePlan,
+pub struct Relation {
+    stages: ReceiveStagePlan,
     policy: OwnPolicy,
-    predecessor_key: VerifyingKey<Ep>,
-    pallas: PinnedParams<Ep>,
-    vesta: PinnedParams<Eq>,
 }
+
+/// Checked Receive originals beside the Q and predecessor proofs.
+pub struct Originals {
+    transition: Transition,
+    incoming_statement: [Fp; 26],
+    /// The step witness and its native evaluation, absent from a blank source.
+    step: Option<(StepWitness<Fp>, NativeStep<Fp>)>,
+    objects: [Vec<u8>; 9],
+    commitments: Vec<[Fp; 3]>,
+    incoming: IncomingWitness,
+}
+
 impl Plan {
     /// Pin the exact full-envelope schedule for Receive or renewed Receive.
     /// # Errors
@@ -257,85 +198,64 @@ impl Plan {
         {
             return Err(Error::Artifact);
         }
-        let incoming =
-            crate::a_relation::incoming_transport::IncomingTransportPlan::new(&operation)
-                .map_err(|_| Error::Artifact)?;
-        if incoming.payload_length().map_err(|_| Error::Artifact)? > MAX_OMEGA_RAW_BYTES {
-            return Err(Error::Artifact);
-        }
-        validate_transport_profile(
-            incoming.payload_length().map_err(|_| Error::Artifact)?,
-            operation
-                .sigma_class(QSigmaPlan::INCOMING)
-                .ok_or(Error::Artifact)?
-                .verifier()
-                .proof_length(),
-        )?;
-        pallas.require_k(16).map_err(|_| Error::Artifact)?;
-        vesta.require_k(16).map_err(|_| Error::Artifact)?;
-        let predecessor = operation.omega().ok_or(Error::Artifact)?;
-        let d = predecessor.binding().descriptor();
-        if predecessor_key.descriptor_digest() != predecessor.binding().digest()
-            || d.k != 16
-            || d.instance_lengths != [1, 2, 16]
-            || d.instance_types.as_deref()
-                != Some(&[
-                    InstanceType::Bounded,
-                    InstanceType::Field,
-                    InstanceType::Bounded,
-                ])
-        {
-            return Err(Error::Artifact);
-        }
-        predecessor_key
-            .kagemusha_digest(predecessor.binding())
+        let payload = IncomingTransportPlan::new(&operation)
+            .and_then(|incoming| incoming.payload_length())
             .map_err(|_| Error::Artifact)?;
-        let context =
-            crate::a_relation::schedule::compiled::OperationSchedule::for_variant(variant)
-                .bind(
-                    operation,
-                    ReceiveStagePlan::context_specs(
-                        variant,
-                        MAX_OMEGA_RAW_BYTES,
-                        MAX_SIGMA_RAW_BYTES,
-                    )
+        if payload > MAX_OMEGA_RAW_BYTES {
+            return Err(Error::Artifact);
+        }
+        validate_transport_profile(payload, class.verifier().proof_length())?;
+        let context = OperationSchedule::for_variant(variant)
+            .bind(
+                operation,
+                ReceiveStagePlan::context_specs(variant, MAX_OMEGA_RAW_BYTES, MAX_SIGMA_RAW_BYTES)
                     .map_err(|_| Error::Artifact)?,
-                )
-                .map_err(|_| Error::Artifact)?;
-        let stage = ReceiveStagePlan::new(context, policy).map_err(|_| Error::Artifact)?;
-        Ok(Self {
-            stage,
-            policy,
-            predecessor_key,
-            pallas,
-            vesta,
-        })
+            )
+            .map_err(|_| Error::Artifact)?;
+        let stages = ReceiveStagePlan::new(context, policy).map_err(|_| Error::Artifact)?;
+        Self::installed(Relation { stages, policy }, predecessor_key, pallas, vesta)
     }
-    /// Exact authenticated context, task owners and Q partitions.
-    pub const fn context(&self) -> &ContextPlan {
-        self.stage.context()
-    }
-    /// Verify hard originals and retain all soft proposals for their circuit owners.
+}
+
+impl Prover {
+    /// Derive the three nonproof Receive predicates using the same bounded circuit
+    /// owners. Actual Q/A/W/Omega and complete decisions remain mandatory.
     /// # Errors
-    /// Over-envelope input, wrong exact tape shape, hard proof or deciding obligation.
-    pub fn prepare(&self, input: Inputs, budget: MemoryBudget) -> Result<Prepared, Error> {
-        self.prepare_cancellable(input, budget, None)
+    /// Invalid source binding, authenticated route or predicate assignment.
+    pub fn propose_nonproof(&self, input: PredicateInputs) -> Result<[bool; 3], Error> {
+        self.plan.propose_nonproof(input)
     }
-    /// Execute the same native check with an explicit operation signal.
-    /// # Errors
-    /// As the ordinary entry point, or cancellation without a partial verdict.
-    pub fn prepare_cancellable(
-        &self,
+}
+
+impl StagedRelation for Relation {
+    const FRAME: &'static str = "iroha.kagemusha.native.receive.checkpoint.v1";
+    const A_STAGES: &'static [usize] = &[A_STAGE_COUNT];
+    const INTERNAL_RANGE_BUSES: usize = INTERNAL_RANGE_BUSES;
+    const TAPED_PROOFS: bool = false;
+    const RECHECKS_A: bool = true;
+
+    type Inputs = Inputs;
+    type Originals = Originals;
+
+    fn context(&self) -> &ContextPlan {
+        self.stages.context()
+    }
+
+    // Every soft proposal is retained for its circuit owner.
+    fn prepare(
+        plan: &Plan,
         input: Inputs,
         budget: MemoryBudget,
-        cancellation: Option<&iroha_pasta::CancellationToken>,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<Prepared, Error> {
-        iroha_pasta::CancellationToken::checkpoint(cancellation).map_err(|_| Error::Cancelled)?;
-        let program = self.context().operation();
-        let omega = program.omega().ok_or(Error::Artifact)?;
-        let sigma = program.sigma_plan().map_err(|_| Error::Artifact)?;
+        let relation = &plan.relation;
+        let sigma = plan
+            .context()
+            .operation()
+            .sigma_plan()
+            .map_err(|_| Error::Artifact)?;
         check_payment_original_sizes(input.objects[4].len(), input.objects[5].len())?;
-        let specs = self.context().object_specs();
+        let specs = plan.context().object_specs();
         for (index, raw) in input.objects.iter().enumerate() {
             if !matches!(index, 4 | 5)
                 && raw.len()
@@ -344,15 +264,18 @@ impl Plan {
                 return Err(Error::Input);
             }
         }
-        support::check_hard_own_receipt_slot(
+        let transition = input.transition;
+        let (before, after) = (&transition.before.lineage, &transition.after.lineage);
+        check_hard_own_receipt_slot(
             &input.objects[6],
             &input.q[ReceiveStagePlan::SIGNATURE_Q].instances,
-            self.stage
+            relation
+                .stages
                 .signature_schema(ReceiveStagePlan::SIGNATURE_Q)
                 .ok_or(Error::Artifact)?
                 .slots()
                 .len(),
-            core::array::from_fn(|i| input.transition.before.lineage[9 + i]),
+            core::array::from_fn(|i| before[9 + i]),
         )?;
         // The step witness must evaluate, rule for rule, to the exact statement Advance
         // committed; A1 then proves that relation inline.
@@ -361,322 +284,195 @@ impl Plan {
             return Err(Error::Input);
         }
         let native = input.step.evaluate(SigmaRelation::RECEIVE);
-        if !native.violations.is_empty() || native.statement != input.transition.statement {
+        if !native.violations.is_empty() || native.statement != transition.statement {
             return Err(Error::Input);
         }
-        let pallas =
-            AccumulatorT::from_bytes(&input.predecessor.pallas).map_err(|_| Error::Input)?;
-        let vesta = AccumulatorT::from_bytes(&input.predecessor.vesta).map_err(|_| Error::Input)?;
-        pallas
-            .decide_cancellable(&self.pallas, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-        vesta
-            .decide_cancellable(&self.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-        let key_digest = self
-            .predecessor_key
-            .kagemusha_digest(omega.binding())
-            .map_err(|_| Error::Artifact)?;
-        if input.transition.before.lineage[17] != key_digest
-            || input.transition.after.lineage[17] != key_digest
-        {
+        // The successor continues the predecessor's common Omega key.
+        if after[LINEAGE_FIELDS - 1] != before[LINEAGE_FIELDS - 1] {
             return Err(Error::Input);
         }
-        let public = omega_instances(
-            terminal_digest(&input.transition.before.lineage, &pallas.as_input())?,
-            &vesta,
-        )?;
-        iroha_plonk::verifier::verify_full_cancellable(
-            &self.pallas,
-            omega.binding(),
-            &self.predecessor_key,
-            &public,
-            &input.predecessor.proof,
-            budget,
-            cancellation,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        let opening = opening_pallas_cancellable(
-            &self.pallas,
-            omega.binding(),
-            &self.predecessor_key,
-            &public,
-            &input.predecessor.proof,
-            budget,
-            cancellation,
-        )?;
-        let predecessor = Head {
-            state: input.transition.before,
-            key: self.predecessor_key.clone(),
-            proof: input.predecessor.proof,
-            pallas,
-            vesta,
-            opening,
-        };
-        let mut q = Vec::with_capacity(2);
-        for (index, source) in input.q.into_iter().enumerate() {
-            let fixed = program.q(index).ok_or(Error::Artifact)?;
-            iroha_plonk::verifier::verify_full_cancellable(
-                fixed.verifier().params(),
-                fixed.verifier().binding(),
-                &fixed.key,
-                &source.instances,
-                &source.proof,
-                budget,
-                cancellation,
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-            let opening = opening_pallas_cancellable(
-                fixed.verifier().params(),
-                fixed.verifier().binding(),
-                &fixed.key,
-                &source.instances,
-                &source.proof,
-                budget,
-                cancellation,
-            )?;
-            q.push(QSource {
-                plan: fixed.clone(),
-                proof: source.proof,
-                instances: source.instances,
-                opening,
-            });
-        }
-        let part = q_sigma_part(&q[0].instances, sigma)?;
-        part.decide_cancellable(&self.vesta, budget, cancellation)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
-                } else {
-                    Error::Proof
-                }
-            })?;
-        validate_modes(&input.incoming)?;
-        let selected_pallas = [
-            select_pallas_cancellable(
-                &self.pallas,
-                &input.incoming.pallas.as_input(),
-                input.incoming.modes[0],
-                input.incoming.pallas_corrections[0],
-                budget,
-                cancellation,
-            )?,
-            select_pallas_cancellable(
-                &self.pallas,
-                &input.incoming.opening,
-                input.incoming.modes[1],
-                input.incoming.pallas_corrections[1],
-                budget,
-                cancellation,
-            )?,
-        ];
+        let predecessor =
+            plan.verify_predecessor(input.predecessor, before, budget, cancellation)?;
+        let q_openings = plan.verify_q(&input.q, budget, cancellation)?;
+        let part = q_sigma_part(&input.q[0].instances, sigma)?;
+        part.decide_cancellable(&plan.vesta, budget, cancellation)?;
+        let incoming = input.incoming;
+        validate_modes(&incoming)?;
+        let selected = [incoming.pallas.as_input(), incoming.opening.clone()]
+            .iter()
+            .zip(incoming.modes)
+            .zip(incoming.pallas_corrections)
+            .map(|((original, mode), correction)| {
+                decided_selection(
+                    &plan.pallas,
+                    original,
+                    mode,
+                    correction,
+                    budget,
+                    cancellation,
+                )
+            })
+            .collect::<Result<_, _>>()?;
         // The terminal exports original V and its mode, while native preparation
         // separately decides the exact selected replacement before any proof work.
-        let _selected_vesta = select_vesta_cancellable(
-            &self.vesta,
-            &input.incoming.vesta.as_input(),
-            input.incoming.modes[2],
-            input.incoming.vesta_correction,
+        decide_exported_selection(
+            &plan.vesta,
+            &incoming.vesta.as_input(),
+            incoming.modes[2],
+            incoming.vesta_correction,
             budget,
             cancellation,
         )?;
-        let commitments = object_commitments(specs, &input.objects)?;
-        let incoming_head = Head {
-            state: StateWitness {
-                core: [Fp::ZERO; 29],
-                rest: [Fp::ZERO; 6],
-                lineage: input.incoming.public,
-            },
-            key: self.predecessor_key.clone(),
-            proof: vec![],
-            pallas: input.incoming.pallas,
-            vesta: input.incoming.vesta,
-            opening: input.incoming.opening,
-        };
-        let source = Arc::new(Source {
-            own: Own {
-                witness: input.transition,
-                send: SendStatement {
-                    statement: input.incoming_statement,
-                },
-                step: Some((input.step, native)),
-                incoming_sigma: input.objects[5].clone(),
-                sigma_plan: sigma.clone(),
-                part,
-            },
-            incoming: input.objects[4].clone(),
-            objects: input.objects,
-            commitments,
-            predecessor,
-            incoming_head,
-            q,
-            plan: self.stage.clone(),
-            policy: self.policy,
-            variant: program.frame().variant(),
-            params: self.pallas.clone(),
-            vparams: self.vesta.clone(),
-            results: input.incoming.results,
-            modes: input.incoming.modes,
-            public_valid: input.incoming.public_valid,
-            pallas_corrections: input.incoming.pallas_corrections,
-            vesta_correction: input.incoming.vesta_correction,
-            selected_pallas,
-        });
         Ok(Prepared {
-            plan: self.clone(),
-            source,
+            plan: plan.clone(),
+            originals: Originals {
+                transition,
+                incoming_statement: input.incoming_statement,
+                step: Some((input.step, native)),
+                commitments: object_commitments(specs, &input.objects)?,
+                objects: input.objects,
+                incoming,
+            },
+            predecessor,
+            q: input.q.into(),
+            q_openings,
+            part,
+            selected,
         })
     }
-}
 
-#[derive(Clone)]
-struct QSource {
-    plan: QProofPlan,
-    proof: Vec<u8>,
-    instances: Vec<Vec<Fq>>,
-    opening: FoldInput<Ep>,
-}
-#[derive(Clone)]
-struct Head {
-    state: StateWitness,
-    key: VerifyingKey<Ep>,
-    proof: Vec<u8>,
-    pallas: AccumulatorT<Ep>,
-    vesta: AccumulatorT<Eq>,
-    opening: FoldInput<Ep>,
-}
-#[derive(Clone)]
-struct SendStatement {
-    statement: [Fp; 26],
-}
-#[derive(Clone)]
-struct Own {
-    witness: Transition,
-    send: SendStatement,
-    /// The step witness and its native evaluation, absent for a blank source.
-    step: Option<(StepWitness<Fp>, NativeStep<Fp>)>,
-    incoming_sigma: Vec<u8>,
-    sigma_plan: QSigmaPlan,
-    part: FoldInput<Eq>,
-}
-impl Own {
-    /// The `σ_recv` relation A1 proves inline, with absorbed prefixes.
-    fn shape() -> RelationShape {
-        RelationShape::new(SigmaRelation::RECEIVE, PrefixMode::Absorbed)
-    }
-}
-struct Source {
-    own: Own,
-    predecessor: Head,
-    incoming_head: Head,
-    q: Vec<QSource>,
-    plan: ReceiveStagePlan,
-    policy: OwnPolicy,
-    variant: Variant,
-    objects: [Vec<u8>; 9],
-    commitments: Vec<[Fp; 3]>,
-    incoming: Vec<u8>,
-    params: PinnedParams<Ep>,
-    vparams: PinnedParams<Eq>,
-    results: [bool; 4],
-    modes: [IncomingMode; 4],
-    public_valid: bool,
-    pallas_corrections: [EpAffine; 2],
-    vesta_correction: EqAffine,
-    selected_pallas: [FoldInput<Ep>; 2],
-}
-impl Source {
-    fn mode_words(&self, index: usize) -> [Fp; 3] {
-        mode_words(self.modes[index])
-    }
-}
-
-/// Checked hard originals coupled to this exact full-envelope owner plan.
-#[derive(Clone)]
-pub struct Prepared {
-    plan: Plan,
-    source: Arc<Source>,
-}
-impl Prepared {
-    fn first(
-        &self,
-        tape: iroha_plonk_recursion::FoldTape<Ep>,
-        config: &FoldConfig,
-    ) -> Result<Stage, Error> {
-        let (fold, pallas) = create_fold(
-            &self.plan.pallas,
-            &[
-                self.source.predecessor.pallas.as_input(),
-                self.source.predecessor.opening.clone(),
-            ],
-            tape,
-            iroha_plonk_recursion::FoldPurpose::AInitial,
-            config,
-        )
-        .map_err(|error| {
-            if error.is_cancelled() {
-                Error::Cancelled
-            } else {
-                Error::Proof
-            }
-        })?;
-        pallas
-            .decide_cancellable(
-                &self.plan.pallas,
-                config.kernel_budget,
-                config.cancellation.as_ref(),
-            )
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    Error::Cancelled
+    fn blank(plan: &Plan) -> Result<Originals, Error> {
+        let specs = plan.context().object_specs();
+        let state = StateWitness {
+            core: [Fp::ZERO; 29],
+            rest: [Fp::ZERO; 6],
+            lineage: [Fp::ZERO; LINEAGE_FIELDS],
+        };
+        let insertion = IndexedInsert {
+            leaf: IndexedLeaf::default(),
+            leaf_slot: 0,
+            leaf_siblings: [Fp::ZERO; 32],
+            slot: 1,
+            slot_siblings: [Fp::ZERO; 32],
+        };
+        let pallas = AccumulatorT::<Ep>::new(EpAffine::generator(), [Fq::ONE; K])
+            .map_err(|_| Error::Artifact)?;
+        let vesta = AccumulatorT::<Eq>::new(EqAffine::generator(), [Fp::ONE; K])
+            .map_err(|_| Error::Artifact)?;
+        Ok(Originals {
+            transition: Transition {
+                before: state,
+                after: state,
+                statement: [Fp::ZERO; 26],
+                consumed: insertion,
+                credit: insertion,
+                insert: false,
+            },
+            incoming_statement: [Fp::ZERO; 26],
+            step: None,
+            objects: core::array::from_fn(|index| {
+                if matches!(index, 4 | 5) {
+                    vec![]
                 } else {
-                    Error::Proof
+                    vec![0; specs[index].capacity as usize]
                 }
-            })?;
-        Ok(Stage {
-            source: self.source.clone(),
-            continuation: None,
-            pallas: pallas.clone(),
-            fold: crate::private_fold::PrivateFoldBytes::from_fold(fold),
-            known: true,
+            }),
+            commitments: vec![[Fp::ZERO; 3]; specs.len()],
+            incoming: IncomingWitness {
+                public: [Fp::ZERO; LINEAGE_FIELDS],
+                public_valid: false,
+                opening: pallas.as_input(),
+                results: [false; 4],
+                modes: [IncomingMode::Trivial; 4],
+                pallas_corrections: [*pallas.g(); 2],
+                vesta_correction: *vesta.g(),
+                pallas,
+                vesta,
+            },
         })
     }
-    /// Construct the real A1 relation and its exact public frame for artifact tooling.
-    /// # Errors
-    /// A failed two-input predecessor fold or public-frame conversion.
-    pub fn first_circuit(
-        &self,
-        tape: iroha_plonk_recursion::FoldTape<Ep>,
-        config: &FoldConfig,
-    ) -> Result<(StageCircuit, Vec<Fp>), Error> {
-        let inner = self.first(tape, config)?;
-        let public = stage_public(&inner)?;
-        Ok((StageCircuit { inner }, public))
+
+    fn states(originals: &Originals) -> [&StateWitness; 2] {
+        [&originals.transition.before, &originals.transition.after]
     }
+
+    fn context_words(source: &Prepared) -> Result<Vec<Fp>, Error> {
+        let originals = &source.originals;
+        let incoming = &originals.incoming;
+        let mut words = source.transition_words(&[
+            &originals.transition.statement,
+            &originals.incoming_statement,
+        ])?;
+        words.extend(incoming.public);
+        words.push(Fp::from(u64::from(incoming.public_valid)));
+        push_pallas(&mut words, &incoming.pallas.as_input())?;
+        words.extend(vesta_words(&incoming.vesta.as_input()));
+        // A bounded column commits its native word; any other scalar both foreign limbs.
+        for (index, q) in source.q.iter().enumerate() {
+            let types = column_types(source.plan.context(), index).ok_or(Error::Artifact)?;
+            if types.len() != q.instances.len() {
+                return Err(Error::Input);
+            }
+            for (column, ty) in q.instances.iter().zip(types) {
+                for value in column {
+                    if matches!(*ty, InstanceType::Bounded | InstanceType::Bits(0..=253)) {
+                        words.push(
+                            Option::<Fp>::from(Fp::from_repr(value.to_repr()))
+                                .ok_or(Error::Input)?,
+                        );
+                    } else {
+                        words.extend(foreign_limbs(value).map(Fp::from_u128));
+                    }
+                }
+            }
+        }
+        words.extend(originals.commitments.iter().flatten());
+        words.extend(incoming.results.map(|v| Fp::from(u64::from(v))));
+        push_pallas(&mut words, &incoming.opening)?;
+        words.extend(incoming.modes.into_iter().flat_map(mode_words));
+        for point in &incoming.pallas_corrections {
+            let (x, y) = generator_coordinates::<Ep>(point);
+            words.extend([x, y]);
+        }
+        let (x, y) = generator_coordinates::<Eq>(&incoming.vesta_correction);
+        for coordinate in [x, y] {
+            words.extend(foreign_limbs(&coordinate).map(Fp::from_u128));
+        }
+        Ok(words)
+    }
+
+    /// The original incoming Vesta claim; Omega performs its committed mode selection.
+    fn incoming(
+        source: &Prepared,
+        _: MemoryBudget,
+        _: Option<&CancellationToken>,
+    ) -> Result<Incoming, Error> {
+        let incoming = &source.originals.incoming;
+        Ok(Incoming {
+            vesta: incoming.vesta.clone(),
+            mode: incoming.modes[2],
+            correction: incoming.vesta_correction,
+        })
+    }
+
+    fn synthesize(
+        stage: &StageCircuit,
+        config: StageConfig,
+        layouter: impl Layouter<Fp>,
+    ) -> Result<(), LayoutError> {
+        circuit::synthesize(stage, config, layouter)
+    }
+}
+
+/// Declared public column types of one installed Q.
+fn column_types(context: &ContextPlan, index: usize) -> Option<&[InstanceType]> {
+    let descriptor = context
+        .operation()
+        .q(index)?
+        .verifier()
+        .binding()
+        .descriptor();
+    descriptor.instance_types.as_deref()
 }
 
 fn validate_transport_profile(omega: usize, sigma: usize) -> Result<(), Error> {
@@ -767,103 +563,4 @@ fn object_commitments(
             })
         })
         .collect()
-}
-
-fn context_digest(source: &Source) -> Result<Fp, Error> {
-    let mut words = source.plan.context().schema().to_vec();
-    words.extend(source.own.witness.statement);
-    words.extend(source.own.send.statement);
-    let before = &source.own.witness.before;
-    let after = &source.own.witness.after;
-    words.extend(before.core);
-    words.extend(before.rest);
-    words.extend(before.lineage);
-    push_pallas(&mut words, &source.predecessor.pallas.as_input())?;
-    words.extend(vesta_words(&source.predecessor.vesta.as_input()));
-    words.extend(after.core);
-    words.extend(after.rest);
-    words.extend(after.lineage);
-    words.extend(source.incoming_head.state.lineage);
-    words.push(Fp::from(u64::from(source.public_valid)));
-    push_pallas(&mut words, &source.incoming_head.pallas.as_input())?;
-    words.extend(vesta_words(&source.incoming_head.vesta.as_input()));
-    for q in &source.q {
-        let types = q
-            .plan
-            .verifier()
-            .binding()
-            .descriptor()
-            .instance_types
-            .as_ref()
-            .ok_or(Error::Artifact)?;
-        if types.len() != q.instances.len() {
-            return Err(Error::Input);
-        }
-        for (column, ty) in q.instances.iter().zip(types) {
-            for value in column {
-                if matches!(*ty, InstanceType::Bounded | InstanceType::Bits(0..=253)) {
-                    words.push(
-                        Option::<Fp>::from(Fp::from_repr(value.to_repr())).ok_or(Error::Input)?,
-                    );
-                } else {
-                    words.extend(foreign_limbs(value).map(Fp::from_u128));
-                }
-            }
-        }
-    }
-    words.extend(source.commitments.iter().flatten().copied());
-    words.extend(source.results.map(|v| Fp::from(u64::from(v))));
-    push_pallas(&mut words, &source.incoming_head.opening)?;
-    for mode in source.modes {
-        words.extend(mode_words(mode));
-    }
-    for point in source.pallas_corrections {
-        let (x, y) = iroha_plonk::transcript::generator_coordinates::<Ep>(&point);
-        words.extend([x, y]);
-    }
-    let (x, y) = iroha_plonk::transcript::generator_coordinates::<Eq>(&source.vesta_correction);
-    for v in [x, y] {
-        words.extend(foreign_limbs(&v).map(Fp::from_u128));
-    }
-    Ok(hash_with_domain(u64::from_le_bytes(*b"kgwctx_1"), &words))
-}
-
-fn stage_public(c: &Stage) -> Result<Vec<Fp>, Error> {
-    let root = context_digest(&c.source)?;
-    let Some(continuation) = &c.continuation else {
-        return Ok(internal_public(
-            &c.source.vparams,
-            stage_digest(c.source.plan.context(), 0, root, &c.pallas)?,
-            &c.source.own.part,
-        )?);
-    };
-    if !continuation.plan.is_terminal() {
-        let digest = stage_digest(
-            c.source.plan.context(),
-            continuation.plan.stage(),
-            root,
-            &c.pallas,
-        )?;
-        return Ok(internal_public(
-            &c.source.vparams,
-            digest,
-            &continuation.vesta.as_input(),
-        )?);
-    }
-    let mut words = vec![
-        terminal_digest(&c.source.own.witness.after.lineage, &c.pallas.as_input())?,
-        Fp::from(16),
-    ];
-    words.extend(vesta_words(&continuation.vesta.as_input()));
-    words.extend(vesta_words(&c.source.predecessor.vesta.as_input()));
-    words.extend(vesta_words(&c.source.incoming_head.vesta.as_input()));
-    words.extend(c.source.mode_words(2));
-    let (x, y) = iroha_plonk::transcript::generator_coordinates::<Eq>(&c.source.vesta_correction);
-    for v in [x, y] {
-        words.extend(foreign_limbs(&v).map(Fp::from_u128));
-    }
-    if words.len() != 69 {
-        return Err(Error::Input);
-    }
-    Ok(words)
 }

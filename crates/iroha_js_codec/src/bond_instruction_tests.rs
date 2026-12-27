@@ -623,14 +623,12 @@ fn vault_vectors() -> Value {
             .into_iter()
             .map(|id| {
                 let vault = bond_vault_account_id(&id);
-                object([
-                    ("bond", value(&id)),
-                    ("account", value(&vault)),
-                    (
-                        "public_key_hex",
-                        Value::String(hex::encode(vault.expect_single_signatory().to_bytes().1)),
-                    ),
-                ])
+                let expected = AccountId::protocol(
+                    iroha_data_model::account::protocol_domains::BOND_VAULT,
+                    &[id.aid_bytes().as_slice()],
+                );
+                assert_eq!(vault, expected);
+                object([("bond", value(&id)), ("account", value(&vault))])
             })
             .collect(),
     )

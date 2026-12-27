@@ -5,7 +5,7 @@ ROOT_DIR="${PRIVACY_SWIFT_SDK_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && 
 SWIFTC_BIN="${PRIVACY_SWIFT_SDK_SWIFTC_BIN:-swiftc}"
 SWIFT_BIN="${PRIVACY_SWIFT_SDK_SWIFT_BIN:-swift}"
 source "${ROOT_DIR}/ci/privacy_sdk_cargo_lockfile.sh"
-PYTHON_BIN="${MOBILE_SDK_PYTHON_BINARY:-${PRIVACY_SWIFT_SDK_PYTHON_BIN:-}}"
+PYTHON_BIN="${MOBILE_SDK_PYTHON_BINARY:-}"
 APPLE_ARTIFACT_CHECKER="${ROOT_DIR}/scripts/check_mobile_sdk_artifacts.sh"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -18,7 +18,6 @@ if [[ "${MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT:-}" != "1" ]]; then
 fi
 if [[ -z "${MOBILE_SDK_APPLE_ARTIFACT_DIR:-}" || \
   -z "${MOBILE_SDK_SWIFT_SCRATCH_DIR:-}" || \
-  -z "${MOBILE_SDK_PYTHON_BINARY:-}" || \
   -z "${PYTHON_BIN}" ]]; then
   echo "error: authenticated external Apple artifact, Swift scratch, and Python paths are required" >&2
   exit 1

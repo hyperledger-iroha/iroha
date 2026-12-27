@@ -4,7 +4,8 @@ use super::*;
 use crate::state::StateReadOnly;
 use ff::PrimeField as _;
 use iroha_data_model::{
-    confidential::ConfidentialStatus, prelude::AccountId, proof::VerifyingKeyRecord,
+    confidential::ConfidentialStatus, kaigi::KaigiRecord, prelude::AccountId,
+    proof::VerifyingKeyRecord,
 };
 use kaigi_zk::authorization_v1::{
     KAIGI_AUTHORIZATION_PUBLIC_INPUTS_SCHEMA_V1, KaigiAuthorizationActionV1,
@@ -33,6 +34,25 @@ pub fn authorization_fixture_v1(
     action: KaigiAuthorizationActionV1,
     secret: u64,
 ) -> AuthorizationFixtureV1 {
+    let context = authorization_v1::context_from_ledger_v1(
+        *state.network_id(),
+        &record.id,
+        &record.host,
+        subject,
+        sequence,
+        zk::kaigi_client_v1::KaigiAuthorizationStateV1::from_record(record, subject, action)
+            .unwrap(),
+    )
+    .unwrap();
+    prove_authorization_v1(state, context, secret)
+}
+
+/// Install the governed authorization key and prove one context with it.
+pub fn prove_authorization_v1(
+    state: &mut StateTransaction<'_, '_>,
+    context: kaigi_zk::authorization_v1::KaigiAuthorizationContextV1,
+    secret: u64,
+) -> AuthorizationFixtureV1 {
     let key = zk::native_pipa_r::kaigi_verifying_key(NativeRelationV1::Authorization).unwrap();
     let hash = zk::hash_vk(&key);
     let mut vk = VerifyingKeyRecord::new(
@@ -54,16 +74,6 @@ pub fn authorization_fixture_v1(
         backend: zk::ZK_BACKEND_NATIVE_PIPA_R.into(),
         name: "kaigi-authorization-v1-tests".into(),
     });
-    let context = authorization_v1::context_from_ledger_v1(
-        *state.network_id(),
-        &record.id,
-        &record.host,
-        subject,
-        sequence,
-        action,
-        &record.roster_root(),
-    )
-    .unwrap();
     let mut secret = Fp::from(secret).to_repr();
     let witness = KaigiAuthorizationWitnessV1::take_blinding(&mut secret).unwrap();
     assert_eq!(secret, [0; 32]);
@@ -77,7 +87,7 @@ pub fn authorization_fixture_v1(
         nullifier: KaigiParticipantNullifier {
             digest: KaigiAuthorizationScalarV1::from_le_bytes(outputs.nullifier.to_repr()).unwrap(),
         },
-        root: record.roster_root(),
+        root: Hash::from_marked_bytes(context.pre_roster_root).unwrap(),
         proof: norito::encode_canonical(&envelope).unwrap(),
     }
 }

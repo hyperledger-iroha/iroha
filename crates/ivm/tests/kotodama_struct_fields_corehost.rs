@@ -14,13 +14,13 @@ fn struct_fields_lower_to_corehost_syscall_args() {
             kotoage fn main() authorize(TransferDomain) {
                 let args = TransferArgs {
                     domain: DomainId::parse("wonderland.universal"),
-                    to: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+                    to: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
                 };
                 ledger::domain::transfer(source: context::authority(), domain: args.domain, destination: args.to);
             }
         }
     "#;
-    let compiler = KotodamaCompiler::new_c10();
+    let compiler = KotodamaCompiler::new();
     let prog = compiler
         .compile_source(src)
         .expect("compile Kotodama with struct fields");

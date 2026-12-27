@@ -163,8 +163,8 @@ get fun `test ten thousand rotations preserve the exact account layout and DAG s
                 expectSteadyGas(mutate signedKeyChangeGas, gas);
             }
         } else {
-            // the cheap path publishes no certificate and records nothing anew
-            expectEvents(res, [rotated]);
+            // The cheap path repeats only the authenticated id before rotation.
+            expectEvents(res, [eventCheckpointed(height, x.id()), rotated]);
             expect(gas < 58000).toBeTrue();
             if (isHeartbeat) {
                 expectSteadyGas(mutate cheapHeartbeatGas, gas);

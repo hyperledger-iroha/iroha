@@ -29,6 +29,7 @@ def _auth(captured: list[bytes]) -> ToriiCanonicalRequestAuth:
         signer=sign,
         timestamp_ms=4_102_444_801_000,
         nonce="artifact-read",
+        public_key=bytes(32),
     )
 
 

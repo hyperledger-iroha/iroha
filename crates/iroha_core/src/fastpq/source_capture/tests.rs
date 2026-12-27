@@ -10,7 +10,7 @@ use iroha_data_model::{
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::topology::LaneId;
 use iroha_primitives::numeric::Quantity;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 
 // The synthetic source entries are internally derived calls; this fixture has no
 // external transaction wires. Source identities are committed separately.
@@ -776,16 +776,8 @@ fn counted_preflight_matches_buffered_canonical_frames_for_transcript_encodings(
                 let policy = MultisigPolicy::new(
                     2,
                     vec![
-                        MultisigMember::new(
-                            ALICE_ID.controller().expect_single_signatory().clone(),
-                            1,
-                        )
-                        .unwrap(),
-                        MultisigMember::new(
-                            BOB_ID.controller().expect_single_signatory().clone(),
-                            1,
-                        )
-                        .unwrap(),
+                        MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                        MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
                     ],
                 )
                 .unwrap();

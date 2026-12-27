@@ -13,7 +13,7 @@
 
 use super::{
     BFV_PROGRAM_IDENTIFIER_SLOT_COUNT, BFV_PROGRAM_MAX_INSTRUCTIONS, BFV_PROGRAM_REGISTER_COUNT,
-    BFV_PROGRAM_STATE_WIDTH, Hash, HiddenRamFheInstruction, HiddenRamFheProgram, RamLfeError,
+    BFV_PROGRAM_STATE_WIDTH, HiddenRamFheInstruction, HiddenRamFheProgram, RamLfeError,
     canonical::public_digest,
 };
 use crate::RAM_LFE_BFV_PLAINTEXT_MODULUS;
@@ -95,7 +95,7 @@ pub(super) const PLAINTEXT_SEMANTICS_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.plaintex
 
 /// Return the digest of [`RAM_LFE_V1_PLAINTEXT_SEMANTICS_DESCRIPTOR`].
 #[must_use]
-pub fn ram_lfe_v1_plaintext_semantics_hash() -> Hash {
+pub fn ram_lfe_v1_plaintext_semantics_hash() -> [u8; 48] {
     public_digest(
         PLAINTEXT_SEMANTICS_DOMAIN,
         RAM_LFE_V1_PLAINTEXT_SEMANTICS_DESCRIPTOR.as_bytes(),

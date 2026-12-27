@@ -48,7 +48,7 @@ final class KagemushaWalletLoadOriginalNativeV1Tests: XCTestCase {
       let selected = selected ?? selection
       // Same 32-byte Ed25519 seed as Rust vectors_tests::BENEFICIARY_SEED. This is test DATA.
       let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: payerSeed, count: 32))
-      let payer = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation)
+      let payer = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation, algorithm: "ed25519")
         .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
       XCTAssertTrue(payer.unicodeScalars.contains { $0.value > 0x7f }, "exercise canonical I105 kana")
       let url = try XCTUnwrap(URL(string: "https://example.test" + selected.path))

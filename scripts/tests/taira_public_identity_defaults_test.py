@@ -19,9 +19,12 @@ sys.modules[SPEC.name] = CONSTANTS
 SPEC.loader.exec_module(CONSTANTS)
 
 LIVE_GENESIS_HASH = (
-    "0466da18c70ca8cbd51b8cc60b1d4a4802fc5d7f928d505806d7cd6cb61d60ef"
+    "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91"
 )
 LIVE_NETWORK_ID = (
+    "hash:4978D0BD15FC32B834672B27BBD8A03653B1DF060A1EEE7E9374D29AF3886D91#6774"
+)
+PREVIOUS_NETWORK_ID = (
     "hash:0466DA18C70CA8CBD51B8CC60B1D4A4802FC5D7F928D505806D7CD6CB61D60EF#BA85"
 )
 RETIRED_NETWORK_ID = (
@@ -71,4 +74,6 @@ def test_every_canonical_public_default_uses_the_same_live_identity() -> None:
         ROOT / "configs/soranexus/taira/taira-canary-client.example.toml",
         ROOT / "configs/soranexus/taira/explorer.runtime-config.json",
     ):
-        assert RETIRED_NETWORK_ID not in path.read_text(encoding="utf-8")
+        source = path.read_text(encoding="utf-8")
+        assert PREVIOUS_NETWORK_ID not in source
+        assert RETIRED_NETWORK_ID not in source

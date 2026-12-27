@@ -3,6 +3,12 @@
 
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
 
+// Missing or malformed optional metadata must not displace a valid height.
+function rejectionBlockHeight(value) {
+  if (typeof value === "bigint") return value > 0n && value <= 0xffff_ffff_ffff_ffffn ? value : null;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 /** Read durable explorer diagnostics only when the exact requested hash is rejected. */
 export async function readExplorerTransactionRejection(load, hashHex) {
   const record = await load();
@@ -11,10 +17,7 @@ export async function readExplorerTransactionRejection(load, hashHex) {
   if (record?.hash !== expectedHash || record.status !== "Rejected") return null;
   const message = record.rejection_reason?.message;
   if (typeof message !== "string" || message.trim().length === 0 || message.length > 16_384) return null;
-  const block = record.block;
-  const blockHeight = (typeof block === "bigint" && block > 0n) ||
-    (Number.isSafeInteger(block) && block > 0) ? block : null;
-  return { rejectionReason: message, blockHeight };
+  return { rejectionReason: message, blockHeight: rejectionBlockHeight(record.block) };
 }
 
 /**
@@ -43,7 +46,7 @@ export async function observeTransactionRejection(openStream, hashHex, signal) {
           details = {
             rejectionCode: event.rejection_code,
             rejectionReason: event.rejection_reason,
-            blockHeight: event.block_height ?? null,
+            blockHeight: rejectionBlockHeight(event.block_height),
           };
           received();
           break;

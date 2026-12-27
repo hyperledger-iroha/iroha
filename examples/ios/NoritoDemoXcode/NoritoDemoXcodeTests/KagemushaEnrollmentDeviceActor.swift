@@ -30,6 +30,8 @@ import Foundation
       let actorPath: String
       let invocation: String
       let account: Data
+      /// The account's 32-byte Ed25519 public key, pinned beside the account original.
+      let accountPublicKey: Data
       let requestID: Data
       let session: KagemushaWalletEnrollmentSessionOriginalsV1?
       let group: String
@@ -55,20 +57,25 @@ import Foundation
         else { throw EnrollmentProbeFailure.input }
         var ids = Set<String>()
         var accountDigests = Set<String>()
-        var selected: (String, Data)?
+        var selected: (String, Data, Data)?
         for name in ["A", "B", "C"] {
           let actor = actors[name]!
-          guard Set(actor.keys) == ["id", "account"], let literal = actor["id"] as? String,
+          guard Set(actor.keys) == ["id", "account", "accountPublicKey"], let literal = actor["id"] as? String,
             let id = UUID(uuidString: literal)?.uuidString, id == literal,
             ids.insert(id).inserted
           else { throw EnrollmentProbeFailure.input }
-          let account = try files.pinned(EnrollmentProbePin(actor["account"]!), maximum: 4096)
-          guard !account.isEmpty,
+          let accountPin = try EnrollmentProbePin(actor["account"]!)
+          let keyPin = try EnrollmentProbePin(actor["accountPublicKey"]!)
+          guard keyPin.path != accountPin.path else { throw EnrollmentProbeFailure.input }
+          let account = try files.pinned(accountPin, maximum: 4096)
+          // Native checks the key against the account original (spec section 6.5).
+          let accountPublicKey = try files.pinned(keyPin, maximum: 32)
+          guard !account.isEmpty, accountPublicKey.count == 32,
             accountDigests.insert(EnrollmentProbeFiles.digest(account)).inserted
           else { throw EnrollmentProbeFailure.input }
-          if name == role { selected = (id, account) }
+          if name == role { selected = (id, account, accountPublicKey) }
         }
-        guard let (actorID, account) = selected else { throw EnrollmentProbeFailure.input }
+        guard let (actorID, account, accountPublicKey) = selected else { throw EnrollmentProbeFailure.input }
         var byPath: [String: EnrollmentProbePin] = [:]
         for row in catalog {
           let pin = try EnrollmentProbePin(row)
@@ -90,6 +97,7 @@ import Foundation
         self.actorPath = "actors/" + actorID
         self.invocation = invocation
         self.account = account
+        self.accountPublicKey = accountPublicKey
         self.requestID = Data(
           SHA256.hash(
             data: Data(
@@ -117,7 +125,7 @@ import Foundation
         self.identity = Data(
           ([
             role, actorID, EnrollmentProbeFiles.digest(account),
-            EnrollmentProbeFiles.digest(requestID),
+            EnrollmentProbeFiles.digest(accountPublicKey), EnrollmentProbeFiles.digest(requestID),
             EnrollmentProbeFiles.digest(Data(catalogIdentity.utf8)), bundleID, group,
           ].joined(separator: "\n") + "\n").utf8)
       }
@@ -324,7 +332,8 @@ import Foundation
           enrollment = try runtime.startEnrollment(session: session)
           installed = nil
         }
-        let original = try owner().begin(requestID: config.requestID, account: config.account)
+        let original = try owner().begin(
+          requestID: config.requestID, account: config.account, accountPublicKey: config.accountPublicKey)
         dispatch = original
         try output("dispatch.norito", original, sequence: sequence)
         try output(
@@ -346,7 +355,7 @@ import Foundation
       case "authorize":
         let signature = try input("signature", 64)
         guard signature.count == 64 else { throw EnrollmentProbeFailure.input }
-        switch try owner().authorize(accountSignature: signature) {
+        switch try owner().authorize(accountPublicKey: config.accountPublicKey, accountSignature: signature) {
         case .evidence: return "native-payment-key-evidence-ready"
         case .pending: return "native-pending"
         case .abandoned: return "native-abandoned"
@@ -380,7 +389,7 @@ import Foundation
       case "retain-request":
         let signature = try input("signature", 64)
         guard signature.count == 64 else { throw EnrollmentProbeFailure.input }
-        try request(owner().retainRequest(accountSignature: signature), sequence: sequence)
+        try request(owner().retainRequest(accountPublicKey: config.accountPublicKey, accountSignature: signature), sequence: sequence)
         return "native-durable-e5-exported"
       case "accept-result":
         let response = try input("response", ToriiKagemushaEnrollmentResponseV1.maximumBytes)

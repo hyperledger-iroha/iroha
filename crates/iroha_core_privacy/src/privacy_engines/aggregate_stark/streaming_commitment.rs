@@ -97,8 +97,35 @@ fn append_tile_with_cut_v1(
     cut: Option<&mut retained_commitment::RetainedMerkleCutV1>,
 ) -> Result<(), AggregateStarkErrorV1> {
     let first = accumulator.next_leaf;
-    let level = reduce_tile_at_level_v1(accumulator, nodes, first, 0, cut)?;
+    let level = reduce_tile_at_level_v1(accumulator, nodes, first, 0, cut.map(TileCutV1::Rows))?;
     accumulator.append_subtree_v1(level, nodes[0])
+}
+
+/// A tile retains at most one cut. Both owners reserve the complete capacity
+/// before hashing. Capture copies directly from the existing clearing tile.
+pub(super) enum TileCutV1<'a> {
+    Rows(&'a mut retained_commitment::RetainedMerkleCutV1),
+    Scalar(&'a mut retained_scalar_commitment::RetainedScalarCutV1),
+}
+
+impl TileCutV1<'_> {
+    fn level_v1(&self) -> usize {
+        match self {
+            Self::Rows(_) => retained_commitment::CUT_LEVEL_V1,
+            Self::Scalar(_) => retained_scalar_commitment::CUT_LEVEL_V1,
+        }
+    }
+
+    fn capture_v1(
+        &mut self,
+        first: usize,
+        nodes: &[PrivacyOuterDigestV1],
+    ) -> Result<(), AggregateStarkErrorV1> {
+        match self {
+            Self::Rows(cut) => cut.capture_v1(first, nodes),
+            Self::Scalar(cut) => cut.capture_v1(first, nodes),
+        }
+    }
 }
 
 /// Reduce a bounded aligned tile at its original tree level, capturing every
@@ -108,7 +135,7 @@ pub(super) fn reduce_tile_at_level_v1(
     nodes: &mut [PrivacyOuterDigestV1],
     first: usize,
     initial_level: usize,
-    mut cut: Option<&mut retained_commitment::RetainedMerkleCutV1>,
+    mut cut: Option<TileCutV1<'_>>,
 ) -> Result<usize, AggregateStarkErrorV1> {
     let span = nodes
         .len()
@@ -130,56 +157,102 @@ pub(super) fn reduce_tile_at_level_v1(
     }
     let mut width = nodes.len();
     let mut level = initial_level;
+    let cut_level = cut.as_ref().map(TileCutV1::level_v1);
     while width > 1 {
         let global_start = first >> level;
-        if level == retained_commitment::CUT_LEVEL_V1
-            && let Some(cut) = cut.as_deref_mut()
+        if cut_level == Some(level)
+            && let Some(cut) = cut.as_mut()
         {
             cut.capture_v1(global_start, &nodes[..width])?;
         }
-        for (offset, &node) in nodes[..width].iter().enumerate() {
-            accumulator.capture(level, global_start + offset, node)?;
+        // A level's frontier coordinates are ordered by global index. Visit
+        // only the requested nodes, preserving duplicate and missing checks.
+        for (&(_, index), &position) in accumulator
+            .frontier_positions
+            .range((level, global_start)..(level, global_start + width))
+        {
+            let slot = accumulator
+                .frontier
+                .get_mut(position)
+                .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
+            if slot.replace(nodes[index - global_start]).is_some() {
+                return Err(AggregateStarkErrorV1::InternalInvariant);
+            }
         }
-        let prefix = accumulator
+        // Collapse six levels in one dispatch only when no intermediate
+        // coordinate is needed. Every 64-node subtree stays in its existing
+        // tile slots. A group may end at the pending cut, never cross it.
+        let depth = if width >= 1024
+            && cut_level.is_none_or(|target| target <= level || target >= level + 6)
+            && (1..6).all(|delta| {
+                let start = global_start >> delta;
+                let at = level + delta;
+                accumulator
+                    .frontier_positions
+                    .range((at, start)..(at, start + (width >> delta)))
+                    .next()
+                    .is_none()
+            }) {
+            6
+        } else {
+            1
+        };
+        let group = 1usize << depth;
+        let prefixes = accumulator
             .node_prefixes
-            .get(level)
+            .get(level..level + depth)
             .ok_or(AggregateStarkErrorV1::InternalInvariant)?;
-        let failure = nodes[..width]
-            .par_chunks_exact_mut(2)
-            .enumerate()
-            .map(|(offset, pair)| {
-                let index = (global_start >> 1) + offset;
-                prefix
-                    .hash_at_with_counter(
+        let reduce = |(offset, subtree): (usize, &mut [PrivacyOuterDigestV1])| {
+            let mut start = global_start + offset * group;
+            let mut step = 1;
+            for prefix in prefixes {
+                start >>= 1;
+                for (local, pair) in subtree.chunks_exact_mut(2 * step).enumerate() {
+                    let index = start + local;
+                    let Some(parent) = prefix.hash_at_with_counter(
                         index as u64,
                         0,
-                        &[pair[0].as_bytes(), pair[1].as_bytes()],
-                    )
-                    .map_or(
-                        Some((index, AggregateStarkErrorV1::InvalidLayout)),
-                        |parent| {
-                            pair[0] = parent;
-                            pair[1].zeroize_v1();
-                            None
-                        },
-                    )
-            })
-            .reduce(|| None, first_error_v1);
+                        &[pair[0].as_bytes(), pair[step].as_bytes()],
+                    ) else {
+                        return Some((index, AggregateStarkErrorV1::InvalidLayout));
+                    };
+                    pair[0] = parent;
+                    pair[step].zeroize_v1();
+                }
+                step *= 2;
+            }
+            None
+        };
+        // Avoid handing a handful of top-level hashes to the pool. Only the
+        // public tile width controls this choice.
+        let failure = if width <= 128 {
+            nodes[..width]
+                .chunks_exact_mut(group)
+                .enumerate()
+                .map(reduce)
+                .fold(None, first_error_v1)
+        } else {
+            nodes[..width]
+                .par_chunks_exact_mut(group)
+                .enumerate()
+                .map(reduce)
+                .reduce(|| None, first_error_v1)
+        };
         if let Some((_, error)) = failure {
             return Err(error);
         }
-        // Ascending compaction never overwrites a future even-index source.
-        for index in 0..width / 2 {
-            nodes[index] = nodes[index * 2];
+        // Ascending compaction never overwrites a future subtree root.
+        for index in 0..width / group {
+            nodes[index] = nodes[index * group];
         }
-        for value in &mut nodes[width / 2..width] {
+        for value in &mut nodes[width / group..width] {
             value.zeroize_v1();
         }
-        width /= 2;
-        level += 1;
+        width /= group;
+        level += depth;
     }
-    if level == retained_commitment::CUT_LEVEL_V1
-        && let Some(cut) = cut
+    if cut_level == Some(level)
+        && let Some(cut) = cut.as_mut()
     {
         cut.capture_v1(first >> level, &nodes[..1])?;
     }

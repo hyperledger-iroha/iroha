@@ -37,6 +37,30 @@ fn lost(object: &'static str) -> ProviderError {
     ProviderError::UnavailableCustodyData { object }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CreditStatusSource {
+    Receive,
+    LaterSend,
+}
+
+fn credit_status_source<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
+    provider: &FutureProvider<F, P>,
+    kind: u8,
+) -> Result<CreditStatusSource, ProviderError> {
+    match kind {
+        4 => Ok(CreditStatusSource::Receive),
+        3 => {
+            // The later-head proof also publishes that Send's signed statement and
+            // exact proof. Apply the same decision as direct Payment publication.
+            provider.require_payment_authority()?;
+            Ok(CreditStatusSource::LaterSend)
+        }
+        _ => Err(invalid(
+            "CreditStatus requires released Receive or covering Send",
+        )),
+    }
+}
+
 fn action_digest(amount: u128, fee: &[u8], issuer: &[u8]) -> Result<[u8; 32], ProviderError> {
     if amount == 0 || !matches!((fee.len(), issuer.len()), (0, 0) | (255, 172)) {
         return Err(invalid("future Request amount or fee originals"));
@@ -218,7 +242,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         {
             return Err(invalid("CreditStatus released head scope"));
         }
-        if capsule.kind() == 3 {
+        if credit_status_source(&self.provider, capsule.kind())? == CreditStatusSource::LaterSend {
             let original = payment.ok_or_else(|| {
                 invalid("later Send CreditStatus requires exact original Payment")
             })?;
@@ -237,11 +261,6 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                     &later, &original, &request, maps, parameters,
                 )
             });
-        }
-        if capsule.kind() != 4 {
-            return Err(invalid(
-                "CreditStatus requires released Receive or covering Send",
-            ));
         }
         let proof = match payment {
             Some(original) => {
@@ -499,5 +518,32 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                 .read_object(&address, WIRE_LIMIT)
                 .map_err(storage_error)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kagemusha_wallet_advance_v1::{
+        KagemushaWalletAnchorPolicyV1 as Policy, KagemushaWalletSimFsV1,
+        test_support::bootstrapped_provider,
+    };
+
+    #[test]
+    fn credit_status_protects_later_send_and_keeps_receive_available() {
+        for policy in [Policy::Keychain, Policy::NotRequired] {
+            let (provider, _, _, _) =
+                bootstrapped_provider(KagemushaWalletSimFsV1::new(), policy, 0x58);
+            let provider: FutureProvider<_, _> = provider.into_frame_types();
+            assert_eq!(
+                credit_status_source(&provider, 4),
+                Ok(CreditStatusSource::Receive)
+            );
+            assert_eq!(
+                credit_status_source(&provider, 3),
+                Err(invalid("offline Payment requires irreversible custody"))
+            );
+            assert!(credit_status_source(&provider, 5).is_err());
+        }
     }
 }

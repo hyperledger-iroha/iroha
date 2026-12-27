@@ -298,9 +298,6 @@ ivm_execution_memory_peak_bytes	ivm_execution_memory_peak_bytes	Highest requeste
 ivm_execution_memory_limit_bytes	ivm_execution_memory_limit_bytes	Current configured limit of the State-owned execution allocation pool	registered
 ivm_register_max_index	ivm_register_max_index	Maximum general-purpose register index touched per VM execution	registered
 ivm_register_unique_count	ivm_register_unique_count	Unique general-purpose registers touched per VM execution	registered
-pipeline_dag_vertices	pipeline_dag_vertices	DAG vertices (transactions) in the latest validated block	registered
-pipeline_dag_edges	pipeline_dag_edges	DAG edges (conflicts) in the latest validated block	registered
-pipeline_conflict_rate_bps	pipeline_conflict_rate_bps	DAG conflict rate (basis points) for the latest validated block	registered
 pipeline_access_set_source_total	pipeline_access_set_source_total	Cumulative access-set source counts used by the scheduler	registered
 pipeline_comp_count	pipeline_comp_count	Number of independent components (DSF partitions) in the latest validated block	unregistered
 pipeline_comp_max	pipeline_comp_max	Size of the largest independent component in the latest validated block	unregistered
@@ -461,6 +458,17 @@ sorafs_hedging_billing_acknowledged	sorafs_hedging_billing_acknowledged	Durably 
 sorafs_hedging_billing_dead_letter	sorafs_hedging_billing_dead_letter	Terminal SoraFS billing statement delivery dead letters	registered
 sorafs_hedging_billing_hedge_intents	sorafs_hedging_billing_hedge_intents	Generated SoraFS hedge intents retained without automatic execution	registered
 sorafs_hedging_billing_runtime_ticks_total	sorafs_hedging_billing_runtime_ticks_total	Supervised committed SoraFS hedging/billing ticks by result	registered
+soracloud_hosting_state	soracloud_hosting_state	Whether this node hosts Inrou guests, one series per state: disabled, fenced, hosting or stopping	registered
+soracloud_failed_workloads	soracloud_failed_workloads	Services and apartments that this node could not run in its last pass	registered
+soracloud_local_replicas	soracloud_local_replicas	Hosted replicas that the ledger assigns to this node, by last observed health	registered
+soracloud_local_replicas_without_egress	soracloud_local_replicas_without_egress	Running local replicas that may not answer until the ledger commits their next egress checkpoint	registered
+soracloud_local_lease_remaining_blocks	soracloud_local_lease_remaining_blocks	Blocks until the first lease of a service with a replica on this node ends. Zero without one	registered
+soracloud_service_leases	soracloud_service_leases	Hosted services on the ledger by the status of their lease: active, exhausted or expired	registered
+soracloud_service_egress_remaining_percent	soracloud_service_egress_remaining_percent	Smallest percentage of its egress allowance that an active service has left. 100 without an active service	registered
+soracloud_last_clean_pass_timestamp_seconds	soracloud_last_clean_pass_timestamp_seconds	Unix time of the last runtime pass that ended without a node-wide error	registered
+soracloud_runtime_passes_total	soracloud_runtime_passes_total	SoraCloud runtime passes by result	registered
+soracloud_guest_starts_total	soracloud_guest_starts_total	Inrou guest starts by result, counted when the guest first serves or fails	registered
+soracloud_guest_replacements_total	soracloud_guest_replacements_total	Running Inrou guests that this node replaced, by reason	registered
 torii_sorafs_fee_projection_nanos	torii_sorafs_fee_projection_nanos	SoraFS fee projection (nano units) per provider	registered
 torii_sorafs_disputes_total	torii_sorafs_disputes_total	Total SoraFS capacity disputes submitted via Torii	registered
 torii_sorafs_orders_issued_total	torii_sorafs_orders_issued_total	SoraFS replication orders issued per provider	registered
@@ -651,3 +659,7 @@ pipeline_sig_bls_agg_multi_total	pipeline_sig_bls_agg_multi_total	Cumulative BLS
 sccp_keeper_unconfigured	sccp_keeper_unconfigured	Whether the enabled SCCP keeper could not load its local signing key	registered
 sccp_keeper_needs_recovery	sccp_keeper_needs_recovery	Whether the inbound light client requires Parliament recovery (frozen or aged)	registered
 sccp_keeper_poll_success	sccp_keeper_poll_success	Result of the latest remote keeper attempt (1 success, 0 refused), independently per duty	registered
+sumeragi_global_work_inputs_total	sumeragi_global_work_inputs_total	Inputs executed by committed global blocks, labeled by the lane that carried them (0 = the blocks' own)	registered
+sumeragi_global_work_merged_frames_total	sumeragi_global_work_merged_frames_total	Lane blocks merged by committed global blocks, labeled by lane (stale and no-effect frames included)	registered
+sumeragi_global_work_block_inputs	sumeragi_global_work_block_inputs	Inputs executed by the latest committed global block	registered
+sumeragi_global_work_input_slots	sumeragi_global_work_input_slots	Input slots of one global block at the committed height (the global execution ceiling per block, whatever the lane count)	registered

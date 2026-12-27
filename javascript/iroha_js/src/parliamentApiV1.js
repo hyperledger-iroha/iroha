@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { validateNoritoFrame } from "./norito.js";
+import { validateNoritoFrame, decodeExactStandardBase64 } from "./noritoValueCodecs.js";
 import { normalizeGovernanceProposalWireV1 } from "./governanceProposalV1.js";
 
 export const PARLIAMENT_API_VERSION_V1 = 1;
@@ -142,6 +142,29 @@ const TRANSITION_PAYLOAD_FIELDS = new Map([
   ["RecordInvitationResponse", ["election_attempt_id", "body", "decision"]],
   ["FailPublicFindingNoResult", ["body_instance_id"]],
 ]);
+// Each member transition with its canonical native payload.
+const MEMBER_TRANSITIONS = new Map([
+  ["RecordInvitationResponse", ({ election_attempt_id, body, decision }) => {
+    if (!PARLIAMENT_CANONICAL_BODY_ORDER_V1.includes(body)) {
+      throw new TypeError("RecordInvitationResponse.body is not a Parliament body");
+    }
+    const answer = exactObject(
+      decision,
+      Object.hasOwn(Object(decision), "details") ? ["decision", "details"] : ["decision"],
+      "RecordInvitationResponse.decision",
+    );
+    if (!["Accept", "Decline"].includes(answer.decision) || (answer.details ?? null) !== null) {
+      throw new TypeError("RecordInvitationResponse.decision must be Accept or Decline");
+    }
+    return { election_attempt_id, body, decision: { decision: answer.decision, details: null } };
+  }],
+  ["RecordAttemptAbsence", ({ body_instance_id, assignment_id }) => ({
+    body_instance_id, assignment_id,
+  })],
+  ["EndorsePublicFinding", ({ body_instance_id, result_root }) => ({
+    body_instance_id, result_root: [...result_root],
+  })],
+]);
 const ATTEMPT_RESPONSE_FIELDS = [
   "version", "proposal_content_id", "governance_attempt_id", "tx_instructions",
 ];
@@ -177,7 +200,7 @@ const PRIVATE_KEY_FIELDS = new Set([
   "private_key", "privateKey", "seed", "mnemonic", "private_key_seed",
 ]);
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/u;
-const LOWER_HEX_BYTES = /^(?:[0-9a-f]{2})+$/u;
+const LOWER_HEX_BYTES = /^(?:[0-9a-f]{2})+$/;
 
 /** Replace the sole read-path placeholder after exact non-zero ID validation. */
 export function parliamentAttemptReadPathV1(governanceAttemptId) {
@@ -185,6 +208,75 @@ export function parliamentAttemptReadPathV1(governanceAttemptId) {
     "{governance_attempt_id}",
     canonicalId(governanceAttemptId, "governanceAttemptId"),
   );
+}
+
+const ANONYMOUS_DRAFTS = new Map([
+  ["attempts", ["anonymous.attempt.create", "CreateAnonymousParliamentAttemptV1"]],
+  ["transitions", ["anonymous.transition.submit", "SubmitAnonymousParliamentTransitionV1"]],
+  ["credentials", ["credential.register", "RegisterParliamentCredentialV1"]],
+]);
+
+/** Check the public JSON and trusted local instruction frame before signing a draft request. */
+export function checkAnonymousParliamentDraft(kind, request, frame) {
+  if (!ANONYMOUS_DRAFTS.has(kind)) throw new TypeError("Unknown anonymous Parliament draft");
+  const [suffix, schema] = ANONYMOUS_DRAFTS.get(kind);
+  if (frame.length > (kind === "credentials" ? 164 * 1024 : PARLIAMENT_ATTEMPT_STATE_MAX_BYTES_V1)) {
+    throw new RangeError("Anonymous Parliament instruction frame exceeds its bound");
+  }
+  const decoded = validateNoritoFrame(frame, {
+    expectedTypeName: "iroha_data_model::governance::anonymous_ballot::" + schema,
+    expectedLayout: "current", expectedPaddingLength: 0, requireNonEmptyPayload: true,
+  });
+  if (decoded.flags !== 2) throw new TypeError("Expected a compact Norito instruction");
+  rejectPrivateKeyFields(request, "instruction");
+  if (kind === "attempts") {
+    exactObject(request, ["proposal", "attempt_sequence"], "attempt");
+    if (request.proposal?.kind === "RuntimeUpgrade") {
+      throw new TypeError("Runtime proposals require their original signed runtime creator");
+    }
+    buildParliamentAttemptDraftRequestV1(request.proposal, request.attempt_sequence);
+  } else if (kind === "transitions") {
+    exactObject(request, ["governance_attempt_id", "transition"], "transition");
+    canonicalId(request.governance_attempt_id, "governance_attempt_id");
+    const { transition: tag, payload } = exactObject(request.transition, ["transition", "payload"], "transition");
+    if (["RegisterInitialSortition", "RegisterSortitionRetry", "CloseQualificationEarly"].includes(tag)) {
+      if (payload !== null) throw new TypeError("Unit transition requires a null payload");
+    } else if (tag === "ClosePhaseEarly") {
+      exactObject(payload, ["body_instance_id", "phase"], "payload");
+      canonicalId(payload.body_instance_id, "body_instance_id");
+      validateNativeCertificateUnit(payload.phase, "phase",
+        ["Orientation", "Evidence", "Questions", "Responses", "Deliberation"], "phase");
+    } else if (["EscalateRisk", "RecordInvitationResponse", "RecordAttemptAbsence", "EndorsePublicFinding"].includes(tag)) {
+      normalizePublicTransition(request.transition);
+      if (tag === "EscalateRisk") {
+        validateNativeCertificateUnit(payload.target, "tier", ["Routine", "Standard", "Constitutional", "Emergency"], "target");
+      } else if (tag === "RecordInvitationResponse") {
+        const decision = validateNativeCertificateUnit(payload.decision, "decision", ["Accept", "Decline"], "decision");
+        if (!PARLIAMENT_CANONICAL_BODY_ORDER_V1.includes(payload.body) ||
+            (decision === "Accept" && ["policy-jury", "confirmation-jury"].includes(payload.body))) {
+          throw new TypeError("Invalid invitation response for this body");
+        }
+      }
+    } else {
+      throw new TypeError("Unknown or consensus-owned anonymous Parliament transition");
+    }
+  } else {
+    exactObject(request, ["governance_attempt_id", "election_attempt_id", "registration"], "credential");
+    canonicalId(request.governance_attempt_id, "governance_attempt_id");
+    canonicalId(request.election_attempt_id, "election_attempt_id");
+    const registration = exactObject(request.registration, ["commitment", "authorization", "proof"], "registration");
+    if (canonicalHex(registration.commitment, "commitment").length !== 256 ||
+        canonicalHex(registration.authorization, "authorization").length !== 128 ||
+        registration.proof?.length !== 213532 ||
+        decodeExactStandardBase64(registration.proof, "proof").length !== 160148) {
+      throw new RangeError("Wrong public registration length");
+    }
+  }
+  return {
+    path: "/v1/gov/anonymous-parliament/" + kind + "/draft",
+    wire_id: "iroha.governance.parliament." + suffix + ".v1",
+    payload_hex: frame.toString("hex"),
+  };
 }
 
 /** Build the exact closed V1 attempt-draft request body. */
@@ -212,6 +304,31 @@ export function buildParliamentTransitionDraftRequestV1(
     version: PARLIAMENT_API_VERSION_V1,
     governance_attempt_id: canonicalId(governanceAttemptId, "governanceAttemptId"),
     transition: tagged,
+  };
+}
+
+/**
+ * Build the instruction in which a member acts for their own seat or invitation.
+ *
+ * `transition` has the shape that `buildParliamentTransitionDraftRequestV1` takes. Only an
+ * invitation response, an absence and a finding endorsement are member actions; every other
+ * transition is refused. The node derives the member from the transaction signer.
+ */
+export function buildParliamentTransitionInstruction(options) {
+  const source = exactObject(
+    options,
+    ["governanceAttemptId", "transition"],
+    "buildParliamentTransitionInstruction options",
+  );
+  const { transition: tag, payload } = normalizePublicTransition(source.transition);
+  if (!MEMBER_TRANSITIONS.has(tag)) {
+    throw new TypeError(`${tag} is not a member's own Parliament transition`);
+  }
+  return {
+    SubmitParliamentLifecycleTransitionV1: {
+      governance_attempt_id: canonicalId(source.governanceAttemptId, "governanceAttemptId"),
+      transition: { transition: tag, payload: MEMBER_TRANSITIONS.get(tag)(payload) },
+    },
   };
 }
 

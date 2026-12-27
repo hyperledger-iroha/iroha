@@ -51,8 +51,6 @@ const JOURNAL_CHECKPOINT_REVISION_DOMAIN_V1: &[u8] =
     b"sorafs.musubi.provider-attestation.journal-checkpoint.v1\0";
 const JOURNAL_POLICY_DIGEST_DOMAIN_V1: &[u8] =
     b"sorafs.musubi.provider-attestation.journal-policy.v1\0";
-const CONTROLLER_POLICY_DIGEST_DOMAIN_V1: &[u8] =
-    b"sorafs.musubi.provider-attestation.controller-policy.v1\0";
 /// Hard upper bound admitted by the journal decoder regardless of runtime policy.
 pub const MUSUBI_PROVIDER_ATTESTATION_JOURNAL_CHECKPOINT_MAX_BYTES_V1: usize =
     provider_attestation_journal_defaults::CHECKPOINT_MAX_BYTES_LIMIT;
@@ -91,15 +89,20 @@ pub struct MusubiProviderAttestationSignerQualificationV1 {
     pub adapter_revision: u64,
     /// Non-zero deployment policy digest for the signer adapter itself.
     ///
-    /// This is independent of both the governed signer policy and the authority controller digest,
-    /// which may change without replacing the deployment adapter.
+    /// This is independent of the governed signer policy, which may change without replacing the
+    /// deployment adapter. It names the approver the deployment trusts, so a change of completion
+    /// signer changes it: the native dedicated-key adapter's digest is
+    /// `native_provider_attestation_approval_policy_digest_v1` of the completion-signing account,
+    /// and the software adapter's digest covers its custody bindings, which carry that account.
     pub adapter_policy_digest: [u8; 32],
     /// Exact governed signer policy currently implemented by the adapter.
     pub signer_policy: ProviderIngestCompletionSignerPolicyV1,
     /// Completion-signer account whose controller quorum the adapter represents.
+    ///
+    /// The coordinator compares it byte for byte with the completion evidence's signer. The
+    /// account identity commits to its controller (`specs/account_id_commitment.md` section
+    /// 6.2), so no separate controller digest is carried.
     pub authority: AccountId,
-    /// Non-zero digest of the adapter's exact public controller-key configuration.
-    pub controller_policy_digest: [u8; 32],
 }
 impl MusubiProviderAttestationSignerQualificationV1 {
     /// Construct a first-release approval-only signer qualification.
@@ -109,7 +112,6 @@ impl MusubiProviderAttestationSignerQualificationV1 {
         adapter_policy_digest: [u8; 32],
         signer_policy: ProviderIngestCompletionSignerPolicyV1,
         authority: AccountId,
-        controller_policy_digest: [u8; 32],
     ) -> Self {
         Self {
             version: APPROVAL_SIGNER_QUALIFICATION_VERSION_V1,
@@ -117,7 +119,6 @@ impl MusubiProviderAttestationSignerQualificationV1 {
             adapter_policy_digest,
             signer_policy,
             authority,
-            controller_policy_digest,
         }
     }
     /// Return the deployment adapter revision fenced across approval.
@@ -130,7 +131,7 @@ impl MusubiProviderAttestationSignerQualificationV1 {
     pub const fn adapter_policy_digest(&self) -> [u8; 32] {
         self.adapter_policy_digest
     }
-    /// Validate bounded schema, revision, policy lineage, and key-set identity.
+    /// Validate bounded schema, revision, and policy lineage.
     ///
     /// # Errors
     ///
@@ -140,32 +141,11 @@ impl MusubiProviderAttestationSignerQualificationV1 {
             || self.adapter_revision == 0
             || self.adapter_policy_digest == [0; 32]
             || !self.signer_policy.is_valid()
-            || self.controller_policy_digest == [0; 32]
         {
             return Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification);
         }
         Ok(())
     }
-}
-/// Derive the canonical domain-separated digest of an authority controller.
-///
-/// Signer adapters place this digest in their qualification so the coordinator
-/// can bind the adapter's claimed controller configuration to the exact
-/// completion-signer controller carried by finalized completion evidence.
-///
-/// # Errors
-///
-/// Returns an error only if canonical Norito encoding fails or yields the
-/// forbidden all-zero sentinel.
-pub fn musubi_provider_attestation_controller_policy_digest_v1(
-    authority: &AccountId,
-) -> Result<[u8; 32], MusubiProviderAttestationSignerBindingErrorV1> {
-    let digest = domain_hash_norito(CONTROLLER_POLICY_DIGEST_DOMAIN_V1, authority.controller())
-        .ok_or(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)?;
-    if digest == [0; 32] {
-        return Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification);
-    }
-    Ok(digest)
 }
 /// Invalid public binding exposed by an approval-only provider signer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -383,15 +363,13 @@ where
             MusubiProviderAttestationApprovalErrorV1::SignerRejected
         }
     })?;
+    // The qualified completion signer is the completion evidence's signer, byte for byte; the
+    // account identity already commits to the controller whose quorum the adapter represents.
     let expected_owner = &request.payload().binding.completed_by;
     let expected_policy = request.signer_policy();
-    let expected_controller_policy_digest =
-        musubi_provider_attestation_controller_policy_digest_v1(expected_owner)
-            .map_err(|_| MusubiProviderAttestationApprovalErrorV1::InvalidSignerQualification)?;
     if signer.authority() != expected_owner
         || &qualification.authority != expected_owner
         || qualification.signer_policy != expected_policy
-        || qualification.controller_policy_digest != expected_controller_policy_digest
         || signer.signer_policy() != expected_policy
         || eligibility != expected_policy
     {
@@ -1058,7 +1036,7 @@ pub fn musubi_provider_attestation_inventory_handoff_id_v1(
     }
     Ok(id)
 }
-fn domain_hash_norito<T: norito::core::NoritoSerialize>(
+pub(crate) fn domain_hash_norito<T: norito::core::NoritoSerialize>(
     domain: &[u8],
     value: &T,
 ) -> Option<[u8; 32]> {

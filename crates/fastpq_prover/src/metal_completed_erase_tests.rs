@@ -4,6 +4,20 @@ use super::*;
 use crate::gpu_secret::ErasureObservation;
 use rayon::prelude::*;
 
+// Another test can acquire the process-wide lane as soon as publication
+// releases it. Require an actual acquisition while the completed owner is
+// still live. A lane held by that owner cannot be released by waiting here.
+pub(super) fn reacquire_lane() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let start = Instant::now();
+    loop {
+        let lane = crate::backend::try_acquire_gpu_lane();
+        if lane.is_some() || start.elapsed() >= Duration::from_secs(120) {
+            return lane;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn fixture_v1(pages: usize, tail: usize, sensitive: bool) -> PooledBuffer {
     assert!(pages > 0 && tail < METAL_BUFFER_PAGE_WORDS);
     let mut values = Vec::new();
@@ -258,13 +272,15 @@ fn completed_readonly_erase_public_owner_releases_lane_then_clears_exact_output(
         Outcome::Metal(owner) => owner,
         Outcome::Cpu => panic!("required Metal"),
     };
+    assert!(crate::backend::try_acquire_gpu_lane().is_none());
     let completed = prepared.into_readonly_v1().unwrap();
-    assert!(crate::backend::try_acquire_gpu_lane().is_some());
+    assert!(reacquire_lane().is_some());
     for index in 0..8 {
         let column = completed.column_v1(index).unwrap();
         assert_eq!(column[0], 7 * rows as u64);
         assert!(column[1..].iter().all(|&value| value == 0));
     }
+    completed.wait_for_final_owner_for_test();
     completed.erase_completed_v1();
     assert_eq!(observed.counts(), (rows * 8, 0));
 }

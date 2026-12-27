@@ -160,7 +160,7 @@ public final class NativeSignerBridge {
   }
 
   /** The same fee intent in the Kotlin model; both encode the identical Norito JSON. */
-  static org.hyperledger.iroha.sdk.core.model.FeePaymentIntent kotlinFeePayment(
+  public static org.hyperledger.iroha.sdk.core.model.FeePaymentIntent kotlinFeePayment(
       final FeePaymentIntent value) {
     final List<org.hyperledger.iroha.sdk.core.model.FeeChargeLimit> limits = new ArrayList<>();
     for (final FeeChargeLimit limit : value.chargeLimits()) {

@@ -339,6 +339,7 @@ pub fn process_reward_entitlements(
             .map_err(|error| string_attempt_instruction_error(&stx, error))?;
         if let Some(binding) = retained {
             history::compact(&mut stx, &binding)?;
+            retain_unserved_month(&mut stx, &binding)?;
             // A sparse chain can enter a new month on every service block.
             // Match the maximum 31 new validator tails per block so cooling
             // cannot fall behind merely because the chain advances slowly.
@@ -364,6 +365,98 @@ pub fn process_reward_entitlements(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_idle_credits_stay_in_their_unserved_month_after_parent_capture() {
+        use crate::validation_fee_rewards::tests::{account, record_test_service};
+        use iroha_data_model::IntoKeyValue;
+        crate::retail_fee_tests::fixture(1_793_451_600_000 + 60 * DAY_MS, |stx, policy| {
+            let binding = active_bindings(stx).unwrap().remove(0);
+            let current = earning_month(stx.block_unix_timestamp_ms()).unwrap();
+            let old = earning_month(current - 1).unwrap();
+            let queued = pending_key(&binding, old).unwrap();
+            let retained = unserved_key(&binding, old).unwrap();
+            let treasury = AssetId::new(
+                binding.ds_asset_id.clone(),
+                binding.treasury_account_id.clone(),
+            );
+            let (_, value) =
+                Asset::new(treasury.clone(), quantity(33, 2).unwrap()).into_key_value();
+            stx.world.assets.insert(treasury.clone(), value);
+            assert!(credit_collected_fee(stx, &policy, old + 1, 17).is_err());
+            assert_eq!(read_state(stx, &binding).unwrap().pending_sbd_total, 0);
+            credit_collected_fee(stx, &policy, old, 17).unwrap();
+            credit_collected_fee(stx, &policy, current, 11).unwrap();
+            // A shifted key still balances exactly, but would block every
+            // mandatory step once this month reaches the front of the queue.
+            let shifted = pending_key(&binding, old + 1).unwrap();
+            let bytes = stx
+                .world
+                .smart_contract_state
+                .remove(queued.clone())
+                .unwrap();
+            stx.world
+                .smart_contract_state
+                .insert(shifted.clone(), bytes);
+            assert!(first_pending(stx, &binding).is_err());
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            let bytes = stx.world.smart_contract_state.remove(shifted).unwrap();
+            stx.world.smart_contract_state.insert(queued.clone(), bytes);
+            let shifted = service_key(&binding, old + 1).unwrap();
+            write(
+                stx,
+                shifted.clone(),
+                &ValidationFeeServiceSnapshot {
+                    earning_period_start_ms: old + 1,
+                    service_blocks: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            stx.world.smart_contract_state.remove(shifted);
+            reconciliation::validate(&stx.world, &binding).unwrap();
+            retain_unserved_month(stx, &binding).unwrap();
+            assert_eq!(
+                read::<u64>(stx, &queued).unwrap(),
+                Some(17),
+                "missing parent service"
+            );
+            let mut state = read_state(stx, &binding).unwrap();
+            state.service_height = stx.block_height() - 1;
+            save_state(stx, &binding, &state).unwrap();
+            retain_unserved_month(stx, &binding).unwrap();
+            assert_eq!(read::<u64>(stx, &queued).unwrap(), None);
+            assert_eq!(read::<u64>(stx, &retained).unwrap(), Some(17));
+            credit_collected_fee(stx, &policy, old, 5).unwrap();
+            retain_unserved_month(stx, &binding).unwrap();
+            assert_eq!(read::<u64>(stx, &retained).unwrap(), Some(22));
+            assert_eq!(first_pending(stx, &binding).unwrap(), Some((current, 11)));
+            assert_eq!(read_state(stx, &binding).unwrap().pending_sbd_total, 33);
+            assert_eq!(
+                reserved_fee_custody(&stx.world, &treasury).unwrap(),
+                quantity(33, 2).unwrap()
+            );
+            assert!(ensure_reward_custody_debit(stx, &treasury, &quantity(1, 2).unwrap()).is_err());
+            reconciliation::validate(&stx.world, &binding).unwrap();
+            write(stx, queued, &22_u64).unwrap();
+            let mut state = read_state(stx, &binding).unwrap();
+            state.pending_sbd_total += 22;
+            save_state(stx, &binding, &state).unwrap();
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            stx.world
+                .smart_contract_state
+                .remove(pending_key(&binding, old).unwrap());
+            state.pending_sbd_total -= 22;
+            save_state(stx, &binding, &state).unwrap();
+            record_test_service(stx, &binding, old, &account(2), &[(2, 1)]);
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            stx.world.smart_contract_state.remove(retained);
+            write(stx, pending_key(&binding, old).unwrap(), &22_u64).unwrap();
+            retain_unserved_month(stx, &binding).unwrap();
+            assert_eq!(first_pending(stx, &binding).unwrap(), Some((old, 22)));
+            reconciliation::validate(&stx.world, &binding).unwrap();
+        });
+    }
 
     #[test]
     fn historical_pruning_round_robin_passes_blocked_month_and_preserves_cursor_on_rollback() {

@@ -38,7 +38,7 @@ import org.hyperledger.iroha.android.client.transport.TransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.client.transport.TransportStreamResponse;
-import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 
 /**
  * Minimal streaming client used to consume Torii server-sent event (SSE) feeds. The implementation
@@ -208,7 +208,9 @@ public final class ToriiEventStreamClient {
       if (candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_ACCOUNT)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_SIGNATURE)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_TIMESTAMP_MS)
-          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)) {
+          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)
+          || candidate.equalsIgnoreCase(
+              org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.HEADER_PUBLIC_KEY)) {
         throw new IllegalArgumentException(
             "canonical request headers must be supplied only through canonicalRequestAuth");
       }

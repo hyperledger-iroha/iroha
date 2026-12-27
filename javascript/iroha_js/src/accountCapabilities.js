@@ -48,12 +48,16 @@ function cancelBody(body, reason) {
 }
 
 /** Read a bounded, abortable JSON capability response without consuming arbitrary error bodies. */
-export async function readAccountCapabilitiesResponseV1(response, { signal } = {}) {
+export async function readAccountCapabilitiesResponseV1(response, { signal, expectedUrl } = {}) {
   let reader;
   let onAbort;
   let complete = false;
   try {
     if (response?.redirected === true) throw new TypeError(`${CONTEXT} must not be redirected`);
+    const url = response?.url;
+    if (expectedUrl !== undefined && url !== undefined && url !== "" && url !== expectedUrl) {
+      throw new TypeError(`${CONTEXT} URL differs from the configured endpoint`);
+    }
     if (response?.status !== 200) throw new Error(`${CONTEXT} requires HTTP 200; received ${response?.status}`);
     const contentType = response.headers?.get("content-type");
     if (typeof contentType !== "string" || !/^application\/json(?:\s*;|$)/iu.test(contentType)) {
@@ -84,14 +88,16 @@ export async function readAccountCapabilitiesResponseV1(response, { signal } = {
       const part = await Promise.race([reader.read(), interrupted]);
       if (signal?.aborted) throw signal.reason ?? new Error(`${CONTEXT} was aborted`);
       if (part.done) break;
-      if (!(part.value instanceof Uint8Array) || chunks.length >= RESPONSE_MAX_BYTES) {
+      const chunk = part.value;
+      if (!(chunk instanceof Uint8Array) || chunks.length >= RESPONSE_MAX_BYTES) {
         throw new TypeError(`${CONTEXT} returned an invalid or excessively fragmented byte stream`);
       }
-      if (part.value.byteLength > RESPONSE_MAX_BYTES - length) {
+      if (chunk.byteLength > RESPONSE_MAX_BYTES - length) {
         throw new RangeError(`${CONTEXT} exceeds its ${RESPONSE_MAX_BYTES}-byte limit`);
       }
-      length += part.value.byteLength;
-      chunks.push(part.value.slice());
+      length += chunk.byteLength;
+      // Buffer.slice() aliases the transport's storage until the next read.
+      chunks.push(new Uint8Array(chunk));
     }
     if (declaredLength !== null && declaredLength !== length) {
       throw new TypeError(`${CONTEXT} Content-Length does not match its body`);

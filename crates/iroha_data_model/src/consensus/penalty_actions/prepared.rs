@@ -2,10 +2,7 @@
 
 use super::{Funded, NposPenaltyActions, Storage};
 use crate::{
-    account::{
-        AccountId,
-        prepared_decode::{AccountDecodeError, AccountDestination, ControllerCustody},
-    },
+    account::AccountId,
     consensus::{
         NposConsensusSlashAction, NposMarkConsensusEvidenceAppliedAction, NposPenaltyAction,
     },
@@ -48,9 +45,6 @@ pub enum NposPenaltyActionsCustodyError {
     /// Canonical cause retained while the enclosing attempt classifies it.
     #[error(transparent)]
     Codec(#[from] norito::Error),
-    /// Intrinsic controller validation failure.
-    #[error(transparent)]
-    Controller(#[from] crate::account::MultisigPolicyError),
     /// Original pool or allocator refused a concrete backing.
     #[error(transparent)]
     Buffer(#[from] ChargedBufferError),
@@ -65,16 +59,6 @@ pub enum NposPenaltyActionsCustodyError {
     Invariant(&'static str),
 }
 use NposPenaltyActionsCustodyError as Error;
-impl From<AccountDecodeError> for Error {
-    fn from(e: AccountDecodeError) -> Self {
-        match e {
-            AccountDecodeError::Codec(e) => Self::Codec(e),
-            AccountDecodeError::Multisig(e) => Self::Controller(e),
-            AccountDecodeError::Allocation(e) => Self::Buffer(e),
-            AccountDecodeError::Invariant(e) => Self::Invariant(e),
-        }
-    }
-}
 impl From<PublicKeyDecodeAdmissionError> for Error {
     fn from(e: PublicKeyDecodeAdmissionError) -> Self {
         match e {
@@ -149,21 +133,18 @@ impl<const I: usize, T: for<'a> DecodeFromSlice<'a>> DecodeField<I, T> for Inlin
 
 pub(super) struct ActionCustody {
     peer: Option<AllocationCharge>,
-    controller: Option<ControllerCustody>,
     quantity: Option<AllocationCharge>,
     parser: Option<ActionDestination>,
 }
 impl ActionCustody {
     pub(super) fn belongs_to(&self, pool: &AllocationBudget) -> bool {
         self.peer.as_ref().is_none_or(|v| v.belongs_to(pool))
-            && self.controller.as_ref().is_none_or(|v| v.belongs_to(pool))
             && self.quantity.as_ref().is_none_or(|v| v.belongs_to(pool))
             && self.parser.as_ref().is_none_or(|v| v.belongs_to(pool))
     }
     fn empty() -> Self {
         Self {
             peer: None,
-            controller: None,
             quantity: None,
             parser: None,
         }
@@ -171,22 +152,22 @@ impl ActionCustody {
 }
 struct ActionDestination {
     peer: Option<ChargedPublicKey>,
-    account: AccountDestination,
+    // The validator: a 50-byte ID that retains no allocation.
+    account: Option<AccountId>,
     quantity_pending: Option<PreparedQuantityDecode>,
     quantity: Option<ChargedQuantity>,
 }
 impl ActionDestination {
-    fn new(pool: &AllocationBudget) -> Self {
+    fn new() -> Self {
         Self {
             peer: None,
-            account: AccountDestination::new(pool),
+            account: None,
             quantity_pending: None,
             quantity: None,
         }
     }
     fn belongs_to(&self, pool: &AllocationBudget) -> bool {
         self.peer.as_ref().is_none_or(|v| v.belongs_to(pool))
-            && self.account.belongs_to(pool)
             && self
                 .quantity_pending
                 .as_ref()
@@ -226,11 +207,10 @@ impl ActionDestination {
                 if cached.is_some() {
                     return Ok(None);
                 }
-                let account = self
+                let validator = self
                     .account
-                    .complete
                     .take()
-                    .ok_or(Error::Invariant("missing original controller"))?;
+                    .ok_or(Error::Invariant("missing original validator"))?;
                 let peer = self
                     .peer
                     .take()
@@ -249,13 +229,12 @@ impl ActionDestination {
                         signer,
                         peer_id: PeerId::new(peer),
                         lane_id,
-                        validator: account.value,
+                        validator,
                         slash_id,
                         amount,
                     }),
                     ActionCustody {
                         peer: Some(peer_charge),
-                        controller: Some(account.custody),
                         quantity: Some(quantity_charge),
                         parser: None,
                     },
@@ -383,10 +362,23 @@ impl DecodeField<4, AccountId> for SlashFields<'_> {
         f: CanonicalField<'_, AccountId>,
     ) -> Result<(), DecodeIntoError<Error>> {
         f.with_payload(|b| {
-            self.destination
-                .account
-                .decode(b, self.pool, self.cached.map(|v| &v.validator))
-                .map_err(|e| destination(e.into()))
+            // `AccountId`'s own decoder over its exact payload.
+            let account: AccountId = scalar(b).map_err(destination)?;
+            // A retry, or a cached action, must carry the account it read first.
+            let original = self
+                .cached
+                .map(|v| &v.validator)
+                .or(self.destination.account.as_ref());
+            match original {
+                Some(original) if *original != account => {
+                    Err(destination(Error::Invariant("original account changed")))
+                }
+                Some(_) => Ok(()),
+                None => {
+                    self.destination.account = Some(account);
+                    Ok(())
+                }
+            }
         })
     }
 }
@@ -475,7 +467,7 @@ impl PreparedNposPenaltyActions {
             spans: ncore::RetainedElementSequence::new(pool),
             values: None,
             custody: None,
-            current: ActionDestination::new(pool),
+            current: ActionDestination::new(),
             complete: false,
         })
     }
@@ -536,7 +528,7 @@ impl PreparedNposPenaltyActions {
             return Ok(());
         }
         if cfg!(all(test, sumeragi_model_mutation = "DM47")) {
-            self.current = ActionDestination::new(&self.pool);
+            self.current = ActionDestination::new();
         }
         ncore::classify_decode_attempt(|| {
             let result = self.prepare_inner(input);
@@ -593,7 +585,7 @@ impl PreparedNposPenaltyActions {
                     .ok_or_else(|| destination(Error::Invariant("missing original action")))?;
                 owner.parser = Some(std::mem::replace(
                     &mut self.current,
-                    ActionDestination::new(&self.pool),
+                    ActionDestination::new(),
                 ));
                 values.push_reserved(value);
                 custody.push_reserved(owner);

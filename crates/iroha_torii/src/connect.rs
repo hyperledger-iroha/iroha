@@ -394,7 +394,7 @@ struct Session {
     // Canonical approval-preimage relay binding derived from the raw relay token.
     relay_auth_hash: Mutex<Option<[u8; 32]>>,
     // Application public key committed by the canonical registration SID.
-    expected_app_pk: Mutex<Option<[u8; 32]>>,
+    expected_app_pk: Mutex<Option<proto::AppPublicKey>>,
     // Whether this session was created locally or learned from P2P.
     origin: SessionOrigin,
     // Absolute validity ceiling advertised by the peer session claim. Local
@@ -443,7 +443,7 @@ enum SessionOrigin {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenBinding {
-    app_pk: [u8; 32],
+    app_pk: proto::AppPublicKey,
     constraints: proto::Constraints,
 }
 impl SessionOrigin {
@@ -871,7 +871,7 @@ impl Bus {
     pub async fn register_tokens(
         &self,
         sid: Sid,
-        app_pk: [u8; 32],
+        app_pk: proto::AppPublicKey,
         nonce: [u8; 16],
         SessionTokens {
             app: token_app,
@@ -880,7 +880,9 @@ impl Bus {
             relay: token_relay,
         }: SessionTokens,
     ) -> Result<(), RegisterSessionError> {
-        if connect_sdk::derive_session_id(&self.network_id, &app_pk, &nonce) != sid {
+        if connect_sdk::validate_app_public_key(&app_pk).is_err()
+            || connect_sdk::derive_session_id(&self.network_id, &app_pk, &nonce) != sid
+        {
             return Err(RegisterSessionError::InvalidIdentity);
         }
         let app_hash = connect_sdk::token_auth_hash(connect_sdk::TokenKind::App, &sid, &token_app);
@@ -1560,8 +1562,9 @@ impl Bus {
                     }
                 }
                 proto::ConnectControlV1::Approve {
-                    wallet_pk,
+                    wallet_ct,
                     account_id,
+                    account_public_key,
                     permissions,
                     proof,
                     sig_wallet,
@@ -1630,9 +1633,14 @@ impl Bus {
                             return;
                         }
                     };
-                    let Some(signatory) = account.try_signatory() else {
+                    // Only a single-key account approves a session
+                    // (`specs/account_id_commitment.md` section 6.4). The
+                    // frame decoder already admitted `account_public_key` as a
+                    // canonical key; the verifier binds it to the account
+                    // before it checks the signature.
+                    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
                         drop(approved);
-                        warn!(sid = ?hex::encode(frame.sid), "connect: rejecting approval for a multisig account without a typed intent");
+                        warn!(sid = ?hex::encode(frame.sid), "connect: rejecting approval for an account that is not single key");
                         self.terminate_session_if_current(
                             frame.sid,
                             &sess,
@@ -1641,13 +1649,13 @@ impl Bus {
                         )
                         .await;
                         return;
-                    };
+                    }
                     if let Err(error) = connect_sdk::verify_wallet_approval_signature(
-                        signatory,
+                        account_public_key,
                         &open_binding.constraints,
                         &frame.sid,
                         &open_binding.app_pk,
-                        wallet_pk,
+                        wallet_ct,
                         account_id,
                         permissions.as_ref(),
                         proof.as_ref(),
@@ -1918,8 +1926,9 @@ impl Bus {
             );
             return;
         }
-        if connect_sdk::derive_session_id(&claim.network_id, &claim.app_pk, &claim.nonce)
-            != claim.sid
+        if connect_sdk::validate_app_public_key(&claim.app_pk).is_err()
+            || connect_sdk::derive_session_id(&claim.network_id, &claim.app_pk, &claim.nonce)
+                != claim.sid
         {
             self.shared
                 .p2p_session_claim_conflicts_total
@@ -2886,7 +2895,7 @@ struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            frame_max_bytes: 64_000,
+            frame_max_bytes: iroha_config::parameters::defaults::connect::FRAME_MAX_BYTES,
             relay_enabled: true,
             relay_strategy: RelayStrategy::Broadcast,
             ws_max_sessions: 10_000,

@@ -180,7 +180,7 @@ for (const [label, construct] of [
 test("browser private proof signs freshly with default and per-request identities", async () => {
   const captured = [];
   const signed = [];
-  const signer = (accountId) => ({ accountId, sign(input) {
+  const signer = (accountId) => ({ accountId, publicKey: ed25519.getPublicKey(PRIVATE_KEY), sign(input) {
     signed.push(input);
     return ed25519.sign(input.message, PRIVATE_KEY);
   } });

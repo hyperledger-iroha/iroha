@@ -77,7 +77,7 @@ theorem mutate_rows {a c id m w v} (h : (mutate a c id m).run w = .ok ((),v)) :
     ∃ r next, rows w id = some r ∧ r.status = .locked ∧ next.id = r.id ∧ next.amount = r.amount ∧
       rows v = Escrow.put (rows w) r.id (some next) ∧ next.remaining + debit r m = r.remaining := by
   obtain ⟨p,hp,k,hk,n,hn,vn,⟨out,ho,rfl⟩,rfl⟩ := mutate_ok.mp h
-  obtain ⟨_,_,hr,_,_,_,hs,_⟩ := claim_ok.mp hp
+  obtain ⟨_,_,hr,_,_,_,_,hs,_⟩ := claim_ok.mp hp
   obtain ⟨hi,ha,hb⟩ := successor_budget hn
   refine ⟨p.row,n,hr,hs,hi,ha,?_,hb⟩
   change out.tables.rows = _

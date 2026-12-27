@@ -1,7 +1,21 @@
 Reference replication order fixture set used by SDKs, Torii smoke tests, and the conformance harness.
 
 - `order_v1.json` – human-readable breakdown of the sample order (hex identifiers, decoded chunk plan, governance tickets).
-- `order_v1.to` – canonical Norito encoding generated via `cargo run --locked -p sorafs_car --bin sorafs_manifest_builder -- capacity replication-order --spec fixtures/sorafs_manifest/replication_order/order_v1.json`.
+- `order_v1.to` – canonical Norito encoding of the sample order.
+
+The JSON summary omits the `chunking_profile` required by the builder. To check
+the binary from the repository root, add the profile encoded in this fixture
+to a temporary copy. Compare the output before updating any tracked files.
+
+```bash
+fixture=fixtures/sorafs_manifest/replication_order
+out=$(mktemp -d ./replication-order.XXXXXXXX)
+jq '.chunking_profile = "sorafs.sf1@1.0.0"' "$fixture/order_v1.json" > "$out/order.json"
+cargo run --locked -p sorafs_car --features cli --bin sorafs_manifest_builder -- \
+  capacity replication-order --spec="$out/order.json" \
+  --norito-out="$out/order.to" --quiet
+cmp "$out/order.to" "$fixture/order_v1.to"
+```
 
 Companion assets produced from the same fixture run live alongside this directory and keep the replication order, PDP fixture set, PoR proof set, and governance audit log in sync:
 

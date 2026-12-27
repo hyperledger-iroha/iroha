@@ -22,8 +22,10 @@ pub(crate) fn signature_for_public_key_algorithm(
     match algorithm {
         Algorithm::Ed25519 => iroha_crypto::ed25519_parse_signature(signature.payload())
             .map_err(|_| iroha_crypto::Error::BadSignature),
-        Algorithm::MlDsa => iroha_crypto::mldsa65_parse_signature(signature.payload())
-            .map_err(|_| iroha_crypto::Error::BadSignature),
+        suite @ (Algorithm::MlDsa | Algorithm::MlDsa87) => {
+            iroha_crypto::mldsa_parse_signature(suite, signature.payload())
+                .map_err(|_| iroha_crypto::Error::BadSignature)
+        }
         _ => Signature::try_from_bytes(signature.payload())
             .map_err(|_| iroha_crypto::Error::BadSignature),
     }
@@ -63,12 +65,16 @@ mod tests {
 }
 /// Incentive and payout scaffolding for SoraNet relays.
 pub mod incentives;
+pub mod kaigi_route;
 /// Aggregated privacy-preserving telemetry buckets and summaries.
 pub mod privacy_metrics;
 /// Privacy ticket payloads and envelopes.
 pub mod ticket;
 /// VPN cell/control-plane payloads for the native SoraNet tunnel.
 pub mod vpn;
+/// IP packets that may cross a paid VPN tunnel.
+pub mod vpn_packet;
+pub mod vpn_session;
 /// Re-export commonly used `SoraNet` types.
 pub mod prelude {
     pub use super::{

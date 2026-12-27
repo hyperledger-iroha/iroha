@@ -665,8 +665,7 @@ impl Execute for CompareAndSetPrimaryAccountAlias {
         }
         state_transaction
             .world
-            .account_mut(&account)?
-            .set_label(new_numeric.clone());
+            .set_account_primary_label(&account, new_numeric.clone())?;
         if let Some(new_numeric) = new_numeric {
             super::domain::isi::upsert_account_rekey_record(
                 state_transaction,
@@ -3469,6 +3468,15 @@ mod tests {
     }
     #[test]
     fn register_account_and_ensure_fi_alias_in_one_transaction() {
+        check_fi_account_alias_scope(AccountAliasRoleV1::Additional);
+    }
+
+    #[test]
+    fn primary_alias_updates_live_scope_before_commit_and_clear() {
+        check_fi_account_alias_scope(AccountAliasRoleV1::Primary);
+    }
+
+    fn check_fi_account_alias_scope(role: AccountAliasRoleV1) {
         let authority = owner();
         let retail_account = another_owner();
         let payment_asset_definition_id: AssetDefinitionId =
@@ -3579,12 +3587,23 @@ mod tests {
                 &alias,
                 retail_account.clone(),
                 AccountProvisionV1::Existing,
-                AccountAliasRoleV1::Additional,
+                role,
                 1,
                 None,
             )
             .execute(&authority, &mut stx)
             .expect("ensure FI alias for newly registered account");
+            // The next instruction in a private genesis reads this directory
+            // before any block commit or restoration can recompute it.
+            let scope = stx
+                .world
+                .account_scope_entry(&retail_account)
+                .expect("live alias scope");
+            assert!(scope.iter().any(|(id, _)| *id == sbp));
+            assert_eq!(
+                scope.iter().any(|(id, _)| *id == DataSpaceId::UNIVERSAL),
+                matches!(role, AccountAliasRoleV1::Additional)
+            );
             stx.apply();
             block
                 .commit_world_overlay_for_testing()
@@ -3604,6 +3623,30 @@ mod tests {
             Some(&retail_account),
             "FI alias binding should be visible after the batch"
         );
+        let scope = view
+            .world()
+            .account_scope_entry(&retail_account)
+            .expect("committed alias scope");
+        assert!(scope.iter().any(|(id, _)| *id == sbp));
+        assert_eq!(
+            scope.iter().any(|(id, _)| *id == DataSpaceId::UNIVERSAL),
+            matches!(role, AccountAliasRoleV1::Additional)
+        );
+        drop(view);
+        if matches!(role, AccountAliasRoleV1::Primary) {
+            let mut block = state.block(next_header(&state));
+            let mut stx = block.transaction();
+            let resolved = resolved_account_alias(&alias, &stx.nexus.dataspace_catalog);
+            CompareAndSetPrimaryAccountAlias::new(retail_account.clone(), Some(resolved), None)
+                .execute(&retail_account, &mut stx)
+                .expect("owner clears the primary label");
+            let scope = stx
+                .world
+                .account_scope_entry(&retail_account)
+                .expect("still bound as an additional alias");
+            assert!(scope.iter().any(|(id, _)| *id == sbp));
+            assert!(scope.iter().any(|(id, _)| *id == DataSpaceId::UNIVERSAL));
+        }
     }
     #[test]
     fn serial_psp_alias_claims_from_one_prestate_have_one_winner() {
@@ -4198,17 +4241,13 @@ mod tests {
         use iroha_allocation::AllocationBudget;
         use iroha_data_model::{
             IntoKeyValue,
-            account::{MultisigMember, MultisigPolicy},
+            account::{AccountController, MultisigMember, MultisigPolicy},
             asset::AssetBalancePolicy,
             nexus::UniversalAccountId,
             sumeragi_finality::world_state_value_hash_v1,
         };
-        use iroha_executor_data_model::{
-            isi::multisig::{DEFAULT_MULTISIG_TTL_MS, MultisigSpec},
-            permission::query::CanReadAllLedgerData,
-        };
+        use iroha_executor_data_model::permission::query::CanReadAllLedgerData;
         use iroha_primitives::json::Json;
-        use std::{collections::BTreeMap, num::NonZeroU16};
         let registrar_key = KeyPair::from_seed(vec![0xCE; 32], Algorithm::Ed25519);
         let registrar = AccountId::new(registrar_key.public_key().clone());
         let collector = AccountId::new(
@@ -4218,13 +4257,12 @@ mod tests {
         );
         let client = KeyPair::from_seed(vec![0xA1; 32], Algorithm::Ed25519);
         let signer = AccountId::new(client.public_key().clone());
-        let wallet = AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                vec![MultisigMember::new(client.public_key().clone(), 1).unwrap()],
-            )
-            .unwrap(),
-        );
+        let wallet_policy = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(client.public_key().clone(), 1).unwrap()],
+        )
+        .unwrap();
+        let wallet = AccountId::new_multisig(wallet_policy.clone());
         let domain = DomainId::try_new("leumi", "is2").unwrap();
         let dataspace = DataSpaceId::new(77);
         let catalog = DataSpaceCatalog::new(vec![
@@ -4311,20 +4349,17 @@ mod tests {
             )
             .as_bytes(),
         ));
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
+        // The registration reveals the policy as the account's controller record, its only
+        // stored copy (`specs/account_id_commitment.md` section 7.3).
         let mut metadata = Metadata::default();
-        metadata.insert("multisig/spec".parse().unwrap(), Json::new(spec));
         metadata.insert(
             "iroha:multisig_home_domain".parse().unwrap(),
             Json::new(Some(domain)),
         );
         let bare_wallet = Account::new(wallet.clone())
             .with_metadata(metadata.clone())
-            .with_uaid(Some(uaid));
+            .with_uaid(Some(uaid))
+            .with_controller(Some(AccountController::multisig(wallet_policy)));
         assert!(bare_wallet.label.is_none());
         let ensure = EnsureAlias::new(
             AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
@@ -4552,13 +4587,12 @@ mod tests {
         // preceding Register effects; an unexecuted intent is not a final label.
         let second_client = KeyPair::from_seed(vec![0xA2; 32], Algorithm::Ed25519);
         let second_signer = AccountId::new(second_client.public_key().clone());
-        let second_wallet = AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                vec![MultisigMember::new(second_client.public_key().clone(), 1).unwrap()],
-            )
-            .unwrap(),
-        );
+        let second_policy = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(second_client.public_key().clone(), 1).unwrap()],
+        )
+        .unwrap();
+        let second_wallet = AccountId::new_multisig(second_policy.clone());
         let second_alias_name: AccountAliasName = "other@leumi.is2".parse().unwrap();
         let second_uaid = UniversalAccountId::from_hash(Hash::new(
             format!(
@@ -4567,20 +4601,15 @@ mod tests {
             )
             .as_bytes(),
         ));
-        let second_spec = MultisigSpec {
-            signatories: BTreeMap::from([(second_signer.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        };
         let mut second_metadata = Metadata::default();
-        second_metadata.insert("multisig/spec".parse().unwrap(), Json::new(second_spec));
         second_metadata.insert(
             "iroha:multisig_home_domain".parse().unwrap(),
             Json::new(Some(DomainId::try_new("leumi", "is2").unwrap())),
         );
         let second_bare_wallet = Account::new(second_wallet.clone())
             .with_metadata(second_metadata)
-            .with_uaid(Some(second_uaid));
+            .with_uaid(Some(second_uaid))
+            .with_controller(Some(AccountController::multisig(second_policy)));
         let mut invalid_ensure = ensure;
         if let AliasIntentV1::AccountAlias(intent) = &mut invalid_ensure.intent {
             intent.alias.canonical_name = second_alias_name;

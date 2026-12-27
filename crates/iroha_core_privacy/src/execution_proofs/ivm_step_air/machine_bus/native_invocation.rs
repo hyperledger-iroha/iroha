@@ -4,7 +4,7 @@
 //! constrains initial state from public artifact/gas semantics; private history
 //! constrains consistency of the same original packets at their actual clocks.
 //! The narrower instruction join consumes thirty-one public straight-line
-//! arithmetic and bit operations, admitted scalar literals, public-root LOAD64/STORE64
+//! arithmetic and bit operations, admitted literal loads, public-root LOAD64/STORE64
 //! and root-return control through the dispatcher.
 //! Atomic destinations, initialized stack reads, STORE effects and all compact
 //! gaps use original clocks; private memory and faults remain open.

@@ -596,6 +596,30 @@ fn transaction_submission_receipt_hash_roundtrips_through_status_cli() {
         exported.get("fee_quote"),
         Some(&json_utils::json_value(&fee_quote).unwrap())
     );
+    // A command's own fields join the receipt instead of following it as a second document.
+    let fields = [("proposal_id", "ab".repeat(32))];
+    let mut json_context = super::test_context(CliOutputFormat::Json);
+    json_context
+        .print_submission(hash, &transaction, &fee_quote, "confirmed", &fields)
+        .unwrap();
+    let printed: json::Value = json::from_slice(&json_context.write).unwrap();
+    assert!(json_context.err_write.is_empty());
+    let printed = printed.as_object().unwrap();
+    assert_eq!(printed.len(), 4);
+    for name in ["hash", "transaction", "fee_quote"] {
+        assert_eq!(printed.get(name), exported.get(name), "{name}");
+    }
+    assert_eq!(
+        printed.get("proposal_id").and_then(json::Value::as_str),
+        Some("ab".repeat(32).as_str())
+    );
+    let mut text_context = super::test_context(CliOutputFormat::Text);
+    text_context
+        .print_submission(hash, &transaction, &fee_quote, "confirmed", &fields)
+        .unwrap();
+    let text = String::from_utf8(text_context.write).unwrap();
+    assert!(text.contains("confirmed\n") && text.contains(&hash.to_string()));
+    assert!(text.ends_with(&format!("proposal_id: {}\n", "ab".repeat(32))));
     let checked_network = json_utils::json_value(&config.network_id).unwrap();
     assert!(checked_network.as_str().unwrap().starts_with("hash:"));
     assert_eq!(
@@ -730,6 +754,7 @@ fn assert_exact_operator_request(
         "x-iroha-account",
         "x-iroha-signature",
         "x-iroha-witness",
+        "x-iroha-public-key",
         "authorization",
     ] {
         assert!(!request.headers.iter().any(|(key, _)| key == name));
@@ -1168,6 +1193,14 @@ fn committee_operations_fixture() -> Vec<iroha::data_model::nexus::ValidatorComm
                 },
             },
         }),
+        ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+            transition_id: [7; 32],
+            target_epoch: 2,
+            readiness: PqSeatReadinessV1 {
+                validator_index: 30,
+                signature: vec![0x6b; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES],
+            },
+        }),
         ValidatorCommitteeOperationV1::AdmitSeat(AdmitValidatorCommitteeSeatV1 {
             transition_id: [7; 32],
             target_epoch: 2,
@@ -1242,6 +1275,23 @@ fn committee_submit_rejects_missing_and_unknown_fields_before_signing() {
     for operation in committee_operations_fixture() {
         let mut variants = Vec::new();
         let original = norito::json::to_value(&operation).unwrap();
+        if let ValidatorCommitteeOperationV1::AdmitPqSeat(admission) = &operation {
+            for mutation in 0..4 {
+                let mut malformed = admission.clone();
+                match mutation {
+                    0 => malformed.readiness.validator_index = 31,
+                    1 => malformed.readiness.signature.push(1),
+                    2 => {
+                        malformed.readiness.signature.pop().unwrap();
+                    }
+                    _ => malformed.readiness.signature.fill(0),
+                }
+                variants.push(
+                    norito::json::to_value(&ValidatorCommitteeOperationV1::AdmitPqSeat(malformed))
+                        .unwrap(),
+                );
+            }
+        }
         if let ValidatorCommitteeOperationV1::AdmitSeat(admission) = &operation {
             let proof_bytes = iroha_crypto::threshold_bls::THRESHOLD_BLS_PUBLIC_KEY_BYTES;
             assert_eq!(admission.readiness.beacon.proof.x.len(), proof_bytes);

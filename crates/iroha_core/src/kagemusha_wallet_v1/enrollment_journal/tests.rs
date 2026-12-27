@@ -65,17 +65,38 @@ fn refusal_exchange() -> WorkerRefusalExchange {
         dispatch_time_ms: 2_000,
     }
 }
-pub(super) fn initialized() -> (tempfile::TempDir, PrivateDirectory, EnrollmentJournalV1) {
+// The temporary directory owns cleanup. Reopens and corruption tests must
+// address the same private child that was admitted at initialization.
+pub(super) struct JournalTempDir(tempfile::TempDir);
+impl JournalTempDir {
+    pub(super) fn path(&self) -> std::path::PathBuf {
+        self.0.path().join("private")
+    }
+}
+pub(super) fn initialized() -> (JournalTempDir, PrivateDirectory, EnrollmentJournalV1) {
     let temp = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let parent = PrivateDirectory::open(temp.path()).unwrap();
+    let temp = JournalTempDir(temp);
+    let parent = PrivateDirectory::open_or_create(temp.path()).unwrap();
     let journal =
         EnrollmentJournalV1::initialize(&parent, "issuer", b"approved scope DATA").unwrap();
     (temp, parent, journal)
+}
+
+#[cfg(windows)]
+#[test]
+fn enrollment_journal_requires_a_protected_parent_after_reopen() {
+    let (temp, parent, _journal) = initialized();
+    assert!(
+        PrivateDirectory::open(temp.0.path())
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    let reopened = PrivateDirectory::open(temp.path()).unwrap();
+    assert_eq!(reopened.identity().unwrap(), parent.identity().unwrap());
 }
 
 #[test]

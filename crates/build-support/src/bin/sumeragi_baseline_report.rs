@@ -5,7 +5,11 @@
 //! groups runs per scenario, and renders a Markdown report containing aggregated
 //! throughput, signed cadence, queue, and view-change measurements alongside
 //! per-run details.
-use norito::json::{self, Map, Value, native::Number};
+use build_support::report::{
+    ReportError, Result, read_summary, require_f64, require_object, require_string, require_u64,
+    summary_paths,
+};
+use norito::json::{Map, Value, native::Number};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Write as _},
@@ -13,10 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-type Result<T> = std::result::Result<T, ReportError>;
-#[path = "common/json_require.rs"]
-mod json_require;
-use json_require::{require_f64, require_object, require_string, require_u64, value_type};
+
 fn main() -> ExitCode {
     match emit_report(io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -57,42 +58,9 @@ fn run_with_args(writer: &mut impl Write, args: &[String]) -> Result<()> {
     Ok(())
 }
 fn generate_report(root: &Path) -> Result<String> {
-    if !root.exists() {
-        return Err(ReportError::Input(format!(
-            "artifact directory {} does not exist",
-            root.display()
-        )));
-    }
-    if !root.is_dir() {
-        return Err(ReportError::Input(format!(
-            "artifact path {} is not a directory",
-            root.display()
-        )));
-    }
-    let mut summary_paths = Vec::new();
-    for entry in root.read_dir()? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".summary.json"))
-            {
-                summary_paths.push(path);
-            }
-        }
-    }
-    summary_paths.sort();
-    if summary_paths.is_empty() {
-        return Err(ReportError::EmptyDataset(root.to_path_buf()));
-    }
-    let mut samples = Vec::with_capacity(summary_paths.len());
-    for path in summary_paths {
-        samples.push(ScenarioSample::from_path(path)?);
-    }
     let mut grouped: BTreeMap<String, Vec<ScenarioSample>> = BTreeMap::new();
-    for sample in samples {
+    for path in summary_paths(root)? {
+        let sample = ScenarioSample::from_path(path)?;
         grouped
             .entry(sample.scenario.clone())
             .or_default()
@@ -112,6 +80,7 @@ fn generate_report(root: &Path) -> Result<String> {
         "| Scenario | Runs | Peers | Block cadence (ms) | Blocks sampled (median) | Throughput (median blk/s) | Observed block (median ms) |"
     )?;
     writeln!(output, "| --- | --- | --- | --- | --- | --- | --- |")?;
+    let mut summaries = Vec::with_capacity(grouped.len());
     for (scenario, runs) in &grouped {
         let summary = ScenarioSummary::from_runs(scenario, runs)?;
         writeln!(
@@ -124,10 +93,10 @@ fn generate_report(root: &Path) -> Result<String> {
             throughput_median = summary.throughput.median,
             observed_block_median = summary.observed_block_time.median,
         )?;
+        summaries.push((summary, runs));
     }
-    for (scenario, runs) in grouped {
-        let summary = ScenarioSummary::from_runs(&scenario, &runs)?;
-        summary.render_detail(&mut output, &runs)?;
+    for (summary, runs) in summaries {
+        summary.render_detail(&mut output, runs)?;
     }
     Ok(output)
 }
@@ -170,17 +139,7 @@ struct ScenarioSample {
 }
 impl ScenarioSample {
     fn from_path(path: PathBuf) -> Result<Self> {
-        let contents = std::fs::read_to_string(&path)?;
-        let value: Value = json::from_str(&contents).map_err(|err| ReportError::Json {
-            path: path.clone(),
-            message: err.to_string(),
-        })?;
-        let root = value.as_object().ok_or_else(|| ReportError::InvalidType {
-            path: path.clone(),
-            field: "<root>".into(),
-            expected: "object",
-            actual: value_type(&value),
-        })?;
+        let root = &read_summary(&path)?;
         let scenario = require_string(root, "scenario", &path)?;
         let network = require_object(root, "network", &path)?;
         let peers = require_u64(network, "peers", &path)?;
@@ -190,29 +149,22 @@ impl ScenarioSample {
         let elapsed_ms = require_f64(timing, "elapsed_ms", &path)?;
         let throughput_blocks_per_sec = require_f64(timing, "throughput_blocks_per_sec", &path)?;
         let observed_block_time_ms = require_f64(timing, "observed_block_time_ms", &path)?;
-        let queue_root = root
-            .get("queue")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
         let mut queue_stats = BTreeMap::new();
-        for (key, value) in &queue_root {
-            if let Some(obj) = value.as_object() {
-                queue_stats.insert(key.clone(), SampleStats::from_object(obj, &path)?);
+        if let Some(queue) = root.get("queue").and_then(Value::as_object) {
+            for (key, value) in queue {
+                if let Some(obj) = value.as_object() {
+                    queue_stats.insert(key.clone(), SampleStats::from_object(obj, &path)?);
+                }
             }
         }
-        let view_root = root
-            .get("view_changes")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let view_root = root.get("view_changes").and_then(Value::as_object);
         let view_change_installs = view_root
-            .get("install_total")
+            .and_then(|map| map.get("install_total"))
             .and_then(Value::as_object)
             .map(|obj| SampleStats::from_object(obj, &path))
             .transpose()?;
         let status_view_changes = view_root
-            .get("status_view_changes")
+            .and_then(|map| map.get("status_view_changes"))
             .and_then(Value::as_object)
             .and_then(|obj| obj.get("value"))
             .and_then(Value::as_f64);
@@ -477,79 +429,6 @@ impl ScenarioSummary {
             )?;
         }
         Ok(())
-    }
-}
-#[derive(Debug)]
-enum ReportError {
-    Io(std::io::Error),
-    Fmt(std::fmt::Error),
-    Json {
-        path: PathBuf,
-        message: String,
-    },
-    MissingField {
-        path: PathBuf,
-        field: String,
-    },
-    InvalidType {
-        path: PathBuf,
-        field: String,
-        expected: &'static str,
-        actual: &'static str,
-    },
-    EmptyDataset(PathBuf),
-    Inconsistent {
-        scenario: String,
-        detail: String,
-    },
-    Aggregate(String),
-    Input(String),
-}
-impl std::fmt::Display for ReportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "I/O error: {err}"),
-            Self::Fmt(err) => write!(f, "formatting error: {err}"),
-            Self::Json { path, message } => write!(
-                f,
-                "failed to parse JSON summary {}: {message}",
-                path.display()
-            ),
-            Self::MissingField { path, field } => {
-                write!(f, "summary {} missing field `{field}`", path.display())
-            }
-            Self::InvalidType {
-                path,
-                field,
-                expected,
-                actual,
-            } => {
-                write!(
-                    f,
-                    "field `{field}` in {} expected {expected} but found {actual}",
-                    path.display()
-                )
-            }
-            Self::EmptyDataset(root) => {
-                write!(f, "no *.summary.json files found in {}", root.display())
-            }
-            Self::Inconsistent { scenario, detail } => {
-                write!(f, "scenario `{scenario}` has inconsistent data: {detail}")
-            }
-            Self::Aggregate(detail) => write!(f, "{detail}"),
-            Self::Input(message) => write!(f, "{message}"),
-        }
-    }
-}
-impl std::error::Error for ReportError {}
-impl From<std::io::Error> for ReportError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-impl From<std::fmt::Error> for ReportError {
-    fn from(err: std::fmt::Error) -> Self {
-        Self::Fmt(err)
     }
 }
 const USAGE: &str = "Usage: sumeragi_baseline_report [ARTIFACT_DIR]\n\n\

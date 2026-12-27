@@ -190,7 +190,12 @@ fn begin_attempt<F: KagemushaWalletFsV1>(
 ) -> Res<PreKeyDispatchV1> {
     PreKeyDispatchV1::decode(
         &owner
-            .begin(id, &enc(&f.account), &enc(&f.asset))
+            .begin(
+                id,
+                &enc(&f.account),
+                &f.account_public_key(),
+                &enc(&f.asset),
+            )
             .map_err(fail("begin"))?,
     )
     .map_err(fail("dispatch"))
@@ -206,7 +211,7 @@ fn authorize_attempt<F: KagemushaWalletFsV1>(
         .accept_permit(&permit(f, dispatch).encode_canonical().unwrap())
         .map_err(fail("accept_permit"))?;
     owner
-        .authorize(&sign(f, &message))
+        .authorize(&f.account_public_key(), &sign(f, &message))
         .map_err(fail("authorize"))
 }
 
@@ -217,7 +222,7 @@ fn model_e5_e6<F: KagemushaWalletFsV1>(owner: &mut Enrolling<F>, f: &Fixture) ->
         .map_err(fail("prepare_request"))?
     {
         RequestPreparationV1::AccountChallenge(message) => owner
-            .retain_request(&sign(f, &message))
+            .retain_request(&f.account_public_key(), &sign(f, &message))
             .map_err(fail("retain_request"))?,
         RequestPreparationV1::Retained(bytes) => bytes,
     };
@@ -1087,7 +1092,9 @@ fn the_same_surviving_key_never_blocks_an_attempt_under_another_challenge() {
         else {
             panic!("no E5 of the surviving key is recovered")
         };
-        let request = owner.retain_request(&sign(&f, &message)).unwrap();
+        let request = owner
+            .retain_request(&f.account_public_key(), &sign(&f, &message))
+            .unwrap();
         if let Some(old_e6) = &old_e6 {
             // The credential of the surviving key never attaches to the new key.
             assert!(owner.accept_credential(old_e6).is_err());

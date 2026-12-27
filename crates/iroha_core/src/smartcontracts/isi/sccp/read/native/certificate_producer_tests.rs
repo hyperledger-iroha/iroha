@@ -58,7 +58,10 @@ fn native_certificate_binds_exact_original_x_body_qc_and_historical_keys() {
             fixed.signers,
             signers_from_bitmap(qc.signers.as_bytes(), certificate.committee.len()).unwrap()
         );
-        assert_eq!(certificate.aggregate_signature, qc.agg_sig.0);
+        assert_eq!(
+            certificate.aggregate_signature,
+            *qc.agg_sig.bls().expect("SCCP V1 BLS fixture")
+        );
         assert_eq!(
             certificate.committee.len(),
             block.commitment().schedule.current.committee.len()

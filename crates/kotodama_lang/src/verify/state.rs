@@ -68,15 +68,16 @@ pub(super) struct SymMap {
     pub(super) present: MapId,
     pub(super) leaves: Vec<MapId>,
     pub(super) kinds: Vec<Leaf>,
+    /// The positions a bounded scan examines: those at entry, then every key this invocation wrote
+    /// or deleted, in order. A deleted key keeps its position until the block ends, and a scan
+    /// counts it (`ivm::state_scan`), so pages depend on this and not only on the present keys.
+    /// Values are not part of it; a scan returns keys.
+    pub(super) positions: Poly,
 }
 
 impl SymMap {
+    /// One leaf map per scalar leaf of the value; a list has its length and every slot.
     fn kinds(value: &Type) -> Modelled<Vec<Leaf>> {
-        if matches!(resolve_struct_type(value), Type::List(..)) {
-            return Err(Unsupported::new(
-                "lists stored in a StateMap are not modelled",
-            ));
-        }
         leaf_kinds(value)
     }
 
@@ -90,6 +91,8 @@ impl SymMap {
     ) -> Modelled<Self> {
         let kinds = Self::kinds(value)?;
         let present = arena.map_var(&fresh.name(&format!("{name}.present")), SCALAR_SORT, true);
+        let positions =
+            Poly::term(arena.var(&fresh.name(&format!("{name}.positions")), SCALAR_SORT));
         let leaves = kinds
             .iter()
             .enumerate()
@@ -107,6 +110,7 @@ impl SymMap {
             present,
             leaves,
             kinds,
+            positions,
         })
     }
 
@@ -120,6 +124,7 @@ impl SymMap {
             present: empty,
             leaves: vec![empty; kinds.len()],
             kinds,
+            positions: Poly::zero(),
         })
     }
 
@@ -185,6 +190,7 @@ impl SymMap {
         // relevant to `sum`, which requires a single numeric leaf anyway.
         let mut out = self.clone();
         out.present = arena.store(self.present, key.to_vec(), Poly::int(1));
+        out.positions = self.position(arena, "set", key);
         out.leaves = self
             .leaves
             .iter()
@@ -206,6 +212,7 @@ impl SymMap {
     pub(super) fn remove(&self, arena: &mut Arena, key: &[Poly]) -> Self {
         let mut out = self.clone();
         out.present = arena.store(self.present, key.to_vec(), Poly::zero());
+        out.positions = self.position(arena, "remove", key);
         out.leaves = self
             .leaves
             .iter()
@@ -214,9 +221,19 @@ impl SymMap {
         out
     }
 
-    fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
+    /// Positions after one more write of a key.
+    fn position(&self, arena: &mut Arena, write: &str, key: &[Poly]) -> Poly {
+        let function = arena.function(&format!("positions.{write}/{}", key.len() + 1), SCALAR_SORT);
+        let mut args = Vec::with_capacity(key.len() + 1);
+        args.push(self.positions.clone());
+        args.extend_from_slice(key);
+        arena.app(function, args)
+    }
+
+    pub(super) fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
         let mut out = then.clone();
         out.present = arena.map_ite(cond, then.present, els.present);
+        out.positions = arena.ite(cond, then.positions.clone(), els.positions.clone());
         out.leaves = then
             .leaves
             .iter()
@@ -227,11 +244,39 @@ impl SymMap {
     }
 }
 
+/// A conservative summary of every possible prior effect trace.
+/// Empty has no effects. Only permits calls to one symbolic address and
+/// one authenticated artifact. Any direct queue operation closes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Receiver {
+    Empty,
+    Only(iroha_crypto::Hash, Poly),
+    Closed,
+}
+
+impl Receiver {
+    pub(super) fn meet(&self, other: &Self) -> Self {
+        if self == other || matches!(other, Self::Empty) {
+            return self.clone();
+        }
+        if matches!(self, Self::Empty) {
+            return other.clone();
+        }
+        Self::Closed
+    }
+}
 /// The ledger as this invocation's queued effects leave it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Ledger {
     /// Global-scope balances, keyed by account and definition, in units.
     pub(super) balance: MapId,
+    /// Restricted balances, keyed by account, definition and data space, in units.
+    pub(super) partition: MapId,
+    /// Projected definition policy. An unmodelled effect may replace a definition.
+    policy: MapId,
+    /// CoreHost's synchronous definition lookup, including earlier queued registrations.
+    /// Nonpositive denotes absence, one global, and larger values restricted.
+    pub(super) transfer_scope: MapId,
     /// Definition totals, keyed by definition, in units.
     pub(super) supply: MapId,
     /// NFT owners, keyed by NFT.
@@ -239,22 +284,72 @@ pub(super) struct Ledger {
     /// The instructions queued so far, as a term that determines the whole sequence. Balances say
     /// what a sequence does together; this says what it consists of.
     pub(super) queued: Poly,
+    /// True while the trace contains only ordinary transfers and views.
+    /// The receiver summary tracks the separate repeated-call case.
+    pub(super) dispatchable: bool,
+    pub(super) receiver: Receiver,
 }
 
 impl Ledger {
-    /// Record one queued instruction.
-    pub(super) fn queue(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
+    /// Whether committed movements of this definition use data space partitions.
+    pub(super) fn restricted(&self, arena: &mut Arena, definition: &Poly) -> FormulaId {
+        let policy = arena.select(self.policy, vec![definition.clone()]);
+        let global = arena.eq_zero(&policy);
+        arena.not(global)
+    }
+
+    /// Record one effect, retaining the entire prefix even for rolled-back views.
+    fn append(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
         let symbol = arena.function(&format!("queued:{label}/{}", args.len()), SCALAR_SORT);
         let mut all = vec![self.queued.clone()];
         all.extend_from_slice(args);
         self.queued = arena.app(symbol, all);
     }
 
+    /// A view does not commit a new child state. A mutating child
+    /// requires the receiver check for every subsequent call.
+    pub(super) fn record_child(
+        &mut self,
+        arena: &mut Arena,
+        label: &str,
+        args: &[Poly],
+        view: bool,
+    ) {
+        self.append(arena, label, args);
+        self.dispatchable &= view;
+    }
+
+    /// Record one queued instruction.
+    pub(super) fn queue(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
+        self.append(arena, label, args);
+        self.receiver = Receiver::Closed;
+        self.dispatchable &= label
+            == kotodama_surface::builtins::Builtin::TransferAsset.source_name()
+            && args.len() == 4;
+    }
+
+    /// The ledger at entry: the invocation's snapshot, whose balances and totals are nonnegative.
     pub(super) fn arbitrary(arena: &mut Arena, fresh: &mut Fresh) -> Self {
+        Self::fresh(arena, fresh, true)
+    }
+
+    /// The ledger after effects the model does not follow. The projection counts principal
+    /// movements only (fees and admission charges are not in it), so after them a balance or total
+    /// of the projection can be negative.
+    pub(super) fn unrestricted(arena: &mut Arena, fresh: &mut Fresh) -> Self {
+        Self::fresh(arena, fresh, false)
+    }
+
+    fn fresh(arena: &mut Arena, fresh: &mut Fresh, nonnegative: bool) -> Self {
         Self {
-            balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, true),
-            supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, true),
+            balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, nonnegative),
+            partition: arena.map_var(&fresh.name("ledger.partition"), SCALAR_SORT, nonnegative),
+            policy: arena.map_var(&fresh.name("ledger.policy"), SCALAR_SORT, false),
+            transfer_scope: arena.map_var(&fresh.name("ledger.transfer_scope"), SCALAR_SORT, false),
+            supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, nonnegative),
             nft_owner: arena.map_var(&fresh.name("ledger.nft_owner"), SCALAR_SORT, false),
+            dispatchable: true,
+            receiver: Receiver::Empty,
             queued: Poly::term(arena.var(&fresh.name("ledger.queued"), SCALAR_SORT)),
         }
     }
@@ -262,8 +357,13 @@ impl Ledger {
     fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
         Self {
             balance: arena.map_ite(cond, then.balance, els.balance),
+            partition: arena.map_ite(cond, then.partition, els.partition),
+            policy: arena.map_ite(cond, then.policy, els.policy),
+            transfer_scope: arena.map_ite(cond, then.transfer_scope, els.transfer_scope),
             supply: arena.map_ite(cond, then.supply, els.supply),
             nft_owner: arena.map_ite(cond, then.nft_owner, els.nft_owner),
+            dispatchable: then.dispatchable && els.dispatchable,
+            receiver: then.receiver.meet(&els.receiver),
             queued: arena.ite(cond, then.queued.clone(), els.queued.clone()),
         }
     }
@@ -308,12 +408,14 @@ pub(super) fn declared_state(
 }
 
 impl Durable {
-    /// Arbitrary typed durable state; `facts` receives what every admitted state satisfies.
+    /// Arbitrary typed storage with either an invocation ledger or a pending effect projection.
+    /// Choose the ledger at allocation so both cases consume the same fresh names.
     pub(super) fn arbitrary(
         arena: &mut Arena,
         fresh: &mut Fresh,
         program: &TypedProgram,
         facts: &mut Vec<FormulaId>,
+        ledger: fn(&mut Arena, &mut Fresh) -> Ledger,
     ) -> Modelled<Self> {
         let mut scalars = BTreeMap::new();
         let mut maps = BTreeMap::new();
@@ -329,7 +431,7 @@ impl Durable {
             }
             Ok(())
         })?;
-        let ledger = Ledger::arbitrary(arena, fresh);
+        let ledger = ledger(arena, fresh);
         Ok(Self {
             scalars,
             maps,
@@ -345,7 +447,7 @@ impl Durable {
         program: &TypedProgram,
         facts: &mut Vec<FormulaId>,
     ) -> Modelled<Self> {
-        let mut out = Self::arbitrary(arena, fresh, program, facts)?;
+        let mut out = Self::arbitrary(arena, fresh, program, facts, Ledger::arbitrary)?;
         for map in out.maps.values_mut() {
             *map = SymMap::empty(arena, &map.key.clone(), &map.value.clone())?;
         }
@@ -505,5 +607,44 @@ impl State {
             path: joined_path,
             commit: joined_commit,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Positions follow which keys were written and how, in order, but not the values.
+    #[test]
+    fn positions_follow_written_keys_not_values() {
+        let mut arena = Arena::new();
+        let mut fresh = Fresh::default();
+        let map = SymMap::arbitrary(&mut arena, &mut fresh, "points", &Type::Int, &Type::Int)
+            .expect("modelled");
+        let empty = SymMap::empty(&mut arena, &Type::Int, &Type::Int).expect("modelled");
+        assert_ne!(map.positions, empty.positions);
+        let key = [Poly::int(7)];
+        let one = map
+            .set(&mut arena, &key, &Value::Scalar(Poly::int(1)))
+            .expect("stored");
+        let two = map
+            .set(&mut arena, &key, &Value::Scalar(Poly::int(2)))
+            .expect("stored");
+        assert_eq!(one.positions, two.positions);
+        assert_ne!(one.positions, map.positions);
+        // A removal leaves a position: it is not the map before the write.
+        let removed = one.remove(&mut arena, &key);
+        assert_ne!(removed.positions, map.positions);
+        assert_ne!(removed.positions, one.positions);
+        let other = map
+            .set(&mut arena, &[Poly::int(8)], &Value::Scalar(Poly::int(1)))
+            .expect("stored");
+        assert_ne!(other.positions, one.positions);
+        let cond = arena.bool_var("c");
+        let joined = SymMap::ite(&mut arena, cond, &one, &map);
+        assert_eq!(
+            joined.positions,
+            arena.ite(cond, one.positions.clone(), map.positions.clone())
+        );
     }
 }

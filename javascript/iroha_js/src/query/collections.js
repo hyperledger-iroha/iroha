@@ -126,9 +126,10 @@ export class ToriiCollection {
   /**
    * @param {string} path collection path such as `/v1/assets/definitions`
    * @param {(path: string, query: ListQuery, options: unknown) => Promise<object>} execute
-   * @param {{history?: boolean}} [options] `history` marks a history collection
+   * @param {{history?: boolean, decode?: (row: unknown) => unknown}} [options] `history`
+   *   marks a history collection; `decode` checks each complete row after the page checks
    */
-  constructor(path, execute, { history = false } = {}) {
+  constructor(path, execute, { history = false, decode = undefined } = {}) {
     if (typeof execute !== "function") {
       throw new TypeError("ToriiCollection requires an executor function");
     }
@@ -146,7 +147,10 @@ export class ToriiCollection {
           code: "invalid_response", details: { field: "total" },
         });
       }
-      return page;
+      // Projected/aggregate rows have the selected shape, not the complete row schema.
+      return decode === undefined || query.select !== undefined || query.aggregate !== undefined
+        ? page
+        : { ...page, items: page.items.map(decode) };
     };
     Object.freeze(this);
   }
@@ -194,16 +198,8 @@ export class ToriiCollection {
  * @param {(path: string, query: ListQuery, options: unknown) => Promise<{items: unknown[], nextCursor: string | null, total?: number}>} execute
  */
 export function createToriiCollections(execute, decoders = {}) {
-  const collection = (path, history = false, decode = undefined) => {
-    const transport = decode === undefined ? execute : async (target, query, options) => {
-      const page = await execute(target, query, options);
-      // Projected/aggregate rows have the selected shape, not the complete row schema.
-      return query.select !== undefined || query.aggregate !== undefined
-        ? page
-        : { ...page, items: page.items.map(decode) };
-    };
-    return new ToriiCollection(path, transport, { history });
-  };
+  const collection = (path, history = false, decode = undefined) =>
+    new ToriiCollection(path, execute, { history, decode });
   const fixed = {};
   for (const [name, path] of Object.entries(TORII_COLLECTION_PATHS)) {
     fixed[name] = collection(path, HISTORY_COLLECTIONS.has(name) || name.startsWith("explorer"), decoders[name]);

@@ -25,7 +25,7 @@ final class CanonicalRequestSigningTestSupport {
 
   static String canonicalAccountHeader(final String accountId) {
     try {
-      return AccountAddress.parseEncodedIgnoringCurveSupport(accountId, null)
+      return AccountAddress.parseEncoded(accountId, null)
           .canonicalHex();
     } catch (final AccountAddress.AccountAddressException error) {
       throw new IllegalArgumentException("invalid canonical I105 test account", error);

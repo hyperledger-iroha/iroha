@@ -6,7 +6,7 @@ use iroha::client::{
     AccountClient, canonical_network_request_signature_message,
     canonical_request_account_header_value,
 };
-use iroha_crypto::Signature;
+use iroha_crypto::{PublicKey, Signature};
 use iroha_data_model::{AccountId, NetworkId};
 use parking_lot::Mutex;
 use std::{
@@ -48,7 +48,23 @@ impl StreamAuthority {
         if header("x-iroha-account")? != account {
             return Err(StatusCode::FORBIDDEN);
         }
-        let key = self.account.try_signatory().ok_or(StatusCode::FORBIDDEN)?;
+        // As Torii does, `X-Iroha-Public-Key` is required and must be the key of the account,
+        // and the signature is verified under it; no key is read out of the account ID.
+        let key = {
+            let bytes = STANDARD
+                .decode(header("x-iroha-public-key")?)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            let algorithm = self
+                .account
+                .single_key_algorithm()
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            let key =
+                PublicKey::from_bytes(algorithm, &bytes).map_err(|_| StatusCode::UNAUTHORIZED)?;
+            self.account
+                .bind_signer_key(&key)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            key
+        };
         let timestamp = header("x-iroha-timestamp-ms")?
             .parse::<u64>()
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -76,7 +92,7 @@ impl StreamAuthority {
         )
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
         Signature::from_bytes(&signature)
-            .verify(key, &message)
+            .verify(&key, &message)
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         let mut nonces = self.nonces.lock();
         if nonces.len() >= 4096 || !nonces.insert(nonce.to_owned()) {
@@ -142,6 +158,13 @@ mod tests {
                     .parse()
                     .unwrap(),
             );
+            headers.insert(
+                "x-iroha-public-key",
+                STANDARD
+                    .encode(key.public_key().to_bytes().1)
+                    .parse()
+                    .unwrap(),
+            );
             headers
         };
         let headers = signed(timestamp, "AAAAAAAAAAAAAAAA", network);
@@ -197,5 +220,47 @@ mod tests {
         );
         assert_eq!(authority.verify(&headers, &uri), Ok(()));
         assert_eq!(authority.accepted(), 2);
+
+        // `X-Iroha-Public-Key` is required and must be the account's key.
+        let with_key = |nonce: &str, value: &str| {
+            let mut headers = signed(timestamp, nonce, network);
+            headers.insert("x-iroha-public-key", value.parse().unwrap());
+            headers
+        };
+        let own = STANDARD.encode(key.public_key().to_bytes().1);
+        assert_eq!(
+            authority.verify(&with_key("HHHHHHHHHHHHHHHH", &own), &uri),
+            Ok(())
+        );
+        let mut missing = signed(timestamp, "LLLLLLLLLLLLLLLL", network);
+        missing.remove("x-iroha-public-key");
+        assert_eq!(
+            authority.verify(&missing, &uri),
+            Err(StatusCode::UNAUTHORIZED),
+            "no key is read out of the account ID"
+        );
+        let foreign =
+            KeyPair::try_from_seed(b"mochi-stream-auth-other".to_vec(), Algorithm::Ed25519)
+                .unwrap();
+        let foreign = STANDARD.encode(foreign.public_key().to_bytes().1);
+        assert_eq!(
+            authority.verify(&with_key("IIIIIIIIIIIIIIII", &foreign), &uri),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            authority.verify(&with_key("JJJJJJJJJJJJJJJJ", "not base64!"), &uri),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        let mut repeated = with_key("KKKKKKKKKKKKKKKK", &own);
+        repeated.append("x-iroha-public-key", own.parse().unwrap());
+        assert_eq!(
+            authority.verify(&repeated, &uri),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            authority.accepted(),
+            3,
+            "refused keys must not reserve replay nonces"
+        );
     }
 }

@@ -7,10 +7,10 @@ import hashlib
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 CANONICAL_OWNER_HEADER = (
-    "0x02000120"
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    "0x0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad79"
+    "7c796e0104e177536156d6a62d923013882c2307bc486e10"
 )
 
 
@@ -75,10 +75,10 @@ def connect_session_fixture(
 
     network_id = canonical_hash(network_seed)
     network_bytes = bytes.fromhex(network_id[5:69])
-    app_pk_bytes = bytes([app_seed]) * 32
+    app_pk_bytes = bytes([app_seed]) * 1184
     nonce_bytes = bytes([nonce_seed]) * 16
     sid_bytes = hashlib.blake2b(
-        b"iroha-connect|sid|" + network_bytes + app_pk_bytes + nonce_bytes,
+        b"iroha-connect|sid|ml-kem-768|" + network_bytes + app_pk_bytes + nonce_bytes,
         digest_size=32,
     ).digest()
     sid = connect_base64url(sid_bytes)

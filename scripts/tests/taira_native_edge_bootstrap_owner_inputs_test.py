@@ -20,13 +20,11 @@ import sys
 
 import pytest
 
-from taira_native_edge_completion_test import MODULE as NATIVE, _plan
+from taira_native_edge_completion_test import MODULE as NATIVE, NATIVE_LINUX, _plan
 from taira_native_nginx_apply_test import MODULE as OWNER, _identity, native_apply
 
 
 RUST_PATH = Path(__file__).resolve().parents[2] / "crates/iroha_cli/src/taira_public_reset_native_edge.rs"
-pytestmark = pytest.mark.skipif(sys.platform != "darwin",
-    reason="The native owner runtime admission requires the actual Darwin kernel image")
 
 
 def _actual_bootstrap():
@@ -37,9 +35,17 @@ def _actual_bootstrap():
     sources = source.split("const SOURCES:", 1)[1].split("const BOOTSTRAP:", 1)[0]
     paths = [RUST_PATH.parent / path for path in re.findall(r'include_bytes!\("([^\"]+)"\)', sources)]
     assert [path.name for path in paths] == ["taira_native_nginx_check.py", "taira_native_nginx_apply.py",
-        "taira_native_validator_forwarding.py", "taira_native_edge_completion.py"]
+        "taira_native_validator_routes.py", "taira_native_edge_completion.py"]
     assert "elif action == 'validate-owner-inputs':" in match[2]
     return match[2].encode(), [path.resolve() for path in paths]
+
+
+def test_embedded_owner_bootstrap_and_source_closure_agree():
+    bootstrap, sources = _actual_bootstrap()
+    compile(bootstrap, "<actual Rust BOOTSTRAP>", "exec")
+    assert tuple(path.name for path in sources) == NATIVE.SOURCE_NAMES
+    assert all(path.is_file() for path in sources)
+    assert b"native.kernel_executable_path(os.getpid(), runtime_fd)" in bootstrap
 
 
 def _write_public(path, body):
@@ -49,6 +55,8 @@ def _write_public(path, body):
 
 @pytest.fixture
 def bootstrap_context(native_apply):
+    if not NATIVE_LINUX:
+        pytest.skip("native owner bootstrap requires the actual x86_64 Linux process image and edge account")
     request, root, _ = native_apply
     original = OWNER.remote_apply(request)
     assert original["exit_code"] == 0, original
@@ -87,7 +95,7 @@ time.sleep(90)
 def _run_actual_bootstrap(plan, root, observed_master, *, master_changes_after_first=False,
         omit_helper_descriptor=False):
     bootstrap, sources = _actual_bootstrap()
-    # Pin the actual Darwin kernel image, rather than a Homebrew bin launcher.
+    # Pin the kernel's running image through procfs.
     # The bootstrap itself checks this real image, retained FD, SHA and version;
     # none of that capability admission is mocked by the isolated master hook.
     runtime_path = Path(NATIVE.kernel_executable_path(os.getpid()))
@@ -117,7 +125,7 @@ def execute_source(code, namespace):
             calls[0] += 1
             master = dict(observation['master'])
             if observation['changes_after_first'] and calls[0] > 1:
-                master['started'] = 'Sun Oct 4 02:03:04 2026'
+                master['start_ticks'] += 1
             return master
         namespace['observe_master'] = observe_master
 builtins.exec(compile(bootstrap, '<actual Rust BOOTSTRAP>', 'exec'),
@@ -182,7 +190,7 @@ def test_actual_bootstrap_owner_inputs_refuses_faults_without_effect(bootstrap_c
     if fault == "malformed_master":
         plan["master"]["pid"] = 1
     elif fault == "stale_master":
-        plan["master"]["started"] = "Sun Oct 4 02:03:04 2026"
+        plan["master"]["start_ticks"] += 1
     elif fault == "malformed_native":
         plan["native"]["main"]["identity"]["size"] = 1
     elif fault == "stale_native":

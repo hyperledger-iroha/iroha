@@ -822,14 +822,18 @@ fn validate_zk_ams_signing_authority_v1(
     authority: &AccountId,
     private_key: &PrivateKey,
 ) -> Result<(), ZkAmsPrivacyActionBuildErrorV1> {
-    let expected = authority
-        .try_signatory()
-        .ok_or(ZkAmsPrivacyActionBuildErrorV1::UnsupportedAuthority)?;
+    use iroha_data_model::account::SignerKeyError;
+
     let derived = PublicKey::from(private_key.clone());
-    if expected != &derived {
-        return Err(ZkAmsPrivacyActionBuildErrorV1::AuthorityKeyMismatch);
+    match authority.bind_signer_key(&derived) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => {
+            Err(ZkAmsPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        }
+        Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+            Err(ZkAmsPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        }
     }
-    Ok(())
 }
 #[cfg(any(test, feature = "privacy-release-evidence"))]
 fn validate_zk_ams_payload_integrity_v1(
@@ -4062,5 +4066,34 @@ mod tests {
             verify_zk_ams_provision_statement_v1(&wrong_action, &wrong_binding, &proof),
             Err(ZkAmsErrorV1::InvalidStatement)
         ));
+    }
+    #[test]
+    fn signing_authority_binds_the_derived_key_and_refuses_multisig_first() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+        let key = |seed: u8| {
+            KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("fixed key")
+        };
+        let signer = key(0x51);
+        let authority = AccountId::new(signer.public_key().clone());
+        assert_eq!(
+            validate_zk_ams_signing_authority_v1(&authority, signer.private_key()),
+            Ok(())
+        );
+        assert_eq!(
+            validate_zk_ams_signing_authority_v1(&authority, key(0x52).private_key()),
+            Err(ZkAmsPrivacyActionBuildErrorV1::AuthorityKeyMismatch)
+        );
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(signer.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(
+            validate_zk_ams_signing_authority_v1(&multisig, signer.private_key()),
+            Err(ZkAmsPrivacyActionBuildErrorV1::UnsupportedAuthority)
+        );
     }
 }

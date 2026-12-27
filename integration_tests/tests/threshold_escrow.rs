@@ -30,6 +30,9 @@ use std::{
     num::NonZeroU64,
     time::{Duration, Instant},
 };
+#[path = "threshold_escrow/settlement.rs"]
+mod settlement;
+
 const TX_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTRACT_GAS_LIMIT: u64 = 100_000;
 const SAMPLE_ASSET_DEFINITION_LITERAL: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
@@ -55,7 +58,7 @@ async fn wait_for_tx_terminal_status(
     tx_hash_hex: &str,
     timeout: Duration,
     stage: &str,
-) -> Result<(String, String)> {
+) -> Result<(String, String, Option<u64>)> {
     let hash = tx_hash_hex.parse::<iroha_crypto::HashOf<SignedTransaction>>()?;
     let deadline = Instant::now() + timeout;
     let mut last = String::from("not found");
@@ -75,10 +78,10 @@ async fn wait_for_tx_terminal_status(
                         "{stage}: Applied lacks exact committed-state evidence: {status:?}"
                     ));
                 }
-                return Ok((kind.to_owned(), last));
+                return Ok((kind.to_owned(), last, status.status.block_height));
             }
             if matches!(kind, "Rejected" | "Expired") {
-                return Ok((kind.to_owned(), last));
+                return Ok((kind.to_owned(), last, status.status.block_height));
             }
         }
         if Instant::now() >= deadline {
@@ -184,13 +187,14 @@ async fn call_contract_expect_status(
     expected_status: &str,
     stage: &str,
 ) -> Result<()> {
+    let intent = threshold_contract_call_intent(contract_address, entrypoint, payload.as_ref())?;
     let hash = submit_contract_call_once(
         client,
         authority,
         private_key,
-        contract_address,
-        entrypoint,
+        &intent,
         payload.as_ref(),
+        CONTRACT_GAS_LIMIT,
         stage,
     )
     .await?;
@@ -246,17 +250,29 @@ fn threshold_contract_call_intent(
     entrypoint: &str,
     payload: Option<&norito::json::Value>,
 ) -> Result<iroha::client::ContractCallDraftIntent> {
+    trusted_call_intent(
+        load_sample_ivm("threshold_escrow").as_ref(),
+        contract_address,
+        entrypoint,
+        payload,
+    )
+}
+
+fn trusted_call_intent(
+    artifact: &[u8],
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+    entrypoint: &str,
+    payload: Option<&norito::json::Value>,
+) -> Result<iroha::client::ContractCallDraftIntent> {
     use iroha_data_model::transaction::executable::{ContractArgumentRecord, ContractInvocation};
-    let artifact = load_sample_ivm("threshold_escrow");
-    let verified = ivm::verify_contract_artifact_with_declared_profile(artifact.as_ref()).map_err(
-        |error| eyre!("verify independently trusted threshold escrow artifact: {error}"),
-    )?;
+    let verified = ivm::verify_contract_artifact_with_declared_profile(artifact)
+        .map_err(|error| eyre!("verify independently trusted contract artifact: {error}"))?;
     let descriptor = verified
         .contract_interface
         .entrypoints
         .iter()
         .find(|descriptor| descriptor.name == entrypoint)
-        .ok_or_else(|| eyre!("threshold escrow entrypoint `{entrypoint}` is missing"))?;
+        .ok_or_else(|| eyre!("contract entrypoint `{entrypoint}` is missing"))?;
     let canonical_payload = payload
         .map(Json::from_norito_value_ref)
         .transpose()
@@ -269,13 +285,13 @@ fn threshold_contract_call_intent(
         (Some(schema), Some(payload)) => Some(
             ContractArgumentRecord::try_new(
                 ivm_abi::arguments::encode_argument_record_from_json(schema, payload)
-                    .map_err(|error| eyre!("encode trusted threshold escrow arguments: {error}"))?,
+                    .map_err(|error| eyre!("encode trusted contract arguments: {error}"))?,
             )
             .map_err(|error| eyre!("bound trusted argument record: {error}"))?,
         ),
         _ => {
             return Err(eyre!(
-                "threshold escrow payload does not match `{entrypoint}` argument schema"
+                "contract payload does not match `{entrypoint}` argument schema"
             ));
         }
     };
@@ -304,12 +320,13 @@ async fn submit_contract_call_once(
     client: &Client,
     authority: &AccountId,
     private_key: &iroha_crypto::PrivateKey,
-    contract_address: &iroha_data_model::smart_contract::ContractAddress,
-    entrypoint: &str,
+    intent: &iroha::client::ContractCallDraftIntent,
     payload: Option<&norito::json::Value>,
+    gas_limit: u64,
     stage: &str,
 ) -> Result<iroha_crypto::HashOf<SignedTransaction>> {
-    let intent = threshold_contract_call_intent(contract_address, entrypoint, payload)?;
+    let contract_address = &intent.invocation.contract_address;
+    let entrypoint = &intent.invocation.entrypoint;
     let mut signing_client = client.client().to_builder();
     signing_client.account = authority.clone();
     signing_client.key_pair = iroha_crypto::KeyPair::from_private_key(private_key.clone())?;
@@ -327,8 +344,8 @@ async fn submit_contract_call_once(
             None,
             None,
             None,
-            &FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(CONTRACT_GAS_LIMIT)),
-            &intent,
+            &FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(gas_limit)),
+            intent,
         )
         .await;
     match result {
@@ -378,6 +395,12 @@ fn signed_contract_state_request(
         .header(
             "x-iroha-account",
             iroha::client::canonical_request_account_header_value(context.account())?,
+        )
+        .header(
+            "x-iroha-public-key",
+            iroha::client::canonical_request_public_key_header_value(
+                context.key_pair().public_key(),
+            )?,
         )
         .header(
             "x-iroha-signature",
@@ -576,10 +599,9 @@ fn threshold_state_paths() -> [&'static str; 9] {
         "is_refunded",
     ]
 }
-#[tokio::test]
-async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
+fn threshold_escrow_network() -> NetworkBuilder {
     let register_permission: Permission = CanManageSmartContractCode.into();
-    let builder = NetworkBuilder::new()
+    NetworkBuilder::new()
         .with_min_peers(4)
         .with_block_cadence(Duration::from_secs(4))
         .with_genesis_instruction(Grant::account_permission(
@@ -589,9 +611,12 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         .with_genesis_instruction(Grant::account_permission(
             super::contracts::contract_alias_management_permission("threshold_escrow"),
             ALICE_ID.clone(),
-        ));
+        ))
+}
+#[tokio::test]
+async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
     let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+        threshold_escrow_network(),
         stringify!(threshold_escrow_releases_when_fully_funded),
     )
     .await?
@@ -599,6 +624,10 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    // Keep the transaction and state checks out of the frame that validates genesis.
+    Box::pin(check_releases_when_fully_funded(&network)).await
+}
+async fn check_releases_when_fully_funded(network: &sandbox::SerializedNetwork) -> Result<()> {
     let client = network.client();
     let http = integration_tests::http::client();
     let asset_definition_id = sample_asset_definition_id();
@@ -871,20 +900,8 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
 }
 #[tokio::test]
 async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
-    let register_permission: Permission = CanManageSmartContractCode.into();
-    let builder = NetworkBuilder::new()
-        .with_min_peers(4)
-        .with_block_cadence(Duration::from_secs(4))
-        .with_genesis_instruction(Grant::account_permission(
-            register_permission,
-            ALICE_ID.clone(),
-        ))
-        .with_genesis_instruction(Grant::account_permission(
-            super::contracts::contract_alias_management_permission("threshold_escrow"),
-            ALICE_ID.clone(),
-        ));
     let Some(network) = sandbox::start_network_async_or_skip(
-        builder,
+        threshold_escrow_network(),
         stringify!(threshold_escrow_refunds_when_unresolved),
     )
     .await?
@@ -892,6 +909,10 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
+    // Keep the transaction and state checks out of the frame that validates genesis.
+    Box::pin(check_refunds_when_unresolved(&network)).await
+}
+async fn check_refunds_when_unresolved(network: &sandbox::SerializedNetwork) -> Result<()> {
     let client = network.client();
     let http = integration_tests::http::client();
     let asset_definition_id = sample_asset_definition_id();

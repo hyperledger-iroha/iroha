@@ -51,6 +51,17 @@ impl EnrollmentConfigV1 {
             self.enrollment_certificate
                 .verify_role(&self.scheme, KagemushaWalletSignerRoleV1::Enrollment),
         )?;
+        let previous = &self.previous_enrollment_releases;
+        if !previous.is_empty()
+            && (self.release.len() != 32
+                || previous.len() > 8
+                || previous.windows(2).any(|pair| pair[0] >= pair[1])
+                || previous
+                    .iter()
+                    .any(|hash| *hash == [0; 32] || hash.as_slice() == self.release.as_slice()))
+        {
+            return Err(Error::Original("pre-key previous releases"));
+        }
         self.scopes().map(|_| ())
     }
     fn scopes(&self) -> Result<[[u8; 32]; 4], Error> {
@@ -66,6 +77,7 @@ impl EnrollmentConfigV1 {
         &self,
         request_id: [u8; 32],
         account: AccountId,
+        account_public_key: PublicKey,
         asset: KagemushaWalletAssetScopeV1,
         client_nonce: [u8; 32],
         native_dispatch_nonce: [u8; 32],
@@ -106,6 +118,7 @@ impl EnrollmentConfigV1 {
             policy: self.policy.clone(),
             enrollment_certificate: self.enrollment_certificate,
             account,
+            account_public_key,
             asset,
             previous_permit,
         })
@@ -268,16 +281,22 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
 
     /// Retain native client identity before issuer E1 and sample a fresh live dispatch.
     /// Repeated request IDs preserve exact originals/client nonce across uncertainty/restart.
+    /// `account_public_key` is the account's 32-byte Ed25519 key, the additional original of
+    /// `specs/account_id_commitment.md` section 6.5: it is checked against the decoded
+    /// account before any record is read, and the dispatch carries it.
     ///
     /// # Errors
-    /// Returns an error for an invalid request identity or account/asset frame, lost
-    /// or changed retained pre-key originals, invalid resumed permit bindings,
-    /// failed nonce generation, unavailable storage or live clock, or failed dispatch
-    /// encoding. Any pending Apple return must be flushed before a new dispatch begins.
+    /// Returns an error for an invalid request identity or account/asset frame, an account
+    /// key that fails the section 6.5 checks (`Error::Original("existing account")`), lost
+    /// or changed retained pre-key originals (a retained Client with another key included),
+    /// invalid resumed permit bindings, failed nonce generation, unavailable storage or live
+    /// clock, or failed dispatch encoding. Any pending Apple return must be flushed before a
+    /// new dispatch begins.
     pub fn begin(
         &mut self,
         request_id: &[u8],
         account: &[u8],
+        account_public_key: &[u8; 32],
         asset: &[u8],
     ) -> Result<Vec<u8>, Error> {
         self.flush_apple_returned()?;
@@ -291,6 +310,9 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             return Err(Error::Original("pre-key request identity"));
         }
         let account: AccountId = decode(account, 4096)?;
+        let account_public_key =
+            crate::kagemusha_wallet_intake_v1::bind_account_key_bytes(&account, account_public_key)
+                .map_err(|_| Error::Original("existing account"))?;
         let asset: KagemushaWalletAssetScopeV1 = decode(asset, 1024)?;
         let existing = self.provider.prekey_read(&id, PreKeyRecordV1::Client)?;
         let accepted = self.provider.prekey_read(&id, PreKeyRecordV1::Accepted)?;
@@ -328,18 +350,40 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             }
             None => nonce()?,
         };
-        let mut dispatch =
-            self.config
-                .dispatch(id, account, asset, client_nonce, nonce()?, None)?;
+        let mut dispatch = self.config.dispatch(
+            id,
+            account,
+            account_public_key,
+            asset,
+            client_nonce,
+            nonce()?,
+            None,
+        )?;
         let proposed = dispatch.encode().map_err(Error::Original)?;
-        let retained = match self
-            .provider
-            .prekey_retain(&id, PreKeyRecordV1::Client, &proposed)?
-        {
-            PreKeyPublicationV1::Published => proposed,
-            PreKeyPublicationV1::Existing(bytes) => bytes,
-        };
+        let (retained, was_retained) =
+            match self
+                .provider
+                .prekey_retain(&id, PreKeyRecordV1::Client, &proposed)?
+            {
+                PreKeyPublicationV1::Published => (proposed, false),
+                PreKeyPublicationV1::Existing(bytes) => {
+                    let was_retained = existing.as_ref() == Some(&bytes);
+                    (bytes, was_retained)
+                }
+            };
         let initial = PreKeyDispatchV1::decode(&retained).map_err(Error::Original)?;
+        // Only the immutable Client read back from this provider may retain an earlier
+        // release. The normal stable-selection check below still covers every field.
+        if was_retained && initial.release_digest != dispatch.release_digest {
+            for hash in &self.config.previous_enrollment_releases {
+                if scope(KagemushaEnrollmentPermitScopeRoleV1::Release, hash)?
+                    == initial.release_digest
+                {
+                    dispatch.release_digest = initial.release_digest;
+                    break;
+                }
+            }
+        }
         if initial.purpose != KagemushaEnrollmentPermitPurposeV1::Fresh
             || initial.previous_permit.is_some()
             || initial.request_id != id
@@ -376,6 +420,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                         expires_at_ms: permit.body.expires_at_ms,
                     },
                     account: dispatch.account.clone(),
+                    account_public_key: dispatch.account_public_key.clone(),
                     asset: dispatch.asset.clone(),
                 },
                 KagemushaWalletSlotIdV1(selected.slot),
@@ -544,6 +589,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             || dispatch.app != self.config.app
             || dispatch.policy != self.config.policy
             || dispatch.account != scope.account
+            || dispatch.account_public_key != scope.account_public_key
             || dispatch.asset != scope.asset
         {
             return Err(Error::Original("pre-key request changed originals"));
@@ -712,16 +758,25 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         Ok(())
     }
     /// Consume exact account authorization and recheck the permit at actual key generation.
+    /// `account_public_key` is the 32-byte key the caller signed with: it passes the
+    /// section 6.5 checks against the dispatch's account and must be the key the dispatch
+    /// carries before the signature is verified under it.
     ///
     /// # Errors
-    /// Returns an error without a valid pending account challenge, for an invalid
-    /// account signature, expired permit/session, changed retained originals, or a
-    /// provider custody, storage, clock or key-generation refusal. Provider errors
-    /// retain the pending challenge; invalid authenticated inputs consume it.
-    pub fn authorize(&mut self, signature: &[u8]) -> Result<EnrollmentProgressV1, Error> {
+    /// Returns an error without a valid pending account challenge, for an account key that
+    /// fails the section 6.5 checks or differs from the dispatch's
+    /// (`Error::Original("existing account")`), an invalid account signature, expired
+    /// permit/session, changed retained originals, or a provider custody, storage, clock or
+    /// key-generation refusal. Provider errors retain the pending challenge; invalid
+    /// authenticated inputs, a refused key included, consume it.
+    pub fn authorize(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<EnrollmentProgressV1, Error> {
         self.require_pending_uncancelled()?;
         let retained = self.pending.clone();
-        let result = self.authorize_retained(signature);
+        let result = self.authorize_retained(account_public_key, signature);
         // Unavailable storage, clock or hardware keeps the exact live dispatch/account
         // challenge. Invalid authenticated inputs intentionally consume it.
         if matches!(result, Err(Error::Provider(_))) {
@@ -729,7 +784,11 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         }
         result
     }
-    fn authorize_retained(&mut self, signature: &[u8]) -> Result<EnrollmentProgressV1, Error> {
+    fn authorize_retained(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<EnrollmentProgressV1, Error> {
         let Some(Pending::Account {
             dispatch,
             started,
@@ -741,7 +800,13 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         else {
             return Err(Error::Phase);
         };
-        authorize(&dispatch.account, &message, signature)?;
+        authorize(
+            &dispatch.account,
+            &dispatch.account_public_key,
+            account_public_key,
+            &message,
+            signature,
+        )?;
         // An already selected attempt cannot become a fresh selection if its originals
         // disappear during a same-owner retry, even when another orphan is present.
         if let Some((scope, slot)) = self.selected.clone() {
@@ -766,6 +831,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                 || scope.dates.issued_at_ms != permit.body.created_at_ms
                 || scope.dates.expires_at_ms != permit.body.expires_at_ms
                 || scope.account != dispatch.account
+                || scope.account_public_key != dispatch.account_public_key
                 || scope.asset != dispatch.asset
             {
                 return Err(Error::Original("retained generation selection changed"));
@@ -923,6 +989,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
                     expires_at_ms: permit.body.expires_at_ms,
                 },
                 account: dispatch.account.clone(),
+                account_public_key: dispatch.account_public_key.clone(),
                 asset: dispatch.asset.clone(),
             },
             selected,

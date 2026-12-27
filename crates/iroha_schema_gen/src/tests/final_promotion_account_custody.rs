@@ -1,5 +1,5 @@
 //! The account authority has one complete public schema and no decoded runtime capability.
-use super::{IntoSchema, MetaMap, Metadata, find_missing_schema_references};
+use super::{IntoSchema, MetaMap, Metadata, assert_exported};
 use iroha_data_model::{
     isi::sorafs::MutateSorafsFinalPromotionAccountCustody,
     sorafs::final_promotion_account_custody::{
@@ -23,17 +23,7 @@ fn account_schema() -> MetaMap {
 #[test]
 fn account_custody_export_contains_complete_canonical_instruction_and_record_descriptors() {
     let expected = account_schema();
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted {}",
-            descriptor.type_name
-        );
-    }
-    assert!(find_missing_schema_references(&expected).is_empty());
+    assert_exported(&expected);
     for name in [
         "MutateSorafsFinalPromotionAccountCustody",
         "FinalPromotionAccountCustodyActionV1",

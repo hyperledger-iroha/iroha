@@ -5,8 +5,9 @@ use iroha_data_model::{
     Level, NetworkId,
     account::{AccountController, AccountId, NewAccount},
     asset::{AssetDefinitionId, AssetId},
-    block::{BlockHeader, SignedBlock, decode_framed_signed_block},
+    block::{BlockHeader, SharedSignedBlock, SignedBlock, decode_framed_signed_block},
     isi::{InstructionBox, Log, Register, Transfer},
+    sumeragi_finality::MeasuredBlockWire,
     transaction::signed::{SignedTransaction, TransactionBuilder, TransactionEntrypoint},
 };
 use iroha_model_base::domain::DomainId;
@@ -375,20 +376,94 @@ fn bench_transaction_entrypoint(c: &mut Criterion) {
     });
     bench_layout_candidates(c, "transaction_entrypoint", &entrypoint);
 }
+/// Compare identical typed inputs against the original traversals retained under
+/// codec limits. Verify both hashes against independently materialized bytes first.
+fn bench_block_identity(c: &mut Criterion) {
+    let (name, wire) = match std::env::var_os("IROHA_BENCH_SIGNED_BLOCK") {
+        Some(path) => (
+            "supplied",
+            std::fs::read(path).expect("read signed block fixture"),
+        ),
+        None => (
+            "history",
+            include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").to_vec(),
+        ),
+    };
+    let block = decode_framed_signed_block(&wire).expect("canonical signed block fixture");
+    assert_eq!(block.encode_wire().unwrap(), wire);
+    let executed = block
+        .clone()
+        .with_commit_certificate(None)
+        .encode_wire()
+        .unwrap();
+    let limits =
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let mut group = c.benchmark_group(format!("chain_wire/block_identity/{name}"));
+    for (kind, bytes) in [("stored", &wire), ("executed", &executed)] {
+        let identity = || match kind {
+            "stored" => black_box(&block).canonical_wire_identity().unwrap(),
+            _ => black_box(&block).executed_block_wire_identity().unwrap(),
+        };
+        let reference = || norito::with_decode_limits_scope(limits, identity);
+        let expected = (bytes.len() as u64, Hash::new(bytes));
+        assert_eq!(identity(), expected);
+        assert_eq!(reference(), expected);
+        group.throughput(criterion::Throughput::Bytes(expected.0));
+        group.bench_function(format!("{kind}/original_traversals"), |b| b.iter(reference));
+        group.bench_function(format!("{kind}/measured_lengths"), |b| b.iter(identity));
+    }
+    if block.commit_certificate().is_some() && block.lane_merge().is_none() {
+        // Include the original strict decode and the same prepaid shared shell on
+        // both sides. Both receipt comparisons require the length as well as the hash.
+        let pool =
+            iroha_allocation::AllocationBudget::new(SharedSignedBlock::allocation_layout().size());
+        let ordinary = || {
+            let shell = SharedSignedBlock::reserve(&pool).unwrap();
+            let block = shell.initialize(decode_framed_signed_block(black_box(&wire)).unwrap());
+            let len = block.resultless_proposal_wire_len().unwrap();
+            let hash = Hash::new_from_writer(|writer| {
+                writer.write_all(iroha_sumeragi::preimage::TAG_PAY)?;
+                block
+                    .write_resultless_proposal_wire(writer)
+                    .map_err(std::io::Error::other)
+            })
+            .unwrap();
+            ((len, hash), block.executed_block_wire_identity().unwrap())
+        };
+        let projected = || {
+            let shell = SharedSignedBlock::reserve(&pool).unwrap();
+            let measured = MeasuredBlockWire::decode(shell, black_box(&wire)).unwrap();
+            (
+                measured.proposal_identity().unwrap(),
+                measured.executed_identity().unwrap(),
+            )
+        };
+        assert_eq!(ordinary(), projected());
+        assert_eq!(pool.reserved_bytes(), 0);
+        group.throughput(criterion::Throughput::Bytes(wire.len() as u64));
+        group.bench_function("receipt/ordinary", |b| b.iter(ordinary));
+        group.bench_function("receipt/projected", |b| b.iter(projected));
+    }
+    group.finish();
+}
+
 fn bench_signed_block(c: &mut Criterion) {
-    let genesis =
-        include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt");
-    let archived = decode_framed_signed_block(genesis).expect("decode stored Taira genesis");
+    let genesis = include_bytes!("../../../fixtures/core/first_release_history/block-1.wire");
+    let archived =
+        decode_framed_signed_block(genesis).expect("decode pinned first-release genesis");
     assert_eq!(
         archived.encode_wire().expect("re-encode genesis"),
         genesis.as_slice()
     );
-    c.bench_function("chain_wire/signed_block/taira_genesis_wire_decode", |b| {
-        b.iter(|| {
-            decode_framed_signed_block(black_box(genesis.as_slice()))
-                .expect("decode stored genesis")
-        })
-    });
+    c.bench_function(
+        "chain_wire/signed_block/first_release_genesis_wire_decode",
+        |b| {
+            b.iter(|| {
+                decode_framed_signed_block(black_box(genesis.as_slice()))
+                    .expect("decode stored genesis")
+            })
+        },
+    );
     let block = sample_block(4, 4);
     let bare = norito::codec::encode_adaptive(&block);
     let wire = block.encode_wire().expect("encode signed block wire");
@@ -465,6 +540,7 @@ fn main() {
     bench_signed_transaction(&mut c);
     bench_signed_transaction_large(&mut c);
     bench_transaction_entrypoint(&mut c);
+    bench_block_identity(&mut c);
     bench_signed_block(&mut c);
     bench_signed_block_mixed(&mut c);
     bench_history_archives(&mut c);
@@ -567,25 +643,16 @@ fn bench_history_archives(c: &mut Criterion) {
         include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").as_slice(),
         include_bytes!("../../../fixtures/core/first_release_history/block-3.wire").as_slice(),
     ];
-    let genesis = [include_bytes!(
-        "../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt"
-    )
-    .as_slice()];
-    for (name, wires) in [
-        ("first_release_history", history.as_slice()),
-        ("taira_genesis", genesis.as_slice()),
-    ] {
-        let blocks = wires
-            .iter()
-            .map(|&wire| {
-                let block = decode_framed_signed_block(wire).expect("captured signed block");
-                assert_eq!(block.encode_wire().unwrap(), wire);
-                block
-            })
-            .collect();
-        bench_archive_records(&mut group, name, blocks, |block| {
-            block.encode_wire().unwrap()
-        });
-    }
+    let blocks = history
+        .iter()
+        .map(|&wire| {
+            let block = decode_framed_signed_block(wire).expect("captured signed block");
+            assert_eq!(block.encode_wire().unwrap(), wire);
+            block
+        })
+        .collect();
+    bench_archive_records(&mut group, "first_release_history", blocks, |block| {
+        block.encode_wire().unwrap()
+    });
     group.finish();
 }

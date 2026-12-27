@@ -5,7 +5,7 @@ use crate::{IVM, IvmProfileId, ProgramMetadata, host::IVMHost, pointer_abi::Poin
 
 fn program() -> Vec<u8> {
     let mut bytes =
-        ProgramMetadata::default().encode_for_profile(IvmProfileId::C10_GENERIC_CARRIER, 0);
+        ProgramMetadata::default().encode_for_profile(IvmProfileId::C10_GENERIC_CARRIER);
     bytes.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     bytes
 }
@@ -117,7 +117,7 @@ fn carrier_memory_helpers_reject_another_profile_and_missing_original_pool() {
 fn literal_program(profile: Option<IvmProfileId>, envelope: &[u8]) -> Vec<u8> {
     let mut bytes = profile.map_or_else(
         || ProgramMetadata::default().encode(),
-        |profile| ProgramMetadata::default().encode_for_profile(profile, 0),
+        |profile| ProgramMetadata::default().encode_for_profile(profile),
     );
     let padding = (4 - (24 + envelope.len()) % 4) % 4;
     bytes.extend_from_slice(&crate::metadata::LITERAL_SECTION_MAGIC);

@@ -51,6 +51,27 @@ fn set_parameter(block: &mut StateBlock<'_>, maximum: u32) {
 }
 
 #[test]
+fn terminal_capacity_tracks_the_result_service_on_the_shared_ivm_host() {
+    let state = state(1);
+    for selected in [false, true] {
+        if selected {
+            crate::runtime::activate_additions_for_testing(
+                &state.world,
+                crate::runtime::catalog::additions::IVM_C10.module,
+            )
+            .unwrap();
+        }
+        let block = state.block(header());
+        let capacity = block.frozen_output_capacity().unwrap();
+        assert_eq!(
+            capacity.terminals,
+            ExecutionOutputTerminalCeilings::derive_for_profiles(capacity.lifecycle, selected)
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
 fn captured_time_count_is_independent_from_network_transaction_limit() {
     let state = state(17);
     let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world)

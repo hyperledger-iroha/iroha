@@ -398,17 +398,82 @@ fn require_owner_authority(
     if owner.subject_id() != transaction.authority().subject_id() {
         return Err(SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch);
     }
-    let public_key = transaction
+    if transaction
         .authority()
-        .try_signatory()
-        .ok_or(SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch)?;
-    let (algorithm, bytes) = public_key
-        .try_to_bytes()
-        .map_err(|_| SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch)?;
-    if algorithm != Algorithm::Ed25519 || bytes != signature.public_key.as_slice() {
+        .bind_signer_witness(crate::account::AuthorityWitnessRef::Single {
+            algorithm: Algorithm::Ed25519,
+            key: &signature.public_key,
+        })
+        .is_err()
+    {
         return Err(SorafsOrderbookSubmissionValidationError::EmbeddedPayloadAuthorityMismatch);
     }
     Ok(())
+}
+/// Prepare an acknowledgement for a verified retrieval under the SoraFS reliability selection.
+///
+/// Supply the finalized channel, the start and BLAKE3 digest of the requested range from
+/// trusted content verification, and the bytes actually received. Never derive the expected
+/// digest from the provider receipt. The buyer signs the result as the only instruction in a
+/// native transaction. The ledger independently checks policy, replay, custody and clock bounds.
+///
+/// # Errors
+/// Rejects a malformed or unauthenticated receipt, wrong buyer, seller, channel, range, content
+/// or charge. A local check does not reserve funds or imply settlement.
+pub fn prepare_sorafs_delivery_acknowledgement_v1(
+    channel: &super::orderbook::OrderbookSettlementChannelRecord,
+    buyer: &crate::account::AccountId,
+    policy_digest: [u8; 32],
+    receipt_payload: Vec<u8>,
+    range_start: u64,
+    expected_digest: [u8; 32],
+    received: &[u8],
+) -> Result<RecordSorafsOrderbookSettlementReceipt, SorafsOrderbookSubmissionValidationError> {
+    use SorafsOrderbookSubmissionValidationError as Error;
+    let receipt = decode_settlement_receipt_v1(&receipt_payload)
+        .map_err(|_| Error::InvalidEmbeddedPayload)?;
+    verify_settlement_receipt_signature_v1(&receipt).map_err(|_| Error::InvalidEmbeddedPayload)?;
+    if &channel.buyer != buyer
+        || channel
+            .provider
+            .bind_signer_witness(crate::account::AuthorityWitnessRef::Single {
+                algorithm: Algorithm::Ed25519,
+                key: &receipt.settlement_signature.public_key,
+            })
+            .is_err()
+    {
+        return Err(Error::EmbeddedPayloadAuthorityMismatch);
+    }
+    if channel.status != super::orderbook::OrderbookSettlementChannelStatusV1::Open
+        || channel.channel_id != receipt.channel_id
+        || channel.trade_id != receipt.trade_id
+        || receipt.issued_at_unix < channel.opened_at_unix
+        || receipt.issued_at_unix >= channel.expires_at_unix
+        || receipt.range.start != range_start
+        || receipt.range.end > channel.total_bytes
+        || u64::try_from(received.len()) != Ok(receipt.bytes_delivered)
+        || receipt.chunk_hash != expected_digest
+        || *blake3::hash(received).as_bytes() != expected_digest
+    {
+        return Err(Error::InvalidEmbeddedPayload);
+    }
+    let split = sorafs_manifest::orderbook::deterministic_settlement_split_v1(
+        &channel.remaining_xor_locked,
+        &channel.remaining_fee_xor_locked,
+        receipt.bytes_delivered,
+        channel.remaining_bytes,
+    )
+    .map_err(|_| Error::InvalidEmbeddedPayload)?;
+    if split.xor_debited != receipt.xor_debited
+        || split.provider_credit != receipt.provider_credit
+        || split.fee_amount != receipt.fee_amount
+    {
+        return Err(Error::InvalidEmbeddedPayload);
+    }
+    Ok(RecordSorafsOrderbookSettlementReceipt::new(
+        receipt_payload,
+        policy_digest,
+    ))
 }
 /// Decode, authenticate, trust-anchor, and identity-bind one exact receipt body.
 ///

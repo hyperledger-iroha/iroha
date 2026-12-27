@@ -11,6 +11,9 @@ from xml.etree import ElementTree
 
 import pytest
 
+from scripts.tests.native_bash_fixture import bash_executable
+
+BASH = bash_executable()
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ci" / "check_csharp_sdk_package_consumer.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "pr_csharp.yml"
@@ -28,6 +31,28 @@ WORKFLOW_PACK = (
     "-c Release --no-build --output artifacts/packages"
 )
 WORKFLOW_CONSUMER = "run: ../ci/check_csharp_sdk_package_consumer.sh"
+
+
+def test_windows_solution_uses_the_verified_stage_after_package_smoke() -> None:
+    smoke = WORKFLOW.read_text(encoding="utf-8").split("  native-package-smoke:", 1)[1]
+    package, solution = smoke.split("      - name: Test the Windows solution", 1)
+    assert "run: python -I scripts/tests/package_csharp_native_artifacts_test.py" in package
+    assert "run: ci/check_csharp_sdk_package_consumer.sh" in package
+    assert "if: runner.os == 'Windows'" in solution
+    assert 'IROHA_REQUIRE_SORAFS_NATIVE_VALIDATION: "1"' in solution
+    assert "IrohaNativePackageRoot: ${{ runner.temp }}/csharp-sdk-package/native-package" in solution
+    commands = [
+        WORKFLOW_RESTORE.removeprefix("run: "),
+        WORKFLOW_BUILD.removeprefix("run: "),
+        'verify-stage --stage-root "$env:IrohaNativePackageRoot" --source-root "$env:GITHUB_WORKSPACE"',
+        "Join-Path $env:IrohaNativePackageRoot 'runtimes/win-x64/native'",
+        '$env:PATH = "$native;$env:PATH"',
+        WORKFLOW_TEST.removeprefix("run: "),
+    ]
+    positions = [solution.index(command) for command in commands]
+    assert positions == sorted(positions)
+    assert solution.count("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }") == 3
+    assert "continue-on-error" not in solution
 
 
 def _replace_once(text: str, old: str, new: str) -> str:
@@ -90,9 +115,9 @@ def _validate_pr_csharp_package_consumer_workflow(workflow: str) -> list[str]:
 def test_csharp_sdk_package_consumer_script_is_listable() -> None:
     """The package-consumer smoke guard must stay syntactically valid."""
 
-    subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+    subprocess.run([BASH, "-n", SCRIPT.as_posix()], check=True)
     completed = subprocess.run(
-        ["bash", str(SCRIPT), "--list-negative-controls"],
+        [BASH, SCRIPT.as_posix(), "--list-negative-controls"],
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -257,8 +282,9 @@ def test_native_package_consumer_rejects_retail_fee_probe_drift(
     assert marker in _validate_retail_fee_native_probe(changed)
 
 
+@pytest.mark.parametrize("line_ending", [r"\n", r"\r\n"])
 def test_csharp_sdk_package_consumer_stages_and_uses_pinned_dotnet_sdk(
-    tmp_path: Path,
+    tmp_path: Path, line_ending: str,
 ) -> None:
     """The temporary consumer must select .NET 10 even when .NET 11 is installed."""
 
@@ -276,9 +302,10 @@ set -euo pipefail
 case "${1:-}" in
   --version)
     if [[ -f "${PWD}/global.json" ]]; then
-      printf '10.0.402\\n'
+      printf '10.0.402<eol>'
+      exit "${PROBE_EXIT:-0}"
     else
-      printf '11.0.100\\n'
+      printf '11.0.100<eol>'
     fi
     ;;
   --info)
@@ -290,8 +317,8 @@ case "${1:-}" in
     exit 64
     ;;
 esac
-""",
-        encoding="utf-8",
+""".replace("<eol>", line_ending),
+        encoding="utf-8", newline="\n",
     )
     fake_dotnet.chmod(0o755)
 
@@ -309,6 +336,10 @@ esac
             "  exit 1",
             "fi",
             'stage_pinned_dotnet_global_json "${app_dir}"',
+            'if PROBE_EXIT=23 require_dotnet "${app_dir}"; then',
+            "  echo 'error: failed SDK probe unexpectedly accepted' >&2",
+            "  exit 1",
+            "fi",
             'require_dotnet "${app_dir}"',
             'if run_dotnet "${app_dir}/missing" --version; then',
             "  echo 'error: dotnet ran after its pinned SDK directory vanished' >&2",
@@ -318,13 +349,13 @@ esac
     )
     completed = subprocess.run(
         [
-            "bash",
+            BASH,
             "-c",
             bash_source,
             "bash",
-            str(fake_dotnet),
-            str(pinned_global_json),
-            str(app_dir),
+            fake_dotnet.as_posix(),
+            pinned_global_json.as_posix(),
+            app_dir.as_posix(),
         ],
         check=True,
         stdout=subprocess.PIPE,
@@ -419,7 +450,10 @@ printf '%s' "${ADMITTED_SOURCE}" > "${TRACE}.source"
     program += r'''
 run_consumer_smoke "$1" "a=hello+world&z=last" 0
 '''
-    result = subprocess.run(["bash", "-c", program, "bash", str(packages)],
+    # Git Bash can truncate the command line inside the consumer C# heredoc.
+    fixture = tmp_path / "consumer.sh"
+    fixture.write_text(program, encoding="utf-8", newline="\n")
+    result = subprocess.run([BASH, fixture.as_posix(), packages.as_posix()],
                             env=env, text=True, capture_output=True, timeout=30)
     expected_calls = ["verify-native", "sdk", "new"]
     if not conversion_status:
@@ -529,7 +563,7 @@ def test_csharp_sdk_package_consumer_rejects_missing_local_package(
     env = os.environ.copy()
     env["CSHARP_SDK_PACKAGE_CONSUMER_WORK_PARENT"] = str(tmp_path)
     completed = subprocess.run(
-        ["bash", str(SCRIPT), "--negative-control-missing-local-package"],
+        [BASH, SCRIPT.as_posix(), "--negative-control-missing-local-package"],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -548,7 +582,7 @@ def test_csharp_sdk_package_consumer_rejects_unknown_modes() -> None:
     """Unknown arguments must not silently run the default consumer smoke."""
 
     completed = subprocess.run(
-        ["bash", str(SCRIPT), "--negative-control-unknown"],
+        [BASH, SCRIPT.as_posix(), "--negative-control-unknown"],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

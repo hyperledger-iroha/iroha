@@ -54,22 +54,27 @@ _DEFINITIVE_REJECTION_CODES_V1: Mapping[int, frozenset[str]] = {
             "PRTRY:TX_SIGNATURE_MISSING",
             "PRTRY:TX_SIGNATURE_UNKNOWN_SIGNER",
             "PRTRY:TX_SIGNATURE_INSUFFICIENT",
+            "PRTRY:TX_AUTHORITY_WITNESS_MISMATCH",
             "ED07",
             "PRTRY:ROUTE_UNRESOLVED",
+            "PRTRY:SCCP_EVIDENCE_REJECTED",
+            "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
+            "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+            "PRTRY:RUNTIME_REJECTED",
         }
     ),
     403: frozenset(
         {
+            "PRTRY:UNREGISTERED_AUTHORITY",
             "PRTRY:QUEUE_GOVERNANCE_REJECTED",
             "PRTRY:QUEUE_LANE_COMPLIANCE_DENIED",
             "PRTRY:QUEUE_LANE_PRIVACY_PROOF_REJECTED",
-            "PRTRY:NEXUS_FEE_ADMISSION_REJECTED",
-            "PRTRY:CONFIDENTIAL_POLICY_REJECTED",
         }
     ),
     406: frozenset(),
     413: frozenset(),
     415: frozenset(),
+    422: frozenset({"PRTRY:NEXUS_FEE_ADMISSION_REJECTED"}),
 }
 _HTTP_ADAPTER_SEND = requests.adapters.HTTPAdapter.send
 _HTTP_ADAPTER_CLOSE = requests.adapters.HTTPAdapter.close
@@ -212,7 +217,7 @@ class AmbiguousTransactionSubmissionError(RuntimeError):
 def transaction_submission_status_is_ambiguous(status_code: int) -> bool:
     """Return whether an HTTP status cannot prove that admission did not occur."""
 
-    return status_code != 202 and status_code not in _DEFINITIVE_REJECTION_CODES_V1
+    return status_code != 202 and not _has_definitive_rejection_evidence(status_code, None)
 
 
 def _has_definitive_rejection_evidence(
@@ -220,7 +225,10 @@ def _has_definitive_rejection_evidence(
     reject_code: Optional[str],
 ) -> bool:
     allowed_codes = _DEFINITIVE_REJECTION_CODES_V1.get(status_code)
-    return allowed_codes is not None and (reject_code is None or reject_code in allowed_codes)
+    if reject_code is None:
+        # Only the queue emits the documented 422 and it always sends the fee code.
+        return allowed_codes is not None and status_code != 422
+    return allowed_codes is not None and reject_code in allowed_codes
 
 
 def _validate_submission_inputs(
@@ -327,7 +335,7 @@ def _read_bounded_body(
 ) -> tuple[bytes, bool]:
     body = bytearray()
     for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             raise TimeoutError("transaction submission response exceeded its wall-clock deadline")
         if not isinstance(chunk, (bytes, bytearray)):
             raise RuntimeError("transaction submission response yielded a non-byte chunk")
@@ -417,7 +425,7 @@ def _http_202_receipt_evidence(
     content_encoding = _response_header(response, "Content-Encoding", strict=True)
     if content_encoding not in (None, "identity"):
         raise RuntimeError("HTTP 202 response Content-Encoding must be absent or identity")
-    identities: dict[str, str] = {}
+    declared_length = _response_header(response, "Content-Length", strict=True)
     for name in (
         "x-iroha-entrypoint-hash",
         "x-iroha-signed-transaction-hash",
@@ -427,7 +435,6 @@ def _http_202_receipt_evidence(
             raise RuntimeError(f"HTTP 202 response {name} must be one lowercase hash")
         if value != hash_hex:
             raise RuntimeError(f"HTTP 202 response {name} does not match the transaction")
-        identities[name] = value
     body, truncated = _read_bounded_body(
         response,
         TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1,
@@ -437,6 +444,8 @@ def _http_202_receipt_evidence(
         raise RuntimeError("HTTP 202 transaction receipt exceeds its V1 byte bound")
     if not body:
         raise RuntimeError("HTTP 202 transaction receipt is empty")
+    if declared_length is not None and declared_length != str(len(body)):
+        raise RuntimeError("HTTP 202 transaction receipt Content-Length does not match its body")
     return body
 
 
@@ -500,7 +509,7 @@ def _dispatch_and_collect_submission(
             if (
                 shared_state["phase"] != "pending"
                 or cancelled.is_set()
-                or time.monotonic() > deadline
+                or time.monotonic() >= deadline
             ):
                 return
             shared_state["phase"] = "dispatching"
@@ -577,7 +586,7 @@ def _dispatch_and_collect_submission(
             _close_response(response)
         _close_adapter(adapter)
         _TRANSACTION_SUBMISSION_DISPATCH_SLOT.release(dispatch_owner)
-        if outcome is not None and not cancelled.is_set() and time.monotonic() <= deadline:
+        if outcome is not None and not cancelled.is_set() and time.monotonic() < deadline:
             try:
                 outcomes.put_nowait(outcome)
             except queue.Full:
@@ -722,7 +731,7 @@ def submit_transaction_once_v1(
         if remaining <= 0:
             raise queue.Empty
         outcome = outcomes.get(timeout=remaining)
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             raise queue.Empty
 
         if outcome.kind == "receipt":
@@ -742,13 +751,7 @@ def submit_transaction_once_v1(
 
         if outcome.kind == "ambiguous" or (
             outcome.status_code is not None
-            and (
-                transaction_submission_status_is_ambiguous(outcome.status_code)
-                or not _has_definitive_rejection_evidence(
-                    outcome.status_code,
-                    outcome.reject_code,
-                )
-            )
+            and not _has_definitive_rejection_evidence(outcome.status_code, outcome.reject_code)
         ):
             raise AmbiguousTransactionSubmissionError(
                 hash_hex=canonical_hash,

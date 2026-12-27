@@ -19,7 +19,7 @@ def exec (c : Change) (actor a : AccountId) (d : AssetDefId) : Prog Maintenance.
   let w ← view
   let _ ← readResult (authority (Maintenance.controlWorld w) c actor a d)
   let r ← readResult (prepare (Maintenance.controlWorld w) a d c)
-  Maintenance.settle ⟨a,d,.global⟩
+  Maintenance.settle (w.fam.amx.paymentAsset a d)
   let m ← view
   let s ← readResult (persisted m a r)
   setFam s
@@ -29,7 +29,7 @@ def authorized (w : W) (c : Change) (actor a : AccountId) (d : AssetDefId) :=
 
 def transition (w w' : W) (c : Change) (a : AccountId) (d : AssetDefId) :=
   ∃ r m s, prepare (Maintenance.controlWorld w) a d c = .ok r ∧
-    (Maintenance.settle ⟨a,d,.global⟩).run w = .ok ((),m) ∧
+    (Maintenance.settle (w.fam.amx.paymentAsset a d)).run w = .ok ((),m) ∧
     persisted m a r = .ok s ∧ w' = {m with fam := s}
 
 theorem ok_iff (c actor a d w w') :
@@ -174,6 +174,8 @@ theorem supply (ls actor a d w w') (h : (run ls actor a d).run w = .ok ((),w')) 
 isi "iroha.asset.transfer.control.set" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for SetAssetTransferControl",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_asset_transfer_control_authority(",
+    "crates/iroha_core/src/sns.rs::pub fn resolve_active_account_alias(",
+    "crates/iroha_core/src/sns.rs::pub fn active_account_alias_owner(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn update_control_record(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn load_asset_transfer_control_store_with_world(",

@@ -46,16 +46,10 @@ class BurnAssetInstruction private constructor(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): BurnAssetInstruction {
             return BurnAssetInstruction(
-                assetId = require(arguments, "asset"),
-                quantity = requireCanonicalQuantity(require(arguments, "quantity")),
+                assetId = arguments.requiredArgument("asset"),
+                quantity = requireCanonicalQuantity(arguments.requiredArgument("quantity")),
                 _arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

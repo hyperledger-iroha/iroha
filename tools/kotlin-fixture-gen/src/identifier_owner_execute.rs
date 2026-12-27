@@ -3,7 +3,7 @@
 
 use iroha_crypto::{
     Algorithm, ClientRequest, Hash, HashOf, KeyPair, RamLfeBackend, RamLfeVerificationMode,
-    SignatureOf, evaluate_commitment, identifier_hashes_from_output_hash, policy_commitment,
+    evaluate_commitment, identifier_hashes_from_output_hash, policy_commitment,
     ram_lfe_output_hash,
 };
 use iroha_data_model::{
@@ -12,7 +12,7 @@ use iroha_data_model::{
         hkdf_identifier_execution_metadata_v1, hkdf_identifier_input_commitment_v1,
         hkdf_identifier_request_payload_v1,
     },
-    ram_lfe::{RamLfeExecutionReceiptPayload, RamLfeProgramId},
+    ram_lfe::{RamLfeAttestationPayload, RamLfeExecutionReceiptPayload, RamLfeProgramId},
 };
 use norito::{json, json::Value};
 
@@ -71,20 +71,33 @@ fn fixture() -> Value {
         executed_at_ms: 1_735_000_000_000,
         expires_at_ms: Some(1_735_000_060_000),
     };
-    let resolver = KeyPair::from_seed(PUBLIC_SIGNING_SEED.to_vec(), Algorithm::Ed25519);
-    let signature =
-        SignatureOf::<RamLfeExecutionReceiptPayload>::new(resolver.private_key(), &payload);
-    signature
-        .verify(resolver.public_key(), &payload)
+    let resolver = KeyPair::try_from_seed(PUBLIC_SIGNING_SEED.to_vec(), Algorithm::MlDsa87)
+        .expect("derive public DATA resolver");
+    let signature = payload
+        .sign_attestation(resolver.private_key())
+        .expect("sign execution");
+    payload
+        .verify_attestation(resolver.public_key(), &signature)
         .expect("genuine DATA signature");
     let mut changed = payload.clone();
     changed.output_hash = Hash::new(b"tampered-output-DATA");
-    assert!(signature.verify(resolver.public_key(), &changed).is_err());
+    assert!(
+        changed
+            .verify_attestation(resolver.public_key(), &signature)
+            .is_err()
+    );
     let mut canonical_payload = Vec::new();
     norito::codec::encode_adaptive_into(&payload, &mut canonical_payload)
-        .expect("native signature payload bytes");
-    let prehash: Hash = HashOf::new(&payload).into();
-    assert_eq!(Hash::new(&canonical_payload), prehash);
+        .expect("native compact payload bytes");
+    let message = payload.attestation_message().unwrap();
+    assert_eq!(
+        message,
+        [
+            b"iroha.ram_lfe.execution.v1\0".as_slice(),
+            &canonical_payload
+        ]
+        .concat()
+    );
     let public_payload = json!({
         "program_id": (program.to_string()), "program_digest": (hex::encode(program_digest.as_ref())),
         "backend": "hkdf-sha3-512-prf-v1", "verification_mode": "signed",
@@ -104,7 +117,7 @@ fn fixture() -> Value {
         "normalized_input": (NORMALIZED_INPUT), "input_nonce": (hex::encode(NONCE)),
         "resolver_public_key": (resolver.public_key().to_string()),
         "canonical_execution_payload_hex": (hex::encode_upper(canonical_payload)),
-        "execution_prehash_hex": (hex::encode(HashOf::new(&payload).as_ref())),
+        "execution_message_hex": (hex::encode_upper(message)),
         "response": {
             "program_id": (program.to_string()),
             "program_id_canonical": (hex::encode_upper(program_frame)),
@@ -135,10 +148,32 @@ pub fn emit() {
 mod tests {
     use super::*;
     #[test]
-    fn native_public_data_fixture_is_deterministic() {
-        let first = norito::json::to_json(&fixture()).unwrap();
-        assert_eq!(first, norito::json::to_json(&fixture()).unwrap());
-        let parsed: Value = norito::json::from_str(&first).unwrap();
+    fn native_public_data_fixture_matches_the_checked_in_signed_message() {
+        let parsed = fixture();
+        // Production ML-DSA signing is randomized. Verify the archived bytes
+        // independently, then compare every other field to a fresh derivation.
+        let mut archived: Value = norito::json::from_str(include_str!(
+            "../../../fixtures/soracloud/identifier_owner_execute_v1.json"
+        ))
+        .unwrap();
+        let encoded = archived["response"]["receipt"]["attestation"]["signature"]
+            .as_str()
+            .unwrap();
+        let signature =
+            iroha_crypto::mldsa87_parse_signature(&hex::decode(encoded).unwrap()).unwrap();
+        let resolver =
+            KeyPair::try_from_seed(PUBLIC_SIGNING_SEED.to_vec(), Algorithm::MlDsa87).unwrap();
+        let message = hex::decode(parsed["execution_message_hex"].as_str().unwrap()).unwrap();
+        signature.verify(resolver.public_key(), &message).unwrap();
+        let mut attestation = &mut archived;
+        for key in ["response", "receipt", "attestation"] {
+            attestation = attestation.as_object_mut().unwrap().get_mut(key).unwrap();
+        }
+        attestation.as_object_mut().unwrap().insert(
+            "signature".into(),
+            parsed["response"]["receipt"]["attestation"]["signature"].clone(),
+        );
+        assert_eq!(archived, parsed);
         assert_eq!(
             parsed.get("classification").unwrap().as_str(),
             Some("PUBLIC_SOFTWARE_DATA_UNADMITTED")

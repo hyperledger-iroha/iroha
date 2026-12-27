@@ -312,7 +312,7 @@ fn persist_da_pin_intent_writes_file() {
     );
     let path = persistence::persist_da_pin_intent(
         manifest_dir,
-        &intent,
+        &verified_pin_intent(&intent, &FIXTURE_COMMITMENT_DIGEST),
         &FIXTURE_COMMITMENT_DIGEST,
         request.lane_id,
         request.epoch,
@@ -554,7 +554,7 @@ fn persist_spool_artifacts_reject_body_tuple_mismatches() {
     assert_invalid_input(
         persistence::persist_da_pin_intent(
             manifest_dir,
-            &intent,
+            &verified_pin_intent(&intent, &FIXTURE_COMMITMENT_DIGEST),
             &FIXTURE_COMMITMENT_DIGEST,
             request.lane_id,
             request.epoch,
@@ -717,7 +717,7 @@ fn persist_spool_artifacts_reject_existing_mismatched_targets() {
     assert_invalid_data(
         persistence::persist_da_pin_intent(
             manifest_dir,
-            &intent,
+            &verified_pin_intent(&intent, &FIXTURE_COMMITMENT_DIGEST),
             &FIXTURE_COMMITMENT_DIGEST,
             request.lane_id,
             request.epoch,

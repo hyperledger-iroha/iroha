@@ -79,6 +79,25 @@ theorem forward {e : Env P} {c n r proof w w'} (h : (exec e c n r proof).run w =
     · simp only [freeze, setRev_outbound]; exact ho j o hj
   · exact ⟨hi, ho⟩
 
+/-- Even when refunds and a route freeze succeed, a changed observation must
+belong to the installed, unfrozen verifier active at the executing height. -/
+theorem progress_stamp {e : Env P} {c n r proof w w'} (h : (exec e c n r proof).run w = .ok ((), w')) :
+    w'.fam.frozenAt (n, r) = w.fam.frozenAt (n, r) ∨
+      (w.fam.client n).progressRevision w.fam.height = some (w'.fam.frozenAt (n, r)) := by
+  obtain ⟨_, ⟨_, _, _, _, _, _, _, m, _, hv, _, rfl⟩, _⟩ := (ok_iff ..).1 h
+  have cut := voided_progress hv
+  change progress n r m.fam = progress n r w.fam at cut
+  simp only [progress, Prod.mk.injEq] at cut
+  obtain ⟨hc, ht, hs⟩ := cut
+  split
+  · simp only [freeze_stamp, hc, ht, hs]
+    cases he : (w.fam.client n).progressRevision w.fam.height with
+    | none => simp
+    | some v =>
+      simp only [Option.getD_some, Option.some.injEq]
+      omega
+  · exact Or.inl hs
+
 theorem solvent {e : Env P} {c n r proof w w'} (h : (exec e c n r proof).run w = .ok ((), w'))
     (hs : Solvent e w) : Solvent e w' := guarded_solvent h hs
 
@@ -86,13 +105,16 @@ theorem conserved {e : Env P} {c n r proof w w'} (h : (exec e c n r proof).run w
     w'.ledger.supply = w.ledger.supply := (within e c n r proof).supply_eq rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::SubmitSccpOutboundVoidV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpOutboundVoidV1 => |instruction, authority, state| voids::execute_submit_void(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn execute_submit_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn apply_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn check_void_range(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(", "crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs::pub fn apply_frozen_void("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpOutboundVoidV1 => |instruction, authority, state| voids::execute_submit_void(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn execute_submit_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn apply_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn progress_revision(", "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn profile_pending(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn check_void_range(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn classify_refund_sender(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn ensure_refund_sender_registered(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs::pub fn apply_frozen_void("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [proof_required]
   conservation := [conserved, solvent]
-  invariant := [forward, solvent]
+  invariant := [forward, progress_stamp, solvent]
 
 end Void
 
@@ -105,7 +127,7 @@ inductive Step (e : Env P) : World (State P) → World (State P) → Prop
   | void {c n r p} : (Void.exec e c n r p).run w = .ok ((), w') → Step e w w'
   /-- Anything else that leaves escrow balances and route positions alone. -/
   | other : (∀ n t, w'.fam.routes.get n = some t → ∃ t', w.fam.routes.get n = some t' ∧ t'.escrow = t.escrow ∧
-      backing t' = backing t ∧ w'.ledger.amount (escrowKey e t) = w.ledger.amount (escrowKey e t)) → Step e w w'
+      backing t' = backing t ∧ w'.ledger.amount (escrowKey e n t) = w.ledger.amount (escrowKey e n t)) → Step e w w'
 
 inductive Reachable (e : Env P) (start : World (State P)) : World (State P) → Prop
   | start : Reachable e start start
@@ -121,7 +143,7 @@ theorem step_solvent {e : Env P} {w w' : World (State P)} (hs : Solvent e w) (h 
     intro n t ht
     obtain ⟨t', ht', he, hb, ha⟩ := h n t ht
     have := hs n t' ht'
-    have hk : escrowKey e t' = escrowKey e t := by unfold escrowKey; rw [he]
+    have hk : escrowKey e n t' = escrowKey e n t := by unfold escrowKey; rw [he]
     unfold covered at this ⊢
     rw [ha, ← hk, this, hb]
 

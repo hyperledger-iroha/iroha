@@ -241,18 +241,29 @@ fn row_growth_refund_notifies_only_after_memory_releases_its_log_lock() {
     impl Wake for Probe {
         fn wake(self: Arc<Self>) {
             if let Some(memory) = self.memory.upgrade() {
-                self.held
-                    .store(memory.write_log.try_lock().is_none(), Ordering::SeqCst);
+                self.held.store(
+                    memory
+                        .access_logs
+                        .as_ref()
+                        .unwrap()
+                        .writes
+                        .try_lock()
+                        .is_none(),
+                    Ordering::SeqCst,
+                );
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     let budget = AllocationBudget::new(64 * 1024 * 1024);
-    let memory =
-        Arc::new(Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap());
+    let mut memory = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+    memory.attach_access_logs();
+    let memory = Arc::new(memory);
     for index in 0..4 {
-        memory.with_write_log(|log| append(log, index, &[index as u8]));
+        memory.with_locked_log(&memory.access_logs.as_ref().unwrap().writes, |log| {
+            append(log, index, &[index as u8])
+        });
     }
     let registration_layout = iroha_allocation::release::ReleaseRegistration::allocation_layout();
     let mut registration = iroha_allocation::release::ReleaseRegistration::from_reservation(
@@ -279,10 +290,22 @@ fn row_growth_refund_notifies_only_after_memory_releases_its_log_lock() {
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    memory.with_write_log(|log| append(log, 7, &[7]));
+    memory.with_locked_log(&memory.access_logs.as_ref().unwrap().writes, |log| {
+        append(log, 7, &[7])
+    });
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     assert!(!probe.held.load(Ordering::SeqCst));
-    assert_eq!(memory.write_log.lock().rows.len(), 5);
+    assert_eq!(
+        memory
+            .access_logs
+            .as_ref()
+            .unwrap()
+            .writes
+            .lock()
+            .rows
+            .len(),
+        5
+    );
     drop(memory);
     assert_eq!(budget.reserved_bytes(), registration_layout.size());
     drop(future);

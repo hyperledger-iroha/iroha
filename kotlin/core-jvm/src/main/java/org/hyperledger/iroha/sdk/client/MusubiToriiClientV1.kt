@@ -337,6 +337,7 @@ class MusubiToriiClientV1 private constructor(builder: Builder) : AutoCloseable 
             CanonicalRequestSigner.HEADER_SIGNATURE,
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS,
             CanonicalRequestSigner.HEADER_NONCE,
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY,
             "X-Iroha-Witness",
         )
 

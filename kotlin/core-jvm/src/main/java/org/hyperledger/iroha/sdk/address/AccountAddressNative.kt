@@ -2,21 +2,24 @@ package org.hyperledger.iroha.sdk.address
 
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 
-/** One mandatory cryptographic admission boundary for complete account controllers. */
+/** Native admission for commitment IDs and the keys used to construct them. */
 internal object AccountAddressNative {
-    private const val MAX_CANONICAL_ADDRESS_BYTES = 64 * 1024 * 1024
     const val MAX_PUBLIC_KEY_BYTES = 0xffff
 
     fun requireCanonicalSize(size: Int) {
-        if (size <= 0 || size > MAX_CANONICAL_ADDRESS_BYTES) {
-            throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "canonical address exceeds the 64 MiB JNI input bound")
+        if (size != AccountIdCommitment.ID_LENGTH) {
+            throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "canonical address must be exactly 50 bytes")
         }
     }
 
     fun validateCanonical(canonical: ByteArray) {
         requireCanonicalSize(canonical.size)
+        translateNative { NativeSignerBridge.validateAccountAddressCanonical(canonical) }
+    }
+
+    private inline fun translateNative(admit: () -> Unit) {
         try {
-            NativeSignerBridge.validateAccountAddressCanonical(canonical)
+            admit()
         } catch (error: AccountAddressNativeException) {
             throw error.toAccountAddressException()
         } catch (error: UnsatisfiedLinkError) {
@@ -38,24 +41,20 @@ internal object AccountAddressNative {
         }
     }
 
+    /**
+     * Admits one controller key through Rust's `CurveId::admit_public_key`, without building an
+     * account (`specs/account_id_commitment.md` section 6.7).
+     */
     fun validateSingle(curveId: Int, keyBytes: ByteArray) {
         requireSingleSize(curveId, keyBytes.size)
-        val headerLength = if (keyBytes.size <= 255) 4 else 5
-        val canonical = ByteArray(headerLength + keyBytes.size)
-        canonical[0] = 2
-        canonical[1] = if (headerLength == 4) 0 else 2
-        canonical[2] = curveId.toByte()
-        if (headerLength == 4) canonical[3] = keyBytes.size.toByte()
-        else {
-            canonical[3] = (keyBytes.size ushr 8).toByte()
-            canonical[4] = keyBytes.size.toByte()
+        if (keyBytes.size > NativeSignerBridge.MAX_ACCOUNT_PUBLIC_KEY_BYTES) {
+            throw AccountAddressException(AccountAddressErrorCode.INVALID_PUBLIC_KEY, "invalid canonical public-key envelope")
         }
-        keyBytes.copyInto(canonical, headerLength)
-        validateCanonical(canonical)
+        translateNative { NativeSignerBridge.admitAccountPublicKey(curveId, keyBytes) }
     }
 
     private fun unavailable() = AccountAddressException(
         AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE,
-        "Account addresses require the complete ABI-33 Rust address validator from connect_norito_bridge",
+        "Account addresses require the complete ABI-34 Rust address validator from connect_norito_bridge",
     )
 }

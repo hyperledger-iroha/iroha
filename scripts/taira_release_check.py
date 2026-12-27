@@ -11,9 +11,9 @@ an owner-only external runtime root and its ancestors before source checks or
 compilation; observation-only selections require neither that root nor peer capacity.
 Focused checks preflight a forwarded TMPDIR in this execution environment before
 compilation, so a host-only temporary path fails with an actionable diagnostic.
-The existing sibling .taira-testnet-build-targets/routine lane is the default;
+The sibling .taira-testnet-build-targets/routine lane is created on first use.
 --target-dir or TAIRA_TESTNET_CARGO_TARGET_DIR may select another development
-lane. Both selectors must agree when supplied. No Cargo lane is created or cleaned.
+lane. Both selectors must agree when supplied. Overrides must exist. No cache is cleaned.
 Native checks retain incremental compilation unless CARGO_INCREMENTAL=0 is
 explicitly selected. This preference never changes Linux release compilation.
 Cargo and native test children create owner-private locks, directories and
@@ -194,10 +194,10 @@ STAGES = (
         "tests::account_permission_list_rejects_zero_limit_before_http",
         "tests::account_permission_list_propagates_server_page_cap_rejection",
     )),
-    ("public account key conversion", (
-        "address::tests::public_key_output_roundtrips_taira_i105_and_cli_format",
-        "address::tests::public_key_output_rejects_multisig",
-        "address::tests::public_key_output_rejects_malformed_and_wrong_prefix",
+    ("public account address conversion and key output refusal", (
+        "address::tests::convert_public_key_input_emits_canonical_i105",
+        "address::tests::public_key_output_is_not_offered",
+        "address::tests::address_output_rejects_malformed_and_wrong_prefix",
     )),
     ("private config descriptors", (
         "client_config::tests::inherited_config_loads_exact_descriptor_without_reopening_provenance",
@@ -282,6 +282,9 @@ STAGES = (
         "taira_public_reset::config::tests::config_rebase_preserves_caller_offset_and_rejects_writable_or_unlinked_descriptors",
         "taira_public_reset::host::tests::config_upload_admission_requires_owner_private_artifact_mode",
         "taira_public_reset::executor_model::tests::shared_validator_artifacts_are_hashed_once_per_local_source",
+        "taira_public_reset::executor_model::tests::every_guest_release_binary_is_mandatory_and_shared",
+        "taira_public_reset::history::tests::sealed_validator_artifacts_are_historical_proof_only",
+        "taira_dataspace_deploy::runtime_update::tests::runtime_transition_requires_every_ordered_release_artifact",
         "taira_public_reset::executor_model::tests::shared_artifact_declarations_must_agree_on_content_size_and_mode",
         "taira_public_reset::executor_model::tests::shared_artifact_descriptor_clone_rejects_path_identity_drift",
         "taira_public_reset::inputs::tests::fresh_output_is_private_durable_and_never_overwrites_or_follows_a_symlink",
@@ -418,17 +421,7 @@ STAGES = (
         "taira_public_reset::host::maintenance::tests::maintenance_scope_rejects_unsupported_update_contracts",
         "taira_public_reset::host::maintenance::tests::maintenance_flock_requires_one_exact_live_updater_owner",
         "taira_public_reset::host::maintenance::tests::maintenance_process_identity_handles_names_and_rejects_dead_owner",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cohort_preflight_preserves_workers_until_every_slot_is_admitted",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_releases_only_empty_own_workers_and_replays",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_rejects_live_nested_forged_and_replaced_workers",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_keeps_barriers_when_process_absence_is_unproven",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_lock_rejects_replaced_or_shared_custody",
         "taira_public_reset::host::stopped_runtime::tests::stopped_owner_cleanup_authority_requires_exact_config_slot",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_accepts_only_exact_crash_cuts",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_rejects_foreign_references_and_rule_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_cleanup_is_exact_and_idempotent",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_stops_after_command_failure_or_snapshot_drift",
-        "taira_public_reset::host::stopped_runtime::tests::stopped_firewall_read_only_never_mutates",
     )),
 )
 
@@ -715,7 +708,9 @@ DISPATCHER_TRANSITION_STAGES = (("reversible dispatcher upgrade and native plan 
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_derives_guards_without_changing_existing_trust_or_roles",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_staging_publication_crashes_resume_only_owned_prefixes",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_inode_scan_rejects_alias_executable_own_fd_and_maps",
+    "taira_public_reset::host::dispatcher_transition::prepare::topology::tests::candidate_binaries_map_the_complete_import_to_the_validator_release",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_complete_qualified_transfer_producer_join",
+    "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_every_release_binary_in_order_from_its_package",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_artifact_target_matches_each_preparation_record",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_requires_exact_candidate_target_elf_header",
     "taira_public_reset::host::dispatcher_transition::tests::dispatcher_transition_prepare_reuses_current_typed_split_source_bindings",
@@ -854,6 +849,7 @@ CORE_REWARD_ACCOUNTING_STAGES = (("automatic historical nomination rewards, fund
     'validation_fee_rewards::tests::automatic_nominator_failed_transfer_rolls_back_credit_reserve_and_claim_receipt',
     'validation_fee_rewards::tests::automatic_accrual_late_owner_failure_rolls_back_and_retries_exactly_once',
     'validation_fee_rewards::tests::partial_validator_accrual_claim_and_recovery_preserve_repeated_funding',
+    'validation_fee_rewards::tests::beneficiary_sequence_rejects_same_amount_replay_after_new_funding',
     'validation_fee_rewards::tests::conversion_reserves_once_preserves_earning_month_and_obeys_caps',
     'validation_fee_rewards::tests::pending_sbd_and_reserved_xor_are_protected_but_unrelated_funds_are_spendable',
     'validation_fee_rewards::beneficiary::tests::current_owner_requires_explicit_alias_before_initial_and_recovered_claims',
@@ -886,6 +882,7 @@ CORE_REWARD_ACCOUNTING_STAGES = (("automatic historical nomination rewards, fund
     'validation_fee_rewards::history::tests::retirement_journal_decode_refusal_defers_without_retiring_original_bytes',
     'validation_fee_rewards::history::tests::unavailable_original_archive_leaves_journal_and_checkpoint_intact',
     'validation_fee_rewards::settlement::tests::historical_pruning_round_robin_passes_blocked_month_and_preserves_cursor_on_rollback',
+    'validation_fee_rewards::settlement::tests::late_idle_credits_stay_in_their_unserved_month_after_parent_capture',
     'validation_fee_rewards::settlement::tests::historical_pruning_cursor_bounds_work_across_many_independent_months',
     'validation_fee_rewards::settlement::tests::pruning_keeps_up_with_maximum_month_arrivals_behind_pending_funding',
     'query::native_receipts::reward_history::tests::committed_fee_archive_preserves_original_corpus_and_rejects_absent_exposure',
@@ -899,7 +896,8 @@ CORE_REWARD_ACCOUNTING_STAGES = (("automatic historical nomination rewards, fund
     'retail_fee::reward_history::tests::policy_frontier_preserves_dormant_wallet_pricing_until_actual_settlement',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_automatically_funds_nominator_signed_claims',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_funded_pool_conversion_automatically_funds_nominator_signed_claims',
-    'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay',
+    'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_nominator_claims_are_independent_and_failed_batches_roll_back',
+    'validation_fee::tests::runtime_wrapper_tests::reward_tests::unserved_months_remain_reserved_across_replay_and_later_conversion',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::crash_tests::process_crashes_preserve_funding_entitlements_claims_and_checkpoints',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::history_tests::certified_recovery_compacts_superseded_owners_preserves_delayed_claims_and_replays',
@@ -915,13 +913,14 @@ CORE_MONETARY_AUTHORITY_STAGES = (("exact signed staking and reward monetary aut
     'smartcontracts::isi::staking::tests::genesis_monetary_scope_requires_exact_height_without_npos_parameters',
     'smartcontracts::isi::staking::tests::prepared_optional_npos_removal_preserves_monetary_owners_and_exact_genesis_scope',
     'executor::opaque_monetary_tests::raw_ivm_staking_trigger_requires_signed_monetary_plan',
-    'executor::opaque_monetary_tests::supplied_proved_staking_effects_require_signed_monetary_plan',
+    'executor::tests::proved_refusal::block_carrying_ivm_proved_is_valid_and_commits_the_same_rejection',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_decode_refusal_retries_original_signed_xor_transfer',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_missing_malformed_and_rebound_state_are_not_deferrals',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_body_binding_rolls_back_original_signed_xor_transfer',
     'smartcontracts::isi::multisig::tests::proposal_attempt::outstanding_occurrence_invalidation_preserves_original_decode_refusal',
     'smartcontracts::isi::multisig::tests::proposal_attempt::cancel_wrapper_decode_refusal_rolls_back_and_retries_original_signed_approval',
     'smartcontracts::isi::multisig::tests::proposal_attempt::expiry_child_decode_refusal_rolls_back_and_retries_original_signed_approval',
+    'smartcontracts::isi::multisig::tests::proposal_attempt::nested_tolerant_refusal_in_a_proposal_instruction_defers_at_every_ceiling',
     'smartcontracts::isi::multisig::tests::multisig_expiry_traversal_rejects_cycles_and_excessive_depth',
     'smartcontracts::isi::multisig::tests::replace_account_controller_requires_invalidation_and_retains_original_terminal_history',
     'queue::router::tests::persisted_multisig_body_binding_and_local_refusal_reach_signed_queue_admission',
@@ -1032,7 +1031,7 @@ DATA_MODEL_STAGES += (("authenticated executed transaction inclusion", (
 )),)
 
 MODEL_MONETARY_CODEC_STAGES = (('canonical monetary authority payload schemas and codecs', (
-    'sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema',
+    'sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema',
     'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json',
     'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity',
     'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json',
@@ -1040,22 +1039,31 @@ MODEL_MONETARY_CODEC_STAGES = (('canonical monetary authority payload schemas an
 )),)
 DATA_MODEL_STAGES += MODEL_MONETARY_CODEC_STAGES
 
-DATA_MODEL_STAGES += (("native AMX original multisig diagnostic custody", (
-    "sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_threshold_replay_preserves_original_cause_without_diagnostic_allocations",
-    "sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_member_replay_preserves_original_cause_without_diagnostic_allocations",
+# AMX legs carry fixed-width account commitments. Check the wire identity and
+# the separately supplied multisig authority witness (members and threshold)
+# apart from the leg's own diagnostic and retry paths.
+DATA_MODEL_STAGES += (("fixed account commitments and multisig authority witnesses", (
+    "account::commitment_codec_tests::the_payload_is_that_of_a_byte_vector_in_every_layout",
+    "account::commitment_codec_tests::retired_layouts_and_other_counts_are_refused",
+    "account::controller::canonical_decode::tests::borrowed_account_payload_matches_the_owned_decoder_without_allocation",
+    "account::controller::canonical_decode::tests::multisig_direct_decode_validation_preserves_errors_and_recovers_across_layouts",
+    "account::witness::codec_tests::multisig_payload_is_pinned",
+    "account::witness::codec_tests::multisig_structure_failures",
 )),)
 
-DATA_MODEL_STAGES += (('native AMX retained partial decode and borrowed validation', (
+DATA_MODEL_STAGES += (('native AMX fixed account decoding and borrowed validation', (
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_original_root_depth_field_and_source_context',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound',
-    'sumeragi_amx::native::leg_decode::tests::partial_native_multisig_retains_original_member_ledger_spans_and_key_pointer_through_retry',
-    'sumeragi_amx::native::leg_decode::tests::partial_native_member_values_survive_original_ledger_refusal_without_prefix_refund',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_digits',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame',
     'sumeragi_amx::native::leg_decode::tests::partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry',
     'sumeragi_amx::native::leg_decode::tests::partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing',
+    'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund',
     'account::controller::borrowed_validation_tests::borrowed_member_validation_preserves_constructor_causes_and_original_key',
     'account::controller::borrowed_validation_tests::borrowed_policy_validation_preserves_canonical_causes_and_member_storage',
-    'sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_retains_original_policy_and_member_prefix_on_replay',
 )),)
 
 NORITO_RETAINED_SEQUENCE_STAGES = (('retained canonical sequence custody', (
@@ -1333,6 +1341,15 @@ TORII_UNIT_STAGES = (("released State snapshots and exact canonical outcome auth
     'tests_runtime_handlers::canonical_outcome_authentication_error_cannot_fall_back_to_terminal_cache',
 )), ) + TORII_UNIT_STAGES
 
+# Independent exact audit of the shipping selection. Captured checks never
+# import another controller from the mutable checkout.
+SHIPPING_FEATURES = (
+    "irohad/external-software-signer-bin",
+    "iroha_torii/taira-connect-bin",
+    "iroha_torii/zk-proof-tags",
+    "irohad/telegram-alerts",
+    "irohad/profiling-endpoint",
+)
 HARNESS_TARGETS = {
     'norito-exact-field': ('native retained canonical sequence custody', 'exact_field_streaming_allocations', 'test', ['-p', 'norito', '--test', 'exact_field_streaming_allocations']),
     'primitives-quantity': ('native retained canonical Quantity custody', 'iroha_primitives', 'lib', ['-p', 'iroha_primitives', '--lib']),
@@ -1345,6 +1362,7 @@ HARNESS_TARGETS = {
     "mv-admitted-map": ("native admitted map custody", "admitted_map_custody", "test", ["-p", "mv", "--test", "admitted_map_custody"]),
     "concread": ("native admitted B+ tree ownership", "concread", "lib", ["-p", "concread", "--lib"]),
     "wallet": ("native wallet resource bounds", "iroha_wallet", "lib", ["-p", "iroha_wallet", "--lib"]),
+    "inrou-owner": ("native Inrou owner custody", "iroha_inrou_owner", "lib", ["-p", "iroha_inrou_owner", "--lib"]),
     "daemon": ("native offline genesis qualification", "irohad", "lib", ["-p", "irohad_lib", "--lib"]),
     "config-fixtures": ("native configuration loading fixtures", "iroha_config_integration", "test", ["-p", "iroha_config", "--test", "iroha_config_integration"]),
     "genesis": ("native signed genesis contracts", "iroha_genesis", "lib", ["-p", "iroha_genesis", "--lib"]),
@@ -1357,6 +1375,11 @@ HARNESS_TARGETS = {
     "kagami": ("native Kagami", "kagami", "bin", ["-p", "iroha_kagami", "--bin", "kagami"]),
     "sorafs-bin": ("native SoraFS shipping target", "sorafs-node", "bin", ["-p", "sorafs_node", "--bin", "sorafs-node"]),
     "taira-launcher": ("native Taira shipping launcher", "iroha3d_taira", "bin", ["-p", "irohad", "--bin", "iroha3d_taira"]),
+    "attachment-sanitizer": ("native attachment sanitizer", "attachment_sanitizer", "bin", ["-p", "iroha_torii", "--bin", "attachment_sanitizer"]),
+    "taira-connect": ("native Connect relay", "iroha-taira-connect", "bin", ["-p", "iroha_torii", "--bin", "iroha-taira-connect"]),
+    "taira-broker": ("native Taira broker", "taira_bootle_lantern_broker", "bin", ["-p", "irohad", "--bin", "taira_bootle_lantern_broker"]),
+    "sorafs-governance": ("native SoraFS governance", "sorafs_governance_dag", "bin", ["-p", "irohad", "--bin", "sorafs_governance_dag"]),
+    "sorafs-signer": ("native SoraFS software signer", "sorafs_external_software_signer", "bin", ["-p", "irohad", "--bin", "sorafs_external_software_signer"]),
     "crypto": ("native puzzle cryptography", "iroha_crypto", "lib", ["-p", "iroha_crypto", "--lib"]),
     "p2p": ("native peer transport", "iroha_p2p", "lib", ["-p", "iroha_p2p", "--lib"]),
     "torii": ("native Torii contracts", "taira_app_contracts", "test", ["-p", "iroha_torii", "--test", "taira_app_contracts"]),
@@ -1379,6 +1402,9 @@ DEPLOY_STAGES = (("native generated genesis and Sora network profiles", (
     "genesis::staging::tests::default_genesis_staging_authenticates_catalog_and_reproduces_signed_context",
     "sora_network::tests::generated_taira_genesis_grants_deployment_only_to_generated_client",
     "sora_network::tests::canonical_taira_generation_binds_four_runtime_signers_to_validator_peers",
+    "sora_network::tests::parent_admission_is_enabled_for_taira_and_disposable_global_roots",
+    "sora_network::tests::canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs",
+    "sora_network::private_beacon_launch_tests::private_beacon_state_rejects_serving_roots_and_linked_candidate_storage",
     "sora_network::tests::localnet_runtime_bundle_separates_ledger_and_http_operator_custody",
     "sora_network::tests::generated_nexus_localnet_serves_xor_faucet_from_client_signer",
     "sora_network::tests::private_dataspace_manifests_use_the_selected_lane_alias",
@@ -1708,6 +1734,7 @@ def shipping_harnesses(root: Path) -> tuple[str, ...]:
                 or len({row[0] for row in binaries}) != len(binaries)):
             raise CheckError("invalid authoritative shipping binary table")
         selected = []
+        checked_sources = set()
         for name, package in binaries:
             matches = [key for key, (_, target, kind, arguments) in HARNESS_TARGETS.items()
                        if target == name and kind == "bin"
@@ -1726,19 +1753,28 @@ def shipping_harnesses(root: Path) -> tuple[str, ...]:
                 raise CheckError("shipping binary requires an existing explicit source path: " + name)
             features = manifest.get("features", {})
             enabled, pending = set(), list(features.get("default", []))
+            for qualified in SHIPPING_FEATURES:
+                owner, feature = qualified.split("/")
+                if package == owner:
+                    if feature not in features:
+                        raise CheckError("missing shipping feature: " + qualified)
+                    pending.append(feature)
             while pending:
                 feature = pending.pop()
                 if feature not in enabled:
                     enabled.add(feature)
                     pending.extend(features.get(feature, []))
             if not set(target.get("required-features", [])).issubset(enabled):
-                raise CheckError("shipping binary requires non-default features: " + name)
+                raise CheckError("shipping binary requires unselected features: " + name)
+            selected.append(matches[0])
+            if package in checked_sources:
+                continue
+            checked_sources.add(package)
             # Catch the specific invalid exported-macro namespace on every
             # source branch. This is not a Rust parser or Linux type check.
             for path in (package_root / "src").rglob("*.rs"):
                 if re.search(r"\bnorito\s*::\s*json\s*::\s*json\s*!", path.read_text()):
                     raise CheckError("invalid Norito JSON macro path in " + str(path.relative_to(root)))
-            selected.append(matches[0])
         return tuple(selected)
     except (OSError, SyntaxError, ValueError, TypeError) as error:
         raise CheckError("shipping native coverage audit failed: " + str(error)) from error
@@ -2555,12 +2591,19 @@ CONCREAD_STAGES = (
         'internals::bptree::cursor::checkpoint::tests::abort_restores_original_root_tag_length_and_both_buffers_after_repeated_growth',
         'internals::bptree::cursor::checkpoint::tests::nested_apply_transfers_original_buffers_and_outer_abort_restores_them',
         'internals::bptree::cursor::checkpoint::tests::applied_newest_tag_survives_and_sibling_reuse_follows_actual_child_reclamation',
+        'internals::bptree::cursor::checkpoint::tests::prepaid_reserved_apply_keeps_only_untouched_generation_advances',
+        'internals::bptree::cursor::checkpoint::tests::prepaid_deferred_root_matches_eager_generations_and_nested_buffer_ownership',
+        'internals::bptree::cursor::checkpoint::tests::prepaid_deferred_root_refuses_at_the_same_generation_before_and_after_a_nested_loan',
         'internals::bptree::cursor::checkpoint::tests::exhausted_private_tag_refuses_without_allocating_or_changing_any_owner',
         'internals::bptree::cursor::checkpoint::tests::untracked_final_generation_refuses_nested_checkpoint_and_restores_parent',
         'internals::bptree::cursor::checkpoint::tests::untracked_abort_restores_parent_nodes_and_cuts_without_allocating_after_growth',
         'internals::bptree::cursor::checkpoint::tests::public_untracked_checkpoint_reads_saved_values_and_applies_without_allocation',
         'internals::bptree::cursor::checkpoint::tests::caught_untracked_insert_remove_and_mutable_clone_panics_fail_the_original_cursor',
         'internals::bptree::cursor::checkpoint::tests::untracked_checkpoint_retains_only_live_rollback_metadata',
+        'internals::bptree::cursor::checkpoint::tests::generation_successor_matches_checked_arithmetic_at_both_bounds',
+        'internals::bptree::cursor::checkpoint::tests::deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit',
+        'internals::bptree::cursor::checkpoint::tests::untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer',
+        'internals::bptree::cursor::checkpoint::tests::deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint',
     )),
     ('joint current and undo admission custody', (
         'bptree::admission::pair_admission::tests::exact_joined_limit_and_one_byte_below_preserve_original_owners',
@@ -2640,6 +2683,31 @@ CONCREAD_STAGES = (
 
 WALLET_STAGES = (("bounded faucet proof-of-work deadline", (
     "faucet_pow::resource_tests::faucet_preparation_deadline_stops_cpu_work_before_dispatch",
+)),)
+
+# The stopped owner's lock, processes, worker cgroups and firewall belong to one crate,
+# which the reset host and the node supervisor share.
+INROU_OWNER_STAGES = (("dead and stopped Inrou owner custody", (
+    "reclaim::tests::firewall_opens_only_after_the_owner_is_vacant_twice",
+    "reclaim::tests::a_dead_owner_loses_its_empty_workers_before_its_last_process_is_judged",
+    "reclaim::tests::orphaned_worker_is_terminated_released_and_never_confused_with_a_sibling",
+    "slot::tests::slots_are_the_four_canonical_identities",
+    "slot::tests::worker_names_have_one_spelling_per_owner",
+    "slot::tests::lock_is_exclusive_until_its_holder_is_gone",
+    "slot::tests::lock_rejects_shared_linked_or_foreign_files",
+    "slot::tests::census_finds_the_identity_in_every_credential_field",
+    "workers::tests::kernel_tree_rejects_an_ordinary_root_owned_directory",
+    "workers::tests::release_removes_only_empty_workers_of_the_selected_slot",
+    "workers::tests::populated_worker_blocks_release_until_it_is_terminated",
+    "workers::tests::census_rejects_every_ambiguous_hierarchy",
+    "workers::tests::census_leaves_the_workers_of_another_slot_to_their_supervisor",
+    "workers::tests::worker_replaced_after_its_census_is_never_removed",
+    "firewall::tests::listing_accepts_only_states_that_a_crash_can_leave",
+    "firewall::tests::listing_rejects_foreign_references_and_changed_rules",
+    "firewall::tests::installation_is_attested_and_refuses_an_existing_chain",
+    "firewall::tests::interrupted_installation_is_reclaimed_from_every_step",
+    "firewall::tests::an_installation_that_ran_out_of_time_is_still_removed",
+    "firewall::tests::clearing_stops_when_a_command_fails_or_the_chain_drifts",
 )),)
 
 CLIENT_STAGES += (("canonical public faucet advertisement decoder", (
@@ -2729,6 +2797,84 @@ CORE_NATIVE_STAKING_PENALTY_STAGES = (("authenticated detector and funded XOR pe
 CORE_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_ADMISSION_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
+
+CORE_VALIDATOR_STAKING_STAGES = (
+    ("validator consent, principal and historical slash liability", (
+        'smartcontracts::isi::staking::tests::global_registration_requires_the_signed_self_bond_before_taking_capacity',
+        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_withdrawal',
+        'smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status',
+        'smartcontracts::isi::staking::tests::bond_preparation_checks_the_deposit_lane_for_registration_and_top_ups',
+        'smartcontracts::isi::staking::tests::bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity',
+        'smartcontracts::isi::staking::tests::pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor',
+        'smartcontracts::isi::staking::tests::bond_rejects_new_share_at_validator_cap_without_moving_funds',
+        'smartcontracts::isi::staking::tests::schedule_unbond_rejects_request_at_share_cap_atomically',
+        'smartcontracts::isi::staking::tests::staking_successor_share_cap_rejects_overbooked_positions',
+        'smartcontracts::isi::staking::tests::staking_successor_pending_cap_rejects_excess_withdrawals',
+        'smartcontracts::isi::staking::tests::staking_successor_rejects_signed_and_callback_reductions_without_stalling',
+        'resource_coherence::tests::staking_successor_requires_the_original_policy_even_without_positions',
+        'smartcontracts::isi::staking::tests::pending_parameter_reduction_cannot_admit_a_subminimum_nomination',
+        'smartcontracts::isi::staking::tests::zero_self_bond_retires_and_operator_can_only_return_matured_principal_to_its_owner',
+        'smartcontracts::isi::staking::tests::matured_nomination_returns_while_signed_incumbent_self_stake_remains_held',
+        'smartcontracts::isi::staking::tests::slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots',
+        'smartcontracts::isi::staking::tests::deposit_at_capacity_preserves_original_generation_and_native_exposure',
+        'smartcontracts::isi::staking::tests::sccp_liable_unbond_keeps_exact_pending_request_and_both_balances',
+        'sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot',
+        'state::tests::public_lane_staking_roundtrip_through_state_json',
+        'state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window',
+        'state::stake_reserves::tests::restored_global_exit_keeps_open_tenure_until_actual_release',
+        'state::stake_reserves::tests::restored_nominations_require_matching_commission_and_exact_lots',
+    )),
+    ("validator readiness, retained seats and historical commission", (
+        'smartcontracts::isi::staking::tests::missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent',
+        'state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block',
+        'state::validator_committee::tests::committee_progress_authenticates_every_seat_and_rejects_cross_attempt_proofs',
+        'state::validator_committee::tests::committee_bls_consent_and_beacon_readiness_reject_network_generation_replay',
+        'state::validator_committee::tests::committee_pending_transcript_cannot_activate_or_escape_its_attempt_cutoff',
+        'state::validator_committee::tests::generation::committee_bootstrap_rejects_genuine_dkg_from_another_generation',
+        'state::validator_committee::tests::generation::committee_restore_rejects_genuine_dkg_from_another_generation',
+        'state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat',
+        'state::validator_committee::tests::committee_retention_extends_exit_and_pending_unbond_liability',
+        'sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats',
+        'sumeragi::epoch_election::tests::frozen_self_unbond_counts_only_while_liable_for_every_target_height',
+        'validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort',
+        'validation_fee_rewards::exposure::recovered_operator_and_commission_share_one_beneficiary',
+        'validation_fee_rewards::tests::service_clock_uses_parent_activation_and_rejects_skipped_or_stale_service',
+        'validation_fee_rewards::tests::reward_restore_binds_journal_and_checkpoint_to_their_block',
+        'validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::retail_nomination_rejects_stale_included_quote_and_replays_paid_overage',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims',
+        'state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts',
+        'state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights',
+    )),
+)
+CORE_STAGES += CORE_VALIDATOR_STAKING_STAGES
+CORE_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
+CORE_ADMISSION_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
+STAGES += (("signed delegation terms and readiness renewal", (
+    'staking::tests::commission_flag_accepts_zero_and_refuses_metadata_overrides',
+    'staking::tests::bond_rejects_matching_data_space_balances_before_submission',
+    'staking::tests::register_candidate_signs_exact_registration_and_network',
+    'staking::tests::rebind_renews_the_same_peer_for_the_certified_cutoff',
+)),)
+TORII_UNIT_STAGES += (("public staking terms and verifiable withdrawal readback", (
+    'routing::withdrawal_readback_preserves_the_original_lots_and_commitment',
+    'openapi::tests::registration_metadata_requires_the_complete_delegation_contract',
+    'openapi::tests::public_lane_staking_schema_closes_status_variants_and_unbond_cutoff',
+)),)
+DATA_MODEL_STAGES += (("signed nomination, withdrawal and historical commission", (
+    'nexus::staking::delegation::tests::commission_alone_opts_in_and_survives_wire_roundtrip',
+    'nexus::staking::delegation::tests::rejects_invalid_commission_and_obsolete_limits',
+    'nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation',
+    'nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units',
+    'nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution',
+    'validation_fee_rewards::tests::service_commission_preserves_historical_rates_and_full_precision',
+)),)
+PRIMITIVES_QUANTITY_STAGES += (("XOR penalty rounding at currency precision", (
+    'numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs',
+)),)
+
 KAGAMI_CANONICAL_XOR_STAGES = (("generated and verified canonical network XOR", (
     'genesis::generate::consensus_manifest_tests::every_network_xor_is_generated_with_global_scale_nine',
     'verify::tests::public_xor_verification_rejects_wrong_scope_and_precision',
@@ -2786,6 +2932,7 @@ def qualification_stages(qualification_scope: str = "basic") -> dict[str, tuple]
         "crypto": CRYPTO_STAGES, "p2p": P2P_STAGES, "core": CORE_STAGES, "core-zk": CORE_ZK_STAGES,
         "sumeragi": CURRENT_CONSENSUS_STAGES, "schema": SCHEMA_STAGES,
         "test-network": TEST_NETWORK_STAGES, "client": CLIENT_STAGES, "wallet": WALLET_STAGES,
+        "inrou-owner": INROU_OWNER_STAGES,
         "torii-unit": TORII_UNIT_STAGES, "torii": TORII_STAGES,
         "torii-shared": TORII_SHARED_STAGES, "torii-lifecycle": TORII_LIFECYCLE_STAGES,
         "daemon": DAEMON_STAGES, "network": NETWORK_STAGES, "cli": STAGES,
@@ -2962,7 +3109,7 @@ class CargoBuildProgress:
 
 
 def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
-    """Share the package/target/default-feature union for check and build.
+    """Share the package, target and feature selection for check and build.
 
     Cargo applies --lib to every selected package; requested harnesses are the
     qualification census, not an exact count of compiler targets. Progress uses
@@ -2991,6 +3138,9 @@ def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
     # Select the feature even for a focused model-only graph; dependency unification
     # must not decide whether required cryptographic regressions exist.
     selected_features = []
+    if "sorafs-signer" in harnesses or "taira-connect" in harnesses:
+        selected_features.extend(feature for feature in SHIPPING_FEATURES
+                                 if feature.partition("/")[0] in packages)
     if "data-model" in harnesses:
         selected_features.append("iroha_data_model/transparent_api")
     if "torii-lifecycle" in harnesses:
@@ -3097,11 +3247,25 @@ def check_test_harnesses(root: Path, env: dict[str, str], *,
           + "full harness compilation remains required", flush=True)
 
 
+def require_shipping_binary_features(package: str, name: str, event: dict) -> None:
+    """Confirm that Cargo actually enabled the selected features for this executable."""
+    prefix = package + "/"
+    required = {flag.removeprefix(prefix) for flag in SHIPPING_FEATURES if flag.startswith(prefix)}
+    if not required:
+        return
+    features = event.get("features")
+    if not isinstance(features, list) or not all(isinstance(item, str) for item in features):
+        raise CheckError("Cargo omitted shipping binary features for " + name)
+    missing = required.difference(features)
+    if missing:
+        raise CheckError(f"Cargo omitted required features for {name}: " + ", ".join(sorted(missing)))
+
+
 def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int, ...]) -> None:
     """Check the authoritative production graph without test/dev feature unification.
 
     Keep the caller's warm target, toolchain and locks. Cargo check compiles
-    metadata only for the exact default-feature shipping binaries; it neither
+    metadata only for the selected shipping binaries and features; it neither
     copies executables nor contributes evidence to the independent test pass.
     Independent metadata targets continue after errors; any nonzero exit fails.
     """
@@ -3109,13 +3273,9 @@ def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int
     selection = native_harness_selection(harnesses)
     if any(HARNESS_TARGETS[name][2] != "bin" for name in harnesses):
         raise CheckError("shipping metadata requires only authoritative binary targets")
-    requested = {("bin", HARNESS_TARGETS[name][1]) for name in harnesses}
-    fixture_features = {
-        "iroha_core": "iroha-core-tests",
-        "iroha_core_zk": "test-utils",
-        "iroha_core_privacy": "test-utils",
-        "iroha_torii": "test-fixtures",
-    }
+    owners = {HARNESS_TARGETS[name][1]: HARNESS_TARGETS[name][3][1] for name in harnesses}
+    requested = {("bin", name) for name in owners}
+    feature_error: CheckError | None = None
     command = [env["CARGO"], "--config", str(root / ".cargo/config.toml"), "check", "--keep-going",
                "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
                *selection, "--message-format=json-render-diagnostics"]
@@ -3137,24 +3297,34 @@ def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int
                 continue
             target, profile = event.get("target"), event.get("profile")
             if (isinstance(target, dict) and isinstance(target.get("name"), str)
-                    and target["name"] in fixture_features
+                    and target["name"] in PRODUCTION_LIBRARY_FORBIDDEN_FEATURES
                     and isinstance(target.get("kind"), list) and "lib" in target["kind"]):
                 features = event.get("features")
                 if not isinstance(features, list) or not all(isinstance(feature, str) for feature in features):
-                    raise CheckError("shipping metadata omitted production library features: " + target["name"])
-                forbidden = fixture_features[target["name"]]
+                    feature_error = feature_error or CheckError(
+                        "shipping metadata omitted production library features: " + target["name"])
+                    continue
+                forbidden = PRODUCTION_LIBRARY_FORBIDDEN_FEATURES[target["name"]]
                 if forbidden in features:
-                    raise CheckError(f"shipping metadata enabled forbidden fixture feature: {target['name']}/{forbidden}")
+                    feature_error = feature_error or CheckError(
+                        f"shipping metadata enabled forbidden fixture feature: {target['name']}/{forbidden}")
             if (isinstance(target, dict) and isinstance(profile, dict)
                     and profile.get("test") is False and isinstance(target.get("kind"), list)
                     and isinstance(target.get("name"), str)
                     and "bin" in target["kind"] and ("bin", target.get("name")) in requested):
+                try:
+                    require_shipping_binary_features(owners[target["name"]], target["name"], event)
+                except CheckError as error:
+                    # Drain Cargo's output before reporting an incomplete build.
+                    feature_error = feature_error or error
                 observed.add(("bin", target["name"]))
         code = child.wait()
     elapsed = time.monotonic() - started
     progress.report(f"Cargo exited {code}")
     if code:
         raise CheckError(f"shipping metadata check failed (exit {code}, {elapsed:.1f}s)")
+    if feature_error is not None:
+        raise feature_error
     missing = sorted(name for kind, name in requested - observed)
     if missing:
         raise CheckError("shipping metadata check omitted production binary targets: " + ", ".join(missing))
@@ -3170,7 +3340,7 @@ PRODUCTION_LIBRARY_FORBIDDEN_FEATURES = {
 
 
 def observe_shipping_production_library(event: dict, observed: set[str]) -> None:
-    """Audit Core/proof/privacy/Torii features in the required default-feature build stream.
+    """Audit Core/proof/privacy/Torii features in the shipping build stream.
 
     Cargo reports fresh and rebuilt compiler artifacts alike. A missing library
     report is an evidence failure, even when every binary artifact is present.
@@ -3360,7 +3530,7 @@ def native_artifact_guard(root: Path, target: Path, env: dict[str, str]):
         # Cargo progress observations have no artifact authority; source
         # fingerprints remain guarded while copying verified executables.
         packages = local_package_names(root, env)
-        with source_fingerprints(root, target, "aarch64-unknown-linux-gnu", packages, repair=False):
+        with source_fingerprints(root, target, "x86_64-unknown-linux-gnu", packages, repair=False):
             yield
         return
     # Mutable development checks cannot claim captured-source fingerprint authority.
@@ -3450,11 +3620,16 @@ def native_test_output_confirmed_closed(path: Path) -> bool | None:
     executable = native_artifact_inspector_path()
     if not executable.is_file():
         return None
+    # On a loaded Darwin host, lsof can time out on its own stat(2) before
+    # it applies the pathname filter. Bound the entire inspection and give
+    # the internal lookup the same budget. An incomplete scan retains the file.
+    timeout = 120 if sys.platform == "darwin" else 5
+    stat_options = [f"-S{timeout}"] if sys.platform == "darwin" else []
     try:
         result = subprocess.run(
-            [str(executable), "-nP", "-F", "p", "--", str(path)],
+            [str(executable), "-nP", *stat_options, "-F", "p", "--", str(path)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=5, check=False,
+            timeout=timeout, check=False,
             env={"PATH": os.defpath, "LANG": "C", "LC_ALL": "C"},
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -4106,10 +4281,12 @@ def compile_network_binaries(root: Path, env: dict[str, str], lock_fds: tuple[in
             _, name, _, arguments = HARNESS_TARGETS[selection]
             expected[name] = ("iroha" if name == "iroha" else selection, arguments[1])
     packages = tuple(dict.fromkeys(package for _, package in expected.values()))
+    shipping_features = SHIPPING_FEATURES if "sorafs_external_software_signer" in expected else ()
     command = [env["CARGO"], "--config", str(root / ".cargo/config.toml"), "build",
                "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
                *(argument for package in packages for argument in ("-p", package)),
                *(argument for name in expected for argument in ("--bin", name)),
+               *(["--features", ",".join(shipping_features)] if shipping_features else []),
                *(["--features", "irohad/test-network-private-settlement-route-control"] if settlement_route_control else []),
                *(["--features", "irohad/test-network-disposable-broker"] if disposable_broker else []),
                "--message-format=json-render-diagnostics"]
@@ -4151,6 +4328,8 @@ def compile_network_binaries(root: Path, env: dict[str, str], lock_fds: tuple[in
                 if (isinstance(name, str) and name in expected and "bin" in target.get("kind", [])
                         and event.get("profile", {}).get("test") is False
                         and isinstance(executable, str) and executable):
+                    if shipping_features:
+                        require_shipping_binary_features(expected[name][1], name, event)
                     if name in artifacts and artifacts[name] != executable:
                         raise CheckError("native network binary has conflicting Cargo artifacts")
                     record = native_artifact_record(event)

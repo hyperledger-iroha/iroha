@@ -10,6 +10,7 @@ mod approval_proof;
 mod read_roles;
 
 use super::*;
+use crate::unit_test_support::archive::NamespaceChange;
 use crate::{
     state::{StateReadOnly, WorldReadOnly},
     tx::AcceptedTransaction,
@@ -466,7 +467,7 @@ fn native_amx_persisted_paid_borrowed_prepared_proof_clone_retains_original_grap
                     .require_crypto_policy()
                     .expect("original fixture policy"),
                 Duration::from_millis(5_000),
-                false,
+                None,
             )
             .expect(
                 "the original paid source passes actual borrowed envelope/signature/TTL admission",
@@ -857,49 +858,8 @@ fn native_amx_paid_owned_queue_and_payload_clones_retain_original_proof_graph_an
 pub(super) fn with_paid_prepare_retry_fixture(
     test: impl FnOnce(&CertifiedTestChain, InstructionBox, KeyPair),
 ) {
-    with_paid_prepare_retry_fixture_with_receiver(false, test);
-}
-
-pub(super) fn with_paid_multisig_prepare_retry_fixture(
-    test: impl FnOnce(&CertifiedTestChain, InstructionBox, KeyPair),
-) {
-    with_paid_prepare_retry_fixture_with_receiver(true, test);
-}
-
-fn with_paid_prepare_retry_fixture_with_receiver(
-    multisig_receiver: bool,
-    test: impl FnOnce(&CertifiedTestChain, InstructionBox, KeyPair),
-) {
     let mut roots = paid_roots();
-    let mut transaction = roots.transaction(100, 0x64);
-    if multisig_receiver {
-        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-        // Change the canonical receiver before transaction identity, the real
-        // signed Begin, its certified write proof and the paid Prepare are made.
-        let leg = transaction
-            .legs
-            .iter_mut()
-            .find(|leg| leg.dataspace == FIRST)
-            .unwrap();
-        let mut transfer = norito::decode_canonical::<AmxTransferLegV1>(&leg.payload).unwrap();
-        transfer.destination = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(payer().public_key().clone(), 1).unwrap(),
-                    MultisigMember::new(
-                        KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519)
-                            .public_key()
-                            .clone(),
-                        1,
-                    )
-                    .unwrap(),
-                ],
-            )
-            .unwrap(),
-        );
-        leg.payload = norito::encode_canonical(&transfer).unwrap();
-    }
+    let transaction = roots.transaction(100, 0x64);
     roots.approve_all(&transaction);
     let tx = transaction.id().unwrap();
     let signed = paid_global_sign(
@@ -1140,41 +1100,6 @@ fn restarted_paid_intent_delivers_exact_native_prepared_relay_and_refunds_origin
     });
 }
 
-struct IntentNamespaceReplacement {
-    original: std::path::PathBuf,
-    held: std::path::PathBuf,
-    replaced: bool,
-}
-impl IntentNamespaceReplacement {
-    fn new(chain: &CertifiedTestChain) -> Self {
-        Self {
-            original: chain.kura().store_root().join("native-contexts"),
-            held: chain
-                .kura()
-                .store_root()
-                .join("held-original-intent-namespace"),
-            replaced: false,
-        }
-    }
-    fn replace(&mut self) {
-        std::fs::rename(&self.original, &self.held).unwrap();
-        std::fs::create_dir(&self.original).unwrap();
-        self.replaced = true;
-    }
-    fn restore(&mut self) {
-        if self.replaced {
-            std::fs::remove_dir(&self.original).unwrap();
-            std::fs::rename(&self.held, &self.original).unwrap();
-            self.replaced = false;
-        }
-    }
-}
-impl Drop for IntentNamespaceReplacement {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
 #[test]
 fn restarted_paid_intent_final_namespace_refusal_retains_exact_funded_instruction_until_original_retry()
  {
@@ -1190,12 +1115,12 @@ fn restarted_paid_intent_final_namespace_refusal_retains_exact_funded_instructio
         budget.with_deferred_refund_notifications(|_| {
             let view = chain.state().view();
             let baseline = budget.reserved_bytes();
-            let replacement = std::rc::Rc::new(std::cell::RefCell::new(IntentNamespaceReplacement::new(chain)));
+            let replacement = std::rc::Rc::new(NamespaceChange::new(chain));
             let observed = std::rc::Rc::new(std::cell::Cell::new(None));
             let mut read = crate::query::native_receipts::prepared_amx_relays(&view, chain.height()).unwrap();
             read.probe_instruction_prepared_once({ let replacement = replacement.clone(); let observed = observed.clone(); move |instruction| {
                 observed.set(Some(proof_pointers(instruction_relay(instruction))));
-                replacement.borrow_mut().replace();
+                replacement.replace();
             }});
             let refused = read.complete_next();
             let retained_pointer = read.acquired_frame().unwrap().as_ptr();
@@ -1203,8 +1128,8 @@ fn restarted_paid_intent_final_namespace_refusal_retains_exact_funded_instructio
             let original_pointers = observed.get().expect("real instruction admission completed before the source join");
             let retained = budget.reserved_bytes();
             // Restore before any assertion, including the mutation's intentional failed assertion.
-            replacement.borrow_mut().restore();
-            assert!(matches!(refused, Err(Error::Archive(NativeContextArchiveError::Io(ref cause))) if cause.kind() == std::io::ErrorKind::Other && cause.to_string() == "native context record identity changed"),
+            replacement.restore();
+            assert!(matches!(refused, Err(Error::Archive(NativeContextArchiveError::Io(ref cause))) if NamespaceChange::refused(cause)),
                 "completed restarted intent must retain exact funded relay through final original namespace refusal; got {refused:?}");
             let instruction = read.retained_instruction().expect("source refusal retains complete instruction");
             assert!(instruction.amx_proof_admitted_to(&budget));
@@ -1331,6 +1256,8 @@ fn restarted_paid_intent_rejects_substituted_authority_carrier_and_execution_cla
                     crate::query::native_receipts::prepared_amx_relays(&view, chain.height())
                         .unwrap();
                 let result = read.complete_next();
+                // A retained NTFS reader denies every write, including fixture repair.
+                drop(read);
                 std::fs::write(&path, &original).unwrap();
                 match variant {
                     0 => assert!(
@@ -1346,7 +1273,6 @@ fn restarted_paid_intent_rejects_substituted_authority_carrier_and_execution_cla
                         "canonical intent still requires actual original certified write root"
                     ),
                 }
-                drop(read);
                 assert_eq!(budget.reserved_bytes(), baseline);
             }
             let mut pristine =
@@ -1442,12 +1368,13 @@ fn restarted_paid_intent_refuses_authenticated_row_subset_before_any_delivery() 
         std::fs::write(&path, subset).unwrap();
         let mut omitted = crate::query::native_receipts::prepared_amx_relays(&view, restored.height()).unwrap();
         let refused = omitted.complete_next();
-        // Restore even on the mutation's intentional failure; no bad fixture escapes.
+        let retained = omitted.retained_instruction().is_some();
+        drop(omitted);
+        // Release the original reader before restoring, including on a mutant's failure.
         std::fs::write(&path, &original).unwrap();
         assert!(matches!(refused, Err(Error::Source("intent omits original certified Prepared writes"))),
             "restarted canonical intent must match every authenticated Prepared row before first delivery; got {refused:?}");
-        assert!(omitted.retained_instruction().is_none());
-        drop(omitted);
+        assert!(!retained);
         assert_eq!(budget.reserved_bytes(), baseline);
         let mut complete = crate::query::native_receipts::prepared_amx_relays(&view, restored.height()).unwrap();
         let (first_descriptor, first) = complete.complete_next().unwrap().unwrap().into_parts();
@@ -1655,9 +1582,7 @@ fn native_amx_decision_delivery_final_namespace_refusal_preserves_original_instr
     budget.with_deferred_refund_notifications(|_| {
         let view = restored.state().view();
         let baseline = budget.reserved_bytes();
-        let replacement = std::rc::Rc::new(std::cell::RefCell::new(
-            IntentNamespaceReplacement::new(&restored),
-        ));
+        let replacement = std::rc::Rc::new(NamespaceChange::new(&restored));
         let pointers = std::rc::Rc::new(std::cell::Cell::new(None));
         let mut read =
             decision_amx_relay(&view, begin_height, restored.height(), tx, FIRST).unwrap();
@@ -1666,11 +1591,11 @@ fn native_amx_decision_delivery_final_namespace_refusal_preserves_original_instr
             let pointers = pointers.clone();
             move |instruction| {
                 pointers.set(Some(proof_pointers(instruction_decision(instruction))));
-                replacement.borrow_mut().replace();
+                replacement.replace();
             }
         });
         let refused = read.complete();
-        replacement.borrow_mut().restore();
+        replacement.restore();
         assert!(
             refused.is_err(),
             "Decision delivery must recheck original namespace after instruction admission"

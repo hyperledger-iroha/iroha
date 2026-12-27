@@ -482,6 +482,114 @@ public enum ToriiParliamentAPIV1 {
         )
     }
 
+    /// The three signed interfaces. Use AnonymousBallotClientV1 to submit a vote.
+    public enum AnonymousDraft: String, CaseIterable, Sendable {
+        case attempts, transitions, credentials
+
+        var path: String { "/v1/gov/anonymous-parliament/\(rawValue)/draft" }
+
+        var identity: (suffix: String, schema: String) {
+            switch self {
+            case .attempts: return ("anonymous.attempt.create", "CreateAnonymousParliamentAttemptV1")
+            case .transitions: return ("anonymous.transition.submit", "SubmitAnonymousParliamentTransitionV1")
+            case .credentials: return ("credential.register", "RegisterParliamentCredentialV1")
+            }
+        }
+    }
+
+    static func checkAnonymousDraft(
+        _ kind: AnonymousDraft, instruction: Data, expectedFrame: Data
+    ) throws -> ToriiParliamentInstructionDraftV1 {
+        let invalid = ToriiClientError.invalidPayload("Invalid public anonymous Parliament instruction.")
+        guard instruction.count <= maximumAttemptStateBytes,
+              expectedFrame.count <= (kind == .credentials ? 164 * 1024 : maximumAttemptStateBytes),
+              let frame = noritoDecodeFrame(Data(expectedFrame), layout: .compact),
+              frame.paddingLength == 0, !frame.payload.isEmpty,
+              frame.header.schema == noritoSchemaHash(forTypeName:
+                "iroha_data_model::governance::anonymous_ballot::" + kind.identity.schema)
+        else { throw invalid }
+        switch kind {
+        case .attempts:
+            let request = try exactRoot(instruction, fields: ["proposal", "attempt_sequence"], context: "attempt")
+            _ = try boundedUInt32(request["attempt_sequence"], minimum: 0,
+                                  maximum: maximumGovernanceAttemptRetries, field: "attempt_sequence")
+            guard let proposal = request["proposal"] as? [String: Any],
+                  proposal["kind"] as? String != "RuntimeUpgrade" else { throw invalid }
+            _ = try ToriiParliamentProposalV1(validating: JSONSerialization.data(withJSONObject: proposal))
+        case .transitions:
+            let request = try exactRoot(instruction, fields: ["governance_attempt_id", "transition"], context: "transition")
+            _ = try requireIdentifier(request["governance_attempt_id"], field: "governance_attempt_id")
+            let action = try exactObject(request["transition"], fields: ["transition", "payload"], context: "transition")
+            let fields: Set<String>
+            switch action["transition"] as? String {
+            case "RegisterInitialSortition", "RegisterSortitionRetry", "CloseQualificationEarly": fields = []
+            case "ClosePhaseEarly": fields = ["body_instance_id", "phase"]
+            case "RecordInvitationResponse": fields = ["election_attempt_id", "body", "decision"]
+            case "RecordAttemptAbsence": fields = ["body_instance_id", "assignment_id"]
+            case "EndorsePublicFinding": fields = ["body_instance_id", "result_root"]
+            case "EscalateRisk": fields = ["target"]
+            default: throw invalid
+            }
+            if fields.isEmpty {
+                guard action["payload"] is NSNull else { throw invalid }
+            } else {
+                let payload = try exactObject(action["payload"], fields: fields, context: "transition payload")
+                for field in fields where field.hasSuffix("_id") {
+                    _ = try requireIdentifier(payload[field], field: field)
+                }
+                func unit(_ key: String, _ tag: String, _ allowed: Set<String>) throws -> String {
+                    let unit = try exactObject(payload[key], fields: [tag, "details"], context: key)
+                    guard unit["details"] is NSNull, let value = unit[tag] as? String,
+                          allowed.contains(value) else { throw invalid }
+                    return value
+                }
+                if fields.contains("phase") {
+                    _ = try unit("phase", "phase", ["Orientation", "Evidence", "Questions", "Responses", "Deliberation"])
+                }
+                if fields.contains("target") {
+                    _ = try unit("target", "tier", ["Routine", "Standard", "Constitutional", "Emergency"])
+                }
+                if fields.contains("result_root") {
+                    _ = try fixedBytes(payload["result_root"], count: 32, nonzero: true, field: "result_root")
+                }
+                if fields.contains("decision") {
+                    let decision = try unit("decision", "decision", ["Accept", "Decline"])
+                    guard let body = payload["body"] as? String, bodies.contains(body),
+                          !(privateBodies.contains(body) && decision == "Accept") else { throw invalid }
+                }
+            }
+        case .credentials:
+            let request = try exactRoot(instruction,
+                fields: ["governance_attempt_id", "election_attempt_id", "registration"], context: "credential")
+            for field in ["governance_attempt_id", "election_attempt_id"] {
+                _ = try requireIdentifier(request[field], field: field)
+            }
+            let registration = try exactObject(request["registration"],
+                fields: ["commitment", "authorization", "proof"], context: "registration")
+            for (field, width) in [("commitment", 256), ("authorization", 128)] {
+                guard let hex = registration[field] as? String, hex.utf8.count == width,
+                      hex.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+                else { throw invalid }
+            }
+            guard let proof = registration["proof"] as? String, proof.utf8.count == 213_532,
+                  let bytes = Data(base64Encoded: proof), bytes.count == 160_148,
+                  bytes.base64EncodedString() == proof else { throw invalid }
+        }
+        return .init(wireId: "iroha.governance.parliament.\(kind.identity.suffix).v1",
+                     payloadHex: expectedFrame.hexEncodedString())
+    }
+
+    static func verifyAnonymousDraftResponse(
+        _ data: Data, expected: ToriiParliamentInstructionDraftV1
+    ) throws -> ToriiParliamentInstructionDraftV1 {
+        let root = try exactRoot(data, fields: ["wire_id", "payload_hex"], context: "anonymous Parliament draft")
+        guard root["wire_id"] as? String == expected.wireId,
+              root["payload_hex"] as? String == expected.payloadHex else {
+            throw ToriiClientError.invalidPayload("Anonymous Parliament draft differs from the local instruction.")
+        }
+        return expected
+    }
+
     /// Encode the exact, versioned attempt-draft request body.
     public static func attemptDraftRequestData(
         proposal: ToriiParliamentProposalV1,

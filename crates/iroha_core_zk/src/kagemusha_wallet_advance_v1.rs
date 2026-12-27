@@ -91,6 +91,11 @@
 //! `CompletionLost`, never a reason to sign again. Once a Selected marker is durable, the
 //! operation is reported as performed (released or pending), never as failed.
 //!
+//! The current production provider refuses fresh Send, stalls a recovered Selected Send
+//! before signing or completion adoption, and refuses retained Payment delivery. No current
+//! platform supplies irreversible succession. Private reads for accounting and historical
+//! redemption remain available. See KR1 in `specs/kagemusha_first_release_goals.md`.
+//!
 //! For iOS the durable Selected marker receives an acknowledged exact Keychain mutation
 //! before receipt signing (A6); the durable Released marker receives another before Payment
 //! release (A10). A matching read after an uncertain mutation never acknowledges it. A fresh
@@ -329,6 +334,14 @@ pub enum KagemushaWalletProviderErrorV1 {
         /// What is retained for the operation identity.
         retained: KagemushaWalletRetainedStatusV1,
     },
+}
+
+impl KagemushaWalletProviderErrorV1 {
+    // Only this policy refusal parks a previously Selected Send at the state owner.
+    // Never hide a custody, availability or storage error behind a Pending answer.
+    pub(crate) const UNQUALIFIED_PAYMENT: Self = Self::Invalid {
+        field: "offline Payment requires irreversible custody",
+    };
 }
 
 /// Encode one canonical provider envelope within `max` bytes.

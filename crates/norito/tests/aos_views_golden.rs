@@ -47,25 +47,17 @@ fn aos_view_opt_str_bool_roundtrip() {
 }
 #[test]
 fn aos_enum_view_roundtrip() {
-    use norito::columnar::AosEnumRef;
-    let rows: Vec<(u64, norito::columnar::EnumBorrow<'_>, bool)> = vec![
-        (5, norito::columnar::EnumBorrow::Name("aaa"), true),
-        (6, norito::columnar::EnumBorrow::Code(42), false),
+    use norito::columnar::EnumBorrow;
+    let rows = [
+        (5, EnumBorrow::Name("aaa"), true),
+        (6, EnumBorrow::Code(42), false),
     ];
-    // For enum AoS, use columnar helper which accounts for the minimal header policy for enums.
-    let body = norito::aos::encode_rows_u64_enum_bool(&rows);
+    let body = aos::encode_rows_u64_enum_bool(&rows);
     let view = norito::columnar::view_aos_u64_enum_bool(&body).expect("view");
     assert_eq!(view.len(), rows.len());
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(view.id(i), row.0);
-        match view.payload(i).unwrap() {
-            AosEnumRef::Name(s) => {
-                assert!(matches!(row.1, norito::columnar::EnumBorrow::Name(_)) && s == "aaa")
-            }
-            AosEnumRef::Code(v) => {
-                assert!(matches!(row.1, norito::columnar::EnumBorrow::Code(_)) && v == 42)
-            }
-        }
+        assert_eq!(view.payload(i).unwrap(), row.1);
         assert_eq!(view.flag(i), row.2);
     }
 }
@@ -432,5 +424,81 @@ fn aos_string_decoders_report_structural_errors_before_invalid_utf8() {
             |body| aos::decode_rows_u64_str_u32_bool(body).map(drop),
             |body| aos::decode_rows_u64_bytes_u32_bool(body).map(drop),
         );
+    }
+}
+
+#[test]
+fn aos_views_borrow_mixed_width_fields_across_layouts() {
+    use norito::columnar::*;
+
+    let long = "é".repeat(64);
+    let rows = [
+        (8, "", 0, false),
+        (9, "雪", 27, true),
+        (u64::MAX, long.as_str(), u32::MAX, false),
+    ];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut body = aos::encode_rows_u64_str_u32_bool(&rows);
+        body.push(17); // A view stops at the declared row count.
+        let text = view_aos_u64_str_u32_bool(&body).unwrap();
+        let bytes = view_aos_u64_bytes_u32_bool(&body).unwrap();
+        assert_eq!(text.len(), rows.len());
+        assert!(!text.is_empty() && !bytes.is_empty());
+        for (i, &(id, name, value, flag)) in rows.iter().enumerate() {
+            let field = text.name(i).unwrap();
+            assert_eq!(
+                (text.id(i), field, text.val(i), text.flag(i)),
+                (id, name, value, flag)
+            );
+            assert_eq!(
+                (bytes.id(i), bytes.val(i), bytes.flag(i)),
+                (id, value, flag)
+            );
+            assert!(std::ptr::eq(field.as_bytes(), bytes.data(i)));
+            assert!(body.as_ptr_range().contains(&field.as_ptr()));
+        }
+        assert!(aos::decode_rows_u64_str_u32_bool(&body).is_err());
+
+        let names = [(1, None, true), (2, Some(""), false), (3, Some("雪"), true)];
+        let body = aos::encode_rows_u64_optstr_bool(&names);
+        let view = view_aos_u64_optstr_bool(&body).unwrap();
+        for (i, &(id, name, flag)) in names.iter().enumerate() {
+            assert_eq!(
+                (view.id(i), view.name(i).unwrap(), view.flag(i)),
+                (id, name, flag)
+            );
+        }
+        assert!(
+            body.as_ptr_range()
+                .contains(&view.name(2).unwrap().unwrap().as_ptr())
+        );
+    }
+}
+
+#[test]
+fn aos_optional_integer_view_keeps_zero_distinct_from_absence() {
+    use norito::columnar::view_aos_u64_optu32_bool;
+
+    let rows = [
+        (1, Some(0), false),
+        (2, None, true),
+        (3, Some(u32::MAX), true),
+    ];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut body = aos::encode_rows_u64_optu32_bool(&rows);
+        assert_eq!(aos::decode_rows_u64_optu32_bool(&body).unwrap(), rows);
+        let (_, start) = aos::read_len_and_ver(&body).unwrap();
+        body[start + 8] = 2;
+        let view = view_aos_u64_optu32_bool(&body).unwrap();
+        assert_eq!(view.len(), rows.len());
+        for (i, &row) in rows.iter().enumerate() {
+            assert_eq!((view.id(i), view.val(i), view.flag(i)), row);
+        }
+        assert!(matches!(
+            aos::decode_rows_u64_optu32_bool(&body),
+            Err(Error::InvalidTag { tag: 2, .. })
+        ));
     }
 }

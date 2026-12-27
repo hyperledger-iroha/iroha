@@ -1,6 +1,5 @@
 //! Explicit caller-owned pairing scratch for the canonical normal aggregate relation.
 
-use blst::{Pairing, blst_fp12, blst_p2_affine};
 use blstrs::{G1Projective, G2Projective};
 use group::{Curve as _, Group as _};
 
@@ -161,13 +160,9 @@ impl NormalRelation<'_> {
             // covered by the shared uncached suite's original-point parity test.
             let message = G2Projective::hash_to_curve(message, HASH_TO_FIELD_DST, NORMAL_PREFIX);
             self.pairing
-                .raw_aggregate(message.to_affine().as_ref(), sum.to_affine().as_ref());
+                .add_message(&sum.to_affine(), &message.to_affine());
         }
-        self.pairing.commit();
-        let mut signature_pairing = blst_fp12::default();
-        let signature: &blst_p2_affine = signature.as_ref();
-        Pairing::aggregated(&mut signature_pairing, signature);
-        if self.pairing.finalverify(Some(&signature_pairing)) {
+        if self.pairing.verify_normal(&signature) {
             Ok(())
         } else {
             Err(SignatureVerificationError::bad_signature())

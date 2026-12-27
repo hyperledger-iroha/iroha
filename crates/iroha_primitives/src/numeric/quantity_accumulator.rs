@@ -154,6 +154,30 @@ impl QuantityAccumulator {
         left.iter().rev().cmp(right.iter().rev())
     }
 
+    /// Apply basis points to XOR, rounding down only at the smallest XOR unit.
+    /// The original value is unchanged on refusal.
+    ///
+    /// # Errors
+    /// Rejects inputs finer than XOR, ratios above 100% or unrepresentable results.
+    pub fn try_scale_xor_basis_points(
+        &mut self,
+        basis_points: u16,
+    ) -> Result<(), NumericOperationError> {
+        let scale = super::XOR_QUANTITY_SCALE;
+        if self.scale > scale {
+            return Err(NumericOperationError::ScaleOverflow);
+        }
+        // Align in the extended stack scratch before multiplication. Normalizing
+        // the extended value first would erase the currency precision again.
+        let mut aligned = Self {
+            limbs: Self::align_limbs(self.limbs, self.scale, scale)?,
+            scale,
+        };
+        aligned.try_scale_basis_points(basis_points)?;
+        *self = aligned;
+        Ok(())
+    }
+
     /// Multiply by basis points, rounding toward zero at this aggregate's scale.
     ///
     /// Arithmetic stays inline and preserves the original aggregate on refusal.
@@ -284,6 +308,42 @@ impl QuantityAccumulator {
 mod tests {
     use super::*;
     use std::str::FromStr as _;
+
+    #[test]
+    fn xor_basis_points_use_currency_precision_and_preserve_refused_inputs() {
+        for (total, bps, expected) in [
+            ("1000", 1, "0.1"),
+            ("1", 5_000, "0.5"),
+            ("0.000000003", 5_000, "0.000000001"),
+            ("0.000000001", 9_999, "0"),
+        ] {
+            let mut value = QuantityAccumulator::from_quantity(&total.parse().unwrap());
+            value.try_scale_xor_basis_points(bps).unwrap();
+            assert_eq!(
+                value.try_into_quantity().unwrap(),
+                expected.parse::<Quantity>().unwrap()
+            );
+        }
+        for (total, bps) in [("1", 10_001), ("0.0000000001", 1)] {
+            let source = total.parse::<Quantity>().unwrap();
+            let mut value = QuantityAccumulator::from_quantity(&source);
+            assert!(value.try_scale_xor_basis_points(bps).is_err());
+            assert_eq!(value.try_into_quantity().unwrap(), source);
+        }
+        let max = Quantity::try_from_numeric(Numeric::new(
+            BigInt::from_twos_bytes(&[vec![0xff; 63], vec![0x7f]].concat()).unwrap(),
+            0,
+        ))
+        .unwrap();
+        let mut value = QuantityAccumulator::from_quantity(&max);
+        value.try_scale_xor_basis_points(10_000).unwrap();
+        assert_eq!(value.try_into_quantity().unwrap(), max);
+        assert_eq!(
+            value.try_scale_xor_basis_points(9_999),
+            Err(NumericOperationError::MantissaOverflow)
+        );
+        assert_eq!(value.try_into_quantity().unwrap(), max);
+    }
 
     #[test]
     fn scaled_unsigned_constructor_matches_canonical_numeric() {

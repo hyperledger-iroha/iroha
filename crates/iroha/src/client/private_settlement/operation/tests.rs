@@ -2,6 +2,7 @@
 //! These fixtures do not claim proof generation, World execution or live-network qualification.
 
 use super::*;
+use crate::workflow::file_test::FILE_TESTS;
 use crate::{
     client::evidence_http_tests::{base_url, client_with_base_url},
     workflow::{FileWorkflowStorage, RoundInputV1},
@@ -14,7 +15,10 @@ use iroha_data_model::{
         output_budget::ExecutionOutputLimits,
     },
     nexus::{
-        AxtPolicySnapshot, PrivateSettlementAuditPolicyV1, private_settlement_proof_digest_v1,
+        AxtPolicySnapshot, PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1,
+        PrivateSettlementAuditPolicyV1, PrivateSettlementMemberSignatureV1,
+        PrivateSettlementMlDsa65QuorumV1, PrivateSettlementQuorumSignatureV1,
+        private_settlement_proof_digest_v1,
     },
     sumeragi_finality::{VerifiedSumeragiBlock, test_fixtures::NativeFinalityFixture},
     transaction::{
@@ -38,10 +42,21 @@ pub(super) fn prepared(
     PrivateSettlementRequest,
     Vec<PrivateSettlementSidecarAvailabilityV1>,
 ) {
+    prepared_with_expiry(client, 100)
+}
+
+fn prepared_with_expiry(
+    client: &Client,
+    expiry_height: u64,
+) -> (
+    PrivateSettlementRequest,
+    Vec<PrivateSettlementSidecarAvailabilityV1>,
+) {
     let (template, _) =
         fixtures::availability_material_fixture_v1(&client.network_id, &client.account);
     let mut manifest = template.manifest.clone();
     manifest.authority_context_height = 1;
+    manifest.expiry_height = expiry_height;
     let mut materials = (0..2)
         .map(|index| {
             let ordinal = u8::try_from(index).expect("two-leg fixture index fits u8");
@@ -74,10 +89,11 @@ pub(super) fn prepared(
         statement.leg_ordinal = ordinal;
         statement.route = leg.route;
         statement.authority_context_height = manifest.authority_context_height;
+        statement.expiry_height = expiry_height;
         statement.pool_id = leg.pool_id;
         statement.asset_binding_commitment = leg.asset_binding_commitment;
-        statement.old_root = delta.old_root;
-        statement.new_root = delta.new_root;
+        statement.anchor_root = delta.anchor_root;
+        statement.anchor_epoch = delta.anchor_epoch;
         statement.nullifiers = delta.nullifiers.clone();
         statement.output_commitments = delta.output_commitments.clone();
         statement.encrypted_outputs = delta.encrypted_outputs.clone();
@@ -123,7 +139,7 @@ pub(super) fn prepared(
         certificates,
     )
 }
-fn availability(
+pub(super) fn availability(
     material: &PrivateSettlementProvisionalLegMaterialV1,
     indices: &[usize],
 ) -> PrivateSettlementSidecarAvailabilityV1 {
@@ -138,10 +154,7 @@ fn availability(
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             body: material.availability_body,
             signer: material.committee_authority.validators[index].clone(),
-            signature: Signature::try_new(keys[index].private_key(), &preimage)
-                .unwrap()
-                .payload()
-                .to_vec(),
+            signature: PrivateSettlementMemberSignatureV1::sign(&keys[index], &preimage).unwrap(),
         })
         .collect::<Vec<_>>();
     aggregate_availability_shares_v1(
@@ -205,7 +218,14 @@ pub(super) fn checkpoint(
         network: request.manifest().network_id.to_string(),
         authority: "test-sponsor".into(),
     };
-    let mut journal = WorkflowJournalV1::new(&request.plan(), &binding, 1).unwrap();
+    checkpoint_with_binding(request, certificates, &binding)
+}
+fn checkpoint_with_binding(
+    request: &PrivateSettlementRequest,
+    certificates: &[PrivateSettlementSidecarAvailabilityV1],
+    binding: &WorkflowBindingV1,
+) -> WorkflowJournalV1 {
+    let mut journal = WorkflowJournalV1::new(&request.plan(), binding, 1).unwrap();
     complete_round(
         &mut journal,
         AVAILABILITY,
@@ -316,8 +336,51 @@ fn certified_instructions(
 }
 
 #[test]
+fn private_settlement_prepared_legs_reuse_only_immutable_material_bindings() {
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let direct = |legs: &[PrivateSettlementProvisionalLegMaterialV1]| {
+        private_settlement_manifest_with_availability_v1(
+            AvailabilityMaterials::Direct(legs),
+            &certificates,
+        )
+    };
+    let expected = direct(request.materials()).unwrap();
+    let resumed = request.clone();
+    for leg in resumed.materials() {
+        assert_eq!(
+            leg.availability_body.payload_digest,
+            leg.payload_digest().unwrap()
+        );
+    }
+    let mut corrupted = request.materials().to_vec();
+    corrupted[0].proof[0] ^= 1;
+    assert!(direct(&corrupted).is_err());
+    assert!(
+        PrivateSettlementRequest::new(
+            corrupted,
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+        )
+        .is_err()
+    );
+    assert_eq!(resumed.manifest_with(&certificates).unwrap(), expected);
+    let mut changed = certificates.clone();
+    crate::client::private_settlement::tests::corrupt_quorum_signature_v1(
+        &mut changed[0].quorum_signature,
+    );
+    assert!(resumed.manifest_with(&changed).is_err());
+    assert!(resumed.manifest_with(&certificates[1..]).is_err());
+    changed = certificates.clone();
+    changed.reverse();
+    assert!(resumed.manifest_with(&changed).is_err());
+    assert_eq!(resumed.manifest_with(&certificates).unwrap(), expected);
+}
+
+#[test]
 fn private_settlement_certificate_checkpoint_is_exact_durable_and_contains_no_restricted_artifact()
 {
+    let _files = FILE_TESTS.blocking_acquire().unwrap();
     let client = client_with_base_url(base_url());
     let (request, certificates) = prepared(&client);
     request.plan().validate().unwrap();
@@ -369,12 +432,42 @@ fn private_settlement_fixed_certificate_maximum_and_plan_fit_original_journal_ca
     let (request, certificates) = prepared(&client);
     let journal = checkpoint(&request, &certificates);
     let barrier = request.barrier(&journal).unwrap();
-    for bytes in [
-        norito::encode_canonical(&vec![certificates[0].clone(); 255]).unwrap(),
-        norito::encode_canonical(&vec![barrier.prepare_certificates[0].clone(); 255]).unwrap(),
-    ] {
-        assert!(bytes.len() < CERTIFICATE_TRANSCRIPT_BYTES as usize);
+    let mut availability = certificates[0].clone();
+    let mut prepare = barrier.prepare_certificates[0].clone();
+    let sizes = |availability: &PrivateSettlementSidecarAvailabilityV1,
+                 prepare: &PrivateSettlementPhaseCertificateV1,
+                 legs: usize| {
+        [
+            norito::encode_canonical(&vec![availability.clone(); legs])
+                .unwrap()
+                .len(),
+            norito::encode_canonical(&vec![prepare.clone(); legs])
+                .unwrap()
+                .len(),
+        ]
+    };
+    for bytes in sizes(&availability, &prepare, 255) {
+        assert!(bytes < CERTIFICATE_TRANSCRIPT_BYTES as usize);
     }
+    let ml_dsa = PrivateSettlementQuorumSignatureV1::MlDsa65(PrivateSettlementMlDsa65QuorumV1 {
+        signatures: core::array::from_fn(|_| {
+            [0x5A; PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1].into()
+        }),
+    });
+    availability.quorum_signature = ml_dsa.clone();
+    prepare.quorum_signature = ml_dsa;
+    let fits = |legs| {
+        sizes(&availability, &prepare, legs)
+            .iter()
+            .all(|bytes| *bytes <= CERTIFICATE_TRANSCRIPT_BYTES as usize)
+    };
+    // Both rounds stop at the same leg count, so the first (availability) round refuses a
+    // bundle whose later certificates could not be retained.
+    assert!(fits(102));
+    for bytes in sizes(&availability, &prepare, 103) {
+        assert!(bytes > CERTIFICATE_TRANSCRIPT_BYTES as usize);
+    }
+    assert_eq!(sizes(&availability, &prepare, 255), [2_597_988, 2_614_818]);
     assert!(
         request.plan().journal_bytes_bound()
             <= crate::workflow::contract::MAX_WORKFLOW_JOURNAL_BYTES_V1
@@ -390,6 +483,103 @@ fn private_settlement_fixed_certificate_maximum_and_plan_fit_original_journal_ca
         .is_err()
     );
     assert!(PrivateSettlementRequest::new(Vec::new(), Vec::new(), 1).is_err());
+    // Without a plan the account constructor is the ordinary one. A plan is refused for legs that
+    // were not proved against it: these pools are not the plan's cohort, and no delta carries its
+    // digest.
+    assert!(
+        PrivateSettlementRequest::with_account_batch(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+            None,
+        )
+        .is_ok()
+    );
+    let network_id = request.0.materials[0].manifest.network_id;
+    let domain = iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap();
+    let rows = |owner: u8, base: u8| {
+        (0..2_u8)
+            .map(
+                |index| iroha_data_model::nexus::account_bridge::PrivateSettlementAccountRowV1 {
+                    ticket: [base + index; 32],
+                    bucket: iroha_data_model::asset::AssetId::new(
+                        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                            domain.clone(),
+                            format!("asset{index}").parse().unwrap(),
+                        ),
+                        iroha_data_model::account::AccountId::new(
+                            iroha_crypto::KeyPair::from_seed(
+                                vec![owner; 32],
+                                iroha_crypto::Algorithm::Ed25519,
+                            )
+                            .public_key()
+                            .clone(),
+                        ),
+                    ),
+                    atomic_scale: 0,
+                    quantity: iroha_primitives::numeric::Quantity::from(7_u32),
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+    let batch = iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1 {
+        network_id,
+        debits: rows(1, 0x10),
+        credits: rows(2, 0x20),
+    };
+    assert!(batch.authorization(2).is_ok(), "a balanced two-leg plan");
+    assert!(
+        PrivateSettlementRequest::with_account_batch(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+            Some(batch),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn private_settlement_register_limit_bounds_register_but_not_cleanup() {
+    let client = client_with_base_url(base_url());
+    let (request, _) = prepared(&client);
+    let allowance = request.0.max_carrier_bytes;
+    let with = |allowance, register| {
+        PrivateSettlementRequest::with_register_limit(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            allowance,
+            register,
+        )
+    };
+    // A small governed Register limit leaves Finalize and Abort at the cleanup frame.
+    let limited = with(allowance, 1024).unwrap();
+    assert_eq!(limited.carrier_limit(REGISTER), 1024);
+    for phase in [FINALIZE, ABORT] {
+        assert_eq!(
+            limited.carrier_limit(phase),
+            allowance.min(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1)
+        );
+    }
+    // Neither limit changes the request identity.
+    assert_eq!(limited.0.digest, request.0.digest);
+    // Both stay within a smaller local allowance.
+    let small = with(4096, allowance).unwrap();
+    for phase in [REGISTER, FINALIZE, ABORT] {
+        assert_eq!(small.carrier_limit(phase), 4096);
+    }
+    // One limit for every carrier through `new`.
+    let single = PrivateSettlementRequest::new(
+        request.0.materials.clone(),
+        request.0.endpoints.clone(),
+        4096,
+    )
+    .unwrap();
+    for phase in [REGISTER, FINALIZE, ABORT] {
+        assert_eq!(single.carrier_limit(phase), 4096);
+    }
+    assert!(with(allowance, 0).is_err());
+    assert!(with(0, 1024).is_err());
 }
 
 #[test]
@@ -446,6 +636,7 @@ fn private_settlement_verified_receipt_requires_successful_exact_final_tip_execu
 
 #[tokio::test]
 async fn private_settlement_receipt_locator_recovers_only_successful_matching_finalization() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use crate::{client::evidence_http_tests::with_mock_http, http::Response};
 
     for rejected in [false, true] {
@@ -518,7 +709,7 @@ async fn private_settlement_receipt_locator_recovers_only_successful_matching_fi
             finality,
         );
         ledger.begin_call(2).unwrap();
-        let recovered = ledger.recover_business(&journal).await;
+        let recovered = ledger.recover_business(&journal, None).await;
         if rejected {
             assert!(matches!(recovered, Err(PrivateSettlementError::Binding)));
         } else {
@@ -558,9 +749,57 @@ impl WorkflowAccount for CountingSigner {
         self.context.sign(bytes)
     }
 }
+/// The workflow's guarded signer over fresh finality custody.
+///
+/// Its only authenticated height is the native fixture's genesis, so the Register window
+/// stays open for the fixture expiry. The returned directory must outlive the signer.
+fn guarded_signer(
+    native: &NativeFinalityFixture,
+    client: &Client,
+    signer: Arc<dyn WorkflowAccount>,
+    request: PrivateSettlementRequest,
+    context: PublicContext,
+) -> (SettlementAccount, tempfile::TempDir) {
+    let state = Arc::new(Mutex::new(Some(context)));
+    let verifier = native.verifier();
+    let directory = tempfile::tempdir().unwrap();
+    let finality = Arc::new(
+        FilePrivateSettlementFinality::open(
+            directory.path().join("finality"),
+            &[53; 32],
+            2 * 1024 * 1024,
+        )
+        .unwrap(),
+    )
+    .bind(
+        WorkflowId::from_bytes([54; 32]),
+        request.0.digest,
+        &verifier,
+    )
+    .unwrap();
+    let ledger = Arc::new(SettlementLedger::new(
+        client.account_client().unwrap(),
+        request.clone(),
+        state.clone(),
+        verifier,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        Arc::new(FileWorkflowStorage::open_or_create(directory.path().join("journal")).unwrap()),
+        finality,
+    ));
+    let guarded = SettlementAccount {
+        account: signer,
+        request,
+        state,
+        ledger,
+    };
+    (guarded, directory)
+}
 #[tokio::test]
 async fn private_settlement_restored_unsigned_substitution_never_reaches_signer() {
-    let client = client_with_base_url(base_url());
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    let native = NativeFinalityFixture::start("private-settlement-restored-unsigned");
+    let mut client = client_with_base_url(base_url());
+    client.network_id = native.network_id();
     let account = client.account_client().unwrap();
     let (request, certificates) = prepared(&client);
     let journal = checkpoint(&request, &certificates);
@@ -578,11 +817,13 @@ async fn private_settlement_restored_unsigned_substitution_never_reaches_signer(
         context: AccountWorkflowContext::new(account).unwrap(),
         calls: AtomicUsize::new(0),
     });
-    let guarded = SettlementAccount {
-        account: signer.clone(),
+    let (guarded, _custody) = guarded_signer(
+        &native,
+        &client,
+        signer.clone(),
         request,
-        state: Arc::new(Mutex::new(Some(PublicContext::prepared(barrier, REGISTER)))),
-    };
+        PublicContext::prepared(barrier, REGISTER),
+    );
     for changed in [
         {
             let mut p = payload.clone();
@@ -686,6 +927,96 @@ fn private_settlement_promotion_refuses_substituted_upload_identity_before_prepa
     }
 }
 
+#[test]
+fn admission_refusals_do_not_rehydrate_ineligible_replicas_or_hide_a_quorum() {
+    use crate::client::evidence_http_tests::with_mock_http;
+    use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let legs = request.materials().len();
+    // Exercise a refusal alongside quorum, below quorum, and first seen in rehydration.
+    for (refusals, during_rehydration) in [(1, false), (2, false), (2, true)] {
+        let endpoints = request.0.endpoints[0].clone();
+        let counts = Arc::new(Mutex::new((0, 0)));
+        let observed = counts.clone();
+        let result = with_mock_http(
+            move |http| {
+                let index = endpoints
+                    .iter()
+                    .position(|endpoint| endpoint.host_str() == http.url.host_str())
+                    .unwrap();
+                let rehydrating = http.url.path().ends_with("/availability-shares");
+                if rehydrating {
+                    observed.lock().unwrap().1 += 1;
+                    assert!(during_rehydration && index < refusals);
+                } else {
+                    assert!(http.url.path().ends_with("/legs"));
+                    observed.lock().unwrap().0 += 1;
+                }
+                let (status, body) = if index >= refusals {
+                    let upload: PrivateSettlementLegUploadRequestV1 =
+                        norito::json::from_slice(&http.body)?;
+                    (
+                        200,
+                        norito::json::to_vec(&PrivateSettlementLegUploadResponseV1 {
+                            bundle_id: upload.manifest.bundle_id,
+                            payload_digest: upload.payload.availability.body.payload_digest,
+                            leg_ordinal: upload.payload.statement.leg_ordinal,
+                            disposition: PrivateSettlementLegUploadDispositionV1::AlreadyStored,
+                            lifecycle: PrivateSettlementLifecycleDtoV1::Collecting,
+                        })?,
+                    )
+                } else if during_rehydration && !rehydrating {
+                    (503, Vec::new())
+                } else {
+                    let (status, code) = if index + 1 == refusals {
+                        (403, "private_settlement_upload_not_admissible")
+                    } else {
+                        (503, "private_settlement_overloaded")
+                    };
+                    (
+                        status,
+                        norito::json::to_vec(&ErrorEnvelope::new(code, "refused"))?,
+                    )
+                };
+                Ok(Response::builder()
+                    .status(status)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(body)?)
+            },
+            |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .promote_private_settlement_legs_v1(
+                        request.materials(),
+                        &certificates,
+                        &request.0.endpoints,
+                    )
+            },
+        );
+        if refusals == 1 {
+            assert_eq!(result.unwrap().len(), 3 * legs);
+        } else {
+            assert_eq!(
+                result.unwrap_err().downcast_ref(),
+                Some(&PrivateSettlementAdmissionError::UploadNotAdmissible)
+            );
+        }
+        assert_eq!(
+            *counts.lock().unwrap(),
+            (
+                4 * legs,
+                if during_rehydration {
+                    refusals * legs
+                } else {
+                    0
+                }
+            )
+        );
+    }
+}
+
 fn promotion_with_returning_replica(returning: bool, substituted_signer: bool) {
     use crate::client::evidence_http_tests::{SnapshotStore, with_mock_http};
     use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
@@ -710,6 +1041,10 @@ fn promotion_with_returning_replica(returning: bool, substituted_signer: bool) {
             let (status, body) = if request.url.path().ends_with("/availability-shares") {
                 let upload: PrivateSettlementAvailabilityShareRequestV1 =
                     norito::json::from_slice(&request.body)?;
+                assert!(
+                    request.body == norito::json::to_vec(&upload)?,
+                    "every endpoint and rehydration uses the canonical provisional request bytes"
+                );
                 let material = upload.material;
                 let ordinal = material.statement.leg_ordinal;
                 assert_eq!(
@@ -739,12 +1074,11 @@ fn promotion_with_returning_replica(returning: bool, substituted_signer: bool) {
                     version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                     body: material.availability_body,
                     signer: material.committee_authority.validators[signer_index].clone(),
-                    signature: Signature::try_new(
-                        keys[signer_index].private_key(),
+                    signature: PrivateSettlementMemberSignatureV1::sign(
+                        &keys[signer_index],
                         &material.availability_body.signature_preimage()?,
-                    )?
-                    .payload()
-                    .to_vec(),
+                    )
+                    .map_err(|_| eyre!("fixture availability signature"))?,
                 };
                 (
                     200,
@@ -875,6 +1209,7 @@ fn private_settlement_returned_replica_rehydrates_exact_original_material_withou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
     use crate::client::evidence_http_tests::with_mock_http;
     let native = NativeFinalityFixture::start("private-settlement-cancelled-phase");
     let mut client = client_with_base_url(base_url());
@@ -919,6 +1254,7 @@ async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
         request.clone(),
         worker.clone(),
         storage.clone(),
+        PrivateSettlementLegEvidence::default(),
     );
     let mut endpoints = request.0.endpoints.clone();
     for committee in &mut endpoints {
@@ -934,6 +1270,7 @@ async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
         .unwrap(),
         Arc::new(tokio::sync::Semaphore::new(1)),
         Arc::new(FileWorkflowStorage::open_or_create(&path).unwrap()),
+        PrivateSettlementLegEvidence::default(),
     );
     let verifier = native.verifier();
     let finality = Arc::new(
@@ -960,11 +1297,19 @@ async fn private_settlement_cancelled_phase_retains_shared_dispatch_capacity() {
         finality,
     );
     let original_journal = journal.clone();
-    let active = tokio::spawn(async move { phases.run(COMMIT, original_journal, false).await });
+    let active = tokio::spawn(async move {
+        phases
+            .run(COMMIT, original_journal, PhasePass::Active)
+            .await
+            .result
+    });
     entered.await.unwrap();
     active.abort();
     assert!(active.await.unwrap_err().is_cancelled());
-    let reopened_error = reopened.run(COMMIT, journal, false).await;
+    let reopened_error = reopened
+        .run(COMMIT, journal, PhasePass::Active)
+        .await
+        .result;
     assert!(
         matches!(
             ledger.dispatch(&bytes, &identity(&transaction)).await,
@@ -1126,4 +1471,147 @@ fn prepared_material_data_export_counts_exact_frame_before_allocation() {
         norito::decode_canonical(&expected).unwrap();
     assert_eq!(decoded, request.materials());
     assert_eq!(request.encode_materials(expected.len()).unwrap(), expected);
+}
+
+// Run one call against a recording transport: the requests it sent, and its
+// error, its success or its panic.
+fn requests_sent_by(client: &Client, call: impl FnOnce(&Client) -> Result<()>) -> (usize, String) {
+    use crate::client::evidence_http_tests::{SnapshotStore, respond_with, with_mock_http};
+    let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+    let empty = Response::builder().status(200).body(Vec::new()).unwrap();
+    let outcome = with_mock_http(respond_with(&requests, empty), |transport| {
+        let client = client.clone().with_test_http_transport(transport);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&client)))
+    });
+    let outcome = match outcome {
+        Err(_) => "panicked".to_owned(),
+        Ok(Ok(())) => "succeeded".to_owned(),
+        Ok(Err(error)) => format!("{error:#}"),
+    };
+    (requests.lock().unwrap().len(), outcome)
+}
+
+#[test]
+fn availability_checks_every_leg_endpoint_list_before_any_request() {
+    let client = client_with_base_url(base_url());
+    let (request, _) = prepared(&client);
+    // The first leg's list is valid; only the later leg's list is not.
+    let mut repeated = request.0.endpoints.clone();
+    repeated[1][3] = repeated[1][2].clone();
+    let mut malformed = request.0.endpoints.clone();
+    malformed[1][3] = Url::parse("http://availability-3.mock/committee").unwrap();
+    let outcomes = [("repeated", repeated), ("malformed", malformed)].map(|(list, endpoints)| {
+        let outcome = requests_sent_by(&client, |client| {
+            client
+                .certify_and_upload_private_settlement_legs_v1(&request.0.materials, &endpoints)
+                .map(drop)
+        });
+        (list, outcome)
+    });
+    assert!(
+        outcomes.iter().all(|(_, (requests, outcome))| {
+            *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+        }),
+        "{outcomes:#?}"
+    );
+}
+
+#[test]
+fn promotion_uses_the_exact_direct_upload_body_for_every_member_of_each_leg() {
+    use crate::client::evidence_http_tests::with_mock_http;
+    use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let materials = &request.0.materials;
+    let manifest = private_settlement_manifest_with_availability_v1(
+        AvailabilityMaterials::Direct(materials),
+        &certificates,
+    )
+    .unwrap();
+    let expected: Vec<_> = materials
+        .iter()
+        .zip(&certificates)
+        .map(|(leg, certificate)| {
+            let upload = PrivateSettlementLegUploadRequestV1 {
+                manifest: manifest.clone(),
+                audit_policy: leg.audit_policy.clone(),
+                committee_authority: leg.committee_authority.clone(),
+                payload: leg.payload_with_certificate(certificate.clone()),
+            };
+            let bytes = norito::json::to_vec(&upload).unwrap();
+            assert_eq!(
+                client.encode_private_settlement_upload_v1(&upload).unwrap(),
+                bytes
+            );
+            bytes
+        })
+        .collect();
+    let endpoints = request.0.endpoints.clone();
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let sent = Arc::clone(&seen);
+    with_mock_http(
+        move |http| {
+            let upload: PrivateSettlementLegUploadRequestV1 = norito::json::from_slice(&http.body)?;
+            let leg_ordinal = upload.payload.statement.leg_ordinal;
+            let leg = usize::from(leg_ordinal);
+            assert_eq!(http.body.as_slice(), expected[leg].as_slice());
+            let member = endpoints[leg]
+                .iter()
+                .position(|base| base.host_str() == http.url.host_str())
+                .unwrap();
+            assert!(sent.lock().unwrap().insert((leg, member)));
+            let reply = PrivateSettlementLegUploadResponseV1 {
+                bundle_id: upload.manifest.bundle_id,
+                payload_digest: upload.payload.availability.body.payload_digest,
+                leg_ordinal,
+                disposition: PrivateSettlementLegUploadDispositionV1::AlreadyStored,
+                lifecycle: PrivateSettlementLifecycleDtoV1::Collecting,
+            };
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", APPLICATION_JSON)
+                .body(norito::json::to_vec(&reply)?)?)
+        },
+        |transport| {
+            client
+                .clone()
+                .with_test_http_transport(transport)
+                .promote_private_settlement_legs_v1(materials, &certificates, &request.0.endpoints)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        request.0.endpoints.iter().map(Vec::len).sum::<usize>()
+    );
+}
+
+#[test]
+fn a_direct_leg_upload_refuses_an_invalid_base_without_panicking() {
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let materials = &request.0.materials;
+    let upload = PrivateSettlementLegUploadRequestV1 {
+        manifest: private_settlement_manifest_with_availability_v1(
+            AvailabilityMaterials::Direct(materials),
+            &certificates,
+        )
+        .unwrap(),
+        audit_policy: materials[1].audit_policy.clone(),
+        committee_authority: materials[1].committee_authority.clone(),
+        payload: materials[1].payload_with_certificate(certificates[1].clone()),
+    };
+    let malformed = Url::parse("http://availability-3.mock/committee").unwrap();
+    let outcome = requests_sent_by(&client, |client| {
+        client
+            .upload_private_settlement_leg_to_v1(&malformed, &upload)
+            .map(drop)
+    });
+    assert_eq!(
+        outcome,
+        (
+            0,
+            "private-settlement committee endpoint is invalid".to_owned()
+        )
+    );
 }

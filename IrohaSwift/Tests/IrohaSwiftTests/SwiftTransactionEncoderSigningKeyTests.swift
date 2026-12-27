@@ -15,9 +15,9 @@ final class SwiftTransactionEncoderSigningKeyTests: XCTestCase {
             try failRequiredNativeTestCapability("Invalid fixture private key")
         }
         let signingKey = try SigningKey.fromMultihashPrivateKey(privateKeyBytes)
-        let authority = try AccountId.make(publicKey: try signingKey.publicKey())
+        let authority = try AccountId.make(publicKey: try signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
         let sponsorKeypair = try Keypair(privateKeyBytes: Data(repeating: 0x12, count: 32))
-        let sponsor = try AccountId.make(publicKey: sponsorKeypair.publicKey)
+        let sponsor = try AccountId.make(publicKey: sponsorKeypair.publicKey, algorithm: "ed25519")
         let programId = try FeeSponsorProgramId(sponsor: sponsor, name: "wallet_fx")
         let request = TransferRequest(networkId: TestNetworkIds.canonical,
                                       authority: authority,
@@ -36,6 +36,24 @@ final class SwiftTransactionEncoderSigningKeyTests: XCTestCase {
                                                                   creationTimeMs: 1_717_000_222)
         XCTAssertFalse(envelope.signedTransaction.isEmpty)
         XCTAssertFalse(envelope.transactionHash.isEmpty)
+    }
+
+    func testAigisSig2Sm3KeyEncodesTransfer() throws {
+        let key = try SigningKey.native(algorithm: .aigisSig2Sm3,
+                                        privateKey: Data((0..<32).map(UInt8.init)))
+        let authority = try AccountId.makeI105(publicKey: key.publicKey(), algorithm: key.algorithm.wireName)
+        let request = TransferRequest(networkId: TestNetworkIds.canonical,
+                                      authority: authority,
+                                      assetDefinitionId: Self.fixtureAssetDefinitionId,
+                                      quantity: "1",
+                                      destination: authority,
+                                      feePayment: .authority(chargeLimits: [], gasLimit: nil),
+                                      ttlMs: 240)
+        let envelope = try SwiftTransactionEncoder.encodeTransfer(transfer: request,
+                                                                  signingKey: key,
+                                                                  creationTimeMs: 1_717_000_123)
+        XCTAssertGreaterThan(envelope.signedTransaction.count, AigisSig2Sm3.signatureLength)
+        XCTAssertEqual(envelope.transactionHash.count, 32)
     }
 
     func testSm2SigningKeyEncodesTransfer() throws {

@@ -377,10 +377,9 @@ mod tests {
             NonZeroU64::new(7).expect("positive request generation"),
             active,
             AccountController::single(
-                account(2)
-                    .controller()
-                    .single_signatory()
-                    .expect("single-key fixture")
+                KeyPair::try_from_seed(vec![2; 32], Algorithm::Ed25519)
+                    .expect("derive checked account-recovery fixture keypair")
+                    .public_key()
                     .clone(),
             ),
             account(3),

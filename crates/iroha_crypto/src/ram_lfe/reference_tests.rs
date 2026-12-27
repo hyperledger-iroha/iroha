@@ -430,8 +430,8 @@ fn initializer_is_the_documented_blake3_stream() {
         frame = "iroha_crypto::ram_lfe::RamLfeInitializationInputV1"
     )]
     struct OwnedInitializationInput {
-        function_identity: crate::Hash,
-        associated_data_hash: crate::Hash,
+        function_identity: [u8; 48],
+        associated_data_hash: [u8; 48],
         program_key: Vec<u8>,
     }
     let program = stateful_program();
@@ -593,10 +593,10 @@ fn reference_vector_is_pinned() {
 }
 
 const PINNED_LANES: [u16; 32] = [
-    106, 86, 213, 46, 86, 1, 205, 110, 60, 59, 9, 102, 118, 67, 237, 208, 100, 210, 80, 250, 96,
-    220, 99, 50, 210, 4, 132, 46, 66, 219, 96, 95,
+    147, 1, 40, 107, 45, 252, 62, 213, 153, 141, 171, 48, 33, 121, 44, 60, 215, 209, 223, 143, 239,
+    147, 220, 48, 85, 239, 205, 222, 251, 91, 191, 63,
 ];
-const PINNED_OUTPUT: [u16; 2] = [190, 95];
+const PINNED_OUTPUT: [u16; 2] = [56, 63];
 
 #[test]
 fn cleartext_reference_matches_the_diagnostic_encrypted_interpreter() {
@@ -933,7 +933,7 @@ struct OwnedOrderedOutputFrame {
 }
 
 /// The output commitment of an opening, with the frame recomputed independently.
-fn output_commitment(output: &RamLfeOrderedOutputV1, output_count: u16) -> [u8; 32] {
+fn output_commitment(output: &RamLfeOrderedOutputV1, output_count: u16) -> [u8; 48] {
     use crate::ram_lfe::canonical::{RamLfeOutputBlindingV1, RamLfeOutputCommitmentV1};
 
     let commitment = *RamLfeOutputCommitmentV1::commit(
@@ -952,9 +952,9 @@ fn output_commitment(output: &RamLfeOrderedOutputV1, output_count: u16) -> [u8; 
             .collect(),
     })
     .unwrap();
-    let mut hasher = blake3::Hasher::new_derive_key("iroha.ram_lfe.v1.ordered_output");
-    hasher.update(&frame);
-    assert_eq!(&commitment, hasher.finalize().as_bytes());
+    use sha3::{Digest as _, Sha3_384};
+    let input = [b"iroha.ram_lfe.v1.ordered_output".as_slice(), &frame].concat();
+    assert_eq!(commitment.as_slice(), Sha3_384::digest(input).as_slice());
     commitment
 }
 

@@ -484,7 +484,7 @@ fn c_controls_initialize_closed_geometry_and_preserve_admitted_children() {
 fn mandatory_setup_exchange_and_zero_only_exemptions_are_a_closed_partition() {
     let (id, calls) = registered();
     let token = begin(id).unwrap().delivered();
-    for selector in 0..=59 {
+    for selector in 0..=61 {
         if setup::bounds(selector).is_err() {
             assert_eq!(
                 Invocation::setup(id, token, selector).err().unwrap().status,
@@ -531,7 +531,7 @@ fn ledger_attempt_mutations_require_an_exchange_and_outcome_reads_do_not() {
         assert!(setup::bounds(selector).is_ok());
         assert!(!setup_exempt(selector));
     }
-    for selector in [33, 37, 52] {
+    for selector in [33, 37, 52, 60] {
         assert!(setup::bounds(selector).is_ok());
         assert!(setup_exempt(selector));
     }

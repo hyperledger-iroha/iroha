@@ -8,6 +8,13 @@
 //! a native Rust closure. Settlement proving accepts only canonical public
 //! Norito objects. Both paths decode owner material only inside Rust, wipe it
 //! after terminal use, and return public artifacts only.
+//! Commands 16 and 17 manage a separate network-bound Ed25519 role vault.
+//! They expose only account identities and compiled profile information.
+//! Command 19 builds one selected public pool or credential instruction without signing it.
+#[path = "privacy_wallet_worker_vault.rs"]
+mod role_vault;
+pub(crate) use role_vault::{orchard_pool_instruction, public_setup_from_json};
+
 use crate::{
     privacy_native_actions::{
         OrchardOrderedContractCallsV1, PRIVACY_NATIVE_ACTION_MAX_SIGNED_TRANSACTION_BYTES_V1,
@@ -47,7 +54,7 @@ use rand::{TryRng as _, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Read, Seek, SeekFrom, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -525,7 +532,8 @@ impl PrivateSettlementWitnessVaultV1 {
         let material = read_credential_file(&request.credential_path)?;
         let inspection = inspect_atomic_private_settlement_wallet_bundle_v1(&material)
             .map_err(|_| WorkerError::InvalidPrivateSettlementBundle)?;
-        let expected_profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out.digest();
+        let expected_profile =
+            PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient.digest();
         if request.binding.signer != inspection.wallet_id
             || !constant_time_eq(
                 &request.binding.public_intent_digest,
@@ -667,6 +675,12 @@ pub enum CommandKind {
     ScanIronwoodReceiptsWithViewingKey = 13,
     ImportIronwoodDeposit = 14,
     ImportIronwoodDepositSeed = 15,
+    /// Create or reopen the authenticated local role vault.
+    OpenRoleVault = 16,
+    /// Read public role identities, or report that no vault has been opened.
+    RoleVaultStatus = 17,
+    /// Construct a public setup instruction for the selected network.
+    BuildPublicSetup = 19,
 }
 impl TryFrom<u8> for CommandKind {
     type Error = WorkerError;
@@ -687,6 +701,9 @@ impl TryFrom<u8> for CommandKind {
             13 => Ok(Self::ScanIronwoodReceiptsWithViewingKey),
             14 => Ok(Self::ImportIronwoodDeposit),
             15 => Ok(Self::ImportIronwoodDepositSeed),
+            16 => Ok(Self::OpenRoleVault),
+            17 => Ok(Self::RoleVaultStatus),
+            19 => Ok(Self::BuildPublicSetup),
             _ => Err(WorkerError::UnknownCommand),
         }
     }
@@ -833,6 +850,7 @@ pub fn run_pipe_session(
     }
     let mut vault = WitnessVault::default();
     let mut private_settlement_vault = PrivateSettlementWitnessVaultV1::default();
+    let mut roles = role_vault::Session::default();
     let mut expected_sequence = 1_u64;
     while let Some(frame) = read_frame(reader, &auth_key)? {
         if frame.sequence != expected_sequence {
@@ -842,6 +860,11 @@ pub fn run_pipe_session(
             .checked_add(1)
             .ok_or(WorkerError::ReplayOrOutOfOrder)?;
         let response = match frame.kind {
+            CommandKind::OpenRoleVault
+            | CommandKind::RoleVaultStatus
+            | CommandKind::BuildPublicSetup => {
+                CommandResponse::RoleVault(roles.request(frame.kind, &frame.payload)?)
+            }
             CommandKind::ImportPrivateSettlement
             | CommandKind::InspectPrivateSettlement
             | CommandKind::CancelPrivateSettlement
@@ -866,6 +889,7 @@ pub fn run_pipe_session(
 }
 enum CommandResponse {
     Pong,
+    RoleVault(Vec<u8>),
     Lease(WitnessLease),
     Cancelled,
     SignedAction(Box<SignedActionResponseV1>),
@@ -981,7 +1005,10 @@ fn dispatch(vault: &mut WitnessVault, kind: CommandKind, payload: &[u8]) -> Comm
         CommandKind::ImportPrivateSettlement
         | CommandKind::InspectPrivateSettlement
         | CommandKind::CancelPrivateSettlement
-        | CommandKind::ProvePrivateSettlement => Err(WorkerError::UnknownCommand),
+        | CommandKind::ProvePrivateSettlement
+        | CommandKind::OpenRoleVault
+        | CommandKind::RoleVaultStatus
+        | CommandKind::BuildPublicSetup => Err(WorkerError::UnknownCommand),
     };
     result.unwrap_or_else(CommandResponse::Error)
 }
@@ -1025,7 +1052,10 @@ fn dispatch_private_settlement(
         | CommandKind::ExportIronwoodViewingKey
         | CommandKind::ScanIronwoodReceiptsWithViewingKey
         | CommandKind::ImportIronwoodDeposit
-        | CommandKind::ImportIronwoodDepositSeed => Err(WorkerError::UnknownCommand),
+        | CommandKind::ImportIronwoodDepositSeed
+        | CommandKind::OpenRoleVault
+        | CommandKind::RoleVaultStatus
+        | CommandKind::BuildPublicSetup => Err(WorkerError::UnknownCommand),
     };
     result.unwrap_or_else(CommandResponse::Error)
 }
@@ -1571,6 +1601,7 @@ fn encode_response(response: CommandResponse) -> Vec<u8> {
     let mut output = Vec::with_capacity(128);
     match response {
         CommandResponse::Pong => output.push(0),
+        CommandResponse::RoleVault(public) => return public,
         CommandResponse::IronwoodPublic(bytes) => {
             output.push(6);
             put_bytes_u32(&mut output, &bytes).expect("bounded Ironwood public response");
@@ -2242,14 +2273,23 @@ fn read_credential_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, WorkerError> 
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(WorkerError::InvalidCredentialPath);
     }
+    #[cfg(not(windows))]
     validate_file_security(&before)?;
+    // Pin the checked NTFS file and ancestors across both passes. Ordinary
+    // metadata cannot establish the owner, DACL or single-link requirement.
+    #[cfg(windows)]
+    let retained = iroha_fs::RetainedFile::open_private(path)
+        .map_err(|_| WorkerError::CredentialFileInsecure)?;
     if before.len() == 0 {
         return Err(WorkerError::CredentialFileEmpty);
     }
     if before.len() > MAX_CREDENTIAL_BYTES {
         return Err(WorkerError::CredentialFileTooLarge);
     }
-    let mut file = OpenOptions::new()
+    #[cfg(windows)]
+    let mut file = retained.file();
+    #[cfg(not(windows))]
+    let mut file = fs::OpenOptions::new()
         .read(true)
         .write(false)
         .create(false)
@@ -2317,6 +2357,10 @@ fn read_credential_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, WorkerError> 
         material.zeroize();
         return Err(WorkerError::CredentialChangedDuringImport);
     }
+    #[cfg(windows)]
+    retained
+        .revalidate()
+        .map_err(|_| WorkerError::CredentialChangedDuringImport)?;
     Ok(material)
 }
 #[cfg(unix)]
@@ -2327,7 +2371,7 @@ fn validate_file_security(metadata: &fs::Metadata) -> Result<(), WorkerError> {
     }
     Ok(())
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn validate_file_security(_metadata: &fs::Metadata) -> Result<(), WorkerError> {
     Err(WorkerError::CredentialFileInsecure)
 }
@@ -2431,9 +2475,10 @@ mod tests {
             network_id: [0x10; 32],
             signer: "settlement-wallet-1".to_owned(),
             protocol: ATOMIC_PRIVATE_SETTLEMENT_PROTOCOL_LABEL_V1.to_owned(),
-            profile_digest: *PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out
-                .digest()
-                .as_ref(),
+            profile_digest:
+                *PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient
+                    .digest()
+                    .as_ref(),
             public_intent_digest: [0x25; 32],
             nonce: [0x33; 32],
             signed_release_authority_digest: [0x44; 32],
@@ -2466,8 +2511,33 @@ mod tests {
         );
         (vault, handle)
     }
+    #[cfg(windows)]
+    #[test]
+    fn credential_import_rejects_inherited_permissions_and_hard_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let inherited = directory.path().join("inherited");
+        fs::write(&inherited, b"unprotected").unwrap();
+        assert!(matches!(
+            read_credential_file(&inherited),
+            Err(WorkerError::CredentialFileInsecure)
+        ));
+        let path = credential_file(&directory, "private", b"protected");
+        assert_eq!(&**read_credential_file(&path).unwrap(), b"protected");
+        fs::hard_link(&path, directory.path().join("alias")).unwrap();
+        assert!(matches!(
+            read_credential_file(&path),
+            Err(WorkerError::CredentialFileInsecure)
+        ));
+    }
     fn credential_file(directory: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
         let path = directory.path().join(name);
+        #[cfg(windows)]
+        {
+            let mut file = iroha_fs::RetainedFile::create_new_private(&path).unwrap();
+            file.file_mut().write_all(bytes).unwrap();
+            file.seal().unwrap();
+        }
+        #[cfg(not(windows))]
         fs::write(&path, bytes).expect("write credential");
         #[cfg(unix)]
         {

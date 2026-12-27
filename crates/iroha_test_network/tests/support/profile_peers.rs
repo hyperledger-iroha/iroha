@@ -7,9 +7,45 @@ use color_eyre::eyre::{Result, WrapErr as _, eyre};
 #[cfg(all(windows, test))]
 use iroha_fs::ProcessCommand as Command;
 use iroha_fs::{PrivateDirectory, ProcessStdio as Stdio, RetainedFile};
-use iroha_test_network::{ResolvedAsyncChild as Child, ResolvedProgram};
+use iroha_test_network::{ResolvedAsyncChild as Child, ResolvedCommand, ResolvedProgram};
 use std::path::{Path, PathBuf};
 use tokio::time::{Instant, timeout_at};
+
+/// Winsock expands the service provider path against the system-wide Windows directory.
+#[cfg(windows)]
+fn system_windows_directory() -> Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = vec![0_u16; 32_768];
+    // SAFETY: The buffer is writable for exactly the supplied number of wide characters.
+    let count = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if count == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let len = usize::try_from(count)?;
+    ensure!(len < buffer.len(), "truncated Windows directory");
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+/// Keep validation and live daemon scratch files inside the private fixture.
+pub(super) fn profile_daemon(
+    daemon: &ResolvedProgram,
+    directory: &Path,
+    node_file: &Path,
+) -> Result<ResolvedCommand> {
+    let mut command = daemon.command()?;
+    command.env_clear().current_dir(directory);
+    // With a cleared environment, Windows otherwise selects the system directory
+    // for the disposable Kura store used by --check-config.
+    #[cfg(windows)]
+    command
+        .env("TMP", directory)
+        .env("TEMP", directory)
+        .env("SystemRoot", system_windows_directory()?);
+    command.arg("--config").arg(node_file);
+    Ok(command)
+}
 
 /// Enable the actual daemon EOF control only on the platform without Unix signals.
 pub(super) fn configure_lifecycle(node: &mut toml::Table) {
@@ -40,6 +76,39 @@ fn require_unused_history(records: &Path, installation: &Path) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_live_log(directory: &PrivateDirectory, name: &str, original: &RetainedFile) -> Result<()> {
+    use iroha_fs::{FileIdentity, FileSnapshot};
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL,
+    };
+
+    ensure!(
+        matches!(
+            name.strip_prefix("peer").and_then(|rest| rest.split_once('.')),
+            Some((index, "stdout.log" | "stderr.log"))
+                if !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+        ),
+        "invalid validator log name"
+    );
+    // A private reader denies delete sharing, which conflicts with the retained
+    // writer's DELETE access. A no-follow metadata handle can verify custody
+    // and identity without reading the changing log contents.
+    original.revalidate()?;
+    let named = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(directory.path().join(name))?;
+    FileSnapshot::of(&named, true)?;
+    ensure!(
+        FileIdentity::of(&named)? == original.identity()?,
+        "validator log no longer names its original: {name}"
+    );
+    original.revalidate()?;
     Ok(())
 }
 
@@ -77,12 +146,8 @@ impl Peers {
                 peers.logs.push((name, original));
                 Ok(stream)
             };
-            let mut command = daemon.command()?;
+            let mut command = profile_daemon(daemon, directory, node_file)?;
             command
-                .env_clear()
-                .current_dir(directory)
-                .arg("--config")
-                .arg(node_file)
                 .arg("--sumeragi-assert-fresh-key")
                 .stdin(if cfg!(windows) {
                     Stdio::piped()
@@ -102,17 +167,20 @@ impl Peers {
         // While the daemon appends, length and modification time may change between
         // observations. Authenticate the private single-link name and original descriptor
         // together in the retained directory.
-        self.directory
-            .as_ref()
-            .expect("peer original directory")
-            .read_scope(|reader| {
-                for (name, original) in &self.logs {
-                    reader.require_same_file(name, original.file(), || {
-                        eyre!("validator log no longer names its original: {name}")
-                    })?;
-                }
-                Ok(())
-            })
+        let directory = self.directory.as_ref().expect("peer original directory");
+        directory.read_scope(|reader| {
+            #[cfg(windows)]
+            let _ = reader;
+            for (name, original) in &self.logs {
+                #[cfg(windows)]
+                check_live_log(directory, name, original)?;
+                #[cfg(not(windows))]
+                reader.require_same_file(name, original.file(), || {
+                    eyre!("validator log no longer names its original: {name}")
+                })?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn exited(&mut self) -> Result<Option<String>> {
@@ -180,6 +248,14 @@ impl Drop for Peers {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn winsock_root_names_the_native_system_directory() {
+        let root = system_windows_directory().unwrap();
+        assert!(root.is_absolute());
+        assert!(root.join("System32").join("ws2_32.dll").is_file());
+    }
+
     #[test]
     fn fresh_fixture_refuses_either_surviving_consensus_history() {
         let workspace = super::super::profile_files::workspace().unwrap();
@@ -224,6 +300,12 @@ mod tests {
         let _original = private_log(&workspace.path().join(other)).unwrap();
         peers.logs[0].0 = other.into();
         assert!(peers.check_live_logs().is_err());
+        peers.logs[0].0 = "peer1.stdout.log".into();
+        assert!(peers.check_live_logs().is_err());
+        peers.logs[0].0 = format!("./{name}");
+        assert!(peers.check_live_logs().is_err());
+        peers.logs[0].0 = name.into();
+        peers.check_live_logs().unwrap();
     }
 
     #[test]

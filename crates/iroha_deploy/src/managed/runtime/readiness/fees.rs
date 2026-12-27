@@ -117,11 +117,15 @@ pub(super) fn select(
             )
             .map_err(|_| invalid())?;
         }
-        if block
+        if !block
             .external_transactions()
             .next()
-            .and_then(|transaction| transaction.authority().try_signatory())
-            != Some(&config.genesis.public_key)
+            .is_some_and(|transaction| {
+                transaction
+                    .authority()
+                    .bind_signer_key(&config.genesis.public_key)
+                    .is_ok()
+            })
         {
             return Err(invalid());
         }

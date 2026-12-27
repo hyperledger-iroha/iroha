@@ -8,31 +8,15 @@ use iroha_model_base::chain::ChainId;
 use iroha_model_base::domain::DomainId;
 use iroha_test_samples::ALICE_ID;
 use ivm::{IVM, ProgramMetadata, syscalls as ivm_sys};
-use ivm_abi::baseline::{encoding, instruction};
+use ivm_abi::encoding;
 use ivm_abi::error::VmTrap;
 use std::{num::NonZeroU64, sync::Arc};
-/// A program of the interface profile (ABI V1 on the frozen baseline engine: its header with a
-/// positive cycle limit and its 8-bit `SCALL`) that invokes `sys` and halts.
+/// Invoke `sys` under ABI V1 and halt.
 fn program_with_scall(sys: u32) -> Vec<u8> {
-    let mut code = Vec::new();
-    code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(sys).expect("the 8-bit SCALL carries numbers up to 0xFF"),
-        )
-        .to_le_bytes(),
-    );
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let meta = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
-        abi_version: 1,
-    };
-    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
-    out.extend_from_slice(&code);
-    out
+    let mut program = ProgramMetadata::default().encode();
+    program.extend_from_slice(&encoding::wide::encode_scall(sys).to_le_bytes());
+    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
+    program
 }
 fn unlisted_syscall_number() -> u32 {
     (0u32..=0xff)
@@ -57,22 +41,20 @@ fn ivm_admission_fixture_uses_checked_randomness() {
 }
 #[test]
 fn deny_unlisted_syscall_in_current() {
-    // Choose a syscall number that is not in the ABI v1 allowlist.
-    let prog = program_with_scall(unlisted_syscall_number());
     let mut vm = IVM::new(u64::MAX);
-    // Any authority is fine; it won't be used
-    let authority = ALICE_ID.clone();
-    vm.set_host(CoreHost::new(authority));
-    let err = vm
-        .load_program_for_profile(
-            &prog,
-            ivm::IvmProfileId::declared(&prog)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-        )
-        .expect_err("strict program loading must reject an unknown syscall");
-    assert!(
-        matches!(err, ivm::VMError::Trap(VmTrap::UnknownSyscall(__actual_error_field)) if __actual_error_field == unlisted_syscall_number())
-    );
+    vm.set_host(CoreHost::new(ALICE_ID.clone()));
+    // The upper bits of a 24-bit number must survive even if its low byte names ALLOC.
+    for number in [
+        unlisted_syscall_number(),
+        0xff_0000 | ivm_sys::SYSCALL_ALLOC,
+    ] {
+        let err = vm
+            .load_program(&program_with_scall(number))
+            .expect_err("strict program loading must reject an unknown syscall");
+        assert!(
+            matches!(err, ivm::VMError::Trap(VmTrap::UnknownSyscall(actual)) if actual == number)
+        );
+    }
 }
 #[test]
 fn allow_forwarded_alloc_in_current() {
@@ -81,12 +63,7 @@ fn allow_forwarded_alloc_in_current() {
     let mut vm = IVM::new(u64::MAX);
     let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority));
-    vm.load_program_for_profile(
-        &prog,
-        ivm::IvmProfileId::declared(&prog)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .unwrap();
+    vm.load_program(&prog).unwrap();
     // Set x10 = 16 for allocation size
     vm.set_register(10, 16);
     vm.run().expect("alloc should be allowed under policy");

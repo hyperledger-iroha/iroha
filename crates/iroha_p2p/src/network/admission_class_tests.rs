@@ -186,7 +186,12 @@ fn relay_envelope_preserves_admission_classes_and_rejects_malformed_fields() {
                 assert_eq!(decoded.topic(), relay.topic());
                 assert_eq!(
                     super::relay_message_wire_payload_len(
-                        matches!(&relay.target, RelayTarget::Direct(_)),
+                        key.public_key().to_bytes().1.len(),
+                        match &relay.target {
+                            RelayTarget::Direct(peer) => Some(peer.public_key().to_bytes().1.len()),
+                            RelayTarget::Broadcast => None,
+                        },
+                        key.algorithm().signature_payload_len(),
                         ncore::encoded_payload_len(&relay.payload).unwrap(),
                         flags,
                     ),

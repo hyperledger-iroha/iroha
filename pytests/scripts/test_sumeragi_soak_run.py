@@ -67,6 +67,8 @@ for i in range(args.peers):
     # Like the kagami generator: one node data directory per peer, keys in secrets/ and
     # every state path derived under state/; the peer file names only data_dir.
     (out / "nodes" / f"peer{i}" / "state").mkdir(parents=True)
+    # Like the generator: the empty one-shot token is the only authority for a fresh-key start.
+    (out / "nodes" / f"peer{i}" / "state" / "sumeragi-first-boot").write_bytes(b"")
     (out / "nodes" / f"peer{i}" / "secrets").mkdir(parents=True)
     (out / "nodes" / f"peer{i}" / "secrets" / "validator.key").write_text(f"8926FAKEVALIDATOR{i}\n")
     (out / f"peer{i}.toml").write_text(f"""chain = "soak-test"
@@ -109,8 +111,18 @@ set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 [ "$1" = "--peer-index" ] || exit 2
 i="$2"
+STATE="$DIR/nodes/peer$i/state"
 FRESH=""
-if [ ! -d "$DIR/nodes/peer$i/state/kura-sumeragi-records" ]; then FRESH="--sumeragi-assert-fresh-key"; fi
+# Like the generated launcher: only the consumed first-boot token asserts a fresh key, and
+# missing history without a token refuses.
+if [ -f "$STATE/sumeragi-first-boot" ]; then
+  if [ -e "$STATE/kura-sumeragi-records" ] || [ -e "$STATE/kura-sumeragi-installation.log" ]; then exit 1; fi
+  rm -f "$STATE/sumeragi-first-boot"
+  FRESH="--sumeragi-assert-fresh-key"
+elif [ ! -e "$STATE/kura-sumeragi-records" ] && [ ! -e "$STATE/kura-sumeragi-installation.log" ]; then
+  echo "peer$i: no history and no first-boot token: quarantine and re-anchor, or rotate the key" >&2
+  exit 1
+fi
 # Like the kagami launcher: LOG_LEVEL and LOG_FILTER reach the node, empty when unset.
 LOG_LEVEL="${LOG_LEVEL:-info}" LOG_FILTER="${LOG_FILTER:-}" nohup "$IROHAD_BIN" --config "$DIR/peer$i.toml" $FRESH >> "$DIR/peer$i.log" 2>&1 &
 echo $! > "$DIR/peer$i.pid"
@@ -127,12 +139,15 @@ except ModuleNotFoundError:  # Python 3.10 uses the pinned backport (scripts/req
 from datetime import datetime, timezone
 from pathlib import Path
 config_path = Path(sys.argv[sys.argv.index("--config") + 1])
+config = tomllib.loads(config_path.read_text())
 failure = config_path.with_suffix(".fail-once")
 if failure.exists():
     failure.unlink()
+    # Like a node that fails after installing its key: its history exists, so the launcher
+    # restarts it without asserting freshness again.
+    (Path(config["data_dir"]) / "state" / "kura-sumeragi-installation.log").write_text("installed\n")
     print("fake startup failure", flush=True)
     sys.exit(3)
-config = tomllib.loads(config_path.read_text())
 # Like the node's config reader, LOG_* environment variables override the file.
 logger = {key: os.environ.get(f"LOG_{key.upper()}", config["logger"].get(key)) for key in ("format", "level", "filter")}
 assert logger["format"] == "json", logger
@@ -157,6 +172,7 @@ store.mkdir(parents=True, exist_ok=True)
 records = data_dir / "state" / "kura-sumeragi-records"
 if "--sumeragi-assert-fresh-key" in sys.argv:
     assert not records.exists(), "the assertion is passed only at the first boot"
+    assert not (data_dir / "state" / "sumeragi-first-boot").exists(), "the token is consumed first"
 records.mkdir(parents=True, exist_ok=True)
 height_file = store / "height"
 height = int(height_file.read_text()) if height_file.exists() else 0

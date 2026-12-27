@@ -1,6 +1,6 @@
 //! The canonical pin-intent bundle and its immutable admitted allocation owner.
 use super::{
-    DaPinIntent, pin_intent_internal_hash, pin_intent_leaf_hash, pin_intent_merkle_commitment,
+    DaPinIntent, pin_intent_internal_hash, pin_intent_merkle_commitment, try_pin_intent_leaf_hash,
 };
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedShared};
@@ -117,22 +117,32 @@ impl DaPinIntentBundle {
     /// unchanged to the next layer instead of being duplicated.
     #[must_use]
     pub fn merkle_root(&self) -> Option<Hash> {
-        crate::da::merkle::root(
+        self.try_merkle_root().expect("DA leaves must encode")
+    }
+    fn try_merkle_root(&self) -> Result<Option<Hash>, norito::Error> {
+        crate::da::merkle::try_root(
             self.intents(),
-            pin_intent_leaf_hash,
+            try_pin_intent_leaf_hash,
             pin_intent_internal_hash,
         )
     }
     /// Header commitment to the V1 tree shape, leaf count, and Merkle root.
     #[must_use]
     pub fn merkle_commitment(&self) -> Option<HashOf<Self>> {
-        let leaf_count = u32::try_from(self.intents().len()).ok()?;
-        let root = self.merkle_root()?;
-        Some(pin_intent_merkle_commitment(
-            self.version(),
-            leaf_count,
-            &root,
-        ))
+        self.try_merkle_commitment().expect("DA leaves must encode")
+    }
+    /// Compute the same V1 header commitment as [`Self::merkle_commitment`].
+    /// Empty bundles and counts outside the V1 range have no commitment.
+    ///
+    /// # Errors
+    /// Returns the original encoding refusal of the first leaf that could not be hashed.
+    pub fn try_merkle_commitment(&self) -> Result<Option<HashOf<Self>>, norito::Error> {
+        let Ok(leaf_count) = u32::try_from(self.intents().len()) else {
+            return Ok(None);
+        };
+        Ok(self
+            .try_merkle_root()?
+            .map(|root| pin_intent_merkle_commitment(self.version(), leaf_count, &root)))
     }
 }
 impl Clone for DaPinIntentBundle {

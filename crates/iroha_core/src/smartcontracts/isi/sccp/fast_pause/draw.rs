@@ -35,10 +35,10 @@ pub fn at_boundary<E: std::fmt::Debug>(
     ])
     .as_ref();
     let k = parameters.fast_pause_panel_seats as usize;
-    let draw = match parliament_iface::pause_draw(&state.world, pulse.pulse_id, sequence, seed, k) {
-        Ok(draw) => draw,
-        Err(_) => return Ok(()),
-    };
+    // Retrying this original block must repeat the same draw. A local refusal
+    // cannot make one validator skip a draw that another validator records.
+    let draw = parliament_iface::pause_draw(state, pulse.pulse_id, sequence, seed, k)
+        .map_err(StateBlockStartError::ExecutionDeferred)?;
     if !draw.matches(&state.world, pulse.pulse_id, sequence, seed) {
         return Err(StateBlockStartError::GovernanceDueUnavailable(
             super::super::keepalive::DueWorkUnavailable,

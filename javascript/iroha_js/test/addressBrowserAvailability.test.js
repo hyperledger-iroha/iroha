@@ -31,7 +31,7 @@ for (const entryPoint of [
     assert.equal(Object.hasOwn(sdk, "BrowserCodecError"), false);
     const publicKey = Uint8Array.from(Buffer.from(
       "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex"));
-    assert.throws(() => sdk.AccountAddress.fromAccount({ publicKey }),
+    assert.throws(() => sdk.AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }),
       { code: "ERR_IROHA_NATIVE_BINDING", nativeStatus: "browser_unavailable" });
   });
 }

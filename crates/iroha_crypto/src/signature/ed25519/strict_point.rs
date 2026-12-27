@@ -1,7 +1,8 @@
 //! Exact public-input predicates for canonical, nonidentity prime-order Ed25519 points.
 //!
-//! The subgroup test specializes Dai, El Housni, Koshelev and Reijnders'
-//! [Divide-and-Pair](https://eprint.iacr.org/2026/749) to a compressed Edwards y.
+//! This adapts the [Divide-and-Pair](https://eprint.iacr.org/2026/749) approach
+//! to a compressed Edwards y. Evaluate a quartic character directly on the
+//! 2-isogenous curve so only one isogeny needs to be inverted.
 //! Code here operates only on public keys and signature commitments.
 
 mod field;
@@ -55,24 +56,43 @@ const A: Fp = Fp::from_bytes(hex!(
 const SQRT_M1: Fp = Fp::from_bytes(hex!(
     "b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"
 ));
-const SQRT_2_B_PRIME: Fp = Fp::from_bytes(hex!(
-    "4c40eb97c83e9f1a09e458feee48bedc8d4b8660e4a7cfecdf760a985b374e18"
-)); // sqrt(2(A² - 4B))
-/// For nonsquare z the same exponentiation yields a root of 2z:
-/// (1 ∓ i)² = ∓2i, where i² = -1 and r² = ±iz. The flag identifies a square z.
+// m = 2i(1+t), where t² = 1+d. The choice of t makes 4m² a fourth power.
+const TANGENT_SLOPE: Fp = Fp::from_bytes(hex!(
+    "a99d13278f230c876c725091254cc1bd4953e3dfc4fa13756e4f8af67eacd845"
+));
+
+/// For square z, r = z^((p+3)/8) satisfies r² = ±z.
 #[inline(never)]
-fn sqrt_or_twice(z: Fp) -> (Fp, bool) {
+fn sqrt(z: Fp) -> Option<Fp> {
     let r = z.pow_p58() * z;
     let square = r.square();
     if square == z {
-        (r, true)
+        Some(r)
     } else if square == -z {
-        (r * SQRT_M1, true)
-    } else if square == SQRT_M1 * z {
-        (r - r * SQRT_M1, false)
+        Some(r * SQRT_M1)
     } else {
-        (r + r * SQRT_M1, false)
+        None
     }
+}
+
+/// On E′ given by Y² = X(X+4)(X−4d), the tangent Y = m(X+4) meets
+/// T = (−4(1+t),−4tm) twice and 2T = (−4,0) once. Thus the normalized
+/// Miller function f = (Y−m(X+4))²/(X+4) has divisor 4(T)−4(O).
+/// Its [reduced Tate character](https://docs.magma-maths.org/ArithmeticGeometry/EllipticCurvesOverFiniteFields/pairings.html)
+/// χ = f^((p−1)/4) has order four since
+/// f(−T) = −16tm² is nonsquare. It kills S = (0,0) since f(S) = 4m².
+/// Hence on the 8L rational points its kernel consists precisely of the
+/// order-L subgroup and its translate by S. These are exactly the lifts
+/// of the prime subgroup under the dual isogeny with kernel {O,S}.
+///
+/// Inputs are scaled as up = e²X and wp = eY/X. Clearing denominators
+/// multiplies f by (e·v)⁴. The exceptional points T and 2T map to
+/// low-order points already excluded by the caller.
+fn in_prime_preimage(up: Fp, wp: Fp, e: Fp) -> bool {
+    let v = up + (e + e).square();
+    let line = up * wp - TANGENT_SLOPE * e * v;
+    let f = (line * v).square() * v;
+    f.pow_p58().square() * f == Fp::ONE
 }
 
 /// Test a canonical compressed y directly, including curve membership and all
@@ -85,52 +105,29 @@ pub(crate) fn is_strict_encoding(bytes: &[u8; 32]) -> bool {
     let y2 = y.square();
     let delta = Fp::ONE - y2;
     let denom = Fp::ONE + D * y2;
-    // Exclude x = 0 and y = 0 before the isogenies. Points of exact order
+    // Exclude x = 0 and y = 0 before the isogeny. Points of exact order
     // eight have no rational half and fail the first square-root check.
     if delta == Fp::ZERO || y == Fp::ZERO {
         return false;
     }
 
-    // Scale the Montgomery coordinates by e = 1-y, giving u=(a-d)(1-y²),
-    // w=2e/x. Inverting the first 2-isogeny needs wp²=4u and wp*w. Take
-    // wp=2 sqrt(u) and wp*w=4e sqrt(-(a-d)(1+d y²)). These roots also
-    // prove that x exists: their squared ratio is x². The denominator cannot
-    // vanish because -1/d is a nonsquare. Either sign of x gives the same verdict.
-    let mut e = Fp::ONE - y;
+    // The dual isogeny sends (X,Y) to Montgomery abscissa Y²/(4X²) = u/e².
+    // Every prime-order point lifts since doubling is invertible modulo L.
+    // The two roots also prove curve membership since their ratio squares
+    // to Edwards x² and -1/d is nonsquare.
+    let e = Fp::ONE - y;
     let u = A_MINUS_D * delta;
-    let (root_u, true) = sqrt_or_twice(u) else {
+    let Some(root_u) = sqrt(u) else {
         return false;
     };
-    let (root_product, true) = sqrt_or_twice(-A_MINUS_D * denom) else {
+    let Some(root_product) = sqrt(-A_MINUS_D * denom) else {
         return false;
     };
-    let mut wp = root_u + root_u;
-    let mut e2 = e.square();
+    // Solve X² − (4u/e² + 2A)X − 16d = 0. Either root and either
+    // sign of Y lift the point or its negative, with the same verdict.
     let twice_e = e + e;
-    let twice_u = u + u;
-    let up = twice_u + A * e2 - (twice_e + twice_e) * root_product;
-
-    // Invert the second 2-isogeny. For nonsquare up, switch to the isomorphic
-    // model scaled by sqrt(2up), taking the other preimage with negative w.
-    let (root, is_square) = sqrt_or_twice(up);
-    let v = if is_square {
-        root
-    } else {
-        wp = wp * root;
-        let v = SQRT_2_B_PRIME * e2;
-        e = e * root;
-        e2 = e.square();
-        v
-    };
-    let twice_half_u = v.square() - A * e2 - v * wp;
-    let half_w = if is_square { v } else { -v };
-
-    // A half is divisible by four iff its reduced Tate pairing is trivial.
-    // Its Miller value f = half_u (half_w + 2ie)² is a fourth power iff
-    // f^((p-1)/4) = 1. Use 2f to omit the division by two in half_u:
-    // 2^((p-1)/4) = i. Scaling the model multiplies f by a fourth power.
-    let twice_f = twice_half_u * (half_w + SQRT_M1 * (e + e)).square();
-    twice_f.pow_p58().square() * twice_f == SQRT_M1
+    let up = u + u + A * e.square() - (twice_e + twice_e) * root_product;
+    in_prime_preimage(up, root_u + root_u, e)
 }
 
 #[cfg(test)]
@@ -156,17 +153,37 @@ mod tests {
         assert!(A_MINUS_D == -Fp::ONE - D);
         assert!(A == two * (D - Fp::ONE));
         assert!(SQRT_M1.square() == -Fp::ONE);
-        assert!(SQRT_2_B_PRIME.square() == two * (A.square() - from_u8(4) * A_MINUS_D.square()));
         assert!(two.pow_p58().square() * two == SQRT_M1);
+        assert!(sqrt(two).is_none());
         for n in 0..=63 {
             let z = from_u8(n);
-            let (root, true) = sqrt_or_twice(z.square()) else {
-                panic!("a square must have a root");
-            };
+            let root = sqrt(z.square()).expect("a square must have a root");
             assert!(root.square() == z.square());
-            let (r, is_square) = sqrt_or_twice(z);
-            assert!(r.square() == if is_square { z } else { z + z });
+            if n != 0 {
+                assert!(sqrt(two * z.square()).is_none());
+            }
         }
+    }
+
+    #[test]
+    fn tangent_character_kills_the_isogeny_kernel_and_has_order_four() {
+        let t = Fp::from_bytes(hex!(
+            "c25ee0541bafed457e055438258f0a1a1817b3ed5d26fb8fee5e175042156b3f"
+        ));
+        let two = Fp::ONE + Fp::ONE;
+        let four = two.square();
+        let m = TANGENT_SLOPE;
+        assert!(t.square() == Fp::ONE + D);
+        assert!(m == two * SQRT_M1 * (Fp::ONE + t));
+        let quartic = |z: Fp| z.pow_p58().square() * z;
+        assert!(quartic(four * m.square()) == Fp::ONE);
+        assert!(quartic(-four.square() * t * m.square()).square() == -Fp::ONE);
+        // At −T, X = −4(1+t) and Y/X = −tm/(1+t) = −2it.
+        let x = -four * (Fp::ONE + t);
+        let w = -two * SQRT_M1 * t;
+        assert!(x * w.square() == (x + four) * (x - four * D));
+        assert!(!in_prime_preimage(x, w, Fp::ONE));
+        assert!(!in_prime_preimage(x, -w, Fp::ONE));
     }
 
     /// Every byte string whose canonicality is decided by a boundary of the predicate.

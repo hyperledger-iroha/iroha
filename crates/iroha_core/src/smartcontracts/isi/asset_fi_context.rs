@@ -62,7 +62,17 @@ fn within_limits<T>(
     // This existing cumulative codec owner bounds retained graph and scratch
     // requests. It is not physical whole-World reservation or a work/gas policy.
     let limits = norito::DecodeLimits::new(elements, ceiling, elements, ceiling, 64);
-    norito::core::with_decode_limits_scope(limits, || operation(ceiling))
+    // The ceiling is replicated State, so a refusal by this scope is the same on every node.
+    // Observing the attempt before installing it makes the scope a protocol layer: its refusal
+    // is a verdict. Only a live caller scope below it, or the allocator, still defers.
+    if cfg!(all(test, sumeragi_core_mutation = "HC989")) {
+        return norito::core::with_decode_limits_scope(limits, || operation(ceiling));
+    }
+    canonical(|| {
+        Ok(norito::core::with_decode_limits_scope(limits, || {
+            operation(ceiling)
+        }))
+    })?
 }
 fn account_copy(account: &AccountId) -> Attempt<AccountId> {
     canonical(|| account.try_clone_for_admission())
@@ -361,16 +371,12 @@ fn current_snapshot_bounded(
             world,
             address,
             tx.block_height(),
-            |_| Ok::<(), core::convert::Infallible>(()),
         ) {
             Ok(subject) => subject,
-            Err(code::ContractObservationAttemptError::Native(
-                ExecutionAttemptError::Rejected(_),
-            )) => None,
-            Err(code::ContractObservationAttemptError::Native(
-                ExecutionAttemptError::Deferred(original),
-            )) => return Err(ExecutionAttemptError::Deferred(original)),
-            Err(code::ContractObservationAttemptError::Admission(never)) => match never {},
+            Err(ExecutionAttemptError::Rejected(_)) => None,
+            Err(ExecutionAttemptError::Deferred(original)) => {
+                return Err(ExecutionAttemptError::Deferred(original));
+            }
         };
         subject
             .map(|subject| {
@@ -567,5 +573,52 @@ mod bounds_tests {
             tx.world().smart_contract_state().get(&key).unwrap(),
             &vec![0; exact + 1]
         );
+    }
+
+    // B13: the FI decode ceiling is replicated State, so its refusal is the same verdict on
+    // every node. Before B13 it was a caller scope of every decode below it: every node
+    // deferred the assertion and retried its block forever. A live node-local scope below
+    // the FI scope still defers.
+    #[test]
+    fn fi_assertion_ceiling_refusal_is_a_verdict_and_a_caller_scope_still_defers() {
+        let (_, state) = crate::state::asset_fi::FiLinkReaderFixture::new();
+        let header = iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(1).unwrap(),
+            None,
+            None,
+            1_000,
+            0,
+        );
+        let mut block = state.block(header);
+        let tx = block.transaction();
+        let ceiling = asset_fi::assertion_encoding_ceiling(&tx).unwrap();
+        assert!(ceiling <= 32 << 20, "fixture ceiling {ceiling}");
+        let over = norito::encode_canonical(&vec![0_u8; ceiling + 1]).unwrap();
+        let fits = norito::encode_canonical(&vec![0_u8; ceiling / 2]).unwrap();
+        let decode = |frame: &[u8]| canonical(|| norito::decode_canonical::<Vec<u8>>(frame));
+        // One byte above the frozen ceiling: a completed rejection on every node.
+        let refused = within_limits(&tx, |_| decode(over.as_slice())).unwrap_err();
+        let ExecutionAttemptError::Rejected(refused) = refused else {
+            panic!("the replicated FI ceiling deferred: {refused:?}");
+        };
+        assert_eq!(refused, reject("invalid canonical native FI observation"));
+        // Within the ceiling the same decoder completes.
+        assert_eq!(
+            within_limits(&tx, |_| decode(fits.as_slice()))
+                .unwrap()
+                .len(),
+            ceiling / 2
+        );
+        // A node-local caller scope refuses the same frame and defers; the bytes complete
+        // once it is gone.
+        let local = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 16, 64);
+        let deferred = norito::core::with_decode_limits_scope(local, || {
+            within_limits(&tx, |_| decode(fits.as_slice()))
+        });
+        assert!(
+            matches!(deferred, Err(ExecutionAttemptError::Deferred(_))),
+            "{deferred:?}"
+        );
+        assert!(within_limits(&tx, |_| decode(fits.as_slice())).is_ok());
     }
 }

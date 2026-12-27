@@ -1,5 +1,10 @@
 import Iroha.Isi.Privacy.WalletNativePayout
 
+/-! Native `Unload`: pay a proved Unload to its public account once from the reserve.
+
+The stored redemption rows (outstanding principal, positive count and payout attribution) are not
+part of the model state. On a producer that indexes them, `redemption.rs::stage` can refuse a claim
+that this model accepts. -/
 namespace Iroha.Isi.Privacy.Wallet.Native.Unloading
 open WorldChecks
 
@@ -78,6 +83,9 @@ theorem conservation (h : (exec c selected a s b d).run w = .ok ((),v)) :
 isi "iroha.kagemusha.wallet.ledger.v1" / "Unload" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn pay_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn settle_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/artifacts.rs::impl NativePackageVerifier for LedgerVerifier",

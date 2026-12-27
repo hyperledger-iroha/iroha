@@ -123,7 +123,7 @@ impl Directory {
     pub(crate) fn available_bytes(&self) -> io::Result<u64> {
         self.revalidate()?;
         let id = self.identity()?;
-        let path = wide(self.path().as_os_str())?;
+        let path = wide_path(self.path())?;
         let mut available = 0u64;
         // SAFETY: terminated local directory spelling is fenced by its original ancestors;
         // the exact u64 output is user-quota-aware, not protocol or monetary authority.

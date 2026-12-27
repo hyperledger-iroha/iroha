@@ -22,7 +22,7 @@ pub const PUBLISHED_NEXUS_AMX_CONTEXT_FILE: &str = "nexus-amx-context.v1.bin";
 /// Execution-policy inputs that still come from node configuration. Content limits, settlement
 /// router inputs, private-settlement bounds and uploaded-model quotas are protocol constants or
 /// committed parameters, which no node file restates.
-const EXECUTION_POLICY_SECTIONS: &str = "`gov`, `oracle`, and the `nexus` keys outside the \
+const EXECUTION_POLICY_SECTIONS: &str = "`chain`, `gov`, `oracle`, and the `nexus` keys outside the \
      Nexus/AMX context (`endorsement`, `governance`, `compliance`, `registry` lane manifests, \
      `hf_shared_leases`)";
 
@@ -73,9 +73,8 @@ pub fn explain_genesis_policy_mismatch(
     if execution_differs {
         let _ = write!(
             out,
-            "\nthe execution policy differs too; besides the Nexus/AMX context it covers \
-             {EXECUTION_POLICY_SECTIONS}: copy those from the network's reference node \
-             configuration"
+            "\nthe execution policy differs. Check {EXECUTION_POLICY_SECTIONS} against \
+             the network's reference node configuration"
         );
     }
     out
@@ -262,6 +261,7 @@ mod tests {
             explanation.contains(EXECUTION_POLICY_SECTIONS),
             "{explanation}"
         );
+        assert!(explanation.contains("`chain`"), "{explanation}");
     }
 
     #[test]

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const SERVER_PATH = __SERVER_PATH__;
 
@@ -119,7 +120,7 @@ async function main() {
 
   globalThis.__soracloudSharedStateAdapter = createAdapter();
   process.argv.push(`--port=${port}`);
-  await import(SERVER_PATH);
+  await import(pathToFileURL(SERVER_PATH).href);
   await waitForHealth(port);
 
   const challenge = await jsonRequest(port, "POST", "/api/auth/challenge", {

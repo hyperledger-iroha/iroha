@@ -1,7 +1,8 @@
 import Iroha.Isi.Account.CodeBase
 
-/-! Artifact byte registration and erasure. Code registration/removal events and the
-trimmed removal reason carry no additional table update. -/
+/-! Artifact byte registration and erasure. Raw admission is shared by both manifest
+registries. A selected service may report a typed header error on failure. The ISI model
+projects that error to `.verification` and records only successful table updates. -/
 namespace Iroha.Isi.Account.Code
 
 def portableMax : Nat := 2147483647
@@ -9,20 +10,17 @@ def u64Max : Nat := 2^64 - 1
 
 def verifyBytesChecks (s : State) (key : Artifact) (b : Bytes) : Checks :=
   let p := profile s b
-  let verified := s.verify.artifact p s.budget b
+  let verified := s.admit p b
   let v := verified.getD default
-  let checkCycles := p == .baseline || v.zk
   let existing := s.code key
-  [(p != .c10 || s.runtime.c10Open, .policy),
-   (b.length ≤ u64Max, .arithmetic), (b.length ≤ portableMax, .policy),
+  [(b.length ≤ u64Max, .arithmetic), (b.length ≤ portableMax, .policy),
    (b.length ≤ cap s, .policy), (verified.isSome, .verification),
-   (!checkCycles || 0 < v.cycles, .policy), (!checkCycles || v.cycles ≤ s.cycleCeiling, .policy),
+   (s.allowsTrace v, .policy),
    (v.hash == key.hash, .verification),
    (existing.all (· == b), .policy), (existing.isSome || !inUse s key, .policy)]
 
 def storeBytes (s : State) (key : Artifact) (b : Bytes) : State :=
-  {s with c10Marked := s.c10Marked || profile s b == .c10
-          code := if (s.code key).isSome then s.code else put s.code key (some b)}
+  {s with code := if (s.code key).isSome then s.code else put s.code key (some b)}
 
 namespace RegisterBytes
 
@@ -52,22 +50,28 @@ theorem existing_bytes_immutable (who k b w t key bytes)
   · subst key; simp [storeBytes, old]
   · cases he : w.fam.code k <;> simp [storeBytes, he, put, eq, old]
 
+/-- Storing bytes neither starts nor clears a governed execution. -/
+theorem preserves_execution_marker (who k b w t) (h : (exec who k b).run w = .ok ((),t)) :
+    t.fam.c10Marked = w.fam.c10Marked := by
+  obtain ⟨_,rfl⟩ := (ok_iff ..).mp h
+  rfl
+
 isi "iroha.instruction.v1::smart_contract_code::RegisterSmartContractBytes" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::RegisterSmartContractBytes",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_verified_contract_code_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn contract_code_cap_bytes(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_new_c10_registration(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
     "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(",
-    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::fn check_restriction(",
-    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_cycle_ceiling_for(",
-    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("]
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn is_selected(",
+    "crates/iroha_core/src/runtime/catalog/ivm_c10.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_contract_artifact_owned("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  invariant := [existing_bytes_immutable]
+  invariant := [existing_bytes_immutable, preserves_execution_marker]
 
 end RegisterBytes
 

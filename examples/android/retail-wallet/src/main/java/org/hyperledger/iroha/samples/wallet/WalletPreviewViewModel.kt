@@ -17,6 +17,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.hyperledger.iroha.sdk.IrohaKeyManager
 import org.hyperledger.iroha.sdk.crypto.keystore.KeySecurityPreference
 import org.hyperledger.iroha.sdk.crypto.KeyManagementException
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.SigningException
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
@@ -26,7 +27,7 @@ import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 
 class WalletPreviewViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val keyManager = IrohaKeyManager.withDefaultProviders()
+    private val keyManager = IrohaKeyManager.withDefaultProviders(SigningAlgorithm.ED25519)
 
     private val appContext = application.applicationContext
     private val policyOverrideStore = PolicyOverrideStore(appContext)

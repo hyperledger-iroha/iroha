@@ -82,8 +82,8 @@ pub(super) fn derive_residues(
 super::canonical::commitment_frame! {
     // The program key is borrowed and streams into the clearing hash state.
     struct RamLfeInitializationInputV1<'a> as "iroha_crypto::ram_lfe::RamLfeInitializationInputV1" {
-        function_identity: Hash,
-        associated_data_hash: Hash,
+        function_identity: [u8; 48],
+        associated_data_hash: [u8; 48],
         program_key: &'a [u8],
     }
 }
@@ -103,8 +103,8 @@ pub(super) const INITIALIZATION_FRAME: (&str, &[&str]) = (
 /// clearing buffers of this function.
 pub(super) fn derive_lanes_v1(
     program_key: &[u8; 32],
-    function_identity: Hash,
-    associated_data_hash: Hash,
+    function_identity: [u8; 48],
+    associated_data_hash: [u8; 48],
     lanes: &mut [u16; LANES],
 ) -> Result<(), RamLfeError> {
     expand_lanes(

@@ -1,4 +1,6 @@
-//! Registration under the frozen baseline and under the governed derived-identity successor.
+//! Registration under the frozen baseline and under the governed successor. Under both, a
+//! registration names the ID its policy commits to or is refused before it writes anything
+//! (`specs/account_id_commitment.md` section 7.3); the successor adds only its TTL rule.
 use super::*;
 use crate::runtime::catalog::additions::MULTISIG_REGISTRATION;
 use iroha_data_model::{
@@ -94,7 +96,6 @@ fn stored_ttl(tx: &StateTransaction<'_, '_>, account: &AccountId) -> u64 {
     load_multisig_account_state_optional(tx, account)
         .expect("readable multisig state")
         .expect("multisig state")
-        .spec
         .transaction_ttl_ms
         .get()
 }
@@ -104,110 +105,104 @@ fn spec_identity_matches_the_registered_controller() {
     let signer = new_account_id(&checked_keypair());
     let spec = sole(&signer);
     assert_eq!(
-        spec.account_id().expect("derived identity"),
-        AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy")),
+        spec.account_id(),
+        AccountId::new_multisig(spec.policy().clone())
+    );
+    assert_eq!(
+        MultisigRegister::from_spec(None, spec.clone()).account,
+        spec.account_id()
     );
 }
 
 #[test]
-fn baseline_registration_takes_the_lease_of_an_unregistered_anchor() {
-    in_transaction(false, |tx| {
-        let victim = new_account_id(&checked_keypair());
-        let mallory = new_account_id(&checked_keypair());
-        let selector = lease_alias(tx, &victim);
-        let spec = sole(&mallory);
-        execute_register(
-            tx,
-            &mallory,
-            MultisigRegister::new(victim.clone(), None, spec.clone()),
-        )
-        .expect("the frozen baseline accepts any unregistered anchor");
-        assert_eq!(
-            lease_owner(tx, &selector),
-            spec.account_id().expect("identity")
-        );
-    });
+fn a_foreign_anchor_is_refused_under_both_selections() {
+    for derived in [false, true] {
+        in_transaction(derived, |tx| {
+            let victim = new_account_id(&checked_keypair());
+            let mallory = new_account_id(&checked_keypair());
+            let selector = lease_alias(tx, &victim);
+            let spec = sole(&mallory);
+            let commitment = spec.account_id();
+            for authority in [&mallory, &victim] {
+                let error = execute_register(
+                    tx,
+                    authority,
+                    MultisigRegister::new(victim.clone(), None, spec.clone()),
+                )
+                .expect_err("only the ID the policy commits to may be named");
+                assert_controller_mismatch(&error);
+            }
+            assert_eq!(lease_owner(tx, &selector), victim);
+            for absent in [&victim, &commitment] {
+                assert!(tx.world.accounts.get(absent).is_none());
+                assert!(tx.world.account_controller(absent).is_none());
+            }
+        });
+    }
 }
 
 #[test]
-fn derived_registration_refuses_a_foreign_anchor_and_keeps_its_lease() {
-    in_transaction(true, |tx| {
-        let victim = new_account_id(&checked_keypair());
-        let mallory = new_account_id(&checked_keypair());
-        let selector = lease_alias(tx, &victim);
-        let spec = sole(&mallory);
-        let derived = spec.account_id().expect("identity");
-        for authority in [&mallory, &victim] {
-            let error = execute_register(
-                tx,
-                authority,
-                MultisigRegister::new(victim.clone(), None, spec.clone()),
-            )
-            .expect_err("only the derived identity may be named");
-            assert!(
-                error
-                    .to_string()
-                    .contains("must name the identity its specification derives"),
-                "unexpected rejection: {error}"
+fn a_non_member_registers_the_derived_id_without_moving_state() {
+    for derived in [false, true] {
+        in_transaction(derived, |tx| {
+            let bystander = new_account_id(&checked_keypair());
+            let selector = lease_alias(tx, &bystander);
+            let first = new_account_id(&checked_keypair());
+            let second = new_account_id(&checked_keypair());
+            let spec = spec(BTreeMap::from([(first.clone(), 1), (second.clone(), 1)]), 2);
+            let register = MultisigRegister::from_spec(None, spec.clone());
+            let account = register.account.clone();
+            // Registration stays open to any signer; nothing of another identity depends on it.
+            execute_register(tx, &bystander, register.clone()).expect("derived registration");
+            assert!(tx.world.accounts.get(&account).is_some());
+            assert_eq!(
+                tx.world.account_controller(&account),
+                Some(&AccountController::multisig(spec.policy().clone())),
+                "registration records the revealed policy"
             );
-        }
-        assert_eq!(lease_owner(tx, &selector), victim);
-        for absent in [&victim, &derived] {
-            assert!(tx.world.accounts.get(absent).is_none());
-        }
-    });
-}
-
-#[test]
-fn derived_registration_creates_the_named_account_without_moving_state() {
-    in_transaction(true, |tx| {
-        let bystander = new_account_id(&checked_keypair());
-        let selector = lease_alias(tx, &bystander);
-        let first = new_account_id(&checked_keypair());
-        let second = new_account_id(&checked_keypair());
-        let spec = spec(BTreeMap::from([(first.clone(), 1), (second.clone(), 1)]), 2);
-        let register = MultisigRegister::from_spec(None, spec.clone()).expect("derived identity");
-        let account = register.account.clone();
-        // Registration stays open to any signer; nothing of another identity depends on it.
-        execute_register(tx, &bystander, register).expect("derived registration");
-        assert!(tx.world.accounts.get(&account).is_some());
-        assert_eq!(
-            load_multisig_account_state_optional(tx, &account)
+            let state = load_multisig_account_state_optional(tx, &account)
                 .expect("readable multisig state")
-                .expect("multisig state"),
-            MultisigAccountState::new(account.clone(), None, spec),
-        );
-        let role = multisig_role_for(None, &account);
-        for signatory in [&first, &second] {
-            assert!(
-                tx.world
-                    .account_roles_iter(signatory)
-                    .any(|held| held == &role),
-                "every signatory holds the role of the multisig account"
+                .expect("multisig state");
+            assert_eq!(
+                state,
+                MultisigAccountState::new(
+                    account.clone(),
+                    None::<DomainId>,
+                    spec.transaction_ttl_ms
+                ),
             );
-        }
-        assert_eq!(lease_owner(tx, &selector), bystander);
-    });
+            // An identical replay reconciles: it writes nothing and changes nothing.
+            execute_register(tx, &bystander, register).expect("an identical replay reconciles");
+            assert_eq!(
+                load_multisig_account_state_optional(tx, &account)
+                    .expect("readable multisig state")
+                    .expect("multisig state"),
+                state
+            );
+            let role = multisig_role_for(None, &account);
+            for signatory in [&first, &second] {
+                assert!(
+                    tx.world
+                        .account_roles_iter(signatory)
+                        .any(|held| held == &role),
+                    "every signatory holds the role of the multisig account"
+                );
+            }
+            assert_eq!(lease_owner(tx, &selector), bystander);
+        });
+    }
 }
 
 #[test]
 fn derived_registration_keeps_the_controller_admission_rules() {
     in_transaction(true, |tx| {
+        // A nested controller is not a policy member at all: the type admits keys only
+        // (`iroha_executor_data_model` `spec_with_a_member_that_is_not_a_key_does_not_decode`).
         let signer = new_account_id(&checked_keypair());
-        let nested = sole(&sole(&signer).account_id().expect("identity"));
-        assert!(
-            execute_register(
-                tx,
-                &signer,
-                MultisigRegister::new(signer.clone(), None, nested)
-            )
-            .is_err(),
-            "a nested controller derives no identity"
-        );
         let secp = new_account_id(
             &KeyPair::try_from_seed(vec![7; 32], Algorithm::Secp256k1).expect("secp256k1 key"),
         );
-        let register = MultisigRegister::from_spec(None, sole(&secp)).expect("identity");
+        let register = MultisigRegister::from_spec(None, sole(&secp));
         let admitted = tx
             .crypto_admission_policy()
             .expect("crypto policy")
@@ -228,7 +223,7 @@ fn only_the_account_changes_its_ttl_under_the_successor() {
             let signer = new_account_id(&checked_keypair());
             let outsider = new_account_id(&checked_keypair());
             let spec = with_ttl(sole(&signer), 60_000);
-            let register = MultisigRegister::from_spec(None, spec.clone()).expect("identity");
+            let register = MultisigRegister::from_spec(None, spec.clone());
             let account = register.account.clone();
             execute_register(tx, &signer, register.clone()).expect("registration");
             execute_register(tx, &outsider, register).expect("an identical replay changes nothing");
@@ -252,7 +247,7 @@ fn only_the_account_changes_its_ttl_under_the_successor() {
 }
 
 #[test]
-fn executor_applies_the_selected_rules_to_the_multisig_envelope() {
+fn executor_refuses_a_foreign_anchor_in_the_multisig_envelope_under_both_selections() {
     for derived in [false, true] {
         let signer = new_account_id(&checked_keypair());
         let anchor = new_account_id(&checked_keypair());
@@ -265,25 +260,16 @@ fn executor_applies_the_selected_rules_to_the_multisig_envelope() {
         let mut block = state.block(runtime_header(&state, 0));
         let mut tx = block.transaction_for_callback_testing();
         let executor = tx.world.executor.clone();
-        let foreign: InstructionBox = MultisigRegister::new(anchor, None, sole(&signer)).into();
-        let outcome = executor.execute_instruction(&mut tx, &signer, &foreign);
-        if derived {
-            let error = outcome.expect_err("the successor refuses a foreign anchor");
-            assert!(
-                error
-                    .to_string()
-                    .contains("must name the identity its specification derives"),
-                "unexpected rejection: {error}"
-            );
-        } else {
-            outcome.expect("the frozen baseline accepts any unregistered anchor");
-        }
-        let own: InstructionBox = MultisigRegister::from_spec(None, sole(&signer))
-            .expect("identity")
-            .into();
-        // The baseline already created this account above; a replay of it is accepted.
+        let foreign: InstructionBox =
+            MultisigRegister::new(anchor.clone(), None, sole(&signer)).into();
+        let error = executor
+            .execute_instruction(&mut tx, &signer, &foreign)
+            .expect_err("a foreign anchor is refused under every selection");
+        assert_controller_mismatch(&error);
+        assert!(tx.world.accounts.get(&anchor).is_none());
+        let own: InstructionBox = MultisigRegister::from_spec(None, sole(&signer)).into();
         executor
             .execute_instruction(&mut tx, &signer, &own)
-            .expect("the derived identity is accepted under both rules");
+            .expect("the derived identity is accepted under both selections");
     }
 }

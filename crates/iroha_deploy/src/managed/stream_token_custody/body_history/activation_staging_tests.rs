@@ -78,7 +78,11 @@ pub(super) fn after_write(point: Point, history: &BodyHistory) -> Result<()> {
     hit(point, history, None)
 }
 fn fixture() -> Fixture {
-    let fixture = Fixture::predecessor_with_renewal_validity(8_000);
+    // The predecessor is issued before selection. Its remaining signing
+    // window is half the selected validity plus the two-second midpoint
+    // lead. Give initialization and native publication twelve seconds,
+    // then still wait for actual expiry before reserving a successor.
+    let fixture = Fixture::predecessor_with_renewal_validity(20_000);
     fixture.wait_renewable();
     fixture
 }

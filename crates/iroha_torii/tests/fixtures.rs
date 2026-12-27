@@ -329,6 +329,11 @@ impl ToriiHarness {
             TelemetryProfile::Disabled,
         )
     }
+    /// Share the actual service's public execution resources with direct handler tests.
+    pub fn endpoint_execution(&self) -> &iroha_torii::EndpointExecution {
+        self.torii.endpoint_execution()
+    }
+
     /// Build the complete test router while retaining the backing Kiso task.
     pub fn router(&self) -> TestApiRouterRuntime {
         self.torii
@@ -578,6 +583,13 @@ pub fn app_signed_request(
             .expect("encode valid app signature header")
             .parse()
             .expect("app signature header"),
+    );
+    headers.insert(
+        iroha_torii::HEADER_PUBLIC_KEY,
+        iroha_torii::canonical_public_key_header_value(key_pair.public_key())
+            .expect("encode app public key header")
+            .parse()
+            .expect("app public key header"),
     );
     headers.insert(
         iroha_torii::HEADER_TIMESTAMP_MS,

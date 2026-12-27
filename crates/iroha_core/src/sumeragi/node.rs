@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iroha_config::parameters::actual::SumeragiLocalOverrides;
+use iroha_config::parameters::actual::{NodeRole, SumeragiLocalOverrides};
 
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
@@ -74,6 +74,8 @@ use crate::kura::Kura;
 /// Where the instance keeps its files, and the operator's startup choices.
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
+    /// Local signing policy. Only the authenticated committee can authorize a voter.
+    pub role: NodeRole,
     /// Safety records (one file per instance and key; never backed up or restored).
     pub records_dir: PathBuf,
     /// The installation log, outside `records_dir`.
@@ -462,7 +464,7 @@ pub enum ReplayError {
     /// The serialized original execution or completion acknowledgement did not finish.
     #[error(transparent)]
     Execution(super::driver::traits::PublicationError),
-    /// The final cold World-root check could not acquire its original storage or rejected content.
+    /// The final cold State check rejected content or met a local refusal other than capacity.
     #[error(transparent)]
     StateRoot(crate::state::WorldStateVerificationError),
 }
@@ -519,6 +521,33 @@ pub enum NodeError {
     IngressThread(#[source] std::io::Error),
 }
 
+/// Check only the active signing key before any installation or one-shot assertion.
+/// Preserve a typed invalid-init refusal through the daemon's startup error chain.
+#[expect(
+    clippy::result_large_err,
+    reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+)]
+pub(in crate::sumeragi) fn guard_signing_key(
+    gate: &super::driver::NodeGate,
+    records: &Arc<FileRecordStore>,
+    key: &PublicKey,
+    driver: &DriverConfig,
+) -> Result<(), NodeError> {
+    gate.bind_signing_key(records, key, driver.backoff)
+        .map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<super::records::ContradictedKey>())
+            {
+                NodeError::Driver(super::driver::DriverError::Config(
+                    iroha_sumeragi::api::ConfigError::InvalidInit(super::records::CONTRADICTED_KEY),
+                ))
+            } else {
+                NodeError::Input(error.to_string())
+            }
+        })
+}
+
 fn node_policy_error(error: crate::execution_attempt::ExecutionAttemptError<String>) -> NodeError {
     match error {
         crate::execution_attempt::ExecutionAttemptError::Rejected(message) => {
@@ -527,6 +556,20 @@ fn node_policy_error(error: crate::execution_attempt::ExecutionAttemptError<Stri
         crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
             NodeError::Deferred(reason)
         }
+    }
+}
+
+/// A failed restart State check at `height` (§16.5 P5, P6). A typed deferral, or a refusal of
+/// the node's pool or allocator to hold the cold image, says nothing about the State: the node
+/// defers. Any other failure, including a State that disagrees with its certified root, fails
+/// replay.
+fn state_root_error(height: u64, reason: crate::state::WorldStateVerificationError) -> NodeError {
+    match reason.into_local_deferral() {
+        Ok(deferred) => NodeError::Deferred(deferred),
+        Err(reason) => NodeError::Replay {
+            height,
+            reason: ReplayError::StateRoot(reason),
+        },
     }
 }
 
@@ -662,8 +705,8 @@ fn prepare_with_checkpoint_writer_inner(
         .defer_derived_persistence_for_startup_replay()
         .map_err(NodeError::Input)?;
     let replay_started = std::time::Instant::now();
-    let mut prepared = if restored == 0 {
-        prepare_genesis(inputs, None)?
+    let (mut prepared, authenticated_floor) = if restored == 0 {
+        (prepare_genesis(inputs, None)?, None)
     } else {
         prepare_restored(inputs, restored, None)?
     };
@@ -766,10 +809,7 @@ fn prepare_with_checkpoint_writer_inner(
     let phase_started = std::time::Instant::now();
     state
         .verify_replayed_state_commitment()
-        .map_err(|reason| NodeError::Replay {
-            height: stored.max(GENESIS_HEIGHT),
-            reason: ReplayError::StateRoot(reason),
-        })?;
+        .map_err(|reason| state_root_error(stored.max(GENESIS_HEIGHT), reason))?;
     let state_root_elapsed = phase_started.elapsed();
     let phase_started = std::time::Instant::now();
     admit_window(state, crypto, stored.max(GENESIS_HEIGHT)).map_err(NodeError::Input)?;
@@ -779,6 +819,14 @@ fn prepare_with_checkpoint_writer_inner(
         // This derived local projection has always been best-effort. Its failed
         // baseline stays invalid so the next publication captures the full World.
         iroha_logger::warn!(%error, "tiered-state: failed to persist final startup snapshot");
+    }
+    // No runner or incoming request can open a new lane store on this private owner.
+    // Missing proof or a busy reader postpones cleanup without impeding startup.
+    if let Some(floor) = authenticated_floor
+        && let Err(error) =
+            super::lanes::store::retirement::reclaim_after_restore(state, lane_stores, floor)
+    {
+        iroha_logger::warn!(%error, "retaining lane history until the next verified restore");
     }
     iroha_logger::info!(
         stored_height = stored,
@@ -807,6 +855,25 @@ struct IsolatedSource {
     fastpq_target: Option<u64>,
 }
 
+impl IsolatedSource {
+    // Only the copied current-format suffix is executable. The immutable
+    // foundation F was independently checked by the archive before this
+    // call. A snapshot at the encoding cut A or at the tip has no usable
+    // current-format prefix/successor pair.
+    fn admits_archived_suffix(
+        &self,
+        copied_root: &std::path::Path,
+        last_archived: u64,
+        restored: u64,
+        stored: usize,
+    ) -> bool {
+        self.fastpq_target.is_none()
+            && self.lanes == copied_root.join("lanes")
+            && last_archived < restored
+            && usize::try_from(restored).is_ok_and(|height| height < stored)
+    }
+}
+
 // One original signed-genesis/bootstrap and executor owner. Isolated replay changes
 // only physical destinations and local observations; all execution checks are shared.
 #[expect(
@@ -830,6 +897,11 @@ fn prepare_genesis(
     if startup::applied_height(&state) != 0 {
         return Err(NodeError::Input(
             "the state must be empty: Sumeragi applies genesis only to an empty State".into(),
+        ));
+    }
+    if state.kura().has_taira_archive() {
+        return Err(NodeError::Input(
+            "Taira adoption cannot replay from genesis".into(),
         ));
     }
     // Genesis: re-execute the stored one, or apply the supplied one.
@@ -926,43 +998,49 @@ struct StartupIdentity {
     config_fingerprint: iroha_crypto::Hash,
 }
 
-// A State restored from an authenticated snapshot at `height` (E56). The stored signed genesis
-// supplies the instance identity and the restored native tip the applied cut; nothing is
-// re-executed here, and replay continues from the block after the tip. An isolated replay
-// reads lane frames from the original store and publishes only into its temporary Kura.
-fn prepare_restored(
-    inputs: PrepareInputs,
+fn restored_taira_identity(
+    inputs: &PrepareInputs,
     height: u64,
-    isolated_source: Option<IsolatedSource>,
-) -> Result<Prepared, NodeError> {
-    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
-    // configuration installed, rebuild its complete selected schema and require the parent
-    // State root that the certified successor of its tip binds, before anything is built
-    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
-    // a World-only root cannot authenticate the State-level fields.
-    inputs
-        .state
-        .authenticate_restored_keyed_state()
-        .map_err(|reason| NodeError::Replay {
-            height,
-            reason: ReplayError::StateRoot(reason),
-        })?;
-    // A local snapshot signature authenticates bytes, not consensus State. Only
-    // the verified complete claim may advance the durable history boundary.
-    // This also applies to a copied-store replay without adoption configuration.
-    if let Some(boundary) = crate::runtime::checkpoint::history_boundary(
-        &inputs.state.world_view(),
-        inputs
-            .state
-            .latest_block_creation_time_ms_fast()
-            .unwrap_or(0),
-    ) {
-        inputs
-            .state
-            .kura()
-            .record_history_boundary(&boundary)
-            .map_err(|error| NodeError::Input(error.to_string()))?;
+    origin: &iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1,
+) -> Result<StartupIdentity, NodeError> {
+    use iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1;
+    let anchor = crate::runtime::checkpoint::committed_anchor(&inputs.state.world_view());
+    if inputs.genesis.is_some()
+        || inputs.consensus_mode != ConsensusMode::Npos
+        || inputs.genesis_account != AccountId::new(origin.authority().clone())
+        || inputs.state.network_id_ref() != &origin.initial_epoch().network_id
+        || inputs.state.chain_id_ref().as_ref() != TAIRA_CHAIN_ID_V1
+        || inputs.state.kura().upgrade_checkpoint().is_none_or(|cut| {
+            height <= cut.height
+                || anchor.as_ref().is_none_or(|anchor| {
+                    anchor.record.height != cut.height
+                        || &anchor.record.block_hash != cut.block_hash.as_ref()
+                })
+        })
+    {
+        return Err(NodeError::Input(
+            "Taira snapshot differs from signed adoption authority".into(),
+        ));
     }
+    let (block_hash, result) = origin.genesis_decision();
+    let genesis_epoch = schedule::core_epoch(origin.initial_epoch())
+        .map_err(|error| NodeError::Input(error.to_string()))?
+        .id;
+    Ok(StartupIdentity {
+        instance: origin.instance(),
+        root_scope: iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        tip: GenesisTip {
+            block_hash: Hash32(block_hash),
+            result: Hash32(result),
+        },
+        genesis_epoch,
+        config_fingerprint: origin
+            .config_fingerprint()
+            .map_err(|e| NodeError::Input(e.to_string()))?,
+    })
+}
+
+fn restored_current_identity(inputs: &PrepareInputs) -> Result<StartupIdentity, NodeError> {
     let chain_id = inputs.state.chain_id_ref().to_string();
     let Some((block, _certificate, tip)) = startup::stored_genesis(&inputs.state)? else {
         return Err(NodeError::Input(
@@ -998,26 +1076,122 @@ fn prepare_restored(
     let genesis_epoch = schedule::core_epoch(&signed_epoch)
         .map_err(|error| NodeError::Input(error.to_string()))?
         .id;
+    Ok(StartupIdentity {
+        instance,
+        root_scope,
+        tip,
+        genesis_epoch,
+        config_fingerprint,
+    })
+}
+
+// A State restored from an authenticated snapshot at `height` (E56). The stored signed genesis
+// supplies the instance identity and the restored native tip the applied cut; nothing is
+// re-executed here, and replay continues from the block after the tip. An isolated replay
+// reads lane frames from the original store and publishes only into its temporary Kura.
+fn prepare_restored(
+    inputs: PrepareInputs,
+    height: u64,
+    isolated_source: Option<IsolatedSource>,
+) -> Result<
+    (
+        Prepared,
+        Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>,
+    ),
+    NodeError,
+> {
+    // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
+    // configuration installed, rebuild its complete selected schema and require the parent
+    // State root that the certified successor of its tip binds, before anything is built
+    // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
+    // a World-only root cannot authenticate the State-level fields.
+    let authenticated = inputs
+        .state
+        .authenticate_restored_keyed_state()
+        .map_err(|reason| state_root_error(height, reason))?;
+    if inputs.state.kura().has_taira_archive() && !authenticated {
+        return Err(NodeError::Input(
+            "Taira adoption requires a freshly authenticated keyed snapshot".into(),
+        ));
+    }
+    // An earlier replay can leave a valid published prefix on this temporary
+    // State. It cannot supply evidence of a snapshot start on a later check.
+    if isolated_source.is_some()
+        && !authenticated
+        && !cfg!(all(test, sumeragi_core_mutation = "HC899"))
+    {
+        return Err(NodeError::Input(
+            "isolated replay requires a fresh authenticated snapshot claim".into(),
+        ));
+    }
+    // A local snapshot signature authenticates bytes, not consensus State. Only
+    // the verified complete claim may advance the durable history boundary.
+    // This also applies to a copied-store replay without adoption configuration.
+    let restored_boundary = crate::runtime::checkpoint::history_boundary(
+        &inputs.state.world_view(),
+        inputs
+            .state
+            .latest_block_creation_time_ms_fast()
+            .unwrap_or(0),
+    );
+    if (authenticated || cfg!(all(test, sumeragi_core_mutation = "HC898")))
+        && let Some(boundary) = restored_boundary
+    {
+        inputs
+            .state
+            .kura()
+            .record_history_boundary(&boundary)
+            .map_err(|error| NodeError::Input(error.to_string()))?;
+    }
+    let identity = if inputs.state.kura().has_taira_archive() {
+        let origin = inputs.state.kura().taira_origin().ok_or_else(|| {
+            NodeError::Input("Taira restoration requires its commissioned foundation".into())
+        })?;
+        // The same authenticated keyed claim and ratified foundation as
+        // live startup are mandatory. Isolated replay additionally requires
+        // a private copy, its own lanes and a nonempty current-format suffix.
+        let kura = inputs.state.kura();
+        if let Some(source) = isolated_source.as_ref()
+            && (!kura.is_temporary_staging()
+                || !kura.taira_encoding_boundary().is_some_and(|pins| {
+                    source.admits_archived_suffix(
+                        &kura.store_root(),
+                        pins.last_archived,
+                        height,
+                        kura.blocks_count(),
+                    )
+                }))
+        {
+            return Err(NodeError::Input(
+                "Taira replay requires a copied authenticated current snapshot and its certified successor".into(),
+            ));
+        }
+        restored_taira_identity(&inputs, height, origin)?
+    } else {
+        restored_current_identity(&inputs)?
+    };
     let applied = inputs
         .state
         .view()
         .native_execution_tip()
-        .filter(|native| native.height() == height && native.root_scope() == root_scope)
+        .filter(|native| native.height() == height && native.root_scope() == identity.root_scope)
         .ok_or_else(|| {
             NodeError::Input("the restored State has no native tip at its height".into())
         })?;
-    assemble_prepared(
+    // A nonempty in-memory State can reach this path with no snapshot claim.
+    // Only this boot's authenticated checkpoint may release physical history.
+    let authenticated_floor = restored_boundary.filter(|floor| {
+        (authenticated || cfg!(all(test, sumeragi_core_mutation = "HC875")))
+            && isolated_source.is_none()
+            && floor.height <= height
+    });
+    let prepared = assemble_prepared(
         inputs,
-        &StartupIdentity {
-            instance,
-            root_scope,
-            tip,
-            genesis_epoch,
-            config_fingerprint,
-        },
+        &identity,
         (height, applied.core_hash()),
         isolated_source,
-    )
+    )?;
+    Ok((prepared, authenticated_floor))
 }
 
 // Everything after the applied cut is known: native availability, block, lane and context
@@ -1049,7 +1223,9 @@ fn assemble_prepared(
     #[cfg(all(test, sumeragi_core_mutation = "HC21"))]
     let kura = Kura::blank_kura_for_testing();
     let chain_id = state.chain_id_ref().to_string();
-    let crypto = Arc::new(BlsCrypto::new());
+    let crypto = Arc::new(BlsCrypto::with_availability_pool(
+        state.pipeline_parallelism().pool(),
+    ));
     let shared: SharedCrypto = crypto.clone();
     let availability = Arc::new(
         super::runtime_availability::NativeGlobalAvailability::new(
@@ -1177,6 +1353,12 @@ fn assemble_prepared(
 }
 
 impl Prepared {
+    /// Lend only the replayed owners to the driver restart fixture before any network I/O.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn replayed_sources_for_test(&self) -> (&State, &KuraBlockStore) {
+        (&self.state, &self.blocks)
+    }
+
     /// Bind `SoraFS` capture after startup reconciliation and before consensus can advance.
     ///
     /// # Errors
@@ -1240,6 +1422,12 @@ impl Prepared {
             observer,
             driver,
         } = inputs;
+        let signing = config.role == NodeRole::Validator;
+        if !signing && (config.assert_fresh_key || beacon_signer.is_some()) {
+            return Err(NodeError::Input(
+                "an observer cannot assert a fresh signing key or provide a beacon signer".into(),
+            ));
+        }
         let queue_reservation = queue
             .reserve_sumeragi_start(&state.ivm_execution_budget())
             .map_err(|error| NodeError::Input(error.into()))?;
@@ -1247,13 +1435,21 @@ impl Prepared {
         let _startup = node_gate
             .enter()
             .ok_or(NodeError::Driver(super::driver::DriverError::StorageClosed))?;
-        executor.attach_queue(Arc::clone(&queue));
+        executor
+            .attach_queue(Arc::clone(&queue))
+            .map_err(|error| NodeError::Input(error.into()))?;
         let shared: SharedCrypto = crypto.clone();
         // Records of the node's keys.
         let key =
             core_key(key_pair.public_key()).map_err(|error| NodeError::Key(error.to_string()))?;
         let budget = state.ivm_execution_budget();
-        let mut keys: Vec<(PublicKey, bool)> = vec![(key, false)];
+        // The transport still authenticates the observer. Keep that identity out of Core's
+        // signing set, even when an election seats it while the observer is running.
+        // Installation still discovers and restores historical records as retired keys.
+        let mut keys = Vec::new();
+        if signing {
+            keys.push((key.clone(), false));
+        }
         for retired in &config.retired_keys {
             keys.push((
                 core_key(retired).map_err(|error| NodeError::Key(error.to_string()))?,
@@ -1264,6 +1460,7 @@ impl Prepared {
             FileRecordStore::open(&config.records_dir, &config.installation_log)
                 .map_err(|error| NodeError::Input(error.to_string()))?,
         );
+        guard_signing_key(&node_gate, &records, &key, &driver)?;
         let assertion = FreshKeyAssertion::from_operator_flag(config.assert_fresh_key);
         let found = install(
             &*records,
@@ -1340,17 +1537,14 @@ impl Prepared {
             )
             .map_err(|error| NodeError::Input(error.to_string()))?,
         );
-        let signer =
-            KeyPairSigner::new(&key_pair).map_err(|error| NodeError::Key(error.to_string()))?;
-        let (_, beacon_key) = key_pair
-            .public_key()
-            .try_to_bytes()
-            .map_err(|error| NodeError::Key(error.to_string()))?;
-        let beacon_key: [u8; 48] = beacon_key.try_into().map_err(|_| {
-            NodeError::Key("native beacon identity must be the actual BLS key".into())
-        })?;
+        let mut signers: Vec<Arc<dyn iroha_sumeragi::crypto::Signer>> = Vec::new();
+        if signing {
+            let signer =
+                KeyPairSigner::new(&key_pair).map_err(|error| NodeError::Key(error.to_string()))?;
+            signers.push(Arc::new(signer));
+        }
         let beacon_readiness = executor
-            .attach_beacon(instance, Some(beacon_key), beacon_signer)
+            .attach_beacon(instance, signing.then_some(key), beacon_signer)
             .map_err(NodeError::from)?;
         // Inbound frames reach the driver of their instance: the global one and each lane's.
         let ingress = Arc::new(SumeragiIngress::new(FrameCaps::TRANSPORT));
@@ -1358,6 +1552,7 @@ impl Prepared {
         // records, key and limits.
         let lanes =
             super::lanes::runner::LaneRunner::spawn(super::lanes::runner::LaneRunnerInputs {
+                role: config.role,
                 state: Arc::clone(&state),
                 queue: Arc::clone(&queue),
                 watch: applied_watch,
@@ -1407,7 +1602,7 @@ impl Prepared {
                     allocation_budget: budget,
                     local: local_params(n, &config.local),
                     init,
-                    signers: vec![Arc::new(signer)],
+                    signers,
                     crypto: shared,
                 },
             )
@@ -1679,6 +1874,22 @@ mod tests {
     #[path = "root_owner_tests.rs"]
     mod root_owner_tests;
     #[test]
+    fn isolated_taira_replay_requires_a_current_snapshot_and_copied_successor() {
+        let root = std::path::Path::new("temporary");
+        let mut source = super::IsolatedSource {
+            lanes: root.join("lanes"),
+            fastpq_target: None,
+        };
+        // F=2, A=3. Only the current snapshot at 4 has a successor in this copy.
+        assert!(source.admits_archived_suffix(root, 3, 4, 5));
+        for height in [0, 2, 3, 5, 6, u64::MAX] {
+            assert!(!source.admits_archived_suffix(root, 3, height, 5));
+        }
+        assert!(!source.admits_archived_suffix(std::path::Path::new("other"), 3, 4, 5));
+        source.fastpq_target = Some(5);
+        assert!(!source.admits_archived_suffix(root, 3, 4, 5));
+    }
+    #[test]
     fn configuration_fingerprint_binds_effective_runtime_settings() {
         use super::{DriverConfig, SumeragiLocalOverrides, configuration_fingerprint};
         let local = SumeragiLocalOverrides::default();
@@ -1742,7 +1953,7 @@ mod tests {
     };
     use iroha_data_model::{
         isi::Log,
-        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionEntrypoint},
+        transaction::{FeeChargeKind, FeePaymentIntent, TransactionEntrypoint},
     };
     use iroha_genesis::{GenesisBuilder, GenesisTopologyEntry};
     use iroha_model_base::{chain::ChainId, peer::PeerId};
@@ -1971,6 +2182,45 @@ mod tests {
         payload_retry_interval_ms: u64,
         extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
     ) -> NodeTestChain {
+        chain_with_world(validators, payload_retry_interval_ms, extra, initial_world)
+    }
+
+    fn chain_with_world(
+        validators: u8,
+        payload_retry_interval_ms: u64,
+        extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
+        world: impl FnOnce() -> World,
+    ) -> NodeTestChain {
+        chain_with_opening(
+            validators,
+            payload_retry_interval_ms,
+            extra,
+            world,
+            ConsensusMode::Permissioned,
+            1_000,
+            |builder, fee_asset| {
+                builder
+                    .append_instruction(Mint::asset_quantity(
+                        1_000_000_u32,
+                        AssetId::new(fee_asset.clone(), ALICE_ID.clone()),
+                    ))
+                    .append_instruction(Mint::asset_quantity(
+                        1_000_000_u32,
+                        AssetId::new(fee_asset, second_shard_account()),
+                    ))
+            },
+        )
+    }
+
+    fn chain_with_opening(
+        validators: u8,
+        payload_retry_interval_ms: u64,
+        extra: impl FnOnce(&[KeyPair]) -> Vec<Parameter>,
+        world: impl FnOnce() -> World,
+        mode: ConsensusMode,
+        genesis_ms: u64,
+        opening: impl FnOnce(GenesisBuilder, AssetDefinitionId) -> GenesisBuilder,
+    ) -> NodeTestChain {
         // The global logger's actor must outlive each synchronous node fixture.
         // Keep its actual reactor alive even when this is the first selected test.
         static LOGGER_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
@@ -2008,7 +2258,7 @@ mod tests {
             iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
         // Ordinary fixture work pays the committed fee policy. Establish its funds
         // in the original signed genesis so replay reconstructs the same supply.
-        let mut builder = GenesisBuilder::new_without_executor(
+        let builder = GenesisBuilder::new_without_executor(
             chain_id.clone(),
             ".",
             iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
@@ -2027,16 +2277,8 @@ mod tests {
             "node fixture fee",
             iroha_data_model::asset::AssetBalancePolicy::Global,
             Some(iroha_genesis::GENESIS_DOMAIN_ID.clone()),
-        )))
-        .append_instruction(Mint::asset_quantity(
-            1_000_000_u32,
-            AssetId::new(fee_asset.clone(), ALICE_ID.clone()),
-        ))
-        .append_instruction(Mint::asset_quantity(
-            1_000_000_u32,
-            AssetId::new(fee_asset, second_shard_account()),
-        ))
-        .append_parameter(Parameter::Sumeragi(
+        )));
+        let mut builder = opening(builder, fee_asset).append_parameter(Parameter::Sumeragi(
             SumeragiParameter::PayloadRetryIntervalMs(
                 NonZeroU64::new(payload_retry_interval_ms).expect("non-zero"),
             ),
@@ -2050,6 +2292,7 @@ mod tests {
             .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended())
             .build_raw()
             .expect("genesis manifest")
+            .with_consensus_mode(mode.into())
             .with_consensus_meta()
             .expect("valid fixture consensus parameters");
         let genesis = manifest
@@ -2058,7 +2301,7 @@ mod tests {
                 &SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
                 None,
                 Some(crate::state::default_genesis_confidential_policy_hash()),
-                1_000,
+                genesis_ms,
             )
             .expect("genesis")
             .0;
@@ -2072,14 +2315,14 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (genesis, _, _, _) = super::super::test_chain::prepare_configured_genesis(
-            initial_world(),
+            world(),
             &chain_id,
             &SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
             &custody,
             genesis,
             manifest,
-            iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
-            1_000,
+            mode.into(),
+            genesis_ms,
             &iroha_config::parameters::actual::Pipeline::default(),
             &iroha_config::parameters::actual::FraudMonitoring::default(),
             None,
@@ -2110,8 +2353,17 @@ mod tests {
     }
 
     fn empty_state(chain_id: &ChainId, genesis: &SignedBlock, kura: &Arc<Kura>) -> Arc<State> {
+        empty_state_with_world(initial_world(), chain_id, genesis, kura)
+    }
+
+    fn empty_state_with_world(
+        world: World,
+        chain_id: &ChainId,
+        genesis: &SignedBlock,
+        kura: &Arc<Kura>,
+    ) -> Arc<State> {
         let state = Arc::new(State::new_with_chain_and_network_id_for_testing(
-            initial_world(),
+            world,
             Arc::clone(kura),
             LiveQueryStore::start_test(),
             chain_id.clone(),
@@ -2187,39 +2439,7 @@ mod tests {
             .zip(states)
             .enumerate()
             .map(|(index, (disk, state))| {
-                let key_pair = chain.keys[index].clone();
-                let (_, time_source) = TimeSource::new_mock(Duration::ZERO);
-                let queue = Arc::new(Queue::test(
-                    iroha_config::parameters::actual::Queue::default(),
-                    &time_source,
-                ));
-                let node = start(NodeInputs {
-                    state: Arc::clone(&state),
-                    queue: Arc::clone(&queue),
-                    events: tokio::sync::broadcast::channel(1024).0,
-                    net: Arc::new(MemNet {
-                        from: core_key(key_pair.public_key()).expect("BLS key"),
-                        registry: Arc::clone(&registry),
-                    }),
-                    key_pair,
-                    beacon_signer: None,
-                    genesis: Some(chain.genesis.clone()),
-                    genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
-                    consensus_mode: ConsensusMode::Permissioned,
-                    config: NodeConfig {
-                        records_dir: disk.dir.path().join("records"),
-                        installation_log: disk.dir.path().join("keys").join("installation.log"),
-                        bodies_dir: disk.dir.path().join("bodies"),
-                        local: SumeragiLocalOverrides::default(),
-                        assert_fresh_key: fresh,
-                        retired_keys: Vec::new(),
-                    },
-                    observer: Arc::new(PrintObserver(index)),
-                    driver: DriverConfig::default(),
-                })
-                .expect("start");
-                assert!(node.handle().startup_recovery().is_ready());
-                Validator { node, state, queue }
+                start_validator(chain, index, disk, fresh, state, &registry)
             })
             .collect::<Vec<_>>();
         let mut peers = registry.0.lock();
@@ -2233,6 +2453,74 @@ mod tests {
         validators
     }
 
+    fn start_validator(
+        chain: &NodeTestChain,
+        index: usize,
+        disk: &Disk,
+        fresh: bool,
+        state: Arc<State>,
+        registry: &Arc<Registry>,
+    ) -> Validator {
+        start_peer(
+            chain,
+            index,
+            disk,
+            fresh,
+            state,
+            registry,
+            NodeRole::Validator,
+        )
+    }
+
+    fn start_peer(
+        chain: &NodeTestChain,
+        index: usize,
+        disk: &Disk,
+        fresh: bool,
+        state: Arc<State>,
+        registry: &Arc<Registry>,
+        role: NodeRole,
+    ) -> Validator {
+        let key_pair = chain.keys[index].clone();
+        let (_, time_source) = TimeSource::new_mock(Duration::ZERO);
+        let queue = Arc::new(Queue::test(
+            iroha_config::parameters::actual::Queue::default(),
+            &time_source,
+        ));
+        let node = start(NodeInputs {
+            state: Arc::clone(&state),
+            queue: Arc::clone(&queue),
+            events: tokio::sync::broadcast::channel(1024).0,
+            net: Arc::new(MemNet {
+                from: core_key(key_pair.public_key()).expect("BLS key"),
+                registry: Arc::clone(registry),
+            }),
+            key_pair,
+            beacon_signer: None,
+            genesis: Some(chain.genesis.clone()),
+            genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+            consensus_mode: super::super::epoch::authenticated_genesis(&chain.genesis)
+                .expect("signed fixture consensus mode")
+                .metadata()
+                .mode
+                .into(),
+            config: NodeConfig {
+                role,
+                records_dir: disk.dir.path().join("records"),
+                installation_log: disk.dir.path().join("keys").join("installation.log"),
+                bodies_dir: disk.dir.path().join("bodies"),
+                local: SumeragiLocalOverrides::default(),
+                assert_fresh_key: fresh,
+                retired_keys: Vec::new(),
+            },
+            observer: Arc::new(PrintObserver(index)),
+            driver: DriverConfig::default(),
+        })
+        .expect("start");
+        assert!(node.handle().startup_recovery().is_ready());
+        Validator { node, state, queue }
+    }
+
     fn shutdown(validators: Vec<Validator>) {
         for validator in validators {
             let recovery = validator.node.handle().startup_recovery();
@@ -2244,6 +2532,105 @@ mod tests {
                 "orderly shutdown retains completed recovery"
             );
         }
+    }
+
+    #[test]
+    fn observer_syncs_certified_history_without_installing_global_or_lane_signers() {
+        let _scenario = real_node_scenario_guard();
+        if crate::unit_test_support::run_in_isolated_harness(
+            "sumeragi::node::tests::observer_syncs_certified_history_without_installing_global_or_lane_signers",
+        ) {
+            return;
+        }
+        let mut chain = chain_with(4, 200, fixed_lane_policy);
+        // The fifth identity is absent from both signed rosters. It connects only once
+        // the four founders have committed traffic and activated a lane.
+        chain
+            .keys
+            .push(KeyPair::from_seed(vec![0xa5; 32], Algorithm::BlsNormal));
+        let disks = disks(&chain);
+        let registry = Arc::new(Registry::default());
+        let connect = |index: usize, role| {
+            let disk = &disks[index];
+            let state = empty_state(&chain.chain_id, &chain.genesis, &disk.kura);
+            let peer = start_peer(
+                &chain,
+                index,
+                disk,
+                role == NodeRole::Validator,
+                state,
+                &registry,
+                role,
+            );
+            registry.0.lock().insert(
+                core_key(chain.keys[index].public_key()).unwrap(),
+                Arc::clone(&peer.node.ingress),
+            );
+            peer
+        };
+        let mut peers: Vec<_> = (0..4)
+            .map(|index| connect(index, NodeRole::Validator))
+            .collect();
+        for message in ["warmup one", "warmup two"] {
+            let hash = submit(&chain, &peers, message);
+            wait_until(&peers, Duration::from_secs(60), message, || {
+                committed_everywhere(&peers, hash)
+            });
+        }
+        peers.push(connect(4, NodeRole::Observer));
+        let observer = &peers[4].node;
+        wait_until(&peers, Duration::from_secs(60), "observer catch-up", || {
+            observer
+                .handle()
+                .status()
+                .is_some_and(|status| status.applied_height >= 3)
+                && observer
+                    .lanes
+                    .handle()
+                    .statuses()
+                    .iter()
+                    .any(|lane| lane.instance.is_some())
+        });
+        let hash = submit(&chain, &peers[..4], "after observer catch-up");
+        wait_until(
+            &peers,
+            Duration::from_secs(60),
+            "certified successor",
+            || committed_everywhere(&peers, hash),
+        );
+        assert_same_certified_blocks(&disks, peers[0].state.view().height());
+        let status = observer.handle().status().unwrap();
+        assert!(status.abstaining && !status.unanchored && status.signer.is_none());
+        assert!(observer.handle().ready());
+        let lanes = observer.lanes.handle().statuses();
+        let lane = lanes[0].instance.as_ref().expect("observer lane");
+        assert!(lane.abstaining && !lane.unanchored && lane.signer.is_none());
+        shutdown(peers);
+    }
+
+    #[test]
+    fn observer_does_not_install_a_signer_even_for_a_seated_peer() {
+        let _scenario = real_node_scenario_guard();
+        let chain = chain(4, 200);
+        let disks = disks(&chain);
+        let state = empty_state(&chain.chain_id, &chain.genesis, &disks[0].kura);
+        let peer = start_peer(
+            &chain,
+            0,
+            &disks[0],
+            false,
+            state,
+            &Arc::new(Registry::default()),
+            NodeRole::Observer,
+        );
+        let handle = peer.node.handle();
+        let peers = vec![peer];
+        wait_until(&peers, Duration::from_secs(30), "observer ready", || {
+            handle.ready()
+        });
+        let status = handle.status().unwrap();
+        assert!(status.abstaining && !status.unanchored && status.signer.is_none());
+        shutdown(peers);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2453,28 +2840,54 @@ mod tests {
         submit_as(chain, validators, &ALICE_KEYPAIR, message)
     }
 
-    /// [`submit`] signed by `key`'s account.
-    fn submit_as(
+    /// Quote before signing, including the controller write on the first use
+    /// of a single-key account. This helper does not enqueue or wake the node.
+    fn accepted_log_as(
         chain: &NodeTestChain,
-        validators: &[Validator],
+        state: &State,
         key: &KeyPair,
         message: &str,
-    ) -> HashOf<TransactionEntrypoint> {
+    ) -> AcceptedTransaction<'static> {
+        accepted_instruction(
+            chain,
+            &state.view(),
+            key,
+            Log::new(Level::INFO, message.to_owned()).into(),
+        )
+    }
+
+    fn accepted_instruction(
+        chain: &NodeTestChain,
+        view: &crate::state::StateView<'_>,
+        key: &KeyPair,
+        instruction: InstructionBox,
+    ) -> AcceptedTransaction<'static> {
+        accepted_executable(
+            chain,
+            view,
+            key,
+            iroha_data_model::transaction::Executable::Instructions(vec![instruction].into()),
+            None,
+        )
+    }
+
+    fn accepted_executable(
+        chain: &NodeTestChain,
+        view: &crate::state::StateView<'_>,
+        key: &KeyPair,
+        executable: iroha_data_model::transaction::Executable,
+        gas_limit: Option<NonZeroU64>,
+    ) -> AcceptedTransaction<'static> {
         let network_id = NetworkId::from_genesis_hash(chain.genesis.hash());
         let builder = TransactionBuilder::new(
             network_id,
             AccountId::new(key.public_key().clone()),
-            FeePaymentIntent::authority(Vec::new(), None),
+            FeePaymentIntent::authority(Vec::new(), gas_limit),
         )
-        .with_instructions([Log::new(Level::INFO, message.to_owned())]);
+        .with_executable(executable);
         // Quote the original payload against the actual committed parent, then put
         // its exact native bounds into the payload before the submitted signature.
         let draft = builder.clone().sign(key.private_key());
-        let view = validators
-            .first()
-            .expect("a running validator")
-            .state
-            .view();
         let horizon = draft.creation_time().saturating_add(
             draft
                 .time_to_live()
@@ -2486,8 +2899,10 @@ mod tests {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+                .expect("signer witness"),
             u64::try_from(horizon.as_millis()).expect("fixture fee horizon fits"),
-            crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
+            crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
                 .expect("original committed fixture time"),
             view.height() as u64 + 1,
             Some(iroha_model_base::topology::DataSpaceId::UNIVERSAL),
@@ -2498,14 +2913,13 @@ mod tests {
                 .quote
                 .charges
                 .iter()
-                .any(|charge| !charge.max_bound.is_zero()),
+                .any(|charge| charge.kind == FeeChargeKind::Nexus && !charge.max_bound.is_zero()),
             "ordinary fixture input must pay its positive committed fee"
         );
-        drop(view);
         let signed = builder
             .with_fee_payment_intent(quote.recommended_intent)
             .sign(key.private_key());
-        let accepted = AcceptedTransaction::accept(
+        AcceptedTransaction::accept(
             signed,
             &network_id,
             Duration::from_secs(10),
@@ -2516,7 +2930,39 @@ mod tests {
             ])
             .expect("this stateless fixture explicitly selects Ed25519 and Secp256k1"),
         )
-        .expect("accepted");
+        .expect("accepted")
+    }
+
+    /// [`submit`] signed by `key`'s account.
+    fn submit_as(
+        chain: &NodeTestChain,
+        validators: &[Validator],
+        key: &KeyPair,
+        message: &str,
+    ) -> HashOf<TransactionEntrypoint> {
+        submit_instruction(
+            chain,
+            validators,
+            key,
+            Log::new(Level::INFO, message.to_owned()).into(),
+        )
+    }
+
+    fn submit_instruction(
+        chain: &NodeTestChain,
+        validators: &[Validator],
+        key: &KeyPair,
+        instruction: InstructionBox,
+    ) -> HashOf<TransactionEntrypoint> {
+        let state = &validators.first().expect("a running validator").state;
+        let accepted = accepted_instruction(chain, &state.view(), key, instruction);
+        submit_accepted(validators, accepted)
+    }
+
+    fn submit_accepted(
+        validators: &[Validator],
+        accepted: AcceptedTransaction<'static>,
+    ) -> HashOf<TransactionEntrypoint> {
         let hash = accepted.hash_as_entrypoint();
         for validator in validators {
             validator
@@ -2716,8 +3162,45 @@ mod tests {
             || committed_everywhere(&validators, hash),
         );
         assert_eq!(merged_everywhere(&validators, &disks), vec![2; 4]);
-        assert!(frontier(&validators)[0].height > merged[0].height);
+        let latest = frontier(&validators)[0];
+        assert!(latest.height > merged[0].height);
         shutdown(validators);
+
+        // The same key is seated in both committees and has real records on
+        // disk. Recovering them in a sync-only role must not reinstall a signer.
+        let disk = &disks[0];
+        let observers = vec![start_peer(
+            &chain,
+            0,
+            disk,
+            false,
+            empty_state(&chain.chain_id, &chain.genesis, &disk.kura),
+            &Arc::new(Registry::default()),
+            NodeRole::Observer,
+        )];
+        let node = &observers[0].node;
+        wait_until(
+            &observers,
+            Duration::from_secs(30),
+            "seated observer replay",
+            || {
+                committed_everywhere(&observers, hash)
+                    && node
+                        .lanes
+                        .handle()
+                        .statuses()
+                        .iter()
+                        .any(|status| status.record.lane == lane && status.instance.is_some())
+            },
+        );
+        assert_eq!(frontier(&observers), [latest]);
+        let global = node.handle().status().unwrap();
+        assert!(global.abstaining && global.signer.is_none());
+        let lanes = node.lanes.handle().statuses();
+        let native = lanes[0].instance.as_ref().unwrap();
+        assert!(native.applied_height >= latest.height);
+        assert!(native.abstaining && native.signer.is_none());
+        shutdown(observers);
     }
 
     // At the unchanged sixty-second burst deadline, 32 admitted inputs supply
@@ -2823,8 +3306,25 @@ mod tests {
         let mut round = 0usize;
         let mut burst = |validators: &[Validator], size: usize| {
             round += 1;
-            let hashes = (0..size)
-                .map(|index| submit(&chain, validators, &format!("load {round}.{index}")))
+            // The first commit can register the sender's controller on one
+            // validator before another. Quote the entire burst on the same
+            // parent before waking any worker, so a later input cannot be
+            // signed below the first-use fee on a lagging validator.
+            let parent = validators[0].state.view();
+            let inputs = (0..size)
+                .map(|index| {
+                    accepted_instruction(
+                        &chain,
+                        &parent,
+                        &ALICE_KEYPAIR,
+                        Log::new(Level::INFO, format!("load {round}.{index}")).into(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            drop(parent);
+            let hashes = inputs
+                .into_iter()
+                .map(|accepted| submit_accepted(validators, accepted))
                 .collect::<Vec<_>>();
             wait_until(
                 validators,

@@ -71,6 +71,26 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         }
     }
 
+    /// Scheme for converting fee originals supplied in full by the holder.
+    ///
+    /// A later Selected operation cannot revoke a previous beneficiary's claim. Only the
+    /// provider-authenticated incarnation is needed for this pure DATA conversion. A pending
+    /// Bootstrap has never released a head. No retained Payment, balance or index is read.
+    ///
+    /// # Errors
+    /// No prior released head, foreign incarnation or custody/provider refusal.
+    pub fn held_fee_scheme_id(&mut self) -> Result<[u8; 32], Error> {
+        match self.status()? {
+            SlotStatus::Released(_) => Ok(self.scheme_id),
+            SlotStatus::Pending(marker) => match marker.head() {
+                Some((0, _, _)) => Err(Error::Pending),
+                Some(_) => Ok(self.scheme_id),
+                None => Err(Error::NoHead),
+            },
+            _ => Err(Error::NoHead),
+        }
+    }
+
     /// Read current retained ownership and exact source-indexed fold progress.
     ///
     /// Only the current and last-folded indexed heads are read. Recovery may index an

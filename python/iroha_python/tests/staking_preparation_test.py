@@ -13,7 +13,6 @@ from norito.errors import (
     ChecksumMismatchError,
     LengthMismatchError,
     SchemaMismatchError,
-    UnsupportedFeatureError,
     UnsupportedVersionError,
 )
 from norito.header import WireLayout
@@ -35,13 +34,13 @@ from iroha_python.validator_staking import (
 from iroha_python.validator_staking import (
     validate_staking_preparation_v1 as validate,
 )
-from staking_transport_server import observation_server
+from staking_transport_server import expire_at_phase, observation_server
 
 
 def fixture(name="registration"):
     lines = (
         (Path(__file__).resolve().parents[3] / "fixtures/validator_staking/preparation_v1.tsv")
-        .read_text()
+        .read_text(encoding="utf-8")
         .splitlines()
     )
     rows = dict(row.split("\t") for row in lines if row and not row.startswith("#"))
@@ -108,7 +107,9 @@ def json_error_envelope(code, message):
     return f'{{"code":"{code}","message":"{message}"}}'.encode()
 
 
-def client(url, network, *, timeout=3):
+# Classification and dispatch checks allow for an isolated worker to start on a
+# loaded builder. The slow-body test advances the parent clock at the first byte.
+def client(url, network, *, timeout=120):
     session = requests.Session()
     session.trust_env = False
     logger = logging.Logger("staking.preparation.tests")
@@ -143,14 +144,26 @@ def test_native_preparation_frames_keep_exact_intent_global_xor_and_additive_res
         assert str(row.stake_reserved) == "1000" and str(row.rewards_reserved) == "22"
 
 
+@pytest.mark.parametrize("name", ["registration", "bond"])
+def test_preparation_deposit_requires_whole_xor_minor_units(name):
+    request, _, _, _ = fixture(name)
+    minor = KotodamaQuantity("0.000000001")
+    valid = replace(request, operation=replace(request.operation, amount=minor))
+    assert decode(StakingPreparationRequestV1, encode(valid)) == valid
+    with pytest.raises(ValueError, match="nine decimal places"):
+        replace(request.operation, amount=KotodamaQuantity("1.0000000001"))
+
+
 def test_preparation_frames_reject_bad_identity_layout_padding_crc_truncation_and_oversize():
     request, _, request_bytes, response_bytes = fixture()
     for end in range(len(response_bytes)):
         with pytest.raises(LengthMismatchError):
             decode(StakingPreparationV1, response_bytes[:end])
+    # The decoder pins the current layout, so a minor-1 (dense) header is another
+    # layout and is refused as a version before its flags are read.
     for index, mask, error in (
         (4, 1, UnsupportedVersionError),
-        (5, 1, UnsupportedFeatureError),
+        (5, 1, UnsupportedVersionError),
         (5, 2, UnsupportedVersionError),
         (6, 1, SchemaMismatchError),
         (22, 1, ValueError),
@@ -206,21 +219,18 @@ def test_preparation_binding_rejects_changed_request_network_xor_effects_and_bal
     reject(replace(prepared, balances=prepared.balances[:1]))
     reject(replace(prepared, plan=replace(prepared.plan, amount=KotodamaQuantity("999"))))
     reject(replace(prepared, plan=replace(prepared.plan, valid_until_height=211)))
-    reject(
-        replace(
-            prepared, plan=replace(prepared.plan, precondition=StakingMonetaryRegistrationV1(0))
-        )
-    )
+    with pytest.raises(ValueError, match="invalid staking monetary plan"):
+        replace(prepared.plan, precondition=StakingMonetaryRegistrationV1(0))
     scope = StakingAssetScopeV1(7)
-    scoped_plan = replace(
-        prepared.plan,
-        source_asset=replace(prepared.plan.source_asset, scope=scope),
-        destination_asset=replace(prepared.plan.destination_asset, scope=scope),
-    )
+    with pytest.raises(ValueError, match="invalid staking monetary plan"):
+        replace(
+            prepared.plan,
+            source_asset=replace(prepared.plan.source_asset, scope=scope),
+            destination_asset=replace(prepared.plan.destination_asset, scope=scope),
+        )
     reject(
         replace(
             prepared,
-            plan=scoped_plan,
             balances=tuple(
                 replace(row, asset=replace(row.asset, scope=scope)) for row in prepared.balances
             ),
@@ -263,6 +273,16 @@ def test_transport_sends_one_unsigned_exact_canonical_request_and_closes_stream(
         assert body == request_bytes
         assert headers["Content-Type"] == "application/x-norito"
         assert not any(key.lower() == "x-iroha-signature" for key in headers)
+
+
+@pytest.mark.parametrize("code", [REFUSED, ""])
+def test_success_with_rejection_header_cannot_return_a_valid_staking_plan(code):
+    request, prepared, _, body = fixture()
+    with observation_server(body, headers={"X-Iroha-Reject-Code": code}) as server:
+        torii = client(server["url"], prepared.network_id)
+        with pytest.raises(ValueError):
+            torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        assert len(server["calls"]) == 1 and server["finished"].wait(1)
 
 
 @pytest.mark.parametrize(
@@ -318,11 +338,6 @@ def test_refusal_envelope_builder_reproduces_rust_authored_error_envelopes():
     assert json_error_envelope(json_row["code"], json_row["code"]) == json_row["body_utf8"].encode()
 
 
-# Envelope classification is not a deadline control; a generous ceiling keeps
-# these cases independent of isolated-worker start-up time on a loaded host.
-ENVELOPE_CASE_TIMEOUT = 120
-
-
 @pytest.mark.parametrize("media_type", ["application/x-norito", "application/json"])
 def test_refusal_surfaces_typed_code_and_exact_reason_without_replay(media_type):
     request, prepared, _, _ = fixture("claim")
@@ -333,7 +348,7 @@ def test_refusal_surfaces_typed_code_and_exact_reason_without_replay(media_type)
     )
     headers = {"Content-Type": media_type, "x-iroha-reject-code": REFUSED}
     with observation_server(body, status=409, headers=headers) as server:
-        torii = client(server["url"], prepared.network_id, timeout=ENVELOPE_CASE_TIMEOUT)
+        torii = client(server["url"], prepared.network_id)
         with pytest.raises(requests.HTTPError) as failure:
             torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
@@ -362,7 +377,7 @@ def test_error_bodies_that_are_not_canonical_envelopes_keep_the_generic_failure(
         media_type = "application/octet-stream"
     headers = {"Content-Type": media_type, "x-iroha-reject-code": REFUSED}
     with observation_server(body, status=409, headers=headers) as server:
-        torii = client(server["url"], prepared.network_id, timeout=ENVELOPE_CASE_TIMEOUT)
+        torii = client(server["url"], prepared.network_id)
         with pytest.raises(requests.HTTPError) as failure:
             torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
@@ -390,12 +405,15 @@ def test_transport_refuses_missing_pin_before_dispatch_and_does_not_retry_transp
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
 
 
-def test_transport_original_operation_deadline_covers_late_headers_and_slow_body():
+def test_transport_original_operation_deadline_covers_late_headers_and_slow_body(monkeypatch):
     request, prepared, _, body = fixture()
-    with observation_server(body, header_delay=0.3, chunk_delay=0.03, chunk_size=1) as server:
-        with pytest.raises(requests.Timeout):
-            client(server["url"], prepared.network_id, timeout=0.7).prepare_public_lane_plan(
-                request, prepared.xor_asset_definition_id
-            )
-        assert len(server["calls"]) == 1 and server["finished"].wait(1)
+    with observation_server(
+        body, header_delay=0.3, chunk_delay=0.03, chunk_size=1, probe_after_first_chunk=True
+    ) as server:
+        timeout = 120
+        torii = client(server["url"], prepared.network_id, timeout=timeout)
+        with expire_at_phase(monkeypatch, server["first_chunk"].is_set, timeout=timeout):
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        assert server["finished"].wait(30) and len(server["calls"]) == 1
         assert server["peer_closed"] and 0 < server["body_writes"] < len(body)

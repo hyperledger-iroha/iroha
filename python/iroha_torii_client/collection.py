@@ -62,6 +62,7 @@ from .list_query import (
 __all__ = [
     "Account",
     "AccountAsset",
+    "AccountControllerRead",
     "AccountsCollection",
     "AliasBinding",
     "AssetDefinition",
@@ -228,13 +229,65 @@ class Domain:
         )
 
 
+_ACCOUNT_CONTROLLER_STATUSES = ("recorded", "absent", "too_large")
+_ACCOUNT_CONTROLLER_RECORD_KINDS = ("Single", "Multisig")
+
+
+@dataclass(frozen=True)
+class AccountControllerRead:
+    """An account's ``controller`` as account reads carry it.
+
+    Exactly one of ``{"status": "recorded", "record": <AccountController>}``,
+    ``{"status": "absent"}`` or ``{"status": "too_large"}``, never null
+    (``specs/account_id_commitment.md`` section 7.1). ``record`` is the
+    ``AccountController`` JSON (``{"kind": "Single" | "Multisig", "payload": ...}``)
+    and is kept as given. ``too_large`` means the record exceeds the route's
+    bound; read it with the ``FindAccountController`` query.
+    """
+
+    status: str
+    record: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def from_json(cls, value: Any, context: str = "account controller") -> "AccountControllerRead":
+        """Refuse any other status, a missing or extra field, or a malformed record."""
+
+        read = _object(value, context)
+        status = read.get("status")
+        if status not in _ACCOUNT_CONTROLLER_STATUSES:
+            raise ValueError(f"{context} `status` must be recorded, absent or too_large")
+        expected = {"status", "record"} if status == "recorded" else {"status"}
+        if set(read) != expected:
+            raise ValueError(f"{context} with status {status} must have exactly {sorted(expected)}")
+        if status != "recorded":
+            return cls(status=status)
+        record = _object(read["record"], f"{context} `record`")
+        kind = record.get("kind")
+        payload = record.get("payload")
+        if (
+            set(record) != {"kind", "payload"}
+            or kind not in _ACCOUNT_CONTROLLER_RECORD_KINDS
+            or (kind == "Single" and (not isinstance(payload, str) or not payload))
+            or (kind == "Multisig" and not isinstance(payload, Mapping))
+        ):
+            raise ValueError(f"{context} `record` must be a Single or Multisig account controller")
+        return cls(status=status, record=dict(record))
+
+
+def _account_controller(row: Mapping[str, Any], context: str) -> AccountControllerRead:
+    if "controller" not in row:
+        raise ValueError(f"{context} must carry `controller`")
+    return AccountControllerRead.from_json(row["controller"], f"{context} `controller`")
+
+
 @dataclass(frozen=True)
 class Account:
-    """A ``/v1/accounts`` row: canonical I105 ``id`` plus optional ``label``/``uaid``."""
+    """A ``/v1/accounts`` row: canonical I105 ``id``, its ``controller`` and optional ``label``/``uaid``."""
 
     id: str
     label: Optional[str] = None
     uaid: Optional[str] = None
+    controller: Optional[AccountControllerRead] = None
     metadata: Dict[str, Any] = dataclass_field(default_factory=dict)
     raw: Dict[str, Any] = _raw()
 
@@ -245,6 +298,7 @@ class Account:
             id=_string(row, "id", "account row"),
             label=_optional_string(row, "label", "account row"),
             uaid=_optional_string(row, "uaid", "account row"),
+            controller=_account_controller(row, "account row"),
             metadata=_metadata(row, "account row"),
             raw=dict(row),
         )
@@ -459,6 +513,12 @@ def _json_object_row(value: Any) -> JsonObject:
     return dict(_object(value, "collection row"))
 
 
+def _explorer_account_row(value: Any) -> JsonObject:
+    row = _object(value, "Explorer account row")
+    _account_controller(row, "Explorer account row")
+    return dict(row)
+
+
 # ---------------------------------------------------------------------------
 # Collections
 # ---------------------------------------------------------------------------
@@ -491,7 +551,7 @@ class Collection(Generic[T]):
         return self._path
 
     # -- query assembly ------------------------------------------------------
-    def _query(self, query: Optional[ListQuery], controls: Mapping[str, Any]) -> ListQuery:
+    def _query(self, query: Optional[ListQuery], **controls: Any) -> ListQuery:
         given = {name: value for name, value in controls.items() if value is not None}
         if query is None:
             built = ListQuery(**given)
@@ -507,8 +567,8 @@ class Collection(Generic[T]):
 
         query.validate()
 
-    def _typed_query(self, query: Optional[ListQuery], controls: Mapping[str, Any]) -> ListQuery:
-        built = self._query(query, controls)
+    def _typed_query(self, query: Optional[ListQuery], **controls: Any) -> ListQuery:
+        built = self._query(query, **controls)
         if built.select is not None:
             raise ListQueryError("select", "projected rows are JSON objects; use .rows() or .iter_rows()")
         if built.aggregate is not None:
@@ -562,8 +622,10 @@ class Collection(Generic[T]):
     ) -> Page[T]:
         """Fetch one page of typed rows; pass ``cursor=page.next_cursor`` to continue."""
 
-        controls = {"filter": filter, "sort": sort, "limit": limit, "cursor": cursor, "include_total": include_total}
-        return self._fetch_typed(self._typed_query(query, controls))
+        query = self._typed_query(
+            query, filter=filter, sort=sort, limit=limit, cursor=cursor, include_total=include_total
+        )
+        return self._fetch_typed(query)
 
     def pages(
         self,
@@ -581,14 +643,10 @@ class Collection(Generic[T]):
         Pass ``cursor`` to resume after a page fetched earlier with the same query.
         """
 
-        controls = {
-            "filter": filter,
-            "sort": sort,
-            "limit": limit,
-            "cursor": cursor,
-            "include_total": include_total,
-        }
-        return iter_pages(self._fetch_typed, self._typed_query(query, controls))
+        query = self._typed_query(
+            query, filter=filter, sort=sort, limit=limit, cursor=cursor, include_total=include_total
+        )
+        return iter_pages(self._fetch_typed, query)
 
     def iter(
         self,
@@ -605,8 +663,8 @@ class Collection(Generic[T]):
         Breaking out of the loop stops issuing requests; ``cursor`` resumes a query.
         """
 
-        controls = {"filter": filter, "sort": sort, "limit": limit, "cursor": cursor}
-        return iter_items(self._fetch_typed, self._typed_query(query, controls))
+        query = self._typed_query(query, filter=filter, sort=sort, limit=limit, cursor=cursor)
+        return iter_items(self._fetch_typed, query)
 
     # -- JSON rows (projections and aggregates) -------------------------------
     def rows(
@@ -624,16 +682,11 @@ class Collection(Generic[T]):
     ) -> Page[JsonObject]:
         """Fetch one page of JSON objects; supports ``select`` and ``aggregate``."""
 
-        controls = {
-            "filter": filter,
-            "sort": sort,
-            "select": select,
-            "aggregate": aggregate,
-            "limit": limit,
-            "cursor": cursor,
-            "include_total": include_total,
-        }
-        return self._fetch_rows(self._query(query, controls))
+        query = self._query(
+            query, filter=filter, sort=sort, select=select, aggregate=aggregate,
+            limit=limit, cursor=cursor, include_total=include_total,
+        )
+        return self._fetch_rows(query)
 
     def iter_rows(
         self,
@@ -649,15 +702,10 @@ class Collection(Generic[T]):
     ) -> Iterator[JsonObject]:
         """Lazily yield every JSON row across pages; supports ``select`` and ``aggregate``."""
 
-        controls = {
-            "filter": filter,
-            "sort": sort,
-            "select": select,
-            "aggregate": aggregate,
-            "limit": limit,
-            "cursor": cursor,
-        }
-        return iter_items(self._fetch_rows, self._query(query, controls))
+        query = self._query(
+            query, filter=filter, sort=sort, select=select, aggregate=aggregate, limit=limit, cursor=cursor
+        )
+        return iter_items(self._fetch_rows, query)
 
     def count(self, filter: Optional[FilterLike] = None) -> int:
         """Exact number of rows matching ``filter`` (costs a full scan on the server)."""
@@ -809,137 +857,85 @@ class AssetDefinitionsCollection(Collection[AssetDefinition]):
 class CollectionsMixin:
     """Collection attributes shared by every Torii client."""
 
+    def _explorer_history(
+        self,
+        path: str,
+        collection_id: str,
+        parse: Callable[[Any], JsonObject] = _json_object_row,
+    ) -> HistoryCollection[JsonObject]:
+        return HistoryCollection(
+            self,  # type: ignore[arg-type]
+            f"/v1/explorer/{path}",
+            parse,
+            f"Explorer {path}",
+            collection_id,
+        )
+
     @property
     def explorer_accounts(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``accounts`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/accounts",
-            _json_object_row,
-            "Explorer accounts",
-            "explorer_accounts",
-        )
+        return self._explorer_history("accounts", "explorer_accounts", _explorer_account_row)
 
     @property
     def explorer_domains(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``domains`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/domains",
-            _json_object_row,
-            "Explorer domains",
-            "explorer_domains",
-        )
+        return self._explorer_history("domains", "explorer_domains")
 
     @property
     def explorer_asset_definitions(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``asset-definitions`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/asset-definitions",
-            _json_object_row,
-            "Explorer asset-definitions",
-            "explorer_asset_definitions",
-        )
+        return self._explorer_history("asset-definitions", "explorer_asset_definitions")
 
     @property
     def explorer_assets(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``assets`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/assets",
-            _json_object_row,
-            "Explorer assets",
-            "explorer_assets",
-        )
+        return self._explorer_history("assets", "explorer_assets")
 
     @property
     def explorer_nfts(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``nfts`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/nfts",
-            _json_object_row,
-            "Explorer nfts",
-            "explorer_nfts",
-        )
+        return self._explorer_history("nfts", "explorer_nfts")
 
     @property
     def explorer_rwas(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``rwas`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/rwas",
-            _json_object_row,
-            "Explorer rwas",
-            "explorer_rwas",
-        )
+        return self._explorer_history("rwas", "explorer_rwas")
 
     @property
     def explorer_blocks(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``blocks`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/blocks",
-            _json_object_row,
-            "Explorer blocks",
-            "explorer_blocks",
-        )
+        return self._explorer_history("blocks", "explorer_blocks")
 
     @property
     def explorer_transactions(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``transactions`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/transactions",
-            _json_object_row,
-            "Explorer transactions",
-            "explorer_transactions",
-        )
+        return self._explorer_history("transactions", "explorer_transactions")
 
     @property
     def explorer_latest_transactions(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``transactions/latest`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/transactions/latest",
-            _json_object_row,
-            "Explorer transactions/latest",
-            "explorer_latest_transactions",
-        )
+        return self._explorer_history("transactions/latest", "explorer_latest_transactions")
 
     @property
     def explorer_instructions(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``instructions`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/instructions",
-            _json_object_row,
-            "Explorer instructions",
-            "explorer_instructions",
-        )
+        return self._explorer_history("instructions", "explorer_instructions")
 
     @property
     def explorer_latest_instructions(self) -> HistoryCollection[JsonObject]:
         """Bounded Explorer ``instructions/latest`` rows with shared query controls."""
 
-        return HistoryCollection(
-            self,  # type: ignore[arg-type]
-            "/v1/explorer/instructions/latest",
-            _json_object_row,
-            "Explorer instructions/latest",
-            "explorer_latest_instructions",
-        )
+        return self._explorer_history("instructions/latest", "explorer_latest_instructions")
 
     @property
     def contract_activity(self) -> HistoryCollection[JsonObject]:

@@ -10,10 +10,15 @@ import org.hyperledger.iroha.android.crypto.SigningAlgorithm;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoCodecAdapter;
 import org.hyperledger.iroha.android.norito.NoritoException;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /**
- * Encodes transaction payloads via Norito and attaches signatures using keys managed by
- * {@link IrohaKeyManager}.
+ * Encodes transaction payloads via Norito, signs them with keys managed by {@link
+ * IrohaKeyManager} and attaches the signer's single-key authority witness
+ * ({@code specs/account_id_commitment.md} section 5.2). As the canonical Kotlin builder and Rust
+ * {@code TransactionBuilder::try_sign}, a signer whose key does not bind the payload's authority
+ * is refused before anything is signed.
  */
 public final class TransactionBuilder {
 
@@ -57,6 +62,15 @@ public final class TransactionBuilder {
       throw new SigningException("Unsupported signer algorithm", error);
     }
     final byte[] encoded = codecAdapter.encodeTransaction(payload);
+    final AuthorityWitness witness;
+    try {
+      witness = org.hyperledger.iroha.sdk.tx.TransactionBuilderKt.singleSignerWitness(
+          payload.authority(),
+          org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.fromBridgeCode(algorithm.bridgeCode()),
+          signer.publicKey());
+    } catch (final org.hyperledger.iroha.sdk.crypto.SigningException error) {
+      throw new SigningException(error.getMessage(), error);
+    }
     final byte[] signature = signer.sign(encoded);
     if (!SignatureAdmission.isValid(algorithm, signature)) {
       final int expectedLength;
@@ -76,7 +90,7 @@ public final class TransactionBuilder {
     return SignedTransaction.builder()
         .setEncodedPayload(encoded)
         .setSignature(signature)
-        .setPublicKey(signer.publicKey())
+        .setAuthorityWitness(witness)
         .setSchemaName(codecAdapter.schemaName())
         .setKeyAlias(alias)
         .setBlsPublicKey(signer.blsPublicKey())

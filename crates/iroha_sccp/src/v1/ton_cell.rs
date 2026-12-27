@@ -19,6 +19,7 @@
 //!
 //! Native `BoC` verification and construction share the allocation-free representation writer.
 
+use iroha_data_model::bridge::SccpNetworkV1;
 use std::sync::Arc;
 
 use iroha_data_model::sccp::deployment::{SccpCommitteePinV1, SccpTonCodeRefV1};
@@ -29,6 +30,7 @@ use super::{
         MAX_TAIRA_ACCOUNT_BYTES, TON_AMOUNT_BOUND, TON_HASH_CHUNK_HASHES, TON_KEY_CHUNK_KEYS,
         TON_SNAKE_CHUNK_BYTES,
     },
+    network::tag,
 };
 
 /// Maximum data bits of one cell.
@@ -49,19 +51,19 @@ pub const fn locked_code_refs() -> [SccpTonCodeRefV1; 3] {
     [
         SccpTonCodeRefV1 {
             hash: [
-                0x97, 0xcf, 0xc2, 0xef, 0x55, 0xe2, 0x23, 0x75, 0xb5, 0x13, 0x0f, 0xbb, 0x5a, 0xe8,
-                0x91, 0x67, 0xed, 0x97, 0x7f, 0xc5, 0xb7, 0xb7, 0xde, 0x13, 0x5f, 0x6b, 0x85, 0x84,
-                0xfb, 0x86, 0x2f, 0xc8,
+                0x71, 0x00, 0x5d, 0xc1, 0x6f, 0x05, 0x29, 0xa1, 0x15, 0xb8, 0x19, 0xdd, 0xb9, 0x4f,
+                0x9a, 0x1a, 0x9c, 0x12, 0x30, 0x0f, 0x81, 0xdc, 0x3a, 0xf2, 0x25, 0xa4, 0x23, 0x5d,
+                0x1a, 0x6f, 0x61, 0x48,
             ],
-            depth: 14,
+            depth: 18,
         },
         SccpTonCodeRefV1 {
             hash: [
-                0x49, 0x7b, 0x86, 0xd4, 0x37, 0x82, 0xbe, 0xc7, 0xc0, 0x4c, 0xef, 0x6d, 0xe1, 0xa5,
-                0xe3, 0x12, 0xf9, 0x6b, 0x58, 0xef, 0x8b, 0x69, 0xd6, 0x54, 0x35, 0xf1, 0x2f, 0xc2,
-                0x49, 0xe4, 0x50, 0xfd,
+                0xff, 0x6c, 0x12, 0x31, 0xd7, 0xa5, 0x59, 0x7a, 0x09, 0x33, 0x2e, 0x33, 0x13, 0xa4,
+                0x32, 0x34, 0x30, 0xa0, 0x54, 0x8f, 0xde, 0x4b, 0x71, 0x81, 0x4c, 0xe0, 0xb9, 0xae,
+                0x5f, 0xcb, 0x4d, 0xd8,
             ],
-            depth: 9,
+            depth: 12,
         },
         SccpTonCodeRefV1 {
             hash: [
@@ -659,6 +661,9 @@ pub fn hash_chunks(hashes: &[[u8; 32]]) -> Result<Option<Cell>, TonCellError> {
 /// Inputs of the canonical minter initial data for a deployment pinned to one generation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TonMinterInitV1 {
+    /// TON profile whose tag is bound into this minter address (§5.3.1): it fixes the chain,
+    /// the route and the token.
+    pub network: SccpNetworkV1,
     /// Live Taira `NetworkId` bytes.
     pub taira_network_id: [u8; 32],
     /// Native Sumeragi instance id bound into every Commit preimage.
@@ -763,7 +768,11 @@ fn minter_initial_data_with_code(
         .store_uint(u128::from(init.pin.until_ms), 64)?;
     let initial_pin = initial_pin.build();
     let mut config = CellBuilder::new();
+    if !init.network.is_ton() {
+        return Err(TonCellError::BadConfig);
+    }
     config
+        .store_uint(u128::from(tag(init.network)), 8)?
         .store_bytes(&init.taira_network_id)?
         .store_bytes(&init.consensus_instance)?
         .store_uint(u128::from(init.route_revision), 32)?
@@ -913,10 +922,6 @@ pub const TON_MINTER_STATE_BITS: u64 = 790_000;
 pub const TON_MINTER_STATE_CELLS: u64 = 2_380;
 /// Storage period of `MINTER_FLOOR` and `BUCKET_FLOOR`: 100 years (`SCCP_FLOOR_SECONDS`).
 pub const TON_FLOOR_SECONDS: u64 = 3_153_600_000;
-/// TON mainnet basechain storage price per bit and 2^16 seconds (`ConfigParam 18`).
-pub const TON_MAINNET_BIT_PRICE_PS: u64 = 1;
-/// TON mainnet basechain storage price per cell and 2^16 seconds (`ConfigParam 18`).
-pub const TON_MAINNET_CELL_PRICE_PS: u64 = 500;
 
 /// `GETSTORAGEFEE`: nanotons for storing `bits` and `cells` for `seconds` at the given
 /// per-2^16-second prices, rounded up as the TON storage phase rounds.
@@ -933,17 +938,18 @@ pub fn ton_storage_fee(
     (per_period * u128::from(seconds)).div_ceil(1 << 16)
 }
 
-/// `MINTER_FLOOR` at TON mainnet storage prices. The minter computes its floor from the live
-/// `ConfigParam 18` (get method `minter_floor()`); this is the same value at the prices pinned
-/// above, for funding a deployment before the minter exists.
+/// `MINTER_FLOOR` at the given basechain storage prices (per bit and per cell, per 2^16
+/// seconds). The minter computes its floor with `GETSTORAGEFEE` from the `ConfigParam 18` entry
+/// in force (get method `minter_floor()`); a deployment client reads that entry from the TON
+/// network (`ton_open_storage_prices`) to fund the floor before the minter exists.
 #[must_use]
-pub fn ton_minter_floor_at_mainnet_prices() -> u128 {
+pub fn ton_minter_floor(bit_price_ps: u64, cell_price_ps: u64) -> u128 {
     ton_storage_fee(
         TON_FLOOR_SECONDS,
         TON_MINTER_STATE_BITS,
         TON_MINTER_STATE_CELLS,
-        TON_MAINNET_BIT_PRICE_PS,
-        TON_MAINNET_CELL_PRICE_PS,
+        bit_price_ps,
+        cell_price_ps,
     )
 }
 
@@ -1242,6 +1248,8 @@ mod tests {
             .collect();
         let pin = &vector["pin"];
         TonMinterInitV1 {
+            network: SccpNetworkV1::from_profile_key(&fixture_text(vector, "network"))
+                .expect("fixture TON profile"),
             taira_network_id: from_hex(&fixture_text(vector, "taira_network_id")),
             consensus_instance: from_hex(&fixture_text(vector, "consensus_instance")),
             route_revision: u32::try_from(fixture_u64(vector, "route_revision")).unwrap(),
@@ -1277,7 +1285,7 @@ mod tests {
         let initial = &vector["initial_data"];
         let children = &vector["children"];
         let data = minter_initial_data(&init).unwrap();
-        assert_eq!(data.config.bit_len(), 612);
+        assert_eq!(data.config.bit_len(), 620);
         assert_eq!(
             hex(data.config.hash()),
             fixture_text(&initial["config"], "hash")
@@ -1428,7 +1436,7 @@ mod tests {
         let wallet_code = fixture_code(&fixture, "wallet");
         let bucket_code = fixture_code(&fixture, "bucket");
         let vectors = fixture["vectors"].as_array().expect("vectors");
-        assert_eq!(vectors.len(), 2);
+        assert_eq!(vectors.len(), 4);
         for vector in vectors {
             let init = fixture_init(&fixture, vector);
             let label = fixture_text(vector, "label");
@@ -1536,13 +1544,21 @@ mod tests {
         assert_eq!(ton_storage_fee(1, 1, 0, 1, 500), 1);
         assert_eq!(ton_storage_fee(0, 1, 1, 1, 500), 0);
         assert_eq!(ton_storage_fee(65_536, 2, 3, 1, 500), 1_502);
-        // The full 512-operation recovery book: 790000 bits + 2380 cells,
-        // or 1 980 000 price units per 2^16 seconds over 100 years.
+        // The full 512-operation recovery book: 790000 bits + 2380 cells over 100 years.
+        // At 1 per bit and 500 per cell: 1 980 000 price units per 2^16 seconds.
         assert_eq!(
-            ton_minter_floor_at_mainnet_prices(),
+            ton_minter_floor(1, 500),
             (1_980_000_u128 * 3_153_600_000).div_ceil(65_536)
         );
-        assert_eq!(ton_minter_floor_at_mainnet_prices(), 95_277_832_032);
+        assert_eq!(ton_minter_floor(1, 500), 95_277_832_032);
+        // At 0 per bit and 135 per cell (ConfigParam 18 on both TON networks in 2026-11):
+        // 321 300 price units per 2^16 seconds, about 15.46 TON.
+        assert_eq!(
+            ton_minter_floor(0, 135),
+            (321_300_u128 * 3_153_600_000).div_ceil(65_536)
+        );
+        assert_eq!(ton_minter_floor(0, 135), 15_460_993_653);
+        assert_eq!(ton_minter_floor(0, 0), 0);
     }
 
     /// The value of `const <name> = <integer>` in a Tolk source.
@@ -1559,8 +1575,8 @@ mod tests {
 
     #[test]
     fn rent_constants_match_the_tolk_fee_module() {
-        // `ton_minter_floor_at_mainnet_prices` funds a deployment before the minter's own
-        // `minter_floor()` exists, so its inputs must be the contract's.
+        // `ton_minter_floor` funds a deployment before the minter's own `minter_floor()`
+        // exists, so its inputs must be the contract's.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/ton/sccp/contracts/sccp-fees.tolk");
         let source = std::fs::read_to_string(path).expect("sccp-fees.tolk");

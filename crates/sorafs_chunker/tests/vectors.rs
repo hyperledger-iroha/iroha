@@ -1,6 +1,8 @@
+//! Canonical chunking vectors, manifest signatures and SDK fixture parity.
+
 use iroha_crypto::{Algorithm, PublicKey, Signature};
 use norito::json::Value;
-use sorafs_chunker::{chunk_bytes, fixtures::FixtureProfile};
+use sorafs_chunker::{Chunker, chunk_bytes, fixtures::FixtureProfile};
 use std::{fs, path::PathBuf};
 const CANONICAL_PROFILE_HANDLE: &str = "sorafs.sf1@1.0.0";
 fn repo_root() -> PathBuf {
@@ -134,6 +136,13 @@ fn generated_vectors_match_expected_constants() {
     assert_eq!(chunk_lengths, vectors.chunk_lengths);
     let chunk_offsets: Vec<usize> = chunks.iter().map(|chunk| chunk.offset).collect();
     assert_eq!(chunk_offsets, vectors.chunk_offsets);
+    let mut streaming = Chunker::with_profile(vectors.chunk_profile);
+    let mut streamed = Vec::new();
+    for block in vectors.input.chunks(64 * 1024) {
+        streaming.feed(block, |chunk| streamed.push(chunk));
+    }
+    streaming.finish(|chunk| streamed.push(chunk));
+    assert_eq!(streamed, chunks);
 }
 #[test]
 fn manifest_signature_matches_fixture_manifest() {

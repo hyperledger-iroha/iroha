@@ -532,8 +532,8 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
     });
     // Measured canonical lengths; a change to any carrier must update them deliberately.
     for (label, message, measured) in [
-        ("proposal", &proposal, 136_803),
-        ("one-entry sync response", &one_entry, 135_674),
+        ("proposal", &proposal, 3_430_159),
+        ("one-entry sync response", &one_entry, 3_429_011),
     ] {
         let bytes = message.encode().unwrap();
         assert_eq!(bytes.len(), measured, "{label}");
@@ -544,7 +544,7 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
     // prefixes) beyond its serving charge fits the slack the block-sync requirement adds.
     let entry_len = norito::codec::Encode::encoded_len(&entry);
     let one_entry_framing = one_entry.encode().unwrap().len() - entry_len;
-    assert_eq!(one_entry_framing, 95, "measured one-entry outer framing");
+    assert_eq!(one_entry_framing, 98, "measured one-entry outer framing");
     assert!(
         one_entry_framing - ENTRY_FRAMING <= crate::sumeragi::net::SYNC_RESPONSE_FRAMING_SLACK,
         "{one_entry_framing} framing bytes"
@@ -652,11 +652,11 @@ fn generic_maximum_control_frames_fit_the_control_topic() {
     let messages = generic_maximum_control_messages().expect("the core admits its own maxima");
     // Measured canonical lengths; a change to any carrier must update them deliberately.
     let measured = [
-        ("vote", 318),
-        ("qc", 453),
-        ("timeout", 659),
-        ("timeout certificate", 18_075),
-        ("status", 19_303),
+        ("vote", 3_539),
+        ("qc", 102_946),
+        ("timeout", 106_376),
+        ("timeout certificate", 223_061),
+        ("status", 434_322),
         ("sync request", 96),
         ("payload request", 122),
         ("application control", 2_261),

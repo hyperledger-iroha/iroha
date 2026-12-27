@@ -53,6 +53,48 @@ fn measured_allocations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     (result, count)
 }
 #[test]
+fn bounded_string_stops_on_the_first_excess_scalar_before_later_errors() {
+    let input = r#""aé€😀\u0062\ud83d\ude00\q""#;
+    for (limit, remainder) in [
+        (0, "é"),
+        (1, "€"),
+        (2, "€"),
+        (3, "😀"),
+        (5, "😀"),
+        (6, r"\u0062"),
+        (9, r"\u0062"),
+        (10, r"\ud83d"),
+        (11, r"\q"),
+        (14, r"\q"),
+    ] {
+        let mut parser = Parser::new(input);
+        let error = parser.skip_string_bounded(limit).unwrap_err();
+        assert!(error.to_string().contains(&format!("{limit}-byte limit")));
+        assert!(parser.input_from_pos().starts_with(remainder));
+    }
+    let error = Parser::new(input).skip_string_bounded(15).unwrap_err();
+    assert!(error.to_string().contains("bad escape"));
+}
+
+#[test]
+fn reader_counts_nested_keys_without_allocating_an_index() {
+    let records = 5_000;
+    let input = format!(
+        "[{}]",
+        vec![r#"{"a":{"b":"\u0041"},"c":[0],"d":true}"#; records].join(",")
+    );
+    let (keys, allocations) = measured_allocations(|| {
+        norito::json::Reader::new(&input)
+            .tokens()
+            .map(|token| token.expect("valid JSON"))
+            .filter(|token| matches!(token, norito::json::Token::KeyBorrowed(_)))
+            .count()
+    });
+    assert_eq!(keys, records * 4);
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn escaped_string_reuses_its_unescape_buffer() {
     const SOURCE: &str = r#""a\nb\tc\"d""#;
     let (parsed, allocations) = measured_allocations(|| {
@@ -310,6 +352,25 @@ mod field_budget {
     }
 
     #[test]
+    fn escaped_strings_write_directly_into_reused_arena_capacity() {
+        let source = r#""\u0061é\n\uD83D\uDE00""#;
+        let expected = "aé\n😀";
+        let mut arena = Arena::new();
+        Parser::new(source).parse_string_ref(&mut arena).unwrap();
+        let mut walker = TapeWalker::new(source);
+        let ((), allocations) = measured_allocations(|| {
+            arena.clear();
+            let parsed = Parser::new(source).parse_string_ref(&mut arena).unwrap();
+            assert!(matches!(parsed, StrRef::Owned(s) if s == expected));
+            arena.clear();
+            let inline = walker.parse_string_ref_inline(&mut arena).unwrap();
+            assert!(matches!(inline, StrRef::Owned(s) if s == expected));
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(walker.raw_pos(), source.len());
+    }
+
+    #[test]
     fn malformed_reference_escapes_keep_original_errors_before_short_fields() {
         let cases = [
             (r#""\q""#, "bad escape", 2),
@@ -524,11 +585,15 @@ mod field_budget {
             (r#""é":0"#, "é"),
             (r#""\u00e9":0"#, "é"),
             (r#""\ud83d\ude00":0"#, "😀"),
+            (r#""a\\b\u0022é\ud83d\ude00"   :0"#, "a\\b\"é😀"),
         ] {
             let close = source.rfind('"').unwrap();
             let mut parser = Parser::new(source);
             let context = DecodeBudgetContext::new(limits(decoded.len(), usize::MAX));
-            let expected_hash = context.with(|| parser.read_key_hash()).unwrap();
+            let (hash, allocations) =
+                context.with(|| measured_allocations(|| parser.read_key_hash()));
+            let expected_hash = hash.unwrap();
+            assert_eq!(allocations, 0);
             assert_eq!(expected_hash, json::key_hash_const(decoded));
             assert_eq!(parser.position(), close + 1);
             let mut walker = TapeWalker::new(source);
@@ -540,6 +605,22 @@ mod field_budget {
                 (walker.raw_pos(), walker.idx, walker.last_key()),
                 (close + 1, 2, &source[1..close])
             );
+            let mut walker = TapeWalker::new(source);
+            let (hash, allocations) = context.with(|| {
+                measured_allocations(|| {
+                    let hash = walker.read_field_hash().unwrap();
+                    assert!(walker.last_key_matches(decoded));
+                    assert!(!walker.last_key_matches(""));
+                    assert!(!walker.last_key_matches("é!"));
+                    if walker.last_key() != decoded {
+                        assert!(!walker.last_key_matches(walker.last_key()));
+                    }
+                    hash
+                })
+            });
+            assert_eq!(hash, expected_hash);
+            assert_eq!(allocations, 0);
+            assert_eq!((walker.raw_pos(), walker.idx), (source.len() - 1, 3));
             let short = DecodeBudgetContext::new(limits(decoded.len() - 1, 0));
             let mut walker = TapeWalker::new(source);
             let (result, allocations) =

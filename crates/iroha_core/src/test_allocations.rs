@@ -222,18 +222,20 @@ mod tests {
     #[test]
     fn physical_refusal_covers_zeroed_and_reallocated_storage_without_losing_original() {
         let selected = Layout::array::<u8>(37).unwrap();
+        // Exercise the counting allocator directly. The optimizer can elide an
+        // otherwise unused allocation through the standard library entry point.
         let (pointer, refused) =
-            refuse_one_layout_during(selected, || unsafe { std::alloc::alloc_zeroed(selected) });
+            refuse_one_layout_during(selected, || unsafe { ALLOCATOR.alloc_zeroed(selected) });
         assert!(refused);
         assert!(pointer.is_null());
         let original = Layout::array::<u8>(19).unwrap();
-        let pointer = unsafe { std::alloc::alloc(original) };
+        let pointer = unsafe { ALLOCATOR.alloc(original) };
         assert!(!pointer.is_null());
         unsafe {
             pointer.write(42);
         }
         let (replacement, refused) = refuse_one_layout_during(selected, || unsafe {
-            std::alloc::realloc(pointer, original, selected.size())
+            ALLOCATOR.realloc(pointer, original, selected.size())
         });
         assert!(refused);
         assert!(replacement.is_null());
@@ -243,7 +245,7 @@ mod tests {
             "refusal leaves the original allocation live"
         );
         unsafe {
-            std::alloc::dealloc(pointer, original);
+            ALLOCATOR.dealloc(pointer, original);
         }
     }
 

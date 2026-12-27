@@ -429,7 +429,10 @@ async fn tcp_global_frame_cap_disconnects() {
     // Reserve a concrete TCP port for the listener so the dialer can reach it reliably.
     let probe = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
         Ok(sock) => sock,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            super::network_requirement::assert_network_optional(err);
+            return;
+        }
         Err(err) => panic!("bind probe socket: {err}"),
     };
     let port = probe.local_addr().unwrap().port();
@@ -551,7 +554,10 @@ async fn tls_global_frame_cap_disconnects() {
     // Reserve a TCP port for TLS listener (the same port is reused for QUIC-less TCP listener).
     let probe = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
         Ok(sock) => sock,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            super::network_requirement::assert_network_optional(err);
+            return;
+        }
         Err(err) => panic!("bind probe socket: {err}"),
     };
     let port = probe.local_addr().unwrap().port();
@@ -564,7 +570,10 @@ async fn tls_global_frame_cap_disconnects() {
     // Listener enforces a small global frame cap, dialer uses a generous cap so outbound succeeds.
     let listener_cfg = asymmetric_config(&tls_listen, &public_host, 128 * 1024);
     let client_addr = super::next_addr();
-    let dialer_cfg = asymmetric_config(&client_addr, &client_addr, 512 * 1024);
+    let mut dialer_cfg = asymmetric_config(&client_addr, &client_addr, 512 * 1024);
+    // Keep localhost as the TLS name, but dial only the fixture's bound IPv4 endpoint.
+    // An unbound ::1 can take longer to refuse a Windows connect than the online deadline.
+    dialer_cfg.outbound_dial_allow_cidrs = vec!["127.0.0.1/32".into()];
     let started_listener = NetworkHandle::<BigMsg>::start(
         super::p2p_identity_keys(kp_listener.clone()),
         listener_cfg,

@@ -45,7 +45,7 @@ def State.putGw (s : State) (k : Nat) (g : Gw) : State := { s with gws := s.gws.
 
 def configureOk (q : Req) (p : Policy) (s : State) (l : Ledger) : Bool :=
   q.bound s && p.valid s.op && p.network == q.network && p.qual.gateway == q.gateway &&
-  q.rev + 1 == p.qual.revision && (p.operators ++ p.observers).all (fun a => l.account a)
+  q.rev + 1 == p.qual.revision && (p.operators ++ p.observers).all (fun a => l.account a.1)
 
 def Configure.exec (b : Block) (c : Ctx) (a : AccountId) (q : Req) (p : Policy) :
     Prog State Unit := do
@@ -189,7 +189,7 @@ theorem has_iff {w : World State} {a p} : has w a p = true ↔
     w.ledger.account a = true ∧ w.authz.holds a p = true := by simp [has]
 
 theorem settle_operator {o g0 r e i g g'} (h : Gw.settle o g0 r e i g = some g') :
-    r.policy.operators.contains e.by_ = true := by
+    (r.policy.operators.map Prod.fst).contains e.by_ = true := by
   simp only [Gw.settle, Option.bind_eq_bind, Option.bind_eq_some_iff, chk_some, Bool.and_eq_true] at h
   obtain ⟨_, h, _⟩ := h
   exact h.1.2
@@ -218,7 +218,7 @@ theorem CancelDelivery.authority {b c a q r pol reason w w'}
 /-- The account holds the gateway permission and is an operator of the current policy. -/
 def Operator (w : World State) (a : AccountId) (q : Req) : Prop :=
   w.authz.holds a (operate q.gateway) = true ∧
-  ∃ g r, q.current w.fam = some (g, r) ∧ r.policy.operators.contains a = true
+  ∃ g r, q.current w.fam = some (g, r) ∧ (r.policy.operators.map Prod.fst).contains a = true
 
 theorem Admit.authority {b c a q r w w'} (h : (Admit.exec b c a q r).run w = .ok ((), w')) :
     Operator w a q := by

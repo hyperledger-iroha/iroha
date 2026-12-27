@@ -62,6 +62,14 @@ structure Referendum where
   hEnd : Nat
   deriving DecidableEq
 
+/-- `GovernanceReferendumRecord::is_closed_at`. -/
+def Referendum.closedAt (f : Referendum) (height : Nat) : Bool :=
+  match f.status, f.plain with
+  | .closed, _ => true
+  | _, true => decide (f.hEnd < height)
+  | .open, false => f.hEnd + 1 == height
+  | .proposed, false => false
+
 /-- `GovernanceSlashEntry`. -/
 structure Slash where
   total : Nat
@@ -77,6 +85,15 @@ structure Citizen where
   bondedHeight : Nat
   deriving DecidableEq
 
+/-- `CitizenReferendumV1`; the details digest is opaque. -/
+structure CitizenRow where
+  proposer : AccountId
+  title : List Char
+  question : List Char
+  details : Option Nat
+  createdAt : Nat
+  deriving DecidableEq
+
 /-- `state_transaction.gov`, the fields these handlers read. -/
 structure Config where
   citizenAsset : AssetDefId
@@ -84,6 +101,12 @@ structure Config where
   bondAmount : Nat
   plainEnabled : Bool
   maxCitizens : Nat
+  /-- `min_enactment_delay`. -/
+  delay : Nat := 0
+  /-- `window_span`. -/
+  span : Nat := 0
+  /-- The voting policy with the scale of its asset; `none` without a fixed scale. -/
+  voting : Option Policy := none
 
 /-- What `governance_proposals` says about an aliased standalone selector. -/
 structure TypedRow where
@@ -98,7 +121,10 @@ structure State (P : Type) where
   genesis : Bool
   cfg : Config
   citizens : Table AccountId Citizen
-  /-- `parliament_member_reference_counts[..].retains_citizenship_bond()`. -/
+  /-- The disjunction of the baseline member reference count's bond flag and
+  `parliament_anonymous_tables::retains_citizenship_bond` in the same transaction.
+  The projection assumes an exact live-attempt index and the corresponding frozen
+  candidates and sealed assignments. A standing SCCP pause seat alone retains no bond. -/
   retained : AccountId → Bool
   locks : Table (RefId × AccountId) Lock
   referenda : RefId → Option Referendum
@@ -117,6 +143,21 @@ structure State (P : Type) where
   fastpq : Bool
   /-- Asset-family tables behind the movement boundary. -/
   pol : P
+  /-- The root selects `iroha.governance.referenda.v1`. -/
+  selected : Bool := false
+  /-- `world.citizen_referenda`. -/
+  citizenRows : RefId → Option CitizenRow := fun _ => none
+  /-- `world.citizen_referendum_proposers`. -/
+  proposers : AccountId → Option RefId := fun _ => none
+  /-- `world.elections` holds the selector. -/
+  elections : RefId → Bool := fun _ => false
+
+/-- `citizen_referendum::open_referendum_of` finds none: the account created no citizen referendum,
+or this block finds its latest one closed. A missing record counts as open. -/
+def previousClosed (s : State P) (a : AccountId) : Bool :=
+  match s.proposers a with
+  | none => true
+  | some r => (s.referenda r).any (·.closedAt s.height)
 
 variable {P : Type}
 

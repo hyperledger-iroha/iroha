@@ -2,7 +2,7 @@ import XCTest
 @testable import IrohaSwift
 
 final class MultisigPolicyBuilderTests: XCTestCase {
-    func testBuilderProducesDigestAndCtap2Payload() throws {
+    func testBuilderCommitsToTheCanonicalPolicy() throws {
         let firstPublicKey = try Keypair(
             privateKeyBytes: Data(repeating: 0x11, count: 32)
         ).publicKey
@@ -21,15 +21,22 @@ final class MultisigPolicyBuilderTests: XCTestCase {
 
         let policy = try builder.build()
         let address = try builder.buildAccountAddress()
-        let derived = try XCTUnwrap(address.multisigPolicyInfo())
-        XCTAssertEqual(derived.threshold, policy.threshold)
-        XCTAssertEqual(derived.members.count, policy.members.count)
-        XCTAssertEqual(derived.digestBlake2b256Hex, "0x" + policy.digestBlake2b256.hexUppercased())
+        // The ID commits to the policy and holds none of it.
+        XCTAssertEqual(address.accountClass, .multisig)
+        XCTAssertEqual(
+            address.idBytes,
+            try AccountIdBytes.multisig(
+                version: policy.version,
+                threshold: policy.threshold,
+                members: policy.members.map {
+                    AccountIdCommitmentMember(algorithm: $0.algorithm.wireName, publicKey: $0.publicKey, weight: $0.weight)
+                }
+            )
+        )
 
         XCTAssertEqual(policy.members.count, 2)
         XCTAssertEqual(policy.threshold, 2)
-        XCTAssertFalse(policy.ctap2Cbor.isEmpty)
-        XCTAssertEqual(policy.digestBlake2b256.count, 32)
+        XCTAssertEqual(address.idBytes.bytes.count, 50)
     }
 
     func testMissingThresholdThrows() {
@@ -60,7 +67,7 @@ final class MultisigPolicyBuilderTests: XCTestCase {
 
         XCTAssertEqual(policy.members.first?.algorithm, .secp256k1)
         XCTAssertEqual(policy.members.first?.weight, 1)
-        XCTAssertFalse(policy.ctap2Cbor.isEmpty)
+        XCTAssertEqual(policy.members.first?.publicKey.count, 33)
     }
 
     #if IROHASWIFT_ENABLE_MLDSA

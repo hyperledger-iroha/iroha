@@ -3,11 +3,14 @@
 //! The owner bundle defined here is an owner-only local file format. It is not
 //! a network protocol and deliberately has no JSON representation. Public
 //! callers receive only an opaque inspection plus the statement, encrypted
-//! auditor capsule, and self-verified proof. Spending secrets and membership
-//! paths are decoded only inside Rust and the consumed byte buffer is wiped on
-//! every success or failure path.
+//! auditor capsule, and self-verified proof. Spending secrets and paths for
+//! previously committed notes are decoded only inside Rust. The consumed byte
+//! buffer is wiped on every success or failure path.
 
-use super::relation::{atomic_private_settlement_program_id_v1, internal_statement_v1};
+use super::relation::{
+    LegIntentV1, atomic_private_settlement_program_id_v1, internal_statement_v1,
+    validate_leg_terms_v1,
+};
 use super::{
     facade::{AtomicPrivateSettlementProofErrorV1, prove_atomic_private_settlement_v1},
     relation::{
@@ -24,7 +27,7 @@ use iroha_crypto::Hash;
 use iroha_data_model::nexus::{
     ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1,
     PRIVATE_SETTLEMENT_INPUT_SLOTS_V1, PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1,
-    PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPlaintextV1,
+    PricedSettlementIntentV1, PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditPlaintextV1,
     PrivateSettlementAuditPolicyV1, PrivateSettlementCommitteeAuthorityV1,
     PrivateSettlementDeltaV1, PrivateSettlementProofIntentV1, PrivateSettlementProofStatementV1,
     PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityBodyV1,
@@ -45,7 +48,7 @@ use thiserror::Error;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::privacy_engines::ivm_private_note::PRIVATE_NOTE_TREE_DEPTH_V1;
-use crate::privacy_engines::ivm_private_note::encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1;
+use crate::privacy_engines::ivm_private_note::encrypt_ivm_private_hybrid_note_with_opening_v1;
 use crate::privacy_engines::ivm_private_note::{
     PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, derive_note_authority_v1,
     derive_note_nullifier_v1, derive_profiled_input_commitment_v1,
@@ -140,8 +143,9 @@ impl core::fmt::Debug for AtomicPrivateSettlementPreparedProofV1 {
 
 /// Public artifacts for one proof-complete leg and its fixed-shape state delta.
 ///
-/// This remains a native client-side value: it contains restricted proof and
-/// capsule bytes, but no spending secret, note opening, or membership path.
+/// This native client-side value contains restricted proof and capsule bytes.
+/// A funded statement includes the temporary append path. Spending secrets,
+/// note openings and paths for previously committed notes stay in the wallet.
 /// The delta is derived mechanically from the self-verified proof statement.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AtomicPrivateSettlementPreparedLegV1 {
@@ -163,13 +167,14 @@ impl core::fmt::Debug for AtomicPrivateSettlementPreparedLegV1 {
 
 /// Complete one self-verified native proof into the canonical fixed-shape delta.
 ///
-/// The proof statement already binds the successor root and epoch. Nodes still
-/// derive and compare that successor frontier independently before Prepare.
-/// This helper deliberately accepts no post-proof transition material.
+/// The proof statement binds the retained anchor root and epoch. Account-funded
+/// legs prove membership under a temporary root that validators authenticate
+/// against the anchor. Validators append only the outputs to the head current
+/// at finalization. This helper accepts no post-proof transition material.
 ///
 /// # Errors
 ///
-/// Rejects an invalid statement or proof size, a substituted capsule, an
+/// Rejects an invalid statement or proof size, a substituted capsule, a
 /// canonical encoding failure, or any derived delta that does not exactly
 /// match the proof statement.
 pub fn complete_atomic_private_settlement_prepared_leg_v1(
@@ -196,16 +201,17 @@ pub fn complete_atomic_private_settlement_prepared_leg_v1(
         return Err(AtomicPrivateSettlementWalletErrorV1::PublicBinding);
     }
     let delta = PrivateSettlementDeltaV1 {
+        account_batch_digest: statement
+            .account_funding
+            .map(|funding| funding.batch_digest),
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: statement.bundle_id,
         leg_ordinal: statement.leg_ordinal,
         route: statement.route,
         pool_id: statement.pool_id,
         asset_binding_commitment: statement.asset_binding_commitment,
-        old_root: statement.old_root,
-        new_root: statement.new_root,
-        old_epoch: statement.old_epoch,
-        new_epoch: statement.new_epoch,
+        anchor_root: statement.anchor_root,
+        anchor_epoch: statement.anchor_epoch,
         nullifiers: statement.nullifiers.clone(),
         output_commitments: statement.output_commitments.clone(),
         encrypted_outputs: statement.encrypted_outputs.clone(),
@@ -482,23 +488,23 @@ pub fn finalize_atomic_private_settlement_provisional_bundle_v1(
     })
 }
 
-/// Canonical origin and successor state for one newly governed settlement pool.
+/// Canonical origin state for one newly governed settlement pool and the root its first leg
+/// appends.
 ///
 /// The membership witnesses remain encapsulated and can only be consumed into
-/// the native owner-bundle encoder.  Public governance receives the sorted
+/// the native owner-bundle encoder or prover witness. Public governance receives the sorted
 /// origin commitments and roots, never the spending secrets or paths.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct AtomicPrivateSettlementBootstrapPlanV1 {
     /// Strictly ordered commitments supplied to pool activation.
     pub initial_commitments: [PrivacyCommitmentV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
-    /// Root produced by the exact governed origin commitment set.
-    pub old_root: PrivacyRootV1,
-    /// Root after appending all three fixed output commitments in statement order.
-    pub new_root: PrivacyRootV1,
+    /// Root produced by the exact governed origin commitment set; the leg's anchor.
+    pub anchor_root: PrivacyRootV1,
     /// Epoch assigned to the governed origin root.
-    pub old_epoch: u64,
-    /// Epoch assigned to the derived successor root.
-    pub new_epoch: u64,
+    pub anchor_epoch: u64,
+    /// Root after finalization appends all three fixed output commitments in statement order
+    /// to the origin frontier: the pool's epoch-2 root when this leg finalizes first.
+    pub appended_root: PrivacyRootV1,
     inputs: [AtomicPrivateSettlementInputSecretV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
 }
 
@@ -510,6 +516,29 @@ impl AtomicPrivateSettlementBootstrapPlanV1 {
         self,
     ) -> [AtomicPrivateSettlementInputSecretV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1] {
         self.inputs
+    }
+
+    /// Consume both bootstrap membership paths directly into the native prover.
+    ///
+    /// # Errors
+    /// A malformed secret or path is refused by the witness constructor.
+    pub fn into_prover_witness(
+        self,
+        plaintext: PrivateSettlementAuditPlaintextV1,
+    ) -> Result<AtomicPrivateSettlementProverWitnessV1, super::AtomicPrivateSettlementRelationErrorV1>
+    {
+        let [first, second] = self.inputs;
+        let witness = |input: AtomicPrivateSettlementInputSecretV1| {
+            AtomicPrivateSettlementInputWitnessV1::new(
+                input.spending_secret,
+                input.leaf_position,
+                &input.authentication_path,
+            )
+        };
+        Ok(AtomicPrivateSettlementProverWitnessV1::new(
+            plaintext,
+            [witness(first)?, witness(second)?],
+        ))
     }
 }
 
@@ -543,25 +572,8 @@ fn validate_preparation_context_v1(
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementWalletErrorV1::PublicBinding)?;
-    let leg = manifest
-        .legs
-        .get(usize::from(statement.leg_ordinal))
-        .ok_or(AtomicPrivateSettlementWalletErrorV1::PublicBinding)?;
-    if statement.network_id != manifest.network_id
-        || statement.bundle_id != manifest.bundle_id
-        || statement.authority_context_height != manifest.authority_context_height
-        || statement.route != leg.route
-        || statement.pool_id != leg.pool_id
-        || statement.asset_binding_commitment != leg.asset_binding_commitment
-        || statement.audit_policy_digest != leg.audit_policy_digest
-        || statement.fee_intent_digest != manifest.fee_intent_digest
-        || statement.reimbursement_terms_commitment != manifest.reimbursement_terms_commitment
-        || statement.reimbursement_leg_ordinal != manifest.reimbursement_leg_ordinal
-        || statement.expiry_height != manifest.expiry_height
-    {
-        return Err(AtomicPrivateSettlementWalletErrorV1::PublicBinding);
-    }
-    Ok(())
+    validate_leg_terms_v1(LegIntentV1::Ordinary(&manifest.proof_intent()), statement)
+        .map_err(|_| AtomicPrivateSettlementWalletErrorV1::PublicBinding)
 }
 
 /// Derive a positive funding note before choosing a settlement bundle.
@@ -616,7 +628,7 @@ pub fn prepare_atomic_private_settlement_input_openings_v1(
 ) -> Result<(), AtomicPrivateSettlementWalletErrorV1> {
     validate_preparation_context_v1(manifest, statement)?;
     prepare_input_openings_from_bound_context_v1(
-        &manifest.proof_intent(),
+        LegIntentV1::Ordinary(&manifest.proof_intent()),
         statement.leg_ordinal,
         openings,
     )
@@ -682,9 +694,43 @@ pub fn prepare_atomic_private_settlement_outputs_v1(
     prepare_outputs_from_bound_context_v1(rng, statement, outputs)
 }
 
+/// Fill and encrypt all fixed outputs after the original roles have signed
+/// the priced bundle and the wallet has computed both audit commitments.
+/// Only pre-output leg terms are checked here. The prover requires the final
+/// statement including the anchor, resulting outputs and capsule digest.
+///
+/// # Errors
+/// A mismatched leg, account funding, missing audit commitments, invalid
+/// openings or encryption randomness failure.
+pub fn prepare_priced_private_settlement_outputs_v1(
+    rng: &mut impl TryCryptoRng,
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    outputs: &mut [PrivateSettlementAuditOutputV1],
+) -> Result<Vec<PrivacyEncryptedOutputV1>, AtomicPrivateSettlementWalletErrorV1> {
+    let intent = LegIntentV1::Priced(intent);
+    intent
+        .validate()
+        .and_then(|()| validate_leg_terms_v1(intent, statement))
+        .map_err(|_| AtomicPrivateSettlementWalletErrorV1::PublicBinding)?;
+    if statement.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
+        || statement.proof_profile_digest != statement.profile.digest()
+        || statement
+            .audit_plaintext_commitment
+            .as_ref()
+            .iter()
+            .all(|byte| *byte == 0)
+        || statement.audit_input_commitment == [0; 32]
+        || statement.audit_key_epoch == 0
+    {
+        return Err(AtomicPrivateSettlementWalletErrorV1::PublicBinding);
+    }
+    prepare_outputs_from_bound_context_v1(rng, statement, outputs)
+}
+
 #[cfg(any(test, feature = "test-utils"))]
-/// Build exact membership witnesses and the validator-derived successor root
-/// for a newly activated two-note settlement pool.
+/// Build exact membership witnesses under the origin root of a newly activated
+/// two-note settlement pool, and the root its first finalized leg appends.
 ///
 /// # Errors
 ///
@@ -729,10 +775,9 @@ pub fn plan_atomic_private_settlement_bootstrap_v1(
     ];
     Ok(AtomicPrivateSettlementBootstrapPlanV1 {
         initial_commitments: planned.initial_commitments,
-        old_root: planned.old_root,
-        new_root: planned.new_root,
-        old_epoch: 1,
-        new_epoch: 2,
+        anchor_root: planned.old_root,
+        anchor_epoch: 1,
+        appended_root: planned.new_root,
         inputs,
     })
 }
@@ -1218,7 +1263,7 @@ pub fn consume_atomic_private_settlement_wallet_bundle_v1(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         privacy_engines::atomic_private_settlement::{
@@ -1240,7 +1285,7 @@ mod tests {
                 PrivateNotePlaintextV1, PrivateNoteRelationProfileV1,
                 accumulator_leaf_digest_for_testing_v1, accumulator_node_digest_for_testing_v1,
                 derive_note_nullifier_v1, derive_profiled_output_commitment_v1,
-                encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1,
+                encrypt_ivm_private_hybrid_note_with_opening_v1,
             },
         },
     };
@@ -1248,7 +1293,7 @@ mod tests {
     use iroha_data_model::nexus::{
         PrivateSettlementAuditAadV1, PrivateSettlementAuditPayerAuthorizationV1,
         PrivateSettlementAuditPayerSignatureV1, PrivateSettlementCapsulePaddingV1,
-        PrivateSettlementLegCommitmentV1,
+        PrivateSettlementLegCommitmentV1, PrivateSettlementQuorumSignatureV1,
     };
     use iroha_data_model::privacy::{PrivacyNullifierV1, PrivacyRootV1};
     use rand::SeedableRng as _;
@@ -1425,6 +1470,7 @@ mod tests {
             10,
             100,
             AccountId::new(sponsor.public_key().clone()),
+            None,
             FeePaymentIntent::authority(Vec::new(), None),
             hash(0x26),
             0,
@@ -1544,9 +1590,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_owner_bundle_produces_and_self_verifies_three_output_proof() {
-        let fixture = sidecar_fixture();
+    struct FundedWalletCase {
+        manifest: AtomicPrivateSettlementV1,
+        statement: PrivateSettlementProofStatementV1,
+        capsule: PrivateSettlementAuditCapsuleV1,
+        policy: PrivateSettlementAuditPolicyV1,
+        plaintext: PrivateSettlementAuditPlaintextV1,
+        inputs: [AtomicPrivateSettlementInputSecretV1; 2],
+    }
+
+    fn funded_wallet_case() -> FundedWalletCase {
+        funded_wallet_case_from(&sidecar_fixture())
+    }
+
+    /// Fund the fixture leg's inputs and seal its capsule in the class its policy fixes. The
+    /// fixture's own payer key signs the input authorization; with the canonical fixture, whose
+    /// policy fixes `KiB16`, this is the canonical funded case.
+    fn funded_wallet_case_from(
+        fixture: &crate::privacy_engines::atomic_private_settlement::test_fixtures::ApsSidecarMaterialFixtureV1,
+    ) -> FundedWalletCase {
         let manifest = fixture.sidecar.manifest.clone();
         let policy = fixture.sidecar.policy.clone();
         let mut statement = fixture.sidecar.payload.statement.clone();
@@ -1573,7 +1635,7 @@ mod tests {
         let first_root = membership_root(0, leaves[0], 0, &first_path);
         let second_root = membership_root(1, leaves[1], 1, &second_path);
         assert_eq!(first_root, second_root, "adjacent leaves share one root");
-        statement.old_root = PrivacyRootV1::new(first_root);
+        statement.anchor_root = PrivacyRootV1::new(first_root);
 
         let internal = internal_statement_v1(&manifest.proof_intent(), &statement)
             .expect("root-bound statement");
@@ -1589,7 +1651,7 @@ mod tests {
             })
             .collect::<Vec<PrivacyNullifierV1>>();
 
-        let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
+        let payer = &fixture.accounts.payer;
         let payer_body = plaintext
             .payer_authorization_body(&statement.nullifiers)
             .expect("payer authorization body");
@@ -1600,6 +1662,7 @@ mod tests {
                 SignatureOf::try_new(payer.private_key(), &payer_body)
                     .expect("payer authorization signature"),
             )],
+            None,
         );
 
         let plaintext_commitment = plaintext.commitment().expect("audit plaintext commitment");
@@ -1631,14 +1694,15 @@ mod tests {
             output.note.commitment = derive_profiled_output_commitment_v1(&note, index, profile)
                 .expect("settlement output commitment");
             encrypted_outputs.push(
-                encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
+                encrypt_ivm_private_hybrid_note_with_opening_v1(
                     &mut output_rng,
                     statement.pool_id,
                     program_id,
                     &note,
                     output.note.commitment,
-                    output.recipient_view_key,
+                    &output.recipient_view_key,
                     &output.encryption_opening.ephemeral_secret,
+                    &output.encryption_opening.ml_kem_seed,
                 )
                 .expect("settlement output ciphertext"),
             );
@@ -1683,7 +1747,6 @@ mod tests {
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &audit_plaintext,
             aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &policy,
             &mut capsule_rng,
         )
@@ -1697,6 +1760,135 @@ mod tests {
             AtomicPrivateSettlementInputSecretV1::new([0x82; 32], 1, &second_path)
                 .expect("second membership secret"),
         ];
+        FundedWalletCase {
+            manifest,
+            statement,
+            capsule,
+            policy,
+            plaintext,
+            inputs,
+        }
+    }
+
+    pub(crate) fn funded_quotient_proof_fixture() -> (
+        PrivateSettlementProofIntentV1,
+        PrivateSettlementProofStatementV1,
+        AtomicPrivateSettlementProverWitnessV1,
+    ) {
+        let case = funded_wallet_case();
+        let witness = AtomicPrivateSettlementProverWitnessV1::new(
+            case.plaintext,
+            case.inputs.each_ref().map(|input| {
+                AtomicPrivateSettlementInputWitnessV1::new(
+                    input.spending_secret,
+                    input.leaf_position,
+                    &input.authentication_path,
+                )
+                .expect("funded input")
+            }),
+        );
+        (case.manifest.proof_intent(), case.statement, witness)
+    }
+
+    #[test]
+    #[ignore = "isolated programmable-oracle privacy experiment"]
+    fn apz1_full_transcript_model_replay() {
+        let (intent, statement, witness) = funded_quotient_proof_fixture();
+        drop(witness);
+        super::super::stark::tests::replay_simulator(&intent, &statement);
+    }
+
+    #[test]
+    fn apz1_masked_quotient_proofs_verify_and_reject_corrupted_or_old_splitting() {
+        let (intent, statement, witness) = funded_quotient_proof_fixture();
+        super::super::stark::tests::check_quotient_mask_proofs(&intent, &statement, &witness);
+    }
+
+    // The full seed-741 proof pin over frozen inputs recorded from this funded case.
+    mod apz1_proof_pin;
+
+    #[test]
+    fn apz1_quotient_mask_sampling_failure_returns_randomness_without_a_candidate() {
+        use crate::privacy_engines::{
+            ivm_private_note::{PRIVATE_NOTE_BASE_WIDTH_V1, PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1},
+            proof_managed_note_stark::{
+                NOTE_COPY_AUX_WIDTH_V1, PROOF_MANAGED_NOTE_MASK_DEGREE_V1,
+                ProofManagedNoteStarkErrorV1,
+            },
+        };
+        use rand::Rng;
+
+        struct FailDuringQuotientMask {
+            source: ChaCha12Rng,
+            trace_draws: usize,
+            boundary_draws: Option<usize>,
+        }
+
+        impl rand::TryRng for FailDuringQuotientMask {
+            type Error = std::io::Error;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                unreachable!("field sampler uses bytes")
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                unreachable!("field sampler uses bytes")
+            }
+            fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Self::Error> {
+                match (destination.len(), &mut self.boundary_draws) {
+                    (8, None) => self.trace_draws += 1,
+                    (64, None) => self.boundary_draws = Some(0),
+                    (8, Some(draws)) => {
+                        *draws += 1;
+                        if *draws == 5 {
+                            return Err(std::io::Error::other(
+                                "injected boundary-coefficient entropy failure",
+                            ));
+                        }
+                    }
+                    _ => panic!("unexpected settlement entropy request"),
+                }
+                self.source.fill_bytes(destination);
+                Ok(())
+            }
+        }
+
+        let (intent, statement, witness) = funded_quotient_proof_fixture();
+        let compiled =
+            super::super::relation::compile_witness_v1(&intent, &statement, &witness).unwrap();
+        let mut rng = FailDuringQuotientMask {
+            source: ChaCha12Rng::seed_from_u64(743),
+            trace_draws: 0,
+            boundary_draws: None,
+        };
+        let error = super::super::stark::prove_atomic_private_settlement_stark_v1_with_rng(
+            (&intent).into(),
+            &statement,
+            *intent.network_id.as_genesis_hash().as_ref(),
+            intent.authority_context_height,
+            &compiled,
+            &mut rng,
+        )
+        .expect_err("failed boundary mask sampling releases no proof candidate");
+        assert_eq!(error, ProofManagedNoteStarkErrorV1::Randomness);
+        assert!(
+            rng.trace_draws
+                >= (PRIVATE_NOTE_BASE_WIDTH_V1
+                    + NOTE_COPY_AUX_WIDTH_V1
+                    + PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1)
+                    * (PROOF_MANAGED_NOTE_MASK_DEGREE_V1 + 1)
+        );
+        assert_eq!(rng.boundary_draws, Some(5));
+    }
+
+    #[test]
+    fn native_owner_bundle_produces_and_self_verifies_three_output_proof() {
+        let FundedWalletCase {
+            manifest,
+            statement,
+            capsule,
+            policy,
+            plaintext,
+            inputs,
+        } = funded_wallet_case();
         let encoded = encode_atomic_private_settlement_wallet_bundle_v1(
             "bank-a-wallet-positive",
             &manifest,
@@ -1744,10 +1936,10 @@ mod tests {
         assert_eq!(prepared.statement, statement);
         assert_eq!(prepared.audit_capsule, capsule);
         let mut substituted_statement = prepared.statement.clone();
-        substituted_statement.new_root = PrivacyRootV1::new([0xE8; 32]);
+        substituted_statement.anchor_root = PrivacyRootV1::new([0xE8; 32]);
         substituted_statement
             .validate()
-            .expect("successor substitution remains structurally valid");
+            .expect("anchor substitution remains structurally valid");
         assert!(
             phase_capture.with_default(|| {
                 crate::privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_v1(
@@ -1759,7 +1951,7 @@ mod tests {
                 )
             })
             .is_err(),
-            "a proof must not verify after successor-root substitution"
+            "a proof must not verify after anchor-root substitution"
         );
         assert_eq!(
             phase_capture.events_v1(),
@@ -1773,11 +1965,11 @@ mod tests {
         );
         assert!(!debug.contains(&hex::encode(&prepared.proof)));
 
-        let mut unchanged_successor = prepared.clone();
-        unchanged_successor.statement.new_root = unchanged_successor.statement.old_root;
+        let mut zero_anchor_epoch = prepared.clone();
+        zero_anchor_epoch.statement.anchor_epoch = 0;
         assert!(
-            complete_atomic_private_settlement_prepared_leg_v1(unchanged_successor).is_err(),
-            "an unchanged proof-bound successor root must fail closed"
+            complete_atomic_private_settlement_prepared_leg_v1(zero_anchor_epoch).is_err(),
+            "a statement without a real anchor epoch must fail closed"
         );
         let mut substituted_capsule = prepared.clone();
         substituted_capsule.audit_capsule.ciphertext[0] ^= 1;
@@ -1809,6 +2001,295 @@ mod tests {
         );
         assert!(!leg_debug.contains(&hex::encode(&prepared_leg.proof)));
         assert!(material.iter().all(|byte| *byte == 0));
+    }
+
+    /// A leg whose payer, recipient and sponsor are ML-DSA-65 accounts runs the whole native
+    /// path without a network: the owner bundle produces and self-verifies the genuine proof,
+    /// the proof completes into the canonical delta, the leg payload with its signed
+    /// availability certificate is admitted against the manifest, the policy and the governed
+    /// validity limits, and the governed auditor opens the capsule to a plaintext whose openings
+    /// and ML-DSA signatures validate against the proved statement. The 64 KiB and 256 KiB
+    /// policies both admit this leg. A revision fixing the 16 KiB class refuses it with
+    /// the typed size error. The assertions are those of the Ed25519
+    /// owner-bundle test, the fixture's admission checks and the capsule round trip.
+    #[test]
+    fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_64_kib_class() {
+        check_ml_dsa_wallet_leg(PrivateSettlementCapsulePaddingV1::KiB64);
+    }
+
+    #[test]
+    fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_256_kib_class() {
+        check_ml_dsa_wallet_leg(PrivateSettlementCapsulePaddingV1::KiB256);
+    }
+
+    fn check_ml_dsa_wallet_leg(padding: PrivateSettlementCapsulePaddingV1) {
+        use crate::privacy_engines::atomic_private_settlement::{
+            audit::{
+                PrivateSettlementAuditCryptoErrorV1, open_private_settlement_audit_capsule_v1,
+                smallest_capsule_padding_v1,
+            },
+            relation::validate_audit_openings_v1,
+            test_fixtures::{
+                ApsSettlementAccountsV1, aps_sidecar_material_fixture_with_accounts_v1,
+            },
+        };
+        use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+        use iroha_data_model::nexus::{
+            PrivateSettlementLegPayloadV1, PrivateSettlementSidecarAvailabilityV1,
+            private_settlement_capsule_canonical_upper_bound_v1,
+        };
+        use iroha_data_model::privacy::PrivateSettlementValidityLimitsV1;
+
+        let fixture = aps_sidecar_material_fixture_with_accounts_v1(
+            1,
+            0,
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::MlDsa),
+            padding,
+        );
+        for (account, key) in [
+            (&fixture.plaintext.payer, &fixture.accounts.payer),
+            (&fixture.plaintext.recipient, &fixture.accounts.recipient),
+            (&fixture.plaintext.sponsor, &fixture.accounts.sponsor),
+        ] {
+            assert_eq!(key.public_key().algorithm(), Algorithm::MlDsa);
+            assert_eq!(
+                account.bind_signer_key(key.public_key()),
+                Ok(key.public_key())
+            );
+        }
+        assert_eq!(
+            fixture.sidecar.manifest.sponsor(),
+            &fixture.plaintext.sponsor
+        );
+        let FundedWalletCase {
+            mut manifest,
+            statement,
+            capsule,
+            policy,
+            plaintext,
+            inputs,
+        } = funded_wallet_case_from(&fixture);
+
+        // The selected policy can exceed the smallest class that fits the leg.
+        let canonical_plaintext =
+            Zeroizing::new(norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg"));
+        assert_eq!(canonical_plaintext.len(), 52_775);
+        assert_eq!(
+            smallest_capsule_padding_v1(canonical_plaintext.len()),
+            Some(KiB64)
+        );
+        assert_eq!(capsule.padding, padding);
+        assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
+        assert_eq!(policy.body.capsule_padding, padding);
+        // A policy revision fixing the 16 KiB class refuses the same leg.
+        let mut smaller = policy.body.clone();
+        smaller.capsule_padding = KiB16;
+        let smaller = PrivateSettlementAuditPolicyV1::new(smaller).expect("a 16 KiB revision");
+        let mut refusal_rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA leg below its class");
+        assert_eq!(
+            seal_private_settlement_audit_capsule_v1_with_rng(
+                &canonical_plaintext,
+                PrivateSettlementAuditAadV1 {
+                    audit_policy_digest: smaller.policy_digest,
+                    ..capsule.aad
+                },
+                &smaller,
+                &mut refusal_rng,
+            )
+            .expect_err("the 16 KiB class refuses the ML-DSA leg"),
+            PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize
+        );
+
+        // Prepare: the owner bundle produces and self-verifies the genuine proof.
+        let encoded = encode_atomic_private_settlement_wallet_bundle_v1(
+            "bank-a-wallet-ml-dsa",
+            &manifest,
+            &statement,
+            &capsule,
+            &policy,
+            &plaintext,
+            &inputs,
+        )
+        .expect("ML-DSA owner bundle");
+        let mut material = encoded.to_vec();
+        let prepared = consume_atomic_private_settlement_wallet_bundle_v1(
+            &mut material,
+            "bank-a-wallet-ml-dsa",
+            &manifest,
+            &statement,
+            &capsule,
+            &policy,
+            *manifest.network_id.as_genesis_hash().as_ref(),
+            manifest.authority_context_height,
+        )
+        .expect("self-verified native proof for the ML-DSA leg");
+        assert!(material.iter().all(|byte| *byte == 0));
+        assert!(!prepared.proof.is_empty());
+        assert_eq!(prepared.statement, statement);
+        assert_eq!(prepared.audit_capsule, capsule);
+
+        // Verify: the public verifier accepts the exact statement and refuses a substitution.
+        crate::privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_v1(
+            &manifest,
+            &prepared.statement,
+            *manifest.network_id.as_genesis_hash().as_ref(),
+            manifest.authority_context_height,
+            &prepared.proof,
+        )
+        .expect("the public verifier accepts the ML-DSA leg's proof");
+        let mut substituted_statement = prepared.statement.clone();
+        substituted_statement.anchor_root = PrivacyRootV1::new([0xE8; 32]);
+        substituted_statement
+            .validate()
+            .expect("anchor substitution remains structurally valid");
+        assert!(
+            crate::privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_v1(
+                &manifest,
+                &substituted_statement,
+                *manifest.network_id.as_genesis_hash().as_ref(),
+                manifest.authority_context_height,
+                &prepared.proof,
+            )
+            .is_err(),
+            "a proof must not verify after anchor-root substitution"
+        );
+        let prepared_leg = complete_atomic_private_settlement_prepared_leg_v1(prepared)
+            .expect("native proof completes into a canonical delta");
+        prepared_leg
+            .delta
+            .validate_against(&prepared_leg.statement)
+            .expect("derived delta is statement-bound");
+        assert_eq!(
+            prepared_leg.delta.proof_digest,
+            private_settlement_proof_digest_v1(&prepared_leg.proof)
+        );
+        assert_eq!(
+            prepared_leg.delta.capsule_digest,
+            prepared_leg
+                .audit_capsule
+                .digest()
+                .expect("prepared capsule digest")
+        );
+
+        // Admit: the leg payload with a signed availability certificate is admitted against the
+        // manifest, the policy and the governed validity limits.
+        let mut payload = PrivateSettlementLegPayloadV1 {
+            statement: prepared_leg.statement.clone(),
+            proof: prepared_leg.proof.clone(),
+            delta: prepared_leg.delta.clone(),
+            audit_capsule: prepared_leg.audit_capsule.clone(),
+            availability: PrivateSettlementSidecarAvailabilityV1 {
+                body: fixture.sidecar.payload.availability.body,
+                signers_bitmap: 0b0111,
+                quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal([0; 96].into()),
+            },
+        };
+        let payload_digest = payload.payload_digest().expect("payload digest");
+        payload.availability.body.payload_digest = payload_digest;
+        payload.availability.body.payload_bytes = u32::try_from(
+            payload
+                .sidecar_material_bytes_len()
+                .expect("canonical sidecar material length"),
+        )
+        .expect("payload fits u32");
+        let availability_preimage = payload
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let keys = &fixture.validator_keys;
+        payload.availability.quorum_signature =
+            PrivateSettlementQuorumSignatureV1::sign_by_members(
+                [&keys[0], &keys[1], &keys[2]],
+                &availability_preimage,
+            )
+            .expect("availability quorum");
+        let local = manifest
+            .legs
+            .iter()
+            .position(|leg| leg.ordinal == payload.statement.leg_ordinal)
+            .expect("the leg is in its manifest");
+        manifest.legs[local].delta_digest = payload.delta.digest().expect("delta digest");
+        manifest.legs[local].payload_digest = payload_digest;
+        manifest.legs[local].availability_certificate_digest = payload
+            .availability
+            .digest()
+            .expect("availability certificate digest");
+        manifest.validate().expect("manifest");
+        payload
+            .validate_against(&manifest, &policy)
+            .expect("the ML-DSA leg payload is admitted");
+        let limits = PrivateSettlementValidityLimitsV1::protocol_default();
+        assert!(limits.permits_padding(payload.audit_capsule.padding));
+        let capsule_bytes = norito::canonical_frame_len(&payload.audit_capsule)
+            .expect("capsule frame length") as u64;
+        assert!(capsule_bytes <= limits.max_capsule_bytes);
+        assert!(
+            capsule_bytes
+                <= private_settlement_capsule_canonical_upper_bound_v1(
+                    u64::try_from(padding.plaintext_bytes()).expect("padding fits u64"),
+                    u64::try_from(policy.body.auditors.len()).expect("auditor count fits u64"),
+                )
+        );
+        assert!(payload.proof.len() as u64 <= limits.max_proof_bytes);
+
+        // Audit-open: the governed auditor recovers the exact plaintext, whose openings and
+        // ML-DSA signatures validate against the proved statement.
+        let opened = open_private_settlement_audit_capsule_v1(
+            &payload.audit_capsule,
+            &policy,
+            &fixture.auditor,
+            fixture.hybrid.secret(),
+        )
+        .expect("the governed auditor opens the ML-DSA leg's capsule");
+        assert!(opened.as_slice() == canonical_plaintext.as_slice());
+        let decoded = norito::decode_canonical::<PrivateSettlementAuditPlaintextV1>(&opened)
+            .expect("opened plaintext decodes");
+        assert!(
+            decoded == plaintext,
+            "the opened plaintext is the sealed one"
+        );
+        fixture
+            .pool_governance
+            .validate_asset_opening(
+                decoded.route,
+                decoded.pool_id,
+                &decoded.asset_definition_id,
+                decoded.asset_binding_salt,
+            )
+            .expect("asset opening matches the pool governance");
+        assert!(
+            decoded
+                .policy_references
+                .contains(&fixture.pool_governance.governance_digest)
+        );
+        validate_audit_openings_v1(&manifest, &payload.statement, &decoded)
+            .expect("openings validate against the proved statement");
+        let payer_authorization = &decoded.payer_authorization;
+        assert!(!payer_authorization.signatures.is_empty());
+        for entry in &payer_authorization.signatures {
+            entry
+                .signature
+                .verify(&entry.signer, &payer_authorization.body)
+                .expect("payer authorization verifies");
+            assert_eq!(
+                entry.signature.payload().len(),
+                iroha_crypto::ML_DSA_65_SIGNATURE_BYTES
+            );
+        }
+        for output in &decoded.outputs {
+            let authorization = &output.view_key_authorization;
+            assert!(!authorization.signatures.is_empty());
+            for entry in &authorization.signatures {
+                entry
+                    .signature
+                    .verify(&entry.signer, &authorization.body)
+                    .expect("view-key authorization verifies");
+                assert_eq!(
+                    entry.signature.payload().len(),
+                    iroha_crypto::ML_DSA_65_SIGNATURE_BYTES
+                );
+            }
+        }
     }
 
     #[test]
@@ -1913,7 +2394,7 @@ mod tests {
         .expect("owner bundle");
         let mut material = encoded.to_vec();
         let mut substituted = sidecar.payload.statement.clone();
-        substituted.old_epoch += 1;
+        substituted.anchor_epoch += 1;
         let result = consume_atomic_private_settlement_wallet_bundle_v1(
             &mut material,
             "bank-a-wallet-7",
@@ -2135,6 +2616,110 @@ mod tests {
             material.validate().expect("final material validates");
         }
     }
+
+    /// The leg fit decision is the sealer's: every class accepts 1 byte, its capacity minus
+    /// one and its capacity, and refuses an empty plaintext, its capacity plus one and the
+    /// integer maximum. The typed refusal keeps the leg, the governed class and the exact
+    /// count for the wallet's owner; its Display names the leg and class only, and its Debug,
+    /// also through the preparation error, redacts the count.
+    #[test]
+    fn capsule_fit_check_accepts_each_capacity_and_refuses_one_byte_more() {
+        use crate::privacy_engines::atomic_private_settlement::audit::private_settlement_capsule_plaintext_capacity_v1;
+        use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
+
+        for (ordinal, class) in (0_u8..).zip([KiB4, KiB16, KiB64, KiB256]) {
+            let capacity = private_settlement_capsule_plaintext_capacity_v1(class);
+            for fitting in [1, capacity - 1, capacity] {
+                assert_eq!(
+                    check_atomic_private_settlement_capsule_fit_v1(ordinal, class, fitting),
+                    Ok(())
+                );
+            }
+            for refused in [0, capacity + 1, usize::MAX] {
+                let error = check_atomic_private_settlement_capsule_fit_v1(ordinal, class, refused)
+                    .expect_err("outside the governed class");
+                assert_eq!(error.leg_ordinal(), ordinal);
+                assert_eq!(error.class(), class);
+                assert_eq!(error.plaintext_bytes(), refused);
+                let display = error.to_string();
+                let debug = format!("{error:?}");
+                assert!(display.contains(&format!("leg {ordinal} ")), "{display}");
+                assert!(display.contains(&format!("{class:?}")), "{display}");
+                assert!(debug.contains("plaintext_bytes: <redacted>"), "{debug}");
+                let wrapped = AtomicPrivateSettlementPreparationErrorV1::from(error);
+                assert!(matches!(
+                    wrapped,
+                    AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(inner) if inner == error
+                ));
+                assert_eq!(wrapped.to_string(), display);
+                if refused != 0 {
+                    let count = refused.to_string();
+                    for text in [&display, &debug, &format!("{wrapped:?}")] {
+                        assert!(!text.contains(&count), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The reservation inspection carries the exact canonical length of the authorized
+    /// plaintext. Staging, reopening and the in-memory inspection agree on it, and it does not
+    /// move when the fixed-width input and output memo digests and commitments, the only
+    /// plaintext fields preparation rewrites, take other values; the fixture's outputs are
+    /// still the unprepared zero placeholders.
+    #[test]
+    fn reservation_inspection_reports_the_exact_canonical_plaintext_length() {
+        use iroha_data_model::privacy::PrivacyCommitmentV1;
+
+        let (intent, _, _, authorized) = atomic_private_settlement_reservation_fixture_v1(None);
+        let canonical = Zeroizing::new(
+            norito::encode_canonical(authorized.plaintext()).expect("canonical authorized leg"),
+        );
+        let inspection =
+            inspect_atomic_private_settlement_authorized_leg_v1(&intent, 0, &authorized)
+                .expect("authorized leg inspects");
+        assert_eq!(inspection.plaintext_bytes, canonical.len());
+        let (encoded, staged) =
+            encode_atomic_private_settlement_reservation_v1(&intent, 0, &authorized)
+                .expect("authorized leg stages");
+        assert_eq!(staged, inspection);
+        let (reopened, reinspected) =
+            decode_atomic_private_settlement_reservation_v1(encoded, &intent, 0)
+                .expect("staged leg reopens");
+        assert_eq!(reinspected, inspection);
+        assert_eq!(
+            inspect_atomic_private_settlement_authorized_leg_v1(&intent, 0, &reopened)
+                .expect("reopened leg inspects"),
+            inspection
+        );
+        assert!(
+            inspect_atomic_private_settlement_authorized_leg_v1(&intent, 1, &authorized).is_err(),
+            "another leg ordinal is refused"
+        );
+
+        let mut rewritten = authorized.plaintext().clone();
+        assert!(
+            rewritten
+                .outputs
+                .iter()
+                .all(|output| output.note.memo_digest == [0; 32]),
+            "the reservation fixture is unprepared"
+        );
+        for (seed, note) in (0xD0_u8..).zip(
+            rewritten
+                .inputs
+                .iter_mut()
+                .chain(rewritten.outputs.iter_mut().map(|output| &mut output.note)),
+        ) {
+            note.memo_digest = [seed; 32];
+            note.commitment = PrivacyCommitmentV1::new([seed.wrapping_add(0x10); 32]);
+        }
+        assert_ne!(&rewritten, authorized.plaintext());
+        assert_eq!(
+            norito::canonical_frame_len(&rewritten).expect("rewritten leg length"),
+            inspection.plaintext_bytes
+        );
+    }
 }
 
 #[path = "wallet/preparation.rs"]
@@ -2142,7 +2727,7 @@ mod preparation;
 pub use preparation::*;
 
 fn prepare_input_openings_from_bound_context_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     leg_ordinal: u8,
     openings: &mut [PrivateSettlementAuditNoteOpeningV1],
 ) -> Result<(), AtomicPrivateSettlementWalletErrorV1> {
@@ -2222,14 +2807,15 @@ fn prepare_outputs_from_bound_context_v1(
         output.note.commitment = derive_profiled_output_commitment_v1(&note, index, profile)
             .map_err(|_| AtomicPrivateSettlementWalletErrorV1::SecretMaterial)?;
         encrypted.push(
-            encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
+            encrypt_ivm_private_hybrid_note_with_opening_v1(
                 rng,
                 statement.pool_id,
                 program_id,
                 &note,
                 output.note.commitment,
-                output.recipient_view_key,
+                &output.recipient_view_key,
                 &output.encryption_opening.ephemeral_secret,
+                &output.encryption_opening.ml_kem_seed,
             )
             .map_err(|_| AtomicPrivateSettlementWalletErrorV1::SecretMaterial)?,
         );

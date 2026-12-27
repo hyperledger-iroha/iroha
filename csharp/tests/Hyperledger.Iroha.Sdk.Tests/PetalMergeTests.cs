@@ -148,8 +148,10 @@ public sealed class PetalMergeTests
         var stats = session.Stats;
         Assert.Equal((uint)merged.Length, stats.MergedLanes);
         Assert.True(stats.Merges >= 1);
-        // the merged atoms wait for the beacon, whose lane D the same camera reads
-        Assert.Equal(0u, session.Progress.AtomsReceived);
+        // The merged field beacon starts reception before a ring beacon arrives.
+        Assert.Contains("3", merged, StringComparison.Ordinal);
+        Assert.Equal(OnePass.Meta, session.Progress.Meta);
+        Assert.True(session.Progress.AtomsReceived >= 5 * merged.Length - 1);
         var beacon = PetalCaptureSimulator.Capture(Source(OnePass, 4), config with { Seed = 1205 });
         session.Push(beacon, 200);
         Assert.Equal(OnePass.Meta, session.Progress.Meta);
@@ -256,6 +258,25 @@ public sealed class PetalMergeTests
         var nextImage = Source(next, 0).ToLuma();
         var oldFull = PetalDecoder.Decode(oldImage).Frame!;
         var nextPartial = WithoutFields(PetalDecoder.Decode(nextImage).Frame!);
+        var nextConfirm = WithoutFields(PetalDecoder.Decode(Source(next, 4).ToLuma()).Frame!);
+        var conflict = new PetalScanSession();
+        conflict.Absorb(WithoutFields(oldFull));
+        var rejected = conflict.Push(nextImage, 10);
+        Assert.Equal(old.Meta, rejected.Progress.Meta);
+        Assert.Equal(0u, rejected.Progress.AtomsReceived);
+        Assert.Equal("D0123", rejected.Lanes);
+        Assert.Equal(4u, conflict.Stats.FieldLanes);
+        Assert.Equal((0u, 0u), (conflict.Stats.KanaTries, conflict.Stats.TurnTries));
+        Assert.Empty(conflict.HeldFrames);
+
+        // A field beacon recovered only by merging can also confirm the switch.
+        var repair = Source(next, 1).ToLuma();
+        var partial = WithoutFields(PetalDecoder.Decode(repair).Frame!);
+        Assert.Empty(conflict.Merge(repair, partial));
+        Assert.Equal("0123", conflict.Merge(repair, partial));
+        Assert.Equal(next.Meta, conflict.Progress.Meta);
+        Assert.Empty(conflict.HeldFrames);
+
         foreach (var wasComplete in new[] { false, true })
         {
             var session = new PetalScanSession();
@@ -265,6 +286,8 @@ public sealed class PetalMergeTests
             Assert.NotEmpty(session.HeldFrames);
             session.Absorb(nextPartial);
             session.Absorb(nextPartial);
+            Assert.Equal(old.Meta, session.Progress.Meta);
+            session.Absorb(nextConfirm);
             Assert.Equal(next.Meta, session.Progress.Meta);
             Assert.Empty(session.HeldFrames);
             Assert.Empty(session.Merge(nextImage, nextPartial));

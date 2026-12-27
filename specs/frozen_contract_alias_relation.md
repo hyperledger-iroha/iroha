@@ -5,7 +5,6 @@ The implementation is coupled to
 `state/authority_registry/complete/frozen_contract_aliases.rs` in `iroha_core`.
 It replaces the committed checker body with one shared sealed `RawStorageImages`
 relation and supplies the exact `world.contract_alias_bindings` frozen adapter.
-The same 217-output catalog then retains 21 explicit missing adapters.
 
 ## Original relation
 

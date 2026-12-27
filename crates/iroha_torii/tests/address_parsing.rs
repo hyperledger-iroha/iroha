@@ -928,10 +928,6 @@ async fn explorer_account_qr_returns_svg_literal() {
         )
         .await
         .unwrap();
-    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-        app.shutdown().await;
-        return;
-    }
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp
         .into_body()
@@ -953,6 +949,54 @@ async fn explorer_account_qr_returns_svg_literal() {
         svg.trim_start().starts_with("<svg"),
         "qr response should include svg payload"
     );
+    app.shutdown().await;
+}
+/// V3's 1,952-byte key must yield the same level-M symbol that the independent
+/// QR reader checks in the fixture, including its half-width I105 characters.
+#[tokio::test]
+async fn explorer_account_qr_matches_the_ml_dsa_65_symbol() {
+    let _data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
+    let bytes = hex::decode(include_str!("../../../fixtures/account/ml_dsa_public_key.hex").trim())
+        .expect("V3 public key hex");
+    let key = PublicKey::from_bytes(iroha_crypto::Algorithm::MlDsa, &bytes).expect("V3 key");
+    let canonical = AccountId::new(key.clone()).to_string();
+    let vectors: json::Value = json::from_str(include_str!(
+        "../../../fixtures/account/id_commitment_qr_vectors.json"
+    ))
+    .expect("account QR vectors");
+    let sample = &vectors["svg_sample"];
+    assert_eq!(sample["case_id"].as_str(), Some("V3"));
+    let symbol = vectors["symbols"]
+        .as_array()
+        .expect("QR symbols")
+        .iter()
+        .find(|entry| {
+            entry["case_id"] == sample["case_id"] && entry["sentinel"] == sample["sentinel"]
+        })
+        .expect("ML-DSA-65 symbol");
+    assert_eq!(symbol["literal"].as_str(), Some(canonical.as_str()));
+    let (app, _, _) = build_test_router_for_key(key);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/explorer/accounts/{}/qr",
+                    percent_encode(&canonical)
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let qr: json::Value = json::from_slice(&body).expect("account QR response");
+    assert_eq!(qr["literal"], symbol["literal"]);
+    assert_eq!(qr["canonical_id"], symbol["literal"]);
+    assert_eq!(qr["error_correction"].as_str(), Some("M"));
+    assert_eq!(qr["qr_version"], symbol["version"]);
+    assert_eq!(qr["svg"], sample["svg"]);
     app.shutdown().await;
 }
 #[tokio::test]
@@ -1324,10 +1368,14 @@ fn test_router_with_operator_key() -> (fixtures::CommittedToriiRouterRuntime, Ke
     (router, operator_key_pair)
 }
 fn build_test_router() -> (fixtures::CommittedToriiRouterRuntime, Arc<Metrics>, KeyPair) {
+    build_test_router_for_key(ACCOUNT_SIGNATORY.parse().expect("key parses"))
+}
+fn build_test_router_for_key(
+    signatory: PublicKey,
+) -> (fixtures::CommittedToriiRouterRuntime, Arc<Metrics>, KeyPair) {
     use iroha_data_model::Registrable;
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("domain parses");
-    let signatory: PublicKey = ACCOUNT_SIGNATORY.parse().expect("key parses");
     let account_id = AccountId::new(signatory);
     let account = Account::new(account_id.clone()).build(&account_id);
     let reader = Account::new(ALICE_ID.clone()).build(&account_id);

@@ -46,10 +46,14 @@ mod register_trace;
 mod registers_compact_helper;
 #[path = "../registers_merkle.rs"]
 mod registers_merkle;
+#[path = "../scalar_control_parity.rs"]
+mod scalar_control_parity;
 #[path = "../schema_registry_roundtrip.rs"]
 mod schema_registry_roundtrip;
 #[path = "../sha256_parity.rs"]
 mod sha256_parity;
+#[path = "../sha3_parity.rs"]
+mod sha3_parity;
 #[path = "../shift_ops_regression.rs"]
 mod shift_ops_regression;
 #[path = "../shifts_edge.rs"]

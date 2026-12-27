@@ -495,6 +495,56 @@ fn compare_staged_records<const WIDTH: usize>(
 }
 
 impl BlockStore {
+    /// Keep a read-only witness to each cached original before relinquishing any Windows
+    /// write handles. A retained reader denies concurrent writes, including our own.
+    /// Recovery can run before staged data and index files exist, so open the rest lazily.
+    fn checkpoint_reader<'a>(&'a mut self, scratch: &'a mut Option<Self>) -> Result<&'a mut Self> {
+        if !cfg!(windows) || self.read_only || self.fast_prevalidated_count.is_some() {
+            return Ok(self);
+        }
+        let reader = scratch.insert(Self::new(&self.path_to_blockchain));
+        reader.read_only = true;
+        for (cached, slot) in [
+            (&self.data_file, &mut reader.data_file),
+            (&self.index_file, &mut reader.index_file),
+            (&self.hashes_file, &mut reader.hashes_file),
+        ] {
+            let Some(cached) = cached else { continue };
+            let witness = FileWrap::open_read_only(cached.path.clone())?;
+            let snapshot = |file: &FileWrap| {
+                iroha_fs::FileSnapshot::of(&file.file, false).map_err(|error| io(&file.path, error))
+            };
+            if snapshot(cached)? != snapshot(&witness)? {
+                return Err(invalid(
+                    &cached.path,
+                    "portable checkpoint journal was replaced",
+                ));
+            }
+            *slot = Some(witness);
+        }
+        self.drop_cached_handles();
+        Ok(reader)
+    }
+
+    /// Bind retained custody to the same open journal across the write-to-read handoff.
+    fn checkpoint_source(&self, name: &str) -> Result<Source> {
+        let path = self.path_to_blockchain.join(name);
+        let source = Source::capture(&path).map_err(|error| io(&path, error))?;
+        for cached in [&self.data_file, &self.index_file, &self.hashes_file]
+            .into_iter()
+            .flatten()
+        {
+            if cached.path == path
+                && iroha_fs::FileSnapshot::of(&cached.file, false)
+                    .map_err(|error| io(&path, error))?
+                    != source.snapshot
+            {
+                return Err(invalid(&path, "portable checkpoint source was replaced"));
+            }
+        }
+        Ok(source)
+    }
+
     /// Reclaim redundant bootstrap journals once this active store has outgrown the immutable
     /// package. The package at H+1 retains its original closed inventory for transfer. The
     /// original body image remains necessary at every height for staged compaction recovery.
@@ -666,25 +716,23 @@ impl BlockStore {
                 "checkpoint manifest is outside the original hash journal",
             ));
         }
-        let capture = |name: &str| {
-            let path = self.path_to_blockchain.join(name);
-            Source::capture(&path).map_err(|error| io(&path, error))
-        };
+        let mut scratch = None;
+        let reader = self.checkpoint_reader(&mut scratch)?;
         let journal_sources = [
-            capture(DATA_FILE_NAME)?,
-            capture(INDEX_FILE_NAME)?,
-            capture(HASHES_FILE_NAME)?,
-            capture(COUNT_FILE_NAME)?,
+            reader.checkpoint_source(DATA_FILE_NAME)?,
+            reader.checkpoint_source(INDEX_FILE_NAME)?,
+            reader.checkpoint_source(HASHES_FILE_NAME)?,
+            reader.checkpoint_source(COUNT_FILE_NAME)?,
         ];
         let [_, _, hash_source, _] = &journal_sources;
-        if !self.checkpoint_hashes_match(hash_source, &hashes[..=count])? {
+        if !reader.checkpoint_hashes_match(hash_source, &hashes[..=count])? {
             return Err(invalid(
                 &directory,
                 "portable checkpoint hash journal changed before verification",
             ));
         }
-        let genesis_index = self.read_block_index(0)?;
-        let successor_index = self.read_block_index(manifest.height)?;
+        let genesis_index = reader.read_block_index(0)?;
+        let successor_index = reader.read_block_index(manifest.height)?;
         if genesis_index.start != 0
             || genesis_index.length != manifest.genesis_len
             || successor_index.start != manifest.genesis_len
@@ -696,7 +744,7 @@ impl BlockStore {
             ));
         }
         let mut genesis_wire = zeroed(usize::try_from(genesis_index.length)?)?;
-        self.read_block_data(genesis_index.start, &mut genesis_wire)?;
+        reader.read_block_data(genesis_index.start, &mut genesis_wire)?;
         let genesis = decode_framed_signed_block(&genesis_wire).map_err(Error::CodecAttempt)?;
         if Hash::new(&genesis_wire) != manifest.genesis_wire {
             return Err(invalid(
@@ -705,7 +753,7 @@ impl BlockStore {
             ));
         }
         let mut successor_wire = zeroed(usize::try_from(successor_index.length)?)?;
-        self.read_block_data(successor_index.start, &mut successor_wire)?;
+        reader.read_block_data(successor_index.start, &mut successor_wire)?;
         if Hash::new(&successor_wire) != manifest.successor_wire {
             return Err(invalid(
                 &directory,
@@ -744,9 +792,10 @@ impl BlockStore {
             return Ok(());
         };
         let count = usize::try_from(manifest.height)?;
-        let hash_path = self.path_to_blockchain.join(HASHES_FILE_NAME);
-        let hash_source = Source::capture(&hash_path).map_err(|error| io(&hash_path, error))?;
-        let hashes = self.read_block_hashes(0, count)?;
+        let mut scratch = None;
+        let reader = self.checkpoint_reader(&mut scratch)?;
+        let hash_source = reader.checkpoint_source(HASHES_FILE_NAME)?;
+        let hashes = reader.read_block_hashes(0, count)?;
         let (data_source, bytes) = read(
             &directory.join(STAGED[0]),
             usize::try_from(manifest.genesis_len + manifest.successor_len)?,
@@ -1135,6 +1184,16 @@ impl Kura {
         }
         let count =
             usize::try_from(manifest.height).map_err(|error| proof::storage_error(error.into()))?;
+        let mut scratch = None;
+        // Fast initialization has already opened all three originals read-only.
+        // Keep those exact handles for subsequent emergency snapshot mapping.
+        let reader = if self.emergency_fast_startup_enabled() {
+            &mut *store
+        } else {
+            store
+                .checkpoint_reader(&mut scratch)
+                .map_err(proof::storage_error)?
+        };
         let mut sources = Vec::new();
         for name in [
             DATA_FILE_NAME,
@@ -1142,12 +1201,13 @@ impl Kura {
             HASHES_FILE_NAME,
             COUNT_FILE_NAME,
         ] {
-            let path = store.path_to_blockchain.join(name);
             sources.push(
-                Source::capture(&path).map_err(|error| proof::storage_error(io(&path, error)))?,
+                reader
+                    .checkpoint_source(name)
+                    .map_err(proof::storage_error)?,
             );
         }
-        let journal = store
+        let journal = reader
             .read_block_hashes(0, count)
             .map_err(proof::storage_error)?;
         if journal
@@ -1157,7 +1217,7 @@ impl Kura {
         {
             return fail(&directory, "portable checkpoint observer journal changed");
         }
-        let slot = store.read_block_index(0).map_err(proof::storage_error)?;
+        let slot = reader.read_block_index(0).map_err(proof::storage_error)?;
         if slot.start != 0 || slot.length != manifest.genesis_len {
             return fail(&directory, "portable checkpoint genesis source changed");
         }
@@ -1165,7 +1225,7 @@ impl Kura {
             usize::try_from(slot.length).map_err(|error| proof::storage_error(error.into()))?,
         )
         .map_err(proof::storage_error)?;
-        store
+        reader
             .read_block_data(0, &mut bytes)
             .map_err(proof::storage_error)?;
         if Hash::new(&bytes) != manifest.genesis_wire {

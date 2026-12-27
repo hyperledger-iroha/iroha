@@ -7,20 +7,26 @@ advanced callers.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Protocol, Union
 
 from .address import (
     AccountAddress,
     AccountAddressError,
-    i105_discriminant_from_sentinel,
+    CurveId,
     normalize_i105_discriminant,
 )
 from .address import (
+    is_asset_balance_scope as _is_asset_balance_scope,
     require_canonical_asset_definition_id as _strict_exact_asset_definition_id,
 )
 from .crypto import NetworkId, _require_network_id, hash_blake2b_32
 from .numeric_v1 import NumericV1Codec
+from .torii_client_pipeline_status import (
+    _transaction_receipt_hash_hex,
+    _validate_transaction_wait_options,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .tx import QuantityLike
@@ -88,12 +94,8 @@ def _strict_exact_i105_account_id(value: Any, context: str) -> str:
     if not isinstance(value, str) or not value or value.strip() != value or "@" in value:
         raise ValueError(f"{context} must be an exact canonical I105 account id")
     try:
-        discriminant = i105_discriminant_from_sentinel(value)
-        if discriminant is None:
-            raise AccountAddressError("missing canonical I105 sentinel")
-        address = AccountAddress.parse_encoded(value, expected_discriminant=discriminant)
-        if address.to_i105(discriminant) != value:
-            raise AccountAddressError("noncanonical I105 spelling")
+        # Exact canonical spelling under the chain the literal carries.
+        AccountAddress.parse_encoded(value)
     except AccountAddressError as error:
         raise ValueError(
             f"{context} must be an exact canonical I105 account id"
@@ -288,11 +290,18 @@ def _strict_nexus_lane_config(
 
 
 class NexusAppError(RuntimeError):
-    """Typed error raised by :class:`NexusAppClient`."""
+    """A facade error with the local hash on submission, receipt and wait failures.
 
-    def __init__(self, code: str, message: str):
+    The hash identifies what to reconcile. It does not prove that Torii received
+    or accepted the transaction.
+    """
+
+    def __init__(
+        self, code: str, message: str, *, signed_transaction_hash_hex: Optional[str] = None
+    ):
         super().__init__(message)
         self.code = code
+        self.signed_transaction_hash_hex = signed_transaction_hash_hex
 
 
 @dataclass(frozen=True)
@@ -356,8 +365,8 @@ class NexusConnectSession:
             self.app_public_key, "NexusConnectSession.app_public_key"
         )
         nonce = _bytes(self.nonce, "NexusConnectSession.nonce")
-        if len(app_public_key) != 32 or not any(app_public_key):
-            raise ValueError("NexusConnectSession.app_public_key must be 32 nonzero bytes")
+        if len(app_public_key) != 1184 or not any(app_public_key):
+            raise ValueError("NexusConnectSession.app_public_key must be a nonzero 1184-byte ML-KEM-768 key")
         if len(nonce) != 16 or not any(nonce):
             raise ValueError("NexusConnectSession.nonce must be 16 nonzero bytes")
         if not isinstance(self.sid, str) or not self.sid or self.sid != self.sid.strip():
@@ -417,8 +426,8 @@ class NexusSignableTransaction:
     payload_bytes: bytes
     payload_hash_hex: str
     authority: str
+    signature_algorithm: str
     signing_public_key: Optional[bytes] = None
-    signature_algorithm: str = "ed25519"
     native: Any = None
 
 
@@ -435,7 +444,7 @@ class NexusWalletSignature:
     """Wallet signature response."""
 
     signature: bytes
-    algorithm: str = "ed25519"
+    algorithm: str
 
 
 @dataclass(frozen=True)
@@ -537,21 +546,34 @@ _TRANSACTION_WAIT_OPTION_FIELDS = frozenset(
         "on_status",
     }
 )
+# Match iroha_data_model::transaction::DEFAULT_TRANSACTION_TIME_TO_LIVE.
+_DEFAULT_TRANSACTION_TTL_MS = 100_000
 
 
-def _transaction_wait_options(value: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def _transaction_wait_options(
+    value: Optional[Mapping[str, Any]], *, wait: bool,
+) -> dict[str, Any]:
+    if type(wait) is not bool:
+        raise NexusAppError("invalid_wait_options", "wait must be a boolean")
     if value is None:
         return {}
     if not isinstance(value, Mapping):
         raise NexusAppError("invalid_wait_options", "wait_options must be a mapping")
-    unsupported = [key for key in value if key not in _TRANSACTION_WAIT_OPTION_FIELDS]
+    options = dict(value)
+    unsupported = [key for key in options if key not in _TRANSACTION_WAIT_OPTION_FIELDS]
     if unsupported:
         raise NexusAppError(
             "invalid_wait_options",
             "wait_options contains unsupported fields: "
             + ", ".join(sorted(repr(key) for key in unsupported)),
         )
-    return dict(value)
+    if not wait and options:
+        raise NexusAppError("invalid_wait_options", "wait_options require wait=True")
+    try:
+        _validate_transaction_wait_options(**options, submitting=True)
+    except (TypeError, ValueError) as exc:
+        raise NexusAppError("invalid_wait_options", str(exc)) from exc
+    return options
 
 
 def _exact_account_id_for_chain(
@@ -598,29 +620,27 @@ def _source_asset_owner(source_asset_id: Any) -> str:
             "invalid_account_id",
             "transfer source asset must contain one canonical owner account",
         )
-    if len(parts) == 3:
-        prefix = "dataspace:"
-        scope = parts[2]
-        digits = scope[len(prefix) :] if scope.startswith(prefix) else ""
-        if (
-            not digits
-            or not digits.isascii()
-            or not digits.isdecimal()
-            or (len(digits) > 1 and digits[0] == "0")
-            or int(digits) > (1 << 64) - 1
-        ):
-            raise NexusAppError(
-                "invalid_account_id",
-                "transfer source asset scope must be a canonical dataspace:<u64> suffix",
-            )
+    if len(parts) == 3 and not _is_asset_balance_scope(parts[2]):
+        raise NexusAppError(
+            "invalid_account_id",
+            "transfer source asset scope must be a canonical dataspace:<u64> suffix",
+        )
     return parts[1]
 
 
-def _account_ed25519_public_key(
+def _single_key_account(
     account_id: str,
     expected_chain_discriminant: int,
-) -> bytes:
-    from .address import AccountAddress, ControllerPayload, CurveId
+) -> tuple[str, AccountAddress]:
+    """The signing algorithm and parsed ID of a single-key account.
+
+    The algorithm is the ID's clear curve byte. The ID carries no key: the key
+    comes from the configuration or the Connect approval and is bound by
+    :func:`_require_account_signing_key` (specs/account_id_commitment.md sections
+    6.4 and 6.7).
+    """
+
+    from .crypto import SUPPORTED_CRYPTO_ALGORITHMS
 
     try:
         exact = _exact_account_id_for_chain(
@@ -635,27 +655,26 @@ def _account_ed25519_public_key(
     except Exception as exc:
         raise NexusAppError(
             "missing_signing_public_key",
-            "approved account must be a canonical single-key Ed25519 I105 account",
+            "approved account must be a canonical single-key I105 account",
         ) from exc
-    controller = address.controller
-    if (
-        not isinstance(controller, ControllerPayload)
-        or controller.tag != ControllerPayload.CONTROLLER_SINGLE_KEY_TAG
-        or controller.curve != CurveId.ED25519
-    ):
+    curve = address.curve
+    algorithm = next(
+        (name for name in SUPPORTED_CRYPTO_ALGORITHMS if curve is not None and _curve_of(name) == curve),
+        None,
+    )
+    if algorithm is None:
         raise NexusAppError(
             "missing_signing_public_key",
-            "approved account must be a canonical single-key Ed25519 I105 account",
+            "approved account must be a canonical single-key I105 account",
         )
-    public_key = bytes(controller.public_key)
-    return _validate_ed25519_public_key(public_key, "approved Ed25519 public key")
+    return algorithm, address
 
 
-def _validate_ed25519_public_key(value: BytesLike, field: str) -> bytes:
-    public_key = _bytes(value, field)
-    if len(public_key) != 32:
-        raise NexusAppError("invalid_signing_public_key", f"{field} must be 32 bytes")
-    return public_key
+def _curve_of(algorithm: str) -> Optional[CurveId]:
+    try:
+        return CurveId.from_algorithm(algorithm)
+    except AccountAddressError:
+        return None
 
 
 def _resolve_signing_public_key(
@@ -675,158 +694,100 @@ def _require_account_signing_key(
     expected_chain_discriminant: int,
     *sources: tuple[str, Optional[BytesLike]],
 ) -> bytes:
-    account_public_key = _account_ed25519_public_key(
+    """The one key that controls ``authority``, from the sources that name it.
+
+    Every supplied key must bind the account (``AccountId::new(key) == account``);
+    at least one source must supply it, since the ID carries none.
+    """
+
+    algorithm, address = _single_key_account(
         authority,
         expected_chain_discriminant,
     )
+    account_public_key: Optional[bytes] = None
     for field, value in sources:
         if value is None:
             continue
-        supplied = _validate_ed25519_public_key(value, field)
-        if supplied != account_public_key:
+        supplied = _bytes(value, field)
+        if not address.binds_single_key(supplied, algorithm):
             raise NexusAppError(
                 "approval_account_mismatch",
                 f"{field} does not control the approved/authority account",
             )
+        account_public_key = supplied if account_public_key is None else account_public_key
+    if account_public_key is None:
+        raise NexusAppError(
+            "missing_signing_public_key",
+            "an account public key is required: the account ID carries none",
+        )
     return account_public_key
 
 
-def _normalize_algorithm(algorithm: Any) -> str:
-    if algorithm is None:
-        return "ed25519"
-    if not isinstance(algorithm, str):
+def _require_account_algorithm(algorithm: Any, expected: str) -> str:
+    if not isinstance(algorithm, str) or algorithm != expected:
         raise NexusAppError(
             "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
+            f"signature algorithm must match the account controller ({expected})",
         )
-    if not algorithm or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in algorithm):
-        raise NexusAppError(
-            "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
-        )
-    if algorithm != algorithm.strip():
-        raise NexusAppError(
-            "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
-        )
-    if algorithm != "ed25519":
-        raise NexusAppError(
-            "unsupported_signature_algorithm",
-            f"unsupported signature algorithm {algorithm}",
-        )
-    return "ed25519"
+    return algorithm
 
 
-_RETIRED_SUBMISSION_HASH_FIELDS = frozenset(
-    {
-        "hash_hex",
-        "hashHex",
-        "transaction_hash_hex",
-        "transactionHashHex",
-        "entrypoint_hash_hex",
-        "entrypointHashHex",
-        "transaction_hash",
-        "transactionHash",
-        "signed_transaction_hash_hex",
-        "signedTransactionHashHex",
-        "signedTransactionHash",
-        "entrypointHash",
-        "hash",
-        "tx_hash",
-        "txHash",
-    }
-)
-
-
-def _submission_hash_hex(submission: Any) -> Optional[str]:
+def _snapshot_submission(submission: Any, hash_hex: str) -> Optional[dict[str, Any]]:
+    """Bind the returned receipt to the local hash before a waiter can reuse it."""
     if submission is None:
         return None
-    if not isinstance(submission, Mapping):
+    try:
+        if not isinstance(submission, Mapping):
+            raise ValueError("transaction receipt must be a mapping")
+        receipt = dict(submission)
+        payload = receipt.get("payload")
+        if isinstance(payload, Mapping):
+            receipt["payload"] = dict(payload)
+        submitted_hash_hex = _transaction_receipt_hash_hex(receipt)
+    except Exception as exc:
         raise NexusAppError(
-            "invalid_transaction_hash",
-            "Torii submission response must be an exact mapping",
-        )
-    retired_root = sorted(
-        set(submission)
-        & (
-            _RETIRED_SUBMISSION_HASH_FIELDS
-            | {
-                "entrypoint_hash",
-                "signed_transaction_hash",
-                "signedTransactionHash",
-            }
-        )
-    )
-    if retired_root:
+            "invalid_transaction_hash", str(exc), signed_transaction_hash_hex=hash_hex
+        ) from exc
+    if submitted_hash_hex != hash_hex:
         raise NexusAppError(
-            "invalid_transaction_hash",
-            f"Torii submission response contains noncanonical root hash field {retired_root[0]}",
+            "transaction_hash_mismatch",
+            f"Torii returned transaction hash {submitted_hash_hex} but local hash is {hash_hex}",
+            signed_transaction_hash_hex=hash_hex,
         )
-    payload = submission.get("payload")
-    if payload is None:
-        return None
-    if not isinstance(payload, Mapping):
-        raise NexusAppError(
-            "invalid_transaction_hash",
-            "Torii submission response.payload must be an exact mapping",
-        )
-    retired_payload = sorted(set(payload) & _RETIRED_SUBMISSION_HASH_FIELDS)
-    if retired_payload:
-        raise NexusAppError(
-            "invalid_transaction_hash",
-            f"Torii submission response.payload contains retired hash field {retired_payload[0]}",
-        )
-    signed_transaction_hash = payload.get("signed_transaction_hash")
-    if signed_transaction_hash is not None:
-        _exact_transaction_hash_hex(
-            signed_transaction_hash,
-            "submission.payload.signed_transaction_hash",
-        )
-    entrypoint_hash = payload.get("entrypoint_hash")
-    if entrypoint_hash is None:
-        return None
-    return _exact_transaction_hash_hex(
-        entrypoint_hash,
-        "submission.payload.entrypoint_hash",
-    )
+    return receipt
 
 
-def _normalize_signature(value: Union[NexusWalletSignature, Mapping[str, Any], BytesLike]) -> NexusWalletSignature:
+def _normalize_signature(value: Union[NexusWalletSignature, Mapping[str, Any], BytesLike], expected: str) -> NexusWalletSignature:
     if isinstance(value, NexusWalletSignature):
         signature = value
     elif isinstance(value, Mapping):
-        algorithm = _normalize_algorithm(value.get("algorithm", "ed25519"))
+        algorithm = _require_account_algorithm(value.get("algorithm"), expected)
         payload = value.get("signature", value.get("bytes", value.get("payload")))
         signature = NexusWalletSignature(_bytes(payload, "signature"), algorithm)
     else:
-        signature = NexusWalletSignature(_bytes(value, "signature"), "ed25519")
-    _normalize_algorithm(signature.algorithm)
-    if len(signature.signature) != 64:
-        raise NexusAppError(
-            "invalid_signature",
-            f"Ed25519 signature must be 64 bytes, got {len(signature.signature)}",
-        )
-    return NexusWalletSignature(signature.signature, "ed25519")
+        signature = NexusWalletSignature(_bytes(value, "signature"), expected)
+    _require_account_algorithm(signature.algorithm, expected)
+    return signature
 
 
-def _validate_ed25519_signature_for_payload(
+def _validate_signature_for_payload(
     public_key: bytes,
     payload_bytes: bytes,
-    signature: bytes,
+    signature: NexusWalletSignature,
 ) -> None:
-    from .crypto import verify_ed25519
+    from .crypto import verify
 
     try:
-        verified = verify_ed25519(public_key, hash_blake2b_32(payload_bytes), signature)
+        verified = verify(signature.algorithm, public_key, hash_blake2b_32(payload_bytes), signature.signature)
     except Exception as exc:
         raise NexusAppError(
             "invalid_signature",
-            "Ed25519 signature does not verify for the signable payload",
+            "Account signature does not verify for the signable payload",
         ) from exc
     if not verified:
         raise NexusAppError(
             "invalid_signature",
-            "Ed25519 signature does not verify for the signable payload",
+            "Account signature does not verify for the signable payload",
         )
 
 
@@ -894,7 +855,6 @@ class DefaultNexusTransactionCodec:
         signature: NexusWalletSignature,
         signing_public_key: bytes,
     ) -> Mapping[str, Any]:
-        _ = signing_public_key
         builder = signable.native
         if builder is None or not hasattr(builder, "build_with_signature"):
             raise NexusAppError(
@@ -902,7 +862,7 @@ class DefaultNexusTransactionCodec:
                 "native transaction builder is required to finalize a wallet-signed transaction",
             )
         try:
-            envelope = builder.build_with_signature(signature.signature)
+            envelope = builder.build_with_signature(signature.signature, bytes(signing_public_key))
         except Exception as exc:  # pragma: no cover - native error formatting
             raise NexusAppError("invalid_signature", str(exc)) from exc
         return {
@@ -963,6 +923,8 @@ class DefaultNexusConnectTransport:
             ConnectPermissions,
             ConnectSession,
             ConnectSessionKeys,
+            ConnectSessionState,
+            decode_connect_account_public_key,
             generate_connect_sid,
             verify_connect_approval_signature,
         )
@@ -1025,28 +987,16 @@ class DefaultNexusConnectTransport:
                     "The first wallet frame must be exactly one approval",
                 )
             approval = frame.control
-            try:
-                _normalize_algorithm(approval.algorithm)
-            except NexusAppError as exc:
-                raise NexusAppError(
-                    "unsupported_signature_algorithm",
-                    f"unsupported Connect approval signature algorithm {approval.algorithm}",
-                ) from exc
-            account_public_key = _account_ed25519_public_key(
-                approval.account_id,
-                config.account_chain_discriminant,
+            # The approval names its account key (specs/account_id_commitment.md
+            # section 6.4); the native verifier below binds it to the account.
+            _, approval_public_key = decode_connect_account_public_key(
+                approval.account_public_key
             )
-            if config.signing_public_key is not None:
-                configured_public_key = _validate_ed25519_public_key(
-                    config.signing_public_key,
-                    "config.signing_public_key",
-                )
-                if configured_public_key != account_public_key:
-                    raise NexusAppError(
-                        "approval_account_mismatch",
-                        "configured signing key does not control the approved account",
-                    )
-            signing_public_key = account_public_key
+            signing_public_key = _require_account_signing_key(
+                approval.account_id, config.account_chain_discriminant,
+                ("Connect approval account_public_key", approval_public_key),
+                ("config.signing_public_key", config.signing_public_key),
+            )
             if not session.token_relay:
                 raise NexusAppError(
                     "connect_approval_invalid",
@@ -1058,8 +1008,9 @@ class DefaultNexusConnectTransport:
                     sid=state.preview.sid_bytes,
                     app_public_key=state.preview.app_key_pair.public_key,
                     nonce=state.preview.nonce,
-                    wallet_public_key=approval.wallet_public_key,
+                    wallet_ciphertext=approval.wallet_ciphertext,
                     account_id=approval.account_id,
+                    account_public_key=approval.account_public_key,
                     permissions=approval.permissions,
                     proof=approval.proof,
                     relay_token=session.token_relay,
@@ -1076,12 +1027,22 @@ class DefaultNexusConnectTransport:
                     "connect_approval_invalid",
                     "Connect approval signature verification failed",
                 )
-            keys = ConnectSessionKeys.derive(
-                local_private_key=state.preview.app_key_pair.private_key,
-                peer_public_key=approval.wallet_public_key,
+            keys = ConnectSessionKeys.decapsulate(
+                private_key=state.preview.app_key_pair.private_key,
+                wallet_ciphertext=approval.wallet_ciphertext,
                 sid=state.preview.sid_bytes,
             )
-            state.connect_session = ConnectSession(sid=state.preview.sid_bytes, keys=keys)
+            # Open and Approve consumed sequence one in their respective directions.
+            state.connect_session = ConnectSession.from_state(
+                keys=keys,
+                state=ConnectSessionState(
+                    sid=state.preview.sid_bytes,
+                    next_sequence_app_to_wallet=2,
+                    next_sequence_wallet_to_app=2,
+                    last_received_app_to_wallet=1,
+                    last_received_wallet_to_app=1,
+                ),
+            )
             state.approved_account = approval.account_id
             state.signing_public_key = bytes(signing_public_key)
             return {
@@ -1269,9 +1230,9 @@ class NexusAppClient:
         return NexusApprovedAccount(account, bytes(signing_public_key_bytes), updated)
 
     def build_transfer_draft(self, input: NexusTransferInput) -> NexusTransferDraft:
-        """Build a canonical signable transfer payload."""
+        """Build a signable transfer and retain its resolved timing and JSON inputs."""
 
-        from .tx import _normalize_quantity
+        from .tx import TransactionConfig, _ensure_creation_time_ms, _normalize_quantity, _thaw_json
 
         if self.config.authority is not None:
             _exact_account_id_for_chain(
@@ -1306,6 +1267,27 @@ class NexusAppClient:
             quantity = _normalize_quantity(input.quantity)
         except (TypeError, ValueError) as exc:
             raise NexusAppError("invalid_quantity", str(exc)) from exc
+        # Stage the same validated inputs for the native and delegated codecs.
+        # Keep the reusable draft separate from both caller and codec storage.
+        config = TransactionConfig(
+            network_id=self.config.network_id,
+            chain_discriminant=self.config.account_chain_discriminant,
+            authority=authority,
+            fee_payment=input.fee_payment,
+            metadata=input.metadata,
+            creation_time_ms=input.creation_time_ms,
+            ttl_ms=_DEFAULT_TRANSACTION_TTL_MS if input.ttl_ms is None else input.ttl_ms,
+            nonce=input.nonce,
+        )
+        resolved = replace(
+            input,
+            authority=authority,
+            quantity=quantity,
+            fee_payment=_thaw_json(config.fee_payment),
+            metadata=_thaw_json(config.metadata),
+            creation_time_ms=_ensure_creation_time_ms(config),
+            ttl_ms=config.ttl_ms,
+        )
         payload_input = {
             "network_id": self.config.network_id,
             "account_chain_discriminant": self.config.account_chain_discriminant,
@@ -1313,11 +1295,11 @@ class NexusAppClient:
             "source_asset_id": input.source_asset_id,
             "quantity": quantity,
             "destination_account_id": destination,
-            "fee_payment": input.fee_payment,
-            "metadata": input.metadata,
-            "creation_time_ms": input.creation_time_ms,
-            "ttl_ms": input.ttl_ms,
-            "nonce": input.nonce,
+            "fee_payment": _thaw_json(config.fee_payment),
+            "metadata": _thaw_json(config.metadata),
+            "creation_time_ms": resolved.creation_time_ms,
+            "ttl_ms": config.ttl_ms,
+            "nonce": config.nonce,
         }
         signing_public_key = _resolve_signing_public_key(
             authority,
@@ -1363,12 +1345,10 @@ class NexusAppClient:
             payload_hash_hex=payload_hash_hex,
             authority=authority,
             signing_public_key=signing_public_key,
+            signature_algorithm=_single_key_account(authority, self.config.account_chain_discriminant)[0],
             native=native,
         )
-        return NexusTransferDraft(
-            replace(input, authority=authority, quantity=quantity),
-            signable,
-        )
+        return NexusTransferDraft(resolved, signable)
 
     def request_signature(
         self,
@@ -1412,9 +1392,12 @@ class NexusAppClient:
             ("Connect session signing_public_key", session.signing_public_key),
             ("config.signing_public_key", self.config.signing_public_key),
         )
-        _normalize_algorithm(signable.signature_algorithm)
+        expected, _ = _single_key_account(signable.authority, self.config.account_chain_discriminant)
+        _require_account_algorithm(signable.signature_algorithm, expected)
         response = self.connect_transport.request_signature(session, signable, self.config)
-        return _normalize_signature(response)
+        signature = _normalize_signature(response, expected)
+        _validate_signature_for_payload(signable.signing_public_key, signable.payload_bytes, signature)
+        return signature
 
     def finalize_and_submit(
         self,
@@ -1427,14 +1410,17 @@ class NexusAppClient:
         """Finalize, submit, and optionally wait for status.
 
         Custom codecs must return a mapping containing the signed transaction and its exact
-        canonical 32-byte transaction hash matching ``[0-9a-f]{63}[13579bdf]``; the final odd
-        nibble is the Iroha ``HashOf`` marker. The SDK cannot infer the hash domain from opaque bare
-        or versioned signed bytes and therefore fails closed when the hash is absent.
+        canonical 32-byte transaction hash matching ``[0-9a-f]{63}[13579bdf]``. The final odd
+        nibble is the Iroha ``HashOf`` marker. ToriiClient binds that assertion to the
+        authenticated wire before dispatch, even for an empty acknowledgment.
+        With ``wait=True``, a custom Torii waiter must return the matching global,
+        state-resolved ``Applied`` pipeline response at a positive block height.
         """
 
-        options = _transaction_wait_options(wait_options)
-        _normalize_algorithm(signable.signature_algorithm)
-        normalized = _normalize_signature(signature)
+        options = _transaction_wait_options(wait_options, wait=wait)
+        expected, _ = _single_key_account(signable.authority, self.config.account_chain_discriminant)
+        _require_account_algorithm(signable.signature_algorithm, expected)
+        normalized = _normalize_signature(signature, expected)
         if self.transaction_codec is None or not hasattr(self.transaction_codec, "finalize_signed_transaction"):
             raise NexusAppError(
                 "transaction_codec_unavailable",
@@ -1446,10 +1432,10 @@ class NexusAppClient:
             ("signable.signing_public_key", signable.signing_public_key),
             ("config.signing_public_key", self.config.signing_public_key),
         )
-        _validate_ed25519_signature_for_payload(
+        _validate_signature_for_payload(
             signing_public_key,
             signable.payload_bytes,
-            normalized.signature,
+            normalized,
         )
         finalized = self.transaction_codec.finalize_signed_transaction(
             signable,
@@ -1474,29 +1460,99 @@ class NexusAppClient:
             "transaction finalizer hash_hex",
         )
 
-        submission = None
-        status = None
-        if self.torii_client is not None:
-            try:
-                submission = self.torii_client.submit_transaction(signed_transaction)
-            except Exception as exc:  # pragma: no cover - transport dependent
-                raise NexusAppError("submit_failed", str(exc)) from exc
-            submitted_hash_hex = _submission_hash_hex(submission)
-            if submitted_hash_hex and submitted_hash_hex != hash_hex:
-                raise NexusAppError(
-                    "transaction_hash_mismatch",
-                    f"Torii returned transaction hash {submitted_hash_hex} but local hash is {hash_hex}",
-                )
-            if wait and hasattr(self.torii_client, "wait_for_transaction_status"):
-                try:
-                    status = self.torii_client.wait_for_transaction_status(hash_hex, **options)
-                except Exception as exc:  # pragma: no cover - transport dependent
-                    raise NexusAppError("status_wait_failed", str(exc)) from exc
-        else:
+        from asyncio import CancelledError
+
+        torii = self.torii_client
+        if torii is None:
             raise NexusAppError(
                 "torii_client_unavailable",
                 "Torii client is required to submit the signed transaction",
             )
+        # Resolve the waiter before dispatch. A custom submitter can change its
+        # attributes, and discovering a missing waiter after POST is too late.
+        waiter = None
+        if wait:
+            try:
+                waiter = getattr(torii, "wait_for_transaction_status", None)
+            except Exception as exc:
+                raise NexusAppError("status_wait_unavailable", str(exc)) from exc
+            if not callable(waiter):
+                raise NexusAppError(
+                    "status_wait_unavailable",
+                    "wait=True requires a callable Torii transaction status waiter",
+                )
+
+        try:
+            return self._submit_once(torii, signed_transaction, hash_hex, waiter, options)
+        except (KeyboardInterrupt, CancelledError) as exc:
+            # An interrupt can arrive after POST and before a receipt exists.
+            # Preserve cancellation semantics and the identity needed to reconcile.
+            exc.signed_transaction_hash_hex = hash_hex
+            raise
+
+    @staticmethod
+    def _submit_once(
+        torii: Any,
+        signed_transaction: bytes,
+        hash_hex: str,
+        waiter: Optional[Callable[..., Any]],
+        options: Mapping[str, Any],
+    ) -> NexusTransferReceipt:
+        """Dispatch once and reconcile only the original transaction hash."""
+        from .client import (
+            ToriiClient,
+            _invoke_transaction_waiter,
+            _normalize_public_pipeline_status,
+        )
+
+        try:
+            if isinstance(torii, ToriiClient):
+                submission = torii._submit_signed_transaction(signed_transaction, hash_hex)
+            else:
+                submission = torii.submit_transaction(signed_transaction)
+        except Exception as exc:
+            raise NexusAppError(
+                "submit_failed", str(exc), signed_transaction_hash_hex=hash_hex
+            ) from exc
+        submission = _snapshot_submission(submission, hash_hex)
+
+        status = None
+        if waiter is not None:
+            timeout = options.get("timeout")
+            deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+            def wait_error(code: str, message: str) -> NexusAppError:
+                return NexusAppError(code, message, signed_transaction_hash_hex=hash_hex)
+
+            def check_deadline() -> None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    message = f"status wait for submitted transaction {hash_hex} timed out"
+                    raise wait_error("status_wait_failed", message) from TimeoutError(message)
+
+            try:
+                observation = _invoke_transaction_waiter(
+                    waiter, hash_hex, options, deadline=deadline, clock=time.monotonic
+                )
+            except Exception as exc:
+                check_deadline()
+                raise wait_error("status_wait_failed", str(exc)) from exc
+            check_deadline()
+            try:
+                status = _normalize_public_pipeline_status(observation, hash_hex)
+            except Exception as exc:
+                # A delegated mapping can fail while yielding fields.
+                check_deadline()
+                raise wait_error("status_wait_non_applied", str(exc)) from exc
+            check_deadline()
+            if (
+                status["scope"] != "global"
+                or status["resolved_from"] != "state"
+                or status["status"]["kind"] != "Applied"
+            ):
+                raise wait_error(
+                    "status_wait_non_applied",
+                    "Torii status waiter returned before global state-resolved Applied finality",
+                )
 
         return NexusTransferReceipt(
             signed_transaction=signed_transaction,
@@ -1515,6 +1571,7 @@ class NexusAppClient:
     ) -> NexusTransferReceipt:
         """One-call transfer wrapper over draft, signature, finalization, submit, and wait."""
 
+        options = _transaction_wait_options(wait_options, wait=wait)
         for context, account in (
             ("Connect session approved account", session.approved_account),
             ("transfer authority", input.authority),
@@ -1544,7 +1601,7 @@ class NexusAppClient:
             signable,
             signature,
             wait=wait,
-            wait_options=wait_options,
+            wait_options=options,
         )
 
 __all__ = [

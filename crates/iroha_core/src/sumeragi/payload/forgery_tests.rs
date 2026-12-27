@@ -41,6 +41,9 @@ fn carrier(
 
 #[test]
 fn valid_forgery_keeps_exact_original_inputs_and_uses_canonical_candidate_time() {
+    // Retired setup generations share the measured pool. Keep them alive across
+    // the recheck so a collector on another test thread cannot refund the baseline.
+    let _state_retirement = crossbeam_epoch::pin();
     let (chain, keys) = active_member_chain();
     let view = chain.state().view();
     let parent = view.latest_block().unwrap().unwrap();
@@ -56,6 +59,7 @@ fn valid_forgery_keeps_exact_original_inputs_and_uses_canonical_candidate_time()
     let encoded = selected[0].entrypoint_bytes();
     let budget = view.execution_budget();
     let baseline = budget.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     recheck_sccp_forgery_for_proposal(&view, assembly, &mut selected, &MergeProposal::default())
         .unwrap();
     assert_eq!(selected.len(), 1);
@@ -307,14 +311,16 @@ fn stale_fifo_forgery_spends_no_count_bytes_or_quota_and_retains_original_lease(
             let selection = queue
                 .begin_pending_payload_selection(state, state.state_view_generation())
                 .unwrap();
-            let mut selected = select(
+            let mut selected = select_with_input_limit(
                 &view,
                 &queue,
                 budget,
+                usize::MAX,
                 &MergeProposal::default(),
                 Duration::from_millis(3_102),
             )
-            .unwrap();
+            .unwrap()
+            .transactions;
             assert_eq!(
                 selected.len(),
                 1,
@@ -520,6 +526,7 @@ fn only_now_genuine_queued_evidence_cannot_authorize_an_empty_proposal() {
 
 #[test]
 fn physical_pairing_refusal_preserves_selected_input_and_publication_cause() {
+    let _state_retirement = crossbeam_epoch::pin();
     let (chain, keys) = active_member_chain();
     let view = chain.state().view();
     let parent = view.latest_block().unwrap().unwrap();
@@ -534,6 +541,7 @@ fn physical_pairing_refusal_preserves_selected_input_and_publication_cause() {
     let encoded = selected[0].entrypoint_bytes();
     let pool = view.execution_budget();
     let before = pool.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     let layout = iroha_crypto::bls::consensus::ConsensusAggregateScratch::<()>::backing_layout();
     let (result, observed) = crate::test_allocations::refuse_one_layout_during(layout, || {
         recheck_sccp_forgery_for_proposal(&view, assembly, &mut selected, &MergeProposal::default())

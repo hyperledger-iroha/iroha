@@ -12,9 +12,9 @@ use iroha_data_model::{
     repo::{RepoCashLeg, RepoCollateralLeg, RepoGovernance},
 };
 
-const ALICE: &str = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
-const BOB: &str = "sorauﾛ1P58ﾊt2MaｺxhpﾄｽﾅｲｼKヰkDﾑｱjｴｴ9GFﾉﾌkrｽRzﾑﾌxKBMEBH";
-const CUSTODIAN: &str = "sorauﾛ1Q3ﾘヰｴﾀknﾀﾏｾｳﾚﾒﾎvﾘEPｶﾉPmｼMﾘｱﾂSNFsｶヱeﾒyヰﾜPD63RA";
+const ALICE: &str = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
+const BOB: &str = "soraQﾌﾋfhﾀﾄｲRRﾋｾS3nﾈ6oﾈﾖｹ1gXﾆYﾛﾕb5ヰ5Hﾒｲ5dk3EsDﾌYwD7Wｱﾎﾑｹﾅｹﾐ6vGRN5S9R3";
+const CUSTODIAN: &str = "soraQﾌｷヱ9ﾅヰｺTﾘｦbQﾉﾘﾂZRﾐZq9vヱvMZﾈMXﾘヱNf4ﾌ1ﾐ2tkgﾍﾛｽﾑｻSﾃﾃHuSoKﾓﾍﾃｻJ65FRC";
 const BOND: &str = "7cgpbDVabB1g8uax9JkhGckEHwfe";
 const USD: &str = "4eaant86faGEgeH21U4qTTfpvwSb";
 const EUR: &str = "5n4HJrqdiJkuFTa2Kmx2DvXnBkos";

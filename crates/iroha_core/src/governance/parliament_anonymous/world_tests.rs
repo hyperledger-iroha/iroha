@@ -84,19 +84,26 @@ fn world_with(driver: &Driver) -> World {
     world
 }
 
+fn chain() -> ChainId {
+    ChainId::from("parliament-anonymous-world-tests")
+}
+
 /// A State on the driver's network over [`world_with`].
 fn state_with(driver: &Driver) -> State {
     State::new_with_chain_and_network_id_for_testing(
         world_with(driver),
         crate::kura::Kura::blank_kura_for_testing(),
         crate::query::store::LiveQueryStore::start_test(),
-        ChainId::from("parliament-anonymous-world-tests"),
+        chain(),
         network(),
     )
 }
 
 /// `member`'s direct signed input carrying `input` alone.
-fn signed(member: &AccountId, input: RegisterParliamentCredentialV1) -> SignedTransaction {
+pub(super) fn signed(
+    member: &AccountId,
+    input: RegisterParliamentCredentialV1,
+) -> SignedTransaction {
     TransactionBuilder::new(
         network(),
         member.clone(),
@@ -108,10 +115,15 @@ fn signed(member: &AccountId, input: RegisterParliamentCredentialV1) -> SignedTr
 
 /// Arm `signed` as the executor does right before its sole instruction, at input 3.
 fn arm(tx: &mut StateTransaction<'_, '_>, signed: &SignedTransaction) {
+    arm_at(tx, signed, 3);
+}
+
+/// Arm the exact signed input at its committed position.
+pub(super) fn arm_at(tx: &mut StateTransaction<'_, '_>, signed: &SignedTransaction, index: u64) {
     tx.current_tx_hash = Some(signed.hash());
     tx.tx_call_hash = Some(iroha_crypto::Hash::from(signed.hash_as_entrypoint()));
     tx.current_network_entrypoint_hash = Some(signed.hash_as_entrypoint());
-    tx.current_entrypoint_index = Some(3);
+    tx.current_entrypoint_index = Some(index);
     let Executable::Instructions(instructions) = signed.instructions() else {
         unreachable!("a registration is an instruction executable")
     };
@@ -223,7 +235,7 @@ fn a_registration_records_the_acceptance_and_the_credential_together() {
     );
 
     // The seat's own genuine registration is accepted.
-    arm(&mut tx, &signed(&other_member, input(&driver, 1)));
+    arm_at(&mut tx, &signed(&other_member, input(&driver, 1)), 4);
     input(&driver, 1)
         .execute(&other_member, &mut tx)
         .expect("the second seat registers its credential");
@@ -280,11 +292,141 @@ fn refused(
     fill(&world, driver, records, boards);
     assert!(
         matches!(
-            validate_cut(&world.view(), &network(), driver.height),
+            validate_cut(&world.view(), &chain(), &network(), driver.height),
             Err(AnonymousTablesRestoreError::Invalid(_))
         ),
         "{what} is refused"
     );
+}
+
+#[test]
+fn restore_bounds_nonterminal_attempts_even_when_the_due_index_matches() {
+    use iroha_data_model::governance::{
+        anonymous_ballot::{FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1},
+        types::RiskTierV1,
+    };
+
+    use super::test_driver::{CADENCE_BLOCKS, CREATED_HEIGHT, lifecycle_parameters, pipeline};
+
+    let limit = ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS;
+    let parameters = ParliamentBallotParametersV1 {
+        max_nonterminal_attempts: limit,
+        ..ParliamentBallotParametersV1::default()
+    };
+    let policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &pipeline(),
+        &lifecycle_parameters(),
+        Some(&parameters),
+        1_000,
+        CADENCE_BLOCKS,
+    )
+    .expect("a valid policy at the V1 ceiling");
+    let world = activated_world();
+    let mut block = world.block();
+    block
+        .set_parameter_for_testing(Parameter::Custom(
+            parameters.to_custom_parameter().expect("ballot parameters"),
+        ))
+        .expect("commit the V1 ceiling");
+    let attempt = |code| {
+        let mut driver = Driver::for_proposal(
+            deployment(u8::try_from(code).expect("small cap")),
+            RiskTierV1::Standard,
+        );
+        driver.state.policy = policy.clone();
+        driver
+    };
+    for code in 0..limit {
+        let driver = attempt(code);
+        block
+            .parliament_anonymous_attempts
+            .insert(driver.id(), driver.state);
+    }
+    crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
+    assert_eq!(block.parliament_anonymous_due.len(), usize::from(limit));
+    validate_cut(&block, &chain(), &network(), CREATED_HEIGHT).expect("the exact ceiling restores");
+    block
+        .set_parameter_for_testing(Parameter::Custom(
+            ParliamentBallotParametersV1::default()
+                .to_custom_parameter()
+                .unwrap(),
+        ))
+        .expect("install a smaller committed cap directly into the cut");
+    assert!(matches!(
+        validate_cut(&block, &chain(), &network(), CREATED_HEIGHT),
+        Err(AnonymousTablesRestoreError::Invalid(reason))
+            if reason.contains("below the number of live attempts")
+    ));
+    let extra = attempt(limit);
+    block
+        .parliament_anonymous_attempts
+        .insert(extra.id(), extra.state);
+    crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
+    assert_eq!(block.parliament_anonymous_due.len(), usize::from(limit) + 1);
+    assert!(matches!(
+        validate_cut(&block, &chain(), &network(), CREATED_HEIGHT),
+        Err(AnonymousTablesRestoreError::Invalid(reason)) if reason.contains("V1 admission ceiling")
+    ));
+}
+
+#[test]
+fn restore_checks_each_retry_against_its_terminal_predecessor() {
+    use super::test_driver::{attempt, candidate, lifecycle_parameters, policy, policy_with};
+    use iroha_data_model::governance::types::RiskTierV1;
+
+    // Two capacity records spend one redraw. The retry may be created in the same
+    // block whose positioned pass rejects the first attempt, never beforehand.
+    let tier = RiskTierV1::Standard;
+    let mut params = lifecycle_parameters();
+    params.sortition.max_sortition_retries = 1;
+    let mut first = Driver::with(candidate(), attempt(0, tier), policy_with(&params), 0, 2);
+    first.qualify();
+    first.register_initial();
+    first.block(1_000);
+    first.register_retry().expect("last sortition retry");
+    first.step();
+    assert!(first.state.is_terminal());
+    assert_eq!(first.state.randomness_redraws_used(), Ok(1));
+    first.assert_restores();
+
+    let retry = |prefix, created_at_ms| {
+        let mut next = Driver::with(candidate(), attempt(1, tier), policy(), prefix, 2);
+        next.state.qualification.created_at_ms = created_at_ms;
+        next.height = first.height;
+        next.now_ms = created_at_ms;
+        next.assert_restores(); // Each row in isolation is valid.
+        next
+    };
+    let check = |previous: Option<&Driver>, next: &Driver| {
+        let world = activated_world();
+        if let Some(previous) = previous {
+            fill(&world, previous, &[], &[]);
+        }
+        fill(&world, next, &[], &[]);
+        validate_cut(&world.view(), &chain(), &network(), next.height)
+    };
+    let mut valid = retry(1, first.now_ms);
+    check(Some(&first), &valid).expect("same-block successor inherits the redraw");
+    let active = Driver::new(tier, 2);
+    for result in [
+        check(None, &valid),
+        check(Some(&active), &valid),
+        check(Some(&first), &retry(0, first.now_ms)),
+        check(Some(&first), &retry(2, first.now_ms)),
+        check(Some(&first), &retry(1, first.now_ms - 1)),
+    ] {
+        assert!(
+            matches!(result, Err(AnonymousTablesRestoreError::Invalid(reason))
+            if reason.contains("lineage"))
+        );
+    }
+    valid.block(1_000);
+    check(Some(&first), &valid).expect("the first pass is at the next height");
+    valid.state.qualification.started.as_mut().unwrap().height = first.height;
+    assert!(matches!(
+        check(Some(&first), &valid),
+        Err(AnonymousTablesRestoreError::Invalid(reason)) if reason.contains("lineage")
+    ));
 }
 
 #[test]
@@ -308,7 +450,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     // The attempt, its four credentials and the jury's board.
     let world = activated_world();
     fill(&world, &driver, &records, &[(scope, board.clone())]);
-    validate_cut(&world.view(), &network(), driver.height)
+    validate_cut(&world.view(), &chain(), &network(), driver.height)
         .expect("the reducer's own tables restore");
     // The due index lists the nonterminal attempt with its board; no other index restores.
     assert_eq!(
@@ -323,7 +465,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         block.commit();
         assert!(
             matches!(
-                validate_cut(&disagreeing.view(), &network(), driver.height),
+                validate_cut(&disagreeing.view(), &chain(), &network(), driver.height),
                 Err(AnonymousTablesRestoreError::Invalid(message)) if message.contains("due index")
             ),
             "a due index that disagrees with its tables is refused"
@@ -332,19 +474,19 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     // Even with every credential already in history, this earlier cut did not seal its
     // juries. The cut check must inspect attempt anchors, not only credential locators.
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height - 1),
+        validate_cut(&world.view(), &chain(), &network(), driver.height - 1),
         Err(AnonymousTablesRestoreError::Invalid(message)) if message.contains("height")
     ));
     // A cut below the registrations' blocks did not execute them.
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height - 2),
+        validate_cut(&world.view(), &chain(), &network(), driver.height - 2),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
     // A selection that does not install the family holds none of its rows.
     let uninstalled = World::new();
     fill(&uninstalled, &driver, &records, &[(scope, board.clone())]);
     assert!(matches!(
-        validate_cut(&uninstalled.view(), &network(), driver.height),
+        validate_cut(&uninstalled.view(), &chain(), &network(), driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
 
@@ -353,7 +495,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x5b; 32])),
     );
     assert!(matches!(
-        validate_cut(&world.view(), &other, driver.height),
+        validate_cut(&world.view(), &chain(), &other, driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
 
@@ -387,7 +529,9 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         .find_map(|candidate| candidate.accepted().first().copied())
         .expect("a public body accepted a seat");
     let mut public = records.clone();
-    public.push((public_assignment, records[0].1));
+    let mut extra = records[0].1;
+    extra.source.input_index = 4;
+    public.push((public_assignment, extra));
     refused(
         &driver,
         &public,
@@ -395,6 +539,26 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         "a credential of a public body's seat",
     );
     // Each credential names the sole instruction of an input between the draw and the close.
+    let mut colliding = records.clone();
+    assert_ne!(
+        colliding[0].1.source.entrypoint_hash,
+        colliding[1].1.source.entrypoint_hash
+    );
+    colliding[1].1.source.input_index = records[0].1.source.input_index;
+    refused(
+        &driver,
+        &colliding,
+        &[(scope, board.clone())],
+        "different credentials claiming the same signed input position",
+    );
+    let mut oversized = records.clone();
+    oversized[0].1.source.input_index = u64::from(u32::MAX) + 1;
+    refused(
+        &driver,
+        &oversized,
+        &[(scope, board.clone())],
+        "a credential without a representable Network output index",
+    );
     let close_height = driver.height;
     let mut late = records.clone();
     late[0].1.source.height = close_height;
@@ -432,7 +596,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     }
     assert!(
         matches!(
-            validate_cut(&world.view(), &network(), driver.height),
+            validate_cut(&world.view(), &chain(), &network(), driver.height),
             Err(AnonymousTablesRestoreError::Invalid(_))
         ),
         "an attempt stored under another identifier is refused"
@@ -450,7 +614,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
     fill(&world, &substituted, &records, &[(scope, board.clone())]);
     assert!(
         matches!(
-            validate_cut(&world.view(), &network(), driver.height),
+            validate_cut(&world.view(), &chain(), &network(), driver.height),
             Err(AnonymousTablesRestoreError::Invalid(message))
                 if message.contains("proposal_content_id")
         ),
@@ -475,7 +639,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         block.commit();
     }
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height),
+        validate_cut(&world.view(), &chain(), &network(), driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
     let world = activated_world();
@@ -485,7 +649,7 @@ fn restore_accepts_exactly_the_tables_the_reducer_produces() {
         block.commit();
     }
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height),
+        validate_cut(&world.view(), &chain(), &network(), driver.height),
         Err(AnonymousTablesRestoreError::Invalid(_))
     ));
 }
@@ -517,10 +681,10 @@ fn restore_refuses_future_board_anchors_and_corpus_before_rebuilding() {
     let opened = board.record();
     let world = activated_world();
     fill(&world, &driver, &records, &[(scope, opened)]);
-    validate_cut(&world.view(), &network(), driver.height + 1)
+    validate_cut(&world.view(), &chain(), &network(), driver.height + 1)
         .expect("the opening block does not yet have a casting clock");
     assert!(matches!(
-        validate_cut(&world.view(), &network(), driver.height + 2),
+        validate_cut(&world.view(), &chain(), &network(), driver.height + 2),
         Err(AnonymousTablesRestoreError::Invalid(message))
             if message.contains("missing its mandatory casting clock")
     ));
@@ -538,7 +702,8 @@ fn restore_refuses_future_board_anchors_and_corpus_before_rebuilding() {
     let record = board.record();
     let world = activated_world();
     fill(&world, &driver, &records, &[(scope, record.clone())]);
-    validate_cut(&world.view(), &network(), height).expect("all board heights are in the cut");
+    validate_cut(&world.view(), &chain(), &network(), height)
+        .expect("all board heights are in the cut");
 
     for field in [
         "opening",
@@ -575,7 +740,7 @@ fn restore_refuses_future_board_anchors_and_corpus_before_rebuilding() {
         fill(&world, &driver, &records, &[(scope, future)]);
         assert!(
             matches!(
-                validate_cut(&world.view(), &network(), height),
+                validate_cut(&world.view(), &chain(), &network(), height),
                 Err(AnonymousTablesRestoreError::Invalid(message))
                     if message.contains("above restored height")
             ),
@@ -622,6 +787,8 @@ fn committed_input(chain: &CertifiedTestChain, signed: &SignedTransaction) -> (u
 
 #[test]
 fn the_executor_runs_a_registration_only_as_the_sole_instruction_of_its_input() {
+    use iroha_data_model::governance::anonymous_ballot::FrozenBindingAttemptPolicyV1;
+
     let driver = drawn_small_jury();
     let (election, invited) = jury_invitations(&driver);
     let (assignment, member) = invited[0].clone();
@@ -636,13 +803,37 @@ fn the_executor_runs_a_registration_only_as_the_sole_instruction_of_its_input() 
         .insert(driver.id(), driver.state.clone());
     crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
     block.commit();
+    // The draw reserves a slot under the default ballot policy. Use the same
+    // cadence in the signed genesis handshake that validates its reservation.
+    let binding = driver
+        .state
+        .policy()
+        .binding
+        .as_ref()
+        .expect("binding jury");
     let mut config = TestChainConfig::new(world, 1_000);
+    config.genesis_block_cadence_ms =
+        NonZeroU64::new(binding.capacity_commitment.block_cadence_ms).expect("jury cadence");
     config.genesis_parameters.push(Parameter::Custom(
         ParliamentCandidateTestingPolicyV1::CANDIDATE_V1
             .to_custom_parameter()
             .expect("candidate policy"),
     ));
     let mut chain = CertifiedTestChain::start(config).expect("the chain starts");
+    {
+        let view = chain.state().view();
+        let parameters = view.world().parameters();
+        let committed = super::world_pass::committed_ballot_parameters(parameters)
+            .expect("committed ballot policy");
+        assert_eq!(
+            &FrozenBindingAttemptPolicyV1::freeze_v1(
+                &committed,
+                parameters.sumeragi().block_cadence_ms.get(),
+            )
+            .expect("committed casting capacity"),
+            binding
+        );
+    }
 
     // A genuine registration of the first seat, bound to this chain's network.
     let context = driver

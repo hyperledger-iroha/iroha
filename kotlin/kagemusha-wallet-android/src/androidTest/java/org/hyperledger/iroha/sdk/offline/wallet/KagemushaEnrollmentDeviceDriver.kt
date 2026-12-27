@@ -119,7 +119,7 @@ internal class EnrollmentDeviceDriver(
                 "native-enrollment-session-renewed-begin-required"
             }
             "begin" -> {
-                val original = owner().begin(config.requestId, config.account)
+                val original = owner().begin(config.requestId, config.account, config.accountPublicKey)
                 dispatch = original
                 output("dispatch.norito", original, sequence)
                 output("service-prekey.norito", ToriiKagemushaWalletEnrollmentRequestV1.preKey(original).canonicalWire(), sequence)
@@ -138,7 +138,7 @@ internal class EnrollmentDeviceDriver(
             }
             "authorize" -> {
                 val signature = input(command, "signature", 64, sequence); probeRequire(signature.size == 64)
-                progress(owner().authorize(signature))
+                progress(owner().authorize(config.accountPublicKey, signature))
             }
             "collect-evidence" -> {
                 val owner = owner()
@@ -180,7 +180,7 @@ internal class EnrollmentDeviceDriver(
             }
             "retain-request" -> {
                 val signature = input(command, "signature", 64, sequence); probeRequire(signature.size == 64)
-                request(owner().retainRequest(signature), sequence); "native-durable-e5-exported"
+                request(owner().retainRequest(config.accountPublicKey, signature), sequence); "native-durable-e5-exported"
             }
             "accept-result" -> {
                 val response = ToriiKagemushaWalletEnrollmentResponseV1.decodeCanonical(
@@ -209,7 +209,7 @@ internal class EnrollmentDeviceDriver(
                     installed = owner.loadInstalledRuntime(); enrollment = null
                 }
                 val runtime = installed ?: throw EnrollmentProbeFailure("lifecycle")
-                val future = runtime.openEnrolledResult(result, config.account,
+                val future = runtime.openEnrolledResult(result, config.account, config.accountPublicKey,
                     { challenge -> signOpen(challenge, sequence) }, ::requireLive)
                 val opened = try { future.get() } catch (interrupted: InterruptedException) {
                     live.set(false); future.cancel(false); Thread.currentThread().interrupt(); throw interrupted

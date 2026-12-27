@@ -10,14 +10,22 @@
 //! Ed25519 account key to sign one fresh, source-bound Native challenge. Failed or abandoned
 //! admission never generates a key, selects a monetary head, signs a payment or erases custody.
 //!
+//! The account's 32-byte Ed25519 key is a foreign input of both begin and finish: an ID does
+//! not yield its key (`specs/account_id_commitment.md` section 6.5). Each call checks it in
+//! the section 6.5 order with `bind_account_key_bytes` before the key is retained or any
+//! signature is verified, and finish also refuses a key other than the one begin retained.
+//!
 //! Successful original admission feeds the concrete native operation owner. The embedding
 //! app must first provision the complete signed artifact graph under independently selected
 //! native configuration and authenticated genesis; no foreign input can substitute authority.
 
 use std::sync::Arc;
 
-use iroha_crypto::{Algorithm, Signature};
-use iroha_data_model::{account::AccountId, kagemusha::kagemusha_wallet_v1::*};
+use iroha_crypto::{Algorithm, PublicKey, Signature};
+use iroha_data_model::{
+    account::{AccountClass, AccountId, curve::CurveId},
+    kagemusha::kagemusha_wallet_v1::*,
+};
 use rand::rand_core::TryRng as _;
 
 use crate::{
@@ -137,10 +145,9 @@ pub(crate) fn account(original: &[u8], expected_digest: &[u8; 32]) -> Result<Acc
         )
     })
     .map_err(|error| Error::decode_attempt(error, "canonical account frame"))?;
-    account
-        .try_signatory()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .ok_or(Error::Authority("existing single Ed25519 account"))?;
+    if account.single_key_algorithm() != Ok(Algorithm::Ed25519) {
+        return Err(Error::Authority("existing single Ed25519 account"));
+    }
     if kagemusha_wallet_account_digest_v1(&account)
         .map_err(|_| Error::Authority("account digest"))?
         != *expected_digest
@@ -201,20 +208,88 @@ fn bind_challenge(
     Ok(())
 }
 
+/// The step of the account-key checks of `specs/account_id_commitment.md` section 6.5 that
+/// refused a key. Callers report every step with their existing account error; the step only
+/// fixes the order, which the checks run in exactly as listed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountKeyRefusalV1 {
+    /// The account is not of the single-key class (multisig or protocol).
+    Class,
+    /// The account's clear curve byte is not Ed25519 (`0x01`).
+    Curve,
+    /// The key is not one canonical Ed25519 key.
+    Key,
+    /// `AccountId::new(key)` is not the account.
+    Binding,
+}
+
+fn require_ed25519_account(account: &AccountId) -> Result<(), AccountKeyRefusalV1> {
+    if account.class() != AccountClass::SingleKey {
+        return Err(AccountKeyRefusalV1::Class);
+    }
+    if account.curve_id() != Some(CurveId::ED25519.as_u8()) {
+        return Err(AccountKeyRefusalV1::Curve);
+    }
+    Ok(())
+}
+
+/// Check a decoded key an object carries against the account it names, in the section 6.5
+/// order: account class single key, clear curve `0x01`, an Ed25519 key, then
+/// `AccountId::new(key) == account`. A decoded `PublicKey` is canonical (it is validated as
+/// it decodes). The returned key is the only key a caller may verify the account's signature
+/// under; a refusal is never evidence of signer misbehaviour.
+pub(crate) fn bind_account_public_key<'k>(
+    account: &AccountId,
+    key: &'k PublicKey,
+) -> Result<&'k PublicKey, AccountKeyRefusalV1> {
+    require_ed25519_account(account)?;
+    if key.algorithm() != Algorithm::Ed25519 {
+        return Err(AccountKeyRefusalV1::Key);
+    }
+    account
+        .bind_signer_key(key)
+        .map_err(|_| AccountKeyRefusalV1::Binding)
+}
+
+/// [`bind_account_public_key`] for the 32 raw key bytes a native export carries. The class
+/// and the clear curve come first, so no key is decoded for a refused account; then the bytes
+/// must be one canonical Ed25519 key (`PublicKey::from_bytes` refuses a non-canonical
+/// encoding and a small-order or mixed-torsion point); then the binding.
+pub(crate) fn bind_account_key_bytes(
+    account: &AccountId,
+    key: &[u8; 32],
+) -> Result<PublicKey, AccountKeyRefusalV1> {
+    require_ed25519_account(account)?;
+    let key =
+        PublicKey::from_bytes(Algorithm::Ed25519, key).map_err(|_| AccountKeyRefusalV1::Key)?;
+    account
+        .bind_signer_key(&key)
+        .map_err(|_| AccountKeyRefusalV1::Binding)?;
+    Ok(key)
+}
+
+/// Verify one existing-account authorization. `key` is the 32-byte key the caller supplies
+/// with the signature and `retained` the key its pending challenge retained from begin: the
+/// supplied key passes the section 6.5 checks against `account`, then it must be `retained`
+/// (neither key is trusted alone), and only then is the 64-byte signature over `challenge`
+/// verified under it. Every key refusal is the existing
+/// `Error::Authority("existing single Ed25519 account")`.
 pub(crate) fn authorize_account(
     account: &AccountId,
+    retained: &PublicKey,
+    key: &[u8; 32],
     challenge: &[u8],
     original: &[u8],
 ) -> Result<(), Error> {
-    let key = account
-        .try_signatory()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
+    let key = bind_account_key_bytes(account, key)
+        .ok()
+        .filter(|key| key == retained)
         .ok_or(Error::Authority("existing single Ed25519 account"))?;
     if original.len() != 64 || challenge.len() != 32 {
         return Err(Error::Authority("original account authorization bound"));
     }
     Signature::from_bytes(original)
-        .verify(key, challenge)
+        .verify(&key, challenge)
         .map_err(|_| Error::Authority("existing account authorization"))
 }
 
@@ -297,6 +372,9 @@ struct WalletOpenIntakeV1<F: KagemushaWalletFsV1, P> {
     installed: Arc<InstalledVerifierPackV1>,
     sources: Arc<QualifiedWalletSourcesV1>,
     originals: [Vec<u8>; 4],
+    // The account key offered with the originals, checked against the decoded account by
+    // every begin (section 6.5); a retry must offer the same bytes.
+    account_public_key: [u8; 32],
     rejected_bound: bool,
     selected_source: Option<(KagemushaWalletSlotIdV1, [u8; 32])>,
 }
@@ -315,11 +393,14 @@ impl<F: KagemushaWalletFsV1, P> WalletOpenBeginFailureV1<F, P> {
         self.error.clone()
     }
 
-    /// Compare transport DATA with the four exact bounded originals already owned.
-    /// A rejected oversized carrier never matches or permits replacement originals.
+    /// Compare transport DATA with the four exact bounded originals and the account key
+    /// already owned. A rejected oversized carrier never matches or permits replacement
+    /// originals, and a different key is a different intake.
     #[must_use]
-    pub fn matches_originals(&self, proposed: [&[u8]; 4]) -> bool {
-        !self.intake.rejected_bound && same_originals(&self.intake.originals, proposed)
+    pub fn matches_originals(&self, proposed: [&[u8]; 4], account_public_key: &[u8; 32]) -> bool {
+        !self.intake.rejected_bound
+            && same_originals(&self.intake.originals, proposed)
+            && self.intake.account_public_key == *account_public_key
     }
 }
 impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> WalletOpenBeginFailureV1<F, P> {
@@ -364,6 +445,8 @@ pub struct PendingWalletOpenV1<F: KagemushaWalletFsV1, P> {
     certificate_set_original: Vec<u8>,
     account: AccountId,
     account_original: Vec<u8>,
+    // Bound to `account` by begin (section 6.5); finish refuses any other key.
+    account_public_key: PublicKey,
     asset_scope: KagemushaWalletAssetScopeV1,
     asset_scope_original: Vec<u8>,
     challenge: Vec<u8>,
@@ -542,9 +625,14 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
     /// Admit authenticated originals against a real durable slot and positive hardware key.
     /// The immutable installation capabilities come from Native's authenticated loader.
     /// No slot/wallet/scheme/manifest identity is accepted from the foreign caller.
+    /// `account_public_key` is the account's 32-byte Ed25519 key: it must pass the section
+    /// 6.5 checks against the decoded account before any source is selected or a challenge
+    /// is sampled, and it is retained for [`Self::finish`].
     /// # Errors
-    /// Every invalid original, unknown storage/key, changed source or nonce refusal returns
-    /// the SAME exclusive provider, installation and source owners in an opaque failure.
+    /// Every invalid original, a key that fails the section 6.5 checks
+    /// (`Error::Authority("existing single Ed25519 account")`), unknown storage/key, changed
+    /// source or nonce refusal returns the SAME exclusive provider, installation and source
+    /// owners in an opaque failure.
     #[expect(
         clippy::result_large_err,
         reason = "return the exact original custody owner on refusal without allocating a replacement"
@@ -556,6 +644,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
         credential_original: &[u8],
         certificate_set_original: &[u8],
         account_original: &[u8],
+        account_public_key: &[u8; 32],
         asset_scope_original: &[u8],
     ) -> Result<Self, WalletOpenBeginFailureV1<F, P>> {
         let (originals, rejected_bound) = retain_originals([
@@ -573,6 +662,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
             installed,
             sources,
             originals,
+            account_public_key: *account_public_key,
             rejected_bound,
             selected_source: None,
         })
@@ -613,6 +703,10 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
                 .map_err(|error| Error::operation(error, "issuer-authenticated originals"))?;
             let credential = *authenticated.credential();
             let account = account(account_original, &credential.body.account_digest)?;
+            // The account key is checked before any source is selected or nonce sampled.
+            let account_public_key =
+                bind_account_key_bytes(&account, &intake.account_public_key)
+                    .map_err(|_| Error::Authority("existing single Ed25519 account"))?;
             let asset_scope = asset_scope(asset_scope_original, &credential.body.asset_digest)?;
             let (slot, marker_file_digest) = select_enrolled_source(
                 provider,
@@ -649,15 +743,26 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
                 marker_file_digest,
                 credential,
                 account,
+                account_public_key,
                 asset_scope,
                 challenge,
             ))
         });
-        let (intake, (slot, marker_file_digest, credential, account, asset_scope, challenge)) =
-            match prepared {
-                Ok(selected) => selected,
-                Err((intake, error)) => return Err(WalletOpenBeginFailureV1 { intake, error }),
-            };
+        let (
+            intake,
+            (
+                slot,
+                marker_file_digest,
+                credential,
+                account,
+                account_public_key,
+                asset_scope,
+                challenge,
+            ),
+        ) = match prepared {
+            Ok(selected) => selected,
+            Err((intake, error)) => return Err(WalletOpenBeginFailureV1 { intake, error }),
+        };
         let [
             credential_original,
             certificate_set_original,
@@ -675,6 +780,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
             certificate_set_original,
             account,
             account_original,
+            account_public_key,
             asset_scope,
             asset_scope_original,
             challenge,
@@ -694,32 +800,55 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> PendingWalletOpenV1<F
         self.provider
     }
 
-    /// Compare transport DATA with the exact originals bound by this pending challenge.
-    /// This check does not reselect a slot, alter source authority or sample a nonce.
+    /// Compare transport DATA with the exact originals and account key bound by this pending
+    /// challenge. This check does not reselect a slot, alter source authority or sample a nonce.
     #[must_use]
-    pub fn matches_originals(&self, proposed: [&[u8]; 4]) -> bool {
+    pub fn matches_originals(&self, proposed: [&[u8]; 4], account_public_key: &[u8; 32]) -> bool {
         [
             self.credential_original.as_slice(),
             self.certificate_set_original.as_slice(),
             self.account_original.as_slice(),
             self.asset_scope_original.as_slice(),
         ] == proposed
+            && self.account_public_key.to_bytes().1 == account_public_key.as_slice()
+    }
+
+    /// Run the section 6.5 checks on a key a caller presents again for this pending
+    /// challenge, then require the key begin retained. Neither key is trusted alone.
+    /// # Errors
+    /// `Error::Authority("existing single Ed25519 account")` for any refused key.
+    pub fn require_account_key(&self, account_public_key: &[u8; 32]) -> Result<(), Error> {
+        bind_account_key_bytes(&self.account, account_public_key)
+            .ok()
+            .filter(|key| *key == self.account_public_key)
+            .map(drop)
+            .ok_or(Error::Authority("existing single Ed25519 account"))
     }
 
     /// Consume one authorization and recheck the exact source and actual payment key.
+    /// `account_public_key` is checked in the section 6.5 order and must be the key begin
+    /// retained before the signature is verified under it.
     /// Every refusal returns the SAME pending owner, preserving its exact original challenge.
     /// # Errors
-    /// Wrong account signature, stale/changed source, unknown key/storage or lost custody.
+    /// A key that fails the section 6.5 checks or differs from the retained one, wrong
+    /// account signature, stale/changed source, unknown key/storage or lost custody.
     #[expect(
         clippy::result_large_err,
         reason = "return the exact original custody owner on refusal without allocating a replacement"
     )]
     pub fn finish(
         self,
+        account_public_key: &[u8; 32],
         account_signature: &[u8],
     ) -> Result<AdmittedWalletV1<F, P>, WalletOpenFinishFailureV1<F, P>> {
         let checked = retain_checked(self, |pending| {
-            authorize_account(&pending.account, &pending.challenge, account_signature)?;
+            authorize_account(
+                &pending.account,
+                &pending.account_public_key,
+                account_public_key,
+                &pending.challenge,
+                account_signature,
+            )?;
             let marker = source(
                 &mut pending.provider,
                 &pending.slot,

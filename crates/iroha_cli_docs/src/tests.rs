@@ -23,6 +23,86 @@ fn renders_declared_tree_in_order_without_generated_commands() {
 }
 
 #[test]
+fn nested_custom_usages_stay_with_their_visible_sections() {
+    let command = Command::new("tool")
+        .display_name("Tool")
+        .override_usage("root usage")
+        .subcommand(Command::new("hidden").hide(true).override_usage("skip"))
+        .subcommand(
+            Command::new("group")
+                .display_name("Group")
+                .override_usage("group usage")
+                .subcommand(Command::new("leaf").override_usage("leaf `value`\ncontinued")),
+        )
+        .subcommand(Command::new("last").override_usage("last usage"));
+    let rendered = render_markdown(command);
+    let sections: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("## ") || line.starts_with("**Usage:**"))
+        .collect();
+    assert_eq!(
+        sections,
+        [
+            "## `Tool`",
+            "**Usage:** `root usage`",
+            "## `Tool Group`",
+            "**Usage:** `Tool group usage`",
+            "## `Tool Group leaf`",
+            "**Usage:** ``Tool Group leaf `value` continued``",
+            "## `Tool last`",
+            "**Usage:** `Tool last usage`",
+        ]
+    );
+}
+
+#[test]
+fn overview_and_sections_use_declared_names_across_deferred_commands() {
+    let rendered = render_markdown(
+        Command::new("tool")
+            .display_name("Docs")
+            .subcommand(
+                Command::new("private")
+                    .hide(true)
+                    .subcommand(Command::new("nested")),
+            )
+            .subcommand(
+                Command::new("show")
+                    .display_name("Show Items")
+                    .visible_aliases(["ls", "list"])
+                    .defer(|cmd| {
+                        cmd.about("Deferred summary")
+                            .arg(Arg::new("generated").long("generated"))
+                    }),
+            ),
+    );
+    assert!(rendered.contains("* [`Docs Show Items`↴](#docs-show-items)"));
+    assert!(rendered.contains("* `Show Items` — Deferred summary"));
+    assert!(rendered.contains("## `Docs Show Items`\n\nDeferred summary\n"));
+    assert!(rendered.contains("**Command Aliases:** `ls`, `list`"));
+    assert!(!rendered.contains("private"));
+    assert!(!rendered.contains("nested"));
+    assert!(!rendered.contains("--generated"));
+}
+
+#[test]
+fn nested_usage_and_multiple_defaults_preserve_markdown_quoting() {
+    let rendered = render_markdown(
+        Command::new("root").display_name("`Root`").subcommand(
+            Command::new("group").subcommand(
+                Command::new("leaf").override_usage("leaf ``input``").arg(
+                    Arg::new("items")
+                        .long("items")
+                        .num_args(2)
+                        .default_values(["first\nline", "`second`"]),
+                ),
+            ),
+        ),
+    );
+    assert!(rendered.contains("**Usage:** ``` `Root` group leaf ``input`` ```"));
+    assert!(rendered.contains("Default values: `first line`, `` `second` ``"));
+}
+
+#[test]
 fn inherited_arguments_do_not_duplicate_declared_documentation() {
     let command = Command::new("tool")
         .arg(
@@ -347,4 +427,41 @@ fn writer_matches_rendered_document_and_propagates_io_failure() {
         write_markdown(command, &mut Refuse).unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
+}
+
+#[test]
+fn aliases_and_defaults_keep_their_labels_when_choices_are_hidden() {
+    let rendered = render_markdown(
+        Command::new("tool")
+            .arg(
+                Arg::new("mode")
+                    .long("mode")
+                    .visible_aliases(["first", "second"])
+                    .value_parser([PossibleValue::new("quiet").hide(true).help("Hidden text")]),
+            )
+            .arg(
+                Arg::new("pair")
+                    .short('p')
+                    .num_args(2)
+                    .value_names(["A", "B"])
+                    .default_values(["x", "y"]),
+            ),
+    );
+    assert!(rendered.contains("`--mode <MODE>` [aliases: `first`, `second`]"));
+    assert!(rendered.contains("`-p <A> <B>`\n\n  Default values: `x`, `y`"));
+    for omitted in ["Possible values:", "Hidden text", "**Command Alias"] {
+        assert!(!rendered.contains(omitted), "{rendered}");
+    }
+}
+
+#[test]
+fn empty_display_name_keeps_path_separators_inside_the_code_span() {
+    let rendered = render_markdown(
+        Command::new("tool")
+            .display_name("")
+            .subcommand(Command::new("child")),
+    );
+    assert!(rendered.contains("* [` child`↴](#-child)"));
+    assert!(rendered.contains("## ` child`\n"));
+    assert!(rendered.contains("**Usage:** `child`"));
 }

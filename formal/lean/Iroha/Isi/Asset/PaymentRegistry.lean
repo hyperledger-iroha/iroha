@@ -48,16 +48,17 @@ theorem earning_price (r : Registry) (period : Nat) :
 post-settlement wallet of the maintenance plan (including its failures). -/
 theorem status_eq_plan (w : Numeric.W) (a : AccountId) (r : Registry) (p : Policy)
     (hr : w.fam.payment.registry = .ok (some r)) (hp : r.prices.getLast? = some p) :
-    status w a = (Maintenance.plan (projectedWorld w) ⟨a,p.asset,.global⟩).map
+    status w a = (Maintenance.plan (projectedWorld w) (w.fam.maintenance.amx.paymentAsset a p.asset)).map
       (fun t => t.map Maintenance.Plan.after) := by
   cases hw : w.fam.maintenance.wallets a with
-  | error e => simp [status,Maintenance.plan,projectedWorld,maintenanceView,hw,Bind.bind,Except.bind,Except.map]
+  | error e => simp [status,Maintenance.plan,projectedWorld,maintenanceView,Amx.Balances.paymentAsset,hw,Bind.bind,Except.bind,Except.map]
   | ok recd =>
     cases recd with
-    | none => simp [status,Maintenance.plan,projectedWorld,maintenanceView,hw,Bind.bind,Except.bind,
+    | none => simp [status,Maintenance.plan,projectedWorld,maintenanceView,Amx.Balances.paymentAsset,hw,Bind.bind,Except.bind,
         Except.map,Pure.pure,Except.pure]
     | some recd =>
       simp [status,Maintenance.plan,projectedWorld,maintenanceView,projectedRegistry,projectedPolicy,
+        Amx.Balances.paymentAsset,
         hw,hr,hp,lookup,Option.elim,Bind.bind,Except.bind,Except.map,Pure.pure,Except.pure]
       repeat first | split | rfl
       all_goals simp_all

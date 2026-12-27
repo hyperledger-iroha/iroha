@@ -39,7 +39,7 @@ class RegisteredScopeIntegrationTests(unittest.TestCase):
             self.write(path,runner.build_configuration(n,seeds=list(range(10)),warmups=5,measured=30))
             ref=runner.file_binding(path,relative_to=root);digests[n]=ref['sha256']
             refs.append({'participants':n,'validators_per_dataspace':4,'quorum':runner.QUORUM,
-                         'mandatory_signed_rs16_da':True,**ref})
+                         'mandatory_signed_rs16_da_rbc':True,**ref})
         self.write(root/'configuration-manifest.json',{'version':1,'protocol':control.PROTOCOL,
             'commit':self.commit,'configurations':refs,'passed':True})
         workloads=runner.publish_workload_manifests(root)
@@ -112,13 +112,7 @@ class RegisteredScopeIntegrationTests(unittest.TestCase):
             group_utility_sha256='c'*64,listener_utility_sha256='d'*64,
             packet_utility={key:value for key,value in f.observed_packet_utility.items() if key in ('path','sha256')})
         self.callback=replay.samples.RetainedSampleReplay(**arguments)
-        def add_actual_start_fields(name,value):
-            if name=='session_start':value['started_ns']=100_000_000
-            if name=='worker_start':value['started_ns']=100_000_001
-            if name=='durable':
-                value.update(ordinal=int(Path(f.output).name.split('-')[0]),
-                    session_started=f.records.locate(f.prefix+'/started.json'),preceding_acceptance=None)
-        f.make_evidence(add_actual_start_fields)
+        f.make_evidence()
         records=f.records;ref=records.locate;identity=f.identity;prefix=f.prefix
         started=ref(prefix+'/started.json');chains={}
         for channel,endpoints in control.CHANNEL_ENDPOINTS.items():

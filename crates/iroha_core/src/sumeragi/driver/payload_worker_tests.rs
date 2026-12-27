@@ -316,7 +316,7 @@ fn original_rows_reconstruct_through_worker_and_waiting_does_not_spin() {
 }
 
 #[test]
-fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_row() {
+fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_bursts() {
     let f = Fixture::with_payload_size((1 << 20) + 1);
     let mut sender = f.worker();
     let first = f.poll(&mut sender, f.disseminate());
@@ -333,9 +333,11 @@ fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_ro
         .collect();
     assert_eq!(
         rows.iter().map(|row| row.index).collect::<Vec<_>>(),
-        [0, 1, 2, 3, 6, 7, 8, 9, 4, 5, 10, 11]
+        [0, 6, 1, 7, 2, 8, 3, 9, 4, 10, 5, 11]
     );
-    for (missing, completes_at) in [(None, 9), (Some(6), 10)] {
+    // Missing send ordinal 1 drops signed index 6. Each four-row burst
+    // erases two rows per stripe, including across the data/parity boundary.
+    for (lost, completes_at) in [(0..0, 9), (1..2, 10), (0..4, 11), (6..10, 11), (8..12, 9)] {
         let mut receiver = f.worker();
         f.poll(
             &mut receiver,
@@ -345,7 +347,10 @@ fn multistripe_dissemination_reaches_rank_before_parity_and_repairs_a_missing_ro
             },
         );
         let mut completed = Vec::new();
-        for row in rows.iter().filter(|row| Some(row.index) != missing) {
+        for (ordinal, row) in rows.iter().enumerate() {
+            if lost.contains(&ordinal) {
+                continue;
+            }
             let p = f.poll(
                 &mut receiver,
                 PayloadWork::Chunk {
@@ -585,6 +590,117 @@ fn committed_corruption_is_never_a_stale_lookup_or_remote_fetch() {
     assert!(capture.0.lock().unwrap().is_empty());
 }
 
+// Hold two independent descriptors between admission and completion. Serve runs first,
+// then Fetch goes to the front of the queue. Neither can allocate the physical read.
+fn pending_release_reads(f: &Fixture) -> PayloadWorker {
+    f.bodies.put(&f.source.block_hash(), &f.body).unwrap();
+    let mut worker = f.worker();
+    f.budget.set_limit_bytes(f.budget.reserved_bytes());
+    for work in [
+        PayloadWork::Serve {
+            to: f.signers[1].public_key().clone(),
+            height: f.source.height(),
+            block_hash: f.source.block_hash(),
+        },
+        PayloadWork::Fetch {
+            source: f.source.clone(),
+            peers: vec![f.signers[2].public_key().clone()],
+        },
+    ] {
+        let pending = f.poll(&mut worker, work);
+        assert!(pending.retry && pending.refused);
+        assert!(pending.events.is_empty() && pending.sends.is_empty());
+    }
+    worker
+}
+
+#[test]
+fn lock_superseded_release_preserves_pending_serve_and_fetch() {
+    for committed in [false, true] {
+        let mut f = Fixture::new();
+        if committed {
+            f.install_committed_body();
+        }
+        let limit = f.budget.limit_bytes();
+        let mut worker = pending_release_reads(&f);
+        let height = f.source.height();
+        let hash = f.source.block_hash();
+        let path = f.bodies.body_path(height, &hash);
+        assert!(path.is_file());
+        f.bodies.release(height, &[hash]).unwrap();
+        assert!(!f.bodies.retirement_authorized(height));
+        f.budget.set_limit_bytes(limit);
+
+        let capture = Capture::default();
+        let Ok(first) = worker.step(PayloadWork::Poll, &f.bodies, &f.blocks, &capture) else {
+            panic!("a lock-superseded body must not stop the availability worker");
+        };
+        assert!(first.retry && first.events.is_empty());
+        assert!(capture.0.lock().unwrap().is_empty());
+        let next = f.poll(&mut worker, PayloadWork::Poll);
+        let all = f.drain(&mut worker, next);
+        // Windows can keep deletion pending until both descriptors close.
+        assert!(path.parent().unwrap().is_dir() && !path.try_exists().unwrap());
+        if committed {
+            assert!(matches!(
+                all.events.as_slice(),
+                [Event::BodyAvailable { block }] if block == &f.body
+            ));
+            // Serve must send exactly the original manifest and signed rows to its peer.
+            let mut reference = f.worker();
+            let sent = f.poll(&mut reference, f.disseminate());
+            let expected = f.drain(&mut reference, sent);
+            assert!(!expected.sends.is_empty());
+            assert_eq!(all.sends, expected.sends);
+        } else {
+            // No local custody remains. Only Fetch may ask its peer for this exact hash.
+            assert!(all.events.is_empty());
+            assert!(matches!(
+                all.sends.as_slice(),
+                [(peers, WireMessage::PayloadRequest(request))]
+                    if peers.as_slice() == std::slice::from_ref(f.signers[2].public_key())
+                        && request.instance == f.source.instance()
+                        && request.height == height
+                        && request.block_hash == hash
+            ));
+        }
+    }
+}
+
+#[test]
+fn release_does_not_authorize_loss_of_a_republished_body() {
+    for (replace, release_other) in [(false, false), (true, false), (false, true)] {
+        let f = Fixture::new();
+        let height = f.source.height();
+        let hash = f.source.block_hash();
+        let mut other = hash;
+        other.0[0] ^= 1;
+        let limit = f.budget.limit_bytes();
+        f.bodies.put(&hash, &f.body).unwrap();
+        f.bodies.release(height, &[hash]).unwrap();
+        // A new publication must not inherit the release. Neither a different
+        // name for its inode nor a different inode at its name matches the read.
+        let mut worker = pending_stored_fetch(&f);
+        let path = f.bodies.body_path(height, &hash);
+        let moved = f.bodies.body_path(height, &other);
+        std::fs::rename(&path, &moved).unwrap();
+        if replace {
+            std::fs::copy(&moved, &path).unwrap();
+        }
+        let removed = if release_other { other } else { hash };
+        f.bodies.release(height, &[removed]).unwrap();
+        f.budget.set_limit_bytes(limit);
+        let capture = Capture::default();
+        assert!(
+            worker
+                .step(PayloadWork::Poll, &f.bodies, &f.blocks, &capture)
+                .is_err(),
+            "a previous release cannot authorize a later disappearance or replacement"
+        );
+        assert!(capture.0.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn disappearance_without_local_retirement_remains_a_storage_fault() {
     let f = Fixture::new();
@@ -707,6 +823,184 @@ fn wrong_instance_never_enters_storage_or_acquisition() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn foreign_author_instance_is_rejected_before_any_signature() {
+    use iroha_sumeragi::{
+        crypto::SigningError,
+        types::{PublicKey, Signature},
+    };
+
+    struct CountSigner {
+        inner: Arc<dyn Signer>,
+        calls: AtomicUsize,
+    }
+    impl Signer for CountSigner {
+        fn public_key(&self) -> &PublicKey {
+            self.inner.public_key()
+        }
+        fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.sign(preimage)
+        }
+    }
+
+    let mut f = Fixture::new();
+    let signer = Arc::new(CountSigner {
+        inner: f.signers[0].clone(),
+        calls: AtomicUsize::new(0),
+    });
+    f.signers[0] = signer.clone();
+    let mut w = f.worker();
+    let request = |instance| {
+        let mut header = f.body.header().clone();
+        header.instance = instance;
+        header.availability_digest = Hash32::ZERO;
+        PayloadWork::Author {
+            req: 19,
+            config: f.source.config().clone(),
+            header,
+            payload: f.body.payload().clone(),
+        }
+    };
+    let mut foreign = f.source.instance();
+    foreign.0[0] ^= 1;
+    let result = w.step(request(foreign), &f.bodies, &f.blocks, &Capture::default());
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(
+        signer.calls.load(Ordering::SeqCst),
+        0,
+        "a foreign author request reached the original signer"
+    );
+
+    let p = f.poll(&mut w, request(f.source.instance()));
+    assert!(matches!(
+        p.events.as_slice(),
+        [Event::PayloadAuthored { req: 19, body }] if body == &f.body
+    ));
+    assert!(signer.calls.load(Ordering::SeqCst) > 1);
+}
+
+#[test]
+fn author_hashes_only_the_header_with_the_final_availability_digest() {
+    use iroha_sumeragi::{
+        crypto::{AggregationError, Crypto},
+        types::{AggregateSignature, PublicKey, Signature},
+    };
+
+    struct CountHashes {
+        inner: Arc<BlsCrypto>,
+        template: Hash32,
+        signed: Hash32,
+        template_calls: AtomicUsize,
+        signed_calls: AtomicUsize,
+    }
+    impl Crypto for CountHashes {
+        fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+            let hash = self.inner.hash_chunks(chunks);
+            if hash == self.template {
+                self.template_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            if hash == self.signed {
+                self.signed_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            hash
+        }
+        fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+            self.inner.verify(key, msg, sig)
+        }
+        fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
+            self.inner.aggregate(sigs)
+        }
+        fn verify_aggregate(
+            &self,
+            keys: &[&PublicKey],
+            msg: &[u8],
+            sig: &AggregateSignature,
+        ) -> bool {
+            self.inner.verify_aggregate(keys, msg, sig)
+        }
+        fn verify_aggregate_multi(
+            &self,
+            groups: &[(Vec<&PublicKey>, Vec<u8>)],
+            sig: &AggregateSignature,
+        ) -> bool {
+            self.inner.verify_aggregate_multi(groups, sig)
+        }
+    }
+
+    let f = Fixture::new();
+    let mut header = f.body.header().clone();
+    header.availability_digest = Hash32::ZERO;
+    let crypto = Arc::new(CountHashes {
+        inner: f.crypto.clone(),
+        template: header.hash(&*f.crypto),
+        signed: f.source.block_hash(),
+        template_calls: AtomicUsize::new(0),
+        signed_calls: AtomicUsize::new(0),
+    });
+    assert_ne!(crypto.template, crypto.signed);
+    let mut w = PayloadWorker::new(
+        f.source.instance(),
+        f.budget.clone(),
+        crypto.clone(),
+        vec![f.signers[0].clone()],
+        4,
+        0,
+    );
+    let p = f.poll(
+        &mut w,
+        PayloadWork::Author {
+            req: 19,
+            config: f.source.config().clone(),
+            header,
+            payload: f.body.payload().clone(),
+        },
+    );
+    assert!(matches!(
+        p.events.as_slice(),
+        [Event::PayloadAuthored { req: 19, body }] if body == &f.body
+    ));
+    assert!(crypto.signed_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(crypto.template_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pending_author_keeps_its_original_epoch_and_cancels_at_application() {
+    let f = Fixture::new();
+    let mut w = f.worker();
+    let mut header = f.body.header().clone();
+    header.availability_digest = Hash32::ZERO;
+    let request = |req, config| PayloadWork::Author {
+        req,
+        config,
+        header: header.clone(),
+        payload: f.body.payload().clone(),
+    };
+    let hold = ChargedBuffer::<u8>::new((1 << 25) - f.budget.reserved_bytes(), &f.budget).unwrap();
+    let p = f.poll(&mut w, request(19, f.source.config().clone()));
+    assert!(p.retry && p.refused && p.events.is_empty());
+    let mut outside = f.source.config().clone();
+    outside.epoch.first_height = header.height + 1;
+    let mut foreign = f.source.config().clone();
+    foreign.epoch.id.context.0[0] ^= 1;
+    for config in [outside, foreign] {
+        let result = w.step(
+            request(20, config),
+            &f.bodies,
+            &f.blocks,
+            &Capture::default(),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(w.has_runnable(), "bad authority displaced the original job");
+    }
+    let p = f.poll(&mut w, PayloadWork::Applied(header.height - 1));
+    assert!(p.retry && p.refused && p.events.is_empty());
+    drop(hold);
+    let p = f.poll(&mut w, PayloadWork::Applied(header.height));
+    assert!(!p.retry && !p.refused && p.events.is_empty());
+    assert!(!w.has_runnable());
 }
 
 #[test]

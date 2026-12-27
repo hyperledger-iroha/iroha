@@ -410,10 +410,8 @@ time samples alongside the Connect evidence.
 
 ## 8. Render Explorer account QR payloads
 
-Roadmap item **ADDR-6b** calls for parity across SDKs when surfacing the new
-`/v1/explorer/accounts/{account_id}/qr` endpoint. Python now ships the typed
-`ExplorerAccountQrSnapshot` DTO so wallets/tools can fetch the preferred i105 or
-canonical I105 literal plus the ready-to-embed SVG payload:
+Fetch the canonical I105 literal and SVG for an account with
+`GET /v1/explorer/accounts/{account_id}/qr`.
 
 ```python
 from iroha_python import create_torii_client
@@ -427,10 +425,9 @@ print("Literal:", snapshot.literal)
 print("QR SVG:", snapshot.svg[:80], "…")
 ```
 
-The helper accepts canonical I105 literals only and normalizes payload casing selected by Torii. Use the
-typed helper when generating wallet/explorer share buttons so the resulting QR
-carries the canonical I105 account id, network prefix, and error-correction metadata
-expected by ADDR-6 dashboards.
+The helper checks that both returned identifiers match the requested I105
+literal exactly. Resolve aliases before requesting a QR. The network prefix
+and rendering parameters are response metadata. A scan returns the I105 text.
 
 ## 9. Submit ISO 20022 bridge messages
 

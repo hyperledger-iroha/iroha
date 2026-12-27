@@ -145,7 +145,7 @@ fn parity<T>(
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&expected.lock).unwrap();
     let names = directory.entries(2).unwrap();
-    let bytes = directory.read("operation.lock", 4096).unwrap();
+    let bytes = expected.operation_lock_bytes();
     assert!(
         borrowed().is_err(),
         "ordinary expected-purpose owner fences this typed creator"
@@ -166,8 +166,8 @@ fn parity<T>(
         lock_identity
     );
     assert_eq!(directory.entries(2).unwrap(), names);
-    assert_eq!(directory.read("operation.lock", 4096).unwrap(), bytes);
     drop(actual);
+    assert_eq!(directory.read("operation.lock", 4096).unwrap(), bytes);
     let (retry, parses) = parsed(&existing);
     drop(retry.unwrap().unwrap());
     assert_eq!(parses, 0);
@@ -304,7 +304,7 @@ fn native_boundary<T>(
     let directory = expected.directory.retain().unwrap();
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&expected.lock).unwrap();
-    let bytes = directory.read("operation.lock", 4096).unwrap();
+    let bytes = expected.operation_lock_bytes();
     assert!(borrowed().is_err());
     #[cfg(unix)]
     {

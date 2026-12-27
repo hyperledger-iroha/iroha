@@ -43,7 +43,9 @@ fn canonical_physical_seed_da_suffix(
     assert!(blocks.len() > 1);
     store.prune(1).unwrap();
     assert_eq!(store.read_durable_index_count().unwrap(), 1);
-    store.append_block_batch_at(1, &blocks[1..], 1).unwrap();
+    store
+        .append_block_batch_at(1, &blocks[1..], 1, None)
+        .unwrap();
     assert!(store.read_block_index(1).unwrap().is_evicted());
     assert_eq!(
         store.read_durable_index_count().unwrap(),
@@ -81,7 +83,7 @@ fn canonical_physical_leave_rewrite(
     }
     assert!(
         store
-            .append_block_batch_at(1, std::slice::from_ref(replacement), 0)
+            .append_block_batch_at(1, std::slice::from_ref(replacement), 0, None)
             .is_err()
     );
     assert!(store.read_da_block_rewrite_stage().unwrap().is_some());
@@ -122,7 +124,7 @@ fn canonical_physical_append_uses_only_fixed_and_actual_written_height() {
         assert_eq!(resources.leaves.len(), 1);
         assert_physical_unavailable(&kura);
         store
-            .append_block_batch_at(1, std::slice::from_ref(&next), u64::from(evicted))
+            .append_block_batch_at(1, std::slice::from_ref(&next), u64::from(evicted), None)
             .unwrap();
         store.flush_pending_fsync(true).unwrap();
         assert_eq!(store.read_block_index(1).unwrap().is_evicted(), evicted);
@@ -160,7 +162,7 @@ fn canonical_physical_rewrite_preobserves_multiple_chunks_and_keeps_fence_busy()
     assert_eq!(resources.leaves.len(), 2);
     assert!(resources.complete);
     store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), 0)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), 0, None)
         .unwrap();
     store.flush_pending_fsync(true).unwrap();
     assert_eq!(store.read_durable_index_count().unwrap(), 2);

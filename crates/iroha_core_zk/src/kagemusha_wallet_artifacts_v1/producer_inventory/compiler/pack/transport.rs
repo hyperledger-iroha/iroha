@@ -226,12 +226,22 @@ mod tests {
         assert_eq!(verify_metadata(&directory, name, bytes).unwrap(), Some(()));
 
         let retained = temp.path().join("retained-bundle");
-        std::fs::rename(&root, &retained).unwrap();
-        PrivateDirectory::open_or_create(&root).unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&root, &retained).unwrap();
+            PrivateDirectory::open_or_create(&root).unwrap();
+        }
+        #[cfg(windows)]
+        crate::windows_custody_test::invalidate_retained_directory(&root, &retained);
         assert!(verify_metadata(&directory, name, bytes).is_err());
         assert!(publish_metadata(&directory, name, bytes).is_err());
-        assert!(!root.join(name).exists());
-        assert_eq!(std::fs::read(retained.join(name)).unwrap(), bytes);
+        #[cfg(not(windows))]
+        {
+            assert!(!root.join(name).exists());
+            assert_eq!(std::fs::read(retained.join(name)).unwrap(), bytes);
+        }
+        #[cfg(windows)]
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), bytes);
     }
 
     #[test]

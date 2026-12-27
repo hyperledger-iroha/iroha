@@ -52,6 +52,7 @@ pub struct AssetUidEnrollmentV1 {
     norito::NoritoSchema,
 )]
 #[norito(deny_unknown_fields)]
+#[norito(decode_fields)]
 #[norito_schema(name = "iroha_data_model::asset::uid_enrollment::AssetUidSystemAccountV1")]
 pub struct AssetUidSystemAccountV1 {
     /// Exact Global asset.

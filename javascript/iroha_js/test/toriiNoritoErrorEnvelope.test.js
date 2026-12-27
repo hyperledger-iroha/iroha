@@ -136,7 +136,10 @@ test("transaction submission surfaces a Norito error envelope once", async () =>
     const client = new ToriiClient("https://torii.invalid", {
       maxRetries: 3,
       retryMethods: ["POST"],
-      [TORII_TEST_NATIVE_BINDING]: { encodeSignedTransactionVersioned: (payload) => Buffer.from(payload) },
+      [TORII_TEST_NATIVE_BINDING]: {
+        encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
+        hashSignedTransaction: () => Buffer.alloc(32, 0xab),
+      },
       fetchImpl: async (url, init) => {
         calls += 1;
         assert.equal(url, "https://torii.invalid/v1/pipeline/transactions");
@@ -166,7 +169,10 @@ function toriiHeadersFor(entry, { rejectCodeHeader = true } = {}) {
 function submissionClient(reply) {
   const state = { calls: 0 };
   state.client = new ToriiClient("https://torii.invalid", {
-    [TORII_TEST_NATIVE_BINDING]: { encodeSignedTransactionVersioned: (payload) => Buffer.from(payload) },
+    [TORII_TEST_NATIVE_BINDING]: {
+      encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
+      hashSignedTransaction: () => Buffer.alloc(32, 0xab),
+    },
     fetchImpl: async (url, init) => {
       state.calls += 1;
       assert.equal(url, "https://torii.invalid/v1/pipeline/transactions");
@@ -263,7 +269,7 @@ test("Kagemusha wallet originals surface a Norito error envelope within the byte
   const network = NetworkId.fromBytes(new Uint8Array(32).fill(0xab));
   const publicKey = Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex");
   const canonicalAuth = {
-    accountId: AccountAddress.fromAccount({ publicKey }).toI105(753),
+    accountId: AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(753),
     privateKey: Buffer.from("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "hex"),
   };
   const load = { schemeId: "11".repeat(32), walletId: "22".repeat(32), requestId: "33".repeat(32) };

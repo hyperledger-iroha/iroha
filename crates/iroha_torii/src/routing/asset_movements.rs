@@ -5,9 +5,10 @@
 //! account. This index folds each committed block once instead, as blocks commit, into the rows
 //! of `/v1/assets/{definition_id}/movements`: one row per movement, kept in chain order per asset
 //! definition. Instruction legs, applied batch receipts and executed multisig movements use
-//! exactly the account-history projection. KAGEMUSHA Loads, Unloads and fee claims move value
-//! inside the executor, so they come from their immutable ledger records, and only for the
-//! transaction a record names: a retry in a later transaction moved nothing. A quoted online
+//! exactly the account-history projection. KAGEMUSHA Loads, Unloads (of either wallet family:
+//! the original ledger instruction or the Spartan Unload) and fee claims move value inside the
+//! executor, so they come from their immutable ledger records, and only for the transaction a
+//! record names: a retry in a later transaction moved nothing. A quoted online
 //! charge of a Load or an Unload is its own `OFFLINE_CHARGE` row, so `OFFLINE_LOAD` is only the
 //! payer-to-reserve leg and `OFFLINE_UNLOAD` only the reserve-to-account leg. A failed
 //! transaction keeps its attempted instruction legs, with `result_ok: false`.
@@ -43,6 +44,7 @@ use iroha_core::{
     smartcontracts::isi::tx::transaction_history_byte_limit,
     state::{State as CoreState, WorldReadOnly},
 };
+use iroha_core_zk::kagemusha_spartan_native::native::NativeEngine;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
     NetworkId,
@@ -51,11 +53,15 @@ use iroha_data_model::{
     block::{BlockHeader, SignedBlock},
     isi::{
         InstructionBox,
-        kagemusha_wallet::{KagemushaWalletLedgerActionV1, KagemushaWalletLedgerV1},
+        kagemusha_wallet::{
+            KagemushaWalletLedgerActionV1, KagemushaWalletLedgerV1,
+            spartan::UnloadKagemushaSpartanV1,
+        },
     },
     kagemusha::{
         KagemushaWalletFeeClaimV1, KagemushaWalletLedgerKeyV1, KagemushaWalletPayoutKeyV1,
         KagemushaWalletPayoutRecordV1, KagemushaWalletUnloadChargeV1, KagemushaWalletUnloadClaimV1,
+        kagemusha_wallet_unload_account_payout_v1,
     },
     transaction::signed::TransactionEntrypoint,
 };
@@ -506,13 +512,32 @@ fn not_retained(floor: u64) -> crate::Error {
 /// Where the ledger's KAGEMUSHA records are read from: the committed World, or a test table.
 trait LedgerRecords {
     fn record(&self, key: &KagemushaWalletLedgerKeyV1) -> Option<&[u8]>;
+    fn issuance(&self, key: &KagemushaWalletLedgerKeyV1) -> Result<Option<Issuance>, crate::Error>
+    where
+        Self: Sized,
+    {
+        read_record(self, key)
+    }
 }
 
-struct WorldLedger<'world, W: ?Sized>(&'world W);
+struct WorldLedger<'view, 'state>(&'view iroha_core::state::StateView<'state>);
 
-impl<W: WorldReadOnly + ?Sized> LedgerRecords for WorldLedger<'_, W> {
+impl LedgerRecords for WorldLedger<'_, '_> {
     fn record(&self, key: &KagemushaWalletLedgerKeyV1) -> Option<&[u8]> {
-        self.0.kagemusha_wallet_ledger().get(key).map(Vec::as_slice)
+        self.0
+            .world()
+            .kagemusha_wallet_ledger()
+            .get(key)
+            .map(Vec::as_slice)
+    }
+    fn issuance(&self, key: &KagemushaWalletLedgerKeyV1) -> Result<Option<Issuance>, crate::Error> {
+        iroha_core::kagemusha_wallet_v1::committed_issuance(
+            self.0,
+            key,
+            usize::try_from(transaction_history_byte_limit(BLOCK_ORIGINAL_WORK))
+                .map_err(|_| record_error("issuance read limit overflow"))?,
+        )
+        .map_err(|error| record_error(format!("invalid issuance: {error}")))
     }
 }
 
@@ -622,6 +647,35 @@ impl PayoutClaim {
             key: KagemushaWalletPayoutKeyV1::Unload(paid.nullifier),
             source: paid.package,
             amount: paid.amount,
+            payees,
+        })
+    }
+
+    /// The payout of a Spartan Unload from its exact claim original: the same account payout
+    /// (`OFFLINE_UNLOAD`) and quoted online charge (`OFFLINE_CHARGE`) as an original-family
+    /// Unload. The ledger settles both families in one place (`settle_unload`), keyed by the
+    /// claim's nullifier with the claim digest as source; the quote splits the face amount there
+    /// exactly as it does here.
+    fn spartan_unload(unload: &UnloadKagemushaSpartanV1) -> Result<Self, crate::Error> {
+        let (source, nullifier, amount, destinations) =
+            NativeEngine::unload_payout_terms(&unload.claim)
+                .map_err(|error| record_error(format!("Spartan Unload claim: {error}")))?;
+        let online_charge = destinations
+            .charge
+            .quote()
+            .map_or(0, |quote| quote.body.online_charge);
+        let account_payout = kagemusha_wallet_unload_account_payout_v1(amount, online_charge)
+            .map_err(|error| record_error(format!("Spartan Unload payout: {error}")))?;
+        let mut payees = vec![(destinations.account, account_payout, Kind::OfflineUnload)];
+        if let Some(beneficiary) = destinations.charge.beneficiary() {
+            payees.push((beneficiary.clone(), online_charge, Kind::OfflineCharge));
+        }
+        Ok(Self {
+            scheme: unload.scheme,
+            asset: unload.asset,
+            key: KagemushaWalletPayoutKeyV1::Unload(nullifier),
+            source,
+            amount,
             payees,
         })
     }
@@ -750,7 +804,7 @@ fn offline_instruction_movements(
             if !credited.insert(key) {
                 return Ok(());
             }
-            let Some(issuance) = read_record::<Issuance>(ledger, &key)? else {
+            let Some(issuance) = ledger.issuance(&key)? else {
                 return Ok(());
             };
             // Only the original execution issues; a later reuse of the request id fails.
@@ -784,7 +838,9 @@ fn offline_instruction_movements(
     }
 }
 
-/// KAGEMUSHA movements of a successful transaction's top-level instructions, in order.
+/// KAGEMUSHA movements of a successful transaction's top-level instructions, in order: original
+/// ledger instructions and Spartan Unloads. The other Spartan instructions (program installation
+/// and Activate) move no value.
 fn offline_movements(
     transaction: &impl HistoryTransaction,
     height: u64,
@@ -810,13 +866,18 @@ fn offline_movements(
     let entrypoint: [u8; 32] = *transaction.entrypoint_hash().as_ref();
     let mut credited = BTreeSet::new();
     for instruction in instructions {
-        if let Some(ledger_instruction) = instruction
-            .as_any()
-            .downcast_ref::<KagemushaWalletLedgerV1>()
-        {
+        let instruction = instruction.as_any();
+        if let Some(ledger_instruction) = instruction.downcast_ref::<KagemushaWalletLedgerV1>() {
             offline_instruction_movements(
                 ledger_instruction,
                 (entrypoint, height),
+                ledger,
+                &mut credited,
+                out,
+            )?;
+        } else if let Some(unload) = instruction.downcast_ref::<UnloadKagemushaSpartanV1>() {
+            PayoutClaim::spartan_unload(unload)?.movements(
+                entrypoint,
                 ledger,
                 &mut credited,
                 out,
@@ -957,7 +1018,7 @@ fn fold_block(
                     &transaction,
                     block_height,
                     world,
-                    &WorldLedger(world),
+                    &WorldLedger(&view),
                     network,
                     &mut budget,
                 ) {

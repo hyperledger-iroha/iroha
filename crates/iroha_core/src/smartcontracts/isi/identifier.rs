@@ -80,6 +80,13 @@ pub mod isi {
                     format!("Identifier policy {} is already active", policy.id).into(),
                 ));
             }
+            validate_phone_retail_policy(
+                policy,
+                state_transaction
+                    .world
+                    .ram_lfe_program_policies
+                    .get(&policy.program_id),
+            )?;
             policy.active = true;
             Ok(())
         }
@@ -145,7 +152,6 @@ pub mod isi {
                 &program_policy,
                 state_transaction.network_id(),
                 now_ms,
-                crate::zk_guardrails::guardrails_from_config(&state_transaction.zk),
             )?;
             apply_verified_identifier_claim(
                 self.account,
@@ -436,13 +442,21 @@ pub mod isi {
                     .to_owned().into(),
             ));
         }
-        if policy.phone_retail_attestor_public_key.is_none() {
-            return Err(Error::InvariantViolation(
-                "phone#retail requires an explicit pinned canonicality attestor key"
-                    .to_owned()
-                    .into(),
-            ));
-        }
+        let attestor = policy
+            .phone_retail_attestor_public_key
+            .as_ref()
+            .ok_or_else(|| {
+                Error::InvariantViolation(
+                    "phone#retail requires an explicit pinned canonicality attestor key"
+                        .to_owned()
+                        .into(),
+                )
+            })?;
+        iroha_crypto::ram_lfe::require_attestation_key(attestor).map_err(|_| {
+            Error::InvariantViolation(
+                "phone#retail canonicality attestor must use ML-DSA-87".into(),
+            )
+        })?;
         let program = program.ok_or_else(|| {
             Error::InvariantViolation(
                 "phone#retail requires its pinned RAM-LFE program to be registered first"
@@ -472,16 +486,6 @@ pub mod isi {
                     .into(),
             ));
         }
-        let attestor = policy
-            .phone_retail_attestor_public_key
-            .as_ref()
-            .ok_or_else(|| {
-                Error::InvariantViolation(
-                    "phone#retail requires its pinned attestor"
-                        .to_owned()
-                        .into(),
-                )
-            })?;
         if attestor == &program.resolver_public_key
             || attestor == &program.output_opening_public_key
         {
@@ -536,7 +540,6 @@ pub mod isi {
         program_policy: &RamLfeProgramPolicy,
         network_id: &iroha_data_model::NetworkId,
         now_ms: u64,
-        _guardrails: crate::zk::ZkVerifyGuardrails,
     ) -> Result<(), Error> {
         // Refuse insecure diagnostic backends before any metadata/private decoding.
         program_policy
@@ -833,18 +836,15 @@ pub mod isi {
             zk::{BackendTag, OpenVerifyEnvelope},
         };
         /// Start from an admitted signed HKDF receipt, then test the proof-mode refusal.
-        fn validate_proof_mode_identifier_receipt(
-            proof: &ProofBox,
-            guardrails: crate::zk::ZkVerifyGuardrails,
-        ) -> Result<(), Error> {
+        fn validate_proof_mode_identifier_receipt(proof: &ProofBox) -> Result<(), Error> {
             let (policy, mut program, mut receipt, network, _) =
                 super::tests::current_owner_prf_receipt_fixture();
-            validate_program_receipt(&receipt, &policy, &program, &network, 1_001, guardrails)
+            validate_program_receipt(&receipt, &policy, &program, &network, 1_001)
                 .expect("signed HKDF control must pass the actual identifier receipt boundary");
             program.verification_mode = RamLfeVerificationMode::Proof;
             receipt.payload.execution.verification_mode = RamLfeVerificationMode::Proof;
             receipt.attestation = RamLfeReceiptAttestation::Proof(proof.clone());
-            validate_program_receipt(&receipt, &policy, &program, &network, 1_001, guardrails)
+            validate_program_receipt(&receipt, &policy, &program, &network, 1_001)
         }
         fn sample_proof_verifier() -> RamLfeProofVerifierMetadata {
             RamLfeProofVerifierMetadata {
@@ -875,7 +875,7 @@ pub mod isi {
                 }
             })
             .expect("control is a valid native public-input binding proof");
-            let error = validate_proof_mode_identifier_receipt(&proof, test_guardrails())
+            let error = validate_proof_mode_identifier_receipt(&proof)
                 .expect_err("a valid binding proof cannot establish hidden program execution");
             assert!(
                 error
@@ -923,7 +923,7 @@ pub mod isi {
             let bad_backend = sample_proof_box(&verifier, |envelope| {
                 envelope.backend = BackendTag::Stark;
             });
-            let err = validate_proof_mode_identifier_receipt(&bad_backend, test_guardrails())
+            let err = validate_proof_mode_identifier_receipt(&bad_backend)
                 .expect_err("wrong envelope backend tag must reject before proof parsing");
             let message = err.to_string();
             assert!(
@@ -943,10 +943,9 @@ pub mod isi {
                 let mut backend_verifier = verifier.clone();
                 backend_verifier.proof_backend = backend.to_owned();
                 let backend_proof = sample_proof_box(&backend_verifier, |_| {});
-                let err = validate_proof_mode_identifier_receipt(&backend_proof, test_guardrails())
-                    .expect_err(
-                        "unexpected RAM-LFE verifier backend must reject before proof parsing",
-                    );
+                let err = validate_proof_mode_identifier_receipt(&backend_proof).expect_err(
+                    "unexpected RAM-LFE verifier backend must reject before proof parsing",
+                );
                 let message = err.to_string();
                 assert!(
                     message.contains(expected_message),
@@ -956,7 +955,7 @@ pub mod isi {
             let aux = sample_proof_box(&verifier, |envelope| {
                 envelope.aux = b"unbound-identifier-proof-metadata".to_vec();
             });
-            let err = validate_proof_mode_identifier_receipt(&aux, test_guardrails())
+            let err = validate_proof_mode_identifier_receipt(&aux)
                 .expect_err("non-empty auxiliary bytes must reject before proof parsing");
             let message = err.to_string();
             assert!(
@@ -966,7 +965,7 @@ pub mod isi {
             let zero_vk_hash = sample_proof_box(&verifier, |envelope| {
                 envelope.vk_hash = [0u8; Hash::LENGTH];
             });
-            let err = validate_proof_mode_identifier_receipt(&zero_vk_hash, test_guardrails())
+            let err = validate_proof_mode_identifier_receipt(&zero_vk_hash)
                 .expect_err("zero verifier-key hash must reject before proof parsing");
             let message = err.to_string();
             assert!(
@@ -976,7 +975,7 @@ pub mod isi {
             let schema_drift = sample_proof_box(&verifier, |envelope| {
                 envelope.public_inputs.extend_from_slice(b":schema-drift");
             });
-            let err = validate_proof_mode_identifier_receipt(&schema_drift, test_guardrails())
+            let err = validate_proof_mode_identifier_receipt(&schema_drift)
                 .expect_err("public-input schema drift must reject before proof parsing");
             let message = err.to_string();
             assert!(
@@ -986,7 +985,7 @@ pub mod isi {
             let wrong_vk_hash = sample_proof_box(&verifier, |envelope| {
                 envelope.vk_hash = [0xA5; Hash::LENGTH];
             });
-            let err = validate_proof_mode_identifier_receipt(&wrong_vk_hash, test_guardrails())
+            let err = validate_proof_mode_identifier_receipt(&wrong_vk_hash)
                 .expect_err("wrong verifier-key hash must reject before proof parsing");
             let message = err.to_string();
             assert!(
@@ -1009,7 +1008,7 @@ pub mod isi {
             };
             assert_ne!(alternate_bytes, canonical.bytes);
             let alternate = ProofBox::new(canonical.backend, alternate_bytes);
-            let err = validate_proof_mode_identifier_receipt(&alternate, test_guardrails())
+            let err = validate_proof_mode_identifier_receipt(&alternate)
                 .expect_err("alternate-layout identifier proof envelope must reject");
             assert!(
                 err.to_string()
@@ -1023,9 +1022,23 @@ pub mod isi {
             let proof = sample_proof_box(&verifier, |_| {});
             let mut guardrails = test_guardrails();
             guardrails.pipa_r_enabled = false;
-            let err = validate_proof_mode_identifier_receipt(&proof, guardrails).expect_err(
-                "unavailable proof-mode receipt must refuse even with native PIPA-R disabled",
+            let key = VerifyingKeyBox::new(
+                verifier.proof_backend.clone(),
+                verifier.verifying_key_bytes.clone(),
             );
+            assert!(matches!(
+                crate::zk::verify_for_relation(
+                    crate::zk::ProofRelation::PublicInputBinding,
+                    &proof,
+                    &key,
+                    guardrails,
+                ),
+                Err(iroha_core_zk::VerificationAttemptError::Rejected(
+                    iroha_core_zk::ProofVerificationError::BackendDisabled,
+                ))
+            ));
+            let err = validate_proof_mode_identifier_receipt(&proof)
+                .expect_err("identifier admission requires the missing execution relation");
             assert!(
                 err.to_string()
                     .contains("no compiled program-execution proof relation"),

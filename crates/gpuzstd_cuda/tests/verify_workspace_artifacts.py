@@ -96,14 +96,37 @@ def verify_c_abi(plugin: Path, require_cuda_unavailable: bool) -> None:
     if decompress(None, 0, destination, ctypes.byref(length)) != 1:
         raise AssertionError(f"{plugin}: decompression must reject null input")
 
-    # One canonical raw Zstd block containing four bytes, independent of the
-    # shared encoder: magic, single-segment/FCS header, final raw block, payload.
-    frame = ctypes.create_string_buffer(bytes.fromhex("28b52ffd200421000074657374"))
-    length.value = len(destination)
-    if decompress(frame, 13, destination, ctypes.byref(length)) != 0:
-        raise AssertionError(f"{plugin}: raw frame decode failed")
-    if length.value != 4 or destination.raw[:4] != b"test":
-        raise AssertionError(f"{plugin}: raw frame decoded incorrectly")
+    # Independent single-block frames verified with zstd -dc. The four-symbol
+    # stream distinguishes bit order. The three-symbol weights fit in one byte.
+    raw = bytes.fromhex("28b52ffd200421000074657374")
+    four = bytes.fromhex("28b52ffd2040c50000020405821110") + b"\x1b" * 16 + b"\x01\x00"
+    three = bytes.fromhex("28b52ffd203c9d0000c2c3038111638c31c618638c31c618638c1100")
+    for frame, expected in (
+        (raw, b"test"),
+        (four, bytes(range(4)) * 16),
+        (three, bytes(range(3)) * 20),
+    ):
+        length.value = len(destination)
+        rc = decompress(frame, len(frame), destination, ctypes.byref(length))
+        if rc != 0 or length.value != len(expected) or destination.raw[: length.value] != expected:
+            raise AssertionError(f"{plugin}: incorrect decode for {frame.hex()} (rc={rc})")
+
+    untouched = b"\xa5" * len(destination)
+    for case, frame, capacity, expected_rc in (
+        ("short output", four, 63, 2),
+        ("concatenated frames", raw + raw, 64, 4),
+        ("padded frame", raw + b"\x00", 64, 4),
+        ("truncated frame", four[:-1], 64, 4),
+        ("bad checksum", raw[:4] + b"\x24" + raw[5:] + bytes(4), 64, 4),
+    ):
+        destination.raw = untouched
+        length.value = capacity
+        rc = decompress(frame, len(frame), destination, ctypes.byref(length))
+        if rc != expected_rc:
+            raise AssertionError(f"{plugin}: {case} returned {rc}, expected {expected_rc}")
+        if length.value != capacity or destination.raw != untouched:
+            raise AssertionError(f"{plugin}: {case} modified the destination or its length")
+
     if require_cuda_unavailable:
         payload = ctypes.create_string_buffer(b"CUDA backend identity")
         length.value = len(destination)

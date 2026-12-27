@@ -38,10 +38,25 @@ const REPORT_SCHEMA_V1: &str = "iroha.taira.public-reset.report.v1";
 const AUTHORIZATION_DOMAIN_V1: &[u8] = b"iroha:taira:public-reset:authorization:v1\0";
 const CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
 const CHAIN_DISCRIMINANT: u16 = 369;
-const BUILD_TARGET: &str = "aarch64-unknown-linux-gnu";
+const BUILD_TARGET: &str = "x86_64-unknown-linux-gnu";
+// OVH Sydney operator route. The deployment inventory independently pins
+// the Ed25519 host key and the owner of each fixed remote dispatcher.
+const OVH_HOST: &str = "51.161.218.175";
+const OVH_PORT: u16 = 2222;
+const OVH_LOGIN: &str = "ubuntu";
+const OVH_HOST_KEY_FINGERPRINT: &str = "SHA256:5+uorphhgp9scV9Ipyah5xbqgoDlec9Jh/bZZQdz190";
+// Public OpenSSH server identity, also checked by the transfer controller.
+#[cfg(test)]
+const OVH_PUBLIC_SERVER_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnKZMj/fef2fwwt73zaS+UGiIbqtv0wQjPzcoxF6reF";
 const BUILD_PROFILE: &str = "release";
 const SOURCE_BRANCH: &str = "optimizations";
-const PUBLIC_ROOT: &str = "https://taira.sora.org";
+/// Public name of a network founded by this coordinator. The original network owns
+/// `https://taira.sora.org`, and a reset never publishes a route for it.
+const PUBLIC_ROOT: &str = "https://reset.sorafs.taira.sora.org";
+/// Name signed into the custody of the network founded on 2026-12-22.
+#[cfg(any(target_os = "linux", test))]
+const FOUNDING_PUBLIC_ROOT: &str = "https://taira.sora.org";
 const SSH: &str = "/usr/bin/ssh";
 const GIT: &str = "/usr/bin/git";
 const MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
@@ -49,17 +64,23 @@ const MAX_AUTHORIZATION_LIFETIME_MS: u64 = 15 * 60 * 1_000;
 const EXECUTION_SAFETY_MARGIN_MS: u64 = 5 * 60 * 1_000;
 const MAX_EXECUTION_LIFETIME_MS: u64 = 12 * 60 * 60 * 1_000;
 const MAX_CLOCK_SKEW_MS: u64 = 30_000;
+use crate::taira::RELEASE_BINARIES;
 use crate::taira_config_retirement_evidence::VALIDATOR_SLUGS;
-const VALIDATOR_ARTIFACT_ROLES: [&str; 8] = [
-    "iroha3d",
-    "iroha_cli",
-    "kagami",
-    "sorafs_node",
-    "config",
-    "genesis",
-    "genesis_hash",
-    "validator_unit",
-];
+const VALIDATOR_SUPPORT_ROLES: [&str; 4] = ["config", "genesis", "genesis_hash", "validator_unit"];
+const VALIDATOR_ARTIFACT_COUNT: usize = RELEASE_BINARIES.len() + VALIDATOR_SUPPORT_ROLES.len();
+const VALIDATOR_ARTIFACT_ROLES: [&str; VALIDATOR_ARTIFACT_COUNT] = {
+    let mut roles = [""; VALIDATOR_ARTIFACT_COUNT];
+    let mut index = 0;
+    while index < roles.len() {
+        roles[index] = if index < RELEASE_BINARIES.len() {
+            RELEASE_BINARIES[index].0
+        } else {
+            VALIDATOR_SUPPORT_ROLES[index - RELEASE_BINARIES.len()]
+        };
+        index += 1;
+    }
+    roles
+};
 // Rollback admits the prior validator runtime independently of candidate build tools.
 const OCCUPIED_VALIDATOR_ARTIFACT_ROLES: [&str; 5] = [
     "iroha3d",
@@ -69,6 +90,9 @@ const OCCUPIED_VALIDATOR_ARTIFACT_ROLES: [&str; 5] = [
     "validator_unit",
 ];
 const EDGE_ARTIFACT_ROLES: [&str; 2] = ["iroha_cli", "edge_config"];
+// One entry per tracked file puts the signed workspace closure above 8 MiB.
+// Keep the same bounded manifest allowance across export and all consumers.
+const SOURCE_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SOURCE_FILES: usize = 100_000;
 const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
@@ -133,7 +157,7 @@ pub struct PublicReset {
 
 #[derive(clap::Subcommand, Debug)]
 enum PublicResetCommand {
-    /// Initialize the fixed native Mac custodian from independently pinned executable and public key.
+    /// Initialize the fixed native Linux edge custodian from independently pinned executable and public key.
     InitializeNativeEdgeCustody(host::InitializeNativeEdgeCustody),
     /// Capture the pinned native Python image and supported version without changing services.
     CaptureNativePython(host::CaptureNativePython),
@@ -143,7 +167,7 @@ enum PublicResetCommand {
     PrepareNativeEdgeOwner(host::PrepareNativeEdgeOwner),
     /// Adopt the unchanged native public include under a fresh authenticated owner.
     AdoptNativeEdgeOwner(host::AdoptNativeEdgeOwner),
-    /// Capture the native Mac edge and authorize its same-source Darwin candidate.
+    /// Capture the native Linux edge and authorize its same-source Linux candidate.
     PrepareNativeEdge(native_edge_prepare::PrepareNativeEdge),
     /// Reversibly advance the fixed dispatcher after a sealed occupied deployment.
     DispatcherTransition(host::dispatcher_transition::DispatcherTransition),
@@ -854,6 +878,9 @@ struct InventoryRecordV1<Beacon> {
     #[norito(required)]
     inrou_canary: Option<InrouCanaryV1>,
     canary_onboarding_request: AccountOnboardingPlanRequestV1,
+    /// Canonical public key of the canary account. The account ID is a commitment and carries
+    /// no key; every reader binds this key to the account (`specs/account_id_commitment.md`).
+    canary_public_key: String,
     faucet_policy: FaucetPolicyV1,
     fee_intent: FeeIntentV1,
     /// Exact fresh ceremony and final provider units authorized before execution.
@@ -883,7 +910,7 @@ impl<Beacon> InventoryRecordV1<Beacon> {
                         "full_inrou stage hash differs from the complete canary closure"
                     ));
                 }
-                validate_inrou(canary)
+                validate_inrou(canary, PUBLIC_ROOT)
             }
             _ => Err(eyre!(
                 "core_testnet requires null Inrou fields; full_inrou requires the complete Inrou closure"
@@ -905,6 +932,9 @@ impl<Beacon> InventoryRecordV1<Beacon> {
 #[norito(deny_unknown_fields)]
 struct FaucetPolicyV1 {
     authority: String,
+    /// The authority's canonical public key; admission binds it to `authority`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    authority_public_key: String,
     asset_definition_id: String,
     amount: Quantity,
 }
@@ -940,6 +970,7 @@ struct RevisionV1 {
 struct EndpointV1 {
     hostname: String,
     port: u16,
+    /// Account executing the dispatcher after the fixed noninteractive sudo step.
     user: String,
     known_host_line_sha256: String,
     host_identity_sha256: String,
@@ -1015,42 +1046,45 @@ struct ValidatorAdmittedReleaseV1 {
 #[norito(deny_unknown_fields)]
 enum PriorValidatorServiceStateV1 {
     #[norito(rename = "running")]
-    Running,
+    Running(ValidatorStateIdentityV1),
     #[norito(rename = "stopped")]
-    Stopped(StoppedValidatorStateV1),
+    Stopped(ValidatorStateIdentityV1),
 }
 
-/// Identity of the independently selected stopped state directory, not a health assertion.
+/// Identity of the independently selected state directory, not a health assertion.
+///
+/// Rollback restores this directory and no other. A marker that an earlier reset left in it
+/// names that reset, so the marker alone never proves which directory is the original.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
-struct StoppedValidatorStateV1 {
+struct ValidatorStateIdentityV1 {
     device: u64,
     inode: u64,
 }
 
 impl PriorValidatorServiceStateV1 {
+    fn state_identity(&self) -> &ValidatorStateIdentityV1 {
+        match self {
+            Self::Running(state) | Self::Stopped(state) => state,
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped(_))
+    }
+
     fn validate(&self) -> Result<()> {
-        if matches!(self, Self::Stopped(state) if state.inode == 0) {
-            return Err(eyre!("stopped predecessor state inode must be nonzero"));
+        if self.state_identity().inode == 0 {
+            return Err(eyre!("predecessor state inode must be nonzero"));
         }
         Ok(())
     }
 
-    fn stopped_state(&self) -> Option<&StoppedValidatorStateV1> {
-        match self {
-            Self::Running => None,
-            Self::Stopped(state) => Some(state),
-        }
-    }
-
     fn validate_state_identity(&self, device: u64, inode: u64) -> Result<()> {
         self.validate()?;
-        if self
-            .stopped_state()
-            .is_some_and(|state| state.device != device || state.inode != inode)
-        {
+        if *self.state_identity() != (ValidatorStateIdentityV1 { device, inode }) {
             return Err(eyre!(
-                "stopped predecessor state differs from its signed directory identity"
+                "predecessor state differs from its signed directory identity"
             ));
         }
         Ok(())
@@ -1912,7 +1946,10 @@ fn validate_inventory_custody_with_revision<Beacon>(
     validate_nonce(&inventory.authorization_nonce)?;
     validate_revision(&inventory.revision)?;
     validate_timeouts(&inventory.timeouts)?;
-    validate_canary_onboarding_request(&inventory.canary_onboarding_request)?;
+    validate_canary_onboarding_request(
+        &inventory.canary_onboarding_request,
+        &inventory.canary_public_key,
+    )?;
     validate_faucet_policy(&inventory.faucet_policy)?;
     validate_fee_intent(&inventory.fee_intent)?;
     validate_cleanup(&inventory.cleanup)?;
@@ -2172,7 +2209,7 @@ fn assert_compiled_admission_error(error: &eyre::Report, release_message: &str) 
 
 fn validate_source_closure(revision: &RevisionV1) -> Result<()> {
     let manifest_path = Path::new(&revision.source_manifest_path);
-    let (manifest, bytes) = read_json::<SourceManifestV1>(manifest_path, "signed source manifest")?;
+    let (manifest, bytes) = source::read_manifest(manifest_path)?;
     if sha256_hex(&bytes) != revision.source_manifest_sha256 {
         return Err(eyre!("signed source manifest SHA-256 mismatch"));
     }
@@ -2352,6 +2389,16 @@ fn validate_validator(
     revision: &RevisionV1,
     scope: QualificationScopeV1,
 ) -> Result<()> {
+    validate_validator_binding(validator, slug, revision, scope, &VALIDATOR_ARTIFACT_ROLES)
+}
+
+fn validate_validator_binding(
+    validator: &ValidatorV1,
+    slug: &str,
+    revision: &RevisionV1,
+    scope: QualificationScopeV1,
+    roles: &[&str],
+) -> Result<()> {
     if validator.slug != slug {
         return Err(eyre!("validator order is canonical; expected `{slug}`"));
     }
@@ -2385,32 +2432,21 @@ fn validate_validator(
     )?;
     validate_artifacts(
         &validator.artifacts,
-        &VALIDATOR_ARTIFACT_ROLES,
+        roles,
         &service_root,
         revision,
         BUILD_TARGET,
     )?;
     let release_root = format!("{service_root}/releases/{}", revision.commit);
-    require_remote_artifact(
-        &validator.artifacts,
-        "iroha3d",
-        &format!("{release_root}/bin/iroha3d_taira"),
-    )?;
-    require_remote_artifact(
-        &validator.artifacts,
-        "iroha_cli",
-        &format!("{release_root}/bin/iroha"),
-    )?;
-    require_remote_artifact(
-        &validator.artifacts,
-        "kagami",
-        &format!("{release_root}/bin/kagami"),
-    )?;
-    require_remote_artifact(
-        &validator.artifacts,
-        "sorafs_node",
-        &format!("{release_root}/bin/sorafs-node"),
-    )?;
+    for &(role, name, _) in RELEASE_BINARIES {
+        if roles.contains(&role) {
+            require_remote_artifact(
+                &validator.artifacts,
+                role,
+                &format!("{release_root}/bin/{name}"),
+            )?;
+        }
+    }
     require_remote_artifact(
         &validator.artifacts,
         "config",
@@ -2478,8 +2514,8 @@ fn validate_edge(
                 .publication
                 .file
                 .path
-        || edge.platform.os != "macos"
-        || edge.platform.arch != "aarch64"
+        || edge.platform.os != "linux"
+        || edge.platform.arch != "x86_64"
         || edge.platform.kvm_api_version != 0
         || edge.endpoint.hostname != native.endpoint.hostname
         || edge.endpoint.user != native.endpoint.user
@@ -2489,7 +2525,7 @@ fn validate_edge(
         || edge.endpoint.upload_guard_sha256 != native.guard_sha256
     {
         return Err(eyre!(
-            "edge does not use the exact independently guarded native Mac identity and roots"
+            "edge does not use the exact independently guarded native Linux identity and roots"
         ));
     }
     if let EdgeInitialStateV1::AdmittedRelease(release) = &edge.initial_state {
@@ -2544,8 +2580,8 @@ fn validate_edge(
 }
 
 fn validate_platform(platform: &PlatformV1, required_kvm_api_version: Option<u32>) -> Result<()> {
-    if platform.os != "linux" || platform.arch != "aarch64" {
-        return Err(eyre!("public Taira hosts must be Linux/AArch64"));
+    if platform.os != "linux" || platform.arch != "x86_64" {
+        return Err(eyre!("public Taira hosts must be Linux/x86_64"));
     }
     // Core validators report observed KVM availability without requiring a guest runtime.
     if !matches!(platform.kvm_api_version, 0 | 12)
@@ -2628,9 +2664,9 @@ fn validate_endpoint(
     revision: &RevisionV1,
 ) -> Result<()> {
     validate_hostname(&endpoint.hostname)?;
-    if endpoint.port != 22 || endpoint.user != "root" {
+    if endpoint.hostname != OVH_HOST || endpoint.port != OVH_PORT || endpoint.user != "root" {
         return Err(eyre!(
-            "public-reset SSH endpoints require exact root@host:22"
+            "validator dispatcher requires the OVH route and root service account"
         ));
     }
     validate_lower_hex(
@@ -2699,8 +2735,8 @@ fn require_remote_artifact(artifacts: &[ArtifactV1], role: &str, path: &str) -> 
     }
 }
 
-fn validate_inrou(canary: &InrouCanaryV1) -> Result<()> {
-    if canary.public_root != PUBLIC_ROOT
+fn validate_inrou(canary: &InrouCanaryV1, public_root: &str) -> Result<()> {
+    if canary.public_root != public_root
         || canary.service_name != "taira_inrou_canary"
         || canary.replicas != 4
         || canary.route_host != "taira.sora.org"
@@ -2836,7 +2872,10 @@ fn validate_inrou(canary: &InrouCanaryV1) -> Result<()> {
     Ok(())
 }
 
-fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) -> Result<()> {
+fn validate_canary_onboarding_request(
+    request: &AccountOnboardingPlanRequestV1,
+    canary_public_key: &str,
+) -> Result<()> {
     let account = AccountId::parse_encoded(&request.account_id)
         .wrap_err("public-reset canary account is not a canonical I105 identity")?;
     let canonical = AccountOnboardingPlanRequestV1::try_new(
@@ -2844,9 +2883,15 @@ fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) 
         &account,
         request.permissions.clone(),
     )?;
+    // The canary alias is derived from the canary key, which the inventory carries: the ID is
+    // a commitment and carries no key. Binding refuses any other key and any multisig account.
+    let key = PublicKey::from_str(canary_public_key)
+        .ok()
+        .filter(|key| key.to_string() == canary_public_key)
+        .ok_or_else(|| eyre!("public-reset canary public key is not canonical"))?;
     let signatory = account
-        .try_signatory()
-        .ok_or_else(|| eyre!("public-reset canary account must be a single-signatory identity"))?;
+        .bind_signer_key(&key)
+        .map_err(|_| eyre!("public-reset canary public key does not bind the canary account"))?;
     let expected_alias = crate::taira::canary_alias(signatory);
     if request != &canonical || request.alias != expected_alias || !request.permissions.is_empty() {
         return Err(eyre!(
@@ -2859,11 +2904,23 @@ fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) 
 fn validate_faucet_policy(policy: &FaucetPolicyV1) -> Result<()> {
     let authority = AccountId::parse_encoded(&policy.authority)
         .wrap_err("public-reset faucet authority is not a canonical I105 identity")?;
-    if authority.to_string() != policy.authority || authority.try_signatory().is_none() {
+    if authority.to_string() != policy.authority
+        || authority.class() != iroha::data_model::account::AccountClass::SingleKey
+    {
         return Err(eyre!(
             "public-reset faucet authority must be one canonical single-signatory AccountId"
         ));
     }
+    let authority_public_key = iroha_crypto::PublicKey::from_str(&policy.authority_public_key)
+        .wrap_err("public-reset faucet authority key is invalid")?;
+    if authority_public_key.to_string() != policy.authority_public_key {
+        return Err(eyre!(
+            "public-reset faucet authority key must use its exact canonical representation"
+        ));
+    }
+    authority
+        .bind_signer_key(&authority_public_key)
+        .map_err(|error| eyre!("public-reset faucet authority key is invalid: {error}"))?;
     let asset_definition_id = AssetDefinitionId::from_str(&policy.asset_definition_id)
         .wrap_err("public-reset faucet asset definition is invalid")?;
     if asset_definition_id.to_string() != policy.asset_definition_id
@@ -2936,7 +2993,7 @@ fn validate_cleanup(cleanup: &CleanupV1) -> Result<()> {
 fn artifact_role_policy(role: &str) -> Result<(u16, u64)> {
     const MIB: u64 = 1024 * 1024;
     match role {
-        "iroha3d" | "iroha_cli" | "kagami" | "sorafs_node" => Ok((0o755, 512 * MIB)),
+        _ if RELEASE_BINARIES.iter().any(|entry| role == entry.0) => Ok((0o755, 512 * MIB)),
         "config" => Ok((0o600, MIB)),
         "genesis" => Ok((0o644, 64 * MIB)),
         "genesis_hash" => Ok((0o644, 65)),
@@ -2990,7 +3047,7 @@ fn validate_artifact_files_with(
                         return Err(eyre!("artifact `{}` SHA-256 drifted", path.display()));
                     }
                     #[cfg(unix)]
-                    if snapshot.uid != rustix::process::geteuid().as_raw()
+                    if snapshot.uid != effective_uid()
                         || snapshot.mode & 0o7777 != u32::from(artifact.mode)
                         || snapshot.nlink != 1
                     {
@@ -3251,68 +3308,42 @@ fn validate_known_host_endpoints(endpoints: &[&EndpointV1], path: &Path) -> Resu
             "known-hosts must be an exact non-empty newline-terminated closure"
         ));
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut physical = BTreeMap::new();
-    for endpoint in endpoints {
-        let route = (&endpoint.hostname, endpoint.port, &endpoint.user);
-        if let Some(previous) = physical.insert(route, *endpoint)
-            && (previous.host_identity_sha256 != endpoint.host_identity_sha256
-                || previous.known_host_line_sha256 != endpoint.known_host_line_sha256)
-        {
-            return Err(eyre!(
-                "roles sharing one SSH route disagree on its independently admitted pins"
-            ));
-        }
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let line = text
+        .strip_suffix('\n')
+        .ok_or_else(|| eyre!("missing host-key terminator"))?;
+    let prefix = format!("[{OVH_HOST}]:{OVH_PORT} ssh-ed25519 ");
+    let key = line
+        .strip_prefix(&prefix)
+        .ok_or_else(|| eyre!("expected a single exact OVH Ed25519 known-host line"))?;
+    let wire = STANDARD
+        .decode(key)
+        .wrap_err("invalid Ed25519 host-key encoding")?;
+    if wire.len() != 51
+        || !wire.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20")
+        || STANDARD.encode(&wire) != key
+        || endpoints.is_empty()
+    {
+        return Err(eyre!("invalid OVH Ed25519 host-key record"));
     }
-    if physical.len() != 2 || lines.len() != physical.len() {
+    let fingerprint =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&wire));
+    if format!("SHA256:{fingerprint}") != OVH_HOST_KEY_FINGERPRINT {
         return Err(eyre!(
-            "known-hosts must contain exactly two admitted physical host lines"
+            "OVH host-key fingerprint differs from the approved server"
         ));
     }
-    let mut seen_hosts = BTreeSet::new();
-    let mut seen_lines = BTreeSet::new();
-    for line in &lines {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.len() != 3
-            || fields[0].starts_with('@')
-            || fields[0]
-                .bytes()
-                .any(|byte| matches!(byte, b',' | b'*' | b'?' | b'!' | b'[' | b']'))
-            || fields[1] != "ssh-ed25519"
-            || !seen_hosts.insert(fields[0])
-            || !seen_lines.insert(sha256_hex(line.as_bytes()))
-        {
-            return Err(eyre!(
-                "known-hosts lines must be unique exact host ssh-ed25519 key triples"
-            ));
-        }
-    }
-    for endpoint in physical.values() {
-        let expected_host = endpoint.hostname.as_str();
-        let mut matched = false;
-        for line in &lines {
-            if sha256_hex(line.as_bytes()) == endpoint.known_host_line_sha256 {
-                let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-                let host_field = fields[0];
-                if host_field != expected_host {
-                    return Err(eyre!(
-                        "pinned known-host line does not name `{expected_host}` exactly"
-                    ));
-                }
-                let identity = format!("{} {}", fields[1], fields[2]);
-                if sha256_hex(identity.as_bytes()) != endpoint.host_identity_sha256 {
-                    return Err(eyre!(
-                        "pinned known-host key identity for `{expected_host}` does not match inventory"
-                    ));
-                }
-                matched = true;
-            }
-        }
-        if !matched {
-            return Err(eyre!(
-                "known-hosts is missing the pinned line for `{expected_host}`"
-            ));
-        }
+    let line_sha = sha256_hex(line.as_bytes());
+    let host_sha = sha256_hex(format!("ssh-ed25519 {key}").as_bytes());
+    if endpoints.iter().any(|endpoint| {
+        endpoint.hostname != OVH_HOST
+            || endpoint.port != OVH_PORT
+            || endpoint.known_host_line_sha256 != line_sha
+            || endpoint.host_identity_sha256 != host_sha
+    }) {
+        return Err(eyre!(
+            "OVH roles must share the exact independently pinned SSH route"
+        ));
     }
     ensure_pinned_unchanged(path, "OpenSSH known-hosts", &file, &snapshot)?;
     Ok(PinnedInput {
@@ -3322,18 +3353,18 @@ fn validate_known_host_endpoints(endpoints: &[&EndpointV1], path: &Path) -> Resu
     })
 }
 
-fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
-    let first = &inventory.validators[0].artifacts;
-    for role in [
-        "iroha3d",
-        "iroha_cli",
-        "kagami",
-        "sorafs_node",
-        "genesis",
-        "genesis_hash",
-    ] {
+fn validate_shared_validator_artifacts(validators: &[ValidatorV1], edge: &EdgeV1) -> Result<()> {
+    let first = &validators
+        .first()
+        .ok_or_else(|| eyre!("validator cohort absent"))?
+        .artifacts;
+    for role in RELEASE_BINARIES
+        .iter()
+        .map(|entry| entry.0)
+        .chain(["genesis", "genesis_hash"])
+    {
         let expected = artifact(first, role)?;
-        for validator in inventory.validators.iter().skip(1) {
+        for validator in validators.iter().skip(1) {
             let actual = artifact(&validator.artifacts, role)?;
             if actual.sha256 != expected.sha256
                 || actual.size != expected.size
@@ -3345,8 +3376,7 @@ fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
             }
         }
     }
-    let config_hashes = inventory
-        .validators
+    let config_hashes = validators
         .iter()
         .map(|validator| artifact(&validator.artifacts, "config").map(|value| value.sha256.clone()))
         .collect::<Result<BTreeSet<_>>>()?;
@@ -3354,16 +3384,27 @@ fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
         return Err(eyre!("each validator configuration must be distinct"));
     }
     let first_cli = artifact(first, "iroha_cli")?;
-    let edge_cli = artifact(&inventory.edge.artifacts, "iroha_cli")?;
+    let edge_cli = artifact(&edge.artifacts, "iroha_cli")?;
     if first_cli.target != BUILD_TARGET
         || edge_cli.target != host_pair::NATIVE_EDGE_TARGET
         || first_cli.source_commit != edge_cli.source_commit
         || first_cli.mode != 0o755
         || edge_cli.mode != 0o755
-        || edge_cli.sha256 != inventory.hosts.native_edge.dispatcher_sha256
     {
         return Err(eyre!(
             "guest and native edge CLI artifacts must share source with their independently admitted targets"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
+    validate_shared_validator_artifacts(&inventory.validators, &inventory.edge)?;
+    if artifact(&inventory.edge.artifacts, "iroha_cli")?.sha256
+        != inventory.hosts.native_edge.dispatcher_sha256
+    {
+        return Err(eyre!(
+            "native edge CLI differs from the admitted dispatcher"
         ));
     }
     Ok(())
@@ -3694,13 +3735,28 @@ struct FileSnapshot {
     modified: SystemTime,
 }
 
+/// Owner as the host's custody checks see it: the kernel's answer, except on a simulated guest,
+/// where unit tests let their own user stand for root.
+#[cfg(unix)]
+fn custody_uid(uid: u32) -> u32 {
+    #[cfg(test)]
+    let uid = host::simulated_guest::custody_id(uid, uid);
+    uid
+}
+
+/// The user whose files count as this process's own.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    custody_uid(rustix::process::geteuid().as_raw())
+}
+
 #[cfg(unix)]
 fn file_snapshot(metadata: &fs::Metadata) -> Result<FileSnapshot> {
     Ok(FileSnapshot {
         len: metadata.len(),
         dev: metadata.dev(),
         ino: metadata.ino(),
-        uid: metadata.uid(),
+        uid: custody_uid(metadata.uid()),
         mode: metadata.mode(),
         nlink: metadata.nlink(),
         ctime: metadata.ctime(),
@@ -3788,7 +3844,7 @@ fn ensure_pinned_unchanged(
 
 #[cfg(unix)]
 fn require_owner_private_snapshot(snapshot: &FileSnapshot, label: &str) -> Result<()> {
-    if snapshot.uid != rustix::process::geteuid().as_raw()
+    if snapshot.uid != effective_uid()
         || !matches!(snapshot.mode & 0o7777, 0o400 | 0o600)
         || snapshot.nlink != 1
     {
@@ -3961,7 +4017,7 @@ fn validate_fixed_executable(_path: &Path, _label: &str) -> Result<()> {
 
 fn sha256_reader(file: &mut File, path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     loop {
         let read = file
             .read(&mut buffer)
@@ -4030,6 +4086,9 @@ fn report(admitted: &AdmittedReset, command: &str, status: &str, detail: &str) -
 
 mod executor_model {
     use super::*;
+
+    /// Failed rollback attempts that one journal records.
+    pub(super) const MAX_ROLLBACK_FAILURES: usize = 5;
 
     #[derive(Clone, Debug, PartialEq, Eq, JsonSerialize, JsonDeserialize)]
     #[norito(deny_unknown_fields)]
@@ -4428,7 +4487,7 @@ mod executor_model {
             || usize::from(actual.next_step) > execution_steps(actual.qualification_scope).len()
             || usize::from(actual.rollback_next_validator) > actual.touched_validators.len()
             || actual.failure_summary.len() > 512
-            || actual.rollback_failures.len() > 5
+            || actual.rollback_failures.len() > MAX_ROLLBACK_FAILURES
             || actual
                 .rollback_failures
                 .iter()
@@ -5987,7 +6046,9 @@ mod executor_model {
         let mut state = journal.state().clone();
         eprintln!("public-reset rollback failure for {target} (ephemeral): {error:#}");
         let entry = stable_error_record("rollback", target, error);
-        if state.rollback_failures.last() != Some(&entry) && state.rollback_failures.len() < 5 {
+        if state.rollback_failures.last() != Some(&entry)
+            && state.rollback_failures.len() < MAX_ROLLBACK_FAILURES
+        {
             state.rollback_failures.push(entry);
         }
         journal.replace(state)
@@ -6875,7 +6936,7 @@ mod executor_model {
             );
         }
 
-        fn admitted(inventory: InventoryV1) -> AdmittedReset {
+        pub(in super::super) fn admitted(inventory: InventoryV1) -> AdmittedReset {
             let ssh = File::open("/dev/null").expect("open /dev/null");
             let ssh_snapshot = file_snapshot(&ssh.metadata().expect("metadata")).expect("snapshot");
             let known_hosts = ssh.try_clone().expect("clone /dev/null");
@@ -6957,7 +7018,7 @@ mod executor_model {
             let root = directory.path().canonicalize().expect("artifact root");
             let mut materialized = BTreeSet::new();
             let mut materialize = |slug: &str, artifact: &mut ArtifactV1| {
-                let source_name = if artifact.target == host_pair::NATIVE_EDGE_TARGET {
+                let source_name = if slug == "taira-edge" {
                     format!("native-{slug}-{}", artifact.role)
                 } else if matches!(artifact.role.as_str(), "config" | "validator_unit") {
                     format!("{slug}-{}", artifact.role)
@@ -7016,7 +7077,10 @@ mod executor_model {
             })
             .expect("shared artifact sources must validate");
 
-            assert_eq!(pinned.len(), 4 * VALIDATOR_ARTIFACT_ROLES.len() + 2);
+            assert_eq!(
+                pinned.len(),
+                VALIDATOR_SLUGS.len() * VALIDATOR_ARTIFACT_ROLES.len() + EDGE_ARTIFACT_ROLES.len()
+            );
             assert_eq!(
                 pinned
                     .iter()
@@ -7030,7 +7094,11 @@ mod executor_model {
                 pinned.len(),
                 "deduplication must retain every host/role/remote-path entry"
             );
-            assert_eq!(hash_counts.len(), 16);
+            // Shared binaries and genesis pair, distinct config/unit per validator and edge inputs.
+            assert_eq!(
+                hash_counts.len(),
+                RELEASE_BINARIES.len() + 2 + 2 * VALIDATOR_SLUGS.len() + EDGE_ARTIFACT_ROLES.len()
+            );
             assert!(hash_counts.values().all(|count| *count == 1));
             let iroha3d = PathBuf::from(&inventory.validators[0].artifacts[0].local_path);
             assert_eq!(hash_counts.get(&iroha3d), Some(&1));
@@ -7171,17 +7239,23 @@ mod executor_model {
             let inventory = sample_inventory();
             let _chain_guard = enter_inventory_chain_discriminant(&inventory)
                 .expect("admitted Taira address context");
+            let key = inventory.canary_public_key;
             let request = inventory.canary_onboarding_request;
-            validate_canary_onboarding_request(&request).expect("canonical canary request");
+            validate_canary_onboarding_request(&request, &key).expect("canonical canary request");
 
             let mut permissions = request.clone();
             permissions.permissions.push("CanReadAccounts".to_owned());
-            let _ = validate_canary_onboarding_request(&permissions)
+            let _ = validate_canary_onboarding_request(&permissions, &key)
                 .expect_err("public reset must not accept a permission-substituted request");
+
+            let other = iroha_crypto::KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Ed25519)
+                .expect("deterministic other key");
+            let _ = validate_canary_onboarding_request(&request, &other.public_key().to_string())
+                .expect_err("public reset must not accept a key that does not bind the canary");
 
             let mut alias = request;
             alias.alias = "other@universal".to_owned();
-            let _ = validate_canary_onboarding_request(&alias)
+            let _ = validate_canary_onboarding_request(&alias, &key)
                 .expect_err("public reset must not accept an alias-substituted request");
         }
 
@@ -7250,14 +7324,23 @@ mod executor_model {
         }
 
         #[test]
+        fn a_new_network_cannot_claim_the_original_public_name() {
+            assert_ne!(PUBLIC_ROOT, FOUNDING_PUBLIC_ROOT);
+            let mut canary = sample_inventory().inrou_canary.expect("full Inrou fixture");
+            validate_inrou(&canary, PUBLIC_ROOT).expect("candidate public name");
+            canary.public_root = FOUNDING_PUBLIC_ROOT.to_owned();
+            assert!(validate_inrou(&canary, PUBLIC_ROOT).is_err());
+        }
+
+        #[test]
         fn inrou_canary_requires_exact_first_release_service_version_format() {
             let canonical = sample_inventory().inrou_canary.expect("full Inrou fixture");
-            validate_inrou(&canonical).expect("canonical artifact-version format");
+            validate_inrou(&canonical, PUBLIC_ROOT).expect("canonical artifact-version format");
 
             let mut another_canonical_digest = canonical.clone();
             another_canonical_digest.service_version =
                 format!("artifact-{}", Hash::new(b"another fixture Inrou bundle"));
-            validate_inrou(&another_canonical_digest)
+            validate_inrou(&another_canonical_digest, PUBLIC_ROOT)
                 .expect("format admission defers bundle derivation to retained-stage apply");
 
             for malformed in [
@@ -7270,7 +7353,7 @@ mod executor_model {
             ] {
                 let mut canary = canonical.clone();
                 canary.service_version = malformed;
-                let _error = validate_inrou(&canary)
+                let _error = validate_inrou(&canary, PUBLIC_ROOT)
                     .expect_err("legacy or malformed Inrou service revisions must fail closed");
             }
         }
@@ -7292,7 +7375,7 @@ mod executor_model {
             ] {
                 let mut malformed = canonical.clone();
                 mutate(&mut malformed);
-                let _error = validate_inrou(&malformed)
+                let _error = validate_inrou(&malformed, PUBLIC_ROOT)
                     .expect_err("printable legacy hash spellings must fail closed");
             }
         }
@@ -7332,7 +7415,7 @@ mod executor_model {
                     }
                     _ => unreachable!("closed Inrou hash fixture field"),
                 };
-                let error = validate_inrou(&malformed)
+                let error = validate_inrou(&malformed, PUBLIC_ROOT)
                     .expect_err("an unmarked Inrou hash must fail admission");
                 assert!(format!("{error:#}").contains(expected_label));
             }
@@ -7472,6 +7555,48 @@ mod executor_model {
             let _error = validate_faucet_policy(&invalid_authority)
                 .expect_err("invalid faucet authority must fail closed");
 
+            let mut multisig_authority = inventory.faucet_policy.clone();
+            multisig_authority.authority = AccountId::new_multisig(
+                iroha::data_model::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        iroha::data_model::account::MultisigMember::new(
+                            iroha_crypto::KeyPair::from_seed(
+                                vec![0x6b; 32],
+                                iroha_crypto::Algorithm::Ed25519,
+                            )
+                            .public_key()
+                            .clone(),
+                            1,
+                        )
+                        .expect("faucet multisig member"),
+                    ],
+                )
+                .expect("faucet multisig policy"),
+            )
+            .to_string();
+            assert_eq!(
+                validate_faucet_policy(&multisig_authority)
+                    .expect_err("a multisig faucet authority must fail closed")
+                    .to_string(),
+                "public-reset faucet authority must be one canonical single-signatory AccountId"
+            );
+
+            // A key that does not bind the authority is refused.
+            let mut forged_key = inventory.faucet_policy.clone();
+            forged_key.authority_public_key =
+                iroha_crypto::KeyPair::from_seed(vec![0x6c; 32], iroha_crypto::Algorithm::Ed25519)
+                    .public_key()
+                    .to_string();
+            let error = validate_faucet_policy(&forged_key)
+                .expect_err("a forged faucet authority key must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("public-reset faucet authority key is invalid: "),
+                "{error:#}"
+            );
+
             let mut invalid_asset = inventory.faucet_policy.clone();
             invalid_asset.asset_definition_id = "xor#universal".to_owned();
             let _error = validate_faucet_policy(&invalid_asset)
@@ -7532,7 +7657,13 @@ mod executor_model {
             let inventory = sample_inventory();
             let base = execution_lifetime_ms(&inventory).expect("base lifetime");
             let timeouts = &inventory.timeouts;
-            let action_seconds = 46 * timeouts.install_secs
+            let installs = inventory
+                .validators
+                .iter()
+                .map(|v| v.artifacts.len() as u64 + 3)
+                .sum::<u64>()
+                + 2;
+            let action_seconds = installs * timeouts.install_secs
                 + 4 * timeouts.stop_secs
                 + 4 * timeouts.reset_secs
                 + 2 * timeouts.preseed_secs
@@ -7559,7 +7690,7 @@ mod executor_model {
                     );
                 }};
             }
-            assert_delta!(install_secs, 46);
+            assert_delta!(install_secs, installs);
             assert_delta!(stop_secs, 4);
             assert_delta!(reset_secs, 4);
             assert_delta!(preseed_secs, 2);
@@ -7574,8 +7705,8 @@ mod executor_model {
 
             let mut boundary = inventory.clone();
             boundary.timeouts = TimeoutsV1 {
-                stop_secs: 1,
-                install_secs: 600,
+                stop_secs: 4,
+                install_secs: 418,
                 reset_secs: 1,
                 preseed_secs: 3_600,
                 start_secs: 1,
@@ -7610,7 +7741,7 @@ mod executor_model {
             assert_eq!(
                 execution_lifetime_ms(&multi_host).expect("four-host install delta")
                     - multi_host_lifetime,
-                49_000
+                (installs + 3) * 1_000
             );
         }
 
@@ -8920,15 +9051,14 @@ mod executor_model {
         }
 
         #[test]
-        fn inventory_requires_four_guest_roles_and_independently_bound_native_mac() {
+        fn inventory_requires_four_guest_roles_and_independently_bound_edge() {
             for vacant in [false, true] {
                 let original = if vacant {
                     vacant_execution_fixture()
                 } else {
                     sample_inventory()
                 };
-                validate_inventory_structure(&original)
-                    .expect("complete admitted MacStadium host pair");
+                validate_inventory_structure(&original).expect("complete admitted OVH host pair");
                 for mask in 0_u8..15 {
                     let mut inventory = original.clone();
                     for (index, validator) in inventory.validators.iter_mut().enumerate() {
@@ -8978,7 +9108,7 @@ mod executor_model {
                     };
                     match field {
                         "user" => endpoint.user = "operator".to_owned(),
-                        "port" => endpoint.port = 2222,
+                        "port" => endpoint.port = 22,
                         "remote_cli" => endpoint.remote_cli.push_str(".other"),
                         "service_root" => service_root.push_str(".other"),
                         "state_root" => state_root.push_str(".other"),
@@ -9012,13 +9142,13 @@ mod executor_model {
             let error = admit_signed_inputs(&path, &absent, &absent, &absent, &absent)
                 .err()
                 .expect("unsupported placement fails before any private input");
-            assert_compiled_admission_error(&error, "independently guarded native Mac");
+            assert_compiled_admission_error(&error, "independently guarded native Linux");
             assert!(!absent.exists());
             assert_eq!(fs::read_dir(&root).expect("fixture directory").count(), 1);
         }
 
         #[test]
-        fn host_pair_known_hosts_binds_two_independent_actual_native_keys() {
+        fn known_hosts_binds_all_five_roles_to_one_ovh_key() {
             use base64::Engine as _;
             let directory = private_tempdir();
             let root = directory
@@ -9034,16 +9164,8 @@ mod executor_model {
                     base64::engine::general_purpose::STANDARD.encode(wire)
                 )
             };
-            let guest_identity = public_identity(1);
-            let native_identity = public_identity(2);
-            let guest_line = format!(
-                "{} {guest_identity}",
-                inventory.hosts.validator_guest.endpoint.hostname
-            );
-            let native_line = format!(
-                "{} {native_identity}",
-                inventory.hosts.native_edge.endpoint.hostname
-            );
+            let guest_identity = OVH_PUBLIC_SERVER_KEY;
+            let guest_line = format!("[{OVH_HOST}]:{OVH_PORT} {guest_identity}");
             inventory
                 .hosts
                 .validator_guest
@@ -9055,9 +9177,9 @@ mod executor_model {
                 .endpoint
                 .known_host_line_sha256 = sha256_hex(guest_line.as_bytes());
             inventory.hosts.native_edge.endpoint.host_identity_sha256 =
-                sha256_hex(native_identity.as_bytes());
+                sha256_hex(guest_identity.as_bytes());
             inventory.hosts.native_edge.endpoint.known_host_line_sha256 =
-                sha256_hex(native_line.as_bytes());
+                sha256_hex(guest_line.as_bytes());
             for validator in &mut inventory.validators {
                 validator.endpoint = endpoint(
                     &inventory.hosts.validator_guest,
@@ -9078,15 +9200,22 @@ mod executor_model {
             );
             let path = root.join("known-hosts");
             let mut file = create_private_new(&path).expect("private known-host fixture");
-            file.write_all(format!("{guest_line}\n{native_line}\n").as_bytes())
+            file.write_all(format!("{guest_line}\n").as_bytes())
                 .expect("write known-hosts");
             drop(file);
-            validate_inventory_structure(&inventory)
-                .expect("canonical two-host structural inventory");
+            validate_inventory_structure(&inventory).expect("canonical OVH inventory");
             drop(
-                validate_known_hosts(&inventory, &path)
-                    .expect("each native physical host pins its own key"),
+                validate_known_hosts(&inventory, &path).expect("all roles share the OVH host pin"),
             );
+            for invalid in [
+                format!("{OVH_HOST} {guest_identity}\n"),
+                format!("[{OVH_HOST}]:22 {guest_identity}\n"),
+                format!("[{OVH_HOST}]:{OVH_PORT} ssh-ed25519 YWJj\n"),
+            ] {
+                fs::write(&path, invalid).unwrap();
+                assert!(validate_known_hosts(&inventory, &path).is_err());
+            }
+            fs::write(&path, format!("{guest_line}\n")).unwrap();
             let mut disagreement = inventory.clone();
             disagreement.validators[1].endpoint.known_host_line_sha256 = "f".repeat(64);
             assert!(
@@ -9095,7 +9224,7 @@ mod executor_model {
             );
 
             let foreign_identity = public_identity(3);
-            let foreign_line = format!("{} {foreign_identity}", inventory.edge.endpoint.hostname);
+            let foreign_line = format!("[{OVH_HOST}]:{OVH_PORT} {foreign_identity}");
             inventory.edge.endpoint.known_host_line_sha256 = sha256_hex(foreign_line.as_bytes());
             fs::write(&path, format!("{guest_line}\n{foreign_line}\n"))
                 .expect("substitute native edge key");
@@ -9104,10 +9233,11 @@ mod executor_model {
                 "a line digest cannot authenticate another native host key"
             );
             inventory.edge.endpoint.host_identity_sha256 = sha256_hex(foreign_identity.as_bytes());
-            drop(
-                validate_known_hosts(&inventory, &path)
-                    .expect("transport can measure the substituted public key"),
-            );
+            assert!(validate_known_hosts(&inventory, &path).is_err());
+            fs::write(&path, format!("{foreign_line}\n")).unwrap();
+            assert!(validate_known_hosts(&inventory, &path).is_err());
+            // Even a matching line and host digest cannot authorize a different OVH server.
+            assert!(validate_known_host_endpoints(&[&inventory.edge.endpoint], &path).is_err());
             assert!(
                 validate_inventory_structure(&inventory).is_err(),
                 "transport observation cannot replace the independently admitted native host pair"
@@ -9182,7 +9312,10 @@ mod executor_model {
             for invalid in [
                 r"{}",
                 r#"{"state":"running"}"#,
+                r#"{"state":"running","value":null}"#,
                 r#"{"state":"running","value":{}}"#,
+                r#"{"state":"running","value":{"device":1}}"#,
+                r#"{"state":"running","value":{"device":1,"inode":2,"extra":0}}"#,
                 r#"{"state":"stopped","value":null}"#,
                 r#"{"state":"stopped","value":{"device":1}}"#,
                 r#"{"state":"stopped","value":{"device":1,"inode":2,"extra":0}}"#,
@@ -9194,9 +9327,13 @@ mod executor_model {
                     "{invalid}"
                 );
             }
-            let invalid: PriorValidatorServiceStateV1 =
-                json::from_str(r#"{"state":"stopped","value":{"device":1,"inode":0}}"#).unwrap();
-            assert!(invalid.validate().is_err());
+            for invalid in [
+                r#"{"state":"running","value":{"device":1,"inode":0}}"#,
+                r#"{"state":"stopped","value":{"device":1,"inode":0}}"#,
+            ] {
+                let invalid: PriorValidatorServiceStateV1 = json::from_str(invalid).unwrap();
+                assert!(invalid.validate().is_err());
+            }
             let before = canonical_inventory_bytes(&inventory).unwrap();
             let mut stopped = inventory.clone();
             let ValidatorInitialStateV1::AdmittedRelease(prior) =
@@ -9204,7 +9341,7 @@ mod executor_model {
             else {
                 unreachable!()
             };
-            prior.service_state = PriorValidatorServiceStateV1::Stopped(StoppedValidatorStateV1 {
+            prior.service_state = PriorValidatorServiceStateV1::Stopped(ValidatorStateIdentityV1 {
                 device: 7,
                 inode: 11,
             });
@@ -9226,13 +9363,24 @@ mod executor_model {
 
         #[test]
         fn stopped_state_identity_survives_archive_restore_and_rejects_substitution() {
+            require_identity_through_archive_restore(PriorValidatorServiceStateV1::Stopped);
+        }
+
+        #[test]
+        fn running_state_identity_survives_archive_restore_and_rejects_substitution() {
+            require_identity_through_archive_restore(PriorValidatorServiceStateV1::Running);
+        }
+
+        fn require_identity_through_archive_restore(
+            service_state: fn(ValidatorStateIdentityV1) -> PriorValidatorServiceStateV1,
+        ) {
             let root = tempfile::tempdir().unwrap();
             let state = root.path().join("state");
             let retained = root.path().join("retained");
             fs::create_dir(&state).unwrap();
             fs::write(state.join("retained-ledger"), b"existing durable bytes").unwrap();
             let metadata = fs::symlink_metadata(&state).unwrap();
-            let bound = PriorValidatorServiceStateV1::Stopped(StoppedValidatorStateV1 {
+            let bound = service_state(ValidatorStateIdentityV1 {
                 device: metadata.dev(),
                 inode: metadata.ino(),
             });
@@ -9470,7 +9618,7 @@ mod executor_model {
             for validator in &mut inventory.validators {
                 validator.initial_state = ValidatorInitialStateV1::Vacant;
             }
-            // Mac publication remains independently owned even before guest lanes exist.
+            // Edge publication remains independently owned even before guest lanes exist.
             inventory.artifact_closure_sha256 = artifact_closure_sha256(&inventory);
             inventory
         }
@@ -9765,6 +9913,47 @@ mod executor_model {
         }
 
         #[test]
+        fn every_guest_release_binary_is_mandatory_and_shared() {
+            let inventory = sample_inventory();
+            for (index, &(role, name, _)) in RELEASE_BINARIES.iter().enumerate() {
+                let validator = &inventory.validators[0];
+                let entry = &validator.artifacts[index];
+                assert_eq!(entry.role, role);
+                assert!(entry.remote_path.ends_with(&format!("/bin/{name}")));
+                assert_eq!(
+                    artifact_role_policy(role).unwrap(),
+                    (0o755, 512 * 1024 * 1024)
+                );
+                let mut wrong = inventory.clone();
+                wrong.validators[1].artifacts[index].sha256 = "0".repeat(64);
+                assert!(validate_shared_validator_closure(&wrong).is_err(), "{role}");
+                let mut wrong = validator.clone();
+                wrong.artifacts[index].remote_path.push_str(".other");
+                assert!(
+                    validate_validator(
+                        &wrong,
+                        &wrong.slug,
+                        &inventory.revision,
+                        inventory.qualification_scope
+                    )
+                    .is_err(),
+                    "{role}"
+                );
+                wrong.artifacts.remove(index);
+                assert!(
+                    validate_validator(
+                        &wrong,
+                        &wrong.slug,
+                        &inventory.revision,
+                        inventory.qualification_scope
+                    )
+                    .is_err(),
+                    "{role}"
+                );
+            }
+        }
+
+        #[test]
         fn retired_inventory_fields_and_seven_artifact_closure_are_rejected() {
             let inventory = sample_inventory();
             validate_inventory_structure(&inventory).expect("complete current role fixture");
@@ -9849,7 +10038,7 @@ mod executor_model {
                         endpoint: endpoint(&hosts.validator_guest, &service_root, &revision),
                         platform: PlatformV1 {
                             os: "linux".to_owned(),
-                            arch: "aarch64".to_owned(),
+                            arch: "x86_64".to_owned(),
                             kvm_api_version: 12,
                         },
                         service_root: service_root.clone(),
@@ -9862,7 +10051,12 @@ mod executor_model {
                         artifacts: artifacts(&service_root, &revision, &VALIDATOR_ARTIFACT_ROLES),
                         initial_state: ValidatorInitialStateV1::AdmittedRelease(
                             ValidatorAdmittedReleaseV1 {
-                                service_state: PriorValidatorServiceStateV1::Running,
+                                service_state: PriorValidatorServiceStateV1::Running(
+                                    ValidatorStateIdentityV1 {
+                                        device: 1,
+                                        inode: 2,
+                                    },
+                                ),
                                 commit: "4".repeat(40),
                                 release_root: format!("{service_root}/releases/{}", "4".repeat(40)),
                                 argv: vec![
@@ -9990,16 +10184,14 @@ mod executor_model {
                     slug: "taira-edge".to_owned(),
                     endpoint: endpoint(&hosts.native_edge, &edge_root, &revision),
                     platform: PlatformV1 {
-                        os: "macos".to_owned(),
-                        arch: "aarch64".to_owned(),
+                        os: "linux".to_owned(),
+                        arch: "x86_64".to_owned(),
                         kvm_api_version: 0,
                     },
                     service_root: edge_root.clone(),
                     state_root: format!("{edge_root}/state"),
                     reset_guard: format!("{}/taira-edge", hosts.native_edge.custody_root),
-                    nginx_config:
-                        "/opt/homebrew/etc/nginx/servers/taira-public-validator-listeners.conf"
-                            .into(),
+                    nginx_config: "/etc/nginx/conf.d/taira-public-validator-listeners.conf".into(),
                     artifacts: native_artifacts,
                     native_capability: native_edge_protocol::fixture_capability(
                         &hosts,
@@ -10062,8 +10254,10 @@ mod executor_model {
                     discovery_manifest_sha256: "2".repeat(64),
                 }),
                 canary_onboarding_request,
+                canary_public_key: canary_key_pair.public_key().to_string(),
                 faucet_policy: FaucetPolicyV1 {
                     authority: AccountId::new(faucet_key_pair.public_key().clone()).to_string(),
+                    authority_public_key: faucet_key_pair.public_key().to_string(),
                     asset_definition_id: crate::taira::DEFAULT_GAS_ASSET_ID.to_owned(),
                     amount: Quantity::from(25_000_u32),
                 },
@@ -10126,22 +10320,21 @@ mod executor_model {
                 .iter()
                 .map(|role| {
                     let file_name = match *role {
-                        "iroha3d" => "bin/iroha3d_taira",
-                        "iroha_cli" => "bin/iroha",
-                        "kagami" => "bin/kagami",
-                        "sorafs_node" => "bin/sorafs-node",
-                        "config" => "config/config.toml",
-                        "genesis" => "genesis/genesis.json",
-                        "genesis_hash" => "genesis/genesis.sha256",
-                        "validator_unit" => "systemd/unit",
-                        "edge_config" => "taira.conf",
-                        _ => panic!("unknown fixture artifact role"),
-                    };
-                    let file_name = if *role == "validator_unit" {
-                        let slug = Path::new(root).file_name().unwrap().to_str().unwrap();
-                        format!("systemd/iroha3d-{slug}.service")
-                    } else {
-                        file_name.to_owned()
+                        "config" => "config/config.toml".to_owned(),
+                        "genesis" => "genesis/genesis.json".to_owned(),
+                        "genesis_hash" => "genesis/genesis.sha256".to_owned(),
+                        "validator_unit" => {
+                            let slug = Path::new(root).file_name().unwrap().to_str().unwrap();
+                            format!("systemd/iroha3d-{slug}.service")
+                        }
+                        "edge_config" => "taira.conf".to_owned(),
+                        binary => {
+                            let (_, name, _) = RELEASE_BINARIES
+                                .iter()
+                                .find(|entry| entry.0 == binary)
+                                .expect("known fixture artifact role");
+                            format!("bin/{name}")
+                        }
                     };
                     // Use the same content/name projection as materialize_artifact_sources:
                     // binaries/genesis are shared, while each node's config is distinct.

@@ -81,6 +81,9 @@ impl Fixture {
         let mut chain = CertifiedTestChain::start(config).unwrap();
         chain.commit_at(2_000, Vec::new());
         chain.commit_at(3_000, Vec::new());
+        // Match the anchor used by the mock Global clock and the real Queue.
+        chain.commit_at(4_000, Vec::new());
+        chain.commit_at(5_000, Vec::new());
         let (lane_clock, lane_time) = TimeSource::new_mock(Duration::from_millis(4_999));
         // Queue residence and proposer pacing observe the same injected local clock.
         let queue_clock = lane_clock.clone();
@@ -113,7 +116,12 @@ impl Fixture {
         .unwrap();
         queue.push(accepted.clone(), chain.state().view()).unwrap();
         let source = Arc::new(QueueLaneTransactions::new(
-            lane_id,
+            chain
+                .state()
+                .world_view()
+                .sumeragi_lanes()
+                .lane(lane_id)
+                .unwrap(),
             queue.clone(),
             chain.state().clone(),
             lane_time.clone(),
@@ -156,6 +164,223 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+#[test]
+fn global_advance_between_frontier_and_queue_retries_the_original_admission() {
+    let mut fixture = Fixture::new();
+    let budget = &fixture.lane.budget;
+    let held = budget.reserved_bytes();
+    let queued = fixture.queue.retained_bytes();
+    let select = |height| {
+        fixture
+            .source
+            .candidates(height, 1 << 20, &BTreeSet::new(), budget)
+    };
+    // The executor sampled anchor 5. Global publishes before Queue selection starts.
+    fixture.chain.commit_at(6_000, Vec::new());
+    assert!(
+        matches!(select(6), Err(LaneSelectionError::Changed)),
+        "a newer Queue publication must not lend an older merge window"
+    );
+    assert!(matches!(select(8), Err(LaneSelectionError::Changed)));
+    assert_eq!(budget.reserved_bytes(), held);
+    assert_eq!(fixture.queue.retained_bytes(), queued);
+    let (entries, lease) = select(7).unwrap();
+    assert_eq!(
+        entries.as_slice(),
+        std::slice::from_ref(fixture.accepted.entrypoint())
+    );
+    assert!(fixture.source.lease_is_current(&lease, budget).unwrap());
+    drop(lease);
+    assert_eq!(budget.reserved_bytes(), held);
+    assert_eq!(fixture.queue.queued_len(), 1);
+}
+
+#[test]
+fn lane_scan_survives_a_saturated_prefix_and_competing_global_reads() {
+    let fixture = Fixture::new();
+    let state = fixture.chain.state();
+    let queue = &fixture.queue;
+    queue.clear_all();
+    let first = fixture.unrelated(3_001);
+    let first_hash = first.hash_as_entrypoint();
+    queue.push(first, state.view()).unwrap();
+    queue.push(fixture.accepted.clone(), state.view()).unwrap();
+    let budget = &fixture.lane.budget;
+    let one = std::num::NonZeroUsize::MIN;
+    let scan = || {
+        fixture
+            .source
+            .candidates_in_window(6, 1 << 20, &BTreeSet::new(), budget, one)
+    };
+    // A single-entry window exercises the same boundary as the production scan cap.
+    assert!(matches!(
+        scan(),
+        Err(LaneSelectionError::Publication(PublicationError::Retryable(reason)))
+            if reason == "lane queue scan pending"
+    ));
+    let global = queue.bounded_pending_inputs(&state.view(), one).unwrap();
+    assert_eq!(global[0].hash_as_entrypoint(), first_hash);
+    // Occupy the original pool before capture. The same page must retry once
+    // that capacity returns, even with a foreign input still at the FIFO front.
+    let held = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    assert!(
+        matches!(
+            scan(),
+            Err(LaneSelectionError::Publication(PublicationError::Deferred(
+                _
+            )))
+        ),
+        "an independent lane must reach its own original admission behind a saturated prefix"
+    );
+    drop(held);
+    let (selected, lease) = scan().unwrap();
+    assert_eq!(
+        selected.as_slice(),
+        std::slice::from_ref(fixture.accepted.entrypoint())
+    );
+    assert!(fixture.source.lease_is_current(&lease, budget).unwrap());
+    assert_eq!(queue.queued_len(), 2);
+}
+
+#[test]
+fn lane_scan_retries_new_admissions_after_a_view_change() {
+    let mut fixture = Fixture::new();
+    let state = fixture.chain.state();
+    fixture.queue.clear_all();
+    for created in [3_001, 3_002] {
+        fixture
+            .queue
+            .push(fixture.unrelated(created), state.view())
+            .unwrap();
+    }
+    assert!(matches!(
+        fixture.source.candidates_in_window(
+            6,
+            1 << 20,
+            &BTreeSet::new(),
+            &fixture.lane.budget,
+            std::num::NonZeroUsize::MIN,
+        ),
+        Err(LaneSelectionError::Publication(
+            PublicationError::Retryable(_)
+        ))
+    ));
+    // This wake belonged to the previous request. The replacement starts with
+    // the old continuation and receives no further admissions or wakeups.
+    fixture
+        .queue
+        .push(fixture.accepted.clone(), state.view())
+        .unwrap();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    assert!(
+        matches!(fixture.lane.build(1, 1, 1 << 20, 1_000), Err(PublicationError::Retryable(reason))
+            if reason == "lane Queue admission changed"),
+        "a replacement build cannot report EMPTY past a new admission"
+    );
+    let payload = fixture.lane.build(1, 1, 1 << 20, 1_000).unwrap().unwrap();
+    let batch = LaneBatch::from_payload(payload.payload.as_slice()).unwrap();
+    assert_eq!(batch.transactions, [fixture.accepted.entrypoint().clone()]);
+    assert_eq!(fixture.queue.queued_len(), 3);
+}
+
+#[test]
+fn lane_scan_revisits_its_own_future_input_despite_later_admissions() {
+    let fixture = Fixture::new();
+    let queue = &fixture.queue;
+    let state = fixture.chain.state();
+    queue.push(fixture.unrelated(3_001), state.view()).unwrap();
+    fixture.lane_clock.set(Duration::from_millis(2_999));
+    let scan = || {
+        fixture.source.candidates_in_window(
+            6,
+            1 << 20,
+            &BTreeSet::new(),
+            &fixture.lane.budget,
+            std::num::NonZeroUsize::MIN,
+        )
+    };
+    assert!(matches!(
+        scan(),
+        Err(LaneSelectionError::Publication(
+            PublicationError::Retryable(_)
+        ))
+    ));
+    // Later arrivals cannot extend this pass indefinitely. The end of the
+    // original suffix must preserve the first window's outstanding clock wait.
+    queue.push(fixture.unrelated(3_002), state.view()).unwrap();
+    assert!(matches!(scan(), Err(LaneSelectionError::ClockAhead)));
+    fixture.lane_clock.set(Duration::from_millis(3_000));
+    let (entries, lease) = scan().unwrap();
+    assert_eq!(
+        entries.as_slice(),
+        std::slice::from_ref(fixture.accepted.entrypoint())
+    );
+    assert!(
+        fixture
+            .source
+            .lease_is_current(&lease, &fixture.lane.budget)
+            .unwrap()
+    );
+    assert_eq!(queue.queued_len(), 3);
+}
+
+#[test]
+fn stale_lane_worker_cannot_select_or_lend_recreated_lane_work() {
+    let fixture = Fixture::new();
+    let state = fixture.chain.state();
+    let mut old = state
+        .world_view()
+        .sumeragi_lanes()
+        .lane(LaneId::new(16))
+        .unwrap()
+        .clone();
+    old.incarnation[0] ^= 1;
+    let stale = QueueLaneTransactions::new(
+        &old,
+        fixture.queue.clone(),
+        state.clone(),
+        fixture.queue_clock.source(),
+    );
+    let budget = &fixture.lane.budget;
+    let skip = BTreeSet::new();
+    let (entries, lease) = stale.candidates(6, 1 << 20, &skip, budget).unwrap();
+    assert!(
+        entries.is_empty() && lease.is_none(),
+        "a retired worker must not receive a replacement incarnation's queue inputs"
+    );
+    let (entries, lease) = fixture
+        .source
+        .candidates(6, 1 << 20, &skip, budget)
+        .unwrap();
+    assert_eq!(
+        entries.as_slice(),
+        std::slice::from_ref(fixture.accepted.entrypoint())
+    );
+    assert!(fixture.source.lease_is_current(&lease, budget).unwrap());
+    assert!(!stale.lease_is_current(&lease, budget).unwrap());
+    assert_eq!(fixture.queue.queued_len(), 1);
+}
+
+#[test]
+fn lane_clock_ignores_future_inputs_routed_elsewhere() {
+    let fixture = Fixture::new();
+    let queue = &fixture.queue;
+    queue.clear_all();
+    queue
+        .push(fixture.unrelated(5_000), fixture.chain.state().view())
+        .unwrap();
+    let selection = fixture
+        .source
+        .candidates(6, 1 << 20, &BTreeSet::new(), &fixture.lane.budget);
+    assert!(
+        matches!(selection, Ok((entries, None)) if entries.is_empty()),
+        "another route's future input must not arm this lane's clock"
+    );
+    assert_eq!(queue.queued_len(), 1);
 }
 
 #[test]
@@ -212,7 +437,7 @@ fn lane_original_queue_lease_survives_unrelated_admission_during_actual_encoding
     let state = fixture.chain.state().clone();
     let result = fixture
         .lane
-        .finish_payload_with_encoder(|batch, mut writer| {
+        .finish_payload_with_encoder(None, |batch, mut writer| {
             norito::codec::encode_adaptive_into(batch, &mut writer)?;
             queue.push(unrelated, state.view()).unwrap();
             Ok(())
@@ -221,7 +446,7 @@ fn lane_original_queue_lease_survives_unrelated_admission_during_actual_encoding
         result.is_ok(),
         "unrelated Queue admissions during encoding must preserve the original lane payload"
     );
-    let original = result.unwrap().unwrap();
+    let (original, _) = result.unwrap();
     assert_eq!(fixture.queue.queued_len(), 2);
     let retained = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();
     assert_eq!(
@@ -268,7 +493,7 @@ fn lane_original_queue_lease_retires_expiry_and_withdrawal_during_clock_wait() {
             fixture.queue.clear_all();
         }
         assert!(
-            matches!(fixture.lane.finish_payload(), Err(PublicationError::Retryable(reason)) if reason == "lane Queue admission retired"),
+            matches!(fixture.lane.finish_payload(None), Err(PublicationError::Retryable(reason)) if reason == "lane Queue admission retired"),
             "lane clock retry must retire expired or withdrawn original Queue admission"
         );
         assert!(fixture.lane.payload_build.is_none());
@@ -297,7 +522,7 @@ fn lane_original_queue_lease_rechecks_withdrawal_after_actual_encoding() {
     let queue = fixture.queue.clone();
     let result = fixture
         .lane
-        .finish_payload_with_encoder(|batch, mut writer| {
+        .finish_payload_with_encoder(None, |batch, mut writer| {
             norito::codec::encode_adaptive_into(batch, &mut writer)?;
             queue.clear_all();
             Ok(())
@@ -308,6 +533,143 @@ fn lane_original_queue_lease_rechecks_withdrawal_after_actual_encoding() {
     );
     assert!(fixture.lane.payload_build.is_none());
     assert!(fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().is_none());
+}
+
+#[test]
+fn lane_first_signature_rechecks_original_admission_after_signed_row_authoring() {
+    use crate::sumeragi::crypto::BlsCrypto;
+    use iroha_sumeragi::{crypto::SigningError, testing::proposal_signing_request};
+
+    let mut fixture = Fixture::new();
+    fixture.wait_for_clock();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    let (payload, _) = fixture.lane.finish_payload(None).unwrap();
+    let budget = fixture.lane.budget.clone();
+    let limit = budget.limit_bytes();
+    let reserved = budget.reserved_bytes();
+    budget.set_limit_bytes(reserved);
+    assert!(matches!(
+        fixture.lane.finish_built_payload(None),
+        Err(PublicationError::Deferred(PublicationDeferral::Execution(
+            _
+        )))
+    ));
+    assert_eq!(budget.reserved_bytes(), reserved);
+    budget.set_limit_bytes(limit);
+    let built = fixture.lane.finish_built_payload(None).unwrap();
+    assert!(std::ptr::eq(payload.as_slice(), built.payload.as_slice()));
+    let before = budget.reserved_bytes();
+    let retry = fixture.lane.finish_built_payload(None).unwrap();
+    assert_eq!(retry.admission, built.admission);
+    assert_eq!(budget.reserved_bytes(), before);
+    let body = block(
+        &fixture.lane,
+        1,
+        fixture.lane.applied.block_hash,
+        built.payload,
+    );
+    let hash = body.hash(&BlsCrypto::new());
+    let request = proposal_signing_request(&body, hash, 0, Hash32::ZERO, false);
+    assert_eq!(built.admission.check(&request), Ok(()));
+
+    // The signing task outlives the builder. A byte-identical replacement
+    // cannot authorize the original asynchronous first signature.
+    fixture.lane.payload_build = None;
+    assert_eq!(built.admission.check(&request), Ok(()));
+    fixture.queue.clear_all();
+    fixture
+        .queue
+        .push(fixture.accepted.clone(), fixture.chain.state().view())
+        .unwrap();
+    assert_eq!(
+        built.admission.check(&request),
+        Err(SigningError::Refused),
+        "lane signature cannot borrow a later admission of the original input"
+    );
+    let certified = proposal_signing_request(&body, hash, 0, Hash32::ZERO, true);
+    assert_eq!(built.admission.check(&certified), Ok(()));
+    let restored = fixture.lane.recover_proposal_admission(&body).unwrap();
+    assert_eq!(restored.check(&request), Ok(()));
+}
+
+#[test]
+fn busy_queue_defers_lane_reservation_and_reuses_the_paid_selection() {
+    let mut fixture = Fixture::new();
+    fixture.wait_for_clock();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    let original = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();
+    let charged = fixture.lane.budget.reserved_bytes();
+    assert!(!original.admission.defer_reservation());
+    {
+        let _busy = fixture.queue.hold_payload_mutation_fence_for_test();
+        assert!(
+            original.admission.defer_reservation(),
+            "a busy queue must defer the unreserved lane proposal"
+        );
+    }
+    assert!(!original.admission.defer_reservation());
+    let retry = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();
+    assert_eq!(retry.admission, original.admission);
+    assert!(std::ptr::eq(
+        retry.payload.as_slice(),
+        original.payload.as_slice()
+    ));
+    assert_eq!(fixture.lane.budget.reserved_bytes(), charged);
+    assert_eq!(fixture.queue.queued_len(), 1);
+}
+
+#[test]
+fn superseded_lane_selection_releases_only_its_stranded_signing_owner() {
+    use crate::sumeragi::crypto::BlsCrypto;
+    use iroha_sumeragi::{crypto::SigningError, testing::proposal_signing_request};
+
+    let mut fixture = Fixture::new();
+    fixture.wait_for_clock();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    let built = fixture.lane.finish_built_payload(None).unwrap();
+    let body = block(
+        &fixture.lane,
+        1,
+        fixture.lane.applied.block_hash,
+        built.payload,
+    );
+    let request =
+        proposal_signing_request(&body, body.hash(&BlsCrypto::new()), 0, Hash32::ZERO, false);
+    assert!(!built.admission.defer_reservation());
+    assert_eq!(built.admission.check(&request), Ok(()));
+    fixture.chain.commit_at(6_000, Vec::new());
+    assert!(
+        built.admission.defer_reservation(),
+        "a new Global publication permanently supersedes unreserved lane work"
+    );
+    assert_eq!(built.admission.check(&request), Err(SigningError::Refused));
+    assert_eq!(fixture.queue.queued_len(), 1);
+    let budget = fixture.lane.budget.clone();
+    fixture.lane.payload_build = None;
+    let retained = budget.reserved_bytes();
+    drop(built.admission);
+    assert!(budget.reserved_bytes() < retained);
+    assert_eq!(fixture.queue.queued_len(), 1);
+}
+
+#[test]
+fn lane_signature_lease_retains_expiry_and_publication_through_authoring() {
+    for advance in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.lane_clock.set(Duration::from_millis(5_000));
+        let (_, lease) = fixture
+            .source
+            .candidates(6, 1 << 20, &BTreeSet::new(), &fixture.lane.budget)
+            .unwrap();
+        assert!(lease.admits_first_proposal());
+        if advance {
+            fixture.chain.commit_at(6_000, Vec::new());
+        } else {
+            fixture.queue_clock.advance(Duration::from_secs(4));
+        }
+        assert!(!lease.admits_first_proposal());
+        assert_eq!(fixture.queue.queued_len(), 1);
+    }
 }
 
 #[test]
@@ -347,7 +709,7 @@ fn lane_original_queue_lease_preserves_same_output_across_clock_rewind_and_retir
         .push(fixture.accepted.clone(), fixture.chain.state().view())
         .unwrap();
     assert!(
-        matches!(fixture.lane.finish_payload(), Err(PublicationError::Retryable(reason)) if reason == "lane Queue admission retired"),
+        matches!(fixture.lane.finish_payload(None), Err(PublicationError::Retryable(reason)) if reason == "lane Queue admission retired"),
         "same-hash readmission must not revive the retained lane Queue lease"
     );
     let replacement = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();
@@ -423,7 +785,7 @@ fn lane_original_queue_lease_preserves_sealed_carriers_and_retires_readmission()
             .push(accepted, fixture.chain.state().view())
             .unwrap();
         assert!(
-            matches!(fixture.lane.finish_payload(), Err(PublicationError::Retryable(reason)) if reason == "lane Queue admission retired"),
+            matches!(fixture.lane.finish_payload(None), Err(PublicationError::Retryable(reason)) if reason == "lane Queue admission retired"),
             "same sealed carrier readmission must not revive its original Queue lease"
         );
         let replacement = fixture.lane.build(1, 0, 1 << 20, 1_000).unwrap().unwrap();

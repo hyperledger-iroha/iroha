@@ -15,9 +15,10 @@ fn join_kaigi_roundtrip_preserves_optional_fields() {
         domain_id.clone(),
         "kaigi".parse::<Name>().expect("call name"),
     );
-    let participant =
-        AccountId::parse_encoded("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-            .expect("participant account id");
+    let participant = AccountId::parse_encoded(
+        "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+    )
+    .expect("participant account id");
     let commitment = KaigiParticipantCommitment {
         commitment: KaigiAuthorizationScalarV1::from_le_bytes([0x2A; 32]).unwrap(),
     };

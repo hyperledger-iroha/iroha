@@ -1,7 +1,7 @@
 //! Secret, public and switching keys and their canonical encodings.
 //!
 //! Every key binds the identity of the profile it was generated for. Keys are
-//! held in evaluation form; their canonical encoding is coefficient form.
+//! held in evaluation form. Canonical word arrays use coefficient form.
 //!
 //! - Secret key: ternary `s`.
 //! - Public key over the main primes: `(b, a)` with `b = -a*s + t*e`.
@@ -25,9 +25,13 @@
 //! - **Public key** ([`PublicKey::to_bytes`]): the profile identity (32), then
 //!   `b` and `a` over the main primes.
 //! - **Switching key** ([`SwitchingKey::to_bytes`]): the profile identity (32),
-//!   the kind tag (`0` relinearization, `1` Galois), the Galois element as a
+//!   the packed kind tag (`2` relinearization, `3` Galois), the Galois element as a
 //!   `u32` (zero for the relinearization key), then per digit `b_j` and `a_j`
-//!   over the main primes followed by the special primes.
+//!   in evaluation form over the main then special primes. At index `k` the polynomial
+//!   is evaluated at `psi^(2*bitrev(k)+1)` for the profile's primitive root of that
+//!   limb and the degree's fixed-width bit reversal. Each limb starts on a byte
+//!   boundary and uses the prime's bit width per residue, least-significant bit
+//!   first. Unused high bits in the final byte of each limb must be zero.
 //! - **Evaluation keys** ([`EvaluationKeys::to_bytes`]): the switching-key
 //!   frame of the relinearization key, then the frames of the Galois keys in
 //!   strictly ascending order of their elements.
@@ -45,6 +49,7 @@
 // formed, bounded custody of key frames and the Norito wire types that carry them.
 use super::{
     BgvError, BgvProfile,
+    cipher::{pack_limb, packed_limb_bytes, residue_width, unpack_limb},
     coins::{CoinPurpose, Coins, EntropySource, OsEntropy, small_residue},
     fault::{self, FaultPoint},
     poly::{RnsPoly, extend_le_bytes, words_from_le_bytes},
@@ -58,9 +63,9 @@ const KEY_FRAME_IDENTITY_BYTES: usize = 32;
 /// Bytes of the kind tag and the Galois element of a switching-key frame.
 const SWITCHING_KEY_TAG_BYTES: usize = 5;
 /// Kind tag of a relinearization key.
-const KIND_TAG_RELINEARIZATION: u8 = 0;
+const KIND_TAG_RELINEARIZATION: u8 = 2;
 /// Kind tag of a Galois key.
-const KIND_TAG_GALOIS: u8 = 1;
+const KIND_TAG_GALOIS: u8 = 3;
 /// Ternary coefficients one byte of a secret-key custody frame holds.
 const CUSTODY_COEFFICIENTS_PER_BYTE: usize = 4;
 
@@ -787,32 +792,46 @@ impl SwitchingKey {
         })
     }
 
-    /// Length in bytes of the canonical frame of a switching key of `profile`.
+    /// Length in bytes of one switching-key frame, saturating when it exceeds `usize`.
     #[must_use]
     pub fn encoded_len(profile: &BgvProfile) -> usize {
-        KEY_FRAME_IDENTITY_BYTES
-            + SWITCHING_KEY_TAG_BYTES
-            + 8 * profile.digit_count() * 2 * profile.full_limbs() * profile.degree()
+        usize::try_from(evaluation_key_frame_bytes(profile, 0)).unwrap_or(usize::MAX)
     }
 
     /// The canonical byte frame.
     ///
     /// # Errors
-    /// [`BgvError::ProfileMismatch`].
+    /// [`BgvError::ProfileMismatch`] or [`BgvError::Allocation`] for an unallocatable frame.
     pub fn to_bytes(&self, profile: &BgvProfile) -> Result<Vec<u8>, BgvError> {
-        let mut bytes = Vec::with_capacity(Self::encoded_len(profile));
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(Self::encoded_len(profile))
+            .map_err(|_| BgvError::Allocation)?;
         self.append_frame(profile, &mut bytes)?;
         Ok(bytes)
     }
 
     /// Append the canonical byte frame to `bytes`.
     fn append_frame(&self, profile: &BgvProfile, bytes: &mut Vec<u8>) -> Result<(), BgvError> {
-        let words = self.canonical_words(profile)?;
+        self.check_profile(profile)?;
         let (tag, element) = self.kind.frame_tag();
         bytes.extend_from_slice(&self.identity);
         bytes.push(tag);
         bytes.extend_from_slice(&element.to_le_bytes());
-        extend_le_bytes(bytes, &words);
+        for (b, a) in &self.digits {
+            for polynomial in [b, a] {
+                for limb in 0..profile.full_limbs() {
+                    let plan: &NegacyclicPlan = profile.full_plan(limb);
+                    let width = residue_width(plan.prime());
+                    let start = bytes.len();
+                    bytes.resize(start + packed_limb_bytes(profile.degree(), width)?, 0);
+                    let words = polynomial.limb(limb);
+                    // Constructors leave canonical NTT residues below the prime, so each fits its packed width.
+                    debug_assert!(words.iter().all(|&word| word < plan.prime()));
+                    pack_limb(&mut bytes[start..], words, width);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -830,7 +849,39 @@ impl SwitchingKey {
             .ok_or(BgvError::MalformedFrame)?;
         let element = u32::from_le_bytes([tag[1], tag[2], tag[3], tag[4]]);
         let kind = SwitchingKeyKind::from_frame_tag(profile, tag[0], element)?;
-        Self::from_canonical_words(profile, kind, &words_from_le_bytes(residues))
+        let degree = profile.degree();
+        let mut remaining = residues;
+        let mut first_index = 0;
+        let mut polynomial = || -> Result<RnsPoly, BgvError> {
+            let mut poly = RnsPoly::zero(profile.full_limbs(), degree);
+            for limb in 0..profile.full_limbs() {
+                let plan: &NegacyclicPlan = profile.full_plan(limb);
+                let width = residue_width(plan.prime());
+                let length = packed_limb_bytes(degree, width)?;
+                let (block, rest) = remaining.split_at(length);
+                let used = degree * width % 8;
+                if used != 0 && block[length - 1] >> used != 0 {
+                    return Err(BgvError::MalformedFrame);
+                }
+                let words = poly.limb_mut(limb);
+                unpack_limb(words, block, width, plan.prime(), first_index)?;
+                first_index += degree;
+                remaining = rest;
+            }
+            Ok(poly)
+        };
+        let mut digits = Vec::with_capacity(profile.digit_count());
+        for digit in 0..profile.digit_count() {
+            digits.push((polynomial()?, polynomial()?));
+            if digit == 0 {
+                fault::reached(FaultPoint::SwitchingKeyAfterFirstDigit);
+            }
+        }
+        Ok(Self {
+            identity: *profile.identity(),
+            kind,
+            digits,
+        })
     }
 
     pub(super) fn check_profile(&self, profile: &BgvProfile) -> Result<(), BgvError> {
@@ -845,6 +896,22 @@ impl SwitchingKey {
     pub(super) fn digit(&self, digit: usize) -> Option<&(RnsPoly, RnsPoly)> {
         self.digits.get(digit)
     }
+}
+
+/// Wire size of one switching key and any additional keys, independent of pointer width.
+/// The caller-supplied key count can exceed the range of a 64-bit byte count.
+pub(super) fn evaluation_key_frame_bytes(profile: &BgvProfile, additional_keys: usize) -> u64 {
+    let parameters = profile.parameters();
+    let polynomial_bytes: u64 = parameters
+        .main_primes
+        .iter()
+        .chain(&parameters.special_primes)
+        .map(|prime| ((profile.degree() as u64) * u64::from(prime.bit_width())).div_ceil(8))
+        .sum();
+    // At most 64 limbs and digits, 2^17 residues per limb, and 62 bits per residue.
+    let single = (KEY_FRAME_IDENTITY_BYTES + SWITCHING_KEY_TAG_BYTES) as u64
+        + 2 * profile.digit_count() as u64 * polynomial_bytes;
+    single.saturating_mul((additional_keys as u64).saturating_add(1))
 }
 
 /// The public evaluation keys: one relinearization key and any number of Galois keys.
@@ -934,19 +1001,22 @@ impl EvaluationKeys {
         })
     }
 
-    /// Length in bytes of the canonical frame of evaluation keys with `galois_keys` Galois keys.
+    /// Length in bytes of the bundle with `galois_keys` Galois keys, saturating at `usize::MAX`.
     #[must_use]
     pub fn encoded_len(profile: &BgvProfile, galois_keys: usize) -> usize {
-        (galois_keys + 1) * SwitchingKey::encoded_len(profile)
+        usize::try_from(evaluation_key_frame_bytes(profile, galois_keys)).unwrap_or(usize::MAX)
     }
 
     /// The canonical byte frame: the relinearization key, then the Galois keys
     /// in ascending order of their elements.
     ///
     /// # Errors
-    /// [`BgvError::ProfileMismatch`].
+    /// [`BgvError::ProfileMismatch`] or [`BgvError::Allocation`] for an unallocatable frame.
     pub fn to_bytes(&self, profile: &BgvProfile) -> Result<Vec<u8>, BgvError> {
-        let mut bytes = Vec::with_capacity(Self::encoded_len(profile, self.galois.len()));
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(Self::encoded_len(profile, self.galois.len()))
+            .map_err(|_| BgvError::Allocation)?;
         self.relinearization.append_frame(profile, &mut bytes)?;
         for key in self.galois.values() {
             key.append_frame(profile, &mut bytes)?;
@@ -1501,7 +1571,7 @@ mod tests {
         let profile = profile();
         let secret = SecretKey::generate_with(&profile, &mut entropy(1)).expect("secret");
         let frame_len = SwitchingKey::encoded_len(&profile);
-        assert_eq!(frame_len, 37 + 8 * 2 * 2 * 5 * 16);
+        assert_eq!(frame_len, 37 + 2 * 2 * (3 * 30 + 2 * 31) * 16 / 8);
         for kind in [
             SwitchingKeyKind::Relinearization,
             SwitchingKeyKind::Galois(5),
@@ -1519,7 +1589,11 @@ mod tests {
             let (tag, element) = kind.frame_tag();
             assert_eq!(bytes[32], tag);
             assert_eq!(&bytes[33..37], &element.to_le_bytes());
-            assert_eq!(&bytes[37..45], &words[0].to_le_bytes());
+            let mut appended = vec![0x55; 9];
+            key.append_frame(&profile, &mut appended).unwrap();
+            assert_eq!(&appended[9..], bytes);
+            let (b, _) = key.digit(0).unwrap();
+            assert_eq!(&bytes[37..40], &b.limb(0)[0].to_le_bytes()[..3]);
             assert_eq!(SwitchingKey::from_bytes(&profile, &bytes), Ok(key.clone()));
             // The same residues under another kind are another key.
             let other_kind = SwitchingKeyKind::Galois(31);
@@ -1556,7 +1630,7 @@ mod tests {
                 Some(BgvError::ProfileMismatch)
             );
             let mut unknown = bytes.clone();
-            unknown[32] = 2;
+            unknown[32] = 0;
             assert_eq!(
                 SwitchingKey::from_bytes(&profile, &unknown).err(),
                 Some(BgvError::MalformedFrame)
@@ -1567,26 +1641,26 @@ mod tests {
             Some(BgvError::InvalidGaloisElement)
         );
         // Frame tags: a relinearization frame carries a zero element, a Galois frame a unit.
-        assert_eq!(SwitchingKeyKind::Relinearization.frame_tag(), (0, 0));
-        assert_eq!(SwitchingKeyKind::Galois(5).frame_tag(), (1, 5));
+        assert_eq!(SwitchingKeyKind::Relinearization.frame_tag(), (2, 0));
+        assert_eq!(SwitchingKeyKind::Galois(5).frame_tag(), (3, 5));
         assert_eq!(
-            SwitchingKeyKind::from_frame_tag(&profile, 0, 0),
+            SwitchingKeyKind::from_frame_tag(&profile, 2, 0),
             Ok(SwitchingKeyKind::Relinearization)
         );
         assert_eq!(
-            SwitchingKeyKind::from_frame_tag(&profile, 1, 31),
+            SwitchingKeyKind::from_frame_tag(&profile, 3, 31),
             Ok(SwitchingKeyKind::Galois(31))
         );
         assert_eq!(
-            SwitchingKeyKind::from_frame_tag(&profile, 0, 5),
+            SwitchingKeyKind::from_frame_tag(&profile, 2, 5),
             Err(BgvError::MalformedFrame)
         );
         assert_eq!(
-            SwitchingKeyKind::from_frame_tag(&profile, 1, 4),
+            SwitchingKeyKind::from_frame_tag(&profile, 3, 4),
             Err(BgvError::InvalidGaloisElement)
         );
         assert_eq!(
-            SwitchingKeyKind::from_frame_tag(&profile, 1, 1),
+            SwitchingKeyKind::from_frame_tag(&profile, 3, 1),
             Err(BgvError::InvalidGaloisElement)
         );
         assert_eq!(
@@ -1601,6 +1675,89 @@ mod tests {
             SwitchingKey::from_bytes(&profile, &bytes).err(),
             Some(BgvError::MalformedFrame)
         );
+    }
+
+    #[test]
+    fn switching_key_wire_counts_exceed_32_bits_without_wrapping() {
+        let profile = BgvProfile::candidate(crate::bgv::BgvCandidate::RefreshF257).unwrap();
+        // Ten real profile frames exceed 4 GiB even though each one fits in 32 bits.
+        let bytes = 4_508_877_170_u64;
+        assert_eq!(evaluation_key_frame_bytes(&profile, 9), bytes);
+        assert_eq!(
+            EvaluationKeys::encoded_len(&profile, 9),
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            EvaluationKeys::encoded_len(&profile, usize::MAX),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn switching_key_frames_check_padding_and_range_in_later_digits() {
+        // Four coefficients at an odd bit width leave four unused bits on each limb.
+        let profile =
+            BgvProfile::new(BgvParameters::derive(2, 257, 1, (29, 2), (31, 1), 1).unwrap())
+                .unwrap();
+        let primes: Vec<_> = profile
+            .parameters()
+            .main_primes
+            .iter()
+            .chain(&profile.parameters().special_primes)
+            .copied()
+            .collect();
+        let words: Vec<_> = (0..4)
+            .flat_map(|_| primes.iter().flat_map(|&q| [0, q - 1, 1, q - 2]))
+            .collect();
+        let kind = SwitchingKeyKind::Galois(3);
+        let key = SwitchingKey::from_canonical_words(&profile, kind, &words).unwrap();
+        let bytes = key.to_bytes(&profile).unwrap();
+        assert_eq!(
+            SwitchingKey::from_bytes(&profile, &bytes)
+                .unwrap()
+                .canonical_words(&profile)
+                .unwrap(),
+            words
+        );
+        assert_eq!(bytes.len(), 37 + 4 * (15 + 15 + 16));
+        for tag in [0, 1] {
+            let mut invalid = bytes.clone();
+            invalid[32] = tag;
+            assert_eq!(
+                SwitchingKey::from_bytes(&profile, &invalid),
+                Err(BgvError::MalformedFrame)
+            );
+        }
+        // Last digit, second component, special limb; retain the next word's low bit.
+        let last_limb = bytes.len() - 16;
+        let mut invalid = bytes.clone();
+        let q = u32::try_from(primes[2]).unwrap();
+        let following_bit = invalid[last_limb + 3] & 0x80;
+        invalid[last_limb..last_limb + 4].copy_from_slice(&q.to_le_bytes());
+        invalid[last_limb + 3] |= following_bit;
+        assert_eq!(
+            SwitchingKey::from_bytes(&profile, &invalid),
+            Err(BgvError::NonCanonical {
+                index: words.len() - 4
+            })
+        );
+        let mut end = 37;
+        for _ in 0..2 * profile.digit_count() {
+            for limb_bytes in [15, 15, 16] {
+                end += limb_bytes;
+                for bit in 4..8 {
+                    let mut invalid = bytes.clone();
+                    invalid[end - 1] |= 1 << bit;
+                    assert_eq!(
+                        SwitchingKey::from_bytes(&profile, &invalid),
+                        Err(BgvError::MalformedFrame),
+                        "accepted padding bit {bit} in byte {}",
+                        end - 1
+                    );
+                }
+            }
+        }
+        assert_eq!(end, bytes.len());
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
     ),
     (
         "ledger::account::recovery::propose",
-        "Propose an alias account-recovery replacement for a request generation.",
+        "Propose an alias account-recovery replacement controller, given as canonical Norito AccountController bytes, for a request generation.",
     ),
     (
         "ledger::account::register",
@@ -497,15 +497,15 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
     ),
     (
         "ledger::query::parameter",
-        "Query a named ledger parameter.",
+        "Query a ledger parameter by its Name.",
     ),
     (
         "ledger::query::seiyaku_instance",
-        "Query a named seiyaku instance.",
+        "Query a seiyaku instance by a Name alias or canonical Norito bytes for a ContractAddress.",
     ),
     (
         "ledger::query::seiyaku_manifest",
-        "Query an encoded seiyaku manifest.",
+        "Query a seiyaku manifest by canonical Norito bytes for a ContractArtifactId containing the data space ID and code hash.",
     ),
     ("ledger::role::grant", "Grant a role to an account."),
     (

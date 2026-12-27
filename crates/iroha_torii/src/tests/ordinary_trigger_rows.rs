@@ -128,7 +128,10 @@ mod full_trigger_rows {
             .ordinary_query_policy
             .trigger_limits
             .expect("default trigger profile");
-        assert_eq!(profile.max_source_item_bytes(), 4 * 1024);
+        assert_eq!(
+            profile.max_source_item_bytes(),
+            iroha_core::smartcontracts::isi::query::ORDINARY_TRIGGER_SOURCE_BYTES
+        );
         assert_eq!(profile.max_page_items(), 100);
         assert_eq!(
             app.ordinary_query_policy.limits.max_source_item_bytes(),

@@ -81,6 +81,17 @@ pub enum PushResult<T> {
     Duplicate(T),
 }
 impl<T: PartialEq> UniqueVec<T> {
+    // Decode the complete vector before checking uniqueness. A malformed
+    // later element must still be reported before any duplicate.
+    fn from_decoded(values: Vec<T>) -> Option<Self> {
+        for (index, value) in values.iter().enumerate() {
+            if values[..index].contains(value) {
+                return None;
+            }
+        }
+        Some(Self(values))
+    }
+
     /// Push `value` to [`UniqueVec`] if it is not already present.
     pub fn push(&mut self, value: T) -> PushResult<T> {
         if self.contains(&value) {
@@ -149,46 +160,20 @@ where
         Self::try_deserialize(archived).expect("UniqueVec decode")
     }
     fn try_deserialize(archived: &'a ncore::Archived<Self>) -> Result<Self, ncore::Error> {
-        let vec = Vec::<T>::try_deserialize(archived.cast::<Vec<T>>())?;
-        for (index, value) in vec.iter().enumerate() {
-            if vec[..index].contains(value) {
-                return Err(ncore::Error::Message("duplicate UniqueVec element".into()));
-            }
-        }
-        Ok(Self(vec))
+        let values = Vec::<T>::try_deserialize(archived.cast())?;
+        Self::from_decoded(values)
+            .ok_or_else(|| ncore::Error::Message("duplicate UniqueVec element".into()))
     }
 }
 impl<T: JsonSerialize> JsonSerialize for UniqueVec<T> {
     fn json_serialize(&self, out: &mut String) {
-        out.push('[');
-        let mut iter = self.0.iter();
-        if let Some(first) = iter.next() {
-            first.json_serialize(out);
-            for value in iter {
-                out.push(',');
-                value.json_serialize(out);
-            }
-        }
-        out.push(']');
+        self.0.json_serialize(out);
     }
     fn json_serialize_to(
         &self,
         out: &mut dyn json::JsonWriteSink,
     ) -> Result<(), json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), json::BoundedJsonError> {
-            out.push('[')?;
-            for (index, value) in self.0.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                value.json_serialize_to(out)?;
-            }
-            out.push(']')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
+        self.0.json_serialize_to(out)
     }
 }
 impl<T> JsonDeserialize for UniqueVec<T>
@@ -196,18 +181,10 @@ where
     T: JsonDeserialize + PartialEq,
 {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let values = parser.parse_array::<T>()?;
-        let mut unique = Vec::with_capacity(values.len());
-        for value in values {
-            if unique.contains(&value) {
-                return Err(json::Error::InvalidField {
-                    field: "UniqueVec".into(),
-                    message: "duplicate element".into(),
-                });
-            }
-            unique.push(value);
-        }
-        Ok(UniqueVec(unique))
+        Self::from_decoded(parser.parse_array()?).ok_or_else(|| json::Error::InvalidField {
+            field: "UniqueVec".into(),
+            message: "duplicate element".into(),
+        })
     }
 }
 #[cfg(test)]
@@ -397,5 +374,19 @@ mod tests {
             }
             other => panic!("unexpected JSON error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decoded_values_keep_their_storage_and_validate_after_parsing() {
+        let values = vec![3_u32, 7, 4];
+        let storage = values.as_ptr();
+        let decoded = UniqueVec::from_decoded(values).unwrap();
+        assert_eq!(decoded.as_ptr(), storage);
+        assert_eq!(&decoded[..], &[3, 7, 4]);
+
+        let malformed = "[1,1,false]";
+        let original = json::from_str::<Vec<u32>>(malformed).unwrap_err();
+        let error = json::from_str::<UniqueVec<u32>>(malformed).unwrap_err();
+        assert_eq!(error.to_string(), original.to_string());
     }
 }

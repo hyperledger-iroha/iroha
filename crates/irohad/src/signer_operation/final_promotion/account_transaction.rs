@@ -276,13 +276,17 @@ pub struct PreparedFinalPromotionAccountTransactionV1 {
 impl PreparedFinalPromotionAccountTransactionV1 {
     /// Prepare observer signing with the exact identities retained by this account workflow.
     ///
-    /// Fee approval is selected independently for the observer, not inherited from the operator.
-    /// This does not authenticate a provider or replace fresh native Checks at later phases.
+    /// `observer_key` is the observer's configured Ed25519 public key; it must bind the retained
+    /// observer (`specs/account_id_commitment.md` section 6.2). Fee approval is selected
+    /// independently for the observer, not inherited from the operator. This does not
+    /// authenticate a provider or replace fresh native Checks at later phases.
     ///
     /// # Errors
-    /// Rejects an expired original Check or inconsistent observer configuration and fee approval.
+    /// Rejects an expired original Check, an observer key that does not bind the observer, or
+    /// inconsistent observer configuration and fee approval.
     pub fn observer_transactions(
         &self,
+        observer_key: iroha_crypto::PublicKey,
         approved_fees: FeePaymentIntent,
     ) -> Result<super::observer_transaction::FinalPromotionObserverTransactionsV1, Error> {
         self.receipt_check
@@ -292,6 +296,7 @@ impl PreparedFinalPromotionAccountTransactionV1 {
             self.receipt_check.snapshot().control.policy.binding.clone(),
             self.binding.clone(),
             self.receipt_check.observer().clone(),
+            observer_key,
             approved_fees,
         )
         .map_err(|_| Error::Binding)

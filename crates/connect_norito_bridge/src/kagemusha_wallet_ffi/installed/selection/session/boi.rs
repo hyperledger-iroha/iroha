@@ -120,6 +120,13 @@ fn authenticate_one(
         &selection.apple_enrollment
     };
     let attestation_root_der = session_root(android, policy, root)?;
+    let ApplicationBinding::Boi {
+        previous_enrollment_releases,
+        ..
+    } = &selection.application
+    else {
+        return Err(invalid());
+    };
     Ok(Session {
         token: Zeroizing::new(token.to_vec()),
         proof: Zeroizing::new(Vec::new()),
@@ -136,6 +143,7 @@ fn authenticate_one(
             fi: selected.fi.as_bytes().to_vec(),
             actor,
             release: selected.release.to_vec(),
+            previous_enrollment_releases: previous_enrollment_releases.clone(),
             session_valid_from_ms: valid_from,
             session_expires_at_ms: valid_until,
         },

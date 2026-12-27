@@ -10,63 +10,37 @@ const LAYOUT_END: &str = "<!-- END GENERATED HEADER LAYOUT -->";
 const POLICY_BEGIN: &str = "<!-- BEGIN GENERATED HEADER POLICY -->";
 const POLICY_END: &str = "<!-- END GENERATED HEADER POLICY -->";
 fn render_header_layout_markdown() -> String {
-    let baseline = ivm::IvmEngine::Baseline.header_layout();
-    let c10 = ivm::IvmEngine::C10.header_layout();
+    let layout = ivm::HEADER_LAYOUT;
     format!(
-        "- ABI V1, the interface profile (frozen baseline engine): {} bytes total\n\
-         \x20 - 0..4: magic `IVM\\0`\n\
-         \x20 - 4: `version_major: u8`\n\
-         \x20 - 5: `version_minor: u8`\n\
-         \x20 - 6: `mode: u8` (feature bits; see below)\n\
-         \x20 - 7: `vector_length: u8`\n\
-         \x20 - {}..{}: `max_cycles: u64` (little‑endian cycle limit; nonzero)\n\
-         \x20 - {}: `abi_version: u8`\n\
-         \x20 - {}..{}: `abi_hash: [u8; 32]` (Iroha Hash v1 commitment to the canonical descriptor of the profile)\n\
-         - C10 profiles (`iroha.ivm.runtime_lifecycle.v1`, and C10 ABI V1 when selected explicitly): {} bytes total\n\
-         \x20 - 0..4: magic `IVM\\0`\n\
-         \x20 - 4: `version_major: u8`\n\
-         \x20 - 5: `version_minor: u8`\n\
-         \x20 - 6: `mode: u8` (feature bits; see below)\n\
-         \x20 - {}..{}: `max_cycles: u64` (little‑endian ZK trace bound; zero without `ZK`)\n\
-         \x20 - {}: `abi_version: u8`\n\
-         \x20 - {}..{}: `abi_hash: [u8; 32]` (Iroha Hash v1 commitment to the canonical descriptor of the profile)\n",
-        baseline.size,
-        baseline.budget_offset,
-        baseline.abi_version_offset,
-        baseline.abi_version_offset,
-        baseline.abi_hash_offset,
-        baseline.size,
-        c10.size,
-        c10.budget_offset,
-        c10.abi_version_offset,
-        c10.abi_version_offset,
-        c10.abi_hash_offset,
-        c10.size,
+        "Every ABI V1 host profile uses a {}-byte header. Byte ranges exclude the end offset.\n\n\
+         | Bytes | Field | Encoding |\n\
+         |---|---|---|\n\
+         | 0..4 | Magic | `IVM\\0` |\n\
+         | 4 | `version_major` | `u8` |\n\
+         | 5 | `version_minor` | `u8` |\n\
+         | 6 | `mode` | `u8` feature bits |\n\
+         | {}..{} | `max_cycles` | Little-endian `u64` ZK trace bound |\n\
+         | {} | `abi_version` | `u8` |\n\
+         | {}..{} | `abi_hash` | Iroha Hash v1 of the canonical host profile descriptor |\n",
+        layout.size,
+        layout.budget_offset,
+        layout.abi_version_offset,
+        layout.abi_version_offset,
+        layout.abi_hash_offset,
+        layout.size,
     )
 }
 fn render_header_policy_markdown() -> String {
-    // Known bits per engine: the baseline `ZK | VECTOR`, the C10 `ZK` only.
     let zk = ivm::ivm_mode::ZK;
-    let vector = ivm_abi::baseline::mode::VECTOR;
-    let baseline_bits = ivm_abi::baseline::mode::KNOWN;
-    let accepted_major = 1u8;
-    let vector_max = ivm_abi::baseline::VECTOR_LENGTH_MAX;
-    let mut md = String::new();
-    md.push_str("| Field | ABI V1 (baseline) | C10 profiles |\n");
-    md.push_str("|---|---|---|\n");
-    md.push_str(&format!(
-        "| version_major | {accepted_major} | {accepted_major} |\n"
-    ));
-    md.push_str("| version_minor | 1 | 1 |\n");
-    md.push_str(&format!(
-        "| mode (known bits) | 0x{baseline_bits:02x} (ZK=0x{zk:02x}, VECTOR=0x{vector:02x}) | 0x{zk:02x} (ZK=0x{zk:02x}) |\n"
-    ));
-    md.push_str(&format!(
-        "| vector_length | 0 or 1..={vector_max} (0 selects runtime default; independent of VECTOR bit) | absent |\n"
-    ));
-    md.push_str("| max_cycles | nonzero cycle limit, bounded by fuel and the node ceiling | nonzero iff ZK (ZK trace bound; gas is the only budget) |\n");
-    md.push_str("| abi_version | 1 | 1 |\n");
-    md
+    format!(
+        "| Field | ABI V1 |\n\
+         |---|---|\n\
+         | version_major | 1 |\n\
+         | version_minor | 1 |\n\
+         | mode (known bits) | ZK=0x{zk:02x} |\n\
+         | max_cycles | Nonzero with ZK, zero otherwise. The caller supplies gas. |\n\
+         | abi_version | 1 |\n"
+    )
 }
 fn header_doc_paths(source_dir: &Path) -> Vec<PathBuf> {
     vec![source_dir.join("ivm_header.md")]
@@ -174,6 +148,16 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
     static NEXT_TEMP_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+    #[test]
+    fn header_layout_uses_one_abi_v1_geometry() {
+        let layout = super::render_header_layout_markdown();
+        assert!(layout.contains("48-byte header"));
+        assert!(layout.contains("| 7..15 | `max_cycles`"));
+        assert!(layout.contains("| 16..48 | `abi_hash`"));
+        let policy = super::render_header_policy_markdown();
+        assert!(policy.contains("| mode (known bits) | ZK=0x01 |"));
+        assert!(policy.contains("Nonzero with ZK, zero otherwise."));
+    }
     #[test]
     fn english_header_replaces_layout_and_policy() {
         let current = format!(

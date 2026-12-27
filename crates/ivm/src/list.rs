@@ -296,6 +296,7 @@ mod tests {
         use iroha_allocation::{AllocationBudget, AllocationRefusal};
         let pool = AllocationBudget::new(64 << 20);
         let mut vm = IVM::try_new_with_memory_budget(17, &pool).expect("funded VM");
+        vm.attach_access_logs();
         let layout = ListLayoutV1::try_new(6, 2).expect("two-word layout");
         let base = allocate_words(&mut vm, layout, &[vec![10, 20], vec![99, 75], vec![81, 19]])
             .expect("list");
@@ -354,6 +355,7 @@ mod tests {
         use iroha_allocation::{AllocationBudget, AllocationRefusal};
         let pool = AllocationBudget::new(64 << 20);
         let mut vm = IVM::try_new_with_memory_budget(19, &pool).expect("funded VM");
+        vm.attach_access_logs();
         let layout = ListLayoutV1::try_new(2, 1).expect("one-word layout");
         let base = allocate_words(&mut vm, layout, &[vec![11]]).expect("list");
         for _ in 0..3 {

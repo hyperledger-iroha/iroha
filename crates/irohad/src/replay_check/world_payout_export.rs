@@ -212,8 +212,8 @@ fn prepare(
             "export requires a complete matched replay at the exact requested tip/genesis".into(),
         );
     }
-    // Core also returns Matched when the restored snapshot already owns the tip. In that
-    // case no block was re-executed, so this invocation cannot publish replay evidence.
+    // Core requires a certified successor for a snapshot start. Independently require
+    // actual re-execution here before allocating export custody.
     if matched.report.start.height() >= matched.tip_height {
         return Err("fee export requires a block re-executed after the replay start".into());
     }
@@ -417,26 +417,14 @@ fn read_request(path: &Path) -> Result<(ExportRequest, Vec<u8>), String> {
 }
 
 fn publish(output: &Path, request: &[u8], prepared: &Prepared) -> Result<String, String> {
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        directory.mode(0o700);
-    }
-    #[cfg(not(unix))]
-    return Err("offline export requires Unix output custody".into());
-    directory
-        .create(output)
-        .map_err(|error| error.to_string())?;
-    sorafs_authority_inspect::publish_file(output, "request.json", request)?;
+    let directory = sorafs_authority_inspect::publication_directory(output)?;
+    sorafs_authority_inspect::publish_file(&directory, "request.json", request)?;
     for item in &prepared.originals {
-        sorafs_authority_inspect::publish_file(output, &item.descriptor.name, &item.bytes)?;
+        sorafs_authority_inspect::publish_file(&directory, &item.descriptor.name, &item.bytes)?;
     }
     // Last, exclusive completeness marker. A partial directory cannot qualify.
-    sorafs_authority_inspect::publish_file(output, "manifest.json", &prepared.manifest)?;
-    std::fs::File::open(output)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| error.to_string())?;
+    sorafs_authority_inspect::publish_file(&directory, "manifest.json", &prepared.manifest)?;
+    directory.sync().map_err(|error| error.to_string())?;
     Ok(hex::encode(iroha_crypto::sha256(&prepared.manifest)))
 }
 

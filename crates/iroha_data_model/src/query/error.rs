@@ -280,6 +280,8 @@ mod model {
         SettlementReceipt(crate::isi::SettlementId),
         /// Failed to find native bond: `{0}`
         Bond(AssetDefinitionId),
+        /// Failed to find the controller record of account: `{0}`
+        AccountController(AccountId),
     }
 }
 

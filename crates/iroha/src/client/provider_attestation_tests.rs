@@ -54,14 +54,13 @@ fn signed(client: &Client) -> MusubiProviderBundleVerificationAttestationV1 {
             source_tree_digest: MusubiContentDigestV1::new([0x21; 32]),
         },
     };
-    let result = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-            public_key: signer.public_key().clone(),
-            signature: SignatureOf::try_from_hash(signer.private_key(), payload.signing_hash())
-                .unwrap(),
-        }],
-        payload,
-    };
+    let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+        public_key: signer.public_key().clone(),
+        signature: SignatureOf::try_from_hash(signer.private_key(), payload.signing_hash())
+            .unwrap(),
+    }];
+    // A single-key completion signer carries no policy (section 6.2).
+    let result = MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
     result.verify(&result.payload.binding).unwrap();
     result
 }

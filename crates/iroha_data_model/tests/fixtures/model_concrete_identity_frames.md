@@ -5,8 +5,8 @@ The `governance` and `http` fields record the capture configuration.
 
 | Fixture | Scope | SHA-256 |
 | --- | --- | --- |
-| `model_concrete_identity_frames.json` | 11 populated families, each as root, Vec, Some and BTreeMap: 44 frames | `7f44e0868076371ec1360f85c99e91d37531b98b46149ffe08b493a0276cc7d3` |
-| `block_message_send_identity_frame.json` | One encoding-only block-message adapter and its owned decoding projection | `255ea92e67fc28627401b397ce39762ccd8de1bb4e61811e84863793fe6f0429` |
+| `model_concrete_identity_frames.json` | 11 populated families, each as root, Vec, Some and BTreeMap: 44 frames | `44f255da4f636eab91caeb4586648a8d4f6fd55ed5abf43d6e34d6afbf7c0cf6` |
+| `block_message_send_identity_frame.json` | One encoding-only block-message adapter and its owned decoding projection | `0797c0dacc6209a4367449ac03bd6bec94293228afb78debe8891e7cd402f31a` |
 | `reputation_event_id_identity_frames.json` | Two encoding-only reputation event-ID projections and their owned decoding material | `cd77d568a81af2df4523521af263ebbcc8757a1ee0bd654edd39da863690627d` |
 
 The five concrete owners are Action, DataEvent, ExecutorContext,

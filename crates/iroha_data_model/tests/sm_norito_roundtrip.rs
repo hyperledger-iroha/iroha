@@ -59,9 +59,11 @@ mod tests {
         let (decoded, used) = <AccountId as norito::core::DecodeFromSlice>::decode_from_slice(&buf)
             .expect("decode AccountId");
         assert_eq!(used, buf.len());
+        assert_eq!(decoded, account_id);
+        assert_eq!(decoded.bind_signer_key(&pk), Ok(&pk));
         assert_eq!(
-            decoded.expect_single_signatory().to_string(),
-            pk.to_string()
+            decoded.single_key_algorithm(),
+            Ok(iroha_crypto::Algorithm::Sm2)
         );
     }
 }

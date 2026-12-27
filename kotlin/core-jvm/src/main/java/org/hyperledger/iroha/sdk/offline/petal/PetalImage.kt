@@ -35,18 +35,27 @@ class PetalLuma private constructor(
      */
     fun sample(x: Double, y: Double): Double {
         check(width > 0 && height > 0) { "cannot sample an empty image" }
-        val maxX = (width - 1).toDouble()
-        val maxY = (height - 1).toDouble()
         var fx = x - 0.5
-        if (fx < 0.0) fx = 0.0
-        if (fx > maxX) fx = maxX
         var fy = y - 0.5
-        if (fy < 0.0) fy = 0.0
-        if (fy > maxY) fy = maxY
-        val x0 = Math.floor(fx).toInt()
-        val y0 = Math.floor(fy).toInt()
-        val x1 = if (x0 + 1 < width) x0 + 1 else width - 1
-        val y1 = if (y0 + 1 < height) y0 + 1 else height - 1
+        val x0: Int
+        val y0: Int
+        val x1: Int
+        val y1: Int
+        // Interior taps have all four neighbours. The nonnegative
+        // coordinates truncate to exactly the floor used for interpolation.
+        if (fx >= 0.0 && fy >= 0.0 && fx < width - 1 && fy < height - 1) {
+            x0 = fx.toInt()
+            y0 = fy.toInt()
+            x1 = x0 + 1
+            y1 = y0 + 1
+        } else {
+            fx = fx.coerceIn(0.0, (width - 1).toDouble())
+            fy = fy.coerceIn(0.0, (height - 1).toDouble())
+            x0 = fx.toInt()
+            y0 = fy.toInt()
+            x1 = minOf(x0 + 1, width - 1)
+            y1 = minOf(y0 + 1, height - 1)
+        }
         val tx = fx - x0.toDouble()
         val ty = fy - y0.toDouble()
         val row0 = y0 * width
@@ -111,33 +120,14 @@ class PetalLuma private constructor(
             pixelStride: Int = 1,
             rotationDegrees: Int = 0,
         ): PetalLuma {
-            require(width > 0 && height > 0) { "plane must not be empty" }
-            require(pixelStride >= 1 && rowStride >= (width - 1).toLong() * pixelStride + 1) { "plane strides are inconsistent" }
             require(rotationDegrees == 0 || rotationDegrees == 90 || rotationDegrees == 180 || rotationDegrees == 270) {
                 "rotation must be 0, 90, 180 or 270 degrees"
             }
-            val base = buffer.position()
-            val needed = rowStride.toLong() * (height - 1) + (width - 1).toLong() * pixelStride + 1
-            require(needed <= (buffer.limit() - base).toLong()) { "plane does not fit the buffer" }
-            val area = checkedArea(width, height)
-            val upright = ByteArray(area)
-            val view = buffer.duplicate()
-            if (pixelStride == 1) {
-                for (row in 0 until height) {
-                    view.position(base + row * rowStride)
-                    view.get(upright, row * width, width)
-                }
-            } else {
-                for (row in 0 until height) {
-                    val start = base + row * rowStride
-                    val target = row * width
-                    for (column in 0 until width) upright[target + column] = view.get(start + column * pixelStride)
-                }
-            }
+            val upright = copyPlane(buffer, width, height, rowStride, pixelStride, null)
             if (rotationDegrees == 0) return PetalLuma(width, height, upright)
             val rotatedWidth = if (rotationDegrees == 180) width else height
             val rotatedHeight = if (rotationDegrees == 180) height else width
-            val rotated = ByteArray(area)
+            val rotated = ByteArray(upright.size)
             for (y in 0 until height) {
                 val source = y * width
                 for (x in 0 until width) {
@@ -150,6 +140,40 @@ class PetalLuma private constructor(
                 }
             }
             return PetalLuma(rotatedWidth, rotatedHeight, rotated)
+        }
+
+        /** Copies the plane into private storage. Only a synchronous reader may reuse [scratch]. */
+        internal fun copyPlane(
+            buffer: ByteBuffer,
+            width: Int,
+            height: Int,
+            rowStride: Int,
+            pixelStride: Int,
+            scratch: ByteArray?,
+        ): ByteArray {
+            require(width > 0 && height > 0) { "plane must not be empty" }
+            require(pixelStride >= 1 && rowStride >= (width - 1).toLong() * pixelStride + 1) { "plane strides are inconsistent" }
+            val base = buffer.position()
+            val needed = rowStride.toLong() * (height - 1) + (width - 1).toLong() * pixelStride + 1
+            require(needed <= (buffer.limit() - base).toLong()) { "plane does not fit the buffer" }
+            val area = checkedArea(width, height)
+            val upright = if (scratch != null && scratch.size == area) scratch else ByteArray(area)
+            val view = buffer.duplicate()
+            if (pixelStride == 1 && rowStride == width) {
+                view.get(upright)
+            } else if (pixelStride == 1) {
+                for (row in 0 until height) {
+                    view.position(base + row * rowStride)
+                    view.get(upright, row * width, width)
+                }
+            } else {
+                for (row in 0 until height) {
+                    val start = base + row * rowStride
+                    val target = row * width
+                    for (column in 0 until width) upright[target + column] = view.get(start + column * pixelStride)
+                }
+            }
+            return upright
         }
 
         /** Wraps [pixels] without copying; the caller hands over ownership. */

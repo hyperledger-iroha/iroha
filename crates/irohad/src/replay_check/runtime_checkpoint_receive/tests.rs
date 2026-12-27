@@ -168,12 +168,15 @@ fn checkpoint_http_receiver_uses_exact_published_paths_and_signed_bodies() {
         &budget,
     )
     .unwrap();
+    let original_deadline = source.deadline;
+    assert_eq!(source.deadline(), Some(original_deadline));
     assert_eq!(source.descriptor().unwrap(), descriptor);
     assert_eq!(source.artifact(4).unwrap(), artifact);
     let mut output = [0; 4];
     source.read_range(4, 0, &mut output).unwrap();
     assert_eq!(&output, b"data");
     source.finish(&descriptor).unwrap();
+    assert_eq!(source.deadline(), Some(original_deadline));
     server.join().unwrap();
 }
 
@@ -370,4 +373,35 @@ fn checkpoint_receive_keeps_independent_root_pins_before_opening_any_store() {
     foreign.network_id = network();
     assert!(authenticate_received(&config, &output, &foreign).is_err());
     assert!(!output.exists());
+}
+
+#[test]
+fn checkpoint_receive_refuses_a_substituted_genesis_authority_even_with_the_exact_hash() {
+    use super::super::tests::{populate_store, store_config, tree};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = store_config(directory.path());
+    populate_store(&config, 3);
+    let before = tree(directory.path());
+    // Match the fixture's exact genesis hash and H2 to isolate the authority check.
+    // This must fail before considering any snapshot claim or starting replay.
+    let source = open_store_read_only(&config).unwrap();
+    config.genesis.expected_hash = source.get_block_hash(NonZeroUsize::MIN).unwrap();
+    config.genesis.public_key = signer().public_key().clone();
+    let manifest = CheckpointTransferV1 {
+        version: 1,
+        chain_id: config.common.chain.clone(),
+        network_id: NetworkId::from_genesis_hash(config.genesis.expected_hash),
+        height: 2,
+        block_hash: source
+            .get_block_hash(NonZeroUsize::new(2).unwrap())
+            .unwrap(),
+        published_state_root: iroha_data_model::sumeragi_finality::KeyedStateRoot([0; 32]),
+        snapshot_verification_key: config.genesis.public_key.clone(),
+    };
+    drop(source);
+    let error = authenticate_received(&config, directory.path(), &manifest)
+        .expect_err("the snapshot signer cannot replace the original genesis authority");
+    assert!(format!("{error:?}").contains("does not match configured genesis.public_key"));
+    assert_eq!(tree(directory.path()), before);
 }

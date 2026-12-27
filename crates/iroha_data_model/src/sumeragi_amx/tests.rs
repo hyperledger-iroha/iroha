@@ -866,6 +866,20 @@ fn sumeragi_amx_tracker_hands_off_epoch_by_epoch() {
         tracker.apply_handoff(&handoff).unwrap(),
         AmxHandoffOutcome::Stale
     );
+    let installed = tracker.clone();
+    assert!(
+        tracker.apply_handoff(&early).is_err(),
+        "a certified non-boundary must not become a stale handoff"
+    );
+    let conflicting = AmxHandoffProofV1 {
+        block: certify(instance(DS1), &first, 10, &[], Some(&kept(&first)), 3),
+    };
+    tracker.verify_block(&conflicting.block).unwrap();
+    assert!(
+        tracker.apply_handoff(&conflicting).is_err(),
+        "a replay must reproduce the installed successor"
+    );
+    assert_eq!(tracker, installed);
     assert!(tracker.verify_record(&in_third).is_err());
     assert_eq!(
         tracker
@@ -1398,6 +1412,147 @@ fn corrupted_signature(proof: &AmxRecordProofV1) -> AmxRecordProofV1 {
     certificate.agg_sig.0[17] ^= 1;
     changed.block.commit_qc = norito::encode_canonical(&certificate).unwrap();
     changed
+}
+
+#[test]
+fn sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success() {
+    let mut state = participant();
+    let mut host = RefusingEscrow {
+        ledger: Ledger::with(&[(1, 100)]),
+        refused: None,
+        calls: Vec::new(),
+    };
+    let open = transfer(8, 41, [20, 1]);
+    let begin = global_proof(2, &AmxRecordV1::Begin(open.begin().unwrap()));
+    state.prepare(&mut host, &open, &begin).unwrap();
+    let paid = state.prepared[0];
+    host.calls.clear();
+    state.global_height = 8;
+    // At H9 only the genuine open Yes has passed its deadline. Every No is
+    // still protected through its inclusive deadline, so the host cannot run.
+    state
+        .prepared
+        .extend((1..MAX_AMX_PENDING).map(|i| AmxPreparedEntryV1 {
+            tx: pending_row_id(i),
+            deadline: 9,
+            vote: AmxVoteV1::No,
+            ..paid
+        }));
+    state.prepared.sort_unstable_by_key(|row| row.tx);
+    state.validate().unwrap();
+    let next = transfer(11, 42, [30, 1]);
+    let proof = global_proof(9, &AmxRecordV1::Begin(next.begin().unwrap()));
+    let full = state.clone();
+    assert!(state.prepare(&mut host, &next, &proof).is_err());
+    assert!(host.calls.is_empty());
+    assert_eq!(state, full);
+
+    // Closing a different row with the same deadline as the old Yes makes
+    // precisely one slot available at H9, but a refusal must leave it intact.
+    let closed = pending_row_id(1);
+    let slot = state
+        .prepared
+        .binary_search_by_key(&closed, |row| row.tx)
+        .unwrap();
+    state.prepared[slot].deadline = 8;
+    state.prepared[slot].settled = Some(AmxOutcomeV1::Abort);
+    let before = state.clone();
+    let balances = host.ledger.clone();
+    let storage = state.prepared.as_ptr();
+    host.refused = Some(EscrowCall::Prepare);
+    assert!(
+        matches!(
+            state.prepare(&mut host, &next, &proof),
+            Err(AmxParticipantError::Escrow(EscrowCall::Prepare))
+        ),
+        "the certified Begin must admit the host attempt before reclaiming a closed row"
+    );
+    assert_eq!(state, before);
+    assert_eq!(host.ledger, balances);
+    host.refused = None;
+    state.prepare(&mut host, &next, &proof).unwrap();
+    assert_eq!(state.prepared.as_ptr(), storage);
+    assert_eq!(state.prepared.len(), MAX_AMX_PENDING);
+    assert_eq!(state.global_height, 9);
+    assert_eq!(state.entry(&paid.tx), Some(&paid));
+    assert!(state.entry(&closed).is_none());
+    assert!(state.entry(&next.id().unwrap()).is_some());
+    assert_eq!(host.ledger.balances[&1], 50);
+    state.validate().unwrap();
+
+    let abort = global_proof(8, &decision(&open, AmxOutcomeV1::Abort));
+    assert_eq!(
+        state.settle(&mut host, &abort).unwrap(),
+        AmxSettleOutcome::Released
+    );
+    assert_eq!(host.ledger.balances[&1], 70);
+    assert_eq!(host.ledger.released, [paid.tx]);
+    assert_eq!(host.ledger.total(), 100);
+    state.validate().unwrap();
+}
+
+fn pending_row_id(index: usize) -> [u8; 32] {
+    let mut tx = [0; 32];
+    tx[..8].copy_from_slice(&u64::try_from(index).unwrap().to_be_bytes());
+    tx
+}
+
+#[test]
+fn sumeragi_amx_full_held_table_reclaims_only_expired_decisions() {
+    let mut state = participant();
+    let edge = 2 + MAX_AMX_DEADLINE_WINDOW;
+    state.global.current.authorization.last_height = edge + 10;
+    state.global_height = 3;
+    state.held = (1..=MAX_AMX_PENDING)
+        .map(|i| AmxHeldDecisionV1 {
+            decision: AmxDecisionV1 {
+                tx: pending_row_id(i),
+                outcome: AmxOutcomeV1::Abort,
+            },
+            height: if i == 1 { 2 } else { 3 },
+        })
+        .collect();
+    state.validate().unwrap();
+    let incoming = AmxDecisionV1 {
+        tx: [0xff; 32],
+        outcome: AmxOutcomeV1::Abort,
+    };
+    let proof = |height| {
+        record_proof(
+            GLOBAL,
+            &state.global.current,
+            height,
+            &AmxRecordV1::Decision(incoming),
+            &[],
+        )
+    };
+    let at_edge = proof(edge);
+    let after = proof(edge + 1);
+    let mut ledger = Ledger::default();
+    let before = state.clone();
+    let storage = state.held.as_ptr();
+    assert!(state.settle(&mut ledger, &at_edge).is_err());
+    assert!(
+        state
+            .settle(&mut ledger, &corrupted_signature(&after))
+            .is_err()
+    );
+    assert_eq!(state, before);
+    assert!(
+        matches!(
+            state.settle(&mut ledger, &after),
+            Ok(AmxSettleOutcome::Held)
+        ),
+        "the certified Decision must reclaim the expired held row"
+    );
+    assert_eq!(state.held.as_ptr(), storage);
+    assert_eq!(state.held.len(), MAX_AMX_PENDING);
+    assert_eq!(state.global_height, edge + 1);
+    assert_eq!(state.held[..MAX_AMX_PENDING - 1], before.held[1..]);
+    assert_eq!(state.held.last().unwrap().decision, incoming);
+    assert!(state.settle(&mut ledger, &after).is_err());
+    assert_eq!(ledger, Ledger::default());
+    state.validate().unwrap();
 }
 
 #[test]
@@ -2735,3 +2890,66 @@ fn amx_bare_body_and_mismatched_x_are_not_certified_results() {
 
 #[path = "time_tests.rs"]
 mod time_tests;
+
+#[test]
+fn pruning_decision_contexts_matches_independent_interval_intersections() {
+    let mut state = participant();
+    let contexts: Vec<_> = [
+        (4, 9),
+        (10, 14),
+        (15, 19),
+        (20, 21),
+        (22, 26),
+        (27, 30),
+        (31, 36),
+        (37, 38),
+        (u64::MAX - 1, u64::MAX - 1),
+        (u64::MAX, u64::MAX),
+    ]
+    .into_iter()
+    .map(|(first, last)| {
+        let mut context = state.global.current.clone();
+        context.authorization.first_height = first;
+        context.authorization.last_height = last;
+        context
+    })
+    .collect();
+    let intervals = [(10, 20), (31, 36), (17, 33), (u64::MAX - 2, u64::MAX)];
+    for mask in 0..(1 << intervals.len()) {
+        state.prepared.clear();
+        for (i, &(begun_at, deadline)) in intervals.iter().enumerate() {
+            let active = mask & (1 << i) != 0;
+            state.prepared.push(AmxPreparedEntryV1 {
+                tx: [u8::try_from(i).unwrap(); 32],
+                begun_at,
+                begun_time_ms: 1,
+                deadline,
+                expires_at_ms: 2,
+                vote: if active || i % 2 != 0 {
+                    AmxVoteV1::Yes([0; 32])
+                } else {
+                    AmxVoteV1::No
+                },
+                settled: (!active && i % 2 != 0).then_some(AmxOutcomeV1::Abort),
+            });
+        }
+        let expected: Vec<_> = contexts
+            .iter()
+            .filter(|context| {
+                let overlaps = intervals.iter().enumerate().any(|(i, &(begin, deadline))| {
+                    mask & (1 << i) != 0
+                        && begin.max(context.authorization.first_height)
+                            <= deadline
+                                .saturating_add(1)
+                                .min(context.authorization.last_height)
+                });
+                assert_eq!(state.needs_decision_context(context), overlaps);
+                overlaps
+            })
+            .cloned()
+            .collect();
+        state.decision_contexts.clone_from(&contexts);
+        state.prune_decision_contexts();
+        assert_eq!(state.decision_contexts, expected);
+    }
+}

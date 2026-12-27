@@ -7,7 +7,6 @@ import argparse
 import base64
 import hashlib
 import json
-import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,177 +21,34 @@ from norito_fixture_frame import (
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
     decode_canonical_norito_frame,
+    iroha_hash_hex,
+    read_norito_field,
+    signed_transaction_entrypoint_hash_hex,
+    signed_transaction_payload,
+    transaction_domain_network_id,
+)
+from norito_fixture_validation import (
+    CONTRACT_CALL_FIELDS,
+    EXECUTABLE_VARIANTS,
+    INSTRUCTION_FIELDS,
+    MANIFEST_ENTRY_FIELDS,
+    MANIFEST_FIELDS,
+    MANIFEST_FILE,
+    MAX_TRANSACTION_NONCE,
+    PAYLOAD_ENTRY_FIELDS,
+    PAYLOAD_FIELDS,
+    PAYLOADS_FILE,
+    parse_json_strict,
+    require_exact_fields,
+    sha256_file,
+    validate_authority_fee_value,
+    validate_network_id,
 )
 
 DEFAULT_RESOURCES_DIR = Path("java/iroha_android/src/test/resources")
-DEFAULT_FIXTURES_PATH = DEFAULT_RESOURCES_DIR / "transaction_payloads.json"
-DEFAULT_MANIFEST_PATH = DEFAULT_RESOURCES_DIR / "transaction_fixtures.manifest.json"
+DEFAULT_FIXTURES_PATH = DEFAULT_RESOURCES_DIR / PAYLOADS_FILE
+DEFAULT_MANIFEST_PATH = DEFAULT_RESOURCES_DIR / MANIFEST_FILE
 DEFAULT_STATE_PATH = Path("artifacts/android_fixture_regen_state.json")
-MAX_TRANSACTION_NONCE = 0xFFFF_FFFF
-MAX_U64 = 0xFFFF_FFFF_FFFF_FFFF
-MAX_QUANTITY_SCALE = 28
-MAX_QUANTITY_TEXT_LENGTH = 155
-MAX_QUANTITY_MANTISSA_TEXT = str((1 << 511) - 1)
-NETWORK_ID_LITERAL = re.compile(r"hash:([0-9A-F]{64})#([0-9A-F]{4})")
-QUANTITY_LITERAL = re.compile(r"(0|[1-9][0-9]*)(?:\.([0-9]*[1-9]))?")
-FEE_CHARGE_KIND_ORDER = {"nexus": 0, "pipeline_gas": 1}
-
-PAYLOAD_FIXTURE_FIELDS = frozenset(
-    {
-        "authority",
-        "network_id",
-        "creation_time_ms",
-        "name",
-        "nonce",
-        "payload",
-        "payload_base64",
-        "payload_hash",
-        "signed_base64",
-        "signed_hash",
-        "time_to_live_ms",
-    }
-)
-PAYLOAD_FIELDS = frozenset(
-    {
-
-        "authority",
-        "network_id",
-        "creation_time_ms",
-        "executable",
-        "fee_payment",
-        "metadata",
-        "nonce",
-        "time_to_live_ms",
-    }
-)
-
-EXECUTABLE_VARIANTS = frozenset({"Batch", "ContractCall", "Instructions", "Ivm"})
-INSTRUCTION_FIELDS = frozenset({"payload_base64", "wire_name"})
-CONTRACT_CALL_FIELDS = frozenset(
-    {"arguments", "contract_address", "entrypoint", "expected_code_hash"}
-)
-MANIFEST_FIELDS = frozenset({"fixtures"})
-MANIFEST_FIXTURE_FIELDS = frozenset(
-    {
-        "authority",
-        "network_id",
-        "creation_time_ms",
-        "encoded_file",
-        "encoded_len",
-        "name",
-        "nonce",
-        "payload_base64",
-        "payload_hash",
-        "signed_base64",
-        "signed_hash",
-        "signed_len",
-        "time_to_live_ms",
-    }
-)
-
-
-class DuplicateJsonKeyError(ValueError):
-    """Raised when native JSON contains two equivalent object keys."""
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict:
-    result: dict = {}
-    for key, value in pairs:
-        if key in result:
-            raise DuplicateJsonKeyError(f"duplicate JSON object key {key!r}")
-        result[key] = value
-    return result
-
-
-def parse_json_strict(raw: str, context: str) -> object:
-    """Decode native JSON while rejecting duplicate object keys."""
-    try:
-        return json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
-    except DuplicateJsonKeyError as exc:
-        raise ValueError(f"invalid JSON in {context}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid JSON in {context}: {exc}") from exc
-
-
-def require_exact_fields(
-    record: dict, expected: frozenset[str], context: str
-) -> None:
-    actual = set(record)
-    missing = sorted(expected - actual)
-    unexpected = sorted(actual - expected)
-    if missing or unexpected:
-        raise ValueError(
-            f"{context} has invalid fields: missing={missing}, unexpected={unexpected}"
-        )
-
-
-def require_positive_canonical_quantity(value: object, context: str) -> str:
-    """Require the exact positive Quantity spelling accepted by Numeric V1."""
-    if not isinstance(value, str) or len(value) > MAX_QUANTITY_TEXT_LENGTH:
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    match = QUANTITY_LITERAL.fullmatch(value)
-    if match is None:
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    fractional = match.group(2) or ""
-    mantissa = (match.group(1) + fractional).lstrip("0")
-    if (
-        len(fractional) > MAX_QUANTITY_SCALE
-        or not mantissa
-        or len(mantissa) > len(MAX_QUANTITY_MANTISSA_TEXT)
-        or (
-            len(mantissa) == len(MAX_QUANTITY_MANTISSA_TEXT)
-            and mantissa > MAX_QUANTITY_MANTISSA_TEXT
-        )
-    ):
-        raise ValueError(f"{context} must be a positive canonical Quantity string")
-    return value
-
-
-def validate_charge_limits(value: object, context: str) -> None:
-    """Validate the canonical authority fee limits shared with Rust."""
-    if not isinstance(value, list):
-        raise ValueError(f"{context} must be an array")
-    seen_kinds: set[str] = set()
-    previous_kind_order: Optional[int] = None
-    for index, limit in enumerate(value):
-        limit_context = f"{context}[{index}]"
-        if not isinstance(limit, dict):
-            raise ValueError(f"{limit_context} must be an object")
-        require_exact_fields(
-            limit,
-            frozenset({"asset_definition_id", "kind", "max_amount"}),
-            limit_context,
-        )
-        asset_definition_id = limit["asset_definition_id"]
-        if not isinstance(asset_definition_id, str) or not asset_definition_id.strip():
-            raise ValueError(
-                f"{limit_context}.asset_definition_id must be a non-empty string"
-            )
-        require_positive_canonical_quantity(
-            limit["max_amount"], f"{limit_context}.max_amount"
-        )
-        kind = limit["kind"]
-        if not isinstance(kind, dict):
-            raise ValueError(f"{limit_context}.kind must be an object")
-        require_exact_fields(
-            kind, frozenset({"kind", "value"}), f"{limit_context}.kind"
-        )
-        kind_name = kind["kind"]
-        if (
-            not isinstance(kind_name, str)
-            or kind_name not in FEE_CHARGE_KIND_ORDER
-            or kind["value"] is not None
-        ):
-            raise ValueError(
-                f"{limit_context}.kind must be exactly nexus/null or pipeline_gas/null"
-            )
-        if kind_name in seen_kinds:
-            raise ValueError(f"{context} contains duplicate kind {kind_name!r}")
-        kind_order = FEE_CHARGE_KIND_ORDER[kind_name]
-        if previous_kind_order is not None and kind_order < previous_kind_order:
-            raise ValueError(f"{context} is not in canonical fee-component order")
-        seen_kinds.add(kind_name)
-        previous_kind_order = kind_order
 
 
 def validate_executable(executable: object, context: str) -> bool:
@@ -281,33 +137,9 @@ def validate_fee_payment(value: object, context: str) -> Optional[int]:
     if not isinstance(value, dict):
         raise ValueError(f"{context} must be an object")
     require_exact_fields(value, frozenset({"payer", "value"}), context)
-    payer = value["payer"]
-    if payer != "authority":
+    if value["payer"] != "authority":
         raise ValueError(f"{context}.payer must be exactly authority")
-    fee_value = value["value"]
-    if not isinstance(fee_value, dict):
-        raise ValueError(f"{context}.value must be an object")
-    require_exact_fields(
-        fee_value,
-        frozenset({"charge_limits", "gas_limit"}),
-        f"{context}.value",
-    )
-    validate_charge_limits(
-        fee_value["charge_limits"], f"{context}.value.charge_limits"
-    )
-    gas_limit = fee_value["gas_limit"]
-    if gas_limit is not None and (
-        isinstance(gas_limit, bool)
-        or not isinstance(gas_limit, int)
-        or gas_limit <= 0
-        or gas_limit > MAX_U64
-    ):
-        raise ValueError(
-            f"{context}.value.gas_limit must be null or an integer in 1..={MAX_U64}"
-        )
-    return gas_limit
-
-
+    return validate_authority_fee_value(value["value"], f"{context}.value")
 
 
 def validate_payload_descriptor(entry: dict, name: str, path: Path) -> None:
@@ -370,35 +202,6 @@ def is_valid_transaction_nonce(value: object) -> bool:
     )
 
 
-def _crc16_ccitt_false(payload: bytes) -> int:
-    crc = 0xFFFF
-    for byte in payload:
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = (
-                ((crc << 1) ^ 0x1021) & 0xFFFF
-                if crc & 0x8000
-                else (crc << 1) & 0xFFFF
-            )
-    return crc
-
-
-def validate_network_id(value: object, context: str) -> str:
-    """Require the exact canonical hash literal used by ``NetworkId``."""
-    if not isinstance(value, str):
-        raise ValueError(f"{context} has invalid network_id")
-    matched = NETWORK_ID_LITERAL.fullmatch(value)
-    if matched is None:
-        raise ValueError(f"{context} has invalid canonical network_id")
-    body, checksum = matched.groups()
-    expected_checksum = _crc16_ccitt_false(f"hash:{body}".encode("ascii"))
-    if checksum != f"{expected_checksum:04X}":
-        raise ValueError(f"{context} has invalid canonical network_id checksum")
-    if bytes.fromhex(body)[-1] & 1 != 1:
-        raise ValueError(f"{context} has unmarked network_id hash")
-    return value
-
-
 def validate_transaction_metadata(record: dict, context: str) -> None:
     network_id = record.get("network_id")
     authority = record.get("authority")
@@ -429,81 +232,10 @@ def decode_base64(value: str, context: str) -> bytes:
     return decoded
 
 
-def iroha_hash(data: bytes) -> str:
-    digest = bytearray(hashlib.blake2b(data, digest_size=32).digest())
-    digest[-1] |= 1
-    return digest.hex()
-
-
-def compact_length(value: int) -> bytes:
-    if value < 0:
-        raise ValueError("compact length must be non-negative")
-    output = bytearray()
-    remaining = value
-    while True:
-        byte = remaining & 0x7F
-        remaining >>= 7
-        if remaining:
-            byte |= 0x80
-        output.append(byte)
-        if not remaining:
-            return bytes(output)
-
-
-def decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
-    """Decode one canonical unsigned LEB128 field length."""
-    start = offset
-    value = 0
-    shift = 0
-    while offset < len(data) and shift <= 63:
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if byte & 0x80 == 0:
-            if data[start:offset] != compact_length(value):
-                raise ValueError("non-canonical compact field length")
-            return value, offset
-        shift += 7
-    raise ValueError("truncated or overflowing compact field length")
-
-
-def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
-    """Read one length-delimited field from an adaptive-Norito struct."""
-    length, payload_offset = decode_compact_length(data, offset)
-    end = payload_offset + length
-    if end > len(data):
-        raise ValueError(f"truncated {context}")
-    return data[payload_offset:end], end
-
-
-def signed_transaction_payload(data: bytes) -> bytes:
-    """Extract the signed intent from the canonical first-release envelope."""
-    _, offset = read_norito_field(data, 0, "SignedTransaction.signature")
-    payload, offset = read_norito_field(data, offset, "SignedTransaction.payload")
-    _, offset = read_norito_field(
-        data, offset, "SignedTransaction.multisig_signatures"
-    )
-    if offset != len(data):
-        raise ValueError("SignedTransaction has trailing or legacy envelope fields")
-    return payload
-
-
 def transaction_payload_network_id(data: bytes, context: str) -> bytes:
     """Read the exact ``TransactionDomain::Network`` identity from a payload."""
     domain, _ = read_norito_field(data, 0, f"{context}.domain")
-    if len(domain) < 4:
-        raise ValueError(f"{context} has a truncated transaction domain")
-    tag = int.from_bytes(domain[:4], "little")
-    if tag == 1:
-        raise ValueError(f"{context} uses the genesis-only transaction domain")
-    if tag != 0:
-        raise ValueError(f"{context} has an unknown transaction domain tag {tag}")
-    network_id, offset = read_norito_field(
-        domain, 4, f"{context}.domain.network_id"
-    )
-    if offset != len(domain) or len(network_id) != 32:
-        raise ValueError(f"{context} has a malformed transaction network_id")
-    return network_id
+    return transaction_domain_network_id(domain, context)
 
 
 def require_transaction_network_id(
@@ -512,12 +244,6 @@ def require_transaction_network_id(
     expected = bytes.fromhex(network_id[5:69])
     if transaction_payload_network_id(payload, context) != expected:
         raise ValueError(f"{context} network_id does not match its descriptor")
-
-
-def signed_transaction_entrypoint_hash(data: bytes) -> str:
-    payload = signed_transaction_payload(data)
-    entrypoint = b"\x00\x00\x00\x00" + compact_length(len(payload)) + payload
-    return iroha_hash(entrypoint)
 
 
 def normalize_authority(value: str) -> str:
@@ -574,7 +300,7 @@ def load_payload_fixtures(path: Path) -> Dict[str, PayloadFixture]:
         if "nonce" not in entry:
             raise ValueError(f"fixture entry {name} in {path} missing nonce field")
         require_exact_fields(
-            entry, PAYLOAD_FIXTURE_FIELDS, f"fixture entry {name} in {path}"
+            entry, PAYLOAD_ENTRY_FIELDS, f"fixture entry {name} in {path}"
         )
         validate_payload_descriptor(entry, name, path)
         if name in seen_names:
@@ -609,7 +335,7 @@ def load_payload_fixtures(path: Path) -> Dict[str, PayloadFixture]:
             raise ValueError(f"fixture entry {name} in {path} missing signed_base64 string")
         if not isinstance(signed_hash, str):
             raise ValueError(f"fixture entry {name} in {path} missing signed_hash string")
-        if payload_hash != iroha_hash(payload_bytes):
+        if payload_hash != iroha_hash_hex(payload_bytes):
             raise ValueError(f"fixture entry {name} in {path} payload_hash mismatch")
         signed_bytes = decode_base64(signed_base64, f"{name} signed payload")
         signed_bare = decode_canonical_norito_frame(
@@ -617,7 +343,7 @@ def load_payload_fixtures(path: Path) -> Dict[str, PayloadFixture]:
             f"{name} signed payload",
             expected_schema=SIGNED_TRANSACTION_SCHEMA,
         )
-        if signed_hash != signed_transaction_entrypoint_hash(signed_bare):
+        if signed_hash != signed_transaction_entrypoint_hash_hex(signed_bare):
             raise ValueError(f"fixture entry {name} in {path} signed_hash mismatch")
         embedded_payload = signed_transaction_payload(signed_bare)
         if embedded_payload != payload_bare:
@@ -720,7 +446,7 @@ def compare(
             continue
 
         try:
-            require_exact_fields(entry, MANIFEST_FIXTURE_FIELDS, "manifest fixture")
+            require_exact_fields(entry, MANIFEST_ENTRY_FIELDS, "manifest fixture")
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -858,7 +584,7 @@ def compare(
             seen_signed_bytes.add(signed_identity)
 
         expected_payload_bytes = payload_identity
-        expected_payload_hash = iroha_hash(expected_payload_bytes)
+        expected_payload_hash = iroha_hash_hex(expected_payload_bytes)
         if expected_payload_hash != payload_hash:
             errors.append(
                 f"manifest payload_hash mismatch for {name}: manifest={payload_hash} computed={expected_payload_hash}"
@@ -917,7 +643,7 @@ def compare(
                 errors.append(
                     f"fixture length mismatch for {encoded_file}: manifest={encoded_len} actual={len(actual_bytes)}"
                 )
-            actual_hash = iroha_hash(actual_bytes)
+            actual_hash = iroha_hash_hex(actual_bytes)
             if actual_hash != payload_hash:
                 errors.append(
                     f"fixture hash mismatch for {encoded_file}: manifest={payload_hash} actual={actual_hash}"
@@ -929,7 +655,7 @@ def compare(
                 f"signed transaction length mismatch for {name}: manifest={signed_len} actual={len(signed_bytes)}"
             )
         if signed_bare:
-            signed_digest = signed_transaction_entrypoint_hash(signed_bare)
+            signed_digest = signed_transaction_entrypoint_hash_hex(signed_bare)
             if signed_digest != signed_hash:
                 errors.append(
                     f"signed transaction hash mismatch for {name}: manifest={signed_hash} actual={signed_digest}"
@@ -1078,12 +804,6 @@ def build_summary_payload(
 def write_summary(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
 
 
 def hash_encoded_directory(resources_dir: Path) -> str:

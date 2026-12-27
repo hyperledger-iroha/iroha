@@ -283,7 +283,11 @@ fn snapshot_preserves_body_errors_unless_closing_custody_fails() {
         Err(Error::Cancelled)
     ));
     let result = source.with_snapshot::<(), Error>(|_| {
-        std::fs::rename(root.path(), root.path().with_file_name("old-root")).unwrap();
+        let moved = root.path().with_file_name("old-root");
+        #[cfg(not(windows))]
+        std::fs::rename(root.path(), moved).unwrap();
+        #[cfg(windows)]
+        crate::windows_custody_test::invalidate_retained_directory(root.path(), &moved);
         Err(Error::Cancelled)
     });
     assert!(matches!(result, Err(Error::Inventory)));

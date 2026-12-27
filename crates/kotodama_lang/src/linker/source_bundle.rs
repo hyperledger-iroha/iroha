@@ -25,6 +25,14 @@ pub(super) struct ParsedTestUnit {
     external: ExternalResolutionEnvironment,
 }
 impl ParsedTestUnit {
+    /// Include fixture actions from all the test module's declaration fragments.
+    pub(super) fn has_upgrade_fixture(&self) -> bool {
+        self.unit
+            .files
+            .iter()
+            .any(|file| crate::session::has_upgrade_fixture(&file.parsed.program))
+    }
+
     pub(super) fn source_files(&self) -> impl Iterator<Item = &SourceFile> {
         self.unit.files.iter().map(|file| &file.file)
     }
@@ -786,8 +794,7 @@ impl Scope<'_> {
                         {
                             interface.clone()
                         } else {
-                            // An imported artifact is admitted under the profile it declares, read
-                            // at each engine's own fixed-header layout (baseline or C10).
+                            // Admit the host policy declared by the imported contract.
                             let admitted = ivm_artifact_admission::verify_contract_artifact_with_declared_profile(
                                     &artifact.artifact,
                                 )

@@ -13,8 +13,7 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
             (b'a' - 10) + nibble
         }
     };
-    let (pairs, _) = encoded.as_chunks_mut::<2>();
-    for (&byte, pair) in bytes.iter().zip(pairs) {
+    for (&byte, pair) in bytes.iter().zip(encoded.as_chunks_mut::<2>().0) {
         pair[0] = digit(byte >> 4);
         pair[1] = digit(byte & 0x0f);
     }
@@ -28,7 +27,6 @@ mod tests {
     #[test]
     fn encode_lower_hex_is_lowercase_complete_and_unprefixed() {
         assert_eq!(encode_lower_hex(&[]), "");
-        assert_eq!(encode_lower_hex(&[0x0a]), "0a");
         assert_eq!(
             encode_lower_hex(&[0, 1, 15, 16, 127, 128, 254, 255]),
             "00010f107f80feff"

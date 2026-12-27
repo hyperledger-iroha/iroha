@@ -41,6 +41,113 @@ fn finality_root_scope_preserves_original_global_and_private_genesis_authority()
     assert_ne!(restored.instance(), global.verifier().instance());
 }
 
+/// Pay for the entire commitment and header prefix, then stop at the first
+/// transaction signature. The reader must return the original local cause
+/// and the unchanged signed genesis must authenticate on the next attempt.
+#[test]
+fn signed_genesis_reader_retries_an_unencoded_transaction_without_a_verdict() {
+    use crate::transaction::signed::EncodeRefusal;
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let fixture = Fixture::new();
+    let block = &fixture.genesis;
+    let wire = block.encode_wire().unwrap();
+    let expected = authenticated_genesis(block).unwrap().into_parts();
+    let limits = |max_operations| EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations,
+        max_depth: usize::MAX,
+    };
+    let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+    with_cumulative_encode_work(&mut budget, || {
+        with_bounded_encode_work(limits(usize::MAX), || {
+            block.validate_proposal_commitments().unwrap();
+            let _ = block.hash();
+            Ok(())
+        })
+    })
+    .unwrap()
+    .unwrap();
+    let prefix = usize::MAX - budget.remaining_operations();
+    let mut observed = None;
+    let bounded = with_bounded_encode_work(limits(prefix), || {
+        observed = Some(authenticated_genesis(block).map(|value| value.into_parts()));
+        Ok(())
+    });
+    assert!(bounded.is_err());
+    assert!(
+        matches!(
+            observed,
+            Some(Err(GenesisReadError::MessageUnencoded(
+                EncodeRefusal::EncodeWork
+            )))
+        ),
+        "{observed:?}"
+    );
+    assert_eq!(authenticated_genesis(block).unwrap().into_parts(), expected);
+    assert_eq!(block.encode_wire().unwrap(), wire);
+    assert!(matches!(
+        GenesisReadError::from_encoding(norito::Error::NonCanonicalEncoding),
+        GenesisReadError::Invalid(_)
+    ));
+}
+
+/// The configuration fingerprint encodes its own preimage last. An allowance one
+/// operation short of the whole fingerprint stops inside that encoding: the
+/// reader keeps the encoder's local refusal, the exact allowance succeeds, and
+/// the unchanged genesis fingerprints again outside a scope.
+#[test]
+fn consensus_fingerprint_keeps_an_unfinished_encoding_local() {
+    use crate::transaction::signed::EncodeRefusal;
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let fixture = test_fixtures::NativeFinalityFixture::new_with_explicit_parameters();
+    let genesis = fixture.genesis();
+    let expected = consensus_configuration_fingerprint(genesis).unwrap();
+    let limits = |max_operations| EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations,
+        max_depth: usize::MAX,
+    };
+    let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+    with_cumulative_encode_work(&mut budget, || {
+        with_bounded_encode_work(limits(usize::MAX), || {
+            consensus_configuration_fingerprint(genesis).unwrap();
+            Ok(())
+        })
+    })
+    .unwrap()
+    .unwrap();
+    let whole = usize::MAX - budget.remaining_operations();
+    let under = |operations| {
+        let mut observed = None;
+        let _ = with_bounded_encode_work(limits(operations), || {
+            observed = Some(consensus_configuration_fingerprint(genesis));
+            Ok(())
+        });
+        observed.expect("the fingerprint ran inside the scope")
+    };
+    let short = under(whole - 1);
+    assert!(
+        matches!(
+            short,
+            Err(GenesisReadError::MessageUnencoded(
+                EncodeRefusal::EncodeWork
+            ))
+        ),
+        "{short:?}"
+    );
+    assert_eq!(under(whole).unwrap(), expected);
+    assert_eq!(
+        consensus_configuration_fingerprint(genesis).unwrap(),
+        expected
+    );
+}
+
 #[test]
 fn signed_genesis_policy_reads_preserve_original_json_refusal_and_retry() {
     let fixture = Fixture::new();
@@ -1762,7 +1869,7 @@ fn proof_crypto_accepts_only_current_consensus_suite_in_every_relation() {
             .unwrap(),
     );
     for (signature, valid) in [(current, true), (retired, false)] {
-        let aggregate = crypto.aggregate(&[signature]).unwrap();
+        let aggregate = crypto.aggregate(std::slice::from_ref(&signature)).unwrap();
         assert_eq!(crypto.verify(&key, &message, &signature), valid);
         assert_eq!(
             crypto.verify_aggregate(&[&key], &message, &aggregate),
@@ -1907,19 +2014,21 @@ fn proof_crypto_accepts_native_suite_and_rejects_old_or_unallowlisted_messages()
     assert!(crypto.verify(public, &message, &native));
     assert!(!crypto.verify(public, &message, &old));
     let keys = [public];
-    assert!(crypto.verify_aggregate(&keys, &message, &AggregateSignature(native.0)));
-    assert!(!crypto.verify_aggregate(&keys, &message, &AggregateSignature(old.0)));
+    let native_aggregate = AggregateSignature(*native.bls().unwrap());
+    let old_aggregate = AggregateSignature(*old.bls().unwrap());
+    assert!(crypto.verify_aggregate(&keys, &message, &native_aggregate));
+    assert!(!crypto.verify_aggregate(&keys, &message, &old_aggregate));
     let groups = [(vec![public], message.clone())];
-    assert!(crypto.verify_aggregate_multi(&groups, &AggregateSignature(native.0)));
-    assert!(!crypto.verify_aggregate_multi(&groups, &AggregateSignature(old.0)));
+    assert!(crypto.verify_aggregate_multi(&groups, &native_aggregate));
+    assert!(!crypto.verify_aggregate_multi(&groups, &old_aggregate));
     assert!(!crypto.verify(public, b"outside consensus", &native));
-    assert!(!crypto.verify_aggregate(&keys, b"outside consensus", &AggregateSignature(native.0)));
+    assert!(!crypto.verify_aggregate(&keys, b"outside consensus", &native_aggregate));
     assert!(!crypto.verify_aggregate_multi(
         &[
             (vec![public], message),
             (vec![public], b"outside consensus".to_vec())
         ],
-        &AggregateSignature(native.0),
+        &native_aggregate,
     ));
 }
 

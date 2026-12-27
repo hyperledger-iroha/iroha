@@ -8,25 +8,35 @@ use crate::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::Account,
+    account::{Account, AccountController, MultisigMember, MultisigPolicy},
     block::BlockHeader,
     prelude::{Level, Log},
 };
 use iroha_executor_data_model::isi::multisig::MultisigProposalNonce;
 use iroha_model_base::chain::ChainId;
-use std::num::{NonZeroU16, NonZeroU64};
+use std::num::NonZeroU64;
 
+/// The single-key account of the fixture policy's only member.
+fn fixture_member() -> AccountId {
+    AccountId::new(
+        KeyPair::from_seed(vec![73; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    )
+}
 fn with_fixture(test: impl FnOnce(&mut StateTransaction<'_, '_>, &MultisigAccountState)) {
     let key = KeyPair::from_seed(vec![73; 32], Algorithm::Ed25519);
     let owner = AccountId::new(key.public_key().clone());
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(owner.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::new(1_000).unwrap(),
-    );
-    let account = AccountId::new_multisig(multisig_policy_from_spec(&spec).unwrap());
-    let native = MultisigAccountState::new(account.clone(), None, spec);
-    let world = World::with([], [Account::new(account).build(&owner)], []);
+    let policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(key.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    let account = AccountId::new_multisig(policy.clone());
+    let native = MultisigAccountState::new(account.clone(), None, NonZeroU64::new(1_000).unwrap());
+    // The controller is the policy's only stored copy. The account ID commits to it.
+    let mut world = World::with([], [Account::new(account).build(&owner)], []);
+    world.record_account_controllers_for_tests([AccountController::multisig(policy.clone())]);
     let state = State::new_with_chain(
         world,
         Kura::blank_kura_for_testing(),
@@ -42,7 +52,7 @@ fn with_fixture(test: impl FnOnce(&mut StateTransaction<'_, '_>, &MultisigAccoun
     ));
     let mut tx = block.transaction_for_callback_testing();
     // Component fixture uses the actual canonical writer; no alias/metadata-only registration.
-    persist_multisig_account_state(&mut tx, None, &native).unwrap();
+    persist_multisig_account_state(&mut tx, None, &native, &policy).unwrap();
     test(&mut tx, &native);
 }
 fn proposal(tx: &StateTransaction<'_, '_>, account: &AccountId) -> MultisigProposalState {
@@ -105,26 +115,11 @@ fn fee_registered_controller_requires_canonical_state_and_exact_policy() {
         tx.world
             .smart_contract_state
             .insert(key.clone(), original.clone());
+        // The state names its account; the policy lives only in the controller record
+        // (`specs/account_id_commitment.md` section 7.3), so the state has no policy to
+        // disagree with it.
         let mut wrong = native.clone();
-        wrong.spec.quorum = NonZeroU16::new(2).unwrap();
-        tx.world
-            .smart_contract_state
-            .insert(key.clone(), norito::to_bytes(&wrong).unwrap());
-        assert!(matches!(
-            read_registered_account_state(&tx.world, account),
-            Err(Attempt::Rejected(_))
-        ));
-        let mut wrong = native.clone();
-        wrong.account_id = native.spec.signatories.keys().next().unwrap().clone();
-        tx.world
-            .smart_contract_state
-            .insert(key.clone(), norito::to_bytes(&wrong).unwrap());
-        assert!(matches!(
-            read_registered_account_state(&tx.world, account),
-            Err(Attempt::Rejected(_))
-        ));
-        let mut wrong = native.clone();
-        *wrong.spec.signatories.values_mut().next().unwrap() = 2;
+        wrong.account_id = fixture_member();
         tx.world
             .smart_contract_state
             .insert(key.clone(), norito::to_bytes(&wrong).unwrap());
@@ -133,18 +128,17 @@ fn fee_registered_controller_requires_canonical_state_and_exact_policy() {
             Err(Attempt::Rejected(_))
         ));
         tx.world.smart_contract_state.insert(key, original);
-        let mut wrong_metadata = native.spec.clone();
-        wrong_metadata.transaction_ttl_ms = NonZeroU64::new(999).unwrap();
+        // Nothing reads a JSON copy under the retired `multisig/spec` key.
         tx.world
             .accounts
             .get_mut(account)
             .unwrap()
             .metadata
-            .insert(spec_key(), Json::new(wrong_metadata));
-        assert!(matches!(
-            read_registered_account_state(&tx.world, account),
-            Err(Attempt::Rejected(_))
-        ));
+            .insert(spec_key(), Json::new(999_u64));
+        assert_eq!(
+            read_registered_account_state(&tx.world, account).unwrap(),
+            Some(native.clone())
+        );
     });
 }
 
@@ -154,7 +148,8 @@ fn fee_registered_home_domain_uses_canonical_json_and_preserves_refusal() {
         let mut with_domain = native.clone();
         with_domain.home_domain =
             Some(iroha_model_base::domain::DomainId::try_new("bsp", "cbsi").unwrap());
-        persist_multisig_account_state(tx, Some(native), &with_domain).unwrap();
+        let policy = recorded_multisig_policy(&tx.world, &native.account_id).unwrap();
+        persist_multisig_account_state(tx, Some((native, &policy)), &with_domain, &policy).unwrap();
         assert_eq!(
             read_registered_account_state(&tx.world, &native.account_id).unwrap(),
             Some(with_domain.clone())
@@ -210,7 +205,7 @@ fn fee_registered_home_domain_uses_canonical_json_and_preserves_refusal() {
                 Err(Attempt::Rejected(_))
             ));
         }
-        persist_multisig_account_state(tx, Some(&with_domain), native).unwrap();
+        persist_multisig_account_state(tx, Some((&with_domain, &policy)), native, &policy).unwrap();
         assert_eq!(
             read_registered_account_state(&tx.world, &native.account_id).unwrap(),
             Some(native.clone())
@@ -388,14 +383,8 @@ fn fee_settlement_requires_this_transaction_executed_outcome_and_block() {
         for field in 0..6 {
             let mut wrong = correct.clone();
             match field {
-                0 => {
-                    wrong.entrypoint_account_id =
-                        native.spec.signatories.keys().next().unwrap().clone()
-                }
-                1 => {
-                    wrong.resolved_multisig_account_id =
-                        native.spec.signatories.keys().next().unwrap().clone()
-                }
+                0 => wrong.entrypoint_account_id = fixture_member(),
+                1 => wrong.resolved_multisig_account_id = fixture_member(),
                 2 => wrong.instructions_hash = HashOf::new(&Vec::<InstructionBox>::new()),
                 3 => wrong.entrypoint_hash = [5; 32],
                 4 => wrong.block_height += 1,
@@ -439,10 +428,7 @@ fn fee_settlement_rejects_substituted_execution_and_terminal_bodies() {
                 0 => wrong.terminal_entrypoint_hash = [9; 32],
                 1 => wrong.terminal_block_height += 1,
                 2 => wrong.terminal.terminal_at_ms += 1,
-                _ => {
-                    wrong.entrypoint_account_id =
-                        native.spec.signatories.keys().next().unwrap().clone()
-                }
+                _ => wrong.entrypoint_account_id = fixture_member(),
             }
             tx.world
                 .smart_contract_state
@@ -627,33 +613,105 @@ fn fee_proposal_new_key_requires_both_physical_rows_absent() {
 }
 
 #[test]
+fn reservation_blocks_fee_admission_execution_and_settlement_without_granting_authority() {
+    with_fixture(|tx, native| {
+        let account = &native.account_id;
+        let p = proposal(tx, account);
+        let id = &p.proposal_id;
+        let key: StatePath = format!("multisig/reservation/{id}").parse().unwrap();
+        assert!(
+            crate::smartcontracts::ivm::host::validate_reserve_durable_state_path(&key).is_err()
+        );
+        // Presence is sufficient at execution even if the bytes are unreadable.
+        // Restoration separately requires a canonical authenticated inventory.
+        tx.world
+            .smart_contract_state
+            .insert(key.clone(), vec![0xff]);
+        assert!(!fee_proposal_key_is_unused(&tx.world, account, id));
+        assert!(!fee_proposal_key_is_unused(
+            &tx.world,
+            &fixture_member(),
+            id
+        ));
+        let fresh = MultisigProposalId::derive(
+            &tx.network_id,
+            account,
+            &MultisigProposalNonce::new([8; 32]).unwrap(),
+        );
+        assert!(fee_proposal_key_is_unused(&tx.world, account, &fresh));
+        for body in [
+            p.instructions.clone(),
+            vec![Log::new(Level::INFO, "different instructions".into()).into()],
+        ] {
+            let proposal = MultisigPropose::new(account.clone(), p.proposal_nonce, body, None);
+            assert!(matches!(
+                execute_propose(tx, &fixture_member(), &proposal),
+                Err(ValidationFail::NotPermitted(message)) if message.contains("already reserved")
+            ));
+        }
+        assert!(store_multisig_proposal_state(tx, &p).is_err());
+        let t = terminal(&p);
+        assert!(store_multisig_proposal_terminal_state(tx, &t).is_err());
+        assert!(store_multisig_proposal_terminal_execution_state(tx, &t, account).is_err());
+        assert!(
+            store_multisig_approval_outcome(
+                tx,
+                account,
+                account,
+                id,
+                &p.instructions_hash,
+                MultisigApprovalOutcomeStatusV1::Executed,
+            )
+            .is_err()
+        );
+        assert!(
+            read_pending_fee_proposal(&tx.world, account, id, &p.instructions_hash, 500).is_err()
+        );
+        assert!(
+            read_settled_fee_proposal(&tx.world, account, id, &p.instructions_hash, [1; 32], 1,)
+                .is_err()
+        );
+        assert_eq!(tx.world.smart_contract_state.get(&key), Some(&vec![0xff]));
+        assert!(
+            tx.world
+                .smart_contract_state
+                .get(&multisig_proposal_state_key(account, id))
+                .is_none()
+        );
+        assert!(
+            tx.world
+                .smart_contract_state
+                .get(&multisig_proposal_terminal_state_key(account, id))
+                .is_none()
+        );
+    });
+}
+
+#[test]
 fn fee_registered_metadata_refusal_retains_original_json_attempt() {
     with_fixture(|tx, native| {
+        // The policy is stored only in the controller record, so the home domain is the one
+        // optional JSON metadata reader left; give it a document whose decode allocates.
+        let policy = recorded_multisig_policy(&tx.world, &native.account_id).unwrap();
+        let state = MultisigAccountState::new(
+            native.account_id.clone(),
+            Some(iroha_model_base::domain::DomainId::try_new("fees", "universal").unwrap()),
+            native.transaction_ttl_ms,
+        );
+        persist_multisig_account_state(tx, Some((native, &policy)), &state, &policy).unwrap();
         // Start after the canonical binary decode to exercise the actual optional JSON reader.
-        let state = native.clone();
-        let account = native.account_id.clone();
-        let original_metadata = tx
-            .world
-            .accounts
-            .get(&native.account_id)
-            .unwrap()
-            .metadata()
-            .clone();
+        let account = state.account_id.clone();
+        let original_metadata = tx.world.accounts.get(&account).unwrap().metadata().clone();
         assert_actual_fee_decoder_owner(limited(|| {
-            validate_registered_account_state(&tx.world, &(account), state)
+            validate_registered_account_state(&tx.world, &account, state.clone())
         }));
         assert_eq!(
-            tx.world
-                .accounts
-                .get(&native.account_id)
-                .unwrap()
-                .metadata(),
+            tx.world.accounts.get(&account).unwrap().metadata(),
             &original_metadata
         );
         assert_eq!(
-            validate_registered_account_state(&tx.world, &native.account_id, native.clone())
-                .unwrap(),
-            *native
+            validate_registered_account_state(&tx.world, &account, state.clone()).unwrap(),
+            state
         );
     });
 }
@@ -667,20 +725,14 @@ fn fee_terminal_comparison_checks_every_field_and_approved_body() {
         for field in 0..13 {
             let mut changed = original.clone();
             match field {
-                0 => {
-                    changed.multisig_account_id =
-                        native.spec.signatories.keys().next().unwrap().clone()
-                }
+                0 => changed.multisig_account_id = fixture_member(),
                 1 => changed.instructions_hash = HashOf::new(&Vec::<InstructionBox>::new()),
                 2 => changed.status = MultisigProposalTerminalStatus::Canceled,
                 3 => changed.terminal_at_ms += 1,
                 4 => changed.proposal.proposed_at_ms += 1,
                 5 => changed.proposal.expires_at_ms += 1,
                 6 => {
-                    changed
-                        .proposal
-                        .approvals
-                        .insert(native.spec.signatories.keys().next().unwrap().clone());
+                    changed.proposal.approvals.insert(fixture_member());
                 }
                 7 => changed.proposal.proposal_nonce = MultisigProposalNonce::new([8; 32]).unwrap(),
                 9 => changed.proposal.proposal_id = "81".repeat(32).parse().unwrap(),
@@ -840,24 +892,18 @@ fn fee_metadata_completed_invalid_json_keeps_original_diagnostics() {
     with_fixture(|tx, native| {
         let malformed = Json::new(17_u64);
         let account = &native.account_id;
-        let expected = norito::json::from_str::<MultisigSpec>(malformed.get().as_str())
-            .unwrap_err()
-            .to_string();
+        // The retired `multisig/spec` key is reserved but never read
+        // (`specs/account_id_commitment.md` section 7.3).
         tx.world
             .accounts
             .get_mut(account)
             .unwrap()
             .metadata
             .insert(spec_key(), malformed.clone());
-        let Err(Attempt::Rejected(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
-            actual,
-        )))) = validate_registered_account_state(&tx.world, &(account.clone()), native.clone())
-        else {
-            panic!("intrinsically invalid spec must remain completed rejection");
-        };
         assert_eq!(
-            actual,
-            format!("invalid multisig/spec metadata for `{account}`: {expected}")
+            validate_registered_account_state(&tx.world, &(account.clone()), native.clone())
+                .unwrap(),
+            native.clone()
         );
         tx.world
             .accounts

@@ -157,6 +157,93 @@ fn canonical_transcript_bytes(transcripts: &BTreeMap<Hash, Vec<TransferTranscrip
 }
 
 #[test]
+fn sealed_projection_rechecks_mutable_bindings_and_foreign_inventory_in_order() {
+    use crate::fastpq::FastpqSourceCaptureAccumulator;
+
+    let state = state();
+    for dense in [false, true] {
+        let (mut block, _recording) = recorded_block(&state, header());
+        cache_canonical_test_transaction_set(&mut block, &[]);
+        let mut calls = [Hash::new(b"first"), Hash::new(b"second")];
+        calls.sort_unstable_by(|a, b| b.cmp(a));
+        apply_source(&mut block, calls[0], false, None);
+        if dense {
+            apply_source(&mut block, calls[1], false, None);
+        } else {
+            block.admit_fastpq_source_for_testing(calls[1]);
+        }
+        block
+            .finalize_fastpq_source_inventory(&[], &[], &calls)
+            .unwrap();
+        let original = block.fastpq_source_inventory().unwrap().unwrap();
+        let inventory = Arc::new(original.clone());
+        let mut captures = FastpqSourceCaptureAccumulator::default();
+        for entry in block
+            .fastpq_source_captures
+            .sealed_sources()
+            .unwrap()
+            .values()
+        {
+            captures.record(Ok(*entry));
+        }
+        captures.seal().unwrap();
+        let spaces = &block.fastpq_entry_dataspaces;
+        let tx_set = Some(inventory.tx_set_hash());
+        captures
+            .verify_projection(&inventory, tx_set, spaces)
+            .unwrap();
+        assert_eq!(Arc::weak_count(&inventory), usize::from(dense));
+        assert_eq!(Arc::strong_count(&inventory), 1);
+        for mutation in 0..5 {
+            let mut current = spaces.clone();
+            let mut tx = tx_set;
+            match mutation {
+                0 => {}
+                1 => tx = None,
+                2 => current.clear(),
+                3 => {
+                    current.insert(calls[1], DataSpaceId::new(29));
+                }
+                _ => {
+                    let value = current.remove(&calls[0]).unwrap();
+                    current.insert(Hash::new(b"substitute"), value);
+                }
+            }
+            let fresh = Arc::new(original.clone());
+            let reference = captures.verify_projection(&fresh, tx, &current);
+            assert_eq!(reference.is_ok(), mutation == 0);
+            assert_eq!(
+                captures.verify_projection(&inventory, tx, &current),
+                reference
+            );
+        }
+        let mut other = original.clone();
+        other.entries[0].route = match other.entries[0].route {
+            FastpqSourceRouteV1::Unrouted => {
+                FastpqSourceRouteV1::Lane(iroha_data_model::fastpq::FastpqSourceLaneV1 {
+                    lane_id: LaneId::SINGLE,
+                    lane_incarnation: Hash::new(b"changed lane"),
+                })
+            }
+            _ => FastpqSourceRouteV1::Unrouted,
+        };
+        assert!(
+            captures
+                .verify_projection(&Arc::new(other), tx_set, spaces)
+                .is_err()
+        );
+        let late = captures.sealed_sources().unwrap()[&calls[0]];
+        captures.record(Ok(late));
+        assert!(
+            captures
+                .verify_projection(&inventory, tx_set, spaces)
+                .is_err()
+        );
+        assert_eq!(Arc::weak_count(&inventory), 0);
+    }
+}
+
+#[test]
 fn inventory_covers_nontransfer_calls_and_every_applied_source() {
     let state = state();
     let external = [

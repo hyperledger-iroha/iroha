@@ -99,7 +99,7 @@ fn assert_preaccepted_foreign_domain_rejected(form: usize) {
         assert!(queue.routing_plans.is_empty());
         assert!(queue.tx_encoded_len.is_empty());
         assert!(queue.tx_gas_cost.is_empty());
-        assert!(queue.tx_gossip.is_empty());
+        assert!(!queue.has_gossip_candidates());
         assert!(
             queue
                 .fee_admission_reservations
@@ -169,7 +169,7 @@ fn queue_rejects_preaccepted_genesis_domain_before_custody() {
         ),
         (0, 0, 0)
     );
-    assert!(queue.tx_gossip.is_empty());
+    assert!(!queue.has_gossip_candidates());
     assert!(queue.routing_plans.is_empty());
     assert!(
         queue
@@ -207,13 +207,13 @@ fn queue_domain_batch_retains_only_accepted_prefix_and_accepts_local_retry() {
     assert!(queue.txs.contains_key(&local[0].hash_as_entrypoint()));
     assert!(!queue.txs.contains_key(&foreign.hash_as_entrypoint()));
     assert!(!queue.txs.contains_key(&local[2].hash_as_entrypoint()));
-    assert_eq!(queue.tx_gossip.len(), 1);
+    assert_eq!(queue.pending_order.lock().gossip_len(), 1);
     assert_eq!(queue.routing_plans.len(), 1);
     assert_eq!(queue.tx_encoded_len.len(), 1);
     queue
         .push(local[2].clone(), state.view())
         .expect("local retry after batch refusal");
     assert_eq!((queue.active_len(), queue.queued_len()), (2, 2));
-    assert_eq!(queue.tx_gossip.len(), 2);
+    assert_eq!(queue.pending_order.lock().gossip_len(), 2);
     assert!(!queue.admission_faulted());
 }

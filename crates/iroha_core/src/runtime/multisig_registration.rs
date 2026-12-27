@@ -1,16 +1,15 @@
 //! Governed successor of native multisig registration (`specs/runtime_upgrades.md`).
 //!
-//! A baseline registration names any unregistered account as its anchor, registers it without
-//! consulting its controller, and rekeys everything recorded under it to the identity derived
-//! from the specification. Under the successor the anchor must be that derived identity, so a
-//! registration never moves the state of another identity, and only the account itself may
-//! change the transaction TTL of an existing registration.
+//! Under every selection a registration names the ID its policy commits to, or it is refused
+//! with `AccountControllerMismatch` before it writes anything; no registration rekeys
+//! (`specs/account_id_commitment.md` section 7.3). The successor adds one rule: only the
+//! account itself may change the transaction TTL of an existing registration, which any
+//! authority may change under the baseline.
 //!
 //! The successor rebinds `iroha.custom`, the wire ID that carries the multisig instructions. Every
 //! other instruction in that envelope keeps its predecessor's rules.
 
 use iroha_data_model::{
-    account::AccountId,
     isi::CustomInstruction,
     runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, EntrypointV1, ImplementationCodeV1, RootSelectionV1,
@@ -98,7 +97,7 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
             return Err(failure("the predecessor bundle is not compiled"));
         };
         implementation.code = declared.code.clone();
-        implementation.entrypoint = EntrypointV1::Instructions(vec![interface]);
+        implementation.entrypoint = EntrypointV1::Instructions(vec![interface].into());
         let mut addition = base.clone();
         addition.implementation =
             catalog.publish(DefinitionDescriptorV1::Implementation(implementation))?;
@@ -144,14 +143,6 @@ pub(crate) fn selected(selection: &RootSelectionV1) -> bool {
         binding.wire_id == CustomInstruction::WIRE_ID
             && catalog.native_module(&binding.implementation) == Some(MULTISIG_REGISTRATION.module)
     })
-}
-
-/// The rejection of a registration anchored at `account` although its specification derives
-/// `derived`.
-pub(crate) fn foreign_anchor(account: &AccountId, derived: &AccountId) -> String {
-    format!(
-        "multisig registration must name the identity its specification derives: expected `{derived}`, got `{account}`"
-    )
 }
 
 #[cfg(test)]

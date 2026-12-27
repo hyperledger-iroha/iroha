@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use iroha_data_model::runtime::definition::{
     BindingV1, CarrierFieldV1, CarrierNodeV1, CarrierSchemaV1, CarrierVariantV1,
     CommitmentProfileDescriptorV1, CompletionClosureV1, DefinitionDescriptorV1, DefinitionError,
-    DefinitionId, DefinitionKind, EntrypointV1, EventDescriptorV1, ImplementationCodeV1,
-    ImplementationDescriptorV1, InterfaceDescriptorV1, KernelDescriptorV1, PermissionDescriptorV1,
-    ProjectionV1, ResourceLimitsV1, RestrictionEntryV1, RestrictionV1, RootSelectionV1, SchemaV1,
-    SelectionError, ServiceEntryV1, ServicesProfileDescriptorV1, StorageDescriptorV1,
-    StorageShapeV1,
+    DefinitionId, DefinitionIds, DefinitionKind, EntrypointV1, EventDescriptorV1,
+    ImplementationCodeV1, ImplementationDescriptorV1, InterfaceDescriptorV1, KernelDescriptorV1,
+    PermissionDescriptorV1, ProjectionV1, ResourceLimitsV1, RestrictionEntryV1, RestrictionV1,
+    RootSelectionV1, SchemaV1, SelectionError, ServiceEntryV1, ServicesProfileDescriptorV1,
+    StorageDescriptorV1, StorageShapeV1,
 };
 
 const LIMITS: ResourceLimitsV1 = ResourceLimitsV1 {
@@ -94,7 +94,7 @@ pub fn interface(wire_id: &str, event: DefinitionId) -> DefinitionDescriptorV1 {
         wire_id: wire_id.into(),
         payload: codec("iroha_data_model::isi::bond::BondInstructionBox"),
         rejection_codes: vec!["bond_not_found".into(), "not_permitted".into()],
-        events: vec![event],
+        events: vec![event].into(),
         metering_class: "native.flat".into(),
         contract_statement: [7; 32],
     })
@@ -112,18 +112,18 @@ pub struct Ids {
 
 pub fn implementation(ids: &Ids, interface: DefinitionId, module: &str) -> DefinitionDescriptorV1 {
     DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
-        entrypoint: EntrypointV1::Instructions(vec![interface]),
+        entrypoint: EntrypointV1::Instructions(vec![interface].into()),
         code: ImplementationCodeV1::Native {
             module: module.into(),
             reference_closure: [8; 32],
         },
-        reads: sorted(vec![ids.table, ids.cell]),
-        writes: vec![ids.table],
-        scans: Vec::new(),
-        events: vec![ids.event],
-        permissions: vec![ids.permission],
-        parameters: Vec::new(),
-        invokes: Vec::new(),
+        reads: sorted(vec![ids.table, ids.cell]).into(),
+        writes: vec![ids.table].into(),
+        scans: DefinitionIds::default(),
+        events: vec![ids.event].into(),
+        permissions: vec![ids.permission].into(),
+        parameters: DefinitionIds::default(),
+        invokes: DefinitionIds::default(),
         host_profile: None,
         services_profile: ids.services,
         limits: LIMITS,
@@ -293,7 +293,7 @@ fn format_rules_reject_malformed_descriptors() {
         wire_id: "iroha.bond.claim.v1".into(),
         payload: codec("u8"),
         rejection_codes: vec!["z".into(), "a".into()],
-        events: Vec::new(),
+        events: DefinitionIds::default(),
         metering_class: "native.flat".into(),
         contract_statement: [0; 32],
     });
@@ -339,7 +339,7 @@ fn format_rules_reject_malformed_descriptors() {
     for entrypoint in [Vec::new(), vec![ids.event, ids.event]] {
         let mut bundle = implementation(&ids, ids.event, "bond.bundle");
         if let DefinitionDescriptorV1::Implementation(implementation) = &mut bundle {
-            implementation.entrypoint = EntrypointV1::Instructions(entrypoint);
+            implementation.entrypoint = EntrypointV1::Instructions(entrypoint.into());
         }
         assert_eq!(
             bundle.validate(),
@@ -741,7 +741,8 @@ fn a_bundle_answers_every_interface_it_lists() {
     let call = publish(&mut catalog, interface("iroha.bond.call.v1", ids.event));
     let mut bundle = implementation(&ids, claim_interface, "bond.bundle");
     if let DefinitionDescriptorV1::Implementation(implementation) = &mut bundle {
-        implementation.entrypoint = EntrypointV1::Instructions(sorted(vec![claim_interface, call]));
+        implementation.entrypoint =
+            EntrypointV1::Instructions(sorted(vec![claim_interface, call]).into());
     }
     let bundle = publish(&mut catalog, bundle);
 

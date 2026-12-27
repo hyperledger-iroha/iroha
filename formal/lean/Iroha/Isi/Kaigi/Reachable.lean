@@ -88,6 +88,13 @@ theorem step_grows {w v : World State} (h : Step w v) {i : CallId} {o : Record}
   | join ctx who a h =>
     obtain ⟨r, s, e, h⟩ := join_ok.1 h
     cases joinBody_cases h.action with
+    | invite ha _ _ he =>
+      subst he
+      refine edited_grows h rfl (fun s hs => ?_) ho
+      simp only [Option.some.injEq] at hs
+      subst hs
+      exact ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], by simp [offered]⟩, ⟨[], by simp [offered]⟩,
+        Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, fun hx => by rw [ha] at hx; cases hx⟩
     | transparent _ _ ha _ _ _ _ he =>
       subst he
       refine edited_grows h rfl (fun s hs => ?_) ho
@@ -106,6 +113,20 @@ theorem step_grows {w v : World State} (h : Step w v) {i : CallId} {o : Record}
     obtain ⟨r, s, e, h⟩ := leave_ok.1 h
     obtain ⟨ha, hl⟩ := leaveBody_cases h.action
     cases hl with
+    | cancel _ _ he =>
+      subst he
+      refine edited_grows h rfl (fun s hs => ?_) ho
+      simp only [Option.some.injEq] at hs
+      subst hs
+      exact ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], by simp [cancelled]⟩, ⟨[], by simp [cancelled]⟩,
+        Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, fun hx => by rw [ha] at hx; cases hx⟩
+    | revoke live _ _ he =>
+      subst he
+      refine edited_grows h rfl (fun s hs => ?_) ho
+      simp only [Option.some.injEq] at hs
+      subst hs
+      exact ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], by simp [revoked]⟩, ⟨[], by simp [revoked]⟩,
+        Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, fun hx => by rw [ha] at hx; cases hx⟩
     | transparent x _ _ _ _ he =>
       subst he
       refine edited_grows h rfl (fun s hs => ?_) ho
@@ -122,7 +143,7 @@ theorem step_grows {w v : World State} (h : Step w v) {i : CallId} {o : Record}
         Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, fun hx => by rw [ha] at hx; cases hx⟩
   | finish ctx who a h =>
     obtain ⟨r, s, e, h⟩ := endCall_ok.1 h
-    obtain ⟨ha, _, _, _, _, rfl⟩ := endBody_cases h.action
+    obtain ⟨ha, _, rfl⟩ := endBody_cases h.action
     refine edited_grows h (by simp only [endEdit]; split <;> rfl) (fun s hs => ?_) ho
     simp only [endEdit, Option.some.injEq] at hs
     subst hs

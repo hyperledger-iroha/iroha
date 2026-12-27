@@ -78,11 +78,12 @@ public sealed class PetalAtomPacket : IEquatable<PetalAtomPacket>
         this.atoms = copies.ToArray();
     }
 
-    private PetalAtomPacket(PetalLaneHeader header, uint firstId, byte[][] owned)
+    private PetalAtomPacket(PetalLaneHeader header, uint firstId, byte[][] owned, PetalBeacon? beacon)
     {
         Header = header;
         FirstId = firstId;
         atoms = owned;
+        Beacon = beacon;
     }
 
     /// <summary>Lane header.</summary>
@@ -91,17 +92,20 @@ public sealed class PetalAtomPacket : IEquatable<PetalAtomPacket>
     /// <summary>Fountain id of the first atom; the rest follow consecutively.</summary>
     public uint FirstId { get; }
 
+    /// <summary>Checked beacon in the rotating field, if present.</summary>
+    public PetalBeacon? Beacon { get; }
+
     /// <summary>The 16-byte atoms.</summary>
     public IReadOnlyList<byte[]> Atoms => atoms;
 
     /// <summary>Wraps freshly parsed atoms without copying.</summary>
-    internal static PetalAtomPacket Owned(PetalLaneHeader header, uint firstId, byte[][] owned) =>
-        new(header, firstId, owned);
+    internal static PetalAtomPacket Owned(PetalLaneHeader header, uint firstId, byte[][] owned, PetalBeacon? beacon = null) =>
+        new(header, firstId, owned, beacon);
 
     /// <inheritdoc />
     public bool Equals(PetalAtomPacket? other)
     {
-        if (other is null || Header != other.Header || FirstId != other.FirstId || atoms.Length != other.atoms.Length)
+        if (other is null || Header != other.Header || Beacon != other.Beacon || FirstId != other.FirstId || atoms.Length != other.atoms.Length)
             return false;
         for (var i = 0; i < atoms.Length; i++)
         {
@@ -120,6 +124,7 @@ public sealed class PetalAtomPacket : IEquatable<PetalAtomPacket>
     {
         var hash = new HashCode();
         hash.Add(Header);
+        hash.Add(Beacon);
         hash.Add(FirstId);
         foreach (var atom in atoms)
             hash.AddBytes(atom);
@@ -274,24 +279,19 @@ public sealed class PetalLaneData : IEquatable<PetalLaneData>
 /// </summary>
 /// <remarks>
 /// <para>
-/// Every frame carries a handful of fountain atoms: each of the four field
-/// lanes five atoms, and lane <c>D</c> one atom — except on every fourth frame
-/// (<c>frame % 4 == 0</c>), when lane <c>D</c> carries the stream beacon
-/// instead, so a receiver can join at any frame within a fraction of a second.
-/// Atom ids run contiguously over the atoms actually sent (see
-/// <see cref="FirstAtomId"/>). Any single readable lane is useful on its own.
-/// On top of every field lane, the turns of its lit petals carry four more
-/// atoms from the repair range (see <see cref="PetalTurns"/>), so a sharp
-/// camera reads up to 37 atoms (592 bytes) from the square. The katakana bands
-/// above and below the square add eight atoms each (see <see cref="PetalKana"/>):
-/// up to 53 atoms (848 bytes) a frame.
+/// Every frame carries 19 field atoms and a rotating field beacon. The ring adds
+/// one atom except every fourth frame when it carries a second beacon. Field and
+/// ring atom IDs run contiguously over the atoms sent (see <see cref="FirstAtomId"/>).
+/// The turns and katakana bands each add up to 16 repair atoms. A full frame
+/// therefore carries up to 52 atoms (832 bytes).
 /// </para>
 /// <para>
 /// Lane data layouts (all big-endian): every lane but the turn and kana lanes
 /// starts with <c>tag:u8, frame:u16</c> where <c>tag</c> is the low byte of the
 /// payload CRC-32C; the field lanes and non-beacon <c>D</c> continue with
 /// 16-byte atoms; the beacon continues with
-/// <c>version:u8, kind:u8, len:u24, crc:u32</c>, zero padded. A turn lane is
+/// <c>version:u8, kind:u8, len:u24, crc:u32, check:u32, zero:u24</c>.
+/// The check covers the header, lane number and first nine beacon bytes. A turn lane is
 /// <c>atoms… check:u32</c>, where the check binds the atoms to the header of
 /// the field lane they ride on; a kana lane is <c>atoms… check:u32</c>, where
 /// the check binds the atoms to the stream tag, the frame and the lane.
@@ -299,12 +299,8 @@ public sealed class PetalLaneData : IEquatable<PetalLaneData>
 /// </remarks>
 public static class PetalStream
 {
-    /// <summary>Version/profile byte of the beacon: format version 5, layout profile 0.</summary>
-    /// <remarks>
-    /// Any other version is refused, the retired formats 3 (<c>0x30</c>, no katakana bands),
-    /// 2 (<c>0x20</c>, unturned petals) and 1 (<c>0x10</c>, katakana tiles only) included.
-    /// </remarks>
-    public const byte FormatVersion = 0x50;
+    /// <summary>Format 6, layout profile 0. Other beacon versions are rejected.</summary>
+    public const byte FormatVersion = 0x60;
 
     /// <summary>Largest payload a beacon can describe (<c>u24</c>).</summary>
     public const int MaxPayloadLength = (1 << 24) - 1;
@@ -315,7 +311,7 @@ public static class PetalStream
     /// <summary>A beacon replaces the lane-<c>D</c> atom on frames divisible by this interval.</summary>
     public const int BeaconInterval = 4;
 
-    /// <summary>Bytes of the beacon body before its zero padding.</summary>
+    /// <summary>Bytes of the beacon covered by the lane check.</summary>
     internal const int BeaconBodyLength = 9;
 
     /// <summary>Whether <paramref name="frame"/> carries the beacon in lane <c>D</c>.</summary>
@@ -323,9 +319,14 @@ public static class PetalStream
     /// <returns><see langword="true"/> on every fourth frame.</returns>
     public static bool IsBeaconFrame(ushort frame) => frame % BeaconInterval == 0;
 
+    /// <summary>Sector carrying the field beacon, cycling even at four-frame strides.</summary>
+    /// <param name="frame">Frame counter.</param>
+    /// <returns>A sector index from zero to three.</returns>
+    public static int FieldBeaconSector(ushort frame) => 3 - ((frame ^ (frame >> 2)) & 3);
+
     /// <summary>Fountain atoms carried by <paramref name="frame"/>.</summary>
     /// <param name="frame">Frame counter.</param>
-    /// <returns>20 on beacon frames, otherwise 21.</returns>
+    /// <returns>19 on ring beacon frames, otherwise 20.</returns>
     public static int AtomsInFrame(ushort frame) => IsBeaconFrame(frame)
         ? PetalLanes.AtomsPerFrame - PetalLanes.DAtoms
         : PetalLanes.AtomsPerFrame;
@@ -351,20 +352,27 @@ public static class PetalStream
     public static uint LaneFirstId(PetalLane lane, ushort frame)
     {
         var start = FirstAtomId(frame);
-        return PetalLanes.IsField(lane)
-            ? start + (uint)(PetalLanes.Sector(lane) * PetalLanes.FieldAtoms)
-            : start + (uint)(PetalLayout.Sectors * PetalLanes.FieldAtoms);
+        if (!PetalLanes.IsField(lane))
+            return start + (uint)(PetalLayout.Sectors * PetalLanes.FieldAtoms - 1);
+        var sector = PetalLanes.Sector(lane);
+        return start + (uint)(sector * PetalLanes.FieldAtoms - (sector > FieldBeaconSector(frame) ? 1 : 0));
     }
 
     /// <summary>Parses the data bytes of a field lane.</summary>
     /// <param name="lane">The lane (<c>D</c> is rejected).</param>
     /// <param name="data">Decoded lane data.</param>
-    /// <returns>The atoms, or <see langword="null"/> for lane <c>D</c> or a wrong length.</returns>
+    /// <returns>The atoms, or <see langword="null"/> for lane <c>D</c>, a wrong length or an invalid field beacon.</returns>
     public static PetalAtomPacket? ParseAtomLane(PetalLane lane, ReadOnlySpan<byte> data)
     {
         if (!PetalLanes.IsField(lane) || data.Length != PetalLanes.DataLength(lane))
             return null;
-        return ParseAtoms(lane, data, ParseHeader(data), PetalLanes.FieldAtoms);
+        var header = ParseHeader(data);
+        var sector = PetalLanes.Sector(lane);
+        if (sector != FieldBeaconSector(header.Frame))
+            return ParseAtoms(lane, data, header, PetalLanes.FieldAtoms);
+        return ParseBeacon(data, header, (byte)sector) is { } beacon
+            ? ParseAtoms(lane, data, header, PetalLanes.FieldAtoms - 1, beacon)
+            : null;
     }
 
     /// <summary>Parses the data bytes of lane <c>D</c>.</summary>
@@ -380,24 +388,39 @@ public static class PetalStream
         var header = ParseHeader(data);
         if (!IsBeaconFrame(header.Frame))
             return PetalDLane.FromAtoms(ParseAtoms(PetalLane.D, data, header, PetalLanes.DAtoms));
-        var body = data[PetalLanes.LaneHeaderLength..];
-        if (body[0] != FormatVersion)
+        return ParseBeacon(data, header, PetalLayout.Sectors) is { } beacon ? PetalDLane.FromBeacon(beacon) : null;
+    }
+
+    internal static uint BeaconCheck(ReadOnlySpan<byte> data, byte laneId)
+    {
+        Span<byte> input = stackalloc byte[PetalLanes.LaneHeaderLength + 1 + BeaconBodyLength];
+        data[..PetalLanes.LaneHeaderLength].CopyTo(input);
+        input[PetalLanes.LaneHeaderLength] = laneId;
+        data[^PetalLanes.AtomLength..][..BeaconBodyLength].CopyTo(input[(PetalLanes.LaneHeaderLength + 1)..]);
+        return PetalCrc32C.Compute(input);
+    }
+
+    private static PetalBeacon? ParseBeacon(ReadOnlySpan<byte> data, PetalLaneHeader header, byte laneId)
+    {
+        var body = data[^PetalLanes.AtomLength..];
+        if (body[0] != FormatVersion || header.Tag != body[8] || body[13..].ContainsAnyExcept((byte)0)
+            || BinaryPrimitives.ReadUInt32BigEndian(body[9..13]) != BeaconCheck(data, laneId))
             return null;
         var length = (uint)((body[2] << 16) | (body[3] << 8) | body[4]);
         if (length == 0)
             return null;
         var meta = new PetalStreamMeta(body[1], length, BinaryPrimitives.ReadUInt32BigEndian(body[5..9]));
-        return PetalDLane.FromBeacon(new PetalBeacon(header, meta));
+        return new PetalBeacon(header, meta);
     }
 
     private static PetalLaneHeader ParseHeader(ReadOnlySpan<byte> data) =>
         new(data[0], BinaryPrimitives.ReadUInt16BigEndian(data[1..3]));
 
-    private static PetalAtomPacket ParseAtoms(PetalLane lane, ReadOnlySpan<byte> data, PetalLaneHeader header, int count)
+    private static PetalAtomPacket ParseAtoms(PetalLane lane, ReadOnlySpan<byte> data, PetalLaneHeader header, int count, PetalBeacon? beacon = null)
     {
         var atoms = new byte[count][];
         for (var i = 0; i < count; i++)
             atoms[i] = data.Slice(PetalLanes.LaneHeaderLength + i * PetalLanes.AtomLength, PetalLanes.AtomLength).ToArray();
-        return PetalAtomPacket.Owned(header, LaneFirstId(lane, header.Frame), atoms);
+        return PetalAtomPacket.Owned(header, LaneFirstId(lane, header.Frame), atoms, beacon);
     }
 }

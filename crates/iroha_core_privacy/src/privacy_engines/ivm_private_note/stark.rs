@@ -97,12 +97,14 @@ pub const PRIVATE_NOTE_PROFILE_CONSTRAINT_DEGREE_V1: u8 =
     PROOF_MANAGED_NOTE_MAX_CONSTRAINT_DEGREE_V1;
 const PROFILE_AUX_VM_CARRY_BRIDGE: usize = 0;
 /// Relation-local descriptor combined with the shared proof-driver geometry.
-pub const IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle";
+pub const IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle";
 /// Exact first-release proof ceiling enforced by the private-note verifier.
 pub const IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1: usize = 8 * 1024 * 1024;
 const PRIVATE_NOTE_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: *b"IPS1",
+        // Adjacent quotient blocks are randomized by private boundary polynomials (ZK-AUDIT-37).
+        quotient_mask_domain: Some(b"iroha.privacy.ivm-private-note.quotient-boundary-masks.v1"),
         proof_version: 1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -142,7 +144,7 @@ pub const PRIVATE_NOTE_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
         fri_beta_label: b"ivm-private-note-stark-fri-beta-v1",
         query_seed: b"ivm-private-note-stark-query-seed-v1",
     };
-fn private_note_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
+pub(in crate::privacy_engines) fn private_note_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
     ProofManagedNoteStarkProtocolV1 {
         parameters: PRIVATE_NOTE_PARAMETERS_V1,
         domains: PRIVATE_NOTE_DOMAINS_V1,
@@ -210,16 +212,26 @@ fn private_note_profile_fixed_columns_with_relation_profile_v1(
 ) -> Result<Vec<Vec<F>>, ProofManagedNoteStarkErrorV1> {
     let fixed = build_private_note_fixed_trace_with_profile_v1(statement, profile)
         .map_err(map_air_error_v1)?;
-    if fixed.rows.len() != PRIVATE_NOTE_TRACE_SIZE_V1 {
+    profile_fixed_columns_from_rows_v1(
+        &fixed.rows,
+        statement.action_digest.as_bytes(),
+        u128::from(statement.execution_epoch).to_be_bytes(),
+    )
+}
+
+/// Compile the fixed policy shared by private-note and private-swap SHA rows.
+pub(in crate::privacy_engines) fn profile_fixed_columns_from_rows_v1(
+    rows: &[PrivateNoteFixedRowV1],
+    action: &[u8; 32],
+    epoch: [u8; 16],
+) -> Result<Vec<Vec<F>>, ProofManagedNoteStarkErrorV1> {
+    if rows.len() != PRIVATE_NOTE_TRACE_SIZE_V1 {
         return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
     }
     let mut columns =
         vec![vec![F::ZERO; PRIVATE_NOTE_TRACE_SIZE_V1]; PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1];
-    let action = statement.action_digest.as_bytes();
-    let epoch = u128::from(statement.execution_epoch).to_be_bytes();
-    for (row, current) in fixed.rows.iter().enumerate() {
-        let next = fixed
-            .rows
+    for (row, current) in rows.iter().enumerate() {
+        let next = rows
             .get((row + 1).min(PRIVATE_NOTE_TRACE_SIZE_V1 - 1))
             .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
         match current {
@@ -528,9 +540,12 @@ const COPY_WIDTH: usize = PRIVATE_NOTE_COPY_WIDTH_V1;
 const DISTINCT_RIGHT_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 const VM_DIFFERENCE_BITS_OFFSET: usize = SCRATCH_VM_DIFFERENCE_BITS_OFFSET;
 include!("../shared_note_profile_constraints.rs");
+// APX1 appends two equations to this row. Leave space before writing any
+// private residues so extending the row never reallocates live witness data.
+// The private-note relation still emits exactly its declared constraint count.
 define_note_profile_constraint_residues_v1!(
     private_note_shared_constraint_residues_v1,
-    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1
+    PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1 + 2
 );
 
 fn private_note_profile_constraint_residues_inner_v1(
@@ -660,6 +675,10 @@ pub(super) struct PrivateNoteStarkAdapterV1<'a> {
     consensus_binding: &'a PrivacyNativeConsensusBindingV1,
     consensus_limits: &'a PrivacyConsensusLimitsV1,
     relation_profile: PrivateNoteRelationProfileV1,
+    /// Test-only protocol for the account AIR controls. The private-note adapter's
+    /// public input, fixed columns and copy schedule are unchanged.
+    #[cfg(test)]
+    test_protocol: Option<&'a ProofManagedNoteStarkProtocolV1>,
 }
 impl<'a> PrivateNoteStarkAdapterV1<'a> {
     pub(super) const fn new(
@@ -672,6 +691,8 @@ impl<'a> PrivateNoteStarkAdapterV1<'a> {
             consensus_binding,
             consensus_limits,
             relation_profile: PrivateNoteRelationProfileV1::IVM_PRIVATE_NOTE,
+            #[cfg(test)]
+            test_protocol: None,
         }
     }
     #[cfg(test)]
@@ -686,6 +707,7 @@ impl<'a> PrivateNoteStarkAdapterV1<'a> {
             consensus_binding,
             consensus_limits,
             relation_profile,
+            test_protocol: None,
         }
     }
 
@@ -713,6 +735,10 @@ fn private_note_public_input_digest_v1(
 impl ProofManagedNoteStarkAdapterV1 for PrivateNoteStarkAdapterV1<'_> {
     type ProfileChallenges = ();
     fn protocol_v1(&self) -> ProofManagedNoteStarkProtocolV1 {
+        #[cfg(test)]
+        if let Some(protocol) = self.test_protocol {
+            return *protocol;
+        }
         private_note_protocol_v1()
     }
     fn public_input_digest_v1(&self) -> Result<PrivacyOuterDigestV1, ProofManagedNoteStarkErrorV1> {
@@ -830,7 +856,9 @@ pub fn verify_private_note_stark_v1(
 mod tests {
     use super::*;
     use crate::privacy_engines::ivm_private_note::test_fixtures::{fixture, three_output_fixture};
-    use crate::privacy_engines::proof_managed_note_stark::fixed_query_audit;
+    use crate::privacy_engines::proof_managed_note_stark::{
+        fixed_query_audit, prove_forged_proof_managed_note_stark_v1_with_rng, quotient_mask_audit,
+    };
     use iroha_data_model::privacy::{
         PrivacyActionDigestV1, PrivacyEngineManifestDigestV1,
         PrivacyNativeConsensusBindingValidationErrorV1, PrivacyParameterDigestV1,
@@ -1048,6 +1076,38 @@ mod tests {
     }
 
     #[test]
+    fn private_note_descriptor_names_the_masked_quotient_geometry() {
+        let value = fixture();
+        let (binding, limits) = consensus_material(&value.statement);
+        let adapter = PrivateNoteStarkAdapterV1::new(&value.statement, &binding, &limits);
+        quotient_mask_audit::assert_descriptor_names_masked_geometry_v1(&adapter);
+        assert_eq!(
+            quotient_mask_audit::quotient_geometry_v1(&adapter),
+            (18_432, 18_294, 138)
+        );
+    }
+
+    #[test]
+    #[ignore = "release gate: generates and verifies full-domain IVM private-note proofs"]
+    fn private_note_masked_quotient_proofs_verify_and_reject_tampered_or_unmasked_openings() {
+        let value = fixture();
+        let (binding, limits) = consensus_material(&value.statement);
+        let adapter = PrivateNoteStarkAdapterV1::new(&value.statement, &binding, &limits);
+        let columns = compile_private_note_prover_columns_v1(&value.statement, &value.witness)
+            .expect("fixture prover columns");
+        quotient_mask_audit::assert_masked_quotient_openings_v1(&adapter, &columns);
+    }
+
+    #[test]
+    #[ignore = "isolated programmable-oracle privacy experiment"]
+    fn private_note_full_transcript_model_replay() {
+        let value = fixture();
+        let (binding, limits) = consensus_material(&value.statement);
+        let adapter = PrivateNoteStarkAdapterV1::new(&value.statement, &binding, &limits);
+        quotient_mask_audit::assert_public_only_simulation_v1(&adapter, "IPS1");
+    }
+
+    #[test]
     fn public_input_digest_commits_the_typed_consensus_binding_on_every_axis() {
         let value = fixture();
         let (binding, limits) = consensus_material(&value.statement);
@@ -1135,7 +1195,7 @@ mod tests {
         .expect("canonical IVM private-note profile digest");
         assert_ne!(profile_digest, PrivacyOuterDigestV1::default());
         let expected_descriptor = format!(
-            "iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^{PRIVATE_NOTE_TRACE_LOG2_V1}:base={PRIVATE_NOTE_BASE_WIDTH_V1}:profile-aux={PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1}:profile-fixed={PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1}:profile-constraints={PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1}:constraint-degree={PRIVATE_NOTE_PROFILE_CONSTRAINT_DEGREE_V1}:max-proof={IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1}:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle",
+            "iroha-ivm-private-note-stark-v1:relation=proof-managed-note:wire=IPS1-v1:trace=2^{PRIVATE_NOTE_TRACE_LOG2_V1}:base={PRIVATE_NOTE_BASE_WIDTH_V1}:profile-aux={PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1}:profile-fixed={PRIVATE_NOTE_PROFILE_FIXED_WIDTH_V1}:profile-constraints={PRIVATE_NOTE_PROFILE_CONSTRAINT_COUNT_V1}:constraint-degree={PRIVATE_NOTE_PROFILE_CONSTRAINT_DEGREE_V1}:max-proof={IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1}:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:vm=16x8:ciphertext=IPNE-v1:fee=separate:legacy=unrepresentable:governance=typed-lifecycle",
         );
         assert_eq!(
             IVM_PRIVATE_NOTE_STARK_PROFILE_DESCRIPTOR_V1,
@@ -1189,14 +1249,30 @@ mod tests {
         let value = fixture();
         let (binding, limits) = consensus_material(&value.statement);
         let mut rng = ChaCha12Rng::from_seed([0xA9; 32]);
-        let proof = super::super::prove_ivm_private_note_v1_with_rng(
-            &value.statement,
-            &binding,
-            &limits,
-            &value.witness,
-            &mut rng,
-        )
-        .expect("full-domain private-note facade proof");
+        let prove = |rng: &mut ChaCha12Rng| {
+            super::super::prove_ivm_private_note_v1_with_rng(
+                &value.statement,
+                &binding,
+                &limits,
+                &value.witness,
+                rng,
+            )
+            .expect("full-domain private-note facade proof")
+        };
+        // These deterministic tapes fit 734,180 draws and the SHAKE seed in
+        // the minimum whole-block budget. Other tapes may require rejection.
+        let bytes_per_proof = 5_873_536;
+        let proof = prove(&mut rng);
+        assert_eq!(4 * rng.get_word_pos(), bytes_per_proof);
+        let repeated = prove(&mut rng);
+        assert_eq!(4 * rng.get_word_pos(), 2 * bytes_per_proof);
+        assert_eq!(repeated.len(), proof.len());
+        assert!(
+            repeated != proof,
+            "the second invocation reused the first proof"
+        );
+        super::super::verify_ivm_private_note_v1(&value.statement, &binding, &limits, &repeated)
+            .expect("second private-note facade verification");
         assert!(!proof.is_empty());
         assert!(proof.len() <= PRIVATE_NOTE_PARAMETERS_V1.maximum_proof_bytes);
         super::super::verify_ivm_private_note_v1(&value.statement, &binding, &limits, &proof)
@@ -1353,12 +1429,20 @@ mod tests {
             .expect("three-output seam candidate")
             .verify_into_bytes_v1(&adapter)
             .expect("verified three-output seam proof");
+        // Seed 0xB7 repeated 32 times, using the masked IPS1 quotient
+        // and the three-output relation on the private-note adapter.
+        assert_eq!(
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&proof)),
+            "7a1e89d010fc3b55b4487ed8a86991dbd288f2b970a90865941d4e4761d79212",
+            "seeded three-output proof wire changed"
+        );
         verify_proof_managed_note_stark_v1(&adapter, &proof)
             .expect("canonical fixed output memos verify");
 
         let PrivateNoteRelationProfileV1::ExactThreeOutputBalanced {
             output_memo_digests,
             mut audit_input_commitment,
+            ..
         } = value.profile
         else {
             unreachable!("three-output fixture")
@@ -1382,6 +1466,7 @@ mod tests {
         let PrivateNoteRelationProfileV1::ExactThreeOutputBalanced {
             mut output_memo_digests,
             audit_input_commitment,
+            ..
         } = value.profile
         else {
             unreachable!("fixture uses the exact three-output profile")
@@ -1401,6 +1486,343 @@ mod tests {
             "verifier-fixed output memo",
             verify_proof_managed_note_stark_v1(&substituted_adapter, &proof),
         );
+    }
+    /// The three-output fixture as an account-bridge leg: input 0 is the funded note and
+    /// output 0 retires its entire value to the verifier-derived authority.
+    struct AccountLegV1 {
+        statement: IrohaIvmPrivateNoteStarkStatementV1,
+        witness: super::super::relation::IvmPrivateNoteWitnessV1,
+        plain: PrivateNoteRelationProfileV1,
+        funded: [u8; 32],
+        retired: [u8; 32],
+    }
+    impl AccountLegV1 {
+        fn honest() -> Self {
+            let value = three_output_fixture();
+            let funded = *super::super::relation::derive_profiled_input_commitment_v1(
+                &value.witness.inputs[0].note,
+                value.profile,
+            )
+            .expect("funded input commitment")
+            .as_bytes();
+            let retired =
+                iroha_data_model::nexus::account_bridge::private_settlement_retired_authority_v1(
+                    value.statement.context.network_id,
+                    [73; 32],
+                );
+            let mut leg = Self {
+                statement: value.statement,
+                witness: value.witness,
+                plain: value.profile,
+                funded,
+                retired,
+            };
+            leg.witness.outputs[0].note.spending_authority = retired;
+            leg.recommit(&[0]);
+            leg
+        }
+        fn account(&self) -> PrivateNoteRelationProfileV1 {
+            self.plain
+                .for_account_principal(self.funded, self.retired)
+                .expect("the three-output profile binds a principal")
+        }
+        /// Publish the given outputs' commitments exactly as the witness opens them.
+        fn recommit(&mut self, outputs: &[usize]) {
+            for &index in outputs {
+                let commitment = super::super::relation::derive_profiled_output_commitment_v1(
+                    &self.witness.outputs[index].note,
+                    index,
+                    self.plain,
+                )
+                .expect("output commitment");
+                self.statement.output_commitments[index] = commitment;
+                self.statement.encrypted_outputs[index].commitment = commitment;
+            }
+            redigest_statement_v1(&mut self.statement);
+        }
+        /// Fund a zero-valued first input that retires zero, with every other public
+        /// value (funded commitment, nullifier, audited openings) made consistent.
+        fn fund_zero(&mut self) {
+            self.witness.inputs[0].note.value = 0;
+            self.witness.outputs[0].note.value = 0;
+            let PrivateNoteRelationProfileV1::ExactThreeOutputBalanced {
+                output_memo_digests,
+                ..
+            } = self.plain
+            else {
+                unreachable!("three-output fixture")
+            };
+            self.plain = PrivateNoteRelationProfileV1::exact_three_output_balanced(
+                output_memo_digests,
+                super::super::derive_private_note_input_openings_commitment_v1(&[
+                    self.witness.inputs[0].note.clone(),
+                    self.witness.inputs[1].note.clone(),
+                ])
+                .expect("audited input openings"),
+            );
+            let funded = super::super::relation::derive_profiled_input_commitment_v1(
+                &self.witness.inputs[0].note,
+                self.plain,
+            )
+            .expect("zero funded commitment");
+            self.funded = *funded.as_bytes();
+            self.statement.nullifiers[0] = super::super::derive_note_nullifier_v1(
+                &self.statement,
+                &self.witness.inputs[0].spending_secret,
+                &self.witness.inputs[0].note.rho,
+                funded,
+            )
+            .expect("zero funded nullifier");
+            self.recommit(&[0]);
+        }
+        /// The trace a prover that skips its native pre-check commits to: the account
+        /// layout, with the principal's cells holding this witness's own values.
+        fn forged_trace(&self) -> PrivateNoteBaseTraceV1 {
+            super::super::air::build_forged_account_base_trace_v1(
+                &self.statement,
+                &self.witness,
+                self.plain,
+                self.account(),
+            )
+            .expect("the witness satisfies the relation without the account principal")
+        }
+    }
+    /// Each dishonest principal: what it changes, and the account rule its forged trace
+    /// breaks (a copy or constant cell, or a non-zero or public-digest row).
+    fn tampered_account_legs_v1() -> Vec<(&'static str, AccountLegV1, IvmPrivateNoteAirErrorV1)> {
+        use IvmPrivateNoteAirErrorV1::{Assignment, Copy};
+        let mut cases = Vec::new();
+        let mut leg = AccountLegV1::honest();
+        leg.witness.outputs[0].note.value -= 1;
+        leg.witness.outputs[1].note.value += 1;
+        leg.recommit(&[0, 1]);
+        cases.push((
+            "first output below the funded value, one unit in output 1",
+            leg,
+            Copy,
+        ));
+        let mut leg = AccountLegV1::honest();
+        leg.witness.outputs[0].note.value -= 1;
+        leg.witness.outputs[2].note.value += 1;
+        leg.recommit(&[0, 2]);
+        cases.push((
+            "first output below the funded value, one unit in output 2",
+            leg,
+            Copy,
+        ));
+        let mut leg = AccountLegV1::honest();
+        let funded_value = leg.witness.inputs[0].note.value;
+        leg.witness.outputs[0].note.value = 0;
+        leg.witness.outputs[1].note.value = funded_value;
+        leg.recommit(&[0, 1]);
+        cases.push(("whole funded value moved into output 1", leg, Copy));
+        let mut leg = AccountLegV1::honest();
+        leg.witness.outputs[0].note.spending_authority =
+            super::super::derive_note_authority_v1(&[0x6e; 32]).expect("spendable authority");
+        leg.recommit(&[0]);
+        cases.push(("first output spendable instead of retired", leg, Copy));
+        let mut leg = AccountLegV1::honest();
+        leg.funded[0] ^= 1;
+        cases.push(("first input is not the funded commitment", leg, Assignment));
+        let mut leg = AccountLegV1::honest();
+        leg.fund_zero();
+        cases.push(("zero-valued funded input", leg, Assignment));
+        cases
+    }
+    #[test]
+    fn account_principal_relation_refuses_every_tampered_principal() {
+        let honest = AccountLegV1::honest();
+        PrivateNoteStarkRelationV1::new(&honest.statement, honest.account())
+            .compile_prover_columns_v1(&honest.witness)
+            .expect("honest account leg satisfies the account relation");
+        for (case, leg, _) in tampered_account_legs_v1() {
+            // The prover evaluates the complete native AIR before it commits to anything.
+            assert!(
+                PrivateNoteStarkRelationV1::new(&leg.statement, leg.account())
+                    .compile_prover_columns_v1(&leg.witness)
+                    .is_err(),
+                "{case}: the account relation accepted a tampered principal"
+            );
+        }
+    }
+    #[test]
+    fn forged_account_traces_fail_only_the_account_principal_rules() {
+        let honest = AccountLegV1::honest();
+        let account = build_private_note_base_trace_with_profile_v1(
+            &honest.statement,
+            &honest.witness,
+            honest.account(),
+        )
+        .expect("honest account trace");
+        // Control: forging an honest witness reproduces the honest account trace exactly,
+        // so a refusal below comes from the forged values, not from the forging builder.
+        assert_eq!(honest.forged_trace(), account);
+        validate_private_note_base_trace_with_profile_v1(
+            &honest.statement,
+            &account,
+            honest.account(),
+        )
+        .expect("the honest account trace satisfies the account AIR");
+        // The honest witness laid out without the principal is another trace (input 0's
+        // value has no non-zero rows there), so it cannot stand in for a forgery.
+        let plain = build_private_note_base_trace_with_profile_v1(
+            &honest.statement,
+            &honest.witness,
+            honest.plain,
+        )
+        .expect("honest plain trace");
+        assert_ne!(plain.rows, account.rows);
+        for (case, leg, broken) in tampered_account_legs_v1() {
+            let forged = leg.forged_trace();
+            assert_eq!(
+                validate_private_note_base_trace_with_profile_v1(
+                    &leg.statement,
+                    &forged,
+                    leg.account()
+                ),
+                Err(broken),
+                "{case}: the account AIR must refuse exactly the principal rule"
+            );
+        }
+    }
+    #[test]
+    #[ignore = "release gate: generates and verifies full-domain account-bridge leg proofs"]
+    fn account_principal_proof_verifies_and_rejects_every_tampered_principal() {
+        let leg = AccountLegV1::honest();
+        let (binding, limits) = consensus_material(&leg.statement);
+        let account = leg.account();
+        let columns = PrivateNoteStarkRelationV1::new(&leg.statement, account)
+            .compile_prover_columns_v1(&leg.witness)
+            .expect("honest account leg columns");
+        let adapter = PrivateNoteStarkAdapterV1::new_with_relation_profile_v1(
+            &leg.statement,
+            &binding,
+            &limits,
+            account,
+        );
+        let mut rng = ChaCha12Rng::from_seed([0xA7; 32]);
+        let proof = prove_proof_managed_note_stark_v1_with_rng(&adapter, &columns, &mut rng)
+            .expect("honest account leg candidate")
+            .verify_into_bytes_v1(&adapter)
+            .expect("verified honest account leg proof");
+        verify_proof_managed_note_stark_v1(&adapter, &proof).expect("honest account leg verifies");
+
+        // The honest proof under substituted verifier-fixed public values.
+        for (case, profile) in [
+            (
+                "funded input commitment",
+                leg.plain
+                    .for_account_principal([0x64; 32], leg.retired)
+                    .expect("three-output profile"),
+            ),
+            (
+                "retirement authority",
+                leg.plain
+                    .for_account_principal(leg.funded, [0x64; 32])
+                    .expect("three-output profile"),
+            ),
+        ] {
+            let substituted = PrivateNoteStarkAdapterV1::new_with_relation_profile_v1(
+                &leg.statement,
+                &binding,
+                &limits,
+                profile,
+            );
+            assert_proof_equation_rejection_v1(
+                case,
+                verify_proof_managed_note_stark_v1(&substituted, &proof),
+            );
+        }
+        let mut moved_root = leg.statement.clone();
+        moved_root.state_root = iroha_data_model::privacy::PrivacyRootV1::new([0x65; 32]);
+        redigest_statement_v1(&mut moved_root);
+        let (root_binding, root_limits) = consensus_material(&moved_root);
+        let root_adapter = PrivateNoteStarkAdapterV1::new_with_relation_profile_v1(
+            &moved_root,
+            &root_binding,
+            &root_limits,
+            account,
+        );
+        assert_proof_equation_rejection_v1(
+            "funding root",
+            verify_proof_managed_note_stark_v1(&root_adapter, &proof),
+        );
+    }
+    /// Prove `columns` with the dishonest prover, which skips the native pre-check, commits
+    /// to copy products that need not close and truncates the quotient, then verify.
+    fn forge_and_verify_v1(
+        adapter: &PrivateNoteStarkAdapterV1<'_>,
+        columns: &[Vec<F>],
+        seed: u8,
+    ) -> (Vec<u8>, Result<(), ProofManagedNoteStarkErrorV1>) {
+        let mut rng = ChaCha12Rng::from_seed([seed; 32]);
+        let bytes = prove_forged_proof_managed_note_stark_v1_with_rng(adapter, columns, &mut rng)
+            .expect("the dishonest prover always emits a proof");
+        let verdict = verify_proof_managed_note_stark_v1(adapter, &bytes);
+        (bytes, verdict)
+    }
+    #[test]
+    #[ignore = "release gate: proves forged account-bridge traces without the prover's native pre-check"]
+    fn verifier_refuses_proofs_of_forged_account_principals() {
+        use crate::privacy_engines::atomic_private_settlement::stark::settlement_protocol_v1;
+
+        // Both production profiles now require masks. Preserve the unmasked
+        // comparison only under the driver's reserved test prefix.
+        let mut control = private_note_protocol_v1();
+        control.parameters.proof_magic = quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1;
+        control.parameters.quotient_mask_domain = None;
+        for (split, protocol) in [
+            ("masked quotient (IPS1)", private_note_protocol_v1()),
+            ("masked quotient (APZ1)", settlement_protocol_v1()),
+            ("unmasked control (REF1)", control),
+        ] {
+            // Control: the dishonest prover on the honest trace is the honest prover.
+            let honest = AccountLegV1::honest();
+            let (binding, limits) = consensus_material(&honest.statement);
+            let mut adapter = PrivateNoteStarkAdapterV1::new_with_relation_profile_v1(
+                &honest.statement,
+                &binding,
+                &limits,
+                honest.account(),
+            );
+            adapter.test_protocol = Some(&protocol);
+            let columns = private_note_base_columns_v1(&honest.forged_trace())
+                .expect("honest forged columns");
+            let (forged_bytes, verdict) = forge_and_verify_v1(&adapter, &columns, 0xC1);
+            assert_eq!(verdict, Ok(()), "{split}: the control proof must verify");
+            let honest_bytes = prove_proof_managed_note_stark_v1_with_rng(
+                &adapter,
+                &columns,
+                &mut ChaCha12Rng::from_seed([0xC1; 32]),
+            )
+            .expect("honest candidate")
+            .verify_into_bytes_v1(&adapter)
+            .expect("honest proof verifies");
+            assert_eq!(
+                forged_bytes, honest_bytes,
+                "{split}: on an honest trace the dishonest prover emits the honest proof"
+            );
+            for (index, (case, leg, _)) in tampered_account_legs_v1().into_iter().enumerate() {
+                let (binding, limits) = consensus_material(&leg.statement);
+                let mut adapter = PrivateNoteStarkAdapterV1::new_with_relation_profile_v1(
+                    &leg.statement,
+                    &binding,
+                    &limits,
+                    leg.account(),
+                );
+                adapter.test_protocol = Some(&protocol);
+                let columns =
+                    private_note_base_columns_v1(&leg.forged_trace()).expect("forged columns");
+                let seed = 0xD0 + u8::try_from(index).expect("few cases");
+                let (_, verdict) = forge_and_verify_v1(&adapter, &columns, seed);
+                // The truncated quotient no longer matches the AIR at the out-of-domain point.
+                assert_eq!(
+                    verdict,
+                    Err(ProofManagedNoteStarkErrorV1::Composition),
+                    "{split}, {case}: the verifier must refuse the forged proof"
+                );
+            }
+        }
     }
     #[test]
     fn native_rows_satisfy_every_extension_residue_on_the_trace_domain() {
@@ -1624,6 +2046,7 @@ mod tests {
         let PrivateNoteRelationProfileV1::ExactThreeOutputBalanced {
             output_memo_digests,
             audit_input_commitment,
+            ..
         } = value.profile
         else {
             unreachable!()

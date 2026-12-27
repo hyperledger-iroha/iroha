@@ -600,12 +600,10 @@ mod tests {
             .collect()
     }
 
-    /// Every registered `sumeragi_*` family has a live writer: it is either one of the
-    /// transaction-queue gauges (always exported, written by the node's queue telemetry) or a
-    /// family of [`InstanceSeries`] (written by the node's Sumeragi driver). The node crate
-    /// checks that those writers move every one of them off zero.
+    /// Queue and global-work gauges exist at startup. The driver creates instance series,
+    /// and classified global blocks create per-lane work counters. Core tests their writers.
     #[test]
-    fn registered_sumeragi_families_are_the_queue_gauges_and_the_instance_series() {
+    fn registered_sumeragi_families_cover_queue_instances_and_global_work() {
         let registered: std::collections::BTreeSet<String> = include_str!("catalog_v2.tsv")
             .lines()
             .filter(|row| row.ends_with("\tregistered"))
@@ -614,14 +612,27 @@ mod tests {
             .map(str::to_owned)
             .collect();
         let metrics = Metrics::default();
-        let always = families(&metrics);
-        assert!(
-            always
-                .iter()
-                .all(|family| family.starts_with("sumeragi_tx_queue_")),
-            "{always:?}"
-        );
+        let always: std::collections::BTreeSet<String> = registered
+            .iter()
+            .filter(|name| {
+                name.starts_with("sumeragi_tx_queue_")
+                    || matches!(
+                        name.as_str(),
+                        "sumeragi_global_work_block_inputs" | "sumeragi_global_work_input_slots"
+                    )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(families(&metrics), always);
         let _series = metrics.sumeragi_instance(GLOBAL_LANE);
+        metrics
+            .sumeragi_global_work_inputs_total
+            .with_label_values(&["0"])
+            .inc();
+        metrics
+            .sumeragi_global_work_merged_frames_total
+            .with_label_values(&["1"])
+            .inc();
         assert_eq!(families(&metrics), registered);
     }
 

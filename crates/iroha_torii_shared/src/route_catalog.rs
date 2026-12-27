@@ -1052,7 +1052,11 @@ fn validate_path(route: &RouteDescriptor) -> Result<(), &'static str> {
     if !path.starts_with('/') {
         return Err("path must begin with a slash");
     }
-    if path.len() > 1 && path.ends_with('/') {
+    // Only a gateway that forwards every method may own such a path, because the slash is then data
+    // of the application behind it.
+    let forwards_every_method = matches!(route.path_policy, PathPolicy::ProtocolException { .. })
+        && route.method == HttpMethod::Any;
+    if path.len() > 1 && path.ends_with('/') && !forwards_every_method {
         return Err("path must not have a trailing slash");
     }
     if path.contains("//") {
@@ -1663,8 +1667,8 @@ pub mod core {
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
-    /// Complete resource-name originals; the handler additionally requires the
-    /// native genesis-issued full-ledger read permission.
+    /// Complete resource-name originals; the handler additionally requires
+    /// `CanReadCertifiedOriginals` or `CanReadAllLedgerData`.
     pub const RESOURCE_NAMES_STATE: RouteDescriptor = RouteDescriptor::new(
         "ledger.resource_names_state",
         HttpMethod::Get,
@@ -1677,7 +1681,8 @@ pub mod core {
     .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
-    /// Scoped account/fee originals for an existing native full-ledger read holder.
+    /// Scoped account/fee originals; the handler additionally requires
+    /// `CanReadCertifiedOriginals` or `CanReadAllLedgerData`.
     pub const AUTHORITY_ORIGINALS: RouteDescriptor = RouteDescriptor::new(
         "ledger.authority_originals",
         HttpMethod::Post,
@@ -1773,6 +1778,19 @@ pub mod core {
         AdmissionPolicy::Public,
     )
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_cors_options(true);
+    /// Prove one existing public-by-id game record at the current keyed Global execution.
+    pub const GAME_SESSION_PROOF: RouteDescriptor = RouteDescriptor::new(
+        "game.sessions.proof",
+        HttpMethod::Get,
+        "/v1/games/sessions/{session_id}/proof",
+        ApiSurface::Public,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_projections(RouteProjections::OPENAPI_AND_SDK)
+    .with_private_no_store()
     .with_cors_options(true);
     /// Read the VPN client profile.
     pub const VPN_PROFILE: RouteDescriptor = RouteDescriptor::new(
@@ -1913,6 +1931,7 @@ pub mod core {
         GAME_CAPABILITIES,
         GAME_SESSION_LIST,
         GAME_SESSION_GET,
+        GAME_SESSION_PROOF,
         GAME_VERIFICATION_GET,
         VPN_PROFILE,
         VPN_QUOTE_CREATE,
@@ -3344,6 +3363,28 @@ pub mod runtime_governance {
     /// Read citizenship status for one account.
     pub const GOV_CITIZEN_STATUS: RouteDescriptor =
         app_signed_get("governance.citizen.status", "/v1/gov/citizens/{account_id}");
+    /// List standalone referenda with the caller's own ballots.
+    pub const GOV_REFERENDA_LIST: RouteDescriptor =
+        app_signed_get("governance.referendum.list", "/v1/gov/referenda");
+    /// List Parliament attempts with the caller's own seats, invitations and actions.
+    pub const GOV_PARLIAMENT_ATTEMPTS_LIST: RouteDescriptor = app_signed_get(
+        "governance.parliament.attempt.list",
+        "/v1/gov/parliament/attempts",
+    );
+    /// Read whether the caller's citizenship bond can be released.
+    pub const GOV_CITIZENSHIP_RELEASE: RouteDescriptor = app_signed_get(
+        "governance.citizenship.release",
+        "/v1/gov/citizenship/release",
+    );
+    /// List the escrows in which the caller is a party.
+    pub const GOV_ESCROWS_LIST: RouteDescriptor =
+        app_signed_get("governance.escrow.list", "/v1/gov/escrows");
+    /// Read one escrow that the caller may see.
+    pub const GOV_ESCROW_GET: RouteDescriptor =
+        app_signed_get("governance.escrow.read", "/v1/gov/escrows/{escrow_id}");
+    /// List the court docket for holders of the court permission.
+    pub const GOV_COURT_DISPUTES: RouteDescriptor =
+        app_signed_get("governance.court.dispute.list", "/v1/gov/court/disputes");
     /// Complete route family registered by `add_runtime_governance_routes`.
     pub const ROUTES: &[RouteDescriptor] = &[
         ZK_ROOTS,
@@ -3422,6 +3463,12 @@ pub mod runtime_governance {
         GOV_CONTRACT_GET,
         GOV_CITIZENS_COUNT,
         GOV_CITIZEN_STATUS,
+        GOV_REFERENDA_LIST,
+        GOV_PARLIAMENT_ATTEMPTS_LIST,
+        GOV_CITIZENSHIP_RELEASE,
+        GOV_ESCROWS_LIST,
+        GOV_ESCROW_GET,
+        GOV_COURT_DISPUTES,
     ];
 }
 #[path = "route_catalog/sorafs_pop.rs"]
@@ -3814,6 +3861,12 @@ pub mod sorafs {
             .with_authentication(AuthenticationPolicy::CanonicalSignedBody)
             .with_effect(RouteEffect::Mutation)
             .with_admission(AdmissionPolicy::AuthenticatedAccount);
+    /// Prepare an unsigned supplemental replication order from a terminal ticket.
+    pub const REPAIR_PLAN: RouteDescriptor =
+        documented_post("sorafs.repair.plan", "/v1/sorafs/repair/plan")
+            .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+            .with_effect(RouteEffect::ExpensiveCompute)
+            .with_admission(AdmissionPolicy::AuthenticatedAccount);
     /// Read one chunk under an exact finalized native repair lease.
     pub const REPAIR_SOURCE: RouteDescriptor =
         documented_post("sorafs.repair.source", "/v1/sorafs/repair/source")
@@ -4038,6 +4091,7 @@ pub mod sorafs {
         CID_LOOKUP,
         STORAGE_MANIFEST,
         STORAGE_PLAN,
+        REPAIR_PLAN,
         REPAIR_SOURCE,
         PROVIDER_SOURCE,
         PROVIDER_ATTESTATION,
@@ -4361,6 +4415,7 @@ pub mod application_api {
         RAM_LFE_PROGRAM_POLICIES_GET => app_get("application.ram_lfe_program_policies_get", "/v1/ram-lfe/program-policies");
         RAM_LFE_PROGRAMS_BY_PROGRAM_ID_EXECUTE_POST => account_compute_post("application.ram_lfe_programs_by_program_id_execute_post", "/v1/ram-lfe/programs/{program_id}/execute");
         RAM_LFE_RECEIPTS_VERIFY_POST => account_compute_post("application.ram_lfe_receipts_verify_post", "/v1/ram-lfe/receipts/verify");
+        RAM_LFE_TAIRA_AFFINE_POST => account_compute_post("application.ram_lfe_taira_affine_post", "/v1/ram-lfe/taira/affine");
         IDENTIFIER_POLICIES_GET => app_get("application.identifier_policies_get", "/v1/identifier-policies");
         ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST => account_compute_post("application.accounts_by_account_id_identifiers_claim_receipt_post", "/v1/accounts/{account_id}/identifiers/claim-receipt");
         IDENTIFIERS_RECEIPTS_BY_RECEIPT_HASH_GET => app_get("application.identifiers_receipts_by_receipt_hash_get", "/v1/identifiers/receipts/{receipt_hash}");
@@ -4533,7 +4588,7 @@ pub mod contracts_and_verification_keys {
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
             .with_admission(AdmissionPolicy::AuthenticatedAccount)
     }
-    const fn app_public_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+    const fn public_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
         RouteDescriptor::new(
             id,
             HttpMethod::Post,
@@ -4543,14 +4598,19 @@ pub mod contracts_and_verification_keys {
             RouteEffect::ReadOnly,
             AdmissionPolicy::Public,
         )
-        .with_feature_gate(FeatureGate::Feature("app_api"))
         .with_projections(RouteProjections::OPENAPI_AND_SDK)
         .with_cors_options(true)
     }
-    const fn app_account_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
-        app_public_read_post(id, path)
+    const fn app_public_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        public_read_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
+    }
+    const fn account_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        public_read_post(id, path)
             .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
             .with_admission(AdmissionPolicy::AuthenticatedAccount)
+    }
+    const fn app_account_read_post(id: &'static str, path: &'static str) -> RouteDescriptor {
+        account_read_post(id, path).with_feature_gate(FeatureGate::Feature("app_api"))
     }
     const fn app_account_compute_post(id: &'static str, path: &'static str) -> RouteDescriptor {
         app_account_read_post(id, path).with_effect(RouteEffect::ExpensiveCompute)
@@ -4706,7 +4766,7 @@ pub mod contracts_and_verification_keys {
         SORAFS_ORDERBOOK_EVENTS_WS_GET => app_unprojected_websocket_get("contracts.sorafs_orderbook_events_ws_get", "/v1/sorafs/orderbook/events/ws");
         SORAFS_RESERVE_POLICY_GET => app_account_read_sdk_get("contracts.sorafs_reserve_policy_get", "/v1/sorafs/reserve/policy");
         SORAFS_RESERVE_POLICY_PROOF_GET => app_account_read_sdk_get("contracts.sorafs_reserve_policy_proof_get", "/v1/sorafs/reserve/policy/{height}");
-        AMX_DEBIT_APPROVAL_PROOF_POST => app_account_read_post("contracts.amx_debit_approval_proof_post", "/v1/amx/debit-approval/{height}");
+        AMX_DEBIT_APPROVAL_PROOF_POST => account_read_post("contracts.amx_debit_approval_proof_post", "/v1/amx/debit-approval/{height}");
         KAGEMUSHA_ENROLLMENT_POST => app_account_mutation_post("contracts.kagemusha_enrollment_post", "/v1/kagemusha/enrollment");
         KAGEMUSHA_LOAD_ISSUANCE_GET => app_account_read_sdk_get("contracts.kagemusha_load_issuance_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}").with_projections(RouteProjections::OPENAPI_AND_SDK);
         KAGEMUSHA_LOAD_FINALITY_GET => app_account_read_sdk_get("contracts.kagemusha_load_finality_get", "/v1/kagemusha/{scheme}/wallets/{wallet}/loads/{request}/finality").with_projections(RouteProjections::OPENAPI_AND_SDK);
@@ -4833,6 +4893,21 @@ pub mod soracloud_gateway {
     .with_path_policy(PathPolicy::ProtocolException {
         reason: "public SoraCloud runtime gateway",
     });
+    /// Forward the root path with a trailing slash, which the wildcard does not match.
+    pub const LOCAL_ROOT_SLASH: RouteDescriptor = RouteDescriptor::new(
+        "protocol.soracloud.local_root_slash",
+        HttpMethod::Any,
+        "/api/",
+        ApiSurface::Protocol,
+        Listener::Torii,
+        RouteEffect::ReadOnly,
+        AdmissionPolicy::Public,
+    )
+    .with_authentication(AuthenticationPolicy::Unauthenticated)
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_path_policy(PathPolicy::ProtocolException {
+        reason: "public SoraCloud runtime gateway",
+    });
     /// Forward a path under a local `SoraCloud` public runtime.
     pub const LOCAL_PATH: RouteDescriptor = RouteDescriptor::new(
         "protocol.soracloud.local_path",
@@ -4850,7 +4925,7 @@ pub mod soracloud_gateway {
         reason: "public SoraCloud runtime gateway wildcard",
     });
     /// Canonical public-runtime gateway route set.
-    pub const ROUTES: &[RouteDescriptor] = &[LOCAL_ROOT, LOCAL_PATH];
+    pub const ROUTES: &[RouteDescriptor] = &[LOCAL_ROOT, LOCAL_ROOT_SLASH, LOCAL_PATH];
 }
 /// Raw content and `SoraDNS` directory routes.
 pub mod content_directory {
@@ -5053,6 +5128,7 @@ const CATALOGED_ROUTE_FAMILIES: &[&[RouteDescriptor]] = &[
     data_availability::ROUTES,
     musubi::ROUTES,
     private_settlement::ROUTES,
+    private_settlement::PRICED_ROUTES,
     streaming::APP_ROUTES,
     mcp_transport::ROUTES,
     connect::ROUTES,

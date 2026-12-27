@@ -594,7 +594,9 @@ mod tests {
         let sig = fake_sig(&k, b"m");
         assert!(c.verify(&k, b"m", &sig));
         assert_eq!(c.pairings(), 2);
-        let agg = c.aggregate(&[sig]).expect("fixture aggregation succeeds");
+        let agg = c
+            .aggregate(std::slice::from_ref(&sig))
+            .expect("fixture aggregation succeeds");
         assert!(c.verify_aggregate(&[&k], b"m", &agg));
         assert!(c.verify_aggregate_multi(&[(vec![&k], b"m".to_vec())], &agg));
         assert_eq!(c.pairings(), 6);

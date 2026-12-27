@@ -104,6 +104,7 @@ impl Fixture {
         assert!(executed_genesis.has_results());
         assert_eq!(executed_genesis.hash(), chain.genesis().hash());
         let trust = TrustV1 {
+            parent_tls: None,
             chain: chain_id,
             account_chain_discriminant: 369,
             genesis_public_key: key.public_key().clone(),

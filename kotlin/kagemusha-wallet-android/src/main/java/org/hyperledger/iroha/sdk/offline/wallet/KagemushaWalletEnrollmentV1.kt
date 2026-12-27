@@ -26,12 +26,12 @@ sealed class KagemushaWalletEnrollmentRequestV1(bytes: ByteArray) {
     class Retained internal constructor(bytes: ByteArray) : KagemushaWalletEnrollmentRequestV1(bytes)
 }
 internal interface KagemushaWalletEnrollmentDriverV1 {
-    fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1?
+    fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray, accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1?
     fun close(handle: Long): Int
 }
 internal object NativeEnrollmentDriver : KagemushaWalletEnrollmentDriverV1 {
-    override fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray, third: ByteArray, certificates: Array<ByteArray>) =
-        KagemushaWalletNativeCallsV1.enrollment(handle, selector, first, second, third, certificates)
+    override fun call(handle: Long, selector: Int, first: ByteArray, second: ByteArray, accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>) =
+        KagemushaWalletNativeCallsV1.enrollment(handle, selector, first, second, accountPublicKey, third, certificates)
     override fun close(handle: Long) = KagemushaWalletNativeCallsV1.close(handle)
 }
 /**
@@ -66,7 +66,7 @@ sealed class KagemushaWalletEnrollmentAbandonmentV1 {
 
 /**
  * Bounded sensitive session originals; only the installed Native owner authenticates them.
- * Pass an empty [dpopProof] for BPNG's retail JWT; CBSI requires its original DPoP. The signed
+ * Pass an empty [dpopProof] for a BOI retail JWT. CBSI requires its original DPoP. The signed
  * Native product selection enforces that distinction. Android supplies no attestation root: its
  * KeyMint chain carries its own root, pinned by SPKI in the enrollment policy.
  */
@@ -103,16 +103,19 @@ class KagemushaWalletEnrollmentV1 internal constructor(handle: Long, private val
     private val selectedAsset = assetScope.copyOf()
     /** Exact asset frame returned by the authenticated Native installed selection. */
     fun assetScopeOriginal(): ByteArray = selectedAsset.copyOf()
-    private fun call(selector: Int, first: ByteArray = byteArrayOf(), second: ByteArray = byteArrayOf(), third: ByteArray = byteArrayOf(), certificates: List<ByteArray> = emptyList()): KagemushaWalletCallV1 {
+    private fun call(selector: Int, first: ByteArray = byteArrayOf(), second: ByteArray = byteArrayOf(), third: ByteArray = byteArrayOf(), certificates: List<ByteArray> = emptyList(), accountPublicKey: ByteArray = byteArrayOf()): KagemushaWalletCallV1 {
         if (retired) throw closeFailure ?: KagemushaWalletExceptionV1(-2)
         if (owner == 0L) throw KagemushaWalletExceptionV1(-2)
         val limits = when (selector) { 0 -> listOf(32,4096,1024); 1,5 -> listOf(64,0,0); 2,3,7,10,16,18,20 -> listOf(0,0,0); 4 -> listOf(32,65536,4096); 6 -> listOf(RESULT_MAX_BYTES,0,0); 9 -> listOf(PERMIT_MAX_BYTES,0,0); 19 -> listOf(16384,4096,16384); 21 -> listOf(EXPIRY_PROOF_MAX_BYTES,0,0); else -> throw IllegalArgumentException("selector") }
         require(listOf(first,second,third).zip(limits).all { (bytes,bound) -> bytes.size <= bound })
+        // The account's 32-byte key rides exactly with begin, authorize and E5 retention.
+        require(if (selector == 0 || selector == 1 || selector == 5) accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES
+            else accountPublicKey.isEmpty()) { "32-byte account public key for selectors 0, 1 and 5 only" }
         // Android evidence is the leaf-first KeyMint chain only: no token or verdict rides along.
         require(if (selector == 3) certificates.size in CHAIN_MIN_CERTIFICATES..CHAIN_MAX_CERTIFICATES &&
             certificates.all { it.size in 1..CERTIFICATE_MAX_BYTES } && certificates.sumOf { it.size } <= CHAIN_MAX_BYTES
             else certificates.isEmpty()) { "Android E5 evidence is 2-8 DER certificates, each 1-16,384 bytes, at most 65,536 bytes" }
-        val value = driver.call(owner,selector,first.copyOf(),second.copyOf(),third.copyOf(),certificates.map { it.copyOf() }.toTypedArray()) ?: throw KagemushaWalletExceptionV1(-100)
+        val value = driver.call(owner,selector,first.copyOf(),second.copyOf(),accountPublicKey.copyOf(),third.copyOf(),certificates.map { it.copyOf() }.toTypedArray()) ?: throw KagemushaWalletExceptionV1(-100)
         if (value.status < 0) throw KagemushaWalletExceptionV1(value.status,value.reason,value.platformCode)
         val expected = when (selector) { 0 -> setOf(27); 1,2 -> setOf(19,20,21,22); 3,4 -> setOf(23,24); 5 -> setOf(24); 6 -> setOf(25); 7 -> setOf(26); 9 -> setOf(18); 10 -> setOf(KagemushaWalletCallV1.ENROLLMENT_ABANDONMENT, KagemushaWalletCallV1.ENROLLMENT_LOCAL_ABANDONED); 16 -> setOf(20,24); 18 -> setOf(20,25); 19 -> setOf(39); 20 -> setOf(58,59); 21 -> setOf(KagemushaWalletCallV1.ENROLLMENT_LOCAL_ABANDONED); else -> emptySet() }
         val bound = when (value.status) { 18,23 -> 32; 19 -> 161; 24 -> REQUEST_MAX_BYTES; 25 -> RESULT_MAX_BYTES; 27 -> DISPATCH_MAX_BYTES; 28 -> ABANDONMENT_MAX_BYTES; 59 -> 65_536; else -> 0 }
@@ -126,10 +129,12 @@ class KagemushaWalletEnrollmentV1 internal constructor(handle: Long, private val
         if (value.status != status) throw KagemushaWalletExceptionV1(-100)
         return value.bytes()
     }
-    /** Native retains request identity and returns exact issuer dispatch DATA; this grants no key. */
-    @Synchronized fun begin(requestId: ByteArray, account: ByteArray): ByteArray {
+    /** Native retains request identity and returns exact issuer dispatch DATA; this grants no key.
+     * [accountPublicKey] is the account's 32-byte Ed25519 key; Native refuses one that does not
+     * bind [account] before any record is read. */
+    @Synchronized fun begin(requestId: ByteArray, account: ByteArray, accountPublicKey: ByteArray): ByteArray {
         require(requestId.size == 32)
-        return exact(call(0,requestId,account,selectedAsset),27)
+        return exact(call(0,requestId,account,selectedAsset,accountPublicKey=accountPublicKey),27)
     }
     /** Authenticate a renewed session on the same provider/platform owner, preserving
      * the original attempt dates and returned evidence. Begin the same request ID again
@@ -150,8 +155,10 @@ class KagemushaWalletEnrollmentV1 internal constructor(handle: Long, private val
         22 -> KagemushaWalletEnrollmentProgressV1.BootstrapSelected
         else -> throw KagemushaWalletExceptionV1(-100)
     }
-    /** A failed account signature consumes the local challenge; begin again. */
-    @Synchronized fun authorize(accountSignature: ByteArray): KagemushaWalletEnrollmentProgressV1 = progress(call(1,accountSignature))
+    /** A failed account signature, or an account key other than the one begin retained,
+     * consumes the local challenge; begin again. */
+    @Synchronized fun authorize(accountPublicKey: ByteArray, accountSignature: ByteArray): KagemushaWalletEnrollmentProgressV1 =
+        progress(call(1,accountSignature,accountPublicKey=accountPublicKey))
     @Synchronized fun progress(): KagemushaWalletEnrollmentProgressV1 = progress(call(2))
     private fun prepared(value: KagemushaWalletCallV1): KagemushaWalletEnrollmentRequestV1 = when (value.status) {
         23 -> KagemushaWalletEnrollmentRequestV1.AccountChallenge(value.bytes())
@@ -167,8 +174,10 @@ class KagemushaWalletEnrollmentV1 internal constructor(handle: Long, private val
      * [KagemushaWalletAndroidEnrollmentEvidenceV1.Eligible].
      */
     @Synchronized fun prepareRequest(certificates: List<ByteArray>): KagemushaWalletEnrollmentRequestV1 = prepared(call(3,certificates=certificates))
-    /** Native retains E5 before returning network bytes; retries return the original exactly. */
-    @Synchronized fun retainRequest(accountSignature: ByteArray): ByteArray = exact(call(5,accountSignature),24)
+    /** Native retains E5 before returning network bytes; retries return the original exactly.
+     * Native refuses an account key other than the one begin retained before the signature. */
+    @Synchronized fun retainRequest(accountPublicKey: ByteArray, accountSignature: ByteArray): ByteArray =
+        exact(call(5,accountSignature,accountPublicKey=accountPublicKey),24)
     /** Authenticate signed E6 and durably retain its exact issuer evidence, without ledger activation. */
     @Synchronized fun acceptCredential(issuerResult: ByteArray): ByteArray {
         require(issuerResult.size in 1..RESULT_MAX_BYTES)

@@ -31,6 +31,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // transport helper's finite deadline. A source must remain discoverable for all three phases.
 const ADVERT_VALIDITY_SECS: u64 = 3 * super::sorafs_publication_http::DEADLINE.as_secs();
 
+/// How long an admission lasts unless a test needs it to end.
+pub const ADMISSION_SECS: u64 = 86_400;
+
 /// Independent test custody and networkless admission inputs for the actual provider network.
 pub struct PublicationAuthorityFixture {
     council_key: KeyPair,
@@ -44,6 +47,14 @@ impl PublicationAuthorityFixture {
     /// Endpoint-attestation fields come from the structural admission fixture; this does not
     /// qualify external TLS endpoint attestation. Native test traffic authenticates signed requests.
     pub fn new(provider_ids: &[[u8; 32]], owners: &[AccountId]) -> Result<Self> {
+        Self::with_admission(provider_ids, owners, ADMISSION_SECS)
+    }
+    /// Like [`Self::new`], with every admission ending `admission_secs` from now.
+    pub fn with_admission(
+        provider_ids: &[[u8; 32]],
+        owners: &[AccountId],
+        admission_secs: u64,
+    ) -> Result<Self> {
         ensure!(
             !provider_ids.is_empty()
                 && provider_ids.len() <= 64
@@ -117,7 +128,7 @@ impl PublicationAuthorityFixture {
                 proposal,
                 advert_body,
                 issued_at: now - 120,
-                retention_epoch: now + 86400,
+                retention_epoch: now + admission_secs,
             };
             material.validate()?;
             materials.push(material);
@@ -153,6 +164,14 @@ impl PublicationAuthorityFixture {
             .into(),
         ])
     }
+    /// The Ed25519 key that signs a provider's adverts and names its routing peer.
+    pub fn advert_public_key(&self, index: usize) -> Result<Vec<u8>> {
+        Ok(self.advert_keys[index]
+            .public_key()
+            .try_to_bytes()?
+            .1
+            .to_vec())
+    }
     /// Derive the council installed by this exact signed genesis after its hash exists.
     pub fn policy(&self, network: NetworkId) -> Result<ProviderAdmissionCouncilPolicyV1> {
         Ok(self.council.bind(*network.as_bytes())?)
@@ -175,7 +194,12 @@ impl PublicationAuthorityFixture {
                 policy.canonical_digest()?,
             )?)
     }
+    /// The first second at which the genesis admission of a provider is no longer current.
+    pub fn admission_end(&self, index: usize) -> u64 {
+        self.materials[index].retention_epoch
+    }
     /// Sign a fresh provider advert that exactly matches the genesis-admitted body and key.
+    /// It ends before the admission does, as Torii requires, and lasts at least one phase.
     pub fn advert(&self, index: usize, network: NetworkId, now: u64) -> Result<ProviderAdvertV1> {
         let material = self
             .materials
@@ -183,10 +207,17 @@ impl PublicationAuthorityFixture {
             .ok_or_else(|| eyre::eyre!("provider index"))?;
         let expires_at = now
             .checked_add(ADVERT_VALIDITY_SECS)
-            .ok_or_else(|| eyre::eyre!("advert validity overflow"))?;
+            .ok_or_else(|| eyre::eyre!("advert validity overflow"))?
+            .min(material.retention_epoch - 1);
+        let phase = super::sorafs_publication_http::DEADLINE.as_secs();
+        ensure!(
+            now.saturating_add(phase) < material.retention_epoch,
+            "the admission of provider {index} ends in {} s, too soon for an advert of {phase} s; \
+             the steps before this one took too long",
+            material.retention_epoch.saturating_sub(now)
+        );
         ensure!(
             now >= material.issued_at
-                && expires_at < material.retention_epoch
                 && material
                     .proposal
                     .endpoints
@@ -194,6 +225,17 @@ impl PublicationAuthorityFixture {
                     .all(|endpoint| { expires_at <= endpoint.attestation.expires_at }),
             "advert operation window must fit within admission and endpoint validity"
         );
+        self.sign_advert(index, network, now, expires_at)
+    }
+    /// Sign the admitted body for any window, including one that its admission does not cover.
+    pub fn sign_advert(
+        &self,
+        index: usize,
+        network: NetworkId,
+        now: u64,
+        expires_at: u64,
+    ) -> Result<ProviderAdvertV1> {
+        let material = &self.materials[index];
         let key = &self.advert_keys[index];
         let mut advert = ProviderAdvertV1 {
             version: 1,
@@ -290,15 +332,15 @@ fn genesis_material_has_no_network_fixed_point_and_revoke_is_council_signed() ->
         advert.validate(now + ADVERT_VALIDITY_SECS + 1),
         Err(sorafs_manifest::provider_advert::AdvertValidationError::Expired { .. })
     ));
+    let end = fixture.admission_end(0);
+    ensure!(end == projection.retention_epoch);
+    let last = fixture.advert(0, network, end - ADVERT_VALIDITY_SECS)?;
     ensure!(
-        fixture
-            .advert(
-                0,
-                network,
-                projection.retention_epoch - ADVERT_VALIDITY_SECS
-            )
-            .is_err()
+        last.expires_at == end - 1,
+        "an advert ends with its admission"
     );
+    let phase = super::sorafs_publication_http::DEADLINE.as_secs();
+    ensure!(fixture.advert(0, network, end - phase).is_err());
     let proposal = fixture.revocation_proposal(0, network, now)?;
     let ProposalKind::SorafsProviderGovernance(proposal) = proposal else {
         unreachable!()

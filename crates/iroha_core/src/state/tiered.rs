@@ -5,6 +5,13 @@
 //! payloads using the canonical Norito encoding, and emits a manifest so hosts can hydrate cold
 //! shards lazily. Snapshots can be built incrementally from per-block diffs to avoid full WSV
 //! scans, and heavy snapshot work can be offloaded after commit to reduce block latency.
+//!
+//! A snapshot copies a World that the block store rebuilds, so writing one never waits for
+//! the disk. It is staged and renamed into place, which shows readers only whole snapshots for
+//! as long as the host runs. A power failure may leave a partial snapshot: the node never reads
+//! the snapshots of an earlier run, the first snapshot of a run writes every row again, and
+//! pruning removes the old ones. Flushing each snapshot instead made every block queue about
+//! twenty device flushes in front of consensus, block storage and settlement custody.
 #[cfg(test)]
 use super::World;
 use super::block_field::StorageField;
@@ -49,12 +56,6 @@ const MANIFEST_CHUNK_MAX_DIGITS: u8 = 3;
 const MANIFEST_CHUNK_GROW_ROWS: usize = 256;
 /// Average rows per chunk below which a snapshot selects one digit fewer.
 const MANIFEST_CHUNK_SHRINK_ROWS: usize = 8;
-/// Most threads that write and sync the manifest chunks of one snapshot. Concurrent
-/// fdatasync calls share ext4 journal commits, so a snapshot that writes every chunk
-/// (the first one after a restart) does not wait for thousands of serial commits.
-const MANIFEST_CHUNK_WRITERS: usize = 16;
-/// Stack of a manifest chunk writer thread, which only encodes and writes flat rows.
-const MANIFEST_CHUNK_WRITER_STACK_BYTES: usize = 1024 * 1024;
 /// Lightweight handle describing a hot/cold storage split.
 #[derive(Debug, Clone, Default)]
 pub struct TieredStateBackend {
@@ -861,10 +862,8 @@ impl TieredStateBackend {
         let mut cold_bytes_total: u64 = 0;
         let mut cold_reused_entries: usize = 0;
         let mut cold_reused_bytes: u64 = 0;
-        let mut dirs_to_sync = BTreeSet::new();
         for cold in &plan.cold_entries {
             let abs_path = staging_dir.join(&cold.rel_path);
-            let mut parent_dirs = Vec::new();
             if let Some(parent) = abs_path.parent() {
                 fs::create_dir_all(parent).wrap_err_with(|| {
                     format!(
@@ -872,12 +871,6 @@ impl TieredStateBackend {
                         dir = parent.display()
                     )
                 })?;
-                for ancestor in parent.ancestors() {
-                    parent_dirs.push(ancestor.to_path_buf());
-                    if ancestor == staging_dir {
-                        break;
-                    }
-                }
             }
             let mut payload_len = None;
             let mut reused = false;
@@ -925,12 +918,6 @@ impl TieredStateBackend {
                         path = abs_path.display()
                     )
                 })?;
-                file.get_ref().sync_all().wrap_err_with(|| {
-                    format!(
-                        "failed to sync cold shard {path}",
-                        path = abs_path.display()
-                    )
-                })?;
                 payload.len() as u64
             };
             cold_bytes_total = cold_bytes_total.saturating_add(payload_len);
@@ -945,28 +932,11 @@ impl TieredStateBackend {
                 meta.last_cold_snapshot = plan.manifest.snapshot_index;
                 meta.last_cold_rel_path = Some(cold.rel_path.clone());
             }
-            for dir in parent_dirs {
-                dirs_to_sync.insert(dir);
-            }
         }
         plan.manifest.cold_bytes_total = cold_bytes_total;
         plan.manifest.cold_reused_entries = cold_reused_entries;
         plan.manifest.cold_reused_bytes = cold_reused_bytes;
-        for dir in dirs_to_sync {
-            Self::sync_dir(&dir).wrap_err_with(|| {
-                format!(
-                    "failed to sync cold shard directory {path}",
-                    path = dir.display()
-                )
-            })?;
-        }
         let persisted_manifest = self.persist_manifest(&plan, &staging_dir)?;
-        Self::sync_dir(&staging_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync staging directory {path}",
-                path = staging_dir.display()
-            )
-        })?;
         let backup = if plan.snapshot_dir.exists() {
             let backup_path = plan.snapshot_dir.with_extension("bak");
             if backup_path.exists() {
@@ -993,20 +963,6 @@ impl TieredStateBackend {
                 path = plan.snapshot_dir.display()
             )
         })?;
-        Self::sync_dir(&plan.snapshot_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync snapshot directory {path}",
-                path = plan.snapshot_dir.display()
-            )
-        })?;
-        if let Some(parent) = plan.snapshot_dir.parent() {
-            Self::sync_dir(parent).wrap_err_with(|| {
-                format!(
-                    "failed to sync snapshot parent {path}",
-                    path = parent.display()
-                )
-            })?;
-        }
         if let Some(backup_path) = backup
             && let Err(err) = fs::remove_dir_all(&backup_path)
         {
@@ -1049,10 +1005,8 @@ impl TieredStateBackend {
         let mut cold_bytes_total: u64 = 0;
         let mut cold_reused_entries: usize = 0;
         let mut cold_reused_bytes: u64 = 0;
-        let mut dirs_to_sync = BTreeSet::new();
         for cold in &plan.cold_entries {
             let abs_path = staging_dir.join(&cold.rel_path);
-            let mut parent_dirs = Vec::new();
             if let Some(parent) = abs_path.parent() {
                 fs::create_dir_all(parent).wrap_err_with(|| {
                     format!(
@@ -1060,12 +1014,6 @@ impl TieredStateBackend {
                         dir = parent.display()
                     )
                 })?;
-                for ancestor in parent.ancestors() {
-                    parent_dirs.push(ancestor.to_path_buf());
-                    if ancestor == staging_dir {
-                        break;
-                    }
-                }
             }
             let mut payload_len = None;
             let mut reused = false;
@@ -1110,12 +1058,6 @@ impl TieredStateBackend {
                         path = abs_path.display()
                     )
                 })?;
-                file.get_ref().sync_all().wrap_err_with(|| {
-                    format!(
-                        "failed to sync cold shard {path}",
-                        path = abs_path.display()
-                    )
-                })?;
                 payload.len() as u64
             };
             cold_bytes_total = cold_bytes_total.saturating_add(payload_len);
@@ -1130,28 +1072,11 @@ impl TieredStateBackend {
                 meta.last_cold_snapshot = plan.manifest.snapshot_index;
                 meta.last_cold_rel_path = Some(cold.rel_path.clone());
             }
-            for dir in parent_dirs {
-                dirs_to_sync.insert(dir);
-            }
         }
         plan.manifest.cold_bytes_total = cold_bytes_total;
         plan.manifest.cold_reused_entries = cold_reused_entries;
         plan.manifest.cold_reused_bytes = cold_reused_bytes;
-        for dir in dirs_to_sync {
-            Self::sync_dir(&dir).wrap_err_with(|| {
-                format!(
-                    "failed to sync cold shard directory {path}",
-                    path = dir.display()
-                )
-            })?;
-        }
         let persisted_manifest = self.persist_manifest(&plan, &staging_dir)?;
-        Self::sync_dir(&staging_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync staging directory {path}",
-                path = staging_dir.display()
-            )
-        })?;
         let backup = if plan.snapshot_dir.exists() {
             let backup_path = plan.snapshot_dir.with_extension("bak");
             if backup_path.exists() {
@@ -1178,20 +1103,6 @@ impl TieredStateBackend {
                 path = plan.snapshot_dir.display()
             )
         })?;
-        Self::sync_dir(&plan.snapshot_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync snapshot directory {path}",
-                path = plan.snapshot_dir.display()
-            )
-        })?;
-        if let Some(parent) = plan.snapshot_dir.parent() {
-            Self::sync_dir(parent).wrap_err_with(|| {
-                format!(
-                    "failed to sync snapshot parent {path}",
-                    path = parent.display()
-                )
-            })?;
-        }
         if let Some(backup_path) = backup
             && let Err(err) = fs::remove_dir_all(&backup_path)
         {
@@ -1996,6 +1907,11 @@ impl TieredStateBackend {
             GlobalBeaconPulse,
             world.global_beacon_pulses
         );
+        collect_map!(
+            TieredSegment::PrivateSettlementPadding,
+            PrivateSettlementPadding,
+            world.private_settlement_padding
+        );
         Ok(())
     }
     #[cfg(test)]
@@ -2158,12 +2074,6 @@ impl TieredStateBackend {
         index.chunks_written = writes.len();
         index.chunk_bytes_written = Self::write_manifest_chunks(&writes)?;
         index.chunk_count = chunk_rows.len();
-        Self::sync_dir(&chunk_dir).wrap_err_with(|| {
-            format!(
-                "failed to sync manifest chunk directory {path}",
-                path = chunk_dir.display()
-            )
-        })?;
         Self::write_manifest(staging_dir, &index)?;
         iroha_logger::debug!(
             snapshot = manifest.snapshot_index,
@@ -2202,53 +2112,12 @@ impl TieredStateBackend {
             }
         }
     }
-    /// Write and sync `writes` from up to [`MANIFEST_CHUNK_WRITERS`] threads and
-    /// return the bytes written. Every file is synced before this returns, so the
-    /// directory sync and the publication that follow still find durable chunks.
+    /// Write every chunk of `writes` and return the bytes written. The first chunk that
+    /// cannot be written ends the snapshot before its directory is published.
     fn write_manifest_chunks(writes: &[ManifestChunkWrite<'_>]) -> Result<u64> {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        // Each writer takes the next unwritten chunk until none is left or one fails.
-        let write_some = || -> Result<u64> {
-            let mut bytes = 0_u64;
-            while !failed.load(Ordering::Relaxed) {
-                let Some(chunk) = writes.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                    break;
-                };
-                match Self::write_manifest_chunk(&chunk.path, &chunk.prefix, &chunk.rows) {
-                    Ok(written) => bytes = bytes.saturating_add(written),
-                    Err(err) => {
-                        failed.store(true, Ordering::Relaxed);
-                        return Err(err);
-                    }
-                }
-            }
-            Ok(bytes)
-        };
-        std::thread::scope(|scope| {
-            // The calling thread writes too, so a failed spawn only costs parallelism.
-            let helpers = (1..MANIFEST_CHUNK_WRITERS.min(writes.len()))
-                .map_while(|_| {
-                    std::thread::Builder::new()
-                        .name("tiered-manifest-chunk".to_owned())
-                        .stack_size(MANIFEST_CHUNK_WRITER_STACK_BYTES)
-                        .spawn_scoped(scope, &write_some)
-                        .ok()
-                })
-                .collect::<Vec<_>>();
-            let mut result = write_some();
-            for helper in helpers {
-                let helped = helper
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                result = match (result, helped) {
-                    (Ok(total), Ok(bytes)) => Ok(total.saturating_add(bytes)),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                };
-            }
-            result
+        writes.iter().try_fold(0_u64, |bytes, chunk| {
+            Self::write_manifest_chunk(&chunk.path, &chunk.prefix, &chunk.rows)
+                .map(|written| bytes.saturating_add(written))
         })
     }
     fn write_manifest_chunk(
@@ -2287,12 +2156,6 @@ impl TieredStateBackend {
                 path = path.display()
             )
         })?;
-        file.sync_data().wrap_err_with(|| {
-            format!(
-                "failed to sync manifest chunk {path}",
-                path = path.display()
-            )
-        })?;
         Ok(bytes.len() as u64)
     }
     fn write_manifest(snapshot_dir: &Path, index: &TieredManifestIndex) -> Result<()> {
@@ -2325,12 +2188,6 @@ impl TieredStateBackend {
                 path = temp_path.display()
             )
         })?;
-        file.sync_data().wrap_err_with(|| {
-            format!(
-                "failed to sync manifest temp file {path}",
-                path = temp_path.display()
-            )
-        })?;
         fs::rename(&temp_path, &manifest_path).wrap_err_with(|| {
             format!(
                 "failed to promote manifest file {path}",
@@ -2352,7 +2209,6 @@ impl TieredStateBackend {
         if self.max_snapshots == 0 {
             return Ok(());
         }
-        let mut pruned = false;
         let mut entries = fs::read_dir(root)
             .wrap_err_with(|| {
                 format!(
@@ -2379,17 +2235,8 @@ impl TieredStateBackend {
                         path = entry.path().display()
                     )
                 })?;
-                pruned = true;
             }
             entries.remove(0);
-        }
-        if pruned {
-            Self::sync_dir(root).wrap_err_with(|| {
-                format!(
-                    "failed to sync tiered snapshot root after prune {path}",
-                    path = root.display()
-                )
-            })?;
         }
         Ok(())
     }
@@ -2427,7 +2274,6 @@ impl TieredStateBackend {
             total_bytes = total_bytes.saturating_add(size);
             sizes.push((idx, path, size));
         }
-        let mut pruned = false;
         while total_bytes > max_bytes && sizes.len() > 1 {
             let (idx, path, size) = sizes.remove(0);
             if let Some(da_root) = self.da_store_root_for_offload() {
@@ -2442,7 +2288,6 @@ impl TieredStateBackend {
                 })?;
             }
             total_bytes = total_bytes.saturating_sub(size);
-            pruned = true;
         }
         if total_bytes > max_bytes && sizes.len() == 1 {
             let (_, path, size) = &sizes[0];
@@ -2452,14 +2297,6 @@ impl TieredStateBackend {
                 path = %path.display(),
                 "tiered-state: cold snapshot exceeds configured byte budget"
             );
-        }
-        if pruned {
-            Self::sync_dir(root).wrap_err_with(|| {
-                format!(
-                    "failed to sync tiered snapshot root after cold prune {path}",
-                    path = root.display()
-                )
-            })?;
         }
         Ok(())
     }
@@ -2632,26 +2469,7 @@ impl TieredStateBackend {
             })?;
         }
         match fs::hard_link(source, dest) {
-            Ok(()) => {
-                // Windows FlushFileBuffers requires a writable file handle.
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(cfg!(windows))
-                    .open(dest)
-                    .wrap_err_with(|| {
-                        format!(
-                            "failed to open hard-linked cold shard {path} for syncing",
-                            path = dest.display()
-                        )
-                    })?;
-                file.sync_all().wrap_err_with(|| {
-                    format!(
-                        "failed to sync hard-linked cold shard {path}",
-                        path = dest.display()
-                    )
-                })?;
-                Ok(Some(metadata.len()))
-            }
+            Ok(()) => Ok(Some(metadata.len())),
             Err(link_err) => {
                 iroha_logger::debug!(
                     ?link_err,
@@ -2664,22 +2482,6 @@ impl TieredStateBackend {
                         "failed to copy cold shard from {source} to {dest}",
                         source = source.display(),
                         dest = dest.display()
-                    )
-                })?;
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(cfg!(windows))
-                    .open(dest)
-                    .wrap_err_with(|| {
-                        format!(
-                            "failed to open copied cold shard {path} for syncing",
-                            path = dest.display()
-                        )
-                    })?;
-                file.sync_all().wrap_err_with(|| {
-                    format!(
-                        "failed to sync copied cold shard {path}",
-                        path = dest.display()
                     )
                 })?;
                 Ok(Some(bytes))
@@ -2836,8 +2638,8 @@ mod measured_bytes_impls {
             AxtAssetIncarnationV1, AxtHandleBudgetRecord, AxtHandleCounterRecord, AxtPolicyEntry,
             AxtReplayRecord, AxtSourceTransferReplayRecordV1, LanePrivacyMerkleWitness,
             LanePrivacyProof, LanePrivacyWitness, PrivateSettlementAbortReceiptV1,
-            PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolStateV1,
-            PrivateSettlementReceiptV1, UniversalAccountId,
+            PrivateSettlementPaddingRevisionV1, PrivateSettlementPoolGovernanceProjectionV1,
+            PrivateSettlementPoolStateV1, PrivateSettlementReceiptV1, UniversalAccountId,
         },
         nft::NftData,
         permission::Permission,
@@ -2945,6 +2747,7 @@ mod measured_bytes_impls {
         AxtHandleCounterRecord,
         AxtPolicyEntry,
         PrivateSettlementFinalizationReferenceV1,
+        PrivateSettlementPaddingRevisionV1,
     );
     macro_rules! impl_measured_bytes_canonical {
         ($($ty:ty),+ $(,)?) => {
@@ -3438,9 +3241,8 @@ mod measured_bytes_impls {
     }
     impl MeasuredBytes for AccountId {
         fn measured_bytes(&self) -> usize {
-            let mut total = size_of::<AccountId>();
-            total = total.saturating_add(self.controller.measured_bytes_extra());
-            total
+            // The fixed-size 50-byte ID has no heap extra.
+            size_of::<AccountId>()
         }
     }
     impl MeasuredBytes for AssetDefinitionId {
@@ -3505,9 +3307,7 @@ mod measured_bytes_impls {
         fn measured_bytes(&self) -> usize {
             let mut total = size_of::<AccountRekeyRecord>();
             total = total.saturating_add(self.label.measured_bytes_extra());
-            total = total.saturating_add(self.active_signatory.measured_bytes_extra());
             total = total.saturating_add(self.previous_account_ids.measured_bytes_extra());
-            total = total.saturating_add(self.previous_signatories.measured_bytes_extra());
             total = total.saturating_add(self.transition_provenance.measured_bytes_extra());
             total
         }
@@ -4256,7 +4056,15 @@ mod measured_bytes_impls {
                 )
                 .saturating_add(self.readiness.capacity().saturating_mul(size_of::<
                     iroha_data_model::nexus::ValidatorCommitteeSeatReadinessV1,
-                >()));
+                >()))
+                .saturating_add(
+                    self.pq_readiness
+                        .capacity()
+                        .saturating_mul(size_of::<iroha_data_model::nexus::PqSeatReadinessV1>()),
+                );
+            for ready in &self.pq_readiness {
+                bytes = bytes.saturating_add(ready.signature.measured_bytes_extra());
+            }
             for seat in &preparation.committee {
                 bytes = bytes
                     .saturating_add(seat.validator.measured_bytes_extra())
@@ -4422,6 +4230,7 @@ enum TieredSegment {
     GlobalBeaconActiveSession,
     GlobalBeaconLatestPulse,
     GlobalBeaconPulses,
+    PrivateSettlementPadding,
 }
 /// Every tiered segment in key-handle declaration order: segment variant, key-handle variant,
 /// on-disk directory name and backing `World` storage field. Each consumer expands its own
@@ -4500,6 +4309,7 @@ macro_rules! tiered_segment_table {
             GlobalBeaconActiveSession, GlobalBeaconActiveSession, "global_beacon_active_session", global_beacon_active_session;
             GlobalBeaconLatestPulse, GlobalBeaconLatestPulse, "global_beacon_latest_pulse", global_beacon_latest_pulse;
             GlobalBeaconPulses, GlobalBeaconPulse, "global_beacon_pulses", global_beacon_pulses;
+            PrivateSettlementPadding, PrivateSettlementPadding, "private_settlement_padding", private_settlement_padding;
         }
     };
 }
@@ -4515,6 +4325,59 @@ impl TieredSegment {
         tiered_segment_table!(dir_names)
     }
 }
+
+/// Recognize the only two leaf layouts the tiered writer can hard-link between
+/// published snapshots. The replay caller must independently verify the root,
+/// every alias and the native custody of the original.
+#[cfg(windows)]
+pub(crate) fn is_tiered_snapshot_leaf(
+    snapshot: &std::ffi::OsStr,
+    segment: &std::ffi::OsStr,
+    name: &std::ffi::OsStr,
+) -> bool {
+    let Some(index) = TieredStateBackend::parse_snapshot_dir_name(snapshot) else {
+        return false;
+    };
+    let (Some(segment), Some(name)) = (segment.to_str(), name.to_str()) else {
+        return false;
+    };
+    // prepare_snapshot increments the counter before naming the first directory.
+    if index == 0 {
+        return false;
+    }
+    let lower_hex = |value: &str| {
+        value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if segment == MANIFEST_CHUNK_DIR {
+        return name.strip_suffix(".json").is_some_and(|prefix| {
+            (1..=usize::from(MANIFEST_CHUNK_MAX_DIGITS)).contains(&prefix.len())
+                && lower_hex(prefix)
+        });
+    }
+    macro_rules! is_segment {
+        ($($segment:ident, $handle:ident, $dir:literal, $field:ident;)*) => {
+            matches!(segment, $($dir)|*)
+        };
+    }
+    if !tiered_segment_table!(is_segment) {
+        return false;
+    }
+    let Some((origin, hash)) = name
+        .strip_suffix(".bin")
+        .and_then(|stem| stem.split_once('-'))
+    else {
+        return false;
+    };
+    // Reuse retains the unpadded index of the snapshot that first wrote the key.
+    !origin.starts_with('0')
+        && origin.bytes().all(|b| b.is_ascii_digit())
+        && origin.parse::<u64>().is_ok_and(|first| first <= index)
+        && hash.len() == 64
+        && lower_hex(hash)
+}
+
 impl norito::json::JsonSerialize for TieredSegment {
     fn json_serialize(&self, out: &mut String) {
         norito::json::JsonSerialize::json_serialize(&self.dir_name(), out);
@@ -4813,6 +4676,7 @@ pub enum TieredKeyHandle {
     GlobalBeaconActiveSession(u64),
     GlobalBeaconLatestPulse(u64),
     GlobalBeaconPulse([u8; 32]),
+    PrivateSettlementPadding(iroha_data_model::nexus::PrivateSettlementPaddingKeyV1),
 }
 impl TieredKeyHandle {
     fn segment(&self) -> TieredSegment {
@@ -4902,6 +4766,7 @@ impl TieredKeyHandle {
             | TieredKeyHandle::ValidatorCommitteeTransition(key)
             | TieredKeyHandle::GlobalBeaconActiveSession(key) => norito::codec::Encode::encode(key),
             TieredKeyHandle::TimedOvnEvidence(key) => norito::codec::Encode::encode(key),
+            TieredKeyHandle::PrivateSettlementPadding(key) => norito::codec::Encode::encode(key),
         }
     }
     fn entry_id(&self) -> (TieredEntryId, Vec<u8>) {
@@ -5125,6 +4990,9 @@ impl fmt::Display for TieredKeyHandle {
             }
             TieredKeyHandle::GlobalBeaconPulse(id) => {
                 write!(f, "global_beacon_pulse:{}", id.encode_hex::<String>())
+            }
+            TieredKeyHandle::PrivateSettlementPadding(id) => {
+                write!(f, "private_settlement_padding:{id:?}")
             }
         }
     }
@@ -5359,6 +5227,58 @@ include!("tiered_hot_byte_accounting.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tiered_snapshot_leaf_matches_only_published_reuse_names() {
+        use std::ffi::OsStr;
+
+        let admits = |snapshot: &str, segment: &str, name: &str| {
+            is_tiered_snapshot_leaf(OsStr::new(snapshot), OsStr::new(segment), OsStr::new(name))
+        };
+        let current = "00000000000000000012";
+        for prefix in ["0", "0a", "00f", "fff"] {
+            assert!(admits(current, "manifest", &format!("{prefix}.json")));
+        }
+        for name in [
+            ".json",
+            "A.json",
+            "abg.json",
+            "1234.json",
+            "0.JSON",
+            "0.json:stream",
+            "manifest.json",
+        ] {
+            assert!(!admits(current, "manifest", name), "{name}");
+        }
+        for snapshot in [
+            "12",
+            "00000000000000000000",
+            "00000000000000000012.bak",
+            "00000000000000000012.staging",
+            "18446744073709551616",
+        ] {
+            assert!(!admits(snapshot, "manifest", "0.json"), "{snapshot}");
+        }
+        let hash = hex::encode([0xab_u8; 32]);
+        let segment = TieredSegment::Accounts.dir_name();
+        let reused = format!("1-{hash}.bin");
+        assert!(admits(current, segment, &reused));
+        assert!(admits(current, segment, &format!("12-{hash}.bin")));
+        for other in ["manifest", "Accounts", "not_a_segment", "accounts/nested"] {
+            assert!(!admits(current, other, &reused), "{other}");
+        }
+        for origin in ["0", "+1", "01", "13", "18446744073709551616"] {
+            assert!(!admits(current, segment, &format!("{origin}-{hash}.bin")));
+        }
+        assert!(!admits(current, segment, &format!("1-{}.bin", &hash[..63])));
+        assert!(!admits(
+            current,
+            segment,
+            &format!("1-{}.bin", hash.to_uppercase())
+        ));
+        assert!(!admits(current, segment, &format!("1-{hash}.bin.extra")));
+    }
 
     /// Order-independent form of a manifest: its summary and sorted row bytes.
     fn canonical_manifest(
@@ -6618,6 +6538,95 @@ mod tests {
     }
 
     #[test]
+    fn private_settlement_padding_survives_incremental_and_full_tiered_capture() {
+        use crate::private_settlement::state::PrivateSettlementPoolGovernanceExtV1 as _;
+        use iroha_data_model::nexus::{
+            PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1,
+            PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
+        };
+
+        let fixture = crate::private_settlement::sidecar_store::tests::sidecar_fixture();
+        let projection =
+            PrivateSettlementPoolGovernanceProjectionV1::from_restricted(&fixture.pool_governance)
+                .unwrap();
+        let key = PrivateSettlementPaddingKeyV1 {
+            pool: PrivateSettlementPoolKeyV1 {
+                route: projection.route,
+                pool_id: projection.pool_id,
+            },
+            revision: projection.lifecycle.governance_revision,
+        };
+        let row = PrivateSettlementPaddingRevisionV1 {
+            governance: projection.current_public_revision(),
+            capsule_padding: fixture.sidecar.policy.body.capsule_padding,
+        };
+        let world = World::default();
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING.module,
+        )
+        .unwrap();
+        let temp = tempdir().unwrap();
+        let mut backend =
+            TieredStateBackend::new(true, 0, 1, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        backend.record_world_snapshot(&world).unwrap();
+        let mut block = world.block();
+        block
+            .private_settlement_governance
+            .insert(key.pool, projection);
+        block.private_settlement_padding.insert(key, row);
+        let diff = block.tiered_snapshot_diff();
+        let handle = diff
+            .entries()
+            .iter()
+            .find(|entry| matches!(entry, TieredKeyHandle::PrivateSettlementPadding(id) if *id == key))
+            .expect("the added revision is tracked independently of governance");
+        assert_eq!(
+            handle.to_string(),
+            format!("private_settlement_padding:{key:?}")
+        );
+        let updates = block.tiered_snapshot_payload();
+        block.commit();
+
+        let public_bytes = json::to_vec(&row).unwrap();
+        assert!(handle.encode_value(&world).unwrap() == public_bytes);
+        assert_eq!(
+            handle.measure_value(&world).unwrap(),
+            Some((sha256(&public_bytes), std::mem::size_of_val(&row)))
+        );
+        let check_spill = |backend: &TieredStateBackend| {
+            let manifest = backend.last_manifest().unwrap();
+            assert_persisted_manifest_matches(temp.path(), manifest);
+            let entry = manifest
+                .cold_entries
+                .iter()
+                .find(|entry| entry.segment == TieredSegment::PrivateSettlementPadding)
+                .expect("public padding revision is present in its own segment");
+            assert_eq!(entry.key_payload, norito::codec::Encode::encode(&key));
+            assert_eq!(entry.value_size_bytes, std::mem::size_of_val(&row));
+            let bytes = backend
+                .read_cold_payload(manifest.snapshot_index, entry)
+                .unwrap()
+                .unwrap();
+            assert!(bytes == public_bytes, "only the public revision may spill");
+            assert_eq!(
+                json::from_slice::<PrivateSettlementPaddingRevisionV1>(&bytes).unwrap(),
+                row
+            );
+        };
+        backend
+            .record_world_snapshot_with_payload(&updates)
+            .unwrap();
+        check_spill(&backend);
+        // A complete capture also retains revisions untouched by this block.
+        let full = world.block().tiered_snapshot_payload_with_scope(true);
+        backend.record_world_snapshot_with_payload(&full).unwrap();
+        check_spill(&backend);
+        backend.record_world_snapshot(&world).unwrap();
+        check_spill(&backend);
+    }
+
+    #[test]
     fn private_settlement_projection_persists_in_every_tiered_segment() {
         let temp = tempdir().expect("tmpdir");
         let root = temp.path().to_path_buf();
@@ -7254,7 +7263,7 @@ mod tests {
         assert_eq!(manifest_chunk_prefix(0xa, 3), "00a");
     }
     #[test]
-    fn manifest_chunk_writers_write_every_chunk_or_fail_without_truncating() {
+    fn manifest_chunks_are_all_written_or_fail_without_truncating() {
         let temp = tempdir().expect("tmpdir");
         let writes = |dir: &Path| {
             fs::create_dir_all(dir).expect("chunk directory");
@@ -7269,7 +7278,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // More chunks than writer threads: every one is written exactly once.
         let fresh = writes(&temp.path().join("fresh"));
         let bytes = TieredStateBackend::write_manifest_chunks(&fresh).expect("write every chunk");
         let mut on_disk = 0;
@@ -7293,9 +7301,9 @@ mod tests {
     /// Manifest bytes per snapshot at Taira's scale, where the previous format
     /// wrote one 173 MB file per block. Run it explicitly, in release:
     /// `cargo test --release -p iroha_core --lib manifest_bytes_at_taira_scale -- --ignored --nocapture`.
-    /// `snapshot` is the whole snapshot with this format; `v1 persist` encodes,
-    /// writes and syncs the previous single-file manifest on the same disk, which
-    /// the previous format did in addition to the shared planning work.
+    /// `snapshot` is the whole snapshot with this format; `v1 persist` encodes and
+    /// writes the previous single-file manifest on the same disk, which the previous
+    /// format did in addition to the shared planning work.
     #[test]
     #[ignore = "measurement with 266k rows; run explicitly"]
     fn manifest_bytes_at_taira_scale() {
@@ -7316,7 +7324,6 @@ mod tests {
             let v1 = json::to_vec(manifest).expect("encode v1 manifest");
             let mut file = fs::File::create(&v1_path).expect("create v1 manifest");
             file.write_all(&v1).expect("write v1 manifest");
-            file.sync_data().expect("sync v1 manifest");
             drop(file);
             let v1_bytes = v1.len();
             println!(
@@ -7785,7 +7792,7 @@ mod tests {
         fs::write(&source, payload).expect("write cold payload");
         assert_eq!(
             TieredStateBackend::try_reuse_cold_payload(&source, &destination)
-                .expect("flush reused native payload"),
+                .expect("reuse native payload"),
             Some(payload.len() as u64)
         );
         TieredStateBackend::sync_dir(directory.path())

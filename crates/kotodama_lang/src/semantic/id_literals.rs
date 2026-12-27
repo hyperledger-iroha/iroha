@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn account_literals_report_chain_discriminant_and_width_problems() {
-        let literal = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let literal = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         validate(PointerConstructor::AccountId, literal, SORA).expect("canonical sora literal");
         let network = validate(PointerConstructor::AccountId, literal, TEST)
             .expect_err("sora literal under the test discriminant");
@@ -232,7 +232,7 @@ mod tests {
             network.message,
             "AccountId literal is encoded for chain discriminant 753 but this build targets 369 (ERR_UNEXPECTED_NETWORK_PREFIX)"
         );
-        let widened = literal.replace('ﾛ', "ロ").replace('ﾉ', "ノ");
+        let widened = literal.replace('ｷ', "キ").replace('ｺ', "コ");
         let width = validate(PointerConstructor::AccountId, &widened, SORA)
             .expect_err("full-width kana are not canonical");
         assert_eq!(width.canonical.as_deref(), Some(literal));

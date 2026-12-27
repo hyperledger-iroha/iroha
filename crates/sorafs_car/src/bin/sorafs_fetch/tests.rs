@@ -1,15 +1,20 @@
 //! CLI fetch, integrity, streaming-output and provider-metadata regression tests.
 
 use super::*;
-use ed25519_dalek::{PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH, SigningKey};
+use base64::Engine as _;
+use ed25519_dalek::{PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH, Signer, SigningKey};
+use iroha_crypto::HybridSuite;
 use norito::to_bytes;
 use sorafs_car::multi_fetch::{
     ChunkReceipt, FetchOutcome, FetchProvider, ProviderId, ProviderReport,
 };
 use sorafs_manifest::{
-    AdvertEndpoint, AdvertSignature, CapabilityTlv, EndpointKind, PROVIDER_ADVERT_VERSION_V1,
-    PathDiversityPolicy, ProviderAdvertBodyV1, QosHints, RendezvousTopic, SignatureAlgorithm,
-    StakePointer, hybrid_envelope::HybridKemBundleV1,
+    AdvertEndpoint, AdvertSignature, CapabilityTlv, DagCodecId, EndpointKind, ManifestBuilder,
+    PROVIDER_ADVERT_VERSION_V1, PathDiversityPolicy, PinPolicy, ProviderAdvertBodyV1, QosHints,
+    RendezvousTopic, SignatureAlgorithm, StakePointer,
+    hybrid_envelope::{
+        HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, HybridKemBundleV1, HybridPayloadEnvelopeV1,
+    },
 };
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tempfile::NamedTempFile;
@@ -140,7 +145,7 @@ fn output_spool_rejects_symlink_output() {
     );
     assert_eq!(fs::read(&target_path).expect("read target"), b"unchanged");
 }
-fn sample_gateway_manifest_envelope() -> HybridPayloadEnvelopeV1 {
+fn sample_hybrid_manifest_envelope() -> HybridPayloadEnvelopeV1 {
     HybridPayloadEnvelopeV1 {
         version: HYBRID_PAYLOAD_ENVELOPE_VERSION_V1,
         suite: HybridSuite::X25519MlKem768ChaCha20Poly1305.to_string(),
@@ -152,7 +157,7 @@ fn sample_gateway_manifest_envelope() -> HybridPayloadEnvelopeV1 {
         ciphertext: vec![42; 16],
     }
 }
-fn encode_gateway_manifest_envelope(envelope: &HybridPayloadEnvelopeV1) -> String {
+fn encode_hybrid_manifest_envelope(envelope: &HybridPayloadEnvelopeV1) -> String {
     let bytes = to_bytes(envelope).expect("encode envelope");
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -263,8 +268,60 @@ fn verify_provider_advert_signature_rejects_all_zero_signature_material() {
         .expect_err("all-zero signature material must be rejected");
     assert!(err.contains("all zero"), "unexpected error: {err}");
 }
-fn sample_gateway_manifest_envelope_b64() -> String {
-    encode_gateway_manifest_envelope(&sample_gateway_manifest_envelope())
+fn sample_gateway_approval() -> (ManifestV1, String) {
+    let key = SigningKey::from_bytes(&[0x51; 32]);
+    let mut manifest = ManifestBuilder::new()
+        .root_cid(sorafs_manifest::canonical_manifest_root_cid([0xA1; 32]))
+        .dag_codec(DagCodecId(chunker_registry::MANIFEST_DAG_CODEC))
+        .chunking_from_registry(sorafs_manifest::chunker_registry::default_descriptor().id)
+        .chunk_digest_sha3_256([0xA2; 32])
+        .por_root([0xA3; 32])
+        .content_length(1024)
+        .car_digest([0xA4; 32])
+        .car_size(2048)
+        .pin_policy(PinPolicy::default())
+        .build()
+        .unwrap();
+    let unsigned_digest = manifest.digest().unwrap();
+    manifest
+        .governance
+        .council_signatures
+        .push(sorafs_manifest::CouncilSignature {
+            signer: key.verifying_key().to_bytes(),
+            signature: key.sign(unsigned_digest.as_bytes()).to_bytes().to_vec(),
+        });
+    let digest = manifest.digest().unwrap();
+    assert_ne!(digest, unsigned_digest);
+    let signature = Map::from_iter([
+        ("algorithm".into(), Value::from("ed25519")),
+        (
+            "signer".into(),
+            Value::from(hex::encode(key.verifying_key().to_bytes())),
+        ),
+        (
+            "signature".into(),
+            Value::from(hex::encode(key.sign(digest.as_bytes()).to_bytes())),
+        ),
+    ]);
+    let envelope = Value::Object(Map::from_iter([
+        (
+            "manifest_blake3".into(),
+            Value::from(hex::encode(digest.as_bytes())),
+        ),
+        (
+            "chunk_digest_sha3_256".into(),
+            Value::from(hex::encode(manifest.chunk_digest_sha3_256)),
+        ),
+        ("profile".into(), Value::from("sorafs.sf1@1.0.0")),
+        (
+            "signatures".into(),
+            Value::Array(vec![Value::Object(signature)]),
+        ),
+    ]));
+    (
+        manifest,
+        base64::engine::general_purpose::STANDARD.encode(norito::json::to_vec(&envelope).unwrap()),
+    )
 }
 #[test]
 fn runtime_provider_counts_reports_direct_and_gateway_lengths() {
@@ -744,37 +801,114 @@ fn scoreboard_metadata_records_anonymity_policy_labels() {
 }
 #[test]
 fn gateway_manifest_flag_requires_gateway_providers() {
-    let envelope = sample_gateway_manifest_envelope_b64();
+    let (manifest, envelope) = sample_gateway_approval();
     assert!(
-        !gateway_manifest_present(&Some(envelope.clone()), false),
+        !gateway_manifest_present(&Some(envelope.clone()), false, Some(&manifest)),
         "presence flag should be false when no gateway providers are active"
     );
-    assert!(gateway_manifest_present(&Some(envelope), true));
+    assert!(
+        !gateway_manifest_present(&Some(envelope.clone()), true, None),
+        "evidence cannot bind an absent manifest"
+    );
+    assert!(gateway_manifest_present(
+        &Some(envelope),
+        true,
+        Some(&manifest)
+    ));
 }
 #[test]
-fn gateway_manifest_flag_rejects_unknown_suite() {
-    let mut envelope = sample_gateway_manifest_envelope();
-    envelope.suite = "unknown-suite".to_string();
-    let encoded = encode_gateway_manifest_envelope(&envelope);
-    assert!(!gateway_manifest_present(&Some(encoded), true));
+fn gateway_manifest_flag_rejects_hybrid_payloads() {
+    let (manifest, _) = sample_gateway_approval();
+    let mut hybrid = sample_hybrid_manifest_envelope();
+    for suite in [
+        HybridSuite::X25519MlKem768ChaCha20Poly1305.to_string(),
+        "unknown-suite".into(),
+    ] {
+        hybrid.suite = suite;
+        let encoded = encode_hybrid_manifest_envelope(&hybrid);
+        assert!(!gateway_manifest_present(
+            &Some(encoded),
+            true,
+            Some(&manifest)
+        ));
+    }
 }
 #[test]
 fn gateway_manifest_flag_ignores_blank_values() {
-    assert!(!gateway_manifest_present(&Some("   ".to_string()), true));
-    assert!(!gateway_manifest_present(&None, true));
+    let (manifest, _) = sample_gateway_approval();
+    for value in [Some(String::new()), Some("   ".to_string()), None] {
+        assert!(!gateway_manifest_present(&value, true, Some(&manifest)));
+    }
 }
 #[test]
-fn gateway_manifest_flag_rejects_non_norito_payloads() {
-    let bogus = base64::engine::general_purpose::STANDARD.encode(b"not-an-envelope");
-    assert!(!gateway_manifest_present(&Some(bogus), true));
+fn gateway_manifest_flag_rejects_non_approval_json_and_raw_manifest() {
+    let (manifest, _) = sample_gateway_approval();
+    for bytes in [
+        b"not-an-envelope".to_vec(),
+        b"{}".to_vec(),
+        manifest.encode().unwrap(),
+    ] {
+        let bogus = base64::engine::general_purpose::STANDARD.encode(bytes);
+        assert!(!gateway_manifest_present(
+            &Some(bogus),
+            true,
+            Some(&manifest)
+        ));
+    }
 }
 #[test]
-fn gateway_manifest_flag_rejects_invalid_base64() {
+fn gateway_manifest_flag_rejects_invalid_or_unbounded_base64() {
+    let (manifest, envelope) = sample_gateway_approval();
+    for invalid in [
+        "not-base64!?".to_string(),
+        "A".repeat(64 * 1024 + 1),
+        format!(" {envelope}"),
+    ] {
+        assert!(!gateway_manifest_present(
+            &Some(invalid),
+            true,
+            Some(&manifest)
+        ));
+    }
+}
+#[test]
+fn gateway_manifest_flag_requires_exact_manifest_binding() {
+    let (mut manifest, envelope) = sample_gateway_approval();
+    manifest.content_length += 1;
     assert!(!gateway_manifest_present(
-        &Some("not-base64!?".to_string()),
-        true
+        &Some(envelope),
+        true,
+        Some(&manifest)
     ));
 }
+#[test]
+fn gateway_cid_and_manifest_id_bind_exact_canonical_manifest() {
+    let (manifest, _) = sample_gateway_approval();
+    let digest = hex::encode(manifest.digest().unwrap().as_bytes());
+    let root = hex::encode(&manifest.root_cid);
+    assert_eq!(root.len(), 72);
+    assert_eq!(
+        resolve_gateway_manifest_cid(&manifest, &digest, None).unwrap(),
+        root
+    );
+    assert_eq!(
+        resolve_gateway_manifest_cid(&manifest, &digest, Some(&root)).unwrap(),
+        root
+    );
+    for invalid in [
+        digest.clone(),
+        root.to_ascii_uppercase(),
+        hex::encode(sorafs_manifest::canonical_manifest_root_cid([0xB1; 32])),
+    ] {
+        assert!(resolve_gateway_manifest_cid(&manifest, &digest, Some(&invalid)).is_err());
+    }
+    assert!(resolve_gateway_manifest_cid(&manifest, &"11".repeat(32), None).is_err());
+    let mut malformed = manifest;
+    malformed.root_cid[0] = 0;
+    let malformed_digest = hex::encode(malformed.digest().unwrap().as_bytes());
+    assert!(resolve_gateway_manifest_cid(&malformed, &malformed_digest, None).is_err());
+}
+
 #[test]
 fn classify_scoreboard_aliases_maps_provider_ids() {
     let eligible_entry = scoreboard::ScoreboardEntry {

@@ -107,7 +107,18 @@ fn credential_management_authority(auth: &OperatorAuth) -> u64 {
 fn write_credentials_fixture(data_dir: &Path, body: &str) {
     let path = operator_credentials_path(data_dir);
     let parent = path.parent().expect("credentials parent");
+    #[cfg(windows)]
+    iroha_fs::PrivateDirectory::open_or_create(parent)
+        .expect("private credential fixture directory")
+        .write_atomic(
+            CREDENTIALS_FILENAME,
+            body.as_bytes(),
+            iroha_fs::PublishMode::Replace,
+        )
+        .expect("write private credential fixture");
+    #[cfg(not(windows))]
     fs::create_dir_all(parent).expect("create credentials directory");
+    #[cfg(not(windows))]
     fs::write(&path, body).expect("write credentials fixture");
     #[cfg(unix)]
     {
@@ -1781,7 +1792,7 @@ fn credential_store_tightens_legacy_readable_directory_permissions() {
         0o700
     );
 }
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 #[test]
 fn credential_store_rejects_hard_link_destination() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -1812,7 +1823,38 @@ fn credential_store_creates_private_single_link_entries() {
     assert_eq!(file.mode() & 0o7777, 0o600);
     assert_eq!(file.nlink(), 1);
 }
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[cfg(windows)]
+#[test]
+fn credential_store_rejects_inherited_permissions_without_clobbering() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let path = operator_credentials_path(tempdir.path());
+    let parent = path.parent().unwrap();
+    fs::create_dir(parent).unwrap();
+    assert!(acquire_credential_store_lock(&path).is_err());
+    assert!(!parent.join(CREDENTIAL_LOCK_FILENAME).exists());
+    fs::remove_dir(parent).unwrap();
+    let _owner = acquire_credential_store_lock(&path).unwrap();
+    fs::write(&path, b"inherited permissions").unwrap();
+    assert!(read_credentials_file(&path, 1024).is_err());
+    assert!(persist_credentials(&path, &[]).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"inherited permissions");
+}
+#[cfg(windows)]
+#[test]
+fn credential_store_rejects_a_nonempty_lock_and_pins_its_directory() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let path = operator_credentials_path(tempdir.path());
+    let parent = path.parent().unwrap();
+    let owner = acquire_credential_store_lock(&path).unwrap();
+    assert!(fs::rename(parent, tempdir.path().join("displaced")).is_err());
+    assert!(fs::remove_file(parent.join(CREDENTIAL_LOCK_FILENAME)).is_err());
+    drop(owner);
+    let lock = parent.join(CREDENTIAL_LOCK_FILENAME);
+    fs::write(&lock, b"unexpected").unwrap();
+    assert!(acquire_credential_store_lock(&path).is_err());
+    assert_eq!(fs::read(lock).unwrap(), b"unexpected");
+}
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 #[test]
 fn credential_store_rejects_a_second_live_owner() {
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -1833,6 +1875,31 @@ fn credential_store_rejects_a_second_live_owner() {
     OperatorAuth::new(&(config), tempdir.path(), MaybeTelemetry::disabled())
         .expect("credential-store ownership is released on drop");
 }
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn credential_store_lock_release_does_not_wait_for_a_duplicate_descriptor() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let path = operator_credentials_path(tempdir.path());
+    let acquire = || {
+        acquire_credential_store_lock(&path)
+            .expect("lock credential store")
+            .expect("supported platform")
+    };
+    let owner = acquire();
+    // Model a descriptor inherited between fork and exec without spawning.
+    let duplicate = owner.file.try_clone().expect("duplicate lock descriptor");
+    drop(CredentialStoreLock {
+        file: duplicate.try_clone().expect("duplicate for non-owner"),
+        owner_pid: owner.owner_pid.wrapping_add(1),
+    });
+    assert!(acquire_credential_store_lock(&path).is_err());
+    drop(owner);
+    let successor = acquire();
+    drop(duplicate);
+    assert!(acquire_credential_store_lock(&path).is_err());
+    drop(successor);
+}
+
 #[cfg(any(target_vendor = "apple", target_os = "linux"))]
 #[test]
 fn credential_no_clobber_publication_preserves_racing_destination() {

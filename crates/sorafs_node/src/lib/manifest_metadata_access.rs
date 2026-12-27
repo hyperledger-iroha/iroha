@@ -28,8 +28,7 @@ impl NodeHandle {
     }
     /// Retrieve the deterministic preferred local manifest for a content CID.
     ///
-    /// The backend scans borrowed metadata and returns a handle to the selected result only, so a
-    /// CID lookup cannot allocate a snapshot proportional to every stored manifest.
+    /// The backend resolves an indexed candidate in logarithmic time and shares its descriptor.
     pub fn manifest_metadata_by_cid(
         &self,
         cid: &[u8],

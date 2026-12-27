@@ -372,11 +372,11 @@ impl FastJsonWrite for SmartContractCodeExecutorHashesFixtureDocument {
     }
 }
 fn render_smart_contract_code_executor_hashes_fixture(artifact: &[u8]) -> Result<String, String> {
-    // The default executor runs under the interface profile (the frozen baseline engine).
+    // The default executor runs under the ABI V1 interface profile.
     let profile = ivm::prebuilt_fixtures::EXECUTOR_FIXTURE_PROFILE;
     let parsed = ivm::ProgramMetadata::parse_for_profile(artifact, profile)
         .map_err(|error| format!("parse defaults/executor.to fixture: {error}"))?;
-    let layout = profile.engine().header_layout();
+    let layout = ivm::HEADER_LAYOUT;
     let abi_hash = artifact
         .get(layout.abi_hash_offset..layout.size)
         .ok_or_else(|| "defaults/executor.to fixture is missing its ABI hash".to_owned())?;
@@ -631,7 +631,7 @@ mod tests {
         let profile = ivm::prebuilt_fixtures::EXECUTOR_FIXTURE_PROFILE;
         let parsed = ivm::ProgramMetadata::parse_for_profile(&artifact, profile)
             .expect("parse default executor fixture");
-        let layout = profile.engine().header_layout();
+        let layout = ivm::HEADER_LAYOUT;
         let abi_hash_hex = hex::encode(&artifact[layout.abi_hash_offset..layout.size]);
         assert_eq!(abi_hash_hex, hex::encode(profile.abi_hash()));
         let rendered = render_smart_contract_code_executor_hashes_fixture(&artifact)

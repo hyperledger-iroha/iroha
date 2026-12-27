@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
+import hashlib
 import json
-import struct
-import sys
-from typing import Optional
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "check_android_fixtures.py"
-SPEC = importlib.util.spec_from_file_location("check_android_fixtures", MODULE_PATH)
-MODULE = importlib.util.module_from_spec(SPEC)
-assert SPEC and SPEC.loader  # pragma: no cover - defensive
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+import check_android_fixtures as MODULE
+from norito_fixture_builders import canonical_frame, encode_field, signed_transaction
+from norito_fixture_frame import (
+    SIGNED_TRANSACTION_SCHEMA,
+    TRANSACTION_PAYLOAD_SCHEMA,
+    decode_canonical_norito_frame,
+    iroha_hash_hex,
+    signed_transaction_entrypoint_hash_hex,
+)
+from norito_fixture_validation import validate_network_id
 
 TEST_NETWORK_ID = (
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
@@ -27,51 +29,20 @@ TEST_OTHER_NETWORK_ID = (
 )
 
 
-def _field(value: bytes) -> bytes:
-    return MODULE.compact_length(len(value)) + value
-
-
-def _signed_transaction(payload: bytes, signature: bytes) -> bytes:
-    return _field(signature) + _field(payload) + _field(b"\x00")
-
-
-def _crc64_xz(data: bytes) -> int:
-    crc = 0xFFFF_FFFF_FFFF_FFFF
-    for value in data:
-        crc ^= value
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xC96C_5795_D787_0F42 if crc & 1 else crc >> 1
-    return crc ^ 0xFFFF_FFFF_FFFF_FFFF
-
-
-def _canonical_frame(payload: bytes, schema: bytes) -> bytes:
-    return b"".join(
-        (
-            b"NRT0\x00\x00",
-            schema,
-            b"\x00",
-            struct.pack("<Q", len(payload)),
-            struct.pack("<Q", _crc64_xz(payload)),
-            b"\x02",
-            payload,
-        )
-    )
-
-
 def _payload_frame(payload: bytes) -> bytes:
-    return _canonical_frame(payload, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
+    return canonical_frame(payload, TRANSACTION_PAYLOAD_SCHEMA)
 
 
 def _signed_frame(signed: bytes) -> bytes:
-    return _canonical_frame(signed, MODULE.SIGNED_TRANSACTION_SCHEMA)
+    return canonical_frame(signed, SIGNED_TRANSACTION_SCHEMA)
 
 
 def _transaction_payload(
     suffix: bytes = b"", network_id: str = TEST_NETWORK_ID
 ) -> bytes:
     identity = bytes.fromhex(network_id[5:69])
-    domain = (0).to_bytes(4, "little") + _field(identity)
-    return _field(domain) + suffix
+    domain = (0).to_bytes(4, "little") + encode_field(identity)
+    return encode_field(domain) + suffix
 
 
 def _write_payloads(path: Path, entries: list[dict]) -> Path:
@@ -83,16 +54,16 @@ def _write_payloads(path: Path, entries: list[dict]) -> Path:
         if isinstance(payload_base64, str) and isinstance(name, str):
             payload_bare = base64.b64decode(payload_base64, validate=True)
             payload_bytes = _payload_frame(payload_bare)
-            signed_bare = _signed_transaction(
+            signed_bare = signed_transaction(
                 payload_bare, f"{name}-signed".encode()
             )
             signed_bytes = _signed_frame(signed_bare)
             entry["payload_base64"] = base64.b64encode(payload_bytes).decode()
-            entry.setdefault("payload_hash", MODULE.iroha_hash(payload_bytes))
+            entry.setdefault("payload_hash", iroha_hash_hex(payload_bytes))
             entry.setdefault("signed_base64", base64.b64encode(signed_bytes).decode())
             entry.setdefault(
                 "signed_hash",
-                MODULE.signed_transaction_entrypoint_hash(signed_bare),
+                signed_transaction_entrypoint_hash_hex(signed_bare),
             )
         entry.setdefault(
             "payload",
@@ -124,7 +95,7 @@ def test_fee_payment_requires_explicit_gas_limit() -> None:
         )
 
 
-@pytest.mark.parametrize("gas_limit", [None, 1, MODULE.MAX_U64])
+@pytest.mark.parametrize("gas_limit", [None, 1, (1 << 64) - 1])
 def test_fee_payment_accepts_explicit_nullable_u64_gas_limit(
     gas_limit: Optional[int],
 ) -> None:
@@ -138,7 +109,7 @@ def test_fee_payment_accepts_explicit_nullable_u64_gas_limit(
 
 
 @pytest.mark.parametrize(
-    "gas_limit", [False, 0, -1, MODULE.MAX_U64 + 1, 1.5, "1"]
+    "gas_limit", [False, 0, -1, 1 << 64, 1.5, "1"]
 )
 def test_fee_payment_rejects_noncanonical_gas_limit(gas_limit: object) -> None:
     with pytest.raises(ValueError, match="gas_limit"):
@@ -174,113 +145,6 @@ def test_fee_payment_requires_exact_authority_shape() -> None:
         )
 
 
-def _charge_limit(
-    kind: object = "nexus",
-    max_amount: object = "1",
-    *,
-    asset_definition_id: object = "asset",
-    value: object = None,
-) -> dict:
-    return {
-        "asset_definition_id": asset_definition_id,
-        "kind": {"kind": kind, "value": value},
-        "max_amount": max_amount,
-    }
-
-
-def _validate_charge_limits(limits: object) -> None:
-    MODULE.validate_fee_payment(
-        {
-            "payer": "authority",
-            "value": {"charge_limits": limits, "gas_limit": None},
-        },
-        "fee payment",
-    )
-
-
-def test_fee_payment_accepts_positive_canonical_quantity_limits_in_kind_order() -> None:
-    _validate_charge_limits(
-        [
-            _charge_limit("nexus", "0." + "0" * 27 + "1"),
-            _charge_limit(
-                "pipeline_gas", MODULE.MAX_QUANTITY_MANTISSA_TEXT
-            ),
-        ]
-    )
-
-
-@pytest.mark.parametrize(
-    "max_amount",
-    [
-        None,
-        1,
-        "",
-        "0",
-        "-1",
-        "+1",
-        "01",
-        ".1",
-        "1.",
-        "1.0",
-        "0.10",
-        "1e1",
-        "0." + "0" * 28 + "1",
-        str(1 << 511),
-    ],
-)
-def test_fee_payment_rejects_noncanonical_or_nonpositive_quantity_limits(
-    max_amount: object,
-) -> None:
-    with pytest.raises(ValueError, match="max_amount"):
-        _validate_charge_limits([_charge_limit(max_amount=max_amount)])
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        {},
-        {"kind": "nexus"},
-        {"kind": "nexus", "value": None, "legacy": True},
-        {"kind": "Nexus", "value": None},
-        {"kind": "unknown", "value": None},
-        {"kind": {}, "value": None},
-        {"kind": "nexus", "value": {}},
-    ],
-)
-def test_fee_payment_rejects_noncanonical_charge_kind(kind: object) -> None:
-    limit = _charge_limit()
-    limit["kind"] = kind
-    with pytest.raises(ValueError, match="kind"):
-        _validate_charge_limits([limit])
-
-
-def test_fee_payment_requires_distinct_canonically_ordered_charge_kinds() -> None:
-    with pytest.raises(ValueError, match="duplicate kind"):
-        _validate_charge_limits([_charge_limit("nexus"), _charge_limit("nexus")])
-    with pytest.raises(ValueError, match="canonical fee-component order"):
-        _validate_charge_limits(
-            [_charge_limit("pipeline_gas"), _charge_limit("nexus")]
-        )
-
-
-def test_fee_payment_requires_exact_charge_limit_fields_and_nonempty_asset() -> None:
-    limit = _charge_limit()
-    limit["legacy"] = True
-    with pytest.raises(ValueError, match="unexpected=.*legacy"):
-        _validate_charge_limits([limit])
-
-    limit = _charge_limit()
-    limit.pop("max_amount")
-    with pytest.raises(ValueError, match="missing=.*max_amount"):
-        _validate_charge_limits([limit])
-
-    for asset_definition_id in (None, "", "   "):
-        with pytest.raises(ValueError, match="asset_definition_id"):
-            _validate_charge_limits(
-                [_charge_limit(asset_definition_id=asset_definition_id)]
-            )
-
-
 @pytest.mark.parametrize("field", ["admission_intent", "admissionIntent"])
 @pytest.mark.parametrize("value", [None, {"intent": "ordinary", "value": None}, {"intent": "queue_plan_synced", "value": None}])
 def test_payload_rejects_retired_admission_field(field: str, value: object) -> None:
@@ -306,7 +170,7 @@ def _fixture_entry(
     time_to_live_ms: int,
     nonce: Optional[int],
 ) -> dict:
-    signed_bare = _signed_transaction(payload, signed)
+    signed_bare = signed_transaction(payload, signed)
     payload_frame = _payload_frame(payload)
     signed_frame = _signed_frame(signed_bare)
     payload_b64 = base64.b64encode(payload_frame).decode()
@@ -315,10 +179,10 @@ def _fixture_entry(
         "name": name,
         "encoded_file": encoded_file,
         "payload_base64": payload_b64,
-        "payload_hash": MODULE.iroha_hash(payload_frame),  # type: ignore[attr-defined]
+        "payload_hash": iroha_hash_hex(payload_frame),
         "encoded_len": len(payload_frame),
         "signed_base64": signed_b64,
-        "signed_hash": MODULE.signed_transaction_entrypoint_hash(signed_bare),  # type: ignore[attr-defined]
+        "signed_hash": signed_transaction_entrypoint_hash_hex(signed_bare),
         "signed_len": len(signed_frame),
         "creation_time_ms": creation_time_ms,
         "network_id": network_id,
@@ -335,7 +199,7 @@ def _payload_entry(name: str = "alpha") -> dict:
             _transaction_payload(f"{name}-payload".encode())
         ).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -413,7 +277,7 @@ def test_fixture_schemas_reject_all_legacy_chain_fields(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -425,23 +289,21 @@ def test_fixture_schemas_reject_all_legacy_chain_fields(
 
 
 def test_network_id_validator_requires_exact_canonical_hash_identity() -> None:
-    assert MODULE.validate_network_id(TEST_NETWORK_ID, "fixture") == TEST_NETWORK_ID
+    assert validate_network_id(TEST_NETWORK_ID, "fixture") == TEST_NETWORK_ID
 
-    unmarked_body = "00" * 32
-    unmarked_checksum = MODULE._crc16_ccitt_false(  # type: ignore[attr-defined]
-        f"hash:{unmarked_body}".encode("ascii")
-    )
-    unmarked = f"hash:{unmarked_body}#{unmarked_checksum:04X}"
+    # The all-zero body has a valid CRC but lacks the Iroha hash marker.
+    with pytest.raises(ValueError, match="unmarked network_id"):
+        validate_network_id("hash:" + "00" * 32 + "#D52F", "fixture")
+
     invalid = [
         "00000002",
         TEST_NETWORK_ID.lower(),
         f"{TEST_NETWORK_ID[:-4]}0000",
-        unmarked,
         None,
     ]
     for value in invalid:
         with pytest.raises(ValueError, match="network_id"):
-            MODULE.validate_network_id(value, "fixture")
+            validate_network_id(value, "fixture")
 
 
 def test_transaction_payload_network_id_requires_exact_network_domain() -> None:
@@ -458,11 +320,11 @@ def test_transaction_payload_network_id_requires_exact_network_domain() -> None:
             "fixture",
         )
 
-    genesis = _field((1).to_bytes(4, "little"))
+    genesis = encode_field((1).to_bytes(4, "little"))
     with pytest.raises(ValueError, match="genesis-only"):
         MODULE.transaction_payload_network_id(genesis, "fixture")
 
-    malformed = _field((0).to_bytes(4, "little") + _field(b"short"))
+    malformed = encode_field((0).to_bytes(4, "little") + encode_field(b"short"))
     with pytest.raises(ValueError, match="malformed transaction network_id"):
         MODULE.transaction_payload_network_id(malformed, "fixture")
 
@@ -630,7 +492,7 @@ def test_manifest_requires_exact_schema_and_canonical_encoded_file(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -695,7 +557,7 @@ def test_payload_loader_rejects_nonce_outside_nonzero_u32_range(
         "name": "invalid-nonce",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": nonce,
@@ -718,7 +580,7 @@ def test_payload_loader_rejects_non_positive_integer_ttl(
         "name": "invalid-ttl",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": ttl,
         "nonce": None,
@@ -734,7 +596,7 @@ def test_payload_loader_rejects_missing_ttl(tmp_path: Path) -> None:
         "name": "missing-ttl",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "nonce": None,
     }
@@ -751,7 +613,7 @@ def test_payload_loader_rejects_retired_encoded_alias(tmp_path: Path) -> None:
         "payload_base64": payload_base64,
         "encoded": payload_base64,
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -767,7 +629,7 @@ def test_payload_loader_rejects_duplicate_fixture_names(tmp_path: Path) -> None:
         "name": "duplicate",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -783,7 +645,7 @@ def test_payload_loader_rejects_renamed_cloned_payloads(tmp_path: Path) -> None:
         "name": "first",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -803,7 +665,7 @@ def test_manifest_checker_rejects_duplicate_names_and_files(tmp_path: Path) -> N
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -822,7 +684,7 @@ def test_manifest_checker_rejects_renamed_cloned_payloads(tmp_path: Path) -> Non
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -848,7 +710,7 @@ def test_manifest_checker_rejects_nonce_outside_nonzero_u32_range(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         nonce,  # type: ignore[arg-type]
     )
@@ -873,7 +735,7 @@ def test_manifest_checker_rejects_non_positive_integer_ttl(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -894,7 +756,7 @@ def test_manifest_checker_rejects_missing_ttl(tmp_path: Path) -> None:
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -915,7 +777,7 @@ def test_summary_includes_artifact_metadata(tmp_path: Path) -> None:
 
     creation_time_ms = 1_735_000_000_123
     network_id = TEST_NETWORK_ID
-    authority = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    authority = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     time_to_live_ms = 5000
     nonce = 42
     payloads_path = _write_payloads(
@@ -969,29 +831,15 @@ def test_summary_includes_artifact_metadata(tmp_path: Path) -> None:
     assert summary["result"]["status"] == "ok"
     artifacts = summary["artifacts"]
     assert artifacts["manifest"]["fixture_count"] == 1
-    assert artifacts["manifest"]["sha256"] == MODULE.sha256_file(manifest_path)  # type: ignore[attr-defined]
+    assert artifacts["manifest"]["sha256"] == hashlib.sha256(
+        manifest_path.read_bytes()
+    ).hexdigest()
     assert artifacts["payloads"]["entry_count"] == 1
-    assert artifacts["payloads"]["sha256"] == MODULE.sha256_file(payloads_path)  # type: ignore[attr-defined]
+    assert artifacts["payloads"]["sha256"] == hashlib.sha256(
+        payloads_path.read_bytes()
+    ).hexdigest()
     assert artifacts["encoded"]["file_count"] == 1
-    assert artifacts["encoded"]["aggregate_sha256"] == MODULE.hash_encoded_directory(resources)  # type: ignore[attr-defined]
-
-
-def test_signed_hash_uses_compact_external_entrypoint_domain() -> None:
-    payload = b"x" * 128
-    signed = _signed_transaction(payload, b"first-signature")
-    differently_signed = _signed_transaction(payload, b"second-signature")
-    expected_prefix = b"\x00\x00\x00\x00\x80\x01"
-    assert MODULE.compact_length(len(payload)) == b"\x80\x01"  # type: ignore[attr-defined]
-    assert MODULE.signed_transaction_entrypoint_hash(signed) == MODULE.iroha_hash(  # type: ignore[attr-defined]
-        expected_prefix + payload
-    )
-    assert (
-        MODULE.signed_transaction_entrypoint_hash(signed)
-        == MODULE.signed_transaction_entrypoint_hash(differently_signed)
-    )
-    assert MODULE.signed_transaction_entrypoint_hash(signed) != MODULE.iroha_hash(signed)  # type: ignore[attr-defined]
-    with pytest.raises(ValueError, match="trailing or legacy"):
-        MODULE.signed_transaction_entrypoint_hash(signed + _field(b"\x00"))
+    assert artifacts["encoded"]["aggregate_sha256"] == MODULE.hash_encoded_directory(resources)
 
 
 def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> None:
@@ -1003,18 +851,18 @@ def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> No
     declared_frame = base64.b64decode(
         payload_document[0]["payload_base64"], validate=True
     )
-    declared_payload = MODULE.decode_canonical_norito_frame(
+    declared_payload = decode_canonical_norito_frame(
         declared_frame,
         "declared payload",
-        expected_schema=MODULE.TRANSACTION_PAYLOAD_SCHEMA,
+        expected_schema=TRANSACTION_PAYLOAD_SCHEMA,
     )
     alternate_payload = _transaction_payload(b"different-same-network-payload")
     assert alternate_payload != declared_payload
-    alternate_signed = _signed_transaction(alternate_payload, b"replacement-signature")
+    alternate_signed = signed_transaction(alternate_payload, b"replacement-signature")
     payload_document[0]["signed_base64"] = base64.b64encode(
         _signed_frame(alternate_signed)
     ).decode()
-    payload_document[0]["signed_hash"] = MODULE.signed_transaction_entrypoint_hash(
+    payload_document[0]["signed_hash"] = signed_transaction_entrypoint_hash_hex(
         alternate_signed
     )
     payloads_path.write_text(json.dumps(payload_document), encoding="utf-8")
@@ -1029,14 +877,14 @@ def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> No
         b"declared-signature",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
     manifest_entry["signed_base64"] = base64.b64encode(
         _signed_frame(alternate_signed)
     ).decode()
-    manifest_entry["signed_hash"] = MODULE.signed_transaction_entrypoint_hash(
+    manifest_entry["signed_hash"] = signed_transaction_entrypoint_hash_hex(
         alternate_signed
     )
     manifest_entry["signed_len"] = len(
@@ -1059,7 +907,7 @@ def test_errors_propagate_into_summary(tmp_path: Path) -> None:
 
     creation_time_ms = 1_735_000_000_222
     network_id = TEST_NETWORK_ID
-    authority = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+    authority = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
     time_to_live_ms = 100_000
     nonce = None
     payloads_path = _write_payloads(
@@ -1123,7 +971,7 @@ def test_creation_time_mismatch_triggers_error(tmp_path: Path) -> None:
     (resources / "charlie.norito").write_bytes(_payload_frame(payload_bytes))
 
     network_id = TEST_NETWORK_ID
-    authority = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+    authority = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
     payloads_path = _write_payloads(
         tmp_path / "transaction_payloads.json",
         [
@@ -1185,7 +1033,7 @@ def test_network_id_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_444,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A",
+                "authority": "soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316",
                 "time_to_live_ms": 100_000,
                 "nonce": None,
             }
@@ -1201,7 +1049,7 @@ def test_network_id_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_444,
                 network_id=TEST_OTHER_NETWORK_ID,
-                authority="sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A",
+                authority="soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316",
                 time_to_live_ms=100_000,
                 nonce=None,
             )
@@ -1238,7 +1086,7 @@ def test_authority_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_777,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+                "authority": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
                 "time_to_live_ms": 100_000,
                 "nonce": None,
             }
@@ -1254,7 +1102,7 @@ def test_authority_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_777,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
+                authority="soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
                 time_to_live_ms=100_000,
                 nonce=None,
             )
@@ -1291,7 +1139,7 @@ def test_time_to_live_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_888,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
+                "authority": "soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
                 "time_to_live_ms": 5000,
                 "nonce": 7,
             }
@@ -1307,7 +1155,7 @@ def test_time_to_live_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_888,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
+                authority="soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
                 time_to_live_ms=6000,
                 nonce=7,
             )
@@ -1344,7 +1192,7 @@ def test_nonce_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_999,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1NfｺｷﾘcﾙｦEﾑgsKti4Zﾘ6HKｳZCﾅｸｼ16fvSｲymｶｻﾘﾎ29JNWE",
+                "authority": "soraQﾌﾔfowﾐﾘｼﾈsLehﾓﾜﾎﾘciｴEﾀU2EﾎｱﾙPXwﾙ8HxｴﾍｹRyPGﾖeBtb3RﾉHﾁUﾂﾀXuE3PKN5E",
                 "time_to_live_ms": 100_000,
                 "nonce": 9,
             }
@@ -1360,7 +1208,7 @@ def test_nonce_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_999,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1NfｺｷﾘcﾙｦEﾑgsKti4Zﾘ6HKｳZCﾅｸｼ16fvSｲymｶｻﾘﾎ29JNWE",
+                authority="soraQﾌﾔfowﾐﾘｼﾈsLehﾓﾜﾎﾘciｴEﾀU2EﾎｱﾙPXwﾙ8HxｴﾍｹRyPGﾖeBtb3RﾉHﾁUﾂﾀXuE3PKN5E",
                 time_to_live_ms=100_000,
                 nonce=11,
             )
@@ -1397,7 +1245,7 @@ def test_missing_nonce_field_fails(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_555,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                "authority": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                 "time_to_live_ms": 100_000,
             }
         ],
@@ -1412,7 +1260,7 @@ def test_missing_nonce_field_fails(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_555,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                authority="soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                 time_to_live_ms=100_000,
                 nonce=None,
             )
@@ -1449,7 +1297,7 @@ def test_missing_time_to_live_field_fails(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_666,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+                "authority": "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
                 "nonce": None,
             }
         ],
@@ -1464,7 +1312,7 @@ def test_missing_time_to_live_field_fails(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_666,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+                authority="soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
                 time_to_live_ms=100_000,
                 nonce=None,
             )

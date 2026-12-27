@@ -1,9 +1,21 @@
-//! Borrow public scalar bits from the original admitted literal owner.
+//! Borrow public literal values from the original admitted table.
 
 use super::PreparedContract;
 use crate::ivm::DecodedLiteral;
 
 impl PreparedContract {
+    /// Return the exact header-relative TLV address loaded by `LDLIT`.
+    ///
+    /// Only an admitted pointer descriptor supplies an address. A scalar with
+    /// identical bits or a missing entry cannot supply pointer provenance.
+    #[must_use]
+    pub fn pointer_literal_address(&self, index: u16) -> Option<u64> {
+        match self.inner.literal_table.entries().get(usize::from(index))? {
+            DecodedLiteral::Pointer(address) => Some(*address),
+            DecodedLiteral::I64(_) => None,
+        }
+    }
+
     /// Return the exact public bits of one admitted `LDI64` literal.
     ///
     /// The canonical instruction carries a 16-bit literal index. Missing
@@ -30,7 +42,7 @@ mod tests {
     const VALUES: [u64; 5] = [0, 1, i64::MAX as u64, i64::MIN as u64, u64::MAX];
 
     fn artifact() -> Vec<u8> {
-        let source = kotodama_lang::compiler::Compiler::new_c10()
+        let source = kotodama_lang::compiler::Compiler::new()
             .compile_source("seiyaku ScalarLiterals { view fn main() authorize(anyone) {} }")
             .unwrap();
         let original = crate::prepare_contract(source.into()).unwrap();
@@ -97,6 +109,21 @@ mod tests {
     }
 
     #[test]
+    fn pointer_lookup_uses_the_admitted_tlv_start_and_refuses_scalar_indices() {
+        let bytes = artifact();
+        let prepared = crate::prepare_contract(bytes.into()).unwrap();
+        let section = prepared.metadata().encode().len()
+            + prepared.contract_interface().encode_section().len();
+        let start = section + 16 + (VALUES.len() + 1) * 8;
+        assert_eq!(
+            prepared.pointer_literal_address(0),
+            Some((start - prepared.header_len()) as u64)
+        );
+        assert_eq!(prepared.pointer_literal_address(1), None);
+        assert_eq!(prepared.pointer_literal_address(u16::MAX), None);
+    }
+
+    #[test]
     fn scalar_lookup_preserves_full_bits_and_rejects_pointer_or_missing_entries() {
         let prepared = crate::prepare_contract(artifact().into()).unwrap();
         assert_eq!(prepared.scalar_literal(0), None);
@@ -115,6 +142,7 @@ mod tests {
         assert!(PreparedContract::ptr_eq(&original, &borrower));
         let charged = budget.reserved_bytes();
         let peak = budget.peak_reserved_bytes();
+        let pointer = original.pointer_literal_address(0).unwrap();
         assert!(charged > 0);
         budget.set_limit_bytes(0);
         drop(original);
@@ -122,6 +150,7 @@ mod tests {
             assert_eq!(borrower.scalar_literal(index as u16 + 1), Some(value));
         }
         assert_eq!(borrower.scalar_literal(0), None);
+        assert_eq!(borrower.pointer_literal_address(0), Some(pointer));
         assert_eq!(budget.reserved_bytes(), charged);
         assert_eq!(budget.peak_reserved_bytes(), peak);
         drop(borrower);

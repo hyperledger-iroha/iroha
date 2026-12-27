@@ -427,15 +427,9 @@ class RegisterZkAssetInstruction private constructor(
                 "Unknown instruction argument(s): ${unknownArguments.sorted().joinToString()}"
             }
             val builder = builder()
-                .setAsset(requireArgument(arguments, "asset"))
+                .setAsset(arguments.requiredArgument("asset"))
             optionalArgument(arguments, "vk_unshield")?.let { builder.setUnshieldVerifyingKey(it) }
             return builder.build()
-        }
-
-        private fun requireArgument(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun optionalArgument(arguments: Map<String, String>, key: String): String? =

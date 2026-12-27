@@ -72,13 +72,16 @@ public sealed partial class ToriiClientTests
             vector.GetProperty("server_signature_hex").GetString(),
             signature.ToLowerInvariant());
 
+        // The signer's key comes from the fixture; the signer account is its commitment.
         var signer = AccountAddress.Parse(
             vector.GetProperty("signer_account_id").GetString()
             ?? throw new InvalidOperationException("Prepared fixture signer account is missing."));
+        var signerKey = Ed25519MultihashKey(vector.GetProperty("signer_public_key").GetString()!);
+        Assert.True(AccountIdCodec.IsSingleKey(signer, CurveId.Ed25519, signerKey), name);
         ToriiPreparedTransactionSignatureV1.Verify(
             transcript,
             signature,
-            signer.PublicKey,
+            signerKey,
             $"prepared fixture {name}");
     }
 
@@ -225,6 +228,45 @@ public sealed partial class ToriiClientTests
             alternate,
             SharedOnboardingReceiptNetworkId,
             PreparedOnboardingBodyEncoder));
+    }
+
+    [Fact]
+    public void ReceiptSignatureIsCheckedOnlyUnderTheCarriedKeyOfItsAuthority()
+    {
+        // A Rust-produced receipt: its carried key is the prepared vector's signer key.
+        var vector = PreparedTransactionSignatureVector("onboarding_prepared");
+        var receipt = PreparedOnboardingReceipt();
+        Assert.Equal(vector.GetProperty("signer_public_key").GetString(), receipt.AuthorityPublicKey);
+        Assert.Same(receipt, ToriiAccountOnboardingReceiptVerifier.RequirePinned(
+            receipt,
+            receipt.Body.Authority,
+            SharedOnboardingReceiptNetworkId,
+            PreparedOnboardingBodyEncoder));
+
+        // Another account's key, the same key in another spelling and a key of another
+        // algorithm are refused before the signature is read.
+        var otherKey = "ed0120" + Convert.ToHexString(
+            Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x52, 32).ToArray()));
+        var lowercaseKey = "ed0120" + receipt.AuthorityPublicKey[6..].ToLowerInvariant();
+        Assert.NotEqual(receipt.AuthorityPublicKey, lowercaseKey);
+        foreach (var key in new[] { otherKey, lowercaseKey, "ea0120" + receipt.AuthorityPublicKey[6..], "ed0120", "" })
+        {
+            var substituted = receipt with { AuthorityPublicKey = key };
+            var error = Assert.ThrowsAny<ArgumentException>(() => ToriiAccountOnboardingReceiptVerifier.RequirePinned(
+                substituted,
+                receipt.Body.Authority,
+                SharedOnboardingReceiptNetworkId,
+                PreparedOnboardingBodyEncoder));
+            Assert.Equal("receipt.authority_public_key", error.ParamName);
+        }
+
+        var receiptJson = JsonSerializer.SerializeToNode(receipt)!.AsObject();
+        Assert.Equal(
+            new[] { "body", "plan_hash", "signature", "authority_public_key" },
+            receiptJson.Select(static field => field.Key).ToArray());
+        receiptJson.Remove("authority_public_key");
+        Assert.Throws<JsonException>(() =>
+            JsonSerializer.Deserialize<ToriiAccountOnboardingPlanReceipt>(receiptJson.ToJsonString()));
     }
 
     [Fact]
@@ -657,16 +699,36 @@ public sealed partial class ToriiClientTests
     [Fact]
     public void AccountFaucetPolicyRequiresCanonicalPositiveTypedValues()
     {
+        var authorityKey = OnboardingFixtureAuthorityKey();
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             new ToriiAccountFaucetPolicyV1(
                 OnboardingFixtureAuthority,
+                authorityKey,
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                 NumericV1.QuantityValue.ParseCanonical("0")));
         Assert.Throws<ArgumentException>(() =>
             new ToriiAccountFaucetPolicyV1(
                 OnboardingFixtureAuthority,
+                authorityKey,
                 "not-an-asset-definition",
                 NumericV1.QuantityValue.ParseCanonical("1")));
+        // A key that does not build the faucet authority, or its key in another spelling, is
+        // refused at construction.
+        foreach (var key in new[]
+                 {
+                     "ed0120" + Convert.ToHexString(
+                         Ed25519Signer.GetPublicKey(Enumerable.Repeat((byte)0x62, 32).ToArray())),
+                     "ed0120" + authorityKey[6..].ToLowerInvariant(),
+                 })
+        {
+            var error = Assert.Throws<ArgumentException>(() =>
+                new ToriiAccountFaucetPolicyV1(
+                    OnboardingFixtureAuthority,
+                    key,
+                    "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+                    NumericV1.QuantityValue.ParseCanonical("1")));
+            Assert.Equal("faucetAuthorityPublicKey", error.ParamName);
+        }
     }
 
     [Fact]
@@ -814,16 +876,20 @@ public sealed partial class ToriiClientTests
         var trustedPolicy = FaucetPolicy(faucetVector, faucet);
         var substitutedPolicies = new ToriiAccountFaucetPolicyV1[]
         {
+            // Another self-consistent authority and key: the substitution is the authority.
             new(
                 onboardingVector.GetProperty("signer_account_id").GetString()!,
+                onboardingVector.GetProperty("signer_public_key").GetString()!,
                 trustedPolicy.AssetDefinitionId,
                 trustedPolicy.Amount),
             new(
                 trustedPolicy.FaucetAuthority,
+                trustedPolicy.FaucetAuthorityPublicKey,
                 "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                 trustedPolicy.Amount),
             new(
                 trustedPolicy.FaucetAuthority,
+                trustedPolicy.FaucetAuthorityPublicKey,
                 trustedPolicy.AssetDefinitionId,
                 NumericV1.QuantityValue.ParseCanonical("6")),
         };
@@ -1285,14 +1351,34 @@ public sealed partial class ToriiClientTests
         ToriiAccountFaucetPreparedTransactionV1 prepared) =>
         new(
             vector.GetProperty("signer_account_id").GetString()!,
+            vector.GetProperty("signer_public_key").GetString()!,
             prepared.AssetDefinitionId,
             NumericV1.QuantityValue.ParseCanonical(prepared.Amount));
 
     private static ToriiAccountFaucetPolicyV1 FaucetPolicy() =>
         new(
             OnboardingFixtureAuthority,
+            OnboardingFixtureAuthorityKey(),
             "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
             NumericV1.QuantityValue.ParseCanonical("1"));
+
+    // The fixture authority's Ed25519 key as its canonical multihash: the prepared fixture's
+    // signer key, whose commitment is the fixture authority.
+    private static string OnboardingFixtureAuthorityKey()
+    {
+        var multihash = PreparedTransactionSignatureVector("onboarding_prepared").GetProperty("signer_public_key").GetString()!;
+        Assert.True(AccountIdCodec.IsSingleKey(
+            AccountAddress.Parse(OnboardingFixtureAuthority),
+            CurveId.Ed25519,
+            Ed25519MultihashKey(multihash)));
+        return multihash;
+    }
+
+    private static byte[] Ed25519MultihashKey(string multihash)
+    {
+        Assert.StartsWith("ed0120", multihash, StringComparison.Ordinal);
+        return Convert.FromHexString(multihash["ed0120".Length..]);
+    }
 
     private static JsonElement PreparedTransactionSignatureVector(string name)
     {

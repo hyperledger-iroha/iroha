@@ -98,13 +98,25 @@ fn written_world(state: &State) -> String {
 }
 
 fn restore(encoded: &str) -> Result<World, StateRestoreError> {
+    restore_into(
+        encoded,
+        &iroha_allocation::AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        ),
+    )
+}
+
+/// Restore a World whose storage belongs to `budget`, as a State's own snapshot reader does.
+/// A State accepts only a World admitted from its own execution pool.
+fn restore_into(
+    encoded: &str,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<World, StateRestoreError> {
     let mut map = SnapshotJsonMap::parse_world_fixture(encoded).unwrap();
     map.omit_uninstalled_world_members()?;
     let ivm = IVM::new(0);
     parse_world(
-        &iroha_allocation::AllocationBudget::new(
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
-        ),
+        budget,
         map,
         &IvmSeed {
             ivm: &ivm,
@@ -124,7 +136,7 @@ fn child_snapshot_preserves_current_policy_nonce_and_exact_predecessor() {
     validate_world(&state.world, &state.ivm_execution_budget()).unwrap();
     validate_identity(&state).unwrap();
     let encoded_cell = json::to_json(&state.world.runtime_child_admin_state).unwrap();
-    let restored = restore(&written_world(&state)).unwrap();
+    let restored = restore_into(&written_world(&state), &state.ivm_execution_budget()).unwrap();
     assert_eq!(
         json::to_json(&restored.runtime_child_admin_state).unwrap(),
         encoded_cell

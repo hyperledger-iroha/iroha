@@ -11,6 +11,7 @@ import java.util.concurrent.CompletableFuture;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.model.NetworkId;
+import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 
 final class HttpClientTransportApplicationPostAuthTests {
   private HttpClientTransportApplicationPostAuthTests() {}
@@ -21,10 +22,10 @@ final class HttpClientTransportApplicationPostAuthTests {
   }
 
   static void runAll() {
-    ramLfeSignatureSeparatesSameAccountAcrossForeignGenesis();
+    signatureSeparatesSameAccountAcrossForeignGenesis();
   }
 
-  private static void ramLfeSignatureSeparatesSameAccountAcrossForeignGenesis() {
+  private static void signatureSeparatesSameAccountAcrossForeignGenesis() {
     final List<TransportRequest> requests = new ArrayList<>();
     final HttpTransportExecutor executor =
         request -> {
@@ -47,7 +48,8 @@ final class HttpClientTransportApplicationPostAuthTests {
               .setLocalSigningContext(new LocalSigningContext(networkId))
               .build();
       HttpClientTransport.withExecutor(executor, config)
-          .executeRamLfeProgram("lookup", RamLfeExecuteRequest.encrypted("ABCD"), auth);
+          .createVpnQuote(
+              new VpnQuoteCreateRequest("standard", TestEd25519Keys.publicKeyHex(0x22)), auth);
     }
 
     final String localSignature =
@@ -62,7 +64,7 @@ final class HttpClientTransportApplicationPostAuthTests {
     try {
       final KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
       return new ToriiCanonicalRequestAuth(
-          "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+          "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
           message -> {
             try {
               final Signature signer = Signature.getInstance("Ed25519");
@@ -74,7 +76,8 @@ final class HttpClientTransportApplicationPostAuthTests {
             }
           },
           1_700_000_000_123L,
-          "application-foreign-genesis");
+          "application-foreign-genesis",
+          java.util.Arrays.copyOfRange(keyPair.getPublic().getEncoded(), 12, 44));
     } catch (final Exception ex) {
       throw new IllegalStateException("failed to create application request signer", ex);
     }

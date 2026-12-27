@@ -15,7 +15,7 @@ fn set_source_cap(tx: &mut StateTransaction<'_, '_>, account: &AccountId, cap: u
         sccp_taira_xor_asset_definition_id(),
         vec![AssetTransferLimit {
             window: AssetTransferControlWindow::Day,
-            cap_amount: Some(escrow::xor_quantity(cap).expect("source cap quantity")),
+            cap_amount: Some(escrow::unit_quantity(cap).expect("source cap quantity")),
         }],
     )
     .execute(&holder(), tx)
@@ -123,7 +123,7 @@ fn source_control_prefix_refusal_keeps_proof_and_both_credits_then_retries() {
         );
         assert_eq!(
             control_after.usages[0].spent_amount,
-            escrow::xor_quantity(2 * ONE_XOR).unwrap()
+            escrow::unit_quantity(2 * ONE_XOR).unwrap()
         );
         assert_eq!(liability(&tx, ETH, 1), 8 * ONE_XOR);
         assert_escrow_invariant(&*tx.world, "source control prefix retry");

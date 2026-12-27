@@ -108,10 +108,13 @@ passing a caller-pinned precheck as issuer admission.
 Each fresh lower-case UUID invocation has `inbox/<invocation>/configuration.json`.
 Configuration JSON has exactly these keys: version (string "1"), actor (lower-case UUID),
 role (A/B/C), requiredStage (installed/dispatch/e5/e6/opened/abandoned/activated/loaded/
-sent/received/folded/unloaded), account (pin), catalog
+sent/received/folded/unloaded), account (pin), accountPublicKey (pin of the account's
+exact 32-byte Ed25519 public key), catalog
 (array of every pin). A pin has exactly path (relative beneath catalog or the command's
 inbox), size (canonical nonnegative decimal string), sha256 (64 lower-case hex digits).
-The account pin must also occur identically in the catalog. SDK strict Norito JSON
+The account and accountPublicKey pins must also occur identically in the catalog. Native
+checks the key against the account original (`specs/account_id_commitment.md` section 6.5)
+at begin, authorize, retain-request and open. SDK strict Norito JSON
 rejects duplicate members and invalid UTF-8. These descriptors are test DATA, never
 alternative wire encoders. The driver freezes run/actor/account/catalog/application
 identity outside the invocation namespace; changing it requires an explicitly separate

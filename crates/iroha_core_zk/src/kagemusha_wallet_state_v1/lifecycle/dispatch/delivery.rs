@@ -93,7 +93,12 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         let operation = send
             .operation
             .ok_or(Error::WitnessLost("selected Send operation"))?;
-        match self.retry_bound_operation(&capsule, &commitment, &operation)? {
+        match self.retry_bound_operation(
+            &capsule,
+            &commitment,
+            &operation,
+            BoundRead::ArchiveSource,
+        )? {
             Some(Completion::Complete(_) | Completion::Archived) => {}
             Some(Completion::Pending) => return Err(Error::Pending),
             _ => return Err(Error::WitnessLost("selected Send completion")),

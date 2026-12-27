@@ -18,8 +18,8 @@ class SetRwaControlsInstruction private constructor(
     override val kind: InstructionKind = InstructionKind.CUSTOM
 
     constructor(rwaId: String, controlsJson: String) : this(
-        rwaId = validated(rwaId, "rwaId"),
-        controlsJson = validated(controlsJson, "controlsJson"),
+        rwaId = requireNonBlankInstructionValue(rwaId, "rwaId"),
+        controlsJson = requireNonBlankInstructionValue(controlsJson, "controlsJson"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "rwa" to rwaId,
@@ -38,24 +38,13 @@ class SetRwaControlsInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): SetRwaControlsInstruction {
-            val rwaId = require(arguments, "rwa")
-            val controlsJson = require(arguments, "controls")
+            val rwaId = arguments.requiredArgument("rwa")
+            val controlsJson = arguments.requiredArgument("controls")
             return SetRwaControlsInstruction(
                 rwaId = rwaId,
                 controlsJson = controlsJson,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
         }
     }
 }

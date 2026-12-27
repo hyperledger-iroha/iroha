@@ -80,9 +80,9 @@ that force the fetch pipeline into direct-only mode:
   jurisdiction appears on the list, the orchestrator enforces
   `transport_policy=direct-only` and emits the policy fallback reason
   `compliance_jurisdiction_opt_out`.
-- `blinded_cid_opt_outs` lists manifest digests (blinded CIDs, encoded as
-  uppercase hex). Matching payloads also force direct-only scheduling and
-  surface the `compliance_blinded_cid_opt_out` fallback in telemetry.
+- `blinded_cid_opt_outs` lists manifest or payload digests in uppercase hex. A
+  match on either digest also forces direct-only scheduling and surfaces the
+  `compliance_blinded_cid_opt_out` fallback in telemetry.
 - `audit_contacts` records the URIs governance expects operators to publish in
   their GAR playbooks.
 - `attestations` captures the signed compliance packets backing the policy.
@@ -93,10 +93,9 @@ that force the fetch pipeline into direct-only mode:
   overrides to the signed paperwork.
 
 Provide the compliance block via the usual configuration layering so operators
-receive deterministic overrides. The orchestrator applies compliance _after_
-write-mode hints: even if an SDK requests `upload-pq-only`, jurisdictional or
-manifest opt-outs still fall back to direct-only transport and fail fast when no
-compliant providers exist.
+receive deterministic overrides. An opt-out never relaxes a mandatory-private
+request. When `soranet-strict` or `upload-pq-only` meets an opt-out, the fetch
+fails with `TransportComplianceConflict` before any network access.
 
 Canonical opt-out catalogues live under
 `governance/compliance/soranet_opt_outs.json`; the Governance Council publishes
@@ -232,13 +231,13 @@ Use the CLI subcommands to keep snapshots in sync with the directory publisher:
 
 ```bash
 # Download + verify the latest snapshot before refreshing the cache
-sorafs_cli guard-directory fetch \
+iroha app sorafs guard-directory fetch \
   --url https://directory.soranet.dev/mainnet_snapshot.norito \
   --output ./state/guard_directory.norito \
   --expected-snapshot-digest <trusted-snapshot-digest-hex>
 
 # Re-verify a snapshot shipped by another team or via an artefact repository
-sorafs_cli guard-directory verify \
+iroha app sorafs guard-directory verify \
   --path ./state/guard_directory.norito \
   --expected-snapshot-digest <trusted-snapshot-digest-hex>
 ```
@@ -334,7 +333,7 @@ Enable the proxy through the new `local_proxy` block in the orchestrator JSON:
     "extension": "norito"
   },
   "kaigi_bridge": {
-    "spool_dir": "./storage/streaming/soranet_routes",
+    "spool_dir": "./storage/kaigi/public",
     "extension": "norito",
     "room_policy": "public"
   }
@@ -352,9 +351,9 @@ Enable the proxy through the new `local_proxy` block in the orchestrator JSON:
   through the browser manifest.
 - `emit_browser_manifest` toggles whether the handshake returns a manifest that
   extensions can store and validate.
-- `proxy_mode` selects whether the proxy bridges traffic locally (`bridge`) or
-  only emits metadata so SDKs can open SoraNet circuits themselves
-  (`metadata-only`). The proxy defaults to `bridge`; set `metadata-only` when a
+- `proxy_mode` selects whether the proxy serves local files and direct TCP
+  connections (`bridge`) or only emits metadata (`metadata-only`). Neither mode
+  opens a SoraNet circuit. The proxy defaults to `bridge`; set `metadata-only` when a
   workstation should expose the manifest without relaying streams.
 - `prewarm_circuits`, `max_streams_per_circuit`, and `circuit_ttl_hint_secs`
   surface additional hints to the browser so it can budget parallel streams and
@@ -363,14 +362,16 @@ Enable the proxy through the new `local_proxy` block in the orchestrator JSON:
 - `car_bridge` (optional) points at a local CAR archive cache. The `extension`
   field controls the suffix appended when the stream target omits `*.car`; set
   `allow_zst = true` to serve pre-compressed `*.car.zst` payloads directly.
-- `kaigi_bridge` (optional) exposes spooled Kaigi routes to the proxy. The
-  `room_policy` field advertises whether the bridge operates in `public` or
-  `authenticated` mode so browser clients can preselect the correct GAR labels.
+- `kaigi_bridge` (optional) serves public files only. Set `room_policy` to
+  `public` explicitly. The bridge cannot authenticate room membership.
 - `sorafs_cli fetch` exposes `--local-proxy-mode=bridge|metadata-only` and
   `--local-proxy-norito-spool=PATH` overrides, letting operators toggle the
   runtime mode or point at alternate spools without modifying the JSON policy.
 - `downgrade_remediation` (optional) configures the automatic downgrade hook.
-  When enabled the orchestrator watches relay telemetry for downgrade bursts
+  Without this block, or with `null`, the orchestrator does not react to
+  downgrades. Any client of a watched relay can cause downgrade reports, and so
+  switch the proxy; enable the hook only if metadata-only operation is harmless
+  for you. With the block the orchestrator watches relay telemetry for downgrade bursts
   and, after the configured `threshold` within `window_secs`, forces the local
   proxy into the `target_mode` (default `metadata-only`). Once downgrades stop
   the proxy reverts to `resume_mode` after `cooldown_secs`. Use the `modes`
@@ -382,7 +383,9 @@ When the proxy runs in bridge mode it serves four application services:
   resolves the name once, rejects any private/reserved or mixed DNS answer, and
   connects directly to the pinned address set. This prevents the loopback-bound
   listener from becoming an SSRF tunnel into localhost, cloud metadata, or the
-  operator LAN.
+  operator LAN. The destination sees the workstation's address. The proxy
+  refuses a stream that names a `route_policy_id` or `exit_country`, because it
+  cannot honour either.
 
 - **`norito`** – the client’s stream target is resolved relative to
   `norito_bridge.spool_dir`. Targets are sanitised (no traversal, no absolute
@@ -392,8 +395,10 @@ When the proxy runs in bridge mode it serves four application services:
   configured default extension, and reject compressed payloads unless
   `allow_zst` is set. Successful bridges reply with `STREAM_ACK_OK` before
   transferring the archive bytes so clients can pipeline verification.
-- **`kaigi`** – streams an authenticated/public room spool using the same
-  filesystem rules as `norito` while reporting the configured room policy.
+- **`kaigi`** – streams files of the configured public room spool under the same
+  filesystem rules as `norito` and acknowledges `room-policy=public`.
+  Authenticated rooms have no file delivery: the proxy cannot verify a viewer's
+  current grant for a call.
 
 All filesystem services canonicalise a non-symlink root at startup and fail
 closed on platforms that cannot enforce Unix custody. Every root and descendant
@@ -455,8 +460,6 @@ certificate, v2 adds:
   the `x-sorafs-cache-tag` header when issuing HTTP or TCP requests so cached
   guard selections remain encrypted at rest.
 
-continue to rely on the v1 subset.
-
 ## 2. Failure Semantics
 
 The orchestrator enforces strict capability and budget checks before a single
@@ -467,7 +470,8 @@ byte is transferred. Failures fall into three categories:
    omitted from scheduling. CLI summaries populate the `ineligible_providers`
    array with reasons so operators can inspect governance drift without scraping
    logs.
-2. **Runtime exhaustion.** Each provider tracks consecutive failures. Once the
+2. **Runtime exhaustion.** Each provider tracks consecutive failures. Requests that
+   were running together when one failed count as one failure. Once the
    configured `provider_failure_threshold` is reached, the provider is marked
    `disabled` for the remainder of the session. If every provider transitions to
    `disabled`, the orchestrator returns

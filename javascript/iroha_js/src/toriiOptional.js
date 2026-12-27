@@ -21,6 +21,7 @@ export {
   _inspectOrdinaryCanonicalTransactionPayloadBindings as inspectCanonicalTransactionPayloadBindings,
 } from "./transactionCodec.js";
 export {
+  encodeSetProtectedNamespacesV1,
   normalizeGovernanceProposalWireV1,
   normalizeRuntimeChangeSetEndorsementsV1,
   normalizeRuntimeChangeSetV1,
@@ -31,12 +32,15 @@ export {
   PARLIAMENT_ATTEMPT_STATE_MAX_BYTES_V1,
   PARLIAMENT_TRANSITION_DRAFT_PATH_V1,
   buildParliamentAttemptDraftRequestV1,
+  checkAnonymousParliamentDraft,
   buildParliamentTransitionDraftRequestV1,
   normalizeParliamentAttemptDraftResponseV1,
   normalizeParliamentAttemptReadResponseV1,
   normalizeParliamentTransitionDraftResponseV1,
   parliamentAttemptReadPathV1,
 } from "./parliamentApiV1.js";
+
+export { GOVERNANCE_READS_V1, GOVERNANCE_READ_MAX_BYTES_V1 } from "./governanceReadsV1.js";
 
 export {
   VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH,

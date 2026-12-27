@@ -1292,7 +1292,10 @@ public final class MusubiSdkV1FixtureTests {
   }
 
   private static ToriiCanonicalRequestAuth canonicalAuth() {
-    return new ToriiCanonicalRequestAuth(ACCOUNT_ID, MusubiSdkV1FixtureTests::sign);
+    return new ToriiCanonicalRequestAuth(
+        ACCOUNT_ID,
+        MusubiSdkV1FixtureTests::sign,
+        Arrays.copyOfRange(KEY_PAIR.getPublic().getEncoded(), 12, 44));
   }
 
   private static KeyPair generateKeyPair() {

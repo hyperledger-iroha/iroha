@@ -291,7 +291,7 @@ struct (0x53435252) SccpCommitteeRotatedEvent {
     start: uint64
 }
 
-/// A newly recorded checkpoint; `id = keccak256(X)`.
+/// A new checkpoint or the handoff bound to the next rotation event. `id = keccak256(X)`.
 struct (0x53434b4e) SccpCheckpointedEvent {
     height: uint64
     id: uint256

@@ -16,6 +16,7 @@ use iroha_data_model::{
     sumeragi_lanes::{SumeragiLanePolicy, SumeragiLaneState},
 };
 use iroha_model_base::topology::LaneId;
+use iroha_primitives::json::Json;
 use norito::codec::Encode as _;
 
 use crate::{
@@ -50,7 +51,32 @@ impl<W> Clone for RoutingInputs<'_, W> {
 
 impl<W> Copy for RoutingInputs<'_, W> {}
 
-impl<W: WorldReadOnly> RoutingInputs<'_, W> {
+/// Fixed stack space for a single FIFO scan. Later rules use the same parser
+/// directly. Neither the number of rules nor the Queue length sizes this table.
+pub(in crate::sumeragi) type QueueLiterals<'a> = [crate::queue::AccountLiteral<'a>; 8];
+
+impl<'a, W: WorldReadOnly> RoutingInputs<'a, W> {
+    /// Apply the same committed rescue boundary to the local packing hint
+    /// and the final Global selection. The caller must resolve the route first.
+    pub(in crate::sumeragi) fn global_candidate(
+        &self,
+        lane: LaneId,
+        created_ms: Option<u64>,
+    ) -> bool {
+        let (Some(policy), Some(created)) = (self.policy, created_ms) else {
+            return true;
+        };
+        if lane == GLOBAL_LANE || self.lanes.lanes.is_empty() {
+            return true;
+        }
+        let cadence = self.world.parameters().sumeragi().block_cadence_ms.get();
+        let wait = policy
+            .anchor_freshness
+            .saturating_mul(2)
+            .saturating_mul(cadence);
+        created < self.ledger_time_ms.saturating_sub(wait)
+    }
+
     /// Whether `lane` receives transactions at global height `height`: authenticated lane `0`, any
     /// other lane while its record admits blocks anchored at `height - 1`, the tip a block at
     /// `height` is built on (a lane carries nothing before the global chain has applied its
@@ -99,44 +125,6 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         Ok(Some(crate::queue::RoutingDecision::new(lane, dataspace)))
     }
 
-    /// Resolve a newly proposed carrier, including a direct global rescue on a public route.
-    /// A certified lane carrier has already passed its own historical anchor and uses `route`
-    /// for the ordinary merge-time topology check.
-    pub(crate) fn new_carrier_route(
-        &self,
-        tx: &dyn TransactionRoutingView,
-        height: u64,
-    ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
-        let route = self.route(tx, height)?;
-        let Some(lane) = route.filter(|lane| *lane != GLOBAL_LANE) else {
-            return Ok(route);
-        };
-        let Some(payload) = marked_external_payload(tx) else {
-            return Ok(route);
-        };
-        let selection = self.world.runtime_selection();
-        use crate::runtime::mldsa87_transaction::{public_lane_definition, selected_definition};
-        let read_error = |_| {
-            crate::execution_attempt::ExecutionDeferred::from(
-                ivm::ExecutionDeferral::LocalInvariantViolation,
-            )
-        };
-        let root = selected_definition(selection, height).map_err(read_error)?;
-        let anchor =
-            public_lane_definition(selection, height.saturating_sub(1)).map_err(read_error)?;
-        Ok(match (root, anchor) {
-            (None, None) => route,
-            (Some(signature), Some(proven))
-                if signature == proven
-                    && iroha_data_model::transaction::mldsa87::requested_definition(payload)
-                        .is_ok_and(|requested| requested == Some(signature)) =>
-            {
-                Some(lane)
-            }
-            _ => None,
-        })
-    }
-
     /// The default-route lanes at `height`: lane `0` and the admitted elastic lanes, ascending.
     #[must_use]
     pub fn shards(&self, height: u64) -> Vec<LaneId> {
@@ -174,6 +162,19 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         tx: &dyn TransactionRoutingView,
         height: u64,
     ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
+        self.route_with_literals(tx, height, &mut [])
+    }
+
+    /// Reuse only the literal conversion while scanning the same pending inputs.
+    /// Body placement, alias resolution, active lanes and first match are per input.
+    pub(in crate::sumeragi) fn route_with_literals(
+        &self,
+        tx: &dyn TransactionRoutingView,
+        height: u64,
+        literals: &mut [crate::queue::AccountLiteral<'a>],
+    ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
+        #[cfg(test)]
+        route_probe::note(tx);
         if tx.is_anonymous_ballot() {
             // A signerless ballot executes only on lane zero of the global chain, on a root
             // whose selection installs its entrypoint. Everywhere else it has no route: a
@@ -257,7 +258,7 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         let Some(policy) = self.policy else {
             return Ok(Some(GLOBAL_LANE));
         };
-        for route in &policy.routes {
+        for (index, route) in policy.routes.iter().enumerate() {
             if matchers_match_with_world(
                 route.account.as_deref(),
                 route.instruction.as_deref(),
@@ -265,6 +266,7 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
                 self.dataspaces,
                 self.world,
                 Some(self.ledger_time_ms),
+                literals.get_mut(index),
             )? {
                 return Ok(Some(
                     if self.admitted(route.lane, height)
@@ -298,48 +300,6 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         };
         Ok(Some(shards[default_shard(authority, shards.len())]))
     }
-}
-
-fn marked_external_payload(
-    tx: &dyn TransactionRoutingView,
-) -> Option<&iroha_data_model::transaction::TransactionPayload> {
-    tx.external_signing_payload().filter(|payload| {
-        payload
-            .metadata
-            .get(iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY)
-            .is_some()
-    })
-}
-
-/// Check selected external signing against the same native route used by proposal construction.
-/// The ordinary account grammar accepts opaque metadata without consulting lane history.
-pub(crate) fn check_new_signing_route(
-    view: &crate::state::StateView<'_>,
-    tx: &dyn TransactionRoutingView,
-) -> Result<(), crate::queue::RoutingResolveError> {
-    use crate::queue::RoutingResolveError;
-    if marked_external_payload(tx).is_none() {
-        return Ok(());
-    }
-    let selection = view.world().runtime_selection();
-    let tip = u64::try_from(view.height()).unwrap_or(u64::MAX);
-    let height = tip.saturating_add(1);
-    let selected =
-        crate::runtime::mldsa87_transaction::selected_definition_at(selection).map_err(|_| {
-            RoutingResolveError::Deferred(ivm::ExecutionDeferral::LocalInvariantViolation.into())
-        })?;
-    if selected(tip).is_none() && selected(height).is_none() {
-        return Ok(());
-    }
-    let routing = RoutingSnapshot::of(view).map_err(RoutingResolveError::Deferred)?;
-    routing
-        .inputs(view.world())
-        .new_carrier_route(tx, height)
-        .map_err(RoutingResolveError::Deferred)?
-        .ok_or_else(|| RoutingResolveError::OrdinaryRouteUnavailable {
-            reason: "the external signing definition is unavailable on this native route".into(),
-        })?;
-    Ok(())
 }
 
 /// Routing inputs owned for one pass over many transactions: read once from a state view.
@@ -437,13 +397,13 @@ pub(crate) fn read_committed_root_scope(
     let parameters = world.parameters();
     let Some(metadata) = parameters
         .custom()
-        .get(&consensus_metadata::handshake_meta_id())
+        .get(consensus_metadata::handshake_meta_id_ref())
     else {
         return Ok(None);
     };
-    let payload = metadata.payload().get().as_str();
+    let payload = metadata.payload();
     reuse_or_decode_root_scope(payload, || {
-        let metadata: ConsensusHandshakeMetadata = norito::json::from_str(payload)?;
+        let metadata: ConsensusHandshakeMetadata = norito::json::from_str(payload.get())?;
         if metadata.validate().is_err()
             || metadata.wire_protocol_version
                 != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
@@ -456,8 +416,41 @@ pub(crate) fn read_committed_root_scope(
 
 /// One completed root-scope decode and the exact metadata JSON it decoded.
 struct CompletedRootScopeRead {
-    payload: String,
+    payload: Json,
     scope: Option<SumeragiRootScope>,
+}
+
+/// An admission can retain one completed metadata read between fee quotes.
+/// No quote, balance, policy decision or refusal survives its original call.
+#[derive(Default)]
+pub(crate) struct IngressFeeReads(Option<CompletedRootScopeRead>);
+
+impl IngressFeeReads {
+    /// Each quote keeps its ordinary read scope. Only an unmetered quote may
+    /// import a prior completion or export its own to the next input.
+    pub(crate) fn quote<R>(&mut self, operation: impl FnOnce() -> R) -> R {
+        if !norito::core::unmetered_encode_root() {
+            return with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, operation);
+        }
+        with_root_scope_reads(
+            RootScopeReadScope::IngressQuote { first: true },
+            &mut self.0,
+            operation,
+        )
+    }
+}
+
+/// The operation that owns a completed metadata decode.
+pub(crate) enum RootScopeReadScope {
+    /// Reuse the completed decode across the policy steps of this single fee quote.
+    FeeQuote,
+    /// A batch quote can use a prior completion only on an unmetered first read.
+    IngressQuote {
+        /// Whether the quote has yet to attempt its first metadata read.
+        first: bool,
+    },
+    /// Share unmetered reads across ordered block inputs. A scoped read still pays its charges.
+    NetworkExecution,
 }
 
 /// Whether this thread reuses completed root-scope decodes.
@@ -465,7 +458,7 @@ enum RootScopeReads {
     /// Outside [`with_reused_root_scope_reads`]: every read decodes.
     Decode,
     /// Inside a reuse scope, holding its latest completed decode once one exists.
-    Reuse(Option<CompletedRootScopeRead>),
+    Reuse(RootScopeReadScope, Option<CompletedRootScopeRead>),
 }
 
 thread_local! {
@@ -478,8 +471,20 @@ thread_local! {
 /// The root scope is a pure function of that JSON, so inside `operation` a read of the same
 /// metadata returns the first completed decode instead of parsing it again. The first read
 /// still decodes under the caller's limits and keeps its local refusal; a failed decode is
-/// never reused. Reads outside such a scope always decode.
-pub(crate) fn with_reused_root_scope_reads<R>(operation: impl FnOnce() -> R) -> R {
+/// never reused. Network execution also retains every read under an enclosing codec budget.
+/// Reads outside such a scope always decode.
+pub(crate) fn with_reused_root_scope_reads<R>(
+    scope: RootScopeReadScope,
+    operation: impl FnOnce() -> R,
+) -> R {
+    with_root_scope_reads(scope, &mut None, operation)
+}
+
+fn with_root_scope_reads<R>(
+    scope: RootScopeReadScope,
+    completed: &mut Option<CompletedRootScopeRead>,
+    operation: impl FnOnce() -> R,
+) -> R {
     struct RestoreOuterScope(Option<RootScopeReads>);
     impl Drop for RestoreOuterScope {
         fn drop(&mut self) {
@@ -488,40 +493,186 @@ pub(crate) fn with_reused_root_scope_reads<R>(operation: impl FnOnce() -> R) -> 
             }
         }
     }
-    let outer = ROOT_SCOPE_READS
-        .with(|reads| core::mem::replace(&mut *reads.borrow_mut(), RootScopeReads::Reuse(None)));
+    let outer = ROOT_SCOPE_READS.with(|reads| {
+        core::mem::replace(
+            &mut *reads.borrow_mut(),
+            RootScopeReads::Reuse(scope, completed.take()),
+        )
+    });
     let _restore = RestoreOuterScope(Some(outer));
-    operation()
+    let result = operation();
+    ROOT_SCOPE_READS.with(|reads| {
+        if let RootScopeReads::Reuse(RootScopeReadScope::IngressQuote { .. }, latest) =
+            &mut *reads.borrow_mut()
+        {
+            *completed = latest.take();
+        }
+    });
+    result
 }
 
 /// Return the reused decode of `payload` inside a reuse scope, otherwise run `decode`.
 /// Only a completed decode is remembered, and only inside a reuse scope.
 fn reuse_or_decode_root_scope(
-    payload: &str,
+    payload: &Json,
     decode: impl FnOnce() -> Result<Option<SumeragiRootScope>, norito::json::Error>,
 ) -> Result<Option<SumeragiRootScope>, norito::json::Error> {
-    let reused = ROOT_SCOPE_READS.with(|reads| match &*reads.borrow() {
-        RootScopeReads::Reuse(Some(read)) if read.payload == payload => Some(read.scope),
-        RootScopeReads::Reuse(_) | RootScopeReads::Decode => None,
+    let (remember, reused) = ROOT_SCOPE_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        if let RootScopeReads::Reuse(
+            scope @ RootScopeReadScope::IngressQuote { first: true },
+            latest,
+        ) = &mut *reads
+        {
+            if norito::core::unmetered_encode_root() {
+                *scope = RootScopeReadScope::IngressQuote { first: false };
+            } else {
+                // A meter installed after quote entry must see the initial
+                // decode. Retain only the usual reuse within this one quote.
+                *latest = None;
+                *scope = RootScopeReadScope::FeeQuote;
+            }
+        }
+        match &*reads {
+            RootScopeReads::Decode => (false, None),
+            RootScopeReads::Reuse(RootScopeReadScope::NetworkExecution, _)
+                if norito::core::decode_limits_active()
+                    || norito::core::encode_work_accounting_active() =>
+            {
+                (false, None)
+            }
+            RootScopeReads::Reuse(_, latest) => (
+                true,
+                latest
+                    .as_ref()
+                    .filter(|read| {
+                        read.payload.ptr_eq(payload) || read.payload.get() == payload.get()
+                    })
+                    .map(|read| read.scope),
+            ),
+        }
     });
     if let Some(scope) = reused {
         return Ok(scope);
     }
     let scope = decode()?;
-    ROOT_SCOPE_READS.with(|reads| {
-        if let RootScopeReads::Reuse(latest) = &mut *reads.borrow_mut() {
-            *latest = Some(CompletedRootScopeRead {
-                payload: payload.to_owned(),
-                scope,
-            });
-        }
-    });
+    if remember {
+        ROOT_SCOPE_READS.with(|reads| {
+            if let RootScopeReads::Reuse(_, latest) = &mut *reads.borrow_mut() {
+                *latest = Some(CompletedRootScopeRead {
+                    payload: payload.clone(),
+                    scope,
+                });
+            }
+        });
+    }
     Ok(scope)
 }
 
 #[cfg(test)]
 #[path = "routing/test_support.rs"]
 pub(crate) mod test_support;
+
+/// Test-only count of [`RoutingInputs::route`] calls on this thread for watched authorities,
+/// so a test can observe that an input was never routed.
+#[cfg(test)]
+pub(crate) mod route_probe {
+    use core::cell::RefCell;
+
+    use iroha_data_model::account::AccountId;
+
+    thread_local! {
+        static WATCHED: RefCell<Vec<(AccountId, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Count one route of `tx` for every watch of its authority.
+    pub(super) fn note(tx: &dyn crate::queue::TransactionRoutingView) {
+        let Some(authority) = tx.authority_opt() else {
+            return;
+        };
+        WATCHED.with(|watches| {
+            for (watched, routes) in watches.borrow_mut().iter_mut() {
+                if watched == authority {
+                    *routes += 1;
+                }
+            }
+        });
+    }
+
+    /// Counts the routes of one authority's inputs on this thread while it lives.
+    pub(crate) struct Watch(AccountId);
+
+    impl Watch {
+        /// Start counting the routes of `authority`'s inputs.
+        pub(crate) fn new(authority: &AccountId) -> Self {
+            WATCHED.with(|watches| watches.borrow_mut().push((authority.clone(), 0)));
+            Self(authority.clone())
+        }
+
+        /// The routes counted since [`Self::new`].
+        pub(crate) fn routes(&self) -> usize {
+            WATCHED.with(|watches| {
+                watches
+                    .borrow()
+                    .iter()
+                    .find(|(watched, _)| *watched == self.0)
+                    .map_or(0, |(_, routes)| *routes)
+            })
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            WATCHED.with(|watches| {
+                let mut watches = watches.borrow_mut();
+                if let Some(index) = watches.iter().position(|(watched, _)| *watched == self.0) {
+                    watches.remove(index);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_watch_counts_only_its_own_authoritys_routes() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::{
+            isi::Log,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+
+        let sign = |keys: &KeyPair| {
+            let mut builder = TransactionBuilder::new(
+                iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                        [1; iroha_crypto::Hash::LENGTH],
+                    )),
+                ),
+                AccountId::new(keys.public_key().clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            );
+            builder.set_creation_time(core::time::Duration::from_millis(1_000));
+            builder
+                .with_instructions([Log::new(iroha_data_model::Level::INFO, "probe".into())])
+                .sign(keys.private_key())
+        };
+        let route = |keys: &KeyPair| {
+            note(&crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
+                std::borrow::Cow::Owned(
+                    iroha_data_model::transaction::TransactionEntrypoint::External(sign(keys)),
+                ),
+            ));
+        };
+        let watched = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let other = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let watch = Watch::new(&AccountId::new(watched.public_key().clone()));
+        route(&other);
+        assert_eq!(watch.routes(), 0);
+        route(&watched);
+        assert_eq!(watch.routes(), 1);
+        drop(watch);
+        assert!(WATCHED.with(|watches| watches.borrow().is_empty()));
+    }
+}
 
 /// The default-route shard of `authority` among `count` shards: `H(authority) mod count` over
 /// the first eight digest bytes.
@@ -624,6 +775,52 @@ mod tests {
     }
 
     #[test]
+    fn fifo_literals_preserve_authority_first_match_activation_and_overflow_routes() {
+        let world = test_support::world(SumeragiRootScope::Global);
+        let dataspaces = DataSpaceCatalog::default();
+        let transactions = (1u8..=10).map(tx).collect::<Vec<_>>();
+        let mut routes = transactions[..9]
+            .iter()
+            .map(|tx| SumeragiLaneRoute {
+                lane: LaneId::new(3),
+                account: Some(tx.authority_opt().unwrap().to_string()),
+                instruction: None,
+            })
+            .collect::<Vec<_>>();
+        routes.push(SumeragiLaneRoute {
+            lane: GLOBAL_LANE,
+            account: routes[0].account.clone(),
+            instruction: None,
+        });
+        let policy = policy(routes);
+        let open = lanes(vec![record(3, 10, Some(20))]);
+        let view = world.view();
+        let inputs = RoutingInputs {
+            root_scope: committed_root_scope(&view),
+            policy: Some(&policy),
+            lanes: &open,
+            dataspaces: &dataspaces,
+            world: &view,
+            ledger_time_ms: 0,
+        };
+        let mut slots = QueueLiterals::default();
+        for height in [11, 10, 21, 12] {
+            for (index, tx) in transactions.iter().enumerate().rev() {
+                let expected = if index < 9 && (11..=20).contains(&height) {
+                    LaneId::new(3)
+                } else {
+                    GLOBAL_LANE
+                };
+                assert_eq!(inputs.route(tx, height).unwrap(), Some(expected));
+                assert_eq!(
+                    inputs.route_with_literals(tx, height, &mut slots).unwrap(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn default_route_shards_by_authority_over_admitted_elastic_lanes() {
         let world = test_support::world(SumeragiRootScope::Global);
         let dataspaces = DataSpaceCatalog::default();
@@ -696,84 +893,6 @@ mod tests {
                 |tx| inputs.route(tx, 20).expect("completed routing read") == Some(GLOBAL_LANE)
             )
         );
-    }
-
-    #[test]
-    fn newly_carried_signing_requires_public_activation_and_historical_topology_is_independent() {
-        use iroha_data_model::runtime::definition::{
-            DefinitionId, RestrictionEntryV1, RestrictionV1,
-        };
-        use iroha_data_model::transaction::mldsa87::DEFINITION_METADATA_KEY;
-        let catalog = crate::runtime::release_catalog().unwrap();
-        let transaction = tx(1);
-        let plain = transaction.external().unwrap().payload();
-        let network = *plain.network_id().unwrap();
-        let activate = |module, before| {
-            catalog
-                .activation(module, before, &catalog.definitions, network, 4, [1; 32])
-                .unwrap()
-                .apply(before, &catalog.definitions)
-                .unwrap()
-                .selection
-        };
-        let root = activate("iroha.transaction.mldsa87.v1", &catalog.baseline);
-        let signature = crate::runtime::mldsa87_transaction::selected_definition(&root, 4)
-            .unwrap()
-            .unwrap();
-        let enabled = activate("iroha.sumeragi.public_lane.mldsa87.v1", &root);
-        let mut closed = enabled.clone();
-        closed.restrictions.push(RestrictionEntryV1 {
-            definition: catalog.public_lane_signing_hook(signature).unwrap(),
-            restriction: RestrictionV1::CompletionOnly(5),
-        });
-        closed.restrictions.sort_by_key(|r| r.definition);
-        let mut marked = plain.clone();
-        marked.metadata.insert(
-            DEFINITION_METADATA_KEY.parse().unwrap(),
-            signature.to_string().as_str(),
-        );
-        let mut other = plain.clone();
-        other.metadata.insert(
-            DEFINITION_METADATA_KEY.parse().unwrap(),
-            DefinitionId([0x41; 32]).to_string().as_str(),
-        );
-        let fixed = lanes(vec![record(3, 3, None)]);
-        let policy = policy(vec![SumeragiLaneRoute {
-            lane: LaneId::new(3),
-            account: None,
-            instruction: Some("Log".into()),
-        }]);
-        let dataspaces = DataSpaceCatalog::default();
-        let lane = Some(LaneId::new(3));
-        for (selection, height, expected, wrong) in [
-            (&catalog.baseline, 6, lane, lane),
-            (&root, 6, None, None),
-            (&enabled, 6, lane, None),
-            (&closed, 5, lane, None),
-            (&closed, 6, None, None),
-        ] {
-            let world = test_support::world(SumeragiRootScope::Global);
-            let mut block = world.block();
-            *block.runtime_selection.get_mut() = selection.clone();
-            block.commit();
-            let view = world.view();
-            let inputs = RoutingInputs {
-                root_scope: committed_root_scope(&view),
-                policy: Some(&policy),
-                lanes: &fixed,
-                dataspaces: &dataspaces,
-                world: &view,
-                ledger_time_ms: 0,
-            };
-            assert_eq!(inputs.new_carrier_route(plain, height).unwrap(), lane);
-            assert_eq!(inputs.new_carrier_route(&marked, height).unwrap(), expected);
-            assert_eq!(inputs.new_carrier_route(&other, height).unwrap(), wrong);
-            assert_eq!(inputs.route(&marked, height).unwrap(), lane);
-            assert_eq!(
-                inputs.new_carrier_route(&marked, 2).unwrap(),
-                Some(GLOBAL_LANE)
-            );
-        }
     }
 
     #[test]
@@ -1137,7 +1256,7 @@ mod tests {
             dataspace_id: DataSpaceId::new(7),
         };
         let private = test_support::world(private_scope);
-        with_reused_root_scope_reads(|| {
+        with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
             assert!(
                 refused_read(&global_view).is_err(),
                 "the first read decodes and keeps its local refusal"
@@ -1164,6 +1283,129 @@ mod tests {
         assert!(
             refused_read(&global_view).is_err(),
             "the reuse scope ends with its operation"
+        );
+    }
+
+    #[test]
+    fn ingress_fee_reads_carry_only_completed_byte_identical_metadata_between_quotes() {
+        let payload = Json::new("original");
+        let equal = Json::new("original");
+        let changed = Json::new("replacement");
+        let global = Some(SumeragiRootScope::Global);
+        let hit = || panic!("re-decoded the completed root scope");
+        let mut reads = IngressFeeReads::default();
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap()),
+            global
+        );
+        for exact in [&payload, &equal] {
+            assert_eq!(
+                reads.quote(|| reuse_or_decode_root_scope(exact, hit).unwrap()),
+                global
+            );
+        }
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&changed, || Ok(None)).unwrap()),
+            None
+        );
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&changed, hit).unwrap()),
+            None
+        );
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap()),
+            global
+        );
+        // A fresh admission cannot inherit the earlier admission's successful decode.
+        let mut fresh = IngressFeeReads::default();
+        assert!(
+            fresh
+                .quote(|| reuse_or_decode_root_scope(&payload, || {
+                    norito::json::from_str::<ConsensusHandshakeMetadata>("invalid")
+                        .map(|metadata| Some(metadata.sumeragi_context.root_scope))
+                }))
+                .is_err()
+        );
+        assert_eq!(
+            fresh.quote(|| reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap()),
+            global
+        );
+    }
+
+    #[test]
+    fn ingress_fee_reads_preserve_metered_first_reads_and_restore_after_unwind() {
+        let world = test_support::world(SumeragiRootScope::Global);
+        let view = world.view();
+        let global = Some(SumeragiRootScope::Global);
+        let mut reads = IngressFeeReads::default();
+        let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let read = || read_routing_root_scope(&view);
+        assert_eq!(reads.quote(read).unwrap(), global);
+        assert!(norito::with_decode_limits_scope(refusing, || reads.quote(read)).is_err());
+        assert!(
+            reads
+                .quote(|| norito::with_decode_limits_scope(refusing, read))
+                .is_err()
+        );
+        assert_eq!(reads.quote(read).unwrap(), global);
+        let outer = Json::new("outer");
+        with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, || {
+            reuse_or_decode_root_scope(&outer, || Ok(global)).unwrap();
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reads.quote(|| {
+                    assert_eq!(read().unwrap(), global);
+                    panic!("abandoned quote");
+                });
+            }));
+            assert!(failed.is_err());
+            assert!(reads.0.is_none());
+            assert_eq!(
+                reuse_or_decode_root_scope(&outer, || panic!("lost the outer scope")).unwrap(),
+                global
+            );
+        });
+        assert!(norito::with_decode_limits_scope(refusing, read).is_err());
+    }
+
+    #[test]
+    fn network_root_scope_reads_reuse_immutable_metadata_and_preserve_scoped_refusals() {
+        let payload = Json::new("original");
+        let equal_payload = Json::new("original");
+        let changed = Json::new("changed");
+        let global = Some(SumeragiRootScope::Global);
+        let unmetered = || panic!("a completed byte-identical unmetered read must be reused");
+
+        with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, || {
+            assert_eq!(
+                reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap(),
+                global
+            );
+            assert_eq!(
+                reuse_or_decode_root_scope(&payload.clone(), unmetered).unwrap(),
+                global
+            );
+            assert_eq!(
+                reuse_or_decode_root_scope(&equal_payload, unmetered).unwrap(),
+                global
+            );
+
+            let world = test_support::world(SumeragiRootScope::Global);
+            let view = world.view();
+            assert_eq!(read_routing_root_scope(&view).unwrap(), global);
+            let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+            assert!(
+                norito::with_decode_limits_scope(refusing, || read_routing_root_scope(&view))
+                    .is_err()
+            );
+            assert_eq!(read_routing_root_scope(&view).unwrap(), global);
+            assert_eq!(
+                reuse_or_decode_root_scope(&changed, || Ok(None)).unwrap(),
+                None
+            );
+        });
+        assert_eq!(
+            reuse_or_decode_root_scope(&changed, || Ok(global)).unwrap(),
+            global
         );
     }
 

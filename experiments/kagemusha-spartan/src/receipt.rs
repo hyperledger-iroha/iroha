@@ -613,7 +613,7 @@ pub fn append_own_operation(
         let duplicate = comb + nonnative::A_WTABLE;
         assert_eq!(w.arrays.len(), duplicate + 1, "comb wallet table is last");
         w.tables.retain(|(array, _)| *array != duplicate);
-        w.arrays.pop();
+        w.pop();
     } else {
         // Mandatory external authentication of the omitted variable payment table.
         // The complete proof verifies its commitment against this exact signed C.

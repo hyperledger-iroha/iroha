@@ -238,6 +238,7 @@ impl IVM {
             // A clone is an independent VM, not a continuation of an active
             // host call, so fold any transient reserve into ordinary gas.
             syscall_gas_reserve: 0,
+            compact_arguments: None,
             staged_syscall: None,
             last_staged_syscall: None,
             argument_decode_prepaid_gas: None,
@@ -259,7 +260,6 @@ impl IVM {
             max_cycles: self.max_cycles,
             metadata: self.metadata.clone(),
             profile: self.profile,
-            baseline: self.baseline.clone(),
             program_image_valid: self.program_image_valid,
             code_hash: self.code_hash,
             contract_interface: self.contract_interface.clone(),

@@ -136,6 +136,10 @@ new patches follow the same default gates.
   site or SDK declaration in those families, list it in the inventory;
   `--propose` prints a skeleton and `--refresh` recomputes the scanned parts
   and keeps every classification.
+  Include feature-gated diagnostics in both the [route catalog export](sdk_operation_inventory.tsv)
+  and the operation inventory. The transparent balance commitment is a read-only
+  test-network POST with no SDK, OpenAPI or MCP projection. Record the Rust
+  test client's path reference separately from the catalog projections.
 - `make guards` and the pull-request workflow also run
   `scripts/check_zk_economic_invariants.py`. It checks the
   [protocol economic invariant matrix](zk_economic_invariants.json) against

@@ -43,7 +43,7 @@ fn asset_definition_alias_dataspace_permission_grant_routes_by_scope() {
 #[test]
 fn applies_account_and_instruction_rules() {
     let (alice_id, alice_keypair) = gen_account_in("wonderland");
-    let (_bob_id, _) = gen_account_in("wonderland");
+    let (bob_id, _) = gen_account_in("wonderland");
     let policy = LaneRoutingPolicy {
         default_lane: LaneId::new(0),
         default_dataspace: DataSpaceId::UNIVERSAL,
@@ -61,7 +61,7 @@ fn applies_account_and_instruction_rules() {
                 lane: LaneId::new(2),
                 dataspace: None,
                 matcher: LaneRoutingMatcher {
-                    account: Some("sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53".into()),
+                    account: Some(bob_id.to_string()),
                     instruction: None,
                     description: None,
                 },

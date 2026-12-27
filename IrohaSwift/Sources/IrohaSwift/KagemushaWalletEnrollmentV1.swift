@@ -47,7 +47,13 @@ public enum KagemushaWalletEnrollmentRequestV1: Sendable {
 struct KagemushaWalletEnrollmentInputV1 {
   let selector: UInt32
   let originals: [Data]
-  init(_ selector: UInt32, _ first: Data = Data(), _ second: Data = Data(), _ third: Data = Data()) throws {
+  /// The account's 32-byte Ed25519 key for the selectors that reach account authorization and
+  /// empty for every other selector (`specs/account_id_commitment.md` section 6.5).
+  let accountPublicKey: Data
+  /// 0 begin, 1 authorize, 5 retain E5, 8 open from the retained E5/E6, 12 open from a persisted E6.
+  static func takesAccountKey(_ selector: UInt32) -> Bool { [0, 1, 5, 8, 12].contains(selector) }
+  init(_ selector: UInt32, _ first: Data = Data(), _ second: Data = Data(), _ third: Data = Data(),
+    accountPublicKey: Data = Data()) throws {
     let bounds: [Int]
     switch selector {
     case 0: bounds = [32,4096,1024]
@@ -65,18 +71,27 @@ struct KagemushaWalletEnrollmentInputV1 {
     default: throw KagemushaWalletErrorV1.invalidInput
     }
     let originals = [first,second,third]
-    guard zip(originals,bounds).allSatisfy({ $0.0.count <= $0.1 }) else { throw KagemushaWalletErrorV1.invalidInput }
-    self.selector = selector; self.originals = originals
+    guard zip(originals,bounds).allSatisfy({ $0.0.count <= $0.1 }),
+      Self.takesAccountKey(selector)
+        ? accountPublicKey.count == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES
+        : accountPublicKey.isEmpty
+    else { throw KagemushaWalletErrorV1.invalidInput }
+    self.selector = selector; self.originals = originals; self.accountPublicKey = accountPublicKey
   }
-  func withRequest<T>(_ body: (UnsafePointer<connect_norito_kagemusha_wallet_enrollment_request_v1>) throws -> T) rethrows -> T {
+  func withRequest<T>(_ body: (UnsafePointer<connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1>) throws -> T) rethrows -> T {
     try originals[0].withUnsafeBytes { a in try originals[1].withUnsafeBytes { b in try originals[2].withUnsafeBytes { c in
-      var request = connect_norito_kagemusha_wallet_enrollment_request_v1()
-      request.selector = selector
-      request.first = a.bindMemory(to: UInt8.self).baseAddress; request.first_length = a.count
-      request.second = b.bindMemory(to: UInt8.self).baseAddress; request.second_length = b.count
-      request.third = c.bindMemory(to: UInt8.self).baseAddress; request.third_length = c.count
-      request.certificates = nil; request.certificate_count = 0
-      return try body(&request)
+      try accountPublicKey.withUnsafeBytes { k in
+        var request = connect_norito_kagemusha_wallet_enrollment_request_with_account_key_v1()
+        request.selector = selector
+        request.first = a.bindMemory(to: UInt8.self).baseAddress; request.first_length = a.count
+        request.second = b.bindMemory(to: UInt8.self).baseAddress; request.second_length = b.count
+        // Selectors without account authorization pass null with length zero.
+        request.account_public_key = k.isEmpty ? nil : k.bindMemory(to: UInt8.self).baseAddress
+        request.account_public_key_length = k.count
+        request.third = c.bindMemory(to: UInt8.self).baseAddress; request.third_length = c.count
+        request.certificates = nil; request.certificate_count = 0
+        return try body(&request)
+      }
     }}}
   }
 }
@@ -164,14 +179,18 @@ public final class KagemushaWalletEnrollmentV1: KagemushaWalletCleanupResourceV1
     return reply.bytes
   }
   /// Native retains request identity and returns exact issuer dispatch DATA, without a key grant.
-  public func begin(requestID: Data, account: Data) throws -> Data {
+  /// `accountPublicKey` is the account's 32-byte Ed25519 key; Native refuses one that does not
+  /// bind `account` before any record is read.
+  public func begin(requestID: Data, account: Data, accountPublicKey: Data) throws -> Data {
     lock.lock(); defer { lock.unlock() }
     guard requestID.count == 32 else { throw KagemushaWalletErrorV1.invalidInput }
+    let input = try KagemushaWalletEnrollmentInputV1(0, requestID, account, assetScopeOriginal,
+      accountPublicKey: accountPublicKey)
     guard !appleCollectionActive else { throw KagemushaWalletErrorV1.closed }
     // Keep a vendor return in the original selected slot before Native clears its
     // per-dispatch account challenge. A failed publication preserves this owner.
     try flushAppleReturned()
-    return try exact(KagemushaWalletEnrollmentInputV1(0,requestID,account,assetScopeOriginal),27)
+    return try exact(input,27)
   }
   /// Reauthenticate a renewed FI session on this same provider and hardware owner.
   /// Native keeps the original attempt/permit dates and returned evidence. Begin the
@@ -198,10 +217,11 @@ public final class KagemushaWalletEnrollmentV1: KagemushaWalletCleanupResourceV1
     default: throw KagemushaWalletErrorV1.invalidNativeOutput
     }
   }
-  /// A rejected native account signature consumes the challenge; begin afresh.
-  public func authorize(accountSignature: Data) throws -> KagemushaWalletEnrollmentProgressV1 {
+  /// A rejected native account signature, or an account key other than the one begin retained,
+  /// consumes the challenge; begin afresh.
+  public func authorize(accountPublicKey: Data, accountSignature: Data) throws -> KagemushaWalletEnrollmentProgressV1 {
     lock.lock(); defer { lock.unlock() }
-    return try progress(call(KagemushaWalletEnrollmentInputV1(1,accountSignature)))
+    return try progress(call(KagemushaWalletEnrollmentInputV1(1,accountSignature,accountPublicKey:accountPublicKey)))
   }
   public func progress() throws -> KagemushaWalletEnrollmentProgressV1 {
     lock.lock(); defer { lock.unlock() }
@@ -254,9 +274,10 @@ public final class KagemushaWalletEnrollmentV1: KagemushaWalletCleanupResourceV1
     }
   }
   /// Native retains the account-authorized E5 before these exact bytes may be sent.
-  public func retainRequest(accountSignature: Data) throws -> Data {
+  /// Native refuses an account key other than the one begin retained before the signature.
+  public func retainRequest(accountPublicKey: Data, accountSignature: Data) throws -> Data {
     lock.lock(); defer { lock.unlock() }
-    return try exact(KagemushaWalletEnrollmentInputV1(5,accountSignature),24)
+    return try exact(KagemushaWalletEnrollmentInputV1(5,accountSignature,accountPublicKey:accountPublicKey),24)
   }
   /// Verify and retain exact issuer evidence and initial credential. This is not ledger activation.
   public func acceptCredential(issuerResult: Data) throws -> Data {

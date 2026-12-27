@@ -1,4 +1,5 @@
 //! Finalized native fee receipts, custody snapshots, allocations and claims.
+mod chain;
 mod statement;
 /// Fixed ordinary-write key for the complete per-block fee evidence root.
 pub use crate::execution_witness::FEE_EVIDENCE_WITNESS_KEY_V1;
@@ -11,6 +12,7 @@ use crate::{
         ValidationFeeServiceSnapshot,
     },
 };
+pub use chain::{FeeEvidenceChainVerifierV1, MAX_FEE_EVIDENCE_CHAIN_RECORDS_V1};
 use iroha_crypto::{Hash, HashOf, MerkleProof, MerkleTree, MerkleTreeCommitment};
 use iroha_model_base::state_path::StatePath;
 use iroha_schema::IntoSchema;
@@ -141,6 +143,10 @@ impl FeeEvidenceRecordV1 {
             FeeEvidencePayloadV1::RewardCustody(r) => {
                 r.binding.invariant_error().is_none()
                     && r.xor_scale <= 18
+                    // Service folds the authenticated parent, while conversion
+                    // attempts may already belong to this block.
+                    && r.state.service_height < self.recorded_at_height
+                    && r.state.last_attempt_height <= self.recorded_at_height
                     && r.state.pending_sbd_total <= r.treasury_sbd_minor
                     && r.state.reserved_xor <= r.reward_pool_xor_minor
                     && crate::validation_fee_rewards::validation_fee_reward_state_key(
@@ -241,15 +247,13 @@ impl FeeEvidenceRecordV1 {
                     && r.sbd_minor > 0
                     && r.min_xor_minor > 0
                     && self.key.as_ref().contains("/ValidationFeeRewards/")
-                    && self.key.as_ref().contains("/Attempt/")
+                    && self
+                        .key
+                        .as_ref()
+                        .ends_with(&format!("/Attempt/{}", r.attempted_at_height))
             }
             FeeEvidencePayloadV1::RewardBeneficiaryAlias(r) => {
                 self.key.as_ref().contains("/ValidationFeeRewards/")
-                    && [&r.account_id, &r.beneficiary_id]
-                        .into_iter()
-                        .all(|account| {
-                            crate::validation_fee_rewards::validate_reward_identity(account).is_ok()
-                        })
                     && self.key.as_ref().ends_with(&format!(
                         "/BeneficiaryAlias/{}",
                         hex::encode(Hash::new(r.account_id.to_string().as_bytes()).as_ref())
@@ -257,12 +261,6 @@ impl FeeEvidenceRecordV1 {
             }
             FeeEvidencePayloadV1::RewardBeneficiaryRevision(r) => {
                 r.authorized_at_height > 0
-                    && [&r.account_id, &r.beneficiary_id]
-                        .into_iter()
-                        .chain(r.previous_account_id.iter())
-                        .all(|account| {
-                            crate::validation_fee_rewards::validate_reward_identity(account).is_ok()
-                        })
                     && r.authorized_at_height <= self.recorded_at_height
                     && ((r.revision == 0
                         && r.account_id == r.beneficiary_id
@@ -282,7 +280,10 @@ impl FeeEvidenceRecordV1 {
                 r.claimed_at_height == self.recorded_at_height
                     && r.xor_minor > 0
                     && self.key.as_ref().contains("/ValidationFeeRewards/")
-                    && self.key.as_ref().contains("/Claim/")
+                    && self
+                        .key
+                        .as_ref()
+                        .ends_with(&format!("/Claim/{}", r.sequence))
             }
         }
     }
@@ -632,10 +633,38 @@ pub struct FeeEvidenceWindowProofV1 {
     /// Every block in ascending order, including the opening balance checkpoint.
     pub blocks: Vec<FeeEvidenceFinalizedBlockV1>,
 }
+/// Authenticate one retained reference report under its carried provider key
+/// (`specs/account_id_commitment.md` section 6.2): the provider's class, then
+/// the key's binding to the provider, then the signature. A binding failure is
+/// reported before the signature is verified.
+fn verify_reference_observation(
+    observation: &crate::validation_fee_rewards::ValidationFeeReferenceObservation,
+) -> Result<(), String> {
+    let key = observation
+        .observation
+        .provider_key()
+        .map_err(|error| match error {
+            crate::account::SignerKeyError::NotSingleKey(_) => {
+                "reference provider has no single signing controller"
+            }
+            crate::account::SignerKeyError::MalformedKey
+            | crate::account::SignerKeyError::KeyMismatch => {
+                "reference provider key does not match the provider"
+            }
+        })?;
+    observation
+        .observation
+        .signature
+        .verify(key, &observation.observation.body)
+        .map_err(|e| format!("original reference report signature: {e}"))
+}
 impl FeeEvidenceWindowProofV1 {
     /// Authenticate a complete window against an independently supplied checkpoint.
     /// Trust propagates forward from the pinned opening checkpoint through each
     /// contiguous native certificate; the closing block must match its independent pin.
+    ///
+    /// One window is a chain of length one. Use [`FeeEvidenceChainVerifierV1`] when the
+    /// period between the anchor's opening and closing needs more than one window.
     ///
     /// # Errors
     ///
@@ -643,245 +672,10 @@ impl FeeEvidenceWindowProofV1 {
     /// mismatched roots or policy provenance, altered immutable records, invalid
     /// reward evidence, or accounting that does not conserve funds.
     pub fn verify(&self, anchor: &FeeEvidenceTrustAnchorV1) -> Result<(), String> {
-        use crate::validation_fee::ValidationFeePolicySnapshotCommitmentV1;
-        if self.version != 1 {
-            return Err("unsupported native fee accounting window version".into());
-        }
-        let roots = statement::verify_finality_window(&self.blocks, anchor)?;
-        let mut immutable_payloads = std::collections::BTreeMap::new();
-        for (index, block) in self.blocks.iter().enumerate().rev() {
-            for record in &block.evidence.records {
-                retain_immutable_payload(record, &mut immutable_payloads)?;
-            }
-
-            let height = anchor
-                .opening_height()
-                .checked_add(index as u64)
-                .ok_or("window height overflow")?;
-            if block.finality.height() != height {
-                return Err("native fee finality height mismatch".into());
-            }
-            let root = roots[index];
-            if !block.evidence.verify(root)
-                || block
-                    .evidence
-                    .snapshot_witness
-                    .commitment()?
-                    .evaluated_height
-                    != height
-                || !block.policy_witness.verify(root)
-                || block.policy_witness.commitment()?
-                    != ValidationFeePolicySnapshotCommitmentV1::from_registry(
-                        height,
-                        u64::try_from(block.header().creation_time().as_millis())
-                            .map_err(|_| "block time overflow")?,
-                        block.registry.as_ref(),
-                    )
-            {
-                return Err("native fee receipt or Parliament registry proof mismatch".into());
-            }
-            if block.registry.as_ref() != block.evidence.registry() {
-                return Err("native fee registry preimage differs from retained corpus".into());
-            }
-            if let Some(registry) = &block.registry {
-                registry.validate().map_err(|e| e.to_string())?;
-            }
-            let at_ms = u64::try_from(block.header().creation_time().as_millis())
-                .map_err(|_| "block time overflow")?;
-            let effective = block
-                .registry
-                .as_ref()
-                .and_then(|registry| registry.payout_policies.effective_entry_at_height(height));
-            let retained = effective.or_else(|| {
-                block
-                    .registry
-                    .as_ref()
-                    .and_then(|registry| registry.payout_policies.head())
-            });
-            let custody = block
-                .evidence
-                .records
-                .iter()
-                .filter_map(|r| match &r.payload {
-                    FeeEvidencePayloadV1::RewardCustody(c) => Some(c),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            match retained {
-                None if !custody.is_empty() => {
-                    return Err("unconfigured fees have reward custody".into());
-                }
-                Some(entry) if custody.len() != 1 || entry.payout_binding != custody[0].binding => {
-                    return Err(
-                        "reward custody binding differs from the independently finalized Parliament conversion policy".into(),
-                    );
-                }
-                _ => (),
-            }
-            if let Some(c) = custody.first() {
-                if effective.is_none()
-                    && block.evidence.records.iter().any(|record| {
-                        matches!(
-                            record.payload,
-                            FeeEvidencePayloadV1::RewardAttempt(_)
-                                | FeeEvidencePayloadV1::RewardAllocation(_)
-                                | FeeEvidencePayloadV1::RewardEntitlement(_)
-                                | FeeEvidencePayloadV1::RewardClaim(_)
-                        )
-                    })
-                {
-                    return Err(
-                        "inactive payout lifecycle contains a monetary reward effect".into(),
-                    );
-                }
-                verify_beneficiary_sources(&block.evidence.records, &c.binding)?;
-                verify_entitlement_sources(&block.evidence.records, &c.binding)?;
-                let attempts = block
-                    .evidence
-                    .records
-                    .iter()
-                    .filter_map(|r| match &r.payload {
-                        FeeEvidencePayloadV1::RewardAttempt(a) => Some(a),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                if attempts.len() > 1 {
-                    return Err("multiple native conversion attempts in one block".into());
-                }
-                for attempt in &attempts {
-                    if attempt.lifecycle_seal
-                        != c.binding.lifecycle_seal().map_err(|e| e.to_string())?
-                        || attempt.attempted_at_ms != at_ms
-                        || attempt.sbd_minor > c.binding.max_sbd_per_attempt_minor
-                    {
-                        return Err("native conversion attempt differs from governed limits".into());
-                    }
-                    for observation in &attempt.reference_observations {
-                        let key = observation
-                            .observation
-                            .body
-                            .provider_id
-                            .try_signatory()
-                            .ok_or("reference provider has no single signing controller")?;
-                        observation
-                            .observation
-                            .signature
-                            .verify(key, &observation.observation.body)
-                            .map_err(|e| format!("original reference report signature: {e}"))?;
-                    }
-                    if crate::validation_fee_rewards::reference_minimum(
-                        &c.binding,
-                        &attempt.reference_observations,
-                        at_ms,
-                        height,
-                        attempt.sbd_minor,
-                        c.xor_scale,
-                    )? != Some(attempt.min_xor_minor)
-                    {
-                        return Err(
-                            "native reference quorum, freshness or exact minimum differs".into(),
-                        );
-                    }
-                }
-                for allocation in block
-                    .evidence
-                    .records
-                    .iter()
-                    .filter_map(|r| match &r.payload {
-                        FeeEvidencePayloadV1::RewardAllocation(a) => Some(a),
-                        _ => None,
-                    })
-                {
-                    if attempts.len() != 1 {
-                        return Err("allocation has no unique native conversion attempt".into());
-                    }
-                    let attempt = attempts[0];
-                    if allocation.lifecycle_seal != attempt.lifecycle_seal
-                        || allocation.sbd_minor != attempt.sbd_minor
-                        || allocation.min_xor_minor != attempt.min_xor_minor
-                        || allocation.earning_period_start_ms != attempt.earning_period_start_ms
-                        || allocation.converted_at_ms != at_ms
-                        || allocation.reference_observations != attempt.reference_observations
-                        || crate::validation_fee_rewards::allocate(
-                            allocation.xor_minor,
-                            &allocation.service_blocks,
-                        )? != allocation.gross_shares
-                        || !block.evidence.records.iter().any(|source| {
-                            let FeeEvidencePayloadV1::RewardService(service) = &source.payload
-                            else {
-                                return false;
-                            };
-                            service.earning_period_start_ms == allocation.earning_period_start_ms
-                                && service.service_blocks == allocation.service_blocks
-                                && crate::validation_fee_rewards::validation_fee_reward_state_key(
-                                    &c.binding,
-                                    &format!("Service/{:020}", service.earning_period_start_ms),
-                                )
-                                .is_ok_and(|key| key == source.key)
-                        })
-                    {
-                        return Err("allocation differs from funded conversion or authenticated historical service".into());
-                    }
-                }
-            }
-            for record in &block.evidence.records {
-                if let FeeEvidencePayloadV1::RetailReceipt(receipt) = &record.payload
-                    && !block.registry.as_ref().is_some_and(|registry| {
-                        registry.registered_policies.iter().any(|entry| {
-                            entry.policy_hash == receipt.policy_hash
-                                && entry.policy.policy_version == receipt.policy_revision
-                        })
-                    })
-                {
-                    return Err("native fee receipt policy provenance is absent".into());
-                }
-            }
-        }
-        verify_conservation_records(
-            self.blocks
-                .iter()
-                .map(|block| block.evidence.records.as_slice()),
-        )
+        let mut chain = FeeEvidenceChainVerifierV1::new(anchor)?;
+        chain.verify_window(self, |_, _| Ok(()))?;
+        chain.finish()
     }
-}
-fn retain_immutable_payload(
-    record: &FeeEvidenceRecordV1,
-    retained: &mut std::collections::BTreeMap<StatePath, (Hash, bool)>,
-) -> Result<(), String> {
-    if matches!(
-        record.payload,
-        FeeEvidencePayloadV1::RewardCustody(_)
-            | FeeEvidencePayloadV1::PolicyRegistry(_)
-            | FeeEvidencePayloadV1::RewardService(_)
-            | FeeEvidencePayloadV1::RetailReceiptHead(_)
-    ) {
-        return Ok(());
-    }
-    // Original allocation and source copies commit the same underlying receipt.
-    let payload_bytes = match &record.payload {
-        FeeEvidencePayloadV1::RewardAllocation(allocation)
-        | FeeEvidencePayloadV1::RewardAllocationSource(allocation) => norito::to_bytes(allocation),
-        _ => norito::to_bytes(&record.payload),
-    }
-    .map_err(|error| error.to_string())?;
-    let payload_hash = Hash::new(payload_bytes);
-    let monetary = matches!(record.payload, FeeEvidencePayloadV1::RewardAllocation(_));
-    if let Some((previous, seen_monetary)) = retained.get_mut(&record.key) {
-        let repeatable = matches!(
-            record.payload,
-            FeeEvidencePayloadV1::RewardBeneficiaryAlias(_)
-                | FeeEvidencePayloadV1::RewardBeneficiaryRevision(_)
-                | FeeEvidencePayloadV1::RewardExposure(_)
-                | FeeEvidencePayloadV1::RewardAllocationSource(_)
-        ) || (monetary && !*seen_monetary);
-        if *previous != payload_hash || !repeatable {
-            return Err("native immutable fee record is replayed or changed across blocks".into());
-        }
-        *seen_monetary |= monetary;
-    } else {
-        retained.insert(record.key.clone(), (payload_hash, monetary));
-    }
-    Ok(())
 }
 
 fn verify_entitlement_sources(
@@ -971,7 +765,7 @@ fn verify_entitlement_sources(
             .iter()
             .try_fold(0u64, |sum, cohort| sum.checked_add(cohort.service_blocks))
             .ok_or("historical exposure service overflow")?;
-        if allocation.converted_at_height > entitlement.recorded_at_height
+        if allocation.converted_at_height >= entitlement.recorded_at_height
             || entitlement.service_start.checked_add(count) != Some(entitlement.service_end)
             || allocate_page(*gross, *total_service, entitlement.service_start, page)?
                 != entitlement.shares
@@ -1075,228 +869,13 @@ fn verify_beneficiary_sources(
     }
     Ok(())
 }
-fn verify_conservation_records<'records, Records>(blocks: Records) -> Result<(), String>
-where
-    Records: IntoIterator<Item = &'records [FeeEvidenceRecordV1]>,
-{
-    use std::collections::BTreeMap;
-    let state_of = |records: &[FeeEvidenceRecordV1]| {
-        records
-            .iter()
-            .find_map(|r| match &r.payload {
-                FeeEvidencePayloadV1::RewardCustody(c) => Some(c.state),
-                _ => None,
-            })
-            .unwrap_or_default()
-    };
-    let mut blocks = blocks.into_iter();
-    let mut expected = state_of(blocks.next().ok_or("missing opening custody")?);
-    let opening_allocation_sequence = expected.next_allocation;
-    // An arbitrary trusted opening checkpoint authenticates aggregate prior
-    // claims and unfinished allocation work. Newly created entitlements below
-    // have exact beneficiaries; only the opening amount can remain unattributed.
-    let mut opening_unattributed = expected.reserved_xor;
-    let mut claimable = BTreeMap::<crate::account::AccountId, u128>::new();
-    let mut exposure_cursors = BTreeMap::<(u64, crate::account::AccountId), (u64, u64)>::new();
-    for records in blocks {
-        // Records are grouped by type below, while native claims precede the
-        // scheduled conversion. A valid claim-and-refill block can therefore
-        // have a temporary audit sum above u128 even though every live reserve
-        // remains within u128. Narrow only the final conserved block balance.
-        let mut reserved_xor = iroha_primitives::bigint::BigInt::from(expected.reserved_xor);
-        let custody = records.iter().find_map(|r| match &r.payload {
-            FeeEvidencePayloadV1::RewardCustody(c) => Some(c),
-            _ => None,
-        });
-        let mut allocations = BTreeMap::new();
-        let mut entitlements = BTreeMap::new();
-        let mut claims = BTreeMap::new();
-        if let Some(custody) = custody {
-            verify_entitlement_sources(records, &custody.binding)?;
-        }
-        for record in records {
-            match &record.payload {
-                FeeEvidencePayloadV1::RetailReceipt(r) => {
-                    if r.collected_minor > 0 {
-                        expected.pending_sbd_total = expected
-                            .pending_sbd_total
-                            .checked_add(u128::from(r.collected_minor))
-                            .ok_or("SBD receipt credit overflow")?;
-                    }
-                }
-                FeeEvidencePayloadV1::RewardAttempt(a) => {
-                    let binding = &custody
-                        .ok_or("conversion attempt has no native custody")?
-                        .binding;
-                    if expected.last_attempt_ms.is_some_and(|last| {
-                        a.attempted_at_ms
-                            .checked_sub(last)
-                            .is_none_or(|delta| delta < binding.min_interval_ms)
-                    }) || expected.last_attempt_height >= a.attempted_at_height
-                        || a.earning_period_start_ms
-                            >= crate::validation_fee::honiara_month_bounds(a.attempted_at_ms)?.0
-                    {
-                        return Err(
-                            "conversion attempt replays a rate window or immature earning period"
-                                .into(),
-                        );
-                    }
-                    expected.last_attempt_ms = Some(a.attempted_at_ms);
-                    expected.last_attempt_height = a.attempted_at_height;
-                }
-                FeeEvidencePayloadV1::RewardAllocation(a) => {
-                    if allocations.insert(a.sequence, a).is_some() {
-                        return Err("duplicate allocation sequence".into());
-                    }
-                }
-                FeeEvidencePayloadV1::RewardEntitlement(entitlement) => {
-                    let key = (
-                        entitlement.allocation_sequence,
-                        entitlement.validator.clone(),
-                        entitlement.page_index,
-                    );
-                    if entitlements.insert(key, entitlement).is_some() {
-                        return Err("duplicate automatic reward entitlement".into());
-                    }
-                }
-                FeeEvidencePayloadV1::RewardClaim(c) if claims.insert(c.sequence, c).is_some() => {
-                    return Err("duplicate claim sequence".into());
-                }
-                _ => (),
-            }
-        }
-        for (sequence, a) in allocations {
-            if sequence != expected.next_allocation {
-                return Err("allocation sequence has a gap or replay".into());
-            }
-            expected.next_allocation = sequence
-                .checked_add(1)
-                .ok_or("allocation sequence overflow")?;
-            let binding = &custody.ok_or("allocation has no native custody")?.binding;
-            let day = a
-                .converted_at_ms
-                .checked_add(39_600_000)
-                .ok_or("Honiara conversion day overflow")?
-                / 86_400_000;
-            if expected.conversion_day != day {
-                expected.conversion_day = day;
-                expected.converted_today_sbd = 0;
-            }
-            expected.converted_today_sbd = expected
-                .converted_today_sbd
-                .checked_add(a.sbd_minor)
-                .ok_or("daily conversion sum overflow")?;
-            if expected.converted_today_sbd > binding.max_sbd_per_day_minor {
-                return Err("conversion exceeds governed daily cap".into());
-            }
-            expected.last_conversion_ms = Some(a.converted_at_ms);
-
-            expected.pending_sbd_total = expected
-                .pending_sbd_total
-                .checked_sub(u128::from(a.sbd_minor))
-                .ok_or("conversion exceeds authenticated SBD credits")?;
-            reserved_xor = reserved_xor
-                .checked_add(&iroha_primitives::bigint::BigInt::from(a.xor_minor))
-                .map_err(|error| format!("XOR allocation audit overflow: {error}"))?;
-            for validator in a.service_blocks.keys() {
-                exposure_cursors.insert((sequence, validator.clone()), (0, 0));
-            }
-        }
-        for ((sequence, validator, page_index), entitlement) in entitlements {
-            if sequence >= expected.next_allocation {
-                return Err("automatic entitlement precedes funded allocation".into());
-            }
-            let cursor = exposure_cursors
-                .entry((sequence, validator))
-                .or_insert_with(|| {
-                    // The trusted checkpoint may lie halfway through an older
-                    // allocation. Preserve its first observed native continuation.
-                    (page_index, entitlement.service_start)
-                });
-            if *cursor != (page_index, entitlement.service_start)
-                || (page_index == 0 && entitlement.service_start != 0)
-            {
-                return Err(
-                    "automatic reward entitlement has a replay or exposure page gap".into(),
-                );
-            }
-            *cursor = (
-                page_index
-                    .checked_add(1)
-                    .ok_or("exposure page index overflow")?,
-                entitlement.service_end,
-            );
-            for (historical, amount) in &entitlement.shares {
-                let beneficiary = entitlement
-                    .beneficiaries
-                    .get(historical)
-                    .ok_or("automatic reward entitlement lacks a beneficiary")?;
-                if sequence < opening_allocation_sequence {
-                    opening_unattributed = opening_unattributed
-                        .checked_sub(*amount)
-                        .ok_or("old entitlement exceeds trusted opening reward reserve")?;
-                }
-                let credit = claimable.entry(beneficiary.clone()).or_default();
-                *credit = credit
-                    .checked_add(*amount)
-                    .ok_or("automatic entitlement balance overflow")?;
-            }
-        }
-        for (sequence, c) in claims {
-            if sequence != expected.next_claim {
-                return Err("claim sequence has a gap or replay".into());
-            }
-            expected.next_claim = sequence.checked_add(1).ok_or("claim sequence overflow")?;
-            let binding = &custody.ok_or("claim has no native custody")?.binding;
-            if c.lifecycle_seal != binding.lifecycle_seal().map_err(|e| e.to_string())?
-                || c.xor_minor < u128::from(binding.min_reward_claim_xor_minor)
-            {
-                return Err("claim violates governed lifecycle or retained-dust threshold".into());
-            }
-            let credit = claimable.entry(c.beneficiary_id.clone()).or_default();
-            let from_known = (*credit).min(c.xor_minor);
-            *credit = credit
-                .checked_sub(from_known)
-                .ok_or("claim balance underflow")?;
-            let from_opening = c
-                .xor_minor
-                .checked_sub(from_known)
-                .ok_or("claim amount underflow")?;
-            opening_unattributed = opening_unattributed
-                .checked_sub(from_opening)
-                .ok_or("claim exceeds automatic entitlement and trusted opening reward balance")?;
-            reserved_xor = reserved_xor
-                .checked_sub(&iroha_primitives::bigint::BigInt::from(c.xor_minor))
-                .map_err(|error| format!("XOR claim audit overflow: {error}"))?;
-            if reserved_xor.is_negative() {
-                return Err("claim exceeds reserved XOR".into());
-            }
-        }
-        expected.reserved_xor = reserved_xor
-            .try_to_u128()
-            .ok_or("closing XOR reserve exceeds its balance bound")?;
-        let actual = state_of(records);
-        if expected.pending_sbd_total != actual.pending_sbd_total
-            || expected.reserved_xor != actual.reserved_xor
-            || expected.next_allocation != actual.next_allocation
-            || expected.next_claim != actual.next_claim
-            || expected.last_attempt_ms != actual.last_attempt_ms
-            || expected.last_attempt_height != actual.last_attempt_height
-            || expected.last_conversion_ms != actual.last_conversion_ms
-            || expected.conversion_day != actual.conversion_day
-            || expected.converted_today_sbd != actual.converted_today_sbd
-        {
-            return Err(
-                "native fee complete-window conservation differs from closing custody".into(),
-            );
-        }
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        chain::{Conservation, ExposureCursor, ImmutableRecords, ReceiptHistory},
+        *,
+    };
     use crate::{asset::AssetDefinitionId, block::BlockHeader, smart_contract::ContractAddress};
     use iroha_model_base::{
         domain::DomainId,
@@ -1304,6 +883,29 @@ mod tests {
         topology::{DataSpaceId, LaneId},
     };
     use std::collections::BTreeMap;
+    const BILLING_MONTH: u64 = 1_790_773_200_000;
+    const NEXT_MONTH: u64 = 1_793_451_600_000;
+
+    /// Run the receipt history of consecutive blocks.
+    fn verify_receipt_history<'a>(
+        blocks: impl IntoIterator<Item = &'a [FeeEvidenceRecordV1]>,
+    ) -> Result<(), String> {
+        let mut history = ReceiptHistory::default();
+        blocks
+            .into_iter()
+            .try_for_each(|records| history.advance(records))
+    }
+
+    /// Run the accounting of consecutive blocks from the first one's post-block custody.
+    fn verify_conservation_records<'a>(
+        blocks: impl IntoIterator<Item = &'a [FeeEvidenceRecordV1]>,
+    ) -> Result<(), String> {
+        let mut blocks = blocks.into_iter();
+        let mut conservation = Conservation::open(blocks.next().unwrap())?;
+        blocks.try_for_each(|records| conservation.advance(records))?;
+        conservation.finish()
+    }
+
     pub(super) fn receipt(height: u64, suffix: &str) -> FeeEvidenceRecordV1 {
         let keypair =
             iroha_crypto::KeyPair::from_seed(vec![17; 32], iroha_crypto::Algorithm::Ed25519);
@@ -1318,7 +920,7 @@ mod tests {
                 receipt_id: [suffix.as_bytes()[0]; 32],
                 account_id,
                 kind: crate::validation_fee::RetailFeeReceiptKindV1::Maintenance,
-                billing_month_start_ms: 1_793_430_000_000,
+                billing_month_start_ms: BILLING_MONTH,
                 policy_revision: 1,
                 policy_hash: [23; 32],
                 scheduled_minor: 100,
@@ -1326,7 +928,7 @@ mod tests {
                 waived_minor: 70,
                 payment_count: 0,
                 source_transaction_hash: None,
-                effective_at_ms: Some(1_796_022_000_000),
+                effective_at_ms: Some(NEXT_MONTH),
                 recorded_at_height: height,
                 assessment: None,
             }),
@@ -1336,6 +938,78 @@ mod tests {
         }
         record
     }
+    #[test]
+    fn receipt_history_follows_wallet_sequence_across_recovery_and_key_order() {
+        use crate::validation_fee::{
+            RetailFeeReceiptHeadV1, retail_fee_receipt_chain_hash_v1,
+            retail_fee_receipt_head_state_key_v1, retail_fee_receipt_id_v1,
+            retail_fee_receipt_state_key_v1,
+        };
+        let FeeEvidencePayloadV1::RetailReceipt(mut r) = receipt(3, "a").payload else {
+            unreachable!()
+        };
+        let recovered = crate::account::AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![18; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        let mut make = |height, sequence, prior, month| {
+            r.sequence = sequence;
+            r.previous_receipt_hash = prior;
+            r.account_id = if height == 3 {
+                r.wallet_id.clone()
+            } else {
+                recovered.clone()
+            };
+            r.recorded_at_height = height;
+            r.billing_month_start_ms = month;
+            r.effective_at_ms = Some(
+                crate::validation_fee::honiara_month_bounds(month)
+                    .unwrap()
+                    .1,
+            );
+            r.receipt_id =
+                retail_fee_receipt_id_v1(&r.account_id, r.kind, month, None, r.effective_at_ms)
+                    .unwrap();
+            let hash = Some(retail_fee_receipt_chain_hash_v1(&r).unwrap());
+            let head = RetailFeeReceiptHeadV1 {
+                wallet_id: r.wallet_id.clone(),
+                current_account_id: r.account_id.clone(),
+                sequence,
+                last_receipt_hash: hash,
+                updated_at_height: height,
+            };
+            (
+                FeeEvidenceRecordV1 {
+                    key: retail_fee_receipt_state_key_v1(&r).unwrap(),
+                    recorded_at_height: height,
+                    payload: FeeEvidencePayloadV1::RetailReceipt(r.clone()),
+                },
+                FeeEvidenceRecordV1 {
+                    key: retail_fee_receipt_head_state_key_v1(&head.wallet_id).unwrap(),
+                    recorded_at_height: height,
+                    payload: FeeEvidencePayloadV1::RetailReceiptHead(head),
+                },
+                hash,
+            )
+        };
+        // The opening predates the visible suffix. Key order reverses the two
+        // settlements after recovery. The last head authenticates both.
+        let (old, head, first) = make(3, 8, Some([42; 32]), BILLING_MONTH);
+        let (a, _, next) = make(4, 9, first, NEXT_MONTH);
+        let december = crate::validation_fee::honiara_month_bounds(NEXT_MONTH)
+            .unwrap()
+            .1;
+        let (b, end, _) = make(4, 10, next, december);
+        let opening = [old, head];
+        let closing = [end, b, a];
+        verify_receipt_history([opening.as_slice(), closing.as_slice()]).unwrap();
+        assert!(verify_receipt_history([opening.as_slice(), &closing[..2]]).is_err());
+        let (changed, head, _) = make(4, 9, Some([5; 32]), NEXT_MONTH);
+        let altered = [changed, head];
+        assert!(verify_receipt_history([opening.as_slice(), altered.as_slice()]).is_err());
+    }
+
     #[test]
     fn native_fee_record_and_snapshot_roundtrip_and_conservation() {
         let record = receipt(19, "a");
@@ -1365,6 +1039,89 @@ mod tests {
         };
         r.waived_minor = 71;
         assert!(FeeEvidenceSnapshotV1::from_records(19, &[corrupt]).is_err());
+    }
+    #[test]
+    fn reference_observation_verifies_under_the_bound_provider_key_only() {
+        let keypair =
+            iroha_crypto::KeyPair::from_seed(vec![0x5A; 32], iroha_crypto::Algorithm::Ed25519);
+        let other =
+            iroha_crypto::KeyPair::from_seed(vec![0x5B; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut body = crate::oracle::kits::price_xor_usd()
+            .observations
+            .first()
+            .expect("reference kit observation")
+            .body
+            .clone();
+        body.provider_id = crate::account::AccountId::new(keypair.public_key().clone());
+        let reference = |observation: crate::oracle::Observation| {
+            crate::validation_fee_rewards::ValidationFeeReferenceObservation {
+                observation,
+                admitted_height: 1,
+                admitted_at_ms: 1,
+            }
+        };
+        let signed = crate::oracle::Observation::try_sign(body.clone(), keypair.private_key())
+            .expect("the provider's own key signs");
+        assert_eq!(verify_reference_observation(&reference(signed)), Ok(()));
+
+        // Another key's signature under the provider's carried key.
+        let resigned = crate::oracle::Observation::new(
+            body.clone(),
+            iroha_crypto::SignatureOf::new(other.private_key(), &body),
+            keypair.public_key().clone(),
+        );
+        assert!(
+            verify_reference_observation(&reference(resigned))
+                .expect_err("another key's signature")
+                .starts_with("original reference report signature: ")
+        );
+
+        // The forgery: the report names the provider but carries and is signed
+        // by another key, so its signature verifies under the carried key.
+        let forged = crate::oracle::Observation::new(
+            body.clone(),
+            iroha_crypto::SignatureOf::new(other.private_key(), &body),
+            other.public_key().clone(),
+        );
+        assert_eq!(
+            verify_reference_observation(&reference(forged)),
+            Err("reference provider key does not match the provider".to_owned())
+        );
+        // The binding is checked before the signature: a mismatched key with a
+        // signature that verifies under no key reports the binding.
+        let unsigned = crate::oracle::Observation::new(
+            body.clone(),
+            iroha_crypto::SignatureOf::new(
+                other.private_key(),
+                &crate::oracle::kits::price_xor_usd().observations[0].body,
+            ),
+            other.public_key().clone(),
+        );
+        assert_eq!(
+            verify_reference_observation(&reference(unsigned)),
+            Err("reference provider key does not match the provider".to_owned())
+        );
+
+        let mut multisig_body = body.clone();
+        multisig_body.provider_id = crate::account::AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let multisig = crate::oracle::Observation::new(
+            multisig_body.clone(),
+            iroha_crypto::SignatureOf::new(keypair.private_key(), &multisig_body),
+            keypair.public_key().clone(),
+        );
+        assert_eq!(
+            verify_reference_observation(&reference(multisig)),
+            Err("reference provider has no single signing controller".to_owned())
+        );
     }
     #[test]
     fn native_fee_snapshot_rejects_duplicate_order_and_height_and_binds_empty() {
@@ -1448,7 +1205,7 @@ mod tests {
             ..Default::default()
         };
         let opening_records = vec![receipt(1, "a"), custody_record(1, opening)];
-        let period = 1_790_773_200_000;
+        let period = BILLING_MONTH;
         let now = crate::validation_fee::honiara_month_bounds(period)
             .unwrap()
             .1;
@@ -1507,6 +1264,14 @@ mod tests {
         opening.last_conversion_ms = Some(at);
         opening.conversion_day = (at + 39_600_000) / 86_400_000;
         opening.converted_today_sbd = 50;
+        let FeeEvidencePayloadV1::RewardAllocation(value) = &allocation.payload else {
+            unreachable!()
+        };
+        let source = FeeEvidenceRecordV1 {
+            key: allocation.key.clone(),
+            recorded_at_height: 4,
+            payload: FeeEvidencePayloadV1::RewardAllocationSource(value.clone()),
+        };
         let exposure = FeeEvidenceRecordV1 {
             key: crate::validation_fee_rewards::validation_fee_exposure_page_key(
                 &binding(),
@@ -1515,12 +1280,13 @@ mod tests {
                 0,
             )
             .unwrap(),
-            recorded_at_height: 3,
+            recorded_at_height: 4,
             payload: FeeEvidencePayloadV1::RewardExposure(ValidationFeeExposurePage {
                 earning_period_start_ms: period,
                 validator: account(1),
                 page_index: 0,
                 exposure: vec![crate::validation_fee_rewards::ValidationFeeRewardExposure {
+                    commission_bps: 0,
                     service_blocks: 1,
                     stakes: BTreeMap::from([(
                         account(1),
@@ -1537,25 +1303,19 @@ mod tests {
                 0,
             )
             .unwrap(),
-            recorded_at_height: 3,
+            recorded_at_height: 4,
             payload: FeeEvidencePayloadV1::RewardEntitlement(ValidationFeeRewardEntitlement {
                 allocation_sequence: 0,
                 validator: account(1),
                 page_index: 0,
                 service_start: 0,
                 service_end: 1,
-                recorded_at_height: 3,
+                recorded_at_height: 4,
                 shares: BTreeMap::from([(account(1), 100)]),
                 beneficiaries: BTreeMap::from([(account(1), account(1))]),
             }),
         };
-        let converted = vec![
-            attempt(3, at),
-            allocation,
-            custody_record(3, opening),
-            exposure,
-            entitlement,
-        ];
+        let converted = vec![attempt(3, at), allocation, custody_record(3, opening)];
         opening.reserved_xor = 1;
         opening.next_claim = 1;
         let claim = FeeEvidenceRecordV1 {
@@ -1580,7 +1340,13 @@ mod tests {
             opening_records,
             failed,
             converted,
-            vec![claim, custody_record(4, opening)],
+            vec![
+                claim,
+                custody_record(4, opening),
+                source,
+                exposure,
+                entitlement,
+            ],
         ]
     }
     #[test]
@@ -1621,10 +1387,131 @@ mod tests {
     }
 
     #[test]
+    fn monthly_sbd_conservation_rejects_other_months_and_waived_credit() {
+        let mut blocks = conservation_vectors();
+        // The first conversion needs 50. Only 29 of the 30 new cents
+        // belong to its month, despite 100 scheduled and 20 at opening.
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut blocks[1][0].payload else {
+            unreachable!()
+        };
+        r.collected_minor = 29;
+        r.waived_minor = 71;
+        let mut late = receipt(2, "c");
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut late.payload else {
+            unreachable!()
+        };
+        r.billing_month_start_ms = crate::validation_fee::honiara_month_bounds(BILLING_MONTH - 1)
+            .unwrap()
+            .0;
+        r.effective_at_ms = Some(BILLING_MONTH);
+        r.collected_minor = 1;
+        r.waived_minor = 99;
+        blocks[1].push(late);
+        assert!(
+            verify_conservation_records(blocks.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("earning month's collections")
+        );
+        // A new post-collection checkpoint exposes only the aggregate 50.
+        verify_conservation_records(blocks[1..].iter().map(Vec::as_slice)).unwrap();
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut blocks[1][3].payload else {
+            unreachable!()
+        };
+        r.billing_month_start_ms += 1;
+        assert!(
+            verify_conservation_records(blocks.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("noncanonical billing month")
+        );
+    }
+
+    #[test]
+    fn same_block_settlements_preserve_one_shared_opening_sbd_balance() {
+        let mut blocks = conservation_vectors();
+        let mut second = blocks[2].clone();
+        // Present a late settlement after the allocation in this slice. It
+        // still completes the first month's 30 + 20 before conversion.
+        let mut late = receipt(3, "c");
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut late.payload else {
+            unreachable!()
+        };
+        r.collected_minor = 20;
+        r.waived_minor = 80;
+        blocks[2].push(late);
+        for record in blocks[2..].iter_mut().flatten() {
+            if let FeeEvidencePayloadV1::RewardCustody(c) = &mut record.payload {
+                c.state.pending_sbd_total = 20;
+            }
+        }
+        // The second month can now spend its own 30 and the 20 at opening.
+        let at = crate::validation_fee::honiara_month_bounds(NEXT_MONTH)
+            .unwrap()
+            .1;
+        second.push(receipt(5, "d"));
+        for record in &mut second {
+            record.recorded_at_height = 5;
+            match &mut record.payload {
+                FeeEvidencePayloadV1::RewardAttempt(a) => {
+                    a.attempted_at_height = 5;
+                    a.attempted_at_ms = at;
+                    a.earning_period_start_ms = NEXT_MONTH;
+                    record.key = crate::validation_fee_rewards::validation_fee_reward_state_key(
+                        &binding(),
+                        "Attempt/5",
+                    )
+                    .unwrap();
+                }
+                FeeEvidencePayloadV1::RewardAllocation(a) => {
+                    a.sequence = 1;
+                    a.converted_at_height = 5;
+                    a.converted_at_ms = at;
+                    a.earning_period_start_ms = NEXT_MONTH;
+                    record.key = crate::validation_fee_rewards::validation_fee_reward_state_key(
+                        &binding(),
+                        "Allocation/1",
+                    )
+                    .unwrap();
+                }
+                FeeEvidencePayloadV1::RewardCustody(c) => {
+                    c.state.next_allocation = 2;
+                    c.state.next_claim = 1;
+                    c.state.last_attempt_height = 5;
+                    c.state.last_attempt_ms = Some(at);
+                    c.state.last_conversion_ms = Some(at);
+                    c.state.conversion_day = (at + 39_600_000) / 86_400_000;
+                }
+                FeeEvidencePayloadV1::RetailReceipt(r) => {
+                    r.billing_month_start_ms = NEXT_MONTH;
+                    r.effective_at_ms = Some(at);
+                }
+                _ => unreachable!(),
+            }
+        }
+        blocks.push(second);
+        verify_conservation_records(blocks.iter().map(Vec::as_slice)).unwrap();
+
+        // Attribute the late collection to an unrelated month. Aggregate
+        // balances still close, but both conversions now need the same 20.
+        let FeeEvidencePayloadV1::RetailReceipt(r) = &mut blocks[2][3].payload else {
+            unreachable!()
+        };
+        r.billing_month_start_ms = crate::validation_fee::honiara_month_bounds(BILLING_MONTH - 1)
+            .unwrap()
+            .0;
+        r.effective_at_ms = Some(BILLING_MONTH);
+        verify_conservation_records(blocks[..4].iter().map(Vec::as_slice)).unwrap();
+        assert!(
+            verify_conservation_records(blocks.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("earning month's collections")
+        );
+    }
+
+    #[test]
     fn automatic_entitlement_requires_funded_allocation_and_exact_exposure_sources() {
-        let records = conservation_vectors().remove(2);
+        let records = conservation_vectors().remove(3);
         verify_entitlement_sources(&records, &binding()).unwrap();
-        for missing in [1, 3] {
+        for missing in [2, 3] {
             let mut invalid = records.clone();
             invalid.remove(missing);
             assert!(verify_entitlement_sources(&invalid, &binding()).is_err());
@@ -1643,7 +1530,7 @@ mod tests {
             BTreeMap::from([(account(2), iroha_primitives::numeric::Quantity::one())]);
         assert!(verify_entitlement_sources(&invalid, &binding()).is_err());
         let mut vectors = conservation_vectors();
-        vectors[2].remove(4);
+        vectors[3].remove(4);
         assert!(
             verify_conservation_records(vectors.iter().map(Vec::as_slice)).is_err(),
             "gross funding alone must not authorize a beneficiary claim"
@@ -1652,33 +1539,19 @@ mod tests {
 
     #[test]
     fn delayed_allocation_sources_do_not_reserve_twice_or_replay_conversion() {
-        let mut vectors = conservation_vectors();
-        let mut entitlement = vectors[2].remove(4);
-        let mut exposure = vectors[2].remove(3);
-        let mut source = vectors[2][1].clone();
-        let FeeEvidencePayloadV1::RewardAllocation(value) = source.payload else {
-            unreachable!()
-        };
-        source.payload = FeeEvidencePayloadV1::RewardAllocationSource(value);
-        source.recorded_at_height = 4;
-        exposure.recorded_at_height = 4;
-        entitlement.recorded_at_height = 4;
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut entitlement.payload else {
-            unreachable!()
-        };
-        value.recorded_at_height = 4;
-        vectors[3].extend([source.clone(), exposure, entitlement]);
+        let vectors = conservation_vectors();
+        let mut source = vectors[3][2].clone();
         verify_conservation_records(vectors.iter().map(Vec::as_slice)).unwrap();
-        let mut retained = BTreeMap::new();
-        retain_immutable_payload(&source, &mut retained).unwrap();
-        retain_immutable_payload(&vectors[2][1], &mut retained).unwrap();
-        retain_immutable_payload(&source, &mut retained).unwrap();
-        assert!(retain_immutable_payload(&vectors[2][1], &mut retained).is_err());
+        let mut retained = ImmutableRecords::default();
+        retained.retain(&source).unwrap();
+        retained.retain(&vectors[2][1]).unwrap();
+        retained.retain(&source).unwrap();
+        assert!(retained.retain(&vectors[2][1]).is_err());
         let FeeEvidencePayloadV1::RewardAllocationSource(value) = &mut source.payload else {
             unreachable!()
         };
         value.sbd_minor += 1;
-        assert!(retain_immutable_payload(&source, &mut retained).is_err());
+        assert!(retained.retain(&source).is_err());
     }
 
     #[test]
@@ -1688,74 +1561,199 @@ mod tests {
             unreachable!()
         };
         value.service_blocks.insert(account(1), 2);
-        let mut source = vectors[2][1].clone();
-        let FeeEvidencePayloadV1::RewardAllocation(value) = source.payload else {
-            unreachable!()
-        };
-        source.payload = FeeEvidencePayloadV1::RewardAllocationSource(value);
-        source.recorded_at_height = 4;
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut vectors[2][4].payload else {
+        vectors[3][2].payload = FeeEvidencePayloadV1::RewardAllocationSource(value.clone());
+        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut vectors[3][4].payload else {
             unreachable!()
         };
         value.shares.insert(account(1), 50);
-        let mut exposure = vectors[2][3].clone();
-        let FeeEvidencePayloadV1::RewardExposure(value) = &mut exposure.payload else {
+        value.recorded_at_height = 5;
+        let mut tail = vectors[3][2..].to_vec();
+        for r in &mut vectors[3] {
+            r.recorded_at_height = 5;
+            if let FeeEvidencePayloadV1::RewardClaim(c) = &mut r.payload {
+                c.claimed_at_height = 5;
+            }
+        }
+        let FeeEvidencePayloadV1::RewardExposure(value) = &mut tail[1].payload else {
             unreachable!()
         };
         value.page_index = 1;
-        exposure.key = crate::validation_fee_rewards::validation_fee_exposure_page_key(
+        tail[1].key = crate::validation_fee_rewards::validation_fee_exposure_page_key(
             &binding(),
             value.earning_period_start_ms,
             &value.validator,
             1,
         )
         .unwrap();
-        exposure.recorded_at_height = 4;
-        let mut entitlement = vectors[2][4].clone();
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut entitlement.payload else {
+        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut tail[2].payload else {
             unreachable!()
         };
         value.page_index = 1;
         value.service_start = 1;
         value.service_end = 2;
         value.recorded_at_height = 4;
-        entitlement.key = crate::validation_fee_rewards::validation_fee_entitlement_key(
+        tail[2].key = crate::validation_fee_rewards::validation_fee_entitlement_key(
             &binding(),
             0,
             &account(1),
             1,
         )
         .unwrap();
-        entitlement.recorded_at_height = 4;
-        vectors[3].extend([source, exposure, entitlement]);
-        verify_conservation_records(vectors.iter().map(Vec::as_slice)).unwrap();
-        verify_conservation_records(vectors[2..].iter().map(Vec::as_slice)).unwrap();
+        let mut custody = vectors[2][2].clone();
+        custody.recorded_at_height = 4;
+        tail.push(custody);
+        vectors.insert(3, tail);
+        for start in [0, 2, 3] {
+            verify_conservation_records(vectors[start..].iter().map(Vec::as_slice)).unwrap();
+        }
+        let mut paused = vectors[..3].to_vec();
+        paused.push(vec![vectors[3][3].clone()]);
+        assert!(
+            verify_conservation_records(paused.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("missing automatic reward page")
+        );
+        let mut stolen = vectors[2..4].to_vec();
+        let mut payment = vectors[4][0].clone();
+        payment.recorded_at_height = 4;
+        let FeeEvidencePayloadV1::RewardClaim(c) = &mut payment.payload else {
+            unreachable!()
+        };
+        c.claimed_at_height = 4;
+        c.beneficiary_id = account(2);
+        c.account_id = account(2);
+        c.xor_minor = 50;
+        let FeeEvidencePayloadV1::RewardCustody(state) = &mut stolen[1][3].payload else {
+            unreachable!()
+        };
+        state.state.reserved_xor -= 50;
+        state.state.next_claim = 1;
+        stolen[1].push(payment);
+        assert!(
+            verify_conservation_records(stolen.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("uncredited reward pages")
+        );
         let mut duplicate = vectors.clone();
-        duplicate[3].push(vectors[3][4].clone());
+        duplicate[3].push(vectors[3][2].clone());
         assert!(verify_conservation_records(duplicate.iter().map(Vec::as_slice)).is_err());
-        let FeeEvidencePayloadV1::RewardExposure(value) = &mut vectors[3][3].payload else {
+        let mut missing_tail = vectors.clone();
+        missing_tail.remove(3);
+        assert!(
+            verify_conservation_records(missing_tail.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("exposure page gap")
+        );
+        let mut replay = vectors.clone();
+        replay.insert(4, vectors[3].clone());
+        for start in [0, 3] {
+            assert!(
+                verify_conservation_records(replay[start..].iter().map(Vec::as_slice))
+                    .unwrap_err()
+                    .contains("exposure page gap")
+            );
+        }
+        let mut early = vectors[2].clone();
+        for mut row in vectors[3][1..=2].iter().cloned() {
+            row.recorded_at_height = 3;
+            if let FeeEvidencePayloadV1::RewardEntitlement(e) = &mut row.payload {
+                e.recorded_at_height = 3;
+            }
+            early.push(row);
+        }
+        assert!(verify_entitlement_sources(&early, &binding()).is_err());
+    }
+
+    #[test]
+    fn exposure_cursor_finishes_validators_in_order_before_refunding() {
+        let vectors = conservation_vectors();
+        let mut funding = vectors[2][1].clone();
+        let FeeEvidencePayloadV1::RewardAllocation(a) = &mut funding.payload else {
             unreachable!()
         };
-        value.page_index = 2;
-        vectors[3][3].key = crate::validation_fee_rewards::validation_fee_exposure_page_key(
-            &binding(),
-            value.earning_period_start_ms,
-            &value.validator,
-            2,
-        )
-        .unwrap();
-        let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut vectors[3][4].payload else {
+        let mut validators = [account(1), account(2)];
+        validators.sort();
+        let [first, second] = validators;
+        a.service_blocks = BTreeMap::from([(first.clone(), 1), (second.clone(), 3)]);
+        a.gross_shares = BTreeMap::from([(first.clone(), 25), (second.clone(), 75)]);
+        let mut source = vectors[3][2].clone();
+        source.payload = FeeEvidencePayloadV1::RewardAllocationSource(a.clone());
+        let page = |validator, service_end| {
+            let mut receipt = vectors[3][4].clone();
+            let FeeEvidencePayloadV1::RewardEntitlement(e) = &mut receipt.payload else {
+                unreachable!()
+            };
+            e.validator = validator;
+            e.service_end = service_end;
+            [source.clone(), receipt]
+        };
+        let first_page = page(first, 1);
+        let last_page = page(second, 3);
+        let mut cursor = ExposureCursor::Unobserved;
+        cursor.advance(std::slice::from_ref(&funding), 1).unwrap();
+        assert_eq!(cursor.uncredited().unwrap(), 100);
+        assert!(cursor.advance(&last_page, 1).is_err());
+        cursor.advance(&first_page, 1).unwrap();
+        assert_eq!(cursor.uncredited().unwrap(), 75);
+        assert!(cursor.advance(&first_page, 1).is_err());
+        cursor.advance(&last_page, 1).unwrap();
+        assert_eq!(cursor.uncredited().unwrap(), 0);
+        assert!(cursor.advance(&last_page, 1).is_err());
+    }
+
+    #[test]
+    fn claims_drain_known_credits_and_cannot_reuse_opening_dust_after_recovery() {
+        let vectors = conservation_vectors();
+        let mut partial = vectors.clone();
+        let FeeEvidencePayloadV1::RewardClaim(claim) = &mut partial[3][0].payload else {
             unreachable!()
         };
-        value.page_index = 2;
-        vectors[3][4].key = crate::validation_fee_rewards::validation_fee_entitlement_key(
-            &binding(),
-            0,
-            &account(1),
-            2,
-        )
-        .unwrap();
-        assert!(verify_conservation_records(vectors.iter().map(Vec::as_slice)).is_err());
+        claim.xor_minor = 99;
+        let FeeEvidencePayloadV1::RewardCustody(custody) = &mut partial[3][1].payload else {
+            unreachable!()
+        };
+        custody.state.reserved_xor = 2;
+        assert!(
+            verify_conservation_records(partial.iter().map(Vec::as_slice))
+                .unwrap_err()
+                .contains("unpaid credit")
+        );
+
+        let mut repeat = vectors;
+        let mut next = repeat[3][..2].to_vec();
+        for record in &mut next {
+            record.recorded_at_height = 5;
+        }
+        let FeeEvidencePayloadV1::RewardClaim(claim) = &mut next[0].payload else {
+            unreachable!()
+        };
+        claim.claimed_at_height = 5;
+        claim.sequence = 1;
+        claim.xor_minor = 1;
+        claim.account_id = account(2);
+        claim.beneficiary_revision = 1;
+        next[0].key =
+            crate::validation_fee_rewards::validation_fee_reward_state_key(&binding(), "Claim/1")
+                .unwrap();
+        let FeeEvidencePayloadV1::RewardCustody(custody) = &mut next[1].payload else {
+            unreachable!()
+        };
+        custody.state.reserved_xor = 0;
+        custody.state.next_claim = 2;
+        repeat.push(next);
+        for start in [0, 3] {
+            assert!(
+                verify_conservation_records(repeat[start..].iter().map(Vec::as_slice))
+                    .unwrap_err()
+                    .contains("earlier full claim")
+            );
+        }
+        let FeeEvidencePayloadV1::RewardClaim(claim) = &mut repeat[4][0].payload else {
+            unreachable!()
+        };
+        claim.beneficiary_id = account(2);
+        claim.beneficiary_revision = 0;
+        verify_conservation_records(repeat.iter().map(Vec::as_slice)).unwrap();
     }
 
     #[test]
@@ -1808,7 +1806,7 @@ mod tests {
             revision(1, middle.clone(), Some(original.clone()), 3),
             revision(2, latest, Some(middle.clone()), 4),
             claim,
-            conservation_vectors()[2][4].clone(),
+            conservation_vectors()[3][4].clone(),
         ];
         assert!(records.iter().all(FeeEvidenceRecordV1::is_valid));
         verify_beneficiary_sources(&records, &binding).unwrap();
@@ -1840,18 +1838,18 @@ mod tests {
         wrong_key[1].key = alias_key(&binding, &account(9)).unwrap();
         assert!(verify_beneficiary_sources(&wrong_key, &binding).is_err());
 
-        let mut retained = BTreeMap::new();
-        retain_immutable_payload(&records[1], &mut retained).unwrap();
+        let mut retained = ImmutableRecords::default();
+        retained.retain(&records[1]).unwrap();
         let mut later_source = records[1].clone();
         later_source.recorded_at_height = 5;
-        retain_immutable_payload(&later_source, &mut retained).unwrap();
+        retained.retain(&later_source).unwrap();
         let FeeEvidencePayloadV1::RewardBeneficiaryAlias(value) = &mut later_source.payload else {
             unreachable!()
         };
         value.beneficiary_id = middle;
-        assert!(retain_immutable_payload(&later_source, &mut retained).is_err());
-        let mut money = BTreeMap::new();
-        retain_immutable_payload(&records[6], &mut money).unwrap();
-        assert!(retain_immutable_payload(&records[6], &mut money).is_err());
+        assert!(retained.retain(&later_source).is_err());
+        let mut money = ImmutableRecords::default();
+        money.retain(&records[6]).unwrap();
+        assert!(money.retain(&records[6]).is_err());
     }
 }

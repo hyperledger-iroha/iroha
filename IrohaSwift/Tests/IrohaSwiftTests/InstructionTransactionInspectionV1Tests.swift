@@ -5,7 +5,7 @@ import XCTest
 final class InstructionTransactionInspectionV1Tests: XCTestCase {
     private func fixture() throws -> (SignedTransactionEnvelope, TransactionInstructionFrame, String) {
         let key = try Keypair(privateKeyBytes: Data(repeating: 0x35, count: 32))
-        let authority = try AccountId.make(publicKey: key.publicKey)
+        let authority = try AccountId.make(publicKey: key.publicKey, algorithm: "ed25519")
         let frame = try TransactionInstructionFrame(wireName: "test.inspection.v1",
             framedPayload: noritoEncode(typeName: "test.inspection.v1", payload: Data([1])))
         let payload = try InstructionTransactionV1.payload(networkId: TestNetworkIds.canonical,
@@ -25,7 +25,7 @@ final class InstructionTransactionInspectionV1Tests: XCTestCase {
     }
     func testRejectsChangedAuthorityNetworkInstructionsAndWire() throws {
         let (envelope, frame, authority) = try fixture()
-        let other = try AccountId.make(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x36, count: 32)).publicKey)
+        let other = try AccountId.make(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x36, count: 32)).publicKey, algorithm: "ed25519")
         let different = try TransactionInstructionFrame(wireName: "test.inspection.v1",
             framedPayload: noritoEncode(typeName: "test.inspection.v1", payload: Data([2])))
         let network = try NetworkId(bytes: Data(repeating: 0x95, count: 32))

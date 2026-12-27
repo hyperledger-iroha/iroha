@@ -138,7 +138,7 @@ fn purpose_parity<T>(
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&expected.lock).unwrap();
     let names = directory.entries(2).unwrap();
-    let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+    let lock_bytes = expected.operation_lock_bytes();
     let (refused, parses) = parsed(&borrowed);
     assert!(
         refused.is_err(),
@@ -165,8 +165,8 @@ fn purpose_parity<T>(
         lock_identity
     );
     assert_eq!(directory.entries(2).unwrap(), names);
-    assert_eq!(directory.read("operation.lock", 4096).unwrap(), lock_bytes);
     drop(actual);
+    assert_eq!(directory.read("operation.lock", 4096).unwrap(), lock_bytes);
     assert!(ordinary().unwrap().is_some());
     directory.revalidate().unwrap();
 }

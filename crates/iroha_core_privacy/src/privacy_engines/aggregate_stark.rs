@@ -179,6 +179,12 @@ impl AggregateFriCommitmentLayoutV1 {
 pub struct AggregateStarkParametersV1 {
     /// Four-byte exact wire magic.
     pub(crate) proof_magic: [u8; 4],
+    /// SHAKE domain for the private boundary masks of adjacent quotient blocks.
+    ///
+    /// None selects disjoint blocks. The zk-X509 profiles blind those separately
+    /// (`zk_x509/composition_masking.rs`); proof-managed note profiles require a domain and
+    /// refuse None outside the test-only unmasked control.
+    pub(crate) quotient_mask_domain: Option<&'static [u8]>,
     /// Exact proof version.
     pub(crate) proof_version: u16,
     /// Relation-fixed leaf geometry for every FRI layer, including the terminal.
@@ -211,6 +217,10 @@ pub struct AggregateStarkParametersV1 {
     pub(crate) maximum_proof_bytes: usize,
 }
 impl AggregateStarkParametersV1 {
+    /// Select the quotient decomposition prescribed by this profile.
+    pub(crate) fn masked_note_quotient_v1(self) -> bool {
+        self.quotient_mask_domain.is_some()
+    }
     /// Terminal vector length.
     pub(crate) fn terminal_size(self) -> Result<usize, AggregateStarkErrorV1> {
         1_usize
@@ -256,6 +266,7 @@ impl AggregateStarkParametersV1 {
             .checked_add(self.blowup_log2)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
         if self.proof_magic == [0; 4]
+            || self.quotient_mask_domain.is_some_and(<[u8]>::is_empty)
             || self.proof_version == 0
             || self.security_lanes == 0
             || self.query_count
@@ -528,15 +539,31 @@ impl AggregateProofLayoutV1 {
             .checked_add(1)
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
     }
-    /// Maximum unsplit composition degree represented by all coefficient chunks.
+    /// Largest degree the raw coefficient splitter can encode before blinding.
+    /// Independent cap-sized opened chunks could recompose to a higher degree
+    /// when stride is smaller than the cap. The AIR identities check their sum.
     pub(crate) fn maximum_composition_degree(
         &self,
         parameters: AggregateStarkParametersV1,
     ) -> Result<usize, AggregateStarkErrorV1> {
-        self.fri_degree_cap(parameters)?
+        self.composition_stride_v1(parameters)?
             .checked_mul(parameters.composition_degree_chunks)
             .and_then(|coefficients| coefficients.checked_sub(1))
             .ok_or(AggregateStarkErrorV1::InvalidLayout)
+    }
+    /// Distance between coefficient blocks when reconstructing the unsplit quotient.
+    pub(crate) fn composition_stride_v1(
+        &self,
+        parameters: AggregateStarkParametersV1,
+    ) -> Result<usize, AggregateStarkErrorV1> {
+        if parameters.masked_note_quotient_v1() {
+            Ok(
+                super::composition_masking::QuotientChunkGeometryV1::new_v1(self, parameters)?
+                    .stride_v1(),
+            )
+        } else {
+            self.fri_degree_cap(parameters)
+        }
     }
     /// Exact coefficient count of each independent Protocol-2 FRI mask.
     ///
@@ -1668,7 +1695,7 @@ fn commit_serialized_rows_v1(
     )
 }
 
-/// Hash every row leaf of one commitment, one canonical preparation batch at a time.
+/// Hash one commitment in disjoint, ordered ranges of leaf indices.
 ///
 /// Each worker serializes two adjacent rows with one call into its own reused, wiped payload
 /// buffers and frames both after the public prefix, which is read into Keccak lanes once per
@@ -1770,25 +1797,54 @@ fn commit_serialized_rows_with_preparation_limit_v1(
     leaves
         .try_reserve_exact(rows)
         .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
-    for start in (0..rows).step_by(batch_rows) {
-        let end = start.saturating_add(batch_rows).min(rows);
-        let batch = (start..end)
-            .into_par_iter()
-            .step_by(2)
-            .map_init(
-                || {
-                    [
-                        zeroize::Zeroizing::new(Vec::new()),
-                        zeroize::Zeroizing::new(Vec::new()),
-                    ]
-                },
-                |scratch, first| leaves_from(scratch, first, end),
-            )
-            .collect::<Vec<_>>();
-        for pair in batch {
-            let (digests, count) = pair?;
-            leaves.extend_from_slice(&digests[..count]);
+    // Bound live preparation by the number of ranges, even in a larger
+    // pool. Each range holds at most two row buffers (only one at cap 1).
+    // Reuse that scratch across batch boundaries in a single indexed pass.
+    let ranges = (batch_rows / 2).clamp(1, 256);
+    // Preserve the exact scalar tail of every odd batch. An even batch
+    // can be split at any pair boundary without changing the serializer.
+    let alignment = if batch_rows.is_multiple_of(2) {
+        2
+    } else {
+        batch_rows
+    };
+    let range_rows = rows.div_ceil(ranges).next_multiple_of(alignment);
+    leaves.resize(rows, PrivacyOuterDigestV1::default());
+    let fill = |(index, output): (usize, &mut [PrivacyOuterDigestV1])| {
+        let mut scratch = [
+            zeroize::Zeroizing::new(Vec::new()),
+            zeroize::Zeroizing::new(Vec::new()),
+        ];
+        let start = index * range_rows;
+        let end = start + output.len();
+        let mut first = start;
+        while first < end {
+            let batch_end = end.min(first + (batch_rows - first % batch_rows));
+            let (pair, count) = leaves_from(&mut scratch, first, batch_end)?;
+            let offset = first - start;
+            output[offset..offset + count].copy_from_slice(&pair[..count]);
+            first += count;
         }
+        Ok::<_, AggregateStarkErrorV1>(())
+    };
+    // Terminal FRI trees are rebuilt by the verifier. A single-worker
+    // pool offers no parallelism and may be busy with unrelated proving.
+    let results = if rayon::current_num_threads() == 1 || rows <= range_rows {
+        leaves
+            .chunks_mut(range_rows)
+            .enumerate()
+            .map(fill)
+            .collect::<Vec<_>>()
+    } else {
+        leaves
+            .par_chunks_mut(range_rows)
+            .enumerate()
+            .map(fill)
+            .collect()
+    };
+    // The first failure in leaf order wins regardless of scheduling.
+    for result in results {
+        result?;
     }
     PrivacyOuterMerkleTreeV1::from_leaves(leaves, context, node_role)
         .map_err(map_transparent_error_v1)
@@ -3276,21 +3332,40 @@ fn composition_commitment_with_cut_v1(
         )
     }
 }
-fn composition_chunks_from_coefficients_v1(
+/// Evaluate each committed quotient chunk on the same full coset, in canonical chunk order.
+pub(crate) fn evaluate_composition_coefficients_v1(
+    coefficients: &[Vec<E>],
+    log_size: u8,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    let size = checked_domain_size_v1(log_size)?;
+    let root = goldilocks_primitive_root_v1(log_size).map_err(map_transparent_error_v1)?;
+    let mut evaluations = ZeroizingExtensionFieldMatrixV1(Vec::new());
+    evaluations
+        .try_reserve_exact(coefficients.len())
+        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+    for chunk in coefficients {
+        evaluations.push(
+            goldilocks_fp4_evaluate_coset_v1(chunk, size, root, F(GOLDILOCKS_GENERATOR_V1))
+                .map_err(map_transparent_error_v1)?,
+        );
+    }
+    Ok(evaluations.into_vec_v1())
+}
+
+// Test oracle only: no production prover emits unmasked chunks.
+#[cfg(test)]
+fn unmasked_chunk_coefficients_v1(
     coefficients: &[E],
     parameters: AggregateStarkParametersV1,
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    let lde_size = layout.common_lde_size();
     if coefficients
         .iter()
         .any(|coefficient| !coefficient.is_canonical())
     {
         return Err(AggregateStarkErrorV1::NonCanonicalField);
     }
-    let root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2).map_err(map_transparent_error_v1)?;
     let chunk_size = layout.fri_degree_cap(parameters)?;
     let mut chunks = ZeroizingExtensionFieldMatrixV1(Vec::new());
     chunks
@@ -3311,15 +3386,12 @@ fn composition_chunks_from_coefficients_v1(
                 .get(start..end)
                 .ok_or(AggregateStarkErrorV1::InternalInvariant)?
         };
-        chunks.push(
-            goldilocks_fp4_evaluate_coset_v1(
-                coefficient_chunk,
-                lde_size,
-                root,
-                F(GOLDILOCKS_GENERATOR_V1),
-            )
-            .map_err(map_transparent_error_v1)?,
-        );
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(coefficient_chunk.len())
+            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+        values.extend_from_slice(coefficient_chunk);
+        chunks.push(values);
     }
     Ok(chunks.into_vec_v1())
 }
@@ -3343,14 +3415,37 @@ pub fn split_composition_evaluations_v1(
 /// Those points are the coset `shift * <root^stride>`, so their values interpolate the unique
 /// polynomial of degree below their count. A caller passes more points than the degree of the
 /// quotient it constructed; the chunks are then exactly those of the full-domain codeword.
+// Test oracle only: the prover keeps the chunk coefficients and evaluates them itself.
+#[cfg(test)]
 pub fn split_composition_subgroup_evaluations_v1(
     evaluations: &[E],
     evaluation_log2: u8,
     parameters: AggregateStarkParametersV1,
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    let coefficients = ZeroizingExtensionFieldMatrixV1(split_composition_subgroup_coefficients_v1(
+        evaluations,
+        evaluation_log2,
+        parameters,
+        layout,
+    )?);
+    evaluate_composition_coefficients_v1(&coefficients, layout.common_lde_log2)
+}
+
+/// Interpolate the degree-bounded quotient and retain the canonical unmasked chunk coefficients.
+///
+/// Only test oracles and the test-build unmasked control proof call this; note profiles prove
+/// with the masked decomposition (ZK-AUDIT-37).
+#[cfg(test)]
+pub(super) fn split_composition_subgroup_coefficients_v1(
+    evaluations: &[E],
+    evaluation_log2: u8,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    if evaluation_log2 > layout.common_lde_log2
+    if parameters.masked_note_quotient_v1()
+        || evaluation_log2 > layout.common_lde_log2
         || evaluations.len() != checked_domain_size_v1(evaluation_log2)?
     {
         return Err(AggregateStarkErrorV1::InvalidLayout);
@@ -3367,7 +3462,7 @@ pub fn split_composition_subgroup_evaluations_v1(
     {
         return Err(AggregateStarkErrorV1::FriDegree);
     }
-    composition_chunks_from_coefficients_v1(&coefficients, parameters, layout)
+    unmasked_chunk_coefficients_v1(&coefficients, parameters, layout)
 }
 /// Divide extension coefficients exactly by the trace vanishing polynomial.
 ///
@@ -3547,7 +3642,12 @@ pub fn composition_chunks_from_quotient_coset_v1(
     {
         return Err(AggregateStarkErrorV1::FriDegree);
     }
-    composition_chunks_from_coefficients_v1(&coefficients, parameters, layout)
+    let chunks = ZeroizingExtensionFieldMatrixV1(unmasked_chunk_coefficients_v1(
+        &coefficients,
+        parameters,
+        layout,
+    )?);
+    evaluate_composition_coefficients_v1(&chunks, layout.common_lde_log2)
 }
 /// Divide one constraint coset and canonically chunk the exact quotient.
 #[cfg(test)]
@@ -3582,7 +3682,7 @@ pub fn recompose_composition_value_v1(
     if chunks.len() != parameters.composition_degree_chunks {
         return Err(AggregateStarkErrorV1::InvalidProofShape);
     }
-    let chunk_power = x.pow(layout.fri_degree_cap(parameters)? as u128);
+    let chunk_power = x.pow(layout.composition_stride_v1(parameters)? as u128);
     let mut power = F::ONE;
     let mut value = E::ZERO;
     for chunk in chunks {
@@ -3590,6 +3690,23 @@ pub fn recompose_composition_value_v1(
         power = power.mul(chunk_power);
     }
     Ok(value)
+}
+
+/// Reconstruct the same quotient identity at an extension-field DEEP point.
+pub(crate) fn recompose_deep_composition_value_v1(
+    chunks: &[E],
+    x: E,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<E, AggregateStarkErrorV1> {
+    if chunks.len() != parameters.composition_degree_chunks {
+        return Err(AggregateStarkErrorV1::InvalidProofShape);
+    }
+    let step = x.pow(layout.composition_stride_v1(parameters)? as u128);
+    Ok(chunks
+        .iter()
+        .rev()
+        .fold(E::ZERO, |sum, &value| sum.mul(step).add(value)))
 }
 #[cfg(test)]
 fn evaluate_base_coefficients_at_fp4_v1(coefficients: &[F], point: E) -> E {
@@ -3601,7 +3718,7 @@ fn evaluate_base_coefficients_at_fp4_v1(coefficients: &[F], point: E) -> E {
             value.mul(point).add(E::from_base(coefficient))
         })
 }
-fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) -> E {
+pub(super) fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) -> E {
     coefficients
         .iter()
         .rev()
@@ -4629,63 +4746,8 @@ pub fn maximum_multiproof_frontier_len_v1(
     leaf_count: usize,
     maximum_opened_leaves: usize,
 ) -> Result<usize, AggregateStarkErrorV1> {
-    if leaf_count == 0
-        || !leaf_count.is_power_of_two()
-        || maximum_opened_leaves == 0
-        || maximum_opened_leaves > leaf_count
-    {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    let height =
-        usize::try_from(leaf_count.ilog2()).map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-    let mut previous = vec![None; maximum_opened_leaves + 1];
-    previous[1] = Some(0_usize);
-    let mut maximum = 0_usize;
-    for current_height in 1..=height {
-        let half_capacity = 1_usize
-            .checked_shl(
-                u32::try_from(current_height - 1)
-                    .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?,
-            )
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let capacity = half_capacity
-            .checked_mul(2)
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let row_limit = maximum_opened_leaves.min(capacity);
-        let mut current = vec![None; maximum_opened_leaves + 1];
-        let mut row_maximum = 0_usize;
-        for (opened, entry) in current.iter_mut().enumerate().take(row_limit + 1).skip(1) {
-            let minimum_left = opened.saturating_sub(half_capacity);
-            let maximum_left = opened.min(half_capacity);
-            let mut best = None;
-            for left in minimum_left..=maximum_left {
-                let right = opened - left;
-                let candidate = match (left, right) {
-                    (0, right) => previous
-                        .get(right)
-                        .and_then(|value| *value)
-                        .and_then(|value| value.checked_add(1)),
-                    (left, 0) => previous
-                        .get(left)
-                        .and_then(|value| *value)
-                        .and_then(|value| value.checked_add(1)),
-                    (left, right) => previous
-                        .get(left)
-                        .and_then(|value| *value)
-                        .zip(previous.get(right).and_then(|value| *value))
-                        .and_then(|(left, right)| left.checked_add(right)),
-                };
-                if let Some(candidate) = candidate {
-                    best = Some(best.map_or(candidate, |prior: usize| prior.max(candidate)));
-                }
-            }
-            *entry = best;
-            row_maximum = row_maximum.max(best.ok_or(AggregateStarkErrorV1::InternalInvariant)?);
-        }
-        previous = current;
-        maximum = row_maximum;
-    }
-    Ok(maximum)
+    crate::merkle_frontier::maximum_len(leaf_count, maximum_opened_leaves)
+        .ok_or(AggregateStarkErrorV1::InvalidLayout)
 }
 /// Validate the entire statement-derived proof shape and canonical frontier sizes.
 pub fn validate_proof_shape_v1(
@@ -6493,6 +6555,29 @@ fn hash_opened_query_leaves_v1(
     })();
     OpenedQueryHashesV1 { leaves, outcome }
 }
+/// Keep each bounded verification batch on its caller when there is no
+/// parallelism. In particular, a synchronous node request must not queue
+/// behind a long prover task on the only global Rayon worker. Both paths
+/// return all outcomes in index order so the same error takes precedence.
+pub(super) fn map_verification_batch_v1<T: Sync, R: Send>(
+    batch: &[T],
+    evaluate: impl Fn(usize, &T) -> R + Sync,
+) -> Vec<R> {
+    if batch.len() <= 1 || rayon::current_num_threads() == 1 {
+        batch
+            .iter()
+            .enumerate()
+            .map(|(i, item)| evaluate(i, item))
+            .collect()
+    } else {
+        batch
+            .par_iter()
+            .enumerate()
+            .map(|(i, item)| evaluate(i, item))
+            .collect()
+    }
+}
+
 /// Verify all base, auxiliary, composition, and non-terminal FRI multiproofs.
 pub fn verify_all_merkle_openings_v1(
     proof: &AggregateStarkProofV1,
@@ -6522,24 +6607,20 @@ pub fn verify_all_merkle_openings_v1(
     let mut fri_leaves = (0..parameters.security_lanes)
         .map(|_| (0..fri_rounds).map(|_| BTreeMap::new()).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    // Hash at most eight public query packages on the caller's Rayon pool.
+    // Hash at most eight public query packages at once.
     // Retain the original query/group/lane/round insertion order and first error.
     for (batch_number, queries) in proof.queries.chunks(OPENED_QUERY_HASH_BATCH_V1).enumerate() {
         let batch_start = batch_number * OPENED_QUERY_HASH_BATCH_V1;
-        let hashed = queries
-            .par_iter()
-            .enumerate()
-            .map(|(offset, query)| {
-                hash_opened_query_leaves_v1(
-                    query,
-                    expected_indices.get(batch_start + offset).copied(),
-                    parameters,
-                    domains,
-                    layout,
-                    fri_rounds,
-                )
-            })
-            .collect::<Vec<_>>();
+        let hashed = map_verification_batch_v1(queries, |offset, query| {
+            hash_opened_query_leaves_v1(
+                query,
+                expected_indices.get(batch_start + offset).copied(),
+                parameters,
+                domains,
+                layout,
+                fri_rounds,
+            )
+        });
         for query in hashed {
             for leaf in query.leaves {
                 let (target, error_mapping) = match leaf.target {
@@ -6634,20 +6715,17 @@ fn verify_merkle_jobs_v1(
     for batch in jobs.chunks(MERKLE_VERIFICATION_BATCH_V1) {
         // Indexed parallel collection preserves the serial protocol order.
         // Do not use try_for_each: its first reported error depends on scheduling.
-        let results = batch
-            .par_iter()
-            .map(|job| {
-                verify_canonical_multiproof_v1(
-                    context,
-                    job.node_role,
-                    job.root,
-                    job.leaf_count,
-                    job.leaves,
-                    job.frontier,
-                )
-                .map_err(|error| job.error_mapping.unwrap_or(error))
-            })
-            .collect::<Vec<_>>();
+        let results = map_verification_batch_v1(batch, |_, job| {
+            verify_canonical_multiproof_v1(
+                context,
+                job.node_role,
+                job.root,
+                job.leaf_count,
+                job.leaves,
+                job.frontier,
+            )
+            .map_err(|error| job.error_mapping.unwrap_or(error))
+        });
         for result in results {
             result?;
         }
@@ -7074,6 +7152,7 @@ mod tests {
     use rand_chacha::ChaCha12Rng;
     pub(super) const PARAMETERS: AggregateStarkParametersV1 = AggregateStarkParametersV1 {
         proof_magic: *b"AGG1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: 2,
@@ -7178,7 +7257,7 @@ mod tests {
 
         let context = TransparentStarkDigestContextV1::new(
             PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-            b"atomic-private-settlement-stark-profile-v1",
+            b"atomic-private-settlement-masked-quotient-stark-profile-v1",
         );
         let catalog =
             crate::privacy_engines::transparent_stark::TransparentStarkDigestContextV1::catalog_v1(
@@ -7217,13 +7296,13 @@ mod tests {
         }
         assert_eq!(
             frame.len(),
-            4_714,
+            4_730,
             "APS frame with the 32-byte catalog commitment"
         );
         let digest: [u8; 48] = Sha3_384::digest(&frame).into();
         assert_eq!(
             hex::encode(digest),
-            "4f6c761d9d49dc31ab7502696ff7b9ed82950c3144b4d04073ee51291c6a66e1986465be56e112844de0744330549abf"
+            "71ff7d19a38c19dc4e2c4c2954e9e622b8cee453632c5f8efb2106897001254acfc87a3942d75063918cbaa459a76575"
         );
         assert_eq!(
             row_leaf_hash_v1(context, domain.role, 0, 17, &row)
@@ -7259,10 +7338,10 @@ mod tests {
 
     #[test]
     fn explicit_commitment_556_column_pairs_match_golden_and_scalar_leaves() {
-        // The APS base geometry: each 4,448-byte payload starts 58 bytes into a rate block.
+        // The APS base geometry: each 4,448-byte payload starts 74 bytes into a rate block.
         let context = TransparentStarkDigestContextV1::new(
             PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-            b"atomic-private-settlement-stark-profile-v1",
+            b"atomic-private-settlement-masked-quotient-stark-profile-v1",
         );
         let role = b"atomic-private-settlement-stark-base-leaf-v1";
         let rows = 32;
@@ -7313,7 +7392,7 @@ mod tests {
             // Leaf 17 is the level-0 sibling on row 16's path.
             assert_eq!(
                 hex::encode(tree.path(16).unwrap()[0].to_bytes()),
-                "4f6c761d9d49dc31ab7502696ff7b9ed82950c3144b4d04073ee51291c6a66e1986465be56e112844de0744330549abf"
+                "71ff7d19a38c19dc4e2c4c2954e9e622b8cee453632c5f8efb2106897001254acfc87a3942d75063918cbaa459a76575"
             );
             assert_eq!(tree.root(), expected.root());
             for row in 0..rows {
@@ -7351,7 +7430,11 @@ mod tests {
         let width = 3_u16.to_be_bytes();
         for cap in [
             1,
+            2,
             3,
+            5,
+            6,
+            7,
             crate::privacy_engines::privacy_outer_hash::MAX_PRIVACY_OUTER_BATCH_FRAMES_V1,
         ] {
             let serialized = std::sync::Mutex::new(Vec::new());
@@ -7369,6 +7452,8 @@ mod tests {
                 24,
                 cap,
                 |first, rows| {
+                    let batch_end = (first + (cap - first % cap)).min(8);
+                    assert_eq!(rows.len(), 2.min(batch_end - first));
                     serialized
                         .lock()
                         .expect("serialized rows")
@@ -7656,9 +7741,107 @@ mod tests {
         )
         .expect("layout")
     }
+    #[test]
+    fn quotient_blinding_is_an_explicit_profile_parameter() {
+        let unmasked = AggregateStarkParametersV1 {
+            proof_magic: *b"APZ1",
+            ..PARAMETERS
+        };
+        assert!(!unmasked.masked_note_quotient_v1());
+        let masked = AggregateStarkParametersV1 {
+            proof_magic: *b"TEST",
+            quotient_mask_domain: Some(b"test-boundary-mask"),
+            ..PARAMETERS
+        };
+        assert!(masked.masked_note_quotient_v1());
+        assert_eq!(
+            AggregateStarkParametersV1 {
+                quotient_mask_domain: Some(b""),
+                ..masked
+            }
+            .validate(),
+            Err(AggregateStarkErrorV1::InvalidLayout)
+        );
+    }
+    #[test]
+    fn unmasked_historical_split_fails_settlement_sampled_and_deep_identities() {
+        let layout = layout();
+        let historical = AggregateStarkParametersV1 {
+            composition_degree_chunks: 4,
+            ..PARAMETERS
+        };
+        let current = AggregateStarkParametersV1 {
+            proof_magic: *b"APZ1",
+            quotient_mask_domain: Some(
+                b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            ),
+            ..historical
+        };
+        let old_stride = layout.fri_degree_cap(historical).unwrap();
+        assert_eq!(
+            layout.composition_stride_v1(current).unwrap(),
+            old_stride - 138
+        );
+        // X^D + 1 crosses the old boundary. An unmasked decomposition at the
+        // historical stride must reconstruct this exact polynomial in its own profile.
+        let mut coefficients = vec![E::ZERO; old_stride + 1];
+        coefficients[0] = E::ONE;
+        coefficients[old_stride] = E::ONE;
+        let log = layout.common_lde_log2();
+        let root = goldilocks_primitive_root_v1(log).unwrap();
+        let shift = F(GOLDILOCKS_GENERATOR_V1);
+        let evaluations =
+            goldilocks_fp4_evaluate_coset_v1(&coefficients, layout.common_lde_size(), root, shift)
+                .unwrap();
+        let old = split_composition_evaluations_v1(&evaluations, historical, &layout).unwrap();
+        assert_eq!(
+            split_composition_evaluations_v1(&evaluations, current, &layout),
+            Err(AggregateStarkErrorV1::InvalidLayout)
+        );
+        let masked = crate::privacy_engines::composition_masking::QuotientChunkGeometryV1::new_v1(
+            &layout, current,
+        )
+        .unwrap()
+        .split_evaluations_v1(evaluations, log, &mut ChaCha12Rng::from_seed([37; 32]))
+        .unwrap();
+        let row = 17;
+        let x = shift.mul(root.pow(row as u128));
+        let deep = E::canonical([1, 3, 7, 11]).unwrap();
+        let expected_sample = E::from_base(x.pow(old_stride as u128)).add(E::ONE);
+        let expected_deep = deep.pow(old_stride as u128).add(E::ONE);
+        for (chunks, profile) in [(&old, historical), (&masked, current)] {
+            let mut sampled = chunks.iter().map(|column| column[row]).collect::<Vec<_>>();
+            let mut ood = chunks
+                .iter()
+                .map(|column| evaluate_fp4_coset_polynomial_at_point_v1(column, log, deep).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                recompose_composition_value_v1(&sampled, x, profile, &layout).unwrap(),
+                expected_sample
+            );
+            assert_eq!(
+                recompose_deep_composition_value_v1(&ood, deep, profile, &layout).unwrap(),
+                expected_deep
+            );
+            if profile.masked_note_quotient_v1() {
+                // Alter only one side of a boundary in a genuine masked opening.
+                sampled[1] = sampled[1].add(E::ONE);
+                ood[1] = ood[1].add(E::ONE);
+            }
+            assert_ne!(
+                recompose_composition_value_v1(&sampled, x, current, &layout).unwrap(),
+                expected_sample
+            );
+            assert_ne!(
+                recompose_deep_composition_value_v1(&ood, deep, current, &layout).unwrap(),
+                expected_deep
+            );
+        }
+    }
     fn release_fri_parameters_v1() -> AggregateStarkParametersV1 {
         AggregateStarkParametersV1 {
             proof_magic: *b"FRI2",
+            quotient_mask_domain: None,
             proof_version: 1,
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: 1,
@@ -9511,6 +9694,187 @@ mod tests {
         }
     }
     #[test]
+    fn zk_x509_fri_terminal_cosets_keep_the_exact_degree_cutoff() {
+        // Direct evaluation on both physical terminal cosets. Avoid the prover
+        // FFT and fold helpers. The last allowed input monomial is odd at
+        // every fold, while the first forbidden one is even at each fold.
+        for log in [16_u8, 22] {
+            let parameters = AggregateStarkParametersV1 {
+                terminal_degree_bound: 143,
+                fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
+                minimum_trace_log2: log - 3,
+                maximum_trace_log2: log - 3,
+                ..release_fri_parameters_v1()
+            };
+            let layout = AggregateProofLayoutV1::new(
+                parameters,
+                vec![AggregateTraceGroupLayoutV1 {
+                    native_trace_log2: log - 3,
+                    segment_instances: 1,
+                    base_width: 1,
+                    aux_width: 1,
+                }],
+            )
+            .unwrap();
+            let rounds = layout.fri_rounds(parameters).unwrap();
+            let cap = 144_usize << rounds;
+            let root = goldilocks_primitive_root_v1(log).unwrap();
+            let shift = F(GOLDILOCKS_GENERATOR_V1);
+            let coefficient = E::canonical([3, 5, 7, 11]).unwrap();
+            let betas = (0..rounds)
+                .map(|i| E::canonical([13 + i as u64, 17, 19, 23]).unwrap())
+                .collect::<Vec<_>>();
+            for degree in [cap - 1, cap] {
+                let mut leading = vec![coefficient];
+                for (i, beta) in betas.iter().enumerate() {
+                    let multiplier = if (degree >> i) & 1 == 1 {
+                        *beta
+                    } else {
+                        E::ONE
+                    };
+                    leading.push(leading[i].mul(multiplier));
+                }
+                // Evaluate 1 + c_i X^(d >> i) at the original coordinate
+                // raised to 2^i, independently of the verifier's recurrence.
+                let at = |i: usize, j: usize| {
+                    let point = shift.mul(root.pow(j as u128));
+                    E::ONE.add(leading[i].mul_base(point.pow(((degree >> i) << i) as u128)))
+                };
+                let terminal = (0..1024).map(|j| at(rounds, j)).collect::<Vec<_>>();
+                let result = ensure_fri_terminal_degree_fp4_v1(&terminal, 10, 143);
+                if degree == cap {
+                    assert_eq!(result, Err(TransparentStarkErrorV1::FriDegree));
+                } else {
+                    result.unwrap();
+                }
+                let size = layout.common_lde_size();
+                for j in [0, 1, 1023, 1024, size / 2 - 1, size / 2, size - 1] {
+                    let query = AggregateFriLaneQueryV1 {
+                        rounds: (0..rounds)
+                            .map(|i| {
+                                let half = size >> (i + 1);
+                                let k = j % half;
+                                AggregateFriRoundOpeningV1 {
+                                    low: at(i, k).coefficients().map(F::value),
+                                    high: at(i, k + half).coefficients().map(F::value),
+                                }
+                            })
+                            .collect(),
+                    };
+                    // Both paths must satisfy every fold. Only the independent
+                    // terminal check above can reject the degree-cap input.
+                    verify_fri_query_v1(
+                        j,
+                        at(0, j),
+                        parameters,
+                        &layout,
+                        &query,
+                        &betas,
+                        &terminal,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zk_x509_weighted_paths_count_original_indices_at_both_terminal_depths() {
+        // Exercise the query relation alone. All descendants of the chosen
+        // terminal coordinate form one coset, so the two full-depth paths
+        // can be checked exhaustively without building unrelated subtrees.
+        for log in [16_u8, 22] {
+            let parameters = AggregateStarkParametersV1 {
+                terminal_degree_bound: 143,
+                fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
+                minimum_trace_log2: log - 3,
+                maximum_trace_log2: log - 3,
+                ..release_fri_parameters_v1()
+            };
+            let layout = AggregateProofLayoutV1::new(
+                parameters,
+                vec![AggregateTraceGroupLayoutV1 {
+                    native_trace_log2: log - 3,
+                    segment_instances: 1,
+                    base_width: 1,
+                    aux_width: 1,
+                }],
+            )
+            .unwrap();
+            let stride = parameters.terminal_size().unwrap();
+            assert_eq!(stride, 1024);
+            let target = stride - 7;
+            let count = layout.common_lde_size() / stride;
+            let root = goldilocks_primitive_root_v1(log).unwrap();
+            let mut shift = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(target as u128));
+            let mut step = root.pow(stride as u128);
+            let mut word = (0..count)
+                .map(|i| E::canonical([i as u64, 11, 13, 17]).unwrap())
+                .collect::<Vec<_>>();
+            let mut expected = word.clone();
+            expected[0] = expected[0].add(E::ONE);
+            // Track the numerators of the dyadic weights. A failed path
+            // never revives when a later layer agrees again.
+            let mut weights = vec![1_usize; count];
+            weights[0] = 0;
+            let mut layers = Vec::new();
+            let mut betas = Vec::new();
+            while word.len() > 1 {
+                let beta = E::canonical([word.len() as u64, 19, 23, 29]).unwrap();
+                let mut next = fold_fri_layer_v1(&word, beta, shift, step).unwrap();
+                let half = next.len();
+                for i in 0..half {
+                    weights[i] += weights[i + half];
+                }
+                weights.truncate(half);
+                if half >= 4 {
+                    // Kill all paths through a single changed intermediate
+                    // value, including both siblings when they still survive.
+                    next[half - 1] = next[half - 1].add(E::ONE);
+                    weights[half - 1] = 0;
+                }
+                layers.push(word);
+                betas.push(beta);
+                word = next;
+                shift = shift.mul(shift);
+                step = step.mul(step);
+            }
+            let terminal = vec![word[0]; stride];
+            let mut accepted = 0;
+            for (i, base) in expected.into_iter().enumerate() {
+                let query = AggregateFriLaneQueryV1 {
+                    rounds: layers
+                        .iter()
+                        .map(|layer| {
+                            let half = layer.len() / 2;
+                            let low = i % half;
+                            AggregateFriRoundOpeningV1 {
+                                low: layer[low].coefficients().map(F::value),
+                                high: layer[low + half].coefficients().map(F::value),
+                            }
+                        })
+                        .collect(),
+                };
+                match verify_fri_query_v1(
+                    target + stride * i,
+                    base,
+                    parameters,
+                    &layout,
+                    &query,
+                    &betas,
+                    &terminal,
+                ) {
+                    Ok(()) => accepted += 1,
+                    Err(AggregateStarkErrorV1::FriOpening) => {}
+                    Err(error) => panic!("unexpected query failure {error:?}"),
+                }
+            }
+            assert!(accepted > 0 && accepted < count);
+            assert_eq!(weights, [accepted]);
+        }
+    }
+
+    #[test]
     fn streaming_fri_replay_rejects_material_and_query_substitution() {
         let layout = layout();
         let root =
@@ -9688,6 +10052,30 @@ mod tests {
                 .flat_map(|query| &query.leaves)
                 .any(|leaf| matches!(leaf.target, OpenedLeafTargetV1::Fri { .. }))
         );
+    }
+
+    #[test]
+    fn verification_batches_use_the_caller_at_width_one_and_preserve_order() {
+        for width in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let caller = std::thread::current().id();
+                let results = map_verification_batch_v1(&[2, 5, 7, 11], |i, x| {
+                    if width == 1 {
+                        assert_eq!(std::thread::current().id(), caller);
+                    }
+                    (i, *x)
+                });
+                assert_eq!(results, [(0, 2), (1, 5), (2, 7), (3, 11)]);
+                assert_eq!(
+                    map_verification_batch_v1(&[1], |_, _| std::thread::current().id()),
+                    [caller]
+                );
+            });
+        }
     }
 
     #[test]
@@ -10296,6 +10684,9 @@ mod tests {
         };
         let parameters = AggregateStarkParametersV1 {
             proof_magic: *b"APZ1",
+            quotient_mask_domain: Some(
+                b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1",
+            ),
             proof_version: 1,
             fri_commitment_layout: AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: shared::PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -10618,3 +11009,24 @@ mod tests {
 #[cfg(test)]
 #[path = "aggregate_stark_compact_ca_geometry_tests.rs"]
 mod compact_ca_geometry_tests;
+
+#[cfg(test)]
+pub(super) fn model_composition_leaf(
+    domains: &AggregateStarkDomainsV1,
+    i: usize,
+    row: &[E],
+) -> PrivacyOuterDigestV1 {
+    composition_leaf_hash_unchecked_v1(domains, 0, i, row).unwrap()
+}
+#[cfg(test)]
+pub(super) fn model_offset_leaf(
+    domains: &AggregateStarkDomainsV1,
+    i: usize,
+    row: E,
+) -> PrivacyOuterDigestV1 {
+    fri_mask_leaf_hash_v1(domains, 0, i, row).unwrap()
+}
+#[cfg(test)]
+pub(super) fn model_offset_node() -> &'static [u8] {
+    FRI_MASK_NODE_DOMAIN_V1
+}

@@ -193,9 +193,12 @@ impl State {
             let mut manifest_releases = self.lane_manifests.defer_notifications();
             let hashes = self.block_hashes.try_view_retaining(&mut hashes_releases)?;
             let header = header_releases.try_read_or_wait()?;
+            // Authorization borrows the independently validated catalog below.
+            // Acquire the raw sources without allocating a universal entry.
+            let catalog = DataSpaceCatalog::new(Vec::new()).map_err(runtime_catalog_invalid)?;
             let world = self
                 .world
-                .try_authorization_view_retaining(&mut world_releases)?;
+                .try_view_retaining(&mut world_releases, catalog)?;
             let runtime = self.canonical_runtime.view();
             let native_tip = self.native_execution_tip.view();
             let configured = nexus_releases.try_read_or_wait()?;

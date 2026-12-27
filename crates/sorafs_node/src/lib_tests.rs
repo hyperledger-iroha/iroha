@@ -4,7 +4,7 @@ use crate::por::test_support::{
     resign_sample_proof as resign_por_sample_proof,
     resign_sample_verdict as resign_por_sample_verdict,
     sample_auditor_keys as por_sample_auditor_keys, sample_challenge as por_sample_challenge,
-    sample_proof as por_sample_proof, sample_provider_key as por_sample_provider_key,
+    sample_provider_key as por_sample_provider_key,
     sample_replay_archive_head as por_sample_replay_archive_head,
     sample_replay_archive_record_and_head as por_sample_replay_archive_record_and_head,
     sample_verdict as por_sample_verdict,
@@ -385,11 +385,11 @@ fn node_archive_startup_reconciles_and_persists_an_exact_first_append_prefix() {
     )
     .expect("start against an empty exact archive");
     let challenge = por_sample_challenge();
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     let verdict = por_sample_verdict(&challenge, proof.proof_digest());
     node.record_por_challenge(&challenge)
         .expect("checkpoint challenge");
-    node.record_por_proof(&proof, &por_sample_provider_key())
+    node.record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("checkpoint proof");
     node.record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
         .expect("checkpoint finalized terminal");
@@ -4192,7 +4192,7 @@ fn gar_enforcement_receipt_fixture(
         policy_version: Some("2026-q2".to_string()),
         policy_digest: Some([0xAB; 32]),
         operator: iroha_data_model::account::AccountId::parse_encoded(
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
         )
         .expect("account id"),
         reason: "Guardian freeze window".to_string(),
@@ -8608,9 +8608,9 @@ fn por_ingestion_status_tracks_backlog_and_history() {
     assert_eq!(initial.providers.len(), 1);
     assert_eq!(initial.providers[0].pending_challenges, 1);
     assert_eq!(initial.providers[0].last_success_unix, None);
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     handle
-        .record_por_proof(&proof, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("record proof succeeds");
     let verdict = por_sample_verdict(&challenge, proof.proof_digest());
     handle
@@ -8651,9 +8651,9 @@ fn por_authority_updates_advance_one_durable_record_and_survive_restart() {
             .expect("exact challenge replay returns the same authority record"),
         challenge_update
     );
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     let proof_update = handle
-        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("durably record proof with bounded authority update");
     assert_eq!(proof_update.generation, 3);
     assert_eq!(proof_update.status.proof_digest, Some(proof.proof_digest()));
@@ -8688,20 +8688,20 @@ fn por_validation_failures_report_no_mutation_for_projection_preservation() {
         .record_por_challenge_with_authority_update(&challenge)
         .expect("record authority challenge");
     let before = handle.por_status_authority_snapshot().unwrap();
-    let mut unknown = por_sample_proof(&challenge);
+    let (mut unknown, evidence) = por::witness::sample_witnessed_proof(&challenge);
     unknown.challenge_id = [0xE1; 32];
     resign_por_sample_proof(&mut unknown);
     let error = handle
-        .record_por_proof_with_authority_update(&unknown, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&unknown, &por_sample_provider_key(), &evidence)
         .expect_err("valid signed unknown proof is rejected before mutation");
     assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation);
     assert!(!error.disposition().invalidates_projection());
     assert_eq!(handle.por_status_authority_snapshot().unwrap(), before);
-    let mut mismatched = por_sample_proof(&challenge);
+    let (mut mismatched, evidence) = por::witness::sample_witnessed_proof(&challenge);
     mismatched.manifest_digest = [0xE2; 32];
     resign_por_sample_proof(&mut mismatched);
     let error = handle
-        .record_por_proof_with_authority_update(&mismatched, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&mismatched, &por_sample_provider_key(), &evidence)
         .expect_err("valid signed mismatched proof is rejected before mutation");
     assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation);
     assert!(!error.disposition().invalidates_projection());
@@ -8712,13 +8712,13 @@ fn por_reputation_admission_replays_without_duplicate_after_ack_checkpoint_failu
     let (cfg, _dir) = storage_config_with_temp_dir();
     let handle = NodeHandle::new(cfg.clone());
     let challenge = por_sample_challenge();
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     let verdict = por_sample_verdict(&challenge, proof.proof_digest());
     handle
         .record_por_challenge(&challenge)
         .expect("record challenge");
     handle
-        .record_por_proof(&proof, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("record proof");
     handle
         .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
@@ -9083,18 +9083,16 @@ fn gc_eviction_transaction_discards_pre_domain_crash_intent() {
                 GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
             )
             .expect("persist GC eviction intent");
-        for identity in [&intent.storage_before, &intent.storage_after] {
-            crate::frame_test_support::assert_current_frame(
-                identity,
-                "sorafs_node::GcStorageIdentityV1",
-            );
-        }
+        crate::frame_test_support::assert_current_frame(
+            &intent.counters_before,
+            "sorafs_node::GcStorageCountersV1",
+        );
         assert_eq!(
             gc_eviction_intent_binding_digest(&intent).unwrap(),
             intent.binding_digest
         );
         let mut changed = intent.clone();
-        changed.storage_after.chunk_refcounts_digest[0] ^= 1;
+        changed.counters_before.freed_bytes_total ^= 1;
         assert_ne!(
             gc_eviction_intent_binding_digest(&changed).unwrap(),
             intent.binding_digest
@@ -9120,11 +9118,73 @@ fn gc_eviction_transaction_discards_pre_domain_crash_intent() {
     assert!(gc_runtime_read!(restored.gc_eviction_audit_links, "restored link lock" => is_empty()));
 }
 #[test]
-fn gc_eviction_transaction_fail_closes_storage_generation_drift() {
+fn gc_eviction_transaction_ignores_unrelated_storage_changes() {
+    for evicted in [false, true] {
+        let (cfg, handle, _dir) = gc_node_with_temp_storage();
+        let now_unix = 1_710_000_150;
+        let payload = b"gc-concurrent-ingest-target";
+        let (_, manifest_id) = expired_gc_manifest_fixture(&handle, 0x7B, now_unix, payload);
+        let storage = handle.storage.as_ref().expect("storage backend");
+        let target = storage.manifest(&manifest_id).expect("GC target");
+        {
+            let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
+            let drain_guard = handle
+                .governance_outbox_drain_lock
+                .lock()
+                .expect("outbox drain lock");
+            handle
+                .prepare_gc_eviction_intent(
+                    (&gc_guard, &drain_guard),
+                    storage,
+                    &target,
+                    [0; 32],
+                    now_unix,
+                    GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
+                )
+                .expect("persist GC eviction intent");
+        }
+        let unrelated = build_manifest_with_retention(
+            vec![0x7C; 8],
+            now_unix + 100,
+            b"gc-concurrent-ingest-unrelated",
+            &handle,
+        );
+        if evicted {
+            storage
+                .evict_manifest(&manifest_id)
+                .expect("commit storage eviction");
+        }
+        drop(target);
+        drop(handle);
+
+        let restored =
+            NodeHandle::new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1));
+        assert!(restored.durability_failure_reason().is_none());
+        assert!(restored.manifest_metadata(&hex::encode(unrelated)).is_ok());
+        assert_eq!(restored.manifest_metadata(&manifest_id).is_ok(), !evicted);
+        assert_eq!(
+            restored.pending_governance_publication_count(),
+            usize::from(evicted)
+        );
+        assert!(
+            gc_runtime_read!(restored.gc_eviction_intents, "intent lock" => entries.is_empty())
+        );
+    }
+}
+#[test]
+fn gc_eviction_transaction_fail_closes_an_eviction_it_did_not_intend() {
     let (cfg, handle, _dir) = gc_node_with_temp_storage();
-    let now_unix = 1_710_000_150;
+    let now_unix = 1_710_000_160;
     let (_, manifest_id) =
-        expired_gc_manifest_fixture(&handle, 0x7B, now_unix, b"gc-generation-drift-target");
+        expired_gc_manifest_fixture(&handle, 0x7D, now_unix, b"gc-unaudited-target");
+    let unaudited = [0x7E, 0x7F].map(|root| {
+        hex::encode(build_manifest_with_retention(
+            vec![root; 8],
+            now_unix + 100,
+            &[root; 24],
+            &handle,
+        ))
+    });
     let storage = handle.storage.as_ref().expect("storage backend");
     let target = storage.manifest(&manifest_id).expect("GC target");
     let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
@@ -9142,19 +9202,15 @@ fn gc_eviction_transaction_fail_closes_storage_generation_drift() {
             GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1,
         )
         .expect("persist GC eviction intent");
-    build_manifest_with_retention(
-        vec![0x7C; 8],
-        now_unix + 100,
-        b"gc-generation-drift-interloper",
-        &handle,
-    );
+    for id in &unaudited {
+        storage.evict_manifest(id).expect("evict without an audit");
+    }
     let error = handle
         .settle_gc_eviction_intent_against_storage(&gc_guard, &drain_guard, storage, &intent, true)
-        .expect_err("unexpected storage generation must fail closed");
-    assert!(error.to_string().contains("storage generation drift"));
+        .expect_err("unexplained eviction counters must fail closed");
+    assert!(error.to_string().contains("one exact eviction"));
     assert!(handle.durability_failure_reason().is_some());
     assert!(storage.manifest(&manifest_id).is_some());
-    assert_eq!(storage.gc_counters(), (0, 0));
     assert_eq!(handle.pending_governance_publication_count(), 0);
     assert_eq!(
         gc_runtime_read!(handle.gc_eviction_intents, "intent lock" => entries.len()),
@@ -9166,8 +9222,44 @@ fn gc_eviction_transaction_fail_closes_storage_generation_drift() {
     drop(handle);
     let error =
         NodeHandle::try_new_with_policies(cfg, RepairConfig::default(), enabled_gc_config(1))
-            .expect_err("ambiguous GC generation must also fail startup");
-    assert!(error.to_string().contains("storage generation drift"));
+            .expect_err("unexplained eviction counters must also fail startup");
+    assert!(error.to_string().contains("one exact eviction"));
+}
+#[test]
+fn gc_sweep_settles_an_earlier_eviction_before_starting_another() {
+    let (_cfg, handle, _dir) = gc_node_with_temp_storage();
+    handle
+        .try_set_governance_publisher(Arc::new(RecordingPublisher::default()))
+        .unwrap();
+    let now_unix = 1_710_000_170;
+    let (_, manifest_id) =
+        expired_gc_manifest_fixture(&handle, 0x6D, now_unix, b"gc-unsettled-target");
+    let storage = handle.storage.as_ref().expect("storage backend");
+    let provider_id = ensure_test_capacity_provider(&handle);
+    let target = storage.manifest(&manifest_id).expect("GC target");
+    {
+        let gc_guard = handle.gc_mutation_lock.lock().expect("GC mutation lock");
+        let drain_guard = handle
+            .governance_outbox_drain_lock
+            .lock()
+            .expect("outbox drain lock");
+        // The state left when neither the eviction nor its settlement could be written.
+        handle
+            .prepare_gc_eviction_intent(
+                (&gc_guard, &drain_guard),
+                storage,
+                &target,
+                provider_id,
+                now_unix,
+                GC_AUDIT_REASON_RETENTION_EXPIRED_V1,
+            )
+            .expect("persist GC eviction intent");
+    }
+    let report = run_test_gc(&handle, now_unix, &empty_finalized_repair_projection());
+    assert_eq!(report.errors, 0);
+    assert_eq!(report.evictions.len(), 1);
+    assert_eq!(storage.gc_counters().1, 1);
+    assert!(gc_runtime_read!(handle.gc_eviction_intents, "intent lock" => entries.is_empty()));
 }
 #[test]
 fn gc_eviction_transaction_recovers_post_domain_crash_exactly_once() {
@@ -9434,8 +9526,7 @@ fn gc_eviction_transaction_rejects_intent_binding_and_counter_tampering() {
             .first_mut()
             .expect("GC intent");
         if tamper_counter {
-            intent.storage_after.gc_evictions_total =
-                intent.storage_after.gc_evictions_total.saturating_add(1);
+            intent.counters_before.evictions_total += 1;
             intent.binding_digest =
                 gc_eviction_intent_binding_digest(intent).expect("rebind forged intent");
         } else {
@@ -9524,6 +9615,7 @@ fn gc_expires_private_copy_without_removing_live_identical_content() {
     assert!(
         storage
             .chunk_refcount_snapshot()
+            .unwrap()
             .iter()
             .all(|entry| entry.count == 1)
     );
@@ -9592,6 +9684,7 @@ fn gc_reclaims_one_manifest_with_repeated_chunk_digests() {
             .as_ref()
             .unwrap()
             .chunk_refcount_snapshot()
+            .unwrap()
             .is_empty()
     );
 }

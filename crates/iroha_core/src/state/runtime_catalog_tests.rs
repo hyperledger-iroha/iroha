@@ -1111,10 +1111,10 @@ fn runtime_catalog_preparation_preserves_cut_and_publication_allocates_nothing()
             &privacy
         ));
         assert_eq!(tx.nexus.lane_catalog, catalog);
-        assert_eq!(tx.world.dataspace_catalog, dataspaces);
-        assert_eq!(tx.lane_incarnations, incarnations);
-        assert_eq!(tx.lane_incarnation_lineage, lineage);
-        assert_eq!(tx.lane_incarnation_activation_heights, activations);
+        assert_eq!(*tx.world.dataspace_catalog, dataspaces);
+        assert_eq!(*tx.lane_incarnations, incarnations);
+        assert_eq!(*tx.lane_incarnation_lineage, lineage);
+        assert_eq!(*tx.lane_incarnation_activation_heights, activations);
         assert_eq!(tx.world.axt_authorization_transitioned, transitioned);
         assert!(tx.pending_lane_lifecycle.is_none());
 
@@ -1125,6 +1125,7 @@ fn runtime_catalog_preparation_preserves_cut_and_publication_allocates_nothing()
             .expect("the added lane changes canonical geometry")
             .lanes
             .as_ptr();
+        let journal = std::ptr::from_ref(&*prepared.pending_lane_lifecycle);
         let successor_manifests = Arc::clone(&prepared.lane_manifests);
         let successor_privacy = prepared.lane_privacy_registry.clone();
         let prepared_held = pool.reserved_bytes();
@@ -1136,6 +1137,10 @@ fn runtime_catalog_preparation_preserves_cut_and_publication_allocates_nothing()
             "the actual catalog publication suffix must move already prepared owners"
         );
         assert_eq!(pool.reserved_bytes(), prepared_held);
+        assert_eq!(
+            journal,
+            std::ptr::from_ref(tx.pending_lane_lifecycle.as_deref().unwrap())
+        );
         assert!(successor.same_version(tx.world.parameters.get()));
         assert!(original.same_version(tx.world.parameters.get_before_transaction()));
         assert_eq!(tx.canonical_runtime.get_before_transaction(), &canonical);
@@ -1281,7 +1286,7 @@ fn runtime_catalog_second_parameter_refusal_keeps_complete_original_cut_and_retr
             assert!(reason.allocator_refusal().is_some());
             assert!(original.same_version(tx.world.parameters.get()));
             assert_eq!(tx.nexus.lane_catalog, catalog);
-            assert_eq!(tx.world.dataspace_catalog, dataspaces);
+            assert_eq!(*tx.world.dataspace_catalog, dataspaces);
             assert!(Arc::ptr_eq(&tx.lane_manifests, &manifests));
             assert!(LanePrivacyRegistry::ptr_eq(
                 &tx.lane_privacy_registry,
@@ -1290,9 +1295,9 @@ fn runtime_catalog_second_parameter_refusal_keeps_complete_original_cut_and_retr
             assert_eq!(tx.canonical_runtime.get(), &canonical);
             assert!(tx.canonical_runtime.touched_value().is_none());
             assert!(tx.world.parameters.touched_value().is_none());
-            assert_eq!(tx.lane_incarnations, incarnations);
-            assert_eq!(tx.lane_incarnation_lineage, lineage);
-            assert_eq!(tx.lane_incarnation_activation_heights, activations);
+            assert_eq!(*tx.lane_incarnations, incarnations);
+            assert_eq!(*tx.lane_incarnation_lineage, lineage);
+            assert_eq!(*tx.lane_incarnation_activation_heights, activations);
             assert_eq!(tx.world.axt_authorization_transitioned, transitioned);
             assert!(tx.pending_lane_lifecycle.is_none());
             assert_eq!(
@@ -1527,7 +1532,7 @@ fn actual_catalog_command_decode_and_staging_budgets_preserve_refusal_and_retry(
             );
             assert!(original.same_version(tx.world.parameters.get()));
             assert_eq!(tx.nexus.lane_catalog, catalog);
-            assert_eq!(tx.world.dataspace_catalog, dataspaces);
+            assert_eq!(*tx.world.dataspace_catalog, dataspaces);
             assert!(Arc::ptr_eq(&tx.lane_manifests, &manifests));
             assert!(tx.pending_lane_lifecycle.is_none());
             assert_eq!(
@@ -1709,7 +1714,7 @@ fn protected_catalog_reader_refusal_keeps_original_staged_state_and_retries() {
                 }
                 assert!(original.same_version(tx.world.parameters.get()));
                 assert_eq!(tx.nexus.lane_catalog, catalog);
-                assert_eq!(tx.world.dataspace_catalog, dataspaces);
+                assert_eq!(*tx.world.dataspace_catalog, dataspaces);
                 assert!(Arc::ptr_eq(&tx.lane_manifests, &manifests));
                 assert!(tx.pending_lane_lifecycle.is_some());
                 assert_eq!(
@@ -1994,7 +1999,7 @@ fn actual_runtime_manifest_registry_refusal_preserves_catalog_cut_and_retries() 
             assert_eq!(tx.canonical_runtime.get(), &canonical);
             assert!(tx.canonical_runtime.touched_value().is_none());
             assert_eq!(tx.nexus.lane_catalog, catalog);
-            assert_eq!(tx.world.dataspace_catalog, dataspaces);
+            assert_eq!(*tx.world.dataspace_catalog, dataspaces);
             assert!(Arc::ptr_eq(&tx.lane_manifests, &manifests));
             assert!(LanePrivacyRegistry::ptr_eq(
                 &tx.lane_privacy_registry,

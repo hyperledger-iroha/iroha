@@ -34,6 +34,8 @@ structure State extends Tables where
   /-- Compiled services-profile descriptor. The inner option is its SoraFS service entry. -/
   sorafsProfile : Option (Option Nat)
   sorafsClosure : Nat
+  /-- SoraCloud deployment lookup by service name. -/
+  serviceExists : Nat → Bool
   /-- Names declared by the installed executor data model. -/
   declared : String → Bool
 
@@ -78,6 +80,7 @@ inductive Rule where
   | gateway (id : Nat)
   | restrictedRead
   | contentPublishing
+  | serviceOperation
   | feeEnrollment (sponsor : Nat)
   | trigger (id : Nat)
   | instanceRole
@@ -99,6 +102,7 @@ def classify (p : Perm) : Option Rule := Id.run do
       else "CanManageSoranetVpnQuoteIssuers"
     return some (.wider (unitToken parent) false)
   if n == "CanPublishContentBundle" && p.scope.isEmpty then return some .contentPublishing
+  if n == "CanManageSoracloudService" then return some .serviceOperation
   if ["CanReadStateRow","CanReadStateScope"].contains n then return some .stateRead
   if n == "CanPrepareAmx" then return some .amx
   if n == "DpnUser" && p.scope.isEmpty then return some .dpnUser
@@ -188,12 +192,33 @@ def owner (row : Option AccountId) (a : AccountId) : Check :=
   | none => .error .notFound
   | some o => .ok (o == a)
 
+/-- A canonical service-name and verb pair uses the same four tags as
+`Soracloud.ServiceOperation.token`. Other payloads, including a failed round trip,
+do not encode such a pair. -/
+def serviceIssuable (s : State) (p : Perm) : Bool :=
+  !s.special.restrictions.contains s.special.serviceDefinition &&
+    s.reads.revokeExecutable s.special &&
+    match p.scope with
+    | [service, verb] => s.serviceExists service && verb < 4
+    | _ => false
+
+/-- Selected service grants require the exact global management token. A parameter
+authority may also clean up grants, including restricted or malformed ones. -/
+def serviceMutationAllowed (w : World State) (who : AccountId) (p : Perm) (revoke : Bool) : Bool :=
+  (revoke && w.authz.holds who (unitToken "CanSetParameters")) ||
+  (w.ledger.account who && w.authz.holds who (unitToken "CanManageSoracloud") &&
+    (revoke || serviceIssuable w.fam p))
+
 /-- Compute the capability root before checking holder redelegation, preserving failed lookups. -/
 def delegated (w : World State) (a : AccountId) (p : Perm) (rule : Rule) (req : Request) : Check := do
   let holder (b : Bool) := holds w a p >>= fun h => pure (h || b)
   match rule with
   | .genesisOnly => return false
   | .onlyHolder => holds w a p
+  | .serviceOperation =>
+    if w.fam.special.serviceScoped p then
+      return serviceMutationAllowed w a p (req.mode == .revoke)
+    else holds w a p
   | .subject id canCopy =>
     if canCopy then holder (a.id == id) else return a.id == id
   | .domain id | .nftDomain id => holder (← owner (w.fam.domainOwner id) a)
@@ -331,11 +356,12 @@ def managerGuard (w : World State) (who : AccountId) : Guards :=
 def reservedRole (s : State) (r : RoleId) : Bool :=
   s.roleName r == "MULTISIG_SIGNATORY" || (s.roleName r).startsWith "MULTISIG_SIGNATORY/"
 
-/-- Role normalization accepts built-ins and names declared in the installed executor data
-model, and excludes AMX and selected governed content publication. -/
+/-- Role normalization excludes AMX, selected governed content publication and
+selected SoraCloud service operations even when the data model declares them. -/
 def roleKnown (s : State) (p : Perm) : Bool :=
   (s.declared p.name || builtin.contains p.name) &&
-  p.name != "CanPrepareAmx" && !(p.name == "CanPublishContentBundle" && s.special.contentSelected)
+  p.name != "CanPrepareAmx" && !(p.name == "CanPublishContentBundle" && s.special.contentSelected) &&
+  !s.special.serviceScoped p
 
 def gatewayToken (p : Perm) : Bool :=
   ["CanOperateSorafsStreamTokenGateway","CanCheckSorafsStreamTokenGateway"].contains p.name

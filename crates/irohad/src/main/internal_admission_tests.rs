@@ -148,8 +148,8 @@ fn internal_admission_keeps_policy_and_limits_from_the_same_retained_view() {
     );
 }
 
-fn handshake() -> ConsensusHandshakeMeta {
-    ConsensusHandshakeMeta {
+fn handshake() -> ConsensusHandshakeMetadata {
+    ConsensusHandshakeMetadata {
         mode: SumeragiConsensusMode::Permissioned,
         block_cadence_ms: NonZeroU64::new(1_000).unwrap(),
         wire_protocol_version: u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION),

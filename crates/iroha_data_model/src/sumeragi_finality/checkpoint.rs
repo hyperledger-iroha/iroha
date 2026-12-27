@@ -33,7 +33,7 @@ struct CheckpointDecision {
     result: [u8; 32],
     committee_digest: [u8; 32],
     schedule: ScheduleOutcome,
-    beacon: Option<crate::consensus::FinalizedGlobalThresholdBeaconPulseV1>,
+    beacon: Option<DecisionBeacon>,
     executed_hash: Hash,
     executed_len: u64,
 }
@@ -67,8 +67,8 @@ impl CheckpointDecision {
 
 /// Canonical compact checkpoint exported from an authenticated prefix.
 ///
-/// It retains the tip and at most two predecessor decisions needed for exact-tip and epoch-bound
-/// successor verification. Private fields prevent accidental construction from an unverified
+/// It retains the tip, at most two immediate predecessors and, only when needed, the earlier
+/// decision freezing a pending election. Private fields prevent accidental construction from an unverified
 /// proof; decoding still yields an untrusted DTO. Independent local selection authenticates its
 /// genesis, chain label and retained schedule commitments before `from_trusted_checkpoint`.
 #[derive(
@@ -108,7 +108,8 @@ impl SumeragiFinalityCheckpoint {
     /// Build bounded restart DATA around independently authenticated decision witnesses.
     ///
     /// This is a data builder, not a trust-root authenticator. It retains this exact selected
-    /// genesis and chain, and interprets at most three consecutive complete proof originals.
+    /// genesis and chain, and interprets at most three consecutive complete proof originals
+    /// optionally preceded by the exact out-of-window selecting proof.
     /// Before importing its output, the actual Node must compare EVERY decoded decision to
     /// the original consensus-visible committed execution, including the complete schedule,
     /// result, beacon and executed-wire commitment. Offered proofs cannot provide that source.
@@ -127,27 +128,30 @@ impl SumeragiFinalityCheckpoint {
         let tip = proofs
             .last()
             .ok_or_else(|| FinalityError("native decision data is empty".into()))?;
+        let recent = usize::try_from(tip.height().min(3)).map_err(malformed)?;
         need(
             tip.height() >= self.height()
-                && proofs.len() == usize::try_from(tip.height().min(3)).map_err(malformed)?,
+                && (proofs.len() == recent || (recent == 3 && proofs.len() == 4)),
             "native decision data omits the exact bounded parent set",
         )?;
         let first = tip.height().saturating_sub(2).max(1);
         let mut decisions = Vec::with_capacity(proofs.len());
         for (offset, proof) in proofs.iter().enumerate() {
-            need(
-                proof.height() == first + u64::try_from(offset).map_err(malformed)?,
-                "native decision data is discontinuous",
-            )?;
+            if let Some(index) = offset.checked_sub(proofs.len() - recent) {
+                need(
+                    proof.height() == first + u64::try_from(index).map_err(malformed)?,
+                    "native decision data is discontinuous",
+                )?;
+            }
             let decoded = proof.decode_checked(scope)?;
             if proof.height() == 1 {
                 need(
                     decoded
                         .block
                         .canonical_resultless_proposal()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         .encode_wire()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         == self.genesis_wire,
                     "native decision data replaces the selected genesis",
                 )?;
@@ -252,16 +256,51 @@ impl SumeragiFinalityCheckpoint {
                 && self.tip.committee.len() <= iroha_sumeragi::types::MAX_COMMITTEE_SIZE,
             "checkpoint tip committee exceeds bound",
         )?;
+        let recent = self.height().min(3) as usize;
         need(
             self.height() > 0
                 && self.height() < u64::MAX
-                && self.decisions.len() == self.height().min(3) as usize,
+                && (self.decisions.len() == recent || (recent == 3 && self.decisions.len() == 4)),
             "checkpoint requires an extensible tip and two predecessor commitments",
         )?;
         let first = self.height().saturating_sub(2).max(1);
-        for (offset, decision) in self.decisions.iter().enumerate() {
+        let (earlier, window) = self.decisions.split_at(self.decisions.len() - recent);
+        if let [selection] = earlier {
+            // The first retained proof lacks its parent. Every re-verifiable
+            // witness begins at window[1] or later. A minimum three-height
+            // epoch means at most one earlier election can be required.
+            let current = &window[1].schedule.current;
             need(
-                decision.height == first + offset as u64
+                selection.height < first
+                    && selection.height.checked_add(1) == Some(current.authorization.first_height)
+                    && selection
+                        .schedule
+                        .boundary
+                        .as_ref()
+                        .is_some_and(|boundary| {
+                            boundary.next == *current && boundary.preparation.is_some()
+                        }),
+                "checkpoint contains an unrelated selecting decision",
+            )?;
+        }
+        for (offset, decision) in self.decisions.iter().enumerate() {
+            let auth = &decision.schedule.current.authorization;
+            let pq = auth.beacon == crate::sumeragi::epoch::BeaconEpochBindingV1::PqV1;
+            need(
+                match decision.beacon {
+                    Some(DecisionBeacon::Pq(seeds)) => {
+                        pq && decision.height.checked_add(1) == Some(auth.last_height)
+                            && seeds.iter().all(|seed| *seed != [0; 32])
+                    }
+                    Some(DecisionBeacon::Threshold(_)) => !pq,
+                    None => !pq || decision.height.checked_add(1) != Some(auth.last_height),
+                },
+                "checkpoint beacon differs from the signed epoch",
+            )?;
+            need(
+                offset
+                    .checked_sub(earlier.len())
+                    .is_none_or(|index| decision.height == first + index as u64)
                     && decision.core_hash != [0; 32]
                     && decision.result != [0; 32]
                     && decision.committee_digest != [0; 32]
@@ -363,6 +402,54 @@ impl SumeragiFinalityVerifier {
         Ok((checkpoint, verified))
     }
 
+    /// Authenticate one prepared successor and export its exact checkpoint and verified tip.
+    ///
+    /// The prepared owner binds the decoded proposal to the original proof. The selected
+    /// prefix still checks the parent, committee, schedule and availability. Only the
+    /// resulting decision may authorize export. The caller gets the advanced verifier
+    /// back only after all export bounds pass.
+    ///
+    /// # Errors
+    /// Refuses a scope mismatch, a non-successor, invalid finality or failed checkpoint
+    /// export. An enclosing decode budget retains both independent verification passes.
+    pub fn advance_prepared_checkpoint(
+        mut self,
+        prepared: PreparedSumeragiProof,
+    ) -> Result<
+        (Self, SumeragiFinalityCheckpoint, VerifiedSumeragiBlock),
+        SumeragiCheckpointAdvanceError,
+    > {
+        use SumeragiCheckpointAdvanceError::{Export, Verify};
+        if norito::core::decode_limits_active() {
+            // Preparation could have happened on another thread, outside this owner's
+            // allowance. Charge the original verification and export here in full.
+            let tip = prepared.proof;
+            drop((prepared.decoded, prepared.proposal, prepared.crypto));
+            let block = self
+                .publish_successor(
+                    tip.height(),
+                    |selected| {
+                        need(
+                            prepared.scope == selected.root_scope(),
+                            "prepared proof scope differs from the verifier",
+                        )?;
+                        selected.check(&tip)
+                    },
+                    || Ok::<_, FinalityReadError>(()),
+                )
+                .map_err(Verify)?;
+            let checkpoint = self.export_checkpoint(&tip).map_err(Export)?;
+            return Ok((self, checkpoint, block));
+        }
+        let (tip, block) = prepared
+            .verify_before_publish(&mut self, || Ok::<_, FinalityReadError>(()))
+            .map_err(Verify)?;
+        let checkpoint = self
+            .capture_verified_checkpoint(&tip, &block)
+            .map_err(Export)?;
+        Ok((self, checkpoint, block))
+    }
+
     // Only the original native producer can enter here. A witness from another
     // verifier, another allocation or an active decoder takes the independent path.
     fn capture_verified_checkpoint(
@@ -417,21 +504,37 @@ impl SumeragiFinalityVerifier {
         tip: &SumeragiFinalityProof,
         validation: Option<&mut EpochValidationScope>,
     ) -> Result<SumeragiFinalityCheckpoint, FinalityReadError> {
+        let genesis = self.signed_genesis()?;
         let first = tip.height().saturating_sub(2).max(1);
+        let earlier = self
+            .decisions
+            .get(&(first + 1))
+            .and_then(|decision| self.selection_for(&decision.schedule.current))
+            .filter(|decision| {
+                decision.schedule.height < first
+                    && decision
+                        .schedule
+                        .boundary
+                        .as_ref()
+                        .is_some_and(|b| b.preparation.is_some())
+            })
+            .map(|decision| CheckpointDecision::capture(decision.schedule.height, decision));
         let checkpoint = SumeragiFinalityCheckpoint {
-            network_id: NetworkId::from_genesis_hash(self.genesis.hash()),
+            network_id: NetworkId::from_genesis_hash(genesis.hash()),
             chain_id: self.chain_id.clone(),
-            genesis_wire: self
-                .genesis
+            genesis_wire: genesis
                 .canonical_resultless_proposal()
-                .map_err(malformed)?
+                .map_err(|error| super::genesis::genesis_wire_error(&error))?
                 .encode_wire()
-                .map_err(malformed)?,
+                .map_err(|error| super::genesis::genesis_wire_error(&error))?,
             genesis_committee: self.genesis_committee.clone(),
-            decisions: self
-                .decisions
-                .range(first..)
-                .map(|(height, decision)| CheckpointDecision::capture(*height, decision))
+            decisions: earlier
+                .into_iter()
+                .chain(
+                    self.decisions
+                        .range(first..)
+                        .map(|(height, decision)| CheckpointDecision::capture(*height, decision)),
+                )
                 .collect(),
             tip: tip.clone(),
         };
@@ -575,9 +678,9 @@ impl SumeragiFinalityVerifier {
                     && genesis.hash().as_ref() == network.as_bytes()
                     && genesis
                         .canonical_resultless_proposal()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         .encode_wire()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         == selected.genesis_wire,
                 "checkpoint genesis differs from selected network or canonical root",
             )?;
@@ -587,8 +690,13 @@ impl SumeragiFinalityVerifier {
                 selected.genesis_committee.clone(),
                 validation.as_deref(),
             )?;
-            verifier.decisions = selected
+            let (earlier, window) = selected
                 .decisions
+                .split_at(selected.decisions.len().saturating_sub(3));
+            verifier.prior_selection = earlier
+                .first()
+                .map(|decision| Box::new(decision.decision()));
+            verifier.decisions = window
                 .iter()
                 .map(|decision| (decision.height, decision.decision()))
                 .collect();

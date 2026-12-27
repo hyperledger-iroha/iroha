@@ -266,7 +266,7 @@ pub(super) fn root_values(rows: &mut Vec<crate::json::Value>) {
     case!(TicketPolicy, "populated", policy.clone());
     let ticket = StreamingTicket {
         ticket_id: [0x44; 32],
-        owner: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".to_owned(),
+        owner: "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".to_owned(),
         dsid: 7,
         lane_id: 5,
         settlement_bucket: 2_048,

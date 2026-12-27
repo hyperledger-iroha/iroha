@@ -13,7 +13,7 @@ const NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
 const SIGNING_CONTEXT = new LocalSigningContext(NETWORK_ID, 753);
 const privateKey = Buffer.alloc(32, 0x29);
 const publicKey = Buffer.from(ed25519.getPublicKey(privateKey));
-const accountId = AccountAddress.fromAccount({ publicKey }).toI105();
+const accountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 
 function createClient(fetchImpl) {
   return new ToriiClient("https://torii.example", {

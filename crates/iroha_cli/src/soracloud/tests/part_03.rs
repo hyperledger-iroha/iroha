@@ -11,7 +11,7 @@ fn prepared_inrou_stage_identity_fixture(
         .inrou
         .as_ref()
         .expect("canonical Taira Inrou manifest")
-        .guest_images[&SoraInrouGuestIsaV1::Aarch64]
+        .guest_images[&SoraInrouGuestIsaV1::X8664]
         .published_artifact;
     let (discovery, _, _) = prepare_public_service_discovery(
         bundle,
@@ -125,6 +125,49 @@ fn prepared_inrou_executable_verifier_binds_pin_manifest_and_authority() {
         &binding.idempotency_key,
     )
     .expect_err("another retained manifest identity must fail closed");
+}
+
+#[test]
+fn the_taira_canary_checks_the_network_before_its_first_paid_pin() {
+    let key_pair = soracloud_fixture_key_pair(0x5B);
+    install_mock_submission_config(&AccountId::new(key_pair.public_key().clone()), &key_pair);
+    let config = soracloud_submission_config().unwrap();
+    let bundle = canonical_taira_inrou_bundle_fixture();
+    let platform = [mock_platform_permission()];
+    let check = |services: &[&str], mode, held: &[Permission]| {
+        let status = mock_control_plane_status_payload(services);
+        let server = MockHttpServer::start(BTreeMap::from([
+            (
+                "/v1/soracloud/status".to_owned(),
+                MockHttpResponse::json(json::to_vec(&status).unwrap()),
+            ),
+            (
+                MOCK_PERMISSIONS_ROUTE.to_owned(),
+                mock_permission_page(held),
+            ),
+        ]));
+        let result =
+            preflight_taira_inrou_canary(&config, &bundle, &server.base_url, None, 5, mode);
+        assert!(server.requests().iter().all(|request| {
+            request.method == "GET" || request.path.ends_with(MOCK_PERMISSIONS_ROUTE)
+        }));
+        result
+    };
+    assert_eq!(
+        check(&[], MutationMode::Deploy, &platform).unwrap(),
+        SoraServiceMutationPreconditionV1::ServiceAbsent
+    );
+    let service = &bundle.service.service_name;
+    let error = check(&[service.as_ref()], MutationMode::Deploy, &platform).unwrap_err();
+    assert!(error.to_string().contains("to be absent"), "{error:#}");
+    let error = check(&[], MutationMode::Upgrade, &platform).unwrap_err();
+    assert!(error.to_string().contains("to exist"), "{error:#}");
+    // Admission checks the permission last, after three paid pins. A grant creates no service.
+    let grant = ServiceOperation::Release.token(service);
+    for held in [&[][..], &[grant]] {
+        let error = check(&[], MutationMode::Deploy, held).unwrap_err();
+        assert!(error.to_string().contains("may not release"), "{error:#}");
+    }
 }
 
 #[test]
@@ -608,6 +651,7 @@ fn mock_http_server_helpers_track_sorafs_pin_registration_digest() {
     let request = CapturedHttpRequest {
         method: "POST".to_owned(),
         path: "/v1/sorafs/pin/register".to_owned(),
+        api_token: None,
         body: transaction.encode_versioned(),
     };
     let registration =
@@ -745,6 +789,7 @@ fn pin_registration_waits_for_approved_without_reposting_pending_manifest() {
         &Client::new(config).expect("blocking Soracloud fixture client"),
         iroha::client::SorafsPinRegisterArgs {
             manifest_payload: &manifest_bytes,
+            fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
             alias: None,
             successor_of: None,
         },
@@ -753,7 +798,10 @@ fn pin_registration_waits_for_approved_without_reposting_pending_manifest() {
         1,
     )
     .expect_err("Pending must not be deployment-ready");
-    assert!(error.to_string().contains("reach Approved"), "{error}");
+    let error = error.to_string();
+    for expected in ["reach Approved", "council", "--timeout-secs"] {
+        assert!(error.contains(expected), "{error}");
+    }
     assert!(
         server
             .requests()
@@ -762,13 +810,151 @@ fn pin_registration_waits_for_approved_without_reposting_pending_manifest() {
         "an existing Pending record must be polled rather than reposted"
     );
 }
+/// A pin registration costs a fee, so its outcome must reach the user with its transaction.
+#[test]
+fn a_submitted_pin_registration_is_named_and_never_repeated_blindly() {
+    let manifest = ManifestBuilder::new()
+        .root_cid(sorafs_manifest::canonical_manifest_root_cid([0xA7; 32]))
+        .dag_codec(DagCodecId(0x71))
+        .chunking_profile(ChunkingProfileV1::from_descriptor(
+            chunker_registry::default_descriptor(),
+        ))
+        .chunk_digest_sha3_256([0xB7; 32])
+        .por_root([0xC7; 32])
+        .content_length(1)
+        .car_digest([0xD7; 32])
+        .car_size(1)
+        .pin_policy(PinPolicy::default())
+        .build()
+        .expect("build pin fixture manifest");
+    let manifest_bytes = manifest.encode().expect("encode pin fixture");
+    let digest = hex::encode(manifest.digest().expect("digest pin fixture").as_bytes());
+    let registry_path = format!("/v1/sorafs/pin/{digest}");
+    let answer = |status| MockHttpResponse {
+        status,
+        content_type: "text/plain",
+        body: b"no record".to_vec(),
+    };
+    let state = |kind: &str, resolved_from: &str| {
+        let status = PipelineTransactionStatusResponse::new(
+            MOCK_PIN_TRANSACTION_ROUTE.to_owned(),
+            iroha_torii_shared::PipelineTransactionStatus {
+                kind: kind.to_owned(),
+                block_height: (resolved_from == "state").then_some(7),
+            },
+            "global".to_owned(),
+            resolved_from.to_owned(),
+        );
+        MockHttpResponse::json(json::to_vec(&status).expect("encode transaction state"))
+    };
+    let register = |registry: MockHttpResponse, state: Option<MockHttpResponse>, timeout| {
+        let mut routes = BTreeMap::from([
+            (registry_path.clone(), registry),
+            (
+                "/v1/sorafs/pin/register".to_owned(),
+                MockHttpResponse::json(b"{}".to_vec()),
+            ),
+        ]);
+        routes.extend(state.map(|state| (MOCK_PIN_TRANSACTION_ROUTE.to_owned(), state)));
+        // The registry has no record before the registration.
+        let server = MockHttpServer::start_with_mutation_transition(
+            routes,
+            BTreeMap::from([(registry_path.clone(), answer("404 Not Found"))]),
+            Some("/v1/sorafs/pin/register".to_owned()),
+        );
+        let key_pair = soracloud_fixture_key_pair(0x4D);
+        let mut config = crate::fallback_config();
+        config.account = AccountId::new(key_pair.public_key().clone());
+        config.key_pair = key_pair;
+        config.torii_api_url = server.base_url.parse().expect("mock Torii URL");
+        let started = Instant::now();
+        let error = register_sorafs_pin_manifest_and_wait(
+            &Client::new(config).expect("blocking Soracloud fixture client"),
+            iroha::client::SorafsPinRegisterArgs {
+                manifest_payload: &manifest_bytes,
+                fee_payment: &FeePaymentIntent::authority(Vec::new(), None),
+                alias: None,
+                successor_of: None,
+            },
+            &digest,
+            "fixture",
+            timeout,
+        )
+        .expect_err("the registry never approves this manifest")
+        .to_string();
+        let requests = server.requests();
+        let mut registrations = requests.iter().filter_map(mock_sorafs_pin_registration);
+        let transaction = registrations.next().expect("one registration").tx_hash_hex;
+        assert!(registrations.next().is_none(), "registered twice: {error}");
+        assert!(error.contains(&transaction), "{error}");
+        let reads = requests
+            .iter()
+            .filter(|request| request.path == registry_path)
+            .count();
+        (error, started.elapsed(), reads)
+    };
+
+    for kind in ["Rejected", "Expired"] {
+        let (error, elapsed, _) =
+            register(answer("404 Not Found"), Some(state(kind, "state")), 600);
+        assert!(error.contains(kind), "{error}");
+        assert!(error.contains("can no longer commit"), "{error}");
+        assert!(elapsed < Duration::from_secs(300), "{kind} ends the wait");
+    }
+    for (state, shown) in [
+        (Some(state("Queued", "queue")), "is Queued"),
+        // One node can refuse a transaction that another node still commits.
+        (Some(state("Rejected", "queue")), "is Rejected"),
+        (None, "is unknown"),
+    ] {
+        let (error, ..) = register(answer("404 Not Found"), state, 1);
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains(shown), "{error}");
+        assert!(error.contains("Do not run the command again"), "{error}");
+    }
+    for unavailable in ["503 Service Unavailable", "429 Too Many Requests"] {
+        let (error, _, reads) = register(answer(unavailable), None, 1);
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains(unavailable), "{error}");
+        assert!(reads >= 3, "a failed read is repeated: {reads}");
+    }
+    // The registry answered, but this read can never succeed.
+    let (error, _, reads) = register(answer("403 Forbidden"), None, 600);
+    assert!(error.contains("record is unusable"), "{error}");
+    assert_eq!(reads, 2);
+}
 impl Drop for MockHttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(&self.address);
-        if let Some(handle) = self.handle.take() {
-            handle.join().expect("join mock HTTP server");
+        if let Some(handle) = self.handle.take()
+            && let Err(panic) = handle.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
+    }
+}
+#[test]
+fn mock_server_cleanup_preserves_the_first_panic() {
+    for (test_panics, expected) in [(false, "server"), (true, "test")] {
+        let result = thread::spawn(move || {
+            let _server = MockHttpServer {
+                base_url: String::new(),
+                address: String::new(),
+                stop: Arc::default(),
+                requests: Arc::default(),
+                handle: Some(thread::spawn(|| {
+                    std::panic::resume_unwind(Box::new("server"))
+                })),
+            };
+            if test_panics {
+                std::panic::resume_unwind(Box::new("test"));
+            }
+        })
+        .join()
+        .expect_err("a failed server must fail the test");
+        assert_eq!(result.downcast_ref::<&str>(), Some(&expected));
     }
 }
 fn mock_http_connection_closed(error: &std::io::Error) -> bool {
@@ -866,13 +1052,52 @@ fn read_mock_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
         }
     }
     body.truncate(content_length);
-    CapturedHttpRequest { method, path, body }
+    CapturedHttpRequest {
+        method,
+        path,
+        api_token: headers.remove("x-api-token"),
+        body,
+    }
 }
 fn node_available() -> bool {
     match Command::new("node").arg("--version").output() {
         Ok(output) => output.status.success(),
         Err(_) => false,
     }
+}
+#[cfg(windows)]
+#[test]
+fn windows_workspace_interpreter_ignores_the_wsl_launcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let system = temp.path().join("System32");
+    let git = temp.path().join("Git for Windows");
+    let cmd = git.join("cmd");
+    let bin = git.join("bin");
+    for dir in [&system, &cmd, &bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(system.join("bash.exe"), b"").unwrap();
+    fs::write(cmd.join("git.exe"), b"").unwrap();
+    let path = std::env::join_paths([&system, &cmd]).unwrap();
+    assert!(git_bash_on_path(&path).is_none());
+    let bash = bin.join("bash.exe");
+    fs::write(&bash, b"").unwrap();
+    assert_eq!(git_bash_on_path(&path), Some(bash.clone()));
+    fs::write(bin.join("git.exe"), b"").unwrap();
+    assert_eq!(git_bash_on_path(&bin.into_os_string()), Some(bash));
+}
+#[cfg(windows)]
+#[test]
+fn windows_workspace_script_passes_literal_relative_name_to_bash() {
+    let script = Path::new(r"C:\work space\-build $x.sh");
+    let command = workspace_script_command(script).unwrap();
+    let interpreter = Path::new(command.get_program());
+    assert!(interpreter.is_absolute());
+    assert!(interpreter.ends_with("bin/bash.exe"));
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["--", "./-build $x.sh"]
+    );
 }
 fn bash_available() -> bool {
     match Command::new("bash").arg("--version").output() {
@@ -884,9 +1109,11 @@ fn js_string_literal(path: &Path) -> String {
     format!("{:?}", path.to_string_lossy())
 }
 fn run_bash_syntax_check(script_path: &Path) {
+    // Supply the exact fixture bytes without passing a Windows drive path
+    // through the Bash launcher's separate filesystem namespace.
     let output = Command::new("bash")
         .arg("-n")
-        .arg(script_path)
+        .stdin(fs::File::open(script_path).expect("open scaffold script"))
         .output()
         .expect("run bash syntax check");
     assert!(
@@ -952,7 +1179,7 @@ fn assert_scaffold_file_contract(root: &Path, case: &str) {
 }
 fn assert_optional_path_ends_with(path: Option<&str>, suffix: &str) {
     assert!(
-        path.is_some_and(|path| path.ends_with(suffix)),
+        path.is_some_and(|path| Path::new(path).ends_with(suffix)),
         "expected optional path ending in `{suffix}`, got {path:?}"
     );
 }
@@ -1233,8 +1460,8 @@ fn install_mock_submission_config(authority: &AccountId, key_pair: &KeyPair) {
             fee_payment: Ok(FeePaymentIntent::authority(Vec::new(), None)),
         });
     });
-    SORACLOUD_TEST_SUBMITTED_TX_HASH.with(|slot| {
-        *slot.borrow_mut() = Some(Hash::new(b"soracloud-cli-test-submission"));
+    SORACLOUD_TEST_SUBMISSION.with(|slot| {
+        *slot.borrow_mut() = Some(Ok(Hash::new(b"soracloud-cli-test-submission")));
     });
 }
 fn install_mock_protected_read_signer() {
@@ -1266,7 +1493,9 @@ fn mock_active_inrou_hosts() -> Vec<SoraInrouHostCapabilityRecordV1> {
                 max_cpu_millis: 4_000,
                 max_memory_bytes: 16 * 1024 * 1024 * 1024,
                 max_storage_bytes: 64 * 1024 * 1024 * 1024,
-                advertised_at_ms: 100_000,
+                // The CLI compares adverts with the current time, so these never expire.
+                advertised_at_ms: u64::MAX
+                    - iroha::data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
                 heartbeat_expires_at_ms: u64::MAX,
             }
         })
@@ -1280,6 +1509,7 @@ fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Va
         .map(|service_name| ServiceStatusOutput {
             service_name: (*service_name).to_owned(),
             current_version: "1.0.0".to_owned(),
+            admitted_versions: vec!["1.0.0".to_owned()],
             revision_count: 1,
             config_generation: 0,
             secret_generation: 0,
@@ -1290,6 +1520,9 @@ fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Va
             public_discovery_url: None,
             public_discovery_cid_host_url: None,
             latest_revision: None,
+            inrou_readiness: None,
+            inrou_requirements: None,
+            inrou_placement: None,
             active_rollout: None,
             last_rollout: None,
         })
@@ -1304,32 +1537,30 @@ fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Va
             "audit_event_count": 0,
             "active_inrou_hosts": (mock_active_inrou_hosts()),
             "services": (services),
+            "service_errors": [],
             "recent_audit_events": []
         }
     })
 }
+fn mock_ready_slots(
+    replicas: u16,
+) -> Vec<iroha_torii_shared::soracloud_status::InrouSlotReadiness> {
+    use iroha_torii_shared::soracloud_status::{InrouSlotReadiness, InrouSlotState};
+    (1..=replicas)
+        .map(|replica_slot| InrouSlotReadiness {
+            replica_slot,
+            state: InrouSlotState::Ready,
+            reason: None,
+            validator_account_id: None,
+            peer_id: None,
+            remaining_egress_bytes: Some(1 << 30),
+        })
+        .collect()
+}
+/// A draft without instructions. The mock node adds one for each signature of the request.
 fn mock_soracloud_draft_response(authority: &AccountId, key_pair: &KeyPair) -> norito::json::Value {
-    use iroha::data_model::{
-        domain::Domain,
-        isi::{Register, framed_instruction_payload},
-    };
-
-    let instruction = InstructionBox::from(Register::domain(Domain::new(
-        iroha_model_base::domain::DomainId::try_new("soracloud_cli_test", "universal")
-            .expect("canonical mock domain id"),
-    )));
-    let (wire_id, framed) = framed_instruction_payload(&instruction)
-        .expect("frame canonical registered Soracloud mock instruction");
-    json::to_value(&SoracloudMutationDraftResponse {
-        ok: true,
-        authority: authority.clone(),
-        signed_by: key_pair.public_key().clone(),
-        tx_instructions: vec![SoracloudTxInstruction {
-            wire_id: wire_id.to_owned(),
-            payload_hex: hex::encode(framed),
-        }],
-    })
-    .expect("encode exact Soracloud mutation draft response")
+    json::to_value(&draft_with_instructions(&[], authority, key_pair))
+        .expect("encode exact Soracloud mutation draft response")
 }
 fn mock_soracloud_submission_receipt(
     authority: &AccountId,
@@ -1429,27 +1660,110 @@ fn mock_prior_service_status(workspace: &Path, final_status: &Value) -> Value {
             json::to_value(&service.service_version).expect("version"),
         );
         object.insert(
+            "admitted_versions".to_owned(),
+            json::to_value(&vec![service.service_version.clone()]).expect("versions"),
+        );
+        object.insert(
             "latest_revision".to_owned(),
             json::to_value(&revision).expect("revision"),
         );
+        if revision.runtime == SoraContainerRuntimeV1::Inrou {
+            let terms = service.economics;
+            let lease = SoraServiceLeaseStateV1 {
+                schema_version: iroha::data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+                economic_clock:
+                    iroha::data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+                status: SoraServiceLeaseStatusV1::Active,
+                quota_class: terms.quota_class,
+                replica_count: service.replicas,
+                deployment_deposit: terms.deployment_deposit,
+                prepaid_runtime_balance: terms.prepaid_runtime_balance,
+                runtime_price_per_block: terms.runtime_price_per_block,
+                storage_price_per_gib_block: terms.storage_price_per_gib_block,
+                egress_price_per_mib: terms.egress_price_per_mib,
+                lease_started_height: 1,
+                lease_expires_height: 1 + terms.lease_duration_blocks.get(),
+                reporting_epoch: 1,
+                settled_egress_bytes: 0,
+                egress_reporter_checkpoints: Vec::new(),
+                accounted_egress_bytes: 0,
+                last_status_reason: None,
+            };
+            object.insert(
+                "inrou_placement".to_owned(),
+                json::to_value(&availability_tests::mock_placement(
+                    &service.service_name,
+                    &revision.service_version,
+                    &lease,
+                ))
+                .unwrap(),
+            );
+            object.insert(
+                "service_lease".to_owned(),
+                json::to_value(&ServiceLeaseStatusOutput {
+                    effective_status: lease.status,
+                    remaining_runtime_balance: lease.prepaid_runtime_balance.clone(),
+                    authoritative_state: lease,
+                })
+                .unwrap(),
+            );
+            object.insert(
+                "inrou_readiness".to_owned(),
+                norito::json!({
+                    "service_version": (revision.service_version),
+                    "service_manifest_hash": (revision.service_manifest_hash),
+                    "container_manifest_hash": (revision.container_manifest_hash),
+                    "process_generation": (revision.process_generation),
+                    "desired_replicas": (revision.replicas),
+                    "healthy_replicas": (revision.replicas),
+                    "slots": (mock_ready_slots(revision.replicas)),
+                    "ready": true
+                }),
+            );
+        }
     }
     decode_network_control_plane_snapshot(&status).expect("canonical prior service status");
     status
 }
 fn mock_bundle_mutation_server(
     workspace: &Path,
+    inrou_publisher: Option<&KeyPair>,
     mutation_route: &str,
     draft_response: &norito::json::Value,
     status_payload: &norito::json::Value,
     pin_encode_error: &str,
     draft_encode_error: &str,
 ) -> MockHttpServer {
+    let status = MockHttpResponse::json(json::to_vec(status_payload).expect("encode status"));
+    mock_bundle_mutation_server_with_later_status(
+        workspace,
+        inrou_publisher,
+        mutation_route,
+        draft_response,
+        (status_payload, status),
+        pin_encode_error,
+        draft_encode_error,
+    )
+}
+/// Serve `later_status` for every service status read after the mutation.
+fn mock_bundle_mutation_server_with_later_status(
+    workspace: &Path,
+    inrou_publisher: Option<&KeyPair>,
+    mutation_route: &str,
+    draft_response: &norito::json::Value,
+    (status_payload, later_status): (&norito::json::Value, MockHttpResponse),
+    pin_encode_error: &str,
+    draft_encode_error: &str,
+) -> MockHttpServer {
     let upgrading = mutation_route.ends_with("/upgrade");
-    let initial_status = if upgrading {
+    let mut initial_status = if upgrading {
         mock_prior_service_status(workspace, status_payload)
     } else {
         mock_control_plane_status_payload(&[])
     };
+    if let Some(key) = inrou_publisher {
+        availability_tests::advertise_fixture(workspace, key, &mut initial_status);
+    }
     let mut initial_apps = app_infra_status_fixture_for_name("travel_ops");
     if upgrading {
         let app = &mut initial_apps.apps[0];
@@ -1486,10 +1800,7 @@ fn mock_bundle_mutation_server(
             mutation_route.to_owned(),
             MockHttpResponse::json(json::to_vec(draft_response).expect(draft_encode_error)),
         ),
-        (
-            "/v1/soracloud/status".to_owned(),
-            MockHttpResponse::json(json::to_vec(status_payload).expect("encode status response")),
-        ),
+        ("/v1/soracloud/status".to_owned(), later_status),
         (
             "/v1/soracloud/apps/travel_ops/status".to_owned(),
             MockHttpResponse::json(
@@ -1702,6 +2013,7 @@ fn status_output_can_represent_torii_control_plane_snapshot() {
             "service_count": 0,
             "audit_event_count": 0,
             "active_inrou_hosts": [],
+            "service_errors": [],
             "services": [],
             "recent_audit_events": []
         }
@@ -1731,12 +2043,16 @@ fn status_output_projects_embedded_control_plane_services() {
     let service_value = json::to_value(&ServiceStatusOutput {
         service_name: "echo_console".to_owned(),
         current_version: "1.2.3".to_owned(),
+        admitted_versions: vec!["1.2.3".to_owned()],
         revision_count: 4,
         config_generation: 0,
         secret_generation: 0,
         config_entry_count: 0,
         secret_entry_count: 0,
         service_lease: None,
+        inrou_readiness: None,
+        inrou_requirements: None,
+        inrou_placement: None,
         public_discovery_content_cid: Some("bafyteststatus".to_owned()),
         public_discovery_url: Some(
             "https://taira.sora.org/sorafs/cid/bafyteststatus/index.json".to_owned(),
@@ -1844,6 +2160,7 @@ fn status_output_projects_embedded_control_plane_services() {
             "service_count": 1,
             "audit_event_count": 1,
             "active_inrou_hosts": [],
+            "service_errors": [],
             "services": [(service_value)],
             "recent_audit_events": [(audit_value)]
         }
@@ -1959,6 +2276,7 @@ fn status_output_audit_event_requires_current_v1_shape() {
                 "service_count": 0,
                 "audit_event_count": 1,
                 "active_inrou_hosts": [],
+                "service_errors": [],
                 "services": [],
                 "recent_audit_events": [event]
             }
@@ -2017,6 +2335,7 @@ fn status_output_rejects_malformed_embedded_service_snapshot() {
             "service_count": 1,
             "audit_event_count": 0,
             "active_inrou_hosts": [],
+            "service_errors": [],
             "services": [
                 {
                     "service_name": "echo_console"
@@ -2076,6 +2395,7 @@ fn status_output_requires_the_canonical_control_plane_shape() {
             "service_count": 0,
             "audit_event_count": 0,
             "active_inrou_hosts": [],
+            "service_errors": [],
             "services": [],
             "recent_audit_events": []
         }
@@ -2085,6 +2405,7 @@ fn status_output_requires_the_canonical_control_plane_shape() {
         "service_count",
         "audit_event_count",
         "active_inrou_hosts",
+        "service_errors",
         "services",
         "recent_audit_events",
     ] {
@@ -2228,6 +2549,7 @@ fn status_args_can_resolve_service_filter_from_manifest_pair() {
         service: Some(dir.join("service_manifest.json")),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2275,6 +2597,7 @@ fn status_args_reject_conflicting_service_name_against_manifest_pair() {
         service: Some(dir.join("service_manifest.json")),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2333,6 +2656,7 @@ fn config_status_args_can_resolve_service_name_from_manifest_pair() {
         config_name: Some("demo_config".to_owned()),
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2368,6 +2692,7 @@ fn secret_status_args_can_resolve_service_name_from_manifest_pair() {
         secret_name: Some("demo_secret".to_owned()),
         torii_url: Some(server.base_url.clone()),
         api_token: Some("token".to_owned()),
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -2391,7 +2716,8 @@ fn rollback_args_can_resolve_service_name_from_manifest_pair() {
     );
     let key_pair = soracloud_fixture_key_pair(0x14);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let status_payload = mock_control_plane_status_payload(&["echo_console"]);
+    let status_payload =
+        mock_prior_service_status(&dir, &mock_control_plane_status_payload(&["echo_console"]));
     let rollback_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = MockHttpServer::start(BTreeMap::from([
         (
@@ -2410,12 +2736,14 @@ fn rollback_args_can_resolve_service_name_from_manifest_pair() {
         service_name: None,
         container: Some(dir.join("container_manifest.json")),
         service: Some(dir.join("service_manifest.json")),
-        target_version: "0.9.0".to_owned(),
+        target_version: "0.8.0".to_owned(),
+        receipt_out: None,
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
-    .run(&authority, &key_pair)
+    .run(&key_pair)
     .expect("rollback should succeed");
     assert_manifest_pair_output(&output, "local_dev", "dev.sh");
     assert_captured_payload_service_name(
@@ -2451,7 +2779,7 @@ fn rollout_args_accept_deterministic_ivm_manifest_pair() {
             candidate_version: "1.1.0".to_owned(),
             canary_percent: 10,
             traffic_percent: 50,
-            stage: RolloutStage::Promoted,
+            stage: RolloutStage::Canary,
             health_failures: 0,
             max_health_failures: 1,
             health_window_secs: 60,
@@ -2484,9 +2812,10 @@ fn rollout_args_accept_deterministic_ivm_manifest_pair() {
         governance_tx_hash: Hash::new(b"governance"),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
-    .run(&authority, &key_pair)
+    .run(&key_pair)
     .expect("rollout should succeed");
     assert_eq!(
         output
@@ -2537,9 +2866,10 @@ fn rollout_args_reject_inrou_manifest_pair_before_network_request() {
         governance_tx_hash: Hash::new(b"governance"),
         torii_url: Some(server.base_url.clone()),
         api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
-    .run(&authority, &key_pair)
+    .run(&key_pair)
     .expect_err("first-release Inrou rollout must fail locally");
     let diagnostic = error.to_string();
     assert!(diagnostic.contains("first-release HttpService + Inrou"));

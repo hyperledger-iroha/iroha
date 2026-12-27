@@ -1,3 +1,4 @@
+//! Start four local peers and prepare the SwiftUI demo accounts and Torii connection details.
 use color_eyre::{
     Result,
     eyre::{Context, eyre},

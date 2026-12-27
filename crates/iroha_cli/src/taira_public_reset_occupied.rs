@@ -127,7 +127,8 @@ pub(super) fn validate_prior_binding(
                 }
             }
             "validator_unit" => {
-                if entry.path != format!("/etc/systemd/system/{systemd_unit}") {
+                let fragment = guest_path("/etc/systemd/system").join(systemd_unit);
+                if Some(entry.path.as_str()) != fragment.to_str() {
                     return Err(eyre!(
                         "occupied validator unit is not its exact systemd fragment"
                     ));
@@ -419,7 +420,7 @@ pub(super) fn stopped_unit_hash(
     admitted: &HostAdmission,
     validator: &ValidatorV1,
 ) -> Result<String> {
-    let destination = Path::new("/etc/systemd/system").join(&validator.systemd_unit);
+    let destination = guest_path("/etc/systemd/system").join(&validator.systemd_unit);
     let actual = current_unit_hash(&destination)?;
     let prior = if validator.is_vacant() {
         None
@@ -777,7 +778,7 @@ mod tests {
 
     #[test]
     fn occupied_runtime_rejects_incomplete_or_foreign_artifact_custody() {
-        for change in 0..17 {
+        for change in 0..19 {
             let mut validator = split_validator();
             let ValidatorInitialStateV1::AdmittedRelease(prior) = &mut validator.initial_state
             else {
@@ -821,6 +822,12 @@ mod tests {
                 }
                 15 => prior.artifacts[daemon].source_commit = prior.commit.clone(),
                 16 => prior.artifacts[daemon].role = "sorafs_node".to_owned(),
+                // The same path in another spelling is not the exact fragment.
+                17 => {
+                    prior.artifacts[unit].path =
+                        prior.artifacts[unit].path.replacen("/etc/", "/etc//", 1);
+                }
+                18 => prior.artifacts[unit].path.push('/'),
                 _ => unreachable!(),
             }
             let error = validate_occupied_binding(&validator).expect_err(&format!(
@@ -830,6 +837,7 @@ mod tests {
                 14 => Some("occupied executable has the wrong role basename"),
                 15 => Some("occupied executable path does not bind its exact role source revision"),
                 16 => Some("occupied artifact roles/paths are not exact, ordered and unique"),
+                17 | 18 => Some("occupied validator unit is not its exact systemd fragment"),
                 _ => None,
             };
             if let Some(expected) = expected {
@@ -863,13 +871,7 @@ mod tests {
             unreachable!()
         };
         let daemon = prior.artifact("iroha3d").unwrap().clone();
-        for (offset, (role, name)) in [
-            ("iroha_cli", "iroha"),
-            ("kagami", "kagami"),
-            ("sorafs_node", "sorafs-node"),
-        ]
-        .into_iter()
-        .enumerate()
+        for (offset, &(role, name, _)) in crate::taira::RELEASE_BINARIES.iter().enumerate().skip(1)
         {
             let mut tool = daemon.clone();
             tool.role = role.into();
@@ -877,7 +879,7 @@ mod tests {
                 .with_file_name(name)
                 .display()
                 .to_string();
-            prior.artifacts.insert(offset + 1, tool);
+            prior.artifacts.insert(offset, tool);
         }
         assert_eq!(
             prior

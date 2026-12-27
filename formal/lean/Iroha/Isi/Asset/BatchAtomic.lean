@@ -163,6 +163,15 @@ theorem conservation {a es w v} (h : (exec a es).run w = .ok ((),v)) (d : AssetD
 isi "iroha.transfer_batch" / "Atomic" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for TransferAssetBatch",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovementBatch",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub(crate) fn usage_for_exact_in_transaction(",
+    "crates/iroha_core/src/state/retail_daily_limit_state.rs::pub(crate) fn put_usage(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn read_with<",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode_record<",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn decode_usage(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::impl norito::core::DecodeRecordFields<Usage",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::fn quantity(",
+    "crates/iroha_core/src/state/retail_daily_limit_state/admitted.rs::impl AdmittedUsage {",
+    "crates/iroha_primitives/src/numeric/prepared_quantity.rs::impl<E> DecodeField<0, BigInt> for NumericPlanFields",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn aggregate(",
     "crates/iroha_core/src/state/prepared_transfer_transcript.rs::pub(crate) fn apply_with_prepared_transfer_transcripts",
     "crates/iroha_core/src/state.rs::pub fn record_batch_transfer_outcome("]

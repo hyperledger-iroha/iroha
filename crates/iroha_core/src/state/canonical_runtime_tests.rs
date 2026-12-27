@@ -137,7 +137,7 @@ fn fixture_dataspace_baseline_is_visible_in_every_canonical_scope() {
     let mut block = state.block(header());
     assert_eq!(block.nexus.dataspace_catalog, catalog);
     let tx = block.transaction();
-    assert_eq!(tx.world.dataspace_catalog, catalog);
+    assert_eq!(*tx.world.dataspace_catalog, catalog);
 }
 
 #[test]

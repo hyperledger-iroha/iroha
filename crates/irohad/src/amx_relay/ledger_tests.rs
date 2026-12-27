@@ -9,8 +9,7 @@ use std::collections::BTreeMap;
 
 struct FixtureSource {
     proofs: BTreeMap<u64, SumeragiFinalityProof>,
-    height: Option<u64>,
-    absent: bool,
+    location: Option<Location>,
 }
 impl Source for FixtureSource {
     fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
@@ -18,11 +17,8 @@ impl Source for FixtureSource {
     }
     fn locate(&self, _: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
         Box::pin(async {
-            Ok(if self.absent {
-                Location::Absent
-            } else {
-                Location::Observed(self.height)
-            })
+            self.location
+                .ok_or_else(|| eyre!("fixture status unavailable"))
         })
     }
     fn proof(&self, height: NonZeroU64) -> WorkflowFuture<'_, Result<ProofInput>> {
@@ -54,8 +50,20 @@ impl WorkflowLedger for NoDispatch {
 pub(super) fn fixture(
     rejected: bool,
 ) -> (RelayLedger, TransactionIdentityV1, SumeragiFinalityVerifier) {
+    carrier_fixture(rejected, 2, Some(Location::Observed(Some(2))))
+}
+fn carrier_fixture(
+    rejected: bool,
+    height: u64,
+    location: Option<Location>,
+) -> (RelayLedger, TransactionIdentityV1, SumeragiFinalityVerifier) {
     let mut fixture = NativeFinalityFixture::start("amx-relay-proof");
     let root = fixture.verifier();
+    let mut proofs = BTreeMap::from([(1, fixture.genesis_proof().clone())]);
+    for prior in 2..height {
+        let block = fixture.block_with_submitted_work(fixture.next_header());
+        proofs.insert(prior, fixture.certify(block));
+    }
     let mut block = fixture.block_with_submitted_work(fixture.next_header());
     let transaction = block.external_transactions().next().unwrap();
     let identity = TransactionIdentityV1 {
@@ -76,12 +84,8 @@ pub(super) fn fixture(
             ))],
         );
     }
-    let proof = fixture.certify(block);
-    let source = FixtureSource {
-        proofs: [(1, fixture.genesis_proof().clone()), (2, proof)].into(),
-        height: Some(2),
-        absent: false,
-    };
+    proofs.insert(height, fixture.certify(block));
+    let source = FixtureSource { proofs, location };
     let ledger = RelayLedger {
         source: Arc::new(source),
         dispatch: Arc::new(NoDispatch),
@@ -139,6 +143,224 @@ async fn relay_authenticates_last_payment_without_successor_and_after_restart() 
 }
 
 #[tokio::test]
+async fn relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch() {
+    for (rejected, hint) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
+        let (mut ledger, identity, _) = fixture(rejected);
+        assert!(matches!(
+            ledger.select_carrier_identity(&identity).await.unwrap(),
+            CarrierSelection::Pending {
+                inspected: 0,
+                target: 0
+            }
+        ));
+        // Crash after publishing the destination checkpoint, before reporting the
+        // outcome to the workflow. No status index or online proof survives.
+        ledger.reads.store(2, Ordering::Relaxed);
+        let block = ledger
+            .carrier_block(&identity, hint)
+            .await
+            .expect("an inflated locator must not skip the original certified carrier");
+        assert_eq!(block.height(), 2);
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+        let wire = block
+            .block()
+            .external_transactions()
+            .next()
+            .unwrap()
+            .encode_wire_v1()
+            .unwrap();
+        drop(block);
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.source = Arc::new(FixtureSource {
+            proofs: BTreeMap::new(),
+            location: Some(Location::Absent),
+        });
+        let instruction = ledger.instruction.lock().unwrap().unwrap();
+        ledger.begin_test_observation(instruction, None).unwrap();
+        let outcome = ledger.committed_outcome(&identity).await;
+        if rejected {
+            assert!(matches!(outcome, CommittedOutcome::Rejected { .. }));
+        } else {
+            assert_eq!(
+                outcome,
+                CommittedOutcome::Applied {
+                    block_height: Some(2)
+                },
+                "pruned status must not override the authenticated carrier checkpoint"
+            );
+        }
+        // A stale journal's dispatch intent cannot send an already executed input.
+        assert_eq!(
+            ledger.dispatch(&wire, &identity).await,
+            DispatchOutcome::AlreadyKnown
+        );
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), ledger.max_reads);
+        let mut wrong = identity;
+        wrong.entrypoint_hash[0] ^= 1;
+        assert!(matches!(
+            ledger.committed_outcome(&wrong).await,
+            CommittedOutcome::ReadFailed { .. }
+        ));
+        assert_eq!(ledger.committed_outcome(&identity).await, outcome);
+    }
+}
+
+#[tokio::test]
+async fn pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk() {
+    for (rejected, inspected) in [(false, 0u64), (true, 0), (false, 1), (true, 1)] {
+        let (mut ledger, identity, _) = fixture(rejected);
+        let instruction = ledger.instruction.lock().unwrap().unwrap();
+        assert!(matches!(
+            ledger.select_carrier_identity(&identity).await.unwrap(),
+            CarrierSelection::Pending {
+                inspected: 0,
+                target: 0
+            }
+        ));
+        if inspected == 1 {
+            ledger.reads.store(1, Ordering::Relaxed);
+            assert!(ledger.carrier_block(&identity, u64::MAX).await.is_err());
+        }
+        // Interrupt after selecting the signed bytes or after the first publication.
+        // Neither the old locator, the consumed proof nor an H3 is available on reopen.
+        let mut proofs = BTreeMap::new();
+        for height in inspected + 1..=2 {
+            let proof = ledger
+                .source
+                .proof(NonZeroU64::new(height).unwrap())
+                .await
+                .unwrap();
+            proofs.insert(height, proof.decode_checked().unwrap());
+        }
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.source = Arc::new(FixtureSource {
+            proofs,
+            location: Some(Location::Absent),
+        });
+        ledger.begin_test_observation(instruction, None).unwrap();
+        ledger.reads.store(1, Ordering::Relaxed);
+        if inspected == 0 {
+            assert!(
+                matches!(
+                    ledger.committed_outcome(&identity).await,
+                    CommittedOutcome::ReadFailed { .. }
+                ),
+                "one read cannot authenticate H2 or permit redispatch"
+            );
+            ledger.begin_test_observation(instruction, None).unwrap();
+            ledger.reads.store(1, Ordering::Relaxed);
+        }
+        let outcome = ledger.committed_outcome(&identity).await;
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+        if rejected {
+            assert!(matches!(outcome, CommittedOutcome::Rejected { .. }));
+        } else {
+            assert_eq!(
+                outcome,
+                CommittedOutcome::Applied {
+                    block_height: Some(2)
+                }
+            );
+        }
+        assert_eq!(ledger.committed_outcome(&identity).await, outcome);
+    }
+}
+
+#[tokio::test]
+async fn stale_or_unavailable_locator_still_recovers_exact_final_tip() {
+    for location in [
+        Some(Location::Observed(Some(2))),
+        Some(Location::Observed(None)),
+        None,
+    ] {
+        let (mut ledger, identity, _) = carrier_fixture(false, 3, location);
+        // A complete walk to H2 has no saved target ahead and no matching input.
+        // The final H3 must still be discoverable after a restart, with one read.
+        ledger.select_carrier_identity(&identity).await.unwrap();
+        let prefix = ledger.carrier_block(&identity, 2).await.unwrap();
+        assert!(
+            RelayLedger::carrier_index(prefix.block(), &identity)
+                .unwrap()
+                .is_none()
+        );
+        drop(prefix);
+        let instruction = ledger.instruction.lock().unwrap().unwrap();
+        ledger.test_lease.lock().unwrap().take();
+        ledger.custody = ledger.custody.reopen_for_test();
+        ledger.begin_test_observation(instruction, None).unwrap();
+        ledger.reads.store(1, Ordering::Relaxed);
+        let outcome = ledger.committed_outcome(&identity).await;
+        assert_eq!(
+            outcome,
+            CommittedOutcome::Applied {
+                block_height: Some(3)
+            },
+            "an unusable locator must not strand the original certified carrier"
+        );
+        assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.committed_outcome(&identity).await, outcome);
+    }
+}
+
+#[tokio::test]
+async fn tip_search_without_canonical_absence_cannot_authorize_retransmission() {
+    for location in [Some(Location::Observed(None)), None] {
+        let (ledger, _, _) = carrier_fixture(false, 2, location);
+        let hash = *Hash::new(b"unsubmitted AMX carrier").as_ref();
+        let identity = TransactionIdentityV1 {
+            signed_transaction_hash: hash,
+            entrypoint_hash: hash,
+        };
+        ledger.reads.store(2, Ordering::Relaxed);
+        for _ in 0..2 {
+            let outcome = ledger.committed_outcome(&identity).await;
+            if location.is_some() {
+                assert_eq!(outcome, CommittedOutcome::ObservedNotFinal);
+            } else {
+                assert!(matches!(outcome, CommittedOutcome::ReadFailed { .. }));
+            }
+            assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+            assert!(ledger.authorize_new_identity().await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn inflated_missing_carrier_hint_cannot_require_an_idle_successor() {
+    let (mut ledger, _, _) = fixture(false);
+    let hash = *Hash::new(b"unsubmitted AMX carrier").as_ref();
+    let identity = TransactionIdentityV1 {
+        signed_transaction_hash: hash,
+        entrypoint_hash: hash,
+    };
+    ledger.select_carrier_identity(&identity).await.unwrap();
+    ledger.reads.store(1, Ordering::Relaxed);
+    assert!(ledger.carrier_block(&identity, u64::MAX).await.is_err());
+    let h2 = ledger
+        .source
+        .proof(NonZeroU64::new(2).unwrap())
+        .await
+        .unwrap();
+    ledger.source = Arc::new(FixtureSource {
+        proofs: [(2, h2.decode_checked().unwrap())].into(),
+        location: Some(Location::Absent),
+    });
+    ledger.reads.store(1, Ordering::Relaxed);
+    assert_eq!(
+        ledger.committed_outcome(&identity).await,
+        CommittedOutcome::ExactAbsence
+    );
+    assert_eq!(ledger.reads.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        ledger.committed_outcome(&identity).await,
+        CommittedOutcome::ExactAbsence
+    );
+    assert!(ledger.authorize_new_identity().await.is_err());
+}
+
+#[tokio::test]
 async fn relay_membership_does_not_turn_rejected_execution_into_delivery() {
     let (ledger, identity, _) = fixture(true);
     assert!(matches!(
@@ -179,8 +401,7 @@ async fn relay_rejects_substituted_history_and_locator_without_proof() {
     ));
     ledger.source = Arc::new(FixtureSource {
         proofs: BTreeMap::new(),
-        height: None,
-        absent: false,
+        location: Some(Location::Observed(None)),
     });
     assert_eq!(
         ledger.committed_outcome(&identity).await,
@@ -256,7 +477,13 @@ async fn cold_journal_reset_cannot_resign_a_retained_unknown_or_applied_identity
             .next()
             .unwrap()
             .clone();
-        original.select_carrier_identity(&identity).await.unwrap();
+        assert!(matches!(
+            original.select_carrier_identity(&identity).await.unwrap(),
+            CarrierSelection::Pending {
+                inspected: 0,
+                target: 0
+            }
+        ));
         if state != "unknown" {
             let outcome = original.committed_outcome(&identity).await;
             assert!(matches!(
@@ -393,7 +620,12 @@ async fn relay_durable_restart_retransmits_identical_bytes_and_never_resigns_unk
     }
     impl Source for GatedSource {
         fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
-            self.original.applied_height()
+            // H2 contains the carrier. It cannot be visible before the second send.
+            if self.visible.load(Ordering::Relaxed) {
+                self.original.applied_height()
+            } else {
+                Box::pin(async { Ok(1) })
+            }
         }
         fn locate(&self, hash: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
             Box::pin(async move {

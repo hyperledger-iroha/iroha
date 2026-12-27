@@ -45,6 +45,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+# This file also executes in isolation on the deployment host. Offline tests
+# check every role and filename against the native reset and release builder.
+BINARY_ROLES = {
+    "iroha3d": "iroha3d_taira",
+    "iroha_cli": "iroha",
+    "sorafs_node": "sorafs-node",
+    "kagami": "kagami",
+    "attachment_sanitizer": "attachment_sanitizer",
+    "iroha_taira_connect": "iroha-taira-connect",
+    "taira_bootle_lantern_broker": "taira_bootle_lantern_broker",
+    "sorafs_governance_dag": "sorafs_governance_dag",
+    "sorafs_external_software_signer": "sorafs_external_software_signer",
+}
 PLAN_SCHEMA = "taira.same-artifact-retry.v1"
 PROGRESS_SCHEMA = "taira.retry-progress.v1"
 RESULT_SCHEMA = "taira.retry-result.v1"
@@ -428,7 +441,8 @@ def fresh_inventory(previous, attempt_id, nonce):
                                for row in value["artifacts"]]
         return result
     value = project(previous, ("qualification_scope", "previous_genesis_hash",
-        "validator_clients", "canary_onboarding_request", "faucet_policy", "fee_intent",
+        "validator_clients", "canary_onboarding_request", "canary_public_key", "faucet_policy",
+        "fee_intent",
         "cleanup", "timeouts"))
     value.update(schema="iroha.taira.public-reset.topology-intent.v1",
         deployment_id="taira-" + attempt_id, authorization_nonce=nonce,
@@ -453,16 +467,16 @@ def validate_artifact_receipts(build, binary, source):
         and "exit_code" not in build
         and build["source_unchanged"] is True
         and build["toolchain_unchanged"] is True
-        and build["target"] == "aarch64-unknown-linux-gnu"
+        and build["target"] == "x86_64-unknown-linux-gnu"
         and build["profile"] == "release"
         and build["deployed"] is False
         and build["release_qualified"] is False,
         "successful maintained preparation required",
     )
-    names = {"iroha", "iroha3d_taira", "sorafs-node", "kagami"}
+    names = set(BINARY_ROLES.values())
     rows = {row["name"]: row for row in build["artifacts"]}
     require(
-        len(build["artifacts"]) == len(binary["artifacts"]) == 4
+        len(build["artifacts"]) == len(binary["artifacts"]) == len(names)
         and set(rows) == names
         and {row["name"] for row in binary["artifacts"]} == names
         and binary["commit"] == commit
@@ -490,8 +504,35 @@ def validate_artifact_receipts(build, binary, source):
     return commit
 
 
-def ssh_host_key_paths(argv, *, proxy=False):
-    """Parse one fixed SSH route; no ambient config or arbitrary local command."""
+# Check the operator's known_hosts file digest and the OVH provisioning
+# fingerprint independently.
+OVH_HOST = "51.161.218.175"
+OVH_PORT = "2222"
+OVH_LOGIN = "ubuntu"
+OVH_DESTINATION = f"{OVH_LOGIN}@{OVH_HOST}"
+OVH_HOST_KEY_FINGERPRINT = "SHA256:5+uorphhgp9scV9Ipyah5xbqgoDlec9Jh/bZZQdz190"
+OVH_VALIDATOR_COMMAND = "/usr/bin/sudo -n -H -u root -- /usr/bin/python3 -I -"
+# Public name of a reset network. Offline tests bind this to taira_constants.
+RESET_ORIGIN = "https://reset.sorafs.taira.sora.org"
+
+
+def ovh_validator_command(source):
+    """Keep the validator role when stdin carries binary data instead of Python."""
+    return OVH_VALIDATOR_COMMAND[:-1] + "-c " + shlex.quote(source)
+
+
+def ovh_execution_user(command):
+    """Read only the explicit execution identity from a fixed, noninteractive launcher."""
+    match = re.fullmatch(
+        r"/usr/bin/sudo -n -H -u ([a-z][a-z0-9_-]{0,31}) -- /usr/bin/python3 -I -",
+        command,
+    )
+    require(match and match[1] != OVH_LOGIN, "fixed OVH validator or edge launcher required")
+    return match[1]
+
+
+def ssh_host_key_paths(argv):
+    """Parse the one direct OVH route without ambient config or arbitrary commands."""
     require(
         isinstance(argv, list)
         and len(argv) >= 4
@@ -502,14 +543,11 @@ def ssh_host_key_paths(argv, *, proxy=False):
         ),
         "invalid approved SSH invocation",
     )
-    if not proxy:
-        require(
-            argv[-1] == "/usr/bin/python3 -I -", "fixed remote Python command required"
-        )
-        argv = argv[:-1]
+    require(argv[-2] == OVH_DESTINATION, "approved OVH SSH login and host required")
+    ovh_execution_user(argv[-1])
     options, flags = {}, {}
     index = 1
-    while index < len(argv) - 1:
+    while index < len(argv) - 2:
         flag = argv[index]
         if flag == "-T":
             require(flag not in flags, "duplicate SSH route flag")
@@ -517,7 +555,7 @@ def ssh_host_key_paths(argv, *, proxy=False):
             index += 1
             continue
         require(
-            flag in {"-F", "-i", "-o", "-W"} and index + 1 < len(argv) - 1,
+            flag in {"-F", "-i", "-o", "-p"} and index + 1 < len(argv) - 2,
             "unsupported SSH route argument",
         )
         argument = argv[index + 1]
@@ -530,15 +568,13 @@ def ssh_host_key_paths(argv, *, proxy=False):
             require(flag not in flags, "duplicate SSH route flag")
             flags[flag] = argument
         index += 2
-    host = argv[-1]
-    require(
-        re.fullmatch(r"(?:[a-zA-Z0-9._-]+@)?[a-zA-Z0-9][a-zA-Z0-9.-]*", host),
-        "invalid fixed SSH destination",
-    )
     require(flags.get("-F") == "/dev/null", "ambient SSH config is forbidden")
+    require(flags.get("-T") and flags.get("-p") == OVH_PORT,
+            "OVH port 2222 and non-PTY transport required")
     identity_path = flags.get("-i", "")
     require(
-        identity_path.startswith("/") and not re.search(r"[\s%$`~]", identity_path),
+        identity_path.startswith("/") and not re.search(r"""[\s%$\x60~'"\\]""", identity_path)
+        and str(Path(os.path.normpath(identity_path))) == identity_path,
         "explicit fixed SSH identity path required",
     )
     required = {
@@ -551,106 +587,96 @@ def ssh_host_key_paths(argv, *, proxy=False):
         "updatehostkeys": "no",
         "verifyhostkeydns": "no",
     }
-    if not proxy:
-        required["identityagent"] = "none"
     optional = {
+        # When omitted, the local agent can authenticate only the explicit -i identity.
         "identityagent": "none",
+        "hostkeyalgorithms": "ssh-ed25519",
         "preferredauthentications": "publickey",
         "passwordauthentication": "no",
         "kbdinteractiveauthentication": "no",
         "checkhostip": "no",
         "connectionattempts": "1",
         "numberofpasswordprompts": "0",
-        # Compress the byte stream before SSH encryption; payload pins stay exact.
         "compression": "yes",
     }
-    require(
-        set(options)
-        <= set(required)
-        | set(optional)
-        | {"userknownhostsfile", "hostkeyalias", "connecttimeout", "proxycommand"},
-        "unsupported SSH option",
-    )
+    require(set(options) <= set(required) | set(optional) | {"userknownhostsfile", "connecttimeout"},
+            "unsupported SSH option")
     for key, expected in required.items():
         require(options.get(key) == expected, "strict SSH option missing: " + key)
     for key, expected in optional.items():
-        require(
-            key not in options or options[key] == expected, "unsafe SSH option: " + key
-        )
+        require(key not in options or options[key] == expected, "unsafe SSH option: " + key)
     if "connecttimeout" in options:
         require(
             re.fullmatch(r"[0-9]{1,2}", options["connecttimeout"])
             and 1 <= int(options["connecttimeout"]) <= 60,
             "bounded SSH connect timeout required",
         )
-    if "hostkeyalias" in options:
-        require(
-            re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", options["hostkeyalias"]),
-            "invalid fixed SSH host-key alias",
-        )
     host_keys = options.get("userknownhostsfile", "")
     require(
         host_keys.startswith("/")
-        and not re.search(r"[\s%$`~]", host_keys)
+        and not re.search(r"""[\s%$\x60~'"\\]""", host_keys)
         and str(Path(os.path.normpath(host_keys))) == host_keys
         and host_keys != identity_path,
         "one explicit public host-key file required",
     )
-    paths = {host_keys}
-    if proxy:
-        require(
-            "proxycommand" not in options
-            and re.fullmatch(r"[a-zA-Z0-9.-]+:[0-9]{1,5}", flags.get("-W", "")),
-            "proxy must be one fixed SSH forwarding hop",
-        )
-    else:
-        require("-W" not in flags, "outer SSH forwarding is forbidden")
-        if "proxycommand" in options:
-            command = options["proxycommand"]
-            require(
-                not re.search(r"[;&|<>$`\\%]", command),
-                "shell proxy commands are forbidden",
-            )
-            try:
-                hop = shlex.split(command)
-            except ValueError:
-                raise RetryError("invalid fixed SSH proxy") from None
-            paths |= ssh_host_key_paths(hop, proxy=True)
-            require(
-                hop[hop.index("-W") + 1] == host.rsplit("@", 1)[-1] + ":22",
-                "proxy forwarding destination differs from the admitted guest",
-            )
-    require(
-        "vultr" not in " ".join(argv).lower(),
-        "banned infrastructure is not an operational input",
-    )
-    return paths
+    return {host_keys}
+
+
+def validate_ovh_known_hosts(raw):
+    """Verify the single literal destination, Ed25519 wire key and trusted fingerprint."""
+    prefix = f"[{OVH_HOST}]:{OVH_PORT} ssh-ed25519 ".encode()
+    require(raw.startswith(prefix) and raw.endswith(b"\n") and raw.count(b"\n") == 1,
+            "one exact OVH known_hosts entry required")
+    encoded = raw[len(prefix):-1]
+    try:
+        key = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise RetryError("invalid OVH public host key encoding") from None
+    require(len(key) == 51 and key.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+            and base64.b64encode(key) == encoded, "invalid OVH Ed25519 public key")
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
+    require(fingerprint == OVH_HOST_KEY_FINGERPRINT, "OVH host-key fingerprint differs")
 
 
 def validate_ssh(value):
-    """Pin precisely the public host-key files used by the fixed SSH route."""
+    """Bind the operator record and the provisioned Ed25519 public key independently."""
     require(
-        set(value) == {"argv", "pins"}, "exact approved SSH route and pins required"
+        isinstance(value, dict) and set(value) == {"argv", "pins"},
+        "exact approved SSH route and pins required",
     )
     paths = ssh_host_key_paths(value["argv"])
     pins = value["pins"]
-    require(isinstance(pins, list) and pins, "approved host-key evidence pins required")
-    for pin in pins:
-        require(
-            isinstance(pin, dict)
-            and set(pin) == {"path", "sha256"}
-            and isinstance(pin["path"], str)
-            and isinstance(pin["sha256"], str)
-            and re.fullmatch("[0-9a-f]{64}", pin["sha256"]),
-            "invalid SSH public evidence pin",
-        )
+    require(isinstance(pins, list) and len(pins) == 1, "one approved OVH host-key pin required")
+    pin = pins[0]
     require(
-        len(pins) == len(paths) and {pin["path"] for pin in pins} == paths,
-        "SSH pins must match exactly the route's public host-key files",
+        isinstance(pin, dict)
+        and set(pin) == {"path", "sha256"}
+        and isinstance(pin["path"], str) and pin["path"] in paths
+        and isinstance(pin["sha256"], str)
+        and re.fullmatch("[0-9a-f]{64}", pin["sha256"]),
+        "SSH pin must match exactly the route's public host-key file",
     )
-    for pin in pins:
-        public_record(pin["path"], pin["sha256"])
+    validate_ovh_known_hosts(public_record(pin["path"], pin["sha256"], limit=16384))
     return value["argv"]
+
+
+def validate_ovh_guest(guest):
+    """Authenticate via the OVH login and execute the validator worker as root."""
+    validate_ssh(guest)
+    argv = guest["argv"]
+    require(argv[-1] == OVH_VALIDATOR_COMMAND, "explicit root validator launcher required")
+    return argv
+
+
+def validate_ovh_routes(guest, edge):
+    """Share one transport and pin while keeping root and edge execution distinct."""
+    guest_argv = validate_ovh_guest(guest)
+    validate_ssh(edge)
+    edge_argv = edge["argv"]
+    require(ovh_execution_user(edge_argv[-1]) != "root", "explicit non-root edge account required")
+    require(guest_argv[:-1] == edge_argv[:-1] and guest["pins"] == edge["pins"],
+            "validator and edge must use identical OVH host-key pins and routing")
+    return guest_argv, edge_argv
 
 
 def validate_plan(plan):
@@ -663,19 +689,14 @@ def validate_plan(plan):
             "binary_transfer",
             "source_transfer",
             "guest_ssh",
-            "backing_ssh",
-            "backing_path",
+            "provider",
+            "edge_ssh",
             "guest",
         },
         "unexpected retry plan fields",
     )
     require(plan["schema"] == PLAN_SCHEMA, "unsupported retry plan schema")
-    require(
-        isinstance(plan["backing_path"], str)
-        and plan["backing_path"].startswith("/")
-        and str(Path(os.path.normpath(plan["backing_path"]))) == plan["backing_path"],
-        "explicit approved backing directory required",
-    )
+    require(plan["provider"] == "ovh", "expected OVH deployment plan")
     guest_keys = {
         "runtime_root",
         "previous_inventory",
@@ -735,8 +756,7 @@ def validate_plan(plan):
     commit = validate_artifact_receipts(
         records["preparation"], records["binary_transfer"], records["source_transfer"]
     )
-    validate_ssh(plan["guest_ssh"])
-    validate_ssh(plan["backing_ssh"])
+    validate_ovh_routes(plan["guest_ssh"], plan["edge_ssh"])
     return commit, records
 
 
@@ -872,7 +892,13 @@ def _retire_binary(g, path, expected):
             stat.S_IMODE(os.fstat(pinned.fd).st_mode) == 0o755, "CLI mode is not 0755"
         )
         _retire_need(pinned.digest() == expected, "CLI hash mismatch")
-        g["arm64_elf"](os.pread(pinned.fd, 64, 0))
+        # This worker is sent as standalone source to the pinned validator.
+        header = os.pread(pinned.fd, 20, 0)
+        _retire_need(len(header) == 20 and header[:7] == b"\x7fELF\x02\x01\x01"
+                     and int.from_bytes(header[16:18], "little") in (2, 3)
+                     and int.from_bytes(header[18:20], "little") == 62,
+                     "CLI is not an x86_64 Linux executable")
+        pinned.verify()
         return pinned
     except BaseException:
         pinned.close()
@@ -998,6 +1024,13 @@ def _retire_mount_rows(raw):
         major, minor = map(int, fields[2].split(":"))
         paths = [Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value))
                  for value in fields[3:5]]
+        # nsfs roots identify a pinned Linux namespace, such as a snapd mount
+        # namespace. Keep the target in the census and constrain this spelling
+        # to the kernel pseudo-device, never an ordinary filesystem.
+        separator = fields.index("-", 6)
+        if (major == 0 and fields[separator + 1:separator + 2] == ["nsfs"]
+                and re.fullmatch(r"(?:mnt|net|uts|ipc|pid|user|cgroup|time):\[[0-9]+\]", fields[3])):
+            paths[0] = Path("/") / fields[3]
         _retire_need(all(path.is_absolute() and str(path) == os.path.normpath(path)
                          for path in paths), "mount path evidence malformed")
         rows.append((os.makedev(major, minor), *paths))
@@ -1601,10 +1634,9 @@ def _retire_context_from_retained(g, args):
     )
     artifacts = manifest["artifacts"]
     _retire_need(
-        len(artifacts) == 4
-        and {row["name"] for row in artifacts}
-        == {"iroha", "iroha3d_taira", "sorafs-node", "kagami"},
-        "actual admitted artifact must contain all four binaries",
+        len(artifacts) == len(BINARY_ROLES)
+        and {row["name"] for row in artifacts} == set(BINARY_ROLES.values()),
+        "admitted artifact must contain the complete release",
     )
     row = next((row for row in artifacts if row["name"] == "iroha"))
     _retire_need(
@@ -1683,10 +1715,8 @@ def _retire_prune_scopes(g, context, inventory):
         _retire_prune_marker(g, host_stage, context, carrier["slug"], "inrou_stage")
         marker = host_stage / ".public-reset-generated-v1.json"
         protected[str(marker)] = list(identity(_retire_prune_info(marker)))
-    names = {"iroha_cli": ("iroha", "iroha"),
-             "iroha3d": ("artifact-iroha3d", "iroha3d_taira"),
-             "sorafs_node": ("artifact-sorafs_node", "sorafs-node"),
-             "kagami": ("artifact-kagami", "kagami")}
+    names = {role: ("iroha" if role == "iroha_cli" else "artifact-" + role, name)
+             for role, name in BINARY_ROLES.items()}
     for host in inventory["validators"] + [inventory["edge"]]:
         slug = host["slug"]
         for artifact in host["artifacts"]:
@@ -1716,13 +1746,13 @@ def _retire_prune_scopes(g, context, inventory):
                 _retire_prune_info(store, directory=True)
                 stores.append(store)
     for name in (("rootfs.ext4", "vmlinux", "initrd.img") if full_inrou else ()):
-        source = CONTINUITY_PREP / "inrou-stage/payloads/guest/aarch64" / name
+        source = CONTINUITY_PREP / "inrou-stage/payloads/guest/x86_64" / name
         info = _retire_prune_info(source)
         _retire_need(info.st_size > 0, "canonical guest image is empty")
         protected[str(source)] = list(identity(info))
-        exact[runtime_stage / "payloads/guest/aarch64" / name] = (info.st_size, 0o400)
+        exact[runtime_stage / "payloads/guest/x86_64" / name] = (info.st_size, 0o400)
         if os.path.lexists(host_stage):
-            exact[host_stage / "payloads/guest/aarch64" / name] = (info.st_size, 0o400)
+            exact[host_stage / "payloads/guest/x86_64" / name] = (info.st_size, 0o400)
     for store in stores:
         for role in ("bundle", "guest", "discovery"):
             manifest_id = inventory["inrou_canary"][role + "_manifest_digest_hex"]
@@ -1911,7 +1941,7 @@ def _retire_prune_public(g, context, result):
         # Flush and trim are repeated on resume because a crash may follow unlink
         # but precede discard. Directory fsync alone does not settle filesystem
         # block reclamation before FITRIM, which can otherwise discard zero bytes.
-        # The next guest and backing capacity observations remain decisive.
+        # The next validator host capacity observation remains decisive.
         mount = RETIRE_RUNTIME
         while not os.path.ismount(mount):
             _retire_need(mount != mount.parent, "retired runtime mountpoint is unavailable")
@@ -2165,7 +2195,7 @@ def _retire_import_admission(g, descriptor, current_inventory):
             "superseded import still has a live native journal")
     guards[str(terminal_path)] = retired["terminal_sha256"]
     binary, source = records["binary_manifest"], records["source_manifest"]
-    names = {"iroha", "iroha3d_taira", "sorafs-node", "kagami"}
+    names = set(BINARY_ROLES.values())
     require(binary.get("commit") == source.get("commit") == revision["commit"]
             and binary.get("all_hashes_verified") is True and binary.get("activated") is False
             and source.get("tree") == revision["tree"]
@@ -2173,7 +2203,7 @@ def _retire_import_admission(g, descriptor, current_inventory):
             and all(source.get(k) is True for k in ("clean", "signature_verified", "object_inventory_verified"))
             and all(source.get(k) is False for k in
                     ("activated", "runtime_files_transferred", "runtime_files_included", "history_included"))
-            and len(binary.get("artifacts", [])) == 4
+            and len(binary.get("artifacts", [])) == len(names)
             and {row["name"] for row in binary["artifacts"]} == names,
             "superseded public import provenance differs")
     artifacts = {row["name"]: row for row in binary["artifacts"]}
@@ -2185,8 +2215,7 @@ def _retire_import_admission(g, descriptor, current_inventory):
     require(bins.is_relative_to(RETIRE_RUNTIME)
             and Path(descriptor["binary_manifest"]["path"]) == bins.parent / "verified-manifest.json",
             "superseded binary namespace differs from its completed transfer")
-    roles = {"iroha_cli": "iroha", "iroha3d": "iroha3d_taira",
-             "sorafs_node": "sorafs-node", "kagami": "kagami"}
+    roles = BINARY_ROLES
     admitted_names = set()
     for host in inventory["validators"] + [inventory["edge"]]:
         for artifact in host["artifacts"]:
@@ -3524,8 +3553,8 @@ def _boot_main(request):
     _boot_need(
         os.geteuid() == 0
         and platform.system() == "Linux"
-        and (platform.machine() == "aarch64"),
-        "approved root ARM64 guest required",
+        and (platform.machine() == "x86_64"),
+        "approved root x86_64 guest required",
     )
     _boot_need(
         BOOT_EXPECTED_MAC
@@ -4116,6 +4145,14 @@ def configure_protocols(
     globals().update(values)
 
 
+def require_retained_edge_unit(inventory):
+    """Retry may only reconcile a prior attempt that anchored the nginx unit."""
+    digest = inventory["edge"].get("systemd_unit_sha256")
+    require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest),
+            "same-artifact retry requires its retained nginx unit digest; "
+            "use native public-reset for a fresh deployment")
+
+
 def require_same_inventory_artifacts(inventory, binary, source):
     """Config and release paths stay unchanged only for exactly identical built artifacts."""
     commit = binary["commit"]
@@ -4125,12 +4162,7 @@ def require_same_inventory_artifacts(inventory, binary, source):
         "changed-artifact rollout requires the preparation/transfer workflow",
     )
     expected = {row["name"]: row["sha256"] for row in binary["artifacts"]}
-    roles = {
-        "iroha_cli": "iroha",
-        "iroha3d": "iroha3d_taira",
-        "sorafs_node": "sorafs-node",
-        "kagami": "kagami",
-    }
+    roles = BINARY_ROLES
     for host in inventory["validators"] + [inventory["edge"]]:
         for artifact in host["artifacts"]:
             if artifact["role"] in roles:
@@ -4159,8 +4191,9 @@ def validate_full_capacity(module, plan, qualification_scope):
     qualification_steps(qualification_scope)
     rows = module["validate_plan"](plan)
     if qualification_scope == "core_testnet":
-        expected = {"coordinator artifact snapshot", "per-role artifact uploads", "per-role installed artifacts", "guest filesystem headroom"}
-        require(len(rows) == 4 and {row["label"] for row in rows} == expected,
+        expected = {"coordinator artifact snapshot", "per-role artifact uploads", "per-role installed artifacts",
+                    "edge artifact uploads", "edge installed artifacts", "guest filesystem headroom"}
+        require(len(rows) == len(expected) and {row["label"] for row in rows} == expected,
                 "core capacity requires exactly 3A plus headroom, without Inrou allocations")
         require(all(row["bytes"] > 0 and row["inodes"] > 0 for row in rows), "core allocation bounds must be positive")
         require(next(row for row in rows if row["label"] == "guest filesystem headroom")["bytes"] >= 2 * 1024**3, "core capacity requires explicit 2 GiB headroom")
@@ -4169,6 +4202,8 @@ def validate_full_capacity(module, plan, qualification_scope):
         "coordinator artifact snapshot",
         "per-role artifact uploads",
         "per-role installed artifacts",
+        "edge artifact uploads",
+        "edge installed artifacts",
         "coordinator Inrou stage snapshot",
         "host-scoped Inrou stage upload",
     }
@@ -4408,7 +4443,7 @@ def measured_capacity_inputs(inventory, stage):
     bindings = {}
     for role, name in (
         ("bundle", "bundle.to"),
-        ("guest", "aarch64.to"),
+        ("guest", "x86_64.to"),
         ("discovery", "discovery.to"),
     ):
         digest = hashlib.sha256(
@@ -4476,7 +4511,7 @@ def execution_intent(request):
     return intent
 
 
-def retirement_capacity_plans(runtime_root, backing_path, binary, retired_import_count=0):
+def retirement_capacity_plans(runtime_root, binary, retired_import_count=0):
     """Bound dispatcher/custody records plus each declared import retirement intent."""
     require(type(retired_import_count) is int and 0 <= retired_import_count <= RETIRE_IMPORT_MAX_COUNT,
             "retired public import count exceeds capacity bounds")
@@ -4497,17 +4532,8 @@ def retirement_capacity_plans(runtime_root, backing_path, binary, retired_import
     total = sum(row["bytes"] for row in guest["allocations"])
     return {
         "guest_plan": guest,
-        "backing_plan": {
-            "schema": guest["schema"],
-            "allocations": [
-                {"path": backing_path, "label": "retirement guest allocation including reserve",
-                 "bytes": total, "inodes": 1},
-                {"path": backing_path, "label": "Mac physical backing headroom",
-                 "bytes": 2 * 1024**3, "inodes": 1024},
-            ],
-        },
         "derivation": {"retirement_only": True, "new_apply": False,
-                       "required_bytes": total, "backing_required_bytes": total + 2 * 1024**3},
+                       "required_bytes": total},
     }
 
 
@@ -4516,7 +4542,7 @@ def validate_execution_capacity(request, capacity, postconditions, resume_id):
     plan = request["plan"]
     if intent == "retirement":
         require(not postconditions, "completed native execution cannot be retired")
-        expected = retirement_capacity_plans(plan["runtime_root"], request["backing_path"], request["binary"],
+        expected = retirement_capacity_plans(plan["runtime_root"], request["binary"],
                                              len(plan["retired_public_imports"]))
         require(plan["capacity_plan"] == expected["guest_plan"], "exact bounded retirement capacity required")
     else:
@@ -4541,8 +4567,8 @@ def guest_admit(request):
     require(
         os.geteuid() == 0
         and sys.platform == "linux"
-        and platform.machine() == "aarch64",
-        "capacity admission requires the approved root AArch64 guest",
+        and platform.machine() == "x86_64",
+        "capacity admission requires the approved root x86_64 guest",
     )
     require(
         plan["expected_mac"]
@@ -4556,6 +4582,7 @@ def guest_admit(request):
     inventory_path = direct(plan["previous_inventory"])
     inventory = decode(public_record(inventory_path, owner=0, private=True))
     require_same_inventory_artifacts(inventory, request["binary"], request["source"])
+    require_retained_edge_unit(inventory)
     _, arguments = local_arguments(
         public_record(
             inventory_path.parent / "native-local-args.json", owner=0, private=True
@@ -4586,25 +4613,21 @@ def guest_admit(request):
         _retire_import_admissions(None, inventory)
     capacity = capacity_module(request["capacity_source"])
     if postconditions:
-        result = postcondition_capacity_plans(
-            plan["runtime_root"], request["backing_path"]
-        )
+        result = postcondition_capacity_plans(plan["runtime_root"])
     elif intent == "retirement":
-        result = retirement_capacity_plans(plan["runtime_root"], request["backing_path"], request["binary"],
+        result = retirement_capacity_plans(plan["runtime_root"], request["binary"],
                                            len(plan["retired_public_imports"]))
     else:
         inputs, runtime = measured_capacity_inputs(
             inventory, arguments["--inrou-stage-dir"][0] if inventory["qualification_scope"] == "full_inrou" else None
         )
         capacity = capacity_module(request["capacity_source"])
-        services = [
-            Path(host["service_root"])
-            for host in inventory["validators"] + [inventory["edge"]]
-        ]
-        require(
-            len({path.parent for path in services}) == 1,
-            "cohost service roots must share their native parent",
-        )
+        services = [Path(host["service_root"]) for host in inventory["validators"]]
+        require(len(services) == 4 and len({path.parent for path in services}) == 1,
+                "OVH validator service roots must share their native parent")
+        edge_service = Path(inventory["edge"]["service_root"])
+        require(capacity["inspect_filesystem"](edge_service)["fragment_bytes"] == 4096,
+                "edge filesystem requires 4096-byte fragments")
         result = capacity["derive_capacity"](
             inputs,
             runtime,
@@ -4622,7 +4645,7 @@ def guest_admit(request):
                 for host in inventory["validators"]
             ] if inventory["qualification_scope"] == "full_inrou" else [],
             guest_headroom_path=plan["runtime_root"],
-            backing_path=request["backing_path"],
+            edge_service_path=str(edge_service),
         )
     plan["capacity_plan"] = result["guest_plan"]
     if intent == "deployment" or postconditions:
@@ -4642,7 +4665,7 @@ def guest_admit(request):
     return result
 
 
-def postcondition_capacity_plans(runtime_root, backing_path):
+def postcondition_capacity_plans(runtime_root):
     """Charge remaining evidence only after exact native completion is authenticated."""
     guest = {
         "schema": "taira.disk-capacity.plan.v1",
@@ -4662,31 +4685,12 @@ def postcondition_capacity_plans(runtime_root, backing_path):
         ],
     }
     total = sum(row["bytes"] for row in guest["allocations"])
-    backing = {
-        "schema": guest["schema"],
-        "allocations": [
-            {
-                "path": backing_path,
-                "label": "remaining guest postcondition allocation including reserve",
-                "bytes": total,
-                "inodes": 1,
-            },
-            {
-                "path": backing_path,
-                "label": "Mac physical backing headroom",
-                "bytes": 2 * 1024**3,
-                "inodes": 1024,
-            },
-        ],
-    }
     return {
         "guest_plan": guest,
-        "backing_plan": backing,
         "derivation": {
             "native_completion_required": True,
             "new_apply": False,
             "required_bytes": total,
-            "backing_required_bytes": total + 2 * 1024**3,
         },
     }
 
@@ -4710,8 +4714,8 @@ def guest_run(request):
     require(
         os.geteuid() == 0
         and sys.platform == "linux"
-        and platform.machine() == "aarch64",
-        "native retry requires the approved root AArch64 guest",
+        and platform.machine() == "x86_64",
+        "native retry requires the approved root x86_64 guest",
     )
     require(
         plan["expected_mac"]
@@ -5192,7 +5196,7 @@ def public_validation(binary, inventory, directory):
                 "--data-binary",
                 json.dumps(body, separators=(",", ":")),
             ]
-        command.append("https://taira.sora.org" + path)
+        command.append(RESET_ORIGIN + path)
         run_native(
             command,
             log,
@@ -5215,7 +5219,7 @@ def public_validation(binary, inventory, directory):
     status, rpc = observed["status"], observed["mcp"]
     require(
         status.get("build", {}).get("git_commit_sha") == binary["commit"]
-        and status["build"].get("target_triple") == "aarch64-unknown-linux-gnu"
+        and status["build"].get("target_triple") == "x86_64-unknown-linux-gnu"
         and type(observed["tip"]) is int
         and observed["tip"] > 0
         and observed["network"].get("network_id") == signer["network_id"]
@@ -5529,7 +5533,6 @@ def main():
         "binary_sha256": plan["binary_transfer"]["sha256"],
         "source_sha256": plan["source_transfer"]["sha256"],
         "capacity_source": base64.b64encode(capacity_source).decode(),
-        "backing_path": plan["backing_path"],
     }
     def admit(intent, label):
         request["intent"] = intent
@@ -5539,22 +5542,19 @@ def main():
         )
         require(admission["schema"] == "taira.retry-admission.v1"
                 and admission["commit"] == commit and admission["intent"] == intent
+                and admission.get("guest_capacity", {}).get("schema") == "taira.disk-capacity.result.v1"
+                and admission["guest_capacity"].get("passed") is True
+                and admission["guest_capacity"].get("errors") == []
                 and all(admission["plan"][key] == value for key, value in plan["guest"].items()),
                 "derived runtime admission changed explicit owner inputs or execution intent")
         request["plan"] = admission["plan"]
         return admission
-
-    def check_backing(admission, label):
-        backing_code = remote_payload(capacity_source, "evaluate", admission["backing_plan"], print_result=True)
-        backing = remote_command(plan["backing_ssh"]["argv"], backing_code, output / label, label)
-        require(backing["passed"] is True, "physical backing capacity is insufficient")
 
     # Retirement allocates only its bounded publication/evidence footprint, then
     # reclaims the previous failed attempt before charging the next fresh peak.
     admission = admit("retirement", "retirement-admission")
     retired = None
     if not admission["postconditions_only"]:
-        check_backing(admission, "retirement-backing-capacity")
         retired = remote_command(
             plan["guest_ssh"]["argv"], remote_payload(source, "guest_run", request),
             output / "retirement", "retirement",
@@ -5573,7 +5573,6 @@ def main():
         require(not admission["postconditions_only"]
                 and admission["pending_attempt_id"] == retired["attempt_id"],
                 "retired attempt changed before fresh deployment admission")
-    check_backing(admission, "backing-capacity")
     payload = remote_payload(source, "guest_run", request)
     result = remote_command(
         plan["guest_ssh"]["argv"], payload, output / "guest", "native-retry"

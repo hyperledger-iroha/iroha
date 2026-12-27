@@ -138,7 +138,7 @@ fn check_key_codecs(profile: &BgvProfile, keys: &KeySet, section: &Section<'_>, 
     let relinearization_frame = relinearization.to_bytes(profile).expect("frame");
     assert_eq!(
         relinearization_frame,
-        frame(&[0, 0, 0, 0, 0], &relinearization_words)
+        section.bytes("relinearization_key_frame")
     );
     let galois_words = section.words("galois_key");
     let galois = SwitchingKey::from_canonical_words(
@@ -148,10 +148,8 @@ fn check_key_codecs(profile: &BgvProfile, keys: &KeySet, section: &Section<'_>, 
     )
     .expect("galois key");
     assert_eq!(Some(&galois), keys.evaluation.galois(element));
-    let mut galois_header = vec![1_u8];
-    galois_header.extend_from_slice(&element.to_le_bytes());
     let galois_frame = galois.to_bytes(profile).expect("frame");
-    assert_eq!(galois_frame, frame(&galois_header, &galois_words));
+    assert_eq!(galois_frame, section.bytes("galois_key_frame"));
     // Evaluation keys: the two frames in order, and back.
     let evaluation =
         EvaluationKeys::from_keys(profile, relinearization, [galois]).expect("evaluation keys");
@@ -775,4 +773,41 @@ fn affine_candidate_encrypts_evaluates_and_decrypts_at_full_size() {
     )
     .expect("rebuilt");
     assert_eq!(rebuilt, lowest);
+}
+
+/// Run the same fresh-key operation on each full-size review geometry.
+/// Decryption checks the whole polynomial, including the unused coefficients.
+/// This checks arithmetic and profile separation, never a security estimate.
+#[test]
+#[ignore = "full-sized RNS-BGV keys up to N131072, q32"]
+fn review_profiles_encrypt_evaluate_and_open_with_os_entropy() {
+    for candidate in BgvCandidate::ALL {
+        let params = candidate.review_parameters().unwrap();
+        let profile = BgvProfile::new(params).unwrap();
+        let secret = SecretKey::generate(&profile).unwrap();
+        let public = PublicKey::generate(&profile, &secret).unwrap();
+        let scalar = |x| Plaintext::constant(&profile, profile.master_plaintext(), x).unwrap();
+        let message = scalar(97);
+        let first = public.encrypt(&profile, &message).unwrap();
+        let second = public.encrypt(&profile, &message).unwrap();
+        assert_ne!(first.canonical_words(), second.canonical_words());
+        let sum = profile.add(&first, &second).unwrap();
+        let scaled = profile.mul_public_scalar(&sum, 11).unwrap();
+        let result = profile.add_plain(&scaled, &scalar(43)).unwrap();
+        let opened = secret.decrypt(&profile, &result).unwrap();
+        assert_eq!(
+            opened.coefficients(),
+            scalar((2 * 97 * 11 + 43) % 257).coefficients()
+        );
+        if candidate != BgvCandidate::BoundedF257 {
+            let measured = BgvProfile::candidate(candidate).unwrap();
+            assert!(public.encrypt(&measured, &message).is_err());
+            assert!(secret.decrypt(&measured, &result).is_err());
+        }
+        eprintln!(
+            "BGV review arithmetic passed for N={}, q{}",
+            profile.degree(),
+            profile.top_level() + 1
+        );
+    }
 }

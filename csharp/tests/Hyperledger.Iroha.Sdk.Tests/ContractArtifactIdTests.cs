@@ -13,7 +13,7 @@ public sealed class ContractArtifactIdTests
 {
     private const string Network = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private const string OtherNetwork = "hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94";
-    private const string Account = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string Account = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     // Public disposable vector key, never a wallet or deployment credential.
     private const string SeedHex = "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032";
     // Independent Python hashlib BLAKE2b-256(domain || 01020304), final marker bit set.

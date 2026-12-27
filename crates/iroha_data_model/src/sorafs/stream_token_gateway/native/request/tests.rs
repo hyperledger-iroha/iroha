@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    account::AccountId,
+    account::AccountController,
     sorafs::{
         capacity::ProviderId,
         reputation::{
@@ -17,18 +17,20 @@ use crate::{
     },
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn policy() -> StreamTokenGatewayPolicyV1 {
     let network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
         b"gateway-request-network",
     )));
-    let account = |seed| {
-        AccountId::new(
+    // Each policy entry pairs an account with its own controller.
+    let authority = |seed| {
+        let controller = AccountController::single(
             KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
                 .public_key()
                 .clone(),
-        )
+        );
+        (controller.account_id().expect("live key"), controller)
     };
     let compliance_gateway_id = "gateway.request-test".to_owned();
     let mut policy = StreamTokenGatewayPolicyV1 {
@@ -43,8 +45,8 @@ fn policy() -> StreamTokenGatewayPolicyV1 {
             lease_ttl_ms: 120_000,
         },
         compliance_gateway_id,
-        operators: BTreeSet::from([account(1)]),
-        observers: BTreeSet::from([account(2)]),
+        operators: BTreeMap::from([authority(1)]),
+        observers: BTreeMap::from([authority(2)]),
         valid_from_unix_ms: 1_800_000_000_000,
         valid_until_unix_ms: 1_800_003_600_000,
         max_observation_age_ms: 30_000,

@@ -50,11 +50,14 @@ fn balance_key_is_independent_of_chain_display_and_ambient_layout() {
 fn balance_key_binds_asset_and_every_multisig_policy_field() {
     let first = account(5);
     let second = account(6);
-    let member = |account: &AccountId, weight| {
-        MultisigMember::new(account.expect_single_signatory().clone(), weight).unwrap()
+    let member = |seed: u8, weight| {
+        let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .into_parts()
+            .0;
+        MultisigMember::new(key, weight).unwrap()
     };
     let policy = |threshold, weight, reverse| {
-        let mut members = vec![member(&first, weight), member(&second, 2)];
+        let mut members = vec![member(5, weight), member(6, 2)];
         if reverse {
             members.reverse();
         }

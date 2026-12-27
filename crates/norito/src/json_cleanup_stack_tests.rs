@@ -78,11 +78,11 @@ fn child_outcome(name: &str, success: bool, stdout: &str, stderr: &str) -> Child
 }
 
 fn cleanup_in_original_child(name: &str, container: CombContainer) {
-    assert!(
-        std::env::var_os("RUST_MIN_STACK").is_none(),
-        "cleanup control requires the default test stack"
-    );
     if let Some(child) = std::env::var_os(CHILD_ENV) {
+        assert!(
+            std::env::var_os("RUST_MIN_STACK").is_none(),
+            "cleanup control requires the default test stack"
+        );
         assert_eq!(
             child.to_str(),
             Some(name),
@@ -102,6 +102,9 @@ fn cleanup_in_original_child(name: &str, container: CombContainer) {
             "--format=pretty",
             "--color=never",
         ])
+        // Only the child builds and drops the comb. Its stack must stay at
+        // the Rust default even when the parent runs a larger workspace suite.
+        .env_remove("RUST_MIN_STACK")
         .env(CHILD_ENV, name)
         .output()
         .expect("start and await the original cleanup child");

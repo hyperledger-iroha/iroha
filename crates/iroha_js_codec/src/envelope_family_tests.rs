@@ -20,7 +20,7 @@ const FIXTURE_NETWORK_PREFIX: u16 = 753;
 const CONTRACT_ADDRESS: &str = "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp";
 
 /// Envelope JSON paired with the exact diagnostic of the helper that owns its key.
-const ROUTING_CASES: [(&str, &str); 52] = [
+const ROUTING_CASES: [(&str, &str); 53] = [
     (
         r#"{"SetAssetTransferAvailability":{}}"#,
         "SetAssetTransferAvailability.account_id field missing",
@@ -137,7 +137,11 @@ const ROUTING_CASES: [(&str, &str); 52] = [
     ),
     (
         r#"{"SetKeyValue":{}}"#,
-        "SetKeyValue currently supports the Account, Nft and AssetDefinition variants",
+        "SetKeyValue currently supports the Account, Nft, AssetDefinition and Trigger variants",
+    ),
+    (
+        r#"{"RemoveKeyValue":{}}"#,
+        "RemoveKeyValue must contain exactly one variant",
     ),
     (
         r#"{"RemoveRwaKeyValue":{}}"#,
@@ -429,6 +433,63 @@ fn ledger_quantity_ownership_and_metadata_envelopes_roundtrip_native_frames() {
     });
     let value = assert_roundtrip(&execute);
     assert_eq!(value["ExecuteTrigger"]["args"]["epoch"].as_u64(), Some(9));
+}
+
+#[test]
+fn subscription_metadata_instructions_roundtrip_exact_wire_pairs() {
+    use iroha_data_model::isi::framed_instruction_payload;
+
+    let _network = ChainDiscriminantGuard::enter(FIXTURE_NETWORK_PREFIX);
+    let binding = name("subscription_binding_test");
+    let cases: [(InstructionBox, &str, &str); 3] = [
+        (
+            RemoveKeyValue::nft(nft(), name("subscription_pause_7")).into(),
+            "iroha.remove_key_value",
+            r#"{"RemoveKeyValue":{"Nft":{"object":"badge$codec.universal","key":"subscription_pause_7"}}}"#,
+        ),
+        (
+            RemoveKeyValue::trigger(trigger(), binding.clone()).into(),
+            "iroha.remove_key_value",
+            r#"{"RemoveKeyValue":{"Trigger":{"object":"settle_daily","key":"subscription_binding_test"}}}"#,
+        ),
+        (
+            SetKeyValue::trigger(trigger(), binding, Json::new(true)).into(),
+            "iroha.set_key_value",
+            r#"{"SetKeyValue":{"Trigger":{"object":"settle_daily","key":"subscription_binding_test","value":true}}}"#,
+        ),
+    ];
+    for (instruction, expected_id, source) in cases {
+        let expected: Value = json::from_json(source).expect("fixture");
+        assert_eq!(assert_roundtrip(&instruction), expected);
+        let (wire_id, frame) = framed_instruction_payload(&instruction).expect("frame");
+        assert_eq!(wire_id, expected_id);
+        assert_eq!(
+            instruction_json_from_wire_pair(wire_id, &frame).expect("wire pair"),
+            expected
+        );
+        assert_eq!(instruction_from_json(source).expect("parse"), instruction);
+        let opaque = json::to_value(&instruction).expect("generic base64");
+        assert!(value_to_instruction(opaque).is_err());
+    }
+}
+
+#[test]
+fn subscription_metadata_instructions_require_exact_fields_and_a_single_variant() {
+    for source in [
+        r#"{"RemoveKeyValue":{"Nft":{"object":"badge$codec.universal"}}}"#,
+        r#"{"RemoveKeyValue":{"Nft":{"object":"badge$codec.universal","key":"k","value":true}}}"#,
+        r#"{"RemoveKeyValue":{"Trigger":{"object":"settle_daily","key":"k","extra":null}}}"#,
+        r#"{"RemoveKeyValue":{"Trigger":{"object":"settle_daily","key":"k"},"Nft":null}}"#,
+        r#"{"RemoveKeyValue":{"Trigger":{"object":"settle_daily","key":"k"}},"Extra":null}"#,
+        r#"{"RemoveKeyValue":{"Account":{"object":"settle_daily","key":"k"}}}"#,
+        r#"{"SetKeyValue":{"Trigger":{"object":"settle_daily","key":"k"}}}"#,
+        r#"{"SetKeyValue":{"Trigger":{"object":"settle_daily","key":"k","value":true,"extra":0}}}"#,
+        r#"{"SetKeyValue":{"Trigger":{"object":"settle_daily","key":"k","value":true},"Nft":null}}"#,
+        r#"{"SetKeyValue":{"Trigger":{"object":"settle_daily","key":"k","value":true}},"Extra":null}"#,
+    ] {
+        let error = instruction_from_json(source).expect_err(source);
+        assert_eq!(error.kind(), CodecErrorKind::InvalidArgument, "{source}");
+    }
 }
 
 #[test]

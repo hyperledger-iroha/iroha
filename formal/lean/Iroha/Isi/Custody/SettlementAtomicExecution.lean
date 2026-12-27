@@ -3,7 +3,7 @@ import Iroha.Isi.Custody.SettlementExecution
 
 /-! The complete SettleAtomic handler: exact-consent validation, conditional opening
 preparation, custody account creation, the prefunded batch, UID-checked row publication and
-the receipt insertion. The native height is the numeric block height. The receipt value is
+publication of the remaining return allowance and the receipt insertion. The native height is the numeric block height. The receipt value is
 built before the first write from the validated intent; its canonical bytes are represented
 by the encoding. The `EscrowEvent::Opened` and transfer events, finality telemetry and the
 fee meter's classification of an already committed direct payment are outside this state. -/
@@ -20,11 +20,25 @@ structure Receipt where
   blockHash : Nat
   executedMs : UInt64
 
+/-- The decoded link includes the part-specific business ID derived from the signed
+original. A malformed or ambiguous link fails decoding. Hashes are abstract values. -/
+structure ReturnLink where
+  network : Nat
+  original : BusinessId
+  intent : Nat
+  carrier : Nat
+  reverse : BusinessId
+  full : Bool
+
+abbrev Allowances := Nat → Option (Nat × Nat)
+abbrev ReturnWrite := Nat × Nat × Nat
+
 structure Full where
   network : Nat
   /-- The settlement receipt table is shared with DvP and PvP. -/
   receipts : Bilateral.Receipts
   native : NativeWorld.State
+  allowances : Allowances
 
 structure Context where
   encoding : Encoding
@@ -33,6 +47,57 @@ structure Context where
   height : UInt64
   blockHash : Nat
   createdMs : Nat
+  /-- Only the exact externally signed singleton has a direct transaction hash. -/
+  direct : Option Nat
+  link : Nat → Option (Option ReturnLink)
+  /-- Decode a retained atomic receipt with exactly one movement and no escrow. -/
+  original : Nat → Option (AccountId × Nat × Movement)
+
+/-- Consume only funded principal. No subsequent issuance occurs on exhaustion. -/
+def consume (carrier available amount : Nat) : Option (Nat × Nat) :=
+  if amount ≤ available then some (carrier, available - amount) else none
+
+theorem consume_exact {carrier available amount next}
+    (h : consume carrier available amount = some next) :
+    next.1 = carrier ∧ next.2 + amount = available := by
+  unfold consume at h
+  split at h
+  · cases h
+    exact ⟨rfl, Nat.sub_add_cancel (by assumption)⟩
+  · contradiction
+
+/-- Prepare a single allowance update before any balance movement. The decoded ID
+binds the part, network, original ID and successful transaction. -/
+def returnWrite (c : Context) (i : Intent) (a : AccountId) (h : Nat) (f : Full) :
+    Option (Option ReturnWrite) := do
+  let link ← c.link i.metadata
+  let direct : Option (Nat × Movement) := match c.direct, i.movements, i.escrows with
+    | some tx, [m], [] =>
+      if i.id.owner = a ∧ m.source.account = a ∧ m.source.scope = Scope.global
+      then some (tx, m) else none
+    | _, _, _ => none
+  match link, direct with
+  | none, none => pure none
+  | none, some (tx, m) =>
+    guard (f.allowances h = none)
+    pure (some (h, tx, m.amount))
+  | some _, none => none
+  | some r, some (_, m) =>
+    let some (.inr receipt) := f.receipts r.original | none
+    let (owner, key, paid) ← c.original receipt
+    guard (r.network = f.network ∧ key = r.intent ∧ r.reverse = i.id ∧
+      owner = r.original.owner ∧ paid.source.account = owner ∧
+      m.source = {paid.source with account := paid.recipient} ∧
+      {m.source with account := m.recipient} = paid.source)
+    guard (if r.full then m.amount = paid.amount else m.amount < paid.amount)
+    let (carrier, remaining) ← f.allowances key
+    guard (carrier = r.carrier ∧ remaining ≤ paid.amount)
+    let row ← consume carrier remaining m.amount
+    pure (some (key, row))
+
+def publishAllowance (f : Full) : Option (Option ReturnWrite) → Allowances
+  | some (some (k,row)) => fun j => if j = k then some row else f.allowances j
+  | _ => f.allowances
 
 def nativeLens : Lens Full NativeWorld.State where
   get := Full.native
@@ -97,24 +162,28 @@ def receipt (c : Context) (i : Intent) (a : AccountId) (h : Nat) : Receipt :=
     (min (2^64-1) c.createdMs).toUInt64⟩
 
 def publish (c : Context) (i : Intent) (a : AccountId) (h : Nat) (f : Full) : Full :=
-  {f with receipts := fun k => if k = i.id then some (.inr (c.receipt (receipt c i a h))) else f.receipts k}
+  {f with
+    receipts := fun k => if k = i.id then some (.inr (c.receipt (receipt c i a h))) else f.receipts k
+    allowances := publishAllowance f (returnWrite c i a h f)}
 
 def exec (c : Context) (a : AccountId) (i : Intent) : Prog Full Unit := do
   let h ← preflight c i a
+  let w ← view
+  require (returnWrite c i a h w.fam).isSome .policy
   (executeMovements c.controls a i).lift nativeLens
   modifyFam (publish c i a h)
 
 def Success (c : Context) (a : AccountId) (i : Intent) (w v : World Full) : Prop :=
-  ∃ h, Admitted c i a h w ∧ ∃ n, Funded c.controls a i (Joined.sub nativeLens w) n ∧
+  ∃ h, Admitted c i a h w ∧ (returnWrite c i a h w.fam).isSome = true ∧ ∃ n, Funded c.controls a i (Joined.sub nativeLens w) n ∧
     v = ⟨n.ledger,n.authz,publish c i a h {w.fam with native := n.fam}⟩
 
 theorem ok (c a i w v) : (exec c a i).run w = .ok ((),v) ↔ Success c a i w v := by
   isi_ok [exec,Success,preflight_ok,Joined.lift_ok,funded_ok]
   constructor
-  · rintro ⟨h,ha,m,⟨n,hn,rfl⟩,rfl⟩
-    exact ⟨h,ha,n,hn,rfl⟩
-  · rintro ⟨h,ha,n,hn,rfl⟩
-    exact ⟨h,ha,_,⟨n,hn,rfl⟩,rfl⟩
+  · rintro ⟨h,ha,hr,m,⟨n,hn,rfl⟩,rfl⟩
+    exact ⟨h,ha,hr,n,hn,rfl⟩
+  · rintro ⟨h,ha,hr,n,hn,rfl⟩
+    exact ⟨h,ha,hr,_,⟨n,hn,rfl⟩,rfl⟩
 
 theorem within (c a i) : (exec c a i).Within Escrow.openingEffects := by
   unfold exec preflight
@@ -143,8 +212,54 @@ theorem conservation {c a i w v} (h : (exec c a i).run w = .ok ((),v)) :
 theorem committed {c a i w v} (h : (exec c a i).run w = .ok ((),v)) :
     w.fam.receipts i.id = none ∧ (∃ n, v.fam.receipts i.id = some (.inr n)) ∧
       ∀ k, k ≠ i.id → v.fam.receipts k = w.fam.receipts k := by
-  obtain ⟨t,good,n,_,rfl⟩ := (ok ..).1 h
+  obtain ⟨t,good,_,n,_,rfl⟩ := (ok ..).1 h
   exact ⟨good.fresh,⟨_,by simp [publish]; rfl⟩,fun k ne => by simp [publish,ne]⟩
+
+/-- A prepared allowance is published in the same transition as the receipt. -/
+theorem allowance_retained {c a i w v h k row}
+    (run : (exec c a i).run w = .ok ((),v)) (hash : c.encoding.intentHash i = some h)
+    (prepared : returnWrite c i a h w.fam = some (some (k,row))) :
+    v.fam.allowances k = some row := by
+  obtain ⟨t,good,_,n,_,rfl⟩ := (ok ..).1 run
+  have same := Option.some.inj (good.hash.symm.trans hash)
+  subst t
+  change publishAllowance _ (returnWrite c i a h w.fam) k = some row
+  rw [prepared]
+  simp [publishAllowance]
+
+/-- A committed linked return consumes exactly its reverse movement from the
+original carrier's allowance. In particular even a fully funded receiver
+cannot overdraw the original by splitting a return across several identities. -/
+theorem linked_debit {c a i w v r} (run : (exec c a i).run w = .ok ((),v))
+    (linked : c.link i.metadata = some (some r)) :
+    ∃ m before after, i.movements = [m] ∧ m.source.account = a ∧
+      w.fam.allowances r.intent = some (r.carrier,before) ∧
+      v.fam.allowances r.intent = some (r.carrier,after) ∧
+      after + m.amount = before := by
+  obtain ⟨h,good,hr,_⟩ := (ok ..).1 run
+  obtain ⟨write,hw⟩ := Option.isSome_iff_exists.mp hr
+  have hw₀ := hw
+  unfold returnWrite at hw
+  rw [linked] at hw
+  simp only [Option.bind_eq_bind, Option.bind_some] at hw
+  split at hw <;> try contradiction
+  rename_i link direct r' tx m hr' hd
+  cases hr'
+  split at hd <;> try contradiction
+  split at hd <;> try contradiction
+  cases hd
+  split at hw <;> try contradiction
+  simp [Option.bind_eq_some_iff,guard] at hw
+  obtain ⟨_,key,_,_,⟨_,same,_⟩,_,carrier,before,prev,⟨owner,_⟩,
+    next,after,taken,rfl⟩ := hw
+  subst key carrier
+  obtain ⟨sameCarrier,remaining⟩ := consume_exact taken
+  change next = r.carrier at sameCarrier
+  subst next
+  have auth : i.id.owner = a ∧ m.source.account = a ∧ m.source.scope = Scope.global :=
+    by assumption
+  exact ⟨m,before,after,by assumption,auth.2.1,prev,
+    allowance_retained run good.hash hw₀,remaining⟩
 
 /-- Replaying the same identifier is refused whoever signs it and whatever it contains. -/
 theorem no_replay {c a i w v} (h : (exec c a i).run w = .ok ((),v)) (c' b) (j : Intent)

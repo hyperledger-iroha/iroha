@@ -31,7 +31,7 @@ layered on top via the keystore abstraction when running on devices.
   submission/polling with deterministic retries and pending-queue persistence,
   while `NoritoRpcClient` surfaces `application/x-norito` RPC calls using the
   same configuration (headers, observers, HTTP client). UAID helpers
-  (`getUaidPortfolio`, `getUaidBindings`, `getUaidManifests`) reuse the same
+  (`getUaidPortfolio`, `getUaidBindings`) reuse the same
   transport so wallets can query Space Directory bindings without reimplementing
   the REST surface (see [UAID portfolio & manifests](#uaid-portfolio--manifests)).
   Sora VPN helpers use canonical request signatures to create XOR lease quotes,
@@ -122,9 +122,9 @@ transport exposes typed helpers in `org.hyperledger.iroha.android.nexus`:
 - `HttpClientTransport.getUaidBindings(String uaid)` hits
   `/v1/space-directory/uaids/{uaid}` when only the account bindings are needed.
   Supply a `UaidBindingsQuery` for forward-compatible query options (the endpoint currently returns canonical I105 literals only).
-- `HttpClientTransport.getUaidManifests(String uaid, UaidManifestQuery query)`
-  fetches `/v1/space-directory/uaids/{uaid}/manifests`; the query builder lets
-  you filter by dataspace, status (`active`, `inactive`, `all`), and paging offsets.
+- `/v1/space-directory/uaids/{uaid}/manifests` uses the node's shared list pages.
+  The Kotlin/JVM SDK owns that read: `uaidManifests(uaid)` of
+  `org.hyperledger.iroha.sdk.client.HttpClientTransport`, also from Java.
 - `UaidLiteral.canonicalize(literal, context)` normalises user input with the
   `uaid:` prefix and 64‑hex (LSB=1) enforcement so controllers can be pasted in any
   casing.
@@ -137,7 +137,6 @@ Example:
 
 ```java
 import org.hyperledger.iroha.android.nexus.UaidLiteral;
-import org.hyperledger.iroha.android.nexus.UaidManifestQuery;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioQuery;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioResponse;
 
@@ -154,17 +153,6 @@ portfolio.dataspaces().forEach(ds -> {
         alias == null ? "<unnamed>" : alias,
         ds.accounts().size());
 });
-
-UaidManifestQuery query = UaidManifestQuery.builder()
-    .setDataspaceId(42L)
-    .setStatus(UaidManifestQuery.UaidManifestStatusFilter.ACTIVE)
-    .setLimit(10)
-    .build();
-
-transport.getUaidManifests(uaid, query).join()
-    .manifests()
-    .forEach(manifest ->
-        System.out.println(manifest.manifestHash() + " => " + manifest.status()));
 ```
 
 Errors bubble up through the returned `CompletableFuture` with the same taxonomy

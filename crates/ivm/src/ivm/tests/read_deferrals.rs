@@ -6,7 +6,8 @@ use iroha_allocation::{AllocationBudget, AllocationRefusal};
 
 fn funded() -> (IVM, AllocationBudget) {
     let budget = AllocationBudget::new(64 * 1024 * 1024);
-    let vm = IVM::try_new_with_memory_budget(1_000_000, &budget).unwrap();
+    let mut vm = IVM::try_new_with_memory_budget(1_000_000, &budget).unwrap();
+    vm.attach_access_logs();
     (vm, budget)
 }
 
@@ -225,16 +226,18 @@ fn input_cursor_refusal_does_not_publish_a_partial_prefix_or_overwrite_preloaded
 
 #[test]
 fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry() {
-    let compiled = kotodama_lang::compiler::Compiler::new_c10()
+    let compiled = kotodama_lang::compiler::Compiler::new()
         .compile_source("seiyaku ReadLoader { view fn main() authorize(anyone) { () } }")
         .unwrap();
     let contract = crate::prepare_contract(Arc::<[u8]>::from(compiled)).unwrap();
     let mut raw = ProgramMetadata::default().encode();
     raw.extend_from_slice(&crate::encoding::encode_halt().to_le_bytes());
-    for prepared in [false, true] {
+    for (prepared, raw_code) in [(false, false), (true, false), (false, true)] {
         let load = |vm: &mut IVM| {
             if prepared {
                 vm.load_prepared(&contract)
+            } else if raw_code {
+                vm.load_code(&raw[crate::HEADER_SIZE..])
             } else {
                 vm.load_program(&raw)
             }
@@ -251,6 +254,10 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
         assert_read_capacity_refusal(load(&mut vm), 4, &budget);
         assert_eq!(budget.reserved_bytes(), loaded_without_reads);
         assert_eq!(vm.input_bump_next, 17);
+        assert!(matches!(
+            vm.run(),
+            Err(VMError::Trap(VmTrap::InvalidMetadata))
+        ));
         assert_eq!(
             vm.memory.template_generation(),
             generation,
@@ -326,7 +333,7 @@ fn program_loader_returns_cursor_scan_refusal_and_succeeds_after_resource_retry(
 
 #[test]
 fn failed_cold_prepared_load_drops_its_original_pool_before_fresh_owner_retry() {
-    let compiled = kotodama_lang::compiler::Compiler::new_c10()
+    let compiled = kotodama_lang::compiler::Compiler::new()
         .compile_source("seiyaku ColdReadLoader { view fn main() authorize(anyone) { () } }")
         .unwrap();
     let contract = crate::prepare_contract(Arc::<[u8]>::from(compiled)).unwrap();
@@ -337,6 +344,7 @@ fn failed_cold_prepared_load_drops_its_original_pool_before_fresh_owner_retry() 
     assert_eq!(budget.reserved_bytes(), 0);
     let load_cold = || -> Result<IVM, VMError> {
         let mut vm = IVM::try_new_with_memory_budget(1_000_000, &budget)?;
+        vm.attach_access_logs();
         vm.memory.preload_input(0, &empty_blob_tlv())?;
         vm.load_prepared(&contract)?;
         Ok(vm)

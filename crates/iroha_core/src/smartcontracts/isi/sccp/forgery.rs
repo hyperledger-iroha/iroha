@@ -684,7 +684,7 @@ fn generation_for_claim<'a>(
     Ok(generation)
 }
 
-fn original_source(view: &impl StateReadOnly) -> Result<(NativeExecutionTip, Hash32)> {
+pub(super) fn original_source(view: &impl StateReadOnly) -> Result<(NativeExecutionTip, Hash32)> {
     let parent = view
         .native_execution_tip()
         .ok_or(ForgeryVerificationError::Unavailable(

@@ -490,16 +490,16 @@ mod tests {
             issued_at_ms: 1,
             expires_at_ms: 1_000,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+        let receipt = {
+            let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                 public_key: broker_key.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     broker_key.private_key(),
                     receipt_payload.signing_hash(),
                 )
                 .expect("receipt signature"),
-            }],
-            payload: receipt_payload,
+            }];
+            MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None)
         };
         let registration = MusubiArchiveRegistrationProjectionV1 {
             archive_id: commitment.archive_id(),

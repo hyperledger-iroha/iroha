@@ -7,6 +7,7 @@ pub mod blinding;
 pub mod certificate;
 pub mod constant_rate;
 pub mod directory;
+pub mod durable_snapshot;
 pub mod handshake;
 pub mod pow;
 pub mod puzzle;

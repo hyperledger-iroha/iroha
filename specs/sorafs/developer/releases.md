@@ -57,14 +57,16 @@ remove superseded interfaces and reject retired layouts. Backward compatibility,
 aliases and migration shims are prohibited. The version inventory identifies the
 single candidate qualified by the release evidence.
 
-Always keep `sorafs_car`, `sorafs_manifest`, and `sorafs_chunker` on the same
-version so downstream SDK consumers can depend on a single aligned version
-string. When bumping versions:
+Keep `sorafs_car`, `sorafs_chunker`, `sorafs_manifest` and `sorafs_orchestrator`
+at the release version in `release/version-map.toml`. The map uses the integer
+`schema_version = 1`. The map, native archive and aggregate manifest share one
+SemVer rule and the native CLI's 128-byte release label limit. Numeric
+prerelease identifiers cannot have leading zeroes, so
+`1.2.3-rc.1+001` is valid and `1.2.3-rc.01` is rejected.
 
-1. Update `version =` fields in each crate’s `Cargo.toml`.
-2. Regenerate the `Cargo.lock` via `cargo update -p <crate>@<new-version>` (the
-   workspace enforces explicit versions).
-3. Run the release gate again to ensure no stale artefacts remain.
+Update all four Cargo manifests and their map rows together with the release
+version and workspace lockfile. Run `python3 scripts/check_sorafs_release_version_map.py`
+and repeat the release gate.
 
 ## 3. Prepare release notes
 
@@ -172,8 +174,9 @@ After the checks pass and hooks complete:
 4. Confirm the workflow produced all five native candidate archives:
    Linux x86_64/aarch64, macOS x86_64/aarch64, and the additional Windows
    x86_64 archive. Each job must rebuild the metadata-normalized archive,
-   compare it byte-for-byte, extract it into a clean directory, and run all
-   three packaged binaries there before checksums, provenance, and signing.
+   compare it byte-for-byte and run `sorafs_cli`, `sorafs_fetch` and `iroha`
+   from a clean extraction. Linux and macOS also exercise the external
+   software signer and its broker alias.
 5. Upload artefacts (CAR bundles, manifests, proof summaries, release notes,
    attestation outputs) to the project registry following the governance
    checklist in [deployment guide](./deployment.md). If the release

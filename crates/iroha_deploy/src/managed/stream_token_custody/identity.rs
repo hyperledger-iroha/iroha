@@ -22,13 +22,13 @@ impl ManagedStreamTokenCustody {
             || self
                 .authority
                 .provider_role(StreamTokenAuthorityRole::TokenSigner)?
-                .try_signatory()
-                != Some(&policy.binding.public_key)
+                .bind_signer_key(&policy.binding.public_key)
+                .is_err()
             || self
                 .authority
                 .provider_role(StreamTokenAuthorityRole::CustodyAttester)?
-                .try_signatory()
-                != Some(&policy.attester_public_key)
+                .bind_signer_key(&policy.attester_public_key)
+                .is_err()
             || policy.binding.public_key == *self.authority.config.key_pair.public_key()
             || policy.attester_public_key == *self.authority.config.key_pair.public_key()
             || policy.binding.key_revision != 1

@@ -733,6 +733,40 @@ impl DaRentPolicyV1 {
             .base_rate_per_gib_month
             .checked_mul_u128(units)
             .map_err(|_| DaRentError::Overflow)?;
+        self.split_rent(base_rent)
+    }
+
+    /// Quote media storage by actual byte-seconds with one deterministic rounding
+    /// to the smallest XOR unit. This keeps a tiny fragment from incurring an
+    /// entire GiB-month. Callers can aggregate a sealed window before quoting.
+    ///
+    /// # Errors
+    /// Rejects empty usage, invalid policies or unrepresentable amounts.
+    pub fn quote_media(&self, bytes: u64, seconds: u64) -> Result<DaRentQuote, DaRentError> {
+        self.validate()?;
+        if bytes == 0 {
+            return Err(DaRentError::ZeroUsage);
+        }
+        if seconds == 0 {
+            return Err(DaRentError::ZeroDuration);
+        }
+        let units = (1_u64 << 30) * 30 * 86_400;
+        let base_rent = self
+            .base_rate_per_gib_month
+            .checked_mul_u64(bytes)
+            .and_then(|value| {
+                value.checked_mul_ratio_round(
+                    seconds,
+                    core::num::NonZeroU64::new(units).expect("nonzero GiB month"),
+                    9,
+                    RoundingMode::Ceil,
+                )
+            })
+            .map_err(|_| DaRentError::Overflow)?;
+        self.split_rent(base_rent)
+    }
+
+    fn split_rent(&self, base_rent: XorQuantity) -> Result<DaRentQuote, DaRentError> {
         let protocol_reserve = apply_basis_points(&base_rent, self.protocol_reserve_bps)?;
         let provider_reward = base_rent
             .checked_sub(&protocol_reserve)
@@ -1104,6 +1138,29 @@ mod rent_policy_tests {
         format!(
             r#"{{"base_rent":{base_rent},"protocol_reserve":"0","provider_reward":"0","pdp_bonus":"0","potr_bonus":"0","egress_credit_per_gib":"0"}}"#
         )
+    }
+    #[test]
+    fn media_rent_is_proportional_to_byte_time() {
+        let policy = DaRentPolicyV1::default();
+        let month = 30 * 86_400;
+        assert_eq!(
+            policy.quote_media(1 << 30, month).unwrap(),
+            policy.quote(1, 1).unwrap()
+        );
+        assert_eq!(
+            policy
+                .quote_media(1 << 20, month)
+                .unwrap()
+                .base_rent
+                .to_string(),
+            "0.000244141"
+        );
+        assert_eq!(
+            policy.quote_media(1, 1).unwrap().base_rent.to_string(),
+            "0.000000001"
+        );
+        assert!(policy.quote_media(0, month).is_err());
+        assert!(policy.quote_media(1, 0).is_err());
     }
     #[test]
     fn default_policy_quote_matches_expected_breakdown() {

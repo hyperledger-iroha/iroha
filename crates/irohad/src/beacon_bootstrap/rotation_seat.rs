@@ -170,22 +170,21 @@ pub(super) fn provision_rotation_seat_command(
             return Err(Error::InvalidInput);
         }
     }
-    let (evidence, selected) = read_verified_rotation_selection(proof, budget)?;
-    let transition = &evidence
-        .status
-        .selected
-        .as_ref()
-        .ok_or(Error::InvalidInput)?
-        .transition;
-    if transition.credentials.is_some()
-        || !transition.readiness.is_empty()
-        || transition.outcome.is_some()
-        || evidence.status.pending_beacon_session.is_some()
-    {
+    let RotationSelection {
+        verifier,
+        selected,
+        ready_for_dkg,
+    } = read_verified_rotation_selection(proof, budget)?;
+    if !ready_for_dkg {
         return Err(Error::InvalidInput);
     }
     let (session, roster, cutoff) = exact_rotation_seat_session(proof, &selected)?;
     if signer_index == 0 || usize::from(signer_index) > roster.len() {
+        return Err(Error::InvalidInput);
+    }
+    let authority =
+        iroha_core::beacon::AuthenticatedGlobalBeaconDkgAttemptV1::rotation(&selected, &verifier)?;
+    if authority.session() != session || authority.cutoff() != cutoff {
         return Err(Error::InvalidInput);
     }
     let file = crate::taira_runtime_signer::take_inherited_private_file(key_descriptor)
@@ -197,12 +196,6 @@ pub(super) fn provision_rotation_seat_command(
     };
     if signer.public_key() != roster[usize::from(signer_index - 1)].public_key() {
         return Err(Error::InvalidCustody);
-    }
-    let verifier = rotation_phase_verifier(proof, &evidence, budget)?;
-    let authority =
-        iroha_core::beacon::AuthenticatedGlobalBeaconDkgAttemptV1::rotation(&selected, &verifier)?;
-    if authority.session() != session || authority.cutoff() != cutoff {
-        return Err(Error::InvalidInput);
     }
     // SAFETY: fd numbers are distinct, inherited FIFO identities were checked
     // above, and this command transfers each source once into the retained owner.
@@ -233,7 +226,12 @@ pub(super) fn assemble_rotation_dkg_command(
     output: &Path,
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<()> {
-    let (evidence, selected) = read_verified_rotation_selection(proof, budget)?;
+    if phase_proof_paths.len() != 3 {
+        return Err(Error::Height);
+    }
+    let RotationSelection {
+        verifier, selected, ..
+    } = read_verified_rotation_selection(proof, budget)?;
     let preparation = selected.preparation();
     let (expected_session, _, cutoff) = exact_rotation_seat_session(proof, &selected)?;
     let bytes = read_public_bytes_bounded(public_session_path, MAX_PUBLIC_BYTES)?;
@@ -257,15 +255,6 @@ pub(super) fn assemble_rotation_dkg_command(
             NativeFinalityJournal::decode(&bytes, limits).map_err(Error::from)
         })
         .collect::<Result<Vec<_>>>()?;
-    validate_rotation_phase_chain(
-        proof,
-        &evidence,
-        selected.observed_height(),
-        finalized_height,
-        cutoff,
-        &phase_proofs,
-        budget,
-    )?;
     let record = FinalizedGlobalThresholdBeaconKeySessionRecordV1::new(public, budget)
         .map_err(Error::from)?;
     let mut providers = provider_paths
@@ -291,6 +280,6 @@ pub(super) fn assemble_rotation_dkg_command(
         finalization_draft: certificate,
         providers,
     };
-    validate_rotation_bundle(&bundle, proof, &evidence, &selected, budget)?;
-    write_new(output, &json_bytes(&bundle)?, false)
+    validate_rotation_bundle(&bundle, verifier, &selected, budget)?;
+    write_ceremony_json(output, &bundle)
 }

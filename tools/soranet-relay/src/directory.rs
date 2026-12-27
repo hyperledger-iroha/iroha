@@ -1,4 +1,4 @@
-//! Guard directory snapshot tooling (builder, rotation, inspection).
+//! Relay directory tooling: identities, certificates, snapshots, rotation and heads.
 #![allow(unexpected_cfgs)]
 use crate::guard::{
     GuardPinningProof, GuardPinningProofValidationError, verify_guard_pinning_proof,
@@ -28,6 +28,16 @@ use std::{
     path::{Path, PathBuf},
 };
 use thiserror::Error;
+
+#[cfg(all(test, feature = "runtime"))]
+mod fixtures;
+#[cfg(feature = "runtime")]
+pub mod head;
+#[cfg(feature = "runtime")]
+pub mod input;
+#[cfg(feature = "runtime")]
+pub mod issue;
+
 // The builder admits at most the encoded corpus that a full first-release
 // 64-relay directory can reference. JSON escaping can expand the source while
 // decoded strings remain under the separately audited 640 KiB budget.
@@ -475,6 +485,26 @@ pub enum DirectoryRotateError {
         #[source]
         source: MlDsaError,
     },
+    /// Clients accept a successor only with a later publication time.
+    #[error("rotation at {at_unix} is not later than the source publication at {published_at}")]
+    NotLater {
+        /// Ceremony time.
+        at_unix: i64,
+        /// Publication time of the source.
+        published_at: i64,
+    },
+    /// The new validity window is empty or not representable.
+    #[error("rotation needs a positive validity duration")]
+    InvalidValidity,
+    /// Reissuing this certificate would restore a relay that is not authorized now.
+    #[error("certificate at index {index} is not active; issue a new directory instead: {source}")]
+    InactiveCertificate {
+        /// Relay entry index in the source snapshot.
+        index: usize,
+        /// Violated validity bound.
+        #[source]
+        source: CertificateError,
+    },
     #[error("generated Ed25519 issuer seed material is invalid: {reason}")]
     InvalidGeneratedIssuerKeyMaterial { reason: String },
     #[error("rotated issuer fingerprint could not be computed: {source}")]
@@ -487,17 +517,22 @@ pub enum DirectoryRotateError {
 #[derive(Debug)]
 pub struct RotationOutput {
     pub bundle: DirectorySnapshotBundle,
-    pub keys: RotationKeys,
+    pub keys: IssuerKeys,
 }
-/// Key material produced during rotation.
-pub struct RotationKeys {
+/// Key material of one directory issuer.
+pub struct IssuerKeys {
+    /// Ed25519 signing seed.
     pub ed25519_secret: [u8; 32],
+    /// Ed25519 public key.
     pub ed25519_public: [u8; 32],
+    /// ML-DSA-65 public key.
     pub mldsa_public: Vec<u8>,
+    /// ML-DSA-65 secret key.
     pub mldsa_secret: Vec<u8>,
+    /// Fingerprint of both public keys.
     pub fingerprint: [u8; 32],
 }
-impl RotationKeys {
+impl IssuerKeys {
     fn clear_private_material(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.ed25519_secret);
         self.mldsa_secret.resize(self.mldsa_secret.capacity(), 0);
@@ -505,10 +540,10 @@ impl RotationKeys {
         self.mldsa_secret.clear();
     }
 }
-impl fmt::Debug for RotationKeys {
+impl fmt::Debug for IssuerKeys {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("RotationKeys")
+            .debug_struct("IssuerKeys")
             .field("ed25519_secret", &"<redacted>")
             .field("ed25519_public", &hex::encode(self.ed25519_public))
             .field("mldsa_public_len", &self.mldsa_public.len())
@@ -517,7 +552,7 @@ impl fmt::Debug for RotationKeys {
             .finish()
     }
 }
-impl Drop for RotationKeys {
+impl Drop for IssuerKeys {
     fn drop(&mut self) {
         self.clear_private_material();
     }
@@ -611,17 +646,28 @@ pub fn read_guard_pinning_proof_file(
 /// `snapshot_bytes`. The source snapshot is authenticated at `at_unix` before
 /// any replacement key material is generated or any certificate is reissued.
 ///
+/// The new snapshot and all its certificates are published at `at_unix`. They are
+/// valid for `valid_for_secs`, or as long as the source snapshot was.
+///
 /// # Errors
-/// Returns [`DirectoryRotateError`] when exact source authentication fails or
-/// certificates cannot be reissued.
+/// Returns [`DirectoryRotateError`] when exact source authentication fails, the
+/// ceremony is not later than the source publication, a certificate is not active,
+/// or certificates cannot be reissued.
 pub fn rotate_snapshot_with_os_rng(
     snapshot_bytes: &[u8],
     expected_snapshot_digest: [u8; 32],
     at_unix: i64,
+    valid_for_secs: Option<u32>,
 ) -> Result<RotationOutput, DirectoryRotateError> {
     let mut entropy = rand::rng();
     let mut rng = <StdRng as SeedableRng>::from_rng(&mut entropy);
-    rotate_snapshot(snapshot_bytes, expected_snapshot_digest, at_unix, &mut rng)
+    rotate_snapshot(
+        snapshot_bytes,
+        expected_snapshot_digest,
+        at_unix,
+        valid_for_secs,
+        &mut rng,
+    )
 }
 /// Rotate issuer material for an authenticated, active snapshot with the provided RNG.
 ///
@@ -629,13 +675,18 @@ pub fn rotate_snapshot_with_os_rng(
 /// `snapshot_bytes`. The source snapshot is authenticated at `at_unix` before
 /// any replacement key material is generated or any certificate is reissued.
 ///
+/// The new snapshot and all its certificates are published at `at_unix`. They are
+/// valid for `valid_for_secs`, or as long as the source snapshot was.
+///
 /// # Errors
-/// Returns [`DirectoryRotateError`] when exact source authentication fails or
-/// certificates cannot be reissued.
+/// Returns [`DirectoryRotateError`] when exact source authentication fails, the
+/// ceremony is not later than the source publication, a certificate is not active,
+/// or certificates cannot be reissued.
 pub fn rotate_snapshot<R: Rng + CryptoRng>(
     snapshot_bytes: &[u8],
     expected_snapshot_digest: [u8; 32],
     at_unix: i64,
+    valid_for_secs: Option<u32>,
     rng: &mut R,
 ) -> Result<RotationOutput, DirectoryRotateError> {
     let snapshot = GuardDirectorySnapshotV2::authenticate_bytes_at(
@@ -644,7 +695,7 @@ pub fn rotate_snapshot<R: Rng + CryptoRng>(
         at_unix,
     )
     .map_err(|source| DirectoryRotateError::Authentication { source })?;
-    rotate_snapshot_struct(snapshot, rng)
+    rotate_snapshot_struct(snapshot, at_unix, valid_for_secs, rng)
 }
 /// Produce metadata for an existing snapshot.
 ///
@@ -907,8 +958,24 @@ fn build_snapshot(
 }
 fn rotate_snapshot_struct<R: Rng + CryptoRng>(
     snapshot: GuardDirectorySnapshotV2,
+    at_unix: i64,
+    valid_for_secs: Option<u32>,
     rng: &mut R,
 ) -> Result<RotationOutput, DirectoryRotateError> {
+    if at_unix <= snapshot.published_at_unix {
+        return Err(DirectoryRotateError::NotLater {
+            at_unix,
+            published_at: snapshot.published_at_unix,
+        });
+    }
+    let valid_until = valid_for_secs
+        .map_or(
+            snapshot.valid_until_unix - snapshot.valid_after_unix,
+            i64::from,
+        )
+        .checked_add(at_unix)
+        .filter(|end| *end > at_unix)
+        .ok_or(DirectoryRotateError::InvalidValidity)?;
     if snapshot.issuers.is_empty() {
         return Err(DirectoryRotateError::NoIssuers);
     }
@@ -933,14 +1000,18 @@ fn rotate_snapshot_struct<R: Rng + CryptoRng>(
         bundle
             .verify_signatures(&verifying_key, &issuer.mldsa65_public)
             .map_err(|source| DirectoryRotateError::CertificateVerify { index, source })?;
+        bundle
+            .certificate
+            .validate_at(at_unix)
+            .map_err(|source| DirectoryRotateError::InactiveCertificate { index, source })?;
         certificate_summaries.push(CertificateSummary {
             path: None,
             relay_id_hex: hex::encode(bundle.certificate.relay_id),
             guard_weight: bundle.certificate.guard_weight,
             bandwidth_bytes_per_sec: bundle.certificate.bandwidth_bytes_per_sec,
             reputation_weight: bundle.certificate.reputation_weight,
-            valid_after: bundle.certificate.valid_after,
-            valid_until: bundle.certificate.valid_until,
+            valid_after: at_unix,
+            valid_until,
         });
         parsed_bundles.push(bundle);
     }
@@ -968,6 +1039,9 @@ fn rotate_snapshot_struct<R: Rng + CryptoRng>(
     for (index, bundle) in parsed_bundles.into_iter().enumerate() {
         let mut certificate = bundle.certificate;
         certificate.issuer_fingerprint = fingerprint;
+        certificate.published_at = at_unix;
+        certificate.valid_after = at_unix;
+        certificate.valid_until = valid_until;
         let reissued = certificate
             .issue(&signing_key, mldsa_keys.secret_key())
             .map_err(|source| DirectoryRotateError::CertificateReissue { index, source })?;
@@ -980,9 +1054,9 @@ fn rotate_snapshot_struct<R: Rng + CryptoRng>(
     let snapshot = GuardDirectorySnapshotV2 {
         version: snapshot.version,
         directory_hash: snapshot.directory_hash,
-        published_at_unix: snapshot.published_at_unix,
-        valid_after_unix: snapshot.valid_after_unix,
-        valid_until_unix: snapshot.valid_until_unix,
+        published_at_unix: at_unix,
+        valid_after_unix: at_unix,
+        valid_until_unix: valid_until,
         issuers: vec![GuardDirectoryIssuerV1 {
             fingerprint,
             ed25519_public: ed_public,
@@ -1003,7 +1077,7 @@ fn rotate_snapshot_struct<R: Rng + CryptoRng>(
         certificates: certificate_summaries,
         guard_pinning_proofs: Vec::new(),
     };
-    let keys = RotationKeys {
+    let keys = IssuerKeys {
         ed25519_secret: ed_seed,
         ed25519_public: ed_public,
         mldsa_public,
@@ -1515,7 +1589,7 @@ mod tests {
     ];
     #[test]
     fn rotation_keys_redact_and_clear_private_material() {
-        let mut keys = RotationKeys {
+        let mut keys = IssuerKeys {
             ed25519_secret: [0x11; 32],
             ed25519_public: [0x22; 32],
             mldsa_public: vec![0x33; 64],
@@ -2235,22 +2309,41 @@ mod tests {
         };
         let bytes = snapshot.to_bytes().expect("encode snapshot");
         let expected_digest = compute_snapshot_digest(&bytes);
+        let at_unix = snapshot.published_at_unix + 1;
         let mut rng = StdRng::seed_from_u64(0xDEADBEEF);
-        let digest_err = rotate_snapshot(&bytes, [0xEE; 32], snapshot.valid_after_unix, &mut rng)
+        let digest_err = rotate_snapshot(&bytes, [0xEE; 32], at_unix, None, &mut rng)
             .expect_err("rotation must reject an untrusted source artifact");
         assert!(
             matches!(&digest_err, DirectoryRotateError::Authentication { .. }),
             "unexpected digest authentication error: {digest_err:?}"
         );
-        let expiry_err =
-            rotate_snapshot(&bytes, expected_digest, snapshot.valid_until_unix, &mut rng)
-                .expect_err("rotation must reject an expired source artifact");
+        let expiry_err = rotate_snapshot(
+            &bytes,
+            expected_digest,
+            snapshot.valid_until_unix,
+            None,
+            &mut rng,
+        )
+        .expect_err("rotation must reject an expired source artifact");
         assert!(
             matches!(&expiry_err, DirectoryRotateError::Authentication { .. }),
             "unexpected freshness authentication error: {expiry_err:?}"
         );
-        let output = rotate_snapshot(&bytes, expected_digest, snapshot.valid_after_unix, &mut rng)
+        assert!(matches!(
+            rotate_snapshot(&bytes, expected_digest, at_unix - 1, None, &mut rng),
+            Err(DirectoryRotateError::NotLater { .. })
+        ));
+        assert!(matches!(
+            rotate_snapshot(&bytes, expected_digest, at_unix, Some(0), &mut rng),
+            Err(DirectoryRotateError::InvalidValidity)
+        ));
+        let output = rotate_snapshot(&bytes, expected_digest, at_unix, None, &mut rng)
             .expect("rotate authenticated active snapshot");
+        let rotated = &output.bundle.snapshot;
+        let lifetime = snapshot.valid_until_unix - snapshot.valid_after_unix;
+        assert_eq!(rotated.published_at_unix, at_unix);
+        assert_eq!(rotated.valid_after_unix, at_unix);
+        assert_eq!(rotated.valid_until_unix, at_unix + lifetime);
         assert_eq!(
             output.bundle.metadata.certificates.len(),
             snapshot.relays.len()
@@ -2263,7 +2356,13 @@ mod tests {
             bundle
                 .verify_signatures(&new_verifying, &output.keys.mldsa_public)
                 .expect("verify");
+            assert_eq!(bundle.certificate.published_at, at_unix);
+            assert_eq!(bundle.certificate.valid_after, at_unix);
+            assert_eq!(bundle.certificate.valid_until, at_unix + lifetime);
         }
+        let short = rotate_snapshot(&bytes, expected_digest, at_unix, Some(60), &mut rng)
+            .expect("rotate with an explicit lifetime");
+        assert_eq!(short.bundle.snapshot.valid_until_unix, at_unix + 60);
     }
     #[test]
     fn rotate_snapshot_rejects_all_zero_generated_ed25519_seed() {
@@ -2318,7 +2417,8 @@ mod tests {
         let err = rotate_snapshot(
             &bytes,
             compute_snapshot_digest(&bytes),
-            snapshot.valid_after_unix,
+            snapshot.valid_after_unix + 1,
+            None,
             &mut rng,
         )
         .expect_err("all-zero generated Ed25519 issuer seed must fail");

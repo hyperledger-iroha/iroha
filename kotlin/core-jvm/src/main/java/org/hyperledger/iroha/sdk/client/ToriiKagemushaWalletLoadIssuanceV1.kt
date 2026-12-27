@@ -43,6 +43,11 @@ class ToriiKagemushaWalletLoadSelectionV1(
             append("0123456789abcdef"[unsigned and 15])
         }
     }
+
+    companion object {
+        /** One certificate, one event path and framing: the Rust Load finality bound. */
+        const val FINALITY_MAXIMUM_BYTES = ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES + 16 * 1024
+    }
 }
 
 /**
@@ -94,7 +99,9 @@ class ToriiKagemushaWalletLoadOriginalsV1 internal constructor(
     @JvmField val issuance: ToriiKagemushaWalletLoadIssuanceOriginalV1,
     finalityOriginal: ByteArray,
 ) {
-    private val finality = finalityOriginal.copyOf().also { require(it.isNotEmpty() && it.size <= 256 * 1024) }
+    private val finality = finalityOriginal.copyOf().also {
+        require(it.isNotEmpty() && it.size <= ToriiKagemushaWalletLoadSelectionV1.FINALITY_MAXIMUM_BYTES)
+    }
 
     /** Owned copy of the compact finality original. */
     val finalityOriginal: ByteArray get() = finality.copyOf()

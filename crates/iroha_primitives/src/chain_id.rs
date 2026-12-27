@@ -3,6 +3,9 @@
 /// Maximum canonical chain label length in bytes.
 pub const MAX_CHAIN_ID_BYTES: usize = 128;
 
+/// Exact chain label reserved for the Taira testnet. It is not the signing domain.
+pub const TAIRA_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
+
 /// Validate the sole first-release chain-label grammar without allocating or normalizing.
 ///
 /// # Errors

@@ -104,7 +104,7 @@ impl FinalityInput {
             let frame = self.input.charged_frame().ok_or(AttemptError::Phase)?;
             self.journal.decode(frame)?;
             let journal = self.journal.view(frame)?;
-            let height = u64::try_from(journal.len()).map_err(|_| AttemptError::Height)?;
+            let height = self.clock.journal_height(journal.len())?;
             check_rotation_phase_height(self.height, height, cutoff)
                 .map_err(|_| AttemptError::Height)?;
             if height > target
@@ -175,9 +175,9 @@ impl FinalityInput {
                 return Err(AttemptError::Binding);
             }
         }
-        // A restart can begin at genesis with an original H3 accepted checkpoint.
-        // The complete journal below authenticates every intermediate block; only
-        // the live FIFO path requires each submitted phase to be adjacent.
+        // A restart can jump directly to a later accepted checkpoint. The cumulative
+        // journal authenticates every block from genesis or the verified selection tip.
+        // Only the live FIFO path requires each submitted phase to be adjacent.
         #[cfg(all(test, sumeragi_daemon_mutation = "HC200"))]
         check_rotation_phase_height(self.height, target, cutoff)
             .map_err(|_| AttemptError::Height)?;
@@ -202,7 +202,7 @@ impl FinalityInput {
         }
         self.journal.decode(frame)?;
         let journal = self.journal.view(frame)?;
-        if u64::try_from(journal.len()).map_err(|_| AttemptError::Height)? != target {
+        if self.clock.journal_height(journal.len())? != target {
             return Err(AttemptError::Height);
         }
         let verified = self.clock.advance(journal)?;

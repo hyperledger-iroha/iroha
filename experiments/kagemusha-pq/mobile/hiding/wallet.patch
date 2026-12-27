@@ -1,0 +1,739 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,3 +33,5 @@
+     }
+     out
+ }
++
++pub use wallet::check_hiding;
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -42,6 +42,7 @@
+     request: Vec<u8>,
+     payment: Vec<u8>,
+     credit: Vec<u8>,
++    openings: Option<hiding::Records>,
+ }
+
+ fn transfer(
+@@ -54,7 +55,13 @@
+ ) -> Result<Leg> {
+     let request = timed("request", || b.request(payer, amount, fee))?;
+     let before = (a.balance(), b.balance());
+-    let payment = timed("send", || a.send(&request, payee, amount, fee))?;
++    let (payment, openings) = timed("send", || {
++        if payer == 0 {
++            hiding::measure(|| a.send(&request, payee, amount, fee)).map(|(p, r)| (p, Some(r)))
++        } else {
++            a.send(&request, payee, amount, fee).map(|p| (p, None))
++        }
++    })?;
+     let credit = timed("receive", || b.receive(&payment))?;
+     timed("acknowledge", || a.acknowledge(&credit))?;
+     println!(
+@@ -74,6 +81,7 @@
+         request,
+         payment,
+         credit,
++        openings,
+     })
+ }
+
+@@ -136,6 +144,10 @@
+     reconcile(engine, &grant, &exit0, &exit1)?;
+     if let Some(dir) = dir {
+         fs::create_dir(dir)?;
++        write_openings(
++            dir,
++            first.openings.as_ref().context("missing Send openings")?,
++        )?;
+         for (name, data) in [
+             ("pins", public.as_flattened()),
+             ("grant", &bytes),
+@@ -194,6 +206,11 @@
+             book.covered_transfer(&request, &payment, &credit)? == expected,
+             "wrong terms"
+         );
++        if index == 1 {
++            let records = read_openings(dir)?;
++            kagemusha_pq_recursive::check_hiding(engine, &grant, &request, &payment, &records)?;
++            println!("verified_whir_tables=4 ten_targets=true");
++        }
+         println!("verified_leg={index}");
+     }
+     Ok(())
+@@ -342,8 +359,82 @@
+         .map_err(|_| anyhow::anyhow!("worker failed"))?
+ }
+
++use norito::{NoritoDeserialize, NoritoSchema, NoritoSerialize};
++use plonky2::plonk::hiding;
++
++#[derive(NoritoSerialize, NoritoDeserialize, NoritoSchema)]
++#[norito_schema(name = "kagemusha::experimental::WhirRoots")]
++struct Manifest {
++    version: u8,
++    roots: [u64; 32],
++}
++
++fn write_openings(dir: &Path, records: &hiding::Records) -> Result<()> {
++    let mut roots = [0u64; 32];
++    let mut len = 0;
++    for (i, (root, proof)) in records.iter().enumerate() {
++        roots[i * 8..i * 8 + 8].copy_from_slice(root);
++        File::create_new(dir.join(format!("whir{i}.norito")))?.write_all(proof)?;
++        len += proof.len();
++    }
++    let manifest = norito::encode_canonical(&Manifest { version: 1, roots })?;
++    File::create_new(dir.join("roots.norito"))?.write_all(&manifest)?;
++    println!(
++        "hiding_argument={} manifest_bytes={} record_bytes={len}",
++        len + manifest.len(),
++        manifest.len()
++    );
++    Ok(())
++}
++
++fn read_openings(dir: &Path) -> Result<hiding::Records> {
++    let read = |name: String, max: usize| -> Result<Vec<u8>> {
++        let mut bytes = Vec::new();
++        File::open(dir.join(name))?
++            .take((max + 1) as u64)
++            .read_to_end(&mut bytes)?;
++        ensure!((1..=max).contains(&bytes.len()), "bad record length");
++        Ok(bytes)
++    };
++    let bytes = read("roots.norito".to_owned(), 1024)?;
++    let manifest: Manifest = norito::decode_canonical_with_limits(
++        &bytes,
++        norito::DecodeLimits::new(1024, 1024, 1024, 4096, 8),
++    )?;
++    ensure!(manifest.version == 1 && bytes == norito::encode_canonical(&manifest)?);
++    ensure!(manifest.roots.iter().all(|&w| w < 0xffff_ffff_0000_0001));
++    let mut records = Vec::new();
++    for i in 0..4 {
++        let root = manifest.roots[i * 8..i * 8 + 8].try_into()?;
++        let proof = read(format!("whir{i}.norito"), hiding::MAX_RECORD_BYTES)?;
++        records.push((root, proof));
++    }
++    records
++        .try_into()
++        .map_err(|_| anyhow::anyhow!("wrong record count"))
++}
++
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn measurements_require_a_proved_send_and_clear_on_error() {
++        use plonky2::plonk::hiding::measure;
++        assert!(measure(|| -> anyhow::Result<()> { anyhow::bail!("cancelled") }).is_err());
++        assert!(
++            measure(|| Ok(()))
++                .unwrap_err()
++                .to_string()
++                .contains("missing")
++        );
++        assert!(measure(|| measure(|| Ok(()))).is_err());
++        assert!(
++            measure(|| Ok(()))
++                .unwrap_err()
++                .to_string()
++                .contains("missing")
++        );
++    }
++
+     use super::*;
+
+     #[test]
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -292,3 +292,15 @@
+         Ok(proof)
+     }
+ }
++
++impl Verifier {
++    pub(crate) fn check_records(
++        &self,
++        proof: &Proof,
++        records: &plonky2::plonk::hiding::Records,
++    ) -> Result<()> {
++        proof
++            .hiding_requests(&self.data.verifier_only.circuit_digest, &self.data.common)?
++            .check(records)
++    }
++}
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -1264,3 +1264,17 @@
+         Ok(())
+     }
+ }
++
++/// Verify the signed payment itself, then all four experimental records.
++pub fn check_hiding(
++    engine: &Verifier,
++    grant: &Grant,
++    request: &[u8],
++    payment: &[u8],
++    records: &plonky2::plonk::hiding::Records,
++) -> Result<()> {
++    ensure!(grant.circuit() == engine.key_id(), "wrong key");
++    let terms = Terms::parse(grant, request)?;
++    let (proof, _, _) = verify_payment(engine, grant, &terms, request, payment)?;
++    engine.check_records(&proof, records)
++}
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -579,6 +579,15 @@
+ version = "0.13.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
++dependencies = [
++ "either",
++]
++
++[[package]]
++name = "itertools"
++version = "0.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+ dependencies = [
+  "either",
+ ]
+@@ -647,10 +656,25 @@
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+ [[package]]
++name = "libm"
++version = "0.2.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
++
++[[package]]
+ name = "litemap"
+ version = "0.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
++
++[[package]]
++name = "lock_api"
++version = "0.4.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
+
+ [[package]]
+ name = "log"
+@@ -727,7 +751,7 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+ dependencies = [
+- "num-bigint",
++ "num-bigint 0.4.8",
+  "num-complex",
+  "num-integer",
+  "num-iter",
+@@ -746,6 +770,16 @@
+ ]
+
+ [[package]]
++name = "num-bigint"
++version = "0.5.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
++dependencies = [
++ "num-integer",
++ "num-traits",
++]
++
++[[package]]
+ name = "num-complex"
+ version = "0.4.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -779,7 +813,7 @@
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+ dependencies = [
+- "num-bigint",
++ "num-bigint 0.4.8",
+  "num-integer",
+  "num-traits",
+ ]
+@@ -804,10 +838,339 @@
+ ]
+
+ [[package]]
++name = "p3-air"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "be7a317aa82ba3d758229db6dd1e2baa75f9aa6f1179d98b3b1e0c2c6b930d59"
++dependencies = [
++ "p3-field",
++ "p3-matrix",
++ "serde",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-binary-field"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1fae8d58121ed5478834484dc0371302c8a4684287c3e90781d9872580b92c88"
++dependencies = [
++ "num-bigint 0.5.1",
++ "p3-challenger",
++ "p3-field",
++ "p3-maybe-rayon",
++ "p3-symmetric",
++ "rand",
++ "serde",
++ "tracing",
++]
++
++[[package]]
++name = "p3-challenger"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "92cccaed1c107ad279e76dfd10aa71cff1c1898eb282f406288ad556e65e5a8f"
++dependencies = [
++ "p3-field",
++ "p3-keccak",
++ "p3-maybe-rayon",
++ "p3-symmetric",
++ "p3-util",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-commit"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7e53fe56a74c49a5511a68d0953527b8efc7e68d729bf773be5d1f34998b81e7"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-dft",
++ "p3-field",
++ "p3-matrix",
++ "p3-util",
++ "serde",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-dft"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "03c2282e0a50da4b65c508fdcf4b12ce9db65aa0efa9b521a361b8565815d2b8"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-util",
++ "spin",
++ "tracing",
++]
++
++[[package]]
++name = "p3-field"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7cc6ecaf9cd198bb7d3b07eedf0c1524ca8fff07cffe8928785e302f45156cf"
++dependencies = [
++ "itertools 0.15.0",
++ "num-bigint 0.5.1",
++ "p3-maybe-rayon",
++ "p3-util",
++ "paste",
++ "rand",
++ "serde",
++ "tracing",
++]
++
++[[package]]
++name = "p3-goldilocks"
++version = "0.8.0"
++dependencies = [
++ "num-bigint 0.5.1",
++ "p3-dft",
++ "p3-field",
++ "p3-mds",
++ "p3-poseidon1",
++ "p3-poseidon2",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++ "serde",
++ "spin",
++]
++
++[[package]]
++name = "p3-keccak"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "649a30fbdf0592023f0964563afc118a22c09eb7c214f87f7fd6ea9080930748"
++dependencies = [
++ "p3-symmetric",
++ "p3-util",
++ "tiny-keccak",
++]
++
++[[package]]
++name = "p3-matrix"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35016a778f1da67e06a56b26320cdb72fd000045576a92bbf942289cb8be12bb"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-maybe-rayon",
++ "p3-util",
++ "rand",
++ "serde",
++ "tracing",
++]
++
++[[package]]
++name = "p3-maybe-rayon"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fe1d83295d958b3d098e11b7868ac35c866c9c0432ce5266b90f7844dad513de"
++dependencies = [
++ "rayon",
++]
++
++[[package]]
++name = "p3-mds"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b87bac3d0e7f7c5da90e833734062eaaaadf9628047b569077068fae5a2d83f3"
++dependencies = [
++ "p3-dft",
++ "p3-field",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++]
++
++[[package]]
++name = "p3-merkle-tree"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "004eca9836b55d68f6a9e37a4544100495249dba6ed721763c9fce61534f12cd"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-commit",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++ "serde",
++ "spin",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-multilinear-util"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "63ae4486768daec9d5f1af277b3514d839409fb90887a617e4ba721e597a17df"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-util",
++ "rand",
++ "serde",
++]
++
++[[package]]
++name = "p3-poseidon1"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f58309738855348b9a6d9ff1d4009f4cdd04463dfa1e27552dcd25cc75b9513f"
++dependencies = [
++ "p3-field",
++ "p3-mds",
++ "p3-symmetric",
++ "rand",
++]
++
++[[package]]
++name = "p3-poseidon2"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3950061c69b220c60f76c72e6de54be97e2e5dc169a5374e9b57d6118114c8cf"
++dependencies = [
++ "p3-field",
++ "p3-mds",
++ "p3-symmetric",
++ "p3-util",
++ "rand",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-security"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9c20542aa9e2a1249996d4cb0a461a236a58d2cf61fae712cec63c04b3765c03"
++dependencies = [
++ "libm",
++ "p3-air",
++ "p3-commit",
++ "p3-field",
++ "serde",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-sumcheck"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "afcc26cd496671e2d01c89d18a637bad0a4ef2e3b8e56f0b23cb34cf3e943c4b"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-binary-field",
++ "p3-challenger",
++ "p3-commit",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-multilinear-util",
++ "p3-security",
++ "p3-util",
++ "p3-zk-codes",
++ "rand",
++ "serde",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-symmetric"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cb7b7cc37b4f9592c57bfceabc737de757267b23ae956b2e648d24461f93fb42"
++dependencies = [
++ "itertools 0.15.0",
++ "p3-field",
++ "p3-util",
++ "serde",
++ "thiserror",
++]
++
++[[package]]
++name = "p3-util"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b2deb6b0e30be32c696ab3cd443cc6f10b2ffce0faa31d37bd59e58789dd6df1"
++dependencies = [
++ "p3-maybe-rayon",
++ "serde",
++]
++
++[[package]]
++name = "p3-whir"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cc06f2c693397c13aab1b6cf4ac415bb340818a9438f915cc7b3d2431b8790d7"
++dependencies = [
++ "itertools 0.15.0",
++ "libm",
++ "p3-challenger",
++ "p3-commit",
++ "p3-dft",
++ "p3-field",
++ "p3-matrix",
++ "p3-maybe-rayon",
++ "p3-merkle-tree",
++ "p3-multilinear-util",
++ "p3-security",
++ "p3-sumcheck",
++ "p3-symmetric",
++ "p3-util",
++ "p3-zk-codes",
++ "rand",
++ "serde",
++ "spin",
++ "thiserror",
++ "tracing",
++]
++
++[[package]]
++name = "p3-zk-codes"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7758e0589b60e7289fc1750e7ff444ac21201ae79e7143bc6dca64e29047a542"
++dependencies = [
++ "p3-dft",
++ "p3-field",
++ "p3-matrix",
++ "p3-util",
++ "rand",
++]
++
++[[package]]
++name = "paste"
++version = "1.0.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
++
++[[package]]
+ name = "percent-encoding"
+ version = "2.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
++
++[[package]]
++name = "pin-project-lite"
++version = "0.2.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+ [[package]]
+ name = "pkcs8"
+@@ -902,7 +1265,7 @@
+  "anyhow",
+  "critical-section",
+  "hashbrown 0.14.5",
+- "itertools",
++ "itertools 0.13.0",
+  "keccak-hash",
+  "log",
+  "num",
+@@ -917,6 +1280,7 @@
+  "serde",
+  "static_assertions",
+  "unroll",
++ "whir-adapter",
+ ]
+
+ [[package]]
+@@ -928,7 +1292,7 @@
+  "ahash",
+  "anyhow",
+  "hashbrown 0.14.5",
+- "itertools",
++ "itertools 0.13.0",
+  "keccak-hash",
+  "log",
+  "num",
+@@ -947,7 +1311,7 @@
+ checksum = "c0ce829bf2eb688c78079c3c3230da1a1d277cf5e9d19570ccd44be7aa666912"
+ dependencies = [
+  "anyhow",
+- "itertools",
++ "itertools 0.13.0",
+  "num",
+  "plonky2_util",
+  "rand",
+@@ -967,7 +1331,7 @@
+  "anyhow",
+  "critical-section",
+  "hashbrown 0.14.5",
+- "itertools",
++ "itertools 0.13.0",
+  "keccak-hash",
+  "log",
+  "num",
+@@ -1061,6 +1425,12 @@
+ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+ [[package]]
++name = "scopeguard"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
++
++[[package]]
+ name = "semver"
+ version = "1.0.28"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1171,6 +1541,15 @@
+ version = "1.16.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
++
++[[package]]
++name = "spin"
++version = "0.12.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
++dependencies = [
++ "lock_api",
++]
+
+ [[package]]
+ name = "spki"
+@@ -1329,6 +1708,34 @@
+ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+ [[package]]
++name = "tracing"
++version = "0.1.45"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
++dependencies = [
++ "pin-project-lite",
++ "tracing-attributes",
++ "tracing-core",
++]
++
++[[package]]
++name = "tracing-attributes"
++version = "0.1.32"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "tracing-core"
++version = "0.1.37"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
++
++[[package]]
+ name = "typenum"
+ version = "1.20.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1461,6 +1868,26 @@
+  "hashbrown 0.15.5",
+  "indexmap",
+  "semver",
++]
++
++[[package]]
++name = "whir-adapter"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "norito",
++ "p3-challenger",
++ "p3-commit",
++ "p3-dft",
++ "p3-field",
++ "p3-goldilocks",
++ "p3-merkle-tree",
++ "p3-multilinear-util",
++ "p3-sumcheck",
++ "p3-symmetric",
++ "p3-whir",
++ "qp-plonky2-field",
++ "rand",
+ ]
+
+ [[package]]

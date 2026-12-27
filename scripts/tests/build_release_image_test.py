@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -74,6 +75,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str, Path, str, Path]:
     for name in (
         "iroha3d",
         "iroha3d_taira",
+        "iroha3d_pq",
+        "iroha-stock",
         "sorafs_governance_dag",
         "iroha",
         "kagami",
@@ -99,6 +102,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str, Path, str, Path]:
         "    raise SystemExit(0)\n"
         "if args[:2] != ['buildx', 'build']:\n"
         "    raise SystemExit(91)\n"
+        "names = next(arg for arg in args if arg.startswith('BINARIES=')).split('=', 1)[1].split()\n"
+        "staged = pathlib.Path(args[-1]) / 'dist' / 'docker-bin'\n"
+        "assert sorted(path.name for path in staged.iterdir()) == sorted(names)\n"
+        "assert all(os.access(staged / name, os.X_OK) for name in names)\n"
         "output = args[args.index('--output') + 1]\n"
         "fields = dict(item.split('=', 1) for item in output.split(','))\n"
         "root = pathlib.Path(fields['dest'])\n"
@@ -135,9 +142,14 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str, Path, str, Path]:
 
 
 def _authenticated_prebuilt(
-    binaries: Path, *, destination: Path, commit: str, source_root: Path
+    binaries: Path,
+    *,
+    destination: Path,
+    commit: str,
+    source_root: Path,
+    inventory: dict[str, str] | None = None,
 ) -> tuple[Path, str]:
-    package_by_binary = {
+    package_by_binary = inventory if inventory is not None else {
         "iroha3d": "irohad",
         "iroha3d_taira": "irohad",
         "sorafs_governance_dag": "irohad",
@@ -174,7 +186,15 @@ def _authenticated_prebuilt(
         "target": "x86_64-unknown-linux-gnu",
         "cargo_profile": "deploy",
         "default_features": True,
-        "selected_features": ["irohad/external-software-signer-bin"],
+        "selected_features": [
+            feature
+            for binary, feature in (
+                ("iroha-stock", "iroha_cli/stock-operator-bin"),
+                ("sorafs_external_software_signer", "irohad/external-software-signer-bin"),
+                ("iroha3d_pq", "irohad/pq-launcher-bin"),
+            )
+            if binary in package_by_binary
+        ],
         "acceleration": acceleration_record("x86_64-unknown-linux-gnu"),
         "binaries": rows,
     }
@@ -209,6 +229,7 @@ def _run(
     buildx_version: str = BUILDX_VERSION,
     builder_inspect_sha256: str = BUILDER_INSPECT_SHA256,
     extra_env: dict[str, str] | None = None,
+    inventory: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     output.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
@@ -231,10 +252,12 @@ def _run(
         destination=output.with_name(f".{output.name}-prebuilt"),
         commit=commit,
         source_root=source_root,
+        inventory=inventory,
     )
     return subprocess.run(
         [
             str(source_root / "scripts/build_release_image.sh"),
+            *(["--binaries", " ".join(inventory)] if inventory is not None else []),
             "--source-commit",
             commit,
             "--source-date-epoch",
@@ -387,7 +410,70 @@ def test_image_replay_is_byte_identical_and_oci_archive_is_normalized(
         ) in call
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.cross"])
+@pytest.mark.parametrize("wrong_package", [None, "iroha3d_pq", "iroha-stock"])
+def test_optional_stock_inventory_requires_exact_prebuilt_packages(
+    tmp_path: Path, wrong_package: str | None
+) -> None:
+    inventory = {
+        "iroha3d": "irohad",
+        "sorafs_external_software_signer": "irohad",
+        "iroha3d_pq": "irohad",
+        "iroha-stock": "iroha_cli",
+    }
+    if wrong_package:
+        inventory[wrong_package] = (
+            "iroha_cli" if wrong_package == "iroha3d_pq" else "irohad"
+        )
+    output = tmp_path / "out"
+    binaries, docker, docker_digest, buildx, buildx_digest, log = _fixture(tmp_path)
+    result = _run(
+        output, binaries, docker, docker_digest, buildx, buildx_digest, log,
+        inventory=inventory,
+    )
+    files = _outputs(output)
+    if wrong_package:
+        assert result.returncode != 0
+        assert f"package does not match binary {wrong_package}" in result.stderr
+        assert not files["archive"].exists()
+        return
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(files["manifest"].read_text(encoding="utf-8"))
+    assert manifest["binaries"] == list(inventory)
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    builds = [args for args in calls if args[:2] == ["buildx", "build"]]
+    assert len(builds) == 1
+    assert "BINARIES=" + " ".join(inventory) in builds[0]
+
+
+def test_cross_build_fetches_the_same_locked_workspace_as_native_images() -> None:
+    # Cargo resolves every workspace member and path dependency before building
+    # binaries. Kagami also embeds assets from outside crate directories.
+    source = (REPO_ROOT / "Dockerfile.cross").read_text()
+    fetch = source.index("cargo fetch --locked")
+    assert source.index("COPY . /app/") < fetch
+    assert source.index("xx-cargo build --locked") > fetch
+
+
+def test_aggregate_image_requires_the_nexus_daemon(tmp_path: Path) -> None:
+    inputs = _fixture(tmp_path)
+    result = _run(
+        tmp_path / "out",
+        *inputs,
+        inventory={"iroha3d_taira": "irohad", "sorafs_external_software_signer": "irohad"},
+    )
+    assert result.returncode != 0
+    assert "binary inventory for config nexus must include iroha3d" in result.stderr
+    assert not inputs[-1].exists()
+
+
+def test_alpine_installs_the_target_for_the_repository_toolchain() -> None:
+    source = (REPO_ROOT / "Dockerfile.musl").read_text()
+    setup = source.index("rustup target add x86_64-unknown-linux-musl")
+    assert source.index("WORKDIR /iroha") < source.index("COPY rust-toolchain.toml") < setup
+    assert setup < source.index("cargo build --locked")
+
+
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.cross", "Dockerfile.musl"])
 @pytest.mark.parametrize(
     "sealed,canonical,accepted",
     [
@@ -658,9 +744,8 @@ def _dockerfile_build_inventory(config_profile: str, binaries: str) -> subproces
     (
         ("single", "iroha kagami", "iroha3d iroha kagami"),
         ("nexus", "iroha", "iroha3d iroha"),
-        ("taira", "iroha kagami", "iroha3d_taira iroha kagami"),
+        ("nexus", "iroha3d iroha3d_pq iroha-stock", "iroha3d iroha3d_pq iroha-stock"),
         ("single", "iroha3d_taira iroha iroha", "iroha3d iroha3d_taira iroha"),
-        ("taira", "iroha3d iroha3d_taira", "iroha3d_taira iroha3d"),
         ("single", "", "iroha3d"),
     ),
 )
@@ -670,6 +755,55 @@ def test_dockerfile_builds_the_profile_daemon_plus_requested_binaries(
     result = _dockerfile_build_inventory(config_profile, binaries)
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
+
+
+def test_taira_profile_includes_every_native_release_binary_and_package() -> None:
+    release = ast.parse((REPO_ROOT / "scripts/taira_release.py").read_text(encoding="utf-8"))
+    inventory = next(
+        ast.literal_eval(statement.value)
+        for statement in release.body
+        if isinstance(statement, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "BINARIES" for target in statement.targets)
+    )
+    names = [name for name, _ in inventory]
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    default = dockerfile.split('ARG BINARIES="', 1)[1].split('"', 1)[0]
+    for requested in ("", default, "iroha kagami", "iroha3d iroha3d_taira"):
+        result = _dockerfile_build_inventory("taira", requested)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == list(dict.fromkeys([*names, *requested.split()]))
+    for profile in ("single", "nexus"):
+        result = _dockerfile_build_inventory(profile, default)
+        assert result.stdout.split() == ["iroha3d", *default.split()]
+
+    # sorafs_node is outside workspace default-members. Exercise the actual Cargo
+    # argument builder under /bin/sh without executing Cargo or Docker.
+    start = dockerfile.index('if [ "${CONFIG_PROFILE}" = "taira" ]; then')
+    end = dockerfile.index("done;", start) + len("done;")
+    command = dockerfile[start:end].replace("\\\n", " ")
+    for profile, requested in (
+        ("single", default), ("nexus", default), ("taira", default),
+        ("nexus", "iroha3d_pq iroha-stock"),
+    ):
+        binaries = _dockerfile_build_inventory(profile, requested).stdout.split()
+        result = subprocess.run(
+            ["/bin/sh", "-euc", command + '\nprintf "%s\\n" "$@"'],
+            env={"CONFIG_PROFILE": profile, "PROFILE": "deploy", "CARGOFLAGS": "",
+                 "FEATURES": "external-software-signer-bin", "build_bins": " ".join(binaries)},
+            capture_output=True, text=True, check=True,
+        )
+        args = result.stdout.splitlines()
+        packages = list(dict.fromkeys(package for _, package in inventory)) if profile == "taira" else []
+        assert [args[i + 1] for i, value in enumerate(args) if value == "-p"] == packages
+        assert [args[i + 1] for i, value in enumerate(args) if value == "--bin"] == binaries
+        features = ["external-software-signer-bin"]
+        if profile == "taira":
+            features.append("iroha_torii/taira-connect-bin,iroha_torii/zk-proof-tags,irohad/telegram-alerts,irohad/profiling-endpoint")
+        if "iroha3d_pq" in binaries:
+            features.append("irohad/pq-launcher-bin")
+        if "iroha-stock" in binaries:
+            features.append("iroha_cli/stock-operator-bin")
+        assert [args[i + 1] for i, value in enumerate(args) if value == "--features"] == features
 
 
 def test_dockerfile_default_inventory_links_one_daemon() -> None:

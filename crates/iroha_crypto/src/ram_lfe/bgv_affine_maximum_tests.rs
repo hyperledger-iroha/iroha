@@ -1,6 +1,6 @@
 //! Explicit full-size affine validation with deterministic synthetic fixtures.
 //!
-//! Both N16384 profiles (q6 and q4) exercise the explicit top-level and automatic
+//! N16384 (q6 and q4) and N32768 (q6) exercise the explicit top-level and automatic
 //! plans. Each test checks the exact centered inner-product norm by independent
 //! arbitrary-integer CRT and reports public geometry and elapsed milliseconds.
 //! This is neither a resource ceiling nor parameter/privacy qualification.
@@ -121,15 +121,37 @@ fn proposed_n14_q4_maximum_affine_tapes_match_scalar_reference_and_physical_nois
     check_maximum_tapes(BgvProfile::new(parameters).unwrap());
 }
 
+#[test]
+#[ignore = "full-size N32768 q6 review parameters with independent output and phase checks"]
+fn review_n15_q6_maximum_affine_tapes_match_scalar_reference_and_physical_noise() {
+    let parameters = BgvCandidate::AffineF257.review_parameters().unwrap();
+    assert_eq!(parameters.degree(), 1 << 15);
+    check_maximum_tapes(BgvProfile::new(parameters).unwrap());
+}
+
 fn check_maximum_tapes(profile: BgvProfile) {
     let started = Instant::now();
-    assert_eq!(profile.degree(), 1 << 14);
+    assert!(matches!(profile.degree(), 16384 | 32768));
     assert_eq!(profile.special_count(), 2);
-    let plan = RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap())
-        .expect("complete affine noise plan");
-    let full =
-        RamLfeBgvAffinePlanV1::at_level(&profile, profile.master_plaintext(), profile.top_level())
-            .expect("explicit top-level affine plan");
+    let precision = profile.master_plaintext();
+    let (plan, full) = if profile.degree() == 32768 {
+        (
+            RamLfeBgvAffinePlanV1::new(&profile, precision),
+            RamLfeBgvAffinePlanV1::at_level(&profile, precision, profile.top_level()),
+        )
+    } else {
+        // The smaller rings are arithmetic controls. Public constructors reject them.
+        (
+            RamLfeBgvAffinePlanV1::plan_arithmetic(&profile, precision),
+            RamLfeBgvAffinePlanV1::plan_arithmetic_at_level(
+                &profile,
+                precision,
+                profile.top_level(),
+            ),
+        )
+    };
+    let plan = plan.expect("complete affine noise plan");
+    let full = full.expect("explicit top-level affine plan");
     assert!(plan.output_shape().level() < full.output_shape().level());
     let encoding = SlotEncoding::new(&profile, profile.master_plaintext()).expect("F257 encoding");
     assert_eq!(plan.galois_applications(), 22);

@@ -102,6 +102,7 @@ pub fn fixture() -> Fixture {
             fi: b"approved FI".to_vec(),
             actor: b"authenticated account actor".to_vec(),
             release: b"approved release".to_vec(),
+            previous_enrollment_releases: Vec::new(),
             session_valid_from_ms: 0,
             session_expires_at_ms: 600_000,
             scheme,
@@ -232,6 +233,19 @@ pub fn permit(f: &Fixture, dispatch: &PreKeyDispatchV1) -> KagemushaEnrollmentPe
     .unwrap()
 }
 
+impl Fixture {
+    /// The account's 32-byte Ed25519 public key, as a native caller supplies it with each
+    /// account authorization (`specs/account_id_commitment.md` section 6.5).
+    pub fn account_public_key(&self) -> [u8; 32] {
+        self.account_key
+            .public_key()
+            .to_bytes()
+            .1
+            .try_into()
+            .expect("Ed25519 account key")
+    }
+}
+
 /// The account's signature over `message`.
 pub fn sign(f: &Fixture, message: &[u8]) -> Vec<u8> {
     Signature::try_new(f.account_key.private_key(), message)
@@ -333,6 +347,7 @@ pub fn enroll<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
             .begin(
                 &[11; 32],
                 &norito::encode_canonical(&f.account).unwrap(),
+                &f.account_public_key(),
                 &norito::encode_canonical(&f.asset).unwrap(),
             )
             .unwrap(),
@@ -342,7 +357,9 @@ pub fn enroll<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
         .accept_permit(&permit(f, &dispatch).encode_canonical().unwrap())
         .unwrap();
     assert!(matches!(
-        owner.authorize(&sign(f, &challenge)).unwrap(),
+        owner
+            .authorize(&f.account_public_key(), &sign(f, &challenge))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     let RequestPreparationV1::AccountChallenge(challenge) =
@@ -350,7 +367,12 @@ pub fn enroll<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1>(
     else {
         panic!("fresh E5 challenge")
     };
-    let request = RequestV1::decode(&owner.retain_request(&sign(f, &challenge)).unwrap()).unwrap();
+    let request = RequestV1::decode(
+        &owner
+            .retain_request(&f.account_public_key(), &sign(f, &challenge))
+            .unwrap(),
+    )
+    .unwrap();
     owner
         .accept_credential(&issuer_result(f, &request).encode().unwrap())
         .unwrap();

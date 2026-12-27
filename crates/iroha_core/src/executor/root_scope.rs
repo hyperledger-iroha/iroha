@@ -2,11 +2,10 @@
 
 use iroha_data_model::{
     ValidationFail,
+    account::AccountId,
     block::consensus::SumeragiRootScope,
-    isi::{
-        GrantBox, InstructionBox, Log, RevokeBox, SetParameter,
-        mldsa87_transaction_key::SetMlDsa87TransactionKeyV1,
-    },
+    isi::{GrantBox, InstructionBox, Log, RevokeBox, SetParameter},
+    permission::Permission,
 };
 use iroha_executor_data_model::isi::multisig::MultisigInstructionBox;
 
@@ -210,11 +209,18 @@ fn ensure_address_scope(
 /// Static transaction routing is insufficient for generated instructions and deferred multisig.
 pub fn ensure_instruction_scope(
     instruction: &InstructionBox,
+    authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), ValidationFail> {
     let scope = execution_root_scope(state)?;
+    if (state.genesis_execution_scope.is_some() || scope == SumeragiRootScope::Global)
+        && direct_amx_permission(instruction).is_some()
+    {
+        return Err(denied(
+            "AMX debit approval requires a post-genesis grant on its private root",
+        ));
+    }
     let SumeragiRootScope::Dataspace { dataspace_id, .. } = scope else {
-        // Global roots refuse only work scoped to a dataspace retired from parent execution.
         return crate::state::dataspace_retirement::ensure_instruction_outside_retired_dataspaces(
             instruction,
             state,
@@ -227,15 +233,30 @@ pub fn ensure_instruction_scope(
             "private instruction execution differs from its signed root dataspace",
         ));
     }
-    ensure_private_instruction(instruction, state, scope, dataspace_id, 0)
+    ensure_private_instruction(instruction, authority, state, scope, dataspace_id, 0)
 }
 
 fn ensure_private_instruction(
     instruction: &InstructionBox,
+    authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
     scope: SumeragiRootScope,
     dataspace: iroha_model_base::topology::DataSpaceId,
     depth: usize,
+) -> Result<(), ValidationFail> {
+    review_private_instruction(instruction, authority, state, scope, dataspace, depth, None)
+}
+
+// Only the immediate proposal body can give a by-call trigger an address during review.
+// Never carry that context into a nested proposal or a VM-produced instruction.
+fn review_private_instruction(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+    scope: SumeragiRootScope,
+    dataspace: iroha_model_base::topology::DataSpaceId,
+    depth: usize,
+    proposal_body: Option<&[InstructionBox]>,
 ) -> Result<(), ValidationFail> {
     if depth >= 64 {
         return Err(denied(
@@ -254,43 +275,12 @@ fn ensure_private_instruction(
     if let Some(result) = crate::runtime::child_admin::review_scope(instruction, state) {
         return result;
     }
-    if let Some(operation) = instruction
-        .as_any()
-        .downcast_ref::<SetMlDsa87TransactionKeyV1>()
-    {
-        // The operation names no destination. Its original signer owns a row in
-        // this root's selected table. Native execution separately enforces the
-        // generation and any restrictions on installation or revocation.
-        if depth != 0
-            || state
-                .mldsa87_enrollment
-                .as_ref()
-                .and_then(|source| source.original_member(operation))
-                .is_none()
-        {
-            return Err(denied(
-                "private enrollment requires its original member's sole signed operation",
-            ));
-        }
-        let selection = state.world.runtime_selection.get();
-        return crate::runtime::release_catalog()
-            .and_then(|catalog| catalog.mldsa87_enrollment_binding(selection))
-            .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?
-            .map(|_| ())
-            .ok_or_else(|| {
-                denied(
-                    "private enrollment requires the root's selected signing service and storage",
-                )
-            });
-    }
     let bootstrap = state.genesis_execution_scope.is_some();
     if !bootstrap
         && !cfg!(all(test, sumeragi_core_mutation = "HC341"))
-        && is_exact_local_amx_approval(instruction, state, scope)?
+        && is_exact_local_amx_approval(instruction, authority, state, scope)?
     {
-        // Scope ownership only: normal Grant/Revoke execution still requires the
-        // debit owner's authorization and forbids holder redelegation. The relay's
-        // universal account or aliases do not determine the consent's root.
+        // The debit owner and root must agree even for an installed executor.
         return Ok(());
     }
     let resolve = if bootstrap {
@@ -322,39 +312,50 @@ fn ensure_private_instruction(
         // bootstrap initializes its own alias registry, never a foreign dataspace or parent registry.
         return Ok(());
     }
-    let multisig = match crate::runtime::ironwood::admission::multisig_instruction(
+    // One observer covers the parse and its classification (B15): a local refusal inside a
+    // nested tolerant envelope defers instead of skipping the proposal's private-root review.
+    let multisig = match crate::tx::multisig_instruction_attempt(
         instruction,
         state.world.runtime_selection.get(),
     ) {
         Ok(multisig) => Some(multisig),
-        Err(error) => {
-            match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                error,
-                |_| (),
-            ) {
-                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                    return Err(state.defer_execution(reason));
-                }
-                crate::execution_attempt::ExecutionAttemptError::Rejected(()) => None,
-            }
+        Err(crate::execution_attempt::ExecutionAttemptError::Deferred(reason)) => {
+            return Err(state.defer_execution(reason));
         }
+        Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_)) => None,
     };
     if let Some(multisig) = multisig {
         match multisig {
             MultisigInstructionBox::Propose(propose) => {
                 for nested in &propose.instructions {
-                    ensure_private_instruction(nested, state, scope, dataspace, depth + 1)?;
+                    review_private_instruction(
+                        nested,
+                        &propose.account,
+                        state,
+                        scope,
+                        dataspace,
+                        depth + 1,
+                        Some(&propose.instructions),
+                    )?;
                 }
             }
             MultisigInstructionBox::Approve(approve) => {
-                if let Some((_, instructions)) =
+                if let Some((account, instructions)) =
                     crate::smartcontracts::isi::multisig::live_proposal_instructions_for_approval(
                         state, &approve,
                     )
                     .map_err(|error| state.attempt_error_to_validation_fail(error))?
                 {
                     for nested in &instructions {
-                        ensure_private_instruction(nested, state, scope, dataspace, depth + 1)?;
+                        review_private_instruction(
+                            nested,
+                            &account,
+                            state,
+                            scope,
+                            dataspace,
+                            depth + 1,
+                            Some(&instructions),
+                        )?;
                     }
                 }
             }
@@ -364,7 +365,19 @@ fn ensure_private_instruction(
         }
         return Ok(());
     }
-    if target.dataspace == Some(dataspace) || is_reviewed_root_local_instruction(instruction) {
+    if target.dataspace == Some(dataspace)
+        || (crate::runtime::catalog::private_sponsorship::local_instruction(instruction)
+            && super::private_sponsorship_enabled(&*state.world))
+        || is_reviewed_root_local_instruction(instruction)
+        || is_selected_root_history_instruction(instruction, state)
+    {
+        return Ok(());
+    }
+    if let Some(execute) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+        && private_multisig_call_scope(execute, authority, state, scope, proposal_body)?
+    {
         return Ok(());
     }
     // TODO: Extend this typed private-root profile only with an explicit scope owner
@@ -375,13 +388,71 @@ fn ensure_private_instruction(
     ))
 }
 
-// Only the direct account wrappers have this reviewed scope owner. Role grants
-// and every other permission continue through the existing private-root profile.
-fn is_exact_local_amx_approval(
-    instruction: &InstructionBox,
+/// Bind the otherwise unscoped ExecuteTrigger to the exact single-use contract call
+/// approved by the multisig. This only classifies scope. The trigger and contract
+/// executors still check deployment, current code, authority, permissions and arguments.
+fn private_multisig_call_scope(
+    execute: &iroha_data_model::isi::ExecuteTrigger,
+    authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
     scope: SumeragiRootScope,
+    proposal_body: Option<&[InstructionBox]>,
 ) -> Result<bool, ValidationFail> {
+    use crate::smartcontracts::isi::multisig::{
+        executing_proposal_instructions, multisig_instruction_decode_attempt,
+    };
+    use iroha_data_model::smart_contract::multisig_call::{
+        MultisigContractCallRecognitionError, recognize_multisig_contract_call,
+    };
+
+    let retained;
+    let body = if let Some(body) = proposal_body {
+        body
+    } else {
+        // execute_approve has already removed the pending row at the actual ISI boundary.
+        // Neither a standalone trigger nor a historical receipt confers an execution scope.
+        let Some(instructions) = executing_proposal_instructions(state, authority)
+            .map_err(|error| state.attempt_error_to_validation_fail(error))?
+        else {
+            return Ok(false);
+        };
+        retained = instructions;
+        &retained
+    };
+    let [_, approved] = body else {
+        return Ok(false);
+    };
+    if approved
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::ExecuteTrigger>()
+        != Some(execute)
+    {
+        return Ok(false);
+    }
+    let call = recognize_multisig_contract_call(authority, body).map_err(|error| {
+        let failure = match error {
+            MultisigContractCallRecognitionError::Json(error) => {
+                crate::execution_attempt::json_decode_attempt_error(error, |_| {
+                    denied("invalid private multisig contract payload")
+                })
+            }
+            MultisigContractCallRecognitionError::Encoding(error) => {
+                multisig_instruction_decode_attempt(error, |_| {
+                    denied("invalid private multisig contract envelope")
+                })
+            }
+        };
+        state.attempt_error_to_validation_fail(failure)
+    })?;
+    let Some(call) = call else {
+        return Ok(false);
+    };
+    ensure_address_scope(scope, &call.invocation.contract_address)?;
+    Ok(true)
+}
+
+// Only the canonical direct account wrappers can convey a debit owner's consent.
+fn direct_amx_permission(instruction: &InstructionBox) -> Option<&Permission> {
     let any = instruction.as_any();
     let permission = match (
         any.downcast_ref::<GrantBox>(),
@@ -389,11 +460,20 @@ fn is_exact_local_amx_approval(
     ) {
         (Some(GrantBox::Permission(grant)), _) => &grant.object,
         (_, Some(RevokeBox::Permission(revoke))) => &revoke.object,
-        _ => return Ok(false),
+        _ => return None,
     };
-    if permission.name() != "CanPrepareAmx" {
+    (permission.name() == "CanPrepareAmx").then_some(permission)
+}
+
+fn is_exact_local_amx_approval(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+    scope: SumeragiRootScope,
+) -> Result<bool, ValidationFail> {
+    let Some(permission) = direct_amx_permission(instruction) else {
         return Ok(false);
-    }
+    };
     let token = super::decode_exact_amx_approval_permission(permission)
         .map_err(|error| state.attempt_error_to_validation_fail(error))?;
     let instance = scope
@@ -407,6 +487,13 @@ fn is_exact_local_amx_approval(
         .approval
         .validate_root(*state.network_id(), scope, instance.0)
         .map_err(|_| denied("AMX approval belongs to another private root"))?;
+    if !cfg!(all(test, sumeragi_core_mutation = "HC879"))
+        && token.approval.debited_asset.account() != authority
+    {
+        return Err(denied(
+            "only the AMX debit owner may grant or revoke its exact approval",
+        ));
+    }
     Ok(true)
 }
 
@@ -438,6 +525,28 @@ fn is_reviewed_root_local_instruction(instruction: &InstructionBox) -> bool {
             any.downcast_ref::<iroha_data_model::isi::UnregisterBox>(),
             Some(iroha_data_model::isi::UnregisterBox::Role(_))
         ))
+}
+
+/// A startup floor and a permanent retirement receipt are the executing root's own history:
+/// their instructions name no data space, so routing resolves no target for them. A private root
+/// owns each once its committed selection installs the State it writes, the lifecycle boundaries
+/// for a floor and the retirement producer for a receipt; until then it refuses them as before.
+/// This classifies scope only. A floor still needs the statement of every current validator of
+/// this root over its own network and committed block, and a receipt its governed exclusion,
+/// drained dependants and effective floor.
+fn is_selected_root_history_instruction(
+    instruction: &InstructionBox,
+    state: &StateTransaction<'_, '_>,
+) -> bool {
+    use iroha_data_model::isi::{
+        runtime_boundary::RaiseRuntimeStartupFloorV1, runtime_retirement::RetireRuntimeDefinitionV1,
+    };
+    let any = instruction.as_any();
+    let selection = state.world.runtime_selection.get();
+    (any.is::<RaiseRuntimeStartupFloorV1>()
+        && crate::runtime::migration::lifecycle_installed(selection))
+        || (any.is::<RetireRuntimeDefinitionV1>()
+            && crate::runtime::retirement::service_enabled(selection).unwrap_or(false))
 }
 
 fn denied(message: &'static str) -> ValidationFail {

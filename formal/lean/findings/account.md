@@ -5,6 +5,8 @@ instruction unless a section says otherwise; none was reproduced in a running no
 
 ## Controller replacement moves a permanent reserve out of its custody protection
 
+**Source review** on 2026-12-02 at `09fb4c9460`. The existing Orchard reserve test covers a separate custody type. The three reserve types in this finding still lack a recorded executor result. [Reserve-specific guard test](../../../crates/iroha_core/src/smartcontracts/isi/multisig.rs#L5819)
+
 `rekey_account_id` (`crates/iroha_core/src/smartcontracts/isi/multisig.rs:508`) carries every
 balance of the old identity to the new one. Account removal refuses a SoraFS reserve custody
 account, a KAGEMUSHA reserve account and an SCCP route escrow
@@ -31,25 +33,29 @@ regression test for each custody kind and each of the five instructions.
 
 ## Controller replacement strands accounts named by committed policy or configuration
 
-Account removal refuses the root fee sink, the sponsor vault custody, exempt authorities, the
-stake escrow and slash sink of both parameter cuts
-(`domain/asset_alias_scope.rs:1124`), the governance bond, citizenship and slash accounts, the
+**Partly corrected**, by source review on 2026-12-24 at `57aec3dbba`. `rekey_account_id` now refuses
+the root fee sink, the sponsor vault custody, the stake escrow and the slash sink of both parameter
+cuts (`ensure_account_rekey_preserves_monetary_policy`, `domain/asset_alias_scope.rs:1162`).
+`Rekey.Whole.replace_keeps_payees` proves this for the model. The rest of this finding is open.
+
+Account removal also refuses fee-exempt authorities
+(`domain/asset_alias_scope.rs:1128`), the governance bond, citizenship and slash accounts, the
 custody accounts of governance locks, the viral pool and escrow, the oracle pools, the SoraFS
 telemetry submitters and configured provider owners, and the payout account of an open fee
-sponsor program. `rekey_account_id` checks none of them and migrates none of them
+sponsor program. `rekey_account_id` checks none of these and migrates none of them
 (`multisig.rs:508` to `:1066`). Parliament bindings are checked separately and cover enacted
 fee proposals only.
 
-State: the committed root fee policy names account S as fee sink; S is a single-key or multisig
-account. S submits `ReplaceAccountController` to a fresh key. The policy keeps naming S, S is
-absent, and a movement that credits S is refused by the model ledger. A governance lock whose
-custody names S can no longer release from S, whose balance moved.
-`Rekey.Whole.fee_sink_counterexample`, `stranded_counterexample` and
+State: a governance lock names account S as its custody; S is a single-key or multisig account. S
+submits `ReplaceAccountController` to a fresh key. The lock keeps naming S, S is absent, and the
+lock can no longer release from S, whose balance moved. A movement that credits S is refused by the
+model ledger. A root fee policy that exempts S from claim fees keeps naming S in the same way.
+`Rekey.Whole.exempt_authority_counterexample`, `stranded_counterexample` and
 `removed_account_refuses_credit` prove these steps.
 
-Fix: run `ensure_account_not_retained_by_monetary_policy`, the governance, viral, oracle and
-storage configuration checks and the fee sponsor check of `Unregister<Account>` in the identity
-change as well, in one shared helper, or migrate the mutable references.
+Fix: run the exemption check of `ensure_account_not_retained_by_monetary_policy`, the governance,
+viral, oracle and storage configuration checks and the fee sponsor check of `Unregister<Account>` in
+the identity change as well, in one shared helper, or migrate the mutable references.
 
 ## Controller replacement leaves escrow parties with the predecessor
 

@@ -116,7 +116,7 @@ impl ReleaseCatalog {
                             .chain([ledger])
                             .collect(),
                     ));
-                    let storage: Vec<_> = composed.storage.values().copied().collect();
+                    let storage: DefinitionIds = composed.storage.values().copied().collect();
                     successor.reads.clone_from(&storage);
                     successor.writes.clone_from(&storage);
                     successor.scans = storage;
@@ -125,7 +125,7 @@ impl ReleaseCatalog {
                     successor.parameters.clear();
                     successor.invokes = composed.interfaces.values().copied().collect();
                 }
-                fn include(target: &mut Vec<DefinitionId>, source: Vec<DefinitionId>) {
+                fn include(target: &mut DefinitionIds, source: DefinitionIds) {
                     target.extend(source);
                     target.sort_unstable();
                     target.dedup();
@@ -145,6 +145,40 @@ impl ReleaseCatalog {
         Ok(())
     }
 
+    /// These additions rebind existing interfaces on a specific predecessor. Stock
+    /// moves both sides of each association to the successor table. Keep the original
+    /// pairs for prior selections and preserve the exact interfaces in both orders.
+    pub(super) fn index_stock_rebindings(&mut self) -> Result<(), CatalogError> {
+        for index in [
+            &mut self.spartan_predecessors,
+            &mut self.padding_compositions,
+        ] {
+            let mut projected = BTreeMap::new();
+            for (predecessor, addition) in index.iter() {
+                let Some(&owner) = self.stock.replacements.get(predecessor) else {
+                    continue;
+                };
+                let Some(&implementation) = self.stock.replacements.get(&addition.implementation)
+                else {
+                    return Err(CatalogError::Addition {
+                        module: addition.module.into(),
+                        reason: "missing Stock replacement for a rebound owner".into(),
+                    });
+                };
+                let mut successor = addition.clone();
+                successor.implementation = implementation;
+                if index.contains_key(&owner) || projected.insert(owner, successor).is_some() {
+                    return Err(CatalogError::Addition {
+                        module: addition.module.into(),
+                        reason: "ambiguous Stock predecessor for a rebound owner".into(),
+                    });
+                }
+            }
+            index.extend(projected);
+        }
+        Ok(())
+    }
+
     /// The compiled composition whose native owner is `implementation`.
     pub(crate) fn spartan_composition(
         &self,
@@ -153,6 +187,30 @@ impl ReleaseCatalog {
         self.spartan_predecessors
             .values()
             .find(|composed| composed.implementation == *implementation)
+    }
+
+    /// The existing verifier may move only to its compiled storage replacement
+    /// at the Stock migration's cutover. Installed programs retain their owner.
+    pub(crate) fn stock_spartan_successor(
+        &self,
+        predecessor: DefinitionId,
+        current: &RootSelectionV1,
+        next: &RootSelectionV1,
+    ) -> Option<DefinitionId> {
+        use crate::runtime::stock_replay::{MIGRATION, selected};
+
+        let (migration, _) = self.migration_definition(MIGRATION, current).ok()?;
+        if selected(current)
+            || !selected(next)
+            || current.services_profile != next.services_profile
+            || current.active.binary_search(&migration).is_err()
+            || next.active.binary_search(&migration).is_err()
+            || self.unsupported_stock(current).is_some()
+            || self.unsupported_stock(next).is_some()
+        {
+            return None;
+        }
+        self.stock.replacements.get(&predecessor).copied()
     }
 
     /// Resolve the compiled successor of the ledger interface and owner bound by this selection.

@@ -9,7 +9,7 @@ module RegisterThenMintHelpers {
             owning_domain: DomainId::parse("default.universal"),
         );
         ledger::asset::mint(
-            account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             asset_definition: asset,
             amount: 1,
         );

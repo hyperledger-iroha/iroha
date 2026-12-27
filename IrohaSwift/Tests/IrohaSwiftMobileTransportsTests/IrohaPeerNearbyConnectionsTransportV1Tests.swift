@@ -844,7 +844,8 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
             XCTAssertEqual(DispatchQueue.getSpecific(key: queueKey), true)
             firstEntered.signal()
             releaseFirst.wait()
-            callbackFinished.fulfill()
+            // The running listener still counts against the bound until it returns.
+            callbackQueue.async { callbackFinished.fulfill() }
         })
         XCTAssertEqual(firstEntered.wait(timeout: .now() + 1), .success)
         XCTAssertFalse(dispatcher.execute { XCTFail("overflow listener must be rejected") })
@@ -904,7 +905,7 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
                 sequenceLock.lock()
                 sequence.append("deinit-batch")
                 sequenceLock.unlock()
-                finished.fulfill()
+                callbackQueue.async { finished.fulfill() }
             }
             sequenceLock.lock()
             sequence.append("first-end")
@@ -919,6 +920,11 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
     }
 
     func testRecursiveCriticalCompletionFloodRetainsNoClosureChain() {
+        let dispatcher = runRecursiveCompletionFlood()
+        XCTAssertNil(dispatcher.value)
+    }
+
+    private func runRecursiveCompletionFlood() -> WeakReference<IrohaPeerNearbyCallbackDispatcherV1> {
         let callbackQueue = DispatchQueue(label: "critical-recursive-flood-test")
         let queueKey = DispatchSpecificKey<Bool>()
         callbackQueue.setSpecific(key: queueKey, value: true)
@@ -929,12 +935,12 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
         )
         let finished = expectation(description: "recursive completion flood")
         var maximumObservedPending = 0
-        var recurse: ((Int) -> Void)!
-        recurse = { depth in
+        func recurse(_ depth: Int) {
             XCTAssertEqual(DispatchQueue.getSpecific(key: queueKey), true)
             maximumObservedPending = max(maximumObservedPending, dispatcher.pendingCount)
             if depth == 250 {
-                finished.fulfill()
+                // The outer drain releases its slot only after all inline calls unwind.
+                callbackQueue.async { finished.fulfill() }
                 return
             }
             dispatcher.executeCritical { recurse(depth + 1) }
@@ -944,12 +950,14 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
         wait(for: [finished], timeout: 1)
         XCTAssertEqual(maximumObservedPending, 1)
         XCTAssertEqual(dispatcher.pendingCount, 0)
+        return WeakReference(dispatcher)
     }
 
     func testStalledConfiguredAndSaturatedFallbackDeliverExactlyOnceWithLaneOrder() {
         let callbackQueue = DispatchQueue(label: "stalled-configured-callback-test")
         callbackQueue.suspend()
-        let fallback = IrohaPeerNearbyCompletionFallbackV1(maximumPendingCount: 1)
+        let fallbackQueue = DispatchQueue(label: "saturated-fallback-test")
+        let fallback = IrohaPeerNearbyCompletionFallbackV1(maximumPendingCount: 1, queue: fallbackQueue)
         let dispatcher = IrohaPeerNearbyCallbackDispatcherV1(
             maximumPendingCount: 1,
             maximumPendingCompletionCount: 1,
@@ -972,13 +980,13 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
 
         dispatcher.executeCritical {
             record(0)
-            configuredFinished.fulfill()
+            callbackQueue.async { configuredFinished.fulfill() }
         }
         dispatcher.executeCritical {
             fallbackEntered.signal()
             releaseFallback.wait()
             record(1)
-            fallbackFinished.fulfill()
+            fallbackQueue.async { fallbackFinished.fulfill() }
         }
         XCTAssertEqual(fallbackEntered.wait(timeout: .now() + 1), .success)
         XCTAssertEqual(fallback.pendingCount, 1)
@@ -1018,8 +1026,7 @@ final class IrohaPeerNearbyDeliveryBarrierV1Tests: XCTestCase {
         let marker = expectation(description: "unrelated queue marker")
         let floodFinished = expectation(description: "callback flood")
         var remaining = 100
-        var enqueueNext: (() -> Void)!
-        enqueueNext = {
+        func enqueueNext() {
             XCTAssertTrue(dispatcher.execute {
                 if remaining == 100 {
                     firstEntered.signal()

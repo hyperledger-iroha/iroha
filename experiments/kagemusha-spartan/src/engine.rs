@@ -16,7 +16,7 @@ use crate::{
     generator_claim::{GeneratorDecision, VerifiedBlocks},
     ipa::{F, Gens},
     payment_wire,
-    r1cs::{Circuit, Instance, Witness, WrittenWitness},
+    r1cs::{Circuit, Instance, WrittenWitness},
     spartan::{self, Link},
     uniform::UniformCircuit,
 };
@@ -51,6 +51,11 @@ mod send_request;
 #[path = "native_transfers.rs"]
 mod transfers;
 pub use credit_status_wire::VerifiedCreditStatus;
+pub use credit_status_wire::{
+    AuthenticatedExchangeReport, ExchangeReportDelivery, ExchangeReportVerifier,
+    MAX_EXCHANGE_REPORT_CREDIT_STATUS_BYTES, MAX_EXCHANGE_REPORT_PAYMENT_BYTES,
+    MAX_EXCHANGE_REPORT_REQUEST_BYTES,
+};
 pub(super) use credit_status_wire::{MatrixQueryLayout, admit_common_program_geometry};
 pub use open_request_wire::{OpenRequestPeer, decode_open_request_peer, encode_open_request_peer};
 pub(super) use transfers::archive_sent::PreparedArchive;
@@ -85,6 +90,46 @@ pub(super) struct InstalledBlocks {
 impl InstalledBlocks {
     fn belongs_to(&self, owner: &Arc<()>, parameters: &AuthenticatedParameters) -> bool {
         Arc::ptr_eq(&self.owner, owner) && Arc::ptr_eq(&self.installation, &parameters.installation)
+    }
+}
+
+/// Block sums from both independent generator decisions on each curve of the
+/// exact receiver proof accepted by one of the signed CreditStatus projections.
+pub(super) struct VerifiedReceiverBlocks {
+    blocks: Arc<InstalledBlocks>,
+    proof_kind: usize,
+    pair_digest: blake3::Hash,
+}
+
+/// Read-only status checks discard the block sums. ArchiveSent preparation
+/// captures the same decision while the exact receiver pair is being verified.
+pub(super) enum ReceiverDecisions<'a> {
+    Discard,
+    Retain(&'a mut Option<VerifiedReceiverBlocks>),
+}
+
+impl ReceiverDecisions<'_> {
+    fn verify(
+        self,
+        engine: &NativeEngine,
+        parameters: &AuthenticatedParameters,
+        proof_kind: usize,
+        decoded: carrier::Decoded,
+        original: &[u8],
+    ) -> Result<full::UniformPair> {
+        match self {
+            Self::Discard => verify_pair(&parameters.inner, proof_kind, decoded),
+            Self::Retain(output) => {
+                let accepted =
+                    verify_pair_for_fold(&engine.selection_owner, parameters, proof_kind, decoded)?;
+                *output = Some(VerifiedReceiverBlocks {
+                    blocks: accepted.blocks,
+                    proof_kind,
+                    pair_digest: blake3::hash(original),
+                });
+                Ok(accepted.pair)
+            }
+        }
     }
 }
 
@@ -142,6 +187,7 @@ impl<'a> VerifiedFoldSources<'a> {
     }
 
     fn single(
+        owner: &Arc<()>,
         parameters: &'a AuthenticatedParameters,
         head: &'a InstalledBlocks,
         pairs: &'a [full::TracedPair],
@@ -149,9 +195,7 @@ impl<'a> VerifiedFoldSources<'a> {
         let [pred] = pairs else {
             return Err(Error::Malformed("single predecessor fold proof count"));
         };
-        if pred.incoming_original.is_some()
-            || !Arc::ptr_eq(&head.installation, &parameters.installation)
-        {
+        if pred.incoming_original.is_some() || !head.belongs_to(owner, parameters) {
             return Err(Error::AuthorityMismatch("single predecessor fold source"));
         }
         Ok(Self {
@@ -164,6 +208,10 @@ impl<'a> VerifiedFoldSources<'a> {
 
     pub(crate) fn sources(&self) -> (&'a full::PairGens, &'a [full::TracedPair]) {
         (self.generators, self.pairs)
+    }
+
+    pub(crate) fn head_blocks(&self) -> (&'a [VerifiedBlocks<Eq>; 2], &'a [VerifiedBlocks<Ep>; 2]) {
+        (&self.head.primary, &self.head.secondary)
     }
 
     pub(crate) fn primary(&self) -> VerifiedCurveInputs<'a, Eq> {
@@ -275,6 +323,25 @@ pub(crate) struct Program {
     pub primary: Arc<UniformCircuit<Fp>>,
     pub secondary: Arc<UniformCircuit<Fq>>,
 }
+/// A refused restore of an installed tape as the engine's refusal: the
+/// installation stays as it was and a later operation tries again.
+fn restore_refused(refused: crate::uniform::TapeRestore) -> Error {
+    match refused {
+        crate::uniform::TapeRestore::Memory => Error::ResourceLimit,
+        crate::uniform::TapeRestore::Corrupted => Error::Unavailable(refused.reason()),
+    }
+}
+
+/// Restores the installed tapes on drop, as far as they restore: an
+/// operation that ends early leaves them as it found them.
+struct Remount<'a>(&'a ParameterSet);
+
+impl Drop for Remount<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.mount_programs();
+    }
+}
+
 pub(crate) struct ParameterSet {
     pub programs: Box<[Program]>,
     // The immutable mounted programs passed the digest comparison with these
@@ -942,6 +1009,40 @@ fn import_programs<const N: usize>(
 }
 
 impl ParameterSet {
+    /// Every installed tape in memory, restoring those an operation let go:
+    /// the largest alone first (a restore works through temporaries a few
+    /// times a tape's size), then the others side by side. A refused
+    /// restore is the engine's refusal: every tape that restores is
+    /// restored all the same, and one that does not stays out for a later
+    /// call.
+    fn mount_programs(&self) -> Result<()> {
+        use rayon::prelude::*;
+        type Mount<'a> = Box<
+            dyn Fn() -> std::result::Result<(), crate::uniform::TapeRestore> + Send + Sync + 'a,
+        >;
+        let out =
+            |tape: Option<(bool, usize, usize)>| tape.filter(|tape| !tape.0).map(|tape| tape.1);
+        let mut tapes: Vec<(usize, Mount<'_>)> = Vec::new();
+        for program in self.programs.iter() {
+            if let Some(stored) = out(program.primary.mounted_program()) {
+                tapes.push((stored, Box::new(|| program.primary.mount_program())));
+            }
+            if let Some(stored) = out(program.secondary.mounted_program()) {
+                tapes.push((stored, Box::new(|| program.secondary.mount_program())));
+            }
+        }
+        tapes.sort_by_key(|tape| std::cmp::Reverse(tape.0));
+        let Some((largest, rest)) = tapes.split_first() else {
+            return Ok(());
+        };
+        let first = largest.1();
+        let others = rest
+            .par_iter()
+            .map(|tape| tape.1())
+            .reduce(|| Ok(()), |a, b| a.and(b));
+        first.and(others).map_err(restore_refused)
+    }
+
     /// Reuse this installation's row keys only for its own selected program pair.
     fn trace_pair(
         &self,
@@ -1716,6 +1817,61 @@ fn program_for_tag(tag: u8, installed: usize) -> Result<usize> {
         _ => Err(Error::Malformed("capsule kind")),
     }
 }
+/// A native operation's proof entropy: fresh from the operating system.
+fn operation_entropy() -> Result<ProofEntropy> {
+    #[cfg(test)]
+    if let Some(entropy) = test_schedule::take_entropy() {
+        return Ok(entropy);
+    }
+    ProofEntropy::fresh().map_err(|_| Error::Unavailable("OS proof entropy"))
+}
+
+/// Test controls of the native prover: a fixed entropy for this thread's next
+/// finalization (and for its next monetary state nonce) in place of the
+/// operating system's, and private circuits built with their templates left
+/// in the builder's form (what every build held before the templates were
+/// packed). Neither changes a circuit.
+#[cfg(test)]
+pub(crate) mod test_schedule {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENTROPY: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+        static STATE_ENTROPY: Cell<Option<[u8; 32]>> = const { Cell::new(None) };
+    }
+
+    /// This thread's next finalization proves under `key`.
+    pub(crate) fn fix_next_entropy(key: [u8; 32]) {
+        ENTROPY.with(|entropy| entropy.set(Some(key)));
+    }
+
+    pub(super) fn take_entropy() -> Option<crate::fs::ProofEntropy> {
+        ENTROPY.with(Cell::take).map(crate::fs::ProofEntropy::fixed)
+    }
+
+    /// This thread's next monetary state nonce is drawn from `key`.
+    pub(crate) fn fix_next_state_nonce(key: [u8; 32]) {
+        STATE_ENTROPY.with(|entropy| entropy.set(Some(key)));
+    }
+
+    pub(in crate::native) fn take_state_entropy() -> Option<crate::fs::ProofEntropy> {
+        STATE_ENTROPY
+            .with(Cell::take)
+            .map(crate::fs::ProofEntropy::fixed)
+    }
+
+    /// Whether native wirings and builds keep their templates in the
+    /// builder's form (process-wide: a finalization wires and builds its
+    /// secondary on a pool thread).
+    pub(crate) fn set_builder_templates(on: bool) {
+        crate::uniform::test_build::set_builder_form(on);
+    }
+
+    pub(super) fn builder_templates() -> bool {
+        crate::uniform::test_build::builder_form()
+    }
+}
+
 /// The kind's name in measurement lines.
 fn kind_name(k: usize) -> &'static str {
     match k {
@@ -1743,14 +1899,17 @@ fn freeze_witness(
 type PrivateRows<S> = (
     UniformCircuit<S>,
     Instance<S>,
-    Witness<S>,
-    Vec<crate::r1cs::RowFill>,
+    spartan::ProverWitness<'static, S>,
 );
 
-/// Builds the private circuit and witness of `wiring`. `prepare` runs on the
-/// wiring's arrays first: the primary shares equal public template
-/// coefficients there ([`share_wiring_coefficients`]); others pass
-/// [`keep_wiring`]. The circuit is the same either way.
+/// Builds the private circuit and witness of `wiring`.
+///
+/// A native circuit is only proved and checked against its authenticated
+/// program, so its templates are never held in the builder's form as a
+/// whole: its wiring seals each array's rows as it grows
+/// ([`full::Wiring::sealed`]) and its build keeps them packed
+/// ([`UniformCircuit::build_rows_grouped`] handed the sealed templates), through the
+/// first-phase commitments, both proofs and the exact program check.
 #[allow(clippy::too_many_arguments)]
 fn build_private_rows<S: Scalar + zeroize::Zeroize>(
     wiring: full::Wiring<S>,
@@ -1760,16 +1919,55 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
     io_len: usize,
     seed: &[u8],
     layout: Option<crate::uniform::Layout>,
-    prepare: fn(&'static str, &mut [crate::uniform::Array<S>]),
+    indexed: bool,
 ) -> Result<PrivateRows<S>> {
+    if !matches!(group, 3 | 4) {
+        return Err(Error::Malformed("selected sumcheck grouping"));
+    }
+    // A test can build the same circuit with its templates left in the
+    // builder's form throughout, to compare the two under one entropy.
+    #[cfg(test)]
+    if test_schedule::builder_templates() {
+        let (arrays, pi, counts, tables, copies) = wiring.finish();
+        let build = match group {
+            3 => UniformCircuit::<S>::build_rows_grouped_with_release::<3>,
+            _ => UniformCircuit::<S>::build_rows_grouped_with_release::<4>,
+        };
+        let (c, i, w, rows) = build(
+            label,
+            arrays,
+            pi,
+            counts,
+            tables,
+            copies,
+            column_bits,
+            io_len,
+            seed,
+            layout,
+            crate::uniform::release_columns,
+        );
+        return Ok((
+            c,
+            i,
+            spartan::ProverWitness::Owned(WrittenWitness::new(w, rows)),
+        ));
+    }
+    let (arrays, templates, pi, counts, tables, copies) = wiring.finish_sealed();
+    if crate::prof::enabled() {
+        // Measurement: what reached the build still in the builder's form.
+        let rows = |array: &crate::uniform::Array<S>| array.rows.len() + array.lookups.len();
+        println!(
+            "wiring {label}: {} arrays, {} rows and lookups in the builder's form",
+            arrays.len(),
+            arrays.iter().map(rows).sum::<usize>()
+        );
+    }
     let build = match group {
-        3 => UniformCircuit::<S>::build_rows_grouped_with_release::<3>,
-        4 => UniformCircuit::<S>::build_rows_grouped_with_release::<4>,
-        _ => return Err(Error::Malformed("selected sumcheck grouping")),
+        3 => UniformCircuit::<S>::build_rows_grouped::<3>,
+        _ => UniformCircuit::<S>::build_rows_grouped::<4>,
     };
-    let (mut arrays, pi, counts, tables, copies) = wiring.finish();
-    prepare(label, &mut arrays);
-    Ok(build(
+    let mut packed = None;
+    let (c, i, dense, rows) = build(
         label,
         arrays,
         pi,
@@ -1780,50 +1978,24 @@ fn build_private_rows<S: Scalar + zeroize::Zeroize>(
         io_len,
         seed,
         layout,
-        zeroize::Zeroize::zeroize,
-    ))
+        crate::uniform::release_columns,
+        Some(templates),
+        indexed.then_some(&mut packed as &mut dyn crate::r1cs::IndexedPlacement<S>),
+    );
+    let witness = match (packed, dense) {
+        (Some(packed), None) => spartan::ProverWitness::Packed(packed),
+        (None, Some(w)) => spartan::ProverWitness::Owned(WrittenWitness::new(w, rows)),
+        _ => unreachable!("one witness representation per private build"),
+    };
+    Ok((c, i, witness))
 }
 
-/// A wiring left as it is before its build.
-fn keep_wiring<S>(_label: &'static str, _arrays: &mut [crate::uniform::Array<S>]) {}
-
-/// Let the wiring's equal public template coefficients share one allocation
-/// before the build. The build is a native operation's heap peak: the arrays'
-/// private values, the placed witness and the new circuit's structures are
-/// live together, and the duplicate buffers were otherwise shared only after
-/// it ([`UniformCircuit::share_template_coefficients`]).
-fn share_wiring_coefficients<S: Scalar + std::hash::Hash>(
-    label: &'static str,
-    arrays: &mut [crate::uniform::Array<S>],
-) {
-    let before = crate::prof::memory_enabled().then(crate::prof::heap_in_use);
-    crate::uniform::share_array_coefficients(arrays);
-    if let Some(before) = before {
-        println!(
-            "wiring coefficient sharing {label}: heap in use {:.0} -> {:.0} MB",
-            before as f64 / 1e6,
-            crate::prof::heap_in_use() as f64 / 1e6
-        );
-    }
-}
-
-#[cfg(test)]
 fn build<S: Scalar + zeroize::Zeroize>(
     w: full::Wiring<S>,
     target: &UniformCircuit<S>,
     entropy: &ProofEntropy,
     purpose: &[u8],
-) -> Result<PrivateRows<S>> {
-    build_prepared(w, target, entropy, purpose, keep_wiring)
-}
-
-/// [`build`] with a step on the wiring's arrays before the build.
-fn build_prepared<S: Scalar + zeroize::Zeroize>(
-    w: full::Wiring<S>,
-    target: &UniformCircuit<S>,
-    entropy: &ProofEntropy,
-    purpose: &[u8],
-    prepare: fn(&'static str, &mut [crate::uniform::Array<S>]),
+    indexed: bool,
 ) -> Result<PrivateRows<S>> {
     let seed = zeroize::Zeroizing::new(entropy.stream(purpose).scalar::<Fp>().to_repr());
     build_private_rows(
@@ -1834,7 +2006,7 @@ fn build_prepared<S: Scalar + zeroize::Zeroize>(
         target.io_len,
         seed.as_ref(),
         Some(target.layout()),
-        prepare,
+        indexed,
     )
 }
 struct PrivateCircuit<S: Scalar + zeroize::Zeroize>(UniformCircuit<S>);
@@ -1892,7 +2064,7 @@ fn check_constraints(
             .scalar::<Fp>()
             .to_repr(),
     );
-    let (c, i, wit, rows) = build_private_rows(
+    let (c, i, wit) = build_private_rows(
         w,
         "native preparation",
         columns,
@@ -1900,10 +2072,12 @@ fn check_constraints(
         192,
         seed.as_ref(),
         None,
-        keep_wiring,
+        false,
     )?;
     let c = PrivateCircuit::new(c);
-    let wit = WrittenWitness::new(wit, rows);
+    let spartan::ProverWitness::Owned(wit) = wit else {
+        unreachable!("preparation requested a dense witness");
+    };
     stage.mark("build");
     if crate::prof::memory_enabled() {
         println!(
@@ -2522,7 +2696,7 @@ impl NativeEngine {
             }
             return Ok(());
         }
-        let mut w = full::Wiring::default();
+        let mut w = full::Wiring::sealed();
         let family = w.family(0, 1);
         let before = crate::monetary_state::append_state(
             &mut w,
@@ -2623,7 +2797,7 @@ impl NativeEngine {
             return Err(Error::AuthorityMismatch("prepared current credential"));
         }
         authenticate_credential(p, c, &head.certificate)?;
-        let mut w = full::Wiring::default();
+        let mut w = full::Wiring::sealed();
         let family = w.family(0, 1);
         let predecessor = full::native_predecessor(&mut w, family, head);
         let mut receive = None;
@@ -3067,6 +3241,11 @@ impl Engine for NativeEngine {
             headroom,
         );
         self.authorize_debit(DebitBoundary::AfterSelection, &prepared, parameters)?;
+        // Whatever earlier work freed and the allocator still holds goes
+        // back before this operation allocates (Apple; a no-op elsewhere), and
+        // the installed tapes an interrupted operation left out come back.
+        crate::prof::release_free_memory();
+        parameters.inner.mount_programs()?;
         let stage = crate::prof::Stage::start();
         let actual = HardwareAdvanceReceipt::verify_selected(
             &prepared,
@@ -3108,7 +3287,7 @@ impl Engine for NativeEngine {
                 .ok_or(Error::Malformed("missing prepared ArchiveSent"))?;
             pairs.push(p.trace_pair(incoming.pair.clone(), Some(incoming.pair_bytes.clone()))?);
         }
-        let entropy = ProofEntropy::fresh().map_err(|_| Error::Unavailable("OS proof entropy"))?;
+        let entropy = operation_entropy()?;
         let verified_payment = prepared
             .receive
             .as_ref()
@@ -3133,19 +3312,68 @@ impl Engine for NativeEngine {
                 )?;
                 Some(
                     crate::prof::time("Receive folds from four retained sources", || {
-                        recursive.fold_verified_receive(&sources, &entropy)
+                        recursive.fold_verified_incoming(&sources, &entropy)
                     })
                     .map_err(Error::Malformed)?,
                 )
             }
             (_, Some(head), _) if pairs.len() == 1 => {
-                let sources = VerifiedFoldSources::single(parameters, head, &pairs)?;
+                let sources =
+                    VerifiedFoldSources::single(&self.selection_owner, parameters, head, &pairs)?;
                 Some(
                     crate::prof::time("single-parent folds from retained sources", || {
                         full::GeneratorFolds::prepare_verified(&sources, &entropy)
                     })
                     .map_err(Error::Malformed)?,
                 )
+            }
+            (
+                ExactOperationWitness::ArchiveSent {
+                    open_request,
+                    credit_status,
+                    ..
+                },
+                Some(head),
+                _,
+            ) => {
+                let receiver = prepared
+                    .archive
+                    .as_mut()
+                    .ok_or(Error::Malformed("missing prepared ArchiveSent"))?
+                    .fold_receiver
+                    .take();
+                if let Some(receiver) = &receiver
+                    && let Some(sources) = receiver.fold_sources(
+                        &self.selection_owner,
+                        parameters,
+                        head,
+                        open_request,
+                        credit_status,
+                        &pairs,
+                    )?
+                {
+                    Some(
+                        crate::prof::time("ArchiveSent folds from four retained sources", || {
+                            recursive.fold_verified_incoming(&sources, &entropy)
+                        })
+                        .map_err(Error::Malformed)?,
+                    )
+                } else {
+                    let sources = VerifiedFoldSources::single(
+                        &self.selection_owner,
+                        parameters,
+                        head,
+                        &pairs[..1],
+                    )?;
+                    Some(
+                        crate::prof::time("ArchiveSent folds from retained payer blocks", || {
+                            full::GeneratorFolds::prepare_with_verified_head(
+                                &sources, &pairs, &entropy,
+                            )
+                        })
+                        .map_err(Error::Malformed)?,
+                    )
+                }
             }
             _ => Some(
                 full::GeneratorFolds::prepare(&p.generators, &pairs, &entropy)
@@ -3212,27 +3440,35 @@ impl Engine for NativeEngine {
             ),
         };
         stage.mark("primary wiring");
-        // The primary's templates are shared before its build (its build was
-        // this operation's heap peak) and again after it, for the rows the
-        // build adds. The secondary's are shared the same way below.
-        let (mut cp, ip, wp, rows_p) = build_prepared(
+        // The wiring's gadgets freed their builders' rows as they went:
+        // those pages go back before the build allocates (Apple).
+        crate::prof::release_free_memory();
+        // The primary's wiring was the last reader of the installed primary
+        // tapes (its accumulator fold evaluates every kind) until the output
+        // is verified: they leave memory for the builds and both proofs.
+        // (The secondary tapes, a twelfth of their size, stay. So do all of
+        // a Bootstrap's, which proves in a fraction of the others' memory
+        // and would only pay for the restore.)
+        let _remount = Remount(p);
+        if k != full::BOOTSTRAP {
+            for program in p.programs.iter() {
+                program.primary.unmount_program();
+            }
+        }
+        let (cp, ip, wp) = build(
             wp,
             p.programs[k].primary.as_ref(),
             &entropy,
             b"primary witness",
-            share_wiring_coefficients,
+            true,
         )?;
-        cp.share_template_coefficients();
-        // TODO: build the primary's constraint templates after the secondary
-        // proof. The first-phase commitments need only the witness, the row
-        // bounds and the public support; the templates (about 97 MB for the
-        // Receive primary) are first read by `instantiate_rows` in the primary
-        // proof. The installed program cannot lend them: an imported program
-        // holds only its compact tape. Splitting `build_rows_grouped_with_release`
-        // into a layout and witness pass and a later template pass (from the
-        // wiring's structure, retained without its private values) would take
-        // them out of the first phase and the secondary proof; the primary
-        // build's own peak falls only if the template pass leaves it too.
+        // The build packed the primary's templates before placing its
+        // constraints and witness. The first-phase commitments (which need
+        // only the witness, the row bounds and the public support), the
+        // secondary's build and proof, the primary proof and the exact
+        // program check all run over the packed form. The installed program
+        // could not lend the templates: an imported program holds only its
+        // compact tape.
         if crate::prof::enabled() {
             println!(
                 "native circuits {} P: {}",
@@ -3241,59 +3477,53 @@ impl Engine for NativeEngine {
             );
         }
         let cp = PrivateCircuit::new(cp);
-        let wp = WrittenWitness::new(wp, rows_p);
+        // The wiring's arrays and their private values are freed, most of
+        // them small blocks: return their pages before the first phase
+        // (Apple).
+        crate::prof::release_free_memory();
         stage.mark("primary build");
         // Take the primary prefix: its first-phase row commitments are kept
         // for the primary proof below, which regenerates the masks and blinds
         // from the same stream and does not commit those rows again.
         //
-        // The secondary's wiring and build read only the folds, the traced
-        // pairs and the public generators, never the primary witness, and
-        // draw from their own entropy stream. They run alongside the
-        // commitments, whose MSM kernel keeps the pool busy: the build is
-        // mostly single-threaded. The secondary's arrays then coexist
-        // with the primary's first phase, below the later proof peaks, where
-        // both circuits are resident anyway.
-        self.require_stage_memory(cp.first_phase_memory_bytes().max(cp.packed_witness_bytes()))?;
-        let (primary, secondary) = rayon::join(
-            || {
-                spartan::retain_linked_witness(
-                    &cp.shape,
-                    &p.generators.p,
-                    &ip,
-                    spartan::ProverWitness::Owned(wp),
-                    &mut entropy.stream(b"primary"),
-                    &*cp,
-                )
-            },
-            || {
-                let ws = match folds.as_ref() {
-                    Some(folds) => {
-                        let own_kind = (k != full::ARCHIVE_SENT).then_some(k);
-                        recursive.secondary(own_kind, control_mode, folds).0
-                    }
-                    None => full::s_boot(&p.generators).0,
-                };
-                build_prepared(
-                    ws,
-                    p.programs[k].secondary.as_ref(),
-                    &entropy,
-                    b"secondary witness",
-                    share_wiring_coefficients,
-                )
-            },
+        // The primary's indexed rows already hold its placed values. Preview
+        // the masks before materializing the secondary arrays, with each
+        // circuit drawing from its own stream.
+        let workspace = match &wp {
+            spartan::ProverWitness::Packed(_) => {
+                cp.indexed_first_phase_bytes(std::mem::size_of::<crate::ipa::Aff<Eq>>())
+            }
+            _ => cp.first_phase_memory_bytes().max(cp.packed_witness_bytes()),
+        };
+        self.require_stage_memory(workspace)?;
+        let primary = spartan::retain_linked_witness(
+            &cp.shape,
+            &p.generators.p,
+            &ip,
+            wp,
+            &mut entropy.stream(b"primary"),
+            &*cp,
         );
         let d = primary.digest();
         stage.mark("phase1");
+        let ws = match folds.as_ref() {
+            Some(folds) => {
+                let own_kind = (k != full::ARCHIVE_SENT).then_some(k);
+                recursive.secondary(own_kind, control_mode, folds).0
+            }
+            None => full::s_boot(&p.generators).0,
+        };
         drop(recursive);
         drop(folds);
         drop(pairs);
-        let (mut cs, is, ws, rows_s) = secondary?;
-        // Both circuits are live through the secondary proof: share the
-        // secondary's equal template coefficients too.
-        cs.share_template_coefficients();
+        let (cs, is, ws) = build(
+            ws,
+            p.programs[k].secondary.as_ref(),
+            &entropy,
+            b"secondary witness",
+            false,
+        )?;
         let cs = PrivateCircuit::new(cs);
-        let ws = WrittenWitness::new(ws, rows_s);
         stage.mark("build");
         // Each private circuit must compile to its authenticated program.
         // The secondary's is small and checked now; the primary's is checked
@@ -3323,7 +3553,7 @@ impl Engine for NativeEngine {
             &cs.shape,
             &p.generators.s,
             &is,
-            spartan::ProverWitness::Owned(ws),
+            ws,
             &mut entropy.stream(b"secondary"),
             &Link::Second { d, rlc: &rlc },
             &*cs,
@@ -3371,6 +3601,37 @@ impl Engine for NativeEngine {
                 blake3::hash(&ps.to_bytes()).to_hex()
             );
         }
+        // Both private circuits, their witnesses and the provers' tables are
+        // gone: the installed tapes come back for the output's verification
+        // (each would otherwise be restored at its first use, one by one).
+        {
+            if crate::prof::enabled() {
+                // Measurement: a tape in memory here was restored by a
+                // reader between the wirings and the output.
+                let state = |program: Option<(bool, usize, usize)>| {
+                    program.map_or((0, 0, 0), |(resident, stored, restored)| {
+                        (usize::from(resident), stored, restored)
+                    })
+                };
+                let (mut resident, mut stored, mut restored) = (0, 0, 0);
+                for program in p.programs.iter() {
+                    for (r, s, n) in [
+                        state(program.primary.mounted_program()),
+                        state(program.secondary.mounted_program()),
+                    ] {
+                        resident += r;
+                        stored += s;
+                        restored += n;
+                    }
+                }
+                println!(
+                    "installed tapes {}: {resident} in memory before the output, stored forms {:.1} MB, {restored} restores so far",
+                    kind_name(k),
+                    stored as f64 / 1e6
+                );
+            }
+        }
+        p.mount_programs()?;
         // Verify the canonical head and outgoing artifact together in output_head
         // before constructing the completion. No local proof grants authority here.
         let u = assemble_pair(

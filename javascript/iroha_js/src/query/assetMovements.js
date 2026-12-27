@@ -25,7 +25,7 @@
  * }
  * ```
  */
-import { ToriiError } from "../toriiErrors.js";
+import { isPlainRecord, protocolError as invalid, requireText } from "./page.js";
 
 /** Every movement kind, in the order Torii documents them. */
 export const ASSET_MOVEMENT_KINDS = Object.freeze([
@@ -59,23 +59,6 @@ const OFFLINE_KINDS = Object.freeze(["OFFLINE_LOAD", "OFFLINE_UNLOAD", "OFFLINE_
 /** Canonical non-negative decimal text: no sign, exponent, leading or trailing zeros. */
 const CANONICAL_AMOUNT = /^(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?$/u;
 const TX_HASH = /^[0-9a-f]{64}$/u;
-
-function invalid(message) {
-  return new ToriiError(message, { code: "invalid_response" });
-}
-
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function requireText(value, context) {
-  if (typeof value !== "string" || value.length === 0) {
-    throw invalid(`${context} must be a non-empty string`);
-  }
-  return value;
-}
 
 function requireInteger(value, minimum, context) {
   if (!Number.isSafeInteger(value) || value < minimum) {

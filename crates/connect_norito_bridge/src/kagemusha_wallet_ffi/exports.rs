@@ -129,6 +129,27 @@ pub(super) unsafe fn input<'a>(
     // SAFETY: caller supplies initialized input of length; bound checked before constructing slice.
     Ok(unsafe { std::slice::from_raw_parts(pointer, length) })
 }
+/// The account's 32-byte Ed25519 public key that every export reaching account
+/// authorization takes (`specs/account_id_commitment.md` sections 6.5 and 6.7). A null
+/// pointer or any length but 32 is `INVALID` before an owner is looked up or custody touched;
+/// the native owner then runs the section 6.5 checks on the bytes themselves (account class
+/// single key, clear curve `0x01`, canonical Ed25519 key, `AccountId::new(key) == account`)
+/// and refuses an unbound key with its existing account error, which this boundary reports
+/// as `INVALID`.
+/// # Safety
+/// `pointer` addresses `length` readable bytes when it is not null.
+pub(super) unsafe fn account_public_key<'a>(
+    pointer: *const u8,
+    length: usize,
+) -> Result<&'a [u8; 32]> {
+    if pointer.is_null() || length != 32 {
+        return Err(Failure::code(INVALID));
+    }
+    // SAFETY: the caller's pointer addresses `length` readable bytes; length is exactly 32.
+    unsafe { input(pointer, length, 32) }?
+        .try_into()
+        .map_err(|_| Failure::code(INVALID))
+}
 /// Wallet ABI revision. This is not evidence that the native artifacts are available.
 #[unsafe(no_mangle)]
 pub extern "C" fn connect_norito_kagemusha_wallet_revision_v1() -> u32 {
@@ -137,7 +158,7 @@ pub extern "C" fn connect_norito_kagemusha_wallet_revision_v1() -> u32 {
 /// Original owner frames. Native selects slot, scheme, wallet and complete proof owners.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct WalletOpenRequest {
+pub struct WalletOpenRequestWithAccountKey {
     /// Original issuer-authenticated credential.
     pub credential: *const u8,
     /// Exact credential frame length.
@@ -150,6 +171,11 @@ pub struct WalletOpenRequest {
     pub account: *const u8,
     /// Exact account frame length.
     pub account_length: usize,
+    /// The account's 32-byte Ed25519 public key; Native checks it against the account frame
+    /// (`specs/account_id_commitment.md` section 6.5) before it is retained or used.
+    pub account_public_key: *const u8,
+    /// Exact key length: 32.
+    pub account_public_key_length: usize,
     /// Original issuer-bound asset scope and scale.
     pub asset: *const u8,
     /// Exact asset-scope frame length.
@@ -159,9 +185,9 @@ pub struct WalletOpenRequest {
 /// # Safety
 /// Request/input memory must be readable for its declared lengths and output writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_kagemusha_wallet_open_begin_v1(
+pub unsafe extern "C" fn connect_norito_kagemusha_wallet_open_begin_with_account_key_v1(
     runtime: u64,
-    request: *const WalletOpenRequest,
+    request: *const WalletOpenRequestWithAccountKey,
     result: *mut WalletResult,
 ) -> i32 {
     // SAFETY: caller supplies writable output; individual original bounds precede slices.
@@ -184,31 +210,44 @@ pub unsafe extern "C" fn connect_norito_kagemusha_wallet_open_begin_v1(
                     input(request.account, request.account_length, open::BOUNDS[2])?,
                     input(request.asset, request.asset_length, open::BOUNDS[3])?,
                 ],
+                account_public_key(
+                    request.account_public_key,
+                    request.account_public_key_length,
+                )?,
             )
         })
     }
 }
-/// Consume one account challenge and return the admitted wallet handle (kind16).
-/// Wrong signatures consume the challenge and retain unadmitted custody for a fresh begin.
+/// Answer the pending account challenge and return the admitted wallet handle (kind16).
+/// `account_public_key` is the account's 32-byte Ed25519 key: Native runs the section 6.5
+/// checks on it and refuses any key but the one begin retained, before the signature.
+/// A refused key and a wrong or malformed signature both return `INVALID` and keep the same
+/// pending challenge and unadmitted custody; a repeated begin returns that same challenge.
+/// Only a successful finish consumes it.
 /// # Safety
-/// Signature must be readable for length and output writable.
+/// Key and signature must be readable for their lengths and output writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_kagemusha_wallet_open_finish_v1(
+pub unsafe extern "C" fn connect_norito_kagemusha_wallet_open_finish_with_account_key_v1(
     runtime: u64,
+    account_public_key: *const u8,
+    account_public_key_length: usize,
     signature: *const u8,
     length: usize,
     result: *mut WalletResult,
 ) -> i32 {
-    // SAFETY: caller supplies writable result and readable signature. An invalid byte length
-    // reaches the native finish as an empty signature so its one-use challenge is consumed.
+    // SAFETY: caller supplies writable result and readable key and signature. A malformed key
+    // is refused before the pending challenge is touched. An invalid signature length reaches
+    // the native finish as an empty signature, which it refuses while keeping the challenge.
     unsafe {
         output(result, || {
+            let account_public_key =
+                self::account_public_key(account_public_key, account_public_key_length)?;
             let signature = if length != 64 || signature.is_null() {
                 &[]
             } else {
                 input(signature, length, 64)?
             };
-            open::finish(runtime, signature)
+            open::finish(runtime, account_public_key, signature)
         })
     }
 }
@@ -331,7 +370,7 @@ pub struct WalletSetupRequest {
     pub second: *const u8,
     /// Exact second-original length.
     pub second_length: usize,
-    /// Optional Request fee signer certificate or Certificates envelope; empty when unused.
+    /// Third selector-bound original, including the held fee beneficiary. Empty when unused.
     pub third: *const u8,
     /// Exact third-original length.
     pub third_length: usize,
@@ -471,6 +510,12 @@ mod setup_boundary_tests {
                 }
                 setup::Setup::FeeClaim { .. } => (31, 0, vec![1; state::FEE_CLAIM_MAX_BYTES_V1]),
                 setup::Setup::FeeOriginal { original, .. } => (12, 0, original),
+                setup::Setup::HeldFeeClaimTransport { claim, beneficiary } => {
+                    assert_eq!(claim.payment, [1]);
+                    assert_eq!(claim.request, [2]);
+                    assert_eq!(beneficiary, [3]);
+                    (36, 0, vec![0x36])
+                }
                 setup::Setup::FeeClaimTransport { .. } => {
                     (36, 0, vec![0xf1; KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1])
                 }
@@ -478,6 +523,7 @@ mod setup_boundary_tests {
                     (33, u128::from(u64::MAX), vec![7; 32])
                 }
                 setup::Setup::FeePayout { .. } => (35, 0, vec![]),
+                setup::Setup::PendingCloseLoads { .. } => return Err(Failure::code(INVALID)),
                 setup::Setup::CloseLoads { .. } => (30, 0, vec![0xc1; 16_384]),
                 setup::Setup::Activation => (17, 0, vec![0xa1; 16_384]),
                 setup::Setup::PaymentCompanion { payment } => {
@@ -673,6 +719,38 @@ mod setup_boundary_tests {
         );
         assert!(out.bytes.is_null());
     }
+    #[test]
+    fn held_fee_claim_c_requires_one_live_owner_and_no_extra_authority() {
+        let (handle, calls) = installed(false);
+        let zero = [0; 32];
+        let mut input = request(&zero, 60);
+        let originals = [1u8, 2, 3];
+        input.first = originals.as_ptr();
+        input.first_length = 1;
+        input.second = originals[1..].as_ptr();
+        input.second_length = 1;
+        assert_failure(handle, &input, INVALID);
+        input.third = originals[2..].as_ptr();
+        input.third_length = 1;
+        let mut out = WalletResult::default();
+        assert_eq!(
+            unsafe { connect_norito_kagemusha_wallet_setup_v1(handle, 1, &input, &mut out) },
+            INVALID
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            unsafe { connect_norito_kagemusha_wallet_setup_v1(handle, 0, &input, &mut out) },
+            0
+        );
+        assert_eq!((out.status, out.length), (36, 1));
+        assert!(!out.bytes.is_null());
+        assert_eq!(unsafe { *out.bytes }, 0x36);
+        crate::connect_norito_free(out.bytes);
+        close(handle).unwrap();
+        assert_failure(handle, &input, CLOSED);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn collection_c_preserves_full_sequence_and_refuses_foreign_authority() {
         let (handle, calls) = installed(false);
@@ -1286,10 +1364,12 @@ pub struct WalletEnrollmentItem {
     /// Bounded by 16,384.
     pub length: usize,
 }
-/// Typed native enrollment actions. Unused fields must be empty.
+/// Typed native enrollment actions. Unused fields must be empty. The account key is
+/// required (32 bytes) exactly for the selectors that reach account authorization: 0 begin,
+/// 1 authorize, 5 retain E5, 8 open from retained E5/E6 and 12 open from a persisted E6.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct WalletEnrollmentRequest {
+pub struct WalletEnrollmentRequestWithAccountKey {
     /// 0 begin(E1/account/asset),1 authorize(signature),2 status,3 Android(`KeyMint` chain only),
     /// 4 Apple(keyid/attestation/assertion),5 retain E5(signature),6 E6(result),7 load runtime,8 original open from retained E5/E6.
     pub selector: u32,
@@ -1301,6 +1381,12 @@ pub struct WalletEnrollmentRequest {
     pub second: *const u8,
     /// Exact second length.
     pub second_length: usize,
+    /// The account's 32-byte Ed25519 public key for selectors 0, 1, 5, 8 and 12, after the
+    /// account original of selectors 0 and 12; null for every other selector. Native checks
+    /// it against the account (`specs/account_id_commitment.md` section 6.5).
+    pub account_public_key: *const u8,
+    /// Exactly 32 for selectors 0, 1, 5, 8 and 12; zero otherwise.
+    pub account_public_key_length: usize,
     /// Third exact original according to selector.
     pub third: *const u8,
     /// Exact third length.
@@ -1323,9 +1409,9 @@ pub struct WalletEnrollmentRequest {
 /// # Safety
 /// Request and each bounded item/input must be readable; output writable and unallocated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn connect_norito_kagemusha_wallet_enrollment_v1(
+pub unsafe extern "C" fn connect_norito_kagemusha_wallet_enrollment_with_account_key_v1(
     runtime: u64,
-    request: *const WalletEnrollmentRequest,
+    request: *const WalletEnrollmentRequestWithAccountKey,
     out: *mut WalletResult,
 ) -> i32 {
     unsafe {
@@ -1343,6 +1429,10 @@ pub unsafe extern "C" fn connect_norito_kagemusha_wallet_enrollment_v1(
                 .into_iter()
                 .zip(bounds)
                 .any(|(length, bound)| length > bound)
+                || request.account_public_key_length > 32
+                // The absent key is exactly null with zero length; a non-null pointer with zero
+                // length is not the absent form (header and spec section 6.7).
+                || (request.account_public_key_length == 0 && !request.account_public_key.is_null())
             {
                 return Err(Failure::code(INVALID));
             }
@@ -1368,6 +1458,11 @@ pub unsafe extern "C" fn connect_norito_kagemusha_wallet_enrollment_v1(
                     input(request.second, request.second_length, bounds[1])?,
                     input(request.third, request.third_length, bounds[2])?,
                 ],
+                input(
+                    request.account_public_key,
+                    request.account_public_key_length,
+                    32,
+                )?,
                 &chain,
             )?;
             enrollment::call(runtime, action)

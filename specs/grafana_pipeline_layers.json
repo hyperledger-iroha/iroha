@@ -49,10 +49,10 @@
     },
     {
       "type": "stat",
-      "title": "DAG Vertices / Edges",
+      "title": "Global Block Inputs / Input Slots",
       "targets": [
-        { "expr": "pipeline_dag_vertices", "legendFormat": "vertices" },
-        { "expr": "pipeline_dag_edges", "legendFormat": "edges" }
+        { "expr": "sumeragi_global_work_block_inputs", "legendFormat": "inputs" },
+        { "expr": "sumeragi_global_work_input_slots", "legendFormat": "slots" }
       ],
       "gridPos": { "h": 6, "w": 12, "x": 0, "y": 24 }
     },

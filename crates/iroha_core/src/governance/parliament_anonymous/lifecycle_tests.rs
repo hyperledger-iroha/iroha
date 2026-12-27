@@ -6,7 +6,7 @@ use iroha_data_model::governance::{
     anonymous_ballot::{AnonymousClosePhaseEarlyV1, ParliamentLifecycleParametersV1},
     types::{
         AssignmentId, BeaconSessionId, BodyElectionAttemptId, BodyInstanceId,
-        parliament_quorum_seats_v1,
+        checked_parliament_candidate_root_v1, parliament_quorum_seats_v1,
     },
 };
 
@@ -75,6 +75,85 @@ fn seats(driver: &Driver, body: ParliamentBody, count: usize) -> Vec<(Assignment
         .take(count)
         .map(|seat| (seat.assignment_id, seat.member.clone()))
         .collect()
+}
+
+#[test]
+fn anonymous_bond_tracks_open_generations_then_only_sealed_seats_until_termination() {
+    let mut driver = drawn(40);
+    let body = ParliamentBody::PolicyJury;
+    assert!(
+        driver
+            .citizens
+            .iter()
+            .all(|member| driver.state.retains_citizenship_bond(member))
+    );
+    driver.answer(body, Answer::Primaries);
+    // Other bodies fail to seat. Their snapshots release when they close, even while
+    // they can retry. The sealed jury alone retains its assigned members.
+    driver.step();
+    let jurors = seats(&driver, body, usize::from(JURY_SEATS));
+    assert_eq!(jurors.len(), usize::from(JURY_SEATS));
+    for member in &driver.citizens {
+        assert_eq!(
+            driver.state.retains_citizenship_bond(member),
+            jurors.iter().any(|(_, juror)| juror == member)
+        );
+    }
+    let released = driver
+        .citizens
+        .iter()
+        .find(|member| !driver.state.retains_citizenship_bond(member))
+        .unwrap()
+        .clone();
+    driver.citizens.retain(|member| member != &released);
+    driver
+        .register_retry()
+        .expect("retry only the failed bodies");
+    assert!(!driver.state.retains_citizenship_bond(&released));
+    assert!(
+        driver
+            .citizens
+            .iter()
+            .all(|member| driver.state.retains_citizenship_bond(member))
+    );
+
+    for votes in [(20, 5, 0), (0, 0, 0)] {
+        let mut driver = Driver::at_policy_reflection(RiskTierV1::Standard);
+        let (_, juror) = seats(&driver, body, 1).pop().unwrap();
+        assert!(driver.state.retains_citizenship_bond(&juror));
+        driver
+            .close_ballot(body, votes)
+            .expect("close candidate ballot");
+        assert!(driver.state.is_terminal());
+        assert!(!driver.state.retains_citizenship_bond(&juror));
+    }
+}
+
+#[test]
+fn anonymous_bond_singleton_ends_at_supersession_or_exhaustion() {
+    let mut driver = bounded(16, 2, 1);
+    driver.qualify();
+    driver.register_initial();
+    let sole = driver.citizens[0].clone();
+    assert!(driver.state.retains_citizenship_bond(&sole));
+    driver.block(1);
+    driver.citizens = test_driver::citizens(2);
+    driver
+        .register_retry()
+        .expect("the second snapshot supersedes the singleton");
+    assert!(
+        driver
+            .citizens
+            .iter()
+            .all(|member| !driver.state.retains_citizenship_bond(member))
+    );
+    driver.block(1);
+    driver.citizens = vec![sole.clone()];
+    driver.register_retry().expect("last capacity evidence");
+    assert!(driver.state.retains_citizenship_bond(&sole));
+    driver.block(1);
+    assert!(driver.state.is_terminal());
+    assert!(!driver.state.retains_citizenship_bond(&sole));
 }
 
 #[test]
@@ -556,6 +635,100 @@ fn a_spent_retry_or_redraw_budget_rejects_the_attempt_at_the_failing_close() {
 }
 
 #[test]
+fn restore_stops_at_the_first_terminal_invitation_close() {
+    let mut driver = bounded(16, 0, 40);
+    driver.qualify();
+    driver.register_initial();
+    driver.advance_to_slot();
+    for body in initial_bodies() {
+        driver.answer(body, Answer::Nobody);
+    }
+    assert_eq!(driver.step().len(), 1);
+    driver.assert_restores();
+    let Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) =
+        driver.state.rejection()
+    else {
+        panic!("first empty roster must reject");
+    };
+    let end = exhaustion.at;
+    // There is no second terminal item. This includes a forged collision at the
+    // rejection position and a claim that a different body exhausted first.
+    for (first, second) in [
+        (end, end),
+        (end, driver.at(end.position + 1)),
+        (driver.at(end.position + 1), end),
+        (end, anchor(end.height + 1, 0, end.timestamp_ms + 1)),
+    ] {
+        let mut invalid = driver.state.clone();
+        let Some(AnonymousAttemptRejectionV1::SortitionExhausted(reason)) = &mut invalid.rejection
+        else {
+            unreachable!()
+        };
+        reason.at = first;
+        let elections = &mut invalid.generations[0].elections;
+        let closed = elections
+            .iter_mut()
+            .find_map(|e| e.closed.as_mut())
+            .unwrap();
+        closed.at = first;
+        let other = elections.iter_mut().find(|e| e.closed.is_none()).unwrap();
+        other.closed = Some(AnonymousElectionClosedV1 {
+            at: second,
+            no_roster: Some(AnonymousNoRosterKindV1::EmptyRoster),
+        });
+        assert_eq!(
+            invalid.validate(&network()),
+            Err(Error::Restore { field: "rejection" })
+        );
+    }
+
+    // A registration transaction is always after that height's pass.
+    let mut invalid = driver.state.clone();
+    invalid.generations[0].request_height = end.height;
+    assert_eq!(
+        invalid.validate(&network()),
+        Err(Error::Restore { field: "anchors" })
+    );
+}
+
+#[test]
+fn restore_bounds_other_live_items_by_the_rejection_position() {
+    let mut driver = bounded(16, 0, 40);
+    driver.qualify();
+    driver.register_initial();
+    driver.advance_to_slot();
+    let Item::CloseInvitations { body: first, .. } =
+        driver.state.lifecycle_items().unwrap()[0].item
+    else {
+        panic!("invitations are due");
+    };
+    driver.answer(first, Answer::Primaries);
+    driver.step();
+    driver.assert_restores();
+    let Some(AnonymousAttemptRejectionV1::SortitionExhausted(reason)) = driver.state.rejection()
+    else {
+        panic!("one successful seal followed by an empty roster");
+    };
+    let end = reason.at;
+    assert!(driver.state.bodies[&first].sealed_at.position < end.position);
+    for (at, field) in [
+        (end, "rejection"),
+        (driver.at(end.position + 1), "anchors"),
+        (anchor(end.height + 1, 0, end.timestamp_ms + 1), "anchors"),
+    ] {
+        let mut invalid = driver.state.clone();
+        let (generation, election) = invalid.active_election(first).unwrap();
+        invalid.generations[generation].elections[election]
+            .closed
+            .as_mut()
+            .unwrap()
+            .at = at;
+        invalid.bodies.get_mut(&first).unwrap().sealed_at = at;
+        assert_eq!(invalid.validate(&network()), Err(Error::Restore { field }));
+    }
+}
+
+#[test]
 fn capacity_evidence_counts_as_a_generation_and_its_exhaustion_waits_for_the_pass() {
     // Two citizens are below the binding jury's anonymity floor.
     let mut driver = bounded(16, 2, 2);
@@ -945,6 +1118,38 @@ fn absences_can_make_the_quorum_unreachable_before_reflection() {
     driver.assert_restores();
 }
 
+/// A juror who will not vote stays in the fixed seat count that sets the quorum: nothing
+/// records an absence of a binding jury, and no public finding decides one.
+#[test]
+fn a_binding_jury_records_no_absence_and_no_public_finding() {
+    let mut driver = sealed();
+    let id = driver.id();
+    let body = ParliamentBody::PolicyJury;
+    let instance = driver
+        .state
+        .sealed_body(body)
+        .expect("sealed")
+        .body_instance_id;
+    let (assignment, member) = seats(&driver, body, 1).remove(0);
+    driver.block(1_000);
+    let now = driver.now_ms;
+    let before = driver.state.clone();
+    assert_eq!(
+        driver
+            .state
+            .record_absence(id, instance, assignment, &member, now),
+        Err(Error::DecisionMode { body })
+    );
+    assert_eq!(
+        driver
+            .state
+            .endorse_public_finding(id, instance, FINDING_ROOT, &member, now),
+        Err(Error::DecisionMode { body })
+    );
+    assert_eq!(driver.state, before);
+    driver.assert_restores();
+}
+
 #[test]
 fn a_public_body_without_a_finding_at_its_window_rejects_the_attempt() {
     let mut driver = sealed();
@@ -1317,6 +1522,116 @@ fn every_new_deadline_is_checked_before_anything_changes() {
         Err(Error::Schedule)
     );
     assert_eq!(late_draw.state, before);
+}
+
+#[test]
+fn restored_registration_requires_qualification_to_have_ended_by_its_block() {
+    let mut driver = bounded(16, 16, 40);
+    driver.qualify();
+    driver.register_initial();
+    // The transaction can be in the block whose pass ended qualification.
+    driver.assert_restores();
+    let mut qualifying = driver.state.clone();
+    qualifying.attempt.stage = GovernanceStageV1::Qualification;
+    qualifying.qualification.ended = None;
+    assert_eq!(
+        qualifying.validate(&network()),
+        Err(Error::Restore {
+            field: "generations"
+        })
+    );
+    let mut after_registration = driver.state;
+    after_registration
+        .qualification
+        .ended
+        .as_mut()
+        .unwrap()
+        .height += 1;
+    assert_eq!(
+        after_registration.validate(&network()),
+        Err(Error::Restore {
+            field: "generations"
+        })
+    );
+}
+
+#[test]
+fn restore_checks_capacity_evidence_against_the_block_clock() {
+    let mut driver = bounded(16, 16, 2);
+    driver.qualify();
+    driver.register_initial();
+    let first_time = driver.now_ms;
+    let mut inconsistent = driver.state.clone();
+    inconsistent.generations[0].status = AnonymousGenerationStatusV1::CapacityEvidence {
+        recorded_at_ms: first_time + 1,
+    };
+    assert_eq!(
+        inconsistent.validate(&network()),
+        Err(Error::Restore { field: "anchors" })
+    );
+    driver.block(1_000);
+    driver.register_retry().unwrap();
+    driver.assert_restores();
+    let mut reversed = driver.state.clone();
+    reversed.generations[1].status = AnonymousGenerationStatusV1::CapacityEvidence {
+        recorded_at_ms: first_time - 1,
+    };
+    assert_eq!(
+        reversed.validate(&network()),
+        Err(Error::Restore { field: "anchors" })
+    );
+
+    // Recording evidence sets no pass deadline. Restore must accept exactly the time
+    // the transaction accepted, even at the endpoint of the reducer's u64 time domain.
+    driver.block(u64::MAX - driver.now_ms);
+    driver.register_retry().unwrap();
+    driver.assert_restores();
+}
+
+#[test]
+fn only_a_confirmation_retry_can_record_insufficient_electorate_evidence() {
+    let mut driver = Driver::at_policy_reflection(RiskTierV1::Standard);
+    assert_eq!(
+        driver.close_ballot(ParliamentBody::PolicyJury, (13, 12, 0)),
+        Ok(AnonymousBallotDecisionV1::ConfirmationRequired)
+    );
+    // Rebind the complete request to two disjoint candidates. This would have ended
+    // the attempt at Policy closure, never entered the Confirmation stage.
+    let mut invalid = driver.state.clone();
+    let generation = invalid.generations.last_mut().unwrap();
+    generation.candidates.truncate(2);
+    generation.status = AnonymousGenerationStatusV1::CapacityEvidence {
+        recorded_at_ms: driver.now_ms,
+    };
+    let request = &mut generation.elections[0].request;
+    request.candidate_count = 2;
+    request.candidate_root = checked_parliament_candidate_root_v1(
+        driver.id(),
+        ParliamentBody::ConfirmationJury,
+        &generation.candidates,
+    )
+    .unwrap();
+    request.id = request.canonical_id_checked_v1().unwrap();
+    assert_eq!(
+        invalid.validate(&network()),
+        Err(Error::Restore {
+            field: "generations"
+        })
+    );
+
+    // The real first generation drew but nobody answered. A smaller later snapshot
+    // is evidence and must remain restorable.
+    driver.advance_to_slot();
+    driver.step();
+    driver.citizens.truncate(2);
+    assert!(matches!(
+        driver.register_retry(),
+        Ok(AnonymousRegistrationV1::CapacityEvidence {
+            exhausted: false,
+            ..
+        })
+    ));
+    driver.assert_restores();
 }
 
 #[test]

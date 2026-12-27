@@ -1,13 +1,11 @@
-//! Tests for the TapeWalker-based JSON Reader/Token API.
+//! Tests for the input-borrowing JSON token stream.
 #![cfg(feature = "json")]
 use norito::json::{Reader, Token};
 fn collect_tokens(input: &str) -> Vec<Token<'_>> {
-    let mut rdr = Reader::new(input);
-    let mut toks = Vec::new();
-    while let Some(tok) = rdr.next().expect("tokenize") {
-        toks.push(tok);
-    }
-    toks
+    Reader::new(input)
+        .tokens()
+        .collect::<Result<_, _>>()
+        .expect("tokenize")
 }
 #[test]
 fn reader_tokens_basic() {
@@ -32,88 +30,38 @@ fn reader_tokens_basic() {
         EndArray,
         EndObject,
     ];
-    assert_eq!(toks.len(), expect.len(), "token count mismatch: {toks:?}");
-    // Compare discriminants and important payloads
-    for (i, (a, b)) in toks.iter().zip(expect.iter()).enumerate() {
-        match (a, b) {
-            (StartObject, StartObject)
-            | (EndObject, EndObject)
-            | (StartArray, StartArray)
-            | (EndArray, EndArray)
-            | (Null, Null) => {}
-            (Bool(x), Bool(y)) => assert_eq!(x, y, "bool mismatch at {i}"),
-            (Number(x), Number(y)) => assert_eq!(x, y, "number mismatch at {i}"),
-            (StringBorrowed(x), StringBorrowed(y)) => assert_eq!(x, y, "string mismatch at {i}"),
-            (KeyBorrowed(x), KeyBorrowed(y)) => assert_eq!(x, y, "key mismatch at {i}"),
-            other => panic!("token kind mismatch at {i}: {other:?}"),
-        }
-    }
+    assert_eq!(toks, expect);
 }
 #[test]
-fn reader_tokens_vs_serde_count() {
-    // Generate an array of objects with a large string payload and a small number field.
-    fn make_blob(n_objs: usize, payload_size: usize) -> String {
-        let mut s = String::with_capacity(n_objs * (payload_size + 64));
-        s.push('[');
-        for i in 0..n_objs {
-            if i != 0 {
-                s.push(',');
-            }
-            s.push('{');
-            s.push_str("\"payload\":");
-            s.push('"');
-            for _ in 0..payload_size {
-                s.push('x');
-            }
-            s.push('"');
-            s.push_str(",\"other\":");
-            s.push_str(&i.to_string());
-            s.push('}');
+fn reader_tokens_cover_every_object_in_an_array() {
+    use Token::*;
+    let payload = "x".repeat(64);
+    let input = (0..8)
+        .map(|i| format!(r#"{{"payload":"{payload}","other":{i}}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let input = format!("[{input}]");
+    let values: Vec<norito::json::Value> = norito::json::from_json(&input).unwrap();
+    assert_eq!(values.len(), 8);
+    let mut reader = Reader::new(&input);
+    let mut tokens = reader.tokens();
+    assert_eq!(tokens.next().transpose().unwrap(), Some(StartArray));
+    for (i, value) in values.iter().enumerate() {
+        let number = i.to_string();
+        assert_eq!(value["payload"].as_str(), Some(payload.as_str()));
+        for expected in [
+            StartObject,
+            KeyBorrowed("payload"),
+            StringBorrowed(&payload),
+            KeyBorrowed("other"),
+            Number(&number),
+            EndObject,
+        ] {
+            assert_eq!(tokens.next().unwrap().unwrap(), expected);
         }
-        s.push(']');
-        s
     }
-    let input = make_blob(8, 64);
-    let norito_count = {
-        let mut rdr = Reader::new(&input);
-        let mut c = 0usize;
-        while let Some(_tok) = rdr.next().expect("tokenize") {
-            c += 1;
-        }
-        c
-    };
-    let serde_count = {
-        let v: norito::json::Value = norito::json::from_json(&input).expect("norito decode");
-        fn walk(v: &norito::json::Value, c: &mut usize) {
-            use norito::json::Value;
-            match v {
-                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => *c += 1,
-                Value::Array(a) => {
-                    *c += 1;
-                    for x in a {
-                        walk(x, c)
-                    }
-                    *c += 1;
-                }
-                Value::Object(m) => {
-                    *c += 1;
-                    for val in m.values() {
-                        *c += 1;
-                        walk(val, c)
-                    }
-                    *c += 1;
-                }
-            }
-        }
-        let mut c = 0usize;
-        walk(&v, &mut c);
-        c
-    };
-    // Counts need not be equal (different tokenization granularity), but both must be > 0
-    assert!(
-        norito_count > 0 && serde_count > 0,
-        "zero tokens: norito={norito_count}, serde={serde_count}"
-    );
+    assert_eq!(tokens.next().transpose().unwrap(), Some(EndArray));
+    assert!(tokens.next().is_none());
 }
 #[test]
 fn reader_tokens_with_ws() {
@@ -132,18 +80,7 @@ fn reader_tokens_with_ws() {
         EndArray,
         EndObject,
     ];
-    assert_eq!(toks.len(), expect.len(), "token count mismatch: {toks:?}");
-    for (i, (a, b)) in toks.iter().zip(expect.iter()).enumerate() {
-        match (a, b) {
-            (StartObject, StartObject)
-            | (EndObject, EndObject)
-            | (StartArray, StartArray)
-            | (EndArray, EndArray) => {}
-            (Number(x), Number(y)) => assert_eq!(x, y, "number mismatch at {i}"),
-            (KeyBorrowed(x), KeyBorrowed(y)) => assert_eq!(x, y, "key mismatch at {i}"),
-            other => panic!("token kind mismatch at {i}: {other:?}"),
-        }
-    }
+    assert_eq!(toks, expect);
 }
 #[test]
 fn unescape_json_string_works() {
@@ -173,7 +110,6 @@ fn reader_value_with_surrogate_pair_unescapes() {
 }
 #[test]
 fn reader_handles_commas_and_colons() {
-    // Ensure Reader progresses across punctuation even if tape index desyncs.
     let s = r#"{"a":1,"b":2}"#;
     let toks = collect_tokens(s);
     assert!(!toks.is_empty());

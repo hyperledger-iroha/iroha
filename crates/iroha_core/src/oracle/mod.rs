@@ -318,11 +318,23 @@ mod tests {
     fn feed_id(name: &str) -> iroha_data_model::oracle::FeedId {
         iroha_data_model::oracle::FeedId(Name::from_str(name).expect("feed name"))
     }
-    fn oracle(name: &str, domain: &str) -> iroha_data_model::oracle::OracleId {
+    fn oracle_keypair(name: &str, domain: &str) -> KeyPair {
         let seed = format!("{name}:{domain}");
-        let keypair = KeyPair::try_from_seed(seed.into_bytes(), Algorithm::Ed25519)
-            .expect("test oracle seed derivation should succeed");
-        AccountId::new(keypair.public_key().clone())
+        KeyPair::try_from_seed(seed.into_bytes(), Algorithm::Ed25519)
+            .expect("test oracle seed derivation should succeed")
+    }
+    fn oracle(name: &str, domain: &str) -> iroha_data_model::oracle::OracleId {
+        AccountId::new(oracle_keypair(name, domain).public_key().clone())
+    }
+    /// The carried key of a sample provider (`specs/account_id_commitment.md` section 6.2).
+    fn sample_provider_key(
+        provider: &iroha_data_model::oracle::OracleId,
+    ) -> iroha_crypto::PublicKey {
+        ["alice", "bob"]
+            .into_iter()
+            .map(|name| oracle_keypair(name, "validators").public_key().clone())
+            .find(|key| &AccountId::new(key.clone()) == provider)
+            .expect("a sample provider")
     }
     fn sample_providers() -> Vec<iroha_data_model::oracle::OracleId> {
         vec![oracle("alice", "validators"), oracle("bob", "validators")]
@@ -363,10 +375,8 @@ mod tests {
             timestamp_ms: Some(1_700_000_000_123),
         };
         let signature = Signature::from_hex("00".repeat(128)).expect("signature hex");
-        Observation {
-            body,
-            signature: SignatureOf::from_signature(signature),
-        }
+        let provider_key = sample_provider_key(&body.provider_id);
+        Observation::new(body, SignatureOf::from_signature(signature), provider_key)
     }
     #[test]
     fn aggregator_builds_report() {

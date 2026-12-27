@@ -13,6 +13,26 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Native Sumeragi suites. A committee uses one algorithm on every validator.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValidatorAlgorithmArg {
+    /// BLS-normal with aggregate signatures.
+    #[value(name = "bls_normal")]
+    BlsNormal,
+    /// ML-DSA-65 with individually verified signatures.
+    #[value(name = "ml-dsa")]
+    MlDsa,
+}
+
+impl From<ValidatorAlgorithmArg> for iroha_crypto::Algorithm {
+    fn from(value: ValidatorAlgorithmArg) -> Self {
+        match value {
+            ValidatorAlgorithmArg::BlsNormal => Self::BlsNormal,
+            ValidatorAlgorithmArg::MlDsa => Self::MlDsa,
+        }
+    }
+}
+
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConsensusModeArg {
     Permissioned,
@@ -32,6 +52,10 @@ pub(crate) enum LocalnetPerfProfileArg {
     Throughput10kPermissioned,
     #[value(name = "10k-npos")]
     Throughput10kNpos,
+    #[value(name = "20k-transfers")]
+    Transfer20k,
+    #[value(name = "20k-transfers-1s")]
+    Transfer20kOneSecond,
 }
 impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
     fn from(value: LocalnetPerfProfileArg) -> Self {
@@ -40,6 +64,10 @@ impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
                 LocalnetPerfProfile::Throughput10kPermissioned
             }
             LocalnetPerfProfileArg::Throughput10kNpos => LocalnetPerfProfile::Throughput10kNpos,
+            LocalnetPerfProfileArg::Transfer20k => LocalnetPerfProfile::Transfer20k,
+            LocalnetPerfProfileArg::Transfer20kOneSecond => {
+                LocalnetPerfProfile::Transfer20kOneSecond
+            }
         }
     }
 }
@@ -48,7 +76,7 @@ impl From<LocalnetPerfProfileArg> for LocalnetPerfProfile {
 /// Every validator owns the node data directory `nodes/peerN`, which `peerN.toml` names as
 /// `data_dir`: its keys are the owner-only files of `nodes/peerN/secrets/` and its state lives
 /// under `nodes/peerN/state/`, so no peer config holds a private key. `kagami docker
-/// --config-dir <DIR>` renders the same network as Docker Compose.
+/// --config-dir <DIR>` renders BLS-normal networks as Docker Compose.
 ///
 /// Sora networks, including the public Taira chain, come from `kagami sora-network generate`.
 #[derive(ClapArgs)]
@@ -56,6 +84,10 @@ pub struct Args {
     /// Number of peers to generate (minimum four).
     #[arg(long, short, value_name = "COUNT", default_value_t = NonZeroU16::new(4).unwrap())]
     peers: NonZeroU16,
+    /// Native Sumeragi suite. ML-DSA-65 also selects separate ML-DSA genesis and client keys.
+    /// NPoS still requires a threshold BLS beacon for epoch selection.
+    #[arg(long, value_enum, default_value = "bls_normal")]
+    validator_algorithm: ValidatorAlgorithmArg,
     /// Optional UTF-8 seed for deterministic development keys.
     ///
     /// Omit this option to generate independent keys from operating-system entropy.
@@ -68,7 +100,7 @@ pub struct Args {
     /// Account-address chain prefix written into genesis and client/peer configs.
     #[arg(long, value_name = "PREFIX")]
     chain_discriminant: Option<u16>,
-    /// Apply a localnet performance profile (10k TPS / 1s finality presets).
+    /// Sign the selected throughput profile into the generated developer genesis.
     #[arg(long, value_enum, value_name = "PROFILE")]
     perf_profile: Option<LocalnetPerfProfileArg>,
     /// Host to bind P2P and Torii listeners to (host/IP only, no port).
@@ -99,9 +131,12 @@ pub struct Args {
     #[arg(long, value_name = "ASSET_DEFINITION_ID")]
     asset_definition_id: Vec<String>,
     /// Override the immutable signed block cadence in milliseconds.
-    /// Leave unset to use the one-second localnet cadence.
+    /// Defaults to 100 ms with a throughput profile, or one second without a profile.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
+    /// Signed NPoS epoch length in blocks. NPoS requires at least three blocks per epoch.
+    #[arg(long, value_name = "BLOCKS")]
+    npos_epoch_blocks: Option<std::num::NonZeroU64>,
     /// Consensus mode to emit in genesis/configs.
     /// Defaults to `permissioned`; perf profiles select their own mode.
     #[arg(long, value_enum, value_name = "MODE")]
@@ -123,6 +158,7 @@ fn resolve_requested_consensus_mode(
 impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         let Self {
+            validator_algorithm,
             peers,
             seed,
             chain_id,
@@ -137,6 +173,7 @@ impl<T: Write> RunArgs<T> for Args {
             sample_asset,
             asset_definition_id,
             block_cadence_ms,
+            npos_epoch_blocks,
             consensus_mode,
         } = self;
         // Own the CLI seed in a zeroizing guard before any fallible request
@@ -171,10 +208,17 @@ impl<T: Write> RunArgs<T> for Args {
             out_dir,
             extra_accounts,
             assets,
+            npos_epoch_blocks,
             consensus_mode,
             block_cadence_ms,
         };
-        generate_localnet_with_chain(&opts, writer, Some(&chain_id), chain_discriminant)
+        generate_localnet_with_validators(
+            &opts,
+            writer,
+            Some(&chain_id),
+            chain_discriminant,
+            validator_algorithm.into(),
+        )
     }
 }
 
@@ -192,6 +236,29 @@ mod tests {
     struct TestArgs {
         #[command(flatten)]
         localnet: Args,
+    }
+
+    #[test]
+    fn validator_algorithm_selects_only_native_suites() {
+        let args = ["generate", "--out-dir", "example"];
+        let default = TestArgs::try_parse_from(args).unwrap().localnet;
+        assert_eq!(
+            default.validator_algorithm,
+            ValidatorAlgorithmArg::BlsNormal
+        );
+        let parse = |algorithm| {
+            TestArgs::try_parse_from(args.into_iter().chain(["--validator-algorithm", algorithm]))
+        };
+        for (name, expected) in [
+            ("bls_normal", iroha_crypto::Algorithm::BlsNormal),
+            ("ml-dsa", iroha_crypto::Algorithm::MlDsa),
+        ] {
+            let selected = parse(name).unwrap().localnet.validator_algorithm;
+            assert_eq!(iroha_crypto::Algorithm::from(selected), expected);
+        }
+        for unsupported in ["ml-dsa-87", "ed25519", "bls_small"] {
+            assert!(parse(unsupported).is_err());
+        }
     }
 
     #[test]
@@ -263,9 +330,52 @@ mod tests {
 
     #[test]
     fn localnet_perf_profile_keeps_matching_consensus_mode() {
-        let mode =
-            resolve_requested_consensus_mode(None, Some(LocalnetPerfProfile::Throughput10kNpos));
-        assert_eq!(mode, SumeragiConsensusMode::Npos);
+        for (name, expected, mode, explicit) in [
+            (
+                "20k-transfers",
+                LocalnetPerfProfile::Transfer20k,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "20k-transfers-1s",
+                LocalnetPerfProfile::Transfer20kOneSecond,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "10k-permissioned",
+                LocalnetPerfProfile::Throughput10kPermissioned,
+                "permissioned",
+                SumeragiConsensusMode::Permissioned,
+            ),
+            (
+                "10k-npos",
+                LocalnetPerfProfile::Throughput10kNpos,
+                "npos",
+                SumeragiConsensusMode::Npos,
+            ),
+        ] {
+            for override_mode in [false, true] {
+                let mut args = vec![
+                    "kagami-localnet-test",
+                    "--out-dir",
+                    "/tmp/kagami-localnet-test",
+                    "--perf-profile",
+                    name,
+                ];
+                if override_mode {
+                    args.extend(["--consensus-mode", mode]);
+                }
+                let parsed = TestArgs::try_parse_from(args).unwrap().localnet;
+                let selected = parsed.perf_profile.map(LocalnetPerfProfile::from);
+                assert_eq!(selected, Some(expected));
+                assert_eq!(
+                    resolve_requested_consensus_mode(parsed.consensus_mode, selected),
+                    explicit
+                );
+            }
+        }
     }
     #[test]
     fn localnet_defaults_to_permissioned_without_perf_preset() {
@@ -275,6 +385,15 @@ mod tests {
 
     #[test]
     fn localnet_chain_discriminant_cli_generates_matching_native_artifacts() {
+        for algorithm in [
+            iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
+        ] {
+            assert_native_artifacts(algorithm);
+        }
+    }
+
+    fn assert_native_artifacts(algorithm: iroha_crypto::Algorithm) {
         let parent = tempfile::tempdir().expect("create isolated localnet parent");
         let private = iroha_fs::PrivateDirectory::open_or_create(parent.path().join("private"))
             .expect("create private localnet parent");
@@ -285,6 +404,8 @@ mod tests {
             output.to_str().expect("UTF-8 temporary path"),
             "--chain-discriminant",
             "369",
+            "--validator-algorithm",
+            algorithm.as_static_str(),
             "--seed",
             "isolated-native-chain-prefix",
             "--bind-host",
@@ -372,6 +493,10 @@ mod tests {
                 .parse()
                 .expect("native config accepts generated genesis and account prefix");
             assert_eq!(config.genesis.expected_hash, signed.hash());
+            assert_eq!(
+                config.common.key_pair.public_key().try_algorithm().unwrap(),
+                algorithm
+            );
             assert_eq!(
                 config.gov.bond_escrow_account,
                 iroha_config::parameters::defaults::governance::bond_escrow_account_id()

@@ -21,12 +21,14 @@ ROOT = Path(__file__).resolve().parents[1]
 # Reviewed against e954df4850: comparator compilation is restricted to tests and
 # diagnostics; both row geometries and the role-independent context are unchanged.
 # The BAVC and VOLE differences are confined to test helpers, not this predicate.
+# The later VOLE change transposes the lifted columns in 8 by 8 bit tiles and adds
+# tests. The opening delegation below is unchanged and starts 17 lines later.
 PINNED = {
     "crates/iroha_parliament_ballot_proof/src/profile.rs": "1e1d5e5b40208c06934199b79a2b1b0551c362bab864f0d17ea0c4f9ab385678",
     "crates/iroha_zkp_vole/src/params.rs": "41d18d1bf137496db8bd858bc291e48684c11122c03834828d54d3b6ae8cabba",
     "crates/iroha_zkp_vole/src/bavc.rs": "b6cae7b82973325d3342434201188192896ad5686029f005bedbf06fc4e0f0fd",
     "crates/iroha_zkp_vole/src/proof.rs": "f87a7282a56dd75e774edd7082aad132b7267ca075132003c597123d310cf1cc",
-    "crates/iroha_zkp_vole/src/vole.rs": "b684143fb2d9df535670e44080af932d10357fe211c5990a29782b9b91126a8e",
+    "crates/iroha_zkp_vole/src/vole.rs": "bea11529a1c5e5b400809a60c71f438c4f9c695dd86bfec0deb4db98dfca6f1b",
     "crates/iroha_zkp_vole/src/variant.rs": "50d8c414309f5ccc315181abefbdabe79ed092f0644dc72e04596c93c58059b9",
     "scripts/check_parliament_ballot_security_ledger.py": "910e958898c465e70cda88e52cf8f61af05ba8cd343a82812fa1ba103600a359",
     "specs/parliament_ballot_b6_hybrid_driver.md": "a95739b192f2a431cbf2a95c6964817137a6c5e0856121b20d4465a036f5835a",
@@ -47,7 +49,7 @@ REFERENCES = [
     ("crates/iroha_zkp_vole/src/bavc.rs", 1125, 1149, "length, grinding suffix and low-bit-first decode"),
     ("crates/iroha_zkp_vole/src/proof.rs", 301, 313, "extended context checks"),
     ("crates/iroha_zkp_vole/src/proof.rs", 617, 634, "retry predicate and bounded counter"),
-    ("crates/iroha_zkp_vole/src/vole.rs", 662, 674, "VOLE delegates opening to BAVC"),
+    ("crates/iroha_zkp_vole/src/vole.rs", 679, 691, "VOLE delegates opening to BAVC"),
     ("crates/iroha_zkp_vole/src/variant.rs", 49, 54, "actual counter ceiling"),
     ("crates/iroha_zkp_vole/src/variant.rs", 146, 180, "extended construction eligibility"),
     ("scripts/check_parliament_ballot_security_ledger.py", 94, 98, "reused independent interleaved leaf listing"),

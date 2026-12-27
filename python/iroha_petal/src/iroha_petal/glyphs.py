@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 from typing import List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -193,6 +194,20 @@ def _capsule_span(
     return (lo, hi) if lo <= hi else None
 
 
+@lru_cache(maxsize=8192)
+def _stroke_spans(
+    glyph: int, y: float
+) -> Tuple[Tuple[Tuple[float, float], Optional[Tuple[float, float]]], ...]:
+    """Cache exact stroke intervals shared by tile columns and animation frames."""
+    spans = []
+    for ax, ay, bx, by, _dx, _dy, _length_sq in _SEGMENTS[glyph]:
+        outer = _capsule_span(ax, ay, bx, by, y, _RADIUS + _SLACK)
+        if outer is not None:
+            inner = _capsule_span(ax, ay, bx, by, y, _RADIUS - _SLACK)
+            spans.append((outer, inner))
+    return tuple(spans)
+
+
 def inked_flags(glyph: int, y: float, xs: Sequence[float]) -> bytearray:
     """One flag per point ``(xs[i], y)`` of the design grid (``xs`` ascending): ``1`` when
     :func:`is_inked` holds for it, ``0`` when not.
@@ -206,15 +221,11 @@ def inked_flags(glyph: int, y: float, xs: Sequence[float]) -> bytearray:
     count = len(xs)
     flags = bytearray(count)
     borderline: List[Tuple[int, int]] = []
-    for ax, ay, bx, by, _dx, _dy, _length_sq in segments:
-        outer = _capsule_span(ax, ay, bx, by, y, _RADIUS + _SLACK)
-        if outer is None:
-            continue
+    for outer, inner in _stroke_spans(glyph, y):
         first = bisect_left(xs, outer[0] - _SLACK)
         last = bisect_right(xs, outer[1] + _SLACK)
         if first >= last:
             continue
-        inner = _capsule_span(ax, ay, bx, by, y, _RADIUS - _SLACK)
         if inner is None:
             borderline.append((first, last))
             continue

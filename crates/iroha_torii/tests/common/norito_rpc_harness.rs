@@ -250,12 +250,17 @@ impl NoritoRpcHarness {
             .last_mut()
             .expect("sample query signature payload is non-empty");
         *last ^= 0xFF;
-        SignedQuery {
-            signature: iroha_data_model::query::QuerySignature(SignatureOf::from_signature(
+        let authority_key = signed
+            .authority_key()
+            .expect("the sample query carries its authority's key")
+            .to_witness();
+        SignedQuery::new(
+            iroha_data_model::query::QuerySignature(SignatureOf::from_signature(
                 Signature::from_bytes(&signature),
             )),
-            payload: signed.payload,
-        }
+            signed.payload,
+            authority_key,
+        )
         .encode_versioned()
     }
     /// Construct a bare signed-query payload used to assert legacy ingress rejection.

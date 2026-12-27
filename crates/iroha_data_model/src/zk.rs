@@ -1689,11 +1689,11 @@ mod tests {
         );
         assert_eq!(
             hex::encode(tx_digest.to_le_bytes()),
-            "f5ca14b54445acea75f775e4cc276310e88a6e73d50eac360603ee13a70dc6c95f1e2cdb5c15d277771c3077a5b9ea31"
+            "c9cba930d7280f68c900cd75d6d68b1311773fb7cbcaa0852a0bd2d9ec405d04f8b5728e71701f0276cc20f1035ae48b"
         );
         assert_eq!(
             hex::encode(replay_nullifier.as_bytes()),
-            "3a561ef8446963f7a969e59483443e8a5a58dccbc37f3d2fabe1acb46243cb4ff6fd1a2cbcd65feddd775cd01bc4486f"
+            "5bf851062460f2c352cbaaf1818ec5af469bbb4d300b13e78b40a75db2554975f78fbc713c317ca3a6e91db1d68cbfeb"
         );
     }
     #[test]

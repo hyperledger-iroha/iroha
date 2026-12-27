@@ -32,8 +32,17 @@ pub(super) trait Admission: Send {
     fn prepare_close(&mut self) -> Result<()> {
         Ok(())
     }
-    fn begin(&mut self, originals: [&[u8]; 4]) -> Result<Vec<u8>>;
-    fn finish(&mut self, signature: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)>;
+    /// Begin account admission from the four originals and the account's 32-byte key, which
+    /// the native owner checks against the account original (`specs/account_id_commitment.md`
+    /// section 6.5).
+    fn begin(&mut self, originals: [&[u8]; 4], account_public_key: &[u8; 32]) -> Result<Vec<u8>>;
+    /// Finish account admission: the key passes the section 6.5 checks and must be the key
+    /// begin retained before the signature is verified.
+    fn finish(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<(Box<dyn Wallet>, state::Scheduler)>;
     fn cancel(&mut self) -> Result<()>;
 }
 enum Phase<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> {
@@ -164,7 +173,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send
                 }
             };
         }
-        if let Action::BeginResult([original, account]) = action {
+        if let Action::BeginResult([original, account], account_public_key) = action {
             // This is bounded DATA projection, not enrollment authorization. The ordinary
             // original intake below verifies the credential/certificates, account and actual
             // retained hardware/journal state. A prior FI session/permit is not reused.
@@ -178,18 +187,21 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send
                 .to_vec();
             return Ok(Response {
                 kind: 15,
-                bytes: self.begin([&result.credential, &result.certificates, account, &asset])?,
+                bytes: self.begin(
+                    [&result.credential, &result.certificates, account, &asset],
+                    account_public_key,
+                )?,
                 ..Response::default()
             });
         }
-        if matches!(action, Action::BeginOpen) {
+        if let Action::BeginOpen(account_public_key) = action {
             let originals = self
                 .enrolled_originals
                 .clone()
                 .ok_or(Failure::code(CONFLICT))?;
             return Ok(Response {
                 kind: 15,
-                bytes: self.begin(originals.each_ref().map(Vec::as_slice))?,
+                bytes: self.begin(originals.each_ref().map(Vec::as_slice), account_public_key)?,
                 ..Response::default()
             });
         }
@@ -216,7 +228,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send
                 ..Response::default()
             });
         }
-        if let Action::Begin([_, _, asset]) = &action
+        if let Action::Begin([_, _, asset], _) = &action
             && self
                 .binding
                 .as_ref()
@@ -235,7 +247,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send
         }
         Ok(())
     }
-    fn begin(&mut self, originals: [&[u8]; 4]) -> Result<Vec<u8>> {
+    fn begin(&mut self, originals: [&[u8]; 4], account_public_key: &[u8; 32]) -> Result<Vec<u8>> {
         validate(originals)?;
         if let Some(binding) = &self.binding {
             binding.require(originals)?;
@@ -243,16 +255,21 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send
         let phase = self.phase.take().ok_or(Failure::code(CLOSED))?;
         let runtime = match phase {
             Phase::Pending(pending) => {
+                // The presented key passes the section 6.5 checks and must be the retained
+                // key before an issued challenge is returned again.
+                let checked = pending.require_account_key(account_public_key);
                 // Lost transport replies do not replace an actual issued challenge.
-                let same = pending.matches_originals(originals);
+                let same =
+                    checked.is_ok() && pending.matches_originals(originals, account_public_key);
                 let challenge = same.then(|| pending.challenge().to_vec());
                 self.phase = Some(Phase::Pending(pending));
+                checked.map_err(state::NativeOpenErrorV1::Intake)?;
                 return challenge.ok_or(Failure::code(CONFLICT));
             }
             Phase::Ready(runtime) => runtime,
         };
         let [credential, certificates, account, asset] = originals;
-        match runtime.begin(credential, certificates, account, asset) {
+        match runtime.begin(credential, certificates, account, account_public_key, asset) {
             Ok(pending) => {
                 let challenge = pending.challenge().to_vec();
                 self.phase = Some(Phase::Pending(Box::new(pending)));
@@ -265,15 +282,19 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: OriginalSourceV1 + Send
             }
         }
     }
-    fn finish(&mut self, signature: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
+    fn finish(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
         let phase = self.phase.take().ok_or(Failure::code(CLOSED))?;
         let Phase::Pending(pending) = phase else {
             self.phase = Some(phase);
             return Err(Failure::code(INVALID));
         };
-        // Every ordinary intake/signature refusal retains this SAME actual challenge.
+        // Every ordinary key/intake/signature refusal retains this SAME actual challenge.
         // Explicit cancellation alone selects the separate abandonment path.
-        match pending.finish(signature) {
+        match pending.finish(account_public_key, signature) {
             Ok(wallet) => {
                 let scheduler = wallet.scheduler();
                 Ok((
@@ -338,7 +359,11 @@ pub(super) fn runtime(id: u64) -> Result<Arc<RuntimeOwner>> {
     owner.closing.require_open()?;
     Ok(owner)
 }
-pub(crate) fn begin(id: u64, originals: [&[u8]; 4]) -> Result<Response> {
+pub(crate) fn begin(
+    id: u64,
+    originals: [&[u8]; 4],
+    account_public_key: &[u8; 32],
+) -> Result<Response> {
     validate(originals)?;
     let owner = runtime(id)?;
     let mut guard = owner
@@ -355,7 +380,7 @@ pub(crate) fn begin(id: u64, originals: [&[u8]; 4]) -> Result<Response> {
         return Err(Failure::code(CONFLICT));
     }
     let admission = guard.as_deref_mut().ok_or(Failure::code(CLOSED))?;
-    let bytes = custody_transaction(|| admission.begin(originals))?;
+    let bytes = custody_transaction(|| admission.begin(originals, account_public_key))?;
     Ok(Response {
         kind: 15,
         sequence: u128::from(id),
@@ -363,7 +388,9 @@ pub(crate) fn begin(id: u64, originals: [&[u8]; 4]) -> Result<Response> {
         ..Response::default()
     })
 }
-pub(crate) fn finish(id: u64, signature: &[u8]) -> Result<Response> {
+/// Finish account admission. A runtime already promoted by an earlier finish consumed its
+/// account authorization there; a retry only restarts its worker and reads no key.
+pub(crate) fn finish(id: u64, account_public_key: &[u8; 32], signature: &[u8]) -> Result<Response> {
     let owner = {
         let selected = registry().lock().map_err(|_| Failure::code(INTERNAL))?;
         if let Some(owner) = selected.owners.get(&id) {
@@ -384,7 +411,7 @@ pub(crate) fn finish(id: u64, signature: &[u8]) -> Result<Response> {
             },
         ))?
     };
-    finish_with(registry(), owner, id, signature)
+    finish_with(registry(), owner, id, account_public_key, signature)
 }
 fn opened(id: u64) -> Response {
     Response {
@@ -397,11 +424,17 @@ fn finish_with(
     registry: &Mutex<Registry>,
     owner: Arc<RuntimeOwner>,
     id: u64,
+    account_public_key: &[u8; 32],
     signature: &[u8],
 ) -> Result<Response> {
-    finish_with_start(registry, owner, id, signature, |owner| {
-        owner.background.start(owner)
-    })
+    finish_with_start(
+        registry,
+        owner,
+        id,
+        account_public_key,
+        signature,
+        |owner| owner.background.start(owner),
+    )
 }
 
 // The start seam keeps promotion/failure tests on this same ownership path. It never
@@ -410,6 +443,7 @@ fn finish_with_start(
     registry: &Mutex<Registry>,
     owner: Arc<RuntimeOwner>,
     id: u64,
+    account_public_key: &[u8; 32],
     signature: &[u8],
     start: impl FnOnce(&Arc<Owner>) -> Result<()>,
 ) -> Result<Response> {
@@ -443,7 +477,7 @@ fn finish_with_start(
             let completed = admission
                 .as_deref_mut()
                 .ok_or(Failure::code(CLOSED))?
-                .finish(signature)?;
+                .finish(account_public_key, signature)?;
             *retained = Some(completed);
             admission.take();
             Ok(())
@@ -746,10 +780,14 @@ pub(super) mod installation_data {
         _binding: Token,
     }
     impl Admission for DataAdmission {
-        fn begin(&mut self, _: [&[u8]; 4]) -> Result<Vec<u8>> {
+        fn begin(&mut self, _: [&[u8]; 4], _: &[u8; 32]) -> Result<Vec<u8>> {
             Err(Failure::code(INVALID))
         }
-        fn finish(&mut self, _: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
+        fn finish(
+            &mut self,
+            _: &[u8; 32],
+            _: &[u8],
+        ) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
             Err(Failure::code(INVALID))
         }
         fn cancel(&mut self) -> Result<()> {
@@ -804,7 +842,7 @@ mod tests {
             assert!(validate(originals).is_err());
         }
         assert_eq!(
-            begin(u64::MAX, [&[1]; 4]).unwrap_err().status,
+            begin(u64::MAX, [&[1]; 4], &[7; 32]).unwrap_err().status,
             ARTIFACTS_UNAVAILABLE
         );
     }
@@ -830,13 +868,17 @@ mod tests {
                 ..Response::default()
             })
         }
-        fn begin(&mut self, _: [&[u8]; 4]) -> Result<Vec<u8>> {
+        fn begin(&mut self, _: [&[u8]; 4], _: &[u8; 32]) -> Result<Vec<u8>> {
             Err(Failure::code(INVALID))
         }
         fn cancel(&mut self) -> Result<()> {
             Err(Failure::code(INVALID))
         }
-        fn finish(&mut self, _: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
+        fn finish(
+            &mut self,
+            _: &[u8; 32],
+            _: &[u8],
+        ) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some((entered, resume)) = &self.barriers {
                 entered.wait();
@@ -889,10 +931,14 @@ mod tests {
         _originals: RegistrationOriginals<RegistrationDataToken, RegistrationDataToken>,
     }
     impl Admission for RegistrationDataAdmission {
-        fn begin(&mut self, _: [&[u8]; 4]) -> Result<Vec<u8>> {
+        fn begin(&mut self, _: [&[u8]; 4], _: &[u8; 32]) -> Result<Vec<u8>> {
             Err(Failure::code(INVALID))
         }
-        fn finish(&mut self, _: &[u8]) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
+        fn finish(
+            &mut self,
+            _: &[u8; 32],
+            _: &[u8],
+        ) -> Result<(Box<dyn Wallet>, state::Scheduler)> {
             Err(Failure::code(INVALID))
         }
         fn cancel(&mut self) -> Result<()> {
@@ -1029,7 +1075,7 @@ mod tests {
             panic!("injected local registry poison");
         }));
         assert_eq!(
-            finish_with(&registry, owner.clone(), 1, &[1; 64])
+            finish_with(&registry, owner.clone(), 1, &[7; 32], &[1; 64])
                 .unwrap_err()
                 .status,
             INTERNAL
@@ -1038,17 +1084,19 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert!(owner.finished.lock().unwrap().is_some());
         registry.clear_poison();
-        let result = finish_with(&registry, owner.clone(), 1, &[]).unwrap();
+        let result = finish_with(&registry, owner.clone(), 1, &[7; 32], &[]).unwrap();
         assert_eq!((result.kind, result.sequence), (16, 1));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Lose the successful response and retry the retained runtime capability.
-        let replay = finish_with(&registry, owner.clone(), 1, &[]).unwrap();
+        let replay = finish_with(&registry, owner.clone(), 1, &[7; 32], &[]).unwrap();
         assert_eq!((replay.kind, replay.sequence), (16, 1));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         closing::close_with(&registry, 1).unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(
-            finish_with(&registry, owner, 1, &[]).unwrap_err().status,
+            finish_with(&registry, owner, 1, &[7; 32], &[])
+                .unwrap_err()
+                .status,
             CLOSED
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1057,13 +1105,20 @@ mod tests {
     fn worker_start_failure_keeps_promoted_custody_and_retries_the_same_owner() {
         let (registry, runtime, calls, drops) = local_runtime(None);
         let mut admitted = None;
-        let failure = finish_with_start(&registry, Arc::clone(&runtime), 1, &[1; 64], |owner| {
-            assert!(registry.try_lock().is_ok());
-            assert!(runtime.admission.try_lock().is_ok());
-            assert!(runtime.finished.try_lock().is_ok());
-            admitted = Some(Arc::clone(owner));
-            Err(Failure::code(RESOURCE))
-        })
+        let failure = finish_with_start(
+            &registry,
+            Arc::clone(&runtime),
+            1,
+            &[7; 32],
+            &[1; 64],
+            |owner| {
+                assert!(registry.try_lock().is_ok());
+                assert!(runtime.admission.try_lock().is_ok());
+                assert!(runtime.finished.try_lock().is_ok());
+                admitted = Some(Arc::clone(owner));
+                Err(Failure::code(RESOURCE))
+            },
+        )
         .unwrap_err();
         assert_eq!(failure.status, RESOURCE);
         let admitted = admitted.unwrap();
@@ -1076,14 +1131,15 @@ mod tests {
         }
         assert!(runtime.admission.lock().unwrap().is_none());
         assert!(runtime.finished.lock().unwrap().is_none());
-        let result = finish_with_start(&registry, Arc::clone(&runtime), 1, &[], |owner| {
-            assert!(Arc::ptr_eq(owner, &admitted));
-            assert!(registry.try_lock().is_ok());
-            assert!(runtime.admission.try_lock().is_ok());
-            assert!(runtime.finished.try_lock().is_ok());
-            owner.background.start(owner)
-        })
-        .unwrap();
+        let result =
+            finish_with_start(&registry, Arc::clone(&runtime), 1, &[7; 32], &[], |owner| {
+                assert!(Arc::ptr_eq(owner, &admitted));
+                assert!(registry.try_lock().is_ok());
+                assert!(runtime.admission.try_lock().is_ok());
+                assert!(runtime.finished.try_lock().is_ok());
+                owner.background.start(owner)
+            })
+            .unwrap();
         assert_eq!((result.kind, result.sequence), (16, 1));
         let status = admitted.background.status().unwrap();
         assert_ne!(status.detail & 3, 0, "discovery starts without activity");
@@ -1108,7 +1164,7 @@ mod tests {
         let admitted = owner(id).unwrap();
         assert_eq!(admitted.background.status().unwrap().detail, 0);
         for _ in 0..2 {
-            let result = finish(id, &[]).unwrap();
+            let result = finish(id, &[7; 32], &[]).unwrap();
             assert_eq!((result.kind, result.sequence), (16, u128::from(id)));
             assert!(Arc::ptr_eq(&owner(id).unwrap(), &admitted));
             assert_ne!(admitted.background.status().unwrap().detail & 3, 0);
@@ -1127,7 +1183,7 @@ mod tests {
         let finishing = {
             let registry = registry.clone();
             let owner = owner.clone();
-            std::thread::spawn(move || finish_with(&registry, owner, 1, &[1; 64]))
+            std::thread::spawn(move || finish_with(&registry, owner, 1, &[7; 32], &[1; 64]))
         };
         entered.wait();
         let close_registry = Arc::clone(&registry);
@@ -1168,7 +1224,7 @@ mod tests {
             assert!(owner.admission.lock().unwrap().is_some());
             assert_eq!(drops.load(Ordering::SeqCst), 0);
             assert_eq!(
-                finish_with(&registry, Arc::clone(&owner), 1, &[1; 64])
+                finish_with(&registry, Arc::clone(&owner), 1, &[7; 32], &[1; 64])
                     .unwrap_err()
                     .status,
                 CLOSED

@@ -20,7 +20,7 @@ import "sccp-storage"
 contract SccpConsumedBucket {
     author: "Hyperledger Iroha"
     version: "1.0.0"
-    description: "SCCP v1 consumption bucket: 512 outbound-nonce flags of one Taira XOR minter"
+    description: "SCCP v1 consumption bucket: 512 outbound-nonce flags of one minter"
     storage: BucketStorage
     incomingMessages: BucketMessage
 }

@@ -106,7 +106,9 @@ fn original_local_payload_signature_refusal_keeps_job_and_exact_release_owner() 
             .try_reserve_bytes(budget.limit_bytes() - floor - (demand - 1))
             .unwrap();
         let occupied = budget.reserved_bytes();
-        let error = worker.finish_payload_build().unwrap_err();
+        let error = worker
+            .finish_payload_build(Some(expected.len()))
+            .unwrap_err();
         let PublicationError::Deferred(ref returned) = error else {
             panic!("local signature preparation must return its exact original refusal: {error:?}");
         };
@@ -157,7 +159,7 @@ fn original_local_payload_signature_refusal_keeps_job_and_exact_release_owner() 
             assert!(worker.finishing.is_none());
             assert!(worker.recovery.is_none());
             assert!(events.try_recv().is_err());
-            let again = worker.finish_payload_build().unwrap_err();
+            let again = worker.finish_payload_build(None).unwrap_err();
             let PublicationError::Deferred(again) = again else {
                 panic!("same signature preparation must defer");
             };
@@ -179,7 +181,7 @@ fn original_local_payload_signature_refusal_keeps_job_and_exact_release_owner() 
             registration.poll_wait(&release, &mut context),
             Poll::Ready(())
         );
-        let bytes = worker.finish_payload_build().unwrap();
+        let bytes = worker.finish_payload_build(None).unwrap();
         let bytes = bytes.unwrap();
         assert!(bytes.admitted_to(&budget));
         assert_eq!(bytes.as_slice(), expected);
@@ -219,7 +221,7 @@ fn original_local_payload_wire_refusal_retains_completed_leaf_without_repreparat
         let occupied = budget.reserved_bytes();
         for _ in 0..2 {
             assert!(matches!(
-                worker.finish_payload_build(),
+                worker.finish_payload_build(None),
                 Err(PublicationError::Retryable(_))
             ));
             let retained = worker.payload_build.as_ref().unwrap();
@@ -240,7 +242,7 @@ fn original_local_payload_wire_refusal_retains_completed_leaf_without_repreparat
             assert!(events.try_recv().is_err());
         }
         drop(pressure);
-        let bytes = worker.finish_payload_build().unwrap();
+        let bytes = worker.finish_payload_build(None).unwrap();
         let bytes = bytes.unwrap();
         assert!(bytes.admitted_to(&budget));
         assert_eq!(bytes.as_slice(), expected);

@@ -188,6 +188,53 @@ fn snapshot_index_nested_objects_unwind_and_schema_failures_reclaim_original_cus
 }
 
 #[test]
+fn source_order_refuses_reordered_unknown_and_missing_keys_distinctly() {
+    let order = |error: Result<(), json::Error>| {
+        matches!(error, Err(json::Error::InvalidField { ref field, ref message })
+            if field == "state" && message.contains("canonical schema order"))
+    };
+    let unknown = |error: Result<(), json::Error>, key: &str| {
+        matches!(error, Err(json::Error::InvalidField { ref field, ref message })
+            if field == key && message.contains("unknown field"))
+    };
+    let missing = |error: Result<(), json::Error>, key: &str| {
+        let Err(json::Error::MissingField { field }) = error else {
+            return false;
+        };
+        field == key
+    };
+    let budget = AllocationBudget::new(1 << 16);
+    // The admitted index of a signed snapshot and the test-only source-order fixture agree.
+    let admitted =
+        SnapshotJsonMap::parse_admitted(r#"{"a":0,"b":1}"#, "state", &["a", "b", "c"], &budget)
+            .unwrap();
+    let fixture = SnapshotJsonMap::parse(r#"{"a":0,"b":1}"#, "state").unwrap();
+    for map in [&admitted, &fixture] {
+        map.require_source_order(&["a", "b"], "state").unwrap();
+        // Every expected key is present, in the wrong order.
+        assert!(order(map.require_source_order(&["b", "a"], "state")));
+        // An unexpected extra key is refused by name before any other check.
+        assert!(unknown(
+            map.require_source_order(&["a"], "state"),
+            "state.b"
+        ));
+        assert!(unknown(
+            map.require_source_order(&["c", "a"], "state"),
+            "state.b"
+        ));
+        // An expected key that is absent is reported as missing, not as an order refusal.
+        assert!(missing(
+            map.require_source_order(&["a", "c", "b"], "state"),
+            "state.c"
+        ));
+        assert!(missing(
+            map.require_source_order(&["c", "b", "a"], "state"),
+            "state.c"
+        ));
+    }
+}
+
+#[test]
 fn snapshot_comparison_streams_hash_keys_and_nested_values_without_scratch() {
     let hash = iroha_crypto::Hash::new(b"snapshot comparison hash");
     let value = BTreeMap::from([(hash, vec![hash])]);
@@ -298,8 +345,7 @@ fn snapshot_index_is_sized_by_its_schema_not_the_input_entry_count() {
         SnapshotJsonMap::parse_admitted(r#"{"a":0}"#, "state", &["a", "b"], &original).unwrap();
     assert!(matches!(
         short.require_source_order(&["a", "b"], "state"),
-        Err(json::Error::InvalidField { ref field, ref message })
-            if field == "state" && message.contains("canonical schema order")
+        Err(json::Error::MissingField { ref field }) if field == "state.b"
     ));
     drop(short);
     assert_eq!(original.reserved_bytes(), 0);
@@ -395,18 +441,21 @@ fn admitted_world_decoder_rejects_reordered_missing_and_unknown_fields_itself() 
         iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
     );
     // Both objects index admitted known fields; only the World decoder sees the schema.
-    for source in [render(&reordered), render(&missing)] {
+    let missing_field = format!("world.{}", entries[1].0);
+    for (source, reordering) in [(render(&reordered), true), (render(&missing), false)] {
         let map = SnapshotJsonMap::parse_world_fixture(&source).unwrap();
         let error = match parse_world(&budget, map, &seed) {
             Ok(_) => panic!("the World decoder itself must reject noncanonical admitted fields"),
             Err(error) => error,
         };
         assert!(
-            matches!(
-                &error,
-                StateRestoreError::Serialization(json::Error::InvalidField { field, message })
-                    if field == "world" && message.contains("canonical schema order")
-            ),
+            match &error {
+                StateRestoreError::Serialization(json::Error::InvalidField { field, message }) =>
+                    reordering && field == "world" && message.contains("canonical schema order"),
+                StateRestoreError::Serialization(json::Error::MissingField { field }) =>
+                    !reordering && *field == missing_field,
+                _ => false,
+            },
             "{error:?}"
         );
     }
@@ -558,12 +607,17 @@ fn a_world_without_its_uninstalled_members_restores_them_empty() {
                 .expect("uninstalled members")
                 .members;
         uninstalled.sort_unstable();
-        let mut added = [TABLE, CELL, "world.runtime_generic_values"]
-            .map(|field| field.strip_prefix("world.").unwrap());
+        // The profile-owned generic carrier backing stays uninstalled beside the addition's.
+        let mut added = [
+            TABLE,
+            CELL,
+            crate::runtime::catalog::generic_carriers::STORAGE_OWNER,
+        ]
+        .map(|field| field.strip_prefix("world.").unwrap());
         added.sort_unstable();
         assert_eq!(
             uninstalled, added,
-            "the test addition and the independent generic-carrier backing stay uninstalled"
+            "the members an addition adds stay uninstalled until a change set activates it"
         );
         let members = json_object_members(&encoded).unwrap();
         let written: Vec<String> = members
@@ -603,24 +657,13 @@ fn a_world_without_its_uninstalled_members_restores_them_empty() {
             );
         }
 
-        // Restore each forbidden member separately, with the others still absent.
-        for member in uninstalled.iter().copied() {
-            let with_member = members
-                .iter()
-                .filter(|(key, _)| *key == member || !uninstalled.contains(key))
-                .map(|(key, raw)| format!("\"{key}\":{raw}"))
-                .collect::<Vec<_>>();
-            let with_member = format!("{{{}}}", with_member.join(","));
-            let mut map = SnapshotJsonMap::parse_world_fixture(&with_member).unwrap();
-            map.omit_uninstalled_world_members().unwrap();
-            let error = parse_world(&budget, map, &seed)
-                .err()
-                .expect("uninstalled member");
-            assert_eq!(
-                error.to_string(),
-                unknown_snapshot_field("world", member).to_string()
-            );
-        }
+        // The writer leaves uninstalled members out, so a snapshot carrying one is not canonical.
+        let mut map = SnapshotJsonMap::parse_world_fixture(&encoded).unwrap();
+        map.omit_uninstalled_world_members().unwrap();
+        assert!(
+            parse_world(&budget, map, &seed).is_err(),
+            "an uninstalled member in the snapshot is refused"
+        );
     });
 }
 
@@ -636,17 +679,17 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
         let uninstalled =
             crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
                 .expect("uninstalled members");
-        assert_eq!(uninstalled.members, ["runtime_generic_values"]);
+        // Only the profile-owned generic carrier backing stays out at the top level.
+        let backing = crate::runtime::catalog::generic_carriers::STORAGE_OWNER
+            .strip_prefix("world.")
+            .unwrap();
+        assert_eq!(uninstalled.members, [backing]);
         assert_eq!(uninstalled.nested, [("triggers", vec![NESTED_MEMBER])]);
         // What the writer leaves: the trigger set without the uninstalled member.
         let members = json_object_members(&encoded).unwrap();
-        let selected: Vec<_> = members
+        let written: Vec<String> = members
             .iter()
-            .copied()
-            .filter(|(key, _)| !uninstalled.members.contains(key))
-            .collect();
-        let written: Vec<String> = selected
-            .iter()
+            .filter(|(key, _)| *key != backing)
             .map(|(key, raw)| {
                 if *key != "triggers" {
                     return format!("\"{key}\":{raw}");
@@ -686,13 +729,14 @@ fn a_world_without_an_uninstalled_nested_member_restores_it_empty() {
             "the uninstalled nested member restores as the empty World holds it"
         );
 
-        // Restore only the forbidden nested field. The independent backing stays absent.
-        let with_nested = selected
+        // The writer leaves the nested member out, so a snapshot carrying it is refused.
+        let carrying: Vec<String> = members
             .iter()
+            .filter(|(key, _)| *key != backing)
             .map(|(key, raw)| format!("\"{key}\":{raw}"))
-            .collect::<Vec<_>>();
-        let with_nested = format!("{{{}}}", with_nested.join(","));
-        let mut map = SnapshotJsonMap::parse_world_fixture(&with_nested).unwrap();
+            .collect();
+        let carrying = format!("{{{}}}", carrying.join(","));
+        let mut map = SnapshotJsonMap::parse_world_fixture(&carrying).unwrap();
         map.omit_uninstalled_world_members().unwrap();
         let Err(error) = parse_world(&budget, map, &seed) else {
             panic!("an uninstalled nested member in the snapshot is refused");
@@ -725,14 +769,25 @@ fn a_baseline_world_excludes_additions_and_independent_profile_storage() {
             "c10_contract_manifests",
             "c10_contract_profiles",
             "c10_triggers",
+            "citizen_referenda",
+            "citizen_referendum_proposers",
             "game_partitions",
             "kagemusha_spartan_programs",
-            "mldsa87_transaction_keys",
+            "kaigi_calls",
+            "kaigi_deposits",
+            "kaigi_roster_pages",
+            "kaigi_seats",
             "parliament_anonymous_attempts",
             "parliament_anonymous_boards",
             "parliament_anonymous_due",
             "parliament_anonymous_registrations",
             "parliament_anonymous_runtime_enactments",
+            "priced_settlement_bundles",
+            "private_settlement_padding",
+            "private_swap_head_locks",
+            "private_swap_pools",
+            "private_swap_transitions",
+            "replay_game_sessions",
             "runtime_amx_captures",
             "runtime_boundaries",
             "runtime_child_admin_state",
@@ -743,6 +798,8 @@ fn a_baseline_world_excludes_additions_and_independent_profile_storage() {
             "runtime_migrations",
             "runtime_obligations",
             "runtime_retirements",
+            "sccp_release_at",
+            "sccp_risk",
             "sorafs_authority_heads",
             "sorafs_authority_leases",
             "sorafs_authority_proposals",
@@ -787,14 +844,25 @@ fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
         "c10_contract_manifests",
         "c10_contract_profiles",
         "c10_triggers",
+        "citizen_referenda",
+        "citizen_referendum_proposers",
         "game_partitions",
         "kagemusha_spartan_programs",
-        "mldsa87_transaction_keys",
+        "kaigi_calls",
+        "kaigi_deposits",
+        "kaigi_roster_pages",
+        "kaigi_seats",
         "parliament_anonymous_attempts",
         "parliament_anonymous_boards",
         "parliament_anonymous_due",
         "parliament_anonymous_registrations",
         "parliament_anonymous_runtime_enactments",
+        "priced_settlement_bundles",
+        "private_settlement_padding",
+        "private_swap_head_locks",
+        "private_swap_pools",
+        "private_swap_transitions",
+        "replay_game_sessions",
         "runtime_boundaries",
         "runtime_child_admin_state",
         "runtime_deferred_consents",
@@ -806,6 +874,8 @@ fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
         "runtime_migrations",
         "runtime_obligations",
         "runtime_retirements",
+        "sccp_release_at",
+        "sccp_risk",
         "sorafs_authority_heads",
         "sorafs_authority_leases",
         "sorafs_authority_proposals",
@@ -863,204 +933,46 @@ fn a_serving_baseline_snapshot_restores_uninstalled_authority_tables_empty() {
 }
 
 #[test]
-fn mldsa87_key_snapshot_requires_selected_originals_and_validates_both_cuts() {
-    use crate::runtime::catalog::additions::MLDSA87_TRANSACTION_KEYS;
-    use iroha_data_model::{
-        Registrable,
-        account::{Account, MultisigMember, MultisigPolicy},
-    };
-    use iroha_test_samples::{ALICE_ID, BOB_ID};
-
-    const MEMBER: &str = "mldsa87_transaction_keys";
-    let mut world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
-    world
-        .set_parameter_for_testing(
-            crate::sumeragi::test_chain::crypto_fixture_policy()
-                .into_parameter()
-                .unwrap(),
-        )
-        .unwrap();
-    let ivm = IVM::new(0);
-    let seed = IvmSeed {
-        ivm: &ivm,
-        _marker: PhantomData,
-    };
-    let budget = AllocationBudget::new(
-        iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+fn table_dispatch_preserves_field_errors_omissions_and_fixture_ownership() {
+    type Sessions = Storage<u64, [u8; 32]>;
+    const EMPTY: &str = r#"{"revert":{},"blocks":{}}"#;
+    let mut map = SnapshotJsonMap::parse_admitted_fixture(
+        r#"{"sessions":{"revert":{},"blocks":{}},"count":3}"#,
+        "world",
+        &["sessions", "count"],
+    )
+    .unwrap();
+    let table: Sessions = take_required_table(&mut map, "sessions").unwrap();
+    assert_eq!(json::to_json(&table).unwrap(), EMPTY);
+    assert!(
+        take_optional_table::<Sessions>(&mut map, "sessions")
+            .unwrap()
+            .is_none()
     );
-    let snapshot = |world: &World, include_table: bool| {
-        let uninstalled =
-            crate::runtime::uninstalled_world_members(world.runtime_selection.view().get())
-                .expect("supported selection")
-                .members;
-        let encoded = json::to_json(world).expect("serialize original World and MV predecessor");
-        let members = json_object_members(&encoded).expect("World members");
-        let originals = members
-            .iter()
-            .filter(|(key, _)| {
-                if *key == MEMBER {
-                    include_table
-                } else {
-                    !uninstalled.contains(key)
-                }
-            })
-            .map(|(key, raw)| format!("\"{key}\":{raw}"))
-            .collect::<Vec<_>>();
-        format!("{{{}}}", originals.join(","))
-    };
-    let restore_raw = |input: &str| {
-        let mut map = SnapshotJsonMap::parse_world_fixture(input)?;
-        map.omit_uninstalled_world_members()?;
-        parse_world(&budget, map, &seed)
-    };
-    let restore = |world: &World, include| restore_raw(&snapshot(world, include));
-    let refusal = |world: &World, include: bool| {
-        restore(world, include)
+    assert_eq!(
+        take_required_table::<Sessions>(&mut map, "sessions")
             .err()
-            .expect("invalid snapshot must be refused")
-            .to_string()
-    };
-    assert!(
-        restore(&world, false)
-            .expect("baseline without future table")
-            .mldsa87_transaction_keys
-            .view()
-            .iter()
-            .next()
-            .is_none()
-    );
-    assert_eq!(
-        refusal(&world, true),
-        unknown_snapshot_field("world", MEMBER).to_string()
-    );
-    crate::runtime::activate_additions_for_testing(&world, MLDSA87_TRANSACTION_KEYS.module)
-        .expect("activate independent enrollment storage");
-    // An omitted installed field breaks the exact selected schema sequence before per-field
-    // decoding. Confirm this fixture omits solely the installed enrollment table.
-    let selected = snapshot(&world, true);
-    let missing = snapshot(&world, false);
-    let selected_members = json_object_members(&selected).unwrap();
-    assert_eq!(
-        selected_members
-            .iter()
-            .filter(|(key, _)| *key == MEMBER)
-            .count(),
-        1
-    );
-    assert_eq!(
-        selected_members
-            .into_iter()
-            .filter(|(key, _)| *key != MEMBER)
-            .collect::<Vec<_>>(),
-        json_object_members(&missing).unwrap(),
-    );
-    assert_eq!(
-        refusal(&world, false),
-        unordered_snapshot_fields("world").to_string()
-    );
-    assert!(
-        restore(&world, true)
-            .expect("selected table starts empty")
-            .mldsa87_transaction_keys
-            .view()
-            .iter()
-            .next()
-            .is_none()
-    );
-
-    let digest = Hash::new(b"original enrollment");
-    let active = MlDsa87TransactionKeyRecordV1::successor(None, 0, Some(digest)).expect("install");
-    let revoked = MlDsa87TransactionKeyRecordV1::successor(Some(active), 1, None).expect("revoke");
-    let write = |account: &AccountId, record| {
-        let mut block = world.block();
-        block
-            .mldsa87_transaction_keys
-            .insert(account.clone(), record);
-        block.commit();
-    };
-    write(&ALICE_ID, active);
-    let original = snapshot(&world, true);
-    let record_json = json::to_json(&active).expect("record encoding");
-    let zero_json = record_json.replace(r#""generation":1"#, r#""generation":0"#);
-    assert_ne!(zero_json, record_json);
-    let malformed = original.replacen(&record_json, &zero_json, 1);
-    assert_ne!(malformed, original);
-    assert!(
-        restore_raw(&malformed).is_err(),
-        "generation zero is not a record"
-    );
-    write(&ALICE_ID, revoked);
-    let restored =
-        restore(&world, true).expect("restore revoked generation and original predecessor");
-    assert_eq!(
-        restored.view().mldsa87_transaction_keys().get(&ALICE_ID),
-        Some(&revoked)
-    );
-    assert_eq!(
-        restored
-            .mldsa87_transaction_keys
-            .block_and_revert()
-            .get(&ALICE_ID),
-        Some(&active)
-    );
-
-    write(&BOB_ID, active);
-    assert!(refusal(&world, true).contains("registered original member"));
-    write(&BOB_ID, revoked);
-    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
-    write(&ALICE_ID, revoked);
-    assert_eq!(
-        restore(&world, true)
-            .expect("revoked generation survives the member's departure")
-            .mldsa87_transaction_keys
-            .view()
-            .get(&BOB_ID),
-        Some(&revoked),
-    );
-
-    let impossible = MlDsa87TransactionKeyRecordV1 {
-        key_digest: None,
-        ..active
-    };
-    write(&ALICE_ID, impossible);
-    assert!(refusal(&world, true).contains("invalid current ML-DSA-87"));
-    write(&ALICE_ID, active);
-    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
-    let exhausted = MlDsa87TransactionKeyRecordV1 {
-        generation: std::num::NonZeroU64::MAX,
-        ..active
-    };
-    write(&ALICE_ID, exhausted);
-    assert!(refusal(&world, true).contains("invalid current ML-DSA-87"));
-    write(&ALICE_ID, active);
-    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
-    let policy = |algorithm| {
-        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![algorithm])
             .unwrap()
-            .into_parameter()
-            .unwrap()
-    };
-    let set_policy = |algorithm| {
-        let mut block = world.block();
-        block.set_parameter_for_testing(policy(algorithm)).unwrap();
-        block.commit();
-    };
-    set_policy(iroha_crypto::Algorithm::Secp256k1);
-    assert!(refusal(&world, true).contains("original ordinary algorithm"));
-    set_policy(iroha_crypto::Algorithm::Ed25519);
-    assert!(refusal(&world, true).contains("invalid predecessor ML-DSA-87"));
-    let multisig = AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            [&*ALICE_ID, &*BOB_ID]
-                .into_iter()
-                .map(|account| {
-                    MultisigMember::new(account.expect_single_signatory().clone(), 1).unwrap()
-                })
-                .collect(),
-        )
-        .unwrap(),
+            .to_string(),
+        json::Error::missing_field("sessions").to_string(),
     );
-    write(&multisig, active);
-    assert!(refusal(&world, true).contains("single-key account"));
+    assert_eq!(take_required::<u64>(&mut map, "count").unwrap(), 3);
+    assert!(map.is_empty());
+
+    let mut input = SnapshotJsonMap::parse_admitted_fixture(
+        r#"{"sessions":{"blocks":{},"revert":{}}}"#,
+        "world",
+        &["sessions"],
+    )
+    .unwrap();
+    assert!(matches!(
+        take_optional_table::<Sessions>(&mut input, "sessions"),
+        Err(json::Error::InvalidField { field, message })
+            if field == "sessions" && message.contains("snapshot field is not canonically encoded")
+    ));
+    let mut fixture = json::native::Map::new();
+    fixture.insert("sessions".to_owned(), json::from_str(EMPTY).unwrap());
+    let mut owned = SnapshotJsonMap::from_owned(fixture);
+    let restored: Sessions = take_required_table(&mut owned, "sessions").unwrap();
+    assert_eq!(json::to_json(&restored).unwrap(), EMPTY);
 }

@@ -332,6 +332,7 @@ mod tests {
             iroha_core::runtime::ironwood::activation_change_set(network, 150, [0x79; 32]).unwrap();
         let id = change.id().unwrap().to_string();
         let mut record = ChangeSetRecordV1 {
+            support_window_blocks: std::num::NonZeroU64::MIN,
             change_set: change,
             status: ChangeSetStatusV1::Scheduled,
             proposed_ms: 0,

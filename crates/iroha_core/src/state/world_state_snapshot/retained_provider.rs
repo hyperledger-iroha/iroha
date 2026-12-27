@@ -4,15 +4,66 @@ use iroha_data_model::sorafs::capacity::ProviderId;
 
 type CustodyRows<'a> = (&'a AccountId, Option<StreamTokenOriginals<'a>>);
 
-pub(super) fn admission_rows<'a>(
-    snapshot: &'a WorldStateSnapshotV1,
-    world: &'a impl WorldReadOnly,
+pub(super) fn with_admission_rows<T>(
+    snapshot: &WorldStateSnapshotV1,
+    world: &impl WorldReadOnly,
     provider: ProviderId,
     budget: &AllocationBudget,
-) -> Result<ProviderAdmissionSnapshotOriginalsV1<'a>, WorldStateSnapshotError> {
-    let (council_head, council_predecessor) = admission_originals(snapshot, world, None, budget)?;
-    let (provider_head, provider_predecessor) =
-        admission_originals(snapshot, world, Some(provider), budget)?;
+    consume: impl FnOnce(ProviderAdmissionSnapshotOriginalsV1<'_>) -> Result<T, WorldStateSnapshotError>,
+) -> Result<T, WorldStateSnapshotError> {
+    use crate::query::provider_admission::{AdmissionHistoryPathV1, path, read_head};
+    use iroha_data_model::sorafs::provider_admission::governance::decode_frame;
+    use sorafs_manifest::ProviderAdmissionEnvelopeV1;
+
+    // A head read can retain two 8 MiB decoded records and a 2 MiB predecessor
+    // digest frame. Read one subject at a time, and release its decoded head
+    // before reading the next. Only references to the original frames escape.
+    let scratch = budget.try_reserve_bytes(18 * 1024 * 1024)?;
+    let original = |subject, suffix| {
+        let key = path(subject, suffix);
+        let bytes = world
+            .smart_contract_state()
+            .get(&key)
+            .ok_or("World snapshot native provider admission original is absent")?;
+        require_target(
+            snapshot,
+            "world.smart_contract_state",
+            WorldStateElementKindV1::Table,
+            Some(hash_value(&key)?),
+            hash_value(bytes)?,
+        )?;
+        Ok::<_, WorldStateSnapshotError>(bytes)
+    };
+    let head_originals = |subject| {
+        let head = read_head(world, subject)
+            .map_err(|e| e.to_string())?
+            .ok_or("World snapshot native provider admission head is absent")?;
+        let bytes = original(subject, AdmissionHistoryPathV1::Head)?;
+        original(subject, AdmissionHistoryPathV1::Revision(head.revision))?;
+        let predecessor = (head.revision > 1)
+            .then(|| original(subject, AdmissionHistoryPathV1::Revision(head.revision - 1)))
+            .transpose()?;
+        Ok::<_, WorldStateSnapshotError>((head, bytes, predecessor))
+    };
+    let (claimed, provider_head, provider_predecessor) = {
+        let (head, bytes, predecessor) = head_originals(Some(provider))?;
+        let envelope: ProviderAdmissionEnvelopeV1 =
+            decode_frame(&head.material).map_err(|e| e.to_string())?;
+        (envelope.policy_revision, bytes, predecessor)
+    };
+    let (council, council_head, council_predecessor) = head_originals(None)?;
+    if claimed == 0 || claimed > council.revision {
+        return Err("World snapshot provider claims an unavailable council revision".into());
+    }
+    // read_head bounds council.revision; the head and its predecessor are already above.
+    let end = council.revision.saturating_sub(1);
+    let count = usize::try_from(end.saturating_sub(claimed)).map_err(|e| e.to_string())?;
+    let mut history = ChargedBuffer::new(count, budget)?;
+    for revision in (claimed..end).rev() {
+        history.push_reserved(original(None, AdmissionHistoryPathV1::Revision(revision))?);
+    }
+    drop(council);
+    drop(scratch);
     let owner = world
         .provider_owners()
         .get(&provider)
@@ -24,10 +75,11 @@ pub(super) fn admission_rows<'a>(
         Some(hash_value(&provider)?),
         hash_value(owner)?,
     )?;
-    Ok(ProviderAdmissionSnapshotOriginalsV1 {
+    consume(ProviderAdmissionSnapshotOriginalsV1 {
         world: snapshot,
         council_head,
         council_predecessor,
+        council_history: history.as_slice(),
         provider_head,
         provider_predecessor,
         owner,
@@ -205,13 +257,15 @@ impl<'a> NativeProviderSnapshotV1<'a> {
     ) -> Result<(), WorldStateSnapshotError> {
         let matches = match originals {
             Rows::Admission(original) => {
-                let other = admission_rows(snapshot, world, self.provider, self.budget)?;
-                original.council_head == other.council_head
-                    && original.council_predecessor == other.council_predecessor
-                    && original.provider_head == other.provider_head
-                    && original.provider_predecessor == other.provider_predecessor
-                    && original.owner == other.owner
-                    && original.stream_token == other.stream_token
+                with_admission_rows(snapshot, world, self.provider, self.budget, |other| {
+                    Ok(original.council_head == other.council_head
+                        && original.council_predecessor == other.council_predecessor
+                        && original.council_history == other.council_history
+                        && original.provider_head == other.provider_head
+                        && original.provider_predecessor == other.provider_predecessor
+                        && original.owner == other.owner
+                        && original.stream_token == other.stream_token)
+                })?
             }
             Rows::Custody(original) => {
                 original == custody_rows(snapshot, world, self.provider, self.budget)?
@@ -234,16 +288,18 @@ impl<'a> NativeProviderSnapshotV1<'a> {
         consume: impl FnOnce(ProviderAdmissionSnapshotOriginalsV1<'_>) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         self.bind(tip)?;
-        let rows = admission_rows(
+        with_admission_rows(
             &self.snapshot.snapshot,
             self.view.world(),
             self.provider,
             self.budget,
-        )?;
-        self.recheck(tip, Rows::Admission(rows), Some(expires_at_unix_secs))?;
-        let result = consume(rows)?;
-        self.recheck(tip, Rows::Admission(rows), Some(expires_at_unix_secs))?;
-        Ok(result)
+            |rows| {
+                self.recheck(tip, Rows::Admission(rows), Some(expires_at_unix_secs))?;
+                let result = consume(rows)?;
+                self.recheck(tip, Rows::Admission(rows), Some(expires_at_unix_secs))?;
+                Ok(result)
+            },
+        )
     }
 
     /// Publish custody presence or proven absence independently of provider admission.

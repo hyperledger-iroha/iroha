@@ -1,0 +1,40 @@
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -2,6 +2,7 @@
+
+ #[cfg(not(feature = "std"))]
+ use alloc::{format, vec, vec::Vec};
++mod opening;
+ use core::cmp::min;
+ use core::mem::swap;
+
+@@ -353,6 +354,29 @@
+         )
+     );
+     challenger.observe_openings(&openings.to_fri_openings());
++    // Separate measurement only. Never replace the ordinary PLONK proof.
++    if public_inputs.len() > 6 && (public_inputs[6] == F::from_canonical_u32(2)
++        || public_inputs[6] == F::from_canonical_u32(3))
++    {
++        let products = &partial_products_zs_and_lookup_commitment;
++        let batches = [products, &wires_commitment, &quotient_polys_commitment];
++        ensure!(config.zero_knowledge && !has_lookup && D == 2);
++        ensure!(batches.map(|b| b.polynomials.len()) == [10, 53, 16]);
++        ensure!(batches.iter().all(|b| b.degree_log == 15 && b.blinding));
++        ensure!(openings.plonk_zs.len() == 2 && openings.plonk_zs_next.len() == 2);
++        let claims = openings.plonk_zs.iter()
++            .chain(&openings.partial_products)
++            .chain(&openings.wires)
++            .chain(&openings.quotient_polys)
++            .chain(&openings.plonk_zs_next).copied().collect();
++        let op = if public_inputs[6] == F::from_canonical_u32(2) { "send" } else { "receive" };
++        let params = &common_data.fri_params;
++        opening::public::audit::<F,C,D>(batches, claims, [zeta, g * zeta], params, op,
++            |coeffs| PolynomialBatch::<F,C,D>::from_stripes(
++                coeffs, params.config.rate_bits, true, params.config.cap_height,
++            ),
++        )?;
++    }
+     let instance = common_data.get_fri_instance(zeta);
+
+     let opening_proof = timed!(

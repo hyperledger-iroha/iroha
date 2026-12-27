@@ -6,8 +6,8 @@
 //! left pending for `SettleSccpV1::Refund`, and no single refusal aborts the range. A void
 //! releases escrow value inline for at most [`inline_refund_budget`] single-key senders
 //! ([`releases_inline`]), so a full frozen range stays within one transaction's FASTPQ source
-//! capacity. A frozen void also drains the revision to `InboundOnly`. No refund depends on
-//! Taira observing an absence.
+//! capacity. A frozen void also drains a `Bidirectional` revision to `InboundOnly`. No refund
+//! depends on Taira observing an absence.
 
 use super::{Error, light_clients, registry, settle, store};
 use crate::state::StateTransaction;
@@ -89,7 +89,7 @@ pub fn inline_refund_budget(state_transaction: &StateTransaction<'_, '_>) -> u32
 /// therefore stays pending for `SettleSccpV1::Refund`, which releases it alone (§4.16).
 #[must_use]
 pub fn releases_inline(sender: &AccountId) -> bool {
-    sender.multisig_policy().is_none()
+    sender.class() != iroha_data_model::account::AccountClass::Multisig
 }
 
 /// Execute `SubmitSccpOutboundVoidV1` (§4.16).
@@ -108,6 +108,7 @@ pub fn execute_submit_void(
     if store::parameters::get(world).is_none() {
         return Err(refuse("SCCP does not exist on this network"));
     }
+    super::reconciliation::check_open(world, (network, revision))?;
     let deployment = store::routes::get(world, &network)
         .and_then(|route| route.revisions.get(&revision))
         .filter(|record| record.activation != SccpRouteActivationV1::Staged)
@@ -129,6 +130,7 @@ pub fn execute_submit_void(
     if !emitter.matches(&deployment) {
         return Err(refuse("the void was not emitted by this deployment"));
     }
+    super::reconciliation::accept_proof(state_transaction, (network, revision), verified.finality)?;
     apply_void(
         state_transaction,
         network,
@@ -161,6 +163,7 @@ pub fn apply_void(
     revision: u32,
     void: SccpProvenVoidV1,
 ) -> Result<(), Error> {
+    super::reconciliation::check_open(&*state_transaction.world, (network, revision))?;
     check_void_range(network, &void)?;
     let height = state_transaction._curr_block.height().get();
     let mut releases = inline_refund_budget(state_transaction);
@@ -216,6 +219,19 @@ pub fn apply_void(
     }
     if void.kind == SccpVoidKindV1::Frozen {
         changed |= registry::apply_frozen_void(state_transaction, network, revision)?;
+        // The freeze is sticky. A replacement client can independently confirm
+        // the deployment fact, but only Recorded nonces above can move funds.
+        // While a new profile is pending, apply the void and leave attestation
+        // evidence for a fresh proof under the next block's verifier.
+        let key = (network, revision);
+        let mut row = super::risk::get(&*state_transaction.world, key);
+        if let Some(client_revision) = light_clients::progress_revision(state_transaction, network)
+            && client_revision > row.frozen_void_client_revision
+        {
+            row.frozen_void_client_revision = client_revision;
+            super::risk::put(state_transaction, key, row)?;
+            changed = true;
+        }
     }
     if changed {
         Ok(())

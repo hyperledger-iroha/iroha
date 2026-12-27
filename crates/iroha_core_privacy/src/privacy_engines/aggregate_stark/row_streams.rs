@@ -75,9 +75,15 @@ impl RowStreamsV1 {
         }
         match self {
             Self::InitialPairs(values) => {
+                // One public sponge prefix for all 2^21 pairs at MAIN's maximum.
+                // Row coordinates, framing checks and clearing stay per pair.
+                let paired = prefix
+                    .pair_prefix_v1()
+                    .map_err(map_digest_stream_error_v1)
+                    .map_err(map_transparent_error_v1)?;
                 for row in (0..rows).step_by(2) {
                     values.push(
-                        prefix
+                        paired
                             .last_field_pair_at_with_counter_v1(
                                 [row as u64, (row + 1) as u64],
                                 counter,
@@ -168,12 +174,14 @@ impl RowStreamsV1 {
                     let mut packed = zeroize::Zeroizing::new([[0_u8; PACKED_BYTES]; 2]);
                     for (offset, pair) in pairs.iter_mut().enumerate() {
                         let first = chunk * ROWS_PER_TASK + 2 * offset;
-                        for lane in 0..2 {
-                            for (column, values) in columns.iter().enumerate() {
-                                packed[lane][8 * column..8 * (column + 1)].copy_from_slice(
-                                    &values.as_ref()[first + lane].0.to_be_bytes(),
-                                );
-                            }
+                        // Read adjacent elements together, preserving the two row frames.
+                        for (column, values) in columns.iter().enumerate() {
+                            let adjacent = &values.as_ref()[first..first + 2];
+                            let start = 8 * column;
+                            packed[0][start..start + 8]
+                                .copy_from_slice(&adjacent[0].0.to_be_bytes());
+                            packed[1][start..start + 8]
+                                .copy_from_slice(&adjacent[1].0.to_be_bytes());
                         }
                         if let Err((lane, error)) = pair.update_v1([
                             &packed[0][..columns.len() * 8],
@@ -289,6 +297,53 @@ mod tests {
                 Err(AggregateStarkErrorV1::InvalidLayout)
             );
             assert_eq!((enlarged.len(), enlarged.capacity()), (0, actual));
+        }
+    }
+
+    #[test]
+    fn paired_rows_match_scalar_frames_across_batches_and_worker_boundaries() {
+        let context = TransparentStarkDigestContextV1::new(
+            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1,
+            b"paired-row-frames",
+        );
+        let catalog = TransparentStarkDigestContextV1::catalog_v1();
+        let domain = context
+            .domain_v1(&catalog, b"leaf", b"vector-row-leaf", 0, 0, 0)
+            .unwrap();
+        let prefix = PrivacyOuterDomainPrefixV1::new(domain).unwrap();
+        let rows = 2 * ROWS_PER_TASK;
+        let fields: &[&[u8]] = &[b"fixed", &[0x5a; 99]];
+        let columns = (0..17)
+            .map(|c| {
+                (0..rows)
+                    .map(|r| F(0xfedc_ba98_7654_0000 + (r * 17 + c) as u64))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let width = columns.len() * 8;
+        let mut streams = RowStreamsV1::with_capacity_v1(rows).unwrap();
+        streams
+            .initialize_v1(&prefix, rows, 317, fields, width)
+            .unwrap();
+        for batch in columns.chunks(8) {
+            assert!(streams.absorb_v1::<64, _>(batch).is_none());
+        }
+        let RowStreamsV1::InitialPairs(mut pairs) = streams else {
+            panic!("expected paired streams");
+        };
+        for (index, pair) in pairs.iter_mut().enumerate() {
+            let mut actual = [PrivacyOuterDigestV1::default(); 2];
+            pair.finalize_into_v1(&mut actual).unwrap();
+            for (lane, digest) in actual.iter().enumerate() {
+                let row = 2 * index + lane;
+                let mut scalar = prefix
+                    .last_field_stream_at_with_counter(row as u64, 317, fields, width)
+                    .unwrap();
+                for column in &columns {
+                    scalar.update(&column[row].0.to_be_bytes()).unwrap();
+                }
+                assert_eq!(*digest, scalar.finalize_in_place_v1().unwrap());
+            }
         }
     }
 

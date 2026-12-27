@@ -320,6 +320,70 @@ fn sm2_text_export_allocates_only_the_returned_string() {
 
 #[cfg(feature = "sm")]
 #[test]
+fn sm2_raw_private_hex_allocates_scratch_only_above_64_bytes() {
+    use iroha_crypto::{PrivateKey, Sm2PublicKey, sm::encode_sm2_private_key_payload};
+    let _serial = SERIAL.lock().unwrap();
+    for id in [
+        "",
+        Sm2PublicKey::DEFAULT_DISTID,
+        "署名者-é",
+        &"a".repeat(30),
+        &"a".repeat(31),
+        &"a".repeat(8191),
+    ] {
+        let envelope = encode_sm2_private_key_payload(id, &[0x35; 32]).unwrap();
+        let text = hex::encode_upper(&envelope);
+        let (decoded, calls) =
+            observe_allocations(|| PrivateKey::from_hex(Algorithm::Sm2, &text).unwrap());
+        let retained_id = usize::from(!id.is_empty() && id != Sm2PublicKey::DEFAULT_DISTID);
+        assert_eq!(calls, 1 + retained_id + usize::from(envelope.len() > 64));
+        assert_eq!(decoded.to_bytes().1, envelope);
+        drop(decoded);
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
+fn sm2_raw_envelope_and_signature_hex_allocate_only_the_retained_bytes() {
+    use iroha_crypto::{Signature, Sm2PrivateKey, Sm2PublicKey, sm::encode_sm2_public_key_payload};
+    let _serial = SERIAL.lock().unwrap();
+    let private = Sm2PrivateKey::from_seed("hex", b"raw SM2 hex allocations").unwrap();
+    let point = private.public_key().to_sec1_bytes(false);
+    for id in [
+        "",
+        Sm2PublicKey::DEFAULT_DISTID,
+        "署名者-é",
+        &"a".repeat(8191),
+    ] {
+        let envelope = encode_sm2_public_key_payload(id, &point).unwrap();
+        let hex = format!("0X{}", hex::encode_upper(&envelope));
+        let expected = PublicKey::from_bytes(Algorithm::Sm2, &envelope).unwrap();
+        let (decoded, calls) =
+            observe_allocations(|| PublicKey::from_hex(Algorithm::Sm2, &hex).unwrap());
+        assert_eq!(decoded, expected);
+        assert_eq!(calls, 1);
+        drop(decoded);
+        assert_eq!(FREES.load(SeqCst), 1);
+    }
+    let sig = private.sign(b"raw signature").as_bytes();
+    let text = format!("0x{}", hex::encode(sig));
+    for checked in [false, true] {
+        let (decoded, calls) = observe_allocations(|| {
+            if checked {
+                Signature::try_from_hex(&text).unwrap()
+            } else {
+                Signature::from_hex(&text).unwrap()
+            }
+        });
+        assert_eq!(decoded.payload(), sig);
+        assert_eq!(calls, 1);
+        drop(decoded);
+        assert_eq!(FREES.load(SeqCst), 1);
+    }
+}
+
+#[cfg(feature = "sm")]
+#[test]
 fn sm2_sec1_hex_allocates_only_the_owned_identifier() {
     use iroha_crypto::{Sm2PrivateKey, Sm2PublicKey};
     let _serial = SERIAL.lock().unwrap();
@@ -825,3 +889,38 @@ fn owned_gost_public_parser_allocates_only_its_retained_payload() {
 
 #[path = "signature_allocation_custody.rs"]
 mod signature_allocation_custody;
+
+#[test]
+fn repeated_equations_survive_table_refusal_without_changing_individual_evidence() {
+    let _serial = SERIAL.lock().unwrap();
+    let pair = KeyPair::try_from_seed(vec![0x6e; 32], Algorithm::Ed25519).unwrap();
+    let parsed =
+        iroha_crypto::ed25519_parse_public_key(pair.public_key().try_to_bytes().unwrap().1)
+            .unwrap();
+    let messages: [[u8; 32]; 33] = std::array::from_fn(|i| [i as u8; 32]);
+    let signatures = messages
+        .each_ref()
+        .map(|message| iroha_crypto::Signature::try_new(pair.private_key(), message).unwrap());
+    let verify = |out: &mut [Option<iroha_crypto::Ed25519EquationEvidence>]| {
+        parsed.verify_equations_for_evidence(out.iter_mut().enumerate().map(|(i, slot)| {
+            // Refusals on both sides of a normalization boundary and in the tail.
+            let signer_input = if matches!(i, 15 | 16 | 32) { 0 } else { i };
+            (
+                messages[i].as_slice(),
+                signatures[signer_input].payload(),
+                slot,
+            )
+        }));
+    };
+    // Initialize the process-wide base table before refusing the per-key table.
+    let mut expected = [None; 33];
+    verify(&mut expected);
+    assert_eq!(expected.iter().filter(|p| p.is_some()).count(), 30);
+    let mut actual = [expected[0]; 33];
+    let pool = AllocationBudget::new(0);
+    arm(&pool, true);
+    verify(&mut actual);
+    disarm();
+    assert_eq!(CALLS.load(SeqCst), 1, "one table reservation for the run");
+    assert_eq!(actual, expected);
+}

@@ -125,6 +125,36 @@ fn pool_and_inherited_cumulative_refusals_keep_source_and_refund_partial_backing
 }
 
 #[test]
+fn only_a_32_byte_ed25519_witness_is_copied() {
+    let key = KeyPair::from_seed(vec![0x91; 32], Algorithm::Ed25519);
+    let (_, ed25519) = key.public_key().to_bytes();
+    let secp256k1 = KeyPair::from_seed(vec![0x92; 32], Algorithm::Secp256k1);
+    let (secp256k1_algorithm, secp256k1_key) = secp256k1.public_key().to_bytes();
+    for witness in [
+        AuthorityWitness::single(Algorithm::Ed25519, ed25519[..31].to_vec()),
+        AuthorityWitness::single(secp256k1_algorithm, secp256k1_key.to_vec()),
+        AuthorityWitness::Multisig(crate::account::AuthorityWitnessPolicy::new(
+            1,
+            1,
+            vec![crate::account::AuthorityWitnessMember::new(
+                Algorithm::Ed25519,
+                ed25519.to_vec(),
+                1,
+            )],
+        )),
+    ] {
+        let mut signed = paid(&support::signed("advance"));
+        signed.authority_witness = witness;
+        let budget = AllocationBudget::new(usize::MAX);
+        assert!(matches!(
+            AllocatedPinTransactionV1::copy_from(&signed, &budget),
+            Err(Error::Profile)
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn unsupported_graphs_refuse_before_any_pool_allocation_without_reencoding_authority() {
     for signed in [
         support::signed("check-metadata"),

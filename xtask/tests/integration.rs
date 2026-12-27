@@ -1,7 +1,5 @@
 //! Aggregated integration tests for `xtask`.
 
-#[path = "address_vectors.rs"]
-mod address_vectors;
 #[path = "android_dashboard_parity_cli.rs"]
 mod android_dashboard_parity_cli;
 #[path = "codec_rans_tables.rs"]

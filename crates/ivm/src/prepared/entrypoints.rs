@@ -76,7 +76,6 @@ impl Entrypoints {
         graph: &PreparedControlFlow,
         instruction_entry_pc: u64,
         budget: Option<&AllocationBudget>,
-        engine: crate::IvmEngine,
     ) -> Result<Self, VMError> {
         let mut entries = Fixed::new(descriptors.len(), budget)?;
         let mut scratch = Reachability::new(
@@ -97,7 +96,6 @@ impl Entrypoints {
                     instructions,
                     graph,
                     descriptor.entry_pc,
-                    engine,
                 )?,
             };
         }
@@ -151,7 +149,6 @@ impl Reachability {
         instructions: ValidatedInstructions<'_>,
         graph: &PreparedControlFlow,
         entry_pc: u64,
-        engine: crate::IvmEngine,
     ) -> Result<bool, VMError> {
         let slots = self.0.values_mut();
         slots.fill(Visit::default());
@@ -170,7 +167,7 @@ impl Reachability {
             let op = instructions
                 .get(index)
                 .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-            let syscall = engine.syscall_number(op.inst);
+            let syscall = crate::instruction::wide::decoded_syscall_number(op.inst);
             if syscall == Some(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT) {
                 return Ok(true);
             }

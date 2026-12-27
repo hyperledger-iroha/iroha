@@ -207,7 +207,7 @@ impl InitializedBytes {
         })?;
         // This is the canonical ConstVec element encoder, not Vec<u8>'s raw
         // byte specialization. No second protocol type/schema is introduced.
-        norito::core::write_element_sequence::<u8, _>(writer, payload.iter())
+        norito::core::write_element_slice::<u8>(writer, payload)
     }
 }
 

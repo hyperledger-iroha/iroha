@@ -1,7 +1,7 @@
 // Production retention of the finalized provider-ingest archive.
 //
-// The archive stops accepting records at its entry or byte bound, and a refused capture holds the
-// committed decision, so reaching a bound stops this node committing. One supervised worker calls
+// The archive stops accepting records at its entry or byte bound. Provider assignment
+// readers remain fenced until certified capture catches up. One supervised worker calls
 // `reconcile_retention_once` to stay below the bounds: it runs off the commit path, does a bounded
 // amount of work per call, and needs the deployment-owned sealed authority to approve every
 // checkpoint. Without an authority the archive keeps manual retention, and the worker can only
@@ -275,7 +275,7 @@ impl ProviderIngestFinalizedArchiveV1 {
         )
     }
 
-    /// Reconcile a held startup commit after freeing only history no pending job needs.
+    /// Reconcile the startup archive tip after freeing only history no pending job needs.
     ///
     /// The caller must retain exclusive ownership of the authenticated outbox while
     /// supplying `pending_admission_keys`; no job may be admitted until this returns.

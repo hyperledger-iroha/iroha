@@ -199,12 +199,17 @@ final class KaigiFinalPrivacyV1Tests: XCTestCase {
 
   func testOriginalOwnershipRetainsMultisigPolicyAndInactiveSequenceExhaustion() throws {
     var value = try JSONSerialization.jsonObject(with: KaigiFinalWireFixturesV1.recordJSON) as! [String: Any]
-    let single = try AccountAddress.parseEncoded(KaigiFinalWireFixturesV1.accounts[1]).canonicalBytes()
-    let key = single.suffix(32)
-    var controller = Data([0x0a, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 32]) + key
-    let first = try AccountAddress.fromCanonicalBytes(controller).toI105(networkPrefix: AccountId.defaultNetworkPrefix)
-    controller[9] = 2
-    let second = try AccountAddress.fromCanonicalBytes(controller).toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+    // Two one-member multisig policies that differ only in the member weight.
+    let key = try Keypair(privateKeyBytes: Data(repeating: 0x5A, count: 32)).publicKey
+    func multisig(weight: UInt16) throws -> String {
+      try AccountIdBytes.multisig(
+        version: 1,
+        threshold: 1,
+        members: [AccountIdCommitmentMember(algorithm: "ed25519", publicKey: key, weight: weight)]
+      ).toI105(chainDiscriminant: AccountId.defaultNetworkPrefix)
+    }
+    let first = try multisig(weight: 1)
+    let second = try multisig(weight: 2)
     var ledger = value["private_participation"] as! [String: Any]
     var entries = ledger["entries"] as! [[String: Any]]
     entries[0]["original_account"] = first

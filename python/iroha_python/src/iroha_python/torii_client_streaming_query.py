@@ -85,12 +85,10 @@ def _iter_bounded_sse_lines(
 
 def create_torii_client_streaming_query_mixin(
     *,
-    require_crypto: Callable[[], Any],
     expect_sorafs_reputation_status: Callable[..., None],
 ) -> Any:
     """Bind client-local hooks to the reusable streaming/query implementation."""
 
-    _require_crypto = require_crypto
     _expect_sorafs_reputation_status = expect_sorafs_reputation_status
 
     class ToriiClientStreamingQueryMixin:
@@ -99,28 +97,6 @@ def create_torii_client_streaming_query_mixin(
         _session: requests.Session
         _request: Callable[..., requests.Response]
         _expect_status: Callable[..., None]
-
-        @staticmethod
-        def _maybe_transaction_receipt(response: requests.Response) -> Optional[Any]:
-            content_type = response.headers.get("Content-Type", "")
-            if "application/x-norito" not in content_type.lower():
-                return None
-            if not response.content:
-                return None
-            try:
-                crypto = _require_crypto()
-            except RuntimeError:
-                return None
-            if not hasattr(crypto, "decode_transaction_receipt_json"):
-                return None
-            try:
-                receipt_json = crypto.decode_transaction_receipt_json(response.content)
-            except Exception:
-                return None
-            try:
-                return json.loads(receipt_json)
-            except json.JSONDecodeError:
-                return None
 
         @staticmethod
         def _parse_sse_event(

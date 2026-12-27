@@ -19,8 +19,7 @@ def uidTables : UidTables := by repeat' first | exact none | exact [] | exact de
 def kernel : Kernel := ⟨fun _ _ _ => none, fun _ _ _ _ => false⟩
 
 def ctx : Context :=
-  ⟨100, kernel, fun _ _ => ⟨2⟩, fun _ => some 1, fun _ _ _ _ => true, fun _ _ _ _ _ _ => true, runtime,
-    some ["Ed25519"]⟩
+  ⟨100, kernel, fun _ _ => ⟨2⟩, fun _ => some 1, fun _ _ _ _ => true, fun _ _ _ _ _ _ => true, runtime⟩
 
 def seller : AccountId := ⟨1⟩
 def buyer : AccountId := ⟨3⟩

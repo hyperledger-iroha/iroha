@@ -129,8 +129,9 @@ def resolveSpace (dir : Directory) (id : DataSpaceId) (now : UInt64) : Except Er
 
 def dailyScope (dir : Directory) (now : UInt64) (label : Label) (target : AccountId)
     (d : AssetDefId) : Except Err Perm := do
-  let space ← resolveSpace dir label.space now
-  let lease ← lookup (← dir.lease label space) .policy
+  -- The native control handler maps rejected SNS reads and an absent binding to its policy class.
+  let space ← (resolveSpace dir label.space now).mapError (fun _ => Err.policy)
+  let lease ← lookup (← (dir.lease label space).mapError (fun _ => Err.policy)) .policy
   check (lease.active now && lease.owner == target)
   check (dir.ownerIndex label == some target && dir.rekeyOwner label == some target)
   let domain ← lookup label.domain .policy
@@ -153,7 +154,7 @@ inductive Change where
 def scopedPerm (w : World State) (a : AccountId) (d : AssetDefId) :
     Change → Except Err Perm
   | .availability .. => pure ⟨"CanSetAssetTransferAvailability", [a.id,d.id]⟩
-  | .blacklist .. => .error .unauthorized
+  | .blacklist .. => .error .policy
   | .holding .. => pure ⟨"CanSetAssetHoldingLimit", [a.id,d.id]⟩
   | .limits .. => do
     check (w.ledger.account a) .notFound
@@ -169,14 +170,16 @@ def ownerShape (w : World State) (c : Change) (actor : AccountId) (d : AssetDefI
   if let .limits ls := c then
     if ls.map Limit.window != [.day] then
       let owner ← lookup (w.fam.owner d)
-      check (owner == actor) .unauthorized
+      check (owner == actor) .policy
 
+/-- `ensure_asset_transfer_control_authority`: the handler, not the executor, checks authority, and
+refuses an actor without it as an invariant violation (`.policy`), not as an executor denial. -/
 def authority (w : World State) (c : Change) (actor a : AccountId) (d : AssetDefId) : Except Err Unit := do
   ownerShape w c actor d
   let owner ← lookup (w.fam.owner d)
   if w.fam.genesis || owner == actor then pure () else do
     let p ← scopedPerm w a d c
-    check (holds w actor p) .unauthorized
+    check (holds w actor p) .policy
 
 def prepare (w : World State) (a : AccountId) (d : AssetDefId) (c : Change) : Except Err Record := do
   check (w.ledger.account a) .notFound

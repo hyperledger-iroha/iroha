@@ -1256,6 +1256,15 @@ function normalizeHex32(value, label) {
   return body.toLowerCase();
 }
 
+// V1 fixes the canonical varints to CIDv1, dag-cbor, BLAKE3-256 and 32 digest bytes.
+function normalizeManifestRootCidHex(value, label) {
+  if (typeof value !== "string" || !/^01711f20[0-9a-f]{64}$/.test(value)
+      || /^0{64}$/.test(value.slice(8))) {
+    throw new TypeError(`${label} must be a canonical 36-byte CIDv1 dag-cbor/BLAKE3-256 lowercase hex string`);
+  }
+  return value;
+}
+
 function normalizeBase64Payload(value, label) {
   const compact = assertNonEmptyString(value, label).replace(/\s+/g, "");
   if (compact.length === 0) {
@@ -1684,9 +1693,26 @@ function normaliseLocalProxyOptions(options) {
   if (options == null) {
     return undefined;
   }
-  if (typeof options !== "object") {
-    throw new TypeError("localProxy options must be an object");
+  if (!isPlainObject(options)) {
+    throw new TypeError("localProxy options must be a plain object");
   }
+  rejectUnexpectedFields(
+    options,
+    [
+      "bindAddr",
+      "telemetryLabel",
+      "guardCacheKeyHex",
+      "emitBrowserManifest",
+      "proxyMode",
+      "prewarmCircuits",
+      "maxStreamsPerCircuit",
+      "circuitTtlHintSecs",
+      "noritoBridge",
+      "carBridge",
+      "kaigiBridge",
+    ],
+    "localProxy",
+  );
   const result = {};
   if (typeof options.bindAddr === "string" && options.bindAddr.trim() !== "") {
     result.bind_addr = options.bindAddr.trim();
@@ -1738,15 +1764,12 @@ function normaliseLocalProxyOptions(options) {
     if (typeof bridge.extension === "string" && bridge.extension.trim() !== "") {
       result.kaigi_bridge.extension = bridge.extension.trim();
     }
-    if (typeof bridge.roomPolicy === "string" && bridge.roomPolicy.trim() !== "") {
-      const normalized = bridge.roomPolicy.trim().toLowerCase();
-      if (normalized !== "public" && normalized !== "authenticated") {
-        throw new TypeError(
-          "localProxy.kaigiBridge.roomPolicy must be `public` or `authenticated`",
-        );
-      }
-      result.kaigi_bridge.room_policy = normalized;
+    if (bridge.roomPolicy !== "public") {
+      throw new TypeError(
+        "localProxy.kaigiBridge.roomPolicy must be `public` for file delivery",
+      );
     }
+    result.kaigi_bridge.room_policy = "public";
   }
   return result;
 }
@@ -1797,12 +1820,14 @@ function optionalExactGatewayLabel(value, field, labels) {
   return value;
 }
 
-function normaliseGatewayOptions(options = {}) {
+// Also used before a DA lookup, which would otherwise expose the storage ticket
+// before the gateway transport policy is checked.
+export function _admitDirectGatewayOptions(options = {}) {
   if (options == null) {
     return undefined;
   }
-  if (typeof options !== "object") {
-    throw new TypeError("options must be an object");
+  if (!isPlainObject(options)) {
+    throw new TypeError("sorafsGatewayFetch options must be a plain object");
   }
   rejectUnexpectedFields(
     options,
@@ -1827,14 +1852,20 @@ function normaliseGatewayOptions(options = {}) {
     "sorafsGatewayFetch options",
   );
   const native = {};
-  if (typeof options.manifestEnvelopeB64 === "string" && options.manifestEnvelopeB64.trim() !== "") {
-    native.manifest_envelope_b64 = normalizeBase64Payload(
-      options.manifestEnvelopeB64,
-      "manifestEnvelopeB64",
-    );
+  const approval = options.manifestEnvelopeB64;
+  if (approval !== undefined) {
+    if (
+      typeof approval !== "string" ||
+      approval.length === 0 ||
+      approval.length > 64 * 1024 ||
+      Buffer.from(approval, "base64").toString("base64") !== approval
+    ) {
+      throw new TypeError("manifestEnvelopeB64 must be canonical standard base64 within 64 KiB");
+    }
+    native.manifest_envelope_b64 = approval;
   }
-  if (typeof options.manifestCidHex === "string" && options.manifestCidHex.trim() !== "") {
-    native.manifest_cid_hex = normalizeHex32(options.manifestCidHex, "manifestCidHex");
+  if (options.manifestCidHex !== undefined) {
+    native.manifest_cid_hex = normalizeManifestRootCidHex(options.manifestCidHex, "manifestCidHex");
   }
   if (typeof options.clientId === "string" && options.clientId.trim() !== "") {
     native.client_id = options.clientId.trim();
@@ -1898,10 +1929,15 @@ function normaliseGatewayOptions(options = {}) {
   if (writeMode !== undefined) {
     native.write_mode = writeMode;
   }
-  if (
-    options.policyOverride != null &&
-    typeof options.policyOverride === "object"
-  ) {
+  if (options.policyOverride != null) {
+    if (!isPlainObject(options.policyOverride)) {
+      throw new TypeError("policyOverride must be a plain object");
+    }
+    rejectUnexpectedFields(
+      options.policyOverride,
+      ["transportPolicy", "anonymityPolicy"],
+      "policyOverride",
+    );
     const override = {};
     const overrideTransportPolicy = optionalExactGatewayLabel(
       options.policyOverride.transportPolicy,
@@ -1922,6 +1958,13 @@ function normaliseGatewayOptions(options = {}) {
     if (Object.keys(override).length > 0) {
       native.policy_override = override;
     }
+  }
+  if (
+    native.transport_policy === "soranet-strict" ||
+    native.policy_override?.transport_policy === "soranet-strict" ||
+    native.write_mode === "upload-pq-only"
+  ) {
+    throw new Error("soranet-strict requires an established SoraNet route");
   }
   const proxyOptions = normaliseLocalProxyOptions(options.localProxy);
   if (proxyOptions) {
@@ -2160,6 +2203,7 @@ function sorafsGatewayFetchWithRuntime(
   if (!isPlainObject(baseOptions)) {
     throw new TypeError("sorafsGatewayFetch options must be a plain object");
   }
+  const nativeOptions = _admitDirectGatewayOptions(baseOptions);
   const normalizedManifestId = normalizeHex32(manifestIdHex, "manifestIdHex");
   const normalizedChunkerHandle = assertNonEmptyString(chunkerHandle, "chunkerHandle");
   const normalizedPlanJson = assertNonEmptyString(planJson, "planJson");
@@ -2178,7 +2222,6 @@ function sorafsGatewayFetchWithRuntime(
       "sorafsGatewayFetch requires at least two gateway providers.",
     );
   }
-  const nativeOptions = normaliseGatewayOptions(baseOptions);
   const binding = requireSorafsNativeFunction(
     "sorafsGatewayFetch",
     "gateway fetch",

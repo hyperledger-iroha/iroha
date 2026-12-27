@@ -405,43 +405,17 @@ impl_aos_decode_from_slice!(RetireBondTreasuryUnits {
     quantity: Quantity,
 });
 
-impl<'a> norito::core::DecodeFromSlice<'a> for BondInstructionBox {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        // A `u32` word in minor-0 layouts, a varint in the dense layout.
-        let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
-        macro_rules! variant {
-            ($variant:ident, $ty:ty) => {
-                Self::$variant(super::decode_aos_slice_field::<$ty>(
-                    super::read_aos_field(bytes, &mut offset, flags)?,
-                    flags,
-                )?)
-            };
-        }
-        let value = match tag {
-            0 => variant!(Register, RegisterBond),
-            1 => variant!(RecordCashflow, RecordBondCashflow),
-            2 => variant!(FundCashflow, FundBondCashflow),
-            3 => variant!(ClaimCashflow, ClaimBondCashflow),
-            4 => variant!(CloseCashflow, CloseBondCashflow),
-            5 => variant!(Call, CallBond),
-            6 => variant!(DeclareDefault, DeclareBondDefault),
-            7 => variant!(ReplacePayingAgent, ReplaceBondPayingAgent),
-            8 => variant!(RetireTreasuryUnits, RetireBondTreasuryUnits),
-            _ => {
-                return Err(norito::core::Error::Message(format!(
-                    "invalid BondInstructionBox tag {tag}"
-                )));
-            }
-        };
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((value, offset))
-    }
-}
+super::impl_box_decode_from_slice!(BondInstructionBox {
+    0 => Register(RegisterBond),
+    1 => RecordCashflow(RecordBondCashflow),
+    2 => FundCashflow(FundBondCashflow),
+    3 => ClaimCashflow(ClaimBondCashflow),
+    4 => CloseCashflow(CloseBondCashflow),
+    5 => Call(CallBond),
+    6 => DeclareDefault(DeclareBondDefault),
+    7 => ReplacePayingAgent(ReplaceBondPayingAgent),
+    8 => RetireTreasuryUnits(RetireBondTreasuryUnits),
+});
 
 #[cfg(test)]
 #[path = "bond_tests.rs"]

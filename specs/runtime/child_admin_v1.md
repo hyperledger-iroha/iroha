@@ -40,6 +40,27 @@ These structural checks do not replace certified-history authentication.
 This foundation applies only to new signed genesis sources. There is no live
 initializer, reset-based upgrade or inferred adoption path for existing children.
 
+### Private deployment
+
+`kagami dataspace up ALIAS --network PROFILE --child-admin-policy FILE`
+accepts a public `ChildRuntimeAdminPolicyV1` JSON document for a fresh data space.
+The caller specifies revision 1, sorted distinct administrator public keys,
+threshold, notice and optional provenance policy. Neither the operator nor the
+validators become administrators implicitly. The deployment library exposes
+the same choice as `PrivateRootSpec.child_admin_policy`. Without a policy,
+a new data space keeps the baseline. A managed restart may omit the file or
+repeat the original policy. A different policy is refused. Later rotations
+use the governed certificate path.
+
+The governed recipe also signs and registers a separate empty sponsor account.
+Its keyless ID uses the deployment gas custody domain with three framed fields,
+`private-fee-sponsor-vault-v1`, the fee sink's account ID bytes, and the
+big-endian 64-bit data space ID. The fee sink uses one field. No program or
+beneficiary is created. To enable local sponsorship, draft
+`iroha ops runtime upgrade draft --addition iroha.dataspace.fee_sponsorship.v1`
+with the chosen effective height and qualification digest, then obtain the
+child administrator certificate and validator support described below.
+
 ## Administrative actions
 
 `AuthorizeChildRuntimeActionV1` carries the complete exact action plan and
@@ -58,20 +79,33 @@ their original retry cause. Administrative signature preimages reserve their
 complete domain and frame in the original allocation scope.
 
 The new instruction must be the sole direct instruction of the original signed
-native transaction. Any ordinarily admitted payer can relay it; the certificate
+native transaction. That transaction's complete canonical frame is bounded at the
+largest action certificate plus 64 KiB, the envelope of every other native
+carrier, so each certificate the administrators can validly sign has a carrier,
+a service addition's publication among them; the root's committed `max_tx_bytes`
+applies first. Any ordinarily admitted payer can relay it; the certificate
 owns administrative authority. A private one-use source token binds the exact
 outer transaction and instruction. VM effects, callbacks, deferred instructions,
 captured obligations, substituted instructions and mixed instruction vectors do
 not receive that authority. Local decoding or unavailable-crypto refusals retain
 their original unfinished-execution cause.
 
-Scheduling freezes the committed notice into the ordinary change-set record and
+Scheduling freezes the signed policy’s notice and support window into the change-set record and
 checks its block delay, declared provenance policy, projected predecessor,
 successor closure, migrations and obligations. Activation still uses the existing
 block-start engine, both committed-time notice bounds, and support from every
-current validator. Rotation invalidates unsubmitted old-policy certificates;
+validator scheduled for the actual activation height. Rotation invalidates unsubmitted old-policy certificates;
 already scheduled changes retain their original approval and may be cancelled.
 Only a still-scheduled local change can be cancelled.
+
+A founded child also owns its own history instructions. Its committed selection
+installs the lifecycle State, so `RaiseRuntimeStartupFloorV1` has a private-root
+scope owner there, and `RetireRuntimeDefinitionV1` gains one when the child
+activates the retirement addition. Neither names a data space or takes authority
+from scope: a floor needs the statement of every current validator of the child
+over its own network and committed block, and a receipt needs the child's own
+governed exclusion and effective floor. A private root whose selection lacks
+that State refuses both, as before.
 
 `AttestChildRuntimeSupportV1` records validator release support through its own
 direct source. Administrator approval never substitutes for validator support,

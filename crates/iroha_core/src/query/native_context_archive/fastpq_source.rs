@@ -108,8 +108,16 @@ impl norito::NoritoSchema for SourceRef<'_> {
 const _: () =
     assert!(std::mem::align_of::<SourceRef<'static>>() == std::mem::align_of::<SourceRecord>());
 
+/// Each V1 leaf includes the entry hash and three raw 32-byte fields
+/// (effects digest, permission root and transaction-set hash). Ignore all
+/// other fields, the tapes, the entries and every framing byte. This lower
+/// bound can only rule out storage, never authorize it.
+fn leaves_exceed_transport(leaves: usize, maximum: usize) -> bool {
+    leaves > maximum / (4 * 32)
+}
+
 impl NativeContextArchive {
-    /// Stream only actual captured tapes before retiring their original execution.
+    /// Encode only actual captured tapes before retiring their original execution.
     /// A missing optional capture remains explicitly unresolved; it never marks a
     /// source statement complete or changes the certified coverage commitment.
     pub(crate) fn prepare_fastpq_source(
@@ -118,6 +126,7 @@ impl NativeContextArchive {
         executed: &SignedBlock,
         result: &RetainedPayload<CertifiedResultV1>,
         witness: &CapturedExecWitness,
+        workers: Option<&rayon::ThreadPool>,
     ) -> Result<(), NativeContextArchiveError> {
         self.recheck_namespace()?;
         if !self.writable
@@ -148,7 +157,7 @@ impl NativeContextArchive {
                 "FASTPQ original capture binding differs",
             ));
         }
-        let archive = match witness.admit_quantity_archive() {
+        let archive = match witness.admit_quantity_archive(workers) {
             Ok(archive) => archive,
             Err(error) if self.fastpq_replay_target.is_some() => {
                 return Err(isolated_capture_error(error));
@@ -172,6 +181,19 @@ impl NativeContextArchive {
                 count: witness.leaves().len(),
             },
         };
+        // After authenticating every retained tape, a large forward batch
+        // may already exceed the artifact cap from the leaf fields alone.
+        // Isolated replay needs the exact length in its refusal. Metered
+        // scopes also keep the full sizing pass and its original charges.
+        if self.fastpq_replay_target.is_none()
+            && norito::core::unmetered_encode_root()
+            && self.fastpq_maximum.is_some_and(|maximum| {
+                leaves_exceed_transport(projection.leaves.0.len(), maximum.get())
+            })
+        {
+            original.fastpq_capture_complete = true;
+            return Ok(());
+        }
         let length = norito::canonical_frame_len(&projection)?;
         let maximum = self
             .fastpq_maximum
@@ -191,7 +213,7 @@ impl NativeContextArchive {
             original.fastpq_capture_complete = true;
             return Ok(());
         }
-        let mut bytes = match ChargedBuffer::new(length, &self.budget) {
+        let bytes = match ChargedBuffer::new(length, &self.budget) {
             Ok(bytes) => bytes,
             Err(error) if self.fastpq_replay_target.is_some() => return Err(error.into()),
             Err(
@@ -206,11 +228,7 @@ impl NativeContextArchive {
             }
             Err(error) => return Err(error.into()),
         };
-        norito::core::write_canonical_to_writer(&projection, &mut BufferWriter(&mut bytes))?;
-        if bytes.as_slice().len() != length {
-            return Err(norito::Error::LengthMismatch.into());
-        }
-        original.fastpq_source = Some(bytes);
+        original.fastpq_source = Some(encode_prepaid_record(&projection, bytes)?);
         original.fastpq_capture_complete = true;
         Ok(())
     }

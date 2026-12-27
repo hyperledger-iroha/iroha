@@ -379,6 +379,7 @@ mod tests {
             Action::Deliver,
             Action::ExpiryProof,
         ] {
+            assert_eq!(super::action(action_name(action)).unwrap(), action);
             let value = Request {
                 version: 1,
                 action,

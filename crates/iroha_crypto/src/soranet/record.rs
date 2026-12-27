@@ -393,6 +393,19 @@ impl RecordOpener {
         output.zeroize();
         output.clear();
         let (sequence, plaintext_len) = self.parse_header(header)?;
+        self.authenticate(header, ciphertext, sequence, plaintext_len, output)?;
+        self.next_sequence += 1;
+        Ok(())
+    }
+    fn authenticate(
+        &self,
+        header: &[u8; RECORD_HEADER_LEN],
+        ciphertext: &[u8],
+        sequence: u64,
+        plaintext_len: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<(), RecordError> {
+        debug_assert!(output.is_empty());
         let expected_len = plaintext_len + RECORD_TAG_LEN;
         if ciphertext.len() != expected_len {
             return Err(RecordError::LengthMismatch {
@@ -420,10 +433,19 @@ impl RecordOpener {
                 actual,
             });
         }
-        self.next_sequence += 1;
         Ok(())
     }
     fn parse_header(&self, header: &[u8; RECORD_HEADER_LEN]) -> Result<(u64, usize), RecordError> {
+        let (sequence, plaintext_len) = Self::decode_header(header)?;
+        if sequence != self.next_sequence {
+            return Err(RecordError::SequenceMismatch {
+                expected: self.next_sequence,
+                actual: sequence,
+            });
+        }
+        Ok((sequence, plaintext_len))
+    }
+    fn decode_header(header: &[u8; RECORD_HEADER_LEN]) -> Result<(u64, usize), RecordError> {
         if header[..RECORD_MAGIC.len()] != RECORD_MAGIC {
             return Err(RecordError::InvalidMagic);
         }
@@ -434,12 +456,6 @@ impl RecordOpener {
         );
         if sequence == u64::MAX {
             return Err(RecordError::SequenceExhausted);
-        }
-        if sequence != self.next_sequence {
-            return Err(RecordError::SequenceMismatch {
-                expected: self.next_sequence,
-                actual: sequence,
-            });
         }
         let plaintext_len = usize::try_from(u32::from_be_bytes(
             header[12..16]
@@ -457,6 +473,93 @@ impl RecordOpener {
             });
         }
         Ok((sequence, plaintext_len))
+    }
+}
+
+/// Which records of one DATAGRAM context were authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RecordReceipts {
+    /// One more than the newest authenticated record number.
+    pub(super) frontier: u64,
+    /// Bit `n` marks record `frontier - 1 - n`. Older records are unknown.
+    pub(super) seen: u64,
+}
+
+impl RecordReceipts {
+    /// Whether these receipts prove that `record` arrived.
+    pub(super) fn contains(self, record: u64) -> bool {
+        record < self.frontier && {
+            let age = self.frontier - 1 - record;
+            age < u64::from(u64::BITS) && self.seen & (1_u64 << age) != 0
+        }
+    }
+}
+
+/// Dedicated strict DATAGRAM context. Ordinary streams always use contiguous records.
+pub(super) struct DatagramRecordOpener {
+    opener: RecordOpener,
+    // Bit zero marks the newest authenticated slot. Slots left of the window are spent.
+    seen: u64,
+    maximum_advance: u64,
+}
+
+impl DatagramRecordOpener {
+    pub(super) fn new(opener: RecordOpener, maximum_advance: u64) -> Self {
+        // An already consumed contiguous prefix can never become admissible again.
+        Self {
+            opener,
+            seen: u64::MAX,
+            maximum_advance,
+        }
+    }
+
+    pub(super) const fn receipts(&self) -> RecordReceipts {
+        RecordReceipts {
+            frontier: self.opener.next_sequence,
+            seen: self.seen,
+        }
+    }
+
+    /// Return None for a stale or duplicate slot. Only a valid AEAD tag can move the window.
+    pub(super) fn open(&mut self, record: &[u8]) -> Result<Option<Vec<u8>>, RecordError> {
+        let (header, ciphertext) =
+            record
+                .split_at_checked(RECORD_HEADER_LEN)
+                .ok_or(RecordError::Truncated {
+                    expected: RECORD_HEADER_LEN,
+                    actual: record.len(),
+                })?;
+        let header = header.try_into().expect("checked record header length");
+        let (sequence, len) = RecordOpener::decode_header(header)?;
+        // decode_header rejects u64::MAX.
+        let next = sequence + 1;
+        let frontier = self.opener.next_sequence;
+        let seen = if next > frontier {
+            let advance = next - frontier;
+            if advance > self.maximum_advance {
+                return Err(RecordError::SequenceMismatch {
+                    expected: frontier,
+                    actual: sequence,
+                });
+            }
+            u32::try_from(advance)
+                .ok()
+                .and_then(|advance| self.seen.checked_shl(advance))
+                .unwrap_or(0)
+                | 1
+        } else {
+            let age = frontier - next;
+            if age >= u64::from(u64::BITS) || self.seen & (1_u64 << age) != 0 {
+                return Ok(None);
+            }
+            self.seen | (1_u64 << age)
+        };
+        let mut plaintext = Vec::new();
+        self.opener
+            .authenticate(header, ciphertext, sequence, len, &mut plaintext)?;
+        self.seen = seen;
+        self.opener.next_sequence = frontier.max(next);
+        Ok(Some(plaintext))
     }
 }
 fn encode_header(sequence: u64, plaintext_len: usize) -> [u8; RECORD_HEADER_LEN] {
@@ -503,6 +606,76 @@ mod tests {
             b"response"
         );
     }
+    #[test]
+    fn datagram_window_moves_only_after_authentication_and_retires_stale_slots() {
+        let (client, relay) = layers();
+        let context = RecordStreamContext::new(
+            RecordEndpoint::Client,
+            RecordStreamKind::Bidirectional,
+            u64::MAX,
+        );
+        let mut sealer = client.stream(context).expect("client").sealer;
+        let mut opener =
+            DatagramRecordOpener::new(relay.stream(context).expect("relay").opener, 64);
+        assert!(!opener.receipts().contains(0));
+        let records = (0..65_u8)
+            .map(|i| sealer.seal(&[i]).expect("seal slot"))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            opener.open(&records[64]),
+            Err(RecordError::SequenceMismatch { .. })
+        ));
+        let mut tampered = records[63].clone();
+        tampered[RECORD_HEADER_LEN] ^= 1;
+        assert_eq!(opener.open(&tampered), Err(RecordError::Authentication));
+        assert_eq!(opener.opener.next_sequence, 0);
+        assert_eq!(
+            opener.open(&records[63]).expect("max advance"),
+            Some(vec![63])
+        );
+        assert_eq!(opener.open(&records[64]).expect("next"), Some(vec![64]));
+        for (record, arrived) in [(0, false), (1, false), (62, false), (63, true), (64, true)] {
+            assert_eq!(opener.receipts().contains(record), arrived, "{record}");
+        }
+        assert!(!opener.receipts().contains(65));
+        assert_eq!(opener.open(&records[0]).expect("too old"), None);
+        assert_eq!(
+            opener.open(&records[1]).expect("oldest live"),
+            Some(vec![1])
+        );
+        assert!(opener.receipts().contains(1));
+        assert_eq!(opener.open(&records[1]).expect("duplicate"), None);
+        assert!(matches!(
+            opener.open(&[]),
+            Err(RecordError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn datagram_window_forgets_everything_before_a_long_gap() {
+        let (client, relay) = layers();
+        let context = RecordStreamContext::new(
+            RecordEndpoint::Client,
+            RecordStreamKind::Bidirectional,
+            u64::MAX,
+        );
+        let mut sealer = client.stream(context).expect("client").sealer;
+        let mut opener =
+            DatagramRecordOpener::new(relay.stream(context).expect("relay").opener, 200);
+        let records = (0..201_u8)
+            .map(|i| sealer.seal(&[i]).expect("seal slot"))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            opener.open(&records[200]),
+            Err(RecordError::SequenceMismatch { .. })
+        ));
+        assert_eq!(opener.open(&records[0]).unwrap(), Some(vec![0]));
+        assert_eq!(opener.open(&records[200]).unwrap(), Some(vec![200]));
+        assert_eq!(opener.receipts().seen, 1);
+        assert_eq!(opener.open(&records[136]).unwrap(), None, "retired");
+        assert_eq!(opener.open(&records[137]).unwrap(), Some(vec![137]));
+    }
+
     #[test]
     fn first_release_record_vector_is_stable() {
         let (client, _) = layers();

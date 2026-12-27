@@ -7,7 +7,7 @@ use iroha_crypto::{Algorithm, KeyPair};
 
 use super::*;
 use crate::runtime::definition::{
-    CommitmentProfileDescriptorV1, EventDescriptorV1, HostProfileDescriptorV1,
+    CommitmentProfileDescriptorV1, DefinitionIds, EventDescriptorV1, HostProfileDescriptorV1,
     ImplementationCodeV1, ImplementationDescriptorV1, InterfaceDescriptorV1, KernelDescriptorV1,
     ProjectionV1, ResourceLimitsV1, RestrictionEntryV1, SchemaV1, ServiceEntryV1,
     ServicesProfileDescriptorV1, StorageDescriptorV1, StorageShapeV1,
@@ -41,7 +41,7 @@ fn interface(catalog: &mut Catalog, wire_id: &str, event: DefinitionId) -> Defin
             wire_id: wire_id.to_owned(),
             payload: codec("test::Payload"),
             rejection_codes: Vec::new(),
-            events: vec![event],
+            events: vec![event].into(),
             metering_class: "native.test".to_owned(),
             contract_statement: [7; 32],
         }),
@@ -70,18 +70,18 @@ fn implementation(
     publish(
         catalog,
         DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
-            entrypoint: EntrypointV1::Instructions(sorted(answers)),
+            entrypoint: EntrypointV1::Instructions(sorted(answers).into()),
             code: ImplementationCodeV1::Native {
                 module: module.to_owned(),
                 reference_closure: [8; 32],
             },
-            reads: vec![table],
-            writes: vec![table],
-            scans: Vec::new(),
-            events: vec![event],
-            permissions: Vec::new(),
-            parameters: Vec::new(),
-            invokes: sorted(invokes),
+            reads: vec![table].into(),
+            writes: vec![table].into(),
+            scans: DefinitionIds::default(),
+            events: vec![event].into(),
+            permissions: DefinitionIds::default(),
+            parameters: DefinitionIds::default(),
+            invokes: sorted(invokes).into(),
             host_profile: None,
             services_profile: services,
             limits: ResourceLimitsV1 {

@@ -558,6 +558,11 @@ class BoundAndVerdictTests(unittest.TestCase):
         self.assertTrue(soak.build_verdict(analysis, complete, limits, None, requested)["ok"])
         self.assertTrue(soak.build_verdict(analysis, timeline(nodes=("peer0",)), limits, None, {"faults": []})["ok"])
 
+    def test_managed_restart_does_not_establish_a_process_crash(self) -> None:
+        self.assertEqual(soak.missing_requested_faults(["restart"], ["restart"]), [])
+        self.assertEqual(soak.missing_requested_faults(["kill"], ["restart"]), ["kill"])
+        self.assertEqual(soak.missing_requested_faults(["restart"], []), ["restart"])
+
     def test_malformed_or_missing_report_fault_contract_cannot_pass(self) -> None:
         chain = [applied_json(T0 + 1_000 * i, i, i) for i in range(1, 40)]
         record = [durable_json(T0 + 1_000 * i, i + 1, "-") for i in range(1, 40)]

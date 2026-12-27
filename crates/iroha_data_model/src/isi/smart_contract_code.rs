@@ -215,37 +215,13 @@ isi! {
     }
 }
 impl crate::seal::Instruction for RemoveSmartContractBytes {}
-fn smart_contract_code_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterSmartContractCode {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
-        let mut offset = 0usize;
-        let artifact_id = super::decode_aos_canonical_field::<ContractArtifactId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let manifest = super::decode_aos_canonical_field::<ContractManifest>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                artifact_id,
-                manifest,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterSmartContractCode {
+    artifact_id: ContractArtifactId,
+    manifest: ContractManifest,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for DeactivateContractInstance {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let contract_address = super::decode_aos_canonical_field::<
             crate::smart_contract::ContractAddress,
@@ -276,82 +252,22 @@ impl<'a> norito::core::DecodeFromSlice<'a> for DeactivateContractInstance {
         ))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for ActivateContractInstance {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
-        let mut offset = 0usize;
-        let contract_address = super::decode_aos_canonical_field::<
-            crate::smart_contract::ContractAddress,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let expected_revision = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let code_hash = super::decode_aos_canonical_field::<iroha_crypto::Hash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                contract_address,
-                expected_revision,
-                code_hash,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for CommitContractDeployment {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
-        let mut offset = 0usize;
-        let expected_deploy_nonce = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let contract_address = super::decode_aos_canonical_field::<
-            crate::smart_contract::ContractAddress,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let code_hash = super::decode_aos_canonical_field::<iroha_crypto::Hash>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let contract_alias = super::decode_aos_canonical_field::<
-            crate::smart_contract::ContractAlias,
-        >(super::read_aos_field(bytes, &mut offset, flags)?, flags)?;
-        let lease_expiry_ms = super::decode_aos_canonical_field::<Option<u64>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let expected_previous_contract_address =
-            super::decode_aos_canonical_field::<Option<crate::smart_contract::ContractAddress>>(
-                super::read_aos_field(bytes, &mut offset, flags)?,
-                flags,
-            )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                expected_deploy_nonce,
-                contract_address,
-                code_hash,
-                contract_alias,
-                lease_expiry_ms,
-                expected_previous_contract_address,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(ActivateContractInstance {
+    contract_address: crate::smart_contract::ContractAddress,
+    expected_revision: u64,
+    code_hash: iroha_crypto::Hash,
+});
+super::impl_aos_decode_from_slice!(CommitContractDeployment {
+    expected_deploy_nonce: u64,
+    contract_address: crate::smart_contract::ContractAddress,
+    code_hash: iroha_crypto::Hash,
+    contract_alias: crate::smart_contract::ContractAlias,
+    lease_expiry_ms: Option<u64>,
+    expected_previous_contract_address: Option<crate::smart_contract::ContractAddress>,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for RegisterSmartContractBytes {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let artifact_id = super::decode_aos_canonical_field::<ContractArtifactId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -370,7 +286,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for RegisterSmartContractBytes {
 }
 impl<'a> norito::core::DecodeFromSlice<'a> for UploadSmartContractCodeChunk {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let artifact_id = super::decode_aos_canonical_field::<ContractArtifactId>(
             super::read_aos_field(bytes, &mut offset, flags)?,
@@ -408,54 +324,17 @@ impl<'a> norito::core::DecodeFromSlice<'a> for UploadSmartContractCodeChunk {
         ))
     }
 }
-impl<'a> norito::core::DecodeFromSlice<'a> for FinalizeSmartContractCodeUpload {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
-        let mut offset = 0usize;
-        let artifact_id = super::decode_aos_canonical_field::<ContractArtifactId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let total_size = super::decode_aos_canonical_field::<u64>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let chunk_count = super::decode_aos_canonical_field::<u32>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                artifact_id,
-                total_size,
-                chunk_count,
-            },
-            offset,
-        ))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for CancelSmartContractCodeUpload {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
-        let mut offset = 0usize;
-        let artifact_id = super::decode_aos_canonical_field::<ContractArtifactId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { artifact_id }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(FinalizeSmartContractCodeUpload {
+    artifact_id: ContractArtifactId,
+    total_size: u64,
+    chunk_count: u32,
+});
+super::impl_aos_decode_from_slice!(CancelSmartContractCodeUpload {
+    artifact_id: ContractArtifactId,
+});
 impl<'a> norito::core::DecodeFromSlice<'a> for RemoveSmartContractBytes {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = smart_contract_code_decode_flags();
+        let flags = super::instruction_tuple_flags();
         let mut offset = 0usize;
         let artifact_id = super::decode_aos_canonical_field::<ContractArtifactId>(
             super::read_aos_field(bytes, &mut offset, flags)?,

@@ -8,9 +8,10 @@
 use super::*;
 use crate::execution_attempt::ExecutionDeferred;
 use crate::state::{NativeExecutionTip, StateBlock};
+use crate::sumeragi::commitment::WorldStateTransition;
 use iroha_allocation::{
-    AllocationBudget, AllocationRefusal, AllocatorRefusal, ChargedBuffer, ChargedBufferError,
-    ChargedShared,
+    AllocationBudget, AllocationRefusal, AllocationReservation, AllocatorRefusal, ChargedBuffer,
+    ChargedBufferError, ChargedShared,
 };
 use std::alloc::Layout;
 
@@ -98,7 +99,10 @@ impl PendingCutCapsule {
             Err(error) => return Err((self, error.into())),
         };
         let Self { capsule, budget } = self;
-        ChargedShared::from_reservation(capsule, &mut reservation).map_err(|(capsule, error)| {
+        let allocate = || ChargedShared::from_reservation(capsule, &mut reservation);
+        #[cfg(test)]
+        let allocate = || completion_observer::allocate_control(allocate);
+        allocate().map_err(|(capsule, error)| {
             let error = match error {
                 original @ iroha_allocation::PrepaidSharedError::Allocator { .. } => {
                     CutError::Deferred(
@@ -380,23 +384,34 @@ fn journal(
 }
 
 impl JournalCapture {
+    fn reserve_projection(budget: &AllocationBudget) -> Result<AllocationReservation, CutError> {
+        let index = field_index().as_ref().map_err(Clone::clone)?;
+        Ok(budget.try_reserve_layouts([
+            Layout::new::<[u16; LANES]>(),
+            Layout::new::<[u16; LANES]>(),
+            Layout::array::<bool>(index.canonical)
+                .map_err(|_| AllocationRefusal::DemandOverflow)?,
+        ])?)
+    }
+
     pub(in crate::state) fn capture(
         world: &WorldBlock<'_>,
         genesis: bool,
         budget: &AllocationBudget,
     ) -> Result<Self, CutError> {
-        // Only normal genesis initialization cold-captures the complete World;
-        // every later block derives R from its original complete predecessor.
-        let index = field_index().as_ref().map_err(Clone::clone)?;
-        let scratch = budget.try_reserve_layouts([
-            Layout::new::<[u16; LANES]>(),
-            Layout::new::<[u16; LANES]>(),
-            Layout::array::<bool>(index.canonical)
-                .map_err(|_| AllocationRefusal::DemandOverflow)?,
-        ])?;
-        // Credits precede the existing accumulator pass's fixed heap lanes and
-        // exhaustive visited-field scratch; none of those buffers escapes here.
+        let scratch = Self::reserve_projection(budget)?;
         let (_, post) = world.state_transition(genesis)?;
+        Self::from_post(world, post, scratch, budget)
+    }
+
+    fn from_post(
+        world: &WorldBlock<'_>,
+        post: WorldStateAccumulator,
+        scratch: AllocationReservation,
+        budget: &AllocationBudget,
+    ) -> Result<Self, CutError> {
+        // Derive both values from the complete accumulator, never from a
+        // caller's result root. Release its credit before admitting the rows.
         let root = post.root(world.runtime_selection.get())?;
         let entries = post.entries();
         drop(post);
@@ -534,39 +549,66 @@ impl JournalCapture {
     }
 }
 
+/// Preserve the failing stage and its original local refusal through the seal.
+#[derive(Debug)]
+pub(crate) enum OriginalSealError {
+    /// The original execution commitment could not be constructed.
+    Commitment(CutError),
+    /// The pre-tail World journal could not be captured or verified.
+    Journal(CutError),
+}
+
 impl StateBlock<'_> {
-    /// Only the original completed executor calls this before constructing R.
-    pub(crate) fn capture_original_world_cut(
+    /// Seal R and retain the corresponding pre-tail journal under one exclusive
+    /// borrow. No projection can escape to a different overlay or later attempt.
+    pub(crate) fn seal_original_execution(
         &mut self,
-        expected: iroha_data_model::sumeragi_finality::KeyedStateRoot,
-    ) -> Result<(), CutError> {
+    ) -> Result<WorldStateTransition, OriginalSealError> {
+        use OriginalSealError::{Commitment, Journal};
         if crate::runtime::keyed_state::selected(self.world.runtime_selection.get()) {
-            // The native executor retained the immutable keyed version when it sealed R.
-            return Ok(());
+            // The keyed seal itself retains the immutable execution version.
+            return self.seal_state_transition().map_err(Commitment);
         }
-        let expected = expected
+        let budget = self.state_ref.ivm_execution_budget();
+        // Reserve the journal's two lane buffers and visited-field scratch before
+        // the shared walk. Report a refusal only after the commitment and events
+        // have succeeded, preserving their original error priority. A bounded
+        // codec must still observe both independent traversals and their charges.
+        let shared = (self.world_cut_capture.is_none() && norito::core::unmetered_encode_root())
+            .then(|| JournalCapture::reserve_projection(&budget));
+        let (transition, post) = self
+            .lthash_transition()
+            .map_err(|reason| Commitment(CutError::Invalid(reason)))?;
+        let expected = transition
+            .world_state_root
             .as_legacy_hash()
-            .ok_or_else(|| CutError::Invalid("invalid LtHash commitment".into()))?;
+            .ok_or_else(|| Journal(CutError::Invalid("invalid LtHash commitment".into())))?;
         if let Some(capture) = &self.world_cut_capture {
-            if capture.root != expected {
-                return Err("World cut original result changed during retry"
-                    .to_owned()
-                    .into());
+            if capture.root != expected || capture.entries != post.entries() {
+                return Err(Journal(CutError::Invalid(
+                    "World cut original result changed during retry".into(),
+                )));
             }
-            return Ok(());
+            return Ok(transition);
         }
-        let capture = JournalCapture::capture(
-            &self.world,
-            self._curr_block.is_genesis(),
-            &self.state_ref.ivm_execution_budget(),
-        )?;
-        if capture.root != expected {
-            return Err("World cut original execution differs from R"
-                .to_owned()
-                .into());
+        let entries = post.entries();
+        let capture = match shared {
+            Some(scratch) => {
+                JournalCapture::from_post(&self.world, post, scratch.map_err(Journal)?, &budget)
+            }
+            None => {
+                drop(post);
+                JournalCapture::capture(&self.world, self._curr_block.is_genesis(), &budget)
+            }
+        }
+        .map_err(Journal)?;
+        if capture.root != expected || capture.entries != entries {
+            return Err(Journal(CutError::Invalid(
+                "World cut original execution differs from R".into(),
+            )));
         }
         self.world_cut_capture = Some(capture);
-        Ok(())
+        Ok(transition)
     }
 }
 
@@ -604,11 +646,11 @@ impl CutCapsule {
     }
 }
 
-/// Thread-local real-pool refusal only after actual tail reconstruction succeeds.
+/// Thread-local pool and allocator refusals after actual tail reconstruction.
 #[cfg(test)]
 pub mod completion_observer {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     struct Original {
         budget: AllocationBudget,
@@ -618,6 +660,36 @@ pub mod completion_observer {
     }
     thread_local! {
         static ORIGINAL: RefCell<Option<Original>> = const { RefCell::new(None) };
+        static DENY_CONTROL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Target the final shared control alone. Other allocations during publication
+    /// can have the same layout and may use infallible allocation APIs.
+    pub(crate) fn refuse_control_during<R>(action: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DENY_CONTROL.set(false);
+            }
+        }
+        assert!(!DENY_CONTROL.replace(true), "nested World cut refusal");
+        let _reset = Reset;
+        let result = action();
+        assert!(
+            !DENY_CONTROL.get(),
+            "publisher never attempted the World cut control"
+        );
+        result
+    }
+
+    pub(super) fn allocate_control<R>(allocate: impl FnOnce() -> R) -> R {
+        if !DENY_CONTROL.take() {
+            return allocate();
+        }
+        let (result, denied) =
+            crate::test_allocations::refuse_one_layout_during(control_layout(), allocate);
+        assert!(denied, "actual World cut control must reach the allocator");
+        result
     }
 
     /// Exact native shell size without exposing the private capsule type.

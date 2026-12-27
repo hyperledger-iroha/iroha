@@ -31,8 +31,12 @@ macro_rules! impl_json_via_norito_bytes {
                         encoded.as_str(),
                     )
                         .map_err(|err| norito::json::Error::Message(err.to_string()))?;
-                    norito::decode_canonical::<$ty>(&bytes)
-                        .map_err(|err| norito::json::Error::Message(err.to_string()))
+                    // A resource refusal stays typed (a local refusal is no verdict); a
+                    // refusal by the frame's own limits is one.
+                    norito::core::decode_nested_attempt(|| {
+                        norito::decode_canonical::<$ty>(&bytes)
+                    })
+                        .map_err(norito::json::Error::from_decode_resource)
                 }
             }
         )+

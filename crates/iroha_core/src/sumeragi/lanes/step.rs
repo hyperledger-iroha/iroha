@@ -12,6 +12,7 @@ use iroha_crypto::Algorithm;
 use iroha_data_model::{
     NetworkId,
     consensus::ConsensusKeyRole,
+    nexus::MAX_ACTIVE_EXECUTION_LANES,
     parameter::system::SumeragiParameters,
     sumeragi_lanes::{
         SumeragiLaneFrontier, SumeragiLaneMember, SumeragiLanePolicy, SumeragiLaneRecord,
@@ -136,20 +137,35 @@ pub fn advance(block: &mut StateBlock<'_>, input: &LaneStepInput) -> Result<(), 
         .map_err(LaneStepError::from)?;
     apply_merges(&mut state, input, height)?;
     record_sample(&mut state, policy.as_ref(), input, height, time_ms, budget)?;
-    super::custody::prepare_retirement(&mut state, &block.world, height)
-        .map_err(LaneStepError::from)?;
-    retire(&mut state, height);
+    super::custody::retire(&mut state, &block.world, height, || {
+        crate::private_settlement::protocol::private_settlement_registered_incarnations_v1(
+            &*block.world.private_settlement_staged_locks,
+            &*block.world.private_settlement_lock_counts,
+        )
+    })
+    .map_err(LaneStepError::from)?;
     let pool = |incarnation: &[u8; 32], size: u32| {
         elastic_committee(&block.world, height, incarnation, size)
     };
     let creation_capacity =
         super::custody::creation_capacity(&state, &block.world).map_err(LaneStepError::from)?;
+    let lane_ceiling = policy
+        .as_ref()
+        .and_then(|policy| policy.autoscale.as_ref())
+        .map_or(u64::MAX, |autoscale| {
+            autoscale_lane_ceiling(
+                super::merge::block_capacity(&block.world),
+                block.world.parameters().sumeragi().block_cadence_ms().get(),
+                autoscale.per_lane_target_tps,
+            )
+        });
     reconcile(
         &mut state,
+        input,
         policy.as_ref(),
         &network,
         height,
-        creation_capacity,
+        (creation_capacity, lane_ceiling),
         pool,
     );
     super::custody::pin_created(
@@ -205,9 +221,16 @@ fn record_sample(
         state.samples = iroha_data_model::sumeragi_lanes::SumeragiLaneSamples::default();
         return Ok(());
     };
-    let policy = policy.expect("autoscale comes from the policy");
+    // The carrier routed against its parent. Its own publication may activate a lane,
+    // close one or replace the policy, none of which changes the work it just executed.
+    // SPEC: §13.4 HC1011 — count the lanes admitted at the parent anchor (§5.1, §6.1).
+    let anchor = if cfg!(all(test, sumeragi_core_mutation = "HC1011")) {
+        height
+    } else {
+        height.saturating_sub(1)
+    };
     let active_elastic = |record: &&SumeragiLaneRecord| {
-        policy.is_elastic(record.lane) && record.admits_anchor(height)
+        input.was_elastic(record.lane) && record.admits_anchor(anchor)
     };
     let elastic_count = state.lanes.iter().filter(active_elastic).count();
     let transactions = input
@@ -240,25 +263,34 @@ fn record_sample(
     Ok(())
 }
 
-/// Remove lanes whose retirement height is reached (§6.3).
-fn retire(state: &mut SumeragiLaneState, height: u64) {
-    state.lanes.retain(|record| {
-        record
-            .retirement_height()
-            .is_none_or(|retirement| height < retirement)
-    });
+impl LaneStepInput {
+    fn was_elastic(&self, lane: LaneId) -> bool {
+        self.parent_elastic
+            .as_ref()
+            .is_some_and(|range| range.contains(&lane))
+    }
 }
 
 /// Close lanes the policy no longer lists or that stalled, create missing fixed lanes, and
-/// apply at most one autoscale transition.
+/// apply at most one autoscale transition. `capacity` gives the free custody slots and
+/// the [`autoscale_lane_ceiling`]. Both kinds of creation also consume a lane record.
 fn reconcile(
     state: &mut SumeragiLaneState,
+    input: &LaneStepInput,
     policy: Option<&SumeragiLanePolicy>,
     network: &NetworkId,
     height: u64,
-    mut creation_capacity: usize,
+    capacity: (usize, u64),
     mut pool: impl FnMut(&[u8; 32], u32) -> Option<Vec<SumeragiLaneMember>>,
 ) {
+    let (free_custody, lane_ceiling) = capacity;
+    // SPEC: §13.4 HC1038 — authenticated recovery counts every retained record.
+    // Only retirement frees a slot, even on a chain without monetary custody.
+    let mut creation_capacity = if cfg!(all(test, sumeragi_core_mutation = "HC1038")) {
+        free_custody
+    } else {
+        free_custody.min(MAX_ACTIVE_EXECUTION_LANES.saturating_sub(state.lanes.len()))
+    };
     let close_at = height.saturating_add(1);
     let Some(policy) = policy else {
         for record in &mut state.lanes {
@@ -270,16 +302,29 @@ fn reconcile(
         if record.closing.is_some() {
             continue;
         }
-        let listed = if policy.is_elastic(record.lane) {
+        let elastic = policy.is_elastic(record.lane);
+        let fixed = policy.fixed_lane(record.lane);
+        let listed = elastic || fixed.is_some();
+        let same_owner = if elastic {
             policy
                 .autoscale
                 .as_ref()
                 .is_some_and(|autoscale| autoscale.dataspace == record.dataspace)
         } else {
-            policy.fixed_lane(record.lane).is_some_and(|fixed| {
+            fixed.is_some_and(|fixed| {
                 fixed.dataspace == record.dataspace && fixed.committee == record.committee
             })
         };
+        // The successor first routes against anchor h. It cannot assign this ID to
+        // another role or owner while the original incarnation is still draining.
+        // Even equal committees pin different staking obligations across roles.
+        // SPEC: §13.4 HC1020 — a role or owner change closes at h, not h + 1 (§2.2).
+        let reclassified = input.was_elastic(record.lane) != elastic
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1020"));
+        if listed && (reclassified || !same_owner) {
+            record.closing = Some(height);
+            continue;
+        }
         let stalled =
             record.rescued > 0 && height >= record.merged_at.saturating_add(policy.stall_window);
         if !listed || stalled {
@@ -301,7 +346,7 @@ fn reconcile(
             creation_capacity -= 1;
         }
     }
-    let Some(transition) = autoscale_decision(state, policy, height) else {
+    let Some(transition) = autoscale_decision(state, policy, height, lane_ceiling) else {
         return;
     };
     match transition {
@@ -408,14 +453,29 @@ pub enum Transition {
     Close(LaneId),
 }
 
+/// The most default-route lanes (lane `0` and the open elastic lanes) whose combined
+/// `per_lane_target_tps` fits the global chain's execution ceiling of `capacity` input slots per
+/// `cadence_ms` (§0, §6.2): `⌊capacity × 1000 / (cadence_ms × per_lane_target_tps)⌋`.
+#[must_use]
+pub fn autoscale_lane_ceiling(capacity: usize, cadence_ms: u64, per_lane_target_tps: u32) -> u64 {
+    let per_lane = u128::from(cadence_ms) * u128::from(per_lane_target_tps);
+    if per_lane == 0 {
+        return u64::MAX;
+    }
+    let capacity = u128::try_from(capacity).unwrap_or(u128::MAX);
+    u64::try_from(capacity.saturating_mul(1000) / per_lane).unwrap_or(u64::MAX)
+}
+
 /// The autoscale transition at `height`, if any: outside the cooldown, open the lowest free
-/// elastic lane at or above the scale-out utilization, close the highest open elastic lane
+/// elastic lane at or above the scale-out utilization while the default-route lanes stay
+/// within `lane_ceiling` ([`autoscale_lane_ceiling`]), close the highest open elastic lane
 /// below the scale-in utilization.
 #[must_use]
 pub fn autoscale_decision(
     state: &SumeragiLaneState,
     policy: &SumeragiLanePolicy,
     height: u64,
+    lane_ceiling: u64,
 ) -> Option<Transition> {
     let autoscale = policy.autoscale.as_ref()?;
     if state.last_transition != 0
@@ -429,6 +489,18 @@ pub fn autoscale_decision(
         autoscale.per_lane_target_tps,
     )?;
     if utilization >= u64::from(autoscale.scale_out_permille) {
+        // Lane 0, the open elastic lanes and the one to open: more lanes than the global
+        // execution ceiling holds add instance, certification and merge cost, no throughput.
+        let open = state
+            .lanes
+            .iter()
+            .filter(|record| policy.is_elastic(record.lane) && record.closing.is_none())
+            .count();
+        let lanes = u64::try_from(open).unwrap_or(u64::MAX).saturating_add(2);
+        // SPEC: §13.4 HC827 — scale-out stops at the global execution ceiling.
+        if lanes > lane_ceiling && !cfg!(all(test, sumeragi_core_mutation = "HC827")) {
+            return None;
+        }
         return (autoscale.min_lane.as_u32()..autoscale.max_lane_exclusive.as_u32())
             .map(LaneId::new)
             .find(|lane| state.lane(*lane).is_none())
@@ -525,21 +597,31 @@ fn rank(incarnation: &[u8; 32], peer: &PeerId) -> [u8; 32] {
 /// Check the policy's pinned lane parameters and every fixed member's proof of possession.
 ///
 /// # Errors
-/// The lane parameters fail chain parameter validation, or a member's key is not BLS-normal
-/// or its proof of possession does not verify.
+/// The lane parameters are invalid, a fixed committee does not use one supported
+/// consensus suite, or a member's proof of possession fails to verify.
 pub fn validate_policy(policy: &SumeragiLanePolicy) -> Result<(), String> {
     policy.validate().map_err(|error| error.to_string())?;
     validate_lane_params(&policy.lane_params)?;
     for fixed in &policy.fixed {
+        let mut suite = None;
         for member in &fixed.committee {
             let key = member.peer.public_key();
-            if key.algorithm() != Algorithm::BlsNormal {
+            if suite
+                .replace(key.algorithm())
+                .is_some_and(|seen| seen != key.algorithm())
+            {
                 return Err(format!(
-                    "lane {} member {} is not BLS-normal",
+                    "lane {} mixes consensus key algorithms",
+                    fixed.lane
+                ));
+            }
+            if !matches!(key.algorithm(), Algorithm::BlsNormal | Algorithm::MlDsa) {
+                return Err(format!(
+                    "lane {} member {} has an unsupported consensus key",
                     fixed.lane, member.peer
                 ));
             }
-            iroha_crypto::bls_normal_pop_verify(key, &member.pop).map_err(|error| {
+            iroha_crypto::consensus_pop_verify(key, &member.pop).map_err(|error| {
                 format!(
                     "lane {} member {}: proof of possession: {error}",
                     fixed.lane, member.peer
@@ -568,7 +650,9 @@ mod tests {
         SumeragiFixedLane, SumeragiLaneAutoscale, SumeragiLaneMerge,
     };
 
+    use super::super::custody::retire;
     use super::*;
+    use crate::state::World;
 
     fn network() -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([5; 32])))
@@ -634,13 +718,31 @@ mod tests {
 
     #[test]
     fn exhausted_custody_defers_creation_without_blocking_closure() {
+        let world = World::default();
+        let world = world.block();
         let mut state = SumeragiLaneState::default();
         let policy = policy();
-        reconcile(&mut state, Some(&policy), &network(), 1, 0, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            1,
+            (0, u64::MAX),
+            pool,
+        );
         assert!(state.lanes.is_empty());
         assert_eq!(state.incarnations, 0);
         state.samples = samples(9, 1, 5).try_into().unwrap();
-        reconcile(&mut state, Some(&policy), &network(), 20, 1, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            20,
+            (1, u64::MAX),
+            pool,
+        );
         assert_eq!(
             state.lanes.len(),
             1,
@@ -648,10 +750,143 @@ mod tests {
         );
         assert!(state.lane(LaneId::new(16)).is_none());
         assert_eq!(state.last_transition, 0);
-        reconcile(&mut state, None, &network(), 21, 0, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            None,
+            &network(),
+            21,
+            (0, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lanes[0].closing, Some(22));
-        retire(&mut state, 27);
+        retire(&mut state, &world, 27, std::collections::BTreeSet::new).unwrap();
         assert!(state.lanes.is_empty());
+    }
+
+    #[test]
+    fn pending_retirement_consumes_a_record_until_the_last_hold_releases() {
+        let world = World::default();
+        let world = world.block();
+        let policy = policy();
+        let fixed = &policy.fixed[0];
+        let elastic = policy.autoscale.as_ref().unwrap().min_lane;
+        let mut state = SumeragiLaneState {
+            samples: samples(9, 1, 5).try_into().unwrap(),
+            ..SumeragiLaneState::default()
+        };
+        for index in 0..MAX_ACTIVE_EXECUTION_LANES {
+            let mut old = create(
+                &mut state,
+                &policy,
+                &network(),
+                LaneId::new(100 + u32::try_from(index).unwrap()),
+                fixed.dataspace,
+                fixed.committee.clone(),
+                1,
+            );
+            if index < 2 {
+                old.closing = Some(19);
+            }
+            state.upsert(old);
+        }
+        let held = Hash::from_marked_bytes(state.lanes[0].incarnation).unwrap();
+        let due = state.lanes[0].retirement_height().unwrap();
+        let initial = state.incarnations;
+        let step = |state: &mut SumeragiLaneState, height| {
+            reconcile(
+                state,
+                &LaneStepInput::default(),
+                Some(&policy),
+                &network(),
+                height,
+                (usize::MAX, u64::MAX),
+                pool,
+            );
+            assert_eq!(
+                state.lanes.len(),
+                MAX_ACTIVE_EXECUTION_LANES,
+                "retained lane records count against the authenticated restore limit"
+            );
+        };
+        step(&mut state, 20);
+        assert_eq!(state.incarnations, initial);
+        assert!(state.lanes.iter().all(|record| record.closing.is_some()));
+        assert_eq!(state.last_transition, 0);
+
+        // Only one of the two due records leaves. Fixed creation takes that slot.
+        retire(&mut state, &world, due, || [held].into_iter().collect()).unwrap();
+        step(&mut state, due);
+        assert_eq!(state.incarnations, initial + 1);
+        assert_eq!(state.lane(fixed.lane).unwrap().created_at, due);
+        assert!(state.lane(elastic).is_none());
+        assert_eq!(state.last_transition, 0);
+
+        retire(&mut state, &world, due + 1, std::collections::BTreeSet::new).unwrap();
+        step(&mut state, due + 1);
+        assert_eq!(state.incarnations, initial + 2);
+        assert_eq!(state.lane(elastic).unwrap().created_at, due + 1);
+        assert_eq!(state.last_transition, due + 1);
+    }
+
+    #[test]
+    fn scale_out_stops_at_the_global_execution_ceiling() {
+        let policy = policy();
+        let loaded = SumeragiLaneState {
+            samples: samples(9, 1, 5).try_into().unwrap(),
+            ..SumeragiLaneState::default()
+        };
+        // Eleven input slots per one-second block hold one 10 tx/s lane: lane 0 alone.
+        assert_eq!(autoscale_lane_ceiling(11, 1_000, 10), 1);
+        assert_eq!(
+            autoscale_decision(&loaded, &policy, 20, 1),
+            None,
+            "scale-out never exceeds the global execution ceiling"
+        );
+        let mut state = loaded.clone();
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            20,
+            (usize::MAX, 1),
+            pool,
+        );
+        assert!(state.lane(LaneId::new(16)).is_none());
+        // Twenty slots hold lane 0 and one elastic lane, not a second one.
+        assert_eq!(autoscale_lane_ceiling(20, 1_000, 10), 2);
+        assert_eq!(
+            autoscale_decision(&loaded, &policy, 20, 2),
+            Some(Transition::Open(LaneId::new(16)))
+        );
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            20,
+            (usize::MAX, 2),
+            pool,
+        );
+        assert!(state.lane(LaneId::new(16)).is_some());
+        assert_eq!(autoscale_decision(&state, &policy, 30, 2), None);
+        assert_eq!(
+            autoscale_decision(&state, &policy, 30, 3),
+            Some(Transition::Open(LaneId::new(17)))
+        );
+        // The ceiling never blocks scale-in.
+        state.samples = samples(1, 2, 5).try_into().unwrap();
+        assert_eq!(
+            autoscale_decision(&state, &policy, 30, 1),
+            Some(Transition::Close(LaneId::new(16)))
+        );
+        assert_eq!(autoscale_lane_ceiling(11, 1_000, 0), u64::MAX);
+        let capacity = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        assert_eq!(
+            autoscale_lane_ceiling(usize::MAX, 1, 1),
+            capacity.saturating_mul(1000)
+        );
     }
 
     #[test]
@@ -671,9 +906,19 @@ mod tests {
 
     #[test]
     fn genesis_policy_creates_fixed_lanes_with_distinct_incarnations() {
+        let world = World::default();
+        let world = world.block();
         let mut state = SumeragiLaneState::default();
         let policy = policy();
-        reconcile(&mut state, Some(&policy), &network(), 1, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            1,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         crate::state::validate_sumeragi_lane_state(network(), 1, &state)
             .expect("authored policy materializes canonical native lane state");
         let record = state.lane(LaneId::new(2)).expect("fixed lane");
@@ -685,56 +930,249 @@ mod tests {
         // Removing it from the policy closes it; after retirement a relisting recreates it.
         let mut without = policy.clone();
         without.fixed.clear();
-        reconcile(&mut state, Some(&without), &network(), 5, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&without),
+            &network(),
+            5,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lane(LaneId::new(2)).unwrap().closing, Some(6));
-        retire(&mut state, 10);
+        retire(&mut state, &world, 10, || {
+            unreachable!("no lane is due before c + A + 1")
+        })
+        .unwrap();
         assert!(
             state.lane(LaneId::new(2)).is_some(),
             "retires at c + A + 1 = 11"
         );
-        retire(&mut state, 11);
+        // A registered private-settlement bundle on the incarnation holds its retirement, and
+        // the held lane id is not recreated meanwhile.
+        let held = std::collections::BTreeSet::from([
+            Hash::from_marked_bytes(first).expect("marked incarnation")
+        ]);
+        retire(&mut state, &world, 11, || held.clone()).unwrap();
+        assert_eq!(state.lane(LaneId::new(2)).unwrap().incarnation, first);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            12,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
+        assert_eq!(state.lane(LaneId::new(2)).unwrap().incarnation, first);
+        retire(&mut state, &world, 11, std::collections::BTreeSet::new).unwrap();
         assert!(state.lane(LaneId::new(2)).is_none());
-        reconcile(&mut state, Some(&policy), &network(), 12, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            12,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_ne!(state.lane(LaneId::new(2)).unwrap().incarnation, first);
         // Without a policy every lane closes.
-        reconcile(&mut state, None, &network(), 13, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            None,
+            &network(),
+            13,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lane(LaneId::new(2)).unwrap().closing, Some(14));
     }
 
     #[test]
     fn autoscale_opens_under_load_and_closes_when_idle_with_cooldown() {
         let policy = policy();
+        let input = LaneStepInput {
+            parent_elastic: Some(LaneId::new(16)..LaneId::new(18)),
+            ..LaneStepInput::default()
+        };
         let mut state = SumeragiLaneState {
             samples: samples(9, 1, 5).try_into().unwrap(),
             ..SumeragiLaneState::default()
         };
-        reconcile(&mut state, Some(&policy), &network(), 20, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            20,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         let opened = state.lane(LaneId::new(16)).expect("scaled out");
         assert_eq!(opened.committee.len(), 4);
         assert_eq!(state.last_transition, 20);
         // Within the cooldown nothing changes, even under load.
-        reconcile(&mut state, Some(&policy), &network(), 22, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            22,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert!(state.lane(LaneId::new(17)).is_none());
-        reconcile(&mut state, Some(&policy), &network(), 23, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            23,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert!(
             state.lane(LaneId::new(17)).is_some(),
             "the next free elastic id"
         );
         // The range is exhausted: no further lane.
-        reconcile(&mut state, Some(&policy), &network(), 26, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            26,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lanes.len(), 3);
         // Idle: the highest active elastic lane closes.
         state.samples = samples(0, 3, 5).try_into().unwrap();
-        reconcile(&mut state, Some(&policy), &network(), 29, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            29,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lane(LaneId::new(17)).unwrap().closing, Some(30));
         assert_eq!(state.lane(LaneId::new(16)).unwrap().closing, None);
+    }
+
+    #[test]
+    fn elastic_to_fixed_and_fixed_owner_changes_wait_for_original_retirement() {
+        let world = World::default();
+        let world = world.block();
+        let mut policy = policy();
+        let elastic = LaneId::new(16);
+        let fixed = policy.fixed[0].lane;
+        let input = LaneStepInput {
+            parent_elastic: Some(elastic..LaneId::new(18)),
+            executed: [(elastic, 3), (fixed, 5)].into_iter().collect(),
+            ..LaneStepInput::default()
+        };
+        let mut state = SumeragiLaneState {
+            samples: samples(9, 1, 5).try_into().unwrap(),
+            ..SumeragiLaneState::default()
+        };
+        let capacity = (usize::MAX, 2);
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            20,
+            capacity,
+            pool,
+        );
+        let original = state.lane(elastic).unwrap().clone();
+        let other = state.lane(fixed).unwrap().clone();
+        // Same data space and exactly the same members, but different staking custody.
+        policy.autoscale.as_mut().unwrap().min_lane = LaneId::new(17);
+        policy.fixed.push(SumeragiFixedLane {
+            lane: elastic,
+            dataspace: original.dataspace,
+            committee: original.committee.clone(),
+        });
+        policy.fixed[0].dataspace = DataSpaceId::new(1);
+        validate_policy(&policy).unwrap();
+        let budget = iroha_allocation::AllocationBudget::new(1 << 20);
+        record_sample(&mut state, Some(&policy), &input, 23, 23_000, &budget).unwrap();
+        let sample = state.samples.last().unwrap();
+        assert_eq!((sample.lanes, sample.transactions), (2, 3));
+        reconcile(
+            &mut state,
+            &input,
+            Some(&policy),
+            &network(),
+            23,
+            capacity,
+            pool,
+        );
+        for old in [&other, &original] {
+            let draining = state.lane(old.lane).unwrap();
+            assert_eq!(draining.incarnation, old.incarnation);
+            assert_eq!(draining.dataspace, old.dataspace);
+            assert_eq!(draining.closing, Some(23));
+            assert!(draining.admits_anchor(22));
+            assert!(!draining.admits_anchor(23));
+        }
+        let due = state.lane(elastic).unwrap().retirement_height().unwrap();
+        let held = Hash::from_marked_bytes(original.incarnation).unwrap();
+        retire(&mut state, &world, due, || [held].into_iter().collect()).unwrap();
+        let next = LaneStepInput {
+            parent_elastic: Some(LaneId::new(17)..LaneId::new(18)),
+            ..LaneStepInput::default()
+        };
+        reconcile(
+            &mut state,
+            &next,
+            Some(&policy),
+            &network(),
+            due,
+            capacity,
+            pool,
+        );
+        assert_eq!(
+            state.lane(elastic).unwrap().incarnation,
+            original.incarnation
+        );
+        let replaced = state.lane(fixed).unwrap();
+        assert_ne!(replaced.incarnation, other.incarnation);
+        assert_eq!(replaced.dataspace, policy.fixed[0].dataspace);
+        retire(&mut state, &world, due + 1, std::collections::BTreeSet::new).unwrap();
+        reconcile(
+            &mut state,
+            &next,
+            Some(&policy),
+            &network(),
+            due + 1,
+            capacity,
+            pool,
+        );
+        let replacement = state.lane(elastic).unwrap();
+        assert_ne!(replacement.incarnation, original.incarnation);
+        assert_eq!(replacement.active_from, due + 3);
+        assert_eq!(replacement.closing, None);
     }
 
     #[test]
     fn merges_advance_frontiers_and_stalled_lanes_close() {
         let policy = policy();
         let mut state = SumeragiLaneState::default();
-        reconcile(&mut state, Some(&policy), &network(), 1, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            1,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         let lane = LaneId::new(2);
         let incarnation = state.lane(lane).unwrap().incarnation;
         let merge = SumeragiLaneMerge {
@@ -759,9 +1197,25 @@ mod tests {
             ..LaneStepInput::default()
         };
         apply_merges(&mut state, &rescued, 6).expect("rescued");
-        reconcile(&mut state, Some(&policy), &network(), 14, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            14,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lane(lane).unwrap().closing, None);
-        reconcile(&mut state, Some(&policy), &network(), 15, usize::MAX, pool);
+        reconcile(
+            &mut state,
+            &LaneStepInput::default(),
+            Some(&policy),
+            &network(),
+            15,
+            (usize::MAX, u64::MAX),
+            pool,
+        );
         assert_eq!(state.lane(lane).unwrap().closing, Some(16));
         // A merge naming a lane without a record is an error.
         let mut empty = SumeragiLaneState::default();
@@ -813,7 +1267,7 @@ mod tests {
                 _ => unreachable!(),
             }
             for member in &invalid.fixed[0].committee {
-                iroha_crypto::bls_normal_pop_verify(member.peer.public_key(), &member.pop).unwrap();
+                iroha_crypto::consensus_pop_verify(member.peer.public_key(), &member.pop).unwrap();
             }
             assert!(validate_policy(&invalid).is_err());
         }

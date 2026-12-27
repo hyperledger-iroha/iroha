@@ -173,8 +173,8 @@ fn normalize_parameter_transactions(
         // These checks also cover a removed parameter-only source. Removing a
         // signed source is a mutation, even when no replacement bytes are emitted.
         assert_eq!(
-            transaction.authority().try_signatory(),
-            Some(key.public_key()),
+            transaction.authority(),
+            &AccountId::new(key.public_key().clone()),
             "cannot normalize parameters in a genesis transaction signed by another authority"
         );
         assert!(

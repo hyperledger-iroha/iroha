@@ -2,6 +2,25 @@
 use super::*;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use committed_read::certified_source;
+use iroha_data_model::sumeragi_finality::ComparedProposal;
+
+/// Created here only after execution validation and the exact proposal comparison.
+/// The private borrow cannot outlive this synchronous append, including on retry.
+pub(in crate::sumeragi) struct CheckedStructure<'block>(&'block ComparedProposal<'block>);
+
+impl PreparedIndexWitness<'_> {
+    /// Check the staged, prepared and freshly validated allocations independently.
+    /// The comparison additionally requires an unchanged instruction registry,
+    /// archive limit and codec root, no lane suffix and closed transfer successes.
+    pub(crate) fn covers_structure(&self, indexed: &SignedBlock) -> bool {
+        std::ptr::eq(self.block.as_ref(), indexed)
+            && self.prepared.for_block(self.block).is_some()
+            && self
+                .checked
+                .as_ref()
+                .is_some_and(|checked| checked.0.covers_stored_wire(indexed))
+    }
+}
 
 impl KuraBlockStore {
     pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
@@ -26,9 +45,9 @@ impl KuraBlockStore {
         if tip.checked_add(1) != Some(height) {
             return Err(invalid("publication would leave a committed height gap").into());
         }
-        let staged = self
+        let (staged, prepared) = self
             .staging
-            .get(&qc.block_hash)
+            .get_for_append(&qc.block_hash)
             .ok_or_else(|| invalid("no original executed frame staged for commit"))?;
         let executed = &staged.executed;
         if !executed.belongs_to(&self.execution_budget) {
@@ -51,45 +70,31 @@ impl KuraBlockStore {
         if result_of_preimage(certificate.result_preimage()) != Some(qc.result) {
             return Err(invalid("staged result preimage differs from the certified result").into());
         }
-        super::execution::validate(executed, self.root_scope)?;
-        if !matches_payload(executed, body.payload().as_slice())? {
+        let same_scope = ComparedProposal::validation_scope();
+        let identity =
+            super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
+        let Some(proposal) = matches_payload(executed, body.payload().as_slice())? else {
             return Err(invalid("staged proposal differs from the original signed payload").into());
-        }
+        };
+        let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
+            block: executed,
+            prepared,
+            checked: same_scope().then_some(CheckedStructure(&proposal)),
+            proposal: Some(&proposal),
+        });
         self.kura
-            .store_block(executed.clone())
-            .map_err(|error| io::Error::other(error).into())
+            .store_block_with_index_witness(executed.clone(), witness)
+            .map_err(io::Error::other)?;
+        self.staging.record_append(&staged, identity);
+        Ok(())
     }
 }
 fn codec(error: norito::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
-pub(super) fn matches_payload(block: &SignedBlock, payload: &[u8]) -> io::Result<bool> {
-    struct Compare<'a> {
-        expected: &'a [u8],
-        position: usize,
-        equal: bool,
-    }
-    impl io::Write for Compare<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let end = self
-                .position
-                .checked_add(bytes.len())
-                .ok_or_else(|| invalid("proposal comparison offset overflow"))?;
-            self.equal &= self.expected.get(self.position..end) == Some(bytes);
-            self.position = end;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut compare = Compare {
-        expected: payload,
-        position: 0,
-        equal: true,
-    };
-    block
-        .write_resultless_proposal_wire(&mut compare)
-        .map_err(codec)?;
-    Ok(compare.equal && compare.position == payload.len())
+pub(super) fn matches_payload<'a>(
+    block: &'a SignedBlock,
+    payload: &'a [u8],
+) -> io::Result<Option<ComparedProposal<'a>>> {
+    ComparedProposal::compare(block, payload).map_err(codec)
 }

@@ -38,7 +38,7 @@ use iroha_executor_data_model::permission::{
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_primitives::json::Json;
-use iroha_test_samples::ALICE_ID;
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 use norito::json::Map;
 use std::{collections::BTreeSet, num::NonZeroU64, path::PathBuf};
 #[test]
@@ -437,6 +437,36 @@ fn structured_genesis_rejects_negative_asset_mint_quantity() {
     assert!(error.to_string().contains("invalid asset mint quantity"));
 }
 #[test]
+fn structured_genesis_preserves_exact_mint_quantities() {
+    let asset_id = AssetId::new(
+        AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("domain"),
+            "coin".parse().expect("asset name"),
+        ),
+        ALICE_ID.clone(),
+    );
+    let decode = |amount: &str| {
+        let source =
+            format!(r#"{{"Mint":{{"Asset":{{"object":{amount},"destination":"{asset_id}"}}}}}}"#);
+        let mint = norito::json::from_str(&source).expect("parse structured mint");
+        from_value(&Value::Array(vec![mint]))
+    };
+    for amount in ["9007199254740992.01", "1e-400"] {
+        let error = decode(amount).expect_err("floating-point amounts can lose precision");
+        assert!(error.to_string().contains("decimal string"));
+    }
+    for (amount, expected) in [
+        (r#""9007199254740992.01""#, "9007199254740992.01"),
+        ("9007199254740993", "9007199254740993"),
+    ] {
+        let instructions = decode(amount).expect("exact quantity");
+        let Some(MintBox::Asset(mint)) = instructions[0].as_any().downcast_ref::<MintBox>() else {
+            panic!("expected an asset mint");
+        };
+        assert_eq!(mint.object().to_string(), expected);
+    }
+}
+#[test]
 fn deserialize_structured_instructions_roundtrip() {
     let account_id = ALICE_ID.clone();
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -623,6 +653,58 @@ fn deserialize_structured_register_account_with_label() {
     };
     assert_eq!(account.object().id(), &account_id);
     assert_eq!(account.object().label(), Some(&expected_label));
+    assert_eq!(account.object().controller(), None);
+}
+#[test]
+fn deserialize_register_account_reads_the_revealed_controller() {
+    use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
+    let second = iroha_crypto::KeyPair::from_seed(vec![0x5A; 32], iroha_crypto::Algorithm::Ed25519);
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("member"),
+            MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+        ],
+    )
+    .expect("policy");
+    let controller = AccountController::multisig(policy.clone());
+    let account_id = AccountId::new_multisig(policy);
+    let account_literal = account_literal(&account_id).expect("account literal");
+    let controller_json = norito::json::to_json(&controller).expect("controller JSON");
+    let register_json = format!(
+        r#"{{"Register":{{"Account":{{"id":"{account_literal}","controller":{controller_json}}}}}}}"#
+    );
+    let register_value =
+        norito::json::from_str(&register_json).expect("parse register instruction");
+    let instruction =
+        super::value_to_instruction(register_value).expect("structured account decodes");
+    let RegisterBox::Account(account) = instruction
+        .as_any()
+        .downcast_ref::<RegisterBox>()
+        .expect("RegisterBox variant")
+    else {
+        panic!("expected account registration");
+    };
+    assert_eq!(account.object().id(), &account_id);
+    assert_eq!(account.object().controller(), Some(&controller));
+}
+#[test]
+fn structured_account_alias_roundtrips_full_width_data_space_id() {
+    let label = iroha_data_model::account::rekey::AccountAlias::domainless(
+        "merchant".parse().expect("alias label"),
+        DataSpaceId::new(u64::MAX),
+    );
+    let account = NewAccount::new(ALICE_ID.clone()).with_label(Some(label));
+    let instruction = InstructionBox::from(Register::account(account.clone()));
+    let value = instruction_value(&instruction);
+    assert!(value.is_object());
+    let decoded = value_to_instruction(value).expect("full-width data space ID");
+    let Some(RegisterBox::Account(register)) = decoded.as_any().downcast_ref::<RegisterBox>()
+    else {
+        panic!("expected account registration");
+    };
+    assert_eq!(register.object().id(), account.id());
+    assert_eq!(register.object().label(), account.label());
 }
 #[test]
 fn deserialize_grant_without_payload_defaults_to_null() {
@@ -647,7 +729,7 @@ fn deserialize_grant_without_payload_defaults_to_null() {
 #[test]
 fn deserialize_structured_instructions_supports_npos_bootstrap() {
     let validator_id = ALICE_ID.clone();
-    let validator_peer_id = PeerId::from(validator_id.expect_single_signatory().clone());
+    let validator_peer_id = PeerId::from(ALICE_KEYPAIR.public_key().clone());
     let monetary_plan = genesis_registration_plan();
     let register = RegisterPublicLaneValidator::new(
         LaneId::SINGLE,
@@ -700,7 +782,7 @@ fn deserialize_npos_bootstrap_rejects_negative_initial_stake() {
     let register = RegisterPublicLaneValidator::new(
         LaneId::SINGLE,
         validator_id.clone(),
-        PeerId::from(validator_id.expect_single_signatory().clone()),
+        PeerId::from(ALICE_KEYPAIR.public_key().clone()),
         validator_id,
         Quantity::from(10_u64),
         Metadata::default(),
@@ -734,7 +816,7 @@ fn deserialize_npos_bootstrap_requires_an_explicit_monetary_plan() {
     let register = RegisterPublicLaneValidator::new(
         LaneId::SINGLE,
         ALICE_ID.clone(),
-        PeerId::from(ALICE_ID.expect_single_signatory().clone()),
+        PeerId::from(ALICE_KEYPAIR.public_key().clone()),
         ALICE_ID.clone(),
         Quantity::from(10_u64),
         Metadata::default(),
@@ -1031,14 +1113,9 @@ fn supported_genesis_templates_fit_frozen_source_bootstrap() {
         ("../../configs/soranexus/nexus/genesis.template.json", 4),
         ("../../configs/soranexus/taira/genesis.template.json", 4),
     ] {
-        // Public Nexus forbids the Taira XOR definition; its operator provisions a mainnet one.
-        // Match whole directory names: public Taira under `soranexus/` requires the Taira XOR.
-        let nexus = std::path::Path::new(path).components().any(|component| {
-            matches!(
-                component.as_os_str().to_str(),
-                Some("nexus" | "iroha3-nexus")
-            )
-        });
+        let template = super::super::GenesisSourceTemplate::from_path(root.join(path))
+            .unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        let nexus = template.chain_id() == Some("00000000-0000-0000-0000-000000000753");
         let xor = if nexus {
             iroha_data_model::asset::AssetDefinitionId::derive_from_components(
                 DomainId::parse_fully_qualified("mainnet-fixture.universal")
@@ -1049,8 +1126,7 @@ fn supported_genesis_templates_fit_frozen_source_bootstrap() {
             iroha_data_model::parameter::system::SumeragiNposParameters::default()
                 .xor_asset_definition_id
         };
-        let manifest = super::super::GenesisSourceTemplate::from_path(root.join(path))
-            .unwrap_or_else(|error| panic!("{path}: {error:?}"))
+        let manifest = template
             .materialize(Some(xor))
             .unwrap_or_else(|error| panic!("{path}: {error:?}"));
         let sources = manifest

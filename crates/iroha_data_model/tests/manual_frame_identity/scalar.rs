@@ -171,7 +171,7 @@ fn contract_address_values(rows: &mut Vec<Value>) {
     let first = ContractAddress::derive(&network, &deployer, 7, DataSpaceId::UNIVERSAL).unwrap();
     assert_eq!(
         first.as_str(),
-        "irohac1qyqqqqqqqqqqqq8y2pcrtkxvkrn5nt74kjjkjcst6kc56qcqa2dqp",
+        "irohac1qyqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7h0p72",
     );
     let second = ContractAddress::derive(&network, &deployer, 8, DataSpaceId::new(9)).unwrap();
     assert_eq!(first.dataspace_id().unwrap(), DataSpaceId::UNIVERSAL);

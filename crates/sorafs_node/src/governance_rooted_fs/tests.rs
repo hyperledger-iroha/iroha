@@ -817,6 +817,41 @@ mod tests {
             committed
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn retained_directory_retries_only_transient_metadata_races_on_the_same_handle() {
+        let temp = tempdir().expect("tempdir");
+        let root = test_root(temp.path());
+        let mut attempts = 0;
+        let observed = RootedDirectory::inspect_directory_metadata(&root.handle, |handle| {
+            assert!(std::ptr::eq(handle, root.handle.as_ref()));
+            attempts += 1;
+            if attempts == 1 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            super::native_metadata(handle)
+        })
+        .expect("the retained directory can be verified after a transient change");
+        assert_eq!(attempts, 2);
+        assert_eq!(super::file_identity(&observed).unwrap(), root.identity);
+
+        for (kind, limit) in [
+            (io::ErrorKind::WouldBlock, 4),
+            (io::ErrorKind::PermissionDenied, 1),
+            (io::ErrorKind::InvalidData, 1),
+            (io::ErrorKind::NotFound, 1),
+        ] {
+            let mut attempts = 0;
+            let error = RootedDirectory::inspect_directory_metadata(&root.handle, |_| {
+                attempts += 1;
+                Err(io::Error::from(kind))
+            })
+            .expect_err("persistent or hard inspection errors must refuse verification");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, limit);
+        }
+    }
+
     #[test]
     fn two_slot_open_create_is_concurrent_and_canonical_wins() {
         let temp = tempdir().expect("tempdir");
@@ -2084,6 +2119,29 @@ mod tests {
             "no-follow traversal must reject symlinks"
         );
     }
+    // Without the identity checks of the rooted store, only the open flags refuse the link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rooted_opens_themselves_refuse_final_component_symlinks() {
+        use super::platform::{open_directory, open_file, open_read_write_file};
+        use std::os::unix::fs::symlink;
+        let temp = tempdir().expect("tempdir");
+        fs::create_dir(temp.path().join("directory")).expect("create target directory");
+        fs::write(temp.path().join("file"), b"outside").expect("write target file");
+        symlink("directory", temp.path().join("directory-link")).expect("link directory");
+        symlink("file", temp.path().join("file-link")).expect("link file");
+        let root = fs::File::open(temp.path()).expect("open test root");
+        let (file, file_link) = (OsStr::new("file"), OsStr::new("file-link"));
+        open_directory(&root, OsStr::new("directory"), false).expect("open direct directory");
+        open_directory(&root, OsStr::new("directory-link"), false)
+            .expect_err("directory open must not follow the symlink");
+        open_directory(&root, file, false).expect_err("directory open must refuse a file");
+        open_file(&root, file, false).expect("open direct file");
+        open_file(&root, file_link, false).expect_err("file open must not follow the symlink");
+        open_read_write_file(&root, file).expect("open direct file for writing");
+        open_read_write_file(&root, file_link)
+            .expect_err("read-write open must not follow the symlink");
+    }
     #[test]
     fn rooted_atomic_write_propagates_directory_sync_failure() {
         let temp = tempdir().expect("tempdir");
@@ -2781,8 +2839,9 @@ mod tests {
             .expect("install name replacement");
         #[cfg(windows)]
         {
-            let mut replacement = super::platform::create_file(&root.handle,
-                OsStr::new(".service.lock")).expect("create private replacement");
+            let mut replacement =
+                super::platform::create_file(&root.handle, OsStr::new(".service.lock"))
+                    .expect("create private replacement");
             std::io::Write::write_all(&mut replacement, b"replacement")
                 .expect("install name replacement");
         }

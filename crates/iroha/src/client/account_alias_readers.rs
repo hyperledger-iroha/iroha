@@ -720,11 +720,20 @@ mod tests {
                         } else {
                             target.clone()
                         },
-                        spec: MultisigSpec {
-                            signatories: [(target.clone(), 1)].into_iter().collect(),
-                            quorum: std::num::NonZeroU16::new(1).unwrap(),
-                            transaction_ttl_ms: std::num::NonZeroU64::new(1_000).unwrap(),
-                        },
+                        spec: MultisigSpec::new(
+                            iroha_data_model::account::MultisigPolicy::new(
+                                1,
+                                vec![
+                                    iroha_data_model::account::MultisigMember::new(
+                                        readers[0].key_pair.public_key().clone(),
+                                        1,
+                                    )
+                                    .unwrap(),
+                                ],
+                            )
+                            .unwrap(),
+                            std::num::NonZeroU64::new(1_000).unwrap(),
+                        ),
                     };
                     let _profile =
                         iroha_data_model::account::address::ChainDiscriminantGuard::enter(

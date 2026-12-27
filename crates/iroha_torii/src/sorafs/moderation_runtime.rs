@@ -704,11 +704,26 @@ impl ModerationFeeQuoterV1 for ToriiModerationFeeQuoterV1 {
         &self,
         payload: &TransactionPayload,
     ) -> Result<FeePaymentIntent, ModerationFeeQuoteFailureV1> {
+        // The moderation signer exposes no key, so the witness its transaction
+        // will carry comes from the authority's controller record.
+        // TODO(account-id cutover): an authority without a record (no transaction
+        // yet) cannot be quoted until the moderation signer exposes its key.
+        let witness = {
+            use iroha_core::state::WorldReadOnly as _;
+            let world = self.state.world_view();
+            world
+                .account_controller(&payload.authority)
+                .map(iroha_data_model::account::AuthorityWitness::try_from_controller)
+        };
+        let Some(Ok(witness)) = witness else {
+            return Err(ModerationFeeQuoteFailureV1::Unavailable);
+        };
         crate::quote_internal_fee_payment_from_parts(
             self.state.network_id_ref(),
             self.queue.as_ref(),
             self.state.as_ref(),
             payload,
+            &witness,
         )
         .map_err(|_| ModerationFeeQuoteFailureV1::Rejected)
     }
@@ -824,15 +839,12 @@ impl ModerationStrictTransactionIngressV1 for ToriiModerationStrictTransactionIn
             transaction,
             &self.telemetry,
         )
-        .map_err(|error| match error {
-            crate::Error::AcceptTransaction(
-                iroha_core::tx::AcceptTransactionFail::NetworkTimeUnhealthy { .. }
-                | iroha_core::tx::AcceptTransactionFail::TransactionInTheFuture { .. },
-            ) => ModerationStrictIngressFailureV1::Unavailable,
-            crate::Error::AcceptTransaction(_) => {
+        .map_err(|error| {
+            if super::forwarded_refusal_is_final(&error) {
                 ModerationStrictIngressFailureV1::PermanentRejection
+            } else {
+                ModerationStrictIngressFailureV1::Unavailable
             }
-            _ => ModerationStrictIngressFailureV1::Unavailable,
         })?;
         let routing_plan = self
             .queue
@@ -977,6 +989,7 @@ fn classify_local_moderation_queue_rejection(
         iroha_core::queue::Error::Expired
         | iroha_core::queue::Error::TransactionDomainMismatch(_)
         | iroha_core::queue::Error::UnsupportedTransactionAdmission { .. }
+        | iroha_core::queue::Error::ProvedExecutionUnavailable
         | iroha_core::queue::Error::UnregisteredAuthority { .. }
         | iroha_core::queue::Error::Governance(_)
         | iroha_core::queue::Error::GovernanceNotPermitted { .. }
@@ -2123,13 +2136,19 @@ mod tests {
                         .and_then(|builder| builder.try_sign(self.key_pair.private_key()))
                         .map_err(|_| ModerationSigningFailureV1::Refused)
                 }
+                // The witness stays the authority's own key, so the forged
+                // signature reaches the adapter's verification.
                 FixedSignerBehavior::Forged(forgery_key) => {
-                    Ok(TransactionBuilder::from_payload(payload)
+                    TransactionBuilder::from_payload(payload)
                         .map_err(|_| ModerationSigningFailureV1::Refused)?
-                        .build_with_signature(Signature::new(
-                            forgery_key.private_key(),
-                            b"not-the-transaction-payload",
-                        )))
+                        .try_build_with_signature(
+                            Signature::new(
+                                forgery_key.private_key(),
+                                b"not-the-transaction-payload",
+                            ),
+                            self.key_pair.public_key(),
+                        )
+                        .map_err(|_| ModerationSigningFailureV1::Refused)
                 }
             };
             if let Some(qualification) = self

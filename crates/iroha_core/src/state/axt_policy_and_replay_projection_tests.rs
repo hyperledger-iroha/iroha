@@ -486,7 +486,8 @@ state_test! { consensus_stack axt_post_validation_envelope_replacement_cannot_pu
             &crate::execution_output_test_support::structural_output_limits(),
         )
         .expect("structurally attach a post-validation envelope");
-    let error = staged.verify_execution_output_seal(&signed)
+    let error = staged.verified_execution_output(&signed)
+        .map(drop)
         .expect_err("replacement envelopes cannot reuse the original execution seal");
     assert_eq!(error, "execution output attachment changed after its seal");
     drop(staged);

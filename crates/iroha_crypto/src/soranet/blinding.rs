@@ -6,6 +6,7 @@
 //! deterministic cache key derived from the published salt.
 use crate::secrecy::{ExposeSecret, Secret};
 use blake3::Hasher;
+#[cfg(feature = "rand")]
 use rand_core::TryCryptoRng;
 use soranet_pq::{HkdfDomain, HkdfSuite, derive_labeled_hkdf};
 use std::fmt;

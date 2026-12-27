@@ -133,6 +133,7 @@ fn public_permission_pages_follow_explicit_exhaustion_without_an_empty_probe() -
         assert!(headers.contains("\r\nx-iroha-signature:"));
         assert!(headers.contains("\r\nx-iroha-timestamp-ms:"));
         assert!(headers.contains("\r\nx-iroha-nonce:"));
+        assert!(headers.contains("\r\nx-iroha-public-key:"));
     }
     Ok(())
 }

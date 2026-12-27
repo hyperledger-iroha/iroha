@@ -236,7 +236,7 @@ fn runtime_reload_rejects_owner_changes_without_replacing_policy() {
         .into();
     incompatible.push(("pow.revocation_store_path", changed_path));
     let mut changed_store_capacity = handshake.clone();
-    changed_store_capacity.pow.revocation_store_capacity += 1;
+    changed_store_capacity.pow.revocation_store_capacity -= 1;
     incompatible.push(("pow.revocation_store_capacity", changed_store_capacity));
     let mut changed_store_ttl = handshake.clone();
     changed_store_ttl.pow.revocation_max_ttl += Duration::from_secs(1);

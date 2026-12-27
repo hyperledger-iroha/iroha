@@ -88,7 +88,7 @@ fn budget() -> BootstrapBudget {
         input_addition_words: 1_u64 << 30,
         stream_owned_residue_bytes: 409_993_216,
         stream_metadata_bytes: 1 << 20,
-        canonical_arithmetic_units: 24_584_388_608,
+        canonical_arithmetic_units: 22_706_946_048,
         scalar_word_operations: 1_075_380_224,
     }
 }
@@ -356,7 +356,7 @@ fn scalar_q23_fullsize_honest_bootstrap_and_repeat_preserve_all_messages_and_pha
             9_643_227_763_710_943,
         ])
     );
-    assert_eq!(plan.payload().canonical_arithmetic_units, 24_584_388_608);
+    assert_eq!(plan.payload().canonical_arithmetic_units, 22_706_946_048);
     assert_eq!(plan.payload().scalar_word_operations, 1_075_380_224);
     assert_eq!(plan.payload().stream_owned_residue_bytes, 409_993_216);
     let lower = profile

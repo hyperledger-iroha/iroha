@@ -133,7 +133,9 @@ impl KaigiPrivateParticipationLedgerV1 {
         &self.entries
     }
 
-    fn validate(&self) -> Result<(), KaigiPrivateParticipationErrorV1> {
+    fn validate(
+        &self,
+    ) -> Result<Vec<KaigiAuthorizationScalarV1>, KaigiPrivateParticipationErrorV1> {
         if self.entries.len() > KAIGI_MAX_PARTICIPANTS_V1
             || self.entries.iter().any(|entry| {
                 entry.sequence == 0
@@ -146,21 +148,16 @@ impl KaigiPrivateParticipationLedgerV1 {
         {
             return Err(KaigiPrivateParticipationErrorV1::InvalidState);
         }
-        let commitments = self.sorted_active_commitments();
-        if commitments.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(KaigiPrivateParticipationErrorV1::InvalidState);
-        }
-        Ok(())
-    }
-
-    fn sorted_active_commitments(&self) -> Vec<KaigiAuthorizationScalarV1> {
         let mut commitments = self
             .entries
             .iter()
             .filter_map(|entry| entry.active_commitment)
             .collect::<Vec<_>>();
         commitments.sort_unstable();
-        commitments
+        if commitments.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(KaigiPrivateParticipationErrorV1::InvalidState);
+        }
+        Ok(commitments)
     }
 
     /// Check that every live subject owns exactly one current roster entry.
@@ -173,12 +170,12 @@ impl KaigiPrivateParticipationLedgerV1 {
         &self,
         roster: &[KaigiAuthorizationScalarV1],
     ) -> Result<(), KaigiPrivateParticipationErrorV1> {
-        self.validate()?;
+        let active = self.validate()?;
         let mut observed = roster.to_vec();
         observed.sort_unstable();
         // `validate` already rejected duplicate live commitments, so equality
         // with the sorted live set also rejects duplicate roster entries.
-        if observed != self.sorted_active_commitments() {
+        if observed != active {
             return Err(KaigiPrivateParticipationErrorV1::InvalidState);
         }
         Ok(())
@@ -315,12 +312,17 @@ impl KaigiPrivateParticipationLedgerV1 {
 mod tests {
     use super::*;
 
-    fn subject(value: u64) -> AccountId {
-        let pair = iroha_crypto::KeyPair::from_seed(
+    fn subject_key(value: u64) -> iroha_crypto::PublicKey {
+        iroha_crypto::KeyPair::from_seed(
             value.to_le_bytes().to_vec(),
             iroha_crypto::Algorithm::Ed25519,
-        );
-        AccountId::new(pair.public_key().clone())
+        )
+        .public_key()
+        .clone()
+    }
+
+    fn subject(value: u64) -> AccountId {
+        AccountId::new(subject_key(value))
     }
     fn commitment(value: u8) -> KaigiAuthorizationScalarV1 {
         KaigiAuthorizationScalarV1::from_le_bytes([value; 32]).expect("canonical scalar")
@@ -406,6 +408,8 @@ mod tests {
         let mut ledger = KaigiPrivateParticipationLedgerV1::default();
         ledger.commit_join(&subject(1), 1, commitment(3)).unwrap();
         ledger.commit_join(&subject(2), 1, commitment(5)).unwrap();
+        assert_eq!(ledger.validate().unwrap(), roster(&[3, 5]));
+        ledger.validate_against_roster(&roster(&[5, 3])).unwrap();
         let wire = norito::to_bytes(&ledger).unwrap();
         assert_eq!(
             norito::decode_from_bytes::<KaigiPrivateParticipationLedgerV1>(&wire).unwrap(),
@@ -446,9 +450,7 @@ mod tests {
         use crate::account::{MultisigMember, MultisigPolicy};
 
         let members: Vec<_> = (1..=24)
-            .map(|seed| {
-                MultisigMember::new(subject(seed).expect_single_signatory().clone(), 1).unwrap()
-            })
+            .map(|seed| MultisigMember::new(subject_key(seed), 1).unwrap())
             .collect();
         let policy = MultisigPolicy::new(2, members).unwrap();
         let original = AccountId::new_multisig(policy.clone());
@@ -457,8 +459,10 @@ mod tests {
         *last = MultisigMember::new(last.public_key().clone(), 2).unwrap();
         let changed = AccountId::new_multisig(MultisigPolicy::new(2, changed_members).unwrap());
         assert_ne!(original, changed);
+        // The retained account is the 50-byte commitment of the whole policy
+        // (a 98-byte frame), so the weight change gives another account.
         let original_frame = norito::encode_canonical(&original).unwrap();
-        assert!(original_frame.len() > 256);
+        assert_eq!(original_frame.len(), 98);
 
         let mut ledger = KaigiPrivateParticipationLedgerV1::default();
         ledger.commit_join(&original, 1, commitment(3)).unwrap();

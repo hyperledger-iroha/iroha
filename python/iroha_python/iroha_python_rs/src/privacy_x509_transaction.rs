@@ -53,7 +53,13 @@ pub(crate) fn materialized_statement_wire(
 
 fn require_key(payload: &TransactionPayload, key: &PrivateKey) -> PyResult<()> {
     ensure_ed25519_account(&payload.authority)?;
-    if payload.authority.try_signatory() != Some(&PublicKey::from(key.clone())) {
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
+    if payload
+        .authority
+        .bind_signer_key(&PublicKey::from(key.clone()))
+        .is_err()
+    {
         return Err(invalid("signing key differs from retained authority"));
     }
     Ok(())

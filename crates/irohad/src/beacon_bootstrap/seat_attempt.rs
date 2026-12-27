@@ -915,6 +915,8 @@ impl SeatDkgAttempt {
             }
         }
         self.durable.retain_restored_generation(&intent, &head)?;
+        self.aggregate_durable
+            .retain_original_expiry(intent.expiry)?;
         let directory = self.claim.read_directory().ok_or(AttemptError::Phase)?;
         self.publications[0].restore_complete(directory, self.durable.intent_bytes(1)?)?;
         self.publications[1].restore_complete(

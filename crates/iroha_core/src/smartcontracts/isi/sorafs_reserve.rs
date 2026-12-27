@@ -1080,10 +1080,10 @@ pub(super) fn seed_verified_provider_bond_for_test(
     let policy = if let Some(policy) = read_policy(state_transaction.world())? {
         policy
     } else {
-        let custody_account = AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:sorafs:test-reserve-custody:v1",
+        let custody_account = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::CORE_RESERVE_CUSTODY,
             &[],
-        ));
+        );
         if state_transaction
             .world
             .accounts()
@@ -1174,6 +1174,21 @@ pub(super) fn seed_verified_provider_bond_for_test(
         .map_err(|error| corrupt_state(format!("test reserve custody overflow: {error}")))?;
     let (asset_id, asset) = Asset::new(custody_asset_id, next).into_key_value();
     state_transaction.world.assets.insert(asset_id, asset);
+    Ok(())
+}
+/// Move a seeded reserve account into default without waiting out its unpaid rent.
+#[cfg(test)]
+pub(super) fn seed_provider_default_for_test(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    provider_id: ProviderId,
+) -> Result<(), InstructionExecutionError> {
+    let mut account = read_provider(state_transaction.world(), provider_id)?
+        .ok_or_else(|| corrupt_state("test reserve account is missing"))?;
+    account.lifecycle_stage = ReserveLifecycleStage::Default;
+    state_transaction.world.smart_contract_state.insert(
+        reserve_provider_key(provider_id),
+        encode_state(&account, "test reserve provider account")?,
+    );
     Ok(())
 }
 fn decode_provider_record(

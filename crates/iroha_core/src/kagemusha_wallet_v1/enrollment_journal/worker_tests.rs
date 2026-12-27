@@ -14,9 +14,10 @@ const CONFIGURATION: [u8; 32] = [31; 32];
 const EXCHANGE: [u8; 32] = [32; 32];
 
 struct Fixture {
-    temp: tempfile::TempDir,
     _parent: PrivateDirectory,
     journal: EnrollmentJournalV1,
+    // Release both native directory owners before cleaning up on NTFS.
+    temp: tests::JournalTempDir,
     dispatch: PreKeyDispatchV1,
     attempt: EnrollmentAttemptV1,
     signer: SigningKey,

@@ -130,14 +130,13 @@ fn cut_height_observation(
 }
 
 fn authentication_error(error: Error) -> Error {
-    use iroha_data_model::ValidationFail;
-    match error {
-        Error::Query(ValidationFail::NotPermitted(_)) => Error::AppUnauthorized {
+    if crate::app_auth::refuses_canonical_credentials(&error) {
+        return Error::AppUnauthorized {
             code: "amx_debit_approval_authentication_required",
             message: "AMX debit approval proof requires canonical account authentication".into(),
-        },
-        error => error,
+        };
     }
+    error
 }
 
 // Keep one route-local boundary for original early request-pool refusal.
@@ -836,12 +835,25 @@ mod tests {
             0,
             64,
         ));
-        let cause = outer
-            .with(|| approval.matches_permission(&permission))
-            .unwrap_err();
+        // Comparing the borrowed I105 bytes needs no scratch, even on a mismatch.
+        let mut changed = approval.clone();
+        changed.transaction_id[0] ^= 1;
         assert!(
-            matches!(&cause, AmxError::Resource(original) if original.local_refusal().is_some())
+            outer
+                .with(|| approval.matches_permission(&permission))
+                .unwrap()
         );
+        assert!(
+            !outer
+                .with(|| changed.matches_permission(&permission))
+                .unwrap()
+        );
+
+        // Constructing the owned canonical payload still charges its enclosing scope.
+        let cause = outer.with(|| approval.permission()).unwrap_err();
+        assert!(matches!(&cause, AmxError::Resource(original)
+                if original.kind() == norito::core::DecodeAttemptErrorKind::EnclosingLimit
+                && original.local_refusal().is_some()));
         assert_eq!(
             snapshot_error(WorldStateSnapshotError::Amx(cause))
                 .into_response()
@@ -915,10 +927,26 @@ mod tests {
             error.into_response().status(),
             StatusCode::TOO_MANY_REQUESTS
         );
-        let denied = authentication_error(Error::Query(ValidationFail::NotPermitted(
-            "incorrect request signature".into(),
-        )));
-        assert_eq!(denied.into_response().status(), StatusCode::UNAUTHORIZED);
+        // A refused signature and an account that is not on the ledger get one answer.
+        for refused in [
+            Error::Query(ValidationFail::NotPermitted(
+                "incorrect request signature".into(),
+            )),
+            Error::AppForbidden {
+                code: crate::app_auth::CANONICAL_ACCOUNT_NOT_REGISTERED,
+                message: "not on the ledger".into(),
+            },
+        ] {
+            let denied = authentication_error(refused);
+            assert!(matches!(
+                &denied,
+                Error::AppUnauthorized {
+                    code: "amx_debit_approval_authentication_required",
+                    ..
+                }
+            ));
+            assert_eq!(denied.into_response().status(), StatusCode::UNAUTHORIZED);
+        }
         let invalid = authentication_error(invalid_source());
         assert_eq!(invalid.into_response().status(), StatusCode::BAD_REQUEST);
     }
@@ -1241,6 +1269,47 @@ mod tests {
             &account,
             &debit
         ));
+    }
+
+    #[test]
+    fn approval_relay_requires_and_binds_the_public_key_header_to_the_relay_account() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (app, account, key, body, uri, _debit) = disclosure_fixture();
+        let broad: Permission = CanReadAllLedgerData.into();
+        change_disclosure_permission(&app, &account, &broad, true);
+        let with_public_key = |public_key: &iroha_crypto::PublicKey| {
+            let mut headers = signed_disclosure_headers(&app, &account, &key, &body, &uri);
+            headers.insert(
+                crate::app_auth::HEADER_PUBLIC_KEY,
+                STANDARD
+                    .encode(public_key.to_bytes().1)
+                    .parse()
+                    .expect("base64 header value"),
+            );
+            headers
+        };
+        let headers = with_public_key(key.public_key());
+        let (reader, authentication) =
+            relay(&app, &headers, &axum::http::Method::POST, &uri, &body).unwrap_or_else(|error| {
+                panic!(
+                    "the relay's own key must be accepted: {}",
+                    error.into_response().status()
+                )
+            });
+        assert_eq!(reader, account);
+        drop(authentication);
+        let foreign = iroha_crypto::KeyPair::random();
+        let headers = with_public_key(foreign.public_key());
+        let refused = relay(&app, &headers, &axum::http::Method::POST, &uri, &body)
+            .err()
+            .expect("another key must be refused before the signature is checked");
+        assert_eq!(refused.into_response().status(), StatusCode::UNAUTHORIZED);
+        let mut headers = signed_disclosure_headers(&app, &account, &key, &body, &uri);
+        assert!(headers.remove(crate::app_auth::HEADER_PUBLIC_KEY).is_some());
+        let refused = relay(&app, &headers, &axum::http::Method::POST, &uri, &body)
+            .err()
+            .expect("a signature without its public key must be refused");
+        assert_eq!(refused.into_response().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

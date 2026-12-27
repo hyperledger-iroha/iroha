@@ -21,6 +21,33 @@ fn sponsor_vault_custody_account_is_canonical_and_dedicated() {
     assert_eq!(parsed, fees::sponsor_vault_custody_account_id());
     assert_ne!(parsed.to_string(), pipeline::GAS_TECH_ACCOUNT_ID);
 }
+/// Keep the default literals bound to the commitments derived from the configured keys.
+#[test]
+fn account_defaults_match_the_pinned_commitments() {
+    const GAS_TECH: &str =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+    const SPONSOR_VAULT_CUSTODY: &str =
+        "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK";
+    assert_eq!(pipeline::gas_tech_account(), GAS_TECH);
+    assert_eq!(pipeline::GAS_TECH_ACCOUNT_ID, GAS_TECH);
+    assert_eq!(fees::fee_sink_account(), GAS_TECH);
+    assert_eq!(fees::FEE_SINK_ACCOUNT_ID, GAS_TECH);
+    assert_eq!(governance::sorafs_pin_fee::treasury_account(), GAS_TECH);
+    assert_eq!(
+        super::super::actual::Gas::default().tech_account_id,
+        GAS_TECH
+    );
+    assert_eq!(
+        fees::sponsor_vault_custody_account_id()
+            .to_i105_for_discriminant(super::common::chain_discriminant())
+            .unwrap(),
+        SPONSOR_VAULT_CUSTODY
+    );
+    assert_eq!(
+        fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID,
+        SPONSOR_VAULT_CUSTODY
+    );
+}
 #[test]
 fn jdg_signature_schemes_includes_simple_threshold() {
     let schemes = governance::jdg_signature_schemes();
@@ -30,11 +57,10 @@ fn jdg_signature_schemes_includes_simple_threshold() {
 fn soracloud_public_runtime_defaults_are_non_zero() {
     assert_eq!(torii::SORACLOUD_PUBLIC_RATE_PER_IP_PER_SEC, Some(1_000_000));
     assert_eq!(torii::SORACLOUD_PUBLIC_BURST_PER_IP, Some(10_000_000));
-    assert_eq!(torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(), 32);
-    assert_eq!(
-        torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES.get(),
-        64 * 1024 * 1024
-    );
+    // One service holds at most 16 of these and one client at most 8, so a single
+    // tenant cannot fill the limit of the node.
+    assert_eq!(torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get(), 128);
+    assert_eq!(torii::SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES.get(), 960 * 1024);
     assert_eq!(
         torii::SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC,
         Some(1_000_000)
@@ -98,24 +124,27 @@ fn oracle_custody_defaults_are_public_only_and_not_legacy_seeded() {
 
 #[test]
 fn genesis_fee_defaults_do_not_consume_input_decode_quota() {
-    let chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+    let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
         super::common::chain_discriminant(),
     );
     let expected_fee_sink = AccountId::parse_encoded(fees::FEE_SINK_ACCOUNT_ID).unwrap();
     let expected_sponsor =
         AccountId::parse_encoded(fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID).unwrap();
-    drop(chain);
     let quota = norito::DecodeLimits::new(0, 0, 0, 0, 0);
-    let policy = norito::with_decode_limits_scope(quota, fees::genesis_policy);
-    assert!(policy.successful_claim_fee_exempt_authorities.is_empty());
-    assert_eq!(policy.fee_sink_account_id, expected_fee_sink);
-    assert_eq!(policy.sponsor_vault_custody_account_id, expected_sponsor);
-    // Runtime input parsing must still enforce the same caller-owned limit.
     norito::with_decode_limits_scope(quota, || {
-        assert!(
-            AccountId::parse_encoded(fees::FEE_SINK_ACCOUNT_ID)
-                .unwrap_err()
-                .is_decode_resource_limit()
+        let policy = fees::genesis_policy();
+        assert!(policy.successful_claim_fee_exempt_authorities.is_empty());
+        assert_eq!(policy.fee_sink_account_id, expected_fee_sink);
+        assert_eq!(policy.sponsor_vault_custody_account_id, expected_sponsor);
+        // The fixed-width I105 parser uses inline storage. Check the caller's
+        // quota is still in force with an actual allocation request.
+        assert_eq!(
+            AccountId::parse_encoded(fees::FEE_SINK_ACCOUNT_ID).unwrap(),
+            expected_fee_sink
         );
+        assert!(matches!(
+            norito::core::reserve_decode_allocation(1),
+            Err(norito::Error::TotalAllocationExceeded { limit: 0, .. })
+        ));
     });
 }

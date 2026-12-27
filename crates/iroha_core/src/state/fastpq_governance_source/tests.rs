@@ -1,4 +1,4 @@
-//! Retained corpus count, replacement, zero-amount and variable-identity boundaries.
+//! Retained corpus count, replacement, zero-amount and account commitment boundaries.
 
 use super::*;
 use crate::state::GovernanceLockRecord;
@@ -83,14 +83,14 @@ fn zero_slashed_and_overdue_records_keep_the_global_count_across_referenda() {
 }
 
 #[test]
-fn future_release_counts_actual_controller_frames_and_all_five_max_quantities() {
+fn future_release_counts_account_commitments_and_all_five_max_quantities() {
     let profile = FastpqSourcePolicyV1::bootstrap();
     let measured = future_release(&ALICE_ID, &custody(), profile.mandatory.per_obligation).unwrap();
     assert_eq!(measured.max_executed_entries, 1);
     assert_eq!(measured.max_transcripts, 1);
     assert_eq!(measured.max_deltas, 1);
-    assert_eq!(measured.max_input_transcript_bytes, 891);
-    assert_eq!(measured.max_statement_bytes, 1880);
+    assert_eq!(measured.max_input_transcript_bytes, 849);
+    assert_eq!(measured.max_statement_bytes, 1_796);
     assert_eq!(
         measured.max_statement_bytes,
         measured.max_total_statement_bytes
@@ -121,13 +121,33 @@ fn future_release_counts_actual_controller_frames_and_all_five_max_quantities() 
 }
 
 #[test]
-fn rekey_preflight_measures_new_identity_and_preserves_retained_state_on_refusal() {
+fn rekey_preflight_measures_new_identity_and_leaves_retained_state_unchanged() {
     let profile = FastpqSourcePolicyV1::bootstrap();
     let corpus = BTreeMap::from([("lock".to_owned(), locks())]);
     let original = norito::encode_canonical(&corpus).unwrap();
-    let oversized = large_controller(33);
+    let replacement = large_controller(33);
+    assert_ne!(replacement, *ALICE_ID);
+    let limit = profile.mandatory.per_obligation;
+    let measured = future_release(&replacement, &custody(), limit).unwrap();
+    assert_eq!(
+        measured,
+        future_release(&ALICE_ID, &custody(), limit).unwrap()
+    );
+
+    // Rekeying changes the commitment value but leaves the frame width fixed.
+    // At the exact allowance both controller shapes fit. One byte less must
+    // refuse the proposed rekey without changing the retained corpus.
+    let mut exact = profile;
+    exact.mandatory.per_obligation = measured;
+    let rekey = Some((&*ALICE_ID, &replacement));
+    validate_retained(exact, corpus.iter(), None, rekey).unwrap();
+    assert_eq!(norito::encode_canonical(&corpus).unwrap(), original);
+    let mut short = exact;
+    short.mandatory.per_obligation.max_input_transcript_bytes -= 1;
     assert!(
-        validate_retained(profile, corpus.iter(), None, Some((&ALICE_ID, &oversized))).is_err()
+        validate_retained(short, corpus.iter(), None, rekey)
+            .unwrap_err()
+            .contains("retained governance release exceeds mandatory source allowance")
     );
     assert_eq!(norito::encode_canonical(&corpus).unwrap(), original);
     validate_retained(profile, corpus.iter(), None, Some((&ALICE_ID, &BOB_ID))).unwrap();

@@ -1,8 +1,8 @@
 //! Host-side vector and SHA-256 helper functions.
 //!
 //! Lane-wise arithmetic, bitwise operations and the SHA-256 compression round
-//! used by Merkle hashing and other host work. No opcode reaches these helpers:
-//! the instruction set has no vector or cryptographic instructions.
+//! used by Merkle hashing and other host work. C10 has no vector or cryptographic
+//! instructions.
 //!
 //! The helpers detect the available SIMD features (SSE, AVX2, AVX-512 or NEON)
 //! at runtime and operate on a lane count derived from that width. When no SIMD
@@ -22,6 +22,8 @@ mod metal_merkle_cost_root;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal_merkle_cost_tree;
 mod sha256_cpu;
+#[cfg(test)]
+mod simd_scope_tests;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 use metal_buffers::MetalBuffer;
 #[cfg(test)]
@@ -58,12 +60,6 @@ fn warm_up_core_graphics_display() {
 use std::sync::{Mutex, MutexGuard};
 #[cfg(all(target_os = "macos", feature = "metal"))]
 use std::time::{Duration, Instant};
-/// Return true if the host CPU supports SIMD operations that the vector extension can leverage.
-/// This is a lightweight stand‑in for more elaborate feature detection used by a production
-/// implementation. Determine if SIMD vector operations are available on the current
-/// architecture.  This helper is intentionally small and only checks for a
-/// minimal baseline feature on supported platforms.  Additional runtime feature
-/// detection can be added as the implementation grows.
 use std::{
     cell::Cell,
     sync::{
@@ -169,7 +165,7 @@ fn clamp_to_supported(choice: SimdChoice) -> SimdChoice {
         SimdChoice::Neon => SimdChoice::Scalar,
     }
 }
-/// Return any configured process-wide SIMD override, clamped to supported backends.
+/// Return the effective thread or process override, clamped to supported backends.
 pub(crate) fn forced_simd_choice() -> Option<SimdChoice> {
     if let Some(choice) = TLS_SIMD_OVERRIDE.with(|c| decode_override(c.get())) {
         return Some(clamp_to_supported(choice));
@@ -246,6 +242,30 @@ pub fn set_thread_forced_simd(choice: Option<SimdChoice>) -> Option<SimdChoice> 
 pub fn clear_thread_forced_simd() {
     set_thread_forced_simd(None);
 }
+
+/// Restore the caller's exact override on the same thread, including during unwinding.
+#[must_use]
+pub(crate) struct SimdOverrideGuard {
+    previous: Option<SimdChoice>,
+    _not_send_or_sync: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl SimdOverrideGuard {
+    /// Install even an automatic policy so a nested VM cannot inherit its parent's choice.
+    pub(crate) fn install(choice: Option<SimdChoice>) -> Self {
+        Self {
+            previous: set_thread_forced_simd(choice),
+            _not_send_or_sync: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for SimdOverrideGuard {
+    fn drop(&mut self) {
+        set_thread_forced_simd(self.previous);
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "metal"))]
 static METAL_ARTIFACT_INVALID: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -350,7 +370,7 @@ pub fn simd_choice() -> SimdChoice {
     }
     detect_simd_choice()
 }
-/// Return true if the host CPU supports SIMD operations that the vector extension can leverage.
+/// Return whether the current policy and hardware select a SIMD backend.
 pub fn vector_supported() -> bool {
     simd_choice() != SimdChoice::Scalar
 }

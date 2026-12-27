@@ -230,7 +230,7 @@ pub static DOCS: &[crate::syscalls::SyscallDoc] = &[
     crate::syscalls::SyscallDoc { number: 66048, args: "r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option<string>", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66049, args: "r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66050, args: "r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
-    crate::syscalls::SyscallDoc { number: 66064, args: "r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
+    crate::syscalls::SyscallDoc { number: 66064, args: "r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66065, args: "r10=&Blob(alias), r11=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66066, args: "r10=&Blob(alias), r11=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66067, args: "r10=&Blob(alias), r11=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
@@ -245,4 +245,10 @@ pub static DOCS: &[crate::syscalls::SyscallDoc] = &[
     crate::syscalls::SyscallDoc { number: 66088, args: "r10=&Blob(key:1..4096 bytes), r11=policy_revision:u64, r12=link_revision:u64; authenticated controller; native derives original payer, authoritative remainder, FI and atomic split", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66089, args: "r10=&AssetDefinitionId, r11=&AccountId, r12=&AccountId(expected_fi); exact active link controller, enabled owner grant, expected-FI equality and current native FI/attestation revisions required", ret: "r10=&Int(exact current nonzero u64 link revision); no FI identity or reference returned", gas: "asset:gas/G_scq@ivm.core/v2 + query items + source and encoded response bytes" },
     crate::syscalls::SyscallDoc { number: 66090, args: "r10=&AssetDefinitionId, r11=&AccountId(source), r12=&AccountId(destination); exact active frame and current asset-owner reader grant; both exact native retail memberships/policies required, institutional or unknown operands fail", ret: "r10=0|1 (bool); false only for two valid distinct retail UIDs; no UID or roster returned", gas: "asset:gas/G_scq@ivm.core/v2 + query items + source and canonical response bytes" },
+];
+// Caller arguments where the frozen ABI descriptor uses different text.
+#[rustfmt::skip]
+pub(super) static CALLER_ARGS: &[(u32, &str)] = &[
+    (65542, "r10=&Name"),
+    (65544, "r10=&NoritoBytes(ContractAddress) or &Name(alias)"),
 ];

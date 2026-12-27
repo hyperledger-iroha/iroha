@@ -20,10 +20,12 @@ import org.hyperledger.iroha.android.model.instructions.ProofAttachment;
 import org.hyperledger.iroha.android.model.instructions.ProofVerifierKeyRef;
 import org.hyperledger.iroha.android.norito.NoritoException;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoDecoder;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.junit.Test;
 
 /** First-release transaction wire and canonical identity regression coverage. */
@@ -62,9 +64,9 @@ public final class TransactionIdentityTests {
             (byte) 0x33);
     final ProofAttachment attachment =
         new ProofAttachment(
-            "halo2",
+            "pipa-r/pasta",
             new byte[] {0x01, 0x02, 0x03},
-            new ProofVerifierKeyRef("halo2", "vk1"));
+            new ProofVerifierKeyRef("pipa-r/pasta", "vk1"));
 
     assertNotEquals(
         SignedTransactionHasher.hashHex(base), SignedTransactionHasher.hashHex(changedMetadata));
@@ -90,7 +92,9 @@ public final class TransactionIdentityTests {
         signed(CODEC.encodeTransaction(samplePayload(Collections.emptyMap(), null)), (byte) 0x44);
 
     assertEquals(9, countSizedFields(transaction.encodedPayload()));
-    assertEquals(3, countSizedFields(SignedTransactionEncoder.encode(transaction)));
+    // signature, payload, multisig bundle and authority witness
+    // (specs/account_id_commitment.md section 5.2)
+    assertEquals(4, countSizedFields(SignedTransactionEncoder.encode(transaction)));
   }
 
   private static TransactionPayload samplePayload(
@@ -111,7 +115,10 @@ public final class TransactionIdentityTests {
     final byte[] signature = new byte[64];
     Arrays.fill(signature, signatureSeed);
     return new SignedTransaction(
-        encodedPayload, signature, new byte[32], CODEC.schemaName());
+        encodedPayload,
+        signature,
+        TestAccountIds.ed25519Witness(0x2C),
+        CODEC.schemaName());
   }
 
   private static int countSizedFields(final byte[] bytes) throws NoritoException {

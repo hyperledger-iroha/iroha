@@ -2,7 +2,7 @@ import { Buffer } from "buffer";
 import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
 import { getCurveEntryByPublicKeyMulticodec } from "./curveRegistry.js";
-import { AccountAddress } from "./address.js";
+import { validatePublicKeyForCurve } from "./address.js";
 import { SUMERAGI_LANES_TYPED_JSON_MAX_BYTES, SUMERAGI_STATUS_TYPED_JSON_MAX_BYTES } from "./sumeragiTypedLimits.js";
 
 export { SUMERAGI_LANES_TYPED_JSON_MAX_BYTES, SUMERAGI_STATUS_TYPED_JSON_MAX_BYTES };
@@ -63,8 +63,8 @@ function publicKey(value) {
   const key = bytes.subarray(cursor);
   const curve = getCurveEntryByPublicKeyMulticodec(code);
   if (!curve || length !== key.length || value !== bytes.subarray(0, cursor).toString("hex") + key.toString("hex").toUpperCase()) throw new TypeError("public key has wrong algorithm, length or canonical spelling");
-  // Reuse the SDK's actual controller/public-key admission boundary.
-  AccountAddress.fromAccount({ publicKey: key, algorithm: curve.algorithm });
+  // The SDK's account key admission (Rust `CurveId::admit_public_key`).
+  validatePublicKeyForCurve(curve.id, key, "public key");
   return value;
 }
 function horizon(value) {
@@ -113,7 +113,7 @@ const LANE_PARAMS = "block_cadence_ms max_clock_drift_ms due_work_max_lag_ms key
 const LANE_NONZERO_PARAMS = new Set(["block_cadence_ms", "due_work_max_lag_ms", "payload_retry_interval_ms", "exec_budget_ms", "apply_budget_ms", "max_block_bytes", "epoch_length_blocks", "demotion_window"]);
 const LANE_FRONTIER = ["height", "block_hash", "result"];
 const LANE_MEMBER = ["peer", "pop"];
-const KEY_ALGORITHMS = new Set(["ed25519", "secp256k1", "ml-dsa", "bls_normal", "bls_small", "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2"]);
+const KEY_ALGORITHMS = new Set(["ed25519", "secp256k1", "ml-dsa", "ml-dsa-87", "aigis-sig2-sm3", "bls_normal", "bls_small", "gost3410-2012-256-paramset-a", "gost3410-2012-256-paramset-b", "gost3410-2012-256-paramset-c", "gost3410-2012-512-paramset-a", "gost3410-2012-512-paramset-b", "sm2"]);
 const BLS_NORMAL_POP_BYTES = 96;
 
 function byte32(value, label) {

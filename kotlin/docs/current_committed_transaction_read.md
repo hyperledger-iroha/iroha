@@ -13,7 +13,10 @@ selective `CommittedTransaction` against native Sumeragi finality.
    `committedTransactionQueryPayloadHash(networkId, walletAccountId,
    transactionHash, creationTimeMs, nonce)`, sign with the wallet controller's
    Ed25519 key, and call `finalizeCommittedTransactionQuery` with the same
-   arguments. The exact wallet-self query has a 100-second lifetime.
+   arguments, the wallet's 32-byte Ed25519 public key and the signature. The
+   signed query carries that key as its witness; the native finalizer refuses a
+   key that does not control the wallet account. The exact wallet-self query has
+   a 100-second lifetime.
 3. POST the versioned signed query once to `/v1/query`, using
    `application/x-norito` for both `Content-Type` and `Accept`. Pin application
    dataspace and tenant headers independently. Reconcile an ambiguous response
@@ -38,7 +41,7 @@ selective `CommittedTransaction` against native Sumeragi finality.
    application result, atomically retain `promotedCheckpointBytes` with that
    result for subsequent verification. Swift returns `promotedCheckpoint`.
 
-The bridge requires ABI 33 and returns the row and promoted checkpoint in
+The bridge requires ABI 34 and returns the row and promoted checkpoint in
 separately owned native buffers. The application owns authenticated transport,
 checkpoint selection and persistence, its device signer, nonce store and retry
 journal. SDK source or syntax checks do not qualify rebuilt native artifacts.

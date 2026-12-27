@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { npmCommand } from "../scripts/npm-command.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,12 +23,12 @@ test("isolated packed Touring browser entry executes all native fixtures with st
       }
     }
     await buildDistribution({ root: source });
-    const packed = spawnSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", work], {
+    const packed = spawnSync(...npmCommand(["pack", "--ignore-scripts", "--json", "--pack-destination", work]), {
       cwd: source, encoding: "utf8",
     });
     assert.equal(packed.status, 0, packed.stdout + packed.stderr);
-    const archive = path.join(work, JSON.parse(packed.stdout)[0].filename);
-    const extracted = spawnSync("tar", ["-xzf", archive, "-C", work], { encoding: "utf8" });
+    const archive = JSON.parse(packed.stdout)[0].filename;
+    const extracted = spawnSync("tar", ["-xzf", archive], { cwd: work, encoding: "utf8" });
     assert.equal(extracted.status, 0, extracted.stderr);
     const installed = path.join(work, "node_modules", "@iroha", "iroha-js");
     fs.mkdirSync(path.dirname(installed), { recursive: true });

@@ -34,18 +34,6 @@ tests:
                 15 minutes (sync lag=1260s). Check RAD fetchers,
                 transparency tailer, and network reachability before proceeding with
                 new directory releases.
-      - alertname: SoraDnsBundleProofStale
-        eval_time: 10m
-        exp_alerts:
-          - exp_labels:
-              resolver_id: resolver-a
-              severity: warning
-            exp_annotations:
-              summary: "SoraDNS bundle proofs older than 10 minutes"
-              description: |
-                Resolver resolver-a reports bundle proofs older than 10 minutes
-                (age=700s). Investigate RAD freshness, resolver clock skew,
-                and bundle ingestion before proofs expire.
       - alertname: SoraDnsBundleProofExpiryRisk
         eval_time: 10m
         exp_alerts:
@@ -137,9 +125,6 @@ tests:
         values: '7 7 7 7 7 7 7 7 7 7 7 7'
     alert_rule_test:
       - alertname: SoraDnsResolverSyncStale
-        eval_time: 10m
-        exp_alerts: []
-      - alertname: SoraDnsBundleProofStale
         eval_time: 10m
         exp_alerts: []
       - alertname: SoraDnsBundleProofExpiryRisk

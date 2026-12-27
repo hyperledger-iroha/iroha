@@ -275,7 +275,7 @@ impl AuthenticatedGlobalBeaconDkgAttemptV1 {
         let source = self.finalized_source(clock, public)?;
         if seat == 0
             || seat > self.session.committee_size
-            || lifecycle.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal
+            || dkg_identity_algorithm(lifecycle.public_key()).is_none()
             || public.record().adaptive_dkg.recipient_keys[usize::from(seat - 1)]
                 .validator
                 .public_key()
@@ -359,6 +359,7 @@ impl AuthenticatedGlobalBeaconDkgAttemptV1 {
             || !(1..=3).contains(&phase)
             || seat == 0
             || seat > self.session.committee_size
+            || dkg_identity_algorithm(lifecycle.public_key()).is_none()
             || provider_revision == 0
             || iroha_config::parameters::validate_production_runtime_handle(provider_handle)
                 .is_err()

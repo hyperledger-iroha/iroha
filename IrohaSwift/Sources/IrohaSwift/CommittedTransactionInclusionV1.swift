@@ -1,4 +1,5 @@
 import Foundation
+import NoritoBridge
 
 public enum CommittedTransactionInclusionErrorV1: Error, Equatable, Sendable {
     case bridgeUnavailable
@@ -57,6 +58,7 @@ public struct CommittedTransactionQueryV1: Sendable {
         UInt64,
         UnsafePointer<UInt8>?, UInt,
         UnsafePointer<UInt8>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, UnsafeMutablePointer<UInt>?
     ) -> Int32
     private typealias FreeFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
@@ -104,26 +106,38 @@ public struct CommittedTransactionQueryV1: Sendable {
     }
 
     /// Versioned Norito `SignedQuery` for exactly one POST `/v1/query` attempt.
-    public func finalize(signature: Data) throws -> Data {
-        guard signature.count == 64 else { throw CommittedTransactionInclusionErrorV1.invalidInput }
+    ///
+    /// `authorityPublicKey` is the wallet's 32-byte Ed25519 public key. The signed query carries
+    /// it as its single-key witness (`SignedQuery.authority_key`,
+    /// `specs/account_id_commitment.md` section 5.5): the native finalizer refuses a key that
+    /// does not control `walletAccountId` and verifies `signature` under it.
+    public func finalize(authorityPublicKey: Data, signature: Data) throws -> Data {
+        guard authorityPublicKey.count == 32, signature.count == 64 else {
+            throw CommittedTransactionInclusionErrorV1.invalidInput
+        }
         #if canImport(Darwin)
         let bridge = NoritoNativeBridge.shared
         guard bridge.isAvailable,
-              let function: FinalizeFn = bridge.resolveNativeSymbol(
-                "connect_norito_committed_transaction_query_finalize_v1", as: FinalizeFn.self
+              // The header's declaration coerced to `FinalizeFn`: a stale alias does not compile.
+              let function = bridge.resolveNativeSymbol(
+                "connect_norito_committed_transaction_query_finalize_with_authority_key_v1",
+                as: type(of: connect_norito_committed_transaction_query_finalize_with_authority_key_v1 as FinalizeFn)
               ),
               let free: FreeFn = bridge.resolveNativeSymbol("connect_norito_free", as: FreeFn.self)
         else { throw CommittedTransactionInclusionErrorV1.bridgeUnavailable }
         var outputPointer: UnsafeMutablePointer<UInt8>?
         var outputLength: UInt = 0
-        let status = signature.withUnsafeBytes { sig in
-            withInputs { network, account, transaction, nonce in
-                function(network, UInt(networkId.bytes.count),
-                         account, UInt(walletAccountId.utf8.count),
-                         transaction, UInt(transactionHash.count),
-                         creationTimeMs, nonce, UInt(self.nonce.count),
-                         sig.bindMemory(to: UInt8.self).baseAddress, UInt(signature.count),
-                         &outputPointer, &outputLength)
+        let status = authorityPublicKey.withUnsafeBytes { key in
+            signature.withUnsafeBytes { sig in
+                withInputs { network, account, transaction, nonce in
+                    function(network, UInt(networkId.bytes.count),
+                             account, UInt(walletAccountId.utf8.count),
+                             transaction, UInt(transactionHash.count),
+                             creationTimeMs, nonce, UInt(self.nonce.count),
+                             key.bindMemory(to: UInt8.self).baseAddress, UInt(authorityPublicKey.count),
+                             sig.bindMemory(to: UInt8.self).baseAddress, UInt(signature.count),
+                             &outputPointer, &outputLength)
+                }
             }
         }
         defer { if let outputPointer { free(UnsafeMutableRawPointer(outputPointer)) } }

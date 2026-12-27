@@ -6,13 +6,16 @@ use iroha_data_model::{
     HasMetadata,
     account::AccountId,
     asset::{AssetBalancePolicy, AssetDefinition},
-    isi::{ExecuteTrigger, Grant, InstructionBox, Register, RegisterBox, SetKeyValue, Unregister},
+    isi::{
+        ExecuteTrigger, Grant, InstructionBox, Register, RegisterBox, RemoveKeyValue,
+        RemoveKeyValueBox, SetKeyValue, Unregister,
+    },
     nft::{Nft, NftId},
     permission::Permission,
     subscription::{
         SUBSCRIPTION_METADATA_KEY, SUBSCRIPTION_PLAN_METADATA_KEY,
-        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionStatus, SubscriptionTriggerRef,
-        SubscriptionUsageDelta,
+        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionState, SubscriptionStatus,
+        SubscriptionTriggerRef, SubscriptionUsageDelta,
     },
     transaction::{Executable, FeePaymentIntent, TransactionBuilder, TransactionPayload},
     trigger::{Trigger, TriggerId},
@@ -21,10 +24,12 @@ use iroha_executor_data_model::permission::trigger::CanExecuteTrigger;
 use iroha_model_base::metadata::Metadata;
 use iroha_primitives::json::Json;
 use iroha_torii_shared::subscriptions::{
-    SUBSCRIPTION_MUTATION_DRAFT_VERSION_V1, SubscriptionActionRequest, SubscriptionActionResponse,
-    SubscriptionCancelMode, SubscriptionCreateRequest, SubscriptionCreateResponse,
-    SubscriptionInstructionDraft, SubscriptionPlanCreateRequest, SubscriptionPlanCreateResponse,
-    SubscriptionUsageRequest, SubscriptionUsageResponse,
+    SUBSCRIPTION_BILLING_PROGRAM, SUBSCRIPTION_MUTATION_DRAFT_VERSION_V1,
+    SubscriptionActionRequest, SubscriptionActionResponse, SubscriptionCancelMode,
+    SubscriptionCreateRequest, SubscriptionCreateResponse, SubscriptionInstructionDraft,
+    SubscriptionPlanCreateRequest, SubscriptionPlanCreateResponse, SubscriptionRevision,
+    SubscriptionUsageRequest, SubscriptionUsageResponse, owner, subscription_billing_binding_key,
+    usage::program as usage_program,
 };
 
 use super::AccountClient;
@@ -228,6 +233,7 @@ fn registered_trigger<'a>(
     operation: &'static str,
     id: &TriggerId,
     authority: &AccountId,
+    program: &[u8],
 ) -> Result<&'a Trigger> {
     let Some(RegisterBox::Trigger(register)) = instruction.as_any().downcast_ref::<RegisterBox>()
     else {
@@ -244,9 +250,9 @@ fn registered_trigger<'a>(
         "trigger_authority",
     )?;
     require(
-        matches!(trigger.action().executable(), Executable::Ivm(_)),
+        matches!(trigger.action().executable(), Executable::Ivm(code) if code.as_ref() == program),
         operation,
-        "trigger_executable_kind",
+        "trigger_executable",
     )?;
     require(
         trigger.action().retry_policy().is_none(),
@@ -262,7 +268,7 @@ fn billing_trigger(
     id: &TriggerId,
     authority: &AccountId,
     subscription_id: &NftId,
-    charge_ms: u64,
+    scheduled_ms: Option<u64>,
 ) -> Result<()> {
     use iroha_data_model::{
         events::{
@@ -271,12 +277,21 @@ fn billing_trigger(
         },
         trigger::action::Repeats,
     };
-    let trigger = registered_trigger(instruction, operation, id, authority)?;
+    let trigger = registered_trigger(
+        instruction,
+        operation,
+        id,
+        authority,
+        SUBSCRIPTION_BILLING_PROGRAM,
+    )?;
     let action = trigger.action();
-    let filter = EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(Schedule {
-        start_ms: charge_ms,
-        period_ms: None,
-    })));
+    let execution = scheduled_ms.map_or(ExecutionTime::PreCommit, |start_ms| {
+        ExecutionTime::Schedule(Schedule {
+            start_ms,
+            period_ms: None,
+        })
+    });
+    let filter = EventFilterBox::Time(TimeEventFilter(execution));
     require(
         action.filter() == &filter,
         operation,
@@ -295,6 +310,10 @@ fn billing_trigger(
         Json::new(SubscriptionTriggerRef {
             subscription_nft_id: subscription_id.clone(),
         }),
+    );
+    metadata.insert(
+        subscription_billing_binding_key(subscription_id),
+        Json::new(true),
     );
     require(
         action.metadata() == &metadata,
@@ -350,6 +369,11 @@ fn validate_create_binding(
                 )?),
             OP,
             "usage_trigger_id",
+        )?;
+        require(
+            response.usage_trigger_id.as_ref() != Some(&response.billing_trigger_id),
+            OP,
+            "distinct_trigger_ids",
         )?;
     }
     Ok(())
@@ -422,6 +446,7 @@ pub(super) fn create(
             .map_err(|error| decode_error(OP, error))?,
         Json::new(state.clone()),
     );
+    metadata.insert(SubscriptionRevision::INITIAL.key(), Json::new(true));
     let nft = InstructionBox::from(Register::nft(Nft::new(
         request.subscription_id.clone(),
         metadata,
@@ -433,14 +458,18 @@ pub(super) fn create(
         &response.billing_trigger_id,
         &request.authority,
         &request.subscription_id,
-        response.first_charge_ms,
+        Some(response.first_charge_ms),
     )?;
     if let Some(id) = &response.usage_trigger_id {
         use iroha_data_model::{
             events::{EventFilterBox, execute_trigger::ExecuteTriggerEventFilter},
             trigger::action::Repeats,
         };
-        let trigger = registered_trigger(&decoded[2], OP, id, &request.authority)?;
+        let program = usage_program(&request.subscription_id).ok_or(Error::ResponseBinding {
+            operation: OP,
+            field: "trigger_executable",
+        })?;
+        let trigger = registered_trigger(&decoded[2], OP, id, &request.authority, &program)?;
         let expected = EventFilterBox::ExecuteTrigger(
             ExecuteTriggerEventFilter::new()
                 .for_trigger(id.clone())
@@ -508,12 +537,10 @@ fn validate_action_state(
         )?;
     }
     let valid_state = match action {
-        "pause" => state.status == SubscriptionStatus::Paused,
-        "resume" => state.status == SubscriptionStatus::Active && state.failure_count == 0,
-        "charge-now" => matches!(
-            state.status,
-            SubscriptionStatus::Active | SubscriptionStatus::PastDue
-        ),
+        "pause" => state.status == SubscriptionStatus::Paused && state.failure_count == 0,
+        "resume" | "charge-now" => {
+            state.status == SubscriptionStatus::Active && state.failure_count == 0
+        }
         "cancel" => match request.cancel_mode {
             Some(SubscriptionCancelMode::Immediate) => {
                 state.status == SubscriptionStatus::Canceled
@@ -532,15 +559,91 @@ fn validate_action_state(
         "keep" => {
             !state.cancel_at_period_end
                 && state.cancel_at_ms.is_none()
-                && !matches!(
+                && matches!(
                     state.status,
-                    SubscriptionStatus::Canceled | SubscriptionStatus::Suspended
+                    SubscriptionStatus::Active | SubscriptionStatus::PastDue
                 )
         }
         _ => false,
     };
     require(valid_state, operation, "resulting_subscription_state")?;
     Ok(())
+}
+
+// The SDK checks the proposed transition. Core checks that the exact source
+// key is still present when the entire instruction sequence executes.
+fn validate_owner_revision(
+    operation: &'static str,
+    action: &'static str,
+    id: &NftId,
+    removal: &InstructionBox,
+    successor: Option<&InstructionBox>,
+) -> Result<SubscriptionRevision> {
+    let current = match removal.as_any().downcast_ref::<RemoveKeyValueBox>() {
+        Some(RemoveKeyValueBox::Nft(take)) if take.object() == id => {
+            SubscriptionRevision::parse(take.key())
+        }
+        _ => None,
+    }
+    .filter(|revision| successor.is_none() || revision.paused == (action == "resume"))
+    .ok_or(Error::ResponseBinding {
+        operation,
+        field: "subscription_revision",
+    })?;
+    if let Some(successor) = successor {
+        let next = current
+            .next(action == "pause")
+            .ok_or(Error::ResponseBinding {
+                operation,
+                field: "subscription_revision_successor",
+            })?;
+        require(
+            successor
+                == &InstructionBox::from(SetKeyValue::nft(id.clone(), next.key(), Json::new(true))),
+            operation,
+            "subscription_revision_successor",
+        )?;
+    }
+    Ok(current)
+}
+
+fn validate_owner_guard(
+    operation: &'static str,
+    action: &'static str,
+    id: &NftId,
+    revision: SubscriptionRevision,
+    resulting: &SubscriptionState,
+    registration: &InstructionBox,
+    invocation: &InstructionBox,
+) -> Result<()> {
+    let invalid = Error::ResponseBinding {
+        operation,
+        field: "subscription_owner_guard",
+    };
+    let Some(RegisterBox::Trigger(register)) = registration.as_any().downcast_ref::<RegisterBox>()
+    else {
+        return Err(invalid);
+    };
+    let trigger = register.object();
+    // Trigger equality compares only IDs. Inspect the complete registered
+    // action, including its program, before accepting the call by ID.
+    let (guard_id, expected, write) = owner::inspect(trigger.action()).ok_or(invalid)?;
+    require(
+        trigger.id() == &guard_id
+            && guard_id != resulting.billing_trigger_id
+            && trigger.action().authority() == &resulting.subscriber
+            && expected.id == *id
+            && expected.owned_by == resulting.subscriber
+            && write == *resulting
+            && owner::permits(&expected, revision.paused, action, resulting),
+        operation,
+        "subscription_owner_guard",
+    )?;
+    require(
+        invocation == &InstructionBox::from(ExecuteTrigger::new(guard_id)),
+        operation,
+        "subscription_owner_invocation",
+    )
 }
 
 pub(super) fn action(
@@ -595,43 +698,78 @@ pub(super) fn action(
         operation,
         "billing_trigger_operation",
     )?;
-    if action == "keep" || request.cancel_mode == Some(SubscriptionCancelMode::PeriodEnd) {
+    let preserve_billing =
+        action == "keep" || request.cancel_mode == Some(SubscriptionCancelMode::PeriodEnd);
+    if preserve_billing {
         require(!remove, operation, "billing_trigger_operation")?;
     }
     let decoded = instructions(operation, &response.tx_instructions)?;
+    // Every action consumes one exact revision. Immediate cancellation ends
+    // the sequence, even if there is no live trigger to unregister.
+    let immediate =
+        action == "cancel" && request.cancel_mode == Some(SubscriptionCancelMode::Immediate);
+    let trigger_index = 3 + usize::from(!immediate);
+    let registration_index = trigger_index + if remove || preserve_billing { 2 } else { 0 };
     require(
-        decoded.len() == 1 + usize::from(remove) + usize::from(register),
+        decoded.len() == registration_index + usize::from(register),
         operation,
         "instruction_count",
     )?;
-    let update = InstructionBox::from(SetKeyValue::nft(
-        id.clone(),
-        SUBSCRIPTION_METADATA_KEY
-            .parse()
-            .map_err(|error| decode_error(operation, error))?,
-        Json::new(state.clone()),
-    ));
-    require(
-        decoded[0] == update,
+    let revision = validate_owner_revision(
         operation,
-        "subscription_state_instruction",
+        action,
+        id,
+        &decoded[1],
+        (!immediate).then(|| &decoded[3]),
     )?;
-    if remove {
+    validate_owner_guard(
+        operation,
+        action,
+        id,
+        revision,
+        state,
+        &decoded[0],
+        &decoded[2],
+    )?;
+    if remove || preserve_billing {
+        // A trigger ID can be reused. Require this subscription's key before
+        // unregistering the trigger or restoring the binding for a live mandate.
+        let trigger = &details.billing_trigger_id;
+        let key = subscription_billing_binding_key(id);
         require(
-            decoded[1]
-                == InstructionBox::from(Unregister::trigger(details.billing_trigger_id.clone())),
+            decoded[trigger_index]
+                == InstructionBox::from(RemoveKeyValue::trigger(trigger.clone(), key.clone())),
             operation,
-            "billing_trigger_removal",
+            "billing_trigger_binding",
         )?;
+        let (expected, field) = if remove {
+            (
+                InstructionBox::from(Unregister::trigger(trigger.clone())),
+                "billing_trigger_removal",
+            )
+        } else {
+            (
+                InstructionBox::from(SetKeyValue::trigger(trigger.clone(), key, Json::new(true))),
+                "billing_trigger_guard",
+            )
+        };
+        require(decoded[trigger_index + 1] == expected, operation, field)?;
     }
     if register {
+        // Only an unscheduled charge-now authorizes the next eligible block.
+        // Resume must use the resolved billing date even when the caller omitted it.
+        let scheduled_ms = if action == "charge-now" {
+            request.charge_at_ms
+        } else {
+            Some(state.next_charge_ms)
+        };
         billing_trigger(
-            &decoded[1 + usize::from(remove)],
+            &decoded[registration_index],
             operation,
             &details.billing_trigger_id,
             &request.authority,
             id,
-            state.next_charge_ms,
+            scheduled_ms,
         )?;
     }
     Ok(decoded)

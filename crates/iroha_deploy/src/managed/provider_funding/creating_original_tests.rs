@@ -114,7 +114,7 @@ fn purpose_parity<T>(
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&expected.lock).unwrap();
     let names = directory.entries(2).unwrap();
-    let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+    let lock_bytes = expected.operation_lock_bytes();
     let config = expected.config.clone();
     let genesis = expected.genesis.clone();
     let peer_ids: Vec<_> = expected.peers.iter().map(|(id, _)| id.clone()).collect();
@@ -145,8 +145,8 @@ fn purpose_parity<T>(
         lock_identity
     );
     assert_eq!(directory.entries(2).unwrap(), names);
-    assert_eq!(directory.read("operation.lock", 4096).unwrap(), lock_bytes);
     drop(actual);
+    assert_eq!(directory.read("operation.lock", 4096).unwrap(), lock_bytes);
     // Inspect the same closed native purpose through the common original-profile producer.
     let actual =
         ServiceAuthority::open_provider_existing_from_original(parent, provider, purpose(), None)
@@ -282,7 +282,7 @@ fn native_boundary<T>(
     let directory = expected.directory.retain().unwrap();
     let identity = directory.identity().unwrap();
     let lock_identity = FileIdentity::of(&expected.lock).unwrap();
-    let lock_bytes = directory.read("operation.lock", 4096).unwrap();
+    let lock_bytes = expected.operation_lock_bytes();
     assert!(borrowed().is_err(), "ordinary child lock remains exclusive");
     #[cfg(unix)]
     {

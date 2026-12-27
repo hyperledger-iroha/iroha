@@ -19,7 +19,7 @@
 //!
 //! The header `X`, the result `R` and the reader of `X ‖ body` live in
 //! `iroha_data_model::sumeragi_finality::certified_result`, below this crate, because nodes
-//! produce and read them. They are re-exported here. This module adds [`QcFixedV1`], the
+//! produce and read them. The external SCCP reader retains its independent 64 KiB ceiling. This module adds [`QcFixedV1`], the
 //! signer bitmap conversion, the Commit preimage and message, [`checkpoint_id`] and the
 //! relation. The Commit preimage is built here independently of `iroha_sumeragi` and proved
 //! equal to its `vote_preimage` by a test: the layout is a frozen external surface.
@@ -33,16 +33,32 @@ pub use iroha_crypto::bls::consensus::DST_SIG;
 use iroha_crypto::bls::consensus::{
     ConsensusAggregateScratch, ConsensusDigest, key_validate, verify_fast_aggregate_committed,
 };
+use iroha_data_model::sccp::{deployment::SccpCommitteePinV1, generation::SccpGenerationCauseV1};
 pub use iroha_data_model::sumeragi_finality::{
-    MAX_RESULT_PREIMAGE_BYTES, RESULT_TAG,
+    RESULT_TAG,
     certified_result::{
         CertifiedResultError, CertifiedResultScope, CertifiedResultV1, FLAG_ACTIVE, FLAG_ROTATION,
-        FinalityHeaderError, MAX_HISTORY_SIZE, MAX_RESULT_BODY_BYTES, MAX_VALIDITY_MS,
-        RESULT_BODY_TAG, SccpFinalityHeaderFieldsV1, SccpFinalityHeaderV1, X_HEAD_LEN, X_LEN,
-        X_MAGIC, X_TAIL_LEN, body_digest, outer_result, result_of_preimage,
+        FinalityHeaderError, MAX_HISTORY_SIZE, MAX_VALIDITY_MS, RESULT_BODY_TAG,
+        SccpFinalityHeaderFieldsV1, SccpFinalityHeaderV1, X_HEAD_LEN, X_LEN, X_MAGIC, X_TAIL_LEN,
+        body_digest, outer_result,
     },
 };
 use sha2::{Digest as _, Sha256};
+
+/// The destination certificate protocol fixes its own length independently of
+/// the larger native result that can carry an ML-DSA epoch transition.
+pub const MAX_RESULT_PREIMAGE_BYTES: usize = 64 * 1024;
+/// Largest SCCP body with the fixed finality header.
+pub const MAX_RESULT_BODY_BYTES: usize = MAX_RESULT_PREIMAGE_BYTES - X_LEN;
+
+/// Compute the shared result only for a preimage within the SCCP V1 wire limit.
+#[must_use]
+pub fn result_of_preimage(preimage: &[u8]) -> Option<iroha_sumeragi::types::Hash32> {
+    if preimage.len() > MAX_RESULT_PREIMAGE_BYTES {
+        return None;
+    }
+    iroha_data_model::sumeragi_finality::result_of_preimage(preimage)
+}
 
 use super::{
     committee::{
@@ -357,6 +373,36 @@ pub fn commit_message(preimage: &[u8; COMMIT_PREIMAGE_LEN]) -> [u8; 32] {
 #[must_use]
 pub fn checkpoint_id(header: &[u8; X_LEN]) -> [u8; 32] {
     keccak256(&[header])
+}
+
+/// Expected G2 cause of a genuine rotation between the two signed committee roots.
+/// The caller first establishes that a handoff exists. A G7 resync has no rotation.
+#[must_use]
+pub fn rotation_cause(current: [u8; 32], next: [u8; 32]) -> SccpGenerationCauseV1 {
+    if current == next {
+        SccpGenerationCauseV1::Heartbeat
+    } else {
+        SccpGenerationCauseV1::KeyChange
+    }
+}
+
+/// Check §4.10 progress for an authenticated handoff. The outgoing committee
+/// must reach the previous pin under this verifier. The reviewed floor applies
+/// to the installed successor, including reproof after a verifier change.
+#[must_use]
+pub fn rotation_advances(
+    header: &SccpFinalityHeaderV1,
+    previous: &SccpCommitteePinV1,
+    reviewed_floor: u64,
+) -> bool {
+    header.is_active()
+        && header.is_rotation()
+        && header.generation() >= previous.generation
+        && header.height() >= previous.start_height
+        && header
+            .generation()
+            .checked_add(1)
+            .is_some_and(|installed| installed >= reviewed_floor)
 }
 
 /// What a verified certificate establishes.
@@ -686,6 +732,21 @@ mod tests {
         *,
     };
 
+    #[test]
+    fn genuine_rotation_cause_depends_on_both_signed_roots() {
+        let current = [3; 32];
+        assert_eq!(
+            rotation_cause(current, current),
+            SccpGenerationCauseV1::Heartbeat
+        );
+        let mut changed = current;
+        changed[31] ^= 1;
+        assert_eq!(
+            rotation_cause(current, changed),
+            SccpGenerationCauseV1::KeyChange
+        );
+    }
+
     /// Block time of the §11.2 worked examples.
     const T0: u64 = 1_790_000_000_000;
     const INSTANCE: [u8; 32] = [0x77; 32];
@@ -730,6 +791,30 @@ mod tests {
 
     fn header_of(fields: &SccpFinalityHeaderFieldsV1) -> SccpFinalityHeaderV1 {
         SccpFinalityHeaderV1::from_fields(fields).unwrap()
+    }
+
+    #[test]
+    fn reviewed_floor_binds_the_installed_generation_without_allowing_replay() {
+        let header = header_of(&heartbeat_example());
+        let mut previous = SccpCommitteePinV1 {
+            generation: header.generation(),
+            start_height: header.height(),
+            committee_root: header.committee_root(),
+            until_ms: T0 + 1,
+        };
+        let installed = header.generation() + 1;
+        assert!(rotation_advances(&header, &previous, installed));
+        assert!(!rotation_advances(&header, &previous, installed + 1));
+        previous.start_height += 1;
+        assert!(!rotation_advances(&header, &previous, installed));
+        previous.start_height = 1;
+        assert!(!rotation_advances(
+            &header_of(&non_rotation_example()),
+            &previous,
+            1
+        ));
+        previous.generation = installed;
+        assert!(!rotation_advances(&header, &previous, installed));
     }
 
     /// `QC_FIXED` of §11.2: epoch 2, context `0x88^32`, view 1, `bh = 0x99^32`,

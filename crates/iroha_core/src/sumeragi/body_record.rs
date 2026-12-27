@@ -70,6 +70,15 @@ impl<'a> From<&'a AvailableBody> for BodyRecordRef<'a> {
     }
 }
 
+/// Exact length of `body`'s canonical stored record, the bytes its body-store file holds: the
+/// measure body-store admission counts (`specs/sumeragi.md` §7.4). Allocation-free; `None` when
+/// the body has no canonical encoding (such a body could never be written either).
+pub(super) fn record_len(body: &AvailableBody) -> Option<u64> {
+    norito::canonical_frame_len(&BodyRecordRef::from(body))
+        .ok()
+        .and_then(|length| u64::try_from(length).ok())
+}
+
 /// Write preparation failure, with the original body and any acquired output still retained.
 #[derive(Debug)]
 pub(super) enum BodyWriteError {

@@ -4,596 +4,16 @@
 //! tests qualify the independent verifier, not execution or a deployed network.
 #![cfg(all(feature = "test-fixtures", feature = "transparent_api"))]
 
-use iroha_crypto::{Algorithm, Hash, KeyPair, SignatureOf};
+#[path = "support/automatic_reward_evidence.rs"]
+mod fixture;
+
+use fixture::*;
+use iroha_crypto::Hash;
 use iroha_data_model::{
-    NetworkId,
-    account::AccountId,
-    asset::AssetDefinitionId,
-    block::consensus::{ExecKv, ExecWitness},
-    fee_evidence::*,
-    governance::types::*,
-    oracle::{
-        FeedConfigVersion, Observation, ObservationBody, ObservationOutcome, ObservationValue,
-    },
-    smart_contract::ContractAddress,
-    sumeragi_finality::{
-        CertifiedResultScope, SUMERAGI_LANE_STATE_WITNESS_KEY, SumeragiLaneStateCommitment,
-        test_fixtures::NativeFinalityFixture,
-    },
-    sumeragi_lanes::SumeragiLaneState,
-    validation_fee::*,
-    validation_fee_rewards::*,
+    fee_evidence::*, sumeragi_finality::CertifiedResultScope, validation_fee_rewards::*,
 };
-use iroha_model_base::{
-    domain::DomainId,
-    name::Name,
-    state_path::StatePath,
-    topology::{DataSpaceId, LaneId},
-};
-use iroha_primitives::numeric::Quantity;
 use std::collections::BTreeMap;
 
-const NOW: u64 = 1_793_451_600_000;
-fn keypair(seed: u8) -> KeyPair {
-    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-}
-fn account(seed: u8) -> AccountId {
-    AccountId::new(keypair(seed).public_key().clone())
-}
-fn binding(network: &NetworkId) -> ValidationFeeTreasuryPayoutBindingV1 {
-    let address = |nonce| {
-        ContractAddress::derive(network, &account(1), nonce, DataSpaceId::UNIVERSAL).unwrap()
-    };
-    let asset = |name: &str| {
-        AssetDefinitionId::derive_from_components(
-            DomainId::try_new("fees", "paynet").unwrap(),
-            name.parse::<Name>().unwrap(),
-        )
-    };
-    ValidationFeeTreasuryPayoutBindingV1 {
-        contract_address: address(1),
-        code_hash: [1; 32],
-        entrypoint: "autonomous_validation_fee_tick".parse().unwrap(),
-        treasury_account_id: address(1).subject_id(),
-        ds_asset_id: asset("sbd"),
-        xor_asset_id: asset("xor"),
-        pool_contract_address: address(2),
-        pool_code_hash: [2; 32],
-        pool_vault_account_id: address(2).subject_id(),
-        reward_pool_account_id: address(3).subject_id(),
-        reference_feed_id: "xor_per_sbd".parse().unwrap(),
-        reference_feed_config_version: 1,
-        reference_provider_accounts: (10..15).map(account).collect(),
-        max_sbd_per_attempt_minor: 1_000,
-        max_sbd_per_day_minor: 100_000,
-        min_interval_ms: 60_000,
-        max_source_age_ms: 300_000,
-        max_slippage_bps: 100,
-        validator_lane_id: LaneId::new(0),
-        min_reward_claim_xor_minor: 1,
-    }
-}
-fn policy_jury_body(
-    governance_attempt_id: GovernanceAttemptId,
-    marker: u8,
-    base: u64,
-) -> ParliamentBodyCertificateBindingV1 {
-    let root = |offset: u8| [marker.wrapping_add(offset); 32];
-    let election_attempt_sequence = 0;
-    let election_attempt_id = BodyElectionAttemptId::derive_v1(
-        governance_attempt_id,
-        ParliamentBody::PolicyJury,
-        election_attempt_sequence,
-    );
-    let beacon_session_id = BeaconSessionId::new(root(2));
-    let sortition_request = SortitionRequestV1::try_new_canonical(
-        governance_attempt_id,
-        election_attempt_id,
-        ParliamentBody::PolicyJury,
-        root(1),
-        3,
-        3,
-        base + 1,
-        base + 2,
-        beacon_session_id,
-        None,
-    )
-    .expect("canonical validation-fee Policy Jury request");
-    let roster_root = root(4);
-    let body_instance_id = BodyInstanceId::derive_v1(election_attempt_id, roster_root);
-    let ballot_attempt_sequence = 0;
-    let ballot_attempt_id = BallotAttemptId::derive_v1(body_instance_id, ballot_attempt_sequence);
-    let release_beacon_session_id = BeaconSessionId::new(root(7));
-    let tle_key_session_id = TleKeySessionId::new(root(8));
-    let release_height = base + 12;
-    let tle_session_id = TleSessionId::derive_v1(
-        ballot_attempt_id,
-        tle_key_session_id,
-        release_beacon_session_id,
-        release_height,
-    );
-    let opening_root = root(16);
-    let tally = ParliamentAggregateTallyV1 {
-        original_seats: 3,
-        accepted_ballots: 3,
-        aye: 2,
-        nay: 1,
-        abstain: 0,
-    };
-    let outcome = ParliamentAggregateOutcomeV1::Approved;
-    let result_height = base + 13;
-    let result_root = parliament_ballot_result_root_v1(
-        governance_attempt_id,
-        body_instance_id,
-        ballot_attempt_id,
-        opening_root,
-        tally,
-        outcome,
-        result_height,
-    );
-    ParliamentBodyCertificateBindingV1 {
-        body_instance_id,
-        election_attempt_id,
-        election_attempt_sequence,
-        sortition_request_id: sortition_request.id,
-        sortition_request,
-        body: ParliamentBody::PolicyJury,
-        original_seats: tally.original_seats,
-        beacon_session_id,
-        beacon_pulse_id: BeaconPulseId::new(root(3)),
-        roster_root,
-        assignment_root: root(5),
-        result_root,
-        result_height,
-        public_finding: None,
-        ballot: Some(ParliamentBallotCertificateBindingV1 {
-            ballot_attempt_id,
-            ballot_attempt_sequence,
-            tle_session_id,
-            tle_key_session_id,
-            registration_root: root(9),
-            dropout_root: root(10),
-            survivor_root: root(11),
-            corpus_root: root(12),
-            no_recovery_root: root(13),
-            timed_commitment_root: root(14),
-            release_beacon_session_id,
-            registered_at_height: base + 3,
-            registration_close_height: base + 7,
-            survivor_freeze_height: base + 10,
-            commitment_close_height: base + 11,
-            registration_closed_at_height: base + 7,
-            survivors_frozen_at_height: base + 10,
-            commitment_closed_at_height: base + 11,
-            max_ballot_retries: 3,
-            max_corpus_entries: 3,
-            release_height,
-            opening_deadline_height: result_height,
-            release_pulse_id: BeaconPulseId::new(root(15)),
-            opening_height: release_height,
-            opening_root,
-            tally,
-            outcome,
-        }),
-    }
-}
-fn registry(binding: &ValidationFeeTreasuryPayoutBindingV1) -> ValidationFeePolicyRegistryV1 {
-    let proposal_operator = account(7);
-    let proposal =
-        ProposalKind::ValidationFeePayoutLifecycle(ValidationFeePayoutLifecycleProposal {
-            proposal_operator: proposal_operator.clone(),
-            payout_binding: binding.clone(),
-        });
-    let proposal_fingerprint = proposal.fingerprint();
-    let proposal_content_id = ProposalContentId::new(proposal_fingerprint);
-    let governance_attempt_id = GovernanceAttemptId::derive_v1(proposal_content_id, 0);
-    let body = policy_jury_body(governance_attempt_id, 20, 0);
-    let governance_certificate = GovernanceCertificateV1 {
-        proposal_content_id,
-        governance_attempt_id,
-        governance_attempt_sequence: 0,
-        risk_tier: RiskTierV1::Standard,
-        certified_at_height: body.result_height,
-        body_bindings: vec![body],
-        policy_version: 1,
-        effect_preimage_hash: [44; 32],
-        expected_head: GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
-            subject_id: [45; 32],
-        }),
-        enact_at_height: 15,
-    };
-    governance_certificate.validate().unwrap();
-    let authorization = ValidationFeeParliamentAuthorizationV1 {
-        proposal_operator,
-        proposal_fingerprint,
-        governance_certificate_id: GovernanceCertificateId::derive_v1(&governance_certificate),
-        governance_certificate,
-        enacted_at_height: 15,
-    };
-    let registry = ValidationFeePolicyRegistryV1 {
-        history: None,
-        registered_policies: vec![],
-        payout_policies: ValidationFeePayoutPolicyRegistryV1 {
-            entries: vec![ValidationFeePayoutPolicyEntryV1 {
-                revision: 1,
-                proposal_id: proposal_fingerprint,
-                lifecycle_seal: binding.lifecycle_seal().unwrap(),
-                payout_binding: binding.clone(),
-                parliament_authorization: authorization,
-            }],
-        },
-    };
-    registry.validate().unwrap();
-    registry
-}
-fn record(height: u64, key: StatePath, payload: FeeEvidencePayloadV1) -> FeeEvidenceRecordV1 {
-    FeeEvidenceRecordV1 {
-        key,
-        recorded_at_height: height,
-        payload,
-    }
-}
-fn custody(
-    binding: &ValidationFeeTreasuryPayoutBindingV1,
-    height: u64,
-    state: ValidationFeeRewardsState,
-) -> FeeEvidenceRecordV1 {
-    record(
-        height,
-        validation_fee_reward_state_key(binding, "State").unwrap(),
-        FeeEvidencePayloadV1::RewardCustody(FeeRewardCustodySnapshotV1 {
-            binding: binding.clone(),
-            treasury_sbd_minor: state.pending_sbd_total,
-            reward_pool_xor_minor: state.reserved_xor,
-            state,
-            xor_scale: 2,
-        }),
-    )
-}
-fn alias(
-    binding: &ValidationFeeTreasuryPayoutBindingV1,
-    height: u64,
-    owner: u8,
-    beneficiary: u8,
-) -> FeeEvidenceRecordV1 {
-    record(
-        height,
-        validation_fee_beneficiary_alias_key(binding, &account(owner)).unwrap(),
-        FeeEvidencePayloadV1::RewardBeneficiaryAlias(ValidationFeeRewardBeneficiaryAlias {
-            account_id: account(owner),
-            beneficiary_id: account(beneficiary),
-        }),
-    )
-}
-fn revision(
-    binding: &ValidationFeeTreasuryPayoutBindingV1,
-    height: u64,
-    beneficiary: u8,
-    owner: u8,
-    previous: Option<u8>,
-    number: u64,
-) -> FeeEvidenceRecordV1 {
-    record(
-        height,
-        validation_fee_beneficiary_revision_key(binding, &account(beneficiary), number).unwrap(),
-        FeeEvidencePayloadV1::RewardBeneficiaryRevision(ValidationFeeRewardBeneficiaryRevision {
-            beneficiary_id: account(beneficiary),
-            revision: number,
-            account_id: account(owner),
-            previous_account_id: previous.map(account),
-            authorized_at_height: if number == 0 { 18 } else { height },
-        }),
-    )
-}
-fn vectors(binding: &ValidationFeeTreasuryPayoutBindingV1) -> Vec<Vec<FeeEvidenceRecordV1>> {
-    let period = honiara_month_bounds(NOW - 40 * 86_400_000).unwrap().0;
-    let seal = binding.lifecycle_seal().unwrap();
-    let mut state = ValidationFeeRewardsState {
-        pending_sbd_total: 100,
-        ..Default::default()
-    };
-    let opening = vec![custody(binding, 16, state)];
-    let reference_observations = (10..13)
-        .map(|seed| {
-            let body = ObservationBody {
-                feed_id: binding.reference_feed_id.clone(),
-                feed_config_version: FeedConfigVersion(1),
-                slot: 1,
-                provider_id: account(seed),
-                connector_id: "signed_xor_per_sbd".into(),
-                connector_version: 1,
-                request_hash: Hash::new(b"automatic reward evidence"),
-                outcome: ObservationOutcome::Value(ObservationValue::new(1, 0)),
-                timestamp_ms: Some(NOW),
-            };
-            ValidationFeeReferenceObservation {
-                observation: Observation {
-                    signature: SignatureOf::try_new(keypair(seed).private_key(), &body).unwrap(),
-                    body,
-                },
-                admitted_height: 16,
-                admitted_at_ms: NOW,
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        reference_minimum(binding, &reference_observations, NOW + 1, 17, 100, 2).unwrap(),
-        Some(99)
-    );
-    let allocation = ValidationFeeRewardAllocation {
-        sequence: 0,
-        lifecycle_seal: seal,
-        earning_period_start_ms: period,
-        sbd_minor: 100,
-        xor_minor: 100,
-        converted_at_height: 17,
-        converted_at_ms: NOW + 1,
-        min_xor_minor: 99,
-        reference_observations: reference_observations.clone(),
-        service_blocks: BTreeMap::from([(account(1), 1)]),
-        gross_shares: BTreeMap::from([(account(1), 100)]),
-    };
-    state.pending_sbd_total = 0;
-    state.reserved_xor = 100;
-    state.next_allocation = 1;
-    state.last_attempt_height = 17;
-    state.last_attempt_ms = Some(NOW + 1);
-    state.last_conversion_ms = Some(NOW + 1);
-    state.conversion_day = (NOW + 1 + 39_600_000) / 86_400_000;
-    state.converted_today_sbd = 100;
-    let allocation_record = record(
-        17,
-        validation_fee_reward_state_key(binding, "Allocation/0").unwrap(),
-        FeeEvidencePayloadV1::RewardAllocation(allocation.clone()),
-    );
-    let converted = vec![
-        custody(binding, 17, state),
-        allocation_record,
-        record(
-            17,
-            validation_fee_reward_state_key(binding, "Attempt/17").unwrap(),
-            FeeEvidencePayloadV1::RewardAttempt(ValidationFeeConversionAttempt {
-                attempted_at_height: 17,
-                attempted_at_ms: NOW + 1,
-                earning_period_start_ms: period,
-                sbd_minor: 100,
-                min_xor_minor: 99,
-                lifecycle_seal: seal,
-                reference_observations,
-            }),
-        ),
-        record(
-            17,
-            validation_fee_reward_state_key(binding, &format!("Service/{period:020}")).unwrap(),
-            FeeEvidencePayloadV1::RewardService(ValidationFeeServiceSnapshot {
-                earning_period_start_ms: period,
-                service_blocks: allocation.service_blocks.clone(),
-            }),
-        ),
-    ];
-    let page = ValidationFeeExposurePage {
-        earning_period_start_ms: period,
-        validator: account(1),
-        page_index: 0,
-        exposure: vec![ValidationFeeRewardExposure {
-            service_blocks: 1,
-            stakes: BTreeMap::from([
-                (account(1), Quantity::from(20u32)),
-                (account(2), Quantity::from(30u32)),
-                (account(3), Quantity::from(50u32)),
-            ]),
-        }],
-    };
-    let entitlement = ValidationFeeRewardEntitlement {
-        allocation_sequence: 0,
-        validator: account(1),
-        page_index: 0,
-        service_start: 0,
-        service_end: 1,
-        recorded_at_height: 18,
-        shares: BTreeMap::from([(account(1), 20), (account(2), 30), (account(3), 50)]),
-        beneficiaries: (1..4).map(|seed| (account(seed), account(seed))).collect(),
-    };
-    let mut accrued = vec![
-        custody(binding, 18, state),
-        record(
-            18,
-            validation_fee_reward_state_key(binding, "Allocation/0").unwrap(),
-            FeeEvidencePayloadV1::RewardAllocationSource(allocation.clone()),
-        ),
-        record(
-            18,
-            validation_fee_exposure_page_key(binding, period, &account(1), 0).unwrap(),
-            FeeEvidencePayloadV1::RewardExposure(page),
-        ),
-        record(
-            18,
-            validation_fee_entitlement_key(binding, 0, &account(1), 0).unwrap(),
-            FeeEvidencePayloadV1::RewardEntitlement(entitlement),
-        ),
-    ];
-    accrued.extend((1..4).map(|seed| alias(binding, 18, seed, seed)));
-    state.reserved_xor = 0;
-    state.next_claim = 3;
-    let mut claimed = vec![
-        custody(binding, 19, state),
-        // Reattaching the same original receipt cannot allocate or reserve again.
-        record(
-            19,
-            validation_fee_reward_state_key(binding, "Allocation/0").unwrap(),
-            FeeEvidencePayloadV1::RewardAllocationSource(allocation),
-        ),
-    ];
-    for (sequence, beneficiary, owner, number, amount) in
-        [(0, 1, 1, 0, 20), (1, 2, 8, 1, 30), (2, 3, 3, 0, 50)]
-    {
-        claimed.push(record(
-            19,
-            validation_fee_reward_state_key(binding, &format!("Claim/{sequence}")).unwrap(),
-            FeeEvidencePayloadV1::RewardClaim(ValidationFeeRewardClaim {
-                beneficiary_id: account(beneficiary),
-                beneficiary_revision: number,
-                sequence,
-                account_id: account(owner),
-                xor_minor: amount,
-                claimed_at_height: 19,
-                claimed_at_ms: NOW + 3,
-                lifecycle_seal: seal,
-            }),
-        ));
-        claimed.push(alias(binding, 19, owner, beneficiary));
-        claimed.push(revision(binding, 19, beneficiary, beneficiary, None, 0));
-    }
-    claimed.push(alias(binding, 19, 2, 2));
-    claimed.push(revision(binding, 19, 2, 8, Some(2), 1));
-    vec![opening, converted, accrued, claimed]
-}
-
-// Independent three-leaf sparse-tree construction. All writes are genuinely
-// included in the exact native finality commitment created by the public fixture.
-fn siblings(writes: &[ExecKv], key: &[u8]) -> Vec<Hash> {
-    let mut nodes: BTreeMap<[u8; 32], Hash> = writes
-        .iter()
-        .map(|write| {
-            let path = Hash::new(&write.key);
-            let value = Hash::new(&write.value);
-            (
-                path.into(),
-                Hash::new_from_chunks(&[&[0], path.as_ref(), value.as_ref()]),
-            )
-        })
-        .collect();
-    let mut path: [u8; 32] = Hash::new(key).into();
-    let empty = Hash::new([]);
-    let mut result = Vec::new();
-    for level in 0..256 {
-        let bit = 255 - level;
-        let byte = bit / 8;
-        let mask = 1 << (bit % 8);
-        let mut sibling = path;
-        sibling[byte] ^= mask;
-        result.push(nodes.get(&sibling).copied().unwrap_or(empty));
-        let mut parents = BTreeMap::new();
-        for (node, hash) in &nodes {
-            let mut other = *node;
-            other[byte] ^= mask;
-            let right = node[byte] & mask != 0;
-            if right && nodes.contains_key(&other) {
-                continue;
-            }
-            let other_hash = nodes.get(&other).copied().unwrap_or(empty);
-            let (left, right) = if right {
-                (other_hash, *hash)
-            } else {
-                (*hash, other_hash)
-            };
-            let mut parent = *node;
-            parent[byte] &= !mask;
-            parents.insert(
-                parent,
-                Hash::new_from_chunks(&[&[1], left.as_ref(), right.as_ref()]),
-            );
-        }
-        path[byte] &= !mask;
-        nodes = parents;
-    }
-    result
-}
-fn prefix() -> NativeFinalityFixture {
-    let mut fixture = NativeFinalityFixture::start("automatic-reward-evidence");
-    while fixture.latest().height() < 15 {
-        let block = fixture.block_with_submitted_work(fixture.next_header());
-        fixture.certify(block);
-    }
-    fixture
-}
-fn prove(
-    mut fixture: NativeFinalityFixture,
-    records: Vec<Vec<FeeEvidenceRecordV1>>,
-) -> (FeeEvidenceWindowProofV1, FeeEvidenceTrustAnchorV1) {
-    let registry = registry(&binding(&fixture.network_id()));
-    let mut blocks = Vec::new();
-    let mut checkpoint = None;
-    for (index, mut records) in records.into_iter().enumerate() {
-        let height = 16 + index as u64;
-        let at_ms = NOW + index as u64;
-        records.push(record(
-            height,
-            "native_fee_registry_v1".parse().unwrap(),
-            FeeEvidencePayloadV1::PolicyRegistry(registry.clone()),
-        ));
-        records.sort_by(|a, b| a.key.cmp(&b.key));
-        let snapshot = FeeEvidenceSnapshotV1::from_records(height, &records).unwrap();
-        let policy =
-            ValidationFeePolicySnapshotCommitmentV1::from_registry(height, at_ms, Some(&registry));
-        let lane = SumeragiLaneStateCommitment::from_state(
-            fixture.network_id(),
-            height,
-            &SumeragiLaneState::default(),
-        )
-        .unwrap();
-        let writes = vec![
-            ExecKv {
-                key: FEE_EVIDENCE_WITNESS_KEY_V1.to_vec(),
-                value: norito::encode_canonical(&snapshot).unwrap(),
-            },
-            ExecKv {
-                key: VALIDATION_FEE_POLICY_WITNESS_KEY_V1.to_vec(),
-                value: norito::encode_canonical(&policy).unwrap(),
-            },
-            ExecKv {
-                key: SUMERAGI_LANE_STATE_WITNESS_KEY.to_vec(),
-                value: norito::encode_canonical(&lane).unwrap(),
-            },
-        ];
-        let evidence = FeeEvidenceBlockProofV1 {
-            snapshot_witness: FeeEvidenceWitnessProofV1 {
-                key: writes[0].key.clone(),
-                value: writes[0].value.clone(),
-                siblings: siblings(&writes, &writes[0].key),
-            },
-            records,
-        };
-        let policy_witness = ValidationFeePolicyWitnessProofV1 {
-            key: writes[1].key.clone(),
-            value: writes[1].value.clone(),
-            siblings: siblings(&writes, &writes[1].key),
-        };
-        let mut header = fixture.next_header();
-        header.creation_time_ms = at_ms;
-        let block = fixture.block_with_submitted_work(header);
-        let finality = fixture.certify_with_witness(
-            block,
-            &ExecWitness {
-                writes,
-                ..Default::default()
-            },
-        );
-        let root = finality
-            .decode_checked(fixture.verifier().root_scope().into())
-            .unwrap()
-            .execution()
-            .ordinary_writes_root;
-        assert!(evidence.verify(root));
-        assert!(policy_witness.verify(root));
-        if checkpoint.is_none() {
-            checkpoint = Some(fixture.checkpoint());
-        }
-        blocks.push(FeeEvidenceFinalizedBlockV1 {
-            finality,
-            evidence,
-            policy_witness,
-            registry: Some(registry.clone()),
-        });
-    }
-    let anchor = FeeEvidenceTrustAnchorV1 {
-        network_id: fixture.network_id(),
-        opening_checkpoint: checkpoint.unwrap(),
-        closing_height: fixture.latest().height(),
-        closing_block_hash: fixture.latest().block_header.hash(),
-    };
-    (FeeEvidenceWindowProofV1 { version: 1, blocks }, anchor)
-}
 fn entitlement(records: &mut [FeeEvidenceRecordV1]) -> &mut ValidationFeeRewardEntitlement {
     records
         .iter_mut()
@@ -605,6 +25,266 @@ fn entitlement(records: &mut [FeeEvidenceRecordV1]) -> &mut ValidationFeeRewardE
             }
         })
         .unwrap()
+}
+
+/// Verify consecutive windows and return the heights whose accounting they established.
+fn verify_chain(
+    windows: &[FeeEvidenceWindowProofV1],
+    anchor: &FeeEvidenceTrustAnchorV1,
+) -> Result<Vec<u64>, String> {
+    let mut chain = FeeEvidenceChainVerifierV1::new(anchor)?;
+    let mut observed = Vec::new();
+    for window in windows {
+        chain.verify_window(window, |block, decision| {
+            assert_eq!(block.finality.height(), decision.height());
+            observed.push(decision.height());
+            Ok(())
+        })?;
+        assert_eq!(
+            chain.authenticated_height(),
+            window.blocks.last().unwrap().finality.height()
+        );
+    }
+    chain.finish()?;
+    Ok(observed)
+}
+
+/// Every way to cut one window at its inner blocks, including the uncut window.
+fn every_split(proof: &FeeEvidenceWindowProofV1) -> Vec<Vec<FeeEvidenceWindowProofV1>> {
+    let inner = proof.blocks.len() - 2;
+    (0..1_u32 << inner)
+        .map(|cuts| {
+            let boundaries = (0..inner)
+                .filter(|index| (cuts >> index) & 1 == 1)
+                .map(|index| index + 1)
+                .collect::<Vec<_>>();
+            split(proof, &boundaries)
+        })
+        .collect()
+}
+
+/// Require the same refusal from the single window and from every chain that joins it.
+fn refusal(proof: &FeeEvidenceWindowProofV1, anchor: &FeeEvidenceTrustAnchorV1) -> String {
+    let error = proof.verify(anchor).unwrap_err();
+    for windows in every_split(proof) {
+        assert_eq!(
+            verify_chain(&windows, anchor).unwrap_err(),
+            error,
+            "{} windows",
+            windows.len()
+        );
+    }
+    error
+}
+
+#[test]
+fn consecutive_windows_reach_the_conclusion_of_the_single_window() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    // The conversion, both exposure pages and the claims each fall into separate windows.
+    for records in [vectors(&binding), two_page_vectors(&binding)] {
+        let (proof, anchor) = prove(prefix.clone(), records);
+        proof.verify(&anchor).unwrap();
+        let chains = every_split(&proof);
+        assert_eq!(
+            chains.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 2, 2, 3]
+        );
+        for windows in chains {
+            assert_eq!(verify_chain(&windows, &anchor).unwrap(), [17, 18, 19]);
+        }
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_gap_an_overlap_and_a_changed_order() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    let window = |blocks: std::ops::RangeInclusive<usize>| FeeEvidenceWindowProofV1 {
+        version: 1,
+        blocks: proof.blocks[blocks].to_vec(),
+    };
+    for (windows, expected) in [
+        (
+            vec![window(0..=1), window(2..=3)],
+            "opens at block 18 and leaves a gap after block 17",
+        ),
+        (
+            vec![window(0..=2), window(1..=3)],
+            "opens at block 17 and overlaps blocks up to 18",
+        ),
+        (
+            vec![window(0..=1), window(0..=1), window(1..=3)],
+            "opens at block 16 and overlaps blocks up to 17",
+        ),
+        (
+            vec![window(1..=3), window(0..=1)],
+            "opens at block 17 and leaves a gap after block 16",
+        ),
+        (
+            vec![window(0..=1), window(1..=1), window(1..=3)],
+            "incomplete or unbounded",
+        ),
+        (
+            vec![window(0..=1), window(1..=2)],
+            "ends at block 18 before its independently pinned closing",
+        ),
+        (vec![], "ends at block 16 before its independently pinned"),
+    ] {
+        let error = verify_chain(&windows, &anchor).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    // Blocks inside one window cannot be reordered or omitted either.
+    let mut swapped = split(&proof, &[1]);
+    swapped[1].blocks.swap(1, 2);
+    let mut omitted = split(&proof, &[1]);
+    omitted[1].blocks.remove(1);
+    for windows in [swapped, omitted] {
+        let error = verify_chain(&windows, &anchor).unwrap_err();
+        assert!(error.contains("native finality certificate"), "{error}");
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_foreign_network() {
+    let prefix = prefix();
+    let foreign = foreign_prefix(15);
+    assert_ne!(prefix.network_id(), foreign.network_id());
+    let records = |network: &iroha_data_model::NetworkId| vectors(&binding(network));
+    let (proof, anchor) = prove(prefix.clone(), records(&prefix.network_id()));
+    let (other, other_anchor) = prove(foreign.clone(), records(&foreign.network_id()));
+    let ours = split(&proof, &[1]);
+    let theirs = split(&other, &[1]);
+    verify_chain(&theirs, &other_anchor).unwrap();
+    for (windows, boundary) in [(vec![ours[0].clone(), theirs[1].clone()], 17), (theirs, 16)] {
+        let error = verify_chain(&windows, &anchor).unwrap_err();
+        assert!(
+            error.contains(&format!("opens on a different block {boundary}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_substituted_anchor() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    let windows = split(&proof, &[1]);
+    let (_, later) = advance_opening(&proof, &anchor);
+    let foreign = foreign_prefix(15);
+    let foreign_records = vectors(&fixture::binding(&foreign.network_id()));
+    let (_, foreign) = prove(foreign, foreign_records);
+    assert_ne!(anchor.network_id, foreign.network_id);
+    // Another network's checkpoint cannot be relabelled with the expected network.
+    let mut relabelled = foreign.clone();
+    relabelled.network_id = anchor.network_id;
+    assert!(verify_chain(&windows, &relabelled).is_err());
+    let mut other_closing = anchor.clone();
+    other_closing.closing_block_hash = proof.blocks[2].header().hash();
+    let mut early_closing = anchor.clone();
+    early_closing.closing_height = 18;
+    early_closing.closing_block_hash = proof.blocks[2].header().hash();
+    let mut late_closing = anchor.clone();
+    late_closing.closing_height = 20;
+    for (substituted, expected) in [
+        (foreign, "opens on a different block 16"),
+        (later, "opens at block 16 and overlaps blocks up to 17"),
+        (other_closing, "differ from independent trust"),
+        (early_closing, "extends past its independently pinned"),
+        (late_closing, "ends at block 19 before its independently"),
+    ] {
+        let error = verify_chain(&windows, &substituted).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+#[test]
+fn consecutive_windows_refuse_a_changed_accounting_state_at_their_boundary() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let original = vectors(&binding);
+    // The same block 17 with another genuinely certified result: one more unit in the pool.
+    let mut donated = original.clone();
+    for record in donated[1..].iter_mut().flatten() {
+        if let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload {
+            custody.reward_pool_xor_minor += 1;
+        }
+    }
+    let (proof, anchor) = prove(prefix.clone(), original);
+    let (other, other_anchor) = prove(prefix, donated);
+    let ours = split(&proof, &[1]);
+    let theirs = split(&other, &[1]);
+    verify_chain(&ours, &anchor).unwrap();
+    verify_chain(&theirs, &other_anchor).unwrap();
+    assert_eq!(
+        proof.blocks[1].header().hash(),
+        other.blocks[1].header().hash()
+    );
+    assert_ne!(proof.blocks[1].evidence, other.blocks[1].evidence);
+    let (first, last) = (&ours[0], &theirs[1]);
+    for pins in [&anchor, &other_anchor] {
+        let error = verify_chain(&[first.clone(), last.clone()], pins).unwrap_err();
+        assert!(error.contains("differs from its opening state"), "{error}");
+    }
+
+    // The original certificate does not carry another corpus, registry or policy opening.
+    let mut corpus = ours[1].clone();
+    corpus.blocks[0].evidence = other.blocks[1].evidence.clone();
+    let mut registry = ours[1].clone();
+    registry.blocks[0].registry = None;
+    let mut policy = ours[1].clone();
+    policy.blocks[0].policy_witness = proof.blocks[2].policy_witness.clone();
+    for changed in [corpus, registry, policy] {
+        assert_eq!(
+            verify_chain(&[first.clone(), changed], &anchor).unwrap_err(),
+            "native fee receipt or Parliament registry proof mismatch"
+        );
+    }
+}
+
+#[test]
+fn a_refused_window_or_observation_ends_the_chain() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    let windows = split(&proof, &[1]);
+    let already = "native fee evidence chain has already refused a window";
+
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor).unwrap();
+    assert_eq!(chain.authenticated_height(), 16);
+    assert!(!chain.reached_closing());
+    chain.verify_window(&windows[0], |_, _| Ok(())).unwrap();
+    assert!(!chain.reached_closing());
+    chain.verify_window(&windows[1], |_, _| Ok(())).unwrap();
+    assert!(chain.reached_closing());
+    chain.finish().unwrap();
+
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor).unwrap();
+    let mut unsupported = windows[0].clone();
+    unsupported.version = 2;
+    assert!(chain.verify_window(&unsupported, |_, _| Ok(())).is_err());
+    assert_eq!(
+        chain.verify_window(&windows[0], |_, _| Ok(())).unwrap_err(),
+        already
+    );
+    assert_eq!(chain.finish().unwrap_err(), already);
+
+    let mut chain = FeeEvidenceChainVerifierV1::new(&anchor).unwrap();
+    assert_eq!(
+        chain
+            .verify_window(&proof, |block, _| {
+                if block.finality.height() == 19 {
+                    return Err("refused observation".into());
+                }
+                Ok(())
+            })
+            .unwrap_err(),
+        "refused observation"
+    );
+    assert!(!chain.reached_closing());
+    assert_eq!(chain.finish().unwrap_err(), already);
 }
 
 #[test]
@@ -696,26 +376,142 @@ fn certified_automatic_rewards_verify_delayed_funding_sources_and_recovered_clai
     decoded.verify(&anchor).unwrap();
     // A separately pinned opening can begin after gross conversion but before
     // automatic accrual, and observes the same remaining allocation only once.
-    let mut verifier =
-        iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier::from_trusted_checkpoint(
-            &anchor.opening_checkpoint,
-            &anchor.network_id,
-            anchor.opening_checkpoint.chain_id(),
-        )
-        .unwrap();
-    verifier.verify(&proof.blocks[1].finality).unwrap();
-    let later_anchor = FeeEvidenceTrustAnchorV1 {
-        opening_checkpoint: verifier
-            .export_checkpoint(&proof.blocks[1].finality)
-            .unwrap(),
-        ..anchor.clone()
-    };
-    FeeEvidenceWindowProofV1 {
-        version: 1,
-        blocks: proof.blocks[1..].to_vec(),
+    let (remaining, later_anchor) = advance_opening(&proof, &anchor);
+    remaining.verify(&later_anchor).unwrap();
+}
+
+#[test]
+fn reward_records_bind_receipt_numbers_and_bound_custody_heights() {
+    let binding = binding(&prefix().network_id());
+    let records = vectors(&binding);
+    for (index, leaf, wrong_leaf) in [
+        (1usize, "Attempt/17", "Attempt/18"),
+        (3, "Claim/1", "Claim/01"),
+        (3, "Claim/1", "Claim/2"),
+    ] {
+        let key = validation_fee_reward_state_key(&binding, leaf).unwrap();
+        let mut receipt = records[index]
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap()
+            .clone();
+        assert!(receipt.is_valid());
+        receipt.key = validation_fee_reward_state_key(&binding, wrong_leaf).unwrap();
+        assert!(!receipt.is_valid(), "{wrong_leaf}");
     }
-    .verify(&later_anchor)
-    .unwrap();
+    for (service, attempt, valid) in [(16, 17, true), (17, 17, false), (16, 18, false)] {
+        let mut record = records[1][0].clone();
+        let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload else {
+            unreachable!()
+        };
+        custody.state.service_height = service;
+        custody.state.last_attempt_height = attempt;
+        assert_eq!(record.is_valid(), valid);
+    }
+}
+
+#[test]
+fn certified_reward_records_require_their_governed_custody_path() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let mut foreign = binding.clone();
+    foreign.reward_pool_account_id = account(9);
+    let original = vectors(&binding);
+    let period = original[1]
+        .iter()
+        .find_map(|r| match &r.payload {
+            FeeEvidencePayloadV1::RewardService(s) => Some(s.earning_period_start_ms),
+            _ => None,
+        })
+        .unwrap();
+    let service = format!("Service/{period:020}");
+    for (index, leaf) in [
+        (1usize, "Attempt/17"),
+        (3, "Claim/1"),
+        (1, service.as_str()),
+    ] {
+        let mut records = original.clone();
+        let key = validation_fee_reward_state_key(&binding, leaf).unwrap();
+        let row = records[index].iter_mut().find(|r| r.key == key).unwrap();
+        // Keep the valid service too, so the allocation still has a matching source.
+        let retained_service = (leaf == service.as_str()).then(|| row.clone());
+        row.key = validation_fee_reward_state_key(&foreign, leaf).unwrap();
+        records[index].extend(retained_service);
+        // Keep the native suffix and re-certify the entire modified corpus.
+        let (proof, anchor) = prove(prefix.clone(), records);
+        let error = proof.verify(&anchor).unwrap_err();
+        assert!(error.contains("native reward key"), "{leaf}: {error}");
+    }
+}
+
+#[test]
+fn certified_claim_time_must_match_even_at_the_opening_checkpoint() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let mut records = vectors(&binding);
+    let mut closing = records[3]
+        .iter()
+        .find(|row| matches!(row.payload, FeeEvidencePayloadV1::RewardCustody(_)))
+        .unwrap()
+        .clone();
+    closing.recorded_at_height += 1;
+    records.push(vec![closing]);
+    let claim = records[3]
+        .iter_mut()
+        .find_map(|row| match &mut row.payload {
+            FeeEvidencePayloadV1::RewardClaim(claim) => Some(claim),
+            _ => None,
+        })
+        .unwrap();
+    claim.claimed_at_ms -= 1;
+    let (mut proof, mut anchor) = prove(prefix, records);
+    let expected = "funded claim time differs from its certified block";
+    assert_eq!(proof.verify(&anchor).unwrap_err(), expected);
+    // The opening checkpoint already reflects these withdrawals. Repinning
+    // skips their balance effects but must still validate the receipts.
+    while proof.blocks.len() > 2 {
+        (proof, anchor) = advance_opening(&proof, &anchor);
+    }
+    assert_eq!(proof.verify(&anchor).unwrap_err(), expected);
+}
+
+#[test]
+fn certified_reward_pages_follow_archive_predecessors_across_checkpoints() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let records = two_page_vectors(&binding);
+    let (proof, anchor) = prove(prefix.clone(), records.clone());
+    proof.verify(&anchor).unwrap();
+    let (suffix, later) = advance_opening(&proof, &anchor);
+    suffix.verify(&later).unwrap();
+    let (tail, checkpoint) = advance_opening(&suffix, &later);
+    tail.verify(&checkpoint).unwrap();
+
+    // Both pages still independently match their service and award amounts.
+    // Swapping them contradicts the order of the native archive cursor.
+    let mut reversed = records;
+    let (before, last) = reversed.split_at_mut(3);
+    for row in &mut before[2] {
+        if !matches!(
+            row.payload,
+            FeeEvidencePayloadV1::RewardExposure(_) | FeeEvidencePayloadV1::RewardEntitlement(_)
+        ) {
+            continue;
+        }
+        let other = last[0]
+            .iter_mut()
+            .find(|r| std::mem::discriminant(&r.payload) == std::mem::discriminant(&row.payload))
+            .unwrap();
+        std::mem::swap(&mut row.payload, &mut other.payload);
+        std::mem::swap(&mut row.key, &mut other.key);
+        for record in [row, other] {
+            if let FeeEvidencePayloadV1::RewardEntitlement(e) = &mut record.payload {
+                e.recorded_at_height = record.recorded_at_height;
+            }
+        }
+    }
+    let (invalid, anchor) = prove(prefix, reversed);
+    assert!(refusal(&invalid, &anchor).contains("exposure page gap"));
 }
 
 #[test]
@@ -796,7 +592,7 @@ fn certified_automatic_rewards_reject_reassigned_missing_or_replayed_sources() {
     let original = vectors(&binding);
     let reject = |records, expected: &str| {
         let (proof, anchor) = prove(prefix.clone(), records);
-        let error = proof.verify(&anchor).unwrap_err();
+        let error = refusal(&proof, &anchor);
         assert!(
             error.contains(expected),
             "expected {expected:?}, got {error:?}"
@@ -900,4 +696,85 @@ fn certified_automatic_rewards_reject_reassigned_missing_or_replayed_sources() {
         }
     }
     reject(recovery, "changes the original owner lineage");
+}
+
+#[test]
+fn certified_fee_history_preserves_enactments_and_exact_compaction_source() {
+    let prefix = prefix();
+    let original = binding(&prefix.network_id());
+    let mut amended = original.clone();
+    amended.code_hash[0] ^= 1;
+    let initial = registry(&original, 15);
+    let mut revision = registry(&amended, 17).payout_policies.entries.remove(0);
+    revision.revision = 2;
+    let mut enacted = initial.clone();
+    enacted.payout_policies.entries.push(revision);
+    let compacted = enacted.compacted_suffix(18, NOW, 18).unwrap().unwrap();
+    let certify = |registries: [iroha_data_model::validation_fee::ValidationFeePolicyRegistryV1;
+                       4]| {
+        let history = registries.into_iter().enumerate().map(|(index, registry)| {
+            let height = 16 + index as u64;
+            let selected = registry
+                .payout_policies
+                .effective_entry_at_height(height)
+                .unwrap();
+            let record = custody(&selected.payout_binding, height, Default::default());
+            (NOW + index as u64, registry, vec![record])
+        });
+        let (window, anchor) = prove_history(prefix.clone(), history, |chain, header| {
+            chain.block_with_submitted_work(header)
+        });
+        window.verify(&anchor)
+    };
+    certify([
+        initial.clone(),
+        enacted.clone(),
+        enacted.clone(),
+        compacted.clone(),
+    ])
+    .unwrap();
+    let mut wrong_source = compacted.clone();
+    wrong_source.history.as_mut().unwrap().registry_hash[0] ^= 1;
+    let error = certify([
+        initial.clone(),
+        enacted.clone(),
+        enacted.clone(),
+        wrong_source,
+    ])
+    .unwrap_err();
+    assert!(
+        error.contains("compaction differs from its parent"),
+        "{error}"
+    );
+    let mut simultaneous = compacted.clone();
+    let mut next_binding = amended.clone();
+    next_binding.code_hash[1] ^= 1;
+    let mut next = registry(&next_binding, 19)
+        .payout_policies
+        .entries
+        .remove(0);
+    next.revision = 3;
+    simultaneous.payout_policies.entries.push(next);
+    let error = certify([
+        initial.clone(),
+        enacted.clone(),
+        enacted.clone(),
+        simultaneous,
+    ])
+    .unwrap_err();
+    assert!(
+        error.contains("compaction differs from its parent"),
+        "{error}"
+    );
+    let replaced = registry(&amended, 15);
+    let error = certify([
+        initial.clone(),
+        replaced.clone(),
+        replaced.clone(),
+        replaced,
+    ])
+    .unwrap_err();
+    assert!(error.contains("rewrote an enacted revision"), "{error}");
+    let error = certify([initial.clone(), initial, enacted, compacted]).unwrap_err();
+    assert!(error.contains("first certified block"), "{error}");
 }

@@ -143,3 +143,53 @@ fn value_commitment_binds_scale_and_high_limbs_in_a_distinct_domain() {
     let expected: [u8; 32] = expected.into();
     assert_eq!(FastpqQuantityUnits::leaf(&key, first).unwrap(), expected);
 }
+
+#[test]
+fn sizing_zero_frame_keeps_exact_bytes_ownership_and_scoped_refusals() {
+    use iroha_primitives::numeric::MAX_DECIMAL_SCALE;
+    use norito::core::{DecodeFlagsGuard, DecodeLimits, EncodeWorkLimits};
+    let zero = FastpqQuantityUnits::from_quantity(&Quantity::zero(), MAX_DECIMAL_SCALE).unwrap();
+    let expected = norito::encode_canonical(&quantity_value_frame(&zero)).unwrap();
+    let mut owned = encode_quantity_units_v1(&zero).unwrap();
+    assert_eq!(owned, expected);
+    owned.fill(0);
+    let _ambient = DecodeFlagsGuard::enter(0);
+    let again = encode_quantity_units_v1(&zero).unwrap();
+    assert_eq!(again, expected);
+    assert_eq!(again.capacity(), expected.len());
+    {
+        let mut depth: Vec<_> = (0..norito::core::MAX_VALUE_NESTING_DEPTH)
+            .map(|_| norito::core::EncodeValueDepthGuard::enter().unwrap())
+            .collect();
+        depth.reverse();
+        assert!(encode_quantity_units_v1(&zero).is_err());
+    }
+    assert_eq!(encode_quantity_units_v1(&zero).unwrap(), expected);
+    for different in [
+        FastpqQuantityUnits::from_quantity(&Quantity::zero(), 0).unwrap(),
+        FastpqQuantityUnits::from_quantity(&Quantity::one(), MAX_DECIMAL_SCALE).unwrap(),
+    ] {
+        assert_eq!(
+            encode_quantity_units_v1(&different).unwrap(),
+            norito::encode_canonical(&quantity_value_frame(&different)).unwrap()
+        );
+    }
+    let limited = |bytes| {
+        norito::core::with_decode_limits_scope(
+            DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX),
+            || encode_quantity_units_v1(&zero),
+        )
+    };
+    assert_eq!(limited(expected.len()).unwrap(), expected);
+    assert!(limited(expected.len() - 1).is_err());
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: 0,
+        max_operations: usize::MAX,
+        max_depth: 64,
+    };
+    assert!(matches!(
+        norito::core::with_bounded_encode_work(limits, || Ok(encode_quantity_units_v1(&zero))),
+        Err(norito::core::BoundedEncodeWorkError::Refused(_))
+    ));
+}

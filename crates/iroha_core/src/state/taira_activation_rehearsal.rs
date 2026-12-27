@@ -29,7 +29,7 @@ use iroha_data_model::{
     },
     privacy::PrivacyIronwoodPoolBootstrapV1,
     runtime::{
-        lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1, committee_digest},
+        lifecycle::{ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1},
         taira_activation::{
             TAIRA_ACTIVATION_VERSION_V1, TairaActivationCertificateV1, TairaActivationPlanV1,
         },
@@ -208,7 +208,6 @@ impl State {
             std::array::from_fn(|index| Signature::new(keys[index].private_key(), &signing));
         let certificate = TairaActivationCertificateV1 { plan, signatures };
         let time_ms = tip.creation_time_ms().saturating_add(1_000);
-        let digest = committee_digest(&committee).map_err(|error| error.to_string())?;
         let triggers: Vec<Trigger> = view.world().triggers().triggers_iter().collect();
         let capture_destination = AccountId::new(keys[1].public_key().clone());
         let (trigger_capture, trigger_capture_error) = match lifecycle_preflight(
@@ -250,7 +249,6 @@ impl State {
                 change_set: id,
                 predecessor: change_set.predecessor,
                 successor: change_set.successor,
-                committee: digest,
                 tested_checkpoint: tip.height(),
                 valid_from: tip.height(),
                 valid_until: effective_height.saturating_add(1),

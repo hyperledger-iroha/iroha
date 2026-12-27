@@ -112,15 +112,8 @@ fn claim_entitlement(fixture: &mut ScheduledRewardFixture, seed: u8, amount: &st
         .chain
         .sign(&key_pair(seed), [claim.into()], timestamp);
     assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
-    let expected = amount
-        .parse::<Quantity>()
-        .unwrap()
-        .checked_add(&if seed == 2 || seed == 5 {
-            Quantity::from(100_u32)
-        } else {
-            Quantity::zero()
-        })
-        .unwrap();
+    let expected = amount.parse::<Quantity>().unwrap();
+    fixture.assert_supply_preserved(&fixture.chain.state().view().world);
     assert_eq!(
         fixture
             .chain
@@ -175,14 +168,7 @@ fn compacted_policy_history_preserves_delayed_funding_signed_nominator_claims_an
             ))
             .is_none()
     );
-    for seed in [2, 5] {
-        assert_eq!(
-            view.world
-                .public_lane_stake_reserves
-                .get(&AssetId::new(fixture.pool.xor.clone(), account(seed))),
-            Some(&Quantity::from(100_u32))
-        );
-    }
+    fixture.assert_supply_preserved(&view.world);
     crate::validation_fee::policy_history::validate_retained_history(
         &view,
         &registry(&fixture),
@@ -295,14 +281,7 @@ fn repeated_certified_policy_compaction_exceeds_former_byte_limit_then_claims() 
             ))
             .is_none()
     );
-    for seed in [2, 5] {
-        assert_eq!(
-            view.world
-                .public_lane_stake_reserves
-                .get(&AssetId::new(fixture.pool.xor.clone(), account(seed))),
-            Some(&Quantity::from(100_u32))
-        );
-    }
+    fixture.assert_supply_preserved(&view.world);
     eprintln!(
         "certified policy history: {cycles} cycles, {cumulative} admitted canonical bytes, {} blocks, four exact signed claims",
         fixture.chain.height()

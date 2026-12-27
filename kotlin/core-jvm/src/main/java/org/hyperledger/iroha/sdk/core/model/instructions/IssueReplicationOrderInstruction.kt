@@ -73,8 +73,8 @@ class IssueReplicationOrderInstruction(
                 fields,
             )
             return IssueReplicationOrderInstruction(
-                orderIdHex = requireArg(arguments, "order_id_hex"),
-                orderPayloadBase64 = requireArg(arguments, "order_payload_base64"),
+                orderIdHex = arguments.requiredArgument("order_id_hex"),
+                orderPayloadBase64 = arguments.requiredArgument("order_payload_base64"),
                 issuedEpoch = requireLong(arguments, "issued_epoch"),
                 deadlineEpoch = requireLong(arguments, "deadline_epoch"),
                 musubiArchiveIdHex = arguments["musubi_archive_id_hex"]?.let(
@@ -105,14 +105,8 @@ class IssueReplicationOrderInstruction(
             )
         }
 
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val value = requireArg(arguments, key)
+            val value = arguments.requiredArgument(key)
             try {
                 return value.toLong()
             } catch (ex: NumberFormatException) {

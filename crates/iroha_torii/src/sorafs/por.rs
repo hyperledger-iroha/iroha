@@ -698,6 +698,9 @@ include!("por/persistence_randomness.rs");
 /// Errors collecting VRF materials required for `PoR` challenge planning.
 #[derive(Debug, Error)]
 pub enum VrfError {
+    /// Local admission checks could not finish.
+    #[error(transparent)]
+    AdmissionUnavailable(#[from] super::admission::AdmissionUnavailable),
     /// Submission fields are structurally invalid.
     #[error("invalid provider VRF submission: {0}")]
     InvalidSubmission(#[from] ProviderVrfSubmissionValidationError),
@@ -874,7 +877,7 @@ impl VerifiedVrfProvider {
         }
         let record = self
             .admission
-            .entry(&submission.provider_id)
+            .entry(&submission.provider_id)?
             .ok_or(VrfError::UnadmittedProvider)?;
         submission
             .verify_signature_for_provider(record.advert_key())
@@ -976,7 +979,7 @@ impl VrfProvider for VerifiedVrfProvider {
             },
         ) {
             if submission.drand_round != randomness.drand_round
-                || self.admission.entry(&key.provider_id).is_none()
+                || self.admission.entry(&key.provider_id)?.is_none()
             {
                 continue;
             }
@@ -1107,7 +1110,7 @@ fn load_vrf_state(
         }
         previous_key = Some(entry.key);
         entry.submission.validate()?;
-        let Some(record) = admission.entry(&entry.key.provider_id) else {
+        let Some(record) = admission.entry(&entry.key.provider_id)? else {
             // Revocation deliberately removes the provider's verification keys
             // from the active registry. Drop its expired trust-bound payloads,
             // but retain the separately persisted sequence high-water below so

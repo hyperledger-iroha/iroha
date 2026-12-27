@@ -14,7 +14,6 @@ use crate::{
         PrivacyRuntimeProtocolLimitsV1, PrivateSettlementPolicyParameterErrorV1,
         PrivateSettlementPolicyV1, PrivateSettlementValidityLimitsV1,
         private_settlement_admission_deadline_v1, private_settlement_protocol_admission_open_v1,
-        validate_private_settlement_sponsor_v1,
     },
     sorafs::stream_token_custody::proof::borrowed,
     sumeragi_finality::{
@@ -22,7 +21,6 @@ use crate::{
     },
     sumeragi_lanes::SumeragiLaneState,
 };
-use iroha_crypto::HashOf;
 
 /// Maximum canonical request: at most the protocol's 255 fixed-width pool selectors.
 /// This read bound neither increases a transaction nor a complete-World response limit.
@@ -298,32 +296,13 @@ mod committee_keys_json {
         values: &[T; PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1],
         out: &mut String,
     ) {
-        out.push('[');
-        for (index, value) in values.iter().enumerate() {
-            if index != 0 {
-                out.push(',');
-            }
-            value.json_serialize(out);
-        }
-        out.push(']');
+        values.as_slice().json_serialize(out);
     }
     pub(super) fn serialize_bounded<T: JsonSerialize>(
         values: &[T; PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1],
         out: &mut dyn JsonWriteSink,
     ) -> Result<(), BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| {
-            out.push('[')?;
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                value.json_serialize_to(out)?;
-            }
-            out.push(']')
-        })();
-        out.end_container();
-        result
+        values.as_slice().json_serialize_to(out)
     }
     pub(super) fn deserialize(
         parser: &mut Parser<'_>,
@@ -444,21 +423,9 @@ impl PrivateSettlementContextProofV1 {
         if record.committee.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 {
             return Err(invalid().into());
         }
-        let validators: Vec<_> = record
-            .committee
-            .iter()
-            .map(|member| member.peer.clone())
-            .collect();
-        let authority = PrivateSettlementCommitteeAuthorityV1 {
-            route: key.route,
-            validator_set_hash: HashOf::new(&validators),
-            validators,
-            validator_pops: record
-                .committee
-                .iter()
-                .map(|member| member.pop.clone())
-                .collect(),
-        };
+        let authority =
+            private_settlement_authority_from_lane_committee_v1(key.route, &record.committee)
+                .map_err(|_| invalid())?;
         validate_private_settlement_committee_assignment_v1(
             &self.lanes,
             &authority,
@@ -537,7 +504,7 @@ impl<'a> VerifiedPrivateSettlementContextV1<'a> {
                 self.admission_deadline,
             )
             .map_err(|_| invalid())?;
-        validate_private_settlement_sponsor_v1(&intent.sponsor).map_err(|_| invalid())?;
+        intent.validate_sponsor().map_err(|_| invalid())?;
         let leg = intent.legs.get(usize::from(ordinal)).ok_or_else(invalid)?;
         let public = self.pool.governance();
         if intent.network_id != self.pool.network()
@@ -581,6 +548,8 @@ impl<'a> VerifiedPrivateSettlementContextV1<'a> {
         governance
             .validate_against_policy_at(policy, expiry_height)
             .map_err(|_| invalid())?;
+        self.pool
+            .check_policy_padding(policy.body.capsule_padding)?;
         let body = &governance.body;
         if public.version != body.version
             || public.route != body.route

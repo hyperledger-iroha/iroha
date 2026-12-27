@@ -43,13 +43,35 @@ pub(super) fn quantity_value_frame(value: &FastpqQuantityUnits) -> QuantityValue
 /// Returns an error if canonical bounded Norito encoding fails. Underlying Norito
 /// resource errors are retained so callers can recognize terminal budget refusals.
 pub fn encode_quantity_units_v1(value: &FastpqQuantityUnits) -> Result<Vec<u8>> {
-    let frame = quantity_value_frame(value);
+    use norito::core::BoundedEncodeError;
+
     let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-    norito::core::to_bytes_bounded(&frame, QUANTITY_VALUE_MAX_BYTES_V1).map_err(|error| match error
-    {
-        norito::core::BoundedEncodeError::Serialization(error) => error.into(),
+    let map_error = |error| match error {
+        BoundedEncodeError::Serialization(error) => error.into(),
         error => invariant(&format!("quantity value encoding failed: {error}")),
-    })
+    };
+
+    // Prefix sizing repeatedly encodes exactly zero at the maximum scale.
+    // Cache only that public constant, never a supplied balance. An active
+    // count, work or allocation scope must still see both complete passes.
+    static ZERO: std::sync::OnceLock<([u8; QUANTITY_VALUE_MAX_BYTES_V1], usize)> =
+        std::sync::OnceLock::new();
+    let sizing_zero = value.scale() == iroha_primitives::numeric::MAX_DECIMAL_SCALE
+        && *value.limbs() == [0; FASTPQ_QUANTITY_UNIT_LIMBS]
+        && norito::core::unmetered_encode_root();
+    if sizing_zero && let Some((frame, len)) = ZERO.get() {
+        // Keep the same fallible reservation of the complete, bounded frame.
+        return norito::core::copy_encoded_bytes(&frame[..*len]).map_err(map_error);
+    }
+    let frame = quantity_value_frame(value);
+    let out =
+        norito::core::to_bytes_bounded(&frame, QUANTITY_VALUE_MAX_BYTES_V1).map_err(map_error)?;
+    if sizing_zero {
+        let mut bytes = [0; QUANTITY_VALUE_MAX_BYTES_V1];
+        bytes[..out.len()].copy_from_slice(&out);
+        let _ = ZERO.set((bytes, out.len()));
+    }
+    Ok(out)
 }
 
 /// Decode an exact canonical V1 frame and validate its full ledger quantity.

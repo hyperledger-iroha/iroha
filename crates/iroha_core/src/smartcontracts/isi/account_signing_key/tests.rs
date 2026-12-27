@@ -8,7 +8,7 @@ use crate::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::{Account, MultisigMember, MultisigPolicy},
+    account::{Account, AccountController, MultisigMember, MultisigPolicy},
     isi::{InstructionBox, error::InstructionExecutionError},
     prelude::BlockHeader,
     runtime::lifecycle::RuntimeRejectionV1,
@@ -23,27 +23,32 @@ fn account(seed: u8) -> AccountId {
     AccountId::new(key(seed).public_key().clone())
 }
 
-fn multisig() -> AccountId {
-    AccountId::new_multisig(
-        MultisigPolicy::new(
-            2,
-            vec![
-                MultisigMember::new(key(21).public_key().clone(), 1).unwrap(),
-                MultisigMember::new(key(22).public_key().clone(), 1).unwrap(),
-            ],
-        )
-        .unwrap(),
+fn multisig_policy() -> MultisigPolicy {
+    MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(key(21).public_key().clone(), 1).unwrap(),
+            MultisigMember::new(key(22).public_key().clone(), 1).unwrap(),
+        ],
     )
+    .unwrap()
 }
 
-/// Registered accounts: `account(1)`, `account(2)`, `account(3)` and the 2-of-2 [`multisig`].
+fn multisig() -> AccountId {
+    AccountId::new_multisig(multisig_policy())
+}
+
+/// Registered accounts: `account(1)`, `account(2)`, `account(3)` and the 2-of-2 [`multisig`],
+/// whose policy only its controller record holds (`specs/account_id_commitment.md` section 7.3).
 fn state() -> State {
     let owner = account(1);
     let accounts = [account(1), account(2), account(3), multisig()]
         .into_iter()
         .map(|id| Account::new(id).build(&owner));
+    let mut world = World::with([], accounts, []);
+    world.record_account_controllers_for_tests([AccountController::multisig(multisig_policy())]);
     State::new_for_testing(
-        World::with([], accounts, []),
+        world,
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     )
@@ -157,6 +162,21 @@ fn only_the_account_itself_changes_its_signing_key() {
         account_signing_key(&tx.world, &alice).map(|key| key.generation),
         Some(1)
     );
+}
+
+#[test]
+fn a_missing_multisig_controller_refuses_installation() {
+    let state = state();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    let shared = multisig();
+    tx.world.account_controllers.remove(shared.clone());
+    assert!(matches!(
+        install(&shared, 23).execute(&shared, &mut tx),
+        Err(Error::Find(FindError::AccountController(id))) if id == shared
+    ));
+    assert!(account_signing_key(&tx.world, &shared).is_none());
+    assert!(reservation(&tx, 23).is_none());
 }
 
 #[test]

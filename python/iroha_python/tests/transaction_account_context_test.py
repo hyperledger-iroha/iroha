@@ -11,7 +11,7 @@ from iroha_python import (Ed25519KeyPair, Instruction, LocalSigningContext, Netw
 from iroha_python.crypto import (TransactionBuilder, SignedTransactionEnvelope,
     build_signed_transaction, signed_transaction_envelope_from_json,
     signed_transaction_envelope_from_versioned_v1, verify_prepared_transaction_context_v1)
-from iroha_python.tx import sponsor_fee_payment
+from iroha_python.tx import authority_fee_payment, sponsor_fee_payment
 
 NETWORK = NetworkId.from_bytes(bytes([0xA5]) * 32)
 PREFIXES = (117, 369, 753)
@@ -35,6 +35,45 @@ def config(prefix: int) -> TransactionConfig:
 def typed_instruction(prefix: int) -> str:
     return json.dumps({"name": "SetAssetHoldingLimit", "params": {
         "account_id": account(prefix), "asset_definition_id": "66owaQmAQMuHxPzxUN3bqZ6FJfDa", "holding_limit": "100"}})
+
+
+@pytest.mark.parametrize("changed_response", [False, True])
+def test_quote_and_sign_retains_the_native_draft_when_client_edits_request(
+    changed_response: bool,
+) -> None:
+    authority = account(369)
+    draft = TransactionDraft(TransactionConfig(
+        network_id=NETWORK, authority=authority, fee_payment=authority_fee_payment(charge_limits=[]),
+        chain_discriminant=369, creation_time_ms=42, ttl_ms=30000, nonce=7,
+    )).register_domain("payments.sora")
+
+    class QuoteClient:
+        def quote_fees(self, payload, *, canonical_auth, authority_witness):
+            assert canonical_auth.account_id == payload["authority"] == authority
+            assert authority_witness["kind"] == "Single"
+            payload["fee_payment"]["value"]["gas_limit"] = 42
+            payload["nonce"] = 8
+            return {
+                "intent": {"payer": "authority", "value": {
+                    "charge_limits": [], "gas_limit": 42 if changed_response else None,
+                }},
+                "observation": {"ledger_time_ms": 1, "next_block_height": 1, "route_dataspace_id": 0},
+                "components": [],
+                "capacities": [],
+                "decision": {"status": "accepted", "value": {
+                    "debit_source": {"kind": "account", "value": authority},
+                    "program_revision": None,
+                }},
+            }
+
+    if changed_response:
+        with pytest.raises(RuntimeError, match="gas bound"):
+            draft.quote_and_sign(QuoteClient(), KEY.private_key)
+    else:
+        signed, quote = draft.quote_and_sign(QuoteClient(), KEY.private_key)
+        assert quote["intent"]["value"]["gas_limit"] is None
+        assert signed.signed_transaction_versioned == draft.sign(KEY.private_key).signed_transaction_versioned
+
 
 @pytest.mark.parametrize("prefix", PREFIXES)
 def test_selected_prefix_roundtrips_real_native_envelopes_without_wire_rewrite(prefix: int) -> None:

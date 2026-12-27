@@ -536,7 +536,7 @@ no generic confidential wallet-flow fixture or encoder:
 
 ```bash
 # Rust exact-eight-slot memo envelope
-cargo test -p iroha_data_model --test confidential_memo_envelope_v1
+cargo test -p iroha_data_model --test iroha_data_model_group_01 confidential_memo_envelope_v1::
 
 # Swift encrypted-payload fixture
 cd IrohaSwift && swift test --filter ConfidentialEncryptedPayloadTests

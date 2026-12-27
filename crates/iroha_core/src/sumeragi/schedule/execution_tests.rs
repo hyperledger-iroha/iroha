@@ -29,6 +29,12 @@ fn registered_world(context: &iroha_data_model::sumeragi::epoch::ValidatorEpochC
             world.sccp_committee_generations.allocation_budget(),
         )
         .expect("explicit committed fixture fee policy");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            crate::sumeragi::test_chain::authored_staking_fixture_parameter(),
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .expect("explicit committed fixture staking policy");
         parameters.commit();
     }
     for member in &context.committee {
@@ -96,6 +102,18 @@ fn sccp_executed_genesis_rejects_work_budgets_that_starve_pause_enactment() {
             )
             .unwrap();
             parameters.commit();
+        }
+        if units == minimum {
+            use crate::execution_attempt::ExecutionAttemptError;
+            let limits =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+            let refused = norito::with_decode_limits_scope(limits, || {
+                validate_executed_genesis(&world.view(), &context).unwrap_err()
+            });
+            assert!(
+                matches!(refused, ExecutionAttemptError::Deferred(ref owner) if owner.decode_refusal().is_some()),
+                "the governance clock decoder must keep its original refusal: {refused:?}"
+            );
         }
         let result = validate_executed_genesis(&world.view(), &context);
         if (minimum..=maximum).contains(&units) {

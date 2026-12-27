@@ -43,13 +43,21 @@ pub(super) fn adaptive_dkg_session_fixture() -> GlobalThresholdBeaconDkgSessionV
 
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub(super) fn adaptive_fixture_signing_keys(seats: u16) -> Vec<iroha_crypto::KeyPair> {
+    adaptive_fixture_signing_keys_for(seats, iroha_crypto::Algorithm::BlsNormal)
+}
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(super) fn adaptive_fixture_signing_keys_for(
+    seats: u16,
+    algorithm: iroha_crypto::Algorithm,
+) -> Vec<iroha_crypto::KeyPair> {
     let mut keys = (1..=seats)
         .map(|marker| {
             iroha_crypto::KeyPair::try_from_seed(
                 vec![u8::try_from(marker).expect("fixture seats fit u8"); 32],
-                iroha_crypto::Algorithm::BlsNormal,
+                algorithm,
             )
-            .expect("deterministic fixture BLS key")
+            .expect("deterministic beacon validator key")
         })
         .collect::<Vec<_>>();
     keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));

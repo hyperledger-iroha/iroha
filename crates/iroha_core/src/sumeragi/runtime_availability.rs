@@ -4,6 +4,8 @@
 //! Historical lane incarnations are recovered from the original context archive and complete
 //! certified prefix, including after retirement removes them from the current World projection.
 
+#[cfg(test)]
+use super::certified_chain::CertifiedChain;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use parking_lot::Mutex;
 use std::{io, num::NonZeroUsize, sync::Arc};
@@ -13,11 +15,11 @@ use iroha_data_model::{
     sumeragi_finality::{ScheduledConfig, ScheduledSlot},
 };
 use iroha_model_base::topology::LaneId;
-use iroha_sumeragi::types::{Hash32, HeightConfig};
+use iroha_sumeragi::{availability::SourceConfig, types::Hash32};
 
 use super::{
     availability_schedule::AvailabilitySchedule,
-    certified_chain::{CertifiedChain, ChainReadError, committed_block},
+    certified_chain::{ChainReadError, authenticated_instance, committed_block},
     crypto::BlsCrypto,
     lanes::{
         incarnation_instance,
@@ -34,6 +36,7 @@ use crate::{
 
 pub mod history;
 mod selection;
+mod taira;
 use history::HistoryScan;
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
@@ -83,15 +86,13 @@ impl NativeGlobalAvailability {
     ) -> Result<Self, Attempt<io::Error>> {
         let expected = {
             let view = state.try_view_once().map_err(state_view_error)?;
-            CertifiedChain::new(&view)
-                .map_err(|error| {
-                    if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
-                        invalid(error).into()
-                    } else {
-                        error.map_rejection(invalid)
-                    }
-                })?
-                .instance()
+            authenticated_instance(&view).map_err(|error| {
+                if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
+                    invalid(error).into()
+                } else {
+                    error.map_rejection(invalid)
+                }
+            })?
         };
         if expected != instance {
             return Err(invalid("global availability instance differs from State").into());
@@ -123,6 +124,25 @@ impl NativeGlobalAvailability {
             return Err(
                 invalid("native execution tip differs from captured State publication").into(),
             );
+        }
+        if view.kura().has_taira_archive() {
+            let archived = view
+                .kura()
+                .taira_archived_parent()
+                .ok_or_else(|| invalid("Taira has no audited availability predecessor"))?;
+            if height <= archived.height() {
+                return Err(
+                    invalid("archived Taira decisions have no current body authority").into(),
+                );
+            }
+            if height.checked_sub(1) == Some(archived.height()) {
+                if authenticated_instance(&view).map_err(|e| e.map_rejection(invalid))?
+                    != self.instance
+                {
+                    return Err(invalid("archived Taira availability instance differs").into());
+                }
+                return taira::first_schedule(archived, height).map(Some);
+            }
         }
         if view.kura().checkpoint_prefix_height() == height.checked_sub(1) {
             let sealed = super::certified_chain::portable_checkpoint_for_state(&view)
@@ -239,6 +259,39 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
         first: u64,
         last: u64,
     ) -> Result<Option<Vec<iroha_sumeragi::message::BlockHeader>>, Attempt<io::Error>> {
+        if self.state.kura().has_taira_archive() {
+            let view = self.state.try_view_once().map_err(state_view_error)?;
+            if view.kura().native_consensus_gate().is_closed()
+                || authenticated_instance(&view).map_err(|error| error.map_rejection(invalid))?
+                    != self.instance
+            {
+                return Err(
+                    invalid("Taira startup is closed or belongs to another instance").into(),
+                );
+            }
+            let archived = view
+                .kura()
+                .taira_archived_parent()
+                .ok_or_else(|| invalid("Taira has no audited startup predecessor"))?;
+            let budget = view.execution_budget();
+            let hashes = view.block_hashes();
+            return budget.with_deferred_refund_notifications(|_| {
+                taira::startup_window(archived, self.instance, first, last, |height| {
+                    let slot = usize::try_from(height - 1).map_err(invalid)?;
+                    let proof = view
+                        .kura()
+                        .staged_taira_proof(height, &budget)
+                        .map_err(|error| error.map_rejection(invalid))?;
+                    if hashes.get(slot) != Some(&proof.block_header.hash()) {
+                        return Err(
+                            invalid("Taira startup slot differs from published State").into()
+                        );
+                    }
+                    Ok(proof)
+                })
+                .map(Some)
+            });
+        }
         let Some(floor) = self.state.kura().checkpoint_prefix_height() else {
             return Ok(None);
         };
@@ -325,7 +378,7 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
         }
         Ok(Some(headers))
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(&self, height: u64) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
         let Some(scheduled) = self.resolve(height)? else {
             return Ok(None);
         };
@@ -340,7 +393,7 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
             .map_err(|(index, error)| {
                 invalid(format!("historical global member {index}: {error}"))
             })?;
-        Ok(Some(config))
+        Ok(Some(config.into()))
     }
 }
 
@@ -453,13 +506,15 @@ impl AvailabilitySchedule for PinnedLaneAvailability {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(self
-            .authority
-            .config()
-            .epoch
-            .contains(height)
-            .then(|| self.authority.config().clone()))
+    fn height_config(&self, height: u64) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
+        if !self.authority.config().epoch.contains(height) {
+            return Ok(None);
+        }
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC1049")))]
+        let config = self.authority.shared_config();
+        #[cfg(all(test, sumeragi_core_mutation = "HC1049"))]
+        let config = (*self.authority.shared_config()).clone();
+        Ok(Some(config.into()))
     }
 }
 impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
@@ -489,7 +544,7 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
         if authority.lane() != lane {
             return Err(invalid("selected original authority names another lane").into());
         }
-        admit_lane_authority(&self.crypto, &authority)?;
+        admit_lane_authority(&self.crypto, &authority, &self.state.ivm_execution_budget())?;
         Ok(Some(LaneStoreAuthority {
             schedule: Arc::new(PinnedLaneAvailability {
                 instance,
@@ -499,21 +554,37 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
     }
 }
 
-// The fixed native geometry bounds this borrowed credential view. Original PoPs stay in
-// the creation frame. TODO(S8): fund BLS parsing/cache and schedule-returned config clones;
-// the source/config owner here does not account for those independent allocations.
-fn admit_lane_authority(
+// The fixed native geometry bounds this credential view. Original PoPs stay in the creation
+// frame, and each parsed member key keeps its exact charge from the caller's original pool
+// until admission ends. A pool refusal admits no member. TODO(S8): fund the admitted-key cache;
+// this owner does not account for its allocations.
+pub(crate) fn admit_lane_authority(
     crypto: &BlsCrypto,
     authority: &LaneAuthority,
+    budget: &iroha_allocation::AllocationBudget,
 ) -> Result<(), Attempt<io::Error>> {
-    let mut members: [Option<(iroha_crypto::PublicKey, &[u8])>;
+    #[cfg(all(test, sumeragi_core_mutation = "HC1048"))]
+    let substituted = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
+    #[cfg(all(test, sumeragi_core_mutation = "HC1048"))]
+    let budget = &substituted;
+    let mut members: [Option<(iroha_crypto::ChargedPublicKey, &[u8])>;
         iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT] = std::array::from_fn(|_| None);
     let mut count = 0;
     authority
-        .visit_members(|key, proof| {
+        .visit_members(|algorithm, key, proof| {
             let slot = members.get_mut(count).ok_or(LanePayloadError::Source)?;
-            let key = iroha_crypto::PublicKey::from_bytes(iroha_crypto::Algorithm::BlsNormal, key)
-                .map_err(|_| LanePayloadError::Source)?;
+            let key =
+                iroha_crypto::PreparedPublicKeyDecode::try_from_material(algorithm, key, budget)
+                    .map_err(|error| match error {
+                        iroha_crypto::PublicKeyDecodeAdmissionError::Allocation(error) => {
+                            LanePayloadError::Materialization(
+                                iroha_allocation::PrepaidBufferError::Allocation(error),
+                            )
+                        }
+                        iroha_crypto::PublicKeyDecodeAdmissionError::Codec(_) => {
+                            LanePayloadError::Source
+                        }
+                    })?;
             *slot = Some((key, proof));
             count += 1;
             Ok(())
@@ -524,7 +595,7 @@ fn admit_lane_authority(
             members[..count]
                 .iter()
                 .flatten()
-                .map(|(key, proof)| (key, *proof)),
+                .map(|(key, proof)| (key.get(), *proof)),
         )
         .map_err(|(index, error)| invalid(format!("historical lane member {index}: {error}")))?;
     Ok(())

@@ -45,9 +45,23 @@ async fn runtime_upgrades_list_reports_the_founded_selection() {
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
-    let response = handle_runtime_upgrades_list(Arc::new(state))
+    assert!(
+        handle_runtime_upgrades_list(Arc::new(state)).await.is_err(),
+        "no authenticated next committee before genesis"
+    );
+    use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    let chain = CertifiedTestChain::start(TestChainConfig::new(Default::default(), 1))
+        .expect("signed genesis");
+    let response = handle_runtime_upgrades_list(chain.state().clone())
         .await
         .expect("list");
+    assert_eq!(
+        response.committee,
+        iroha_core::sumeragi::test_chain::fixture_keys()
+            .iter()
+            .map(|key| key.public_key().clone())
+            .collect::<Vec<_>>()
+    );
     assert!(
         response.items.is_empty(),
         "a new World records no change set"

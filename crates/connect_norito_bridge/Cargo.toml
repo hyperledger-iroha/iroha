@@ -36,6 +36,9 @@ spartan-device-fixture = []
 cuda = ["ivm/cuda"]
 
 [dependencies]
+iroha_parliament_ballot = { workspace = true }
+iroha_mobile_payment = { workspace = true }
+iroha_allocation = { workspace = true }
 p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa"] }
 iroha_core_privacy = { workspace = true, default-features = false }
 iroha_model_base = { workspace = true }
@@ -62,7 +65,6 @@ libc = "0.2.177"
 blake3.workspace = true
 base64 = { workspace = true }
 hex = "0.4"
-x25519-dalek = "3.0.0"
 sorafs_car = { workspace = true, features = ["manifest"] }
 sorafs_manifest = { workspace = true }
 tracing.workspace = true

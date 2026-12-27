@@ -18,7 +18,7 @@ import Iroha.Isi.Soracloud.Receipts
 
 Over every sequence of executable soracloud instructions the sequence never decreases and no stored
 audit event is newer than it, so each new event has a fresh key and audit history is append-only.
-FHE policy rows never appear, so policy revocation is refused in every reachable state.
+Outside Taira, no FHE policies can be installed, so revocation is refused.
 -/
 
 namespace Iroha.Isi.Soracloud
@@ -55,14 +55,15 @@ theorem added {α : Type} {l : List α} {x : α} {f : α → Nat} {n : Nat} (hx 
     ∀ e ∈ x :: l, e ∈ l ∨ f e ≤ n := fun _ h =>
   (List.mem_cons.1 h).elim (fun k => Or.inr (k ▸ hx)) Or.inl
 
-/-- Deployment rows carry no FHE policy. -/
-def NoFhe (s : State) : Prop := ∀ d ∈ s.svc.deployments, d.fhe = []
+/-- Deployment rows carry no FHE policy on production chains. -/
+def NoFhe (s : State) : Prop := ∀ d ∈ s.svc.deployments, s.svc.taira = false → d.fhe = []
 
 theorem NoFhe.get {s : State} (h : NoFhe s) {k : Nat} {d : Deployment}
-    (hd : s.deployment k = some d) : d.fhe = [] := h d (List.mem_of_find?_eq_some hd)
+    (hd : s.deployment k = some d) : s.svc.taira = false → d.fhe = [] := h d (List.mem_of_find?_eq_some hd)
 
-theorem NoFhe.put {ds : List Deployment} {d : Deployment} (h : ∀ x ∈ ds, x.fhe = [])
-    (hd : d.fhe = []) : ∀ x ∈ putDeployment ds d, x.fhe = [] := by
+theorem NoFhe.put {ds : List Deployment} {d : Deployment} {taira : Bool}
+    (h : ∀ x ∈ ds, taira = false → x.fhe = []) (hd : taira = false → d.fhe = []) :
+    ∀ x ∈ putDeployment ds d, taira = false → x.fhe = [] := by
   intro x hx
   rcases List.mem_cons.1 hx with rfl | hx
   · exact hd
@@ -78,7 +79,7 @@ theorem next_le {s : State} {n : Nat} (h : s.next = some n) : s.seq ≤ n := by
 
 /-- A service commit under the next sequence. -/
 theorem Inv.service {s : State} {d : Deployment} {e : ServiceEvent} (h : Inv s)
-    (hle : s.seq ≤ e.seq) (hd : d.fhe = []) : Inv (s.commitService d e) :=
+    (hle : s.seq ≤ e.seq) (hd : s.svc.taira = false → d.fhe = []) : Inv (s.commitService d e) :=
   ⟨h.fresh.grow hle (added (f := ServiceEvent.seq) (Nat.le_refl _)) keep keep keep keep keep keep,
     NoFhe.put h.fhe hd⟩
 
@@ -88,21 +89,21 @@ theorem Inv.quiet {s s' : State} (h : Inv s) (hs : s'.seq = s.seq) (h1 : s'.svc.
     (h4 : s'.agents.events = s.agents.events) (h5 : s'.models.jobEvents = s.models.jobEvents)
     (h6 : s'.models.weightEvents = s.models.weightEvents)
     (h7 : s'.models.artifactEvents = s.models.artifactEvents)
-    (h8 : s'.svc.deployments = s.svc.deployments) : Inv s' :=
+    (h8 : s'.svc.deployments = s.svc.deployments) (h9 : s'.svc.taira = s.svc.taira) : Inv s' :=
   ⟨h.fresh.grow (Nat.le_of_eq hs.symm) (by rw [h1]; exact keep) (by rw [h2]; exact keep)
     (by rw [h3]; exact keep) (by rw [h4]; exact keep) (by rw [h5]; exact keep)
-    (by rw [h6]; exact keep) (by rw [h7]; exact keep), fun d hd => h.fhe d (h8 ▸ hd)⟩
+    (by rw [h6]; exact keep) (by rw [h7]; exact keep), fun d hd hp => h.fhe d (h8 ▸ hd) (h9.symm.trans hp)⟩
 
 /-- Placement tables changed, nothing else. -/
 theorem Inv.placed {s s' : State} (h : Inv s) (hs : s'.seq = s.seq) (h1 : s'.svc = s.svc)
     (h2 : s'.hf = s.hf) (h3 : s'.agents = s.agents) (h4 : s'.models = s.models) : Inv s' :=
   h.quiet hs (by rw [h1]) (by rw [h1]) (by rw [h2]) (by rw [h3]) (by rw [h4]) (by rw [h4])
-    (by rw [h4]) (by rw [h1])
+    (by rw [h4]) (by rw [h1]) (by rw [h1])
 
 /-- Append one service event after a placement phase that admitted a new deployment row. -/
 theorem Inv.admitted {s s1 : State} {b : Bundle} {d : Deployment} {e : ServiceEvent} (h : Inv s)
     (hf : s1.seq = s.seq ∧ s1.svc = (Admit.addRevision s b d).svc ∧ s1.hf = s.hf ∧
-      s1.agents = s.agents ∧ s1.models = s.models) (hle : s.seq ≤ e.seq) (hd : d.fhe = []) :
+      s1.agents = s.agents ∧ s1.models = s.models) (hle : s.seq ≤ e.seq) (hd : s.svc.taira = false → d.fhe = []) :
     Inv (Admit.log s1 e) := by
   obtain ⟨_, h1, h2, h3, h4⟩ := hf
   refine ⟨h.fresh.grow hle ?_ ?_ ?_ ?_ ?_ ?_ ?_, ?_⟩
@@ -114,7 +115,8 @@ theorem Inv.admitted {s s1 : State} {b : Bundle} {d : Deployment} {e : ServiceEv
   · show ∀ x ∈ s1.models.jobEvents, _; rw [h4]; exact keep
   · show ∀ x ∈ s1.models.weightEvents, _; rw [h4]; exact keep
   · show ∀ x ∈ s1.models.artifactEvents, _; rw [h4]; exact keep
-  · show ∀ x ∈ s1.svc.deployments, _; rw [h1]; exact NoFhe.put h.fhe hd
+  · show ∀ x ∈ s1.svc.deployments, s1.svc.taira = false → x.fhe = []
+    rw [h1]; exact NoFhe.put h.fhe hd
 
 /-- A commit of one apartment. -/
 theorem Inv.agentCommit {s : State} {r : Apartment} {e : AgentEvent} (h : Inv s)

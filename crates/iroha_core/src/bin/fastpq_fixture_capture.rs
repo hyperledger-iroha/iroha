@@ -92,8 +92,7 @@ fn capture_transfer_batch(
     );
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
-    let mut transaction = block.transaction();
-    transaction.tx_call_hash = Some(entry_hash);
+    let mut transaction = block.transaction_for_fastpq_testing(entry_hash);
     Transfer::asset_quantity(alice_asset_id, 75_u32, bob_id)
         .execute(&alice_id, &mut transaction)?;
     transaction.apply();
@@ -180,4 +179,39 @@ fn capture_opaque_effect_batch(
         .metadata
         .insert("entry_hash".to_owned(), entry_hash.as_ref().to_vec());
     Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_capture_keeps_the_invocation_and_both_balance_transitions() {
+        let entry = Hash::new(b"transfer fixture");
+        let inputs = PublicInputs {
+            dsid: [0; 16],
+            slot: 1,
+            old_root: [0; 32],
+            new_root: [0; 32],
+            perm_root: [0x33; 32],
+            tx_set_hash: [0x44; 32],
+        };
+        let batch = capture_transfer_batch(inputs, entry).expect("native transfer capture");
+        assert_eq!(
+            batch.metadata[fastpq::ENTRY_HASH_METADATA_KEY],
+            entry.as_ref()
+        );
+        assert_eq!(
+            batch.metadata[fastpq::TRANSCRIPT_COUNT_METADATA_KEY],
+            1u64.to_le_bytes()
+        );
+        assert_eq!(batch.transitions.len(), 2);
+        assert!(
+            batch
+                .transitions
+                .iter()
+                .all(|row| row.operation == OperationKind::Transfer)
+        );
+        assert_ne!(batch.transitions[0].key, batch.transitions[1].key);
+    }
 }

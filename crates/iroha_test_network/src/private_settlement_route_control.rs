@@ -603,6 +603,22 @@ fn same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(not(unix))]
+    #[test]
+    fn route_control_refuses_unsupported_hosts_before_creating_files() {
+        let parent = tempdir().expect("temporary parent");
+        let root = parent.path().join("control");
+        let err = PrivateSettlementRouteControl::create(root.clone())
+            .expect_err("route control requires Unix ownership checks");
+        assert_eq!(
+            err.to_string(),
+            "private-settlement route control requires Unix ownership/no-follow semantics"
+        );
+        assert!(!root.try_exists().unwrap());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn private_settlement_route_control_command_and_ack_bind_exact_occurrences() {
         let parent = tempdir().expect("temporary parent");
@@ -725,6 +741,7 @@ mod tests {
         assert_eq!(parsed.held, 2);
         assert_eq!(parsed.released, 2);
     }
+    #[cfg(unix)]
     #[test]
     fn controller_rejects_invalid_bounds_before_writing() {
         let parent = tempdir().expect("temporary parent");
@@ -787,6 +804,7 @@ mod tests {
             PrivateSettlementRouteControl::create(control.root().to_path_buf()).unwrap();
         assert!(validate_root_identity(replacement.root(), control.root_identity).is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn concurrent_commands_install_the_highest_revision_last() {
         let parent = tempdir().unwrap();

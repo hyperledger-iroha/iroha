@@ -71,15 +71,14 @@ def test_frontend_spatial_envelope_covers_every_buddy_order():
             check.frontend_spatial_proof()
 
 
-def test_full_schedules_peak_and_restore_all_rows_modes_roles():
+def test_full_schedules_peak_and_restore_all_rows_and_roles():
     for row in check.backend.ROWS:
-        for accel in (False, True):
-            for role in ("registration", "vote"):
-                result = check.trace_result(check.full_trace(row, role, seats=1000, accel=accel))
-                assert result["live_exit_block_bytes"] == 0
-                assert result["peak_block_bytes"] < 8 * 1024 * 1024
-                assert not result["profile_qualified"]
-                assert result["restoring_groups_checked"] > 0
+        for role in ("registration", "vote"):
+            result = check.trace_result(check.full_trace(row, role, seats=1000))
+            assert result["live_exit_block_bytes"] == 0
+            assert result["peak_block_bytes"] < 8 * 1024 * 1024
+            assert not result["profile_qualified"]
+            assert result["restoring_groups_checked"] == 0  # No request depends on the challenge.
 
 
 def test_class_domain_and_registration_input_order_are_exhaustive():

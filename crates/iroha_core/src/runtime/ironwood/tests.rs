@@ -510,6 +510,7 @@ fn ironwood_successor_admission_rejects_codec_retirement_before_attestation() {
         let scheduled = BTreeMap::from([(
             activation.id().unwrap(),
             iroha_data_model::runtime::lifecycle::ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: activation,
                 status: iroha_data_model::runtime::lifecycle::ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -712,9 +713,9 @@ fn only_the_taira_activation_unbinds_a_wire() {
 /// publishes only what its successor relies on, so a dormant addition the release also compiles
 /// moves none of them.
 const PINNED_CHANGE_SET_IDS: [&str; 3] = [
-    "1e4c77b2821cea5891c3b5738dd9aee94ee28a4fc1a77795c50fbd08df7f972b",
-    "d33f4c93aa85214e3d08345f6c4dfe74013b3e417f8528e1667c11a42a791889",
-    "9f6b930d1c808c44f48b007de7f884db20de35aa889340ce944a39009de68573",
+    "87a2fe63ac1ca0d6e21ff1a40faf2fd885ef371d54565d283f5b4088f1137153",
+    "0fac26ee85960989c9487b27bb71474de66bb8b4f318fa8f7cd09d219f80d7bb",
+    "a3e21a6cb34e3f24f8ff413158ebaf8ca4fdae5273001903708d0c40528498b3",
 ];
 
 #[test]

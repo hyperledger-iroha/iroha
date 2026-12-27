@@ -299,7 +299,7 @@ pub mod leaf;
         reason = "TODO: consume the exact static Nexus preimage in complete State root publication"
     )
 )]
-mod nexus_policy;
+pub(crate) mod nexus_policy;
 #[cfg_attr(
     not(test),
     expect(

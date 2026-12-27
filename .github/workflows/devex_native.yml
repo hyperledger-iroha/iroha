@@ -43,15 +43,21 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: 1.99.1
-  GIT_CONFIG_COUNT: "1"
+  # Keep checkout and each subsequent source verification on the same Git policy.
+  GIT_CONFIG_COUNT: "3"
   GIT_CONFIG_KEY_0: core.autocrlf
   GIT_CONFIG_VALUE_0: "false"
+  GIT_CONFIG_KEY_1: core.symlinks
+  GIT_CONFIG_VALUE_1: "true"
+  GIT_CONFIG_KEY_2: core.longpaths
+  GIT_CONFIG_VALUE_2: "true"
 
 jobs:
   native:
     name: Native ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -90,7 +96,8 @@ jobs:
           source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
           test "$(git rev-parse HEAD)" = "$source_sha"
           test "$WORKFLOW_SHA" = "$source_sha"
-          test -z "$(git status --porcelain)"
+          changes="$(git status --porcelain)"
+          test -z "$changes"
       - name: Require the approved release-owned network profile
         run: |
           set -euo pipefail
@@ -103,10 +110,13 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           cache: "false"
-          toolchain: 1.99.1
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.11"
+      - name: Verify native MSVC tools and checkout links
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: python scripts/windows_native_consumers.py --check-host
       - name: Check native host and resource floor
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -125,6 +135,7 @@ jobs:
           version = subprocess.check_output(["rustc", "-vV"], text=True)
           host = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
           expected_machine = "aarch64" if os.environ["EXPECTED_TARGET"].startswith("aarch64-") else "x86_64"
+          expected_os = {"linux": "Linux", "macos": "Darwin", "windows": "Windows"}[os.environ["BUNDLE_HOST"].split("-")[0]]
           machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
           if platform.system() == "Windows":
               kib = ctypes.c_ulonglong()
@@ -144,7 +155,7 @@ jobs:
               "ram_bytes": memory, "free_build_bytes": free,
               "profile": "release", "reference_latency_qualified": False,
           }, indent=2) + "\n", encoding="utf-8")
-          if host != os.environ["EXPECTED_TARGET"] or machine != expected_machine:
+          if platform.system() != expected_os or host != os.environ["EXPECTED_TARGET"] or machine != expected_machine:
               raise SystemExit("runner host differs from required native target; cross-build is not qualification")
           if memory < 13 * 1024**3 or free < 50 * 1024**3:
               raise SystemExit("select a native runner with at least 13 GiB RAM and 50 GiB free storage")

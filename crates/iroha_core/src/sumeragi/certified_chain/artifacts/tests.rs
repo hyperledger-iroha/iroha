@@ -538,7 +538,7 @@ fn assert_funded_original_boundary_result_graph_is_borrowed_without_redecoding(
     let budget = AllocationBudget::new(1 << 26);
     let artifacts = read(Clone::clone(&original), &budget);
     let original_bitmap = artifacts.decoded.commit_qc.signers.as_bytes().as_ptr();
-    let original_signature = artifacts.decoded.commit_qc.agg_sig;
+    let original_signature = artifacts.decoded.commit_qc.agg_sig.clone();
     let qc_bytes = artifacts.decoded.commit_qc.allocation_bytes();
 
     let retained = budget.reserved_bytes();
@@ -607,7 +607,7 @@ fn assert_native_certificate_rejects_foreign_signature_before_borrowing_graph(
     let older = frame(chain, 9);
     let foreign_qc: Qc =
         norito::decode_canonical(older.commit_certificate().unwrap().commit_qc()).unwrap();
-    let tampered_value = changed_qc(&original, |qc| qc.agg_sig = foreign_qc.agg_sig);
+    let tampered_value = changed_qc(&original, |qc| qc.agg_sig = foreign_qc.agg_sig.clone());
     let parent = chain.committed(9);
     let schedule::ScheduledSlot::Ready(scheduled) = &parent.commitment().schedule.next else {
         panic!("authenticated predecessor authorizes H10");

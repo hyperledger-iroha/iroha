@@ -25,7 +25,7 @@ theorem prefunded_sources {c a i w v} (h : (exec c a i).run w = .ok ((),v)) :
       ∀ l ∈ i.movements.map movement ++ ps.map funding, ∃ before,
         w.ledger.bal l.source = some before ∧
         outbound l.source (i.movements.map movement ++ ps.map funding) ≤ before := by
-  obtain ⟨_,_,n,hn,_⟩ := (ok ..).1 h
+  obtain ⟨_,_,_,n,hn,_⟩ := (ok ..).1 h
   obtain ⟨ps,ho,_,m,hm,k,⟨ag,_,⟨_,b,hb,_⟩,_⟩,_⟩ := hn
   refine ⟨ps,ho,fun l hl => ?_⟩
   obtain ⟨before,hb',le⟩ := budget_covers hb hl
@@ -39,7 +39,7 @@ theorem opens_funded {c a i w v} (h : (exec c a i).run w = .ok ((),v)) :
     ∃ ps, openings (Joined.sub nativeLens w) i = some ps ∧ escrows v = opened ps (escrows w) ∧
       ∀ p ∈ ps, escrows w p.row.id = none ∧ p.row.remaining = p.row.amount ∧
         ∃ e ∈ i.escrows, p.row.id = e.id ∧ p.row.seller = e.source.account := by
-  obtain ⟨_,_,n,hn,rfl⟩ := (ok ..).1 h
+  obtain ⟨_,_,_,n,hn,rfl⟩ := (ok ..).1 h
   obtain ⟨ps,ho,_,m,hm,k,_,_,hk⟩ := hn
   refine ⟨ps,ho,?_,fun p hp => ?_⟩
   · have e : rows n = _ := retained_rows hk
@@ -66,6 +66,8 @@ isi "iroha.settlement" / "Atomic" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/settlement.rs::impl Execute for SettlementInstructionBox",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::impl Execute for SettleAtomic",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn validate_atomic_intent(",
+    "crates/iroha_core/src/smartcontracts/isi/settlement/atomic/returns.rs::pub(super) fn prepare(",
+    "crates/iroha_core/src/executor/settlement_replay.rs::pub(super) fn direct_payment",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn create_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn remove_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
@@ -81,7 +83,7 @@ isi "iroha.settlement" / "Atomic" where
   effects := [within]
   authority := [authority]
   conservation := [conservation, prefunded_sources]
-  invariant := [finality, closed_escrow_kept, keeps_coherent, opens_funded]
+  invariant := [allowance_retained, finality, closed_escrow_kept, keeps_coherent, opens_funded]
   property := [no_replay, rollback]
 
 end Iroha.Isi.Custody.Settlement.Atomic

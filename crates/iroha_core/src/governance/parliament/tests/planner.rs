@@ -1,6 +1,7 @@
 /// Driver plans over fixture attempts.
 mod planner_tests {
     use super::*;
+    use crate::governance::parliament::planner::releasable_ballot_registration_v1;
     use iroha_data_model::isi::governance::{
         ParliamentBeginInvitationAcceptanceV1, ParliamentCloseBallotRegistrationV1,
         ParliamentConsumeSortitionPulseBatchV1, ParliamentFailBallotNoResultV1,
@@ -270,13 +271,20 @@ mod planner_tests {
     }
 
     #[test]
-    fn planner_deliberates_to_vote_and_registers_the_ballot_at_the_execution_height() {
+    fn planner_deliberates_to_vote_and_registers_the_ballot_for_a_native_release_pulse() {
         let BodyFixture { state, body_id, .. } = sealed_policy_body(3);
         let world = FixedPlanWorld {
             key_session: Some(tle_key_session(5)),
             ..FixedPlanWorld::default()
         };
-        let plan = state.plan_driver_v1(&world, &network_id(), &plan_governance(), 19, 22);
+        let execution_height = 23;
+        let plan = state.plan_driver_v1(
+            &world,
+            &network_id(),
+            &plan_governance(),
+            19,
+            execution_height,
+        );
         let phases: Vec<_> = plan
             .due
             .iter()
@@ -303,14 +311,25 @@ mod planner_tests {
         let [exact] = plan.exact.as_slice() else {
             panic!("one ballot registration: {:?}", plan.exact);
         };
-        assert_eq!(exact.height, 22);
+        // A ballot registered at the execution height would release between two pulses.
+        let epoch = state.sortition_pulse_epoch_length_blocks();
+        let unaligned = timed_ballot_schedule(execution_height, timed_ovn_policy())
+            .expect("schedule")
+            .3;
+        assert_ne!((unaligned + 1) % epoch, 0);
         let ParliamentLifecycleTransitionV1::RegisterBallotAttempt(register) = &exact.transition
         else {
             panic!("a ballot registration: {exact:?}");
         };
-        let release_height = timed_ballot_schedule(22, timed_ovn_policy())
+        let release_height = timed_ballot_schedule(exact.height, timed_ovn_policy())
             .expect("schedule")
             .3;
+        assert_eq!((release_height + 1) % epoch, 0, "a native pulse slot");
+        assert!(
+            (execution_height + 1..execution_height + epoch).contains(&exact.height),
+            "the first such height: {}",
+            exact.height
+        );
         let logical = BeaconSessionId::for_network_v1(&network_id());
         assert_eq!(register.sequence, 0);
         assert_eq!(
@@ -334,9 +353,85 @@ mod planner_tests {
             &network_id(),
             &plan_governance(),
             19,
-            22,
+            execution_height,
         );
         assert!(keyless.exact.is_empty());
+    }
+
+    #[test]
+    fn planner_registers_only_ballots_whose_release_slot_can_hold_a_pulse() {
+        let policy = timed_ovn_policy();
+        for epoch in 3..=30 {
+            for earliest in 1..=3 * epoch {
+                let (registration, release) =
+                    releasable_ballot_registration_v1(earliest, policy, epoch)
+                        .expect("a releasable registration");
+                assert!((earliest..earliest + epoch).contains(&registration));
+                assert_eq!(
+                    release,
+                    timed_ballot_schedule(registration, policy).unwrap().3
+                );
+                for height in earliest..=registration {
+                    let releases_on_pulse =
+                        (timed_ballot_schedule(height, policy).unwrap().3 + 1) % epoch == 0;
+                    assert_eq!(releases_on_pulse, height == registration);
+                }
+            }
+        }
+        // No complete schedule: height zero, no native cadence, or no room for the opening
+        // window after the aligned release.
+        for (earliest, epoch) in [(0, 10), (22, 2), (22, 0), (u64::MAX - 15, 10)] {
+            assert_eq!(
+                releasable_ballot_registration_v1(earliest, policy, epoch),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn planner_aligns_the_retry_of_a_ballot_that_missed_its_pulse() {
+        let logical = BeaconSessionId::for_network_v1(&network_id());
+        let (state, (_, missed_release)) = release_pulse_unavailable_attempt_fixture_v1(logical);
+        let world = FixedPlanWorld {
+            key_session: Some(tle_key_session(5)),
+            ..FixedPlanWorld::default()
+        };
+        let height = missed_release + 2;
+        let plan = state.plan_driver_v1(
+            &world,
+            &network_id(),
+            &plan_governance(),
+            height - 1,
+            height,
+        );
+        let [exact] = plan.exact.as_slice() else {
+            panic!("one retry registration: {:?}", plan.exact);
+        };
+        let ParliamentLifecycleTransitionV1::RegisterBallotAttempt(register) = &exact.transition
+        else {
+            panic!("a ballot registration: {exact:?}");
+        };
+        assert_eq!(register.sequence, 1);
+        assert!(exact.height >= height);
+        assert_eq!(
+            (register.release_height + 1) % state.sortition_pulse_epoch_length_blocks(),
+            0
+        );
+        let mut next = state.clone();
+        next.register_ballot_attempt(
+            state.attempt.id,
+            register.body_instance_id,
+            register.ballot_attempt_id,
+            register.sequence,
+            register.tle_session_id,
+            register.tle_key_session_id,
+            register.release_beacon_session_id,
+            exact.height,
+            timed_ovn_policy(),
+            register.release_height,
+        )
+        .expect("the reducer accepts the planned retry at its exact height");
+        next.validate().expect("persistence accepts the retry");
     }
 
     #[test]

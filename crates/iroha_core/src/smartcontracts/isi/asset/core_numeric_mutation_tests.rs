@@ -1276,7 +1276,7 @@ fn delegated_controls_use_exact_availability_scoped_daily_and_exact_holding() {
     block.nexus.dataspace_catalog = dataspace_catalog.clone();
     let mut stx = block.transaction();
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     seed_test_account_alias_binding(&mut stx, &hbl_sbp_id, &hbl_sbp_alias);
     seed_test_account_alias_binding(&mut stx, &hbl_other_id, &hbl_other_alias);
     seed_test_account_alias_binding(&mut stx, &ubl_sbp_id, &ubl_sbp_alias);

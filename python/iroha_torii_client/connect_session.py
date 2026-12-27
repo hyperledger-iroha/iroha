@@ -101,12 +101,17 @@ def normalize_connect_session_request(
         hash_literal,
     )
     sid, sid_bytes = _base64url(request["sid"], 32, "Connect session request.sid")
-    app_pk, app_pk_bytes = _base64url(request["app_pk"], 32, "Connect session request.app_pk")
+    app_pk, app_pk_bytes = _base64url(request["app_pk"], 1184, "Connect session request.app_pk")
     nonce, nonce_bytes = _base64url(request["nonce"], 16, "Connect session request.nonce")
     if not any(app_pk_bytes) or not any(nonce_bytes):
         raise ValueError("Connect session app_pk and nonce must not be all zero")
+    # FIPS 203 encodes two coefficients in three octets and appends a 32-byte seed.
+    for i in range(0, 1152, 3):
+        a, b, c = app_pk_bytes[i : i + 3]
+        if a + ((b & 15) << 8) >= 3329 or (b >> 4) + (c << 4) >= 3329:
+            raise ValueError("Connect ML-KEM-768 app_pk has a noncanonical coefficient")
     expected_sid = hashlib.blake2b(
-        b"iroha-connect|sid|" + network_bytes + app_pk_bytes + nonce_bytes,
+        b"iroha-connect|sid|ml-kem-768|" + network_bytes + app_pk_bytes + nonce_bytes,
         digest_size=32,
     ).digest()
     if sid_bytes != expected_sid:

@@ -390,7 +390,7 @@ fn predecessor_partition_search_charges_masked_current_and_absent_undo_rows() {
                 &ALICE_ID,
                 &definition("coin"),
                 nonzero,
-                &mut AssetBalanceWork::bounded(218)
+                &mut AssetBalanceWork::bounded(282)
             ),
             Err(GroupedOwnershipError::WorkLimit)
         );
@@ -401,7 +401,7 @@ fn predecessor_partition_search_charges_masked_current_and_absent_undo_rows() {
                 &ALICE_ID,
                 &definition("coin"),
                 nonzero,
-                &mut AssetBalanceWork::bounded(219)
+                &mut AssetBalanceWork::bounded(283)
             ),
             Ok(false)
         );
@@ -409,8 +409,8 @@ fn predecessor_partition_search_charges_masked_current_and_absent_undo_rows() {
 }
 
 #[test]
-fn all_eight_original_native_owners_remain_part_of_the_final_identity_check() {
-    for index in 0..8 {
+fn all_ten_original_native_owners_remain_part_of_the_final_identity_check() {
+    for index in 0..10 {
         let world = fixture(true);
         let checked = CheckedAssets::capture(&world, 16_777_216).unwrap();
         match index {
@@ -422,6 +422,8 @@ fn all_eight_original_native_owners_remain_part_of_the_final_identity_check() {
             5 => world.assets_by_domain.block().commit(),
             6 => world.asset_definition_holders.block().commit(),
             7 => world.asset_definition_nonzero_holders.block().commit(),
+            8 => world.asset_definition_direct_homes.block().commit(),
+            9 => world.axt_asset_incarnations.block().commit(),
             _ => unreachable!(),
         }
         assert!(!checked.matches_current().unwrap());

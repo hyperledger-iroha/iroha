@@ -14,9 +14,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.hyperledger.iroha.android.address.AccountAddress;
+import org.hyperledger.iroha.android.address.PublicKeyCodec;
 import org.hyperledger.iroha.android.client.MusubiInstructionsV1.AcceptMusubiPackageMaintainerV1;
 import org.hyperledger.iroha.android.client.MusubiInstructionsV1.AddMusubiArchiveLocationV1;
 import org.hyperledger.iroha.android.client.MusubiInstructionsV1.AssertMusubiReleaseDigestV1;
@@ -68,6 +71,8 @@ import org.hyperledger.iroha.sdk.musubi.MusubiProviderBundleVerificationAttestat
 import org.hyperledger.iroha.sdk.musubi.MusubiProviderBundleVerificationBindingV1;
 import org.hyperledger.iroha.sdk.musubi.MusubiProviderBundleVerificationPayloadV1;
 import org.hyperledger.iroha.sdk.musubi.MusubiProviderIngestCompletionAuthorityV1;
+import org.hyperledger.iroha.sdk.musubi.MusubiSignerPolicyMemberV1;
+import org.hyperledger.iroha.sdk.musubi.MusubiSignerPolicyV1;
 import org.hyperledger.iroha.sdk.musubi.MusubiProviderIngestCompletionSignerPolicyV1;
 import org.hyperledger.iroha.sdk.musubi.MusubiProviderIngestFinalizedAnchorV1;
 import org.hyperledger.iroha.android.client.MusubiModelsV1.Publication;
@@ -100,6 +105,7 @@ import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoDecoder;
+import org.hyperledger.iroha.norito.NoritoEncoder;
 import org.hyperledger.iroha.norito.NoritoHeader;
 import org.hyperledger.iroha.norito.SchemaHash;
 import org.junit.Test;
@@ -232,6 +238,164 @@ public final class MusubiInstructionsV1FixtureTests {
         () ->
             new SetMusubiRegistryPolicyV1(
                 policy.decision(), policy.policy(), BigInteger.ZERO));
+  }
+
+  /**
+   * The seed-ingress receipt and namespace delegation duplicates carry {@code signer_policy} after
+   * their approvals ({@code specs/account_id_commitment.md} section 6.2): JSON {@code null} and
+   * Norito {@code None} for a single-key signer, else the Rust {@code MultisigPolicy} of the Kotlin
+   * owner. The expected policy bytes are built here byte by byte, apart from the encoder. The
+   * {@code None} half runs without native code; the policy half needs the host native library,
+   * because the Kotlin policy admits its member keys natively.
+   */
+  @Test
+  public void seedIngressReceiptAndNamespaceDelegationCarryTheSignerPolicy() throws Exception {
+    final RegisterMusubiArchiveV1 register = (RegisterMusubiArchiveV1) instruction(
+        withNullSignerPolicy("register-archive-max-bounds-signed-receipt", "staging_receipt"));
+    final SeedIngressReceipt receipt = register.stagingReceipt();
+    assertEquals(null, receipt.signerPolicy());
+    final Map<String, Object> receiptJson = object(JsonParser.parse(
+        new String(receipt.toJsonBytes(), StandardCharsets.UTF_8)));
+    assertEquals(new HashSet<>(Arrays.asList("payload", "approvals", "signer_policy")), receiptJson.keySet());
+    assertEquals(null, receiptJson.get("signer_policy"));
+    final byte[][] registerFields = fields(register.barePayload(), 3);
+    final byte[][] receiptFields = fields(registerFields[1], 3);
+    assertArrayEquals(new byte[] {0}, receiptFields[2]);
+
+    final PublishMusubiReleaseV1 publish = (PublishMusubiReleaseV1) instruction(
+        withNullSignerPolicy("publish-delegated-domain-release", "namespace_delegation"));
+    final NamespaceDelegation delegation = publish.namespaceDelegation();
+    assertEquals(null, delegation.signerPolicy());
+    final byte[][] publishFields = fields(publish.barePayload(), 5);
+    final byte[][] delegationFields = fields(someValue(publishFields[2]), 3);
+    assertArrayEquals(new byte[] {0}, delegationFields[2]);
+
+    final MusubiSignerPolicyV1 policy = fixtureSignerPolicy();
+    assertEquals(3, policy.members.size());
+    final byte[] someField = concat(new byte[] {1}, compactField(expectedSignerPolicyBytes(policy)));
+    final SeedIngressReceipt carriedReceipt =
+        new SeedIngressReceipt(receipt.payload(), receipt.approvals(), policy);
+    assertEquals(
+        JsonParser.parse(new String(policy.toJsonBytes(), StandardCharsets.UTF_8)),
+        object(JsonParser.parse(new String(carriedReceipt.toJsonBytes(), StandardCharsets.UTF_8)))
+            .get("signer_policy"));
+    final RegisterMusubiArchiveV1 carriedRegister = new RegisterMusubiArchiveV1(
+        register.commitment(), carriedReceipt, register.expectedPolicyRevision());
+    final byte[][] carriedRegisterFields = fields(carriedRegister.barePayload(), 3);
+    assertArrayEquals(registerFields[0], carriedRegisterFields[0]);
+    assertArrayEquals(registerFields[2], carriedRegisterFields[2]);
+    final byte[][] carriedReceiptFields = fields(carriedRegisterFields[1], 3);
+    assertArrayEquals(receiptFields[0], carriedReceiptFields[0]);
+    assertArrayEquals(receiptFields[1], carriedReceiptFields[1]);
+    assertArrayEquals(someField, carriedReceiptFields[2]);
+
+    final PublishMusubiReleaseV1 carriedPublish = new PublishMusubiReleaseV1(
+        publish.namespace(),
+        publish.publication(),
+        new NamespaceDelegation(delegation.payload(), delegation.approvals(), policy),
+        publish.expectedPolicyRevision(),
+        publish.expectedGovernanceRevision());
+    final byte[][] carriedPublishFields = fields(carriedPublish.barePayload(), 5);
+    for (final int index : new int[] {0, 1, 3, 4}) {
+      assertArrayEquals(publishFields[index], carriedPublishFields[index]);
+    }
+    final byte[][] carriedDelegationFields = fields(someValue(carriedPublishFields[2]), 3);
+    assertArrayEquals(delegationFields[0], carriedDelegationFields[0]);
+    assertArrayEquals(delegationFields[1], carriedDelegationFields[1]);
+    assertArrayEquals(someField, carriedDelegationFields[2]);
+  }
+
+  /** A copy of the fixture case whose record carries JSON {@code signer_policy: null}. */
+  private static Map<String, Object> withNullSignerPolicy(final String id, final String record)
+      throws Exception {
+    final Map<String, Object> fixtureCase = new LinkedHashMap<>(fixtureCase(id));
+    final Map<String, Object> semantic = new LinkedHashMap<>(object(fixtureCase.get("semantic")));
+    final Map<String, Object> value = new LinkedHashMap<>(object(semantic.get(record)));
+    value.put("signer_policy", null);
+    semantic.put(record, value);
+    fixtureCase.put("semantic", semantic);
+    return fixtureCase;
+  }
+
+  /** Three distinct Ed25519 approval keys of the fixture, in canonical member order. */
+  private static MusubiSignerPolicyV1 fixtureSignerPolicy() throws Exception {
+    final TreeMap<String, String> keys = new TreeMap<>();
+    collectEd25519Keys(fixture(), keys);
+    final List<MusubiSignerPolicyMemberV1> members = new ArrayList<>();
+    for (final String key : keys.values()) {
+      if (members.size() == 3) break;
+      members.add(new MusubiSignerPolicyMemberV1(key, members.size() + 1));
+    }
+    return new MusubiSignerPolicyV1(2, members);
+  }
+
+  /** Collects Ed25519 multihash keys keyed by their key bytes in hex (one byte order). */
+  private static void collectEd25519Keys(final Object value, final TreeMap<String, String> keys) {
+    if (value instanceof Map) {
+      for (final Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+        final Object item = entry.getValue();
+        if ("public_key".equals(entry.getKey()) && item instanceof String
+            && ((String) item).startsWith("ed0120")) {
+          keys.put(((String) item).substring(6).toLowerCase(java.util.Locale.ROOT), (String) item);
+        } else {
+          collectEd25519Keys(item, keys);
+        }
+      }
+    } else if (value instanceof List) {
+      for (final Object item : (List<?>) value) collectEd25519Keys(item, keys);
+    }
+  }
+
+  /**
+   * Rust {@code MultisigPolicy}: version field, {@code u16} threshold field, then the member
+   * sequence ({@code u64} count, each member a field holding its {@code PublicKey} const vector
+   * with every byte framed and its {@code u16} weight).
+   */
+  private static byte[] expectedSignerPolicyBytes(final MusubiSignerPolicyV1 policy) {
+    byte[] sequence = littleEndian(policy.members.size(), 8);
+    for (final MusubiSignerPolicyMemberV1 member : policy.members) {
+      final PublicKeyCodec.PublicKeyPayload key = PublicKeyCodec.decodePublicKeyLiteral(member.publicKey);
+      final byte[] tagged = PublicKeyCodec.compactPublicKeyPayload(key.curveId(), key.keyBytes());
+      byte[] constVec = littleEndian(tagged.length, 8);
+      for (final byte value : tagged) constVec = concat(constVec, new byte[] {1, value});
+      sequence = concat(sequence, compactField(concat(
+          compactField(constVec), compactField(littleEndian(member.weight, 2)))));
+    }
+    return concat(
+        concat(compactField(new byte[] {1}), compactField(littleEndian(policy.threshold, 2))),
+        compactField(sequence));
+  }
+
+  private static byte[][] fields(final byte[] payload, final int count) {
+    final NoritoDecoder decoder = canonicalDecoder(payload);
+    final byte[][] fields = new byte[count][];
+    for (int index = 0; index < count; index++) fields[index] = readField(decoder, "field " + index);
+    assertEquals(0, decoder.remaining());
+    return fields;
+  }
+
+  private static byte[] someValue(final byte[] option) {
+    assertEquals(1, option[0]);
+    return fields(Arrays.copyOfRange(option, 1, option.length), 1)[0];
+  }
+
+  private static byte[] compactField(final byte[] payload) {
+    final NoritoEncoder encoder = new NoritoEncoder(NoritoCodec.DEFAULT_FLAGS);
+    encoder.writeLength(payload.length, true);
+    encoder.writeBytes(payload);
+    return encoder.toByteArray();
+  }
+
+  private static byte[] littleEndian(final long value, final int width) {
+    final byte[] bytes = new byte[width];
+    for (int index = 0; index < width; index++) bytes[index] = (byte) (value >>> (8 * index));
+    return bytes;
+  }
+
+  private static byte[] concat(final byte[] left, final byte[] right) {
+    final byte[] result = Arrays.copyOf(left, left.length + right.length);
+    System.arraycopy(right, 0, result, left.length, right.length);
+    return result;
   }
 
   @Test
@@ -674,7 +838,8 @@ public final class MusubiInstructionsV1FixtureTests {
   }
 
   @Test
-  public void recoveryRejectsAlternateMultisigSpellingsOfTheSameAccount() throws Exception {
+  public void recoveryRejectsDuplicateOwnersAfterCanonicalMultisigConstruction()
+      throws Exception {
     final AccountAddress.MultisigMemberPayload firstMember =
         AccountAddress.MultisigMemberPayload.of(
             1, 1, TestEd25519Keys.publicKey(0x41));
@@ -691,7 +856,8 @@ public final class MusubiInstructionsV1FixtureTests {
                 AccountAddress.MultisigPolicyPayload.of(
                     1, 2, Arrays.asList(secondMember, firstMember)))
             .toI105(TairaTestnetProfile.I105_DISCRIMINANT);
-    assertTrue(!forward.equals(reverse));
+    // Construction sorts the members, so both orders name one account.
+    assertEquals(forward, reverse);
     assertArrayEquals(
         TransferWirePayloadEncoder.encodeAccountIdPayload(forward),
         TransferWirePayloadEncoder.encodeAccountIdPayload(reverse));
@@ -703,6 +869,13 @@ public final class MusubiInstructionsV1FixtureTests {
     final PackageId packageId =
         new PackageId(
             BigInteger.ZERO, PackageScope.dataspaceRoot(), new PackageName("multisig-recovery"));
+    assertArrayEquals(
+        new RecoverMusubiPackageV1(
+                decision, packageId, Collections.singletonList(forward), BigInteger.ONE)
+            .barePayload(),
+        new RecoverMusubiPackageV1(
+                decision, packageId, Collections.singletonList(reverse), BigInteger.ONE)
+            .barePayload());
 
     assertThrows(
         IllegalArgumentException.class,
@@ -734,7 +907,8 @@ public final class MusubiInstructionsV1FixtureTests {
                 AccountAddress.MultisigPolicyPayload.of(
                     1, 2, Arrays.asList(secondMember, firstMember)))
             .toI105(TairaTestnetProfile.I105_DISCRIMINANT);
-    assertTrue(!forward.equals(reverse));
+    // Construction sorts the members, so both orders name one account.
+    assertEquals(forward, reverse);
     assertArrayEquals(
         TransferWirePayloadEncoder.encodeAccountIdPayload(forward),
         TransferWirePayloadEncoder.encodeAccountIdPayload(reverse));
@@ -1161,7 +1335,7 @@ public final class MusubiInstructionsV1FixtureTests {
 
   private static SeedIngressReceipt seedIngressReceipt(final Object value) {
     final Map<String, Object> receipt = object(value);
-    assertSemanticKeys(receipt, "payload", "approvals");
+    assertSemanticKeys(receipt, "payload", "approvals", "signer_policy");
     final Map<String, Object> payload = object(receipt.get("payload"));
     assertSemanticKeys(payload, "version", "binding", "issued_at_ms", "expires_at_ms");
     assertEquals(1, exactInteger(payload.get("version")).intValueExact());
@@ -1199,12 +1373,13 @@ public final class MusubiInstructionsV1FixtureTests {
             bindingValue,
             unsigned(payload.get("issued_at_ms")),
             unsigned(payload.get("expires_at_ms"))),
-        approvals);
+        approvals,
+        signerPolicy(receipt.get("signer_policy")));
   }
 
   private static MusubiProviderBundleVerificationAttestationV1 providerAttestation(final Object value) {
     final Map<String, Object> attestation = object(value);
-    assertSemanticKeys(attestation, "payload", "approvals");
+    assertSemanticKeys(attestation, "payload", "approvals", "signer_policy");
     final Map<String, Object> payload = object(attestation.get("payload"));
     assertSemanticKeys(payload, "version", "binding");
     assertEquals(1, exactInteger(payload.get("version")).intValueExact());
@@ -1265,7 +1440,27 @@ public final class MusubiInstructionsV1FixtureTests {
           string(approval.get("public_key")), string(approval.get("signature"))));
     }
     return new MusubiProviderBundleVerificationAttestationV1(
-        new MusubiProviderBundleVerificationPayloadV1(bindingValue), approvals);
+        new MusubiProviderBundleVerificationPayloadV1(bindingValue),
+        approvals,
+        signerPolicy(attestation.get("signer_policy")));
+  }
+
+  /** The record's `signer_policy`: JSON `null` for a single-key account. */
+  private static MusubiSignerPolicyV1 signerPolicy(final Object value) {
+    if (value == null) {
+      return null;
+    }
+    final Map<String, Object> policy = object(value);
+    assertSemanticKeys(policy, "version", "threshold", "members");
+    assertEquals(1, exactInteger(policy.get("version")).intValueExact());
+    final List<MusubiSignerPolicyMemberV1> members = new ArrayList<>();
+    for (final Object memberValue : array(policy.get("members"))) {
+      final Map<String, Object> member = object(memberValue);
+      assertSemanticKeys(member, "public_key", "weight");
+      members.add(new MusubiSignerPolicyMemberV1(
+          string(member.get("public_key")), exactInteger(member.get("weight")).intValueExact()));
+    }
+    return new MusubiSignerPolicyV1(exactInteger(policy.get("threshold")).intValueExact(), members);
   }
 
   private static MusubiProviderBundleVerificationBindingV1 providerBindingWithAccounts(
@@ -1562,7 +1757,7 @@ public final class MusubiInstructionsV1FixtureTests {
   private static NamespaceDelegation namespaceDelegation(final Object value) {
     if (value == null) return null;
     final Map<String, Object> delegation = object(value);
-    assertSemanticKeys(delegation, "payload", "approvals");
+    assertSemanticKeys(delegation, "payload", "approvals", "signer_policy");
     final Map<String, Object> payload = object(delegation.get("payload"));
     assertSemanticKeys(
         payload,
@@ -1587,7 +1782,8 @@ public final class MusubiInstructionsV1FixtureTests {
             string(payload.get("owner")),
             string(payload.get("delegate")),
             unsigned(payload.get("expires_at_height"))),
-        approvals);
+        approvals,
+        signerPolicy(delegation.get("signer_policy")));
   }
 
   private static RegistryPolicy registryPolicy(final Object value) {

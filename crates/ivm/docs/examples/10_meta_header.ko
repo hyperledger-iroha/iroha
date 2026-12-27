@@ -1,6 +1,5 @@
-// Demonstrates an opcode whose required header capability is derived by the
-// compiler. ABI v1, vector width, and cycle limits are build/runtime policy;
-// seiyaku source cannot override them.
+// Compile with --zk to enable a bounded trace in the C10 header.
+// Standard execution uses the gas budget supplied by the caller.
 seiyaku MetaDemo {
     // hajimari/始まり hook staged by the runtime at activation.
     hajimari() {

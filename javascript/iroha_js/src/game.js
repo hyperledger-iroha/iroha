@@ -6,6 +6,7 @@ import { noritoEncodeGameValueV1, noritoDecodeGameValueV1 } from "./norito.js";
 import { GAME_INSTRUCTION_NAMES_V1, GAME_INSTRUCTION_WIRE_IDS_V1, EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 } from "./noritoGameCodecs.js";
 export { GAME_INSTRUCTION_NAMES_V1, GAME_INSTRUCTION_WIRE_IDS_V1, EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1 };
 export * from "./gameResources.js";
+export { encodeStockAdmissionV1 } from "./stockAdmission.js";
 export { GAME_ADMISSION_MAX_ACCOUNT_ENCODED_BYTES_V1, GAME_ADMISSION_MAX_NFT_ENCODED_BYTES_V1, GAME_ADMISSION_MAX_BYTES_V1 } from "./noritoGameCodecs.js";
 export const encodeGameValueV1 = noritoEncodeGameValueV1;
 export const decodeGameValueV1 = noritoDecodeGameValueV1;

@@ -1007,17 +1007,15 @@ fn fixture_archive_registration(
         issued_at_ms: 1_700_000_000_000,
         expires_at_ms: 1_700_086_400_000,
     };
-    let staging_receipt = MusubiSeedIngressReceiptV1 {
-        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-            public_key: broker_keypair.public_key().clone(),
-            signature: SignatureOf::try_from_hash(
-                broker_keypair.private_key(),
-                receipt_payload.signing_hash(),
-            )
-            .expect("sign staging receipt"),
-        }],
-        payload: receipt_payload,
-    };
+    let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+        public_key: broker_keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(
+            broker_keypair.private_key(),
+            receipt_payload.signing_hash(),
+        )
+        .expect("sign staging receipt"),
+    }];
+    let staging_receipt = MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None);
     staging_receipt
         .verify(&receipt_binding, 1_700_000_000_001)
         .expect("fixture staging receipt verifies");
@@ -1078,17 +1076,16 @@ fn fixture_provider_attestations(
                 version: MUSUBI_REGISTRY_VERSION_V1,
                 binding: binding.clone(),
             };
-            let attestation = MusubiProviderBundleVerificationAttestationV1 {
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-                    public_key: owner_keypair.public_key().clone(),
-                    signature: SignatureOf::try_from_hash(
-                        owner_keypair.private_key(),
-                        payload.signing_hash(),
-                    )
-                    .expect("sign provider attestation"),
-                }],
-                payload,
-            };
+            let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+                public_key: owner_keypair.public_key().clone(),
+                signature: SignatureOf::try_from_hash(
+                    owner_keypair.private_key(),
+                    payload.signing_hash(),
+                )
+                .expect("sign provider attestation"),
+            }];
+            let attestation =
+                MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
             attestation
                 .verify(&binding)
                 .expect("fixture provider attestation verifies");
@@ -1171,17 +1168,16 @@ fn fixture_delegated_publication(
         delegate: publisher.clone(),
         expires_at_height: u64::MAX - 1,
     };
-    let namespace_delegation = MusubiNamespaceDelegationV1 {
-        approvals: vec![MusubiNamespaceDelegationApprovalV1 {
-            public_key: namespace_owner_keypair.public_key().clone(),
-            signature: SignatureOf::try_from_hash(
-                namespace_owner_keypair.private_key(),
-                delegation_payload.signing_hash(),
-            )
-            .expect("sign namespace delegation"),
-        }],
-        payload: delegation_payload,
-    };
+    let approvals = vec![MusubiNamespaceDelegationApprovalV1 {
+        public_key: namespace_owner_keypair.public_key().clone(),
+        signature: SignatureOf::try_from_hash(
+            namespace_owner_keypair.private_key(),
+            delegation_payload.signing_hash(),
+        )
+        .expect("sign namespace delegation"),
+    }];
+    let namespace_delegation =
+        MusubiNamespaceDelegationV1::new(delegation_payload, approvals, None);
     namespace_delegation
         .verify(
             &namespace_binding,

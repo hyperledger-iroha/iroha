@@ -45,18 +45,13 @@ impl norito::NoritoSchema for SnapshotView<'_> {
 // Measure only initialized inline placeholders and borrowed original fields
 // before RNG. The same derive-generated field kernels serialize the canonical
 // row DTOs. These shapes are neither signed records nor alternative decoders.
-struct SignatureShape;
+#[derive(Clone, Copy)]
+struct SignatureShape(usize);
 impl SerializePayload for SignatureShape {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), norito::Error> {
         // Signature delegates to ConstVec<u8>, whose payload uses the canonical
         // element-sequence kernel (not the raw-byte Vec<u8> specialization).
-        write_element_sequence::<u8, _>(
-            writer,
-            std::iter::repeat_n(
-                0u8,
-                iroha_crypto::Algorithm::BlsNormal.signature_payload_len(),
-            ),
-        )
+        write_element_sequence::<u8, _>(writer, std::iter::repeat_n(0u8, self.0))
     }
 }
 
@@ -68,14 +63,14 @@ struct RecipientShape<'a> {
     mlkem768_public_key: PayloadRef<'a, Vec<u8>>,
     signature: SignatureShape,
 }
-impl<'a> From<&'a GlobalThresholdBeaconDkgRecipientKeyV1> for RecipientShape<'a> {
-    fn from(row: &'a GlobalThresholdBeaconDkgRecipientKeyV1) -> Self {
+impl<'a> RecipientShape<'a> {
+    fn new(row: &'a GlobalThresholdBeaconDkgRecipientKeyV1, signature: SignatureShape) -> Self {
         Self {
             recipient_index: row.recipient_index,
             validator: PayloadRef(&row.validator),
             x25519_public_key: row.x25519_public_key,
             mlkem768_public_key: PayloadRef(&row.mlkem768_public_key),
-            signature: SignatureShape,
+            signature,
         }
     }
 }
@@ -88,13 +83,13 @@ struct DealerShape<'a> {
         PayloadRef<'a, iroha_data_model::consensus::GlobalThresholdBeaconDkgConstantProofV1>,
     signature: SignatureShape,
 }
-impl<'a> From<&'a GlobalThresholdBeaconDkgDealerCommitmentV1> for DealerShape<'a> {
-    fn from(row: &'a GlobalThresholdBeaconDkgDealerCommitmentV1) -> Self {
+impl<'a> DealerShape<'a> {
+    fn new(row: &'a GlobalThresholdBeaconDkgDealerCommitmentV1, signature: SignatureShape) -> Self {
         Self {
             dealer_index: row.dealer_index,
             coefficient_commitments: PayloadRef(&row.coefficient_commitments),
             constant_term_proof: PayloadRef(&row.constant_term_proof),
-            signature: SignatureShape,
+            signature,
         }
     }
 }
@@ -111,8 +106,8 @@ struct EdgeShape<'a> {
     encrypted_share: PayloadRef<'a, Vec<u8>>,
     signature: SignatureShape,
 }
-impl<'a> From<&'a GlobalThresholdBeaconDkgEncryptedShareV1> for EdgeShape<'a> {
-    fn from(row: &'a GlobalThresholdBeaconDkgEncryptedShareV1) -> Self {
+impl<'a> EdgeShape<'a> {
+    fn new(row: &'a GlobalThresholdBeaconDkgEncryptedShareV1, signature: SignatureShape) -> Self {
         Self {
             dealer_index: row.dealer_index,
             recipient_index: row.recipient_index,
@@ -122,7 +117,7 @@ impl<'a> From<&'a GlobalThresholdBeaconDkgEncryptedShareV1> for EdgeShape<'a> {
             ephemeral_x25519_public_key: row.ephemeral_x25519_public_key,
             mlkem768_ciphertext: PayloadRef(&row.mlkem768_ciphertext),
             encrypted_share: PayloadRef(&row.encrypted_share),
-            signature: SignatureShape,
+            signature,
         }
     }
 }
@@ -136,15 +131,15 @@ struct AcceptanceShape {
     accepted_height: u64,
     signature: SignatureShape,
 }
-impl From<&GlobalThresholdBeaconDkgShareAcceptanceV1> for AcceptanceShape {
-    fn from(row: &GlobalThresholdBeaconDkgShareAcceptanceV1) -> Self {
+impl AcceptanceShape {
+    fn new(row: &GlobalThresholdBeaconDkgShareAcceptanceV1, signature: SignatureShape) -> Self {
         Self {
             dealer_index: row.dealer_index,
             recipient_index: row.recipient_index,
             dealer_commitment_hash: row.dealer_commitment_hash,
             encrypted_share_hash: row.encrypted_share_hash,
             accepted_height: row.accepted_height,
-            signature: SignatureShape,
+            signature,
         }
     }
 }
@@ -208,10 +203,15 @@ impl PublicFrame {
         let parameters =
             adaptive_beacon_parameters(session).map_err(|_| SessionGraphError::PlanChanged)?;
         let n = usize::from(session.committee_size);
-        let recipient = RecipientShape::from(recipient);
-        let dealer = DealerShape::from(dealer);
-        let edge = EdgeShape::from(edge);
-        let acceptance = AcceptanceShape::from(acceptance);
+        // Each authenticated seat in this roster uses the same identity suite.
+        // Threshold commitments and shares retain their independent fixed widths.
+        let algorithm = dkg_identity_algorithm(recipient.validator.public_key())
+            .ok_or(SessionGraphError::PlanChanged)?;
+        let signature = SignatureShape(algorithm.signature_payload_len());
+        let recipient = RecipientShape::new(recipient, signature);
+        let dealer = DealerShape::new(dealer, signature);
+        let edge = EdgeShape::new(edge, signature);
+        let acceptance = AcceptanceShape::new(acceptance, signature);
         let recipients = Sequence((0..n).map(|_| norito::core::PayloadRef(&recipient)));
         let dealers = Sequence((0..n).map(|_| norito::core::PayloadRef(&dealer)));
         let edges = Sequence((0..n * n).map(|_| norito::core::PayloadRef(&edge)));
@@ -539,24 +539,31 @@ mod tests {
     #[test]
     fn prepared_row_shapes_use_canonical_fixed_arrays_and_signature_elements_at_four_and_thirty_one()
      {
-        for n in [4, 31] {
-            let (session, keys, roster) = super::super::tests::signed_session(n);
+        use iroha_crypto::Algorithm;
+        for (n, algorithm) in [
+            (4, Algorithm::BlsNormal),
+            (31, Algorithm::BlsNormal),
+            (4, Algorithm::MlDsa),
+        ] {
+            let (session, keys, roster) =
+                super::super::tests::signed_session_with_algorithm(n, algorithm);
             let budget = crate::beacon::fixtures::fixture_budget();
             let prepared = PreparedLocalGlobalThresholdBeaconDkgSeatV1::new(
                 session, &roster, 1, &keys[0], &budget,
             )
             .unwrap();
             let original = budget.reserved_bytes();
-            let signature = || iroha_crypto::Signature::from_bytes(&[0; 96]);
+            let shape = SignatureShape(algorithm.signature_payload_len());
+            let signature = || iroha_crypto::Signature::from_bytes(&vec![0; shape.0]);
             let mut recipient = prepared.recipient.record().clone();
             recipient.x25519_public_key = [0xA3; 32];
             recipient.signature = signature();
-            assert_shape_matches(&RecipientShape::from(&recipient), &recipient, &budget);
+            assert_shape_matches(&RecipientShape::new(&recipient, shape), &recipient, &budget);
             let mut dealer = prepared.dealer.record().clone();
             dealer.constant_term_proof.commitment = [0x6D; 96];
             dealer.constant_term_proof.response = [0x5E; 32];
             dealer.signature = signature();
-            assert_shape_matches(&DealerShape::from(&dealer), &dealer, &budget);
+            assert_shape_matches(&DealerShape::new(&dealer, shape), &dealer, &budget);
             let mut edge = prepared.outputs.pending_edges.as_slice()[0]
                 .as_ref()
                 .unwrap()
@@ -566,7 +573,7 @@ mod tests {
             edge.recipient_key_hash = [0x23; 32];
             edge.ephemeral_x25519_public_key = [0x42; 32];
             edge.signature = signature();
-            assert_shape_matches(&EdgeShape::from(&edge), &edge, &budget);
+            assert_shape_matches(&EdgeShape::new(&edge, shape), &edge, &budget);
             let mut acceptance = prepared.outputs.pending_acceptances.as_slice()[0]
                 .as_ref()
                 .unwrap()
@@ -575,7 +582,11 @@ mod tests {
             acceptance.dealer_commitment_hash = [0x17; 32];
             acceptance.encrypted_share_hash = [0xB4; 32];
             acceptance.signature = signature();
-            assert_shape_matches(&AcceptanceShape::from(&acceptance), &acceptance, &budget);
+            assert_shape_matches(
+                &AcceptanceShape::new(&acceptance, shape),
+                &acceptance,
+                &budget,
+            );
             assert_eq!(budget.reserved_bytes(), original);
             drop(prepared);
             assert_eq!(budget.reserved_bytes(), 0);

@@ -597,15 +597,20 @@ impl BlockHeader {
     /// Commit QC's `ExecutionCommitment`.
     #[inline]
     pub fn hash(&self) -> HashOf<BlockHeader> {
-        self.hash_consensus_projection()
+        self.try_hash()
+            .expect("consensus header projection must encode")
     }
-    /// Computes the header hash used by consensus signatures from the single
-    /// versioned V1 projection. Nullable commitments remain explicit in that
-    /// projection, so their absence does not select a different hash layout.
+    /// Compute the consensus signature hash from the single V1 projection.
+    /// Nullable commitments remain explicit even when absent.
+    ///
+    /// # Errors
+    /// Returns the original encoding refusal if the header cannot be hashed.
     #[inline]
-    fn hash_consensus_projection(&self) -> HashOf<BlockHeader> {
+    pub fn try_hash(&self) -> Result<HashOf<BlockHeader>, norito::Error> {
         let projection = BlockHeaderConsensusProjectionV1::from(self);
-        HashOf::from_untyped_unchecked(HashOf::new(&projection).into())
+        Ok(HashOf::from_untyped_unchecked(
+            HashOf::try_new(&projection)?.into(),
+        ))
     }
 }
 impl fmt::Display for BlockHeader {
@@ -980,6 +985,9 @@ mod tests {
             HashOf::<DaPinIntentBundle>::from_untyped_unchecked(Hash::new([0xE2; Hash::LENGTH]));
         header.set_da_pin_intents_hash(Some(pin_hash));
         let with_pins = header.hash();
+        let projection = BlockHeaderConsensusProjectionV1::from(&header);
+        assert_eq!(header.try_hash().unwrap(), with_pins);
+        assert_eq!(Hash::from(with_pins), Hash::from(HashOf::new(&projection)));
         assert_ne!(
             base, with_pins,
             "DA pin intent hash must influence header hash"

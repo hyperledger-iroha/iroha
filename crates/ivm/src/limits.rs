@@ -9,6 +9,10 @@ use iroha_crypto::Hash;
 /// bound; callers cannot select a larger depth.
 pub const MAX_CONTRACT_CALL_DEPTH: usize = 1024;
 
+/// Maximum simultaneous child VMs installed through `CALL_CONTRACT`.
+/// Distinct from the protected return-PC limit inside each guest.
+pub const MAX_NESTED_CONTRACT_CALL_DEPTH: usize = 32;
+
 /// Single opcode entry in the canonical gas schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GasScheduleEntry {

@@ -88,6 +88,60 @@ struct Search<'a> {
 
 /// Search for a certificate of the obligation.
 pub fn search(arena: &mut Arena, obligation: &Obligation, limits: Limits) -> Outcome {
+    search_with(arena, obligation, limits, Vec::new())
+}
+
+/// Retry a universally quantified goal by instantiating equal-arity universal
+/// premises at the goal's own witnesses before splitting on any cases.
+/// This keeps a shared map key available across branches. Only a certificate
+/// checked against the original obligation is returned.
+#[must_use]
+pub fn prove_at_witnesses(
+    arena: &mut Arena,
+    obligation: &Obligation,
+    limits: Limits,
+) -> Option<Certificate> {
+    let goal = obligation.goal;
+    let FormulaNode::Forall { bound, .. } = arena.formula(goal).clone() else {
+        return None;
+    };
+    let matching = obligation
+        .assumptions
+        .iter()
+        .copied()
+        .filter(|id| {
+            matches!(arena.formula(*id), FormulaNode::Forall { bound: other, .. }
+            if other.len() == bound.len() && other.iter().zip(&bound)
+                .all(|(left, right)| arena.sort(*left) == arena.sort(*right)))
+        })
+        .take(limits.instances)
+        .collect::<Vec<_>>();
+    if matching.is_empty() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(bound.len());
+    for (position, term) in bound.into_iter().enumerate() {
+        let witness = arena.witness(goal, u32::try_from(position).ok()?, arena.sort(term));
+        values.push(LemmaPoly::from(&Poly::term(witness)));
+    }
+    let mut lemmas = vec![Lemma::Witness { forall: goal }];
+    lemmas.extend(matching.into_iter().map(|forall| Lemma::Instance {
+        forall,
+        with: values.clone(),
+    }));
+    let Outcome::Proved(proof) = search_with(arena, obligation, limits, lemmas) else {
+        return None;
+    };
+    crate::kernel::check(arena, obligation, &proof).ok()?;
+    Some(proof)
+}
+
+fn search_with(
+    arena: &mut Arena,
+    obligation: &Obligation,
+    limits: Limits,
+    lemmas: Vec<Lemma>,
+) -> Outcome {
     let mut scope = Vec::new();
     let mut in_scope = HashSet::new();
     let negated = arena.not(obligation.goal);
@@ -114,7 +168,12 @@ pub fn search(arena: &mut Arena, obligation: &Obligation, limits: Limits) -> Out
         lemmas: 0,
         depth: 0,
     };
-    match search.refute() {
+    let result = match search.with_lemmas(lemmas) {
+        Ok(None) => search.refute(),
+        Ok(Some(proof)) => Ok(proof),
+        Err(reason) => Err(reason),
+    };
+    match result {
         Ok(proof) => Outcome::Proved(proof.certificate),
         Err(Stop::Candidate(model)) => Outcome::Candidate(model),
         Err(Stop::Unknown(reason)) => Outcome::Unknown(reason),
@@ -400,11 +459,12 @@ impl Search<'_> {
     /// Base terms that matter for the decided atoms.
     fn relevant(&self) -> BTreeSet<TermId> {
         let mut seen = BTreeSet::new();
-        let mut queue: Vec<Poly> = Vec::new();
+        let mut maps = BTreeSet::new();
+        let mut queue: Vec<&Poly> = Vec::new();
         for atom in self.decisions.keys() {
             match self.arena.formula(*atom) {
-                FormulaNode::Le(poly) | FormulaNode::Eq(poly) => queue.push(poly.clone()),
-                FormulaNode::Pred { args, .. } => queue.extend(args.iter().cloned()),
+                FormulaNode::Le(poly) | FormulaNode::Eq(poly) => queue.push(poly),
+                FormulaNode::Pred { args, .. } => queue.extend(args.iter()),
                 _ => {}
             }
         }
@@ -415,15 +475,15 @@ impl Search<'_> {
                         continue;
                     }
                     match self.arena.term(*term) {
-                        TermNode::App { args, .. } => queue.extend(args.iter().cloned()),
+                        TermNode::App { args, .. } => queue.extend(args.iter()),
                         TermNode::Select { map, key } => {
-                            queue.extend(key.iter().cloned());
-                            self.map_polys(*map, &mut queue);
+                            queue.extend(key.iter());
+                            map_keys(self.arena, *map, &mut maps, &mut queue);
                         }
-                        TermNode::Sum { map } => self.map_polys(*map, &mut queue),
+                        TermNode::Sum { map } => map_keys(self.arena, *map, &mut maps, &mut queue),
                         TermNode::Div { left, right } | TermNode::Rem { left, right } => {
-                            queue.push(left.clone());
-                            queue.push(right.clone());
+                            queue.push(left);
+                            queue.push(right);
                         }
                         TermNode::Var { .. }
                         | TermNode::Bound { .. }
@@ -434,20 +494,6 @@ impl Search<'_> {
             }
         }
         seen
-    }
-
-    fn map_polys(&self, map: MapId, queue: &mut Vec<Poly>) {
-        match self.arena.map(map) {
-            MapNode::Store { map, key, .. } => {
-                queue.extend(key.iter().cloned());
-                self.map_polys(*map, queue);
-            }
-            MapNode::Ite { then, els, .. } => {
-                self.map_polys(*then, queue);
-                self.map_polys(*els, queue);
-            }
-            MapNode::Var { .. } | MapNode::Empty { .. } => {}
-        }
     }
 
     fn refine(&mut self) -> Result<Proof, Stop> {
@@ -960,5 +1006,64 @@ impl Occurrences {
             }
             FormulaNode::Forall { body, .. } => self.formula(arena, *body),
         }
+    }
+}
+
+/// A guarded store shares the preceding map with the unchanged branch.
+/// Queue each store's keys once across all relevant lookups and sums.
+/// Only the set of reachable terms matters, not their multiplicities.
+fn map_keys<'a>(
+    arena: &'a Arena,
+    root: MapId,
+    visited: &mut BTreeSet<MapId>,
+    queue: &mut Vec<&'a Poly>,
+) {
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.map(id) {
+            MapNode::Store { map, key, .. } => {
+                queue.extend(key);
+                pending.push(*map);
+            }
+            MapNode::Ite { then, els, .. } => pending.extend([*els, *then]),
+            MapNode::Var { .. } | MapNode::Empty { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_maps_contribute_every_store_key_only_once() {
+        let mut arena = Arena::new();
+        let cond = arena.predicate("enabled");
+        let mut map = arena.map_empty(Sort::Int);
+        let mut keys = Vec::new();
+        for i in 0..18 {
+            let enabled = arena.pred(cond, vec![Poly::int(i)]);
+            let key = Poly::term(arena.var(&format!("key{i}"), Sort::Int));
+            let stored = arena.store(map, vec![key.clone()], Poly::int(i));
+            map = arena.map_ite(enabled, stored, map);
+            keys.push(key);
+        }
+        // A different store on each arm, both sharing the complete prefix.
+        let left = arena.store(map, vec![Poly::int(42)], Poly::int(1));
+        let right = arena.store(map, vec![Poly::int(43)], Poly::int(2));
+        let condition = arena.pred(cond, vec![Poly::int(18)]);
+        let root = arena.map_ite(condition, left, right);
+        let mut visited = BTreeSet::new();
+        let mut queued = Vec::new();
+        map_keys(&arena, root, &mut visited, &mut queued);
+        map_keys(&arena, map, &mut visited, &mut queued);
+        keys.reverse();
+        keys.insert(0, Poly::int(42));
+        keys.push(Poly::int(43));
+        assert_eq!(queued, keys.iter().collect::<Vec<_>>());
+        assert_eq!(visited.len(), 1 + 18 * 2 + 3);
     }
 }

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import http.client
 import json
 import math
 import os
@@ -53,7 +54,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -736,7 +736,7 @@ def http_json(url: str, timeout: float = 3.0) -> Optional[dict[str, Any]]:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+    except (http.client.HTTPException, OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -1204,11 +1204,11 @@ def run_soak(args: argparse.Namespace, argv: Sequence[str]) -> int:
 
 
 def torii_ready(port: int) -> bool:
-    """Whether Torii at ``port`` answers ``/health`` with a success status."""
+    """Only a parsed success response satisfies readiness within the caller's startup deadline."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as response:
             return 200 <= response.status < 300
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+    except (http.client.HTTPException, OSError, ValueError):
         return False
 
 
@@ -1377,6 +1377,15 @@ def judge(run_dir: Path) -> int:
     load_path = run_dir / "load.json"
     load = logs.LoadRecord.from_json(json.loads(load_path.read_text())) if load_path.exists() else None
     thresholds = logs.Thresholds(**run["thresholds"])
+    metadata = {
+        key: run[key] for key in ("seed", "validators", "faults", "net_mode", "platform", "duration_s", "load_tps")
+        if key in run
+    }
+    if run.get("source") == logs.LANE_SOAK_SOURCE:
+        metadata["source"] = logs.LANE_SOAK_SOURCE
+        lifecycle = run_dir / "lifecycle.json"
+        if lifecycle.exists():
+            metadata["lane_lifecycle"] = json.loads(lifecycle.read_text())
     # Streamed through the incremental oracles: a long diagnostic's logs never sit in memory whole.
     analysis = logs.analyze_logs(run_dir / "logs")
     verdict = logs.build_verdict(
@@ -1384,7 +1393,7 @@ def judge(run_dir: Path) -> int:
         timeline,
         thresholds,
         load,
-        {key: run[key] for key in ("seed", "validators", "faults", "net_mode", "platform", "duration_s", "load_tps") if key in run},
+        metadata,
     )
     if "proxy" in run:
         verdict["proxy"] = run["proxy"]

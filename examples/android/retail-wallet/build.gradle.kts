@@ -16,6 +16,7 @@ val walletManifestOutput = layout.buildDirectory.file("sample-manifest/sample_ma
 val walletGraceOverrideMs = providers.gradleProperty("retailWalletVerdictGracePeriodMs").orElse("0")
 val walletGraceProfile = providers.gradleProperty("retailWalletVerdictGraceProfile").orElse("")
 val posManifestDir = rootProject.layout.projectDirectory.dir("../../fixtures/sdk/pos")
+val qrFixtures = rootProject.layout.projectDirectory.dir("../../fixtures")
 val assetsDir = layout.projectDirectory.dir("src/main/assets")
 
 android {
@@ -62,6 +63,10 @@ android {
     sourceSets {
         getByName("main").assets.srcDir(posManifestDir)
         getByName("test").resources.srcDir(posManifestDir)
+    }
+    testOptions.unitTests.all {
+        it.inputs.files(qrFixtures.file("account/id_commitment_qr_vectors.json"), qrFixtures.file("sdk/payment_qr_v1.json"))
+        it.systemProperty("iroha.qrFixtures", qrFixtures.asFile.absolutePath)
     }
     sourceSets.getByName("main").kotlin.srcDir(rootProject.layout.projectDirectory.dir("shared/src/main/kotlin"))
     packaging.resources {

@@ -35,6 +35,17 @@ use sorafs_manifest::pdp::PdpCommitmentV1;
 pub const DA_INGEST_RESPONSE_MAX_BYTES_V1: usize = 256 * 1024;
 /// Canonical HTTP header carrying the base64-encoded PDP commitment bytes.
 pub const PDP_COMMITMENT_HEADER: &str = "sora-pdp-commitment";
+/// Expected terminal status after producer pin authorization.
+///
+/// A paid live stream acknowledges local custody. Generic DA admission has
+/// different consensus semantics and requires its own response status.
+#[must_use]
+pub const fn publication_status(class: BlobClass) -> &'static str {
+    match class {
+        BlobClass::TaikaiSegment => "published",
+        _ => "accepted",
+    }
+}
 /// Decode the `sora-pdp-commitment` header into a typed PDP commitment.
 ///
 /// # Errors
@@ -88,17 +99,70 @@ pub fn verify_da_pin_receipt(
     operator: &iroha_crypto::PublicKey,
 ) -> Result<()> {
     use sorafs_manifest::pdp::{PDP_COMMITMENT_MAX_CANONICAL_BYTES_V1, PdpCommitmentV1};
-    request
-        .verify_signatures()
-        .wrap_err("invalid original DA request witnesses")?;
+    da_witness_verdict(
+        request.verify_signatures(),
+        "original DA request witnesses",
+        "invalid original DA request witnesses",
+    )?;
     eyre::ensure!(
         scope.matches_authorization(&request.authorization())
             && receipt.matches_request_and_pin_scope(request, scope),
         "DA receipt does not match the submitted request and exact pin scope"
     );
-    receipt
-        .verify_operator_signature(request.sequence, operator)
-        .wrap_err("DA receipt failed verification against the pinned operator key")?;
+    da_witness_verdict(
+        receipt.verify_operator_signature(request.sequence, operator),
+        "DA receipt operator signature",
+        "DA receipt failed verification against the pinned operator key",
+    )?;
+    if request.blob_class == BlobClass::TaikaiSegment {
+        use iroha_data_model::da::manifest::DaManifestV1;
+        // The paid opening has one publisher. A valid signature from a
+        // different key cannot authorize its media or its storage terms.
+        eyre::ensure!(
+            request.signatures.len() == 1
+                && request
+                    .owner
+                    .bind_signer_key(&request.signatures[0].signer)
+                    .is_ok()
+                && (request.pin_scope_signatures.is_empty()
+                    || (request.pin_scope_signatures.len() == 1
+                        && request.pin_scope_signatures[0].signer == request.signatures[0].signer)),
+            "Taikai request and pin must be signed by the stream publisher"
+        );
+        // Each operator signs a distinct commitment. Its ticket and terms
+        // must still match the one manifest signed by the publisher.
+        let bytes = request
+            .norito_manifest
+            .as_deref()
+            .ok_or_else(|| eyre!("signed Taikai request omitted its DA manifest"))?;
+        eyre::ensure!(
+            blake3::hash(bytes).as_bytes() == receipt.manifest_hash.as_bytes(),
+            "Taikai receipt does not acknowledge the signed DA manifest"
+        );
+        let manifest = DaManifestV1::decode_canonical(bytes)?;
+        eyre::ensure!(
+            manifest.version == DaManifestV1::VERSION
+                && manifest.blob_class == request.blob_class
+                && manifest.codec == request.codec
+                && manifest.client_blob_id == request.client_blob_id
+                && manifest.lane_id == request.lane_id
+                && manifest.epoch == request.epoch
+                && manifest.blob_hash == request.payload_hash
+                && manifest.total_size == request.total_size
+                && manifest.chunk_size == request.chunk_size
+                && manifest.erasure_profile == request.erasure_profile
+                && manifest.retention_policy == request.retention_policy
+                && manifest.storage_ticket == receipt.storage_ticket
+                && manifest.chunk_root == receipt.chunk_root
+                && manifest.rent_quote == receipt.rent_quote
+                && manifest.retention_policy == receipt.retention_policy
+                && manifest.total_stripes == receipt.stripe_layout.total_stripes
+                && manifest.shards_per_stripe == receipt.stripe_layout.shards_per_stripe
+                && manifest.erasure_profile.row_parity_stripes
+                    == receipt.stripe_layout.row_parity_stripes,
+            "Taikai pin terms differ from the signed DA manifest"
+        );
+    }
     let bytes = receipt
         .pdp_commitment
         .as_deref()
@@ -144,14 +208,35 @@ pub fn verify_da_pin_receipt(
         "DA PDP commitment differs from the original payload"
     );
     if !request.pin_scope_signatures.is_empty() {
-        eyre::ensure!(
+        da_witness_verdict(
             request
                 .pin_scope_authorization(scope.scope())
-                .has_valid_canonical_signatures(&scope.commitment_digest),
-            "existing pin witnesses do not verify for the prepared DA scope"
-        );
+                .verify_canonical_signatures(&scope.commitment_digest),
+            "existing pin witnesses",
+            "existing pin witnesses do not verify for the prepared DA scope",
+        )?;
     }
     Ok(())
+}
+
+/// The client's verdict on one witness check of [`verify_da_pin_receipt`].
+///
+/// A build that lacks a witness's verifier has not refused the witness, so that
+/// is reported as this build's limitation, naming `witnesses`, and never as an
+/// invalid witness. A refused witness is reported as `refusal`, with the crypto
+/// error as its cause.
+fn da_witness_verdict(
+    verdict: Result<(), iroha_crypto::Error>,
+    witnesses: &str,
+    refusal: &'static str,
+) -> Result<()> {
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(iroha_crypto::Error::UnsupportedImplementation(missing)) => {
+            Err(eyre!("this build cannot verify the {witnesses}: {missing}"))
+        }
+        Err(error) => Err(eyre::Report::new(error).wrap_err(refusal)),
+    }
 }
 
 /// Verify the original producer and receipt before adding a controller's pin witness.
@@ -414,6 +499,50 @@ mod tests {
     use iroha_model_base::topology::LaneId;
     use sorafs_manifest::{ChunkingProfileV1, pdp::PdpMerkleTreeV1};
     use std::num::NonZeroU64;
+    #[test]
+    fn a_missing_da_verifier_is_reported_apart_from_a_refused_witness() {
+        let missing_verifier = iroha_crypto::UnsupportedImplementation {
+            algorithm: Algorithm::BlsNormal,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        };
+        // The three witness checks of `verify_da_pin_receipt`.
+        for (witnesses, refusal) in [
+            (
+                "original DA request witnesses",
+                "invalid original DA request witnesses",
+            ),
+            (
+                "DA receipt operator signature",
+                "DA receipt failed verification against the pinned operator key",
+            ),
+            (
+                "existing pin witnesses",
+                "existing pin witnesses do not verify for the prepared DA scope",
+            ),
+        ] {
+            da_witness_verdict(Ok(()), witnesses, refusal).expect("verified witnesses");
+            let refused =
+                da_witness_verdict(Err(iroha_crypto::Error::BadSignature), witnesses, refusal)
+                    .expect_err("a refused witness");
+            assert_eq!(refused.to_string(), refusal);
+            assert_eq!(
+                refused.root_cause().to_string(),
+                iroha_crypto::Error::BadSignature.to_string()
+            );
+            let missing = da_witness_verdict(
+                Err(iroha_crypto::Error::UnsupportedImplementation(
+                    missing_verifier,
+                )),
+                witnesses,
+                refusal,
+            )
+            .expect_err("a missing verifier");
+            assert_eq!(
+                missing.to_string(),
+                format!("this build cannot verify the {witnesses}: {missing_verifier}")
+            );
+        }
+    }
     fn checked_seed_keypair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("fixture seed derives DA Ed25519 keypair")

@@ -10,6 +10,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, PublicKey};
 use iroha_data_model::{
+    account::SignerKeyError,
     prelude::{AccountId, AssetId, NetworkId, Quantity, Transfer},
     transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder, TransactionPayload},
 };
@@ -18,25 +19,6 @@ use iroha_model_base::metadata::Metadata;
 use std::{num::NonZeroU32, time::Duration};
 use thiserror::Error;
 use url::Url;
-/// V1 supported signature algorithm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NexusSignatureAlgorithm {
-    /// Ed25519 transaction signature.
-    Ed25519,
-}
-impl NexusSignatureAlgorithm {
-    fn from_public_key(public_key: &PublicKey) -> Result<Self, NexusAppError> {
-        let algorithm = public_key
-            .try_algorithm()
-            .map_err(|source| NexusAppError::MalformedSigningPublicKey { source })?;
-        match algorithm {
-            Algorithm::Ed25519 => Ok(Self::Ed25519),
-            other => Err(NexusAppError::UnsupportedSignatureAlgorithm {
-                algorithm: other.as_static_str().to_owned(),
-            }),
-        }
-    }
-}
 /// Errors surfaced by [`NexusAppClient`].
 #[derive(Debug, Error)]
 pub enum NexusAppError {
@@ -49,8 +31,8 @@ pub enum NexusAppError {
         /// Algorithm label returned by a wallet or account key.
         algorithm: String,
     },
-    /// The approved account did not expose a single Ed25519 signing key.
-    #[error("approved account cannot provide a single Ed25519 signing public key")]
+    /// The approved account did not expose a single account signing key.
+    #[error("approved account cannot provide a single account signing public key")]
     MissingSigningPublicKey,
     /// The selected signing public key is malformed.
     #[error("signing public key is malformed")]
@@ -127,7 +109,8 @@ pub struct NexusAppConfig {
     pub node: Option<String>,
     /// Optional app display name sent in Connect open frames.
     pub app_name: Option<String>,
-    /// Explicit signing public key override for accounts that cannot derive it.
+    /// Public key required for standalone transfer drafts. Wallet transfers may
+    /// instead use the key supplied during Connect approval.
     pub signing_public_key: Option<PublicKey>,
 }
 impl NexusAppConfig {
@@ -172,7 +155,7 @@ pub struct NexusConnectSession {
     pub token_relay: Option<String>,
     /// Account approved by the wallet after [`NexusAppClient::await_approval`].
     pub approved_account: Option<AccountId>,
-    /// Ed25519 signing public key resolved from the approval or explicit override.
+    /// account signing public key resolved from the approval or explicit override.
     pub signing_public_key: Option<PublicKey>,
 }
 /// Account approved by a wallet Connect session.
@@ -180,7 +163,7 @@ pub struct NexusConnectSession {
 pub struct NexusApprovedAccount {
     /// Approved account id.
     pub account_id: AccountId,
-    /// Resolved Ed25519 signing public key.
+    /// Resolved account signing public key.
     pub signing_public_key: PublicKey,
 }
 /// Asset quantity transfer input covered by V1.
@@ -219,12 +202,12 @@ pub struct NexusSignableTransaction {
     builder: TransactionBuilder,
     /// Canonical `TransactionPayload` bytes.
     pub payload_bytes: Vec<u8>,
-    /// Hex-encoded Iroha payload prehash signed by Ed25519.
+    /// Hex-encoded Iroha payload prehash signed by the wallet.
     pub payload_hash_hex: String,
     /// Transaction authority.
     pub authority: AccountId,
     /// Signing algorithm requested from the wallet.
-    pub signature_algorithm: NexusSignatureAlgorithm,
+    pub signature_algorithm: Algorithm,
     /// Expected signing public key, when known.
     pub signing_public_key: Option<PublicKey>,
 }
@@ -232,7 +215,7 @@ pub struct NexusSignableTransaction {
 #[derive(Debug, Clone)]
 pub struct NexusWalletSignature {
     /// Signature algorithm used by the wallet.
-    pub algorithm: NexusSignatureAlgorithm,
+    pub algorithm: Algorithm,
     /// Raw signature bytes.
     pub signature: Vec<u8>,
 }
@@ -240,7 +223,24 @@ pub struct NexusWalletSignature {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NexusFinalizeOptions {
     /// Fixed-Applied wait timing. When omitted, the transaction is submitted without polling.
+    /// Both durations must be positive and the timeout must fit a monotonic deadline.
     pub wait: Option<TransactionWaitOptions>,
+}
+impl NexusFinalizeOptions {
+    fn validate(self) -> Result<(), NexusAppError> {
+        if let Some(wait) = self.wait {
+            // A standalone zero-timeout wait never reads status. Do not send a transaction
+            // when its requested confirmation is already impossible.
+            if wait.timeout.is_zero() {
+                return Err(NexusAppError::StatusWait(
+                    "submit-and-wait timeout must be greater than zero".to_owned(),
+                ));
+            }
+            wait.checked_deadline(std::time::Instant::now())
+                .map_err(|err| NexusAppError::StatusWait(err.to_string()))?;
+        }
+        Ok(())
+    }
 }
 /// Receipt returned after finalization and Torii submission.
 #[derive(Debug, Clone)]
@@ -294,6 +294,8 @@ pub trait NexusToriiSubmitter {
         payload: &TransactionPayload,
     ) -> Result<FeePaymentIntent, NexusAppError>;
     /// Submit the signed transaction and optionally wait for globally resolved `Applied` status.
+    /// Return the exact submitted transaction. A requested wait requires a matching
+    /// global, state-resolved `Applied` status with a positive block height.
     ///
     /// # Errors
     /// Returns an error if Torii submission or fixed finality waiting fails.
@@ -355,6 +357,7 @@ impl NexusToriiSubmitter for Client {
         transaction: &SignedTransaction,
         options: NexusFinalizeOptions,
     ) -> Result<NexusTransferReceipt, NexusAppError> {
+        options.validate()?;
         let hash = self
             .submit_transaction(transaction)
             .map_err(|err| NexusAppError::Submit(err.to_string()))?;
@@ -500,7 +503,7 @@ where
         {
             let _ = resolve_signing_public_key(&signable.authority, Some(signing_public_key))?;
         }
-        let _ = resolve_signing_public_key(
+        let key = resolve_signing_public_key(
             &signable.authority,
             signable
                 .signing_public_key
@@ -508,35 +511,28 @@ where
                 .or(session.signing_public_key.as_ref())
                 .or(self.config.signing_public_key.as_ref()),
         )?;
-        self.connect.request_signature(session, signable)
+        let signature = self.connect.request_signature(session, signable)?;
+        verify_wallet_signature(signable, &key, signature.algorithm, &signature.signature)?;
+        Ok(signature)
     }
     /// Build a signed transaction from a wallet signature, submit it to Torii,
     /// and optionally wait for globally resolved `Applied` pipeline status.
     ///
     /// # Errors
     /// Returns an error if the wallet signature is unsupported or malformed, if signed transaction
-    /// verification fails, or if Torii submission/status waiting fails.
+    /// verification fails, if the wait settings or receipt are invalid, or if Torii
+    /// submission/status waiting fails.
     pub fn finalize_and_submit(
         &self,
         signable: NexusSignableTransaction,
         signature: NexusWalletSignature,
         options: NexusFinalizeOptions,
     ) -> Result<NexusTransferReceipt, NexusAppError> {
+        options.validate()?;
         let NexusWalletSignature {
             algorithm,
             signature: signature_bytes,
         } = signature;
-        if algorithm != NexusSignatureAlgorithm::Ed25519 {
-            return Err(NexusAppError::UnsupportedSignatureAlgorithm {
-                algorithm: format!("{algorithm:?}"),
-            });
-        }
-        if signature_bytes.len() != 64 {
-            return Err(NexusAppError::InvalidSignature(format!(
-                "Ed25519 signature must be 64 bytes, got {}",
-                signature_bytes.len()
-            )));
-        }
         for signing_public_key in [
             signable.signing_public_key.as_ref(),
             self.config.signing_public_key.as_ref(),
@@ -546,26 +542,43 @@ where
         {
             let _ = resolve_signing_public_key(&signable.authority, Some(signing_public_key))?;
         }
-        let _ = resolve_signing_public_key(
+        let key = resolve_signing_public_key(
             &signable.authority,
             signable
                 .signing_public_key
                 .as_ref()
                 .or(self.config.signing_public_key.as_ref()),
         )?;
-        let signature = iroha_crypto::ed25519_parse_signature(&signature_bytes)
-            .map_err(|err| NexusAppError::InvalidSignature(err.to_string()))?;
-        let signed = signable.builder.build_with_signature(signature);
+        let signature = verify_wallet_signature(&signable, &key, algorithm, &signature_bytes)?;
+        let signed = signable
+            .builder
+            .try_build_with_signature(signature, &key)
+            .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
         signed
             .verify_signature()
             .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
         let receipt = self.submitter.submit_and_wait(&signed, options)?;
-        let local_hash_hex = hex::encode(signed.hash().as_ref());
+        let hash = signed.hash();
+        let local_hash_hex = hex::encode(hash.as_ref());
         if receipt.signed_transaction_hash_hex != local_hash_hex {
             return Err(NexusAppError::TransactionHashMismatch {
                 local: local_hash_hex,
                 submitted: receipt.signed_transaction_hash_hex,
             });
+        }
+        if receipt.signed_transaction != signed {
+            return Err(NexusAppError::Submit(format!(
+                "receipt for {local_hash_hex} contains a different signed transaction"
+            )));
+        }
+        if let Some(status) = &receipt.status {
+            status.validate_global_applied(hash).map_err(|err| {
+                NexusAppError::StatusWait(format!("invalid status for {local_hash_hex}: {err}"))
+            })?;
+        } else if options.wait.is_some() {
+            return Err(NexusAppError::StatusWait(format!(
+                "receipt for {local_hash_hex} is missing the requested final status"
+            )));
         }
         Ok(receipt)
     }
@@ -580,6 +593,7 @@ where
         input: NexusTransferInput,
         options: NexusFinalizeOptions,
     ) -> Result<NexusTransferReceipt, NexusAppError> {
+        options.validate()?;
         let authority = input
             .authority
             .clone()
@@ -631,7 +645,9 @@ where
             &authority,
             signing_public_key.or(self.config.signing_public_key.as_ref()),
         )?;
-        let signature_algorithm = NexusSignatureAlgorithm::from_public_key(&signing_public_key)?;
+        let signature_algorithm = signing_public_key
+            .try_algorithm()
+            .map_err(|source| NexusAppError::MalformedSigningPublicKey { source })?;
         let mut builder = TransactionBuilder::new(
             self.config.network_id,
             authority.clone(),
@@ -682,15 +698,46 @@ where
         })
     }
 }
+fn verify_wallet_signature(
+    signable: &NexusSignableTransaction,
+    key: &PublicKey,
+    algorithm: Algorithm,
+    bytes: &[u8],
+) -> Result<iroha_crypto::Signature, NexusAppError> {
+    let expected = key
+        .try_algorithm()
+        .map_err(|source| NexusAppError::MalformedSigningPublicKey { source })?;
+    if algorithm != expected || signable.signature_algorithm != expected {
+        return Err(NexusAppError::UnsupportedSignatureAlgorithm {
+            algorithm: algorithm.as_static_str().to_owned(),
+        });
+    }
+    let signature = iroha_crypto::parse_account_signature(algorithm, bytes)
+        .map_err(|error| NexusAppError::InvalidSignature(error.to_string()))?;
+    let hash = signable.builder.payload_hash_bytes();
+    if signable.payload_bytes != signable.builder.encode_payload()
+        || signable.payload_hash_hex != hex::encode(hash)
+    {
+        return Err(NexusAppError::InvalidSignature(
+            "signable payload disagrees with the transaction builder".into(),
+        ));
+    }
+    signature
+        .verify(key, &hash)
+        .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
+    Ok(signature)
+}
 fn resolve_signing_public_key(
     account_id: &AccountId,
     explicit: Option<&PublicKey>,
 ) -> Result<PublicKey, NexusAppError> {
+    // An ID does not yield its key: the caller names the signing key.
     let public_key = explicit
         .cloned()
-        .or_else(|| account_id.try_signatory().cloned())
         .ok_or(NexusAppError::MissingSigningPublicKey)?;
-    NexusSignatureAlgorithm::from_public_key(&public_key)?;
+    public_key
+        .try_algorithm()
+        .map_err(|source| NexusAppError::MalformedSigningPublicKey { source })?;
     ensure_authority_matches_public_key(account_id, &public_key)?;
     Ok(public_key)
 }
@@ -698,10 +745,14 @@ fn ensure_authority_matches_public_key(
     account_id: &AccountId,
     public_key: &PublicKey,
 ) -> Result<(), NexusAppError> {
-    match account_id.try_signatory() {
-        Some(signatory) if signatory == public_key => Ok(()),
-        Some(_) => Err(NexusAppError::SigningPublicKeyMismatch),
-        None => Err(NexusAppError::MissingSigningPublicKey),
+    // `AccountId::new(key) == authority` (`specs/account_id_commitment.md`
+    // section 6.2).
+    match account_id.bind_signer_key(public_key) {
+        Ok(_) => Ok(()),
+        Err(SignerKeyError::NotSingleKey(_)) => Err(NexusAppError::MissingSigningPublicKey),
+        Err(SignerKeyError::KeyMismatch | SignerKeyError::MalformedKey) => {
+            Err(NexusAppError::SigningPublicKeyMismatch)
+        }
     }
 }
 #[cfg(test)]
@@ -734,7 +785,7 @@ mod tests {
         )
         .expect("Nexus app wallet signature fixture should sign");
         NexusWalletSignature {
-            algorithm: NexusSignatureAlgorithm::Ed25519,
+            algorithm: signable.signature_algorithm,
             signature: signature.payload().to_vec(),
         }
     }
@@ -742,13 +793,16 @@ mod tests {
         KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
             .expect("generate checked Nexus app Ed25519 fixture keypair")
     }
-    fn checked_secp256k1_keypair() -> KeyPair {
-        KeyPair::try_random_with_algorithm(Algorithm::Secp256k1)
-            .expect("generate checked Nexus app secp256k1 fixture keypair")
+    fn draft_config(key_pair: &KeyPair) -> NexusAppConfig {
+        NexusAppConfig {
+            signing_public_key: Some(key_pair.public_key().clone()),
+            ..NexusAppConfig::new("test-chain".into(), test_network_id())
+        }
     }
     #[derive(Debug, Clone)]
     struct FakeConnect {
         account: AccountId,
+        signing_public_key: PublicKey,
         signature: Vec<u8>,
         requested_payloads: Rc<RefCell<Vec<Vec<u8>>>>,
     }
@@ -777,7 +831,7 @@ mod tests {
         ) -> Result<NexusApprovedAccount, NexusAppError> {
             Ok(NexusApprovedAccount {
                 account_id: self.account.clone(),
-                signing_public_key: self.account.expect_single_signatory().clone(),
+                signing_public_key: self.signing_public_key.clone(),
             })
         }
         fn request_signature(
@@ -789,7 +843,7 @@ mod tests {
                 .borrow_mut()
                 .push(signable.payload_bytes.clone());
             Ok(NexusWalletSignature {
-                algorithm: NexusSignatureAlgorithm::Ed25519,
+                algorithm: Algorithm::Ed25519,
                 signature: self.signature.clone(),
             })
         }
@@ -827,6 +881,7 @@ mod tests {
     #[derive(Debug, Clone, Default)]
     struct FakeSubmitter {
         submitted_hashes: Rc<RefCell<Vec<String>>>,
+        receipt_override: Option<NexusTransferReceipt>,
     }
     impl NexusToriiSubmitter for FakeSubmitter {
         fn quote_fee_payment(
@@ -842,6 +897,9 @@ mod tests {
         ) -> Result<NexusTransferReceipt, NexusAppError> {
             let hash_hex = hex::encode(transaction.hash().as_ref());
             self.submitted_hashes.borrow_mut().push(hash_hex.clone());
+            if let Some(receipt) = &self.receipt_override {
+                return Ok(receipt.clone());
+            }
             Ok(NexusTransferReceipt {
                 signed_transaction: transaction.clone(),
                 signed_transaction_hash_hex: hash_hex,
@@ -1025,11 +1083,27 @@ mod tests {
         }
     }
     #[test]
-    fn nexus_app_rejects_quote_that_changes_signature_bound_gas_selection() {
+    fn nexus_app_standalone_draft_requires_the_public_key_even_with_an_account() {
         let key_pair = checked_ed25519_keypair();
         let account = AccountId::new(key_pair.public_key().clone());
         let client = NexusAppClient::new(
             NexusAppConfig::new("test-chain".into(), test_network_id()),
+            UnsupportedConnectTransport,
+            // Resolving the missing key must precede even an invalid quote.
+            MismatchedQuoteSubmitter,
+        );
+        let error = client
+            .build_transfer_draft(sample_input(account))
+            .expect_err("an account ID alone does not provide its signing key");
+        assert!(matches!(error, NexusAppError::MissingSigningPublicKey));
+        assert_eq!(error.code(), "missing_signing_public_key");
+    }
+    #[test]
+    fn nexus_app_rejects_quote_that_changes_signature_bound_gas_selection() {
+        let key_pair = checked_ed25519_keypair();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let client = NexusAppClient::new(
+            draft_config(&key_pair),
             UnsupportedConnectTransport,
             MismatchedQuoteSubmitter,
         );
@@ -1044,7 +1118,7 @@ mod tests {
         let account = AccountId::new(key_pair.public_key().clone());
         let config = NexusAppConfig {
             authority: Some(account.clone()),
-            ..NexusAppConfig::new("test-chain".into(), test_network_id())
+            ..draft_config(&key_pair)
         };
         let bootstrap_client = NexusAppClient::new(
             config.clone(),
@@ -1082,7 +1156,7 @@ mod tests {
             ..NexusAppConfig::new("test-chain".into(), test_network_id())
         };
         let draft = NexusAppClient::new(
-            config.clone(),
+            draft_config(&key_pair),
             UnsupportedConnectTransport,
             FakeSubmitter::default(),
         )
@@ -1091,6 +1165,7 @@ mod tests {
         let signature = wallet_signature_for(&key_pair, &draft.signable).signature;
         let connect = FakeConnect {
             account: account.clone(),
+            signing_public_key: key_pair.public_key().clone(),
             signature,
             requested_payloads: Rc::new(RefCell::new(Vec::new())),
         };
@@ -1103,6 +1178,21 @@ mod tests {
             })
             .expect("session");
         client.await_approval(&mut session).expect("approval");
+        let error = client
+            .transfer_with_wallet(
+                &session,
+                sample_input(account.clone()),
+                NexusFinalizeOptions {
+                    wait: Some(TransactionWaitOptions {
+                        timeout: Duration::ZERO,
+                        ..TransactionWaitOptions::default()
+                    }),
+                },
+            )
+            .expect_err("an impossible wait must fail before asking the wallet to sign");
+        assert_eq!(error.code(), "status_wait_failed");
+        assert!(connect.requested_payloads.borrow().is_empty());
+        assert!(submitter.submitted_hashes.borrow().is_empty());
         let receipt = client
             .transfer_with_wallet(
                 &session,
@@ -1174,7 +1264,7 @@ mod tests {
             .finalize_and_submit(
                 draft.signable,
                 NexusWalletSignature {
-                    algorithm: NexusSignatureAlgorithm::Ed25519,
+                    algorithm: Algorithm::Ed25519,
                     signature: hex::decode(fixture_string("wallet_signature_hex"))
                         .expect("wallet signature hex"),
                 },
@@ -1198,14 +1288,6 @@ mod tests {
         assert_eq!(
             NexusAppError::MissingSigningPublicKey.code(),
             "missing_signing_public_key"
-        );
-        let secp_key_pair = checked_secp256k1_keypair();
-        let malformed_or_unsupported =
-            NexusSignatureAlgorithm::from_public_key(secp_key_pair.public_key())
-                .expect_err("secp256k1 is unsupported by the V1 facade");
-        assert_eq!(
-            malformed_or_unsupported.code(),
-            "unsupported_signature_algorithm"
         );
         assert_eq!(
             NexusAppError::SigningPublicKeyMismatch.code(),
@@ -1241,7 +1323,14 @@ mod tests {
     fn nexus_app_rejects_shared_fixture_approval_key_substitution() {
         let _fixture_context = fixture_address_context();
         let account = fixture_account("authority");
-        let configured_public_key = account.expect_single_signatory().clone();
+        // The fixture's approval frame carries the authority's own key.
+        let configured_public_key = PublicKey::from_bytes(
+            Algorithm::Ed25519,
+            &hex::decode(fixture_string("signing_public_key_hex"))
+                .expect("decode fixture approval key hex"),
+        )
+        .expect("fixture approval key");
+        assert_eq!(AccountId::new(configured_public_key.clone()), account);
         let error_case = fixture_error_case("approval signing key mismatch");
         let approval_frame = error_case
             .get("approval_frame")
@@ -1304,26 +1393,42 @@ mod tests {
         assert!(caller_session.signing_public_key.is_none());
     }
     #[test]
-    fn nexus_app_rejects_non_ed25519_signing_key_before_building_draft() {
-        let secp_key_pair = checked_secp256k1_keypair();
-        let account = AccountId::new(secp_key_pair.public_key().clone());
-        let client = NexusAppClient::new(
-            NexusAppConfig {
-                authority: Some(account.clone()),
-                signing_public_key: Some(secp_key_pair.public_key().clone()),
-                ..NexusAppConfig::new("test-chain".into(), test_network_id())
-            },
-            UnsupportedConnectTransport,
-            FakeSubmitter::default(),
-        );
-        let error = client
-            .build_transfer_draft(sample_input(account))
-            .expect_err("non-Ed25519 signing key must be rejected");
-        assert!(matches!(
-            error,
-            NexusAppError::UnsupportedSignatureAlgorithm { algorithm }
-                if algorithm == Algorithm::Secp256k1.as_static_str()
-        ));
+    fn nexus_app_finalizes_account_signatures_with_the_controller_algorithm() {
+        for algorithm in [Algorithm::MlDsa, Algorithm::MlDsa87, Algorithm::Secp256k1] {
+            let key = KeyPair::try_random_with_algorithm(algorithm).expect("generate controller");
+            let account = AccountId::new(key.public_key().clone());
+            let client = NexusAppClient::new(
+                NexusAppConfig {
+                    authority: Some(account.clone()),
+                    ..draft_config(&key)
+                },
+                UnsupportedConnectTransport,
+                FakeSubmitter::default(),
+            );
+            let draft = client
+                .build_transfer_draft(sample_input(account))
+                .expect("draft");
+            assert_eq!(draft.signable.signature_algorithm, algorithm);
+            let signature = wallet_signature_for(&key, &draft.signable);
+            let mislabeled = NexusWalletSignature {
+                algorithm: Algorithm::Ed25519,
+                signature: signature.signature.clone(),
+            };
+            assert_eq!(
+                client
+                    .finalize_and_submit(
+                        draft.signable.clone(),
+                        mislabeled,
+                        NexusFinalizeOptions::default()
+                    )
+                    .expect_err("wrong label")
+                    .code(),
+                "unsupported_signature_algorithm"
+            );
+            client
+                .finalize_and_submit(draft.signable, signature, NexusFinalizeOptions::default())
+                .expect("valid controller signature");
+        }
     }
     #[test]
     fn nexus_app_rejects_authority_mismatch_before_requesting_signature() {
@@ -1332,6 +1437,7 @@ mod tests {
         let other = AccountId::new(checked_ed25519_keypair().public_key().clone());
         let connect = FakeConnect {
             account: account.clone(),
+            signing_public_key: key_pair.public_key().clone(),
             signature: vec![7; 64],
             requested_payloads: Rc::new(RefCell::new(Vec::new())),
         };
@@ -1364,7 +1470,7 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account.clone()),
-                ..NexusAppConfig::new("test-chain".into(), test_network_id())
+                ..draft_config(&key_pair)
             },
             UnsupportedConnectTransport,
             FakeSubmitter::default(),
@@ -1376,7 +1482,7 @@ mod tests {
             .finalize_and_submit(
                 draft.signable,
                 NexusWalletSignature {
-                    algorithm: NexusSignatureAlgorithm::Ed25519,
+                    algorithm: Algorithm::Ed25519,
                     signature: vec![7; 63],
                 },
                 NexusFinalizeOptions::default(),
@@ -1392,7 +1498,7 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account.clone()),
-                ..NexusAppConfig::new("test-chain".into(), test_network_id())
+                ..draft_config(&key_pair)
             },
             UnsupportedConnectTransport,
             submitter.clone(),
@@ -1404,7 +1510,7 @@ mod tests {
             .finalize_and_submit(
                 draft.signable,
                 NexusWalletSignature {
-                    algorithm: NexusSignatureAlgorithm::Ed25519,
+                    algorithm: Algorithm::Ed25519,
                     signature: vec![0; 64],
                 },
                 NexusFinalizeOptions::default(),
@@ -1438,7 +1544,7 @@ mod tests {
             let client = NexusAppClient::new(
                 NexusAppConfig {
                     authority: Some(account.clone()),
-                    ..NexusAppConfig::new("test-chain".into(), test_network_id())
+                    ..draft_config(&key_pair)
                 },
                 UnsupportedConnectTransport,
                 submitter.clone(),
@@ -1464,13 +1570,144 @@ mod tests {
         }
     }
     #[test]
+    fn nexus_app_checks_wait_settings_before_calling_the_submitter() {
+        let key_pair = checked_ed25519_keypair();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let submitter = FakeSubmitter::default();
+        let client = NexusAppClient::new(
+            draft_config(&key_pair),
+            UnsupportedConnectTransport,
+            submitter.clone(),
+        );
+        let draft = client
+            .build_transfer_draft(sample_input(account))
+            .expect("draft");
+        let signature = wallet_signature_for(&key_pair, &draft.signable);
+        for (timeout, poll_interval) in [
+            (Duration::from_secs(1), Duration::ZERO),
+            (Duration::MAX, Duration::from_secs(1)),
+            (Duration::ZERO, Duration::from_secs(1)),
+        ] {
+            let error = client
+                .finalize_and_submit(
+                    draft.signable.clone(),
+                    signature.clone(),
+                    NexusFinalizeOptions {
+                        wait: Some(TransactionWaitOptions {
+                            timeout,
+                            poll_interval,
+                        }),
+                    },
+                )
+                .expect_err("invalid wait");
+            assert_eq!(error.code(), "status_wait_failed");
+            assert!(submitter.submitted_hashes.borrow().is_empty());
+        }
+    }
+    #[test]
+    fn nexus_app_requires_exact_global_applied_receipts_for_requested_waits() {
+        use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
+
+        let key_pair = checked_ed25519_keypair();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let mut client = NexusAppClient::new(
+            draft_config(&key_pair),
+            UnsupportedConnectTransport,
+            FakeSubmitter::default(),
+        );
+        let mut input = sample_input(account);
+        let draft = client.build_transfer_draft(input.clone()).expect("draft");
+        let signature = wallet_signature_for(&key_pair, &draft.signable);
+        let without_wait = NexusFinalizeOptions::default();
+        let with_wait = NexusFinalizeOptions {
+            wait: Some(TransactionWaitOptions::default()),
+        };
+        let mut receipt = client
+            .finalize_and_submit(draft.signable.clone(), signature.clone(), without_wait)
+            .expect("an admission receipt needs no status");
+        input.nonce = NonZeroU32::new(8);
+        let other = client.build_transfer_draft(input).expect("different draft");
+        let other_signature = wallet_signature_for(&key_pair, &other.signable);
+        let other = client
+            .finalize_and_submit(other.signable, other_signature, without_wait)
+            .expect("different transaction");
+        let mut submit = |receipt: &NexusTransferReceipt, options| {
+            client.submitter.receipt_override = Some(receipt.clone());
+            client.finalize_and_submit(draft.signable.clone(), signature.clone(), options)
+        };
+        let missing = submit(&receipt, with_wait).expect_err("missing status");
+        assert_eq!(missing.code(), "status_wait_failed");
+        let mut swapped = receipt.clone();
+        swapped.signed_transaction = other.signed_transaction;
+        assert!(submit(&swapped, without_wait).is_err());
+
+        let hash = receipt.signed_transaction_hash_hex.clone();
+        let response = PipelineTransactionStatusResponse::new(
+            hash.clone(),
+            PipelineTransactionStatus {
+                kind: "Applied".to_owned(),
+                block_height: Some(7),
+            },
+            "global".to_owned(),
+            "state".to_owned(),
+        );
+        let applied = TransactionWaitOutcome {
+            hash,
+            terminal_kind: response.status.kind.clone(),
+            attempts: 1,
+            elapsed_ms: 0,
+            block_height: response.status.block_height,
+            scope: response.scope.clone(),
+            resolved_from: response.resolved_from.clone(),
+            r#final: response,
+        };
+        receipt.status = Some(applied.clone());
+        submit(&receipt, with_wait).expect("matching state-resolved global Applied");
+        let mut reject = |status| {
+            receipt.status = Some(status);
+            for options in [with_wait, without_wait] {
+                let error = submit(&receipt, options).expect_err("invalid status");
+                assert_eq!(error.code(), "status_wait_failed");
+            }
+        };
+        let mut status = applied.clone();
+        status.hash = other.signed_transaction_hash_hex;
+        reject(status.clone());
+        status.r#final.hash.clone_from(&status.hash);
+        reject(status);
+        let mut status = applied.clone();
+        status.scope = "local".to_owned();
+        reject(status.clone());
+        status.r#final.scope.clone_from(&status.scope);
+        reject(status);
+        let mut status = applied.clone();
+        status.resolved_from = "cache".to_owned();
+        reject(status.clone());
+        status
+            .r#final
+            .resolved_from
+            .clone_from(&status.resolved_from);
+        reject(status);
+        let mut status = applied.clone();
+        status.terminal_kind = "Rejected".to_owned();
+        reject(status.clone());
+        status.r#final.status.kind.clone_from(&status.terminal_kind);
+        reject(status);
+        let mut status = applied;
+        status.block_height = Some(8);
+        reject(status.clone());
+        status.block_height = None;
+        status.r#final.status.block_height = None;
+        reject(status);
+    }
+    #[test]
     fn nexus_app_rejects_transaction_hash_mismatch() {
         let key_pair = checked_ed25519_keypair();
         let account = AccountId::new(key_pair.public_key().clone());
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account.clone()),
-                ..NexusAppConfig::new("test-chain".into(), test_network_id())
+                ..draft_config(&key_pair)
             },
             UnsupportedConnectTransport,
             MismatchedHashSubmitter,
@@ -1494,7 +1731,7 @@ mod tests {
         let account = AccountId::new(key_pair.public_key().clone());
         let config = NexusAppConfig {
             authority: Some(account.clone()),
-            ..NexusAppConfig::new("test-chain".into(), test_network_id())
+            ..draft_config(&key_pair)
         };
         for (error, expected_code) in [
             (NexusAppError::Submit("down".to_owned()), "submit_failed"),
@@ -1521,5 +1758,40 @@ mod tests {
                 .expect_err("submitter failure");
             assert_eq!(error.code(), expected_code);
         }
+    }
+    #[test]
+    fn signing_key_must_be_the_single_key_of_the_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let key_pair = checked_ed25519_keypair();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let other = checked_ed25519_keypair();
+        assert!(ensure_authority_matches_public_key(&account, key_pair.public_key()).is_ok());
+        assert_eq!(
+            ensure_authority_matches_public_key(&account, other.public_key())
+                .expect_err("another key does not control the authority")
+                .code(),
+            "approval_account_mismatch"
+        );
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(key_pair.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        // A member key never signs for a multisig authority directly.
+        for explicit in [Some(key_pair.public_key()), None] {
+            assert_eq!(
+                resolve_signing_public_key(&multisig, explicit)
+                    .expect_err("a multisig authority has no signing key")
+                    .code(),
+                "missing_signing_public_key"
+            );
+        }
+        assert_eq!(
+            resolve_signing_public_key(&account, Some(key_pair.public_key()))
+                .expect("the authority's own key"),
+            *key_pair.public_key()
+        );
     }
 }

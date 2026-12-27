@@ -1,5 +1,47 @@
 // Canonical CLI arguments, signing, gateway, and telemetry regressions.
 #[test]
+fn gateway_fetch_rejects_strict_file_or_flag_before_the_plan() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("orchestrator.json");
+    for (config, flag) in [
+        (
+            r#"{"transport_policy":"soranet-strict"}"#,
+            "--transport-policy=direct-only",
+        ),
+        (
+            r#"{"policy_override":{"transport_policy":"soranet-strict"}}"#,
+            "--transport-policy-override=direct-only",
+        ),
+        (
+            r#"{"write_mode":"upload-pq-only"}"#,
+            "--write-mode=read-only",
+        ),
+        ("{}", "--transport-policy-override=soranet-strict"),
+        ("{}", "--write-mode=upload-pq-only"),
+    ] {
+        fs::write(&path, config).unwrap();
+        let error = fetch_gateway(vec![
+            format!("--orchestrator-config={}", path.display()),
+            flag.to_owned(),
+        ])
+        .unwrap_err();
+        assert!(
+            error.contains("requires an established SoraNet route"),
+            "{error}"
+        );
+    }
+    for flag in [
+        "--transport-policy=soranet-strict",
+        "--transport-policy-override=soranet-strict",
+        "--write-mode=upload-pq-only",
+        "--orchestrator-config=config.json",
+    ] {
+        let error = fetch_gateway(vec![flag.into(), flag.into()]).unwrap_err();
+        assert!(error.starts_with("duplicate"), "{error}");
+    }
+}
+
+#[test]
 fn report_markdown_preserves_exact_sub_micro_slashing_amount() {
     let report = PorWeeklyReportV1 {
         version: sorafs_manifest::por::POR_WEEKLY_REPORT_VERSION_V1,

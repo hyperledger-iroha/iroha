@@ -40,8 +40,10 @@ fn seed_capacity_offer(
         exemption_classes: vec![VALIDATION_FEE_TREASURY_PAYOUT_EXEMPTION_CLASS.into()],
         reward_custody: binding.custody(),
     };
-    let registry =
-        crate::validation_fee::tests::policy_registry(std::slice::from_ref(&policy), std::slice::from_ref(binding));
+    let registry = crate::validation_fee::tests::policy_registry(
+        std::slice::from_ref(&policy),
+        std::slice::from_ref(binding),
+    );
     crate::validation_fee::tests::install_policy_registry_fixture(&registry, &mut stx);
     let period = earning_month(now - 1).unwrap();
     let state = ValidationFeeRewardsState {
@@ -237,6 +239,128 @@ fn full_fee_evidence_defers_offer_without_consuming_attempt_and_retries_next_blo
             Some(&crate::validation_fee::encode_conversion_quantity_state_value(&amount).unwrap())
         );
     }
+}
+
+#[test]
+fn a_report_admitted_after_publication_cannot_change_the_funded_terms() {
+    const NOW: u64 = 1_793_451_600_000;
+    const HEIGHT: u64 = 200_000;
+    let (chain, binding) = crate::validation_fee::tests::signed_payout_lifecycle_registry_fixture();
+    let mut block = chain.state().block(BlockHeader::new(
+        std::num::NonZeroU64::new(HEIGHT).unwrap(),
+        chain.state().view().latest_block_hash(),
+        None,
+        NOW,
+        0,
+    ));
+    seed_capacity_offer(&mut block, &binding, false);
+    // A fourth provider keeps the quorum once another report can no longer count.
+    {
+        let mut stx = block.transaction();
+        let fourth = observation(13, NOW - 1, NOW - 1, HEIGHT - 1);
+        let leaf = format!(
+            "Oracle/{}",
+            hex::encode(Hash::new(account(13).to_string().as_bytes()).as_ref())
+        );
+        write(&mut stx, state_key(&binding, &leaf).unwrap(), &fourth).unwrap();
+        assert!(
+            published_conversion_offer(&stx, &binding)
+                .unwrap()
+                .is_none(),
+            "a quote that no attempt published funds nothing"
+        );
+        stx.apply();
+    }
+    publish_conversion_offers(&mut block).expect("publish the live offer");
+    let mut stx = block.transaction();
+    let attempt = read::<ValidationFeeConversionAttempt>(
+        &stx,
+        &state_key(&binding, &format!("Attempt/{HEIGHT}")).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(attempt.reference_observations.len(), 4);
+    // The same Time phase admits a newer report before the scheduled conversion runs.
+    let late = observation(10, NOW, NOW, HEIGHT);
+    retain_authenticated_observation(&mut stx, &late.observation).unwrap();
+    assert_ne!(
+        reference_observations(&stx, &binding).unwrap(),
+        attempt.reference_observations,
+        "the provider's retained row changed"
+    );
+    let offer = published_conversion_offer(&stx, &binding)
+        .unwrap()
+        .expect("the published attempt stays open");
+    reserve_conversion(&mut stx, &binding, &offer, offer.min_xor_minor).unwrap();
+    let allocation =
+        read::<ValidationFeeRewardAllocation>(&stx, &state_key(&binding, "Allocation/0").unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (
+            allocation.earning_period_start_ms,
+            allocation.sbd_minor,
+            allocation.min_xor_minor,
+            allocation.lifecycle_seal,
+            &allocation.reference_observations,
+        ),
+        (
+            attempt.earning_period_start_ms,
+            attempt.sbd_minor,
+            attempt.min_xor_minor,
+            attempt.lifecycle_seal,
+            &attempt.reference_observations,
+        )
+    );
+    accrue_all(&mut stx, &binding);
+    assert!(
+        published_conversion_offer(&stx, &binding)
+            .unwrap()
+            .is_none(),
+        "one attempt funds one allocation, even once that allocation has accrued"
+    );
+}
+
+#[test]
+fn one_extreme_signed_report_cannot_stop_the_conversion_phase() {
+    const NOW: u64 = 1_793_451_600_000;
+    const HEIGHT: u64 = 200_000;
+    let (chain, binding) = crate::validation_fee::tests::signed_payout_lifecycle_registry_fixture();
+    let mut block = chain.state().block(BlockHeader::new(
+        std::num::NonZeroU64::new(HEIGHT).unwrap(),
+        chain.state().view().latest_block_hash(),
+        None,
+        NOW,
+        0,
+    ));
+    seed_capacity_offer(&mut block, &binding, false);
+    {
+        let mut stx = block.transaction();
+        let mut hostile = observation(13, NOW - 1, NOW - 1, HEIGHT - 1);
+        let mut body = hostile.observation.body.clone();
+        body.outcome = ObservationOutcome::Value(ObservationValue::new(i128::MAX, 0));
+        hostile.observation = Observation::new(
+            body.clone(),
+            SignatureOf::new(key(13).private_key(), &body),
+            key(13).public_key().clone(),
+        );
+        let leaf = format!(
+            "Oracle/{}",
+            hex::encode(Hash::new(account(13).to_string().as_bytes()).as_ref())
+        );
+        write(&mut stx, state_key(&binding, &leaf).unwrap(), &hostile).unwrap();
+        stx.apply();
+    }
+    publish_conversion_offers(&mut block).expect("one provider cannot refuse the block");
+    let check = block.transaction();
+    let attempt = read::<ValidationFeeConversionAttempt>(
+        &check,
+        &state_key(&binding, &format!("Attempt/{HEIGHT}")).unwrap(),
+    )
+    .unwrap()
+    .expect("honest quorum still publishes its offer");
+    assert_eq!(attempt.reference_observations.len(), 4);
+    assert_eq!(attempt.min_xor_minor, 19_800_000_000);
 }
 
 #[test]

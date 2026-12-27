@@ -418,7 +418,14 @@ def _standard_log_stream(stream):
     errors = io.TextIOWrapper.errors.__get__(stream)
     _text_size(encoding, "logging encoding", 64)
     _text_size(errors, "logging error handler", 64)
-    if encoding.lower().replace("-", "") not in ("utf8", "ascii", "latin1", "iso88591"):
+    encodings = ("utf8", "ascii", "latin1", "iso88591")
+    if os.name == "nt":
+        # CPython uses the system ANSI code page for redirected standard
+        # streams outside UTF-8 mode. Do not probe caller-supplied codecs.
+        from ._requests_windows import ansi_encoding
+
+        encodings += (ansi_encoding(),)
+    if encoding.lower().replace("-", "") not in encodings:
         raise TypeError("bounded alias logging requires a builtin text encoding")
     if type(errors) is not str or errors not in ("strict", "backslashreplace", "replace", "ignore", "surrogateescape"):
         raise TypeError("bounded alias logging rejects custom encoding error handlers")
@@ -612,7 +619,14 @@ def _enforce_worker_alias(response, request):
     streams = []
     try:
         for fd, level, fmt, datefmt, encoding, errors in request["log_sinks"]:
-            stream = os.fdopen(os.dup(fd), "w", encoding=encoding, errors=errors)
+            if os.name == "nt":
+                import msvcrt
+
+                os.set_handle_inheritable(fd, False)
+                descriptor = msvcrt.open_osfhandle(fd, os.O_WRONLY | os.O_BINARY)
+            else:
+                descriptor = os.dup(fd)
+            stream = os.fdopen(descriptor, "w", encoding=encoding, errors=errors)
             streams.append(stream)
             handler = logging.StreamHandler(stream)
             handler.setLevel(level)
@@ -804,15 +818,43 @@ def _retire(process):
 
 
 def _exchange(frame, deadline_ns, environment, inherited_fds=()):
-    if os.name != "posix":
-        raise RuntimeError("absolute Requests deadline owner requires POSIX private pipes")
     _remaining(deadline_ns)
     if not os.path.isabs(__file__):
         raise RuntimeError("bounded Requests owner requires an absolute installed module path")
+    command = [sys.executable, "-I", "-B", __file__, "--worker"]
+    if os.name == "nt":
+        from . import _requests_windows
+
+        with _requests_windows.worker(command, environment, inherited_fds) as (process, handles):
+            if handles:
+                request = _unframe(frame, _REQUEST, _REQUEST_SCHEMA)
+                sinks = request["log_sinks"]
+                if [sink[0] for sink in sinks] != list(inherited_fds):
+                    raise ValueError("bounded Requests logging descriptors changed")
+                request["log_sinks"] = [
+                    (handle,) + sink[1:] for handle, sink in zip(handles, sinks, strict=True)
+                ]
+                frame = _frame(request, _REQUEST, _REQUEST_SCHEMA)
+            try:
+                output = _requests_windows.transfer(
+                    process, frame, _FRAME_LIMIT, lambda: _remaining(deadline_ns)
+                )
+                process.wait(timeout=_remaining(deadline_ns))
+            except subprocess.TimeoutExpired as error:
+                raise requests.Timeout("absolute Requests operation deadline expired") from error
+            except OSError as error:
+                if isinstance(error, requests.Timeout):
+                    raise
+                raise requests.ConnectionError("bounded Requests worker did not complete") from error
+            if process.returncode != 0:
+                raise requests.ConnectionError("bounded Requests worker did not complete")
+            return _unframe(output, _RESPONSE, _RESPONSE_SCHEMA)
+    if os.name != "posix":
+        raise RuntimeError("absolute Requests deadline owner requires private worker pipes")
     # Isolated children ignore PYTHONDONTWRITEBYTECODE. Preserve authenticated
     # installed package contents explicitly when importing the worker's owners.
     process = subprocess.Popen(
-        [sys.executable, "-I", "-B", __file__, "--worker"],
+        command,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         close_fds=True, bufsize=0, env=environment, pass_fds=inherited_fds,
     )
@@ -860,8 +902,8 @@ def send_bounded_request(*, session, method, url, headers, body, timeout, deadli
     Cleanup may add at most the owned-child termination/join grace (1.2 s).
     Unsupported Session behavior is rejected before a worker or socket exists.
     """
-    if os.name != "posix":
-        raise RuntimeError("absolute Requests deadline owner requires POSIX private pipes")
+    if os.name not in {"posix", "nt"}:
+        raise RuntimeError("absolute Requests deadline owner requires private worker pipes")
     _remaining(deadline_ns)
     alias = _alias_snapshot(alias_policy, alias_warning_hook, alias_logger)
     # Admit the complete request before duplicating sinks. Duplicates freeze the
@@ -971,6 +1013,8 @@ def _worker():
                               proxies=settings["proxies"], verify=settings["verify"], cert=settings["cert"]) as response:
                 result["status"] = response.status_code
                 result["headers"] = _pairs(response.headers, "response headers")
+                if response.status_code == 200 and "x-iroha-reject-code" in response.headers:
+                    raise ValueError("successful observation carried x-iroha-reject-code")
                 if response.status_code == 200 and response.headers.get("Content-Type", "").strip().lower() != request["media_type"]:
                     raise ValueError("unexpected response media type")
                 if "Set-Cookie" in response.headers:

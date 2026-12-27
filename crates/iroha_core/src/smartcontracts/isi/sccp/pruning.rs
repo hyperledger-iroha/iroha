@@ -14,6 +14,9 @@ const MAX_RETIREMENTS: usize = 8;
 /// offence index provides at most 31 exact, funded member probes per retained generation.
 /// The ascending selection and minimum-height scan are O(retained generations); §4.11
 /// bounds deletions, not visits, and Pending penalties can extend retention indefinitely.
+/// This runs in every block, so a visit reads scalars only: construction and restore
+/// validated the immutable keys, and validating them again would cost 31 subgroup checks for
+/// each retained generation.
 pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStorageAdmissionError> {
     let current = *store::committee_current::get(&*stx.world);
     // A degraded/uninitialized SCCP state grants no retirement authority.
@@ -25,7 +28,7 @@ pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStora
     let mut generations = [0_u64; MAX_RETIREMENTS];
     let mut count = 0;
     for (id, record) in store::committee_generations::iter(&*stx.world) {
-        if *id != record.generation || !record.is_well_formed() {
+        if *id != record.generation {
             return Err(ForgeryStorageError::Invalid.into());
         }
         if *id >= current || record.is_liable(current, clock) {
@@ -42,13 +45,14 @@ pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStora
             break;
         }
     }
-    // Generation numbers can have gaps. The anchor boundary is the minimum retained
-    // start height, not a successor assumption or the first remaining generation key.
+    // Generation numbers can have gaps. Every retained successor needs the original
+    // handoff at start_height - 1 to authenticate its destination installation.
     let first_height = store::committee_generations::iter(&*stx.world)
         .filter(|(id, _)| !generations[..count].contains(id))
         .map(|(_, record)| record.start_height)
         .min()
         .ok_or(ForgeryStorageError::Invalid)?;
+    let first_anchor = first_height.saturating_sub(1);
     let mut chunks = [0_u64; MAX_RETIREMENTS];
     let mut chunk_count = 0;
     for (chunk, _) in store::anchor_chunks::iter(&*stx.world) {
@@ -56,7 +60,7 @@ pub(super) fn prune(stx: &mut StateTransaction<'_, '_>) -> Result<(), StateStora
             .checked_add(1)
             .and_then(|n| n.checked_mul(4096))
             .ok_or(ForgeryStorageError::Invalid)?;
-        if last_height >= first_height && !cfg!(all(test, sumeragi_core_mutation = "HC293")) {
+        if last_height >= first_anchor && !cfg!(all(test, sumeragi_core_mutation = "HC293")) {
             break;
         }
         chunks[chunk_count] = *chunk;

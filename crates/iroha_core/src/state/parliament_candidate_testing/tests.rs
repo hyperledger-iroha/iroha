@@ -529,3 +529,89 @@ async fn candidate_testing_borrowed_and_user_executor_dispatch_cannot_inherit_di
         },
     );
 }
+
+#[tokio::test]
+async fn candidate_activation_grant_requires_exact_direct_original_and_testing_policy() {
+    use iroha_data_model::runtime::parliament_candidate_activation::parliament_candidate_activation_grant_v1;
+    let grant = parliament_candidate_activation_grant_v1();
+    let mut only_grant = config(false);
+    only_grant
+        .genesis_parameters
+        .push(Parameter::Custom(grant.clone()));
+    assert!(CertifiedTestChain::start(only_grant).is_err());
+    let mut malformed = config(true);
+    malformed
+        .genesis_parameters
+        .push(Parameter::Custom(CustomParameter::new(
+            grant.id().clone(),
+            Json::new("other module"),
+        )));
+    let opaque = CertifiedTestChain::start(malformed).unwrap();
+    assert!(
+        opaque
+            .state()
+            .view()
+            .world()
+            .smart_contract_state()
+            .get(&candidate_grant_path())
+            .is_none()
+    );
+
+    for granted in [false, true] {
+        let mut cfg = config(true);
+        if granted {
+            cfg.genesis_parameters
+                .push(Parameter::Custom(grant.clone()));
+        }
+        let chain = CertifiedTestChain::start(cfg).unwrap();
+        let header =
+            iroha_data_model::block::BlockHeader::new(2.try_into().unwrap(), None, None, 1_002, 0);
+        let mut block = chain.state().block(header);
+        let mut tx = block.transaction();
+        // An arbitrary later SetParameter is opaque even if it spells the grant exactly.
+        SetParameter::new(Parameter::Custom(grant.clone()))
+            .execute(chain.genesis_account(), &mut tx)
+            .unwrap();
+        assert_eq!(tx.world.parameters().custom().get(grant.id()), Some(&grant));
+        assert_eq!(
+            tx.world
+                .smart_contract_state()
+                .get(&candidate_grant_path())
+                .map(Vec::as_slice),
+            granted.then_some(chain.network_id().as_bytes().as_slice())
+        );
+    }
+}
+
+#[tokio::test]
+async fn candidate_activation_seal_rejects_injection_or_omission_independently_of_policy() {
+    use iroha_data_model::runtime::parliament_candidate_activation::parliament_candidate_activation_grant_v1;
+    let grant = Parameter::Custom(parliament_candidate_activation_grant_v1());
+    for granted in [true, false] {
+        let mut cfg = config(true);
+        if granted {
+            cfg.genesis_parameters.push(grant.clone());
+        }
+        let prepared = CertifiedTestChain::prepare(cfg).unwrap();
+        let original = prepared.genesis.block();
+        let mut block = prepared.state.block(original.header());
+        block.world.set_parameter_for_testing(parameter()).unwrap();
+        assert_eq!(validate_genesis_output(original, &block).is_ok(), !granted);
+        block
+            .world
+            .set_parameter_for_testing(grant.clone())
+            .unwrap();
+        assert_eq!(validate_genesis_output(original, &block).is_ok(), !granted);
+        block
+            .world
+            .smart_contract_state
+            .insert(candidate_grant_path(), vec![0; 32]);
+        assert!(validate_genesis_output(original, &block).is_err());
+        let network = NetworkId::from_genesis_hash(original.hash());
+        block
+            .world
+            .smart_contract_state
+            .insert(candidate_grant_path(), network.as_bytes().to_vec());
+        assert_eq!(validate_genesis_output(original, &block).is_ok(), granted);
+    }
+}

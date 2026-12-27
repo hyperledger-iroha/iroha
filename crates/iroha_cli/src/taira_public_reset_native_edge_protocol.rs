@@ -1,4 +1,4 @@
-//! Native edge custody passed only from the authenticated Darwin dispatcher.
+//! Native edge custody passed only from the authenticated Linux dispatcher.
 //!
 //! Rust verifies signatures and the complete cross-host checkpoint chain. The
 //! maintained native helper receives inherited, retained descriptors and checks
@@ -67,8 +67,6 @@ pub(super) struct NativeEdgeCapabilityV1 {
     pub(super) incumbent: host_pair::SignedNativeEdgeCaptureV1,
     pub(super) incumbent_nginx_request: NativePublicFileV1,
     pub(super) nginx_apply_plan: NativePublicFileV1,
-    pub(super) forwarding_plan: NativePublicFileV1,
-    pub(super) forwarding_identity_receipt: NativePublicFileV1,
 }
 
 impl NativeEdgeCapabilityV1 {
@@ -83,8 +81,6 @@ impl NativeEdgeCapabilityV1 {
             || captured.guard_sha256 != native.guard_sha256
             || self.incumbent.claims.helper_source_closure_sha256
                 != self.helper_source_closure_sha256
-            || self.forwarding_plan != self.incumbent.claims.forwarding_plan
-            || self.forwarding_identity_receipt != self.incumbent.claims.forwarding_identity_receipt
         {
             return Err(eyre!(
                 "native edge capability changes its actual native custodian or captured helper closure"
@@ -98,12 +94,7 @@ impl NativeEdgeCapabilityV1 {
             &claims.authorization_nonce,
             &claims.next_genesis_hash,
         )?;
-        for reference in [
-            &self.incumbent_nginx_request,
-            &self.nginx_apply_plan,
-            &self.forwarding_plan,
-            &self.forwarding_identity_receipt,
-        ] {
+        for reference in [&self.incumbent_nginx_request, &self.nginx_apply_plan] {
             reference.validate_public(native.owner_uid)?;
             if reference.file.identity.uid != native.owner_uid
                 || reference.file.identity.mode != 0o600
@@ -162,8 +153,8 @@ impl NativeNginxCompletionPlanV1 {
             || self.completion_journal_basename != "native-completion.ndjson"
             || plan.get("schema").and_then(Value::as_str)
                 != Some("iroha.taira.native-nginx-apply.plan.v1")
-            || plan.get("host_kind").and_then(Value::as_str) != Some("macos")
-            || plan.get("provider").and_then(Value::as_str) != Some("macstadium-dublin")
+            || plan.get("host_kind").and_then(Value::as_str) != Some("linux")
+            || plan.get("provider").and_then(Value::as_str) != Some("ovh")
         {
             return Err(eyre!(
                 "native completion plan has another canonical publisher corridor"
@@ -480,7 +471,8 @@ pub(super) struct RetainedPublicRefV1 {
 pub(super) struct NativeParentV1 {
     pub(super) pid: u32,
     pub(super) uid: u32,
-    pub(super) started: String,
+    pub(super) start_ticks: u64,
+    pub(super) boot_id: String,
     pub(super) executable: RetainedPublicRefV1,
 }
 
@@ -858,7 +850,7 @@ pub(super) fn fixture_capability(
         nonce,
         genesis,
     );
-    let mut apply = incumbent.claims.forwarding_plan.clone();
+    let mut apply = incumbent.claims.native_guard.clone();
     apply.file.path = format!(
         "{}/native-nginx-apply-plan.json",
         hosts.native_edge.custody_root
@@ -875,8 +867,6 @@ pub(super) fn fixture_capability(
         captured_hosts: hosts.clone(),
         host_pair_sha256: hosts.digest().unwrap(),
         helper_source_closure_sha256: host_pair::helper_source_closure_sha256(),
-        forwarding_plan: incumbent.claims.forwarding_plan.clone(),
-        forwarding_identity_receipt: incumbent.claims.forwarding_identity_receipt.clone(),
         incumbent,
         incumbent_nginx_request: incumbent_request,
         nginx_apply_plan: apply,

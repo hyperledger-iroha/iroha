@@ -22,9 +22,7 @@ class IosDemoStartSafetyTest(unittest.TestCase):
         for option in (
             "--config",
             "--artifacts",
-            "--artifacts-dir",
             "--telemetry-profile",
-            "--profile",
         ):
             with self.subTest(option=option):
                 result = subprocess.run(
@@ -38,14 +36,25 @@ class IosDemoStartSafetyTest(unittest.TestCase):
                 self.assertIn(f"{option} requires a value", result.stderr)
                 self.assertNotIn("unbound variable", result.stderr)
 
+    def test_undocumented_option_aliases_are_rejected(self) -> None:
+        for option in ("--artifacts-dir", "--profile"):
+            with self.subTest(option=option):
+                result = subprocess.run(
+                    ["bash", str(SCRIPT), option, "example", "--help"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"Unknown option: {option}", result.stderr)
+
     def test_state_fields_and_credentials_flow_without_real_cargo(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             artifacts = root / "artifacts"
             fake_bin = root / "bin"
             fake_bin.mkdir()
-            config = root / "accounts.json"
-            config.write_text("{}\n", encoding="utf-8")
+            config = REPO_ROOT / "examples/ios/NoritoDemoXcode/Configs/SampleAccounts.json"
 
             node_log = root / "node.log"
             cargo_marker = root / "fake-cargo-ran"
@@ -133,14 +142,13 @@ printf 'demo_metric 1\\n' > "$output"
                 [
                     "bash",
                     str(SCRIPT),
-                    "--config",
-                    str(config),
                     "--artifacts",
                     str(artifacts),
                     "--telemetry-profile",
                     "test-profile",
                     "--exit-after-ready",
                 ],
+                cwd=root,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -160,6 +168,9 @@ printf 'demo_metric 1\\n' > "$output"
                 f"{result.stderr}\nrunner log:\n{runner_diagnostics}",
             )
             self.assertTrue(cargo_marker.is_file())
+            self.assertIn(
+                f"--config {config}", cargo_args.read_text(encoding="utf-8")
+            )
             self.assertIn(
                 f"--state {state_file}", cargo_args.read_text(encoding="utf-8")
             )

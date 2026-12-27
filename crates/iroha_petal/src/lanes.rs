@@ -8,30 +8,30 @@
 //! |------|-------|----------|------|--------|
 //! | `D` dots | 240 ring slots × 1 bit | 30 B | 19 B | 11 B |
 //! | `F0`–`F3` petals | 840 field cells of one sector × 1 bit | 105 B | 83 B | 22 B |
-//! | `T0`–`T3` turns | 360 lit petals of one sector × 2 bits | 90 B | 68 B | 22 B |
+//! | `T0`–`T3` turns | 360–424 lit petals of one sector × 2 bits | 90–106 B | 68 B | 22–38 B |
 //!
 //! The katakana tiles of the bands above and below the square carry four more lanes (see
 //! [`crate::kana`]). Bit order is most-significant-bit first.
 
 use crate::kana::{KANA_TILE_COUNT, KanaSymbol, pilot_symbols, set_kana_symbols};
-use crate::layout::{
-    D_BITS, FIELD_CELLS, KANA_BANDS, SECTORS, SlotRole, TOTAL_SLOTS, data_slots, sector_cells,
-    slot_roles,
-};
+use crate::layout::{D_BITS, FIELD_CELLS, KANA_BANDS, RINGS, SECTORS, TOTAL_SLOTS, sector_cells};
 use crate::prng::Xorshift32;
 use crate::rs::{ReedSolomon, RsError};
-use crate::turns::{TURN_WORD, carrier_order, carrier_position, carriers, turn_label};
+use crate::turns::{
+    TURN_WORD, carrier_order, carrier_position, carriers, extra_parity, physical_carriers,
+    turn_label,
+};
 
 /// Length of an atom in bytes.
 pub const ATOM_LEN: usize = 16;
 /// Bytes of the per-lane header (`tag`, `frame` high, `frame` low).
 pub const LANE_HEADER_LEN: usize = 3;
-/// Atoms carried by lane `D` on frames that do not carry a beacon.
+/// Atoms carried by lane `D` when the rings do not carry a beacon.
 pub const D_ATOMS: usize = 1;
-/// Atoms carried by each field lane.
+/// Atom slots per field lane. One sector uses its last slot for a beacon.
 pub const FIELD_ATOMS: usize = 5;
 /// Most atoms one frame can carry (the four field lanes and lane `D`).
-pub const ATOMS_PER_FRAME: usize = SECTORS * FIELD_ATOMS + D_ATOMS;
+pub const ATOMS_PER_FRAME: usize = SECTORS * FIELD_ATOMS - 1 + D_ATOMS;
 
 /// Codeword length of lane `D` in bytes.
 pub const D_WORD: usize = D_BITS / 8;
@@ -105,7 +105,7 @@ impl Lane {
         self.word_len() - self.parity_len()
     }
 
-    /// Atoms carried (lane `D`: on frames without a beacon).
+    /// Atom slots before reserving space for beacons.
     #[must_use]
     pub const fn atoms(self) -> usize {
         match self {
@@ -199,6 +199,24 @@ pub struct FrameCells {
     pub kana: [KanaSymbol; KANA_TILE_COUNT],
 }
 
+// Both kinds of lane store their most significant bit first. Slots after the
+// end of the word are spares and never contribute to the packed bytes.
+fn place_word(cells: &mut [bool], slots: &[usize], word: &[u8]) {
+    for (bit, &slot) in slots[..word.len() * 8].iter().enumerate() {
+        cells[slot] = word[bit / 8] & (1 << (7 - bit % 8)) != 0;
+    }
+}
+
+fn pack_word<const N: usize>(cells: &[bool], slots: &[usize]) -> [u8; N] {
+    let mut word = [0; N];
+    for (bit, &slot) in slots[..N * 8].iter().enumerate() {
+        if cells[slot] {
+            word[bit / 8] |= 1 << (7 - bit % 8);
+        }
+    }
+    word
+}
+
 impl FrameCells {
     /// Builds the cells from the transmitted codewords of lane `D` and the four field lanes, with
     /// every petal unturned (see [`Self::set_turns`]) and only the pilots set among the katakana
@@ -210,21 +228,14 @@ impl FrameCells {
     pub fn from_words(d: &[u8], fields: [&[u8]; SECTORS]) -> Self {
         assert_eq!(d.len(), D_WORD);
         let mut dots = [false; TOTAL_SLOTS];
-        for (slot, role) in slot_roles().into_iter().enumerate() {
-            dots[slot] = match role {
-                SlotRole::Gate => true,
-                SlotRole::Data(bit) => {
-                    d[usize::from(bit) / 8] >> (7 - usize::from(bit) % 8) & 1 == 1
-                }
-                SlotRole::Guard | SlotRole::Spare => false,
-            };
+        for &slot in RINGS.gates.iter().flatten() {
+            dots[slot] = true;
         }
+        place_word(&mut dots, &RINGS.data, d);
         let mut petals = [false; FIELD_CELLS];
         for (sector, word) in fields.into_iter().enumerate() {
             assert_eq!(word.len(), FIELD_WORD);
-            for (bit, &cell) in sector_cells(sector).iter().take(FIELD_WORD * 8).enumerate() {
-                petals[cell] = word[bit / 8] >> (7 - bit % 8) & 1 == 1;
-            }
+            place_word(&mut petals, sector_cells(sector), word);
         }
         Self {
             dots,
@@ -256,16 +267,23 @@ impl FrameCells {
             for &cell in carrier_order(sector) {
                 self.turns[cell] = 0;
             }
-            let Some(chosen) = carriers(&self.petals, sector) else {
+            let Some(chosen) = physical_carriers(&self.petals, sector) else {
                 continue;
             };
-            for (index, cell) in chosen.into_iter().enumerate() {
+            let (core, extra) = chosen.split_at(crate::turns::TURN_CARRIERS);
+            for (index, &cell) in core.iter().enumerate() {
                 self.turns[cell] = carrier_position(word, index);
+            }
+            if !extra.is_empty() {
+                let parity = extra_parity(sector as u8, word);
+                for (index, &cell) in extra.iter().enumerate() {
+                    self.turns[cell] = carrier_position(&parity, index);
+                }
             }
         }
     }
 
-    /// Packs the turns of the carriers of sector `sector` into its turn codeword, or `None` when
+    /// Packs the turns of the carriers of sector `sector` into its core turn codeword, or `None` when
     /// the sector has too few lit petals to carry one.
     #[must_use]
     pub fn turn_word(&self, sector: usize) -> Option<[u8; TURN_WORD]> {
@@ -280,31 +298,20 @@ impl FrameCells {
     /// Packs the data dots into a lane `D` codeword.
     #[must_use]
     pub fn d_word(&self) -> [u8; D_WORD] {
-        let mut word = [0u8; D_WORD];
-        for (bit, slot) in data_slots().into_iter().enumerate() {
-            if self.dots[slot] {
-                word[bit / 8] |= 1 << (7 - bit % 8);
-            }
-        }
-        word
+        pack_word(&self.dots, &RINGS.data)
     }
 
     /// Packs the petals of sector `sector` into its field codeword.
     #[must_use]
     pub fn field_word(&self, sector: usize) -> [u8; FIELD_WORD] {
-        let mut word = [0u8; FIELD_WORD];
-        for (bit, &cell) in sector_cells(sector).iter().take(FIELD_WORD * 8).enumerate() {
-            if self.petals[cell] {
-                word[bit / 8] |= 1 << (7 - bit % 8);
-            }
-        }
-        word
+        pack_word(&self.petals, sector_cells(sector))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{SlotRole, slot_roles};
 
     fn field_data(seed: u8) -> Vec<u8> {
         (0..FIELD_DATA as u8)
@@ -317,7 +324,7 @@ mod tests {
         assert_eq!(D_WORD, 30);
         assert_eq!((D_DATA, FIELD_DATA), (19, 83));
         assert_eq!(SPARE_SECTOR_CELLS, 4);
-        assert_eq!(ATOMS_PER_FRAME, 21);
+        assert_eq!(ATOMS_PER_FRAME, 20);
     }
 
     #[test]

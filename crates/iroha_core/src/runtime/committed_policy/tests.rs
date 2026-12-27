@@ -16,7 +16,7 @@ use iroha_data_model::{
         definition::{DefinitionDescriptorV1, RestrictionEntryV1, RestrictionV1},
         lifecycle::{
             ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1, RestrictionKindV1, RootScopeV1,
-            RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1, committee_digest,
+            RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1,
         },
     },
 };
@@ -148,8 +148,8 @@ fn stored(state: &State, name: &str) -> Option<CustomParameter> {
 
 /// Record `change` as scheduled and attested by every validator.
 fn schedule(world: &World, change: &ChangeSetV1) {
-    let committee = committee();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -169,7 +169,6 @@ fn schedule(world: &World, change: &ChangeSetV1) {
             change_set: change.id().unwrap(),
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).unwrap(),
             tested_checkpoint: 1,
             valid_from: 0,
             valid_until: u64::MAX,
@@ -797,4 +796,54 @@ fn the_parameter_definitions_never_join_the_published_baseline() {
             Some(DefinitionDescriptorV1::Parameter(_))
         ));
     }
+}
+
+#[test]
+fn deployment_route_activates_disabled_and_must_be_cleared_before_retirement() {
+    use iroha_data_model::deployment_route_policy::DeploymentRoutePolicyV1 as Route;
+    let state = state();
+    let digest = state.execution_policy_digest_v1().unwrap();
+    let route = Route {
+        dataspace_id: 19,
+        physical_lane: 3,
+        ownership_generation: 2,
+    };
+    let read = || {
+        deployment_route_parameter(&selection(&state), state.world.parameters.view().get()).cloned()
+    };
+    set(&state, [route.into_custom_parameter()]).unwrap();
+    assert_eq!(read(), None);
+    activate(&state, 2);
+    assert_eq!(
+        read(),
+        Some(Route::protocol_default().into_custom_parameter())
+    );
+    assert!(
+        set(
+            &state,
+            [Route {
+                physical_lane: 0,
+                ..route
+            }
+            .into_custom_parameter()]
+        )
+        .is_err()
+    );
+    set(&state, [route.into_custom_parameter()]).unwrap();
+    assert_eq!(read(), Some(route.into_custom_parameter()));
+    assert_eq!(state.execution_policy_digest_v1().unwrap(), digest);
+    let early = retire(&state, &DEPLOYMENT_ROUTE_POLICY, 3);
+    schedule(&state.world, &early);
+    assert_eq!(
+        start_block(&state.world, 3, &early),
+        ChangeSetStatusV1::Lapsed(3)
+    );
+    set(&state, [Route::protocol_default().into_custom_parameter()]).unwrap();
+    let retirement = retire(&state, &DEPLOYMENT_ROUTE_POLICY, 4);
+    schedule(&state.world, &retirement);
+    assert_eq!(
+        start_block(&state.world, 4, &retirement),
+        ChangeSetStatusV1::Activated(4)
+    );
+    assert_eq!(read(), None);
 }

@@ -128,15 +128,45 @@ fn encoder_sink_paths_produce_identical_bytes() {
     serialize_to_buffer(&value, &mut buffered).expect("serialize through buffer sink");
     let mut erased = Vec::new();
     serialize_to_writer(&value, &mut erased).expect("serialize through erased writer sink");
-    let mut byte_sink = ByteSink::with_headroom(8, 0);
+    let mut byte_sink = ByteSink::with_headroom(8, Header::SIZE);
     let mut encoder = Encoder::for_byte_sink(&mut byte_sink);
     value
         .serialize(&mut encoder)
-        .expect("serialize through checksum sink");
-    let checksummed = byte_sink.into_inner();
+        .expect("serialize after reserved header");
     assert_eq!(buffered, value.to_le_bytes());
     assert_eq!(erased, buffered);
-    assert_eq!(checksummed, buffered);
+    assert_eq!(byte_sink.payload(), buffered);
+    assert_eq!(byte_sink.checksum(), crc64(&buffered));
+    assert_eq!(&byte_sink.into_inner()[..Header::SIZE], &[0; Header::SIZE]);
+}
+
+#[test]
+fn slices_and_streams_enforce_the_same_varint_boundaries() {
+    for value in [0, 127, 128, (1 << 63) - 1, 1 << 63, u64::MAX] {
+        let mut bytes = Vec::new();
+        write_varint_len_to_vec(&mut bytes, value);
+        let length = bytes.len();
+        assert_eq!(length, varint_encoded_len(value));
+        bytes.push(42);
+        assert_eq!(decode_varint_from_slice(&bytes).unwrap(), (value, length));
+        let mut reader = stream::DigestingReader::new(bytes.as_slice(), bytes.len(), crc64(&bytes));
+        assert_eq!(reader.read_prefix(true).unwrap(), value);
+        assert_eq!(reader.available(), 1);
+    }
+    for last in [0, 2, 0x7f, 0x80, 0xff] {
+        let mut bytes = [0x80; 11];
+        bytes[9] = last;
+        assert!(matches!(
+            decode_varint_from_slice(&bytes),
+            Err(Error::LengthMismatch)
+        ));
+        let mut reader = stream::DigestingReader::new(bytes.as_slice(), bytes.len(), crc64(&bytes));
+        assert!(matches!(
+            reader.read_prefix(true),
+            Err(Error::LengthMismatch)
+        ));
+        assert_eq!(reader.available(), 1);
+    }
 }
 #[test]
 fn encoder_erased_sink_propagates_write_errors() {
@@ -305,10 +335,46 @@ fn payload_stream_reads_zstd_payload() {
     let compressed = zstd::encode_all(Cursor::new(payload.clone()), 0).expect("compress payload");
     let cursor = Cursor::new(compressed);
     let mut stream =
-        stream::PayloadStream::new(cursor, Compression::Zstd).expect("create zstd stream");
+        stream::PayloadStream::new(cursor, Compression::Zstd, 0, None).expect("create zstd stream");
     let mut decoded = Vec::new();
     Read::read_to_end(&mut stream, &mut decoded).expect("read zstd payload");
     assert_eq!(decoded, payload);
+}
+#[test]
+fn stream_scratch_initializes_new_storage_and_charges_only_replacements() {
+    struct InspectReader;
+    impl std::io::Read for InspectReader {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            // A safe Read implementation can inspect its destination before filling it.
+            assert_eq!(bytes.as_ptr().align_offset(64), 0);
+            if bytes.len() == 2 {
+                assert_eq!(bytes, &[7, 7], "reuse the previous allocation");
+            } else {
+                assert!(bytes.iter().all(|&byte| byte == 0));
+            }
+            bytes.fill(7);
+            Ok(bytes.len())
+        }
+    }
+    let mut scratch = stream::AlignedScratch::default();
+    let mut reader = stream::DigestingReader::new(InspectReader, 16, crc64(&[7; 16]));
+    with_decode_limits_scope(DecodeLimits::new(8, 16, 8, 12, 4), || {
+        for len in [0, 4, 2, 8] {
+            let bytes = scratch
+                .read_exact(&mut reader, len, 64)
+                .expect("read element");
+            assert_eq!(bytes, &[7; 8][..len]);
+        }
+        assert!(matches!(
+            scratch.read_exact(&mut reader, 9, 64),
+            Err(Error::TotalAllocationExceeded {
+                attempted: 21,
+                limit: 12
+            })
+        ));
+        assert_eq!(scratch.read_exact(&mut reader, 2, 64).unwrap(), &[7, 7]);
+    });
+    reader.verify().expect("only successful reads count");
 }
 #[test]
 fn decode_field_canonical_reports_scalar_consumed() {
@@ -1230,6 +1296,24 @@ fn to_bytes_in_matches_to_bytes() {
     assert!(out.capacity() >= cap);
 }
 #[test]
+fn prefixed_frame_preserves_exact_transport_reservation() {
+    let prefix = [0x35; 113];
+    for len in [1, 127, 128, 1024, 256 * 1024] {
+        let value = vec![0x42_u8; len];
+        let frame = to_bytes(&value).unwrap();
+        let total = prefix.len() + frame.len() + 16;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"prior contents");
+        let allocation = out.as_ptr();
+        to_bytes_in_with_prefix(&value, &mut out, &prefix).unwrap();
+        assert_eq!(&out[..prefix.len()], &prefix);
+        assert_eq!(&out[prefix.len()..], frame);
+        out.extend_from_slice(&[0; 16]);
+        assert_eq!(out.as_ptr(), allocation);
+        assert_eq!(out.capacity(), total);
+    }
+}
+#[test]
 fn byte_sink_with_headroom_from_preserves_capacity() {
     let mut buf = Vec::with_capacity(2048);
     buf.extend_from_slice(&[1u8, 2, 3, 4]);
@@ -1321,6 +1405,66 @@ fn bounded_frame_matches_canonical_bytes_at_exact_limit() {
     assert_eq!(bounded, canonical);
     assert_eq!(bounded.capacity(), bounded.len());
 }
+
+#[test]
+fn bounded_frame_admission_owns_exact_layout_and_preserves_logical_charges() {
+    let value = vec![3_u64, 5, 8, 13];
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let expected = to_bytes(&value).unwrap();
+        let exact = expected.len();
+        let pool = iroha_allocation::AllocationBudget::new(exact);
+        let limits = DecodeLimits::new(128, 4096, 128, exact, 64);
+        let (frame, usage) = with_decode_limits_measured(limits, || {
+            to_bytes_bounded_with_admission(&value, exact, |layout| {
+                assert_eq!(layout, Layout::array::<u8>(exact).unwrap());
+                pool.try_reserve(layout)
+            })
+            .unwrap()
+        });
+        assert_eq!(frame.as_slice(), expected);
+        assert_eq!(frame.bytes.capacity(), exact);
+        assert_eq!(usage.total_allocated_bytes(), exact);
+        assert_eq!(pool.reserved_bytes(), exact);
+        drop(frame);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn bounded_frame_admission_follows_protocol_and_logical_limits_before_output() {
+    let value = 37_u64;
+    let exact = encoded_frame_len(&value).unwrap();
+    let calls = Cell::new(0);
+    let refuse = |layout: Layout| {
+        calls.set(calls.get() + 1);
+        Err::<(), _>(layout)
+    };
+    assert!(matches!(
+        to_bytes_bounded_with_admission(&value, exact - 1, refuse),
+        Err(BoundedFrameError::Encoding(
+            BoundedEncodeError::FrameTooLarge { .. }
+        ))
+    ));
+    let limits = DecodeLimits::new(128, 4096, 128, exact - 1, 64);
+    with_decode_limits_scope(limits, || {
+        assert!(matches!(
+            to_bytes_bounded_with_admission(&value, exact, refuse),
+            Err(BoundedFrameError::Encoding(BoundedEncodeError::Serialization(
+                Error::TotalAllocationExceeded { attempted, limit }
+            ))) if attempted == exact as u64 && limit == (exact - 1) as u64
+        ));
+    });
+    assert_eq!(calls.get(), 0);
+    let (result, usage) =
+        with_decode_limits_measured(crate::canonical_decode_limits(exact), || {
+            to_bytes_bounded_with_admission(&value, exact, refuse)
+        });
+    assert!(matches!(result, Err(BoundedFrameError::Admission(layout))
+        if layout == Layout::array::<u8>(exact).unwrap()));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(usage.total_allocated_bytes(), exact);
+}
 #[test]
 fn bounded_frame_rejects_one_byte_below_real_count_before_second_pass() {
     use std::cell::Cell;
@@ -1372,6 +1516,21 @@ fn bounded_frame_rejects_second_pass_growth_past_counted_capacity() {
         Err(BoundedEncodeError::Serialization(Error::LengthMismatch))
     ));
     assert_eq!(value.0.get(), 2);
+    value.0.set(0);
+    let pool = iroha_allocation::AllocationBudget::new(exact);
+    let result = to_bytes_bounded_with_admission(&value, exact, |layout| {
+        assert_eq!(value.0.get(), 1);
+        pool.try_reserve(layout)
+    });
+    assert!(matches!(
+        result,
+        Err(BoundedFrameError::Encoding(
+            BoundedEncodeError::Serialization(Error::LengthMismatch)
+        ))
+    ));
+    assert_eq!(value.0.get(), 2);
+    assert_eq!(pool.peak_reserved_bytes(), exact);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 #[test]
 fn bounded_frame_rejects_second_pass_shrinkage() {
@@ -1810,10 +1969,12 @@ fn sequence_decoders_reject_zero_length_header_for_nonempty_element() {
         ));
         let mut decoded = Vec::new();
         assert!(matches!(
-            decode_sequence_elements::<(String, Vec<u8>), _>(&payload, |value| {
-                decoded.push(value);
-                Ok(())
-            }),
+            SequenceHeader::read(&payload)
+                .unwrap()
+                .decode_elements::<(String, Vec<u8>)>(|value| {
+                    decoded.push(value);
+                    Ok(())
+                }),
             Err(Error::LengthMismatch)
         ));
         assert!(decoded.is_empty(), "rejected elements must not be emitted");
@@ -1938,20 +2099,20 @@ fn option_roundtrip_respects_compact_flags() {
 fn payload_without_padding_preserves_aligned_slice() {
     let payload = vec![0xAA, 0xBB, 0xCC, 0xDD];
     let view =
-        payload_without_leading_padding(payload.as_slice(), payload.len(), 0).expect("aligned");
+        payload_without_leading_padding(payload.as_slice(), payload.len(), 0..=0).expect("aligned");
     assert_eq!(view, payload.as_slice());
 }
 #[test]
 fn payload_without_padding_trims_alignment_prefix() {
     let padded = vec![0, 0, 0, 1, 2, 3, 4];
     let view =
-        payload_without_leading_padding(&padded, 4, 3).expect("padding trimmed successfully");
+        payload_without_leading_padding(&padded, 4, 0..=3).expect("padding trimmed successfully");
     assert_eq!(view, &padded[3..]);
 }
 #[test]
 fn payload_without_padding_rejects_nonzero_prefix() {
     let padded = vec![1, 0, 0, 1, 2, 3, 4];
-    let err = payload_without_leading_padding(&padded, 4, 3)
+    let err = payload_without_leading_padding(&padded, 4, 0..=3)
         .expect_err("nonzero padding should be rejected");
     assert!(matches!(err, Error::LengthMismatch));
 }
@@ -1959,21 +2120,27 @@ fn payload_without_padding_rejects_nonzero_prefix() {
 fn payload_without_padding_exact_accepts_expected_padding() {
     let padded = vec![0, 0, 0xAA, 0xBB];
     let view =
-        payload_without_leading_padding_exact(&padded, 2, 2).expect("exact padding should trim");
+        payload_without_leading_padding(&padded, 2, 2..=2).expect("exact padding should trim");
     assert_eq!(view, &padded[2..]);
+    for expected in [1, 3] {
+        assert!(matches!(
+            payload_without_leading_padding(&padded, 2, expected..=expected),
+            Err(Error::LengthMismatch)
+        ));
+    }
 }
 #[test]
 fn payload_without_padding_exact_rejects_nonzero_padding() {
     let padded = vec![1, 0, 0xAA, 0xBB];
-    let err = payload_without_leading_padding_exact(&padded, 2, 2)
+    let err = payload_without_leading_padding(&padded, 2, 2..=2)
         .expect_err("nonzero padding should be rejected");
     assert!(matches!(err, Error::LengthMismatch));
 }
 #[test]
 fn payload_without_padding_rejects_short_slice() {
     let data = vec![1, 2];
-    let err = payload_without_leading_padding(&data, 3, 0).expect_err("length mismatch");
-    matches!(err, Error::LengthMismatch);
+    let err = payload_without_leading_padding(&data, 3, 0..=0).expect_err("length mismatch");
+    assert!(matches!(err, Error::LengthMismatch));
 }
 #[test]
 fn payload_without_padding_rejects_excess_prefix() {
@@ -1982,7 +2149,7 @@ fn payload_without_padding_rejects_excess_prefix() {
     let mut with_prefix = Vec::new();
     with_prefix.extend_from_slice(&padded);
     with_prefix.extend_from_slice(&payload);
-    let err = payload_without_leading_padding(&with_prefix, payload.len(), 4)
+    let err = payload_without_leading_padding(&with_prefix, payload.len(), 0..=4)
         .expect_err("excess padding should be rejected");
     assert!(matches!(err, Error::LengthMismatch));
 }
@@ -2031,6 +2198,52 @@ fn from_bytes_rejects_reserved_layout_flag() {
     ));
     reset_decode_state();
 }
+#[test]
+fn owned_plain_frame_charges_only_the_validated_payload_once() {
+    let frame = crate::encode_canonical(&37_u64).unwrap();
+    let mut corrupt = frame.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 8, 4), || {
+        assert!(matches!(
+            from_compressed_bytes::<u64>(&corrupt),
+            Err(Error::ChecksumMismatch)
+        ));
+        let owned = from_compressed_bytes::<u64>(&frame).unwrap();
+        assert_eq!(owned.try_deserialize().unwrap(), 37);
+        assert_eq!(
+            from_bytes::<u64>(&frame)
+                .unwrap()
+                .try_deserialize()
+                .unwrap(),
+            37
+        );
+        assert!(matches!(
+            reserve_decode_allocation(1),
+            Err(Error::TotalAllocationExceeded {
+                attempted: 9,
+                limit: 8
+            })
+        ));
+    });
+}
+
+#[test]
+fn owned_plain_frame_refuses_before_copy_under_a_short_enclosing_budget() {
+    let frame = crate::encode_canonical(&37_u64).unwrap();
+    with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 7, 4), || {
+        let refusal = classify_decode_attempt(|| from_compressed_bytes::<u64>(&frame).map(drop))
+            .expect_err("the owned payload needs eight bytes");
+        assert_eq!(refusal.kind(), DecodeAttemptErrorKind::EnclosingLimit);
+        assert_eq!(
+            refusal.error().decode_resource_error(),
+            Some(DecodeResourceError::TotalAllocationExceeded {
+                attempted: 8,
+                limit: 7
+            })
+        );
+    });
+}
+
 #[test]
 fn from_compressed_bytes_rejects_trailing_bytes() {
     let value: u64 = 0x1111_2222_3333_4444;
@@ -2171,7 +2384,7 @@ fn read_len_readers_honor_compact_flags() {
         assert_eq!(len_slice, 3);
         assert_eq!(hdr_slice, 1, "varint header should consume one byte");
     }
-    // Sequence headers are fixed-width in v1.
+    // Both minor-0 layouts have fixed-width sequence counts.
     let mut seq_fixed = Vec::new();
     seq_fixed.extend_from_slice(&3u64.to_le_bytes());
     seq_fixed.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
@@ -2182,8 +2395,9 @@ fn read_len_readers_honor_compact_flags() {
         assert_eq!(seq_len_slice, 3);
         assert_eq!(seq_hdr_slice, 8);
         let _seq_payload = PayloadCtxGuard::enter(&seq_fixed);
+        let slice = payload_slice(Archived::<()>::start_of(&seq_fixed)).expect("sequence payload");
         let (seq_len_marker, seq_hdr_marker) =
-            read_seq_len_at(Archived::<()>::start_of(&seq_fixed)).expect("sequence len marker");
+            read_seq_len_slice(slice).expect("sequence len marker");
         assert_eq!(seq_len_marker, 3);
         assert_eq!(seq_hdr_marker, 8);
     }
@@ -2293,21 +2507,32 @@ fn signed_primitive_roundtrip() {
     assert_eq!(value, decoded);
 }
 #[test]
-fn btreemap_entry_slices_returns_expected_windows() {
-    let keys = [1u8, 2, 3, 4];
-    let values = [10u8, 11, 12];
-    let (key_slice, value_slice) =
-        super::btreemap_entry_slices(&keys, &values, 1, 3, 0, 2, 0).expect("slices");
-    assert_eq!(key_slice, &[2, 3]);
-    assert_eq!(value_slice, &[10, 11]);
-}
-#[test]
-fn btreemap_entry_slices_detects_out_of_bounds() {
-    let keys = [1u8, 2];
-    let values = [3u8, 4];
-    let err = super::btreemap_entry_slices(&keys, &values, 0, 3, 0, 1, 0)
-        .expect_err("slice bounds check");
-    assert!(matches!(err, Error::LengthMismatch));
+fn map_entry_visitor_decodes_exact_key_and_value_windows() {
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let mut bytes = Vec::new();
+        write_seq_len(&mut bytes, 1).unwrap();
+        for field in [[2, 3], [10, 11]] {
+            write_len(&mut bytes, 2).unwrap();
+            bytes.extend_from_slice(&field);
+        }
+        let end = bytes.len();
+        bytes.push(0xff);
+        let mut entries = Vec::new();
+        let result = decode_map_entries::<u16, u16, _>(&bytes, |key, value| {
+            entries.push((key.to_le_bytes(), value.to_le_bytes()));
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), (1, end));
+        assert_eq!(entries, [([2, 3], [10, 11])]);
+
+        for truncated in 0..end {
+            let result = decode_map_entries::<u16, u16, _>(&bytes[..truncated], |_, _| {
+                panic!("cannot emit a partial entry")
+            });
+            assert!(matches!(result, Err(Error::LengthMismatch)));
+        }
+    }
 }
 #[test]
 fn collection_decoders_handle_u8_element_sequences_directly() {
@@ -2365,23 +2590,50 @@ fn collection_and_map_encoded_lengths_match_payloads() {
         assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
         assert_eq!(value.encoded_len_exact(), Some(bytes.len()));
     }
-    reset_decode_state();
-    assert_lengths(&VecDeque::from([1_u16, 2, 3]));
-    assert_lengths(&LinkedList::from([4_u16, 5, 6]));
-    assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
-    assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
-    assert_lengths(&HashSet::from([13_u16, 14, 15]));
-    assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
-    assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
-    let _guard = DecodeFlagsGuard::enter(0);
-    assert_lengths(&VecDeque::from([1_u16, 2, 3]));
-    assert_lengths(&LinkedList::from([4_u16, 5, 6]));
-    assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
-    assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
-    assert_lengths(&HashSet::from([13_u16, 14, 15]));
-    assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
-    assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
-    reset_decode_state();
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        assert_lengths(&VecDeque::from([1_u16, 2, 3]));
+        assert_lengths(&LinkedList::from([4_u16, 5, 6]));
+        assert_lengths(&BinaryHeap::from([7_u16, 8, 9]));
+        assert_lengths(&BTreeSet::from([10_u16, 11, 12]));
+        assert_lengths(&HashSet::from([13_u16, 14, 15]));
+        assert_lengths(&BTreeMap::from([(1_u16, 2_u32), (3, 4)]));
+        assert_lengths(&HashMap::from([(5_u16, 6_u32), (7, 8)]));
+        assert_lengths(&[1_u8; 128]);
+        assert_lengths(&[1_u16; 128]);
+        for len in [0, 127, 128, 256] {
+            let bytes = vec![7_u8; len];
+            assert_lengths(&bytes);
+            assert_lengths(&VecDeque::from(bytes));
+        }
+    }
+}
+
+#[test]
+fn a_child_hint_never_becomes_an_exact_collection_size() {
+    struct HintOnly;
+    impl SerializePayload for HintOnly {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            7u8.serialize(writer)
+        }
+        fn encoded_len_hint(&self) -> Option<usize> {
+            Some(1)
+        }
+    }
+    fn check(value: &dyn SerializePayload) {
+        assert_eq!(
+            value.encoded_len_hint(),
+            Some(encoded_payload_len(value).unwrap())
+        );
+        assert_eq!(value.encoded_len_exact(), None);
+    }
+    for flags in [0, header_flags::COMPACT_LEN, DENSE_LAYOUT_CODE] {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        check(&[HintOnly]);
+        check(&vec![HintOnly]);
+        check(&BTreeMap::from([(4u8, HintOnly)]));
+        check(&(Some(Box::new(HintOnly)), Result::<u8, _>::Err(HintOnly)));
+    }
 }
 #[test]
 fn array_and_tuple_serialization_use_compact_element_lengths() {
@@ -2431,7 +2683,7 @@ fn tuple_serialization_preserves_explicit_flags_in_nested_containers() {
         reset_decode_state();
         let (tuple_payload, expected_payload) = {
             let _guard = DecodeFlagsGuard::enter(flags);
-            assert_eq!(tuple_serialization_flags(), flags);
+            assert_eq!(effective_layout_flags(), flags);
 
             let first = serialize(&value.0);
             let second = serialize(&value.1);
@@ -2462,78 +2714,118 @@ fn tuple_serialization_preserves_explicit_flags_in_nested_containers() {
     }
     reset_decode_state();
 }
-#[test]
-fn string_and_result_lengths_match_compact_payloads() {
-    use std::{borrow::Cow, rc::Rc, sync::Arc};
-    let _guard = DecodeFlagsGuard::enter(header_flags::COMPACT_LEN);
-    let value = String::from("ok");
-    let mut string_bytes = Vec::new();
-    serialize_to_buffer(&value, &mut string_bytes).expect("serialize string");
-    assert_eq!(string_bytes, [2, b'o', b'k']);
-    assert_eq!(value.encoded_len_hint(), Some(string_bytes.len()));
-    assert_eq!(value.encoded_len_exact(), Some(string_bytes.len()));
-    let borrowed = "ok";
-    let mut borrowed_bytes = Vec::new();
-    serialize_to_buffer(&borrowed, &mut borrowed_bytes).expect("serialize &str");
-    assert_eq!(borrowed_bytes, string_bytes);
-    assert_eq!(borrowed.encoded_len_hint(), Some(borrowed_bytes.len()));
-    assert_eq!(borrowed.encoded_len_exact(), Some(borrowed_bytes.len()));
-    let cow: Cow<'_, str> = Cow::Borrowed("ok");
-    let mut cow_bytes = Vec::new();
-    serialize_to_buffer(&cow, &mut cow_bytes).expect("serialize cow str");
-    assert_eq!(cow_bytes, string_bytes);
-    assert_eq!(cow.encoded_len_hint(), Some(cow_bytes.len()));
-    assert_eq!(cow.encoded_len_exact(), Some(cow_bytes.len()));
-    let boxed_str = String::from("ok").into_boxed_str();
-    let mut boxed_str_bytes = Vec::new();
-    serialize_to_buffer(&boxed_str, &mut boxed_str_bytes).expect("serialize box str");
-    assert_eq!(boxed_str_bytes, string_bytes);
-    assert_eq!(boxed_str.encoded_len_hint(), Some(boxed_str_bytes.len()));
-    assert_eq!(boxed_str.encoded_len_exact(), Some(boxed_str_bytes.len()));
-    let boxed = Box::new(String::from("ok"));
-    let mut boxed_bytes = Vec::new();
-    serialize_to_buffer(&boxed, &mut boxed_bytes).expect("serialize boxed string");
-    assert_eq!(boxed_bytes, [3, 2, b'o', b'k']);
-    assert_eq!(boxed.encoded_len_hint(), Some(boxed_bytes.len()));
-    assert_eq!(boxed.encoded_len_exact(), Some(boxed_bytes.len()));
-    let rc = Rc::new(String::from("ok"));
-    let mut rc_bytes = Vec::new();
-    serialize_to_buffer(&rc, &mut rc_bytes).expect("serialize rc string");
-    assert_eq!(rc_bytes, boxed_bytes);
-    assert_eq!(rc.encoded_len_hint(), Some(rc_bytes.len()));
-    assert_eq!(rc.encoded_len_exact(), Some(rc_bytes.len()));
-    let arc = Arc::new(String::from("ok"));
-    let mut arc_bytes = Vec::new();
-    serialize_to_buffer(&arc, &mut arc_bytes).expect("serialize arc string");
-    assert_eq!(arc_bytes, boxed_bytes);
-    assert_eq!(arc.encoded_len_hint(), Some(arc_bytes.len()));
-    assert_eq!(arc.encoded_len_exact(), Some(arc_bytes.len()));
-    let some = Some(String::from("ok"));
-    let mut some_bytes = Vec::new();
-    serialize_to_buffer(&some, &mut some_bytes).expect("serialize option some");
-    assert_eq!(some_bytes, [1, 3, 2, b'o', b'k']);
-    assert_eq!(some.encoded_len_hint(), Some(some_bytes.len()));
-    assert_eq!(some.encoded_len_exact(), Some(some_bytes.len()));
-    let none: Option<String> = None;
-    let mut none_bytes = Vec::new();
-    serialize_to_buffer(&none, &mut none_bytes).expect("serialize option none");
-    assert_eq!(none_bytes, [0]);
-    assert_eq!(none.encoded_len_hint(), Some(none_bytes.len()));
-    assert_eq!(none.encoded_len_exact(), Some(none_bytes.len()));
-    let ok: Result<String, String> = Ok(value);
-    let mut ok_bytes = Vec::new();
-    serialize_to_buffer(&ok, &mut ok_bytes).expect("serialize result ok");
-    assert_eq!(ok_bytes, [0, 3, 2, b'o', b'k']);
-    assert_eq!(ok.encoded_len_hint(), Some(ok_bytes.len()));
-    assert_eq!(ok.encoded_len_exact(), Some(ok_bytes.len()));
-    let err: Result<String, String> = Err(String::from("no"));
-    let mut err_bytes = Vec::new();
-    serialize_to_buffer(&err, &mut err_bytes).expect("serialize result err");
-    assert_eq!(err_bytes, [1, 3, 2, b'n', b'o']);
-    assert_eq!(err.encoded_len_hint(), Some(err_bytes.len()));
-    assert_eq!(err.encoded_len_exact(), Some(err_bytes.len()));
-    reset_decode_state();
+// These fixtures fit in one varint byte. Construct the expected payloads
+// independently of the serializer and its length helpers.
+fn short_field(layout: WireLayout, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 128);
+    let mut bytes = match layout {
+        WireLayout::Fixed => (body.len() as u64).to_le_bytes().to_vec(),
+        WireLayout::Compact | WireLayout::Dense => vec![body.len() as u8],
+    };
+    bytes.extend_from_slice(body);
+    bytes
 }
+
+#[track_caller]
+fn assert_payload_lengths(value: &dyn SerializePayload, expected: &[u8]) {
+    let mut bytes = Vec::new();
+    serialize_to_buffer(value, &mut bytes).unwrap();
+    assert_eq!(bytes, expected);
+    assert_eq!(value.encoded_len_hint(), Some(bytes.len()));
+    assert_eq!(value.encoded_len_exact(), Some(bytes.len()));
+}
+
+#[test]
+fn string_and_result_lengths_match_all_layouts() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let text = short_field(layout, b"ok");
+        assert_payload_lengths(&String::from("ok"), &text);
+        assert_payload_lengths(&"ok", &text);
+        assert_payload_lengths(&Cow::Borrowed("ok"), &text);
+        assert_payload_lengths(&Cow::<str>::Owned(String::from("ok")), &text);
+        assert_payload_lengths(&Box::<str>::from("ok"), &text);
+
+        // Box<str> is the string itself. Box<String>, Rc and Arc frame a child.
+        let child = short_field(layout, &text);
+        assert_payload_lengths(&Box::new(String::from("ok")), &child);
+        assert_payload_lengths(&Rc::new(String::from("ok")), &child);
+        assert_payload_lengths(&Arc::new(String::from("ok")), &child);
+
+        let tagged = |tag, body: &[u8]| [&[tag][..], body].concat();
+        let error = short_field(layout, &short_field(layout, b"no"));
+        assert_payload_lengths(&Some(String::from("ok")), &tagged(1, &child));
+        assert_payload_lengths(&None::<String>, &[0]);
+        assert_payload_lengths(&Ok::<_, String>(String::from("ok")), &tagged(0, &child));
+        assert_payload_lengths(&Err::<String, _>(String::from("no")), &tagged(1, &error));
+    }
+}
+
+#[test]
+fn cell_lengths_follow_the_current_payload_and_layout() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let number = Cell::new(None::<u32>);
+        assert_payload_lengths(&number, &[0]);
+        number.set(Some(42));
+        let mut expected = vec![1];
+        expected.extend(short_field(layout, &42_u32.to_le_bytes()));
+        assert_payload_lengths(&number, &expected);
+
+        let text = Cell::new("");
+        assert_payload_lengths(&text, &short_field(layout, b""));
+        text.set("雪");
+        assert_payload_lengths(&text, &short_field(layout, "雪".as_bytes()));
+    }
+}
+
+#[test]
+fn cell_preserves_unknown_payload_lengths() {
+    #[derive(Clone, Copy)]
+    struct Unhinted(u32);
+    impl SerializePayload for Unhinted {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            self.0.serialize(writer)
+        }
+    }
+
+    let cell = Cell::new(Unhinted(42));
+    assert_eq!(cell.encoded_len_hint(), None);
+    assert_eq!(cell.encoded_len_exact(), None);
+}
+
+#[test]
+fn archived_cow_borrows_text_and_preserves_typed_errors() {
+    fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
+        with_payload_ctx(bytes, || Cow::try_deserialize(Archived::start_of(bytes)))
+    }
+
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let bytes = short_field(layout, "雪".as_bytes());
+        let value = decode(&bytes).unwrap();
+        assert!(matches!(value, Cow::Borrowed("雪")));
+        assert_eq!(value.as_ptr(), bytes[bytes.len() - "雪".len()..].as_ptr());
+
+        assert!(matches!(
+            decode(&bytes[..bytes.len() - 1]),
+            Err(Error::LengthMismatch)
+        ));
+        assert!(matches!(
+            decode(&short_field(layout, &[0xff])),
+            Err(Error::InvalidUtf8)
+        ));
+        let limits = DecodeLimits::new(8, 2, 8, 8, 8);
+        assert!(matches!(
+            with_decode_limits(limits, || decode(&bytes)),
+            Err(Error::FieldLengthExceeded {
+                length: 3,
+                limit: 2
+            })
+        ));
+    }
+}
+
 #[test]
 fn float_roundtrip() {
     let f32_val: f32 = 3.5;
@@ -2545,6 +2837,44 @@ fn float_roundtrip() {
     let decoded: f64 = decode_from_bytes(&bytes).unwrap();
     assert_eq!(f64_val, decoded);
 }
+
+#[test]
+fn exact_vec_uses_precharged_storage_and_reports_capacity_overflow() {
+    let bytes = size_of::<[u32; 3]>();
+    let (_, usage) = with_decode_limits_measured(DecodeLimits::new(0, 0, 0, bytes, 1), || {
+        reserve_decode_allocation(bytes).unwrap();
+        let values = try_exact_vec::<u32>(3).unwrap();
+        assert!(values.is_empty());
+        assert_eq!(values.capacity(), 3);
+        assert_eq!(try_exact_vec::<u32>(0).unwrap().capacity(), 0);
+        assert_eq!(try_exact_vec::<()>(3).unwrap().capacity(), usize::MAX);
+        assert!(matches!(
+            try_exact_vec::<u8>(usize::MAX),
+            Err(Error::AllocationFailed { bytes }) if bytes == limit_to_u64(usize::MAX)
+        ));
+    });
+    assert_eq!(usage.total_allocated_bytes(), bytes);
+}
+
+#[test]
+fn owned_string_charges_only_the_validated_payload_and_keeps_exact_capacity() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for text in ["", "a", "東京🦀"] {
+            let mut bytes = Vec::new();
+            serialize_to_buffer(&text, &mut bytes).unwrap();
+            let limits = DecodeLimits::new(0, text.len(), 0, text.len(), 1);
+            let (result, usage) =
+                with_decode_limits_measured(limits, || String::decode_from_slice(&bytes));
+            let (owned, used) = result.unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(owned, text);
+            assert_eq!(owned.capacity(), text.len());
+            assert_eq!(usage.total_allocated_bytes(), text.len());
+        }
+    }
+}
+
 #[test]
 fn string_roundtrip() {
     let value = String::from("norito");
@@ -3134,13 +3464,13 @@ fn vec_u8_decode_rejects_len_prefixed_elements() {
     reset_decode_state();
 }
 #[test]
-fn encode_seq_payloads_counts_and_keeps_layout() {
+fn element_sequence_counts_and_keeps_layout() {
     let items: Vec<Vec<u8>> = vec![vec![1, 2], vec![3], vec![4, 5, 6]];
     for flags in [0, header_flags::COMPACT_LEN] {
         let _guard = DecodeFlagsGuard::enter(flags);
         let mut out = Vec::new();
         let mut encoder = Encoder::for_buffer(&mut out);
-        encode_seq_payloads::<Vec<u8>, _>(&mut encoder, items.iter())
+        write_element_sequence::<Vec<u8>, _>(&mut encoder, items.iter())
             .expect("encode length-prefixed seq");
         let mut expected = (items.len() as u64).to_le_bytes().to_vec();
         for item in &items {
@@ -3153,13 +3483,13 @@ fn encode_seq_payloads_counts_and_keeps_layout() {
     }
 }
 #[test]
-fn encode_slice_payloads_matches_length_prefixed_layout() {
+fn write_element_slice_matches_length_prefixed_layout() {
     let items = [0x0102_u16, 0x0304_u16, 0x0506_u16];
     for flags in [0, header_flags::COMPACT_LEN] {
         let _guard = DecodeFlagsGuard::enter(flags);
         let mut out = Vec::new();
         let mut encoder = Encoder::for_buffer(&mut out);
-        encode_slice_payloads(&mut encoder, &items).expect("encode length-prefixed slice");
+        write_element_slice(&mut encoder, &items).expect("encode length-prefixed slice");
         let mut expected = 3_u64.to_le_bytes().to_vec();
         for item in items {
             write_len_to_vec_with_flags(&mut expected, 2, flags);

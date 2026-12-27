@@ -1416,10 +1416,24 @@ mod tests {
         let file = File::create(&path).expect("create sparse lock");
         file.set_len(MUSUBI_MAX_CONSUMER_LOCK_BYTES_V1 + 1)
             .expect("size sparse lock");
+        // A retained Windows reader must first exclude concurrent writers.
+        #[cfg(windows)]
         assert!(matches!(
             LockfileV1::read(&path),
-            Err(LockfileError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            Err(LockfileError::Io(error)) if error.raw_os_error() == Some(32)
         ));
+        drop(file);
+        let Err(LockfileError::Io(error)) = LockfileV1::read(&path) else {
+            panic!("the oversized lock must be rejected before parsing");
+        };
+        #[cfg(windows)]
+        {
+            // iroha_fs rejects an extent above the requested read bound.
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "file exceeds the read bound");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
     #[test]
     fn read_rejects_invalid_utf8_as_invalid_data() {

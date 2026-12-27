@@ -318,6 +318,43 @@ fn retention_authority_is_all_or_nothing_and_rejects_test_marked_handles() {
     }
 }
 #[test]
+fn archive_admits_over_256_compact_assignment_rows_and_bounds_each_page() {
+    let policy = valid_archive_policy()
+        .replace(
+            "max_orders_per_provider = 4",
+            "max_orders_per_provider = 300",
+        )
+        .replace(
+            "max_total_orders_per_anchor = 16",
+            "max_total_orders_per_anchor = 300",
+        );
+    let archive = parse_overlay(&enabled_overlay(&policy))
+        .unwrap()
+        .torii
+        .sorafs_storage
+        .provider_ingest_runtime
+        .unwrap()
+        .finalized_archive;
+    assert_eq!(archive.max_total_orders_per_anchor, 300);
+    let defaults = parse_overlay(&enabled_overlay(""))
+        .unwrap()
+        .torii
+        .sorafs_storage
+        .provider_ingest_runtime
+        .unwrap()
+        .finalized_archive;
+    assert!(defaults.max_total_orders_per_anchor >= 86 * 3);
+    let error = parse_overlay(&enabled_overlay(
+        &policy.replace("max_record_bytes = 8388608", "max_record_bytes = 524288"),
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains("maximum page capacity must fit max_record_bytes"),
+        "{error}"
+    );
+}
+
+#[test]
 fn archive_policy_rejects_unsafe_roots_and_inconsistent_bounds() {
     for (policy, expected) in [
         (

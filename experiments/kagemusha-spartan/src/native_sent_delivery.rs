@@ -120,6 +120,25 @@ impl NativeEngine {
         credit_status: &'a [u8],
         parameters: &AuthenticatedParameters,
     ) -> Result<VerifiedSentDelivery<'a>> {
+        self.verify_sent_delivery_with_decisions(
+            prepared,
+            released,
+            open_request,
+            credit_status,
+            parameters,
+            engine::ReceiverDecisions::Discard,
+        )
+    }
+
+    pub(in crate::native) fn verify_sent_delivery_with_decisions<'a>(
+        &self,
+        prepared: &PreparedOperation,
+        released: &CompletedOperation,
+        open_request: &'a [u8],
+        credit_status: &'a [u8],
+        parameters: &AuthenticatedParameters,
+        decisions: engine::ReceiverDecisions<'_>,
+    ) -> Result<VerifiedSentDelivery<'a>> {
         let ExactOperationWitness::Send(send) = prepared.witness.as_ref() else {
             return Err(Error::AuthorityMismatch(
                 "delivery requires a released Send",
@@ -141,8 +160,13 @@ impl NativeEngine {
                 "delivery released Send descriptor",
             ));
         }
-        let (outcome, receiver) =
-            self.verify_credit_status_evidence(credit_status, open_request, &payment, parameters)?;
+        let (outcome, receiver) = self.verify_credit_status_evidence(
+            credit_status,
+            open_request,
+            &payment,
+            parameters,
+            decisions,
+        )?;
         Ok(VerifiedSentDelivery {
             open_request,
             credit_status,

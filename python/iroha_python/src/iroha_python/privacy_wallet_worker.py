@@ -6,6 +6,10 @@ only in opaque handles, canonical public intent/plan bytes, and public signed
 transaction results.  The Rust process owns all credential reads, decoding,
 proving, signing, single-use custody, and zeroization.
 
+The role vault accepts a mutable wrapping key as a raw pipe suffix. It exposes
+public profiles and accounts. Command 19 constructs unsigned setup instructions
+for the selected public pool or credential record.
+
 This IPWW controller preserves the eleven generic protocols and adds the explicitly
 selected Ironwood profile and purpose-separated atomic private-settlement commands. ZK-X509 uses its
 separately authenticated, profile-owned worker transport and is intentionally
@@ -21,7 +25,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
+import re
 import secrets
 import stat
 import struct
@@ -30,7 +36,10 @@ import threading
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from iroha_python import Instruction
 
 PRIVACY_WALLET_WORKER_PROTOCOL_VERSION_V1 = 1
 PRIVACY_WALLET_WORKER_MAX_FRAME_BYTES_V1 = 34 * 1_024 * 1_024
@@ -97,6 +106,9 @@ class PrivacyWalletWorkerCommandV1(IntEnum):
     SCAN_IRONWOOD_RECEIPTS_WITH_VIEWING_KEY = 13
     IMPORT_IRONWOOD_DEPOSIT = 14
     IMPORT_IRONWOOD_DEPOSIT_SEED = 15
+    OPEN_ROLE_VAULT = 16
+    ROLE_VAULT_STATUS = 17
+    BUILD_PUBLIC_SETUP = 19
 
 
 class PrivacyWalletWorkerErrorCodeV1(IntEnum):
@@ -137,6 +149,26 @@ class PrivacyWalletWorkerErrorCodeV1(IntEnum):
 
 class PrivacyWalletWorkerErrorV1(RuntimeError):
     """Local fail-closed controller or authenticated-wire rejection."""
+
+
+class PrivacyWalletRoleVaultLockedV1(PrivacyWalletWorkerErrorV1):
+    """The worker recognized the status command and has no open role vault."""
+
+
+class PrivacyWalletRoleVaultOpenV1(TypedDict):
+    """Compiled public profiles returned by a successful role vault open."""
+
+    network_id: str
+    profiles: list[dict[str, str]]
+
+
+class PrivacyWalletRoleVaultStatusV1(TypedDict):
+    """Public Ed25519 role inventory, without native action authorization."""
+
+    network_id: str
+    wallets: list[dict[str, str]]
+    protocols: list[dict[str, str | bool]]
+    pending_actions: list[object]
 
 
 class PrivacyWalletWorkerRemoteErrorV1(PrivacyWalletWorkerErrorV1):
@@ -339,7 +371,7 @@ class _Cursor:
 class PrivacyWalletWorkerControllerV1:
     """Thin authenticated controller for one isolated Rust worker process."""
 
-    __slots__ = ("_auth_key", "_closed", "_lock", "_next_sequence", "_process")
+    __slots__ = ("_auth_key", "_closed", "_lock", "_next_sequence", "_process", "_role_vault")
 
     def __init__(
         self,
@@ -378,6 +410,7 @@ class PrivacyWalletWorkerControllerV1:
         self._closed = False
         self._lock = threading.RLock()
         self._next_sequence = 1
+        self._role_vault: tuple[str, int, tuple[str, ...]] | None = None
         try:
             _, launched_identity = _require_worker_executable(
                 executable, expected_worker_sha256
@@ -386,7 +419,7 @@ class PrivacyWalletWorkerControllerV1:
                 raise PrivacyWalletWorkerErrorV1(
                     "native privacy wallet worker changed while it was started"
                 )
-            process.stdin.write(auth_key)
+            _write_all(process.stdin, auth_key)
             process.stdin.flush()
         except (BrokenPipeError, OSError, ValueError, PrivacyWalletWorkerErrorV1) as error:
             self._abort()
@@ -416,6 +449,161 @@ class PrivacyWalletWorkerControllerV1:
             cursor.finish()
         except PrivacyWalletWorkerErrorV1 as error:
             raise self._malformed(str(error)) from error
+
+    def open_role_vault(
+        self, *, vault_dir: str | os.PathLike[str], network_id: bytes, chain_discriminant: int,
+        wallet_ids: list[str] | tuple[str, ...], create: bool, vault_key: bytearray,
+    ) -> PrivacyWalletRoleVaultOpenV1:
+        """Open an existing vault or explicitly create a new one in an empty directory.
+
+        Pass a dedicated 32-byte wrapping key buffer. It is erased on return,
+        including on failure. The ordered role IDs are part of the vault identity.
+        """
+        if type(vault_key) is not bytearray:
+            raise TypeError("vault_key must be a mutable bytearray")
+        try:
+            if len(vault_key) != 32 or not any(vault_key):
+                raise ValueError("vault_key must contain 32 nonzero-bound bytes")
+            path = _require_credential_path(vault_dir)
+            if ".." in path.parts:
+                raise ValueError("vault_dir cannot contain parent traversal")
+            network = _require_nonzero_bytes(network_id, _DIGEST_BYTES_V1, "network_id")
+            if network[-1] & 1 != 1:
+                raise ValueError("network_id must be a canonical genesis hash")
+            if type(chain_discriminant) is not int or not 0 <= chain_discriminant <= 65535:
+                raise ValueError("chain_discriminant must be an unsigned 16-bit integer")
+            if type(create) is not bool:
+                raise TypeError("create must be a boolean")
+            if type(wallet_ids) not in (list, tuple) or not 1 <= len(wallet_ids) <= 64:
+                raise ValueError("wallet_ids must contain 1 to 64 roles")
+            roles = tuple(wallet_ids)
+            if (any(type(role) is not str or not re.fullmatch("[a-z][a-z0-9_]{0,63}", role) for role in roles)
+                    or tuple(sorted(set(roles))) != roles):
+                raise ValueError("wallet_ids must be distinct canonical role names in sorted order")
+            public = json.dumps({
+                "chain_discriminant": chain_discriminant, "create": create, "network_id": network.hex(),
+                "vault_dir": str(path), "wallet_ids": roles,
+            }, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()
+            with self._lock:
+                if self._role_vault is not None:
+                    raise PrivacyWalletWorkerErrorV1("a role vault is already open")
+                result = self._role_exchange(PrivacyWalletWorkerCommandV1.OPEN_ROLE_VAULT, public, vault_key)
+                if (set(result) != {"network_id", "profiles"} or result["network_id"] != network.hex()
+                        or not _valid_role_profiles(result["profiles"])):
+                    raise self._malformed("invalid role vault profile response")
+                self._role_vault = network.hex(), chain_discriminant, roles
+                return {"network_id": result["network_id"], "profiles": result["profiles"]}
+        finally:
+            _zeroize(vault_key)
+
+    def role_vault_status(self) -> PrivacyWalletRoleVaultStatusV1:
+        """Read fresh public identities. Before opening, raise PrivacyWalletRoleVaultLockedV1."""
+        with self._lock:
+            result = self._role_exchange(PrivacyWalletWorkerCommandV1.ROLE_VAULT_STATUS, b"{}")
+            if self._role_vault is None or not _valid_role_status(result, *self._role_vault):
+                raise self._malformed("invalid role vault status response")
+            return {"network_id": result["network_id"], "wallets": result["wallets"],
+                    "protocols": result["protocols"], "pending_actions": result["pending_actions"]}
+
+    def _setup_context(self, network_id: bytes) -> tuple[str, int]:
+        if self._closed:
+            raise PrivacyWalletWorkerErrorV1("privacy wallet worker session is closed")
+        if self._role_vault is None:
+            raise PrivacyWalletRoleVaultLockedV1("the role vault is locked")
+        selected, prefix, _ = self._role_vault
+        network = _require_nonzero_bytes(network_id, _DIGEST_BYTES_V1, "network_id").hex()
+        if network != selected:
+            raise ValueError("network_id differs from the open role vault")
+        return network, prefix
+
+    def _checked_setup(
+        self, network: str, public: bytes, instruction: Instruction,
+    ) -> Instruction:
+        wire = instruction.to_norito_bytes()
+        if type(wire) is not bytes or not wire:
+            raise PrivacyWalletWorkerErrorV1("invalid native public setup instruction")
+        result = self._role_exchange(PrivacyWalletWorkerCommandV1.BUILD_PUBLIC_SETUP, public)
+        if result != {"network_id_hex": network, "instruction_hex": wire.hex()}:
+            raise self._malformed("public setup response differs from the selected instruction")
+        return instruction
+
+    def build_public_setup(
+        self, *, network_id: bytes, protocol: str, setup_step: str, public_params: dict,
+    ) -> Instruction:
+        """Build one unsigned, typed public setup for the open role vault.
+
+        Includes only selected public data. The native SDK and isolated worker
+        must independently agree on the exact instruction and network. This
+        operation never signs, submits, provisions roles or authorizes actions.
+        """
+        with self._lock:
+            network, prefix = self._setup_context(network_id)
+            if type(protocol) is not str or type(setup_step) is not str or type(public_params) is not dict:
+                raise TypeError("expected a protocol, setup step and public parameter object")
+            # Freeze nested lists before invoking native code. A caller changing
+            # its dictionary cannot substitute data between the two encoders.
+            public = json.dumps({
+                "protocol": protocol, "setup_step": setup_step,
+                "network_id_hex": network, "public_params": public_params,
+            }, separators=(",", ":"), ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+            if len(public) > 16 * 1024:
+                raise ValueError("public setup exceeds the role vault frame limit")
+            params = json.dumps(json.loads(public)["public_params"], separators=(",", ":"),
+                                ensure_ascii=False, sort_keys=True)
+            from iroha_python import Instruction
+
+            instruction = Instruction.privacy_public_setup_v1(
+                protocol=protocol, setup_step=setup_step, public_params_json=params,
+                chain_discriminant=prefix,
+            )
+            return self._checked_setup(network, public, instruction)
+
+    def build_orchard_pool(
+        self, *, network_id: bytes, pool_id_hex: str, asset: str, reserve_account: str,
+    ) -> Instruction:
+        """Build an unsigned Global Orchard bootstrap for the open vault's network.
+
+        The native SDK validates the public selections using the vault's chain
+        prefix. Return its instruction only when the worker independently
+        produces the same framed Norito bytes. This grants no execution rights.
+        """
+        with self._lock:
+            network, prefix = self._setup_context(network_id)
+            if any(type(value) is not str for value in (pool_id_hex, asset, reserve_account)):
+                raise TypeError("Orchard pool, asset and reserve account must be strings")
+
+            from iroha_python import Instruction
+
+            instruction = Instruction.bootstrap_privacy_orchard_pool(
+                pool_id_hex=pool_id_hex, asset=asset, reserve_account=reserve_account,
+                chain_discriminant=prefix,
+            )
+            public = json.dumps({
+                "protocol": "orchard-halo2-actions-v1", "setup_step": "bootstrap_pool",
+                "network_id_hex": network,
+                "public_params": {
+                    "pool_id_hex": pool_id_hex, "asset": asset, "reserve_account": reserve_account,
+                },
+            }, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()
+            return self._checked_setup(network, public, instruction)
+
+    def _role_exchange(
+        self, command: PrivacyWalletWorkerCommandV1, public: bytes, secret: bytearray | None = None,
+    ) -> dict:
+        try:
+            response = self._exchange(command, public, secret=secret)
+            if len(response) > 128 * 1024:
+                raise ValueError
+            body = json.loads(response.decode("utf-8"), object_pairs_hook=_distinct_role_fields)
+        except (PrivacyWalletWorkerErrorV1, ValueError, RecursionError):
+            raise self._malformed("role vault exchange failed") from None
+        if isinstance(body, dict):
+            if set(body) == {"ok", "result"} and body["ok"] is True and isinstance(body["result"], dict):
+                return body["result"]
+            if (command == PrivacyWalletWorkerCommandV1.ROLE_VAULT_STATUS and self._role_vault is None
+                    and body.get("ok") is False and body == {"ok": False, "error": "privacy_vault_locked"}):
+                raise PrivacyWalletRoleVaultLockedV1("the role vault is locked")
+        raise self._malformed("role vault request was refused")
 
     def import_credential(
         self,
@@ -860,7 +1048,7 @@ class PrivacyWalletWorkerControllerV1:
                        else _encode_secret_frame(command, sequence, payload, secret, self._auth_key))
             try:
                 assert self._process.stdin is not None
-                self._process.stdin.write(encoded)
+                _write_all(self._process.stdin, encoded)
                 self._process.stdin.flush()
                 assert self._process.stdout is not None
                 response = _read_frame(self._process.stdout, self._auth_key)
@@ -1105,6 +1293,62 @@ class PrivacyWalletWorkerControllerV1:
             raise self._malformed(substituted) from None
 
 
+def _distinct_role_fields(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate role vault field")
+    return result
+
+
+def _valid_role_profiles(profiles: object) -> bool:
+    from iroha_python.privacy_catalog import PRIVACY_PROTOCOL_IDS_V1
+
+    if not isinstance(profiles, list) or len(profiles) > len(PRIVACY_PROTOCOL_IDS_V1):
+        return False
+    fields = {"parameter_id", "parameter_digest", "verifier_digest",
+              "statement_schema_digest", "engine_manifest_digest"}
+    # Only available profiles are returned, in the catalog's original order.
+    remaining = iter(PRIVACY_PROTOCOL_IDS_V1)
+    for profile in profiles:
+        if (not isinstance(profile, dict) or set(profile) != fields | {"protocol"}
+                or profile["protocol"] not in remaining
+                or any(not isinstance(profile[key], str) or not re.fullmatch("[0-9a-f]{64}", profile[key])
+                       or profile[key] == "0" * 64 for key in fields)):
+            return False
+    return True
+
+
+def _valid_role_status(result: dict, network: str, prefix: int, roles: tuple[str, ...]) -> bool:
+    from iroha_python.address import AccountAddress, CurveId
+    from iroha_python.privacy_catalog import PRIVACY_PROTOCOL_IDS_V1
+
+    if (set(result) != {"network_id", "wallets", "protocols", "pending_actions"}
+            or result["network_id"] != network or result["pending_actions"] != []):
+        return False
+    wallets, protocols = result["wallets"], result["protocols"]
+    if (not isinstance(wallets, list) or len(wallets) != len(roles)
+            or not isinstance(protocols, list) or len(protocols) != len(PRIVACY_PROTOCOL_IDS_V1)):
+        return False
+    for row, name in zip(protocols, PRIVACY_PROTOCOL_IDS_V1):
+        if (not isinstance(row, dict) or set(row) != {"protocol_id", "ready"}
+                or row["protocol_id"] != name or row["ready"] is not False):
+            return False
+    accounts = set()
+    for wallet, role in zip(wallets, roles):
+        if (not isinstance(wallet, dict) or set(wallet) != {"wallet_id", "role", "purpose", "account_id"}
+                or wallet["wallet_id"] != role or wallet["role"] != role
+                or wallet["purpose"] != "transaction_signing"):
+            return False
+        try:
+            account = _require_text(wallet["account_id"], _MAX_SIGNER_BYTES_V1, "account_id")
+            if AccountAddress.from_i105(account, prefix).curve != CurveId.ED25519:
+                return False
+        except (TypeError, ValueError, RuntimeError):
+            return False
+        accounts.add(account)
+    return len(accounts) == len(roles)
+
+
 def privacy_wallet_public_intent_digest_v1(canonical_public_intent: bytes) -> bytes:
     """Return the exact public-intent digest used by the Rust witness binding."""
 
@@ -1341,6 +1585,16 @@ def _encode_secret_frame(command, sequence, payload, secret, auth_key) -> bytear
         raise
 
 
+def _write_all(writer: IO[bytes], data: bytes | bytearray) -> None:
+    """Finish unbuffered pipe writes without copying secret-bearing suffixes."""
+    offset = 0
+    while offset < len(data):
+        written = writer.write(data if not offset else memoryview(data)[offset:])
+        if type(written) is not int or not 0 < written <= len(data) - offset:
+            raise OSError("invalid worker pipe write count")
+        offset += written
+
+
 def _read_exact(reader: IO[bytes], count: int) -> bytes:
     chunks = bytearray()
     while len(chunks) < count:
@@ -1451,6 +1705,9 @@ __all__ = [
     "PRIVACY_WALLET_WORKER_PROTOCOL_VERSION_V1",
     "PrivateSettlementPreparedProofV1",
     "PrivateSettlementWalletLeaseV1",
+    "PrivacyWalletRoleVaultLockedV1",
+    "PrivacyWalletRoleVaultOpenV1",
+    "PrivacyWalletRoleVaultStatusV1",
     "PrivacyWalletSignedActionV1",
     "PrivacyWalletWitnessBindingV1",
     "PrivacyWalletWitnessHandleV1",

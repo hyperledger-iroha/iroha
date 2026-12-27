@@ -159,8 +159,13 @@ impl NativeMultisigIntent {
             context.signer_public_key.algorithm() == Algorithm::Ed25519,
             "detached multisig authority must use Ed25519"
         );
+        // `AccountId::new(key) == signer` (`specs/account_id_commitment.md`
+        // section 6.2).
         ensure!(
-            context.signer_account_id.try_signatory() == Some(&context.signer_public_key),
+            context
+                .signer_account_id
+                .bind_signer_key(&context.signer_public_key)
+                .is_ok(),
             "detached multisig key does not control the exact signer"
         );
         context
@@ -619,7 +624,11 @@ impl NativePreparedMultisig {
         let transaction = self
             .builder
             .clone()
-            .build_with_signature(Signature::from_bytes(&signature_bytes));
+            .try_build_with_signature(
+                Signature::from_bytes(&signature_bytes),
+                &self.intent.context.signer_public_key,
+            )
+            .wrap_err("bind the detached signature to the admitted signer key")?;
         transaction
             .verify_signature()
             .wrap_err("verify exact detached multisig signature")?;
@@ -955,7 +964,10 @@ mod tests {
             let signed = prepared
                 .inspect_signed(&bytes, 1_002)
                 .expect("inspect signature");
-            let expected = builder.clone().build_with_signature(signature);
+            let expected = builder
+                .clone()
+                .try_build_with_signature(signature, key.public_key())
+                .expect("the fixture key controls the signer account");
             assert_eq!(signed.path(), intent.path());
             assert_eq!(signed.submit_bytes(), bytes);
             assert_eq!(

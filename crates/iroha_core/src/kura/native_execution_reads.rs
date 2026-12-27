@@ -203,8 +203,100 @@ impl NativeFrameRead<'_> {
         len: usize,
         pool: &iroha_allocation::AllocationBudget,
     ) -> Result<Option<NativeFrameBytes>> {
+        self.with_windows(admitted_wire_len, offset, len, pool, |_, first| Ok(first))?
+            .transpose()
+    }
+
+    /// Read a bounded series of exact windows under one original slot and journal fence.
+    /// The first window is funded before locking. Each following range is funded before
+    /// its own I/O. The selector must not reenter Kura or publish data before this returns.
+    /// A selector refusal returns its original cause without further storage work.
+    pub(crate) fn with_windows<T, E>(
+        &self,
+        admitted_wire_len: u64,
+        offset: u64,
+        len: usize,
+        pool: &iroha_allocation::AllocationBudget,
+        select: impl FnOnce(NativeFrameWindows<'_>, NativeFrameBytes) -> std::result::Result<T, E>,
+    ) -> Result<Option<std::result::Result<T, E>>> {
         self.binding
-            .read_window(self.kura, admitted_wire_len, offset, len, pool)
+            .with_windows(self.kura, admitted_wire_len, offset, len, pool, select)
+    }
+}
+
+/// A single admitted slot, borrowed only between two journal-image checks.
+/// No window or decoded value from this slot is authoritative on its own.
+pub(crate) struct NativeFrameWindows<'a> {
+    store: &'a mut BlockStore,
+    slot: BlockIndex,
+    height: u64,
+    pool: &'a iroha_allocation::AllocationBudget,
+}
+
+impl NativeFrameWindows<'_> {
+    pub(crate) fn wire_len(&self) -> u64 {
+        self.slot.length
+    }
+
+    pub(crate) fn read_window(
+        &mut self,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<NativeFrameBytes>> {
+        let bytes = Self::prepare(self.pool, self.height, self.slot.length, offset, len)?;
+        self.read_prepared(offset, bytes)
+    }
+
+    fn prepare(
+        pool: &iroha_allocation::AllocationBudget,
+        height: u64,
+        wire_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<NativeFrameDestination> {
+        if len == 0 {
+            return Err(Error::CanonicalBlockWireMismatch { height });
+        }
+        offset
+            .checked_add(u64::try_from(len)?)
+            .filter(|end| *end <= wire_len)
+            .ok_or(Error::CanonicalBlockWireMismatch { height })?;
+        let mut bytes = NativeFrameDestination::new(pool);
+        bytes.prepare(len, height)?;
+        Ok(bytes)
+    }
+
+    fn read_prepared(
+        &mut self,
+        offset: u64,
+        mut bytes: NativeFrameDestination,
+    ) -> Result<Option<NativeFrameBytes>> {
+        let store = &mut *self.store;
+        let slot = self.slot;
+        let height = self.height;
+        let wire_len = slot.length;
+        if slot.is_evicted() {
+            let read = Kura::read_regular_sidecar_range_into(
+                &store.path_to_blockchain,
+                &store.da_block_path(height),
+                &store.da_blocks_dir,
+                height,
+                wire_len,
+                offset,
+                bytes.as_mut(),
+            )?;
+            if !read {
+                return Ok(None);
+            }
+        } else {
+            let at = slot
+                .start
+                .checked_add(offset)
+                .ok_or(Error::CanonicalBlockWireMismatch { height })?;
+            store.read_block_data(at, bytes.as_mut())?;
+        }
+
+        Ok(Some(bytes.take_completed()))
     }
 }
 
@@ -351,16 +443,17 @@ impl NativeFrameBinding {
         })
     }
 
-    // One exact range of the same original slot. Backing is admitted first; the guards,
-    // journal binding and slot identity are then rechecked exactly as for a whole frame.
-    fn read_window(
+    // Recheck one admitted slot around all requested ranges. Do not hold a
+    // journal fence across different frames or an entire history traversal.
+    fn with_windows<T, E>(
         &self,
         kura: &Kura,
         admitted_wire_len: u64,
         offset: u64,
         len: usize,
         pool: &iroha_allocation::AllocationBudget,
-    ) -> Result<Option<NativeFrameBytes>> {
+        select: impl FnOnce(NativeFrameWindows<'_>, NativeFrameBytes) -> std::result::Result<T, E>,
+    ) -> Result<Option<std::result::Result<T, E>>> {
         pool.with_deferred_refund_notifications(|_| {
             let Self {
                 height,
@@ -371,16 +464,10 @@ impl NativeFrameBinding {
                 ..
             } = self;
             let (height, hash, wire_len, start) = (*height, *hash, *wire_len, *start);
-            if admitted_wire_len != wire_len || len == 0 {
+            if admitted_wire_len != wire_len {
                 return Err(Error::CanonicalBlockWireMismatch { height });
             }
-            offset
-                .checked_add(u64::try_from(len)?)
-                .filter(|end| *end <= wire_len)
-                .ok_or(Error::CanonicalBlockWireMismatch { height })?;
-            // A refused window must not take a storage guard or decode the durable marker.
-            let mut bytes = NativeFrameDestination::new(pool);
-            bytes.prepare(len, height)?;
+            let bytes = NativeFrameWindows::prepare(pool, height, wire_len, offset, len)?;
             let position = height - 1;
             let (mut prune_releases, mut canonical_releases) = (
                 kura.prune_lock.defer_notifications(),
@@ -406,25 +493,18 @@ impl NativeFrameBinding {
             if slot.length != wire_len || slot.start != start {
                 return Err(Error::CanonicalBlockWireMismatch { height });
             }
-            if slot.is_evicted() {
-                let read = Kura::read_regular_sidecar_range_into(
-                    &store.path_to_blockchain,
-                    &store.da_block_path(height),
-                    &store.da_blocks_dir,
-                    height,
-                    wire_len,
-                    offset,
-                    bytes.as_mut(),
-                )?;
-                if !read {
-                    return Ok(None);
-                }
-            } else {
-                let at = slot
-                    .start
-                    .checked_add(offset)
-                    .ok_or(Error::CanonicalBlockWireMismatch { height })?;
-                store.read_block_data(at, bytes.as_mut())?;
+            let mut windows = NativeFrameWindows {
+                store: &mut store,
+                slot,
+                height,
+                pool,
+            };
+            let Some(first) = windows.read_prepared(offset, bytes)? else {
+                return Ok(None);
+            };
+            let result = select(windows, first);
+            if result.is_err() {
+                return Ok(Some(result));
             }
             let confirmed = store.read_block_index(position)?;
             if store.read_exact_durable_index_count()? != count
@@ -438,7 +518,7 @@ impl NativeFrameBinding {
             {
                 return Err(Error::CanonicalBlockWireMismatch { height });
             }
-            Ok(Some(bytes.take_completed()))
+            Ok(Some(result))
         })
     }
 }
@@ -1399,6 +1479,25 @@ mod native_execution_read_tests {
                 assert!(bytes.belongs_to(&pool));
             }
             assert_eq!(pool.reserved_bytes(), 0, "every window is released");
+            // Two nonadjacent ranges fit one seven-byte grant when the selector
+            // drops the first range before requesting the second one.
+            let exact_pool = iroha_allocation::AllocationBudget::new(7);
+            let retained = source
+                .with_windows(length, 0, 7, &exact_pool, |mut windows, first| {
+                    assert_eq!(first.as_slice(), &wire[..7]);
+                    assert!(first.belongs_to(&exact_pool));
+                    drop(first);
+                    windows.read_window(middle as u64, 7)
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.as_slice(), &wire[middle..middle + 7]);
+            assert!(retained.belongs_to(&exact_pool));
+            assert_eq!(exact_pool.reserved_bytes(), 7);
+            drop(retained);
+            assert_eq!(exact_pool.reserved_bytes(), 0);
             // One byte past the slot, an empty window and a changed admitted slot are refused.
             for (offset, len, admitted) in [
                 (wire.len() - 1, 2, length),
@@ -1413,6 +1512,63 @@ mod native_execution_read_tests {
             }
             assert_eq!(pool.reserved_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn grouped_windows_charge_exact_ranges_and_recheck_the_original_slot() {
+        use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBufferError};
+
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        chain.commit(Vec::new());
+        let kura = chain.kura();
+        let source = kura
+            .native_frame_read(2, chain.committed(2).block_hash())
+            .unwrap()
+            .unwrap();
+        let length = source.wire_len();
+        let pool = AllocationBudget::new(7);
+        kura.reset_canonical_query_reads_for_test();
+        let refused = source
+            .with_windows(length, 0, 7, &pool, |mut windows, first| {
+                drop(first);
+                windows.read_window(8, 8)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            refused,
+            Err(Error::NativeFrameAllocation(ChargedBufferError::Admission(
+                AllocationRefusal::ExceedsLimit {
+                    requested_bytes: 8,
+                    limit_bytes: 7
+                }
+            )))
+        ));
+        assert_eq!(kura.canonical_query_reads_for_test(), (1, 7));
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // A slot change after the last exact range must discard the entire selection.
+        let slot = kura.block_store.lock().read_block_index(1).unwrap();
+        kura.reset_canonical_query_reads_for_test();
+        let result = source.with_windows(length, 0, 7, &pool, |mut windows, first| {
+            drop(first);
+            let selected = windows.read_window(9, 5)?;
+            windows
+                .store
+                .write_block_index(1, slot.start + 1, slot.length)?;
+            Ok::<_, Error>(selected)
+        });
+        kura.block_store
+            .lock()
+            .write_block_index(1, slot.start, slot.length)
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::CanonicalBlockWireMismatch { height: 2 })
+        ));
+        assert_eq!(kura.canonical_query_reads_for_test(), (2, 12));
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 
     #[test]

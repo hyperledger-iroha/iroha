@@ -21,7 +21,10 @@ use iroha_data_model::{
     sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier, authenticated_genesis},
 };
 use iroha_kagemusha_proof::{
-    a_relation::{native::consuming, schedule::compiled::OperationRoute},
+    a_relation::{
+        native::{self, consuming},
+        schedule::compiled::OperationRoute,
+    },
     admin_sigma::ConsumingWitness,
     operation_relation::objects::{ObjectKind, signed_message_native},
     q_signature::SignatureWitness,
@@ -914,7 +917,7 @@ pub(super) fn run(corpus: &Corpus) {
                     ProverRandomness::os(),
                     ProverConfig::default(),
                 ) {
-                    Err(consuming::Error::Proof) => {
+                    Err(native::Error::Proof) => {
                         eprintln!(
                             "SUFFIX_GATE_CIRCUIT_NEGATIVE private_recovery_fresh_proof=cryptographic_refusal"
                         );

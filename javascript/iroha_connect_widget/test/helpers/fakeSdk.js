@@ -88,7 +88,7 @@ export function createFakeSdk(options = {}) {
           resolveApproval({
             accountId,
             signingPublicKey: new Uint8Array(32).fill(7),
-            walletPublicKey: new Uint8Array(32).fill(9),
+            walletCiphertext: new Uint8Array(1088).fill(9),
             signature: new Uint8Array(64),
           });
         },

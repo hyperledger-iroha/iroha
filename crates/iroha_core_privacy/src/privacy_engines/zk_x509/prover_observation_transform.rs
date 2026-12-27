@@ -139,6 +139,33 @@ impl ContextV1 {
     pub(crate) fn from_parent(parent: Option<PhaseParent>) -> Self {
         Self(parent)
     }
+    /// Time one full registration operation, including any joined workers.
+    /// A mixed column batch cannot be a single composition registration.
+    pub(crate) fn enter_registration(
+        &self,
+        family: Result<FamilyV1, InvalidAttributionV1>,
+    ) -> GuardV1 {
+        let label = match family {
+            Ok(FamilyV1::ByteMemory) => "AirByteMemory",
+            Ok(FamilyV1::P256Arithmetic) => "AirP256Arithmetic",
+            Ok(FamilyV1::P256BindingSink) => "AirP256BindingSink",
+            Ok(FamilyV1::P256Reduction) => "AirP256Reduction",
+            Ok(FamilyV1::P256ScalarBitBus) => "AirP256ScalarBitBus",
+            Ok(FamilyV1::P256ValueBus) => "AirP256ValueBus",
+            Ok(FamilyV1::P256WalletLowS) => "AirP256WalletLowS",
+            Ok(FamilyV1::P256WindowBatch) => "AirP256WindowBatch",
+            Ok(FamilyV1::Projection) => "AirProjection",
+            Ok(FamilyV1::Rfc5280) => "AirRfc5280",
+            Ok(FamilyV1::Sha256CallBus) => "AirSha256CallBus",
+            Ok(FamilyV1::StrictDer) => "AirStrictDer",
+            Ok(FamilyV1::MixedRelations) | Err(_) => INVALID_LABEL,
+        };
+        GuardV1 {
+            guard: self.0.as_ref().map(|parent| parent.enter(label)),
+            valid: label != INVALID_LABEL,
+        }
+    }
+
     /// Open one whole-batch scope, including a visible invalid-attribution marker.
     pub(crate) fn enter(
         &self,
@@ -516,6 +543,61 @@ mod tests {
             receipt.validate_transform_family_coverage_v1(&expected),
             Err(CoverageErrorV1::Work)
         );
+    }
+
+    #[test]
+    fn composition_children_preserve_parent_census_and_mark_invalid_registrations() {
+        let inactive =
+            PhaseTimerV1::start_v1(PhaseV1::CompositionTraceCache).transform_context_v1();
+        let observation = ObservationV1::begin_v1();
+        inactive
+            .enter_registration(Ok(FamilyV1::Projection))
+            .complete();
+        for phase in [
+            PhaseV1::CompositionTraceCache,
+            PhaseV1::CompositionBaseReplay,
+            PhaseV1::CompositionAuxReplay,
+            PhaseV1::CompositionFixedReplay,
+            PhaseV1::CompositionResiduesAndFold,
+        ] {
+            for family in FAMILIES
+                .into_iter()
+                .map(Ok)
+                .chain([Err(InvalidAttributionV1)])
+            {
+                let timer = PhaseTimerV1::start_v1(phase);
+                timer
+                    .transform_context_v1()
+                    .enter_registration(family)
+                    .complete();
+                timer.complete_v1();
+            }
+        }
+        let receipt = observation.finish_v1();
+        let nodes = &receipt.measurement_v1().unwrap().phase_tree.nodes;
+        let parents = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.parent == Some(0))
+            .collect::<Vec<_>>();
+        assert_eq!(parents.len(), 5);
+        for (index, parent) in parents {
+            let children = nodes
+                .iter()
+                .filter(|node| node.parent == Some(index as u32))
+                .collect::<Vec<_>>();
+            assert_eq!(children.len(), FAMILY_COUNT);
+            assert_eq!(parent.calls, 14);
+            assert_eq!(parent.completed, 14);
+            for child in children {
+                if child.label == INVALID_LABEL {
+                    assert_eq!((child.calls, child.completed, child.interrupted), (2, 0, 2));
+                } else {
+                    assert!(child.label.starts_with("Air"));
+                    assert_eq!((child.calls, child.completed, child.interrupted), (1, 1, 0));
+                }
+            }
+        }
     }
 
     #[test]

@@ -7,19 +7,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.hyperledger.iroha.android.client.JsonEncoder;
-import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.model.Executable;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.InstructionBox;
 import org.hyperledger.iroha.android.model.JsonValue;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.model.instructions.RegisterAccountWirePayloadEncoder;
 import org.hyperledger.iroha.android.model.instructions.TransferWirePayloadEncoder;
 import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.core.model.WirePayload;
+import org.hyperledger.iroha.sdk.core.model.instructions.RegisterAccountWirePayloadEncoder;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 
 /** Fail-closed verification for first-release account-faucet prepare and submit results. */
 public final class AccountFaucetPreparedVerifier {
@@ -65,6 +66,7 @@ public final class AccountFaucetPreparedVerifier {
     }
     if (!AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
         policy.faucetAuthority(),
+        policy.faucetAuthorityPublicKey(),
         PreparedTransactionSignatureV1.digest(
             PreparedTransactionSignatureV1.faucetPrepared(prepared)),
         prepared.serverSignature())) {
@@ -86,19 +88,23 @@ public final class AccountFaucetPreparedVerifier {
         throw new IllegalArgumentException(
             "prepared faucet wire is not canonical fixed-V1 SignedTransaction");
       }
-    } catch (final NoritoException error) {
+    } catch (final org.hyperledger.iroha.sdk.tx.norito.NoritoException error) {
       throw new IllegalArgumentException("prepared faucet wire is invalid", error);
     }
     if (!SignedTransactionHasher.hashHex(transaction).equals(prepared.transactionHashHex())) {
       throw new IllegalArgumentException(
           "prepared faucet transaction hash differs from the envelope");
     }
-    final TransactionPayload payload = SignedTransactionEncoder.decodeCanonicalPayload(transaction);
+    final TransactionPayload payload;
+    try {
+      payload =
+          NoritoJavaCodecAdapter.decodeCanonicalTransactionPayload(transaction.encodedPayload());
+    } catch (final NoritoException error) {
+      throw new IllegalArgumentException("prepared faucet transaction payload is invalid", error);
+    }
     binding.requireTransactionLifetime(payload);
-    if (!AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
-        payload.authority(),
-        IrohaHash.prehash(transaction.encodedPayload()),
-        transaction.signature())) {
+    if (!AccountOnboardingReceiptVerifier.verifyTransactionSignature(
+        payload.authority(), transaction)) {
       throw new IllegalArgumentException("prepared faucet transaction signature is invalid");
     }
     if (!payload.networkId().equals(expectedNetworkId)
@@ -181,8 +187,11 @@ public final class AccountFaucetPreparedVerifier {
             claim.accountId());
     final List<InstructionBox> instructions = executable.instructions();
     final boolean exactTransfer = instructions.size() == 1 && instructions.get(0).equals(transfer);
+    final WirePayload registerPayload =
+        (WirePayload)
+            RegisterAccountWirePayloadEncoder.encodeRegisterAccount(claim.accountId()).getPayload();
     final InstructionBox registration =
-        RegisterAccountWirePayloadEncoder.encodeRegisterAccount(claim.accountId());
+        InstructionBox.fromWirePayload(registerPayload.getWireName(), registerPayload.getPayloadBytes());
     final boolean exactRegisterThenTransfer =
         instructions.size() == 2
             && instructions.get(0).equals(registration)

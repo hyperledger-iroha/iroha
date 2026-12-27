@@ -33,25 +33,7 @@ fn append_sample(state: &mut SumeragiLaneState, pool: &AllocationBudget) -> Resu
 #[test]
 fn sample_world_rollback_publication_and_readers_retain_original_pool() {
     const EXACT: &str = "state::lane_sample_owner_tests::sample_world_rollback_publication_and_readers_retain_original_pool";
-    const CHILD: &str = "IROHA_CORE_SAMPLE_OWNER_TEST_CHILD";
-    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new(EXACT)) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg(EXACT)
-            .args(["--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD, EXACT)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "original sample owner child failed\n{stdout}\n{stderr}"
-        );
-        assert!(
-            stdout.contains(&format!("test {EXACT} ... ok"))
-                && stdout.contains("test result: ok. 1 passed; 0 failed;"),
-            "exact child did not finish\n{stdout}\n{stderr}"
-        );
+    if crate::unit_test_support::run_in_isolated_harness(EXACT) {
         return;
     }
     // EBR uses a process-global collector: isolate only this exact test so unrelated

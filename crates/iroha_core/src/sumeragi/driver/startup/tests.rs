@@ -928,6 +928,12 @@ fn pending_startup_preserves_original_preparation_refusal_and_release_source() {
 
 #[test]
 fn pending_ready_with_finished_original_joiner_stays_owned_and_unexposed() {
+    // A closure-local sender could drop while the panic is still unwinding.
+    // Thread-local teardown follows publication of the join result, leaving
+    // the original handle available for the real Ready check and cleanup.
+    std::thread_local! {
+        static EXIT: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
     for failed in [false, true] {
         let Fixture {
             driver,
@@ -938,17 +944,19 @@ fn pending_ready_with_finished_original_joiner_stays_owned_and_unexposed() {
             WorkerStart::new(driver, DriverConfig::default(), start).unwrap();
         assert!(retirement.is_none());
         let prepared = worker_start.spawn_workers().unwrap();
+        let (exit, observed) = mpsc::channel();
         let original = OriginalJoiner::start_preparing(move |_receive| {
-            assert!(!failed, "selected original joining-thread unwind");
+            EXIT.set(Some(exit));
+            if failed {
+                // Exercise the real unwind without waiting on the process-wide panic hook.
+                std::panic::resume_unwind(Box::new("selected original joining-thread unwind"));
+            }
         })
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !original.0.as_ref().unwrap().thread.is_finished()
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::yield_now();
-        }
-        let ended = original.0.as_ref().unwrap().thread.is_finished();
+        let ended = matches!(
+            observed.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ) && original.0.as_ref().unwrap().thread.is_finished();
         let mut pending =
             PendingDriver::ready_with_joiner_for_test(prepared, original, &owners.budget);
         let first = pending.poll();

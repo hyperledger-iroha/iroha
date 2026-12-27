@@ -313,6 +313,15 @@ impl HirLowerer<'_> {
         work: &mut Vec<Work<'tree>>,
     ) {
         match statement {
+            Statement::Ghost { pat, value } => {
+                work.push(Work::DeclareLocal {
+                    pattern: pat,
+                    mutable: false,
+                    lexical,
+                    node,
+                });
+                work.push(Work::Expression(value, lexical));
+            }
             Statement::Let {
                 mutable,
                 pat,

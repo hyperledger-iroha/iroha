@@ -96,7 +96,8 @@ def prepareLabel (w : World Bindings) (codec : LabelCodec) (calls : Rekey.Direct
     (a who : AccountId) (label : Option Label) : Check Bindings := do
   let some k := label | return w.fam
   check (!Ensure.pii k.name)
-  check (← manage w codec who k) .unauthorized
+  -- Register<Account> reports a denied alias capability as an invariant violation.
+  check (← manage w codec who k) .policy
   requireLease w.fam k a
   let b ← purge w calls k
   check ((b.owner k).isNone && (b.history k).isNone) .alreadyExists

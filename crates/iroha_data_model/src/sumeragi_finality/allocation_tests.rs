@@ -16,7 +16,8 @@ fn portable_proposal_keeps_real_reservation_cause_and_retries_identical_signed_s
     let length = block.resultless_proposal_wire_len().unwrap();
     assert_eq!(expected.len(), length);
     let layout = Layout::array::<u8>(length).unwrap();
-    let (refused, denied) = refuse(layout, || proposal_wire(&block));
+    let checked = checked_wire::CheckedWire::decode(&source).unwrap();
+    let (refused, denied) = refuse(layout, || checked.proposal());
     assert!(
         denied,
         "actual bounded canonical output reservation must reach the allocator"
@@ -44,6 +45,7 @@ fn portable_proposal_keeps_real_reservation_cause_and_retries_identical_signed_s
     assert_eq!(block.hash(), hash);
     assert_eq!(block.encode_wire().unwrap(), source);
     assert_eq!(proposal_wire(&block).unwrap(), expected);
+    assert_eq!(checked.proposal().unwrap(), expected);
 }
 
 #[test]

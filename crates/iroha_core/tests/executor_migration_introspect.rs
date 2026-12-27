@@ -41,12 +41,7 @@ fn canonical_executor_runs_without_hidden_host_semantics() {
     const LENGTH_PREFIX_BYTES: usize = 8;
     let bytes = include_bytes!("../../../defaults/executor.to");
     let mut vm = IVM::new(0);
-    vm.load_program_for_profile(
-        bytes,
-        ivm::IvmProfileId::declared(bytes)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .unwrap();
+    vm.load_program(bytes).unwrap();
     vm.set_host(LoggingHost);
     let context = ExecutorContext {
         authority: ALICE_ID.clone(),
@@ -83,14 +78,8 @@ fn tiny_halt_bytecode_cannot_select_fixture_migration_behavior() {
     let original_data_model = state_transaction.world.executor_data_model().clone();
     let mut executor = RuntimeExecutor::Initial;
     {
-        // An executor upgrade is a live ABI V1 path, which admits only baseline artifacts: the
-        // 49-byte baseline header with a positive cycle bound and the baseline encodings.
-        let mut bytecode = ivm::ProgramMetadata {
-            max_cycles: 1_000,
-            ..ivm::ProgramMetadata::default()
-        }
-        .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
-        bytecode.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
+        let mut bytecode = ivm::ProgramMetadata::default().encode();
+        bytecode.extend_from_slice(&ivm_abi::encoding::encode_halt().to_le_bytes());
         let raw = DataModelExecutor::new(IvmBytecode::from_compiled(bytecode));
         let error = executor
             .migrate(raw, &mut state_transaction, &ALICE_ID)

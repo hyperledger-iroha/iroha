@@ -15,7 +15,7 @@ def retryState (p : Pool) : State where
   governance := fun k => if k == retryReplacement.key then some retryCurrent else none
   pools := fun k => if k == retryReplacement.key then some {p with key := k, governance := 5} else none
   origins := fun _ => none
-  lockedHeads := []
+  registeredPools := []
   receiptLegs := []
 
 theorem rotation_predecessor_counterexample (w : World State) (a : AccountId) (c : Crypto) (p : Pool)

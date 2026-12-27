@@ -22,7 +22,7 @@ fn pin_public(path: &Path, label: &str) -> Result<PinnedInput> {
 
 fn derive_revision(intent: &ResetRevisionIntentV1) -> Result<(RevisionV1, PinnedInput)> {
     let input = pin_public(Path::new(&intent.source_manifest_path), "source manifest")?;
-    let bytes = pinned_bytes(&input, MAX_JSON_BYTES)?;
+    let bytes = pinned_bytes(&input, SOURCE_MANIFEST_MAX_BYTES)?;
     let source: SourceManifestV1 = json::from_slice(&bytes)
         .map_err(|_| eyre!("source manifest is not exact native V1 JSON"))?;
     let revision = RevisionV1 {
@@ -49,7 +49,7 @@ fn derive_artifacts(
     revision: &RevisionV1,
     target: &str,
 ) -> Result<(Vec<ArtifactV1>, Vec<PinnedInput>)> {
-    if !matches!(target, BUILD_TARGET | host_pair::NATIVE_EDGE_TARGET) {
+    if target != BUILD_TARGET {
         return Err(eyre!(
             "release artifact target is outside the admitted host pair"
         ));
@@ -219,54 +219,6 @@ fn derive_fingerprints(
     ))
 }
 
-fn validate_shared_parts(validators: &[ValidatorV1], edge: &EdgeV1) -> Result<()> {
-    let first = &validators
-        .first()
-        .ok_or_else(|| eyre!("validator cohort absent"))?
-        .artifacts;
-    for role in [
-        "iroha3d",
-        "iroha_cli",
-        "kagami",
-        "sorafs_node",
-        "genesis",
-        "genesis_hash",
-    ] {
-        let expected = artifact(first, role)?;
-        for validator in validators.iter().skip(1) {
-            let actual = artifact(&validator.artifacts, role)?;
-            if actual.sha256 != expected.sha256
-                || actual.size != expected.size
-                || actual.mode != expected.mode
-            {
-                return Err(eyre!(
-                    "validator role `{role}` must be byte-identical on all four hosts"
-                ));
-            }
-        }
-    }
-    let config_hashes = validators
-        .iter()
-        .map(|validator| artifact(&validator.artifacts, "config").map(|value| value.sha256.clone()))
-        .collect::<Result<BTreeSet<_>>>()?;
-    if config_hashes.len() != VALIDATOR_SLUGS.len() {
-        return Err(eyre!("each validator configuration must be distinct"));
-    }
-    let first_cli = artifact(first, "iroha_cli")?;
-    let edge_cli = artifact(&edge.artifacts, "iroha_cli")?;
-    if first_cli.target != BUILD_TARGET
-        || edge_cli.target != host_pair::NATIVE_EDGE_TARGET
-        || first_cli.source_commit != edge_cli.source_commit
-        || first_cli.mode != 0o755
-        || edge_cli.mode != 0o755
-    {
-        return Err(eyre!(
-            "guest and native edge CLI artifacts must share source with their own admitted targets"
-        ));
-    }
-    Ok(())
-}
-
 fn derive_native_capability(
     path: &Path,
     hosts: &host_pair::ResetHostPairV1,
@@ -395,7 +347,7 @@ pub(super) fn derive_release(
         initial_state: intent.edge.initial_state.clone(),
     };
     validate_edge(&edge, &revision, &intent.hosts)?;
-    validate_shared_parts(&validators, &edge)?;
+    validate_shared_validator_artifacts(&validators, &edge)?;
     validate_source_closure(&revision)?;
     for pin in &pins {
         revalidate_pinned(pin, "release context input")?;
@@ -477,7 +429,7 @@ mod tests {
     fn reset_context_native_artifact_uses_only_its_explicit_host_target() {
         let dir = directory();
         let path = dir.path().join("iroha");
-        fs::write(&path, b"native-darwin-public-artifact").unwrap();
+        fs::write(&path, b"native-edge-public-artifact").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let intent = ResetArtifactIntentV1 {
             role: "iroha_cli".into(),
@@ -493,11 +445,11 @@ mod tests {
         .unwrap();
         assert_eq!(artifacts[0].target, host_pair::NATIVE_EDGE_TARGET);
         assert_eq!(artifacts[0].source_commit, revision.commit);
-        assert!(derive_artifacts(&[intent], &revision, "x86_64-unknown-linux-gnu").is_err());
+        assert!(derive_artifacts(&[intent], &revision, "aarch64-unknown-linux-gnu").is_err());
     }
 
     #[test]
-    fn reset_context_shared_source_allows_distinct_darwin_bytes_and_rejects_linux_edge() {
+    fn reset_context_shared_source_allows_independent_edge_bytes_and_rejects_arm() {
         let _chain_guard = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let mut inventory = sample_inventory_fixture();
         let edge = inventory
@@ -509,15 +461,19 @@ mod tests {
         edge.target = host_pair::NATIVE_EDGE_TARGET.into();
         edge.sha256 = "e".repeat(64);
         edge.size += 1;
-        assert!(validate_shared_parts(&inventory.validators, &inventory.edge).is_ok());
+        assert!(
+            validate_shared_validator_artifacts(&inventory.validators, &inventory.edge).is_ok()
+        );
         let edge = inventory
             .edge
             .artifacts
             .iter_mut()
             .find(|artifact| artifact.role == "iroha_cli")
             .unwrap();
-        edge.target = BUILD_TARGET.into();
-        assert!(validate_shared_parts(&inventory.validators, &inventory.edge).is_err());
+        edge.target = "aarch64-unknown-linux-gnu".into();
+        assert!(
+            validate_shared_validator_artifacts(&inventory.validators, &inventory.edge).is_err()
+        );
     }
 
     #[test]

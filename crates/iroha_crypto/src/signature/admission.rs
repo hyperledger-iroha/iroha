@@ -120,7 +120,7 @@ pub fn verify_signature_borrowed(
     public_key: &PublicKey,
     message: &[u8],
 ) -> Result<(), SignatureVerificationError> {
-    verify_signature_bytes_borrowed(proof.payload(), public_key, message)
+    verify(proof, public_key, message).map_err(SignatureVerificationError)
 }
 
 /// Verify fixed Ed25519 wire fields with the existing strict uncached relation.
@@ -174,53 +174,77 @@ pub(crate) fn verify_bls_normal_pop_key_borrowed(
     verify().map_err(SignatureVerificationError)
 }
 
-/// Verify a borrowed signature frame using the original account key's admission relation.
-///
-/// # Errors
-/// Preserves the original typed key, signature and unavailable-backend errors.
-pub fn verify_signature_bytes_borrowed(
-    proof: &[u8],
-    public_key: &PublicKey,
-    message: &[u8],
+/// Keep the key-first rule in each available backend and in the portable ML-DSA
+/// envelope check. A missing verifier cannot make an impossible signature a retry.
+pub(super) fn require_verifier(
+    algorithm: Algorithm,
+    signature: &[u8],
 ) -> Result<(), SignatureVerificationError> {
-    verify(proof, public_key, message).map_err(SignatureVerificationError)
+    if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87)
+        && let Err(original) =
+            algorithm.require_implementation(crate::CryptoOperation::VerifySignature)
+    {
+        let reason = if signature.len() != algorithm.signature_payload_len()
+            || super::signature_payload_is_all_zero(signature)
+        {
+            Failure::Signature
+        } else {
+            Failure::UnsupportedImplementation(original)
+        };
+        return Err(SignatureVerificationError(reason));
+    }
+    Ok(())
 }
 
-fn verify(proof: &[u8], public_key: &PublicKey, message: &[u8]) -> Result<(), Failure> {
+fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(), Failure> {
     let (algorithm, payload) = public_key.borrowed_parts().map_err(Failure::Envelope)?;
-    // Use the canonical capability owner before non-ML-DSA dispatch. Its missing
-    // backend branches already refused before key parsing. ML-DSA keeps its
-    // available key-geometry check before reporting an unavailable verifier.
-    if algorithm != Algorithm::MlDsa {
-        algorithm
-            .require_implementation(crate::CryptoOperation::VerifySignature)
-            .map_err(Failure::UnsupportedImplementation)?;
-    }
+    require_verifier(algorithm, proof.payload()).map_err(|error| error.0)?;
     match algorithm {
         Algorithm::Ed25519 => {
             // The strict key relation runs first; the signature relation returns
             // only BadSignature here and no public diagnostic is constructed.
-            ed25519::Ed25519Sha512::verify_uncached_with_strict_key(message, proof, payload)
-                .map_err(Failure::from_ed25519)
+            ed25519::Ed25519Sha512::verify_uncached_with_strict_key(
+                message,
+                proof.payload(),
+                payload,
+            )
+            .map_err(Failure::from_ed25519)
         }
         Algorithm::Secp256k1 => {
             let key = secp256k1::public_key::parse(payload).map_err(Failure::Secp256k1)?;
             // Shared fixed scalar/point relation; its failures are BadSignature.
-            secp256k1::EcdsaSecp256k1Sha256::verify(message, proof, &key)
+            secp256k1::EcdsaSecp256k1Sha256::verify(message, proof.payload(), &key)
                 .map_err(|_| Failure::Signature)
         }
-        Algorithm::MlDsa => {
+        #[cfg(feature = "pqc")]
+        Algorithm::AigisSig2Sm3 => {
+            if iroha_aigis::verify(payload, message, proof.payload()) {
+                Ok(())
+            } else {
+                Err(Failure::Signature)
+            }
+        }
+        #[cfg(not(feature = "pqc"))]
+        Algorithm::AigisSig2Sm3 => Err(Failure::UnsupportedImplementation(
+            UnsupportedImplementation {
+                algorithm,
+                operation: crate::CryptoOperation::VerifySignature,
+            },
+        )),
+        Algorithm::MlDsa | Algorithm::MlDsa87 => {
+            let parameters =
+                mldsa::Parameters::for_algorithm(algorithm).expect("matched an ML-DSA algorithm");
             // Actual invalid key/signature relations retain their existing rejection;
             // a missing local verifier is never evidence that this signature is invalid.
-            mldsa::verify(payload, proof, message).map_err(|error| match error {
-                #[cfg(not(feature = "pqc"))]
-                mldsa::Rejection::UnsupportedImplementation(original) => {
-                    Failure::UnsupportedImplementation(original)
-                }
-                mldsa::Rejection::Key(_) => Failure::Signature,
-                #[cfg(any(feature = "pqc", test))]
-                mldsa::Rejection::Signature => Failure::Signature,
-            })
+            mldsa::verify(parameters, payload, proof.payload(), message).map_err(
+                |error| match error {
+                    #[cfg(not(feature = "pqc"))]
+                    mldsa::Rejection::UnsupportedImplementation(original) => {
+                        Failure::UnsupportedImplementation(original)
+                    }
+                    mldsa::Rejection::Key(_) | mldsa::Rejection::Signature => Failure::Signature,
+                },
+            )
         }
         #[cfg(feature = "gost")]
         Algorithm::Gost3410_2012_256ParamSetA
@@ -232,21 +256,21 @@ fn verify(proof: &[u8], public_key: &PublicKey, message: &[u8]) -> Result<(), Fa
             // These five exhaustive admitted cases select a fixed curve. The
             // unsupported-algorithm diagnostic in the ordinary GOST facade is
             // unreachable; the selected relation returns only BadSignature.
-            super::gost::verify_bytes(algorithm, message, proof, payload)
+            super::gost::verify_bytes(algorithm, message, proof.payload(), payload)
                 .map_err(|_| Failure::Signature)
         }
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let orientation = super::bls::uncached::Orientation::for_algorithm(algorithm)
                 .ok_or(Failure::Signature)?;
-            super::bls::uncached::verify_facade(orientation, payload, proof, message)
+            super::bls::uncached::verify_facade(orientation, payload, proof.payload(), message)
                 .map_err(Failure::Bls)
         }
         #[cfg(feature = "sm")]
         Algorithm::Sm2 => crate::sm::verification::BorrowedKey::parse(payload)
             .map_err(Failure::Sm2)?
             // Shared fixed identity-hash/scalar/point relation, BadSignature only.
-            .verify(message, proof)
+            .verify(message, proof.payload())
             .map_err(|_| Failure::Signature),
         #[cfg(not(feature = "bls"))]
         Algorithm::BlsNormal | Algorithm::BlsSmall => Err(Failure::UnsupportedImplementation(

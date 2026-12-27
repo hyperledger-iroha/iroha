@@ -36,7 +36,13 @@ fn canonical_token_context_and_signed_bytes_ignore_all_caller_layouts() {
         .expect("actual gateway admission preserves the exact signed canonical token");
         let runtime = context.fetcher.inner.providers.get("alpha").unwrap();
         assert_eq!(runtime.stream_token.to_str().unwrap(), encoded);
-        assert_eq!(runtime.token_id, token.body.token_id);
+        assert_eq!(
+            decode_stream_token(runtime.stream_token.to_str().unwrap())
+                .unwrap()
+                .body
+                .token_id,
+            token.body.token_id
+        );
 
         let alternate = norito::core::to_bytes(&token).unwrap();
         if alternate != canonical {

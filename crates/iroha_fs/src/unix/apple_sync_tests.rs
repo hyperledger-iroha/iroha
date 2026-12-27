@@ -64,6 +64,75 @@ fn ordered_syncs_need_one_fence_per_device_and_a_clean_device_none() {
     );
 }
 
+fn flushes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = apple_sync::COMMIT_FLUSHES.get();
+    let value = run();
+    (value, apple_sync::COMMIT_FLUSHES.get() - before)
+}
+
+#[test]
+fn durable_commit_flushes_once_after_every_publication_and_after_an_error() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("store");
+    let directory = crate::PrivateDirectory::open_or_create(&root).unwrap();
+    let staging = directory.create_child("staging").unwrap();
+    let publish = |name: &str| {
+        directory.write_atomic_from_staging(&staging, name, b"original", PublishMode::CreateNew)
+    };
+    let (result, flushed) = flushes(|| {
+        crate::durable_commit(
+            || {
+                publish("intent")?;
+                // A commit inside another leaves the flush to the outer one.
+                crate::durable_commit(|| publish("record"), |error| error)?;
+                directory.sync()
+            },
+            |error| error,
+        )
+    });
+    result.unwrap();
+    assert_eq!(flushed, 1);
+    assert_eq!(*directory.read("record", 64).unwrap(), b"original");
+
+    // What a failed commit left visible is flushed as well, and its own error is returned.
+    let (result, flushed) = flushes(|| {
+        crate::durable_commit(
+            || {
+                publish("third")?;
+                publish("third")
+            },
+            |_| io::Error::other("the flush must not replace the error of the work"),
+        )
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(flushed, 1);
+
+    // Nothing synced needs no flush, and a panic still ends the commit.
+    assert_eq!(
+        flushes(|| crate::durable_commit(|| Ok(()), |error: io::Error| error)).1,
+        0
+    );
+    let (panicked, flushed) = flushes(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::durable_commit(
+                || {
+                    publish("fourth")?;
+                    panic!("interrupted commit")
+                },
+                |error| -> io::Error { error },
+            )
+            .map(|(): ()| ())
+        }))
+    });
+    assert!(panicked.is_err());
+    assert_eq!(flushed, 1);
+    let ((), flushed) = flushes(|| publish("outside").unwrap());
+    assert_eq!(
+        flushed, 0,
+        "a publication outside a commit flushes by itself"
+    );
+}
+
 #[test]
 fn private_directory_and_custody_file_ordered_syncs_reach_the_fence() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);

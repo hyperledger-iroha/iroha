@@ -74,13 +74,22 @@ pub(super) fn custody_validation_error(
     state: &mut StateTransaction<'_, '_>,
     error: CustodyError,
 ) -> ValidationFail {
+    // An absent implementation, or a signed message this node could not encode, is this
+    // node's unfinished work (`crate::tx::signature_deferral`).
+    if let CustodyError::Signature(signature) = &error
+        && let Some(deferral) = crate::tx::signature_deferral(signature)
+    {
+        return state.defer_execution(deferral);
+    }
     match error {
         CustodyError::Declaration(SignedAttachmentErrorV1::LocalResource(original)) => {
             state.defer_execution(original)
         }
-        CustodyError::Signature(TransactionSignatureError::UnsupportedImplementation(original)) => {
-            state.defer_execution(
-                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original),
+        // The witness diagnostic is not committed: the rejection reason carries fixed text.
+        CustodyError::Signature(TransactionSignatureError::MalformedAuthorityWitness(_)) => {
+            ValidationFail::NotPermitted(
+                "original signed attachment custody refused: malformed transaction authority witness"
+                    .into(),
             )
         }
         original => ValidationFail::NotPermitted(format!(
@@ -223,4 +232,86 @@ pub(super) fn apply_authorized_instruction(
         None => {}
     }
     crate::smartcontracts::isi::execute_borrowed_instruction(instruction, authority, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, World},
+    };
+    use iroha_data_model::block::BlockHeader;
+
+    /// Two real step W3 refusals with different diagnostics project one committed custody
+    /// refusal carrying fixed text, never the rule or decoder that failed (review round 3A,
+    /// A9).
+    #[test]
+    fn malformed_witness_refusals_project_one_custody_reason() {
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(1.try_into().unwrap(), None, None, 0, 0));
+        let mut transaction = block.transaction();
+        let [first, second] = crate::unit_test_support::malformed_witness_errors();
+        assert_ne!(first.to_string(), second.to_string());
+        let [first, second] = [first, second].map(|error| {
+            custody_validation_error(&mut transaction, CustodyError::Signature(error))
+        });
+        let expected = ValidationFail::NotPermitted(
+            "original signed attachment custody refused: malformed transaction authority witness"
+                .into(),
+        );
+        assert_eq!(first, expected);
+        assert_eq!(second, expected);
+    }
+
+    /// A custody signature whose message this node could not encode defers the transaction;
+    /// one with no canonical encoding is a committed custody refusal (`specs/account_id_commitment.md`
+    /// section 9.4, B5).
+    #[test]
+    fn an_unencoded_custody_message_defers_unless_it_has_no_canonical_encoding() {
+        use iroha_data_model::transaction::signed::EncodeRefusal;
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(1.try_into().unwrap(), None, None, 0, 0));
+        for (refusal, deferral) in [
+            (
+                EncodeRefusal::Allocation,
+                ivm::error::ExecutionDeferral::AllocationUnavailable,
+            ),
+            (
+                EncodeRefusal::EncodeWork,
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+        ] {
+            let mut transaction = block.transaction();
+            let _fail = custody_validation_error(
+                &mut transaction,
+                CustodyError::Signature(TransactionSignatureError::MessageUnencoded(refusal)),
+            );
+            let retained = transaction
+                .take_execution_deferral()
+                .expect("the local refusal reaches its retry owner");
+            assert_eq!(retained.reason(), deferral, "{refusal:?}");
+        }
+        let mut transaction = block.transaction();
+        let refused = custody_validation_error(
+            &mut transaction,
+            CustodyError::Signature(TransactionSignatureError::MessageUnencoded(
+                EncodeRefusal::NoCanonicalEncoding,
+            )),
+        );
+        assert!(transaction.take_execution_deferral().is_none());
+        assert!(
+            matches!(refused, ValidationFail::NotPermitted(_)),
+            "{refused:?}"
+        );
+    }
 }

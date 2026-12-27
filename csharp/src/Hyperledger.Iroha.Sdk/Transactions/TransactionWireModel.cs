@@ -1,14 +1,22 @@
 using System.Numerics;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Norito;
 
 namespace Hyperledger.Iroha.Transactions;
 
 // Wire-level values of a signed transaction, as TransactionWireCodec reads and writes them in
-// one explicit Norito layout. Identities are raw bytes and text: nothing here has passed the
-// native account, name or domain validators, so a decoded value is never an admitted identity.
+// one explicit Norito layout. An account id is the parsed 50-byte commitment
+// (specs/account_id_commitment.md section 2.3), which carries no key; other identities are raw
+// bytes and text that have not passed the native name or domain validators.
 
-/// <summary>A signed single-signature transaction in the layout of its payload.</summary>
-internal sealed record WireSignedTransaction(byte[] Signature, WireTransactionPayload Payload);
+/// <summary>
+/// A signed single-signature transaction in the layout of its payload, with the authority
+/// witness it carries outside the payload (<c>specs/account_id_commitment.md</c> section 5.2).
+/// </summary>
+internal sealed record WireSignedTransaction(
+    byte[] Signature,
+    WireTransactionPayload Payload,
+    WireAuthorityWitness AuthorityWitness);
 
 /// <summary>
 /// The signature-bound transaction payload. <see cref="Layout"/> belongs to the value because
@@ -17,7 +25,7 @@ internal sealed record WireSignedTransaction(byte[] Signature, WireTransactionPa
 internal sealed record WireTransactionPayload(
     NoritoWireLayout Layout,
     byte[]? NetworkId,
-    WireAccountController Authority,
+    AccountAddress Authority,
     ulong CreationTimeMilliseconds,
     WireExecutable Executable,
     ulong? TimeToLiveMilliseconds,
@@ -28,21 +36,6 @@ internal sealed record WireTransactionPayload(
     /// <summary>True for the genesis-only transaction domain, which carries no network id.</summary>
     internal bool IsGenesisDomain => NetworkId is null;
 }
-
-/// <summary>An account controller: one tagged public key or a multisig policy.</summary>
-internal abstract record WireAccountController;
-
-/// <summary>A single-key controller; the key is the algorithm tag byte followed by the key bytes.</summary>
-internal sealed record WireSingleKeyController(byte[] TaggedPublicKey) : WireAccountController;
-
-/// <summary>A multisig controller policy.</summary>
-internal sealed record WireMultisigController(
-    byte Version,
-    ushort Threshold,
-    IReadOnlyList<WireMultisigMember> Members) : WireAccountController;
-
-/// <summary>One multisig member: its tagged public key and voting weight.</summary>
-internal sealed record WireMultisigMember(byte[] TaggedPublicKey, ushort Weight);
 
 /// <summary>The executable of a transaction.</summary>
 internal abstract record WireExecutable;
@@ -93,7 +86,7 @@ internal sealed record WireAuthorityFeePayment(IReadOnlyList<WireFeeChargeLimit>
 
 /// <summary>A sponsor program pays (discriminant 1).</summary>
 internal sealed record WireSponsorFeePayment(
-    WireAccountController Sponsor,
+    AccountAddress Sponsor,
     string ProgramName,
     ulong ProgramRevision,
     IReadOnlyList<WireFeeChargeLimit> ChargeLimits,

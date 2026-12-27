@@ -113,7 +113,7 @@ class RecordCapacityTelemetryInstruction(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RecordCapacityTelemetryInstruction {
             return RecordCapacityTelemetryInstruction(
-                providerIdHex = requireArg(arguments, "provider_id_hex"),
+                providerIdHex = arguments.requiredArgument("provider_id_hex"),
                 windowStartEpoch = requireLong(arguments, "window_start_epoch"),
                 windowEndEpoch = requireLong(arguments, "window_end_epoch"),
                 declaredGib = requireLong(arguments, "declared_gib"),
@@ -132,16 +132,8 @@ class RecordCapacityTelemetryInstruction(
             )
         }
 
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            if (value.isNullOrBlank()) {
-                throw IllegalArgumentException("Instruction argument '$key' is required")
-            }
-            return value
-        }
-
         private fun requireLong(arguments: Map<String, String>, key: String): Long {
-            val raw = requireArg(arguments, key)
+            val raw = arguments.requiredArgument(key)
             try {
                 return raw.toLong()
             } catch (ex: NumberFormatException) {
@@ -150,7 +142,7 @@ class RecordCapacityTelemetryInstruction(
         }
 
         private fun requireInt(arguments: Map<String, String>, key: String): Int {
-            val raw = requireArg(arguments, key)
+            val raw = arguments.requiredArgument(key)
             try {
                 return raw.toInt()
             } catch (ex: NumberFormatException) {

@@ -333,73 +333,30 @@ impl PeerProcesses {
         Ok(())
     }
 
-    /// Select only the exact original provider's directly owned child in this launch.
-    pub(super) fn gateway(&self, provider: ProviderId) -> Result<OwnedGateway> {
-        let launch = self
-            .launch
-            .as_ref()
-            .ok_or_else(|| invalid("generated gateway is absent"))?;
-        if self.children.len() != 4 {
-            return Err(invalid("generated gateway has no complete owned committee"));
-        }
-        launch.validate()?;
-        let plan = launch
-            .owner
-            .original_provider_plan(&launch.original, provider)?
-            .ok_or_else(|| invalid("original provider plan absent"))?;
-        self.child_for_plan(launch, &plan)
-    }
-
-    fn child_for_plan(
-        &self,
-        launch: &Arc<GeneratedLaunch>,
-        plan: &RetainedProviderServicePlan,
-    ) -> Result<OwnedGateway> {
-        let gateway = OwnedGateway {
-            child: self
-                .children
-                .get(plan.peer_index())
-                .ok_or_else(|| invalid("original provider child absent"))?
-                .clone(),
-            launch: launch.clone(),
-            provider: plan.provider_id(),
-        };
-        gateway.require_running()?;
-        Ok(gateway)
-    }
-
-    pub(super) fn gateways(&self) -> Result<[OwnedGateway; 3]> {
+    /// Capture only original process handles on the control thread. The caller must
+    /// validate the selected launch, plans and children in the bounded operation.
+    pub(super) fn defer_gateways(&self) -> Result<GatewaySelection> {
         let launch = self
             .launch
             .as_ref()
             .ok_or_else(|| invalid("generated launch absent"))?;
-        let Some(plans) = launch.owner.shared_provider_plans(&launch.original)? else {
-            let [a, b, c] = launch
-                .original
-                .provider_service_plans()?
-                .ok_or_else(|| invalid("original provider plans absent"))?;
-            return Ok([
-                self.gateway(a.provider_id())?,
-                self.gateway(b.provider_id())?,
-                self.gateway(c.provider_id())?,
-            ]);
-        };
-        if self.children.len() != 4 {
-            return Err(invalid("generated gateway has no complete owned committee"));
-        }
-        // These are three direct child handles of one immutable launch. No HTTP, signing
-        // or callback takes place between the two full material checks.
-        launch.validate()?;
-        let handles = plans
-            .each_ref()
-            .map(|plan| self.child_for_plan(launch, plan));
-        launch.validate()?;
-        let [first, second, third] = handles;
-        let gateways = [first?, second?, third?];
-        for gateway in &gateways {
-            gateway.require_running()?;
-        }
-        Ok(gateways)
+        let children: &[_; 4] = self
+            .children
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("generated gateway has no complete owned committee"))?;
+        Ok(GatewaySelection {
+            launch: Arc::clone(launch),
+            children: children.clone(),
+        })
+    }
+
+    pub(super) fn gateway(&self, provider: ProviderId) -> Result<OwnedGateway> {
+        self.defer_gateways()?.gateway(provider)
+    }
+
+    pub(super) fn gateways(&self) -> Result<[OwnedGateway; 3]> {
+        self.defer_gateways()?.open()
     }
 
     #[cfg(test)]
@@ -518,6 +475,63 @@ impl Drop for PeerProcesses {
         // A panic or ordinary early return still drains tasks before the caller's original
         // runtime.lock can drop. Join failures are returned by explicit stop, never re-panicked.
         let _ = self.stop();
+    }
+}
+
+/// An immutable launch and its original child handles, without a liveness verdict.
+pub(super) struct GatewaySelection {
+    children: [Arc<Mutex<Child>>; 4],
+    launch: Arc<GeneratedLaunch>,
+}
+impl GatewaySelection {
+    fn gateway(&self, provider: ProviderId) -> Result<OwnedGateway> {
+        let launch = &self.launch;
+        launch.validate()?;
+        let plan = launch
+            .owner
+            .original_provider_plan(&launch.original, provider)?
+            .ok_or_else(|| invalid("original provider plan absent"))?;
+        self.child_for_plan(&plan)
+    }
+
+    fn child_for_plan(&self, plan: &RetainedProviderServicePlan) -> Result<OwnedGateway> {
+        let gateway = OwnedGateway {
+            child: self
+                .children
+                .get(plan.peer_index())
+                .ok_or_else(|| invalid("original provider child absent"))?
+                .clone(),
+            launch: Arc::clone(&self.launch),
+            provider: plan.provider_id(),
+        };
+        gateway.require_running()?;
+        Ok(gateway)
+    }
+
+    pub(super) fn open(self) -> Result<[OwnedGateway; 3]> {
+        let launch = &self.launch;
+        let Some(plans) = launch.owner.shared_provider_plans(&launch.original)? else {
+            let [a, b, c] = launch
+                .original
+                .provider_service_plans()?
+                .ok_or_else(|| invalid("original provider plans absent"))?;
+            return Ok([
+                self.gateway(a.provider_id())?,
+                self.gateway(b.provider_id())?,
+                self.gateway(c.provider_id())?,
+            ]);
+        };
+        // These are three direct child handles of one immutable launch. No HTTP, signing
+        // or callback takes place between the two full material checks.
+        launch.validate()?;
+        let handles = plans.each_ref().map(|plan| self.child_for_plan(plan));
+        launch.validate()?;
+        let [first, second, third] = handles;
+        let gateways = [first?, second?, third?];
+        for gateway in &gateways {
+            gateway.require_running()?;
+        }
+        Ok(gateways)
     }
 }
 

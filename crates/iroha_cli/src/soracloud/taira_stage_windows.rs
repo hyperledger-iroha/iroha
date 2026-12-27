@@ -88,7 +88,7 @@ pub(super) fn require_distinct_sources(sources: [&Source; 3]) -> Result<()> {
         || identities[1] == identities[2]
     {
         return Err(eyre!(
-            "Taira AArch64 kernel, rootfs, and initrd sources must be three distinct files"
+            "Taira x86_64 kernel, rootfs, and initrd sources must be three distinct files"
         ));
     }
     Ok(())

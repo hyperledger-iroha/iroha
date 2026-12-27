@@ -513,6 +513,12 @@ impl MainQuotientReplayCacheV1 {
             return Err(ZkX509StarkErrorV1::InternalInvariant);
         }
         let cached = retained.unwrap_or(cached);
+        // The joined evaluator has dropped before composition. Reuse its
+        // reserved public table for this kind, across cached and replayed
+        // batches. It drops before the next kind or fixed transition.
+        let powers =
+            main_transform::PublicCosetPowersV1::shifted_v1(self.coefficient_count, stripe.shift)
+                .map_err(map_aggregate_error_v1)?;
         let mut output = PrivateTableV1::new(Vec::new(), zeroize_field_rows_v1::<Vec<F>>);
         output
             .try_reserve_exact(width)
@@ -547,7 +553,7 @@ impl MainQuotientReplayCacheV1 {
                 *target = source;
             }
             check_completion_v1(uncertain())?;
-            append_folded_batch_v1(&mut output, &coefficients[..batch.len()], stripe)?;
+            append_folded_batch_v1(&mut output, &coefficients[..batch.len()], stripe, &powers)?;
             flush(
                 &mut output,
                 &mut finished,
@@ -580,7 +586,7 @@ impl MainQuotientReplayCacheV1 {
             for (target, source) in coefficients.iter_mut().zip(&batch) {
                 *target = source;
             }
-            append_folded_batch_v1(&mut output, &coefficients[..batch.len()], stripe)?;
+            append_folded_batch_v1(&mut output, &coefficients[..batch.len()], stripe, &powers)?;
             // Native/masked replay owners are gone before a larger device group
             // begins. Only final output columns accumulate between batches.
             drop(batch);
@@ -602,6 +608,7 @@ fn append_folded_batch_v1(
     output: &mut PrivateTableV1<Vec<F>>,
     coefficients: &[&[F]],
     stripe: main_quotient_stripes::MainQuotientStripeV1,
+    powers: &main_transform::PublicCosetPowersV1,
 ) -> Result<(), ZkX509StarkErrorV1> {
     if coefficients.is_empty() || coefficients.len() > aggregate::MASKED_TRACE_LDE_COLUMN_BATCH_V1 {
         return Err(ZkX509StarkErrorV1::ProfileMismatch);
@@ -627,7 +634,9 @@ fn append_folded_batch_v1(
     output[start..]
         .par_iter_mut()
         .zip(coefficients.par_iter())
-        .try_for_each(|(values, coefficients)| stripe.fold_into_v1(coefficients, values))
+        .try_for_each(|(values, coefficients)| {
+            stripe.fold_using_v1(coefficients, values, Some(powers))
+        })
 }
 
 #[cfg(test)]

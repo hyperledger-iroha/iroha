@@ -49,10 +49,10 @@ mod tests {
         let literal = ALICE_ID.to_string();
         let parsed = AccountId::parse_encoded(&literal).expect("i105 literal should parse");
         assert_eq!(parsed.to_string(), literal);
-        assert_eq!(parsed.controller(), ALICE_ID.controller());
+        assert_eq!(parsed, *ALICE_ID);
         let reparsed =
             AccountId::parse_encoded(&literal).expect("repeated hook call should be harmless");
         assert_eq!(reparsed.to_string(), literal);
-        assert_eq!(reparsed.controller(), ALICE_ID.controller());
+        assert_eq!(reparsed, *ALICE_ID);
     }
 }

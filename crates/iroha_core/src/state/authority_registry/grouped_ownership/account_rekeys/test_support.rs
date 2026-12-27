@@ -3,7 +3,7 @@
 use super::*;
 use iroha_data_model::{
     IntoKeyValue,
-    account::{Account, AccountController, AccountRekeyTransitionProvenance as Provenance},
+    account::{Account, AccountRekeyTransitionProvenance as Provenance},
     prelude::Registrable,
 };
 use iroha_model_base::topology::DataSpaceId;
@@ -52,16 +52,8 @@ impl Geometry for AccountAlias {
 }
 impl Geometry for AccountId {
     fn units(&self) -> u64 {
-        match self.controller() {
-            AccountController::Single(k) => 2 + k.input_payload_len() as u64,
-            AccountController::Multisig(p) => {
-                12 + p.members().len() as u64
-                    + p.members()
-                        .iter()
-                        .map(|m| 3 + m.public_key().input_payload_len() as u64)
-                        .sum::<u64>()
-            }
-        }
+        // An account ID is the fixed 50-byte commitment of every class.
+        iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64
     }
 }
 pub(in crate::state) fn logical<K: mv::Key, V: mv::Value>(

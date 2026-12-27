@@ -23,6 +23,12 @@ pub struct Finder {
     pub size: f64,
 }
 
+impl Finder {
+    fn distance(self, other: Self) -> f64 {
+        ((self.x - other.x).powi(2) + (self.y - other.y).powi(2)).sqrt()
+    }
+}
+
 /// One plausible set of corner finders for a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FinderSet {
@@ -178,7 +184,14 @@ pub fn label_components(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
             };
         }
     }
-    let mut components = vec![Component::default(); parent.len()];
+    let mut components = vec![
+        Component {
+            min_x: u32::MAX,
+            min_y: u32::MAX,
+            ..Component::default()
+        };
+        parent.len()
+    ];
     for y in 0..h {
         for x in 0..w {
             let label = labels[y * w + x];
@@ -187,12 +200,6 @@ pub fn label_components(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
             }
             let root = find_root(&mut parent, label) as usize;
             let c = &mut components[root];
-            if c.area == 0 {
-                c.min_x = x as u32;
-                c.max_x = x as u32;
-                c.min_y = y as u32;
-                c.max_y = y as u32;
-            }
             c.area += 1;
             c.min_x = c.min_x.min(x as u32);
             c.max_x = c.max_x.max(x as u32);
@@ -240,10 +247,6 @@ pub fn blossoms(components: &[Component]) -> Vec<Finder> {
     found
 }
 
-fn cross(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
-}
-
 /// Orders four finders clockwise (as displayed, `y` down) starting from the
 /// one nearest the top-left of the quadrilateral's bounding box.
 fn order_clockwise(mut quad: [Finder; 4]) -> Option<[Finder; 4]> {
@@ -256,22 +259,26 @@ fn order_clockwise(mut quad: [Finder; 4]) -> Option<[Finder; 4]> {
     });
     // atan2 grows clockwise on screen because y points down; verify convexity
     for i in 0..4 {
-        let o = (quad[i].x, quad[i].y);
-        let a = (quad[(i + 1) % 4].x, quad[(i + 1) % 4].y);
-        let b = (quad[(i + 2) % 4].x, quad[(i + 2) % 4].y);
-        if cross(o, a, b) <= 0.0 {
+        let (o, a, b) = (quad[i], quad[(i + 1) % 4], quad[(i + 2) % 4]);
+        if (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) <= 0.0 {
             return None;
         }
     }
     let start = (0..4)
         .min_by(|&i, &j| (quad[i].x + quad[i].y).total_cmp(&(quad[j].x + quad[j].y)))
         .unwrap_or(0);
-    Some([
-        quad[start],
-        quad[(start + 1) % 4],
-        quad[(start + 2) % 4],
-        quad[(start + 3) % 4],
-    ])
+    quad.rotate_left(start);
+    Some(quad)
+}
+
+// Limit the search to the ten largest candidates. Stable sorting preserves
+// discovery order for equal sizes and thus the winner of equal scores.
+const MAX_FINDERS: usize = 10;
+
+fn ranked(finders: &[Finder]) -> Vec<Finder> {
+    let mut sorted = finders.to_vec();
+    sorted.sort_by(|a, b| b.size.total_cmp(&a.size));
+    sorted
 }
 
 /// The finders of the largest size class: lit tiles and merged dots form blob
@@ -283,27 +290,39 @@ fn strong_finders(finders: &[Finder]) -> Vec<Finder> {
         .iter()
         .copied()
         .filter(|f| f.size >= 0.55 * largest)
+        .take(MAX_FINDERS)
         .collect()
 }
 
-/// The ten largest candidates, largest first (ties keep discovery order), so
-/// that clutter in a busy scene cannot push the real finders out of the set
-/// that is combined.
-fn ranked(finders: &[Finder]) -> Vec<Finder> {
-    let mut order: Vec<usize> = (0..finders.len()).collect();
-    order.sort_by(|&a, &b| finders[b].size.total_cmp(&finders[a].size).then(a.cmp(&b)));
-    order
-        .into_iter()
-        .take(10)
-        .map(|index| finders[index])
-        .collect()
+// Visit triples and quads in the same lexicographic order. Increment the
+// rightmost index with room to advance, then reset the indices to its right.
+fn groups<const N: usize>(ranked: &[Finder]) -> impl Iterator<Item = [Finder; N]> {
+    let len = ranked.len().min(MAX_FINDERS);
+    let first = (len >= N).then(|| std::array::from_fn::<_, N, _>(|i| i));
+    std::iter::successors(first, move |indices| {
+        let mut next = *indices;
+        let i = (0..N).rfind(|&i| next[i] < len - N + i)?;
+        next[i] += 1;
+        for j in i + 1..N {
+            next[j] = next[j - 1] + 1;
+        }
+        Some(next)
+    })
+    .map(|indices| indices.map(|i| ranked[i]))
+}
+
+fn size_ratio(values: &[f64]) -> f64 {
+    let min = values.iter().copied().fold(f64::MAX, f64::min);
+    let max = values.iter().copied().fold(0.0, f64::max);
+    max / min
 }
 
 /// Chooses four finders that look like the corners of one code, trying the
 /// largest size class first.
 #[must_use]
 pub fn select_quad(finders: &[Finder]) -> Option<[Finder; 4]> {
-    select_quad_from(&strong_finders(finders)).or_else(|| select_quad_from(finders))
+    let ranked = ranked(finders);
+    select_quad_from(&strong_finders(&ranked)).or_else(|| select_quad_from(&ranked))
 }
 
 /// Chooses three finders that look like three corners of one code (an `L`:
@@ -312,108 +331,76 @@ pub fn select_quad(finders: &[Finder]) -> Option<[Finder; 4]> {
 /// of the inferred corner in it.
 #[must_use]
 pub fn select_triple(finders: &[Finder]) -> Option<([Finder; 4], usize)> {
-    let ranked = ranked(finders);
-    let n = ranked.len();
+    select_triple_from(&ranked(finders))
+}
+
+fn select_triple_from(ranked: &[Finder]) -> Option<([Finder; 4], usize)> {
     let mut best: Option<(f64, [Finder; 4], usize)> = None;
-    for a in 0..n {
-        for b in (a + 1)..n {
-            for c in (b + 1)..n {
-                let set = [ranked[a], ranked[b], ranked[c]];
-                let smin = set.iter().map(|f| f.size).fold(f64::MAX, f64::min);
-                let smax = set.iter().map(|f| f.size).fold(0.0, f64::max);
-                if smax / smin > 1.9 {
-                    continue;
-                }
-                let mean_size = set.iter().map(|f| f.size).sum::<f64>() / 3.0;
-                for corner in 0..3 {
-                    let k = set[corner];
-                    let p = set[(corner + 1) % 3];
-                    let q = set[(corner + 2) % 3];
-                    let (ux, uy) = (p.x - k.x, p.y - k.y);
-                    let (vx, vy) = (q.x - k.x, q.y - k.y);
-                    let (lu, lv) = ((ux * ux + uy * uy).sqrt(), (vx * vx + vy * vy).sqrt());
-                    if lu <= 0.0 || lv <= 0.0 {
-                        continue;
-                    }
-                    let legs = lu.max(lv) / lu.min(lv);
-                    let cos = (ux * vx + uy * vy) / (lu * lv);
-                    // canvas geometry: side / finder diameter = 880 / 120
-                    let ratio = f64::midpoint(lu, lv) / mean_size;
-                    if legs > 2.0 || cos.abs() > 0.5 || !(4.8..=10.5).contains(&ratio) {
-                        continue;
-                    }
-                    let fourth = Finder {
-                        x: p.x + q.x - k.x,
-                        y: p.y + q.y - k.y,
-                        size: mean_size,
-                    };
-                    let Some(quad) = order_clockwise([k, p, q, fourth]) else {
-                        continue;
-                    };
-                    let Some(inferred) = quad.iter().position(|f| {
-                        f.x.to_bits() == fourth.x.to_bits() && f.y.to_bits() == fourth.y.to_bits()
-                    }) else {
-                        continue;
-                    };
-                    let score = (smax / smin - 1.0)
-                        + (legs - 1.0)
-                        + cos.abs()
-                        + ((ratio - 7.33) / 7.33).abs();
-                    if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
-                        best = Some((score, quad, inferred));
-                    }
-                }
+    for [a, b, c] in groups(ranked) {
+        let diameters = [a.size, b.size, c.size];
+        let sizes = size_ratio(&diameters);
+        if sizes > 1.9 {
+            continue;
+        }
+        let mean_size = diameters.iter().sum::<f64>() / 3.0;
+        for (k, p, q) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let (ux, uy) = (p.x - k.x, p.y - k.y);
+            let (vx, vy) = (q.x - k.x, q.y - k.y);
+            let (lu, lv) = ((ux * ux + uy * uy).sqrt(), (vx * vx + vy * vy).sqrt());
+            if lu <= 0.0 || lv <= 0.0 {
+                continue;
+            }
+            let legs = lu.max(lv) / lu.min(lv);
+            let cos = (ux * vx + uy * vy) / (lu * lv);
+            // canvas geometry: side / finder diameter = 880 / 120
+            let ratio = f64::midpoint(lu, lv) / mean_size;
+            if legs > 2.0 || cos.abs() > 0.5 || !(4.8..=10.5).contains(&ratio) {
+                continue;
+            }
+            let fourth = Finder {
+                x: p.x + q.x - k.x,
+                y: p.y + q.y - k.y,
+                size: mean_size,
+            };
+            let Some(quad) = order_clockwise([k, p, q, fourth]) else {
+                continue;
+            };
+            let Some(inferred) = quad.iter().position(|f| {
+                f.x.to_bits() == fourth.x.to_bits() && f.y.to_bits() == fourth.y.to_bits()
+            }) else {
+                continue;
+            };
+            let score = (sizes - 1.0) + (legs - 1.0) + cos.abs() + ((ratio - 7.33) / 7.33).abs();
+            if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
+                best = Some((score, quad, inferred));
             }
         }
     }
     best.map(|(_, quad, inferred)| (quad, inferred))
 }
 
-fn select_quad_from(finders: &[Finder]) -> Option<[Finder; 4]> {
-    if finders.len() < 4 {
-        return None;
-    }
-    let ranked = ranked(finders);
+fn select_quad_from(ranked: &[Finder]) -> Option<[Finder; 4]> {
     let mut best: Option<(f64, [Finder; 4])> = None;
-    let n = ranked.len();
-    for a in 0..n {
-        for b in (a + 1)..n {
-            for c in (b + 1)..n {
-                for d in (c + 1)..n {
-                    let set = [ranked[a], ranked[b], ranked[c], ranked[d]];
-                    let sizes: Vec<f64> = set.iter().map(|f| f.size).collect();
-                    let (smin, smax) = (
-                        sizes.iter().copied().fold(f64::MAX, f64::min),
-                        sizes.iter().copied().fold(0.0, f64::max),
-                    );
-                    if smax / smin > 1.9 {
-                        continue;
-                    }
-                    let Some(quad) = order_clockwise(set) else {
-                        continue;
-                    };
-                    let side = |i: usize| {
-                        let (p, q) = (quad[i], quad[(i + 1) % 4]);
-                        ((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt()
-                    };
-                    let sides = [side(0), side(1), side(2), side(3)];
-                    let (lmin, lmax) = (
-                        sides.iter().copied().fold(f64::MAX, f64::min),
-                        sides.iter().copied().fold(0.0, f64::max),
-                    );
-                    let mean_size = sizes.iter().sum::<f64>() / 4.0;
-                    // canvas geometry: side / finder diameter = 880 / 120
-                    let ratio = (sides.iter().sum::<f64>() / 4.0) / mean_size;
-                    if lmax / lmin > 2.6 || !(4.8..=10.5).contains(&ratio) {
-                        continue;
-                    }
-                    let score =
-                        (smax / smin - 1.0) + (lmax / lmin - 1.0) + ((ratio - 7.33) / 7.33).abs();
-                    if best.as_ref().is_none_or(|(s, _)| score < *s) {
-                        best = Some((score, quad));
-                    }
-                }
-            }
+    for set in groups::<4>(ranked) {
+        let diameters = set.map(|f| f.size);
+        let sizes = size_ratio(&diameters);
+        if sizes > 1.9 {
+            continue;
+        }
+        let Some(quad) = order_clockwise(set) else {
+            continue;
+        };
+        let sides: [f64; 4] = std::array::from_fn(|i| quad[i].distance(quad[(i + 1) % 4]));
+        let legs = size_ratio(&sides);
+        let mean_size = diameters.iter().sum::<f64>() / 4.0;
+        // Canvas geometry: side / finder diameter = 880 / 120.
+        let ratio = (sides.iter().sum::<f64>() / 4.0) / mean_size;
+        if legs > 2.6 || !(4.8..=10.5).contains(&ratio) {
+            continue;
+        }
+        let score = (sizes - 1.0) + (legs - 1.0) + ((ratio - 7.33) / 7.33).abs();
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, quad));
         }
     }
     best.map(|(_, quad)| quad)
@@ -443,24 +430,27 @@ fn centroid(image: &Luma, finder: Finder) -> Option<Finder> {
         cy.saturating_sub(radius).max(0),
         cy.saturating_add(radius).min(image.height as isize - 1),
     );
-    let mut samples = Vec::new();
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-            if ((px - finder.x).powi(2) + (py - finder.y).powi(2)).sqrt() <= finder.size * 0.5 {
-                samples.push((px, py, f64::from(image.at(x as usize, y as usize))));
-            }
-        }
-    }
-    let floor = samples.iter().map(|s| s.2).fold(f64::MAX, f64::min);
-    let peak = samples.iter().map(|s| s.2).fold(0.0, f64::max);
-    if peak - floor < 20.0 {
+    // Scan the same disc twice without storing a tuple for each pixel.
+    let samples = (y0..=y1).flat_map(|y| {
+        let py = y as f64 + 0.5;
+        (x0..=x1).filter_map(move |x| {
+            let px = x as f64 + 0.5;
+            let distance = ((px - finder.x).powi(2) + (py - finder.y).powi(2)).sqrt();
+            (distance <= finder.size * 0.5).then(|| (px, py, image.at(x as usize, y as usize)))
+        })
+    });
+    let (floor, peak) = samples
+        .clone()
+        .fold((u8::MAX, u8::MIN), |(low, high), (_, _, v)| {
+            (low.min(v), high.max(v))
+        });
+    if peak.saturating_sub(floor) < 20 {
         return None;
     }
-    let threshold = floor + 0.5 * (peak - floor);
+    let threshold = f64::midpoint(f64::from(floor), f64::from(peak));
     let (mut sw, mut sx, mut sy) = (0.0, 0.0, 0.0);
     for (px, py, v) in samples {
-        let weight = (v - threshold).max(0.0);
+        let weight = (f64::from(v) - threshold).max(0.0);
         sw += weight;
         sx += weight * px;
         sy += weight * py;
@@ -495,13 +485,13 @@ pub fn follow(image: &Luma, expected: Finder) -> Option<Finder> {
     };
     for _ in 0..5 {
         let next = centroid(image, current)?;
-        let step = ((next.x - current.x).powi(2) + (next.y - current.y).powi(2)).sqrt();
+        let step = next.distance(current);
         current = next;
         if step < 0.25 {
             break;
         }
     }
-    let moved = ((current.x - expected.x).powi(2) + (current.y - expected.y).powi(2)).sqrt();
+    let moved = current.distance(expected);
     (moved <= 0.75 * expected.size).then_some(current)
 }
 
@@ -538,11 +528,10 @@ pub const SENSITIVITIES: [f64; 3] = [0.12, 0.22, 0.34];
 pub fn candidates(image: &Luma) -> Candidates<'_> {
     Candidates {
         image,
-        stage: 0,
+        sensitivities: SENSITIVITIES.iter(),
         completed: None,
         smaller: None,
         inferred: None,
-        tail: Vec::new(),
     }
 }
 
@@ -550,11 +539,21 @@ pub fn candidates(image: &Luma) -> Candidates<'_> {
 #[derive(Debug)]
 pub struct Candidates<'a> {
     image: &'a Luma,
-    stage: usize,
-    completed: Option<[Finder; 4]>,
-    smaller: Option<[Finder; 4]>,
-    inferred: Option<([Finder; 4], usize)>,
-    tail: Vec<FinderSet>,
+    sensitivities: std::slice::Iter<'static, f64>,
+    completed: Option<FinderSet>,
+    smaller: Option<FinderSet>,
+    inferred: Option<FinderSet>,
+}
+
+impl FinderSet {
+    fn refined(image: &Luma, mut corners: [Finder; 4], inferred: Option<usize>) -> Self {
+        for (i, corner) in corners.iter_mut().enumerate() {
+            if Some(i) != inferred {
+                *corner = refine_center(image, *corner);
+            }
+        }
+        Self { corners, inferred }
+    }
 }
 
 impl Iterator for Candidates<'_> {
@@ -562,54 +561,37 @@ impl Iterator for Candidates<'_> {
 
     fn next(&mut self) -> Option<FinderSet> {
         let image = self.image;
-        while self.stage < SENSITIVITIES.len() {
-            let sensitivity = SENSITIVITIES[self.stage];
-            self.stage += 1;
+        let seen = |quad| FinderSet::refined(image, quad, None);
+        for &sensitivity in self.sensitivities.by_ref() {
             let mask = adaptive_binarize(image, sensitivity);
             let components = label_components(&mask, image.width, image.height);
             let finders = blossoms(&components);
-            let strong = strong_finders(&finders);
+            let ranked = ranked(&finders);
+            let strong = strong_finders(&ranked);
             if self.inferred.is_none()
-                && let Some((quad, missing)) = select_triple(&strong)
+                && let Some((quad, missing)) = select_triple_from(&strong)
             {
-                self.completed = complete_triple(&finders, quad, missing)
-                    .map(|full| full.map(|f| refine_center(image, f)));
-                let mut corners = quad;
-                for (i, corner) in corners.iter_mut().enumerate() {
-                    if i != missing {
-                        *corner = refine_center(image, *corner);
-                    }
-                }
-                self.inferred = Some((corners, missing));
+                // Completion still searches all blobs in discovery order.
+                self.completed = complete_triple(&finders, quad, missing).map(seen);
+                self.inferred = Some(FinderSet::refined(image, quad, Some(missing)));
             }
+            let primary = select_quad_from(&strong).map(seen);
             if self.smaller.is_none() {
-                self.smaller =
-                    select_quad_from(&finders).map(|q| q.map(|f| refine_center(image, f)));
+                // Keep both attempts in the iterator even when they use the same ten finders.
+                self.smaller = if strong.len() == ranked.len().min(MAX_FINDERS) {
+                    primary
+                } else {
+                    select_quad_from(&ranked).map(seen)
+                };
             }
-            if let Some(quad) = select_quad_from(&strong) {
-                return Some(FinderSet {
-                    corners: quad.map(|f| refine_center(image, f)),
-                    inferred: None,
-                });
+            if primary.is_some() {
+                return primary;
             }
         }
-        if self.stage == SENSITIVITIES.len() {
-            self.stage += 1;
-            let seen = [self.completed.take(), self.smaller.take()]
-                .into_iter()
-                .flatten()
-                .map(|corners| FinderSet {
-                    corners,
-                    inferred: None,
-                });
-            let guessed = self.inferred.take().map(|(corners, missing)| FinderSet {
-                corners,
-                inferred: Some(missing),
-            });
-            self.tail = seen.chain(guessed).collect();
-            self.tail.reverse();
-        }
-        self.tail.pop()
+        self.completed
+            .take()
+            .or_else(|| self.smaller.take())
+            .or_else(|| self.inferred.take())
     }
 }
 
@@ -617,7 +599,7 @@ impl Iterator for Candidates<'_> {
 /// corner of a triple completes it into a seen quad.
 fn complete_triple(finders: &[Finder], quad: [Finder; 4], missing: usize) -> Option<[Finder; 4]> {
     let d = quad[missing];
-    let distance = |f: &Finder| ((f.x - d.x).powi(2) + (f.y - d.y).powi(2)).sqrt();
+    let distance = |f: &Finder| f.distance(d);
     let leg = f64::midpoint(
         distance(&quad[(missing + 1) % 4]),
         distance(&quad[(missing + 3) % 4]),
@@ -688,6 +670,55 @@ mod tests {
         assert_eq!((quad[0].x, quad[0].y), (10.0, 12.0));
         assert_eq!((quad[1].x, quad[1].y), (88.0, 8.0));
         assert_eq!((quad[2].x, quad[2].y), (90.0, 90.0));
+    }
+
+    #[test]
+    fn equal_sizes_keep_discovery_order_at_the_search_limit() {
+        let finders: Vec<_> = (0..12)
+            .map(|i| Finder {
+                x: f64::from(i),
+                y: 0.0,
+                size: 40.0,
+            })
+            .collect();
+        assert_eq!(ranked(&finders), finders);
+        assert_eq!(strong_finders(&finders), finders[..10]);
+        assert_eq!(groups::<3>(&finders).count(), 120);
+        assert_eq!(groups::<4>(&finders).count(), 210);
+        assert_eq!(groups::<4>(&finders[..3]).next(), None);
+        let triples: Vec<_> = groups::<3>(&finders[..4])
+            .map(|group| group.map(|f| f.x as usize))
+            .collect();
+        assert_eq!(triples, [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]);
+    }
+
+    #[test]
+    fn fallback_candidates_keep_their_order_even_when_quads_match() {
+        let mut image = Luma::new(200, 200);
+        for cy in [25, 175] {
+            for cx in [25, 175] {
+                for y in cy - 10..=cy + 10 {
+                    for x in cx - 10..=cx + 10 {
+                        if usize::abs_diff(x, cx).pow(2) + usize::abs_diff(y, cy).pow(2) <= 100 {
+                            image.data[y * image.width + x] = 250;
+                        }
+                    }
+                }
+            }
+        }
+        let mut sets = candidates(&image);
+        let first = sets.next().expect("four equal finders");
+        assert_eq!(first.inferred, None);
+        // Two more thresholds, the completed triple, the full search, then the inferred corner.
+        let guess = FinderSet {
+            inferred: Some(2),
+            ..first
+        };
+        assert_eq!(
+            sets.by_ref().collect::<Vec<_>>(),
+            [first, first, first, first, guess]
+        );
+        assert!(sets.next().is_none());
     }
 
     #[test]
@@ -791,6 +822,24 @@ mod tests {
         assert!(
             (corner.x - 36.0).abs() < 4.0 && (corner.y - 476.0).abs() < 4.0,
             "{corner:?}"
+        );
+    }
+
+    #[test]
+    fn a_clipped_disc_includes_its_boundary_and_requires_twenty_levels_of_contrast() {
+        let mut image = Luma::new(4, 1);
+        image.data.copy_from_slice(&[80, 99, 96, 255]);
+        let finder = Finder {
+            x: 0.5,
+            y: 0.5,
+            size: 4.0,
+        };
+        assert_eq!(centroid(&image, finder), None);
+        image.data[1] = 100;
+        // The boundary pixel contributes weight 6, the bright pixel beyond it contributes none.
+        assert_eq!(
+            centroid(&image, finder),
+            Some(Finder { x: 1.875, ..finder })
         );
     }
 

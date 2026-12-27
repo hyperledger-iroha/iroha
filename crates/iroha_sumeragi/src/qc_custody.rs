@@ -78,12 +78,15 @@ pub enum QcFieldError {
     Bitmap(ChargedBufferError),
     /// The original admitted bitmap charge stays retained for same-source retry.
     BitmapBacking(ChargedBufferFromChargeError),
+    /// Failed to reserve the exact original ML-DSA signature bundle.
+    Signature(crate::bytes::ByteAdmissionError),
     /// Same-source replay cannot resize or substitute the original bitmap allocation.
     Geometry,
 }
 impl fmt::Display for QcFieldError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Signature(error) => error.fmt(f),
             Self::Bitmap(e) => e.fmt(f),
             Self::BitmapBacking(e) => e.fmt(f),
             Self::Geometry => f.write_str("QC bitmap changed its original allocation geometry"),
@@ -93,6 +96,7 @@ impl fmt::Display for QcFieldError {
 impl std::error::Error for QcFieldError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Signature(original) => Some(original),
             Self::Bitmap(original) => Some(original),
             Self::BitmapBacking(original) => Some(original),
             Self::Geometry => None,
@@ -234,7 +238,40 @@ field!(3, u64, height);
 field!(4, u64, view);
 field!(5, Hash32, block_hash);
 field!(6, Hash32, result);
-field!(8, AggregateSignature, agg_sig);
+impl DecodeField<8, AggregateSignature> for QcFieldDestination<'_> {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        value: CanonicalField<'_, AggregateSignature>,
+    ) -> Result<(), DecodeIntoError<QcFieldError>> {
+        value.with_payload(|bytes| {
+            let (raw, used) = AggregateSignature::read_wire(bytes)?;
+            if used != bytes.len() {
+                return Err(norito::Error::LengthMismatch.into());
+            }
+            if self.payload.agg_sig.as_bytes() != raw {
+                self.payload.agg_sig =
+                    AggregateSignature::funded(raw, self.pool).map_err(|error| {
+                        DecodeIntoError::Destination(QcFieldError::Signature(error))
+                    })?;
+            }
+            Ok(())
+        })
+    }
+}
+impl DecodeField<8, AggregateSignature> for QcFields {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        value: CanonicalField<'_, AggregateSignature>,
+    ) -> Result<(), DecodeIntoError<QcFieldError>> {
+        <QcFieldDestination<'_> as DecodeField<8, AggregateSignature>>::decode_field(
+            &mut self.destination(),
+            value,
+        )
+    }
+}
+
 struct BitmapFields<'a, 'b>(&'a mut QcFieldDestination<'b>);
 impl norito::core::FieldDestination for BitmapFields<'_, '_> {
     type Error = QcFieldError;

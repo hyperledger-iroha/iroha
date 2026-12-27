@@ -156,3 +156,24 @@ fn borrowed_numeric_zero_never_enters_allocator() {
     assert_eq!(pool.reserved_bytes(), 0);
     drop(observation);
 }
+
+#[test]
+fn integer_conversions_and_presized_decimal_output_use_no_scratch_allocation() {
+    use norito::json::JsonSerialize as _;
+
+    let pool = AllocationBudget::new(0);
+    let fractional = Numeric::new(-125, 2);
+    let narrow = Numeric::from(u32::MAX);
+    let wide = Numeric::from(u64::MAX);
+    let mut output = String::with_capacity(7);
+    let observation = Observation::start(&pool, false);
+    fractional.json_serialize(&mut output);
+    assert_eq!(fractional.try_mantissa_i128(), Some(-125));
+    assert_eq!(wide.try_mantissa_u128(), Some(u128::from(u64::MAX)));
+    assert_eq!(u32::try_from(narrow).unwrap(), u32::MAX);
+    assert_eq!(u64::try_from(wide).unwrap(), u64::MAX);
+    assert!(u64::try_from(fractional).is_err());
+    drop(observation);
+    assert_eq!(REQUESTS.with(Cell::get), 0);
+    assert_eq!(output, r#""-1.25""#);
+}

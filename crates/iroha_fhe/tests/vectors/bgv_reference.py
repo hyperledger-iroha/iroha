@@ -658,6 +658,22 @@ def scheme_vectors(name: str, profile: Profile, tag: int, element: int) -> list[
         for b, a in keys.switching[key_tag]:
             flat += words(b, full) + words(a, full)
         put(tag_name, hex_words(flat))
+        frame = bytearray(p.identity() + bytes([2 if key_tag == 0 else 3]) + key_tag.to_bytes(4, "little"))
+        for start in range(0, len(flat), n):
+            limb = (start // n) % len(full)
+            prime = full[limb]
+            root = (p.main_roots + p.special_roots)[limb]
+            width = prime.bit_length()
+            block = 0
+            for k in range(n):
+                reverse = int(f"{k:0{p.log_degree}b}"[::-1], 2)
+                point = pow(root, 2 * reverse + 1, prime)
+                value = 0
+                for coefficient in reversed(flat[start:start + n]):
+                    value = (value * point + coefficient) % prime
+                block |= value << (k * width)
+            frame.extend(block.to_bytes((n * width + 7) // 8, "little"))
+        put(tag_name + "_frame", frame.hex())
     message1 = [(index * 37 + 250) % p.t for index in range(n)]
     message2 = [(index * index * 11 + 5) % p.t for index in range(n)]
     put("message1", signed(message1))

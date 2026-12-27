@@ -11,12 +11,12 @@ public final class ConnectEnvelopeCodecTest {
 
   public static void main(final String[] args) throws Exception {
     directionTagsRejectValuesThatOnlyMatchAfterByteTruncation();
-    decodeLiveSignRequestRawFixture();
+    decodeSignRequestRawFixture();
     encodeAndDecodeSignResultOkEnvelope();
     encodeSignResultOkRejectsConfusableAlgorithms();
     decodeSignRequestRawEnvelope();
     encryptedRoundTripForSignResultErr();
-    lowOrderPeerPublicKeyRejected();
+    allZeroKemPublicKeyRejected();
     negativeSequenceRejectedAcrossConnectSurfaces();
     envelopeDecodeRejectsHighBitUint64Sequence();
     frameDecodeRejectsHighBitUint64Sequence();
@@ -33,13 +33,16 @@ public final class ConnectEnvelopeCodecTest {
     }
   }
 
-  private static void decodeLiveSignRequestRawFixture() throws Exception {
+  private static void decodeSignRequestRawFixture() throws Exception {
     final String hex =
-        "4e5254300000f35017c774558f19f35017c774558f19006c00000000000000a7d18c206f893dcf00"
+        "4e52543000006947afe3e8a85446d6a3ee7bb1a37c0a006c00000000000000a7d18c206f893dcf00"
             + "0800000000000000020000000000000054000000000000000100000018000000000000001000000000000000"
             + "46495f50524f504f53414c5f5349474e28000000000000002000000000000000"
             + "e08e634b9557a3e16c52fb9a45662e0ad0c4f79ba8a6e4a0a9b46165a8a7f293";
     final byte[] framed = decodeHex(hex);
+    final byte[] changedSchema = framed.clone();
+    changedSchema[6] ^= 1;
+    expectThrows(ConnectProtocolException.class, () -> ConnectEnvelopeCodec.decodeEnvelope(changedSchema));
     final ConnectEnvelopeCodec.DecodedEnvelope decoded = ConnectEnvelopeCodec.decodeEnvelope(framed);
 
     assert decoded.sequence() == 2L : "live fixture sequence mismatch";
@@ -79,7 +82,7 @@ public final class ConnectEnvelopeCodecTest {
       "ED25519",
       " Ed25519 ",
       "ed25519 ",
-      "secp256k1",
+      "Secp256k1",
       "ed\t25519",
       "ed\u200B25519",
       "\u0435d25519",
@@ -141,10 +144,10 @@ public final class ConnectEnvelopeCodecTest {
     assert "Rejected by test".equals(payload.message()) : "error message mismatch";
   }
 
-  private static void lowOrderPeerPublicKeyRejected() throws Exception {
+  private static void allZeroKemPublicKeyRejected() throws Exception {
     try {
-      ConnectCrypto.deriveDirectionKeys(filled(0x01, 32), new byte[32], filled(0x02, 32));
-      throw new AssertionError("low-order X25519 peer public key should be rejected");
+      ConnectCrypto.encapsulate(new byte[1184], filled(0x02, 32));
+      throw new AssertionError("all-zero ML-KEM-768 app public key should be rejected");
     } catch (final ConnectProtocolException err) {
       assert err.getMessage().contains("all-zero") : "unexpected error: " + err.getMessage();
     }

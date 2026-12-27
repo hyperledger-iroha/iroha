@@ -13,9 +13,7 @@ use iroha_core::iso_bridge::reference_data::{
 use iroha_crypto::{Algorithm, PublicKey};
 #[cfg(test)]
 use iroha_crypto::{KeyPair, PrivateKey, Signature};
-use iroha_data_model::{
-    account::address::compliance_vectors::compliance_vectors_json, nexus::AssetPermissionManifest,
-};
+use iroha_data_model::nexus::AssetPermissionManifest;
 use iroha_service_model::soranet::RolloutPhase;
 use norito::{
     derive::{JsonDeserialize, JsonSerialize},
@@ -105,8 +103,6 @@ mod soranet_pop;
 mod soranet_privacy;
 mod soranet_rollout;
 mod soranet_testnet;
-#[cfg(test)]
-mod soranet_vpn;
 mod stage1_bench;
 mod streaming_bench;
 mod taikai;
@@ -135,10 +131,6 @@ enum CommandKind {
         manifest: PathBuf,
         allow_unsigned: bool,
         allowed_signers: PathBuf,
-    },
-    AddressVectors {
-        target: JsonTarget,
-        verify: bool,
     },
     SoranetFixtures {
         output: PathBuf,
@@ -231,8 +223,8 @@ enum CommandKind {
     SorafsGatewayProbe {
         options: Box<sorafs::GatewayProbeOptions>,
     },
-    SoracloudInrouSmoke {
-        mode: soracloud_inrou::CommandMode,
+    InrouGuestQualification {
+        arguments: Vec<String>,
     },
     SorafsGatewayCli {
         command: Box<sorafs::GatewayCliCommand>,
@@ -1080,22 +1072,6 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
             allow_unsigned,
             allowed_signers,
         } => verify_openapi_manifest(&spec, &manifest, allow_unsigned, Some(&allowed_signers))?,
-        CommandKind::AddressVectors { target, verify } => match (target, verify) {
-            (JsonTarget::Stdout, true) => {
-                return Err(
-                    "--verify is not supported when writing address vectors to stdout".into(),
-                );
-            }
-            (JsonTarget::Stdout, false) => {
-                write_address_vectors(JsonTarget::Stdout)?;
-            }
-            (JsonTarget::File(path), false) => {
-                write_address_vectors(JsonTarget::File(path))?;
-            }
-            (JsonTarget::File(path), true) => {
-                verify_address_vectors(&path)?;
-            }
-        },
         CommandKind::ZkDevVoteFixture {
             output,
             verify,
@@ -1287,8 +1263,8 @@ fn entrypoint() -> Result<(), Box<dyn Error>> {
         CommandKind::SorafsGatewayProbe { options } => {
             sorafs::run_gateway_probe(*options)?;
         }
-        CommandKind::SoracloudInrouSmoke { mode } => {
-            soracloud_inrou::run(mode)?;
+        CommandKind::InrouGuestQualification { arguments } => {
+            soracloud_inrou::run(&arguments)?;
         }
         CommandKind::SorafsGatewayCli { command } => {
             sorafs::run_gateway_cli(*command)?;
@@ -1885,20 +1861,9 @@ where
     };
     match cmd.as_str() {
         "-h" | "--help" => Ok(CommandKind::Help),
-        "soracloud-inrou-smoke" => {
-            let Some(mode) = args.next() else {
-                return Err("soracloud-inrou-smoke requires mode `portable`".into());
-            };
-            match mode.as_str() {
-                "portable" => Ok(CommandKind::SoracloudInrouSmoke {
-                    mode: soracloud_inrou::CommandMode::Portable,
-                }),
-                other => Err(format!(
-                    "unknown soracloud-inrou-smoke mode `{other}` (expected `portable`)"
-                )
-                .into()),
-            }
-        }
+        "inrou-guest-qualification" => Ok(CommandKind::InrouGuestQualification {
+            arguments: args.collect(),
+        }),
         "openapi" => {
             let mut outputs = Vec::new();
             let mut output_root: Option<PathBuf> = None;
@@ -2552,31 +2517,6 @@ where
                 )
                 .into()),
             }
-        }
-        "address-vectors" => {
-            let mut target: Option<JsonTarget> = None;
-            let mut verify = false;
-            let mut pending = args.peekable();
-            while let Some(arg) = pending.next() {
-                match arg.as_str() {
-                    "-o" | "--out" | "--output" => {
-                        let Some(path) = pending.next() else {
-                            return Err("expected path after --output".into());
-                        };
-                        target = Some(JsonTarget::File(normalize_path(Path::new(&path))?));
-                    }
-                    "--stdout" => target = Some(JsonTarget::Stdout),
-                    "--verify" => verify = true,
-                    flag => {
-                        return Err(format!("unknown flag for address-vectors: {flag}").into());
-                    }
-                }
-            }
-            if verify && matches!(target, Some(JsonTarget::Stdout)) {
-                return Err("--verify cannot be combined with --stdout for address-vectors".into());
-            }
-            let target = target.unwrap_or(JsonTarget::File(default_address_vectors_path()?));
-            Ok(CommandKind::AddressVectors { target, verify })
         }
         "zk-dev-vote-fixture" => {
             let mut output = None;
@@ -5151,8 +5091,12 @@ where
             let mut catalog_path: Option<PathBuf> = None;
             let mut guardrails_path: Option<PathBuf> = None;
             let mut output_dir: Option<PathBuf> = None;
-            let mut payer = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".to_string();
-            let mut treasury = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".to_string();
+            let mut payer =
+                "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
+                    .to_string();
+            let mut treasury =
+                "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
+                    .to_string();
             let mut asset = "4cuvDVPuLBKJyN6dPbRQhmLh68sU".to_string();
             let mut allow_hard_cap = false;
             let mut pending = args.peekable();
@@ -14060,23 +14004,6 @@ pub(crate) fn write_json_output(value: &Value, target: JsonTarget) -> Result<(),
     }
     Ok(())
 }
-fn write_address_vectors(target: JsonTarget) -> Result<(), Box<dyn Error>> {
-    let value = compliance_vectors_json();
-    write_json_output(&value, target)
-}
-fn verify_address_vectors(path: &Path) -> Result<(), Box<dyn Error>> {
-    let generated = compliance_vectors_json();
-    let raw = fs::read_to_string(path)?;
-    let existing: Value = json::from_str(&raw)?;
-    if existing != generated {
-        return Err(format!(
-            "address vector fixture `{}` is stale; regenerate with `cargo xtask address-vectors`",
-            path.display()
-        )
-        .into());
-    }
-    Ok(())
-}
 fn handle_attestation_manifest(
     summary: &BundleSummary,
     dir: &Path,
@@ -14372,9 +14299,6 @@ fn load_actual_config(path: &Path) -> eyre::Result<actual::Root> {
     user_cfg
         .parse()
         .map_err(|err| eyre!("configuration `{}` invalid: {err:?}", path.display()))
-}
-fn default_address_vectors_path() -> Result<PathBuf, Box<dyn Error>> {
-    normalize_path(Path::new("fixtures/account/address_vectors.json"))
 }
 fn default_dev_vote_fixture_path() -> PathBuf {
     workspace_root().join("fixtures/zk/dev_vote_membership")

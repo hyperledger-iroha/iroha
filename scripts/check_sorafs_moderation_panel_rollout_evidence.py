@@ -761,7 +761,12 @@ def validate_gateway_compliance_denial_claim(
     payload: dict[str, Any],
     errors: list[str],
 ) -> None:
-    """Require one exact governed-compliance denial observation."""
+    """Require a payload-free observation of a validated Torii denial envelope.
+
+    The observer retains code and maps details.reject_code to source and
+    details.actual to catalog_digest_hex. This claim is not an HTTP body; raw
+    bodies and human messages remain forbidden in rollout evidence.
+    """
 
     path = "gateway_compliance_denial_enforced"
     claim = require_object(payload.get(path), path, errors)

@@ -3,7 +3,7 @@
 
 """Petal Stream: the Sakura-storm optical transport, in pure Python.
 
-A Petal frame (format 5) is a card: a square code with a band of katakana tiles
+A Petal frame (format 6) is a card: a square code with a band of katakana tiles
 above and below it, whose data lives in independent lanes. In the square: the
 dots on three concentric rings (lane ``D``), and a storm of 3,376 petals on
 concentric bands inside them, cut into four sectors (lanes ``F0``-``F3``), each
@@ -12,13 +12,15 @@ carries a turn lane (``T0``-``T3``, see :mod:`iroha_petal.turns`). The petals
 inside the SORA ``天`` are drawn white and the others pink, over a faint ``天``.
 In the bands: 306 tiles each, light or dark and showing one of sixteen
 katakana, carry the kana lanes (``P0``, ``K0``, ``P1``, ``K1``, see
-:mod:`iroha_petal.kana`). Every lane is one Reed-Solomon codeword, so any lane
-that reads cleanly yields fountain-coded payload atoms.
+:mod:`iroha_petal.kana`). Each lane is one Reed-Solomon codeword. One field
+sector carries a checked beacon on every frame. The ring repeats it every
+fourth frame. Live displays use StreamEncoder.playback_ticks for the first
+pass at up to 12 fps and recovery at up to 10 fps, wrapping the counter at 65536.
 
 Sender::
 
     encoder = StreamEncoder(payload, kind=1)
-    for frame in range(encoder.systematic_frames() * 2):
+    for frame in range(encoder.systematic_frames() + encoder.recommended_loop_frames()):
         rgb = render_frame(encoder.cells(frame), RenderOptions(size=768))  # 768 x 1251
 
 Receiver::
@@ -136,6 +138,7 @@ from .prng import Xorshift32
 from .render import (
     BackdropCell,
     Circle,
+    DotShape,
     DrawList,
     FinderShape,
     KanaTileShape,
@@ -153,11 +156,13 @@ from .session import (
     CAPTURE_BUDGET_MS,
     KANA_BACKOFF,
     KANA_MEMORY,
+    STALL_MS,
     TRACK_WINDOW_MS,
     TURN_BACKOFF,
     TURN_MEMORY,
     ScanLimits,
     ScanOutcome,
+    ScanPhase,
     ScanSession,
     ScanStats,
     Work,
@@ -182,6 +187,7 @@ from .stream import (
     StreamErrorKind,
     StreamMeta,
     atoms_in_frame,
+    field_beacon_sector,
     first_atom_id,
     is_beacon_frame,
     lane_first_id,
@@ -195,6 +201,7 @@ from .turns import (
     TURN_CARRIERS,
     TURN_CHECK_LEN,
     TURN_DATA,
+    TURN_EXTRA,
     TURN_ID_BASE,
     TURN_PARITY,
     TURN_POSITIONS,
@@ -206,6 +213,7 @@ from .turns import (
     decode_turn_lane_counted,
     encode_turn_lane,
     observed_turns,
+    physical_carriers,
     read_turns,
     turn_angle,
     turn_check,
@@ -261,6 +269,7 @@ __all__ = [
     "SECTORS",
     "SQUARE_TOP",
     "STROKE_WIDTH",
+    "STALL_MS",
     "TRACK_WINDOW_MS",
     "TURN_ATOMS",
     "TURN_BACKOFF",
@@ -274,12 +283,14 @@ __all__ = [
     "TURN_PARITY",
     "TURN_POSITIONS",
     "TURN_WORD",
+    "TURN_EXTRA",
     "AssemblerLimits",
     "AtomPacket",
     "BackdropCell",
     "BandReading",
     "Beacon",
     "Circle",
+    "DotShape",
     "Completed",
     "DLane",
     "DecodeError",
@@ -317,6 +328,7 @@ __all__ = [
     "RsErrorKind",
     "ScanLimits",
     "ScanOutcome",
+    "ScanPhase",
     "ScanSession",
     "ScanStats",
     "SlotKind",
@@ -335,6 +347,7 @@ __all__ = [
     "carrier_order",
     "carrier_position",
     "carriers",
+    "physical_carriers",
     "cell_angle",
     "cell_center",
     "cell_light",
@@ -357,6 +370,7 @@ __all__ = [
     "encode_turn_lane",
     "field_evidence",
     "finder_lit",
+    "field_beacon_sector",
     "first_atom_id",
     "glyph_word",
     "image_to_luma",

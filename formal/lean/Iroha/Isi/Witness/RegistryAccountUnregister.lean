@@ -14,7 +14,7 @@ def emptyRemoval : AccountRemoval.State := by fill_state
 
 def space5 : DataSpaceId := ⟨5⟩
 def holderLabel : Alias.Label := ⟨"bob", some "wonderland", space5⟩
-def holderHistory : Alias.History := ⟨holderLabel, holder, some 12, [], [], []⟩
+def holderHistory : Alias.History := ⟨holderLabel, holder, [], []⟩
 def holderManifest : Rekey.Directory.Manifest := ⟨1000, space5, 500, 500, 2, some 2, none, none⟩
 
 def removalBindings : Alias.Bindings :=

@@ -23,7 +23,8 @@ fn account_id_json_roundtrip() {
     let expected = format!("\"{canonical}\"");
     assert_eq!(json, expected);
     let decoded: AccountId = norito::json::from_json(&json).expect("deserialize account id");
-    assert_eq!(decoded.controller(), account_id.controller());
+    assert_eq!(decoded, account_id);
+    assert_eq!(decoded.id_bytes(), account_id.id_bytes());
 }
 #[test]
 fn account_id_rejects_object() {

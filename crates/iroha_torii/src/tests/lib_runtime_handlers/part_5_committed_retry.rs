@@ -147,13 +147,25 @@ async fn committed_retry_requires_full_carrier_including_authorization() {
         "uncommitted distinct input",
         &key,
     );
-    assert!(
-        !super::ordinary_transaction_ingress::contains_exact_committed_input(
-            &app.state,
-            &TransactionEntrypoint::External(fresh),
-        )
-        .unwrap()
-    );
+    // Fresh inputs consult the membership index alone. Hold an unrelated
+    // configuration writer so reconstructing the entire State view would wait.
+    let mut writer = Some(app.state.nexus.write());
+    assert!(app.state.try_view_once().is_err());
+    let missed = std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let state = &app.state;
+        scope.spawn(move || {
+            let result = super::ordinary_transaction_ingress::contains_exact_committed_input(
+                state,
+                &TransactionEntrypoint::External(fresh),
+            );
+            let _ = send.send(result);
+        });
+        let missed = recv.recv_timeout(std::time::Duration::from_secs(30));
+        drop(writer.take());
+        missed
+    });
+    assert!(!missed.expect("fresh lookup needs no State view").unwrap());
     assert_eq!(app.queue.active_len(), 0);
 }
 

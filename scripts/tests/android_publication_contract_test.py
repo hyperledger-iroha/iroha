@@ -10,11 +10,58 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class AndroidDryRunTest(unittest.TestCase):
+    def test_default_python_matches_isolated_publication_validator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve()
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("ANDROID_PUBLISH_", "MOBILE_SDK_", "IROHA_SDK_MAVEN_"))}
+            env["MOBILE_SDK_ANDROID_ARTIFACT_DIR"] = str(output)
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts/publish_android_sdk.sh"), "--dry-run",
+                 "--version", "v1.2.3"], capture_output=True, text=True, env=env,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("-PirohaSdkVersion=1.2.3", result.stdout)
+            self.assertNotIn("ToRemoteSdkRepository", result.stdout)
+            self.assertEqual(list(output.iterdir()), [])
+
+    def test_demo_source_drift_log_refuses_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary).resolve()
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("ANDROID_PUBLISH_", "MOBILE_SDK_", "IROHA_SDK_MAVEN_"))}
+            env["MOBILE_SDK_ANDROID_ARTIFACT_DIR"] = str(output)
+            env["MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"] = "/external/drift.jsonl"
+            for mode in (["--dry-run"], []):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        ["bash", str(ROOT / "scripts/publish_android_sdk.sh"), *mode,
+                         "--version", "1.2.3"], capture_output=True, text=True, env=env, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertIn("refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG", result.stderr)
+                    self.assertEqual(list(output.iterdir()), [])
+
+    def test_gradle_release_tasks_refuse_demo_source_drift_before_any_task(self):
+        source = (ROOT / "kotlin/client-android/build.gradle.kts").read_text(encoding="utf-8")
+        start = source.index("fun isReleaseArtifactTask(")
+        selected = source[start:source.index("\n\n", start)]
+        for name in ('== "assembleRelease"', '== "bundleReleaseAar"', 'startsWith("publishRelease")'):
+            self.assertIn(name, selected)
+        guard = source[source.index("gradle.taskGraph.whenReady {"):]
+        guard = guard[:guard.index("\n}\n")]
+        self.assertIn('System.getenv("MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG").isNullOrEmpty()', guard)
+        self.assertIn("isReleaseArtifactTask(it.name)", guard)
+        self.assertIn("throw GradleException(", guard)
+        self.assertIn("refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG", guard)
 
 
 class PublicationContractTests(unittest.TestCase):
@@ -112,7 +159,10 @@ for module in ['core-jvm','client-android','kagemusha-wallet-android']:
         for name in list(env):
             if name.startswith(("ANDROID_PUBLISH_", "IROHA_SDK_MAVEN_")):
                 del env[name]
-        env.update(MOBILE_SDK_ANDROID_ARTIFACT_DIR=str(self.artifacts), MOBILE_SDK_PYTHON_BINARY=str(Path(sys.executable).resolve()))
+        python = shutil.which("python3.12")
+        self.assertIsNotNone(python, "Android publication requires Python 3.12")
+        env.update(MOBILE_SDK_ANDROID_ARTIFACT_DIR=str(self.artifacts),
+                   MOBILE_SDK_PYTHON_BINARY=str(Path(python).resolve()))
         env.update(updates)
         return subprocess.run(["/bin/bash", str(self.repo / "scripts/publish_android_sdk.sh"), "--version", "1.2.3", *args], env=env, capture_output=True, text=True)
 

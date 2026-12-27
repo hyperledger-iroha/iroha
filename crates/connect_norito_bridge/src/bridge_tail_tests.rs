@@ -63,7 +63,9 @@ mod signed_transaction_fixture_tests {
         concrete_type_name: &str,
     ) -> Vec<u8> {
         assert_eq!(canonical.first(), Some(&1));
-        let mut signed = split_default_norito_fields(&canonical[1..], 3);
+        // Signature, payload, multisig bundle and authority witness
+        // (`specs/account_id_commitment.md` section 5.2).
+        let mut signed = split_default_norito_fields(&canonical[1..], 4);
         let mut payload = split_default_norito_fields(&signed[1], 9);
 
         assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -297,17 +299,25 @@ delta = []
     #[test]
     fn native_bridge_links_owner_crates_without_the_rust_client_sdk() {
         let names = declared_dependency_names(BRIDGE_MANIFEST);
-        for owner in ["iroha_data_model", "iroha_crypto", "norito", "jni"] {
+        for owner in [
+            "iroha_data_model",
+            "iroha_crypto",
+            "iroha_mobile_payment",
+            "norito",
+            "jni",
+        ] {
             assert!(
                 names.iter().any(|name| name == owner),
                 "bridge manifest parser lost owner dependency {owner}: {names:?}"
             );
         }
-        // The SDK FFI surface links data-model, crypto and proof owners directly;
-        // the Rust client SDK and its Torii route surface never ship in it.
+        // C and JNI cannot open a Rust client or run a payment worker directly.
+        // Only the mobile payment owner links the shared workflow engine and manages its runtime.
         assert!(
-            !names.iter().any(|name| name == "iroha"),
-            "connect_norito_bridge must not depend on the iroha client SDK: {names:?}"
+            !names
+                .iter()
+                .any(|name| matches!(name.as_str(), "iroha" | "iroha_payment" | "tokio")),
+            "payment clients and runtimes belong to iroha_mobile_payment: {names:?}"
         );
     }
 }

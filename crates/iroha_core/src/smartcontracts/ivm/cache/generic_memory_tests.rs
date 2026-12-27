@@ -195,14 +195,14 @@ fn generic_warm_reset_keeps_credit_after_pool_shrink() {
     let summary = prepare(&mut cache);
     let summary_bytes = budget.reserved_bytes();
     let mut runtime = cache.checkout_generic_runtime(&summary, GAS, HEAP).unwrap();
+    let charged = budget.reserved_bytes();
     runtime
         .memory
         .store_u64(ivm::Memory::HEAP_START, 55)
         .unwrap();
     let image = runtime.memory.load_region(0, 1).unwrap().as_ptr();
-    // Reset scrubs and drops the recorded write's independently owned payload.
-    // Its row backing and the VM/template storage remain funded while idle.
-    let charged = budget.reserved_bytes() - std::mem::size_of::<u64>();
+    // Unobserved memory operations must retain no access-log backing.
+    assert_eq!(budget.reserved_bytes(), charged);
     drop(runtime);
     assert_eq!(budget.reserved_bytes(), charged);
     budget.set_limit_bytes(0);

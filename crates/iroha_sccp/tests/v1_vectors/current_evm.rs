@@ -372,7 +372,8 @@ pub fn fixture() -> Value {
         header: x200.as_bytes().to_vec(),
     };
     let transfer_call = TransferToTairaCallV1 {
-        taira_recipient: taira_account(9),
+        // The independent EVM model takes this account from the TON mainnet → Taira payload.
+        taira_recipient: taira_account(2),
         token_amount: 1_500_000_000,
         expected_nonce: 0,
     };

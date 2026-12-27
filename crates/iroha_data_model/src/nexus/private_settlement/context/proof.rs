@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     NetworkId,
     block::consensus::SumeragiRootScope,
+    nexus::{PrivateSettlementDeltaV1, PrivateSettlementReceiptV1},
     sorafs::stream_token_custody::proof::borrowed,
     sumeragi_finality::{
         FinalityError, MAX_WORLD_STATE_SNAPSHOT_BYTES_V1, MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1,
@@ -88,6 +89,7 @@ pub struct VerifiedPrivateSettlementPoolCutV1<'a> {
     world: VerifiedWorldStateSnapshotV1,
     governance: &'a PrivateSettlementPoolGovernanceProjectionV1,
     pool: &'a PrivateSettlementPoolStateV1,
+    has_padding_rows: bool,
 }
 impl PrivateSettlementPoolCutProofV1 {
     /// Decode one canonical bounded proof. Decoding alone grants no verified state.
@@ -157,6 +159,18 @@ impl PrivateSettlementPoolCutProofV1 {
             world,
             governance: &self.governance,
             pool: &self.pool,
+            // The complete certified inventory cannot omit a table row. A padded
+            // selection starts with no pools and creates both rows atomically.
+            has_padding_rows: self
+                .world
+                .entries
+                .binary_search_by(|entry| {
+                    entry
+                        .field_id
+                        .as_str()
+                        .cmp("world.private_settlement_padding")
+                })
+                .is_ok(),
         })
     }
 }
@@ -181,6 +195,59 @@ impl VerifiedPrivateSettlementPoolCutV1<'_> {
     pub fn governance(&self) -> &PrivateSettlementPoolGovernanceProjectionV1 {
         self.governance
     }
+    /// Authenticate a public padding row at the original authority height.
+    ///
+    /// This strict read requires a public row. A digest-only predecessor cut
+    /// supplies no such evidence, even when a caller knows the restricted body.
+    ///
+    /// # Errors
+    /// Missing, future or substituted class, revision, lifecycle or pool.
+    pub fn verify_padding_revision(
+        &self,
+        height: u64,
+        row: &crate::nexus::PrivateSettlementPaddingRevisionV1,
+    ) -> Result<(), FinalityError> {
+        if height > self.height()
+            || self.governance.effective_revision_at(height) != Some(row.governance)
+        {
+            return Err(invalid(
+                "padding revision differs from selected pool governance",
+            ));
+        }
+        self.world.verify_table_value(
+            "world.private_settlement_padding",
+            &crate::nexus::PrivateSettlementPaddingKeyV1 {
+                pool: self.key,
+                revision: row.governance.lifecycle.governance_revision,
+            },
+            row,
+        )
+    }
+
+    /// Check an opened policy's class against the current public revision, when selected.
+    ///
+    /// Callers must independently authenticate the policy digest. A digest-only
+    /// cut has no additional class constraint. Use [`Self::verify_padding_revision`]
+    /// when the caller requires positive evidence of a public row.
+    ///
+    /// # Errors
+    /// The selected padding table lacks this revision or commits a different class.
+    pub fn check_policy_padding(
+        &self,
+        capsule_padding: crate::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> Result<(), FinalityError> {
+        if self.has_padding_rows {
+            self.verify_padding_revision(
+                self.height(),
+                &crate::nexus::PrivateSettlementPaddingRevisionV1 {
+                    governance: self.governance.current_public_revision(),
+                    capsule_padding,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Original canonical frontier facts; caller reuses native frontier math before proving.
     #[must_use]
     pub fn pool(&self) -> &PrivateSettlementPoolStateV1 {
@@ -201,6 +268,64 @@ impl VerifiedPrivateSettlementPoolCutV1<'_> {
     pub fn block_time_ms(&self) -> u64 {
         self.world.block_time_ms()
     }
+
+    /// Authenticate the entire finalized receipt at this cut and select this pool's delta.
+    ///
+    /// The committed World row binds the exact original output ciphertexts and nullifiers,
+    /// including those created under a superseded policy. A caller replaying history must
+    /// still check the predecessor sequence and reconstruct the full certified frontier.
+    /// This read grants no authority to release reservations or sign a carrier.
+    ///
+    /// # Errors
+    /// Missing or substituted receipt, different network or pool, future execution,
+    /// malformed bindings or incompatible governance revision.
+    pub fn verify_receipt<'r>(
+        &self,
+        receipt: &'r PrivateSettlementReceiptV1,
+    ) -> Result<&'r PrivateSettlementDeltaV1, FinalityError> {
+        let manifest = &receipt.manifest;
+        if manifest.network_id != self.network
+            || receipt.finalized_height > self.height()
+            || receipt.validate_shape().is_err()
+        {
+            return Err(invalid(
+                "invalid private settlement receipt for selected cut",
+            ));
+        }
+        self.world.verify_table_value(
+            "world.private_settlement_receipts",
+            &manifest.bundle_id,
+            receipt,
+        )?;
+        let delta = receipt
+            .legs
+            .iter()
+            .map(|leg| &leg.delta)
+            .find(|delta| delta.route == self.key.route && delta.pool_id == self.key.pool_id)
+            .ok_or_else(|| invalid("private settlement receipt omits selected pool"))?;
+        let revision = self
+            .governance
+            .effective_revision_at(manifest.authority_context_height)
+            .ok_or_else(|| invalid("private settlement receipt has no active revision"))?;
+        if self
+            .governance
+            .effective_revision_at(receipt.finalized_height)
+            != Some(revision)
+            || delta.asset_binding_commitment != self.governance.asset_binding_commitment
+            || delta.audit_policy_digest != revision.audit_policy_digest
+            || delta.audit_key_epoch != revision.audit_key_epoch
+            || revision
+                .lifecycle
+                .retirement_height
+                .is_some_and(|retirement| manifest.expiry_height >= retirement)
+        {
+            return Err(invalid(
+                "private settlement receipt differs from pool governance",
+            ));
+        }
+        Ok(delta)
+    }
+
     /// Prove one exact spent-note marker absent from the canonical table at this same cut.
     /// # Errors
     /// Zero marker, existing key, invalid canonical key or incompatible native field.

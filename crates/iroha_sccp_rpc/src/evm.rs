@@ -1,36 +1,42 @@
 //! EVM JSON-RPC client for Ethereum and BSC (spec §7.1, §7.2, §8).
 //!
 //! [`EvmClient`] issues the `eth_*` calls the builders and wallet flows need:
-//! chain id and head, blocks by number (with transaction hashes), receipts one
-//! by one or per block, raw signed transaction proofs, EIP-1186 proofs, code, `eth_call`, nonces, the priority
-//! fee and raw transaction submission.
+//! chain id and head, blocks by number (with transaction hashes), the place and
+//! logs of a mined transaction, receipt and transaction proofs, EIP-1186 proofs,
+//! code, `eth_call`, nonces, the priority fee and raw transaction submission.
 //!
 //! Blocks come back with every header field needed to re-encode the RLP
 //! header, including the London, Shanghai, Cancun and Prague fields when the
-//! block has them, plus the untouched JSON object for anything else (such as
-//! BSC's `milliTimestamp`). Receipts carry every field of the receipt trie
-//! encoding. Builders check response consistency and reconstructed trie roots;
-//! source authority and proof inclusion are independently checked by `iroha_sccp`.
+//! block has them. Builders check response consistency and reconstructed trie
+//! roots; source authority and proof inclusion are independently checked by
+//! `iroha_sccp`.
 //!
 //! Hex follows the Ethereum JSON-RPC encoding strictly: quantities are `0x`
 //! followed by at least one digit and no leading zero (`0x0` for zero); data is
 //! `0x` followed by an even number of digits; fixed-size data must have exactly
 //! its size. Anything else is an [`RpcError::InvalidResponse`].
 //!
-//! Every answer is decoded inside its attempt
-//! ([`HttpTransport::json_rpc_then`]) under its method's byte cap
-//! ([`crate::limits::json_rpc_response_cap`]), so an endpoint that answers
-//! with malformed data is discredited and the next call starts at the next
-//! endpoint.
+//! Every answer is decoded inside its attempt. Buffered requests use the
+//! [route limits](crate::limits). Receipts are never held as a whole: discovery
+//! keeps the selected events, and proofs keep one bounded value at a time.
 
-use std::fmt;
+use std::{
+    fmt,
+    num::NonZeroU32,
+    sync::{Mutex, PoisonError},
+};
 
 use norito::json::{Map, Value};
 
 use crate::http::{
-    HttpTransport, JsonRpcCall, RpcError, expect_object, invalid_response, optional,
-    optional_array, optional_str, required_array, required_str,
+    HttpTransport, JsonRpcCall, MAX_JSON_RPC_BATCH, RpcError, expect_object, invalid_response,
+    optional, optional_array, optional_str, required_array, required_str,
 };
+use crate::receipt_stream;
+
+mod discovery;
+pub use crate::receipt_stream::ReceiptPosition;
+pub use discovery::{DestinationReceiptCursor, DestinationReceiptPage};
 
 /// Why a hex string was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,14 +333,6 @@ impl BlockId {
             }
         }
     }
-
-    /// Parameter of `eth_getBlockReceipts`: a number or tag, or a plain hash.
-    pub fn to_block_param(self) -> Value {
-        match self {
-            Self::Tag(tag) => Value::from(tag.to_param()),
-            Self::Hash(hash) => Value::from(format_data(&hash)),
-        }
-    }
 }
 
 impl From<BlockTag> for BlockId {
@@ -413,8 +411,6 @@ pub struct EvmBlock {
     pub uncles: Vec<[u8; 32]>,
     /// `size`, when reported.
     pub size: Option<u64>,
-    /// The block object as returned, for fields this type does not name.
-    pub raw: Value,
 }
 
 /// A log of a receipt.
@@ -440,43 +436,55 @@ pub struct EvmLog {
     pub removed: bool,
 }
 
-/// A transaction receipt.
+/// Maximum number of contiguous blocks in one destination log query.
+pub const MAX_DESTINATION_LOG_BLOCKS: u64 = 2_048;
+
+/// Which edge of a destination log query to keep when a response exceeds a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationLogDirection {
+    /// Start at the requested first block and scan towards the tip.
+    Forward,
+    /// End at the requested last block and scan towards genesis.
+    Backward,
+}
+
+/// One bounded destination response. A pending receipt cursor means the
+/// single named block is still incomplete, including when no logs matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvmReceipt {
-    /// EIP-2718 type (`0` when absent).
-    pub tx_type: u8,
-    /// `status` (1 success, 0 failure) after Byzantium.
-    pub status: Option<u8>,
-    /// Post-state `root` before Byzantium.
-    pub state_root: Option<[u8; 32]>,
-    /// `cumulativeGasUsed`.
-    pub cumulative_gas_used: u64,
-    /// `logsBloom`.
-    pub logs_bloom: [u8; 256],
-    /// Logs, in order.
+pub struct DestinationLogPage {
+    /// First block queried.
+    pub from: u64,
+    /// Last block queried.
+    pub through: u64,
+    /// Untrusted discovery data in the order returned by the endpoint.
     pub logs: Vec<EvmLog>,
-    /// Transaction hash.
-    pub transaction_hash: [u8; 32],
-    /// Position in the block.
-    pub transaction_index: u64,
-    /// Block hash.
-    pub block_hash: [u8; 32],
-    /// Block number.
-    pub block_number: u64,
-    /// `gasUsed`.
-    pub gas_used: u64,
-    /// `effectiveGasPrice`.
-    pub effective_gas_price: Option<U256>,
-    /// Sender.
-    pub from: Option<[u8; 20]>,
-    /// Recipient.
-    pub to: Option<[u8; 20]>,
-    /// Created contract.
-    pub contract_address: Option<[u8; 20]>,
-    /// `blobGasUsed` (Cancun).
-    pub blob_gas_used: Option<u64>,
-    /// `blobGasPrice` (Cancun).
-    pub blob_gas_price: Option<U256>,
+    /// Receipt scan progress when even one block exceeded the log query limits.
+    pub receipts: Option<DestinationReceiptPage>,
+}
+
+/// Decode a published certificate for independent original-state verification.
+/// The endpoint and the decoded signature carry no authority on their own.
+///
+/// # Errors
+/// Refuses removed logs, malformed certificate events and invalid EVM signature points.
+pub fn decode_certificate(
+    log: &EvmLog,
+) -> Result<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1, RpcError> {
+    use iroha_sccp::v1::{committee::signature_from_evm192, evm_abi::CertificateLogV1};
+
+    if log.removed {
+        return Err(invalid_response("removed SCCP certificate log"));
+    }
+    let certificate = CertificateLogV1::decode(&log.topics, &log.data)
+        .map_err(|error| invalid_response(format!("SCCP certificate log: {error}")))?;
+    let signature = signature_from_evm192(&certificate.signature)
+        .map_err(|error| invalid_response(format!("SCCP certificate signature: {error}")))?;
+    Ok(iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1 {
+        qc: certificate.qc,
+        header: certificate.header,
+        aggregate_signature: signature,
+        anchor: None,
+    })
 }
 
 /// One storage slot of an EIP-1186 proof.
@@ -551,21 +559,65 @@ impl EvmCallRequest {
     }
 }
 
+/// Block batches in a row that are answered before a larger one is tried.
+const BATCHES_BEFORE_GROWTH: u32 = 16;
+
+/// The size of block batches the endpoints answer. Endpoints cap batches by
+/// calls, size or cost and report that in many ways, so it is learned: a
+/// failure halves it and a run of answers doubles it. It outlives one request,
+/// because a long catch-up makes many and each would search again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchSize {
+    calls: usize,
+    answered: u32,
+}
+
+impl BatchSize {
+    const fn new() -> Self {
+        Self {
+            calls: MAX_JSON_RPC_BATCH,
+            answered: 0,
+        }
+    }
+
+    fn answered(&mut self) {
+        self.answered += 1;
+        if self.answered >= BATCHES_BEFORE_GROWTH {
+            self.calls = (self.calls * 2).min(MAX_JSON_RPC_BATCH);
+            self.answered = 0;
+        }
+    }
+
+    /// `calls` are the ones that failed, which can be fewer than the size.
+    fn failed(&mut self, calls: usize) {
+        self.calls = (calls / 2).max(1);
+        self.answered = 0;
+    }
+}
+
 /// JSON-RPC client of one EVM chain (Ethereum or BSC).
 #[derive(Debug)]
 pub struct EvmClient {
     transport: HttpTransport,
+    batch: Mutex<BatchSize>,
 }
 
 impl EvmClient {
     /// A client over `transport`.
     pub fn new(transport: HttpTransport) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            batch: Mutex::new(BatchSize::new()),
+        }
     }
 
     /// The underlying transport.
     pub fn transport(&self) -> &HttpTransport {
         &self.transport
+    }
+
+    fn batch(&self) -> std::sync::MutexGuard<'_, BatchSize> {
+        self.batch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `eth_chainId`.
@@ -604,7 +656,80 @@ impl EvmClient {
         through: u64,
         topics: &[[u8; 32]],
     ) -> Result<Vec<EvmLog>, RpcError> {
-        if through.checked_sub(from).is_none_or(|range| range >= 2_048)
+        self.query_destination_logs(address, from, through, topics, false)?
+            .ok_or_else(|| invalid_response("destination log result exceeds bounds"))
+    }
+
+    /// Read a contiguous page from one edge of an inclusive destination range.
+    ///
+    /// If a response exceeds the log count, byte, JSON or 16-rotation limit,
+    /// or the provider explicitly reports too many results, retry the retained
+    /// half under the same transport budget. At most twelve queries reach a
+    /// single block. If that block is still too large,
+    /// walk its receipts in transaction order. Finish any continuation with
+    /// [`Self::resume_destination_log_page`] before advancing across the block.
+    ///
+    /// # Errors
+    /// Refuses invalid queries, inconsistent or missing receipts, malformed
+    /// answers and spent budgets. A caller-supplied response cap also applies
+    /// to streamed receipts.
+    pub fn destination_log_page(
+        &self,
+        address: [u8; 20],
+        mut from: u64,
+        mut through: u64,
+        topics: &[[u8; 32]],
+        direction: DestinationLogDirection,
+    ) -> Result<DestinationLogPage, RpcError> {
+        loop {
+            match self.query_destination_logs(address, from, through, topics, true) {
+                Ok(Some(logs)) => {
+                    // The monitor checks at most 16 installations on a pass.
+                    // Even a small response can exceed that inspection bound.
+                    let mut rotations = logs.iter().filter(|log| {
+                        log.topics.first()
+                            == Some(&iroha_sccp::v1::destination_abi::TOPIC_COMMITTEE_ROTATED)
+                    });
+                    if rotations.nth(16).is_none() {
+                        return Ok(DestinationLogPage {
+                            from,
+                            through,
+                            logs,
+                            receipts: None,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                // A later unavailable peer must not hide an earlier peer
+                // that could serve a smaller range. Never restart a spent poll.
+                Err(error) if discovery::log_capacity_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if from == through {
+                return self.receipt_page(address, topics, from, None, discovery::LOGS_PER_PAGE);
+            }
+            // The difference is bounded and computing it first also works at u64::MAX.
+            let half = (through - from) / 2;
+            match direction {
+                DestinationLogDirection::Forward => through = from + half,
+                DestinationLogDirection::Backward => from = through - half,
+            }
+        }
+    }
+
+    // Only paginated callers can replace an overfull answer with a smaller
+    // query or a receipt walk. Exact requests still refuse inside the attempt.
+    fn query_destination_logs(
+        &self,
+        address: [u8; 20],
+        from: u64,
+        through: u64,
+        topics: &[[u8; 32]],
+        can_narrow: bool,
+    ) -> Result<Option<Vec<EvmLog>>, RpcError> {
+        if through
+            .checked_sub(from)
+            .is_none_or(|range| range >= MAX_DESTINATION_LOG_BLOCKS)
             || topics.is_empty()
             || topics.len() > 4
         {
@@ -627,8 +752,14 @@ impl EvmClient {
             .json_rpc_then("eth_getLogs", vec![Value::Object(filter)], |value| {
                 let values = value
                     .as_array()
-                    .filter(|logs| logs.len() <= 4_096)
                     .ok_or_else(|| invalid_response("destination log result exceeds bounds"))?;
+                if values.len() > 4_096 {
+                    return if can_narrow {
+                        Ok(None)
+                    } else {
+                        Err(invalid_response("destination log result exceeds bounds"))
+                    };
+                }
                 values
                     .iter()
                     .map(|value| {
@@ -642,7 +773,7 @@ impl EvmClient {
                                 .first()
                                 .is_some_and(|topic| topics.contains(topic))
                             || log.topics.len() > 4
-                            || log.data.len() > 4_096
+                            || log.data.len() > discovery::EVENT_DATA_LIMIT
                             || log.log_index.is_none()
                             || log.block_hash.is_none()
                         {
@@ -652,7 +783,8 @@ impl EvmClient {
                         }
                         Ok(log)
                     })
-                    .collect()
+                    .collect::<Result<_, _>>()
+                    .map(Some)
             })
     }
 
@@ -668,51 +800,131 @@ impl EvmClient {
         )
     }
 
-    /// `eth_getBlockByNumber` for up to [`crate::http::MAX_JSON_RPC_BATCH`]
-    /// numbers in one JSON-RPC batch, in request order.
+    /// `eth_getBlockByNumber` for every one of `numbers`, in request order.
+    ///
+    /// Blocks are read in JSON-RPC batches. A failed batch is halved, down to
+    /// single calls, and the client keeps the size that was answered for later
+    /// calls. Only single calls use the failover rounds.
     ///
     /// # Errors
-    /// Any [`RpcError`]; one failed call fails the whole batch.
+    /// Any [`RpcError`] of a single call, and a spent poll budget.
     pub fn blocks_by_number(&self, numbers: &[u64]) -> Result<Vec<Option<EvmBlock>>, RpcError> {
-        let calls = numbers
-            .iter()
-            .map(|number| {
-                JsonRpcCall::new(
-                    "eth_getBlockByNumber",
-                    vec![Value::from(format_quantity(*number)), Value::from(false)],
-                )
-            })
-            .collect();
-        self.transport.json_rpc_batch_then(calls, |results| {
-            results
-                .into_iter()
-                .map(|result| result.and_then(parse_block))
-                .collect()
-        })
+        let mut blocks = Vec::with_capacity(numbers.len());
+        while let Some(&number) = numbers.get(blocks.len()) {
+            let left = &numbers[blocks.len()..];
+            let size = self.batch().calls;
+            let chunk = &left[..size.min(left.len())];
+            if chunk.len() == 1 {
+                blocks.push(self.block_by_number(BlockTag::Number(number))?);
+                self.batch().answered();
+                continue;
+            }
+            let calls = chunk
+                .iter()
+                .map(|number| {
+                    JsonRpcCall::new(
+                        "eth_getBlockByNumber",
+                        vec![Value::from(format_quantity(*number)), Value::from(false)],
+                    )
+                })
+                .collect();
+            let batch =
+                self.transport
+                    .json_rpc_batch_then(calls, Some(NonZeroU32::MIN), |results| {
+                        results
+                            .into_iter()
+                            .map(|result| result.and_then(parse_block))
+                            .collect::<Result<Vec<_>, _>>()
+                    });
+            match batch {
+                Ok(batch) => {
+                    blocks.extend(batch);
+                    self.batch().answered();
+                }
+                Err(error @ RpcError::BudgetExhausted { .. }) => return Err(error),
+                Err(_) => self.batch().failed(chunk.len()),
+            }
+        }
+        Ok(blocks)
     }
 
-    /// `eth_getTransactionReceipt`; `None` for an unknown or pending
-    /// transaction.
+    /// Where a transaction is mined and whether it succeeded, or `None` if no
+    /// endpoint has its receipt. The logs are skipped as they arrive.
     ///
     /// # Errors
     /// Any [`RpcError`].
-    pub fn transaction_receipt(&self, hash: &[u8; 32]) -> Result<Option<EvmReceipt>, RpcError> {
-        self.transport.json_rpc_then(
-            "eth_getTransactionReceipt",
-            vec![Value::from(format_data(hash))],
-            |value| {
-                if value.is_null() {
-                    return Ok(None);
-                }
-                parse_receipt(&value).map(Some)
-            },
-        )
+    pub fn receipt_position(&self, hash: &[u8; 32]) -> Result<Option<ReceiptPosition>, RpcError> {
+        self.read_receipt(hash, receipt_stream::position)
+    }
+
+    /// The position of a mined transaction and its logs whose first topic is
+    /// `topic`, each with its index within the receipt. `None` means that no
+    /// endpoint has the receipt. All of it is unauthenticated.
+    ///
+    /// Other logs, and logs with more data than any SCCP event carries, are
+    /// checked and dropped as they arrive, so the size of the receipt does not
+    /// matter. The returned logs alone must fit one
+    /// [proof node](iroha_sccp::ethereum_source::MAX_MPT_NODE_BYTES), because
+    /// no proof can carry a larger receipt.
+    ///
+    /// # Errors
+    /// Any [`RpcError`], including too many selected logs.
+    pub fn transaction_logs(
+        &self,
+        hash: &[u8; 32],
+        topic: [u8; 32],
+    ) -> Result<Option<(ReceiptPosition, Vec<(u32, EvmLog)>)>, RpcError> {
+        self.read_receipt(hash, |input, id, endpoint| {
+            let mut logs = Vec::new();
+            let mut index = 0_u32;
+            let mut room = iroha_sccp::ethereum_source::MAX_MPT_NODE_BYTES;
+            let position = receipt_stream::visit_logs(
+                input,
+                id,
+                endpoint,
+                discovery::EVENT_DATA_LIMIT,
+                |log| {
+                    let here = index;
+                    index = index
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_response("log index overflow"))?;
+                    if log.metadata().topics.first() != Some(&topic) || !log.is_whole() {
+                        return Ok(());
+                    }
+                    let log = log.into_log()?;
+                    // Address and topics without their RLP headers.
+                    let size = 20 + 32 * log.topics.len() + log.data.len();
+                    room = room.checked_sub(size).ok_or_else(|| {
+                        invalid_response("the selected logs exceed what one proof may carry")
+                    })?;
+                    logs.push((here, log));
+                    Ok(())
+                },
+            )?;
+            Ok(position.map(|position| (position, logs)))
+        })
+    }
+
+    /// Stream the receipt of `hash`, asking each endpoint until one has it.
+    fn read_receipt<T>(
+        &self,
+        hash: &[u8; 32],
+        decode: impl Fn(&mut dyn std::io::Read, u64, &str) -> Result<Option<T>, RpcError>,
+    ) -> Result<Option<T>, RpcError> {
+        self.transport.ask_each(|| {
+            self.transport.stream(
+                "eth_getTransactionReceipt",
+                vec![Value::from(format_data(hash))],
+                None,
+                &decode,
+            )
+        })
     }
 
     /// Retrieve an exact raw signed envelope with `eth_getRawTransactionByHash`.
     ///
     /// `None` means the endpoint does not know the transaction. The response is decoded
-    /// incrementally under the configured whole-body ceiling and attempt deadline, and
+    /// incrementally under any configured whole-body ceiling and the attempt deadline, and
     /// its Keccak hash must equal `hash`. This alone does not establish block inclusion.
     /// # Errors
     /// Any transport or decode error, an empty envelope, or a transaction-hash mismatch.
@@ -725,16 +937,12 @@ impl EvmClient {
         hash: &[u8; 32],
         limit: usize,
     ) -> Result<Option<Vec<u8>>, RpcError> {
-        self.transport.evm_stream(
+        self.transport.stream(
             "eth_getRawTransactionByHash",
-            hash,
-            |input, id, endpoint, cap| {
-                let raw = crate::receipt_stream::decode_raw_transaction(
-                    input,
-                    id,
-                    endpoint,
-                    cap.min(limit),
-                )?;
+            vec![Value::from(format_data(hash))],
+            None,
+            |input, id, endpoint| {
+                let raw = receipt_stream::decode_raw_transaction(input, id, endpoint, limit)?;
                 if raw
                     .as_ref()
                     .is_some_and(|raw| iroha_sccp::v1::hashes::keccak256(&[raw]) != *hash)
@@ -748,150 +956,39 @@ impl EvmClient {
         )
     }
 
-    /// `eth_getBlockReceipts`; `None` if the endpoint does not know the block.
+    /// The proof of the receipt at `target` under the receipts root of `block`,
+    /// rebuilt from the receipts of the whole block.
+    ///
+    /// The selected receipt and its path must fit `max_proof_bytes`. All other
+    /// receipts are hashed as they arrive, so neither their size nor that of
+    /// the block is limited. A receipt that one endpoint lacks or misreports is
+    /// asked of the others.
+    ///
+    /// The caller must separately authenticate the header of `block`.
     ///
     /// # Errors
-    /// Any [`RpcError`].
-    /// This bulk diagnostic is capped as one response. Proof builders use
-    /// [`Self::block_receipt_proof`] to stream individual receipts and authenticate the trie.
-    pub fn block_receipts(&self, block: BlockId) -> Result<Option<Vec<EvmReceipt>>, RpcError> {
-        self.transport.json_rpc_then(
-            "eth_getBlockReceipts",
-            vec![block.to_block_param()],
-            |value| {
-                if value.is_null() {
-                    return Ok(None);
-                }
-                let receipts = value.as_array().ok_or_else(|| {
-                    invalid_response("eth_getBlockReceipts result is not an array")
-                })?;
-                receipts
-                    .iter()
-                    .map(parse_receipt)
-                    .collect::<Result<_, _>>()
-                    .map(Some)
-            },
-        )
-    }
-
-    /// Fetch one bounded receipt at a time in the block's transaction order.
-    ///
-    /// The visitor can encode/hash each receipt and release its JSON/decoded graph before the
-    /// next request. Every receipt is checked against the exact requested hash, block, index
-    /// and cumulative gas progression; no missing receipt or reorganized response is skipped.
-    /// Individual answers retain the transaction-receipt route and transport limits.
-    /// # Errors
-    /// Any transport, receipt consistency or visitor refusal. Callers must discard partial
-    /// output on error; the complete receipt trie root remains a separate cryptographic check.
-    pub fn visit_block_receipts(
-        &self,
-        block: &EvmBlock,
-        mut visit: impl FnMut(&EvmReceipt) -> Result<(), RpcError>,
-    ) -> Result<(), RpcError> {
-        let mut cumulative = 0_u64;
-        for (index, hash) in block.transactions.iter().enumerate() {
-            let receipt = self.transaction_receipt(hash)?.ok_or_else(|| {
-                invalid_response("a transaction in the selected block has no receipt")
-            })?;
-            let index =
-                u64::try_from(index).map_err(|_| invalid_response("receipt index overflows"))?;
-            if receipt.transaction_hash != *hash
-                || receipt.transaction_index != index
-                || receipt.block_hash != block.header.hash
-                || receipt.block_number != block.header.number
-                || receipt.cumulative_gas_used.checked_sub(cumulative) != Some(receipt.gas_used)
-                || receipt.cumulative_gas_used > block.header.gas_used
-            {
-                return Err(invalid_response(
-                    "receipt differs from the selected block, transaction order or gas progression",
-                ));
-            }
-            cumulative = receipt.cumulative_gas_used;
-            visit(&receipt)?;
-        }
-        if cumulative != block.header.gas_used {
-            return Err(invalid_response(
-                "complete receipt gas does not match the block",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Build the selected receipt proof while retaining only unrelated leaf hashes.
-    /// Receipt JSON is decoded incrementally under the transport's whole-response ceiling;
-    /// target canonical bytes and the final path also fit `max_proof_bytes`.
-    /// Each attempt retains the configured deadline and `HttpConfig::max_response_bytes`
-    /// ceiling (64 MiB by default), even without Content-Length. One receipt's canonical
-    /// RLP spool is released after its leaf is hashed; only the selected path and hashes
-    /// for the block's transactions survive the iteration. Transport limits can still
-    /// refuse a proof whose source receipt exceeds the configured ceiling.
-    /// # Errors
-    /// Refuses incomplete, changed or over-budget receipts and a trie root mismatch.
+    /// Refuses a target outside the block, receipts that no endpoint serves
+    /// consistently and a selected receipt over the proof limit.
+    /// [`RpcError::Inconsistent`] means that the receipts of no endpoint rebuild
+    /// the root.
     pub fn block_receipt_proof(
         &self,
         block: &EvmBlock,
         target: u64,
         max_proof_bytes: usize,
     ) -> Result<iroha_sccp::ethereum_source::EthereumNativeMptProofV1, RpcError> {
-        let mut trie =
-            crate::receipt_trie::Trie::new(block.transactions.len(), target, max_proof_bytes)?;
-        let mut cumulative = 0;
-        for (index, hash) in block.transactions.iter().enumerate() {
-            let index = index as u64;
-            let receipt = self.transport.evm_stream(
-                "eth_getTransactionReceipt",
-                hash,
-                |input, id, endpoint, cap| {
-                    crate::receipt_stream::decode(
-                        input,
-                        id,
-                        endpoint,
-                        if index == target {
-                            cap.min(max_proof_bytes)
-                        } else {
-                            cap
-                        },
-                    )
-                },
-            )?;
-            if receipt.transaction_hash != *hash
-                || receipt.transaction_index != index
-                || receipt.block_hash != block.header.hash
-                || receipt.block_number != block.header.number
-                || receipt.cumulative_gas.checked_sub(cumulative) != Some(receipt.gas_used)
-                || receipt.cumulative_gas > block.header.gas_used
-            {
-                return Err(invalid_response(
-                    "streamed receipt differs from block, order or gas progression",
-                ));
-            }
-            cumulative = receipt.cumulative_gas;
-            trie.insert(index, &receipt.bytes)?;
-        }
-        if cumulative != block.header.gas_used {
-            return Err(invalid_response("streamed receipt gas differs from block"));
-        }
-        let (root, proof) = trie.finish()?;
-        if root != block.header.receipts_root {
-            return Err(invalid_response(
-                "streamed receipts do not rebuild the block root",
-            ));
-        }
-        Ok(proof)
+        crate::block_proof::receipt(self, block, target, max_proof_bytes)
     }
 
-    /// Rebuild the block's transaction trie from opaque raw transaction envelopes and
-    /// return the proof at `target`. Requires `eth_getRawTransactionByHash`; there is no
-    /// receipt-metadata or transaction-reconstruction fallback.
+    /// The proof of the signed transaction at `target` under the transactions
+    /// root of `block`, rebuilt from opaque raw envelopes. Requires
+    /// `eth_getRawTransactionByHash`; there is no fallback that reconstructs a
+    /// transaction from its JSON fields.
     ///
-    /// The caller must hold an active [`crate::PollBudget`] for the entire operation.
-    /// Acquisition and trie construction check that original deadline without extending
-    /// or clearing it. Every response keeps its route/transport limits; transaction count
-    /// is bounded by the hash-only block response cap. Each raw envelope is streamed
-    /// under the response ceiling and released after its leaf is hashed; unrelated leaves
-    /// retain only bounded child references rather than the complete block's raw inputs.
-    /// The selected envelope is fetched first and must fit the caller's proof limit;
-    /// the returned proof additionally passes all native MPT node/count/byte limits.
+    /// The caller must hold an active [`crate::PollBudget`] for the entire
+    /// operation, which is neither extended nor cleared. The selected envelope
+    /// is fetched first and must fit `max_proof_bytes`. The others are fetched
+    /// in batches and released once hashed.
     ///
     /// The block header and reconstructed root are checked, but the caller must separately
     /// authenticate that header and compare the opened target bytes to its submission.
@@ -904,7 +1001,7 @@ impl EvmClient {
         target: u64,
         max_proof_bytes: usize,
     ) -> Result<iroha_sccp::ethereum_source::EthereumNativeMptProofV1, RpcError> {
-        crate::transaction_proof::build(self, block, target, max_proof_bytes)
+        crate::block_proof::transaction(self, block, target, max_proof_bytes)
     }
 
     /// `eth_getProof` of `address` and `storage_keys` at `block`.
@@ -1083,12 +1180,6 @@ fn hex_list<T>(
         .collect()
 }
 
-fn tx_type(map: &Map, what: &str) -> Result<u8, RpcError> {
-    optional_hex_field(map, "type", what, parse_quantity_u64)?.map_or(Ok(0), |value| {
-        u8::try_from(value).map_err(|_| invalid_response(format!("{what}.type exceeds one byte")))
-    })
-}
-
 /// Parses an `eth_getBlockByNumber` result with transaction hashes (`null`
 /// for an unknown block).
 fn parse_block(value: Value) -> Result<Option<EvmBlock>, RpcError> {
@@ -1114,7 +1205,6 @@ fn parse_block(value: Value) -> Result<Option<EvmBlock>, RpcError> {
         transactions,
         uncles,
         size,
-        raw: value,
     }))
 }
 
@@ -1177,49 +1267,6 @@ fn parse_log(value: &Value) -> Result<EvmLog, RpcError> {
     })
 }
 
-pub(crate) fn parse_receipt(value: &Value) -> Result<EvmReceipt, RpcError> {
-    let what = "receipt";
-    let map = expect_object(value, what)?;
-    let status = optional_hex_field(map, "status", what, parse_quantity_u64)?
-        .map(|status| match status {
-            0 => Ok(0),
-            1 => Ok(1),
-            _ => Err(invalid_response("receipt.status is neither 0x0 nor 0x1")),
-        })
-        .transpose()?;
-    let state_root = optional_hex_field(map, "root", what, parse_data_array::<32>)?;
-    if status.is_none() && state_root.is_none() {
-        return Err(invalid_response("receipt lacks both `status` and `root`"));
-    }
-    Ok(EvmReceipt {
-        tx_type: tx_type(map, what)?,
-        status,
-        state_root,
-        cumulative_gas_used: hex_field(map, "cumulativeGasUsed", what, parse_quantity_u64)?,
-        logs_bloom: hex_field(map, "logsBloom", what, parse_data_array::<256>)?,
-        logs: required_array(map, "logs", what)?
-            .iter()
-            .map(parse_log)
-            .collect::<Result<_, _>>()?,
-        transaction_hash: hex_field(map, "transactionHash", what, parse_data_array::<32>)?,
-        transaction_index: hex_field(map, "transactionIndex", what, parse_quantity_u64)?,
-        block_hash: hex_field(map, "blockHash", what, parse_data_array::<32>)?,
-        block_number: hex_field(map, "blockNumber", what, parse_quantity_u64)?,
-        gas_used: hex_field(map, "gasUsed", what, parse_quantity_u64)?,
-        effective_gas_price: optional_hex_field(
-            map,
-            "effectiveGasPrice",
-            what,
-            parse_quantity_u256,
-        )?,
-        from: optional_hex_field(map, "from", what, parse_data_array::<20>)?,
-        to: optional_hex_field(map, "to", what, parse_data_array::<20>)?,
-        contract_address: optional_hex_field(map, "contractAddress", what, parse_data_array::<20>)?,
-        blob_gas_used: optional_hex_field(map, "blobGasUsed", what, parse_quantity_u64)?,
-        blob_gas_price: optional_hex_field(map, "blobGasPrice", what, parse_quantity_u256)?,
-    })
-}
-
 fn parse_account_proof(value: &Value) -> Result<EvmAccountProof, RpcError> {
     let what = "proof";
     let map = expect_object(value, what)?;
@@ -1260,6 +1307,61 @@ mod tests {
 
     fn parse(text: &str) -> Value {
         norito::json::parse_value(text).expect("test JSON")
+    }
+
+    #[test]
+    fn batches_shrink_at_once_and_grow_after_a_run_of_answers() {
+        let mut size = BatchSize::new();
+        assert_eq!(size.calls, MAX_JSON_RPC_BATCH);
+        size.answered();
+        // A failure counts from the calls that failed, and never goes below one.
+        for (failed, left) in [(100, 50), (50, 25), (7, 3), (3, 1), (1, 1)] {
+            size.failed(failed);
+            assert_eq!(
+                size,
+                BatchSize {
+                    calls: left,
+                    answered: 0
+                }
+            );
+        }
+        for grown in [2, 4, 8, 16, 32, 64, 100, 100] {
+            for _ in 1..BATCHES_BEFORE_GROWTH {
+                let before = size.calls;
+                size.answered();
+                assert_eq!(size.calls, before);
+            }
+            size.answered();
+            assert_eq!(size.calls, grown);
+        }
+    }
+
+    #[test]
+    fn certificate_discovery_rejects_removed_and_malformed_logs() {
+        let mut log = EvmLog {
+            address: [2; 20],
+            topics: vec![iroha_sccp::v1::destination_abi::TOPIC_CERTIFICATE],
+            data: Vec::new(),
+            log_index: Some(1),
+            transaction_index: Some(0),
+            transaction_hash: Some([3; 32]),
+            block_hash: Some([4; 32]),
+            block_number: Some(15),
+            removed: true,
+        };
+        assert!(
+            decode_certificate(&log)
+                .unwrap_err()
+                .to_string()
+                .contains("removed")
+        );
+        log.removed = false;
+        assert!(
+            decode_certificate(&log)
+                .unwrap_err()
+                .to_string()
+                .contains("SCCP certificate log")
+        );
     }
 
     #[test]
@@ -1362,17 +1464,13 @@ mod tests {
         assert_eq!(BlockTag::from(5), BlockTag::Number(5));
         assert_eq!(BlockId::from(5).to_state_param(), Value::from("0x5"));
         assert_eq!(
-            BlockId::from(BlockTag::Latest).to_block_param(),
+            BlockId::from(BlockTag::Latest).to_state_param(),
             Value::from("latest")
         );
         let hash = [0xab_u8; 32];
         assert_eq!(
             BlockId::Hash(hash).to_state_param(),
             parse(&format!(r#"{{"blockHash":"{}"}}"#, format_data(&hash)))
-        );
-        assert_eq!(
-            BlockId::Hash(hash).to_block_param(),
-            Value::from(format_data(&hash))
         );
     }
 
@@ -1393,38 +1491,6 @@ mod tests {
             param.get("from").and_then(Value::as_str),
             Some("0x0202020202020202020202020202020202020202")
         );
-    }
-
-    fn receipt_json(status: &str) -> String {
-        format!(
-            r#"{{"type":"0x2","status":"{status}","cumulativeGasUsed":"0x5208","logsBloom":"0x{bloom}","logs":[{{"address":"0x{addr}","topics":["0x{topic}"],"data":"0x","logIndex":"0x0","removed":false}}],"transactionHash":"0x{topic}","transactionIndex":"0x0","blockHash":"0x{topic}","blockNumber":"0x1","gasUsed":"0x5208","effectiveGasPrice":"0x1","from":"0x{addr}","to":null,"contractAddress":"0x{addr}"}}"#,
-            bloom = "00".repeat(256),
-            addr = "11".repeat(20),
-            topic = "22".repeat(32),
-        )
-    }
-
-    #[test]
-    fn receipts_parse_and_reject_malformed_fields() {
-        let receipt = parse_receipt(&parse(&receipt_json("0x1"))).expect("receipt");
-        assert_eq!(receipt.tx_type, 2);
-        assert_eq!(receipt.status, Some(1));
-        assert_eq!(receipt.to, None);
-        assert_eq!(receipt.contract_address, Some([0x11; 20]));
-        assert_eq!(receipt.logs.len(), 1);
-        assert_eq!(receipt.logs[0].topics, vec![[0x22; 32]]);
-        assert!(!receipt.logs[0].removed);
-        assert!(parse_receipt(&parse(&receipt_json("0x2"))).is_err());
-        assert!(parse_receipt(&parse(&receipt_json("0x01"))).is_err());
-        let without_status = receipt_json("0x1").replace(r#""status":"0x1","#, "");
-        assert!(parse_receipt(&parse(&without_status)).is_err());
-        let with_root = receipt_json("0x1").replace(
-            r#""status":"0x1","#,
-            &format!(r#""root":"0x{}","#, "33".repeat(32)),
-        );
-        let legacy = parse_receipt(&parse(&with_root)).expect("pre-Byzantium receipt");
-        assert_eq!(legacy.status, None);
-        assert_eq!(legacy.state_root, Some([0x33; 32]));
     }
 
     #[test]

@@ -15,11 +15,42 @@ const STRICT_JSON_MAX_NODES = 2_000_000;
  * @returns {string} lossless JSON text.
  */
 export function stringifyStrictLosslessIntegerJson(value, context) {
+  return stringifyStrictLosslessJsonValue(value, context, []);
+}
+
+/**
+ * Serialize exact integer tokens while admitting finite JSON floats only inside
+ * named metadata subtrees. This is the writer for {@link parseStrictLosslessJson}.
+ * An integer outside the safe `number` range must be a bigint everywhere.
+ */
+export function stringifyStrictLosslessJson(value, context, { floatingPointPaths = [] } = {}) {
+  assertFloatingPointPaths(floatingPointPaths);
+  return stringifyStrictLosslessJsonValue(value, context, floatingPointPaths);
+}
+
+function assertFloatingPointPaths(floatingPointPaths) {
+  if (!Array.isArray(floatingPointPaths) || floatingPointPaths.some(
+    (path) => !Array.isArray(path) || path.length === 0
+      || path.some((key) => typeof key !== "string"),
+  )) {
+    throw new TypeError("floatingPointPaths must contain non-empty string paths");
+  }
+}
+
+function insideFloatingPointPath(floatingPointPaths, path) {
+  return floatingPointPaths.some(
+    (prefix) => prefix.length <= path.length
+      && prefix.every((key, index) => path[index] === key),
+  );
+}
+
+function stringifyStrictLosslessJsonValue(value, context, floatingPointPaths) {
   if (typeof context !== "string" || context.length === 0) {
     throw new TypeError("strict lossless JSON context must be a non-empty string");
   }
 
   let nodes = 0;
+  const keys = [];
   const ancestors = new Set();
   const fail = (path, message, ErrorType = TypeError) => {
     throw new ErrorType(`${context} cannot encode ${path}: ${message}`);
@@ -58,6 +89,12 @@ export function stringifyStrictLosslessIntegerJson(value, context) {
       case "boolean":
         return current ? "true" : "false";
       case "number":
+        if (floatingPointPaths.length !== 0 && insideFloatingPointPath(floatingPointPaths, keys)) {
+          if (!Number.isFinite(current) || (Number.isInteger(current) && !Number.isSafeInteger(current))) {
+            fail(path, "number values must be finite and integers must be safe");
+          }
+          return JSON.stringify(current);
+        }
         if (!Number.isSafeInteger(current) || Object.is(current, -0)) {
           fail(path, "number values must be canonical safe integers");
         }
@@ -82,7 +119,9 @@ export function stringifyStrictLosslessIntegerJson(value, context) {
               if (!("value" in descriptor)) {
                 fail(`${path}[${index}]`, "accessor properties are forbidden");
               }
+              keys.push(index);
               items.push(encode(descriptor.value, depth + 1, `${path}[${index}]`));
+              keys.pop();
             }
             return `[${items.join(",")}]`;
           }
@@ -97,9 +136,11 @@ export function stringifyStrictLosslessIntegerJson(value, context) {
             if (!("value" in descriptor)) {
               fail(`${path}.${key}`, "accessor properties are forbidden");
             }
+            keys.push(key);
             fields.push(
               `${encodeString(key, path)}:${encode(descriptor.value, depth + 1, `${path}.${key}`)}`,
             );
+            keys.pop();
           }
           return `{${fields.join(",")}}`;
         } finally {
@@ -130,21 +171,47 @@ export function parseStrictLosslessIntegerJson(text, context) {
   return parseStrictLosslessJsonValue(text, context, []);
 }
 
+const OUTSIDE_BASE64_ALPHABET = /[^A-Za-z0-9+/]/u;
+
+/**
+ * Whether text holds only the standard base64 alphabet and at most two trailing "=" characters.
+ *
+ * Do not write this as `/^[A-Za-z0-9+/]*={0,2}$/u`. That pattern keeps backtracking state for every
+ * character, and V8 12 (Node 22) throws RangeError on 8 MiB of text it stores as two-byte. Every
+ * string read from a response that also holds an I105 account address is stored that way.
+ *
+ * It lives beside the JSON reader that returns such text, in a module every browser bundle that
+ * needs the check already includes.
+ */
+export function isStandardBase64Text(text) {
+  const end = text.search(OUTSIDE_BASE64_ALPHABET);
+  if (end === -1) return true;
+  const padding = text.slice(end);
+  return padding === "=" || padding === "==";
+}
+
+/**
+ * Require a selected top-level value to be a bounded JSON string when
+ * present. The limit counts UTF-16 code units after JSON escape decoding.
+ * The field still consumes a node and all other values use the usual limits.
+ */
+export function parseStrictIntegerJsonWithBoundedString(text, context, field, maximumLength) {
+  if (typeof field !== "string" || !field || !Number.isSafeInteger(maximumLength) || maximumLength < 1) {
+    throw new TypeError("bounded string requires a field name and a positive length limit");
+  }
+  return parseStrictLosslessJsonValue(text, context, [], { field, maximumLength });
+}
+
 /**
  * Preserve integer tokens while admitting finite JSON floats only inside named
  * metadata subtrees. Numeric spellings elsewhere remain canonical integers.
  */
 export function parseStrictLosslessJson(text, context, { floatingPointPaths = [] } = {}) {
-  if (!Array.isArray(floatingPointPaths) || floatingPointPaths.some(
-    (path) => !Array.isArray(path) || path.length === 0
-      || path.some((key) => typeof key !== "string"),
-  )) {
-    throw new TypeError("floatingPointPaths must contain non-empty string paths");
-  }
+  assertFloatingPointPaths(floatingPointPaths);
   return parseStrictLosslessJsonValue(text, context, floatingPointPaths);
 }
 
-function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
+function parseStrictLosslessJsonValue(text, context, floatingPointPaths, boundedString = null) {
   if (typeof text !== "string") {
     throw new TypeError(`${context} JSON source must be a string`);
   }
@@ -209,11 +276,22 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
     }
     return result + String.fromCharCode(codeUnit);
   };
-  const parseString = () => {
+  const parseString = (maximumLength = Infinity) => {
     if (text[index] !== "\"") fail("expected a string");
     index += 1;
     let result = "";
     while (index < text.length) {
+      // Keep long unescaped spans as slices. In particular, a full proof
+      // should not allocate a concatenated string for each base64 character.
+      const start = index;
+      while (index < text.length) {
+        const unit = text.charCodeAt(index);
+        if (unit < 0x20 || unit === 0x22 || unit === 0x5c || (unit >= 0xd800 && unit <= 0xdfff)) break;
+        index += 1;
+      }
+      if (result.length + (index - start) > maximumLength) fail("string exceeds its limit", RangeError);
+      if (index > start) result += text.slice(start, index);
+      if (index === text.length) break;
       const character = text[index];
       if (character === "\"") {
         index += 1;
@@ -266,10 +344,7 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
     fail("unterminated string");
   };
   const parseInteger = () => {
-    const allowFloatingPoint = path !== null && floatingPointPaths.some(
-      (prefix) => prefix.length <= path.length
-        && prefix.every((key, index) => path[index] === key),
-    );
+    const allowFloatingPoint = path !== null && insideFloatingPointPath(floatingPointPaths, path);
     const start = index;
     if (text[index] === "-") index += 1;
     if (index >= text.length) fail("incomplete number");
@@ -325,10 +400,11 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
     }
     return integer;
   };
-  const parseValue = (depth) => {
+  const parseValue = (depth, stringLimit) => {
     consumeNode(depth);
     skipWhitespace();
     if (index >= text.length) fail("unexpected end of input");
+    if (stringLimit !== undefined) return parseString(stringLimit);
     switch (text[index]) {
       case "{": {
         index += 1;
@@ -348,7 +424,10 @@ function parseStrictLosslessJsonValue(text, context, floatingPointPaths) {
           if (text[index] !== ":") fail("expected ':' after object key");
           index += 1;
           if (path !== null) path.push(key);
-          const value = parseValue(depth + 1);
+          const limit = depth === 0 && boundedString?.field === key
+            ? boundedString.maximumLength
+            : undefined;
+          const value = parseValue(depth + 1, limit);
           if (path !== null) path.pop();
           Object.defineProperty(record, key, {
             value,

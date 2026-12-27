@@ -1,6 +1,6 @@
 //! Original enrollment carrier. Parsing never certifies hardware, policy approval or liveness.
 
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::{PublicKey, Signature};
 use iroha_data_model::{account::AccountId, kagemusha::*};
 
 /// Existing E5 custody limit, shared with the credential-request record.
@@ -113,6 +113,10 @@ pub struct RequestBodyV1 {
     pub policy: KagemushaWalletEnrollmentPolicyV1,
     /// Existing account identity; the final request carries its exact signature.
     pub account: AccountId,
+    /// The account's Ed25519 key. [`Self::validate`] binds it to `account`, and the account
+    /// signature is verified under it and no other key (`specs/account_id_commitment.md`
+    /// section 6.5).
+    pub account_public_key: PublicKey,
     /// Asset scope from original account request, matching policy/challenge.
     pub asset: KagemushaWalletAssetScopeV1,
     /// Exact canonical `PlatformEvidenceV1` bytes, retained without rewriting.
@@ -122,19 +126,18 @@ impl RequestBodyV1 {
     /// Check structure and bindings only; the issuer still decides policy, challenge and evidence.
     ///
     /// # Errors
-    /// Returns an error for invalid challenge/policy, asset or marker bindings, a
-    /// non-Ed25519 account, a different version or account/asset identity, or malformed
-    /// platform evidence. This does not authenticate the platform attestation.
+    /// Returns an error for invalid challenge/policy, asset or marker bindings, an account
+    /// key that fails the section 6.5 checks (account class single key, clear curve `0x01`,
+    /// Ed25519 key, `AccountId::new(key) == account`), a different version or account/asset
+    /// identity, or malformed platform evidence. This does not authenticate the platform
+    /// attestation.
     pub fn validate(&self) -> Result<(), &'static str> {
         self.policy
             .verify_challenge(&self.app, &self.challenge)
             .map_err(|_| "challenge policy bindings")?;
         self.asset.validate().map_err(|_| "asset scope")?;
         self.marker.validate().map_err(|_| "enrollment marker")?;
-        self.account
-            .try_signatory()
-            .filter(|key| key.algorithm() == Algorithm::Ed25519)
-            .ok_or("existing account")?;
+        self.bound_account_public_key()?;
         let expected =
             KagemushaWalletMarkerV1::enrollment(&self.challenge, self.marker.payment_key)
                 .map_err(|_| "enrollment marker derivation")?;
@@ -170,6 +173,16 @@ impl RequestBodyV1 {
             ),
         )
     }
+
+    /// The carried account key after the section 6.5 checks against `account`, in their
+    /// order; every refusal is the existing `"existing account"`.
+    fn bound_account_public_key(&self) -> Result<&PublicKey, &'static str> {
+        crate::kagemusha_wallet_intake_v1::bind_account_public_key(
+            &self.account,
+            &self.account_public_key,
+        )
+        .map_err(|_| "existing account")
+    }
 }
 
 /// Exact E5 request; issuer validation must authenticate E1 state and platform originals anew.
@@ -188,12 +201,10 @@ impl RequestV1 {
     /// Returns an error for an invalid or oversized request body, failed body encoding,
     /// or an account signature that does not authenticate the exact account challenge.
     pub fn validate(&self) -> Result<(), &'static str> {
+        // `account_challenge` validates the body, which binds the carried key; the binding is
+        // repeated here so no signature is ever verified under a key not bound to `account`.
         let message = self.body.account_challenge()?;
-        let key = self
-            .body
-            .account
-            .try_signatory()
-            .ok_or("existing account")?;
+        let key = self.body.bound_account_public_key()?;
         Signature::from_bytes(&self.account_signature)
             .verify(key, &message)
             .map_err(|_| "enrollment account signature")

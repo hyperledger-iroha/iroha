@@ -96,6 +96,10 @@ def lineage (id : Option Nat) (seq previous : Nat) : List Attempt → Bool
 structure State where
   /-- bond_retaining_attempt_count in ParliamentMemberReferenceCountsV1. -/
   memberCounts : AccountId → Option UInt64
+  /-- `parliament_anonymous_tables::retains_citizenship_bond` on the same transaction.
+  This projection assumes the bounded due-index lookup and each attempt's check of live
+  candidate snapshots, singleton capacity evidence and sealed assignments. -/
+  anonymousRetained : AccountId → Bool
   proposals : List (Nat × Proposal)
   attempts : Nat → Option Attempt
   /-- GovernanceAttemptId hash of (ProposalContentId, sequence). -/
@@ -118,13 +122,18 @@ def retries (s : State) (key : Nat) (p : Proposal) : Bool := Id.run do
       (idx+1 == attempts.length || t.status.terminal)
 
 def clear (s : State) (old : AccountId) : Bool :=
-  (s.memberCounts old).getD 0 == 0 && s.proposals.all fun (id,p) =>
+  (s.memberCounts old).getD 0 == 0 && !s.anonymousRetained old && s.proposals.all fun (id,p) =>
     p.kind.operator.isNone || (p.proposer != old && !p.kind.references old) ||
       (p.status.terminal && retries s id p)
 
 theorem retained_member_blocks (s : State) (old : AccountId) (n : UInt64)
     (h : s.memberCounts old = some n) (hn : n ≠ 0) : clear s old = false := by
   simp [clear,h,hn]
+
+/-- An anonymous bond obligation alone prevents rekey, independently of the proposal history. -/
+theorem anonymous_retained_member_blocks (s : State) (old : AccountId)
+    (h : s.anonymousRetained old = true) : clear s old = false := by
+  simp [clear,h]
 
 theorem live_bound_proposal_blocks {s : State} {old : AccountId} {k : Nat} {p : Proposal}
     (mem : (k,p) ∈ s.proposals) (bound : p.kind.operator.isNone = false)

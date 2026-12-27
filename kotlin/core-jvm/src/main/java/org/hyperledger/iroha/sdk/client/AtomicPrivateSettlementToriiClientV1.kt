@@ -20,6 +20,7 @@ import java.util.concurrent.CompletionException
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.crypto.BlsNormalPublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
 
 /** Authentication class required by an atomic-private-settlement Torii operation. */
@@ -92,6 +93,22 @@ enum class AtomicPrivateSettlementOperationV1(
         AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
         setOf("audit_policy"),
         1024 * 1024,
+    ),
+
+    /** Fetch the material covered by a committee validator's availability share. */
+    RETAINED_PROOF(
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        setOf("manifest", "availability"),
+        12 * 1024 * 1024,
+    ),
+
+    /** Fetch an encrypted retained capsule under the current governed auditor policy. */
+    RETAINED_CAPSULE(
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        setOf("manifest", "availability", "audit_policy"),
+        12 * 1024 * 1024,
     ),
 
     /** Submit one purpose-separated governed auditor approval. */
@@ -243,7 +260,7 @@ class AtomicPrivateSettlementJsonResponseV1 internal constructor(
     private val body: ByteArray = responseBytes.copyOf()
     private var closed: Boolean = false
 
-    /** Defensive copy suitable for a native decoder. */
+    /** Defensive copy for a native decoder. Retained reads preserve the exact verified bytes. */
     fun bytes(): ByteArray = synchronized(this) {
         check(!closed) { "atomic private settlement response is closed" }
         body.copyOf()
@@ -265,11 +282,18 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
     /** Cancels this client's calls; an injected executor remains application-owned. */
     override fun close() { executor.close() }
 
+    private data class SettlementRoute(
+        val dataspaceId: BigInteger,
+        val laneId: BigInteger,
+        val laneIncarnation: String,
+    )
+
     private data class AuditApprovalRequestContext(
         val networkId: String,
         val bundleId: String,
         val legOrdinal: BigInteger,
-        val dataspaceId: BigInteger,
+        val route: SettlementRoute,
+        val authorityDigest: String,
         val expiryHeight: BigInteger,
     )
 
@@ -278,6 +302,16 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
 
         data class CommitteeProof(
             override val payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        ) : RestrictedResponseVerification()
+
+        data class RetainedProof(
+            override val payloadDigest: AtomicPrivateSettlementIdentifierV1,
+            val requestJson: ByteArray,
+        ) : RestrictedResponseVerification()
+
+        data class RetainedCapsule(
+            override val payloadDigest: AtomicPrivateSettlementIdentifierV1,
+            val requestJson: ByteArray,
         ) : RestrictedResponseVerification()
 
         data class AuditorCapsule(
@@ -448,31 +482,58 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         payloadDigest: AtomicPrivateSettlementIdentifierV1,
         request: AtomicPrivateSettlementPreparedRequestV1,
         auditorSigningContext: OperatorSigningContext,
-    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> {
-        require(auditorSigningContext.networkId() == localSigningContext.networkId()) {
-            "auditor signing context must use the settlement client's exact network"
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> =
+        getRestrictedLeg(
+            payloadDigest, request, AtomicPrivateSettlementOperationV1.AUDITOR_CAPSULE, auditorSigningContext,
+        ) {
+            RestrictedResponseVerification.AuditorCapsule(payloadDigest, it, auditorSigningContext.publicKey())
         }
-        requireOperation(request, AtomicPrivateSettlementOperationV1.AUDITOR_CAPSULE)
-        val path = operationPath(request.operation, payloadDigest)
+
+    /** Fetch a retained proof bound to the supplied manifest and availability certificate. */
+    fun getRetainedProof(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        validatorSigningContext: OperatorSigningContext,
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> =
+        getRestrictedLeg(
+            payloadDigest, request, AtomicPrivateSettlementOperationV1.RETAINED_PROOF, validatorSigningContext,
+        ) {
+            RestrictedResponseVerification.RetainedProof(payloadDigest, it)
+        }
+
+    /** Fetch a retained encrypted capsule bound to the manifest, certificate and requested access policy. */
+    fun getRetainedCapsule(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        auditorSigningContext: OperatorSigningContext,
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> =
+        getRestrictedLeg(
+            payloadDigest, request, AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE, auditorSigningContext,
+        ) {
+            RestrictedResponseVerification.RetainedCapsule(payloadDigest, it)
+        }
+
+    private fun getRestrictedLeg(
+        payloadDigest: AtomicPrivateSettlementIdentifierV1,
+        request: AtomicPrivateSettlementPreparedRequestV1,
+        operation: AtomicPrivateSettlementOperationV1,
+        signer: OperatorSigningContext,
+        verification: (ByteArray) -> RestrictedResponseVerification,
+    ): CompletableFuture<AtomicPrivateSettlementJsonResponseV1> {
+        require(signer.networkId() == localSigningContext.networkId()) {
+            "role signing context must use the settlement client's exact network"
+        }
+        requireOperation(request, operation)
         val body = request.bytes()
         return executeMutation(
-            path,
+            operationPath(operation, payloadDigest),
             body,
             identityHeaders = { target, signedBody ->
-                OperatorRequestSigner.buildHeaders(
-                    auditorSigningContext,
-                    "POST",
-                    target,
-                    signedBody,
-                )
+                OperatorRequestSigner.buildHeaders(signer, "POST", target, signedBody)
             },
             expectedIdentifier = payloadDigest,
             expectedIdentifierField = null,
-            restrictedVerification = RestrictedResponseVerification.AuditorCapsule(
-                payloadDigest,
-                body.copyOf(),
-                auditorSigningContext.publicKey(),
-            ),
+            restrictedVerification = verification(body.copyOf()),
         )
     }
 
@@ -582,9 +643,14 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         val result = CompletableFuture<AtomicPrivateSettlementJsonResponseV1>()
         if (restrictedVerification != null) {
             try {
-                checkNotNull(responseVerifier) {
+                val verifier = checkNotNull(responseVerifier) {
                     "restricted private settlement response verifier is not configured"
-                }.requireAvailable()
+                }
+                when (restrictedVerification) {
+                    is RestrictedResponseVerification.RetainedProof,
+                    is RestrictedResponseVerification.RetainedCapsule -> verifier.requireRetainedReadsAvailable()
+                    else -> verifier.requireAvailable()
+                }
             } catch (_: RuntimeException) {
                 result.completeExceptionally(
                     AtomicPrivateSettlementToriiExceptionV1(INVALID_RESPONSE_MESSAGE),
@@ -690,8 +756,12 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                 approvalContext,
             )
             verifyRestrictedResponse(restrictedVerification, body)
-            val canonical = JsonEncoder.encode(parsed).toByteArray(StandardCharsets.UTF_8)
-            return AtomicPrivateSettlementJsonResponseV1(route, canonical)
+            val responseBytes = when (restrictedVerification) {
+                is RestrictedResponseVerification.RetainedProof,
+                is RestrictedResponseVerification.RetainedCapsule -> body
+                else -> JsonEncoder.encode(parsed).toByteArray(StandardCharsets.UTF_8)
+            }
+            return AtomicPrivateSettlementJsonResponseV1(route, responseBytes)
         } catch (_: RuntimeException) {
             throw AtomicPrivateSettlementToriiExceptionV1(INVALID_RESPONSE_MESSAGE)
         }
@@ -713,6 +783,14 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                     exactResponseJson.copyOf(),
                     network,
                     payload,
+                )
+            is RestrictedResponseVerification.RetainedProof ->
+                verifier.verifyRetainedProofResponse(
+                    exactResponseJson.copyOf(), verification.requestJson.copyOf(), network, payload,
+                )
+            is RestrictedResponseVerification.RetainedCapsule ->
+                verifier.verifyRetainedCapsuleResponse(
+                    exactResponseJson.copyOf(), verification.requestJson.copyOf(), network, payload,
                 )
             is RestrictedResponseVerification.AuditorCapsule ->
                 verifier.verifyAuditorCapsuleResponse(
@@ -863,11 +941,11 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                 integer(typedBody["lifecycle_code"]) == BigInteger.valueOf(lifecycleCode.toLong()) &&
                 typedBody["network_id"] == localSigningContext.networkId().literal &&
                 typedBody["payload_digest"] == expectedPayloadDigest.jsonLiteral() &&
-                typedBody["responder"] is String &&
-                BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(typedBody["responder"] as String),
+                typedBody["responder"] is String,
         ) { "settlement auditor capsule responder attestation is invalid" }
-        requireCanonicalBlsSignature(
+        requireCanonicalMemberSignature(
             attestation["signature"],
+            typedBody["responder"] as String,
             "settlement auditor capsule responder attestation.signature",
         )
         for (field in listOf("network_id", "payload_digest", "view_digest", "authority_digest")) {
@@ -947,8 +1025,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                 typedBody["payload_digest"] == expectedPayloadDigest.jsonLiteral() &&
                 parsed["payload_digest"] == expectedPayloadDigest.jsonLiteral() &&
                 integer(typedBody["lifecycle_code"]) == BigInteger.valueOf(lifecycleCode.toLong()) &&
-                typedBody["responder"] is String &&
-                BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(typedBody["responder"] as String),
+                typedBody["responder"] is String,
         ) { "settlement approval acknowledgement responder attestation is invalid" }
         requireCanonicalHashLiteral(
             parsed["bundle_id"],
@@ -958,12 +1035,18 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "settlement approval acknowledgement bundle is substituted"
         }
         val authority = parsed["committee_authority"] as Map<*, *>
-        val authorityRoute = authority["route"] as? Map<*, *>
-        require(authorityRoute != null && integer(authorityRoute["dataspace_id"]) == approvalContext.dataspaceId) {
+        require(
+            settlementRoute(
+                authority["route"],
+                "settlement approval acknowledgement authority route",
+            ) == approvalContext.route &&
+                typedBody["authority_digest"] == approvalContext.authorityDigest,
+        ) {
             "settlement approval acknowledgement authority is substituted"
         }
-        requireCanonicalBlsSignature(
+        requireCanonicalMemberSignature(
             attestation["signature"],
+            typedBody["responder"] as String,
             "settlement approval acknowledgement responder attestation.signature",
         )
         for (field in listOf(
@@ -1002,15 +1085,17 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "network_id",
             "bundle_id",
             "leg_ordinal",
-            "dataspace_id",
+            "route",
             "auditor_id",
             "audit_policy_digest",
             "audit_key_epoch",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
-            "old_root",
-            "new_root",
+            "anchor_root",
+            "authority_digest",
+            "authority_context_height",
             "expiry_height",
         )
         require(body is Map<*, *> && body.keys == expectedFields) {
@@ -1025,23 +1110,26 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         requireCanonicalHashLiteral(bundleId, "prepared settlement approval.bundle_id")
         val version = integer(typedBody["version"])
         val legOrdinal = integer(typedBody["leg_ordinal"])
-        val dataspaceId = integer(typedBody["dataspace_id"])
+        val route = settlementRoute(typedBody["route"], "prepared settlement approval.route")
+        val authorityContextHeight = integer(typedBody["authority_context_height"])
         val expiryHeight = integer(typedBody["expiry_height"])
         require(version == BigInteger.ONE) { "prepared settlement approval version is invalid" }
         require(legOrdinal >= BigInteger.ZERO && legOrdinal < U8_MAX) {
             "prepared settlement approval leg ordinal is outside 0..=254"
         }
-        require(dataspaceId >= BigInteger.ZERO && dataspaceId <= U64_MAX) {
-            "prepared settlement approval dataspace is invalid"
+        require(authorityContextHeight > BigInteger.ZERO && authorityContextHeight <= U64_MAX) {
+            "prepared settlement approval authority context height is invalid"
         }
         require(expiryHeight > BigInteger.ZERO && expiryHeight <= U64_MAX) {
             "prepared settlement approval expiry is invalid"
         }
         for (field in listOf(
             "audit_policy_digest",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
+            "authority_digest",
         )) {
             requireCanonicalHashLiteral(typedBody[field], "prepared settlement approval.$field")
         }
@@ -1049,9 +1137,25 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             networkId,
             bundleId,
             legOrdinal,
-            dataspaceId,
+            route,
+            typedBody["authority_digest"] as String,
             expiryHeight,
         )
+    }
+
+    private fun settlementRoute(value: Any?, context: String): SettlementRoute {
+        require(
+            value is Map<*, *> &&
+                value.keys == setOf("dataspace_id", "lane_id", "lane_incarnation"),
+        ) { "$context is invalid" }
+        val dataspaceId = integer(value["dataspace_id"])
+        val laneId = integer(value["lane_id"])
+        require(dataspaceId >= BigInteger.ZERO && dataspaceId <= U64_MAX) {
+            "$context dataspace is invalid"
+        }
+        require(laneId >= BigInteger.ZERO && laneId <= U32_MAX) { "$context lane is invalid" }
+        requireCanonicalHashLiteral(value["lane_incarnation"], "$context.lane_incarnation")
+        return SettlementRoute(dataspaceId, laneId, value["lane_incarnation"] as String)
     }
 
     private fun integer(value: Any?): BigInteger = when (value) {
@@ -1069,18 +1173,48 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
         require(parsed.jsonLiteral() == value) { "$field must be a canonical Iroha hash literal" }
     }
 
-    private fun requireCanonicalBlsSignature(value: Any?, field: String) {
-        require(value is String && value.isNotEmpty() && value == value.trim()) {
+    /**
+     * Syntax preflight of one suite-tagged `PrivateSettlementMemberSignatureV1`: exact keys, a
+     * known committee suite, canonical standard base64 of exactly that suite's signature width,
+     * and a responder key of the same suite (a canonical BLS-Normal subgroup point, or a
+     * canonical ML-DSA-65 key literal).
+     *
+     * This is allocation-bounded only. The mandatory native verifier then reconstructs the typed
+     * Norito preimage and verifies the responder's BLS-Normal (with its roster PoP) or ML-DSA-65
+     * signature before the client returns the response.
+     */
+    private fun requireCanonicalMemberSignature(value: Any?, responder: String, field: String) {
+        require(value is Map<*, *> && value.keys == MEMBER_SIGNATURE_FIELDS) {
+            "$field must be a suite-tagged committee signature"
+        }
+        val suite = value["suite"]
+        val signatureBytes = when (suite) {
+            BLS_NORMAL_SUITE -> BLS_SIGNATURE_BYTES
+            ML_DSA_65_SUITE -> ML_DSA_65_SIGNATURE_BYTES
+            else -> throw IllegalArgumentException("$field names an unknown committee signature suite")
+        }
+        val inner = value["signature"]
+        require(inner is Map<*, *> && inner.keys == MEMBER_SIGNATURE_BYTES_FIELDS) {
+            "$field must carry one signature bytes object"
+        }
+        val encoded = inner["bytes"]
+        require(encoded is String && encoded.length == 4 * ((signatureBytes + 2) / 3)) {
             "$field must be canonical base64"
         }
         val decoded = try {
-            Base64.getDecoder().decode(value)
+            Base64.getDecoder().decode(encoded)
         } catch (error: IllegalArgumentException) {
             throw IllegalArgumentException("$field must be canonical base64", error)
         }
-        require(decoded.size == BLS_SIGNATURE_BYTES && Base64.getEncoder().encodeToString(decoded) == value) {
-            "$field must encode one exact BLS-normal signature"
+        require(decoded.size == signatureBytes && Base64.getEncoder().encodeToString(decoded) == encoded) {
+            "$field must encode one exact $suite signature"
         }
+        val responderMatches = if (suite == BLS_NORMAL_SUITE) {
+            BlsNormalPublicKeyAdmission.isCanonicalBlsNormalPeerId(responder)
+        } else {
+            MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(responder)
+        }
+        require(responderMatches) { "$field suite differs from the responder key" }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1249,7 +1383,13 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             "atomic private settlement response is invalid"
         private val U64_MAX: BigInteger = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
         private val U8_MAX: BigInteger = BigInteger.valueOf(255)
+        private val U32_MAX: BigInteger = BigInteger.valueOf(0xFFFF_FFFFL)
+        private const val BLS_NORMAL_SUITE = "bls_normal"
+        private const val ML_DSA_65_SUITE = "ml_dsa65"
         private const val BLS_SIGNATURE_BYTES = 96
+        private const val ML_DSA_65_SIGNATURE_BYTES = 3_309
+        private val MEMBER_SIGNATURE_FIELDS = setOf("suite", "signature")
+        private val MEMBER_SIGNATURE_BYTES_FIELDS = setOf("bytes")
         private val REJECT_CODE = Regex("^[A-Za-z0-9_.:-]{1,128}$")
 
         private val FORBIDDEN_DEFAULT_HEADERS = setOf(
@@ -1260,6 +1400,7 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
             CanonicalRequestSigner.HEADER_SIGNATURE.lowercase(Locale.ROOT),
             CanonicalRequestSigner.HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),
             CanonicalRequestSigner.HEADER_NONCE.lowercase(Locale.ROOT),
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_PUBLIC_KEY.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_TIMESTAMP_MS.lowercase(Locale.ROOT),
             OperatorRequestSigner.HEADER_NONCE.lowercase(Locale.ROOT),
@@ -1380,6 +1521,16 @@ class AtomicPrivateSettlementToriiClientV1 private constructor(builder: Builder)
                     "lifecycle_height",
                     "expiry_height",
                     "lifecycle",
+                )
+            route.endsWith("/retained-proof") ->
+                setOf(
+                    "authoritative_height", "manifest", "audit_policy", "committee_authority",
+                    "statement", "proof", "delta", "audit_capsule_digest", "availability",
+                )
+            route.endsWith("/retained-capsule") ->
+                setOf(
+                    "authoritative_height", "manifest", "audit_policy", "access_audit_policy",
+                    "committee_authority", "statement", "delta", "audit_capsule", "availability",
                 )
             route.endsWith("/committee-proof") ->
                 setOf(

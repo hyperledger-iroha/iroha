@@ -32,6 +32,22 @@ private struct AtomicPrivateSettlementAcceptingVerifierV1:
 {
     func requireAvailable() throws {}
 
+    func requireRetainedReadsAvailable() throws { try requireAvailable() }
+
+    func verifyRetainedRead(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJSON: Data,
+        requestJSON: Data,
+        expectedNetworkID: Data,
+        requestedPayloadDigest: Data
+    ) throws {
+        try verifyCommitteeProof(
+            responseJSON: responseJSON,
+            expectedNetworkID: expectedNetworkID,
+            requestedPayloadDigest: requestedPayloadDigest
+        )
+    }
+
     func verifyCommitteeProof(
         responseJSON: Data,
         expectedNetworkID: Data,
@@ -59,6 +75,22 @@ private struct AtomicPrivateSettlementRejectingVerifierV1:
     AtomicPrivateSettlementResponseVerifyingV1
 {
     func requireAvailable() throws {}
+
+    func requireRetainedReadsAvailable() throws { try requireAvailable() }
+
+    func verifyRetainedRead(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJSON: Data,
+        requestJSON: Data,
+        expectedNetworkID: Data,
+        requestedPayloadDigest: Data
+    ) throws {
+        try verifyCommitteeProof(
+            responseJSON: responseJSON,
+            expectedNetworkID: expectedNetworkID,
+            requestedPayloadDigest: requestedPayloadDigest
+        )
+    }
 
     func verifyCommitteeProof(
         responseJSON: Data,
@@ -94,6 +126,22 @@ private struct AtomicPrivateSettlementUnavailableVerifierV1:
 {
     func requireAvailable() throws {
         throw AtomicPrivateSettlementNativeVerifierErrorV1.bridgeUnavailable
+    }
+
+    func requireRetainedReadsAvailable() throws { try requireAvailable() }
+
+    func verifyRetainedRead(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJSON: Data,
+        requestJSON: Data,
+        expectedNetworkID: Data,
+        requestedPayloadDigest: Data
+    ) throws {
+        try verifyCommitteeProof(
+            responseJSON: responseJSON,
+            expectedNetworkID: expectedNetworkID,
+            requestedPayloadDigest: requestedPayloadDigest
+        )
     }
 
     func verifyCommitteeProof(
@@ -139,6 +187,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
     func testNativeResponseVerifierLinkageProbeResolvesAllRestrictedSymbols() throws {
         #if canImport(Darwin)
         try AtomicPrivateSettlementNativeResponseVerifierV1().requireAvailable()
+        try AtomicPrivateSettlementNativeResponseVerifierV1().requireRetainedReadsAvailable()
         #else
         XCTAssertThrowsError(try AtomicPrivateSettlementNativeResponseVerifierV1().requireAvailable()) { error in
             XCTAssertEqual(error as? AtomicPrivateSettlementNativeVerifierErrorV1, .bridgeUnavailable)
@@ -149,6 +198,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
     func testSharedNoritoJSONFixturePinsEveryPreparedRouteAndShape() throws {
         let root = try fixture()
         let routes = try XCTUnwrap(root["request_routes"] as? [[String: Any]])
+            + XCTUnwrap(root["retained_read_routes"] as? [[String: Any]])
         XCTAssertEqual(routes.count, AtomicPrivateSettlementOperationV1.allCases.count)
         for route in routes {
             let operation = try XCTUnwrap(
@@ -475,6 +525,81 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
     }
 
+    func testRetainedReadsSignTheirExactRequestAndRequireTypedVerification() async throws {
+        let vectors = try XCTUnwrap(fixture()["retained_vectors"] as? [String: Any])
+        let network = try NetworkId(bytes: AtomicPrivateSettlementIdentifierV1(
+            XCTUnwrap(vectors["network_hex"] as? String)
+        ).bytes)
+        let payload = try AtomicPrivateSettlementIdentifierV1(XCTUnwrap(vectors["payload_hex"] as? String))
+        let role = try ToriiOperatorSigningContext(
+            networkId: network,
+            signingKey: .ed25519(privateKey: Data(repeating: 0x7B, count: 32))
+        )
+        for (kind, operation): (String, AtomicPrivateSettlementOperationV1) in [
+            ("proof", .retainedProof), ("capsule", .retainedCapsule),
+        ] {
+            let requestBytes = try JSONSerialization.data(
+                withJSONObject: XCTUnwrap(vectors[kind + "_request"]), options: [.prettyPrinted, .sortedKeys]
+            )
+            let request = try AtomicPrivateSettlementPreparedRequestV1(
+                operation: operation, nativePreparedJSON: requestBytes
+            )
+            let fetch = { (client: AtomicPrivateSettlementToriiClientV1, digest: AtomicPrivateSettlementIdentifierV1) async throws in
+                if operation == .retainedProof {
+                    return try await client.getRetainedProof(
+                        payloadDigest: digest, request: request, validatorSigningContext: role
+                    )
+                }
+                return try await client.getRetainedCapsule(
+                    payloadDigest: digest, request: request, auditorSigningContext: role
+                )
+            }
+            let prior = AtomicPrivateSettlementStubURLProtocolV1.dispatchCount
+            do {
+                _ = try await fetch(makeClient(network: network, responseVerifier: AtomicPrivateSettlementUnavailableVerifierV1()), payload)
+                XCTFail("missing verifier reached retained route")
+            } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+            XCTAssertEqual(AtomicPrivateSettlementStubURLProtocolV1.dispatchCount, prior)
+
+            let object = try XCTUnwrap(vectors[kind + "_response"] as? [String: Any])
+            install(object)
+            let client = try makeClient(network: network, responseVerifier: AtomicPrivateSettlementNativeResponseVerifierV1())
+            let received = try await fetch(client, payload)
+            let captured = try XCTUnwrap(AtomicPrivateSettlementStubURLProtocolV1.lastRequest)
+            XCTAssertEqual(captured.httpMethod, "POST")
+            XCTAssertEqual(
+                captured.url?.path,
+                "/api" + operation.path.replacingOccurrences(of: "{payload_digest}", with: payload.pathComponent)
+            )
+            XCTAssertEqual(try requestBody(captured), requestBytes)
+            XCTAssertNotNil(captured.value(forHTTPHeaderField: "X-Iroha-Operator-Signature"))
+            XCTAssertTrue(received.description.contains("[REDACTED]"))
+            var other = payload.bytes
+            other[0] ^= 1
+            do {
+                _ = try await fetch(client, AtomicPrivateSettlementIdentifierV1(bytes: other))
+                XCTFail("response from another leg reached the caller")
+            } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+
+            if operation == .retainedProof {
+                let encoded = try XCTUnwrap(object["proof"] as? String)
+                let proof = try XCTUnwrap(Data(base64Encoded: encoded))
+                XCTAssertTrue(encoded.hasSuffix("=") && proof.base64EncodedString() == encoded)
+                // Keep the signed bytes intact and vary only their JSON representation.
+                let alternatives: [Any] = [Array(proof), String(encoded.dropLast())]
+                for alternative in alternatives {
+                    var substituted = object
+                    substituted["proof"] = alternative
+                    install(substituted)
+                    do {
+                        _ = try await fetch(client, payload)
+                        XCTFail("noncanonical retained proof reached the caller")
+                    } catch AtomicPrivateSettlementClientErrorV1.invalidResponse {}
+                }
+            }
+        }
+    }
+
     func testRestrictedRoutesRequireNativeVerifierBeforeHTTPDispatch() async throws {
         let root = try fixture()
         let ids = try XCTUnwrap(root["identifiers"] as? [String: Any])
@@ -620,7 +745,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 $0["responder"] = ""
             }
         )
-        invalidCapsules.append(changingAttestationSignature(capsule, to: "AQ=="))
+        invalidCapsules.append(contentsOf: try malformedMemberSignatureCandidates(capsule))
         for invalid in invalidCapsules {
             install(invalid)
             do {
@@ -670,6 +795,25 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
             wrongDataspace["committee_authority"] = authority
         }
         invalidApprovals.append(wrongDataspace)
+        let routeSubstitutions: [(String, Any)] = [
+            ("lane_id", 4),
+            ("lane_incarnation", try XCTUnwrap(ids["bundle_json"] as? String)),
+        ]
+        for (field, replacement) in routeSubstitutions {
+            var wrongRoute = approval
+            if var authority = wrongRoute["committee_authority"] as? [String: Any],
+               var route = authority["route"] as? [String: Any] {
+                route[field] = replacement
+                authority["route"] = route
+                wrongRoute["committee_authority"] = authority
+            }
+            invalidApprovals.append(wrongRoute)
+        }
+        invalidApprovals.append(
+            changingAttestationBody(approval) {
+                $0["authority_digest"] = ids["bundle_json"]
+            }
+        )
         var invalidCounts = approval
         invalidCounts["collected"] = 2
         invalidApprovals.append(invalidCounts)
@@ -687,7 +831,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 $0["responder"] = ""
             }
         )
-        invalidApprovals.append(changingAttestationSignature(approval, to: "AQ=="))
+        invalidApprovals.append(contentsOf: try malformedMemberSignatureCandidates(approval))
 
         for invalid in invalidApprovals {
             install(invalid)
@@ -752,6 +896,43 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
                 nativePreparedJSON: Data(#"{"approval":{"fractional":1e0}}"#.utf8)
             )
         )
+    }
+
+    func testRestrictedAttestationsAdmitMlDsa65MemberSignatureFromMlDsa65Responder() async throws {
+        let root = try fixture()
+        let ids = try XCTUnwrap(root["identifiers"] as? [String: Any])
+        let responses = try XCTUnwrap(root["responses"] as? [String: Any])
+        let payload = try AtomicPrivateSettlementIdentifierV1(
+            try XCTUnwrap(ids["payload_hex"] as? String)
+        )
+        let role = try ToriiOperatorSigningContext(
+            networkId: TestNetworkIds.canonical,
+            signingKey: .ed25519(privateKey: Data(repeating: 0x76, count: 32))
+        )
+        let signature = memberSignature("ml_dsa65", length: 3_309)
+        XCTAssertEqual(
+            ((signature["signature"] as? [String: Any])?["bytes"] as? String)?.count,
+            4_412
+        )
+        XCTAssertTrue(ToriiCanonicalWire.isCanonicalMlDsa65PeerId(mlDsa65Responder()))
+        XCTAssertFalse(ToriiCanonicalWire.isCanonicalMlDsa65PeerId(mlDsa65Responder(fill: 0)))
+        let capsule = try XCTUnwrap(responses["auditor_capsule"] as? [String: Any])
+        let approval = try XCTUnwrap(responses["audit_approval"] as? [String: Any])
+        for responder in [mlDsa65Responder(), mlDsa65Responder(prefix: "")] {
+            install(withResponder(capsule, responder: responder, signature: signature))
+            _ = try await makeClient().getAuditorCapsule(
+                payloadDigest: payload,
+                request: try auditorCapsuleRequest(root),
+                auditorSigningContext: role
+            )
+            install(withResponder(approval, responder: responder, signature: signature))
+            _ = try await makeClient().submitAuditApproval(
+                payloadDigest: payload,
+                request: try auditApprovalRequest(root),
+                auditorSigningContext: role
+            )
+        }
+        XCTAssertEqual(AtomicPrivateSettlementStubURLProtocolV1.dispatchCount, 4)
     }
 
     func testPublicReceiptIsUnsignedAndSubstitutionFailsClosed() async throws {
@@ -995,6 +1176,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
     }
 
     private func makeClient(
+        network: NetworkId = TestNetworkIds.canonical,
         responseVerifier: any AtomicPrivateSettlementResponseVerifyingV1 =
             AtomicPrivateSettlementAcceptingVerifierV1()
     ) throws -> AtomicPrivateSettlementToriiClientV1 {
@@ -1002,7 +1184,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         configuration.protocolClasses = [AtomicPrivateSettlementStubURLProtocolV1.self]
         return try AtomicPrivateSettlementToriiClientV1(
             baseURL: try XCTUnwrap(URL(string: "https://torii.example/api/")),
-            localSigningContext: ToriiLocalSigningContext(networkId: TestNetworkIds.canonical),
+            localSigningContext: ToriiLocalSigningContext(networkId: network),
             session: URLSession(configuration: configuration),
             responseVerifier: responseVerifier
         )
@@ -1073,23 +1255,33 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         networkId: NetworkId = TestNetworkIds.canonical
     ) throws -> AtomicPrivateSettlementPreparedRequestV1 {
         let ids = try XCTUnwrap(root["identifiers"] as? [String: Any])
+        let responses = try XCTUnwrap(root["responses"] as? [String: Any])
+        let acknowledgement = try XCTUnwrap(responses["audit_approval"] as? [String: Any])
+        let committeeAuthority = try XCTUnwrap(
+            acknowledgement["committee_authority"] as? [String: Any]
+        )
+        let attestation = try XCTUnwrap(
+            acknowledgement["responder_attestation"] as? [String: Any]
+        )
+        let attestationBody = try XCTUnwrap(attestation["body"] as? [String: Any])
         let body: [String: Any] = [
             "version": 1,
             "network_id": networkId.literal,
             "bundle_id": try XCTUnwrap(ids["bundle_json"] as? String),
             "leg_ordinal": 0,
-            "dataspace_id": 7,
+            "route": try XCTUnwrap(committeeAuthority["route"] as? [String: Any]),
             "auditor_id": "auditor-test",
             "audit_policy_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "audit_key_epoch": 1,
+            "statement_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "proof_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "capsule_digest": try XCTUnwrap(ids["payload_json"] as? String),
             "delta_digest": try XCTUnwrap(ids["payload_json"] as? String),
-            "old_root": String(repeating: "11", count: 32),
-            "new_root": String(repeating: "22", count: 32),
+            "anchor_root": String(repeating: "11", count: 32),
+            "authority_digest": try XCTUnwrap(attestationBody["authority_digest"] as? String),
+            "authority_context_height": 100,
             "expiry_height": 200,
         ]
-        let responses = try XCTUnwrap(root["responses"] as? [String: Any])
         let capsule = try XCTUnwrap(responses["auditor_capsule"] as? [String: Any])
         let accessPolicy = try XCTUnwrap(capsule["access_audit_policy"] as? [String: Any])
         let object: [String: Any] = [
@@ -1137,7 +1329,7 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
 
     private func changingAttestationSignature(
         _ object: [String: Any],
-        to signature: String
+        to signature: Any
     ) -> [String: Any] {
         var candidate = object
         guard var attestation = candidate["responder_attestation"] as? [String: Any] else {
@@ -1146,6 +1338,120 @@ final class AtomicPrivateSettlementToriiClientV1Tests: XCTestCase {
         attestation["signature"] = signature
         candidate["responder_attestation"] = attestation
         return candidate
+    }
+
+    private func leb128Hex(_ value: Int) -> String {
+        var remaining = value
+        var bytes: [UInt8] = []
+        repeat {
+            let low = UInt8(remaining & 0x7f)
+            remaining >>= 7
+            bytes.append(remaining == 0 ? low : low | 0x80)
+        } while remaining != 0
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Canonical ML-DSA-65 PeerId: multicodec `0xee` and the payload length as lowercase
+    /// LEB128 hex, then the 1952-byte key in uppercase hex.
+    private func mlDsa65Responder(prefix: String = "ml-dsa:", fill: UInt8 = 0x5a) -> String {
+        let payload = String(repeating: String(format: "%02X", fill), count: 1_952)
+        return prefix + leb128Hex(0xee) + leb128Hex(1_952) + payload
+    }
+
+    private func taggedSignature(_ suite: Any, _ signature: Any) -> [String: Any] {
+        ["suite": suite, "signature": signature]
+    }
+
+    private func memberSignature(_ suite: String, length: Int) -> [String: Any] {
+        taggedSignature(
+            suite,
+            ["bytes": Data(repeating: 1, count: length).base64EncodedString()]
+        )
+    }
+
+    private func withResponder(
+        _ object: [String: Any],
+        responder: String,
+        signature: Any
+    ) -> [String: Any] {
+        changingAttestationSignature(
+            changingAttestationBody(object) { $0["responder"] = responder },
+            to: signature
+        )
+    }
+
+    /// Suite-tagged signatures the syntax preflight refuses before native verification.
+    private func malformedMemberSignatureCandidates(
+        _ valid: [String: Any]
+    ) throws -> [[String: Any]] {
+        let attestation = try XCTUnwrap(valid["responder_attestation"] as? [String: Any])
+        let body = try XCTUnwrap(attestation["body"] as? [String: Any])
+        let blsResponder = try XCTUnwrap(body["responder"] as? String)
+        let tagged = try XCTUnwrap(attestation["signature"] as? [String: Any])
+        let blsBytes = try XCTUnwrap(
+            (tagged["signature"] as? [String: Any])?["bytes"] as? String
+        )
+        let mlDsa = memberSignature("ml_dsa65", length: 3_309)
+        let mlDsaBytes = try XCTUnwrap(
+            (mlDsa["signature"] as? [String: Any])?["bytes"] as? String
+        )
+        let blsSignatures: [Any] = [
+            // The bare base64 string used before suite tags.
+            blsBytes,
+            "AQ==",
+            NSNull(),
+            [Any](),
+            taggedSignature("ml_dsa87", ["bytes": blsBytes]),
+            taggedSignature("BLS_NORMAL", ["bytes": blsBytes]),
+            taggedSignature(1, ["bytes": blsBytes]),
+            ["suite": "bls_normal", "signature": ["bytes": blsBytes], "extra": 1] as [String: Any],
+            ["suite": "bls_normal"],
+            ["signature": ["bytes": blsBytes]],
+            taggedSignature("bls_normal", ["bytes": blsBytes, "extra": 1] as [String: Any]),
+            taggedSignature("bls_normal", [String: Any]()),
+            taggedSignature("bls_normal", blsBytes),
+            memberSignature("bls_normal", length: 95),
+            memberSignature("bls_normal", length: 97),
+            memberSignature("bls_normal", length: 3_309),
+            // Non-canonical alphabets and spellings of 96 bytes.
+            taggedSignature("bls_normal", ["bytes": String(blsBytes.dropLast()) + "-"]),
+            taggedSignature("bls_normal", ["bytes": String(blsBytes.dropLast()) + "_"]),
+            taggedSignature("bls_normal", ["bytes": " " + String(blsBytes.dropFirst())]),
+            taggedSignature("bls_normal", ["bytes": String(blsBytes.dropLast(4)) + "AQE="]),
+        ]
+        let mlDsaSignatures: [Any] = [
+            memberSignature("ml_dsa65", length: 3_308),
+            memberSignature("ml_dsa65", length: 3_310),
+            memberSignature("ml_dsa65", length: 96),
+            taggedSignature("ml_dsa65", ["bytes": String(mlDsaBytes.dropLast()) + "_"]),
+            taggedSignature("ml_dsa65", ["bytes": String(mlDsaBytes.dropLast(4)) + "AQE="]),
+        ]
+        var candidates = blsSignatures.map {
+            withResponder(valid, responder: blsResponder, signature: $0)
+        }
+        candidates += mlDsaSignatures.map {
+            withResponder(valid, responder: mlDsa65Responder(), signature: $0)
+        }
+        // The responder key must be in the signature's suite.
+        candidates.append(withResponder(valid, responder: blsResponder, signature: mlDsa))
+        candidates.append(
+            withResponder(
+                valid,
+                responder: mlDsa65Responder(),
+                signature: memberSignature("bls_normal", length: 96)
+            )
+        )
+        for responder in [
+            mlDsa65Responder(prefix: "ml-dsa-87:"),
+            mlDsa65Responder(prefix: "bls_normal:"),
+            mlDsa65Responder(fill: 0),
+            mlDsa65Responder().lowercased(),
+            String(mlDsa65Responder().dropLast(2)),
+            " " + mlDsa65Responder(),
+        ] {
+            candidates.append(withResponder(valid, responder: responder, signature: mlDsa))
+        }
+        return candidates
     }
 
     private func requestBody(_ request: URLRequest) throws -> Data {

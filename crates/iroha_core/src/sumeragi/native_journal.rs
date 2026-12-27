@@ -18,8 +18,12 @@ use iroha_data_model::{
 use iroha_model_base::chain::ChainId;
 
 use super::certified_chain::{CertifiedChain, ChainReadError};
+
+mod pages;
 use crate::execution_attempt::ExecutionAttemptError;
 use crate::state::StateView;
+pub(crate) use pages::CommitteeJournal;
+use pages::PhaseBase;
 
 /// A native proof read, keeping deterministic invalidity and original resource custody distinct.
 #[derive(Debug, thiserror::Error)]
@@ -80,7 +84,7 @@ impl NativeJournalIndex {
 /// The configured `network` is the expected signed-genesis hash, supplied independently of
 /// evidence. `chain_id` pins the native instance. Every frame is decoded and every native
 /// certificate/parent/result/epoch link through the tip is verified before `read` executes.
-/// Every ordinary certificate requires its exact authenticated BLS quorum. A single H1
+/// Every ordinary certificate requires its exact authenticated voting quorum. A single H1
 /// journal still proves only signed-body authority; its unsigned result never acquires a QC.
 ///
 /// The same cumulative Norito allocation scope covers decoding and certificate verification.
@@ -177,8 +181,9 @@ pub fn with_verified_native_journal<T>(
 
 /// One source-owned phase clock for a bounded offline committee operation.
 ///
-/// Each advancement is verified by the same native journal reader. The retained tip is
-/// only a continuity pin; it never supplies a new epoch roster.
+/// A standalone clock checks complete prefixes. A paged selection retains its
+/// authenticated prefix and checks cumulative phase suffixes from that exact base.
+/// The retained advancing tip is only a continuity pin. It never supplies a roster.
 /// The independently configured root scope must match the scope authenticated by genesis.
 /// Refusal leaves the previous tip intact. Initial genesis authority has no finalized receipt:
 /// at least H2 must genuinely certify its parent result before this clock can advance.
@@ -189,6 +194,7 @@ pub struct NativeJournalCursor {
     limits: NativeFinalityLimits,
     budget: AllocationBudget,
     tip: Option<super::certified_chain::CommittedBlock>,
+    base: Option<PhaseBase>,
 }
 impl NativeJournalCursor {
     /// Pin an operation to independently configured chain/network, expected root scope and
@@ -212,6 +218,7 @@ impl NativeJournalCursor {
             limits,
             budget: budget.clone(),
             tip: None,
+            base: None,
         })
     }
 
@@ -236,7 +243,29 @@ impl NativeJournalCursor {
         self.limits
     }
 
-    /// Authenticate a strictly advancing complete prefix of the configured root scope and
+    /// Absolute end of a phase journal. For a paged rotation the first
+    /// frame must follow the authenticated selection observation immediately.
+    ///
+    /// # Errors
+    /// Rejects empty journals, height overflow and counts above the operation limit.
+    pub fn journal_height(&self, count: usize) -> Result<u64, NativeJournalError> {
+        let offset = self.base.as_ref().map_or(0, |base| base.height);
+        let height = offset
+            .checked_add(u64::try_from(count).map_err(|_| "native phase height overflow")?)
+            .ok_or("native phase height overflow")?;
+        if count == 0
+            || count > self.limits.block_count
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| height > base.max_height)
+        {
+            return Err("native phase journal outside its configured block count".into());
+        }
+        Ok(height)
+    }
+
+    /// Authenticate a strictly advancing prefix of the configured root scope and
     /// retain its exact native tip. A scope mismatch leaves the previous tip unchanged.
     ///
     /// # Errors
@@ -248,37 +277,44 @@ impl NativeJournalCursor {
         &mut self,
         journal: NativeFinalitySource<'_>,
     ) -> Result<&super::certified_chain::CommittedBlock, NativeJournalError> {
-        let height = u64::try_from(journal.len()).map_err(|_| "native phase height overflow")?;
+        let height = self.journal_height(journal.len())?;
         if height < 2 || self.tip.as_ref().is_some_and(|tip| height <= tip.height()) {
             return Err("native phase journal does not advance a certified ordinary height".into());
         }
-        let next = with_verified_native_journal(
-            journal,
-            &self.chain_id,
-            &self.network,
-            self.limits,
-            &self.budget,
-            |reader| {
-                if reader.root_scope() != self.root_scope {
-                    return Err(
-                        "native phase journal differs from the configured root scope".into(),
-                    );
-                }
-                if let Some(tip) = &self.tip {
-                    let retained = reader.certified(tip.height())?;
-                    if retained.block_hash() != tip.block_hash()
-                        || retained.core_hash() != tip.core_hash()
-                        || retained.result() != tip.result()
-                    {
-                        return Err("native phase journal replaces its retained source tip".into());
+        let next = if let Some(base) = &self.base {
+            let prior = self.tip.as_ref().ok_or("missing native phase tip")?;
+            base.advance(journal, prior, self.limits, &self.budget)?
+        } else {
+            with_verified_native_journal(
+                journal,
+                &self.chain_id,
+                &self.network,
+                self.limits,
+                &self.budget,
+                |reader| {
+                    if reader.root_scope() != self.root_scope {
+                        return Err(
+                            "native phase journal differs from the configured root scope".into(),
+                        );
                     }
-                }
-                reader
-                    .certified(height)
-                    .map(super::certified_chain::CertifiedBlock::into_committed)
-                    .map_err(NativeJournalError::History)
-            },
-        )?;
+                    if let Some(tip) = &self.tip {
+                        let retained = reader.certified(tip.height())?;
+                        if retained.block_hash() != tip.block_hash()
+                            || retained.core_hash() != tip.core_hash()
+                            || retained.result() != tip.result()
+                        {
+                            return Err(
+                                "native phase journal replaces its retained source tip".into()
+                            );
+                        }
+                    }
+                    reader
+                        .certified(height)
+                        .map(super::certified_chain::CertifiedBlock::into_committed)
+                        .map_err(NativeJournalError::History)
+                },
+            )?
+        };
         self.tip = Some(next);
         self.tip
             .as_ref()
@@ -324,6 +360,7 @@ mod tests {
     mod signature_tests;
     use super::*;
     mod index_tests;
+    mod page_tests;
     mod source_tests;
     use crate::{
         state::World,

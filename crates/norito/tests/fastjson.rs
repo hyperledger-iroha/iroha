@@ -1,6 +1,6 @@
 //! Minimal FastJson/FastJsonWrite derive demo over TapeWalker.
 #![cfg(feature = "json")]
-use norito::json::{FastFromJson, FastJsonWrite, JsonDeserialize as _, TapeWalker};
+use norito::json::{FastFromJson, FastJsonWrite, TapeWalker};
 #[derive(Debug, Clone, PartialEq, Eq, norito::derive::FastJson, norito::derive::FastJsonWrite)]
 struct Demo {
     id: u64,
@@ -26,7 +26,7 @@ struct FlattenedDepthProbe {
     #[norito(flatten)]
     fields: FlattenedDepthFields,
 }
-#[derive(Debug, PartialEq, Eq, norito::derive::FastJson)]
+#[derive(Debug, PartialEq, Eq, norito::derive::JsonDeserialize)]
 #[norito(tag = "kind", content = "payload", rename_all = "snake_case")]
 enum EnumDepthProbe {
     Unit,
@@ -232,4 +232,30 @@ fn alternate_fastjson_emitters_obey_the_enclosing_document_depth_limit() {
         &mut walker,
         &mut arena,
     ));
+}
+
+#[test]
+fn tagged_enum_recognizes_escaped_keys_in_both_orders() {
+    for input in [
+        r#"{"\u006bind":"unit","pay\u006coad":null}"#,
+        r#"{"\u0070ayload":null,"k\u0069nd":"unit"}"#,
+    ] {
+        let mut walker = TapeWalker::new(input);
+        assert_eq!(
+            EnumDepthProbe::parse(&mut walker, &mut norito::json::Arena::new()).unwrap(),
+            EnumDepthProbe::Unit
+        );
+    }
+    for input in [
+        r#"{"kind":"unit","k\u0069nd":"unit","payload":null}"#,
+        r#"{"payload":null,"\u0070ayload":null,"kind":"unit"}"#,
+        r#"{"kind":"unit" "payload":null}"#,
+        r#"{"kind":"unit","payload":null,}"#,
+    ] {
+        let mut walker = TapeWalker::new(input);
+        assert!(
+            EnumDepthProbe::parse(&mut walker, &mut norito::json::Arena::new()).is_err(),
+            "{input}"
+        );
+    }
 }

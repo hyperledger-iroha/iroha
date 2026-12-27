@@ -32,11 +32,13 @@ unit_error! {
 /// Append-only history accumulator kept as right-bagged peaks.
 ///
 /// `peaks[i]` is the root of the `i`-th perfect subtree in the binary decomposition of `size`,
-/// largest first; `peaks.len() == size.count_ones()`.
+/// largest first. Only the first `size.count_ones()` slots are live. Even the
+/// widest frontier (at 2^32 − 1) fits inline, so replaying a stream of blocks
+/// needs no allocator. Stored and transmitted peaks remain variable length.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct HistoryAccumulatorV1 {
     size: u64,
-    peaks: Vec<[u8; 32]>,
+    peaks: [[u8; 32]; MAX_HISTORY_PATH],
 }
 
 impl HistoryAccumulatorV1 {
@@ -45,7 +47,7 @@ impl HistoryAccumulatorV1 {
     pub const fn new() -> Self {
         Self {
             size: 0,
-            peaks: Vec::new(),
+            peaks: [[0; 32]; MAX_HISTORY_PATH],
         }
     }
 
@@ -55,9 +57,12 @@ impl HistoryAccumulatorV1 {
     ///
     /// Returns [`HistoryError::SizeTooLarge`] for `size > 2^32` and
     /// [`HistoryError::PeakCountMismatch`] unless `peaks.len() == size.count_ones()`.
-    pub fn from_parts(size: u64, peaks: Vec<[u8; 32]>) -> Result<Self, HistoryError> {
+    pub fn from_parts(size: u64, peaks: &[[u8; 32]]) -> Result<Self, HistoryError> {
         Self::validate_parts(size, peaks.len())?;
-        Ok(Self { size, peaks })
+        let mut accumulator = Self::new();
+        accumulator.size = size;
+        accumulator.peaks[..peaks.len()].copy_from_slice(peaks);
+        Ok(accumulator)
     }
 
     /// Build the accumulator over `leaves` by appending them in order.
@@ -82,7 +87,7 @@ impl HistoryAccumulatorV1 {
     /// Perfect-subtree roots, largest first.
     #[must_use]
     pub fn peaks(&self) -> &[[u8; 32]] {
-        &self.peaks
+        &self.peaks[..self.size.count_ones() as usize]
     }
 
     /// Append one history leaf in `O(log size)`.
@@ -91,9 +96,14 @@ impl HistoryAccumulatorV1 {
     ///
     /// Returns [`HistoryError::Full`] when `size = 2^32`.
     pub fn append(&mut self, leaf: &[u8; 32]) -> Result<(), HistoryError> {
-        let (retained, carry) = Self::append_carry(self.size, &self.peaks, leaf)?;
-        self.peaks.truncate(retained);
-        self.peaks.push(carry);
+        let (retained, carry) = Self::append_carry(self.size, self.peaks(), leaf)?;
+        // Clear consumed peaks so equality and hashing are independent of
+        // whether this value was built by appending or restored from parts.
+        let old_len = self.peaks().len();
+        if retained + 1 < old_len {
+            self.peaks[retained + 1..old_len].fill([0; 32]);
+        }
+        self.peaks[retained] = carry;
         self.size += 1;
         Ok(())
     }
@@ -136,7 +146,7 @@ impl HistoryAccumulatorV1 {
     /// `history_root(size)`: the right-bagged peaks, or zero when empty.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        Self::root_from_parts(self.size, &self.peaks).expect("owned accumulator invariant")
+        Self::root_from_parts(self.size, self.peaks()).expect("owned accumulator invariant")
     }
 
     /// Read a canonical root from borrowed stored peaks without allocating a second graph.
@@ -311,21 +321,38 @@ mod tests {
     }
 
     #[test]
+    fn widest_frontier_folds_to_one_canonical_peak_without_overflow() {
+        let peaks = [[0x35; 32]; MAX_HISTORY_PATH];
+        let leaf = [0xab; 32];
+        let root = peaks
+            .iter()
+            .rev()
+            .fold(leaf, |right, left| node(left, &right));
+        let mut history = HistoryAccumulatorV1::from_parts(MAX_HISTORY_SIZE - 1, &peaks).unwrap();
+        assert_eq!(history.peaks().len(), MAX_HISTORY_PATH);
+        history.append(&leaf).unwrap();
+        let restored = HistoryAccumulatorV1::from_parts(MAX_HISTORY_SIZE, &[root]).unwrap();
+        assert_eq!(history, restored);
+        assert_eq!(history.root(), root);
+        assert_eq!(history.append(&leaf), Err(HistoryError::Full));
+        assert_eq!(history, restored);
+    }
+
+    #[test]
     fn from_parts_checks_shape_and_bound() {
         let accumulator = HistoryAccumulatorV1::from_leaves(&leaves(5)).unwrap();
         let restored =
-            HistoryAccumulatorV1::from_parts(accumulator.size(), accumulator.peaks().to_vec())
-                .unwrap();
+            HistoryAccumulatorV1::from_parts(accumulator.size(), accumulator.peaks()).unwrap();
         assert_eq!(restored, accumulator);
         assert_eq!(
-            HistoryAccumulatorV1::from_parts(5, vec![[0; 32]]),
+            HistoryAccumulatorV1::from_parts(5, &[[0; 32]]),
             Err(HistoryError::PeakCountMismatch)
         );
         assert_eq!(
-            HistoryAccumulatorV1::from_parts(MAX_HISTORY_SIZE + 1, vec![[0; 32]; 2]),
+            HistoryAccumulatorV1::from_parts(MAX_HISTORY_SIZE + 1, &[[0; 32]; 2]),
             Err(HistoryError::SizeTooLarge)
         );
-        let mut full = HistoryAccumulatorV1::from_parts(MAX_HISTORY_SIZE, vec![[7; 32]]).unwrap();
+        let mut full = HistoryAccumulatorV1::from_parts(MAX_HISTORY_SIZE, &[[7; 32]]).unwrap();
         assert_eq!(full.append(&[1; 32]), Err(HistoryError::Full));
         assert_eq!(full.root(), [7; 32]);
     }

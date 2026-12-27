@@ -1,0 +1,756 @@
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -100,7 +100,7 @@
+ fn builder(role: u8) -> B {
+     let mut b = B::new(config());
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/CYCLIC-PRIVATE-PAIR/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
++        b"IROHA-KAGEMUSHA-PQ/CYCLIC-AFFINE-PAIR/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
+     domain.push(role);
+     b.set_domain_separator(domain.into_iter().map(F::from_canonical_u8).collect());
+     b
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -8,10 +8,7 @@
+         polynomial::{PolynomialCoeffs, PolynomialValues},
+         types::{Field, Field64, PrimeField64},
+     },
+-    fri::{
+-        oracle::PolynomialBatch,
+-        structure::{FriOpeningBatch, FriOpenings},
+-    },
++    fri::oracle::PolynomialBatch,
+     hash::{
+         hash_types::HashOut,
+         merkle_proofs::{MerkleProof, verify_merkle_proof},
+@@ -24,7 +21,6 @@
+     plonk::{
+         config::Hasher,
+         prover::{all_wires_permutation_partial_products, compute_quotient_polys},
+-        tensor,
+         vanishing_poly::eval_vanishing_poly,
+         vars::EvaluationVars,
+     },
+@@ -34,10 +30,10 @@
+ use std::time::Instant;
+ mod circuit;
+ mod fri;
++mod linear;
+ #[cfg(test)]
+ mod mask_test;
+-mod pad_circuit;
+-mod padding;
++mod opening;
+ pub(super) mod pair;
+ mod table;
+ mod tree;
+@@ -62,7 +58,7 @@
+ const Z: usize = 30;
+ const GROUPS: usize = 42;
+ const QUERIES: usize = 22;
+-const DOMAIN: &[u8] = b"KP/PRIVATE/PAIR/1";
++const DOMAIN: &[u8] = b"KP/AFFINE/PAIR/1";
+ const _: () = assert!(tree::CHUNK == D);
+
+ #[derive(Clone)]
+@@ -108,99 +104,6 @@
+
+ fn shifted(z: E) -> E {
+     z * E::from(F::primitive_root_of_unity(15))
+-}
+-
+-fn bind(c: &mut Fs, common: &Common, z: E, claims: &[E]) -> Result<(Vec<E>, [E; 10])> {
+-    ensure!(claims.len() == CLAIMS && z.0[1] != F::ZERO && z.0[0] != F::ZERO);
+-    // The real part check excludes opposite conjugates, including at gz.
+-    let w = shifted(z);
+-    ensure!(w != QuadraticExtension([z.0[0], -z.0[1]]));
+-    let raw: FriOpenings<F, 2> = FriOpenings {
+-        batches: vec![
+-            FriOpeningBatch {
+-                values: claims[..126].to_vec(),
+-            },
+-            FriOpeningBatch {
+-                values: claims[126..128].to_vec(),
+-            },
+-        ],
+-    };
+-    c.observe_extension_elements::<2>(claims);
+-    let plan = tensor::bind(c, common, z, &raw)?;
+-    ensure!(plan.values().len() == 10);
+-    padding::bind(c, &plan, claims)?;
+-    // All local and shifted residues are committed before these independent
+-    // weights, including the two full mask groups. The last word guards degree.
+-    let weights = c.get_n_extension_challenges::<2>(GROUPS + 2);
+-    let [a, b] = [weights[40].0, weights[41].0];
+-    ensure!(
+-        weights.iter().all(|v| *v != E::ZERO)
+-            && a[0] * b[1] != a[1] * b[0]
+-            && weights[43].0[1] != F::ZERO
+-    );
+-    Ok((weights, plan.values()))
+-}
+-
+-/// Reduce in T=X^4. Every lane has an exact quotient of length N-1.
+-/// Multiplication by T+rho embeds the reduced polynomial into degree <4N.
+-fn composition(tables: [&Panel; 4], z: E) -> (Vec<E>, Vec<Vec<E>>) {
+-    let mut claims = vec![E::ZERO; CLAIMS];
+-    let mut polys: Vec<_> = tables
+-        .into_iter()
+-        .flat_map(|t| t.polynomials.iter())
+-        .collect();
+-    polys.push(polys[Z]);
+-    let outputs: Vec<_> = polys
+-        .par_iter()
+-        .enumerate()
+-        .map(|(group, p)| {
+-            let at = if group == GROUPS { shifted(z) } else { z };
+-            let mut q = vec![E::ZERO; D - 4];
+-            let mut carry = [E::ZERO; 4];
+-            for (i, block) in p.chunks_exact(4).enumerate().rev() {
+-                for j in 0..4 {
+-                    carry[j] = carry[j] * at + E::from(block[j]);
+-                    if i != 0 {
+-                        q[4 * (i - 1) + j] = carry[j];
+-                    }
+-                }
+-            }
+-            (q, carry)
+-        })
+-        .collect();
+-    let mut qs = Vec::with_capacity(outputs.len());
+-    for (i, (q, values)) in outputs.into_iter().enumerate() {
+-        let next = i == GROUPS;
+-        for (l, y) in lanes(if next { Z } else { i }).into_iter().zip(values) {
+-            if let Some(s) = slot(l, next) {
+-                claims[s] = y;
+-            } else {
+-                assert_eq!(y, E::ZERO);
+-            }
+-        }
+-        qs.push(q);
+-    }
+-    (claims, qs)
+-}
+-
+-fn reduce(qs: &[Vec<E>], weights: &[E]) -> Vec<E> {
+-    let mut out = vec![E::ZERO; D];
+-    out[..D - 4]
+-        .par_chunks_mut(2048)
+-        .enumerate()
+-        .for_each(|(block, part)| {
+-            let start = 2048 * block;
+-            for (q, &w) in qs.iter().zip(weights) {
+-                for (y, &x) in part.iter_mut().zip(&q[start..]) {
+-                    *y += w * x;
+-                }
+-            }
+-        });
+-    for i in (0..D).rev() {
+-        let prior = if i >= 4 { out[i - 4] } else { E::ZERO };
+-        out[i] = prior + weights[43] * out[i];
+-    }
+-    out
+ }
+
+ pub(super) fn prove(
+@@ -258,10 +161,8 @@
+     c.observe_hash::<H>(quotient.root());
+     let z = c.get_extension_challenge::<2>();
+     let panels = [fixed, &wire, &product, &quotient];
+-    let (claims, qs) = composition(panels, z);
+-    let (weights, _) = bind(&mut c, common, z, &claims)?;
+-    let coeffs = reduce(&qs, &weights);
+-    drop(qs);
++    let k = linear::Coins::native(z, &betas, &gammas, &alphas);
++    let (claims, coeffs) = opening::prove(&mut c, common, k, &pi, panels)?;
+     eprintln!("packed_phase_ms={}", now.elapsed().as_millis());
+     let (tail, indices) = fri::prove(coeffs, &mut c)?;
+     let queries: Result<Vec<_>> = indices
+@@ -306,34 +207,8 @@
+     let alphas = c.get_n_challenges(2);
+     c.observe_hash::<H>(quotient);
+     let z = c.get_extension_challenge::<2>();
+-    let y = &p.claims;
+-    let (weights, targets) = bind(&mut c, common, z, y)?;
+-    let vars = EvaluationVars {
+-        local_constants: &y[..7],
+-        local_wires: &y[47..100],
+-        public_inputs_hash: &pi,
+-    };
+-    let vanishing = eval_vanishing_poly(
+-        common,
+-        z,
+-        vars,
+-        &y[100..102],
+-        &y[126..128],
+-        &[],
+-        &[],
+-        &y[102..110],
+-        &y[7..47],
+-        &betas,
+-        &gammas,
+-        &alphas,
+-        &[],
+-    );
+-    let zn = z.exp_power_of_2(15);
+-    ensure!(vanishing.len() == 2);
+-    for (value, parts) in vanishing.iter().zip(y[110..126].chunks_exact(8)) {
+-        let q = parts.iter().rev().fold(E::ZERO, |acc, &x| acc * zn + x);
+-        ensure!(*value == (zn - E::ONE) * q, "PLONK quotient");
+-    }
++    let k = linear::Coins::native(z, &betas, &gammas, &alphas);
++    let reduction = opening::bind(&mut c, common, k, &pi, &p.claims)?;
+     let expected = fri::verify(&p.tail, &mut c)?;
+     ensure!(p.queries.len() == QUERIES && expected.len() == QUERIES);
+     let indices = expected.iter().map(|(i, _)| *i).collect();
+@@ -360,25 +235,15 @@
+             payload.extend_from_slice(&opening.row[..WIDTHS[j]]);
+         }
+         let x = E::from(point(i));
+-        let t = x.exp_power_of_2(2);
+-        let mut sums = [E::ZERO; 2];
+-        for (j, &weight) in weights[..=GROUPS].iter().enumerate() {
+-            let next = j == GROUPS;
+-            let group = if next { Z } else { j };
+-            let r = lanes(group).into_iter().rev().fold(E::ZERO, |acc, l| {
+-                acc * x + slot(l, next).map_or(E::ZERO, |k| y[k])
+-            });
+-            sums[usize::from(next)] += weight * (E::from(payload[group]) - r);
+-        }
+         ensure!(
+-            (t + weights[43]) * (sums[0] / (t - z) + sums[1] / (t - shifted(z))) == value,
+-            "packed quotient opening"
++            reduction.value(k, x, &payload) == value,
++            "transposed opening"
+         );
+     }
+     let record = pair::record(
+         [key, fixed, pi, wire, products, quotient].map(|d| d.elements),
+         [z.0, shifted(z).0],
+-        targets.map(|v| v.0),
++        reduction.targets.map(|v| v.0),
+     );
+     Ok(Checked { indices, record })
+ }
+--- a/src/recursive/packed/circuit.rs
++++ b/src/recursive/packed/circuit.rs
+@@ -2,11 +2,7 @@
+ use super::*;
+ use crate::B;
+ use plonky2::{
+-    fri::{
+-        proof::FriProofTarget,
+-        structure::{FriOpeningBatchTarget, FriOpeningsTarget},
+-        witness_util::set_fri_proof_target,
+-    },
++    fri::{proof::FriProofTarget, witness_util::set_fri_proof_target},
+     hash::{hash_types::HashOutTarget, merkle_proofs::MerkleProofTarget},
+     iop::{
+         challenger::RecursiveChallenger,
+@@ -14,7 +10,7 @@
+         target::{BoolTarget, Target},
+         witness::WitnessWrite,
+     },
+-    plonk::{vanishing_poly::eval_vanishing_poly_circuit, vars::EvaluationTargets},
++    plonk::{vanishing_poly::evaluate_gate_constraints_circuit, vars::EvaluationTargets},
+ };
+ pub(super) type Ext = ExtensionTarget<2>;
+ type Hash = HashOutTarget;
+@@ -137,75 +133,78 @@
+ struct Reduction {
+     targets: [Ext; 10],
+     points: [Ext; 2],
+-    weights: Vec<Ext>,
+     residues: [[Ext; 4]; 2],
++    columns: [Vec<Ext>; 4],
++    random: Vec<Ext>,
+ }
+ impl Reduction {
+-    fn bind(b: &mut B, c: &mut Transcript, common: &Common, z: Ext, y: &[Ext]) -> Self {
+-        let w = b.mul_const_extension(F::primitive_root_of_unity(15), z);
+-        let _ = b.inverse(z.0[0]);
+-        let neg = b.neg(z.0[1]);
+-        let delta = b.sub_extension(w, ExtensionTarget([z.0[0], neg]));
++    fn bind(
++        b: &mut B,
++        c: &mut Transcript,
++        common: &Common,
++        k: linear::Coins<Ext>,
++        y: &[Ext],
++        gates: &[Ext],
++    ) -> Self {
++        let _ = b.inverse(k.z.0[0]);
++        let _ = b.inverse(k.z.0[1]);
++        let neg = b.neg(k.z.0[1]);
++        let delta = b.sub_extension(k.next, ExtensionTarget([k.z.0[0], neg]));
+         let _ = b.inverse_extension(delta);
+-        c.observe_extension_elements(y);
+-        let claims = FriOpeningsTarget {
+-            batches: vec![
+-                FriOpeningBatchTarget {
+-                    values: y[..126].to_vec(),
+-                },
+-                FriOpeningBatchTarget {
+-                    values: y[126..128].to_vec(),
+-                },
++        let mut a = linear::Recursive(b, c);
++        let basis = linear::basis(&mut a, k, y).expect("symbolic basis");
++        let f = basis
++            .functional(&mut a, common, k, &y[..linear::SENT], gates)
++            .expect("symbolic functional");
++        c.observe_extension_elements(&y[linear::SENT..]);
++        let random = c.get_n_extension_challenges(b, GROUPS + 1);
++        let [l, r] = [random[40].0, random[41].0];
++        let cross = b.mul(l[1], r[0]);
++        let det = b.mul_sub(l[0], r[1], cross);
++        let _ = b.inverse(det);
++        let product = random
++            .iter()
++            .fold(b.one_extension(), |acc, &v| b.mul_extension(acc, v));
++        let _ = b.inverse_extension(product);
++        let zero = b.zero_extension();
++        let source = f.transpose(zero);
++        // A mask in lane zero has weight zero. Only the X^3 coefficient
++        // of its group's multiplier is therefore known to vanish here.
++        let columns = std::array::from_fn(|j| {
++            let n = if j == 3 { 12 } else { 40 };
++            source[..n].iter().map(|row| row[j]).collect()
++        });
++        Self {
++            targets: f.targets,
++            points: [k.z, k.next],
++            columns,
++            random,
++            residues: [
++                [y[106], y[107], y[108], f.rhs],
++                [y[109], y[100], y[101], zero],
+             ],
+-        };
+-        // This also checks the non-base challenge and the joint sumcheck.
+-        let plan = tensor::circuit::bind(b, c, common, z, &claims);
+-        assert_eq!(plan.values().len(), 10);
+-        pad_circuit::bind(b, c, &plan, y);
+-        let weights = c.get_n_extension_challenges(b, GROUPS + 2);
+-        let [left, right] = [weights[40].0, weights[41].0];
+-        let cross = b.mul(left[1], right[0]);
+-        let det = b.mul_sub(left[0], right[1], cross);
+-        let _ = b.inverse(det);
+-        let _ = b.inverse(weights[43].0[1]);
+-        let product = weights
+-            .iter()
+-            .fold(b.one_extension(), |acc, &w| b.mul_extension(acc, w));
+-        let _ = b.inverse_extension(product);
+-        // R(X) is cubic. Combine the 42 residues just once per proof.
+-        let mut residues = [[b.zero_extension(); 4]; 2];
+-        for (j, &weight) in weights[..=GROUPS].iter().enumerate() {
+-            let next = j == GROUPS;
+-            let group = if next { Z } else { j };
+-            for (r, l) in residues[usize::from(next)].iter_mut().zip(lanes(group)) {
+-                if let Some(i) = slot(l, next) {
+-                    *r = b.mul_add_extension(weight, y[i], *r);
+-                }
+-            }
+-        }
+-        Self {
+-            targets: plan.values(),
+-            points: [z, w],
+-            weights,
+-            residues,
+-        }
+-    }
+-
++        }
++    }
+     fn value(&self, b: &mut B, x: Target, row: &[Target]) -> Ext {
+-        let local = plonky2::plonk::dot::dot(b, row, &self.weights[..row.len()]);
+-        let shifted = b.scalar_mul_ext(row[Z], self.weights[GROUPS]);
++        use plonky2::plonk::dot::dot;
++        let terms = self.columns.each_ref().map(|w| dot(b, &row[..w.len()], w));
+         let x = b.convert_to_ext(x);
+         let t = b.exp_power_of_2_extension(x, 2);
+-        let mut sum = b.zero_extension();
+-        for (i, word) in [local, shifted].into_iter().enumerate() {
+-            let residue = eval(b, &self.residues[i], x);
+-            let numerator = b.sub_extension(word, residue);
++        let a = eval(b, &terms, x);
++        let shifted = b.convert_to_ext(row[Z]);
++        let mut value = dot(b, row, &self.random[..GROUPS]);
++        for (i, word) in [a, shifted].into_iter().enumerate() {
++            let r = eval(b, &self.residues[i], x);
++            let numerator = b.sub_extension(word, r);
+             let denominator = b.sub_extension(t, self.points[i]);
+-            let quotient = b.div_extension(numerator, denominator);
+-            sum = b.add_extension(sum, quotient);
+-        }
+-        let factor = b.add_extension(t, self.weights[43]);
+-        b.mul_extension(factor, sum)
++            let q = b.div_extension(numerator, denominator);
++            value = if i == 0 {
++                b.add_extension(value, q)
++            } else {
++                b.mul_add_extension(q, self.random[GROUPS], value)
++            };
++        }
++        value
+     }
+ }
+
+@@ -218,7 +217,7 @@
+     let fields = b.add_virtual_targets(wire::PROOF_WORDS - fri::WORDS - QUERIES * 4 * DEPTH * 4);
+     let mut read = Reader(fields.clone().into_iter());
+     let [wire, products, quotient] = std::array::from_fn(|_| read.digest());
+-    let y: Vec<_> = (0..CLAIMS)
++    let y: Vec<_> = (0..linear::OPEN)
+         .map(|_| ExtensionTarget([read.next(), read.next()]))
+         .collect();
+     let pi = b.hash_n_to_hash_no_pad::<H>(public.clone());
+@@ -241,38 +240,17 @@
+     let alphas = c.get_n_challenges(b, 2);
+     c.observe_hash(&quotient);
+     let z = c.get_extension_challenge(b);
+-    let reduction = Reduction::bind(b, &mut c, common, z, &y);
+-    let vars = EvaluationTargets {
+-        local_constants: &y[..7],
+-        local_wires: &y[47..100],
+-        public_inputs_hash: &pi,
+-    };
+-    let zn = b.exp_power_of_2_extension(z, 15);
+-    let vanishing = eval_vanishing_poly_circuit(
++    let k = linear::Coins::recursive(b, z, &betas, &gammas, &alphas);
++    let gates = evaluate_gate_constraints_circuit(
+         b,
+         common,
+-        z,
+-        zn,
+-        vars,
+-        &y[100..102],
+-        &y[126..128],
+-        &[],
+-        &[],
+-        &y[102..110],
+-        &y[7..47],
+-        &betas,
+-        &gammas,
+-        &alphas,
+-        &[],
++        EvaluationTargets {
++            local_constants: &y[..7],
++            local_wires: &y[47..100],
++            public_inputs_hash: &pi,
++        },
+     );
+-    let one = b.one_extension();
+-    let zh = b.sub_extension(zn, one);
+-    assert_eq!(vanishing.len(), 2);
+-    for (&actual, parts) in vanishing.iter().zip(y[110..126].chunks_exact(8)) {
+-        let q = eval(b, parts, zn);
+-        let expected = b.mul_extension(q, zh);
+-        b.connect_extension(actual, expected);
+-    }
++    let reduction = Reduction::bind(b, &mut c, common, k, &y, &gates);
+     let params = fri::params();
+     let mut tail = b.add_virtual_fri_proof(&[], &params);
+     for step in tail
+--- a/src/recursive/packed/wire.rs
++++ b/src/recursive/packed/wire.rs
+@@ -2,14 +2,14 @@
+ use super::*;
+ use norito::{DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize};
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::PrivatePairOpeningV1")]
++#[norito_schema(name = "iroha::kagemusha_pq::AffinePairOpeningV1")]
+ struct Frame {
+     version: u8,
+     words: Vec<u8>,
+ }
+ pub(super) const WORDS: usize = PROOF_WORDS + pair::WORDS;
+ pub(super) const PROOF_WORDS: usize =
+-    12 + 2 * CLAIMS + QUERIES * (GROUPS + 3 * SALT + 4 * BITS * 4) + fri::WORDS;
++    12 + 2 * linear::OPEN + QUERIES * (GROUPS + 3 * SALT + 4 * BITS * 4) + fri::WORDS;
+ pub(in crate::recursive) const LIMIT: usize = WORDS * 8 + 256;
+
+ impl Packed {
+@@ -66,7 +66,7 @@
+         let caps = std::array::from_fn(|_| Digest {
+             elements: std::array::from_fn(|_| read()),
+         });
+-        let claims = (0..CLAIMS)
++        let claims = (0..linear::OPEN)
+             .map(|_| QuadraticExtension([read(), read()]))
+             .collect();
+         let queries = (0..QUERIES)
+--- a/src/recursive/packed/mask_test.rs
++++ b/src/recursive/packed/mask_test.rs
+@@ -70,108 +70,31 @@
+     p
+ }
+
+-// Euclidean division by Y^4 - z in interleaved coefficient order.
+-fn divide(p: &[F], z: E) -> ([E; 4], Vec<E>) {
+-    assert_eq!(p.len(), D);
+-    let mut r: Vec<_> = p.iter().copied().map(E::from).collect();
+-    for i in (4..D).rev() {
+-        let y = r[i];
+-        r[i - 4] += z * y;
+-    }
+-    (r[..4].try_into().unwrap(), r.split_off(4))
+-}
+-
+-fn translation(z: E, xs: &[F], weights: &[E], rng: &mut ChaCha20Rng) -> Vec<Vec<F>> {
+-    let mut delta = vec![vec![F::ZERO; D]; 12];
+-    delta.extend((12..40).map(|g| corrected(g, z, xs, rng)));
+-    let mut h = vec![E::ZERO; D];
+-    for (p, &nu) in delta.iter().zip(weights) {
+-        for (c, &v) in h.iter_mut().zip(p) {
+-            *c -= nu * E::from(v);
+-        }
+-    }
+-    // H = -(T-z)Q includes the same Z polynomial a second time at w.
+-    let (r, q) = divide(&delta[Z], shifted(z));
+-    assert_eq!(r, [E::ZERO; 4]);
+-    assert_ne!(q[D - 8 + 1], E::ZERO);
+-    for (i, y) in q.into_iter().enumerate() {
+-        let v = weights[GROUPS] * y;
+-        h[i] += z * v;
+-        h[i + 4] -= v;
+-    }
+-    let [a, b] = [weights[40], weights[41]];
+-    let [a0, a1] = a.0;
+-    let [b0, b1] = b.0;
+-    let det = a0 * b1 - a1 * b0;
+-    assert_ne!(det, F::ZERO);
+-    let inv = det.inverse();
+-    let mut u = Vec::with_capacity(D);
+-    let mut v = Vec::with_capacity(D);
+-    for y in h {
+-        let [c, d] = y.0;
+-        let left = (c * b1 - d * b0) * inv;
+-        let right = (a0 * d - a1 * c) * inv;
+-        assert_eq!(a * E::from(left) + b * E::from(right), y);
+-        u.push(left);
+-        v.push(right);
+-    }
+-    delta.extend([u, v]);
+-    delta
+-}
+-
+-#[derive(PartialEq, Eq)]
+-struct View {
+-    rows: Vec<F>,
+-    claims: [E; CLAIMS],
+-    quotient: Vec<E>,
+-    guarded: Vec<E>,
+-}
+-
+-fn view(polys: &[Vec<F>], z: E, xs: &[F], weights: &[E]) -> View {
+-    let rows = polys
+-        .iter()
+-        .flat_map(|p| xs.iter().map(|&x| evaluate(p, x)))
+-        .collect();
+-    let mut claims = [None; CLAIMS];
+-    let mut qs = Vec::new();
+-    let mut quotient = vec![E::ZERO; D - 4];
+-    for (i, &weight) in weights[..=GROUPS].iter().enumerate() {
+-        let next = i == GROUPS;
+-        let group = if next { Z } else { i };
+-        let (r, q) = divide(&polys[group], if next { shifted(z) } else { z });
+-        for (l, c) in lanes(group).into_iter().zip(r) {
+-            if let Some(s) = slot(l, next) {
+-                assert!(claims[s].replace(c).is_none());
+-            } else {
+-                assert_eq!(c, E::ZERO);
+-            }
+-        }
+-        for (a, &b) in quotient.iter_mut().zip(&q) {
+-            *a += weight * b;
+-        }
+-        qs.push(q);
+-    }
+-    let guarded = reduce(&qs, weights);
+-    assert_eq!(guarded.len(), D);
+-    for (i, &y) in guarded.iter().enumerate() {
+-        let low = quotient.get(i).copied().unwrap_or(E::ZERO);
+-        let high = if i < 4 { E::ZERO } else { quotient[i - 4] };
+-        assert_eq!(y, high + weights[GROUPS + 1] * low);
+-    }
+-    View {
+-        rows,
+-        claims: claims.map(Option::unwrap),
+-        quotient,
+-        guarded,
+-    }
++fn coins(rng: &mut ChaCha20Rng) -> linear::Coins<E> {
++    let z = E::sample(rng);
++    linear::Coins::native(
++        z,
++        &[F::ONE; 2],
++        &[F::from_canonical_usize(2); 2],
++        &[F::ONE; 2],
++    )
++}
++fn compose(
++    polys: &[Vec<F>],
++    k: linear::Coins<E>,
++    source: &[[E; 4]; 40],
++    random: &[E],
++) -> ([[E; 4]; 2], Vec<E>) {
++    let refs: Vec<_> = polys.iter().map(Vec::as_slice).collect();
++    let (r, q, s) = opening::quotients(&refs, k, source);
++    (r, opening::protect(&refs, q, &s, random))
++}
++fn eval_ext(v: &[E], x: E) -> E {
++    v.iter().rev().fold(E::ZERO, |y, &c| y * x + c)
+ }
+
+ #[test]
+ fn full_degree_fixed_view_mask_translation() {
+-    assert_eq!(
+-        (N, D, BITS, GROUPS, QUERIES, CLAIMS),
+-        (32768, 131072, 23, 42, 22, 165)
+-    );
+     let mut rng = ChaCha20Rng::from_seed([37; 32]);
+     let indices: [usize; QUERIES] =
+         std::array::from_fn(|_| F::sample(&mut rng).to_canonical_u64() as usize % (1 << BITS));
+@@ -180,45 +103,104 @@
+         assert!((0..i).all(|j| indices[j] >> 2 != indices[i] >> 2
+             && xs[j].exp_power_of_2(2) != x.exp_power_of_2(2)));
+     }
+-    let z = E::sample(&mut rng);
+-    assert!(!z.0.contains(&F::ZERO));
+-    assert_ne!(shifted(z), z);
+-    assert_ne!(shifted(z), QuadraticExtension([z.0[0], -z.0[1]]));
+-    let weights: [E; GROUPS + 2] = std::array::from_fn(|_| E::sample(&mut rng));
+-    assert!(!weights.contains(&E::ZERO));
+-    assert_ne!(weights[GROUPS + 1].0[1], F::ZERO);
+-    let delta = translation(z, &xs, &weights, &mut rng);
+-    assert_eq!(delta.len(), GROUPS);
+-    let mut polys = vec![vec![F::ZERO; D]; GROUPS];
+-    let mut changed = (0, 0);
+-    for (g, p) in polys.iter_mut().enumerate() {
++    let k = coins(&mut rng);
++    assert!(!k.z.0.contains(&F::ZERO));
++    assert_ne!(k.next, QuadraticExtension([k.z.0[0], -k.z.0[1]]));
++    let functional = linear::Functional {
++        weights: std::array::from_fn(|_| E::sample(&mut rng)),
++        rhs: E::ZERO,
++        targets: [E::ZERO; 10],
++    };
++    let source = functional.transpose(E::ZERO);
++    let random: Vec<E> = (0..=GROUPS).map(|_| E::sample(&mut rng)).collect();
++    let mut delta = vec![vec![F::ZERO; D]; GROUPS];
++    for (g, p) in delta.iter_mut().enumerate().take(40).skip(12) {
++        *p = corrected(g, k.z, &xs, &mut rng);
++    }
++    let (r, h) = compose(&delta, k, &source, &random);
++    assert_eq!(r, [[E::ZERO; 4]; 2]);
++    let [a, b] = [random[40].0, random[41].0];
++    let det = (a[0] * b[1] - a[1] * b[0]).inverse();
++    // The two fresh full-mask groups span the extension in every degree.
++    for (j, v) in h.into_iter().enumerate() {
++        let [c, d] = (-v).0;
++        delta[40][j] = (c * b[1] - d * b[0]) * det;
++        delta[41][j] = (a[0] * d - a[1] * c) * det;
++    }
++    let (mut changed, mut masks) = (0, 0);
++    for (g, p) in delta.iter().enumerate() {
+         for (j, lane) in lanes(g).into_iter().enumerate() {
+-            let active = delta[g][j..].iter().step_by(4).any(|&v| v != F::ZERO);
+-            assert_eq!(active, g >= 12 && lane != Lane::Pad);
+-            if lane != Lane::Pad {
+-                for c in p[j..].iter_mut().step_by(4) {
+-                    *c = F::sample(&mut rng);
++            let live = p[j..].iter().step_by(4).any(|&v| v != F::ZERO);
++            assert_eq!(live, g >= 12 && lane != Lane::Pad);
++            if live {
++                match lane {
++                    Lane::Value(_) => changed += 1,
++                    Lane::Mask(_) => masks += 1,
++                    _ => unreachable!(),
+                 }
+             }
+-            if active {
+-                match lane {
+-                    Lane::Value(_) => changed.0 += 1,
+-                    Lane::Mask(_) => changed.1 += 1,
+-                    Lane::Pad => unreachable!(),
++        }
++        for &x in &xs {
++            assert_eq!(evaluate(p, x), F::ZERO);
++        }
++    }
++    assert_eq!((changed, masks), (79, 36));
++    let (r, h) = compose(&delta, k, &source, &random);
++    assert_eq!(r, [[E::ZERO; 4]; 2]);
++    assert!(h.iter().all(|&v| v == E::ZERO));
++}
++
++#[test]
++fn cubic_remainder_and_guard_match_every_boundary() {
++    let mut rng = ChaCha20Rng::from_seed([52; 32]);
++    let k = coins(&mut rng);
++    let f = linear::Functional {
++        weights: std::array::from_fn(|_| E::sample(&mut rng)),
++        rhs: E::ZERO,
++        targets: [E::ZERO; 10],
++    };
++    let source = f.transpose(E::ZERO);
++    let random: Vec<E> = (0..=GROUPS).map(|_| E::sample(&mut rng)).collect();
++    let mut p = vec![vec![F::ZERO; D]; GROUPS];
++    let mut direct = E::ZERO;
++    for (g, poly) in p.iter_mut().enumerate() {
++        for (j, lane) in lanes(g).into_iter().enumerate() {
++            for t in [0, 1, 511, 512, N - 2, N - 1] {
++                if lane == Lane::Pad {
++                    continue;
+                 }
+-            }
+-        }
+-    }
+-    assert_eq!(changed, (79, 36));
+-    let before = view(&polys, z, &xs, &weights);
+-    for (p, d) in polys.iter_mut().zip(delta) {
+-        for (v, u) in p.iter_mut().zip(d) {
+-            *v += u;
+-        }
+-    }
+-    let after = view(&polys, z, &xs, &weights);
+-    assert_eq!(before.rows, after.rows);
+-    assert_eq!(before.claims, after.claims);
+-    assert!(before.quotient == after.quotient);
+-    assert!(before.guarded == after.guarded);
+-}
++                let c = F::sample(&mut rng);
++                poly[4 * t + j] = c;
++                if let Lane::Value(i) = lane {
++                    direct += f.weights[i] * E::from(c) * k.z.exp_u64(t as u64);
++                }
++            }
++        }
++    }
++    let (residues, h) = compose(&p, k, &source, &random);
++    assert_eq!(direct, residues[0][3]);
++    assert_eq!(residues[1][3], E::ZERO);
++    let r = opening::Reduction {
++        source,
++        targets: f.targets,
++        residues,
++        random,
++    };
++    for x in [point(0), point(17), point((1 << BITS) - 1)] {
++        let row: Vec<_> = p.iter().map(|q| evaluate(q, x)).collect();
++        let value = r.value(k, E::from(x), &row);
++        assert_eq!(value, eval_ext(&h, E::from(x)));
++        for i in 0..2 {
++            for j in 0..4 {
++                let mut bad = opening::Reduction {
++                    source,
++                    targets: f.targets,
++                    residues,
++                    random: r.random.clone(),
++                };
++                bad.residues[i][j] += E::ONE;
++                assert_ne!(bad.value(k, E::from(x), &row), value);
++            }
++        }
++    }
++}

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     client::{
-        capability_test_support::AsyncOnlyTransport,
+        capability_test_support::{AsyncOnlyTransport, multisig_member_context},
         evidence_http_tests::{base_url, client_with_base_url},
     },
     http::{Response, TransportRequest},
@@ -175,6 +175,20 @@ async fn state_rows_refuses_wrong_height_key_set_and_json_fallback() {
             .await,
         Err(Error::Decode { .. })
     ));
+}
+
+#[tokio::test]
+async fn state_rows_refuse_a_multisig_member_context_before_dispatch() {
+    let (client, requests) = attach(&original());
+    let account = multisig_member_context(&client).account_client().unwrap();
+    let error = account.state_rows(2, &[position()]).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::InvalidRequest { operation, ref details }
+            if operation == OP
+                && details == "State reads require the direct account signer without witness headers"
+    ));
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 #[test]

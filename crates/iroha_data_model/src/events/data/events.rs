@@ -299,7 +299,7 @@ mod asset {
             MetadataRemoved(AssetDefinitionMetadataChanged),
             /// Mintability flag toggled.
             MintabilityChanged(AssetDefinitionId),
-            /// Mintability flipped from `Once` to `Not` on first mint with details.
+            /// The final permitted mint exhausted a one-shot or limited allowance.
             #[has_origin(mintability_changed => &mintability_changed.asset_definition)]
             MintabilityChangedDetailed(AssetDefinitionMintabilityChanged),
             #[has_origin(total_quantity_changed => &total_quantity_changed.asset_definition)]
@@ -490,7 +490,7 @@ mod asset {
             /// Id of new owning account
             pub new_owner: AccountId,
         }
-        /// Emitted together with [`AssetDefinitionEvent::MintabilityChanged`]
+        /// Emitted after the ordinary mint credit
         /// when a limited asset definition (either `Mintable::Once` or `Mintable::Limited`)
         /// exhausts its mintability budget and flips to `Mintable::Not`.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
@@ -932,10 +932,10 @@ mod account {
         pub struct AccountControllerReplaced {
             /// New canonical account identifier after replacement.
             pub account: AccountId,
-            /// Previous canonical account identifier before replacement.
+            /// Previous canonical account identifier before replacement. Its
+            /// account record resolves the previous controller (records are
+            /// never removed; `specs/account_id_commitment.md` section 6.10).
             pub previous_account: AccountId,
-            /// Previous controller attached to the account.
-            pub previous_controller: crate::account::AccountController,
             /// New controller attached to the account.
             pub new_controller: crate::account::AccountController,
         }
@@ -1096,6 +1096,28 @@ mod account {
         #[must_use]
         pub fn new(account: Account) -> Self {
             Self { account }
+        }
+    }
+    impl AccountControllerReplaced {
+        /// The event for replacing the controller of `previous_account` with
+        /// `new_controller` (`specs/account_id_commitment.md` sections 6.10 and
+        /// 7.3): the new account is `new_controller.account_id()`. The
+        /// previous controller is not repeated: the record of
+        /// `previous_account` keeps it.
+        ///
+        /// # Errors
+        ///
+        /// [`crate::account::CommitmentInputError::MalformedKey`] for a
+        /// controller holding a wiped key, which has no account.
+        pub fn new(
+            previous_account: AccountId,
+            new_controller: crate::account::AccountController,
+        ) -> Result<Self, crate::account::CommitmentInputError> {
+            Ok(Self {
+                account: new_controller.account_id()?,
+                previous_account,
+                new_controller,
+            })
         }
     }
 }
@@ -2802,6 +2824,55 @@ mod event_routing_tests {
             .expect("decode domainless account event");
         assert_eq!(decoded, event);
         assert!(decoded.domain().is_none());
+    }
+}
+#[cfg(test)]
+mod account_controller_replaced_tests {
+    use super::account::AccountControllerReplaced;
+    use crate::account::{AccountController, AccountId};
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    #[test]
+    fn new_derives_both_accounts_from_their_controllers() {
+        let key = |seed: u8| {
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone()
+        };
+        let previous = AccountId::new(key(1));
+        let new_controller = AccountController::single(key(2));
+        let event = AccountControllerReplaced::new(previous.clone(), new_controller.clone())
+            .expect("a live key has an account");
+        assert_eq!(event.account, AccountId::new(key(2)));
+        assert_eq!(event.account, new_controller.account_id().unwrap());
+        assert_eq!(event.previous_account, previous);
+        assert!(
+            event
+                .previous_account
+                .is_bound_to(&AccountController::single(key(1)))
+        );
+        assert_eq!(event.new_controller, new_controller);
+    }
+
+    #[test]
+    fn new_refuses_a_controller_with_a_wiped_key() {
+        let mut wiped = AccountController::single(
+            KeyPair::from_seed(vec![3; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            AccountControllerReplaced::new(
+                AccountId::new(
+                    KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519)
+                        .public_key()
+                        .clone()
+                ),
+                wiped
+            ),
+            Err(crate::account::CommitmentInputError::MalformedKey)
+        );
     }
 }
 #[cfg(test)]

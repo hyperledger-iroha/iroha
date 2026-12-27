@@ -11,7 +11,7 @@
 //! Callers must enforce encoded and allocation limits
 //! before decoding, then validate shape. A successful shape check is not acceptance.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use iroha_crypto::{Hash, HashOf};
 use norito::codec::{Decode, Encode};
@@ -1196,12 +1196,15 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
             }
             _ => (output.execution_call_hash(proposal, network_inputs)?, false),
         };
-        if let Some(first_is_anonymous) = calls.get(&call) {
-            if !(*first_is_anonymous && anonymous_network) {
-                return Err("multiple outputs claim one execution call".into());
+        match calls.entry(call) {
+            Entry::Vacant(entry) => {
+                entry.insert(anonymous_network);
             }
-        } else {
-            calls.insert(call, anonymous_network);
+            Entry::Occupied(entry) => {
+                if !(*entry.get() && anonymous_network) {
+                    return Err("multiple outputs claim one execution call".into());
+                }
+            }
         }
     }
     if network_count != network_inputs.input_count() {

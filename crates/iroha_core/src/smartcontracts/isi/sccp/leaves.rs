@@ -4,8 +4,9 @@
 //! Every SCCP leaf of block `h` (a transfer or a destination control) is recorded at
 //! `sccp_block_leaves[(h, commitment_index)]`, where `commitment_index` is the number of leaves
 //! already recorded in `h`. All SCCP instructions execute serially in the universal dataspace,
-//! and due Parliament certificates execute at block start, so the indices are deterministic and
-//! control leaves precede transfer leaves. A failed transaction releases its indices by state
+//! and due Parliament certificates execute at block start. Scheduled controls precede all
+//! transfers. A genesis operator's immediate track-1 action occupies its own transaction
+//! position (§4.14.8). A failed transaction releases its indices by state
 //! rollback. The post-execution hook asserts that the indices of `h` are exactly `0..m`.
 
 use super::{Error, store};

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
@@ -71,6 +72,19 @@ test("pinned symbols match the reference encoder", () => {
     assert.equal(qr.size, pinned.version * 4 + 17);
     assert.equal(createHash("sha256").update(qr.modules).digest("hex"), pinned.digest);
   }
+});
+
+test("the complete ML-KEM-768 wallet launch URI fits the widget QR", () => {
+  const fixture = JSON.parse(readFileSync(new URL("../../../fixtures/connect/session_vectors.json", import.meta.url), "utf8"));
+  const parameters = new URLSearchParams({
+    sid: fixture.sid_base64url, network_id: fixture.network_id,
+    app_pk: fixture.app_pk_base64url, nonce: fixture.nonce_base64url,
+    v: "1", role: "wallet", node: "https://taira.sora.org",
+    token: Buffer.alloc(32, 7).toString("base64url"), relay: Buffer.alloc(32, 8).toString("base64url"),
+  });
+  const uri = `iroha://connect?${parameters}`;
+  const qr = encodeQr(uri);
+  assert.ok(dataCodewordCapacity(qr.version, qr.level) >= Buffer.byteLength(uri) + 3);
 });
 
 test("function patterns, format and version information are well formed", () => {

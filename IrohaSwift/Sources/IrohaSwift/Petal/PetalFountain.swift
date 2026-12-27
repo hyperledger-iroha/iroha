@@ -111,20 +111,27 @@ public enum PetalFountain {
         into out: inout [UInt8],
         at offset: Int
     ) {
-        fillMask(&mask, sourceAtoms: k, crc: crc, id: id)
-        let atomLength = PetalLane.atomLength
-        mask.withUnsafeBufferPointer { maskWords in
-            flatSource.withUnsafeBufferPointer { source in
-                out.withUnsafeMutableBufferPointer { output in
-                    for index in 0..<k where (maskWords[index / 32] >> UInt32(index % 32)) & 1 == 1 {
-                        let base = index * atomLength
-                        for byte in 0..<atomLength {
-                            output[offset + byte] ^= source[base + byte]
-                        }
-                    }
+        // Systematic IDs are direct copies. For repairs, visit only set bits
+        // and reduce a whole 16-byte atom at a time. Lane headers make the
+        // destination unaligned, so use raw byte loads and stores.
+        let length = PetalLane.atomLength
+        let result = flatSource.withUnsafeBytes { source -> SIMD16<UInt8> in
+            if id < k {
+                return source.loadUnaligned(fromByteOffset: Int(id) * length, as: SIMD16<UInt8>.self)
+            }
+            fillMask(&mask, sourceAtoms: k, crc: crc, id: id)
+            var value = SIMD16<UInt8>.zero
+            for (word, bits) in mask.enumerated() {
+                var remaining = bits
+                while remaining != 0 {
+                    let index = word * 32 + remaining.trailingZeroBitCount
+                    value ^= source.loadUnaligned(fromByteOffset: index * length, as: SIMD16<UInt8>.self)
+                    remaining &= remaining &- 1
                 }
             }
+            return value
         }
+        out.withUnsafeMutableBytes { $0.storeBytes(of: result, toByteOffset: offset, as: SIMD16<UInt8>.self) }
     }
 }
 

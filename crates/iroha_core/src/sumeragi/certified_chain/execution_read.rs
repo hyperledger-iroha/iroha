@@ -517,6 +517,7 @@ pub struct NativeExecutionReadAttempt<'source> {
     // reservation may replace it. Completed backing owns the charge instead.
     prefix_charge: Option<iroha_allocation::AllocationCharge>,
     genesis_frame: super::AdmittedFrameRead,
+    successor: super::AdmittedPrefixPush,
     pending: Option<PendingExecutionFrame<'source>>,
     retained_wire: Option<crate::kura::NativeFrameBytes>,
     completed: bool,
@@ -559,6 +560,7 @@ impl<'source> NativeExecutionReadAttempt<'source> {
             prefix: None,
             prefix_charge: None,
             genesis_frame: super::AdmittedFrameRead::default(),
+            successor: super::AdmittedPrefixPush::default(),
             pending: None,
             retained_wire: None,
             completed: false,
@@ -569,17 +571,34 @@ impl<'source> NativeExecutionReadAttempt<'source> {
         self.completed
     }
 
+    // The caller checks the same State and journal binding. Never
+    // overwrite an in-flight owner. H1's prefix already includes H2.
+    pub(crate) fn inherit_prefix(&mut self, previous: Self) {
+        if self.current == GENESIS_HEIGHT
+            && self.pending.is_none()
+            && previous.completed
+            && previous.height == previous.end
+            && previous.end.checked_add(1) == Some(self.height)
+        {
+            self.current = self.height;
+            self.total = previous.total;
+            self.prefix = previous.prefix;
+        }
+    }
+
     pub(crate) fn advance(
         &mut self,
         hashes: &dyn crate::state::BlockHashRead,
-    ) -> Result<NativeExecutionRead, NativeExecutionReadError> {
+    ) -> Result<Option<NativeExecutionRead>, NativeExecutionReadError> {
         if self.completed {
             return Err(NativeExecutionReadError::Storage {
                 height: self.height,
                 reason: "native execution read attempt already completed".into(),
             });
         }
-        while self.current <= self.end {
+        // No intermediate step exports a carrier. Two frames suffice
+        // for the inseparable signed-genesis and H2 result verification.
+        for _ in 0..2 {
             let expected = *hashes
                 .hash_at(usize::try_from(self.current - 1).map_err(|_| {
                     ChainReadError::NotCommitted {
@@ -626,16 +645,21 @@ impl<'source> NativeExecutionReadAttempt<'source> {
                     self.retained_wire = Some(original.take_wire());
                 }
             } else {
-                let authority = advance_execution_read_prefix(
+                // Retain the original funded successor and verification slots
+                // through refusal. Only a successful push consumes the frame.
+                let requested = self.height;
+                let at_end = self.current == self.end;
+                let authority = self.successor.complete_with_finish(
                     &mut self
                         .prefix
                         .as_mut()
                         .expect("genesis verified first")
                         .as_mut_slice()[0],
                     block,
-                    self.height,
-                    self.current == self.end,
-                )?;
+                    &self.budget,
+                    |step| select_execution_read_receipt(step, requested, at_end),
+                )??;
+                self.successor = super::AdmittedPrefixPush::default();
                 if let Some(authority) = authority {
                     let wire = if self.height == GENESIS_HEIGHT {
                         self.retained_wire.take().expect("original genesis wire")
@@ -645,19 +669,19 @@ impl<'source> NativeExecutionReadAttempt<'source> {
                     self.total = original.next;
                     self.pending = None;
                     self.completed = true;
-                    return Ok(NativeExecutionRead {
+                    return Ok(Some(NativeExecutionRead {
                         authority,
                         wire,
                         source_blocks: self.end,
                         source_wire_bytes: self.total,
-                    });
+                    }));
                 }
             }
             self.total = original.next;
             self.pending = None;
             self.current += 1;
         }
-        unreachable!("admitted original prefix includes H2")
+        Ok(None)
     }
 }
 

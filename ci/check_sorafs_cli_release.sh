@@ -96,12 +96,15 @@ echo "[sorafs-release] fmt check (workspace)"
 cargo fmt --all -- --check
 
 echo "[sorafs-release] shell syntax checks"
-bash -n scripts/release_sorafs_cli.sh scripts/package_iroha_cli_release.sh \
+for script in scripts/release_sorafs_cli.sh scripts/package_iroha_cli_release.sh \
   scripts/build_canonical_binaries.sh scripts/build_release_bundle.sh scripts/build_release_image.sh \
+  ci/release_bundle_inventory.sh ci/release_bundle_smoke.sh \
   configs/sorafs/external_software_signer/launchd/sorafs-external-software-signer-launchd-v1 \
   python/iroha_python/scripts/release_smoke.sh \
   scripts/tests/release_manifest_signing_test.sh \
-  ci/check_sorafs_reference_ffi_header.sh ci/check_sorafs_native_authority_runtime.sh
+  ci/check_sorafs_reference_ffi_header.sh ci/check_sorafs_native_authority_runtime.sh; do
+  bash -n "$script"
+done
 
 echo "[sorafs-release] reference FFI header contract"
 ci/check_sorafs_reference_ffi_header.sh

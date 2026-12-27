@@ -429,6 +429,71 @@ fn ownership_phase_transfer_unwind_releases_and_poisons_original_observation() {
 }
 
 #[test]
+fn release_with_signals_once_after_callback_returns_or_unwinds() {
+    for unwind in [false, true] {
+        let source = ReleaseNotification::default();
+        let observation = source.observe();
+        #[expect(
+            clippy::mutex_integer,
+            reason = "exercise the physical guard and its original value through release"
+        )]
+        let physical = Mutex::new(7_u32);
+        let guard = source.poisoning_guard(physical.lock().unwrap());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.release_with(|owner| {
+                let value = *owner;
+                drop(owner);
+                assert!(physical.try_lock().is_ok());
+                assert_eq!(source.observe().sequence, observation.sequence);
+                assert!(!unwind, "unwind after unlocking the physical owner");
+                value
+            })
+        }));
+        assert_eq!(result.ok(), if unwind { None } else { Some(7) });
+        assert_eq!(source.observe().sequence, observation.sequence + 1);
+        assert_eq!(observation.is_poisoned(), unwind);
+    }
+}
+
+#[test]
+fn transferred_guard_observes_inner_fields_after_destructor_unwind_once() {
+    struct PoisonOnDrop<'a>(&'a AtomicBool);
+    impl Drop for PoisonOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct PhysicalOwner<'a> {
+        value: u32,
+        _tail: PoisonOnDrop<'a>,
+    }
+    impl Drop for PhysicalOwner<'_> {
+        fn drop(&mut self) {
+            panic!("physical owner unwound before its fields were released");
+        }
+    }
+
+    let source = ReleaseNotification::default();
+    let observation = source.observe();
+    let poisoned = AtomicBool::new(false);
+    let mut guard = source.observed_guard(1_u32, &poisoned);
+    *guard += 1;
+    assert_eq!(*guard, 2);
+    let transferred = guard.map_preserving_release(|value| PhysicalOwner {
+        value,
+        _tail: PoisonOnDrop(&poisoned),
+    });
+    assert_eq!(transferred.value, 2);
+    assert_eq!(source.observe().sequence, observation.sequence);
+    assert!(!observation.is_poisoned());
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(transferred)));
+    assert!(unwind.is_err());
+    assert!(poisoned.load(Ordering::Acquire));
+    assert!(observation.is_poisoned());
+    assert_eq!(source.observe().sequence, observation.sequence + 1);
+}
+
+#[test]
 fn physical_release_disarms_only_later_retirement_poisoning() {
     struct PanickingRetirement;
     impl Drop for PanickingRetirement {
@@ -677,6 +742,34 @@ fn pair_construction_transfers_both_original_guards_without_early_release() {
     assert_eq!(wake.0.load(Ordering::SeqCst), 2);
     assert!(!source_a.observe().is_poisoned());
     assert!(!source_b.observe().is_poisoned());
+}
+
+#[test]
+fn deferred_release_snapshots_native_poison_at_unlock_and_signals_on_unwind() {
+    for (at_unlock, unwind) in [(false, false), (true, false), (true, true)] {
+        let source = ReleaseNotification::default();
+        let observed = source.observe();
+        let poison = AtomicBool::new(false);
+        let physical = Mutex::new(());
+        let guard = source.observed_guard(physical.lock().unwrap(), &poison);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.release_deferred(|lock| {
+                drop(lock);
+                poison.store(at_unlock, Ordering::Release);
+                assert!(!unwind, "physical release unwound");
+                42
+            })
+        }));
+        assert!(physical.try_lock().is_ok());
+        assert_eq!(result.is_err(), unwind);
+        if let Ok((cleanup, deferred)) = result {
+            assert_eq!(cleanup, 42);
+            assert!(!observed.is_poisoned());
+            poison.store(!at_unlock, Ordering::Release);
+            drop(deferred);
+        }
+        assert_eq!(observed.is_poisoned(), at_unlock);
+    }
 }
 
 #[test]
@@ -1130,13 +1223,13 @@ fn deferred_notice_merge_preserves_poison_after_rejected_transfer() {
     });
     assert!(physical.is_poisoned());
     let guard = ReleaseGuard {
-        inner: Some(
-            physical
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ),
-        notification: &source,
-        poison: PoisonPolicy::Fixed(physical.is_poisoned()),
+        inner: physical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        signal: SignalAfterRelease {
+            notification: &source,
+            poison: PoisonPolicy::Fixed(physical.is_poisoned()),
+        },
     };
     let ((), notice) = guard.release_deferred(drop);
     let notice = match notice.try_merge_into(&mut wrong) {

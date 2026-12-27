@@ -6,15 +6,20 @@ import java.util.Collections
 import java.util.Locale
 
 /** SDK-owned transport request wrapper to decouple callers from `java.net.http.HttpRequest`. */
-class TransportRequest(
+class TransportRequest private constructor(
     @JvmField val method: String,
     @JvmField val uri: URI,
     headers: Map<String, List<String>>,
     body: ByteArray,
     /** Optional per-request timeout. A `null` value indicates executor defaults should apply. */
-    @JvmField val timeout: Duration? = null,
+    @JvmField val timeout: Duration?,
     /** Optional inclusive buffered response-body limit. A `null` value uses the executor limit. */
-    @JvmField val maximumResponseBytes: Long? = null,
+    @JvmField val maximumResponseBytes: Long?,
+    /**
+     * Optional tighter cap for buffered non-2xx responses. When set, a refusal
+     * whose body exceeds the cap or cannot be read retains its status and headers only.
+     */
+    @JvmField val maximumErrorResponseBytes: Long?,
 ) {
     private val _headers: Map<String, List<String>> = copyHeaders(headers)
     private val _body: ByteArray = body.copyOf()
@@ -28,22 +33,21 @@ class TransportRequest(
         require(maximumResponseBytes == null || maximumResponseBytes in 1..Int.MAX_VALUE.toLong()) {
             "maximumResponseBytes must be between 1 and ${Int.MAX_VALUE}"
         }
+        require(maximumErrorResponseBytes == null ||
+            maximumErrorResponseBytes in 1L..(maximumResponseBytes ?: Int.MAX_VALUE.toLong())) {
+            "maximumErrorResponseBytes must be positive and within the response limit"
+        }
     }
 
+    @JvmOverloads
     constructor(
         method: String,
         uri: URI,
         headers: Map<String, List<String>>,
         body: ByteArray,
-    ) : this(method, uri, headers, body, null, null)
-
-    constructor(
-        method: String,
-        uri: URI,
-        headers: Map<String, List<String>>,
-        body: ByteArray,
-        timeout: Duration?,
-    ) : this(method, uri, headers, body, timeout, null)
+        timeout: Duration? = null,
+        maximumResponseBytes: Long? = null,
+    ) : this(method, uri, headers, body, timeout, maximumResponseBytes, null)
 
     val headers: Map<String, List<String>> get() = _headers
     val body: ByteArray get() = _body.copyOf()
@@ -94,6 +98,7 @@ class TransportRequest(
         private var body: ByteArray = ByteArray(0)
         private var timeout: Duration? = null
         private var maximumResponseBytes: Long? = null
+        private var maximumErrorResponseBytes: Long? = null
 
         fun setMethod(method: String): Builder {
             this.method = method
@@ -142,6 +147,11 @@ class TransportRequest(
             return this
         }
 
+        /** Keep the HTTP refusal even when its optional diagnostic body cannot be buffered. */
+        internal fun setMaximumErrorResponseBytes(bytes: Long): Builder = apply {
+            maximumErrorResponseBytes = bytes
+        }
+
         fun build(): TransportRequest {
             val headersCopy = LinkedHashMap<String, List<String>>()
             for ((key, value) in headers) {
@@ -154,6 +164,7 @@ class TransportRequest(
                 body,
                 timeout,
                 maximumResponseBytes,
+                maximumErrorResponseBytes,
             )
         }
     }

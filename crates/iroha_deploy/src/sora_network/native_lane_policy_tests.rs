@@ -14,8 +14,8 @@ use iroha_data_model::{
     transaction::Executable,
 };
 
-/// The public BPNG dataspace of fresh Taira: SNS identity of `bpng`, lane 5, no account route.
-const TAIRA_BPNG_DATASPACE_ID: u64 = 8_648_377_547_929_788_715;
+/// The public test data space of fresh Taira: SNS identity of `public`, lane 5, no account route.
+const TAIRA_PUBLIC_TEST_DATASPACE_ID: u64 = 3_023_328_293_465_740_382;
 
 fn generate(
     seed: &str,
@@ -166,7 +166,7 @@ fn generated_taira_genesis_signs_one_lane_policy_for_every_catalog_lane() {
             (6, Some("*@cbsi")),
             (7, Some("*@is")),
         ],
-        "only account routes are native; Public BPNG routes by target dataspace"
+        "only account routes are native; the public test lane routes by target data space"
     );
     assert!(policy.autoscale.is_none());
     let parameters = manifest.effective_parameters().expect("parameters");
@@ -191,7 +191,7 @@ fn generated_taira_genesis_signs_one_lane_policy_for_every_catalog_lane() {
 }
 
 #[test]
-fn generated_taira_genesis_admits_the_public_bpng_dataspace() {
+fn generated_taira_genesis_admits_the_public_test_dataspace() {
     let _chain_discriminant = ChainDiscriminantGuard::enter(369);
     let temp = taira();
     let executed =
@@ -227,18 +227,18 @@ fn generated_taira_genesis_admits_the_public_bpng_dataspace() {
     let genesis = authenticate_signed_genesis_v1(&wire, &pins).expect("authenticated genesis");
     let context =
         fs::read(temp.path().join("nexus-amx-context.v1.bin")).expect("Nexus AMX context");
-    let dataspace = DataSpaceId::new(TAIRA_BPNG_DATASPACE_ID);
-    assert_eq!(dataspace_id_for_alias("bpng"), Some(dataspace));
+    let dataspace = DataSpaceId::new(TAIRA_PUBLIC_TEST_DATASPACE_ID);
+    assert_eq!(dataspace_id_for_alias("public"), Some(dataspace));
     let selector = GenesisDataspaceSelectorV1 {
-        alias: "bpng".to_owned(),
+        alias: "public".to_owned(),
         dataspace_id: dataspace,
         lane_id: LaneId::new(5),
-        lane_alias: "bpng".to_owned(),
+        lane_alias: "public".to_owned(),
         visibility: LaneVisibility::Public,
         account_routes: Vec::new(),
     };
     let authority =
-        verify_genesis_dataspace_v1(&genesis, &context, &selector).expect("BPNG dataspace");
+        verify_genesis_dataspace_v1(&genesis, &context, &selector).expect("public test data space");
     assert_eq!(authority.dataspace_id(), dataspace);
     assert_eq!(authority.lane_id(), LaneId::new(5));
 }

@@ -264,24 +264,45 @@ TODO: Complete compilation, focused native tests and the admitted network
 campaign on one settled source candidate. Until then this specification records
 the proposed contract, not a passed release gate or a measured performance claim.
 
-## Linked full returns
+## Linked full and partial returns
 
-The Rust `NativePaymentFullReturnRequest` consumes an opaque verified original
-single Global payment and reverses its exact destination/source buckets and full
-principal. A domain-separated hash of the original network, scoped settlement ID
-and successful signed transaction derives one receiver-owned return ID. Independent
-gateways therefore address the same return obligation; existing consensus
-settlement uniqueness prevents a second full return through this operation.
-The return signs typed metadata binding the original network, ID, successful hash
-and complete intent hash. Its own expiry and exact fee authorization remain
-independently supplied. `NativePaymentReturnOperation` reuses `NativePaymentOperation`
-and its durable journal. Its `submit` explicitly authorizes the return attempt and
-fees; `resume` can only continue an original signed carrier or independently
-recover successful return settlement. It cannot sign a replacement rejected
-carrier; fresh or unsigned journals without success require explicit submission.
-`VerifiedPaymentReturn` retains both independently verified successful receipts. The original settlement is never reversed or marked rejected.
-An ISO lifecycle report alone cannot construct the linked verified return.
+A successful direct payer-signed single Global movement opens one allowance.
+Core stores the canonical Norito pair of successful signed transaction hash and
+remaining principal at `sc/native/payment_return_v1/<lowercase intent hash>`.
+The intent binds the network, payer-scoped settlement ID and exact terms. This
+row is native state. Contract writes and durable artifacts cannot replace it.
+Composite instructions, callbacks and linked returns open no allowance.
 
-This API is full-return only. Ordinary reverse payments with other IDs are not
-verified linked returns. Partial-return APIs remain absent until consensus owns
-an allowance that enforces cumulative returned principal at most the original.
+The original receiver must sign a separate direct payment reversing the exact
+asset buckets. Both kinds bind the original network, settlement ID, successful
+transaction hash and complete intent hash. The signed metadata must contain
+exactly one of the following links.
+
+* `native_payment_full_return` carries `NativePaymentReturnLink` and requires
+  the entire original principal. Its identity preimage is the canonical Norito
+  tuple of network, scoped ID and successful transaction hash under
+  `iroha:native-payment:full-return-id:v1\0`.
+* `native_payment_partial_return` carries `NativePaymentPartialReturnLink`
+  with the original link and a nonzero receiver-assigned u64 part number.
+  The amount must be positive and smaller than the original principal. The
+  identity tuple appends the part number under
+  `iroha:native-payment:partial-return-id:v1\0`.
+
+Each domain ends in a zero byte. The receiver owns the `return_` reference
+followed by the lowercase hex digest of the domain and tuple. Gateways must
+persist the same part number for the same obligation. Changing the amount
+under an already settled identity conflicts with its receipt. A successful
+return consumes that amount from the same original row, including when
+several carriers compete in one block. The balance plan, remaining amount
+and new receipt commit together. Failed attempts leave the allowance intact,
+subject to the ordinary fee rules. Zero remains recorded after exhaustion.
+An ordinary reverse transfer has no linked-return effect.
+
+The Rust `NativePaymentFullReturnRequest` and `NativePaymentPartialReturnRequest`
+consume a verified original and require independent expiry and fee authorization.
+`NativePaymentReturnOperation` reuses the durable payment journal. Only
+`submit` authorizes a new paid attempt. `resume` can continue the original
+signed carrier or recover its success. `VerifiedPaymentReturn` retains both
+independently verified successful receipts. ISO status alone cannot construct
+it. Controller replacement cannot rewrite a committed receipt or transfer its
+authority to another identity.

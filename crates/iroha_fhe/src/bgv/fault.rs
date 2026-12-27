@@ -16,7 +16,7 @@ pub enum FaultPoint {
     SecretKeyAfterSampling,
     /// Public-key generation, after the error was sampled.
     PublicKeyAfterSampling,
-    /// Switching-key generation, after the first digit was built.
+    /// Switching-key generation or frame decoding, after the first digit was built.
     SwitchingKeyAfterFirstDigit,
     /// Encryption, after the mask and both errors were sampled.
     EncryptionAfterSampling,

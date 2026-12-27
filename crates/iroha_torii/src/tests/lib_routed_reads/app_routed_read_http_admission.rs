@@ -400,6 +400,8 @@ mod app_routed_read_http_admission_tests {
             value["account_id"].as_str(),
             Some(account.to_string().as_str())
         );
+        // The handler reads the committed State: this account has no record.
+        assert_eq!(value["controller"], norito::json!({ "status": "absent" }));
         assert!(app.query_fanout_inflight.available_bytes() < before);
         drop(bytes);
         assert_eq!(app.query_fanout_inflight.available_bytes(), before);
@@ -412,9 +414,10 @@ mod app_routed_read_http_admission_tests {
         let before = app.query_fanout_inflight.available_bytes();
         let polls = Arc::new(AtomicUsize::new(0));
         let mut declared = json_request(descriptor.path(), pending_body(&polls));
-        declared
-            .headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4097"));
+        declared.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from(account_inspection::MAX_REQUEST_BYTES + 1),
+        );
         let response = native_read_owner_router(app.clone(), descriptor)
             .oneshot(declared)
             .await
@@ -428,7 +431,9 @@ mod app_routed_read_http_admission_tests {
         let body = Body::from_stream(futures::stream::poll_fn(move |_| {
             let poll = stream_polls.fetch_add(1, Ordering::SeqCst);
             match poll {
-                0 => Poll::Ready(Some(Ok::<Bytes, Infallible>(Bytes::from(vec![b' '; 4096])))),
+                0 => Poll::Ready(Some(Ok::<Bytes, Infallible>(Bytes::from(
+                    vec![b' '; account_inspection::MAX_REQUEST_BYTES],
+                )))),
                 1 => Poll::Ready(Some(Ok(Bytes::from_static(b"x")))),
                 _ => Poll::Pending,
             }

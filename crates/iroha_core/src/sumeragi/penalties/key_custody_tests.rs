@@ -1,4 +1,4 @@
-// Registration lookup borrows exact original-pool locator keys, including multisig descendants.
+// Registration lookup borrows exact original-pool locator keys, including IDs derived from multisig policies.
 // These zero-stake records exercise lookup/custody only; monetary and evidence attribution
 // remain covered by the real signed-genesis penalty controls in the enclosing module.
 
@@ -6,32 +6,35 @@
 fn validator_registration_lookup_borrows_original_single_and_multisig_keys_without_allocation() {
     use crate::smartcontracts::Execute as _;
     use iroha_data_model::{
-        account::{Account, MultisigMember, MultisigPolicy},
+        account::{Account, AccountController, MultisigMember, MultisigPolicy},
         isi::Register,
         nexus::{PublicLaneValidatorRecord, PublicLaneValidatorStatus},
     };
 
     let first = KeyPair::try_from_seed(vec![0x91; 32], Algorithm::Ed25519).unwrap();
     let second = KeyPair::try_from_seed(vec![0x92; 32], Algorithm::Ed25519).unwrap();
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(first.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(second.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    // A multisig registration reveals its policy (`specs/account_id_commitment.md` section 7.3).
     let accounts = [
-        AccountId::new(first.public_key().clone()),
-        AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(first.public_key().clone(), 1).unwrap(),
-                    MultisigMember::new(second.public_key().clone(), 1).unwrap(),
-                ],
-            )
-            .unwrap(),
+        (AccountId::new(first.public_key().clone()), None),
+        (
+            AccountId::new_multisig(policy.clone()),
+            Some(AccountController::multisig(policy)),
         ),
     ];
     let peer = roster().remove(0);
-    for account in accounts {
+    for (account, controller) in accounts {
         let state = fresh_state();
         let mut state_block = state.block(penalty_staking_fixture_header());
         let mut transaction = state_block.transaction();
-        Register::account(Account::new(account.clone()))
+        Register::account(Account::new(account.clone()).with_controller(controller))
             .execute(&account, &mut transaction)
             .unwrap();
         transaction.world.public_lane_validators.insert(

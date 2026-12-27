@@ -3,8 +3,10 @@ import Iroha.Isi.SorafsPin.CapacityDeclare
 /-!
 # Capacity telemetry
 
-`RecordCapacityTelemetry`. The proof-health alert event is consensus-visible and omitted: it carries
-only values of this model.
+The catalog's `Telemetry.exec` describes the original owner-reporting selection of
+`RecordCapacityTelemetry`. The independently metered selection in `Reliability.lean` shares
+the fee, credit and recorded-state functions below. Both projections omit the consensus-visible
+proof-health alert event and describe the ledger and credit effects.
 -/
 
 namespace Iroha.Isi.SorafsPin.Capacity
@@ -107,7 +109,8 @@ theorem Telemetry.exec_within (a : AccountId) (r : Report) :
 
 variable {a : AccountId} {r : Report} {w w' : World State}
 
-/-- Only the declared owner reports, and never against another registered owner. -/
+/-- Under the original selection only the declared owner reports, and never against another
+registered owner. -/
 theorem Telemetry.authority (h : (Telemetry.exec a r).run w = .ok ((), w')) :
     (∃ d, w.fam.decls r.provider = some d ∧ d.ownerMeta = a) ∧
     ∀ o, w.fam.pin.owners r.provider = some o → o = a := by
@@ -198,19 +201,26 @@ theorem Telemetry.no_replay (h : (Telemetry.exec a r).run w = .ok ((), w')) (b :
         omega
     · omega
 
+/-- Slashing preserves the custody total across both governed selections. -/
+theorem recorded_custody {s : State} {k : Cls} {x : FeeLedger × Option Credit}
+    (h : settle s k r = some x) {p : Nat} {c : Credit}
+    (hc : s.credit p = some c) : ∃ c', (recorded s r x).credit p = some c' ∧
+      c'.bonded + c'.slashed = c.bonded + c.slashed ∧ c.slashed ≤ c'.slashed := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hk, _⟩ := settle_some h
+  by_cases hp : p = r.provider
+  · subst hp
+    obtain ⟨c', h1, h2, h3⟩ := hk c hc
+    exact ⟨c', by simp [recorded, h1], h2, h3⟩
+  · refine ⟨c, ?_, rfl, Nat.le_refl _⟩
+    simp only [recorded]
+    cases x.2 <;> simp [hp, hc]
+
 /-- Slashing only relabels custody: bonded plus slashed is unchanged, and slashing is irreversible. -/
 theorem Telemetry.custody (h : (Telemetry.exec a r).run w = .ok ((), w')) {p : Nat} {c : Credit}
     (hc : w.fam.credit p = some c) : ∃ c', w'.fam.credit p = some c' ∧
       c'.bonded + c'.slashed = c.bonded + c.slashed ∧ c.slashed ≤ c'.slashed := by
   obtain ⟨row, _, ⟨_, _, rfl⟩ | ⟨k, x, f, rfl⟩⟩ := (Telemetry.exec_ok_iff ..).1 h
   · exact ⟨c, hc, rfl, Nat.le_refl _⟩
-  · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hk, _⟩ := settle_some f.settled
-    by_cases hp : p = r.provider
-    · subst hp
-      obtain ⟨c', h1, h2, h3⟩ := hk c hc
-      exact ⟨c', by simp [recorded, h1], h2, h3⟩
-    · refine ⟨c, ?_, rfl, Nat.le_refl _⟩
-      simp only [recorded]
-      cases x.2 <;> simp [hp, hc]
+  · exact recorded_custody f.settled hc
 
 end Iroha.Isi.SorafsPin.Capacity

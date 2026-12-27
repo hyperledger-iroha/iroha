@@ -1,8 +1,11 @@
 /// Return the sole supported canonical block-wire version after genesis is applied.
 #[iroha_futures::telemetry_future]
-pub async fn handle_version(state: Arc<CoreState>) -> Response {
+pub async fn handle_version(
+    endpoint: &crate::EndpointExecution,
+    state: Arc<CoreState>,
+) -> Response {
     let latest_block = match std::num::NonZeroUsize::new(state.committed_height()) {
-        Some(height) => match state.block_by_height(height) {
+        Some(height) => match state.block_by_height_in(height, endpoint.budget()) {
             Ok(block) => block,
             Err(error) => {
                 return crate::canonical_history::canonical_attempt_error(error).into_response();
@@ -41,7 +44,11 @@ mod version_tests {
             version, 1,
             "first release has exactly one block-wire layout"
         );
-        let response = handle_version(Arc::clone(chain.state())).await;
+        let response = handle_version(
+            &crate::EndpointExecution::for_test(),
+            Arc::clone(chain.state()),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -66,7 +73,7 @@ mod version_tests {
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
         ));
-        let response = handle_version(state).await;
+        let response = handle_version(&crate::EndpointExecution::for_test(), state).await;
         let (parts, body) = response.into_parts();
         assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Numerics;
 
 namespace Hyperledger.Iroha.Petal;
@@ -132,16 +133,24 @@ public static class PetalFountain
     /// <summary>Encodes atom <paramref name="id"/> into <paramref name="output"/>.</summary>
     internal static void EncodeAtom(IReadOnlyList<byte[]> source, uint crc, uint id, Span<byte> output)
     {
-        var mask = MaskWords(source.Count, crc, id);
-        output[..PetalLanes.AtomLength].Clear();
-        for (var index = 0; index < source.Count; index++)
+        if (id < (uint)source.Count)
         {
-            if (((mask[index / 32] >> (index % 32)) & 1) == 0)
-                continue;
-            var atom = source[index];
-            for (var i = 0; i < PetalLanes.AtomLength; i++)
-                output[i] ^= atom[i];
+            source[(int)id].AsSpan(0, PetalLanes.AtomLength).CopyTo(output);
+            return;
         }
+
+        var mask = MaskWords(source.Count, crc, id);
+        UInt128 value = 0;
+        for (var word = 0; word < mask.Length; word++)
+        {
+            for (var bits = mask[word]; bits != 0; bits &= bits - 1)
+            {
+                var index = word * 32 + BitOperations.TrailingZeroCount(bits);
+                value ^= BinaryPrimitives.ReadUInt128LittleEndian(source[index]);
+            }
+        }
+
+        BinaryPrimitives.WriteUInt128LittleEndian(output, value);
     }
 }
 
@@ -152,7 +161,7 @@ public sealed class PetalFountainDecoder
     private readonly int maskLength;
     private readonly int[] pivot;
     private readonly List<uint[]> rowMasks = [];
-    private readonly List<byte[]> rowData = [];
+    private readonly List<UInt128> rowData = [];
 
     /// <summary>Creates a decoder for <paramref name="sourceAtoms"/> source atoms.</summary>
     /// <param name="sourceAtoms">Number of source atoms, at least one.</param>
@@ -181,7 +190,7 @@ public sealed class PetalFountainDecoder
     /// <param name="atom">The 16-byte atom.</param>
     /// <returns><see langword="true"/> when the atom was independent of those already held.</returns>
     public bool AddEncoded(uint crc, uint id, ReadOnlySpan<byte> atom) =>
-        Add(PetalFountain.MaskWords(k, crc, id), atom);
+        Reduce(PetalFountain.MaskWords(k, crc, id), ReadAtom(atom));
 
     /// <summary>Adds a received combination; returns whether it increased the rank.</summary>
     /// <param name="mask">Combination mask (<see cref="PetalFountain.MaskLength"/> words).</param>
@@ -190,12 +199,21 @@ public sealed class PetalFountainDecoder
     /// <exception cref="ArgumentException">The atom is not 16 bytes.</exception>
     public bool Add(ReadOnlySpan<uint> mask, ReadOnlySpan<byte> atom)
     {
+        var value = ReadAtom(atom);
+        return mask.Length == maskLength && Reduce(mask.ToArray(), value);
+    }
+
+    private static UInt128 ReadAtom(ReadOnlySpan<byte> atom)
+    {
         if (atom.Length != PetalLanes.AtomLength)
             throw new ArgumentException("A fountain atom is 16 bytes.", nameof(atom));
-        if (mask.Length != maskLength)
-            return false;
-        var reduced = mask.ToArray();
-        var data = atom.ToArray();
+        return BinaryPrimitives.ReadUInt128LittleEndian(atom);
+    }
+
+    // Reduce an owned mask in place. AddEncoded already has an independent
+    // mask, while Add must leave the caller's storage unchanged.
+    private bool Reduce(uint[] reduced, UInt128 data)
+    {
         var word = 0;
         while (true)
         {
@@ -216,11 +234,19 @@ public sealed class PetalFountainDecoder
             }
 
             var pivotMask = rowMasks[row];
-            for (var w = word; w < reduced.Length; w++)
+            var w = word;
+            if (Vector.IsHardwareAccelerated)
+            {
+                for (; w <= reduced.Length - Vector<uint>.Count; w += Vector<uint>.Count)
+                {
+                    var next = new Vector<uint>(reduced, w) ^ new Vector<uint>(pivotMask, w);
+                    next.CopyTo(reduced, w);
+                }
+            }
+
+            for (; w < reduced.Length; w++)
                 reduced[w] ^= pivotMask[w];
-            var pivotData = rowData[row];
-            for (var i = 0; i < data.Length; i++)
-                data[i] ^= pivotData[i];
+            data ^= rowData[row];
         }
     }
 
@@ -236,7 +262,7 @@ public sealed class PetalFountainDecoder
             var row = pivot[column];
             if (row < 0)
                 return null;
-            var value = (byte[])rowData[row].Clone();
+            var value = rowData[row];
             var mask = rowMasks[row];
             var firstWord = column / 32;
             for (var word = firstWord; word < mask.Length; word++)
@@ -253,13 +279,12 @@ public sealed class PetalFountainDecoder
                 {
                     var bit = BitOperations.TrailingZeroCount(bits);
                     bits &= bits - 1;
-                    var other = solution[word * 32 + bit];
-                    for (var i = 0; i < value.Length; i++)
-                        value[i] ^= other[i];
+                    value ^= BinaryPrimitives.ReadUInt128LittleEndian(solution[word * 32 + bit]);
                 }
             }
 
-            solution[column] = value;
+            solution[column] = new byte[PetalLanes.AtomLength];
+            BinaryPrimitives.WriteUInt128LittleEndian(solution[column], value);
         }
 
         return solution;

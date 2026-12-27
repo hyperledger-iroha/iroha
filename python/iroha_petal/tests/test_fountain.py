@@ -11,6 +11,7 @@ from petal_test_support import payload
 
 from iroha_petal.fountain import (
     FountainDecoder,
+    _PackedSource,
     encode_atom,
     mask_len,
     mask_words,
@@ -26,6 +27,41 @@ def reassemble(atoms, length: int) -> bytes:
 
 
 class FountainTest(unittest.TestCase):
+    def test_packed_encoding_matches_scalar_xor_at_group_and_word_boundaries(self) -> None:
+        crc = 0xCAFEF00D
+        for length in (1, 127, 128, 129, 511, 512, 513, 12_182, 65_536, 65_537):
+            data = payload(length, 19)
+            source = split_payload(data)
+            k = len(source)
+            packed = _PackedSource(data)
+            self.assertEqual(len(packed), k)
+            for atom_id, atom in enumerate(source):
+                self.assertEqual(packed.encode_atom(crc, atom_id), atom)
+                self.assertEqual(encode_atom(source, crc, atom_id), atom)
+            for atom_id in (k, k + 1, 0x80000000, 0x801FFFFF, 0xFFFFFFFF):
+                words = mask_words(k, crc, atom_id)
+                value = 0
+                for i, atom in enumerate(source):
+                    if words[i // 32] & (1 << (i % 32)):
+                        value ^= int.from_bytes(atom, "big")
+                expected = value.to_bytes(ATOM_LEN, "big")
+                self.assertEqual(packed.encode_atom(crc, atom_id), expected)
+                self.assertEqual(encode_atom(source, crc, atom_id), expected)
+
+    def test_encoding_replaces_an_empty_mask_after_tail_clipping(self) -> None:
+        # The first mask word for id 98, crc 0 has all five low bits clear.
+        source = split_payload(payload(5 * ATOM_LEN, 3))
+        self.assertEqual(mask_words(5, 0, 98), [1 << 3])
+        self.assertEqual(encode_atom(source, 0, 98), source[3])
+        self.assertEqual(_PackedSource(b"".join(source)).encode_atom(0, 98), source[3])
+
+    def test_packing_rejects_misaligned_source_atoms(self) -> None:
+        # Equal total length cannot hide a shifted atom boundary.
+        source = [bytes(ATOM_LEN - 1), bytes(ATOM_LEN + 1)]
+        for atom_id in (0, 1, 2):
+            with self.assertRaises(ValueError):
+                encode_atom(source, 0, atom_id)
+
     def test_systematic_atoms_alone_recover_the_payload(self) -> None:
         data = payload(100, 5)
         source = split_payload(data)

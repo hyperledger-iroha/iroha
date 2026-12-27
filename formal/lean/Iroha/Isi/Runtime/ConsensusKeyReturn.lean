@@ -74,7 +74,7 @@ theorem rotate_old_dies {c a id r} {w w' : World State}
 section Examples
 
 def exCrypto : Crypto :=
-  { algorithm := fun _ => some .blsNormal, popNormal := fun _ _ => true, popSmall := fun _ _ => true,
+  { algorithm := fun _ => some .blsNormal, popConsensus := fun _ _ => true, popSmall := fun _ _ => true,
     committeeId := fun p => ⟨.committee, p⟩, validatorId := fun p => ⟨.validator, p⟩ }
 
 def oldId : KeyId := ⟨.validator, 1⟩

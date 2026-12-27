@@ -1,33 +1,26 @@
-//! Genuine native BLS proof fixtures; caller-supplied results are synthetic, never executed World.
-use super::*;
-use crate::{
-    account::AccountId,
-    block::{
-        CommitCertificate,
-        builder::BlockBuilder,
-        execution_output::{ExecutionOutputV1, NetworkExecutionOutputV1},
-        output_budget::ExecutionOutputLimits,
-    },
-    isi::{InstructionBox, Log, RegisterPeerWithPop, SetParameter},
-    level::Level,
-    parameter::{
-        CustomParameter, Parameter,
-        system::{
-            ConsensusFingerprint, ConsensusHandshakeMetadata, SumeragiConsensusMode,
-            consensus_metadata,
-        },
-    },
-    sumeragi::epoch::ValidatorEpochContextV1,
-    transaction::{FeePaymentIntent, TransactionBuilder, TransactionResultInner},
-};
+//! Genuine native proof fixtures; caller-supplied results are synthetic, never executed World.
+use super::{native_lanes::empty_lane, *};
+use crate as model;
+use crate::{parameter::system::SumeragiConsensusMode, sumeragi::epoch::ValidatorEpochContextV1};
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_crypto::{KeyPair, bls_normal_pop_prove};
-use iroha_sumeragi::{
-    availability::{PayloadAuthoring, PayloadBytes},
-    crypto::{Signer, SigningError},
-    types::{Bitmap, ChainParams},
-};
-use std::{num::NonZeroU64, time::Duration};
+use iroha_sumeragi::availability::{PayloadAuthoring, PayloadBytes};
+use std::num::NonZeroU64;
+
+#[cfg(test)]
+use crate::block::CommitCertificate;
+#[cfg(test)]
+use iroha_sumeragi::types::ChainParams;
+#[cfg(test)]
+use std::time::Duration;
+
+mod chain;
+use chain::FixtureSigner;
+pub use chain::NativeFinalityFixture;
+
+fn fixture_committee(validators: &[FinalityValidator]) -> (ProofCrypto, Committee) {
+    ProofCrypto::new(validators).expect("genuine fixture committee")
+}
 
 /// Wrap synthetic execution data in the required inactive finality header of its block.
 /// The caller still signs the resulting `X ‖ body` with the fixture's original quorum.
@@ -43,22 +36,6 @@ pub fn inactive_result_for_block(
     )
     .unwrap();
     CertifiedResultV1::new(header, body, CertifiedResultScope::NonGlobal).unwrap()
-}
-
-// Only fixed public fixture keys enter this signer; it is never deployment custody.
-struct FixtureSigner<'a> {
-    public: CoreKey,
-    key: &'a KeyPair,
-}
-impl Signer for FixtureSigner<'_> {
-    fn public_key(&self) -> &CoreKey {
-        &self.public
-    }
-    fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
-        iroha_crypto::bls::consensus::sign_preimage(self.key.private_key(), preimage)
-            .map(Signature)
-            .map_err(|_| SigningError::Refused)
-    }
 }
 
 /// Author a genuine signed RS16 payload table for an independently selected fixture schedule.
@@ -78,7 +55,7 @@ pub fn author_payload(
     validators: &[FinalityValidator],
     proposer: &KeyPair,
 ) -> iroha_sumeragi::availability::AuthoredBody {
-    let (crypto, committee) = ProofCrypto::new(validators).expect("genuine fixture committee");
+    let (crypto, committee) = fixture_committee(validators);
     assert_eq!(
         config.committee, committee,
         "independently selected committee"
@@ -102,645 +79,6 @@ pub fn author_payload(
         .unwrap_or_else(|(_, error)| panic!("genuine fixture availability authoring: {error:?}"))
 }
 
-/// A deterministic signed genesis and genuine exact-quorum native proof chain for tests.
-///
-/// Certifying supplied results is not World execution or monetary qualification. The public
-/// fixed fixture keys must never be used as a deployment's trust root or signing credentials.
-#[derive(Clone)]
-pub struct NativeFinalityFixture {
-    genesis: SignedBlock,
-    first: SumeragiFinalityProof,
-    tip: SumeragiFinalityProof,
-    keys: Vec<KeyPair>,
-    validators: Vec<FinalityValidator>,
-    epoch: ValidatorEpochContextV1,
-    verifier: SumeragiFinalityVerifier,
-    chain_id: String,
-}
-
-impl Default for NativeFinalityFixture {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl NativeFinalityFixture {
-    /// Construct a genesis prefix and one real three-of-four native H2 certificate.
-    #[must_use]
-    pub fn new() -> Self {
-        let mut fixture = Self::start("portable-native-fixture");
-        let block = fixture.block_with_submitted_work(fixture.next_header());
-        fixture.certify(block);
-        fixture
-    }
-
-    /// Construct an independently signed explicit-parameter genesis and genuine H2 certificate.
-    /// Fixed public fixture keys and synthetic execution results grant no runtime authority.
-    #[must_use]
-    pub fn new_with_explicit_parameters() -> Self {
-        let mut fixture = Self::start_with_explicit_parameters("portable-native-fixture");
-        let block = fixture.block_with_submitted_work(fixture.next_header());
-        fixture.certify(block);
-        fixture
-    }
-
-    /// Start at a signed global genesis containing every explicit chain parameter.
-    /// This fixture owner leaves H2 available for the caller's submitted work.
-    #[must_use]
-    pub fn start_with_explicit_parameters(chain_id: &str) -> Self {
-        Self::start_with_mode_and_scope_parameters(
-            chain_id,
-            SumeragiConsensusMode::Permissioned,
-            crate::block::consensus::SumeragiRootScope::Global,
-            true,
-        )
-    }
-
-    /// Start at deterministic signed genesis for a separately selected fixture chain label.
-    /// The result-only H1 prefix alone does not authenticate genesis execution outputs.
-    #[must_use]
-    pub fn start(chain_id: &str) -> Self {
-        Self::start_with_mode(chain_id, SumeragiConsensusMode::Permissioned)
-    }
-
-    /// Start a permissioned signed genesis at the explicitly selected millisecond.
-    ///
-    /// The original transaction is authored one millisecond earlier, before either
-    /// signature is created. Supplied later execution results remain synthetic.
-    /// # Panics
-    /// Panics when the selected genesis time is zero or cannot have a successor.
-    #[must_use]
-    pub fn start_at(chain_id: &str, genesis_time_ms: u64) -> Self {
-        assert!(genesis_time_ms > 0 && genesis_time_ms < u64::MAX);
-        Self::start_with_genesis_inputs(
-            chain_id,
-            SumeragiConsensusMode::Permissioned,
-            crate::block::consensus::SumeragiRootScope::Global,
-            false,
-            crate::parameter::system::SumeragiNposParameters::default(),
-            4,
-            None,
-            Vec::new(),
-            genesis_time_ms,
-        )
-    }
-
-    /// Start a signed genesis with the explicitly selected consensus policy.
-    /// All certificates are genuine native BLS; supplied execution results remain synthetic.
-    #[must_use]
-    pub fn start_with_mode(chain_id: &str, mode: SumeragiConsensusMode) -> Self {
-        Self::start_with_mode_and_scope(
-            chain_id,
-            mode,
-            crate::block::consensus::SumeragiRootScope::Global,
-        )
-    }
-
-    /// Start a permissioned signed genesis with an explicit immutable root scope.
-    /// Certificates use the resulting native instance; synthetic results do not execute World.
-    #[must_use]
-    pub fn start_with_scope(
-        chain_id: &str,
-        scope: crate::block::consensus::SumeragiRootScope,
-    ) -> Self {
-        Self::start_with_mode_and_scope(chain_id, SumeragiConsensusMode::Permissioned, scope)
-    }
-
-    fn start_with_mode_and_scope(
-        chain_id: &str,
-        mode: SumeragiConsensusMode,
-        root_scope: crate::block::consensus::SumeragiRootScope,
-    ) -> Self {
-        Self::start_with_mode_and_scope_parameters(chain_id, mode, root_scope, false)
-    }
-
-    fn start_with_mode_and_scope_parameters(
-        chain_id: &str,
-        mode: SumeragiConsensusMode,
-        root_scope: crate::block::consensus::SumeragiRootScope,
-        explicit_parameters: bool,
-    ) -> Self {
-        Self::start_with_selected_npos_parameters(
-            chain_id,
-            mode,
-            root_scope,
-            explicit_parameters,
-            crate::parameter::system::SumeragiNposParameters::default(),
-            4,
-        )
-    }
-
-    /// Start a permissioned Global genesis that signs `nexus_amx_context_hash` and appends
-    /// `extra` signed genesis instructions (for example a lane policy). The fixed public
-    /// fixture keys and synthetic results grant no runtime authority.
-    #[must_use]
-    pub fn start_with_genesis_extension(
-        chain_id: &str,
-        nexus_amx_context_hash: [u8; 32],
-        extra: Vec<InstructionBox>,
-    ) -> Self {
-        Self::start_with_genesis_inputs(
-            chain_id,
-            SumeragiConsensusMode::Permissioned,
-            crate::block::consensus::SumeragiRootScope::Global,
-            false,
-            crate::parameter::system::SumeragiNposParameters::default(),
-            4,
-            Some(nexus_amx_context_hash),
-            extra,
-            1,
-        )
-    }
-
-    fn start_with_selected_npos_parameters(
-        chain_id: &str,
-        mode: SumeragiConsensusMode,
-        root_scope: crate::block::consensus::SumeragiRootScope,
-        explicit_parameters: bool,
-        npos_parameters: crate::parameter::system::SumeragiNposParameters,
-        committee_seats: usize,
-    ) -> Self {
-        Self::start_with_genesis_inputs(
-            chain_id,
-            mode,
-            root_scope,
-            explicit_parameters,
-            npos_parameters,
-            committee_seats,
-            None,
-            Vec::new(),
-            1,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_genesis_inputs(
-        chain_id: &str,
-        mode: SumeragiConsensusMode,
-        root_scope: crate::block::consensus::SumeragiRootScope,
-        explicit_parameters: bool,
-        npos_parameters: crate::parameter::system::SumeragiNposParameters,
-        committee_seats: usize,
-        nexus_amx_context_hash: Option<[u8; 32]>,
-        extra: Vec<InstructionBox>,
-        genesis_time_ms: u64,
-    ) -> Self {
-        assert!(!chain_id.is_empty(), "fixture chain label must be selected");
-        assert!((4..=31).contains(&committee_seats) && (committee_seats - 1).is_multiple_of(3));
-        let mut keys: Vec<_> = (1..=committee_seats)
-            .map(|seed| {
-                KeyPair::from_seed(vec![u8::try_from(seed).unwrap(); 32], Algorithm::BlsNormal)
-            })
-            .collect();
-        keys.sort_by_key(|key| key.public_key().try_to_bytes().unwrap().1.to_vec());
-        let validators: Vec<_> = keys
-            .iter()
-            .map(|key| FinalityValidator {
-                public_key: key.public_key().clone(),
-                proof_of_possession: bls_normal_pop_prove(key.private_key()).unwrap(),
-            })
-            .collect();
-        let authority = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
-        let metadata = ConsensusHandshakeMetadata {
-            mode,
-            block_cadence_ms: NonZeroU64::new(1000).unwrap(),
-            wire_protocol_version: u32::from(crate::sumeragi::PROTOCOL_VERSION),
-            consensus_fingerprint: ConsensusFingerprint::new([0x71; 32]),
-            sumeragi_context: crate::block::consensus::SumeragiGenesisContextParameters {
-                root_scope,
-                nexus_amx_context_hash: nexus_amx_context_hash.unwrap_or(
-                    crate::block::consensus::SumeragiGenesisContextParameters::recommended()
-                        .nexus_amx_context_hash,
-                ),
-                ..crate::block::consensus::SumeragiGenesisContextParameters::recommended()
-            },
-        };
-        let mut instructions: Vec<InstructionBox> = validators
-            .iter()
-            .map(|validator| {
-                RegisterPeerWithPop::new(
-                    PeerId::new(validator.public_key.clone()),
-                    validator.proof_of_possession.clone(),
-                )
-                .into()
-            })
-            .collect();
-        instructions.push(
-            SetParameter::new(Parameter::Custom(CustomParameter::new(
-                consensus_metadata::handshake_meta_id(),
-                iroha_primitives::json::Json::new(metadata),
-            )))
-            .into(),
-        );
-        if mode == SumeragiConsensusMode::Npos {
-            instructions.push(
-                SetParameter::new(Parameter::Custom(npos_parameters.into_custom_parameter()))
-                    .into(),
-            );
-        }
-        if explicit_parameters {
-            let parameters = crate::parameter::system::SumeragiParameters::default();
-            assert_eq!(
-                ChainParamsRecord::from_parameters(&parameters),
-                ChainParamsRecord::from_core(&ChainParams::default())
-            );
-            instructions.extend(
-                parameters
-                    .parameters()
-                    .map(|parameter| SetParameter::new(Parameter::Sumeragi(parameter)).into()),
-            );
-        }
-        instructions.extend(extra);
-        let mut tx = TransactionBuilder::new_genesis(
-            AccountId::new(authority.public_key().clone()),
-            FeePaymentIntent::authority(vec![], None),
-        );
-        tx.set_creation_time(Duration::from_millis(genesis_time_ms - 1));
-        let tx = tx
-            .with_instructions(instructions)
-            .sign(authority.private_key());
-        let genesis =
-            SignedBlock::try_genesis(vec![tx], authority.private_key(), None, None).unwrap();
-        let epoch = authenticated_genesis(&genesis)
-            .map(|genesis| genesis.into_parts().0)
-            .unwrap();
-        let mut block = genesis.clone();
-        Self::install_network_results(&mut block, vec![Ok(Vec::new())]);
-        let result =
-            Self::certified_result(&block, Self::result(&block, &epoch), root_scope.into());
-        block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
-            vec![],
-            vec![],
-            result.preimage().unwrap(),
-            vec![],
-        )));
-        let first = SumeragiFinalityProof {
-            block_header: block.header(),
-            block_wire: block.encode_wire().unwrap(),
-            committee: validators.clone(),
-        };
-        let mut verifier =
-            SumeragiFinalityVerifier::new(&genesis, chain_id, validators.clone()).unwrap();
-        verifier.verify(&first).unwrap();
-        Self {
-            genesis,
-            first: first.clone(),
-            tip: first,
-            keys,
-            validators,
-            epoch,
-            verifier,
-            chain_id: chain_id.into(),
-        }
-    }
-
-    /// Scope retained by the independently selected signed-genesis verifier.
-    #[must_use]
-    pub const fn root_scope(&self) -> crate::block::consensus::SumeragiRootScope {
-        self.verifier.root_scope()
-    }
-
-    // Synthetic execution fixtures have no SCCP initialization. Their inactive X still binds
-    // the actual block time/height and exact result network; genuine QCs sign the full result.
-    fn certified_result(
-        block: &SignedBlock,
-        body: ExecutionResultCommitment,
-        scope: CertifiedResultScope,
-    ) -> CertifiedResultV1 {
-        let header = SccpFinalityHeaderV1::inactive(
-            *body.schedule.current.network_id.as_bytes(),
-            block.header().height().get(),
-            u64::try_from(block.header().creation_time().as_millis()).unwrap(),
-        )
-        .unwrap();
-        CertifiedResultV1::new(header, body, scope).unwrap()
-    }
-
-    /// Exact genesis-derived network identity selected by this fixture.
-    #[must_use]
-    pub fn network_id(&self) -> NetworkId {
-        NetworkId::from_genesis_hash(self.genesis.hash())
-    }
-    /// Independently selected chain label used for native instance derivation.
-    #[must_use]
-    pub fn chain_id(&self) -> &str {
-        &self.chain_id
-    }
-    /// Original signed genesis without a result-only certificate.
-    #[must_use]
-    pub fn genesis(&self) -> &SignedBlock {
-        &self.genesis
-    }
-    /// Original height-one proof, required when constructing a full prefix.
-    #[must_use]
-    pub fn genesis_proof(&self) -> &SumeragiFinalityProof {
-        &self.first
-    }
-    /// Last exact proof authenticated by the fixture's retained verifier.
-    #[must_use]
-    pub fn latest(&self) -> &SumeragiFinalityProof {
-        &self.tip
-    }
-    /// Independent verifier retained at this fixture's authenticated tip.
-    #[must_use]
-    pub fn verifier(&self) -> SumeragiFinalityVerifier {
-        self.verifier.clone()
-    }
-    /// Complete canonical checkpoint exported from the retained authenticated prefix.
-    #[must_use]
-    pub fn checkpoint(&self) -> SumeragiFinalityCheckpoint {
-        self.verifier.export_checkpoint(&self.tip).unwrap()
-    }
-    /// Exact next Iroha header; caller-supplied payloads must preserve these parent coordinates.
-    #[must_use]
-    pub fn next_header(&self) -> BlockHeader {
-        BlockHeader::new(
-            NonZeroU64::new(self.tip.height() + 1).unwrap(),
-            Some(self.tip.block_header.hash()),
-            None,
-            self.tip.block_header.creation_time_ms + 1,
-            0,
-        )
-    }
-
-    /// Build nonempty, originally signed work for structural proof/custody tests.
-    ///
-    /// The transaction uses this fixture's network and is signed one millisecond before
-    /// the supplied original proposal time, preserving the reviewed height-two fixture.
-    /// Its success row is explicitly synthetic: this helper executes no World transition
-    /// and grants no monetary or business-execution qualification. Certify the returned
-    /// block only after its intended witness is selected, using the original fixture quorum.
-    ///
-    /// # Panics
-    /// Panics if the proposal time is zero and cannot follow the submitted work.
-    #[must_use]
-    pub fn block_with_submitted_work(&self, header: BlockHeader) -> SignedBlock {
-        let signer = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
-        let mut tx = TransactionBuilder::new(
-            self.network_id(),
-            AccountId::new(signer.public_key().clone()),
-            FeePaymentIntent::authority(vec![], None),
-        );
-        tx.set_creation_time(Duration::from_millis(
-            header
-                .creation_time_ms
-                .checked_sub(1)
-                .expect("proposal follows submitted work"),
-        ));
-        let tx = tx
-            .with_instructions([Log::new(Level::INFO, "fixture submitted work".into())])
-            .sign(signer.private_key());
-        let mut builder = BlockBuilder::new(header);
-        builder.push_transaction(tx);
-        let mut block = builder.build(crate::block::BlockSignatures::default());
-        Self::install_network_results(&mut block, vec![Ok(Vec::new())]);
-        block
-    }
-
-    /// Install explicit synthetic network outputs for codec/verifier tests.
-    /// This does not execute the transaction instructions or transfer any assets.
-    pub fn install_network_results(block: &mut SignedBlock, results: Vec<TransactionResultInner>) {
-        let outputs = results
-            .into_iter()
-            .enumerate()
-            .map(|(index, result)| {
-                ExecutionOutputV1::Network(NetworkExecutionOutputV1 {
-                    input_index: index.try_into().unwrap(),
-                    result: result.into(),
-                    completions: vec![],
-                })
-            })
-            .collect();
-        block
-            .set_execution_outputs(
-                outputs,
-                0,
-                std::collections::BTreeMap::default(),
-                vec![],
-                crate::nexus::AxtPolicySnapshot::default(),
-                std::collections::BTreeSet::default(),
-                &ExecutionOutputLimits {
-                    max_outputs: 1024,
-                    max_output_bytes: 16 * 1024 * 1024,
-                    max_total_output_bytes: 32 * 1024 * 1024,
-                    max_executed_wire_bytes: MAX_FINALITY_BLOCK_BYTES as u64,
-                },
-            )
-            .unwrap();
-    }
-
-    /// Certify one caller-supplied synthetic result block with the real native exact-quorum QC.
-    /// No World execution, monetary-policy verification or committee-transition claim is made.
-    ///
-    /// # Panics
-    /// Panics if the block does not extend the fixture's exact tip or violates native proof rules.
-    pub fn certify(&mut self, block: SignedBlock) -> SumeragiFinalityProof {
-        let result = Self::result(&block, &self.epoch);
-        self.certify_result(block, &result)
-    }
-
-    /// Certify an explicit synthetic ordered event stream with a genuine native QC.
-    /// This helper executes no World transition; Core must separately test that
-    /// only successful execution emits its system events and rollback removes them.
-    ///
-    /// # Panics
-    /// Panics if the block is not the exact fixture successor or violates proof rules.
-    pub fn certify_with_events(
-        &mut self,
-        block: SignedBlock,
-        events: &[crate::events::EventBox],
-    ) -> SumeragiFinalityProof {
-        let tree: iroha_crypto::MerkleTree<crate::events::EventBox> =
-            events.iter().map(HashOf::new).collect();
-        let mut result = Self::result(&block, &self.epoch);
-        result.execution.event_commitment = tree.commitment();
-        result.validate().unwrap();
-        self.certify_result(block, &result)
-    }
-
-    /// Certify an explicitly synthetic complete-World root for portable reader tests.
-    /// This helper executes no World transition and grants no monetary authority.
-    ///
-    /// # Panics
-    /// Panics if the block is not the exact fixture successor or violates proof rules.
-    pub fn certify_with_world_root(
-        &mut self,
-        block: SignedBlock,
-        world_root: impl Into<super::KeyedStateRoot>,
-    ) -> SumeragiFinalityProof {
-        let parent = self.verifier.verify_retained_decision(&self.tip).unwrap();
-        let mut result = Self::result(&block, &self.epoch);
-        result.execution.parent_world_state_root = parent.execution().world_state_root;
-        result.execution.world_state_root = world_root.into();
-        result.validate().unwrap();
-        self.certify_result(block, &result)
-    }
-
-    /// Certify explicit synthetic ordinary writes with their mandatory native lane-state proof.
-    /// The complete witness is checked and its exact scratch capacity admitted before signing.
-    /// This helper executes no World transition and grants no monetary authority.
-    ///
-    /// # Panics
-    /// Panics on a malformed witness, a foreign lane commitment, or a non-successor block.
-    pub fn certify_with_witness(
-        &mut self,
-        block: SignedBlock,
-        witness: &crate::block::consensus::ExecWitness,
-    ) -> SumeragiFinalityProof {
-        let scratch = NativeLaneStateProof::scratch_bytes(witness.writes.len()).unwrap();
-        let proof = NativeLaneStateProof::from_witness(
-            witness,
-            &iroha_allocation::AllocationBudget::new(scratch),
-        )
-        .unwrap();
-        let root = proof.computed_root().unwrap();
-        assert!(proof.verify(self.network_id(), block.header().height().get(), root));
-        let result = Self::result_with_lane_proof(&block, &self.epoch, proof, root);
-        self.certify_result(block, &result)
-    }
-
-    fn certify_result(
-        &mut self,
-        mut block: SignedBlock,
-        result: &ExecutionResultCommitment,
-    ) -> SumeragiFinalityProof {
-        assert_eq!(block.header().height().get(), self.tip.height() + 1);
-        assert_eq!(
-            block.header().prev_block_hash(),
-            Some(self.tip.block_header.hash())
-        );
-        assert!(block.commit_certificate().is_none());
-        let result = Self::certified_result(&block, result.clone(), self.root_scope().into());
-        let parent = self.verifier.verify_retained_decision(&self.tip).unwrap();
-        let (crypto, committee) = ProofCrypto::new(&self.validators).unwrap();
-        let ScheduledSlot::Ready(scheduled) = &parent.commitment().schedule.next else {
-            panic!("fixture parent has no authenticated successor authority");
-        };
-        assert_eq!(scheduled.height, block.header().height().get());
-        let config = scheduled.height_config().unwrap();
-        assert_eq!(config.committee, committee);
-        let signer = FixtureSigner {
-            public: committee.members()[0].clone(),
-            key: &self.keys[0],
-        };
-        // Admit the original proposal backing before serialization, then author its exact
-        // signed RS16 table using the independently selected fixture height configuration.
-        let budget = AllocationBudget::new(128 * 1024 * 1024);
-        let payload_len = block.resultless_proposal_wire_len().unwrap();
-        let mut bytes = ChargedBuffer::new(payload_len, &budget).unwrap();
-        for _ in 0..payload_len {
-            bytes.push_reserved(0);
-        }
-        let mut destination = bytes.as_mut_slice();
-        block
-            .write_resultless_proposal_wire(&mut destination)
-            .unwrap();
-        assert!(destination.is_empty());
-        let payload = PayloadBytes::from_charged(bytes, &budget)
-            .unwrap_or_else(|_| panic!("fixture proposal shared owner admission"));
-        let header = CoreHeader {
-            instance: self.verifier.instance(),
-            epoch: config.epoch.id,
-            height: block.header().height().get(),
-            origin_view: block.header().view_change_index(),
-            parent_hash: parent.core_hash(),
-            parent_result: parent.result(),
-            payload_hash: payload_hash(&crypto, payload.as_slice()),
-            availability_digest: Hash32::ZERO,
-            payload_len: payload_len.try_into().unwrap(),
-            proposer: 0,
-            skipped_leaders: vec![],
-            control_witness: iroha_sumeragi::types::ControlWitness::empty(),
-        };
-        let authored = PayloadAuthoring::new(header, payload)
-            .complete(self.verifier.instance(), &config, &budget, &crypto, &signer)
-            .unwrap_or_else(|_| panic!("genuine fixture availability authoring"));
-        let header = authored.body.header();
-        let quorum = self.keys.len() - (self.keys.len() - 1) / 3;
-        let mut qc = Qc {
-            kind: VoteKind::Commit,
-            instance: header.instance,
-            epoch: header.epoch,
-            height: header.height,
-            view: header.origin_view,
-            block_hash: header.hash(&crypto),
-            result: result.result().unwrap(),
-            signers: Bitmap::from_indices(self.keys.len(), 0..u32::try_from(quorum).unwrap())
-                .unwrap(),
-            agg_sig: AggregateSignature([0; 96]),
-        };
-        let shares: Vec<_> = self.keys[..quorum]
-            .iter()
-            .map(|key| consensus::sign_preimage(key.private_key(), &qc.preimage()).unwrap())
-            .collect();
-        qc.agg_sig = AggregateSignature(consensus::aggregate(&shares).unwrap());
-        block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
-            norito::encode_canonical(header).unwrap(),
-            norito::encode_canonical(&qc).unwrap(),
-            result.preimage().unwrap(),
-            norito::encode_canonical(authored.body.availability()).unwrap(),
-        )));
-        let proof = SumeragiFinalityProof {
-            block_header: block.header(),
-            block_wire: block.encode_wire().unwrap(),
-            committee: self.validators.clone(),
-        };
-        self.verifier.verify(&proof).unwrap();
-        self.tip = proof.clone();
-        proof
-    }
-
-    fn result(block: &SignedBlock, epoch: &ValidatorEpochContextV1) -> ExecutionResultCommitment {
-        let (native_lanes, ordinary_root) = NativeLaneStateProof::empty_for_testing(
-            epoch.network_id,
-            block.header().height().get(),
-        );
-        Self::result_with_lane_proof(block, epoch, native_lanes, ordinary_root)
-    }
-
-    fn result_with_lane_proof(
-        block: &SignedBlock,
-        epoch: &ValidatorEpochContextV1,
-        native_lanes: NativeLaneStateProof,
-        ordinary_root: Hash,
-    ) -> ExecutionResultCommitment {
-        let height = block.header().height().get();
-        let (len, hash) = block.executed_block_wire_identity().unwrap();
-        let slot = |height| {
-            ScheduledSlot::Ready(ScheduledConfig {
-                height,
-                epoch: epoch.clone(),
-                params: ChainParamsRecord::from_core(&ChainParams::default()),
-            })
-        };
-        ExecutionResultCommitment::new(
-            height,
-            ExecutionCommitment {
-                parent_state_root: Hash::new(b"fixture parent"),
-                post_state_root: ordinary_root,
-                ordinary_writes_root: ordinary_root,
-                parent_world_state_root: Hash::new(b"fixture parent world").into(),
-                world_state_root: Hash::new(b"fixture world").into(),
-                event_commitment: None,
-                executed_block_wire_len: len,
-                executed_block_wire_hash: hash,
-                transaction_input_commitment: block.network_input_merkle_commitment(),
-                transaction_output_commitment: block.output_merkle_commitment(),
-            },
-            ScheduleOutcome {
-                height,
-                current: epoch.clone(),
-                boundary: None,
-                next: slot(height + 1),
-                after_next: slot(height + 2),
-            },
-            None,
-            native_lanes,
-        )
-        .unwrap()
-    }
-}
-
 mod genesis_dataspace;
 pub use genesis_dataspace::*;
 mod npos_capture;
@@ -748,6 +86,34 @@ mod npos_capture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_beacon_freeze_signs_the_original_h2_marker_and_four_height_schedule() {
+        let mut fixture = NativeFinalityFixture::start_pq_beacon("pq-beacon-freeze-fixture");
+        let mut verifier = fixture.verifier();
+        let params = verifier.initial_chain_parameters().unwrap();
+        assert_eq!(params.epoch_length_blocks, 4);
+        let round = fixture.pq_beacon_round();
+        assert_eq!(round.boundary(), 4);
+        assert_eq!(round.keys().len(), 4);
+        assert_eq!(round.quorum(), 3);
+        let block = fixture.block_with_submitted_work(fixture.next_header());
+        let marker = &[0x53_u8; 48];
+        let proof = fixture.certify_beacon_freeze(block, marker);
+        let verified = verifier.verify(&proof).unwrap();
+        assert_eq!(verified.height(), 2);
+        let schedule = &verified.commitment().schedule;
+        assert_eq!(schedule.current.authorization.last_height, 4);
+        assert_eq!(schedule.next.params(), &params);
+        assert_eq!(schedule.after_next.params(), &params);
+        let mut header = verified.0.header.clone().unwrap();
+        assert_eq!(header.control_witness.as_slice(), marker);
+        let (crypto, _) = ProofCrypto::new(&proof.committee).unwrap();
+        assert_eq!(header.hash(&crypto), verified.core_hash());
+        header.control_witness = iroha_sumeragi::types::ControlWitness::empty();
+        assert_ne!(header.hash(&crypto), verified.core_hash());
+    }
+
     #[test]
     fn authored_availability_binds_actual_proposer_payload_header_and_schedule() {
         use iroha_sumeragi::availability::verify_availability;
@@ -975,6 +341,76 @@ mod tests {
         println!("NATIVE_CHECKPOINT_H1={}", hex::encode(first_bytes));
         println!("NATIVE_CHECKPOINT_H2={}", hex::encode(second_bytes));
     }
+
+    // The SDKs consume this exact page, including its repeated H2 anchor. These fixed
+    // test keys certify synthetic results and convey no authority over a live network.
+    fn native_checkpoint_advance_fixtures(capture: bool) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sumeragi/native-finality");
+        let mut fixture = NativeFinalityFixture::new();
+        let network = fixture.network_id();
+        let checkpoint = fixture.checkpoint();
+        let original = std::fs::read(root.join("height-2-checkpoint.nrt")).unwrap();
+        assert!(checkpoint.encode_canonical().unwrap() == original);
+        let (_, anchor) = SumeragiFinalityVerifier::from_trusted_checkpoint_with_tip(
+            &checkpoint,
+            &network,
+            fixture.chain_id(),
+        )
+        .unwrap();
+        let mut proofs = vec![fixture.latest().clone()];
+        for _ in 3..=4 {
+            let block = fixture.block_with_submitted_work(fixture.next_header());
+            proofs.push(fixture.certify(block));
+        }
+        let page =
+            verify_checkpoint_page(network, &checkpoint, &proofs, 3, 16 * 1024 * 1024).unwrap();
+        assert_eq!(page.tip().height(), 4);
+        assert_eq!(page.checkpoint(), &fixture.checkpoint());
+        let advance = root.join("advance");
+        if capture {
+            std::fs::create_dir_all(&advance).unwrap();
+            println!("network={network} chain={}", fixture.chain_id());
+            println!("anchor={}", hex::encode(anchor.context_id().as_ref()));
+            println!("final={}", hex::encode(page.tip().context_id().as_ref()));
+            println!("block={}", hex::encode(page.tip().header().hash().as_ref()));
+        }
+        let check = |name: &str, bytes: &[u8]| {
+            let path = advance.join(name);
+            if capture {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            assert!(
+                std::fs::read(&path).unwrap() == bytes,
+                "stale fixture {name}"
+            );
+        };
+        for proof in proofs {
+            let wire = norito::encode_canonical(&proof).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<SumeragiFinalityProof>(&wire).unwrap(),
+                proof
+            );
+            check(&format!("proof-{}.nrt", proof.height()), &wire);
+        }
+        check(
+            "height-4-checkpoint.nrt",
+            &page.checkpoint().encode_canonical().unwrap(),
+        );
+    }
+
+    /// Regenerate with `cargo test --locked -p iroha_data_model --lib --features http capture_native_checkpoint_advance_fixtures -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "explicit deterministic checkpoint page capture for the SDKs"]
+    fn capture_native_checkpoint_advance_fixtures() {
+        native_checkpoint_advance_fixtures(true);
+    }
+
+    #[test]
+    fn tracked_native_checkpoint_advance_fixtures_match_the_certified_page() {
+        native_checkpoint_advance_fixtures(false);
+    }
+
     #[test]
     fn tracked_native_checkpoint_fixtures_are_the_current_exporter_output() {
         use sha2::{Digest as _, Sha256};

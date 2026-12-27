@@ -19,6 +19,13 @@ use iroha_data_model::{
     },
 };
 
+// The certified fixture genesis admits Ed25519 account controllers.
+fn rekey_fixture_account() -> AccountId {
+    new_account_id(&crate::state::checked_keypair_with_algorithm(
+        Algorithm::Ed25519,
+    ))
+}
+
 fn validation_fee_policy_proposal_for_rekey_test(
     proposal_operator: &AccountId,
     treasury_account_id: AccountId,
@@ -157,6 +164,33 @@ fn exhausted_validation_fee_attempt_for_rekey_test(
 }
 
 #[test]
+fn account_rekey_rejects_anonymous_juror_while_the_ballot_is_open() {
+    use crate::governance::parliament_anonymous::ballot_input::tests::CastingFixtureV1;
+
+    let fixture = CastingFixtureV1::open();
+    let state = fixture.state();
+    let mut block = state.block(fixture.next_header(fixture.closing_ms() - 1));
+    let tx = block.transaction();
+    let (_, attempt) = tx
+        .world
+        .parliament_anonymous_attempts
+        .iter()
+        .next()
+        .unwrap();
+    let juror = &attempt.body(ParliamentBody::PolicyJury).unwrap().seats()[0].member;
+    let error = parliament_rekey::ensure_account_rekey_preserves_bindings(&tx, juror)
+        .expect_err("the rekey preflight must retain the sealed juror");
+    assert!(
+        error
+            .to_string()
+            .contains("retained by an active or certified Parliament attempt"),
+        "{error}"
+    );
+    parliament_rekey::ensure_account_rekey_preserves_bindings(&tx, &rekey_fixture_account())
+        .expect("an unrelated identity may rekey");
+}
+
+#[test]
 fn account_rekey_rejects_active_parliament_candidate_without_partial_mutation() {
     use crate::governance::parliament::{ParliamentDecisionModeV1, RequiredParliamentBodyV1};
 
@@ -168,10 +202,10 @@ fn account_rekey_rejects_active_parliament_candidate_without_partial_mutation() 
         "multisig-rekey-active-parliament-candidate"
     );
     let domain_id = DomainId::try_new("parliament", "universal").expect("domain id");
-    let old_account = new_account_id(&checked_keypair());
-    let new_account = new_account_id(&checked_keypair());
-    let other_candidate = new_account_id(&checked_keypair());
-    let third_candidate = new_account_id(&checked_keypair());
+    let old_account = rekey_fixture_account();
+    let new_account = rekey_fixture_account();
+    let other_candidate = rekey_fixture_account();
+    let third_candidate = rekey_fixture_account();
     domain!(
         tx,
         old_account,
@@ -275,9 +309,9 @@ fn account_rekey_rejects_immutable_validation_fee_authorization_without_partial_
         0
     );
     let domain_id = DomainId::try_new("feeauth", "universal").expect("domain id");
-    let old_account = new_account_id(&checked_keypair());
-    let new_account = new_account_id(&checked_keypair());
-    let treasury = new_account_id(&checked_keypair());
+    let old_account = rekey_fixture_account();
+    let new_account = rekey_fixture_account();
+    let treasury = rekey_fixture_account();
     domain!(
         tx,
         old_account,
@@ -297,9 +331,9 @@ fn account_rekey_rejects_immutable_validation_fee_authorization_without_partial_
     let attempt = crate::governance::parliament::enacted_parliament_attempt_for_testing(
         &proposal,
         vec![
-            new_account_id(&checked_keypair()),
-            new_account_id(&checked_keypair()),
-            new_account_id(&checked_keypair()),
+            rekey_fixture_account(),
+            rekey_fixture_account(),
+            rekey_fixture_account(),
         ],
         &tx.network_id,
         20,
@@ -350,8 +384,8 @@ fn account_rekey_rejects_live_deploy_operator_without_partial_mutation() {
         "multisig-rekey-live-deploy-operator"
     );
     let domain_id = DomainId::try_new("deployauth", "universal").expect("domain id");
-    let old_account = new_account_id(&checked_keypair());
-    let new_account = new_account_id(&checked_keypair());
+    let old_account = rekey_fixture_account();
+    let new_account = rekey_fixture_account();
     domain!(
         tx,
         old_account,
@@ -423,9 +457,9 @@ fn account_rekey_rejects_live_contract_ownership_recipient_without_partial_mutat
         "multisig-rekey-live-contract-ownership-recipient"
     );
     let domain_id = DomainId::try_new("contractoffer", "universal").expect("domain id");
-    let old_account = new_account_id(&checked_keypair());
-    let new_account = new_account_id(&checked_keypair());
-    let proposal_operator = new_account_id(&checked_keypair());
+    let old_account = rekey_fixture_account();
+    let new_account = rekey_fixture_account();
+    let proposal_operator = rekey_fixture_account();
     domain!(
         tx,
         old_account,
@@ -506,8 +540,8 @@ fn account_rekey_rejects_terminal_validation_fee_without_proven_exhaustion() {
         "multisig-rekey-retryable-terminal-fee-history"
     );
     let domain_id = DomainId::try_new("feeretry", "universal").expect("domain id");
-    let old_account = new_account_id(&checked_keypair());
-    let new_account = new_account_id(&checked_keypair());
+    let old_account = rekey_fixture_account();
+    let new_account = rekey_fixture_account();
     domain!(tx, old_account, domain_id, "register fee retry domain");
     account!(
         tx,
@@ -518,7 +552,7 @@ fn account_rekey_rejects_terminal_validation_fee_without_proven_exhaustion() {
     );
     let proposal = validation_fee_policy_proposal_for_rekey_test(
         &old_account,
-        new_account_id(&checked_keypair()),
+        rekey_fixture_account(),
         tx.network_id,
     );
     let proposal_id = proposal.fingerprint();
@@ -570,8 +604,8 @@ fn account_rekey_preserves_exhausted_terminal_validation_fee_history() {
         "multisig-rekey-exhausted-terminal-fee-history"
     );
     let domain_id = DomainId::try_new("feeexhaust", "universal").expect("domain id");
-    let old_account = new_account_id(&checked_keypair());
-    let new_account = new_account_id(&checked_keypair());
+    let old_account = rekey_fixture_account();
+    let new_account = rekey_fixture_account();
     domain!(tx, old_account, domain_id, "register exhausted fee domain");
     account!(
         tx,
@@ -582,7 +616,7 @@ fn account_rekey_preserves_exhausted_terminal_validation_fee_history() {
     );
     let proposal = validation_fee_policy_proposal_for_rekey_test(
         &old_account,
-        new_account_id(&checked_keypair()),
+        rekey_fixture_account(),
         tx.network_id,
     );
     let proposal_id = proposal.fingerprint();

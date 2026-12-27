@@ -65,17 +65,14 @@ fn raw_public(key: &iroha_crypto::PublicKey) -> Result<String> {
     }
     Ok(hex::encode(key.to_bytes().1))
 }
+/// A role's key, read from its generated credential (`role_path`) and bound to the role account:
+/// the account carries no key (`specs/account_id_commitment.md` section 6.2).
 fn role_key(
     authority: &ServiceAuthority,
     provider: ProviderId,
     role: Role,
-) -> Result<&iroha_crypto::PublicKey> {
-    authority
-        .provider_inventory(provider)?
-        .authority(role)?
-        .account
-        .try_signatory()
-        .ok_or_else(|| invalid("generated runtime role is not a direct key"))
+) -> Result<iroha_crypto::PublicKey> {
+    authority.provider_role_key(provider, role)
 }
 fn role_path(root: &Path, slot: u8, role: Role) -> PathBuf {
     root.join("runtime")
@@ -326,18 +323,21 @@ fn native_signers(
         bindings.push((
             label,
             &inventory.authority(role)?.account,
+            role_key(authority, plan.provider_id(), role)?,
             role_path(root, plan.slot(), role),
         ));
     }
     bindings.push((
         "reserve",
         authority.network_role(NetworkRole::ReserveOperations)?,
+        authority.network_role_key(NetworkRole::ReserveOperations)?,
         network_role_path(root, NetworkRole::ReserveOperations),
     ));
-    for (label, account, credential) in bindings {
+    for (label, account, key, credential) in bindings {
+        // The binding digest takes the key from the role's credential, bound to `account`.
         let key = account
-            .try_signatory()
-            .ok_or_else(|| invalid("native runtime role is not a direct key"))?;
+            .bind_signer_key(&key)
+            .map_err(|_| invalid("native runtime role key does not bind its account"))?;
         let digest = Hash::new_from_chunks(&[
             b"iroha:generated-native-software-binding:v1\0",
             authority.config.network_id.as_bytes(),
@@ -537,7 +537,7 @@ fn configure_tokens(
     public_authority(
         observer,
         &policies.observer_authority,
-        role_key(authority, plan.provider_id(), Role::IssuerObserver)?,
+        &role_key(authority, plan.provider_id(), Role::IssuerObserver)?,
         policies,
     )?;
     text(
@@ -640,7 +640,7 @@ fn configure_ingest(
         || &selected.provider_owner != owner
         || &selected.completion_signer != signer
         || owner == signer
-        || selected.completion_signer.try_signatory() != Some(key)
+        || selected.completion_signer.bind_signer_key(&key).is_err()
         || plan.network_id() != authority.config.network_id
     {
         return Err(invalid(
@@ -754,7 +754,11 @@ fn configure_ingest(
         hex::encode(policy.policy_digest),
     );
     text(config, "completion_signer_algorithm", "ed25519");
-    text(config, "completion_signer_public_key_hex", raw_public(key)?);
+    text(
+        config,
+        "completion_signer_public_key_hex",
+        raw_public(&key)?,
+    );
     // Software checkpoint custody lives below the unchanged storage data directory. The native
     // owner opens it; the renderer neither initializes nor repairs retained execution history.
     let archive = section(config, &["finalized_archive"])?;
@@ -774,20 +778,18 @@ fn configure_attestation_journal(
     table: &mut Table,
     completion_signer: &iroha_data_model::account::AccountId,
 ) -> Result<()> {
-    use sorafs_node::{
-        provider_attestation_journal::musubi_provider_attestation_controller_policy_digest_v1,
-        provider_attestation_native::{
-            NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
-            NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
-            NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1,
-        },
+    use sorafs_node::provider_attestation_native::{
+        NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
+        NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
+        NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1,
+        native_provider_attestation_approval_policy_digest_v1,
     };
     let policy = crate::localnet::service_authorities::RetainedProviderServicePlan::attestation_journal_policy();
     let digest = policy
         .digest()
         .map_err(|_| invalid("original attestation journal policy differs"))?;
-    let controller = musubi_provider_attestation_controller_policy_digest_v1(completion_signer)
-        .map_err(|_| invalid("original completion signer controller differs"))?;
+    let approval_policy = native_provider_attestation_approval_policy_digest_v1(completion_signer)
+        .map_err(|_| invalid("original completion signer differs"))?;
     flag(table, "enabled", true);
     for (prefix, handle, selected) in [
         ("clock", NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1, digest),
@@ -799,7 +801,7 @@ fn configure_attestation_journal(
         (
             "approval_signer",
             NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
-            controller,
+            approval_policy,
         ),
     ] {
         text(table, &format!("{prefix}_handle"), handle);

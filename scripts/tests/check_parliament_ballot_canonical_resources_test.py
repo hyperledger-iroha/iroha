@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -41,11 +42,14 @@ def observed(value, changes=None):
               'control_reserved_bytes': 64 << 10, 'fatal_control_reserved_bytes': page,
               'workspace_reserved_bytes': (41 << 20) + (64 << 10) + 3 * page,
               'heap_limit_bytes': 32 << 20, 'arena_peak_block_bytes': size + 128 if charged else 0,
+              'arena_max_block_end': ((size + 191) // 64) * 64 if charged else 0,
               'arena_peak_requested_bytes': size + 99 if charged else 0,
               'arena_live_exit_block_bytes': 0, 'arena_live_exit_requested_bytes': 0,
               'arena_allocations': 2 if charged else 0, 'arena_enforced': value.code != 3,
               'validity_only': True, 'protocol_effect': False, 'acceleration_identity_external': True,
               'complete_workspace_certificate': False, 'profile_qualified': False}
+    if value.code == 3:
+        report["input_kind"] = value.staging_input
     report.update(changes or {})
     output = '' if value.code == 73 else json.dumps(report)
     return supervisor.finish(subprocess.CompletedProcess(['worker'], value.code, output, ''), raw, sum(value.lengths))
@@ -99,6 +103,21 @@ def test_expected_reports_and_fatal_results(name):
     assert campaign.validate(value, observed(value))['outcome'] == value.outcome
 
 
+@pytest.mark.parametrize("part,other", [("context", "envelope"), ("envelope", "context")])
+def test_retrieval_failure_checks_the_input_and_zero_allocations(part, other):
+    value = case(part + "_file_over_cap")
+    assert value.staging_input == part
+    with pytest.raises(ValueError, match="another input"):
+        campaign.validate(value, observed(value, {"input_kind": other}))
+    for count in (False, 0.0, 1):
+        with pytest.raises(ValueError, match="worker arena"):
+            campaign.validate(value, observed(value, {"arena_allocations": count}))
+    for fields in ({"staging_input": None}, {"staging_input": other}, {"stage": "staging_open"},
+                   {"stage": "staging_not_regular"}, {part: b""}, {"code": 0}):
+        with pytest.raises(ValueError, match="staging input"):
+            replace(value, **fields)
+
+
 @pytest.mark.parametrize('changes', [
     {'charged_units': 0}, {'charged_bytes': 6}, {'profile_qualified': True},
     {'complete_workspace_certificate': True}, {'validity_only': False},
@@ -107,6 +126,9 @@ def test_expected_reports_and_fatal_results(name):
     {'arena_peak_requested_bytes': 136}, {'heap_limit_bytes': 127},
     {'arena_peak_requested_bytes': 0}, {'arena_allocations': 0},
     {'arena_live_exit_block_bytes': 1}, {'arena_live_exit_requested_bytes': 1},
+    {'arena_max_block_end': True}, {'arena_max_block_end': 128},
+    {'arena_max_block_end': 193}, {'arena_max_block_end': (32 << 20) + 64},
+    {'cold_verification_ns': 1000},
     {'arena_allocations': True}, {'arena_enforced': False},
 ])
 def test_contradictory_report_is_refused(changes):
@@ -155,3 +177,17 @@ def test_run_case_retains_raw_failures_and_passes_actual_lengths(tmp_path):
     assert campaign.strict_json((tmp_path / 'case/invocation.json').read_text())['input_lengths'] == [3, 4]
     with pytest.raises(FileExistsError):
         campaign.run_case(Path('/worker'), tmp_path / 'case', value, fixture(), 2)
+
+
+def test_cold_timing_must_be_requested_bounded_and_present(tmp_path):
+    timed = campaign.Case('original', b'abc', b'defg', ('--measure', 'cold'), 0, 'accepted', 'complete')
+    for change in ({}, {'cold_verification_ns': 0}, {'cold_verification_ns': True}):
+        with pytest.raises(ValueError, match='cold call'):
+            campaign.validate(timed, observed(timed, change))
+    for ns, valid in ((250_000_001, True), (500_000_001, False)):
+        result = observed(timed, {'cold_verification_ns': ns})
+        with patch.object(supervisor, 'run', return_value=result), patch.object(
+                campaign.time, 'monotonic', side_effect=[0.0, 0.5]):
+            verdict = campaign.run_case(Path('/worker'), tmp_path / str(ns), timed, fixture(), 2)
+        assert verdict['pass'] is valid
+        assert verdict['report']['cold_verification_ns'] == ns

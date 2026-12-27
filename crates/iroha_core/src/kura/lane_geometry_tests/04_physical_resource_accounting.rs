@@ -93,8 +93,8 @@ fn geometry_physical_atomic_replacement_and_exact_removal_count_main_and_temp_on
     fs::create_dir(&owner).unwrap();
     let path = owner.join(MARKER_FILE_NAME);
     let temp = owner.join(MARKER_TEMP_FILE_NAME);
-    fs::write(&path, [1_u8; 9]).unwrap();
-    fs::write(&temp, [2_u8; 23]).unwrap();
+    seed_geometry_file(&path, &[1_u8; 9]);
+    seed_geometry_file(&temp, &[2_u8; 23]);
     let before = geometry_physical_initialize(&kura);
     kura.atomic_write_geometry_file(&path, &temp, &[2_u8; 23])
         .unwrap();
@@ -130,13 +130,14 @@ fn geometry_physical_rejected_atomic_temp_keeps_inventory_unavailable() {
     fs::create_dir(&owner).unwrap();
     let path = owner.join(MARKER_FILE_NAME);
     let temp = owner.join(MARKER_TEMP_FILE_NAME);
-    fs::write(&path, [1_u8; 9]).unwrap();
-    fs::write(&temp, [3_u8; 23]).unwrap();
+    seed_geometry_file(&path, &[1_u8; 9]);
+    seed_geometry_file(&temp, &[3_u8; 23]);
     geometry_physical_initialize(&kura);
-    assert!(
-        kura.atomic_write_geometry_file(&path, &temp, &[2_u8; 23])
-            .is_err()
-    );
+    assert!(matches!(
+        kura.atomic_write_geometry_file(&path, &temp, &[2_u8; 23]),
+        Err(Error::IO(error, failed_path))
+            if error.kind() == ErrorKind::AlreadyExists && failed_path == temp
+    ));
     assert_eq!(fs::read(&path).unwrap(), [1_u8; 9]);
     assert_eq!(fs::read(&temp).unwrap(), [3_u8; 23]);
     geometry_physical_assert_unavailable(&kura);

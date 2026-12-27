@@ -27,57 +27,70 @@ pub fn format(tag: &str, body: &str) -> String {
     let checksum = crc16(tag, body);
     format!("{tag}:{body}#{checksum:04X}")
 }
-/// Parse a canonical literal `<tag>:<body>#<crc>` and return the body.
-pub fn parse<'a>(tag: &str, candidate: &'a str) -> Result<&'a str, Error> {
-    if !candidate.starts_with(tag) {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` must start with `{tag}:`"
-        )));
-    }
-    let Some(rest) = candidate.get(tag.len()..) else {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` missing ':' separator after tag `{tag}`"
-        )));
-    };
-    let Some(body_and_checksum) = rest.strip_prefix(':') else {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` missing ':' separator after tag `{tag}`"
-        )));
-    };
-    let Some(hash_pos) = body_and_checksum.rfind('#') else {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` missing checksum delimiter '#'"
-        )));
-    };
-    let body = &body_and_checksum[..hash_pos];
-    let checksum_str = &body_and_checksum[hash_pos + 1..];
+enum ParseError<'a> {
+    Tag,
+    Colon,
+    Delimiter,
+    EmptyBody,
+    ChecksumWidth,
+    LowercaseChecksum,
+    InvalidChecksum(&'a str),
+    Mismatch(u16),
+}
+
+fn parse_inner<'a>(tag: &str, candidate: &'a str) -> Result<&'a str, ParseError<'a>> {
+    let rest = candidate.strip_prefix(tag).ok_or(ParseError::Tag)?;
+    let rest = rest.strip_prefix(':').ok_or(ParseError::Colon)?;
+    let (body, checksum) = rest.rsplit_once('#').ok_or(ParseError::Delimiter)?;
     if body.is_empty() {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` has empty body"
-        )));
+        return Err(ParseError::EmptyBody);
     }
-    if checksum_str.len() != CHECKSUM_WIDTH {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` checksum must be {CHECKSUM_WIDTH} hex digits"
-        )));
+    if checksum.len() != CHECKSUM_WIDTH {
+        return Err(ParseError::ChecksumWidth);
     }
-    if checksum_str.bytes().any(|byte| byte.is_ascii_lowercase()) {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` checksum must use uppercase hex digits"
-        )));
+    let mut parsed = 0u16;
+    for byte in checksum.bytes() {
+        let nibble = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'A'..=b'F' => byte - b'A' + 10,
+            b'a'..=b'z' => return Err(ParseError::LowercaseChecksum),
+            _ => return Err(ParseError::InvalidChecksum(checksum)),
+        };
+        parsed = (parsed << 4) | u16::from(nibble);
     }
-    let parsed_checksum = u16::from_str_radix(checksum_str, 16).map_err(|_| {
-        Error::Message(format!(
-            "literal `{candidate}` checksum `{checksum_str}` is not valid hex"
-        ))
-    })?;
     let expected = crc16(tag, body);
-    if parsed_checksum != expected {
-        return Err(Error::Message(format!(
-            "literal `{candidate}` checksum mismatch (expected {expected:04X})"
-        )));
+    if parsed != expected {
+        return Err(ParseError::Mismatch(expected));
     }
     Ok(body)
+}
+
+/// Parse a canonical literal with four uppercase hexadecimal checksum digits.
+pub fn parse<'a>(tag: &str, candidate: &'a str) -> Result<&'a str, Error> {
+    parse_inner(tag, candidate).map_err(|error| {
+        Error::Message(match error {
+            ParseError::Tag => format!("literal `{candidate}` must start with `{tag}:`"),
+            ParseError::Colon => {
+                format!("literal `{candidate}` missing ':' separator after tag `{tag}`")
+            }
+            ParseError::Delimiter => {
+                format!("literal `{candidate}` missing checksum delimiter '#'")
+            }
+            ParseError::EmptyBody => format!("literal `{candidate}` has empty body"),
+            ParseError::ChecksumWidth => {
+                format!("literal `{candidate}` checksum must be {CHECKSUM_WIDTH} hex digits")
+            }
+            ParseError::LowercaseChecksum => {
+                format!("literal `{candidate}` checksum must use uppercase hex digits")
+            }
+            ParseError::InvalidChecksum(checksum) => {
+                format!("literal `{candidate}` checksum `{checksum}` is not valid hex")
+            }
+            ParseError::Mismatch(expected) => {
+                format!("literal `{candidate}` checksum mismatch (expected {expected:04X})")
+            }
+        })
+    })
 }
 
 /// Parse a canonical literal without constructing source-sized diagnostics.
@@ -86,19 +99,9 @@ pub fn parse<'a>(tag: &str, candidate: &'a str) -> Result<&'a str, Error> {
 /// their own fixed error. It accepts exactly the same canonical spelling as [`parse`].
 #[doc(hidden)]
 pub fn parse_without_diagnostics<'a>(tag: &str, candidate: &'a str) -> Option<&'a str> {
-    let rest = candidate.strip_prefix(tag)?.strip_prefix(':')?;
-    let hash_pos = rest.rfind('#')?;
-    let body = &rest[..hash_pos];
-    let checksum = &rest[hash_pos + 1..];
-    if body.is_empty()
-        || checksum.len() != CHECKSUM_WIDTH
-        || checksum.bytes().any(|byte| byte.is_ascii_lowercase())
-    {
-        return None;
-    }
-    let parsed = u16::from_str_radix(checksum, 16).ok()?;
-    (parsed == crc16(tag, body)).then_some(body)
+    parse_inner(tag, candidate).ok()
 }
+
 #[cfg(test)]
 mod tests {
     use super::{CHECKSUM_WIDTH, format, parse, parse_without_diagnostics};
@@ -108,6 +111,25 @@ mod tests {
         let body = parse("hash", &literal).expect("parse literal");
         assert_eq!(body, "ABCDEF");
         assert_eq!(parse_without_diagnostics("hash", &literal), Some(body));
+    }
+    #[test]
+    fn checksum_width_and_alphabet() {
+        for (body, literal) in [
+            ("6", "x:6#01FE"),
+            ("16111", "x:16111#0000"),
+            ("243060", "x:243060#FFFF"),
+        ] {
+            assert_eq!(format("x", body), literal);
+            assert_eq!(parse("x", literal).unwrap(), body);
+            assert_eq!(parse_without_diagnostics("x", literal), Some(body));
+        }
+        for suffix in [
+            "+1FE", "01fe", "1FE", "001FE", "-1FE", " 1FE", "01FＧ", "01FG", "01FF",
+        ] {
+            let literal = std::format!("x:6#{suffix}");
+            assert!(parse("x", &literal).is_err(), "{literal}");
+            assert_eq!(parse_without_diagnostics("x", &literal), None, "{literal}");
+        }
     }
     #[test]
     fn parse_rejects_missing_tag() {

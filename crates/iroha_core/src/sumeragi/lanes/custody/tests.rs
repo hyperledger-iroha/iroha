@@ -69,6 +69,32 @@ fn lane_obligation_never_moves_to_a_later_registration_sharing_key_and_account()
     assert!(!retains_registration(&world, &original, 12).unwrap());
 }
 #[test]
+fn stake_compaction_uses_last_retained_cut_of_original_registration() {
+    let owner = World::default();
+    let mut world = owner.block();
+    let mut original = record();
+    let policy = iroha_data_model::parameter::system::SumeragiNposParameters::default();
+    let first = obligation(&original, 1);
+    let mut second = obligation(&original, 2);
+    second.created_at = 20;
+    world.sumeragi_lanes.get_mut().custody = vec![first, second];
+    assert!(retained_stake_cuts(&world, &original, 30, &policy, 1..21).eq([10, 20]));
+    assert!(retained_stake_cuts(&world, &original, 30, &policy, 10..20).eq([10]));
+    assert!(
+        retained_stake_cuts(&world, &original, 30, &policy, 11..20)
+            .next()
+            .is_none()
+    );
+    world.sumeragi_lanes.get_mut().custody[1].retired_at = Some(21);
+    assert!(retained_stake_cuts(&world, &original, u64::MAX, &policy, 1..21).eq([10]));
+    original.activation_height = 2;
+    assert!(
+        retained_stake_cuts(&world, &original, 30, &policy, 1..21)
+            .next()
+            .is_none()
+    );
+}
+#[test]
 fn every_original_incarnation_must_finish_its_delay_before_custody_releases() {
     let original_world = World::default();
     let mut world = original_world.block();
@@ -208,9 +234,9 @@ fn retirement_marks_exact_boundary_and_policy_extension_precedes_withdrawal() {
     lane.closing = Some(15); // 15 + 4 + 1 = 20.
     state.lanes.push(lane);
     state.custody.push(obligation(&original, 1));
-    prepare_retirement(&mut state, &world, 19).unwrap();
+    retire(&mut state, &world, 19, Default::default).unwrap();
     assert!(state.custody[0].retired_at.is_none());
-    prepare_retirement(&mut state, &world, 20).unwrap();
+    retire(&mut state, &world, 20, Default::default).unwrap();
     assert_eq!(state.custody[0].retired_at, Some(20));
     world.sumeragi_lanes.get_mut().custody = state.custody.clone();
     assert!(!retains_registration(&world, &original, 30).unwrap());
@@ -220,16 +246,58 @@ fn retirement_marks_exact_boundary_and_policy_extension_precedes_withdrawal() {
         "same-block extension must already retain custody"
     );
     state.lanes.clear();
-    prepare_retirement(&mut state, &world, 30).unwrap();
+    retire(&mut state, &world, 30, Default::default).unwrap();
     assert_eq!(state.custody[0].release_height().unwrap(), Some(32));
     parameters(&mut world, 1, 1);
-    prepare_retirement(&mut state, &world, 31).unwrap();
+    retire(&mut state, &world, 31, Default::default).unwrap();
     assert_eq!(
         state.custody[0].release_height().unwrap(),
         Some(32),
         "policy cannot shorten existing liability"
     );
-    prepare_retirement(&mut state, &world, 32).unwrap();
+    retire(&mut state, &world, 32, Default::default).unwrap();
+    assert!(state.custody.is_empty());
+}
+
+#[test]
+fn settlement_hold_defers_custody_clocks_until_actual_removal() {
+    use iroha_crypto::{Hash, HashOf};
+    use iroha_data_model::{NetworkId, sumeragi_finality::SumeragiLaneStateCommitment};
+
+    let original_world = World::default();
+    let mut world = original_world.block();
+    parameters(&mut world, 7, 3);
+    let network =
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([3; 32])));
+    let original = record();
+    let mut closing = lane(&original);
+    closing.closing = Some(15);
+    assert_eq!(closing.retirement_height(), Some(20));
+    let id = Hash::from_marked_bytes(closing.incarnation).unwrap();
+    let mut state = SumeragiLaneState {
+        lanes: vec![closing],
+        custody: vec![obligation(&original, 1)],
+        ..Default::default()
+    };
+    // The hold outlives both original fences. Every carrier must remain sealable.
+    for height in 20..=31 {
+        retire(&mut state, &world, height, || [id].into()).unwrap();
+        assert_eq!(state.lanes.len(), 1);
+        assert_eq!(
+            state.custody[0].retired_at, None,
+            "a held lane cannot start its evidence clock"
+        );
+        SumeragiLaneStateCommitment::from_state_encoding(network, height, &state).unwrap();
+    }
+    // An unrelated bundle grants no hold over this incarnation.
+    retire(&mut state, &world, 32, || [Hash::prehashed([7; 32])].into()).unwrap();
+    assert!(state.lanes.is_empty());
+    assert_eq!(state.custody[0].retired_at, Some(32));
+    assert_eq!(state.custody[0].release_height().unwrap(), Some(42));
+    SumeragiLaneStateCommitment::from_state_encoding(network, 32, &state).unwrap();
+    retire(&mut state, &world, 41, Default::default).unwrap();
+    assert_eq!(state.custody.len(), 1);
+    retire(&mut state, &world, 42, Default::default).unwrap();
     assert!(state.custody.is_empty());
 }
 
@@ -292,12 +360,12 @@ fn creation_pins_once_and_capacity_is_reclaimed_only_after_retirement_delay() {
     );
     state.custody[0].retired_at = Some(20);
     state.lanes.clear();
-    prepare_retirement(&mut state, &world, 29).unwrap();
+    retire(&mut state, &world, 29, Default::default).unwrap();
     assert_eq!(
         creation_capacity(&state, &world).unwrap(),
         MAX_LANE_CUSTODY_OBLIGATIONS - 1
     );
-    prepare_retirement(&mut state, &world, 30).unwrap();
+    retire(&mut state, &world, 30, Default::default).unwrap();
     assert_eq!(
         creation_capacity(&state, &world).unwrap(),
         MAX_LANE_CUSTODY_OBLIGATIONS
@@ -323,42 +391,46 @@ fn pending_original_evidence_delays_reclamation_without_native_height_arithmetic
     // Predicate-only retained-table fixture. Empty bytes grant no evidence authority and
     // are never submitted to admission; this test exercises lifetime dispatch only.
     let key = Hash::new(b"original pending custody fixture");
-    world.consensus_evidence.insert(
-        key,
-        crate::state::RetainedEvidenceRecord::from_fixture(
-            EvidenceRecord {
-                evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
-                    Evidence { native: vec![] },
-                ),
-                attribution: EvidenceAttribution {
-                    scope: iroha_data_model::block::consensus::EvidenceScope::Root,
-                    instance: row.instance,
-                    height: u64::MAX,
-                    epoch: 0,
-                    context_id: [3; 32],
-                    authority_generation: [3; 32],
-                    offenders: vec![],
-                    safety_violation: false,
-                },
-                recorded_at_height: 27,
-                recorded_at_view: 0,
-                recorded_at_ms: 0,
-                penalty_status: EvidencePenaltyStatus::Pending,
-            },
-            &iroha_allocation::AllocationBudget::new(1 << 20),
-        )
-        .unwrap(),
-    );
-    world.sumeragi_lanes.get_mut().custody = state.custody.clone();
-    assert!(retains_registration(&world, &original, 30).unwrap());
-    prepare_retirement(&mut state, &world, 30).unwrap();
-    assert_eq!(state.custody.len(), 1);
     world
         .consensus_evidence
-        .get_mut(&key)
-        .unwrap()
-        .penalty_status = EvidencePenaltyStatus::Applied { height: 30 };
-    prepare_retirement(&mut state, &world, 30).unwrap();
+        .try_insert_admitted(
+            key,
+            crate::state::RetainedEvidenceRecord::from_fixture(
+                EvidenceRecord {
+                    evidence: iroha_data_model::block::consensus::RecordedEvidenceV1::Native(
+                        Evidence { native: vec![] },
+                    ),
+                    attribution: EvidenceAttribution {
+                        scope: iroha_data_model::block::consensus::EvidenceScope::Root,
+                        instance: row.instance,
+                        height: u64::MAX,
+                        epoch: 0,
+                        context_id: [3; 32],
+                        authority_generation: [3; 32],
+                        offenders: vec![],
+                        safety_violation: false,
+                    },
+                    recorded_at_height: 27,
+                    recorded_at_view: 0,
+                    recorded_at_ms: 0,
+                    penalty_status: EvidencePenaltyStatus::Pending,
+                },
+                &iroha_allocation::AllocationBudget::new(1 << 20),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    world.sumeragi_lanes.get_mut().custody = state.custody.clone();
+    assert!(retains_registration(&world, &original, 30).unwrap());
+    retire(&mut state, &world, 30, Default::default).unwrap();
+    assert_eq!(state.custody.len(), 1);
+    let mut terminal = world.consensus_evidence.get(&key).unwrap().clone();
+    terminal.penalty_status = EvidencePenaltyStatus::Applied { height: 30 };
+    world
+        .consensus_evidence
+        .try_insert_admitted(key, terminal)
+        .unwrap();
+    retire(&mut state, &world, 30, Default::default).unwrap();
     assert_eq!(
         state.custody.len(),
         1,
@@ -368,8 +440,8 @@ fn pending_original_evidence_delays_reclamation_without_native_height_arithmetic
         !retains_registration(&world, &original, 30).unwrap(),
         "completed penalty permits release"
     );
-    world.consensus_evidence.remove(key);
-    prepare_retirement(&mut state, &world, 31).unwrap();
+    world.consensus_evidence.try_remove_admitted(key).unwrap();
+    retire(&mut state, &world, 31, Default::default).unwrap();
     assert!(state.custody.is_empty());
 }
 
@@ -394,11 +466,11 @@ fn retirement_keeps_the_final_same_carrier_merge_after_the_live_record_is_remove
         custody: vec![obligation(&original, 1)],
         ..SumeragiLaneState::default()
     };
-    prepare_retirement(&mut state, &world, 20).unwrap();
+    retire(&mut state, &world, 20, Default::default).unwrap();
     assert_eq!(state.custody[0].retired_at, Some(20));
     assert_eq!(state.custody[0].merged, final_merge);
     state.lanes.clear();
-    prepare_retirement(&mut state, &world, 27).unwrap();
+    retire(&mut state, &world, 27, Default::default).unwrap();
     assert_eq!(state.custody[0].merged, final_merge);
     assert!(state.custody[0].admits_at(27).unwrap());
     assert!(state.custody[0].covers_native_subject(901).unwrap());
@@ -442,7 +514,8 @@ fn an_existing_frontier_cannot_regress_or_switch_hash_or_result_at_the_same_nati
         };
         assert_eq!(
             crate::execution_attempt::expect_completed_rejection(
-                (prepare_retirement(&mut state, &world, 20)).expect_err("completed rejection")
+                (retire(&mut state, &world, 20, Default::default))
+                    .expect_err("completed rejection")
             ),
             CustodyViolation::Frontier
         );

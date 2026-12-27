@@ -404,11 +404,12 @@ def test_live_event_stream_optionally_signs_exact_final_uri() -> None:
             "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
         ),
         account_id=(
-            "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+            "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
         ),
         signer=lambda message: captured.append(message) or b"\x5a" * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="python-event-stream-final-uri",
+        public_key=bytes(32),
     )
     client = ToriiClient(
         "https://torii.example",

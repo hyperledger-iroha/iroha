@@ -314,6 +314,28 @@ impl ProviderAdmissionCouncilPolicyV1 {
         Ok(())
     }
 
+    /// Check that an admitted envelope stays current across this council revision.
+    ///
+    /// # Errors
+    /// Refuses an invalid successor or a change to any policy field other than
+    /// the revision, predecessor digest and admission pause.
+    pub fn validate_admission_preserving_successor(
+        &self,
+        previous: &Self,
+    ) -> Result<(), ProviderAdmissionCouncilPolicyValidationErrorV1> {
+        self.validate_successor(previous)?;
+        let pause_only = Self {
+            revision: self.revision,
+            predecessor_policy_digest: self.predecessor_policy_digest,
+            paused: self.paused,
+            ..previous.clone()
+        };
+        if *self != pause_only {
+            return Err(ProviderAdmissionCouncilPolicyValidationErrorV1::AdmissionAuthorityChanged);
+        }
+        Ok(())
+    }
+
     /// Verify one signed envelope's policy claims, quorum, network, and deterministic lifetime.
     ///
     /// This only validates supplied values. Core must obtain this policy from governed State and
@@ -328,6 +350,24 @@ impl ProviderAdmissionCouncilPolicyV1 {
         envelope: &ProviderAdmissionEnvelopeV1,
         now_unix_secs: u64,
     ) -> Result<(), ProviderAdmissionCouncilPolicyValidationErrorV1> {
+        let policy = self.envelope_council(envelope, now_unix_secs)?;
+        sorafs_manifest::provider_admission::verify_envelope(envelope, &policy)
+            .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidEnvelope)?;
+        Ok(())
+    }
+
+    /// Check the envelope's policy binding and lifetime, returning its governing council.
+    /// This does not authenticate the envelope. Callers must still verify its signatures
+    /// under this council, including when they construct a retained admission record.
+    ///
+    /// # Errors
+    /// Refuses an invalid policy, stale or substituted claims, or an expired envelope.
+    pub fn envelope_council(
+        &self,
+        envelope: &ProviderAdmissionEnvelopeV1,
+        now_unix_secs: u64,
+    ) -> Result<ProviderAdmissionCouncilPolicy, ProviderAdmissionCouncilPolicyValidationErrorV1>
+    {
         self.validate()?;
         if self.paused {
             return Err(ProviderAdmissionCouncilPolicyValidationErrorV1::Paused);
@@ -345,14 +385,11 @@ impl ProviderAdmissionCouncilPolicyV1 {
         if now_unix_secs < envelope.issued_at || now_unix_secs >= envelope.retention_epoch {
             return Err(ProviderAdmissionCouncilPolicyValidationErrorV1::Expired);
         }
-        let policy = ProviderAdmissionCouncilPolicy::new(
+        ProviderAdmissionCouncilPolicy::new(
             self.trusted_signers.iter().copied(),
             usize::from(self.signature_threshold),
         )
-        .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidSigner)?;
-        sorafs_manifest::provider_admission::verify_envelope(envelope, &policy)
-            .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidEnvelope)?;
-        Ok(())
+        .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidSigner)
     }
 }
 
@@ -403,6 +440,9 @@ pub enum ProviderAdmissionCouncilPolicyValidationErrorV1 {
     /// A successor skipped a revision or substituted its predecessor.
     #[error("provider admission council predecessor does not match")]
     PredecessorMismatch,
+    /// A valid successor requires providers to renew their admission under its policy.
+    #[error("provider admission council successor changed admission authority")]
+    AdmissionAuthorityChanged,
     /// The governed policy is paused.
     #[error("provider admission council policy is paused")]
     Paused,

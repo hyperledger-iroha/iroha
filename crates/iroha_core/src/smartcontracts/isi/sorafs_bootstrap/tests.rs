@@ -309,7 +309,7 @@ fn sign_plan(plan: SorafsRepairPlanV1) -> SorafsRepairCertificateV1 {
 }
 
 #[test]
-fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
+fn bootstrap_preserves_existing_tenant_accounts_balances_and_application_state() {
     use iroha_data_model::{
         asset::{Asset, AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
         domain::Domain,
@@ -319,7 +319,7 @@ fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
 
     let owner = account(7);
     let customer = account(8);
-    let domain = DomainId::try_new("bpng", "universal").expect("BPNG fixture domain");
+    let domain = DomainId::try_new("tenant", "universal").expect("tenant fixture domain");
     let definition = AssetDefinitionId::derive_from_components(
         domain.clone(),
         "preserved_balance".parse().expect("fixture asset name"),
@@ -329,7 +329,7 @@ fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
     let mut metadata = Metadata::default();
     metadata.insert(
         "institution".parse().expect("metadata key"),
-        Json::new("BPNG preserved account"),
+        Json::new("tenant preserved account"),
     );
     let mut world = World::with_assets(
         [Domain::new(domain.clone()).build(&owner)],
@@ -343,7 +343,7 @@ fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
         ],
         [AssetDefinition::numeric(
             definition.clone(),
-            "BPNG preservation fixture".to_owned(),
+            "tenant preservation fixture".to_owned(),
             AssetBalancePolicy::Global,
             Some(domain.clone()),
         )
@@ -354,12 +354,12 @@ fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
         ],
         [],
     );
-    let application_path: StatePath = "bpng/preservation/committed_data"
+    let application_path: StatePath = "tenant/preservation/committed_data"
         .parse()
         .expect("unrelated application path");
     world
         .smart_contract_state
-        .insert(application_path.clone(), b"retained BPNG data".to_vec());
+        .insert(application_path.clone(), b"retained tenant data".to_vec());
     let mut fixture = Fixture::with_world(world);
     let projection = |fixture: &Fixture| {
         let view = fixture.chain.state().view();
@@ -399,7 +399,7 @@ fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
             world
                 .smart_contract_state()
                 .get(&application_path)
-                .expect("retained BPNG application data")
+                .expect("retained tenant application data")
                 .clone(),
         )
     };
@@ -408,7 +408,7 @@ fn bootstrap_preserves_existing_bpng_accounts_balances_and_application_state() {
     let original_height = fixture.chain.height();
     // The third envelope fails only after the council, first two admissions and owner
     // bindings have been staged. The full cold World root covers runtime selection,
-    // published definitions, BPNG records and every other committed storage table.
+    // published definitions, tenant records and every other committed storage table.
     let before_root = fixture.world_root();
     let failed = fixture.certificate(&unsigned_third_provider(&fixture));
     assert!(

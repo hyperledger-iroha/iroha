@@ -5,13 +5,8 @@ package org.hyperledger.iroha.sdk.core.model.instructions
 
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
-import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
-import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
-import org.hyperledger.iroha.sdk.address.algorithmForCurveId
-import org.hyperledger.iroha.sdk.address.compareMultisigMemberKeys
-import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
-import org.hyperledger.iroha.sdk.address.decodeCompactPublicKeyPayload
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
@@ -25,10 +20,12 @@ import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 
 /**
- * Encodes asset transfer instructions in wire-framed Norito format.
+ * Encodes single transfers and ordered transfer batches in framed Norito.
+ * A batch leg signs two accounts and one definition. Only single transfers
+ * carry an explicit source balance scope.
  *
  * This encoder creates wire payloads for transfer instructions that can be properly decoded by
- * the Rust Iroha server. The wire format uses:
+ * the Rust Iroha server. The single transfer wire format uses:
  *
  * - Wire name: "iroha.transfer"
  * - Payload: Norito-framed TransferBox enum with Asset variant
@@ -44,12 +41,15 @@ object TransferWirePayloadEncoder {
     /** Wire name for transfer instructions in Iroha. */
     const val WIRE_NAME: String = "iroha.transfer"
 
+    /** Wire identifier of the native five-field transfer batch instruction. */
+    const val BATCH_WIRE_NAME: String = "iroha.transfer_batch"
+    private const val BATCH_SCHEMA_PATH = "iroha_data_model::isi::transfer::TransferAssetBatch"
+
     /** Schema path for TransferBox payloads. Must match Rust type name exactly. */
     private const val SCHEMA_PATH = "iroha_data_model::isi::transfer::TransferBox"
 
     /** TransferBox enum discriminant for Asset variant. */
     private const val TRANSFER_BOX_ASSET_DISCRIMINANT = 2
-    private const val MULTISIG_POLICY_VERSION = 1
 
     private val UINT8_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(8)
     private val UINT16_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(16)
@@ -79,6 +79,63 @@ object TransferWirePayloadEncoder {
         quantity: KotodamaQuantity,
         destinationAccountId: String,
     ): InstructionBox = encodeAssetTransfer(assetId, quantity.toString(), destinationAccountId)
+
+    /** A rejected leg rolls back an atomic batch. Independent legs may settle separately. */
+    enum class BatchMode(internal val tag: Long) {
+        ATOMIC(0),
+        INDEPENDENT(1),
+    }
+
+    /** Exact signed fields in receipt order. Account IDs use I105 and the definition uses Base58. */
+    class BatchLeg(
+        val legId: String,
+        val sourceAccountId: String,
+        val destinationAccountId: String,
+        val assetDefinitionId: String,
+        val amount: String,
+    ) {
+        init {
+            // Match Rust str::trim (Unicode White_Space), including NEXT LINE.
+            val unpadded = legId.trim { Character.isSpaceChar(it) || it in '\t'..'\r' || it == '\u0085' }
+            require(legId.isNotEmpty() && legId == unpadded &&
+                StandardCharsets.UTF_8.newEncoder().canEncode(legId)) {
+                "Transfer batch leg ID must be nonempty, unpadded and valid Unicode"
+            }
+            require(KotodamaQuantity.parseCanonical(amount).mantissa.signum() > 0) {
+                "Transfer batch amount must be positive"
+            }
+        }
+    }
+
+    /** An ordered transfer batch. Decoding establishes the signed fields only. */
+    class Batch(val mode: BatchMode, entries: List<BatchLeg>) {
+        private val owned = entries.toList()
+        val entries: List<BatchLeg> get() = owned.toList()
+
+        init {
+            require(owned.isNotEmpty()) { "A transfer batch requires at least one leg" }
+            val ids = HashSet<String>()
+            require(owned.all { ids.add(it.legId) }) { "Duplicate transfer batch leg ID" }
+        }
+    }
+
+    /** Encode the chosen settlement mode and exact leg order without inferring an asset scope. */
+    @JvmStatic
+    fun encodeAssetTransferBatch(mode: BatchMode, entries: List<BatchLeg>): InstructionBox {
+        val bytes = NoritoCodec.encode(Batch(mode, entries), BATCH_SCHEMA_PATH, BatchAdapter())
+        return InstructionBox.fromWirePayload(BATCH_WIRE_NAME, bytes)
+    }
+
+    /** Read a canonical compact batch frame and render its domainless accounts for the given chain. */
+    @JvmStatic
+    fun decodeAssetTransferBatchPayload(wirePayload: ByteArray, chainDiscriminant: Int): Batch {
+        val adapter = BatchAdapter(requireChainDiscriminant(chainDiscriminant))
+        val batch = NoritoCodec.decode(wirePayload, adapter, BATCH_SCHEMA_PATH)
+        require(wirePayload.contentEquals(NoritoCodec.encode(batch, BATCH_SCHEMA_PATH, adapter))) {
+            "Transfer batch payload is not canonical"
+        }
+        return batch
+    }
 
     /**
      * Encodes an `AccountId` bare payload using the same layout expected by transaction
@@ -222,79 +279,23 @@ object TransferWirePayloadEncoder {
         }
     }
 
-    private class AccountController private constructor(
-        publicKeyPayload: ByteArray?,
-        private val multisigPolicy: MultisigPolicyPayload?,
-    ) {
-        private val publicKeyPayload: ByteArray? = publicKeyPayload?.copyOf()
-
-        fun isSingle(): Boolean = publicKeyPayload != null
-        fun publicKeyPayload(): ByteArray = publicKeyPayload!!.copyOf()
-        fun multisigPolicy(): MultisigPolicyPayload = multisigPolicy!!
-        fun renderI105(chainDiscriminant: Int): String {
-            return if (isSingle()) {
-                val decoded = decodeCompactPublicKeyPayload(publicKeyPayload())
-                    ?: throw IllegalArgumentException("Invalid single-key AccountController payload")
-                val algorithm = algorithmForCurveId(decoded.curveId)
-                    ?: throw IllegalArgumentException(
-                        "Unsupported curve id in AccountController payload: ${decoded.curveId}"
-                    )
-                try {
-                    AccountAddress
-                        .fromAccount(decoded.keyBytes, algorithm)
-                        .toI105(chainDiscriminant)
-                } catch (ex: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid single-key AccountController payload", ex)
-                }
-            } else {
-                try {
-                    AccountAddress
-                        .fromMultisigPolicy(multisigPolicy())
-                        .toI105(chainDiscriminant)
-                } catch (ex: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid multisig AccountController payload", ex)
-                }
-            }
-        }
-
-        companion object {
-            fun single(publicKeyPayload: ByteArray): AccountController =
-                AccountController(publicKeyPayload, null)
-            fun multisig(policy: MultisigPolicyPayload): AccountController =
-                AccountController(null, policy)
-        }
-    }
-
-    private class AccountId(val controller: AccountController) {
+    /** An instruction `AccountId`; [AccountIdCodec] owns its wire form and every read out of it. */
+    private class AccountId(val account: AccountAddress) {
         fun renderI105(chainDiscriminant: Int): String =
-            controller.renderI105(chainDiscriminant)
+            try {
+                account.toI105(chainDiscriminant)
+            } catch (e: AccountAddressException) {
+                throw IllegalArgumentException("Invalid AccountId payload", e)
+            }
 
         companion object {
             fun parse(accountIdStr: String): AccountId {
-                val address: AccountAddress
-                try {
-                    address = AccountAddress.parseEncoded(accountIdStr, null)
+                val address = try {
+                    AccountIdCodec.parse(accountIdStr, null)
                 } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException(
-                        "AssetId.account must use canonical I105 form",
-                        e,
-                    )
+                    throw IllegalArgumentException("AssetId.account must use canonical I105 form", e)
                 }
-
-                try {
-                    val singleKey = address.singleKeyPayload()
-                    if (singleKey != null) {
-                        val publicKeyPayload = compactPublicKeyPayload(singleKey.curveId, singleKey.publicKey)
-                        return AccountId(AccountController.single(publicKeyPayload))
-                    }
-                    val multisig = address.multisigPolicyPayload()
-                    if (multisig != null) {
-                        return AccountId(AccountController.multisig(multisig))
-                    }
-                } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException("Failed to extract controller from i105 address", e)
-                }
-                throw IllegalArgumentException("Address contains neither single-key nor multisig controller")
+                return AccountId(address)
             }
         }
     }
@@ -362,6 +363,62 @@ object TransferWirePayloadEncoder {
         }
     }
 
+    private class BatchAdapter(chainDiscriminant: Int? = null) : TypeAdapter<Batch> {
+        private val leg = BatchLegAdapter(chainDiscriminant)
+        private val sequence = NoritoAdapters.sequence(leg)
+
+        override fun encode(encoder: NoritoEncoder, value: Batch) {
+            encodeSizedField(encoder, UINT32_ADAPTER, value.mode.tag)
+            encodeSizedField(encoder, sequence, value.entries)
+        }
+
+        override fun decode(decoder: NoritoDecoder): Batch {
+            require(decoder.flags == NoritoCodec.DEFAULT_FLAGS) { "Expected a compact transfer batch" }
+            val tag = decodeSizedTypedField(decoder, UINT32_ADAPTER, "TransferAssetBatch.mode")
+            val mode = BatchMode.entries.singleOrNull { it.tag == tag }
+                ?: throw IllegalArgumentException("Unknown transfer batch mode")
+            val bytes = decodeSizedRawField(decoder, "TransferAssetBatch.entries")
+            // Never preallocate a collection from a count supplied by the wire.
+            val elements = NoritoDecoder(bytes, decoder.flags)
+            val count = elements.readCount()
+            require(count in 1..elements.remaining().toLong()) { "Invalid transfer batch length" }
+            val legs = ArrayList<BatchLeg>()
+            repeat(count.toInt()) {
+                legs.add(decodeSizedTypedField(elements, leg, "TransferAssetBatchEntry"))
+            }
+            require(elements.remaining() == 0) { "Trailing transfer batch entries" }
+            return Batch(mode, legs)
+        }
+    }
+
+    private class BatchLegAdapter(private val chainDiscriminant: Int?) : TypeAdapter<BatchLeg> {
+        private val text = NoritoAdapters.stringAdapter()
+        private val account = AccountIdAdapter()
+        private val definition = AssetDefinitionIdAdapter()
+        private val quantity = QuantityAdapter()
+
+        override fun encode(encoder: NoritoEncoder, value: BatchLeg) {
+            encodeSizedField(encoder, text, value.legId)
+            encodeSizedField(encoder, account, AccountId.parse(value.sourceAccountId))
+            encodeSizedField(encoder, account, AccountId.parse(value.destinationAccountId))
+            encodeSizedField(encoder, definition, AssetDefinitionId.fromAddress(value.assetDefinitionId))
+            encodeSizedField(encoder, quantity, parseQuantityAmount(value.amount))
+        }
+
+        override fun decode(decoder: NoritoDecoder): BatchLeg {
+            val chain = requireNotNull(chainDiscriminant)
+            val id = decodeSizedTypedField(decoder, text, "leg_id")
+            val from = decodeSizedTypedField(decoder, account, "from")
+            val to = decodeSizedTypedField(decoder, account, "to")
+            val asset = decodeSizedTypedField(decoder, definition, "asset_definition")
+            val amount = decodeSizedTypedField(decoder, quantity, "amount")
+            return BatchLeg(
+                id, from.renderI105(chain), to.renderI105(chain),
+                AssetDefinitionIdEncoder.encodeFromBytes(asset.definitionBytes()), amount.render(),
+            )
+        }
+    }
+
     private class TransferAssetPayloadAdapter : TypeAdapter<TransferAssetPayload> {
         private val assetIdAdapter: TypeAdapter<AssetId> = AssetIdAdapter()
         private val accountIdAdapter: TypeAdapter<AccountId> = AccountIdAdapter()
@@ -426,142 +483,11 @@ object TransferWirePayloadEncoder {
     }
 
     private class AccountIdAdapter : TypeAdapter<AccountId> {
-        private val controllerAdapter: TypeAdapter<AccountController> = AccountControllerAdapter()
-
         override fun encode(encoder: NoritoEncoder, value: AccountId) {
-            controllerAdapter.encode(encoder, value.controller)
+            AccountIdCodec.encode(encoder, value.account)
         }
 
-        override fun decode(decoder: NoritoDecoder): AccountId =
-            AccountId(controllerAdapter.decode(decoder))
-    }
-
-    private class AccountControllerAdapter : TypeAdapter<AccountController> {
-        override fun encode(encoder: NoritoEncoder, value: AccountController) {
-            if (value.isSingle()) {
-                encodeSingle(encoder, value.publicKeyPayload())
-            } else {
-                encodeMultisig(encoder, value.multisigPolicy())
-            }
-        }
-
-        private fun encodeSingle(encoder: NoritoEncoder, publicKeyPayload: ByteArray) {
-            UINT32_ADAPTER.encode(encoder, 0L)
-            val child = encoder.childEncoder()
-            BYTE_VECTOR_ADAPTER.encode(child, publicKeyPayload)
-            val payload = child.toByteArray()
-            writePayloadLength(encoder, payload.size)
-            encoder.writeBytes(payload)
-        }
-
-        private fun encodeMultisig(encoder: NoritoEncoder, policy: MultisigPolicyPayload) {
-            validateMultisigPolicySemantics(policy.version, policy.threshold, policy.members)
-            UINT32_ADAPTER.encode(encoder, 1L)
-
-            val policyEncoder = encoder.childEncoder()
-            encodeSizedField(policyEncoder, UINT8_ADAPTER, policy.version.toLong())
-            encodeSizedField(policyEncoder, UINT16_ADAPTER, policy.threshold.toLong())
-            encodeMultisigMembers(policyEncoder, policy.members)
-
-            val policyPayload = policyEncoder.toByteArray()
-            writePayloadLength(encoder, policyPayload.size)
-            encoder.writeBytes(policyPayload)
-        }
-
-        private fun encodeMultisigMembers(encoder: NoritoEncoder, members: List<MultisigMemberPayload>) {
-            val sorted = members.sortedWith(::compareMultisigMemberKeys)
-            for (i in 1 until sorted.size) {
-                require(compareMultisigMemberKeys(sorted[i - 1], sorted[i]) != 0) {
-                    "Duplicate multisig member"
-                }
-            }
-
-            val vecEncoder = encoder.childEncoder()
-            vecEncoder.writeUInt(sorted.size.toLong(), 64)
-            for (member in sorted) {
-                val memberEncoder = vecEncoder.childEncoder()
-                val publicKeyPayload = compactPublicKeyPayload(member.curveId, member.publicKey)
-                encodeSizedField(memberEncoder, BYTE_VECTOR_ADAPTER, publicKeyPayload)
-                encodeSizedField(memberEncoder, UINT16_ADAPTER, member.weight.toLong())
-                val memberPayload = memberEncoder.toByteArray()
-                writePayloadLength(vecEncoder, memberPayload.size)
-                vecEncoder.writeBytes(memberPayload)
-            }
-            val vecPayload = vecEncoder.toByteArray()
-            writePayloadLength(encoder, vecPayload.size)
-            encoder.writeBytes(vecPayload)
-        }
-
-        override fun decode(decoder: NoritoDecoder): AccountController =
-            decodeController(decoder)
-
-        private fun decodeController(decoder: NoritoDecoder): AccountController {
-            val tag = UINT32_ADAPTER.decode(decoder)
-            return when (tag) {
-                0L -> {
-                    val publicKeyPayload = decodeSizedTypedField(decoder, BYTE_VECTOR_ADAPTER, "single-key controller")
-                    AccountController.single(publicKeyPayload)
-                }
-                1L -> AccountController.multisig(decodeSizedMultisigPolicy(decoder))
-                else -> throw IllegalArgumentException("Unsupported AccountController discriminant: $tag")
-            }
-        }
-
-        private fun decodeSizedMultisigPolicy(decoder: NoritoDecoder): MultisigPolicyPayload {
-            val payloadLength = checkedLength(
-                decoder.readLength((decoder.flags and NoritoHeader.COMPACT_LEN) != 0),
-                "multisig policy payload",
-            )
-            val payload = decoder.readBytes(payloadLength)
-            val child = NoritoDecoder(payload, decoder.flags)
-            val version = Math.toIntExact(decodeSizedTypedField(child, UINT8_ADAPTER, "multisig version"))
-            val threshold = Math.toIntExact(decodeSizedTypedField(child, UINT16_ADAPTER, "multisig threshold"))
-            val members = decodeSizedMultisigMembers(child)
-            require(child.remaining() == 0) { "Trailing bytes after multisig policy payload" }
-            validateMultisigPolicySemantics(version, threshold, members)
-            for (index in 1 until members.size) {
-                require(compareMultisigMemberKeys(members[index - 1], members[index]) < 0) {
-                    "Multisig members must be in canonical key order"
-                }
-            }
-            return MultisigPolicyPayload.of(version, threshold, members)
-        }
-
-        private fun decodeSizedMultisigMembers(decoder: NoritoDecoder): List<MultisigMemberPayload> {
-            val payloadLength = checkedLength(
-                decoder.readLength((decoder.flags and NoritoHeader.COMPACT_LEN) != 0),
-                "multisig members payload",
-            )
-            val payload = decoder.readBytes(payloadLength)
-            val child = NoritoDecoder(payload, decoder.flags)
-            val count = checkedLength(child.readUInt(64), "multisig member count")
-            // Every member requires at least its length prefix. Validate the
-            // encoded byte budget before allowing an untrusted capacity allocation.
-            require(count <= child.remaining()) { "Multisig member count exceeds encoded bounds" }
-            val members = ArrayList<MultisigMemberPayload>(count)
-            for (index in 0 until count) {
-                val memberLength = checkedLength(
-                    child.readLength((child.flags and NoritoHeader.COMPACT_LEN) != 0),
-                    "multisig member $index payload",
-                )
-                val memberPayload = child.readBytes(memberLength)
-                val memberDecoder = NoritoDecoder(memberPayload, child.flags)
-                val publicKeyPayload = decodeSizedTypedField(
-                    memberDecoder,
-                    BYTE_VECTOR_ADAPTER,
-                    "multisig member $index public key",
-                )
-                val weight = Math.toIntExact(
-                    decodeSizedTypedField(memberDecoder, UINT16_ADAPTER, "multisig member $index weight"),
-                )
-                require(memberDecoder.remaining() == 0) { "Trailing bytes after multisig member $index payload" }
-                val decodedKey = decodeCompactPublicKeyPayload(publicKeyPayload)
-                    ?: throw IllegalArgumentException("Invalid multisig member $index public key payload")
-                members.add(MultisigMemberPayload(decodedKey.curveId, weight, decodedKey.keyBytes))
-            }
-            require(child.remaining() == 0) { "Trailing bytes after multisig members payload" }
-            return members
-        }
+        override fun decode(decoder: NoritoDecoder): AccountId = AccountId(AccountIdCodec.decode(decoder))
     }
 
     private class AssetIdAdapter : TypeAdapter<AssetId> {
@@ -713,25 +639,6 @@ object TransferWirePayloadEncoder {
         val encoder = NoritoEncoder(0)
         UINT32_ADAPTER.encode(encoder, 0L)
         return encoder.toByteArray()
-    }
-
-    private fun validateMultisigPolicySemantics(version: Int, threshold: Int, members: List<MultisigMemberPayload>) {
-        require(version == MULTISIG_POLICY_VERSION) { "Invalid multisig policy: unsupported version $version" }
-        require(members.isNotEmpty()) { "Invalid multisig policy: zero members" }
-        var totalWeight = 0L
-        for (member in members) {
-            require(member.weight > 0) { "Invalid multisig policy: non-positive weight" }
-            require(member.publicKey.isNotEmpty()) { "Invalid multisig policy: empty public key" }
-            totalWeight += member.weight
-        }
-        require(threshold > 0) { "Invalid multisig policy: zero threshold" }
-        require(totalWeight >= threshold) { "Invalid multisig policy: threshold exceeds total weight" }
-        val sorted = members.sortedWith(::compareMultisigMemberKeys)
-        for (index in 1 until sorted.size) {
-            require(compareMultisigMemberKeys(sorted[index - 1], sorted[index]) != 0) {
-                "Invalid multisig policy: duplicate member"
-            }
-        }
     }
 
     private fun encodeAssetBalanceScopePayload(scope: AssetBalanceScopePayload): ByteArray {

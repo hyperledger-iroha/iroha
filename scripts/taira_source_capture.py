@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Export/import an exact signed Taira source artifact, never a development checkout.
 
-Requires Git, GnuPG and the reviewed full GPG signing fingerprint. Export reads
-only Git objects from an optimizations repository, including the public signing
-key; dirty/untracked working files are neither read nor changed. Import verifies
-the signature in an isolated public-key ring and publishes a fresh, clean,
+Requires Git, the reviewed full signing fingerprint and either GnuPG or
+OpenSSH. Export reads Git objects from an optimizations repository and includes
+the public signing key. Dirty and untracked working files are neither read nor
+changed. Import verifies the signature with isolated trust and publishes a clean,
 shallow source artifact for native public-reset admission. No build, activation,
 private-key transfer, history traversal or overwrite is supported. The separate
 append/verify-store corridor admits additional signed packs to an existing warm
@@ -67,6 +67,8 @@ SOURCE_DISK_HEADROOM_BYTES = 64 * 1024**2
 _OID = re.compile(r"[0-9a-f]{40}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _FINGERPRINT = re.compile(r"(?:[0-9A-F]{40}|[0-9A-F]{64})")
+# A SHA256 fingerprint encodes 32 bytes with two zero trailing bits and no padding.
+_SSH_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]")
 
 
 class SourceCaptureError(ReleaseArtifactError):
@@ -84,11 +86,16 @@ def _identity(info):
         "st_size", "st_mtime_ns", "st_ctime_ns"))
 
 
+def valid_signer(signer):
+    """Recognize full OpenPGP signing fingerprints and OpenSSH SHA256 pins."""
+    return isinstance(signer, str) and bool(
+        _FINGERPRINT.fullmatch(signer) or _SSH_FINGERPRINT.fullmatch(signer))
+
+
 def _expected(commit, tree, signer):
     _need(isinstance(commit, str) and _OID.fullmatch(commit), "expected commit must be full lowercase SHA1")
     _need(isinstance(tree, str) and _OID.fullmatch(tree), "expected tree must be full lowercase SHA1")
-    _need(isinstance(signer, str) and _FINGERPRINT.fullmatch(signer),
-          "expected signer must be the full uppercase GPG signing-key fingerprint")
+    _need(valid_signer(signer), "expected signer must be a full GPG or SSH SHA256 fingerprint")
 
 
 def _absolute(path):
@@ -234,6 +241,42 @@ def _git(root, *args, **kwargs):
     return _run(_git_argv(root, *args), cwd=root, **kwargs)
 
 
+def _repository_layout(root):
+    """Bind a primary checkout or a directly linked Git worktree in both directions."""
+    pins = []
+
+    def pointer(path):
+        pin, data = stable_read_path(path, max_size=4096)
+        info = path.lstat()
+        _need(info.st_uid == os.geteuid() and not info.st_mode & 0o022 and pin.link_count == 1
+              and (info.st_dev, info.st_ino, info.st_ctime_ns) == (pin.device, pin.inode, pin.ctime_ns),
+              "linked source Git metadata must be owner-held, unshared and stable")
+        pins.append(pin)
+        return data
+
+    marker = root / ".git"
+    if stat.S_ISDIR(marker.lstat().st_mode):
+        common = gitdir = _directory(marker)
+    else:
+        link = pointer(marker)
+        match = re.fullmatch(rb"gitdir: (/[^\r\n\x00]+)\n", link)
+        _need(match is not None, "linked source requires an absolute Git worktree pointer")
+        gitdir = _directory(Path(os.fsdecode(match[1])))
+        _need(os.fsencode(gitdir) == match[1] and gitdir.parent.name == "worktrees",
+              "linked source requires a canonical Git worktree path")
+        _directory(gitdir.parent)
+        common = _directory(gitdir.parent.parent)
+        _need(pointer(gitdir / "commondir") == b"../..\n"
+              and pointer(gitdir / "gitdir") == os.fsencode(marker) + b"\n",
+              "linked source Git metadata does not point back to the selected worktree")
+    resolved = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel")
+    _need(resolved.splitlines() == [os.fsencode(path) for path in (common, gitdir, root)],
+          "source repository root or metadata differs")
+    _need(_git(root, "symbolic-ref", "--short", "HEAD").strip() == b"optimizations",
+          "source export requires optimizations")
+    return pins, [(path, _identity(path.lstat())[:2]) for path in (root, common, gitdir)]
+
+
 def _public_key_packet_check(payload):
     """Accept bounded binary public OpenPGP packets; secret material is forbidden."""
     _need(0 < len(payload) <= MAX_PUBLIC_KEY_BYTES, "public signing key exceeds its bound")
@@ -270,7 +313,73 @@ def _public_key_packet_check(payload):
     _need(primary_keys == 1, "signer export must contain exactly one public primary key")
 
 
+def _ssh_public_key(blob, signer):
+    """Bind the wire key to the independent pin before constructing a signer line."""
+    _need(4 < len(blob) <= MAX_PUBLIC_KEY_BYTES, "invalid SSH signing key size")
+    fingerprint = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    _need("SHA256:" + fingerprint == signer, "SSH key differs from the expected signing fingerprint")
+    length = int.from_bytes(blob[:4], "big")
+    algorithm = blob[4:4 + length]
+    # One bare public key. No certificate authorities, options, comments or
+    # additional principals may be supplied through a signed object or manifest.
+    _need(4 + length < len(blob) and re.fullmatch(
+        rb"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)",
+        algorithm), "unsupported SSH signing key type")
+    return algorithm + b" " + base64.b64encode(blob)
+
+
+def _commit_ssh_key(root, commit, signer):
+    """Read the public key from the sole SSHSIG v1 header, ignoring message text."""
+    header = _git(root, "cat-file", "commit", commit).partition(b"\n\n")[0]
+    lines = header.split(b"\n")
+    indices = [i for i, line in enumerate(lines) if line.startswith((b"gpgsig ", b"gpgsig-sha256 "))]
+    _need(len(indices) == 1 and lines[indices[0]] == b"gpgsig -----BEGIN SSH SIGNATURE-----",
+          "selected source requires exactly one SSH commit signature")
+    armor = bytearray()
+    for line in lines[indices[0] + 1:]:
+        if line == b" -----END SSH SIGNATURE-----":
+            break
+        _need(line.startswith(b" ") and len(armor) + len(line) <= MAX_PUBLIC_KEY_BYTES,
+              "invalid SSH commit signature armor")
+        armor.extend(line[1:])
+    else:
+        raise SourceCaptureError("incomplete SSH commit signature")
+    try:
+        packet = base64.b64decode(armor, validate=True)
+    except ValueError as error:
+        raise SourceCaptureError("invalid SSH commit signature encoding") from error
+    _need(len(packet) >= 14 and packet[:10] == b"SSHSIG\x00\x00\x00\x01",
+          "invalid SSH commit signature header")
+    end = 14 + int.from_bytes(packet[10:14], "big")
+    _need(packet[end:end + 7] == b"\x00\x00\x00\x03git", "SSH signature requires the git namespace")
+    return _ssh_public_key(packet[14:end], signer)
+
+
+def verify_ssh_commit(root: Path, commit: str, signer: str) -> bytes:
+    """Authenticate one signed Git commit and return its pinned OpenSSH public key."""
+    _need(isinstance(commit, str) and _OID.fullmatch(commit)
+          and isinstance(signer, str) and _SSH_FINGERPRINT.fullmatch(signer),
+          "full commit and SSH SHA256 signer fingerprint required")
+    key = _commit_ssh_key(root, commit, signer)
+    _check_source_capacity(_scratch_capacity_allocations(len(key)))
+    # The signature's key is only a candidate until Git verifies the exact
+    # signed bytes with OpenSSH. Never extend a persistent trust store.
+    with tempfile.TemporaryDirectory(prefix=".taira-ssh-") as scratch:
+        allowed = Path(scratch).resolve(strict=True) / "allowed_signers"
+        exclusive_write_bytes(allowed, b'taira-source namespaces="git" ' + key + b"\n", mode=0o600)
+        args = ("-c", "gpg.format=ssh", "-c", "gpg.minTrustLevel=fully",
+                "-c", "gpg.ssh.program=" + _tool("ssh-keygen"),
+                "-c", "gpg.ssh.allowedSignersFile=" + str(allowed))
+        _git(root, *args, "verify-commit", commit)
+        fingerprint = _git(root, *args, "show", "--no-patch", "--format=%GF", commit)
+        _need(fingerprint.strip() == signer.encode(), "Git SSH signer differs from the expected fingerprint")
+    return key
+
+
 def _verify_signature(root, commit, signer, key):
+    if signer.startswith("SHA256:"):
+        _need(verify_ssh_commit(root, commit, signer) == key, "captured SSH public key differs from the commit")
+        return
     _public_key_packet_check(key)
     _check_source_capacity(_scratch_capacity_allocations(len(key)))
     # This is a public-only keyring; import cannot consult or mutate operator keys.
@@ -418,7 +527,14 @@ def _manifest(path, commit, tree, signer):
         key = base64.b64decode(value["public_key_base64"], validate=True)
     except (ValueError, TypeError) as error:
         raise SourceCaptureError("source public key encoding is invalid") from error
-    _public_key_packet_check(key)
+    if signer.startswith("SHA256:"):
+        try:
+            blob = base64.b64decode(key.partition(b" ")[2], validate=True)
+        except ValueError as error:
+            raise SourceCaptureError("invalid OpenSSH public key encoding") from error
+        _need(_ssh_public_key(blob, signer) == key, "SSH public key is not canonical")
+    else:
+        _public_key_packet_check(key)
     _need(base64.b64encode(key).decode() == value["public_key_base64"], "public key encoding is not canonical")
     objects, entries = value["objects"], value["entries"]
     _need(isinstance(objects, list) and 0 < len(objects) <= MAX_OBJECTS
@@ -474,15 +590,16 @@ def export_source(repo_root: Path, expected_commit: str, expected_tree: str,
     """Capture signed Git objects only; leave every worktree/index byte untouched."""
     _expected(expected_commit, expected_tree, expected_signer)
     root = _directory(repo_root)
-    _directory(root / ".git")
-    _need(_git(root, "symbolic-ref", "--short", "HEAD").strip() == b"optimizations", "source export requires optimizations")
-    _need(_git(root, "rev-parse", "--show-toplevel").decode().strip() == str(root), "source repository root differs")
+    layout = _repository_layout(root)
     destination = _absolute(output_dir)
     _directory(destination.parent)
     _need(not os.path.lexists(destination), "source artifact destination already exists")
-    key = _run([_tool("gpg"), "--batch", "--no-options", "--export-options", "export-minimal",
-                "--export", expected_signer], cwd=root, maximum=MAX_PUBLIC_KEY_BYTES)
-    _verify_signature(root, expected_commit, expected_signer, key)
+    if expected_signer.startswith("SHA256:"):
+        key = verify_ssh_commit(root, expected_commit, expected_signer)
+    else:
+        key = _run([_tool("gpg"), "--batch", "--no-options", "--export-options", "export-minimal",
+                    "--export", expected_signer], cwd=root, maximum=MAX_PUBLIC_KEY_BYTES)
+        _verify_signature(root, expected_commit, expected_signer, key)
     objects, entries, source_bytes = _inventory(root, expected_commit, expected_tree)
     # zlib's compressBound for deflateInit's default window/memory geometry,
     # plus at most six Git object-header bytes, the pack header and SHA1 trailer.
@@ -516,6 +633,7 @@ def export_source(repo_root: Path, expected_commit: str, expected_tree: str,
     verification = _stage(stage / "verification-objects")
     _import_object_database(verification, pack_path, pack, admitted, admitted_key)
     _verify_source_links(verification, admitted)
+    _need(_repository_layout(_directory(root)) == layout, "source repository binding changed during export")
     _need(stable_hash_path(pack_path, max_size=MAX_PACK_BYTES) == pack
           and stable_hash_path(stage / "source-capture.json", max_size=MAX_MANIFEST_BYTES) == manifest_pin,
           "source input changed during export verification")

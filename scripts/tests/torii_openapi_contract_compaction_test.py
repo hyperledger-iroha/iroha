@@ -56,6 +56,7 @@ SECTION_ORDER = (
     "governed.missing.fields",
 )
 FINALITY_TESTS = (
+    "fee_quote_requires_the_transaction_witness",
     "inrou_guest_image_schema_requires_one_concrete_published_artifact",
     "inrou_first_release_openapi_matches_block_clock_and_exact_admission",
     "native_finality_schemas_are_exact_closed_and_bounded",

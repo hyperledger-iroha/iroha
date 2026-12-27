@@ -26,3 +26,13 @@ def _restore_process_umask():
     os.umask(previous)
     yield
     os.umask(previous)
+
+
+@pytest.fixture(scope="session")
+def sumeragi_reducer_mir():
+    """Compile the pinned reducer once for all of its MIR mutation controls."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPOSITORY_ROOT / "scripts/formal"))
+        from sumeragi_reducer_mir import compile_mir
+
+        return compile_mir()

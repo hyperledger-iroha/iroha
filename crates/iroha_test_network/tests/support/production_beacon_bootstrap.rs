@@ -1,6 +1,7 @@
 //! Fresh four-seat custody through the real native provisioning and provider boundary.
 //! Every running daemon uses its stock runtime-provider broker.
 use super::*;
+use iroha::http::{PublicHttpClient, PublicHttpError};
 use iroha_config::base::read::ConfigReader;
 use iroha_core::beacon::credential::global_beacon_partial_signer_public_inventory_digest_v1;
 use iroha_core::{
@@ -44,13 +45,13 @@ use std::{
     path::{Component, PathBuf},
     sync::{Arc, Mutex as StdMutex},
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 #[path = "production_beacon_canary_receipt.rs"]
 mod canary_receipt;
 #[path = "production_epoch_retention.rs"]
-mod epoch_retention;
+pub(super) mod epoch_retention;
 #[path = "production_beacon_prepare.rs"]
 mod prepare;
 #[path = "public_transaction_sequence.rs"]
@@ -59,6 +60,10 @@ mod public_sequence;
 mod readiness;
 
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
+// Use the public test data space in a fresh Taira catalog. Only the
+// fixture's funded account receives the exact non-default route.
+const ROUTED_LANE: u32 = 5;
+const ROUTED_SPACE: &str = "public";
 const PHASE_BUDGET: Duration = Duration::from_secs(180);
 
 fn hex(bytes: &[u8]) -> String {
@@ -435,78 +440,51 @@ async fn wait_for_exact_height(
     ))?
 }
 
+fn readiness_matches(response: Result<Vec<u8>, PublicHttpError>, expected: u16) -> Result<bool> {
+    match response {
+        Ok(body) => {
+            ensure!(
+                expected == 200,
+                "validator advertised readiness before provider activation"
+            );
+            ensure!(body == b"Ready", "invalid validator readiness body");
+            Ok(true)
+        }
+        Err(PublicHttpError::Status(503)) => Ok(expected == 503),
+        Err(PublicHttpError::Transport) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[test]
+fn readiness_requires_the_expected_provider_phase_and_response_body() -> Result<()> {
+    let unavailable = PublicHttpError::Status(503);
+    assert!(readiness_matches(Err(unavailable), 503)?);
+    assert!(!readiness_matches(Err(unavailable), 200)?);
+    assert!(!readiness_matches(Err(PublicHttpError::Transport), 503)?);
+    assert!(readiness_matches(Err(PublicHttpError::Status(500)), 503).is_err());
+    assert!(readiness_matches(Ok(b"Ready".to_vec()), 503).is_err());
+    assert!(readiness_matches(Ok(b"Ready".to_vec()), 200)?);
+    assert!(readiness_matches(Ok(Vec::new()), 200).is_err());
+    Ok(())
+}
+
 async fn ready(port: u16, expected: u16, deadline: Instant) -> Result<()> {
-    let mut last = None;
+    let http = PublicHttpClient::new();
+    let url = format!("http://127.0.0.1:{port}/readyz").parse()?;
     timeout_at(deadline, async {
         loop {
-            let address = format!("127.0.0.1:{port}");
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(&address).await {
-                // HTTP/1.0 uses connection-close framing for this small, bounded response.
-                stream.write_all(format!("GET /readyz HTTP/1.0\r\nHost: {address}\r\nAccept: text/plain, application/json\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-                let mut reply = String::new();
-                stream.take(8193).read_to_string(&mut reply).await?;
-                ensure!(reply.len() <= 8192, "oversized readiness response");
-                let (headers, body) = reply.split_once("\r\n\r\n").ok_or_else(|| eyre!("incomplete readiness response"))?;
-                let status: u16 = headers.lines().next().and_then(|line| line.split_whitespace().nth(1))
-                    .ok_or_else(|| eyre!("readiness response has no HTTP status"))?.parse()?;
-                last = Some(status);
-                if status == 503 {
-                    let error: Value = json::from_str(body)?;
-                    ensure!(text(&error, "code")? == "service_unavailable", "unexpected readiness refusal");
-                } else {
-                    ensure!(status == 200 && body == "Ready", "unexpected readiness response: HTTP {status}");
-                }
-                if status == expected { return Ok::<_, eyre::Report>(()); }
-                ensure!(status != 200, "validator reported ready without required beacon custody");
+            let response = http.get_bytes(&url, deadline.into_std(), 16 * 1024).await;
+            if readiness_matches(response, expected)? {
+                return Ok::<_, eyre::Report>(());
             }
             sleep(Duration::from_millis(200)).await;
         }
-    }).await.wrap_err_with(|| format!("validator on port {port} did not reach readiness HTTP {expected}; last status {last:?}"))?
-}
-
-#[tokio::test]
-async fn readiness_checks_the_public_status_and_typed_response_body() {
-    async fn probe(expected: u16, reply: &'static str) -> Result<()> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
-        let (result, served) = tokio::join!(
-            ready(port, expected, Instant::now() + Duration::from_secs(3)),
-            async {
-                let (socket, _) = listener.accept().await?;
-                let mut socket = tokio::io::BufReader::new(socket);
-                let mut request = String::new();
-                loop {
-                    let mut line = String::new();
-                    let read = socket.read_line(&mut line).await?;
-                    ensure!(read != 0 && request.len() < 1024, "incomplete test request");
-                    if line == "\r\n" {
-                        break;
-                    }
-                    request.push_str(&line);
-                }
-                ensure!(request.starts_with("GET /readyz HTTP/1.0\r\n"));
-                ensure!(request.contains("Accept: text/plain, application/json\r\n"));
-                socket.get_mut().write_all(reply.as_bytes()).await?;
-                Ok::<_, eyre::Report>(())
-            }
-        );
-        served?;
-        result
-    }
-    const UNAVAILABLE: &str =
-        "HTTP/1.0 503 Service Unavailable\r\n\r\n{\"code\":\"service_unavailable\"}";
-    const READY: &str = "HTTP/1.0 200 OK\r\n\r\nReady";
-    probe(503, UNAVAILABLE).await.unwrap();
-    probe(200, READY).await.unwrap();
-    assert!(probe(503, READY).await.is_err());
-    assert!(
-        probe(
-            503,
-            "HTTP/1.0 503 Service Unavailable\r\n\r\n{\"code\":\"api_token_unavailable\"}"
-        )
-        .await
-        .is_err()
-    );
+    })
+    .await
+    .wrap_err_with(|| {
+        format!("validator on port {port} did not reach expected readiness HTTP {expected}")
+    })?
 }
 
 async fn listeners_started(peers: &mut Peers, api: u16, deadline: Instant) -> Result<()> {
@@ -649,11 +627,12 @@ fn spawn_peers(
     daemon: &ResolvedProgram,
     roster: &[iroha_model_base::peer::PeerId],
     run_number: u16,
+    indices: std::ops::Range<usize>,
 ) -> Result<Peers> {
     let mut peers = Peers {
         children: Vec::new(),
     };
-    for index in 0..4 {
+    for index in indices {
         let path = directory.join(format!("peer{index}.toml"));
         let native = config(&path)?;
         let _seat = roster
@@ -689,6 +668,111 @@ fn spawn_peers(
     Ok(peers)
 }
 
+// Add a second listener on the first actual validator. The four finality
+// routes and their peer identities are still taken from the original HTTP set.
+// Only the public DER anchor leaves this helper; the ephemeral issuer is dropped.
+fn configure_deployment_https(directory: &Path, port: u16) -> Result<Vec<u8>> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyUsagePurpose,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let start = time::OffsetDateTime::from_unix_timestamp(now - 60)?;
+    let end = time::OffsetDateTime::from_unix_timestamp(now + 86400)?;
+    let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let mut root = CertificateParams::new(Vec::<String>::new())?;
+    root.distinguished_name
+        .push(DnType::CommonName, "Disposable Torii test issuer");
+    root.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    root.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    root.not_before = start;
+    root.not_after = end;
+    let anchor = root.self_signed(&root_key)?.der().as_ref().to_vec();
+    let issuer = Issuer::from_params(&root, root_key);
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()])?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Disposable Torii test listener");
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.not_before = start;
+    params.not_after = end;
+    let leaf = params.signed_by(&key, &issuer)?;
+    let certificate = directory.join("runtime/parent.der");
+    let private_key = directory.join("runtime/parent.key.der");
+    private_file(&certificate, leaf.der().as_ref())?;
+    private_file(&private_key, &Zeroizing::new(key.serialize_der()))?;
+    let path = directory.join("peer0.toml");
+    let mut config: toml::Table = fs::read_to_string(&path)?.parse()?;
+    let transport = config
+        .get_mut("torii")
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| eyre!("missing Torii fixture configuration"))?
+        .entry("transport")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| eyre!("invalid Torii fixture transport"))?;
+    let address = iroha_primitives::addr::SocketAddr::from(([127, 0, 0, 1], port));
+    let https = toml::Table::from_iter([
+        ("address".into(), toml::Value::String(address.to_literal())),
+        (
+            "certificate_chain".into(),
+            toml::Value::Array(vec![toml::Value::String(
+                certificate.to_string_lossy().into_owned(),
+            )]),
+        ),
+        (
+            "private_key".into(),
+            toml::Value::String(private_key.to_string_lossy().into_owned()),
+        ),
+    ]);
+    ensure!(
+        transport
+            .insert("https".into(), toml::Value::Table(https))
+            .is_none(),
+        "fixture already has an HTTPS listener"
+    );
+    fs::write(path, toml::to_string(&config)?)?;
+    Ok(anchor)
+}
+
+#[test]
+fn deployment_https_preserves_http_and_uses_a_fresh_scoped_identity() -> Result<()> {
+    let mut roots = Vec::new();
+    for _ in 0..2 {
+        let fixture = tempfile::tempdir()?;
+        let directory = fixture.path();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(directory.join("runtime"))?;
+        let path = directory.join("peer0.toml");
+        fs::write(
+            &path,
+            "[torii]\naddress = 'original'\n[torii.transport.http]\nvalue = 42\n",
+        )?;
+        let anchor = configure_deployment_https(directory, 8443)?;
+        assert!(!anchor.is_empty());
+        let config: toml::Table = fs::read_to_string(path)?.parse()?;
+        assert_eq!(config["torii"]["address"].as_str(), Some("original"));
+        let transport = &config["torii"]["transport"];
+        assert_eq!(transport["http"]["value"].as_integer(), Some(42));
+        let https = &transport["https"];
+        let address = iroha_primitives::addr::SocketAddr::from(([127, 0, 0, 1], 8443));
+        assert_eq!(https["address"].as_str().unwrap(), address.to_literal());
+        assert_eq!(https["certificate_chain"].as_array().unwrap().len(), 1);
+        let cert = directory.join("runtime/parent.der");
+        let key = directory.join("runtime/parent.key.der");
+        assert_eq!(https["certificate_chain"][0].as_str(), cert.to_str());
+        assert_eq!(https["private_key"].as_str(), key.to_str());
+        assert_eq!(fs::metadata(key)?.permissions().mode() & 0o777, 0o600);
+        assert_ne!(fs::read(cert)?, anchor);
+        roots.push(anchor);
+    }
+    assert_ne!(roots[0], roots[1]);
+    Ok(())
+}
+
 fn reserve_ports() -> Result<(u16, u16, Vec<std::net::TcpListener>)> {
     fn range() -> Result<(u16, Vec<std::net::TcpListener>)> {
         for _ in 0..100 {
@@ -719,7 +803,9 @@ fn reserve_ports() -> Result<(u16, u16, Vec<std::net::TcpListener>)> {
 
 fn fresh_client(directory: &Path, network_id: &iroha_data_model::NetworkId) -> Result<PathBuf> {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
-    let key = KeyPair::try_random()?;
+    // The public-reset canary has an Ed25519 signer of its own. It is
+    // independent of the localnet's ML-DSA genesis authority.
+    let key = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)?;
     let path = directory.join("fresh-client.toml");
     let private = directory.join("runtime/fresh-client.private_key");
     private_file(
@@ -769,7 +855,8 @@ struct Canary<'a> {
     nonce: String,
     authorization: String,
     expires_ms: u64,
-    faucet: [String; 3],
+    /// Faucet authority, its public key, asset definition and amount.
+    faucet: [String; 4],
 }
 impl Canary<'_> {
     async fn operation(
@@ -824,19 +911,23 @@ impl Canary<'_> {
                 child.args([
                     "--faucet-authority",
                     &self.faucet[0],
-                    "--faucet-asset-id",
+                    "--faucet-authority-public-key",
                     &self.faucet[1],
-                    "--faucet-amount",
+                    "--faucet-asset-id",
                     &self.faucet[2],
+                    "--faucet-amount",
+                    &self.faucet[3],
                 ]);
             } else if operation == "final-canary" && prepare {
                 child.args([
                     "--predecessor-faucet-authority",
                     &self.faucet[0],
-                    "--predecessor-faucet-asset-id",
+                    "--predecessor-faucet-authority-public-key",
                     &self.faucet[1],
-                    "--predecessor-faucet-amount",
+                    "--predecessor-faucet-asset-id",
                     &self.faucet[2],
+                    "--predecessor-faucet-amount",
+                    &self.faucet[3],
                 ]);
             }
             let file = if prepare {
@@ -920,6 +1011,7 @@ impl Canary<'_> {
                     AccountId::parse_encoded(&self.faucet[0])?,
                     self.faucet[1].parse()?,
                     self.faucet[2].parse()?,
+                    self.faucet[3].parse()?,
                 )?;
                 let response = client.post_prepared_account_faucet(
                     &prepared,
@@ -1095,6 +1187,104 @@ async fn spawn_provider_broker(
     })
 }
 
+const PROVIDER_RESTART_ORDER: [std::ops::Range<usize>; 2] = [1..4, 0..1];
+
+fn catalog_applied_here(
+    observed: &iroha_torii_shared::PipelineTransactionStatusResponse,
+    expected: &str,
+) -> Result<bool> {
+    ensure!(
+        observed.hash == expected && observed.scope == "local",
+        "provider activation observed the wrong catalog or scope"
+    );
+    match observed.status.kind.as_str() {
+        "Queued" | "Approved" | "Committed" => Ok(false),
+        "Applied" => {
+            ensure!(
+                observed.resolved_from == "state"
+                    && observed.status.block_height == Some(epoch_retention::PULSE_PARENT + 1),
+                "catalog activation requires exact pulse height in local State"
+            );
+            Ok(true)
+        }
+        _ => Err(eyre!(
+            "catalog failed during provider activation: {}",
+            observed.status.kind
+        )),
+    }
+}
+
+async fn wait_for_provider_quorum(
+    clients: &[iroha::client::Client],
+    catalog: HashOf<iroha_data_model::transaction::SignedTransaction>,
+    deadline: Instant,
+) -> Result<()> {
+    ensure!(clients.len() == 3, "missing provider quorum");
+    let expected = hex(catalog.as_ref());
+    let mut last = [false; 3];
+    timeout_at(deadline, async {
+        loop {
+            for (seen, client) in last.iter_mut().zip(clients) {
+                if let Some(observed) = client
+                    .with_request_deadline(deadline.into_std())
+                    .fetch_transaction_status_response_local(catalog)
+                    .await?
+                {
+                    *seen = catalog_applied_here(&observed, &expected)?;
+                } else {
+                    *seen = false;
+                }
+            }
+            if last.iter().all(|seen| *seen) {
+                eprintln!(
+                    "catalog applied at the mandatory pulse on all three activated validators"
+                );
+                return Ok::<_, eyre::Report>(());
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .wrap_err_with(|| {
+        format!("catalog did not reach local Applied before ingress restart: {last:?}")
+    })?
+}
+
+#[test]
+fn retain_ingress_until_exact_provider_quorum_applies_the_original_catalog() -> Result<()> {
+    use iroha_torii_shared::{PipelineTransactionStatus, PipelineTransactionStatusResponse};
+    assert_eq!(PROVIDER_RESTART_ORDER, [1..4, 0..1]);
+    let id = "ab".repeat(32);
+    let mut row = PipelineTransactionStatusResponse {
+        hash: id.clone(),
+        scope: "local".into(),
+        status: PipelineTransactionStatus {
+            kind: "Applied".into(),
+            block_height: Some(epoch_retention::PULSE_PARENT + 1),
+        },
+        resolved_from: "state".into(),
+    };
+    assert!(catalog_applied_here(&row, &id)?);
+    assert!(catalog_applied_here(&row, "other").is_err());
+    row.scope = "global".into();
+    assert!(catalog_applied_here(&row, &id).is_err());
+    row.scope = "local".into();
+    row.resolved_from = "cache".into();
+    assert!(catalog_applied_here(&row, &id).is_err());
+    row.resolved_from = "state".into();
+    row.status.block_height = Some(epoch_retention::PULSE_PARENT);
+    assert!(catalog_applied_here(&row, &id).is_err());
+    for kind in ["Queued", "Approved", "Committed"] {
+        row.status.kind = kind.into();
+        assert!(!catalog_applied_here(&row, &id)?);
+    }
+    for kind in ["Expired", "Rejected", "Unknown"] {
+        row.status.kind = kind.into();
+        assert!(catalog_applied_here(&row, &id).is_err());
+    }
+    Ok(())
+}
+
 async fn stage_initial_provider_brokers(
     directory: &Path,
     binary: &ResolvedProgram,
@@ -1122,6 +1312,7 @@ async fn stage_provider_brokers(
     bundle: &Value,
     dkg: &DisposableGenesisDkgOutput,
     roster: &[iroha_model_base::peer::PeerId],
+    indices: std::ops::Range<usize>,
 ) -> Result<(Vec<ProviderBroker>, Vec<PathBuf>)> {
     let providers = field(bundle, "providers")?
         .as_array()
@@ -1132,7 +1323,7 @@ async fn stage_provider_brokers(
     );
     let mut brokers = Vec::new();
     let mut paths = Vec::new();
-    for index in 0..4 {
+    for index in indices {
         let path = directory.join(format!("peer{index}.toml"));
         let native = config(&path)?;
         let seat = roster
@@ -1309,7 +1500,7 @@ fn native_finality_limits() -> NativeFinalityLimits {
     NativeFinalityLimits {
         block_bytes: 32 * 1024 * 1024,
         journal_bytes: 64 * 1024 * 1024,
-        block_count: 256,
+        block_count: FIXTURE_FINALITY_BLOCKS,
         allocated_bytes: 512 * 1024 * 1024,
     }
 }
@@ -1417,8 +1608,9 @@ fn verify_pulse(
     let parameters = manifest.effective_parameters()?;
     let epoch_length = parameters.sumeragi().epoch_length_blocks.get();
     ensure!(
-        epoch_length == epoch_retention::EPOCH_LENGTH,
-        "fixture must exercise the native catalog at the signed first mandatory pulse"
+        epoch_length == epoch_retention::EPOCH_LENGTH
+            && parameters.sumeragi().block_cadence_ms().get() == epoch_retention::CADENCE_MS,
+        "fixture must exercise the first native pulse on the signed SCCP schedule"
     );
     let pulse_height = epoch_length
         .checked_sub(1)
@@ -1623,7 +1815,7 @@ impl Runtime<'_> {
             .run
             .checked_add(1)
             .ok_or_else(|| eyre!("fixture run counter overflow"))?;
-        *self.peers = spawn_peers(self.directory, self.daemon, self.roster, self.run)?;
+        *self.peers = spawn_peers(self.directory, self.daemon, self.roster, self.run, 0..4)?;
         listeners_started(self.peers, self.api, deadline).await?;
         for index in 0..4 {
             ready(self.api + index, 200, deadline).await?;
@@ -1631,59 +1823,60 @@ impl Runtime<'_> {
         status_height(self.clients, deadline).await?;
         Ok(())
     }
-    async fn signed_snapshot_restart(&mut self, applied_height: u64) -> Result<()> {
+    async fn wait_for_signed_snapshot(&self, applied_height: u64) -> Result<()> {
         let snapshot_deadline = Instant::now() + Duration::from_secs(60);
         timeout_at(snapshot_deadline, async {
-            loop {
-                let mut complete = true;
-                for peer in 0..4 {
-                    let root = self.directory.join(format!("state/peer{peer}/snapshot"));
-                    let height = public_sequence::snapshot_height(&root)?;
-                    complete &= if let Some(height) = height {
-                        height >= applied_height && public_sequence::snapshot_log_contains_height(&peer_logs(self.directory, peer, self.run), "Successfully created a snapshot of state", height)?
-                    } else { false };
+            for peer in 0..4 {
+                let root = self.directory.join(format!("state/peer{peer}/snapshot"));
+                let logs = peer_logs(self.directory, peer, self.run);
+                while !public_sequence::published_snapshot(&logs, applied_height)?
+                    || public_sequence::snapshot_height(&root)? != Some(applied_height)
+                {
+                    sleep(Duration::from_millis(200)).await;
                 }
-                if complete { return Ok::<_, eyre::Report>(()); }
-                sleep(Duration::from_millis(200)).await;
             }
-        }).await.wrap_err("all validators must publish complete signed snapshots after the exact Applied transaction")??;
-        let restart = Instant::now() + PHASE_BUDGET;
-        self.peers.stop(restart).await?;
-        let heights = (0..4)
-            .map(|peer| {
-                public_sequence::snapshot_height(
-                    &self.directory.join(format!("state/peer{peer}/snapshot")),
-                )?
-                .ok_or_else(|| eyre!("snapshot disappeared during shutdown"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            heights.iter().all(|height| *height >= applied_height),
-            "shutdown snapshot regressed"
-        );
-        // Restart reconnects to each peer's still-running stock broker, which
-        // retains its original runtime signer.
-        self.restart(restart).await?;
-        timeout_at(restart, async {
-            loop {
-                let mut complete = true;
-                for (peer, &height) in heights.iter().enumerate() {
-                    let status = validator_status_until(&self.clients[peer], restart).await?;
-                    complete &= status.blocks >= height
-                        && public_sequence::snapshot_log_contains_height(
-                            &peer_logs(self.directory, peer, self.run),
-                            "Successfully loaded the state from a snapshot",
-                            height,
-                        )?;
-                }
-                if complete {
-                    return Ok::<_, eyre::Report>(());
-                }
-                sleep(Duration::from_millis(200)).await;
-            }
+            Ok::<_, eyre::Report>(())
         })
         .await
-        .wrap_err("native restart did not authenticate each retained signed snapshot")??;
+        .wrap_err_with(|| format!("all four validators must publish complete signed snapshots at height {applied_height}"))??;
+        Ok(())
+    }
+
+    async fn signed_snapshot_restart(&mut self, applied_height: u64) -> Result<()> {
+        use super::runtime_catalog_transition::real_custody::replayed_complete_history;
+
+        self.wait_for_signed_snapshot(applied_height).await?;
+        let restart = Instant::now() + PHASE_BUDGET;
+        self.peers.stop(restart).await?;
+        for peer in 0..4 {
+            let root = self.directory.join(format!("state/peer{peer}/snapshot"));
+            ensure!(
+                public_sequence::snapshot_height(&root)? == Some(applied_height),
+                "peer {peer} lost the signed snapshot at height {applied_height} during shutdown"
+            );
+        }
+        // The broker keeps its original signer. Core authenticates generations
+        // below the tip, but the baseline World commitment requires replay.
+        self.restart(restart).await?;
+        for peer in 0..4 {
+            let status = validator_status_until(&self.clients[peer], restart).await?;
+            let logs = peer_logs(self.directory, peer, self.run);
+            ensure!(
+                status.blocks == applied_height,
+                "peer {peer} restarted at {} instead of {applied_height}",
+                status.blocks
+            );
+            ensure!(
+                public_sequence::declined_world_only_snapshot(&logs)?,
+                "peer {peer} did not require native replay of a World-only snapshot at run {}",
+                self.run
+            );
+            ensure!(
+                replayed_complete_history(&logs, applied_height)?,
+                "peer {peer} did not replay from genesis through height {applied_height} at run {}",
+                self.run
+            );
+        }
         Ok(())
     }
 }
@@ -1727,13 +1920,24 @@ fn assert_native_routes(
             .lane_catalog
             .lanes()
             .iter()
-            .find(|lane| lane.id.as_u32() == 3)
-            .ok_or_else(|| eyre!("native public route lane absent"))?;
+            .find(|lane| lane.id.as_u32() == ROUTED_LANE)
+            .ok_or_else(|| eyre!("native test lane absent"))?;
+        ensure!(
+            lane.alias == ROUTED_SPACE
+                && lane.visibility == iroha_data_model::nexus::LaneVisibility::Public
+                && native
+                    .nexus
+                    .dataspace_catalog
+                    .entries()
+                    .iter()
+                    .any(|space| space.alias == ROUTED_SPACE && space.id == lane.dataspace_id),
+            "explicit route must select the public test lane and its data space"
+        );
         ensure!(
             selected.lane == lane.id
                 && selected.dataspace == Some(lane.dataspace_id)
                 && selected.matcher.instruction.is_none(),
-            "explicit account route changed native lane or data space"
+            "explicit account route changed native lane or dataspace"
         );
     }
     Ok(())
@@ -1787,17 +1991,22 @@ fn catalog_fixture(
             "four generated immutable catalog authorities differ"
         );
     }
+    use super::dataspace_deploy_cli::{DEPLOYMENT_ALIAS, operation_id};
+    let owner = client(&prepared.directory.join("deployment-owner.toml"), api)?;
+    let operation = operation_id(prepared.network_id, &owner.to_builder().account);
     let plan: Value = json::from_slice(&fs::read(
         prepared
             .directory
-            .join("paid-deployment/journal/clean-client-dpn/plan.json"),
+            .join("paid-deployment/journal")
+            .join(&operation)
+            .join("plan.json"),
     )?)?;
     let baseline: LaneLifecycleStatusV1 = json::from_value(field(&plan, "baseline")?.clone())?;
     let transition: NexusCatalogTransitionV1 =
         json::from_value(field(&plan, "catalog_transition")?.clone())?;
     transition.validate_structure()?;
     ensure!(
-        text(&plan, "operation_id")? == "clean-client-dpn"
+        text(&plan, "operation_id")? == operation
             && field(&plan, "baseline_overlay")?.is_null()
             && baseline.validate()? == first.configured_lane_catalog
             && baseline.catalog_hash
@@ -1808,31 +2017,18 @@ fn catalog_fixture(
         "retained paid transition is not bound to the exact native baseline"
     );
     ensure!(
-        baseline.lane_count == 4,
-        "paid fixture must start from the authenticated four-lane public catalog"
-    );
-    ensure!(
         transition.lane_additions.len() == 1
             && transition.lane_additions[0].id == LaneId::new(baseline.lane_count)
+            && transition.lane_additions[0].alias == DEPLOYMENT_ALIAS
             && transition.dataspace_additions.len() == 1
+            && transition.dataspace_additions[0].descriptor.alias == DEPLOYMENT_ALIAS
+            && transition.lane_additions[0].dataspace_id
+                == transition.dataspace_additions[0].descriptor.id
             && transition.manifest_additions.len() == 1,
         "paid fixture no longer has its exact single catalog addition"
     );
     let mut lanes = first.configured_lane_catalog.lanes().to_vec();
     lanes.extend(transition.lane_additions.clone());
-    ensure!(
-        lanes.iter().all(|lane| lane.id != LaneId::new(5))
-            && transition
-                .dataspace_additions
-                .iter()
-                .all(|data_space| data_space.descriptor.id != DataSpaceId::new(56_005))
-            && first
-                .configured_dataspace_catalog
-                .entries()
-                .iter()
-                .all(|data_space| { data_space.id != DataSpaceId::new(56_005) }),
-        "retained recovery addition IDs must remain unoccupied"
-    );
     let lane_count = lanes
         .iter()
         .map(|lane| lane.id.as_u32() + 1)
@@ -1889,7 +2085,7 @@ fn catalog_fixture(
         baseline_lanes: lanes.lanes().to_vec(),
         previous_runtime: Some(runtime),
         old_route: (old.id, old.dataspace_id),
-        added_lane: LaneId::new(5),
+        added_lane: LaneId::new(lanes.lane_count().get()),
         added_dataspace: DataSpaceId::new(56_005),
         grantee,
     })
@@ -1899,17 +2095,13 @@ async fn retained_catalog_recovery(
     runtime: &mut Runtime<'_>,
     prepared: &prepare::Prepared,
     peer_configs: &[PathBuf],
+    paid: super::runtime_catalog_transition::real_custody::paid::Deployment,
 ) -> Result<()> {
     use super::runtime_catalog_transition::real_custody::{
         CatalogScenario, replayed_complete_history,
     };
-    let mut scenario = CatalogScenario::begin(catalog_fixture(
-        prepared,
-        peer_configs,
-        runtime.clients,
-        runtime.api,
-    )?)
-    .await?;
+    let fixture = catalog_fixture(prepared, peer_configs, runtime.clients, runtime.api)?;
+    let mut scenario = CatalogScenario::begin(fixture, paid).await?;
     let replay_height = scenario.replay_height();
     let restart_deadline = Instant::now() + FUNCTIONAL_FINALITY_TIMEOUT;
     runtime.peers.stop(restart_deadline).await?;
@@ -1938,7 +2130,7 @@ async fn retained_catalog_recovery(
                 complete &= validator_status_until(&runtime.clients[peer], restart_deadline)
                     .await?
                     .blocks
-                    >= replay_height
+                    == replay_height
                     && replayed_complete_history(
                         &peer_logs(runtime.directory, peer, runtime.run),
                         replay_height,
@@ -1952,11 +2144,13 @@ async fn retained_catalog_recovery(
     })
     .await
     .wrap_err("all four validators must replay the authenticated complete Kura prefix")??;
+    // Publish a predecessor before its certifying successor is committed.
+    runtime.wait_for_signed_snapshot(replay_height).await?;
     let snapshot_height = scenario.after_full_replay().await?;
     runtime.signed_snapshot_restart(snapshot_height).await?;
-    scenario.after_snapshot_restore().await?;
+    scenario.after_snapshot_replay().await?;
     eprintln!(
-        "catalog expansion retained exact four-peer execution, committee and permission history through full replay and signed snapshot restore"
+        "catalog expansion retained exact four-peer execution, committee and permission history through full replay with and without signed snapshots"
     );
     Ok(())
 }
@@ -1969,28 +2163,43 @@ async fn both_public_sequences(
     let universal = client(&runtime.directory.join("client.toml"), runtime.api)?;
     let routed = client(routed_config, runtime.api)?;
     assert_native_routes(peer_configs, &universal, &routed)?;
-    set_snapshot_mode(peer_configs, "read_write")?;
-    runtime.restart(Instant::now() + PHASE_BUDGET).await?;
-    for (scope, client) in [("universal", universal), ("explicit PayNet", routed)] {
+    let tip = status_height(runtime.clients, Instant::now() + PHASE_BUDGET).await?;
+    runtime.signed_snapshot_restart(tip).await?;
+    for (scope, client) in [("universal", universal), ("explicit test lane", routed)] {
         let mut height = status_height(runtime.clients, Instant::now() + PHASE_BUDGET).await?;
         for sequence in 1..=3 {
             height =
                 public_sequence::submit_and_observe(&client, runtime.clients, sequence, height)
                     .await?;
-            if sequence == 2 {
+            if sequence == 1 {
+                runtime.wait_for_signed_snapshot(height).await?;
+            } else if sequence == 2 {
                 runtime.signed_snapshot_restart(height).await?;
             }
         }
         eprintln!(
-            "retained {scope} three-transaction contract passed on real custody, including all-four signed-snapshot restore and post-restart Applied"
+            "retained {scope} three-transaction contract passed on real custody, including all-four replay with signed snapshots and post-restart Applied"
         );
     }
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
-    run_fresh_custody_bootstrap().await
+#[test]
+fn four_peer_fresh_custody_bootstrap_reaches_mandatory_pulse() -> Result<()> {
+    // Tokio constructs and polls the full bootstrap future on the calling
+    // thread. Keep the extra stack local to that caller, including construction.
+    std::thread::Builder::new()
+        .name("fresh-custody-bootstrap".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()?
+                .block_on(run_fresh_custody_bootstrap())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 async fn run_fresh_custody_bootstrap() -> Result<()> {
@@ -2009,7 +2218,10 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     let kagami = binary("KAGAMI_BIN", BinaryKind::Kagami)?;
     let broker_binary = Program::IrohadDisposableBroker.resolve_skip_build()?;
     let workspace = runtime_workspace()?;
-    let (api, p2p, reservations) = reserve_ports()?;
+    let (api, p2p, mut reservations) = reserve_ports()?;
+    let https = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let https_port = https.local_addr()?.port();
+    reservations.push(https);
     let preparation_started = Instant::now();
     let preparation_deadline = preparation_started + PHASE_BUDGET;
     eprintln!(
@@ -2040,6 +2252,8 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         preparation_started.elapsed().as_secs_f64()
     );
     let directory = &prepared.directory;
+    let parent_origin = format!("https://127.0.0.1:{https_port}/");
+    let parent_root_der = configure_deployment_https(directory, https_port)?;
     // The running fixture uses the stock daemon and authenticated provider broker.
     // Qualify the shipping launcher separately against every exact generated
     // core-testnet config before any peer starts: its deployment profile guard
@@ -2093,7 +2307,7 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
     // an HTTP discovery response does not select faucet identity.
     let table: toml::Table = toml::from_str(&fs::read_to_string(directory.join("peer0.toml"))?)?;
     let faucet = &table["torii"]["faucet"];
-    let faucet = ["authority", "asset_definition_id", "amount"]
+    let mut faucet = ["authority", "asset_definition_id", "amount"]
         .map(|key| {
             faucet
                 .get(key)
@@ -2103,9 +2317,22 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         })
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    let faucet: [String; 3] = faucet
+    // The generated faucet authority is the fixture operator, whose public key
+    // the generated client config carries; the write-canary child and the
+    // replay policy bind it to the authority before use.
+    let client_table: toml::Table =
+        toml::from_str(&fs::read_to_string(directory.join("client.toml"))?)?;
+    let faucet_key = client_table
+        .get("account")
+        .and_then(|account| account.get("public_key"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| eyre!("native fixture operator public key absent"))?;
+    faucet.insert(1, faucet_key);
+    let faucet: [String; 4] = faucet
         .try_into()
         .map_err(|_| eyre!("faucet policy length"))?;
+    drop(client_table);
     drop(table);
     drop(reservations);
     // Native genesis generation is a separate bounded phase. Listener availability
@@ -2117,10 +2344,12 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         PHASE_BUDGET.as_secs_f64()
     );
     let mut brokers = stage_initial_provider_brokers(directory, &broker_binary).await?;
-    let mut peers = spawn_peers(directory, &daemon, &prepared.roster, 1)?;
+    let mut peers = spawn_peers(directory, &daemon, &prepared.roster, 1, 0..4)?;
     let mut outcome: Result<()> = async {
         listeners_started(&mut peers, api, startup).await?;
         wait_for_exact_height(&clients, 1, startup).await?;
+        // All four validators owe a pulse in this epoch. Before the ceremony
+        // they can process bootstrap work but cannot attest beacon custody.
         let signed_genesis = native_genesis_bundle(&prepared)?;
         let (_, genesis_epoch) = iroha_core::sumeragi::native_journal::authenticate_signed_genesis(
             &signed_genesis.signed_wire, prepared.network_id, native_finality_limits(),
@@ -2129,6 +2358,8 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
             "the first mandatory pulse requires the signed NPoS epoch");
         let first_pulse = genesis_epoch.authorization.last_height.checked_sub(1)
             .filter(|height| *height > 1).ok_or_else(|| eyre!("signed genesis has no future first mandatory pulse"))?;
+        ensure!(first_pulse == epoch_retention::PULSE_PARENT + 1,
+            "signed first mandatory pulse differs from the SCCP fixture schedule");
         let custody = readiness::Validators::new(directory, &clients, api, first_pulse)?;
         custody.await_phase(None, false, startup).await?;
         eprintln!("beacon fixture initial startup complete: elapsed={:.3}s", startup_started.elapsed().as_secs_f64());
@@ -2235,23 +2466,12 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         let restart = Instant::now() + PHASE_BUDGET;
         let install_height = submit_install(&clients[0], instruction, &certificate, restart).await?;
         wait_for_exact_height(&clients, install_height, restart).await?;
+        // Installing the public session does not activate any local signer.
         let installed: beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
             json::from_value(field(&bundle, "record")?.clone())?;
         let session = Some(installed.session.session_id);
         custody.await_phase(session, false, restart).await?;
         wait_for_exact_meshed_height(&clients, install_height, restart).await?;
-        let mut tip = install_height;
-        let anchor = first_pulse.checked_sub(1).ok_or_else(|| eyre!("missing pulse anchor"))?;
-        ensure!(tip <= anchor, "installed after the first pulse anchor");
-        while tip < anchor {
-            let next = tip + 1;
-            let applied = timeout_at(restart, public_sequence::submit_log_and_observe(
-                &clients[0], &clients, format!("funded beacon bootstrap carrier at height {next}"), tip,
-            )).await??;
-            ensure!(applied == next, "bootstrap carrier applied at {applied}, expected {next}");
-            wait_for_exact_meshed_height(&clients, next, restart).await?;
-            tip = applied;
-        }
         let peer_configs = (0..4).map(|index| directory.join(format!("peer{index}.toml"))).collect::<Vec<_>>();
         // The complete prior clean-client assertions run on real custody.
         // Their genuine operations cross the signed genesis's mandatory pulse.
@@ -2259,26 +2479,49 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
         // Deployment uses the generated genesis-authorized client. The fresh
         // public account remains the onboarding/faucet/canary actor and receives
         // no deployment administration permissions.
-        // The first paid catalog transaction is the sole entry at the signed first pulse.
+        // Exercise every intervening height with an actual account metadata
+        // update. Require the signed transaction in local and global State on
+        // all four peers before extending the prefix. No work may cross the
+        // first pulse, which belongs exclusively to the catalog transaction.
+        public_sequence::advance_to_pulse_parent(&clients, install_height).await?;
+        // The first paid catalog transaction executes at the required pulse.
         // Its bounded initial observation must remain pending without providers; recovery
         // resumes the same signed transaction and native dispatch claim.
-        let catalog_entrypoint_hash = super::dataspace_deploy_cli::run_paid_deployment(super::dataspace_deploy_cli::PaidDeploymentFixture {
-            binary: &cli, build_identity, config: &directory.join("client.toml"), operator: &directory.join("runtime/operator-signer.key"),
+        let paid = super::dataspace_deploy_cli::run_paid_deployment(super::dataspace_deploy_cli::PaidDeploymentFixture {
+            binary: &cli, build_identity, config: &directory.join("deployment-owner.toml"),
+            owner_key: &directory.join("runtime/deployment-owner.private_key"),
+            parent_origin: &parent_origin, parent_root_der: &parent_root_der,
+            operator: &directory.join("runtime/operator-signer.key"),
             root: &directory.join("paid-deployment"), genesis_wire: &genesis_wire,
-            genesis_public_key: &prepared.genesis_public_key, peer_configs: &peer_configs, clients: &clients, first_mandatory_pulse: first_pulse,
-        }, || async {
-            let recovery = Instant::now() + PHASE_BUDGET;
-            peers.stop(recovery).await?;
-            for broker in &mut brokers { broker.stop(recovery).await?; }
-            brokers.clear();
-            let (active_brokers, active_configs) = stage_provider_brokers(
-                directory, &broker_binary, &bundle, &dkg, &prepared.roster,
-            ).await?;
-            ensure!(active_configs == peer_configs, "provider restart changed validator configuration paths");
-            brokers = active_brokers;
-            peers = spawn_peers(directory, &daemon, &prepared.roster, 2)?;
-            listeners_started(&mut peers, api, recovery).await?;
+            genesis_public_key: &prepared.genesis_public_key, peer_configs: &peer_configs, clients: &clients,
+        }, async |catalog, recovery| {
+            // The ordinary pending queue is local to its process. Leave the
+            // authenticated ingress and broker running while a quorum loads
+            // its real custody. No signer has two live brokers.
+            for group in PROVIDER_RESTART_ORDER {
+                let recovery = recovery.min(Instant::now() + PHASE_BUDGET);
+                let at = group.start;
+                let mut retired = Peers { children: peers.children.drain(group.clone()).collect() };
+                retired.stop(recovery).await?;
+                for mut broker in brokers.drain(group.clone()) { broker.stop(recovery).await?; }
+                let (active_brokers, active_configs) = stage_provider_brokers(
+                    directory, &broker_binary, &bundle, &dkg, &prepared.roster, group.clone(),
+                ).await?;
+                ensure!(active_configs == peer_configs[group.clone()], "provider restart changed validator configuration paths");
+                brokers.splice(at..at, active_brokers);
+                let active = spawn_peers(directory, &daemon, &prepared.roster, 2, group.clone())?;
+                peers.children.splice(at..at, active.children);
+                listeners_started(&mut peers, api, recovery).await?;
+                if at != 0 {
+                    for offset in 1..4 { ready(api + offset, 200, recovery).await?; }
+                    // Only ordinary gossip may carry the original pending
+                    // transaction. Require actual State publication before
+                    // retiring the last process that saw its admission.
+                    wait_for_provider_quorum(&clients[1..], catalog, recovery).await?;
+                }
+            }
             custody.await_phase(session, true, recovery).await?;
+            // Basic doctor requires positive readiness, including custody.
             let mut doctor = command(&cli, directory)?;
             doctor.args(["--machine", "taira", "doctor", "--scope", "basic", "--public-root", &format!("http://127.0.0.1:{api}"), "--json"]);
             let doctor_deadline = (Instant::now() + Duration::from_secs(60)).min(recovery);
@@ -2287,13 +2530,14 @@ async fn run_fresh_custody_bootstrap() -> Result<()> {
             ensure!(doctor_report.get("status").and_then(Value::as_str) == Some("ok")
                 && doctor_report.get("scope").and_then(Value::as_str) == Some("basic"),
                 "basic public doctor omitted its successful scope");
-            // The retained catalog can now commit at the first mandatory pulse.
+            // The CLI must still authenticate the retained catalog on all four peers.
             Ok(())
         }).await?;
+        let catalog_entrypoint_hash = paid.phases[0].hash_as_entrypoint();
         {
             let mut runtime = Runtime { directory, daemon: &daemon, roster: &prepared.roster,
                 api, clients: &clients, peers: &mut peers, run: 2 };
-            retained_catalog_recovery(&mut runtime, &prepared, &peer_configs).await?;
+            retained_catalog_recovery(&mut runtime, &prepared, &peer_configs, paid).await?;
             both_public_sequences(&mut runtime, &peer_configs, &prepared.routed_client).await?;
         }
         epoch_retention::verify_boundary_chain(

@@ -12,17 +12,41 @@ use std::num::NonZeroU64;
 /// Gas the caller signs for one sample invocation; the artifact derives no budget.
 const SAMPLE_GAS_LIMIT: u64 = 20_000_000;
 fn fee_payment_with_gas_limit(bytecode: &IvmBytecode) -> Result<FeePaymentIntent> {
-    ivm::ProgramMetadata::parse_for_profile(
-        bytecode.as_ref(),
-        ivm::IvmProfileId::declared(bytecode.as_ref())
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .wrap_err("parse IVM program metadata")?;
+    ivm::ProgramMetadata::parse(bytecode.as_ref()).wrap_err("parse IVM program metadata")?;
     Ok(FeePaymentIntent::authority(
         Vec::new(),
         NonZeroU64::new(SAMPLE_GAS_LIMIT),
     ))
 }
+
+#[test]
+fn query_samples_require_the_ordinary_profile_and_caller_gas() -> Result<()> {
+    for sample in [
+        "query_assets_and_save_cursor",
+        "smart_contract_can_filter_queries",
+    ] {
+        let bytecode = load_sample_ivm(sample);
+        let verified = ivm::verify_contract_artifact(bytecode.as_ref())?;
+        assert_eq!(verified.metadata.max_cycles, 0);
+        assert_eq!(
+            fee_payment_with_gas_limit(&bytecode)?.gas_limit(),
+            NonZeroU64::new(SAMPLE_GAS_LIMIT)
+        );
+    }
+    let policy = ivm::SyscallPolicy::AbiV1RuntimeLifecycle;
+    let named = kotodama_lang::compiler::Compiler::new_with_options(
+        kotodama_lang::compiler::CompilerOptions {
+            host_policy: policy,
+            ..Default::default()
+        },
+    )
+    .compile_source("seiyaku Query { view fn read() authorize(anyone) -> int { 1 } }")
+    .expect("compile a valid named-policy fixture");
+    ivm::verify_contract_artifact_for_policy(&named, policy)?;
+    assert!(fee_payment_with_gas_limit(&IvmBytecode::from_compiled(named)).is_err());
+    Ok(())
+}
+
 /// Deploy the exact sample and delegate only its declared invocation and metadata effect.
 fn sample_contract_metadata(
     client: &iroha::blocking::Client,

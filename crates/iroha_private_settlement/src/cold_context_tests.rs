@@ -44,6 +44,15 @@ struct Source {
     proof: Option<PrivateSettlementContextsProofV1>,
     reads: AtomicUsize,
 }
+pub(crate) fn fixed_source(
+    proof: PrivateSettlementContextsProofV1,
+) -> Arc<dyn PrivateSettlementContextSource> {
+    Arc::new(Source {
+        proof: Some(proof),
+        reads: AtomicUsize::new(0),
+    })
+}
+
 impl PrivateSettlementContextSource for Source {
     fn fetch(
         &self,
@@ -74,22 +83,51 @@ impl PrivateSettlementContextSource for Source {
         })
     }
 }
+/// A wallet that serves only the governed openings it holds, by leg, and refuses every other
+/// call; it counts every call. A leg without a held opening is refused as unavailable.
 #[derive(Default)]
 struct RefusingWallet {
+    openings: Vec<(
+        PrivateSettlementPoolGovernanceV1,
+        PrivateSettlementAuditPolicyV1,
+    )>,
     open: AtomicUsize,
+    preflight: AtomicUsize,
     reserve: AtomicUsize,
+    reconcile: AtomicUsize,
 }
 impl PrivateSettlementWallet for RefusingWallet {
     fn open_policy(
         &self,
         _: &PrivateSettlementProofIntentV1,
-        _: u8,
+        leg: u8,
         _: &PrivateSettlementBusinessTerms,
     ) -> std::result::Result<PrivateSettlementRestrictedOpening, OneCallPrivateSettlementError>
     {
         self.open.fetch_add(1, Ordering::SeqCst);
+        let (governance, policy) = self.openings.get(usize::from(leg)).ok_or_else(|| {
+            OneCallPrivateSettlementError::Provider(eyre::eyre!(
+                "caller opening temporarily unavailable"
+            ))
+        })?;
+        Ok(PrivateSettlementRestrictedOpening {
+            governance: governance.clone(),
+            policy: policy.clone(),
+        })
+    }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        self.preflight.fetch_add(1, Ordering::SeqCst);
         Err(OneCallPrivateSettlementError::Provider(eyre::eyre!(
-            "caller opening temporarily unavailable"
+            "caller authorization sizing temporarily unavailable"
         )))
     }
     fn reserve_or_reopen(
@@ -111,7 +149,14 @@ impl PrivateSettlementWallet for RefusingWallet {
         _: &PrivateSettlementRequest,
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
+        self.reconcile.fetch_add(1, Ordering::SeqCst);
         panic!("a refused wallet opening cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("a refused wallet opening re-establishes no preflight refusal")
     }
 }
 fn row<K: norito::codec::Encode, V: norito::codec::Encode>(
@@ -135,11 +180,6 @@ pub fn context(
     let template = context_fixture(client.network_id(), client.account());
     let (material, _) = availability_material_fixture_v1(client.network_id(), client.account());
     let mut contexts = Vec::new();
-    let mut lanes = SumeragiLaneState::default();
-    let mut entries = std::collections::BTreeMap::new();
-    let mut add = |row: WorldStateSnapshotEntryV1| {
-        entries.insert((row.field_id.clone(), row.kind, row.key_hash), row);
-    };
     for leg in &material.manifest.legs {
         let mut proof = template.clone();
         let route = leg.route;
@@ -149,6 +189,25 @@ pub fn context(
         proof.pool.governance.pool_id = leg.pool_id;
         proof.pool.governance.asset_binding_commitment = leg.asset_binding_commitment;
         proof.pool.governance.audit_policy_digest = leg.audit_policy_digest;
+        contexts.push(proof);
+    }
+    bind_world_rows(&mut contexts);
+    (
+        PrivateSettlementContextsProofV1 { contexts },
+        material.manifest.proof_intent(),
+    )
+}
+
+pub(crate) fn bind_world_rows(
+    contexts: &mut [iroha_data_model::nexus::PrivateSettlementContextProofV1],
+) {
+    let mut lanes = SumeragiLaneState::default();
+    let mut entries = std::collections::BTreeMap::new();
+    let mut add = |row: WorldStateSnapshotEntryV1| {
+        entries.insert((row.field_id.clone(), row.kind, row.key_hash), row);
+    };
+    for proof in contexts.iter() {
+        let route = proof.pool.pool.route;
         let members = proof
             .committee_keys
             .iter()
@@ -174,7 +233,7 @@ pub fn context(
         });
         let key = PrivateSettlementPoolKeyV1 {
             route,
-            pool_id: leg.pool_id,
+            pool_id: proof.pool.pool.pool_id,
         };
         add(row(
             "world.private_settlement_governance",
@@ -198,13 +257,12 @@ pub fn context(
                 &original.record,
             ));
         }
-        contexts.push(proof);
     }
     add(WorldStateSnapshotEntryV1 {
         field_id: "world.parameters".into(),
         kind: WorldStateElementKindV1::Cell,
         key_hash: None,
-        value_hash: world_state_value_hash_v1(&template.parameters).unwrap(),
+        value_hash: world_state_value_hash_v1(&contexts[0].parameters).unwrap(),
     });
     add(WorldStateSnapshotEntryV1 {
         field_id: "world.sumeragi_lanes".into(),
@@ -213,15 +271,13 @@ pub fn context(
         value_hash: world_state_value_hash_v1(&lanes).unwrap(),
     });
     let entries = entries.into_values().collect::<Vec<_>>();
-    for proof in &mut contexts {
+    for proof in contexts {
         proof.lanes = lanes.clone();
         proof.pool.world.entries = entries.clone();
     }
-    (
-        PrivateSettlementContextsProofV1 { contexts },
-        material.manifest.proof_intent(),
-    )
 }
+/// The asset every cold fixture request names in each leg's business terms.
+const COLD_ASSET: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 pub fn request(
     client: &Client,
     proof: &PrivateSettlementContextsProofV1,
@@ -239,7 +295,11 @@ fn request_at_height(
         original.network_id,
         height,
         original.expiry_height,
-        original.sponsor.clone(),
+        original.sponsor().clone(),
+        original
+            .sponsor_policy()
+            .expect("intent sponsor policy binds")
+            .cloned(),
         original.public_fee_intent.clone(),
         original.reimbursement_terms_commitment,
         original.reimbursement_leg_ordinal,
@@ -248,7 +308,7 @@ fn request_at_height(
     .unwrap();
     let terms = (0..2)
         .map(|index| PrivateSettlementBusinessTerms {
-            asset: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
+            asset: COLD_ASSET.parse().unwrap(),
             payer: client.account().clone(),
             recipient: client.account().clone(),
             amount: 1,
@@ -269,7 +329,6 @@ fn request_at_height(
                 .collect();
             2
         ],
-        PrivateSettlementCapsulePaddingV1::KiB16,
         original
             .expiry_height
             .checked_add(
@@ -493,6 +552,18 @@ impl PrivateSettlementWallet for HeldWallet {
             "deliberately held wallet opening"
         )))
     }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("held opening never sizes an authorization")
+    }
     fn reserve_or_reopen(
         &self,
         _: Digest32,
@@ -512,6 +583,12 @@ impl PrivateSettlementWallet for HeldWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("a held wallet opening cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("a held wallet opening re-establishes no preflight refusal")
     }
 }
 
@@ -670,7 +747,12 @@ async fn private_onecall_all_public_intent_bindings_precede_every_wallet_effect(
             original.intent().network_id,
             original.intent().authority_context_height,
             original.intent().expiry_height,
-            original.intent().sponsor.clone(),
+            original.intent().sponsor().clone(),
+            original
+                .intent()
+                .sponsor_policy()
+                .expect("intent sponsor policy binds")
+                .cloned(),
             original.intent().public_fee_intent.clone(),
             original.intent().reimbursement_terms_commitment,
             original.intent().reimbursement_leg_ordinal,
@@ -683,7 +765,6 @@ async fn private_onecall_all_public_intent_bindings_precede_every_wallet_effect(
             original.0.schema,
             original.0.minimum_context_time_ms,
             original.0.endpoints.clone(),
-            original.0.padding,
             original.0.retention_height,
             original.0.max_carrier_bytes,
             original.0.max_artifact_bytes,
@@ -1019,6 +1100,18 @@ impl PrivateSettlementWallet for ClassifiedRefusingWallet {
         self.openings.fetch_add(1, Ordering::SeqCst);
         Err(self.cause.original())
     }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("operational refusal cannot size an original authorization")
+    }
     fn reserve_or_reopen(
         &self,
         _: Digest32,
@@ -1039,6 +1132,12 @@ impl PrivateSettlementWallet for ClassifiedRefusingWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("an original operational refusal cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("an operational refusal re-establishes no preflight refusal")
     }
 }
 
@@ -1173,6 +1272,7 @@ async fn private_onecall_original_failure_category_survives_store_reopen_without
 struct PrefixTransport {
     proofs: Vec<SumeragiFinalityProof>,
     reads: Mutex<Vec<u64>>,
+    busy_first: bool,
 }
 impl HttpTransport for PrefixTransport {
     fn send_blocking(&self, _: TransportRequest) -> eyre::Result<http::Response<Vec<u8>>> {
@@ -1191,7 +1291,17 @@ impl HttpTransport for PrefixTransport {
                 .expect("only finality acquisition is permitted")
                 .parse()
                 .unwrap();
-            self.reads.lock().unwrap().push(height);
+            let mut reads = self.reads.lock().unwrap();
+            reads.push(height);
+            if self.busy_first && reads.len() == 1 {
+                return Ok(http::Response::builder()
+                    .status(429)
+                    .header("x-iroha-reject-code", "query_capacity_exceeded")
+                    .header("retry-after", "1")
+                    .header("content-type", "application/json; charset=utf-8")
+                    .body(br#"{"code":"query_capacity_exceeded","message":"busy","details":{"retry_after_seconds":1}}"#.to_vec())?);
+            }
+            drop(reads);
             let proof = self
                 .proofs
                 .iter()
@@ -1227,6 +1337,164 @@ impl PrivateSettlementContextSource for SelectedCutSource {
     }
 }
 
+/// The transport serves only the certified block and panics on a context read. So the retained
+/// originals alone must carry preparation to the wallet, after the ordinary verification.
+#[tokio::test(flavor = "current_thread")]
+async fn retained_contexts_replace_only_the_second_read_and_never_its_verification() {
+    let mut native = NativeFinalityFixture::start("private-retained-context");
+    let genesis = native.verifier();
+    let mut builder =
+        client_with_base_url(&"http://retained.invalid/".parse().unwrap()).to_builder();
+    builder.network_id = native.network_id();
+    builder.chain = native.chain_id().parse().unwrap();
+    let client = builder.build().unwrap();
+    let (contexts, intent) = context(&client);
+    let block = native.block_with_submitted_work(native.next_header());
+    let finality =
+        native.certify_with_world_root(block, contexts.contexts[0].pool.world.root().unwrap());
+    let client = client
+        .to_builder()
+        .http_transport(Arc::new(FinalityTransport(finality)))
+        .build()
+        .unwrap();
+    let selectors = PrivateSettlementContextRequestV1 {
+        pools: intent
+            .legs
+            .iter()
+            .map(|leg| PrivateSettlementPoolKeyV1 {
+                route: leg.route,
+                pool_id: leg.pool_id,
+            })
+            .collect(),
+    };
+    // The operation reads at the height its own request names, not at the fixture's.
+    let height = request(&client, &contexts, &intent)
+        .intent()
+        .authority_context_height;
+    let retained =
+        RetainedPrivateSettlementContexts::new(height, selectors.clone(), contexts.clone());
+    assert_eq!(
+        retained.fetch(height, selectors.clone()).await.unwrap(),
+        contexts
+    );
+    let mut reordered = selectors.clone();
+    reordered.pools.reverse();
+    let mut fewer = selectors.clone();
+    fewer.pools.pop();
+    for (height, selectors) in [
+        (height - 1, selectors.clone()),
+        (height + 1, selectors.clone()),
+        (height, reordered),
+        (height, fewer),
+    ] {
+        assert!(matches!(
+            retained.fetch(height, selectors).await,
+            Err(OneCallPrivateSettlementError::Binding)
+        ));
+    }
+    let mut substituted = contexts.clone();
+    substituted.contexts[1].pool.pool.epoch += 1;
+    for (originals, reaches_wallet) in [(contexts.clone(), true), (substituted, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(RefusingWallet::default());
+        let operation = OneCallPrivateSettlementOperation::with_source(
+            client.account_client().unwrap(),
+            request(&client, &contexts, &intent),
+            Arc::new(FileWorkflowStorage::open_or_create(root.path().join("journals")).unwrap()),
+            Arc::new(
+                FilePrivateSettlementArtifacts::open(root.path().join("artifacts"), &[55; 32])
+                    .unwrap(),
+            ),
+            Arc::new(RetainedPrivateSettlementContexts::new(
+                height,
+                selectors.clone(),
+                originals,
+            )),
+            wallet.clone(),
+            genesis.clone(),
+        )
+        .unwrap();
+        let error = operation
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .unwrap_err();
+        // The source answered in both cases, so its own refusal cannot stand in for the
+        // verifier's. Only the test wallet refuses the verified originals.
+        assert!(
+            !matches!(error, OneCallPrivateSettlementError::Binding),
+            "{error:?}"
+        );
+        assert_eq!(
+            matches!(error, OneCallPrivateSettlementError::Provider(_)),
+            reaches_wallet,
+            "{error:?}"
+        );
+        assert_eq!(
+            wallet.open.load(Ordering::SeqCst),
+            usize::from(reaches_wallet)
+        );
+        assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_preparation_charges_refused_finality_get_before_settlement_handoff() {
+    let mut native = NativeFinalityFixture::start("private-prefix-busy");
+    let genesis = native.verifier();
+    let mut builder = client_with_base_url(&"http://prefix.invalid/".parse().unwrap()).to_builder();
+    builder.network_id = native.network_id();
+    builder.chain = native.chain_id().parse().unwrap();
+    let client = builder.build().unwrap();
+    let (context, intent) = context(&client);
+    let block = native.block_with_submitted_work(native.next_header());
+    let proof =
+        native.certify_with_world_root(block, context.contexts[0].pool.world.root().unwrap());
+    let transport = Arc::new(PrefixTransport {
+        proofs: vec![proof],
+        reads: Mutex::new(Vec::new()),
+        busy_first: true,
+    });
+    let client = client
+        .to_builder()
+        .http_transport(transport.clone())
+        .build()
+        .unwrap();
+    let source = Arc::new(Source {
+        proof: Some(context.clone()),
+        reads: AtomicUsize::new(0),
+    });
+    let wallet = Arc::new(RefusingWallet::default());
+    let root = tempfile::tempdir().unwrap();
+    let operation = OneCallPrivateSettlementOperation::with_source(
+        client.account_client().unwrap(),
+        request(&client, &context, &intent),
+        Arc::new(FileWorkflowStorage::open_or_create(root.path().join("journals")).unwrap()),
+        Arc::new(
+            FilePrivateSettlementArtifacts::open(root.path().join("artifacts"), &[54; 32]).unwrap(),
+        ),
+        source.clone(),
+        wallet.clone(),
+        genesis,
+    )
+    .unwrap();
+    let options = PrivateSettlementRunOptions {
+        max_finality_proof_reads: 3,
+        ..Default::default()
+    };
+    // Only the test wallet refuses, after successful authentication of the selected cut.
+    assert!(matches!(
+        operation.run(&options).await,
+        Err(OneCallPrivateSettlementError::Provider(_))
+    ));
+    let (verifier, remaining) = operation.driver.settlement_handoff(&options).unwrap();
+    assert_eq!(verifier.authenticated_height(), Some(2));
+    assert_eq!(remaining.max_finality_proof_reads, 1);
+    assert_eq!(*transport.reads.lock().unwrap(), [2, 2]);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(wallet.open.load(Ordering::SeqCst), 1);
+    assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn private_onecall_pending_prefix_advances_across_cold_genesis_restarts_past_read_budget() {
     cold_prefix_preparation(false).await;
@@ -1257,6 +1525,7 @@ async fn cold_prefix_preparation(prepare_only: bool) {
     let transport = Arc::new(PrefixTransport {
         proofs,
         reads: Mutex::new(Vec::new()),
+        busy_first: false,
     });
     let client = client
         .to_builder()
@@ -1606,6 +1875,18 @@ impl PrivateSettlementWallet for PanicTlsWallet {
         });
         panic!("original wallet panic with retained native TLS");
     }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("panicking opening never sizes an authorization")
+    }
     fn reserve_or_reopen(
         &self,
         _: Digest32,
@@ -1625,6 +1906,12 @@ impl PrivateSettlementWallet for PanicTlsWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("a panicking wallet opening cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("a panicking wallet opening re-establishes no preflight refusal")
     }
 }
 
@@ -1764,6 +2051,7 @@ async fn private_onecall_fresh_custody_uses_original_older_cut_from_newer_caller
     let transport = Arc::new(PrefixTransport {
         proofs: vec![selected],
         reads: Mutex::new(Vec::new()),
+        busy_first: false,
     });
     let client = client
         .to_builder()
@@ -1828,7 +2116,6 @@ fn request_with_local_limits(
         original.schema,
         original.minimum_context_time_ms,
         original.endpoints.clone(),
-        original.padding,
         original.retention_height,
         carrier,
         artifact,
@@ -1872,13 +2159,12 @@ fn private_onecall_local_limits_preserve_original_identity_but_semantic_terms_do
             } else {
                 source.schema
             },
-            source.minimum_context_time_ms,
-            source.endpoints.clone(),
             if changed == 2 {
-                PrivateSettlementCapsulePaddingV1::KiB64
+                source.minimum_context_time_ms + 1
             } else {
-                source.padding
+                source.minimum_context_time_ms
             },
+            source.endpoints.clone(),
             source.retention_height,
             source.max_carrier_bytes,
             source.max_artifact_bytes,
@@ -1953,9 +2239,101 @@ async fn private_onecall_larger_local_budget_reopens_original_round_after_capaci
     assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
 }
 
+/// Replace each cold fixture leg's public governance with a genuine revision: the fixture's
+/// audit policy (its 4 KiB class), active from height 1 in that leg's data space, mapped to
+/// [`COLD_ASSET`] for that leg's pool. The selected cut and the public intent commit the
+/// revision's digests; the World rows are rebound by the caller. Returns each leg's governed
+/// restricted opening in leg order.
+fn govern_cold_legs(
+    proof: &mut PrivateSettlementContextsProofV1,
+    intent: &mut PrivateSettlementProofIntentV1,
+    policy: &PrivateSettlementAuditPolicyV1,
+) -> Vec<(
+    PrivateSettlementPoolGovernanceV1,
+    PrivateSettlementAuditPolicyV1,
+)> {
+    (0_u8..)
+        .zip(&mut proof.contexts)
+        .map(|(index, member)| {
+            let leg = &mut intent.material.legs[usize::from(index)];
+            let mut body = policy.body.clone();
+            body.dataspace_id = leg.route.dataspace_id;
+            body.activation_height = 1;
+            let policy = PrivateSettlementAuditPolicyV1::new(body).unwrap();
+            let governance = PrivateSettlementPoolGovernanceV1::from_restricted_mapping(
+                leg.route,
+                leg.pool_id,
+                COLD_ASSET.parse().unwrap(),
+                [0x5B + index; 32],
+                &policy,
+                iroha_data_model::nexus::PrivateSettlementPoolGovernanceLifecycleV1 {
+                    governance_revision: 1,
+                    activation_height: 1,
+                    retirement_height: None,
+                },
+            )
+            .unwrap();
+            let body = &governance.body;
+            member.pool.governance =
+                iroha_data_model::nexus::PrivateSettlementPoolGovernanceProjectionV1 {
+                    version: body.version,
+                    route: body.route,
+                    pool_id: body.pool_id,
+                    asset_binding_commitment: body.asset_binding_commitment,
+                    audit_policy_digest: body.audit_policy_digest,
+                    audit_key_epoch: body.audit_key_epoch,
+                    lifecycle: body.lifecycle,
+                    governance_digest: governance.governance_digest,
+                    prior_revisions: Vec::new(),
+                };
+            member.pool.pool.restricted_pool_policy_digest = governance.governance_digest;
+            leg.asset_binding_commitment = body.asset_binding_commitment;
+            leg.audit_policy_digest = policy.policy_digest;
+            (governance, policy)
+        })
+        .collect()
+}
+
+/// One case of [`committed_padding_and_retention_refuse_before_original_wallet_effects`].
+#[derive(Clone, Copy, Debug)]
+enum ColdPolicyCase {
+    /// The original cut's governed mask excludes the class every leg's policy fixes.
+    ExcludedClass,
+    /// Control: the mask permits that class, so the openings pass and sizing is reached.
+    PermittedClass,
+    /// Both publicly committed class rows agree with their restricted originals.
+    PublishedClass,
+    /// A second pool's published class cannot stand in for the first pool's missing row.
+    MissingClass,
+    /// The signed cut publishes a different class for leg 1, still permitted by the mask.
+    SubstitutedClass,
+    /// The signed retention height is off by this many blocks.
+    Retention(i64),
+}
+
+/// CX1aq section 2, CX1an items 6 and 8 and CX1av. Every case's wallet holds the genuine
+/// governed opening of each leg. Under a mask that excludes the authenticated policy class,
+/// preparation opens leg 0's policy read-only and authenticates its digest, then refuses with
+/// the generic `Binding` before any private fit inspection, reservation or reconciliation; no
+/// leg proof starts and nothing is prepared or sent. The control case under the
+/// default mask passes both openings and reaches leg 0's sizing, which this wallet refuses;
+/// so the openings are genuine and the mask alone refuses the first case. A signed retention
+/// height off by one block is public and refuses before any wallet call.
 #[tokio::test(flavor = "current_thread")]
 async fn committed_padding_and_retention_refuse_before_original_wallet_effects() {
-    for insufficient_retention in [false, true] {
+    use iroha_data_model::nexus::{
+        PrivateSettlementCapsulePaddingV1, PrivateSettlementPaddingKeyV1,
+        PrivateSettlementPaddingRevisionV1,
+    };
+    for case in [
+        ColdPolicyCase::ExcludedClass,
+        ColdPolicyCase::PermittedClass,
+        ColdPolicyCase::PublishedClass,
+        ColdPolicyCase::MissingClass,
+        ColdPolicyCase::SubstitutedClass,
+        ColdPolicyCase::Retention(-1),
+        ColdPolicyCase::Retention(1),
+    ] {
         let mut native = NativeFinalityFixture::start("private-selected-policy-before-wallet");
         let genesis = native.verifier();
         let mut builder =
@@ -1963,33 +2341,94 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
         builder.network_id = native.network_id();
         builder.chain = native.chain_id().parse().unwrap();
         let client = builder.build().unwrap();
-        let (mut proof, intent) = context(&client);
-        if !insufficient_retention {
+        let (mut proof, mut intent) = context(&client);
+        let (material, _) = availability_material_fixture_v1(client.network_id(), client.account());
+        let class = material.audit_policy.body.capsule_padding;
+        let openings = govern_cold_legs(&mut proof, &mut intent, &material.audit_policy);
+        if matches!(case, ColdPolicyCase::ExcludedClass) {
             for member in &mut proof.contexts {
                 let mut policy =
                     iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
                         &member.parameters,
                     )
                     .unwrap();
-                policy.current_limits.capsule_padding_classes = 1;
+                assert!(policy.current_limits.permits_padding(class));
+                // The governed mask now excludes exactly the class the legs' policies fix.
+                let bit = match class {
+                    PrivateSettlementCapsulePaddingV1::KiB4 => 0,
+                    PrivateSettlementCapsulePaddingV1::KiB16 => 1,
+                    PrivateSettlementCapsulePaddingV1::KiB64 => 2,
+                    PrivateSettlementCapsulePaddingV1::KiB256 => 3,
+                };
+                policy.current_limits.capsule_padding_classes &= !(1 << bit);
+                assert!(!policy.current_limits.permits_padding(class));
                 member
                     .parameters
                     .set_parameter(iroha_data_model::parameter::Parameter::Custom(
                         policy.to_custom_parameter().unwrap(),
                     ));
-                let hash = world_state_value_hash_v1(&member.parameters).unwrap();
-                member
-                    .pool
-                    .world
-                    .entries
-                    .iter_mut()
-                    .find(|entry| entry.field_id == "world.parameters")
-                    .unwrap()
-                    .value_hash = hash;
+            }
+        }
+        bind_world_rows(&mut proof.contexts);
+        if matches!(
+            case,
+            ColdPolicyCase::PublishedClass
+                | ColdPolicyCase::MissingClass
+                | ColdPolicyCase::SubstitutedClass
+        ) {
+            // Every leg authenticates the same full World. Re-certify that cut below
+            // so these cases reach the opening check with genuinely valid finality.
+            let mut entries = proof.contexts[0].pool.world.entries.clone();
+            for (index, context) in proof.contexts.iter().enumerate() {
+                if index == 0 && matches!(case, ColdPolicyCase::MissingClass) {
+                    continue;
+                }
+                let projection = &context.pool.governance;
+                let governance = projection.current_public_revision();
+                let capsule_padding = match (case, index) {
+                    (ColdPolicyCase::SubstitutedClass, 1) => {
+                        let substitute = match class {
+                            PrivateSettlementCapsulePaddingV1::KiB4 => {
+                                PrivateSettlementCapsulePaddingV1::KiB16
+                            }
+                            _ => PrivateSettlementCapsulePaddingV1::KiB4,
+                        };
+                        // Isolate the opening mismatch from the mask rejection case.
+                        let policy =
+                            iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
+                                &context.parameters,
+                            )
+                            .unwrap();
+                        assert_ne!(substitute, class);
+                        assert!(policy.current_limits.permits_padding(substitute));
+                        substitute
+                    }
+                    _ => class,
+                };
+                entries.push(row(
+                    "world.private_settlement_padding",
+                    &PrivateSettlementPaddingKeyV1 {
+                        pool: PrivateSettlementPoolKeyV1 {
+                            route: projection.route,
+                            pool_id: projection.pool_id,
+                        },
+                        revision: governance.lifecycle.governance_revision,
+                    },
+                    &PrivateSettlementPaddingRevisionV1 {
+                        governance,
+                        capsule_padding,
+                    },
+                ));
+            }
+            entries.sort_by(|a, b| {
+                (&a.field_id, a.kind, a.key_hash).cmp(&(&b.field_id, b.kind, b.key_hash))
+            });
+            for member in &mut proof.contexts {
+                member.pool.world.entries.clone_from(&entries);
             }
         }
         let mut original = request(&client, &proof, &intent);
-        if insufficient_retention {
+        if let ColdPolicyCase::Retention(retention_offset) = case {
             let selected = &original.0;
             original = OneCallPrivateSettlementRequest::new(
                 selected.intent.clone(),
@@ -1997,8 +2436,10 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
                 selected.schema,
                 selected.minimum_context_time_ms,
                 selected.endpoints.clone(),
-                selected.padding,
-                selected.retention_height - 1,
+                selected
+                    .retention_height
+                    .checked_add_signed(retention_offset)
+                    .unwrap(),
                 selected.max_carrier_bytes,
                 selected.max_artifact_bytes,
                 selected.max_total_artifact_bytes,
@@ -2008,6 +2449,39 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
         let block = native.block_with_submitted_work(native.next_header());
         let finality =
             native.certify_with_world_root(block, proof.contexts[0].pool.world.root().unwrap());
+        // Reopened artifacts have no fresh wallet opening. Exercise the
+        // pre-cache class check independently on the very same certified cut.
+        let verified = genesis.clone().verify(&finality).unwrap();
+        for (index, (member, (_, policy))) in proof.contexts.iter().zip(&openings).enumerate() {
+            let leg = &original.intent().legs[index];
+            let selected = member
+                .verify(
+                    original.intent().network_id,
+                    original.0.schema,
+                    PrivateSettlementPoolKeyV1 {
+                        route: leg.route,
+                        pool_id: leg.pool_id,
+                    },
+                    &verified,
+                )
+                .unwrap();
+            assert_eq!(
+                policy.computed_policy_digest().unwrap(),
+                selected.pool_cut().governance().audit_policy_digest
+            );
+            let checked = preparation::check_policy_class(&selected, policy);
+            match (case, index) {
+                (ColdPolicyCase::ExcludedClass, _)
+                | (ColdPolicyCase::MissingClass, 0)
+                | (ColdPolicyCase::SubstitutedClass, 1) => {
+                    assert!(matches!(
+                        checked,
+                        Err(OneCallPrivateSettlementError::Binding)
+                    ));
+                }
+                _ => assert_eq!(checked.unwrap(), class),
+            }
+        }
         let client = client
             .to_builder()
             .http_transport(Arc::new(FinalityTransport(finality)))
@@ -2018,7 +2492,11 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
             proof: Some(proof),
             reads: AtomicUsize::new(0),
         });
-        let wallet = Arc::new(RefusingWallet::default());
+        let request_digest = original.0.digest;
+        let wallet = Arc::new(RefusingWallet {
+            openings,
+            ..RefusingWallet::default()
+        });
         let operation = OneCallPrivateSettlementOperation::with_source(
             client.account_client().unwrap(),
             original,
@@ -2032,15 +2510,64 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
             genesis,
         )
         .unwrap();
-        assert!(matches!(
-            operation
-                .prepare(&PrivateSettlementRunOptions::default())
-                .await,
-            Err(OneCallPrivateSettlementError::Binding)
-        ));
+        let Err(error) = operation
+            .prepare(&PrivateSettlementRunOptions::default())
+            .await
+        else {
+            panic!("selected policy must reject before any reservation");
+        };
+        // Read-only openings, sizing calls and reservations, in that order.
+        let calls = [
+            wallet.open.load(Ordering::SeqCst),
+            wallet.preflight.load(Ordering::SeqCst),
+            wallet.reserve.load(Ordering::SeqCst),
+        ];
+        match case {
+            ColdPolicyCase::ExcludedClass => {
+                assert!(
+                    matches!(error, OneCallPrivateSettlementError::Binding),
+                    "{error:?}"
+                );
+                assert_eq!(error.workflow_code(), WorkflowErrorCode::BindingMismatch);
+                assert_eq!(calls, [1, 0, 0], "leg 0's read-only opening only");
+            }
+            ColdPolicyCase::MissingClass | ColdPolicyCase::SubstitutedClass => {
+                assert!(
+                    matches!(error, OneCallPrivateSettlementError::Finality(_)),
+                    "{error:?}"
+                );
+                assert_eq!(error.workflow_code(), WorkflowErrorCode::ProofInvalid);
+                let opened = if matches!(case, ColdPolicyCase::MissingClass) {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(calls, [opened, 0, 0]);
+            }
+            ColdPolicyCase::PermittedClass | ColdPolicyCase::PublishedClass => {
+                assert!(
+                    matches!(error, OneCallPrivateSettlementError::Provider(_)),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    calls,
+                    [2, 1, 0],
+                    "both openings pass; leg 0's sizing refuses"
+                );
+            }
+            ColdPolicyCase::Retention(_) => {
+                assert!(matches!(
+                    error,
+                    OneCallPrivateSettlementError::RetentionPolicy
+                ));
+                assert_eq!(error.workflow_code(), WorkflowErrorCode::InvalidInput);
+                assert_eq!(wallet.open.load(Ordering::SeqCst), 0);
+                assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
+            }
+        }
+        assert_eq!(wallet.reconcile.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::preparation::proof_starts(request_digest), 0);
         assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet.open.load(Ordering::SeqCst), 0);
-        assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);
         let journal = operation.handle.journal_snapshot().unwrap().unwrap();
         assert!(journal.steps.iter().all(|step| step.transaction.is_none()));
         assert!(
@@ -2083,6 +2610,110 @@ fn ironwood_onecall_schema_policy_is_explicit_and_bound_before_sharing() {
 }
 
 #[test]
+fn onecall_account_batch_binds_the_complete_plan_once_before_sharing() {
+    use iroha_data_model::{
+        asset::{AssetDefinitionId, AssetId},
+        nexus::account_bridge::{
+            PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1,
+            private_settlement_account_pools_v1,
+        },
+        prelude::Quantity,
+    };
+    let client = client_with_base_url(&"http://context.invalid/".parse().unwrap());
+    let (proof, original) = context(&client);
+    let asset = |seed: u8| {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x40 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        AssetDefinitionId::from_uuid_bytes(bytes).unwrap()
+    };
+    let assets = [asset(0x11), asset(0x22)];
+    // The plan names the account cohort pools, so the intent's legs must use them.
+    let mut intent = original.clone();
+    let routes = intent.legs.iter().map(|leg| leg.route).collect::<Vec<_>>();
+    let pools = private_settlement_account_pools_v1(intent.network_id, &routes, &assets).unwrap();
+    for (leg, pool) in intent.material.legs.iter_mut().zip(pools) {
+        leg.pool_id = pool;
+    }
+    let party = client.account().clone();
+    let row = |ticket: u8, asset: &AssetDefinitionId, amount: u32| PrivateSettlementAccountRowV1 {
+        ticket: [ticket; 32],
+        bucket: AssetId::new(asset.clone(), party.clone()),
+        atomic_scale: 0,
+        quantity: Quantity::from(amount),
+    };
+    let plan = PrivateSettlementAccountBatchV1 {
+        network_id: intent.network_id,
+        debits: vec![row(1, &assets[0], 700), row(2, &assets[1], 800)],
+        credits: vec![row(3, &assets[1], 800), row(4, &assets[0], 700)],
+    };
+
+    let plain = request(&client, &proof, &intent);
+    let bound = request(&client, &proof, &intent)
+        .with_account_batch(plan.clone())
+        .expect("a balanced plan over the cohort pools");
+    assert_eq!(bound.0.account_batch.as_ref(), Some(&plan));
+    assert_ne!(bound.0.exact_schema_digest, plain.0.exact_schema_digest);
+    assert_ne!(bound.0.digest, plain.0.digest);
+    assert_eq!(
+        bound.0.schemas, plain.0.schemas,
+        "the schema family is kept"
+    );
+    assert_eq!(bound.plan().request_context_digest, bound.0.digest);
+    assert_eq!(
+        request(&client, &proof, &intent)
+            .with_account_batch(plan.clone())
+            .unwrap()
+            .0
+            .digest,
+        bound.0.digest,
+        "the binding is deterministic"
+    );
+    let mut other_amounts = plan.clone();
+    other_amounts.debits[0].quantity = Quantity::from(701_u32);
+    other_amounts.credits[1].quantity = Quantity::from(701_u32);
+    assert_ne!(
+        request(&client, &proof, &intent)
+            .with_account_batch(other_amounts)
+            .unwrap()
+            .0
+            .digest,
+        bound.0.digest,
+        "every amount is bound"
+    );
+
+    let refused = |plan: PrivateSettlementAccountBatchV1| {
+        request(&client, &proof, &intent)
+            .with_account_batch(plan)
+            .is_err()
+    };
+    let mut foreign = plan.clone();
+    foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"another settlement network")),
+    );
+    assert!(refused(foreign), "another network");
+    let mut unbalanced = plan.clone();
+    unbalanced.credits[0].quantity = Quantity::from(801_u32);
+    assert!(refused(unbalanced), "an unbalanced plan");
+    assert!(
+        request(&client, &proof, &original)
+            .with_account_batch(plan.clone())
+            .is_err(),
+        "pools outside the plan's cohort"
+    );
+    let shared = request(&client, &proof, &intent);
+    let _holder = shared.clone();
+    assert!(
+        shared.with_account_batch(plan.clone()).is_err(),
+        "a shared request"
+    );
+    assert!(
+        bound.with_account_batch(plan).is_err(),
+        "a second plan on the same request"
+    );
+}
+
+#[test]
 fn ironwood_exact_schema_resumes_original_digest_independently_of_policy_setter_order() {
     let client = client_with_base_url(&"http://context.invalid/".parse().unwrap());
     let (proof, intent) = context(&client);
@@ -2110,6 +2741,94 @@ fn ironwood_exact_schema_resumes_original_digest_independently_of_policy_setter_
         );
         assert_eq!(reset.plan().request_context_digest, old_sdk_digest);
     }
+}
+
+/// CX1az Q2: the exact request digest and the expanded schema-set digest have distinct
+/// domains. Each is pinned against an independently assembled preimage: the exact digest under
+/// the unchanged request domain, and the expanded digest under its own domain over the sorted,
+/// deduplicated family. The expanded digest differs from the same preimage under the request
+/// domain.
+#[test]
+fn ironwood_expanded_schema_family_digest_has_its_own_domain() {
+    let client = client_with_base_url(&"http://context.invalid/".parse().unwrap());
+    let (proof, intent) = context(&client);
+    let original = request(&client, &proof, &intent);
+    let anchor = original.0.schema;
+    let business = original
+        .0
+        .terms
+        .iter()
+        .map(|t| {
+            let memo: Digest32 = *Hash::new(
+                [
+                    b"iroha:private-settlement:business-memo:v1\0".as_slice(),
+                    t.memo.as_slice(),
+                ]
+                .concat(),
+            )
+            .as_ref();
+            (
+                t.asset.clone(),
+                t.payer.clone(),
+                t.recipient.clone(),
+                t.amount,
+                t.reimbursement,
+                memo,
+            )
+        })
+        .collect::<Vec<_>>();
+    let encoded = norito::encode_canonical(&(
+        original.0.intent.clone(),
+        business,
+        anchor,
+        original.0.minimum_context_time_ms,
+        original.0.retention_height,
+    ))
+    .unwrap();
+    let exact: Digest32 = *Hash::new(
+        [
+            b"iroha:private-settlement:one-call-request:v1\0".as_slice(),
+            encoded.as_slice(),
+        ]
+        .concat(),
+    )
+    .as_ref();
+    assert_eq!(original.0.exact_schema_digest, exact);
+    assert_eq!(
+        request(&client, &proof, &intent)
+            .with_world_schemas(vec![anchor])
+            .unwrap()
+            .0
+            .digest,
+        exact
+    );
+
+    let successor = Hash::new(b"qualified successor schema");
+    let expanded = request(&client, &proof, &intent)
+        .with_world_schemas(vec![successor, anchor, successor])
+        .unwrap();
+    let mut family = vec![anchor, successor];
+    family.sort_unstable();
+    assert_eq!(expanded.0.schemas, family);
+    let encoded = norito::encode_canonical(&(exact, family)).unwrap();
+    let schema_set: Digest32 = *Hash::new(
+        [
+            b"iroha:private-settlement:one-call-request-schema-set:v1\0".as_slice(),
+            encoded.as_slice(),
+        ]
+        .concat(),
+    )
+    .as_ref();
+    assert_eq!(expanded.0.digest, schema_set);
+    let shared_domain: Digest32 = *Hash::new(
+        [
+            b"iroha:private-settlement:one-call-request:v1\0".as_slice(),
+            encoded.as_slice(),
+        ]
+        .concat(),
+    )
+    .as_ref();
+    assert_ne!(expanded.0.digest, shared_domain);
 }
 
 #[tokio::test(flavor = "current_thread")]

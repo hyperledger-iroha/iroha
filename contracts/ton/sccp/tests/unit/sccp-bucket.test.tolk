@@ -138,7 +138,10 @@ get fun `test unsolicited consume tails cannot reach recovery forwarding or mint
                         .endCell(),
                 }),
             );
-            expect(sent).toHaveTx({ to: dest, success: false });
+            // the bucket throws; the minter refuses this message, which cannot
+            // bounce, without aborting (§5.3.5)
+            val code = computeExitOf(sent.findTransaction({ to: dest })!);
+            expect((code != 0) & (code != 1)).toBeTrue();
             expect(
                 sent.findTransaction<SccpRecoveryAck>({ to: env.minter.address }) == null,
             ).toBeTrue();
@@ -256,7 +259,7 @@ get fun `test sccp_deploy_buckets takes 1 to 16 buckets on ton mainnet`() {
     expectOutcome(sendDeployBuckets(env, 1, grams("20")), SccpErrors.WrongChain);
     // chain identity comes before the count
     expectOutcome(sendDeployBuckets(env, 0, grams("20")), SccpErrors.WrongChain);
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     expect(env.minter.getSccpState().deployedBuckets).toEqual(0);
     val res = sendDeployBuckets(
         env,
@@ -599,7 +602,7 @@ get fun `test a bounced unconsume retains its operation across repeated funded r
         sendRetry(env, operationId + 100, env.minter.retryRequiredValue()),
         SccpErrors.WrongChain,
     );
-    setGlobalId(SCCP_TON_GLOBAL_ID);
+    setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
     val early = sendRetry(env, operationId, env.minter.retryRequiredValue());
     expect(early).toHaveSuccessfulTx<SccpRetry>({ to: env.minter.address });
     expect(early).toHaveTx<SccpRecoveryDispatch>({ to: bucket, success: false });

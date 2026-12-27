@@ -2,12 +2,12 @@
 
 ## Prometheus Targets
 
-Scrape the relay and orchestrator with the following labels:
-
 ```yaml
 - job_name: "soranet-relay"
+  authorization:
+    credentials_file: "/etc/prometheus/soranet-admin-token"
   static_configs:
-    - targets: ["relay-host:9898"]
+    - targets: ["127.0.0.1:9090"]
       labels:
         region: "testnet-t0"
         role: "relay"
@@ -19,20 +19,24 @@ Scrape the relay and orchestrator with the following labels:
         role: "orchestrator"
 ```
 
+The relay serves its metrics only on the loopback address `admin_listen` and only with the
+token of `admin_auth_token_path`. Scrape it from an agent on the same host. The second target
+is the metrics address of the program that runs the orchestrator.
+
 ## Required Dashboards
 
-1. `dashboards/grafana/soranet_testnet_overview.json` *(to be published)* — load the JSON, import variables `region` and `relay_id`.
-2. `dashboards/grafana/soranet_privacy_metrics.json` *(existing SNNet-8 asset)* — ensure the privacy bucket panels render without gaps.
+1. Import `dashboard_templates/soranet_testnet_overview.json` and bind the `Prometheus` data source.
+2. Import `dashboards/grafana/soranet_privacy_metrics.json` (SNNet-8 asset).
 
-## Alert Rules
+## Alerts
 
-Thresholds must match the playbook expectation:
+Check `alert_templates/soranet_testnet_rules.yml` with `promtool check rules` and name it in
+`rule_files` of Prometheus. Alertmanager needs these receivers:
 
-- `soranet_privacy_circuit_events_total{kind="downgrade"}` increase > 0 over 10 minutes triggers `critical`.
-- `sorafs_orchestrator_policy_events_total{outcome="brownout"}` > 5 per 30 minutes triggers `warning`.
-- `up{job="soranet-relay"}` == 0 for 2 minutes triggers `critical`.
+- `severity: critical` → governance on-call bridge.
+- `severity: warning` → testnet coordination channel.
 
-Load your rules into Alertmanager with the `testnet-t0` receiver; validate with `amtool check-config`.
+Validate the configuration of Alertmanager with `amtool check-config` before enabling production forwarding.
 
 ## Metrics Evaluation
 
@@ -43,12 +47,5 @@ cargo xtask soranet-testnet-metrics --input 07-metrics-sample.json --out metrics
 ```
 
 - Replace the sample file with your exported snapshot when running against live data.
+- The relay cannot see how long a client solves a puzzle. Measure `pow.p95_seconds` with your own client.
 - A `status = fail` result blocks promotion; resolve the highlighted check(s) before retrying.
-
-## Reporting
-
-Every week upload:
-
-- Query snapshots (`.png` or `.pdf`) showing PQ ratio, circuit success rate, and PoW solve histogram.
-- Prometheus recording rule output for `soranet_privacy_throttles_per_minute`.
-- A brief narrative describing any alerts that fired and mitigation steps (include timestamps).

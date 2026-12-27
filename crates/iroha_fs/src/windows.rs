@@ -89,6 +89,58 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(result)
 }
 
+/// Give Win32 an extended name only for a fully checked, normal local path.
+/// CreateDirectoryW has a shorter limit than CreateFileW. Keep the original
+/// spelling for retained identities, diagnostics and caller comparisons.
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    let mut units = wide(path.as_os_str())?;
+    // Includes the terminating NUL. Existing verbatim names need no conversion.
+    if units.len() <= 248 {
+        return Ok(units);
+    }
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid("absolute local drive path required"));
+    };
+    if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+        return Ok(units);
+    }
+    if !matches!(prefix.kind(), Prefix::Disk(_)) || parts.next() != Some(Component::RootDir) {
+        return Err(invalid("absolute local drive path required"));
+    }
+    // The verbatim namespace bypasses Win32 normalization. Do not give an
+    // alias, a device name or a dot component different semantics by adding it.
+    let mut root = prefix.as_os_str().to_owned();
+    root.push(r"\");
+    let mut checked = PathBuf::from(root);
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(invalid("normal native components required"));
+        };
+        checked.push(checked_name(name)?);
+    }
+    if checked.as_os_str() != path.as_os_str() {
+        return Err(invalid("expected a normalized native path"));
+    }
+    units.splice(..0, r"\\?\".encode_utf16());
+    Ok(units)
+}
+
+/// Convert a path for an API that passes its argument directly to Win32.
+/// Keep the original path for identity comparisons and diagnostics.
+///
+/// # Errors
+///
+/// Rejects embedded NULs and long paths that cannot safely be extended
+/// without changing their interpretation.
+pub fn native_long_path(path: &Path) -> io::Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
+
+    let mut units = wide_path(path)?;
+    units.pop(); // wide_path always appends the Win32 terminator.
+    Ok(PathBuf::from(OsString::from_wide(&units)))
+}
+
 mod user_directory;
 pub use crate::volume_observation::{observe_volume_identity, observe_volume_space};
 pub use user_directory::current_user_local_data_directory;
@@ -286,7 +338,9 @@ pub fn with_owner_security_attributes<R>(
     Ok(operation(from_mut(&mut attributes).cast()))
 }
 
-fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<()> {
+/// Validate the complete ACL and report whether the effective user owns the object.
+/// Only trusted system owners can return `Ok(false)`.
+fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<bool> {
     let user = UserSid::current()?;
     let mut owner = null_mut();
     let mut dacl: *mut ACL = null_mut();
@@ -308,7 +362,8 @@ fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(status.cast_signed()));
     }
     let _allocation = LocalAllocation(descriptor);
-    if !user.equals(owner) && (private || !is_system_sid(owner)) {
+    let current_owner = user.equals(owner);
+    if !current_owner && (private || !is_system_sid(owner)) {
         return Err(denied("native object has foreign ownership"));
     }
     if dacl.is_null() {
@@ -368,7 +423,7 @@ fn validate_acl(file: &File, private: bool, directory: bool) -> io::Result<()> {
             return Err(denied("native object grants another principal access"));
         }
     }
-    Ok(())
+    Ok(current_owner)
 }
 
 fn info<T: Default>(file: &File, class: i32) -> io::Result<T> {
@@ -428,6 +483,18 @@ pub(super) fn journal_snapshot(file: &File) -> io::Result<FileSnapshot> {
 }
 pub(super) fn validate_public_original(file: &File) -> io::Result<()> {
     snapshot(file, false, false).map(|_| ())
+}
+
+pub(super) fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Windows has no write barrier: every sync inside the commit is already durable.
+pub(super) fn durable_commit<T, E>(
+    work: impl FnOnce() -> Result<T, E>,
+    _flush_error: impl FnOnce(io::Error) -> E,
+) -> Result<T, E> {
+    work()
 }
 
 /// Windows publication syncs are write-through: an ordered sync is the durable `FlushFileBuffers`.
@@ -514,7 +581,7 @@ fn open_file(
     directory: bool,
     private_creation: bool,
 ) -> io::Result<File> {
-    let path = wide(path.as_os_str())?;
+    let path = wide_path(path)?;
     // Metadata-only opens do not participate in Windows sharing checks. A retained
     // no-delete-sharing ancestor therefore needs directory read access to pin its name.
     let access = access
@@ -978,13 +1045,15 @@ impl Directory {
     ) -> io::Result<NativeChildOutcome<Self>> {
         self.revalidate()?;
         let path = self.path().join(name);
-        if create {
+        let created = if create {
             match create_directory(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !exclusive => {}
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !exclusive => false,
                 Err(error) => return Err(error),
             }
-        }
+        } else {
+            false
+        };
         let file = match open_file(
             &path,
             FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
@@ -1001,7 +1070,12 @@ impl Directory {
         };
         snapshot(&file, private, true)?;
         validate_current_owner(&file)?;
-        sync_directory_metadata(&file)?;
+        // Match open_with_policy: order a new directory's creation, but never
+        // advance an existing directory's write time during another reader's
+        // inventory. Recovery callers request their own explicit sync.
+        if created {
+            sync_directory_metadata(&file)?;
+        }
         let mut links = self.links.clone();
         if links.len() >= 128 {
             return Err(invalid("private directory depth bound exceeded"));
@@ -1059,7 +1133,17 @@ impl Directory {
     }
 
     pub(super) fn open_build_input(&self, name: &OsStr) -> io::Result<RetainedFile> {
-        RetainedFile::open_build_input(self.clone(), name.to_owned())
+        self.open_counted_input(name)
+    }
+
+    pub(super) fn open_counted_input(&self, name: &OsStr) -> io::Result<RetainedFile> {
+        RetainedFile::open_with_links(
+            self.clone(),
+            name.to_owned(),
+            false,
+            false,
+            LinkPolicy::Counted,
+        )
     }
 
     pub(super) fn create_custody_writer(&self, name: &OsStr) -> io::Result<RetainedFile> {
@@ -1565,7 +1649,16 @@ impl Directory {
         self.sync()
     }
 
-    pub(super) fn rename_to_sibling(mut self, name: &OsStr, mode: PublishMode) -> io::Result<Self> {
+    pub(super) fn rename_to_sibling(self, name: &OsStr, mode: PublishMode) -> io::Result<Self> {
+        self.rename_to_sibling_with(name, mode, rename_handle)
+    }
+
+    fn rename_to_sibling_with(
+        mut self,
+        name: &OsStr,
+        mode: PublishMode,
+        mut rename: impl FnMut(&File, &Path, PublishMode) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if mode != PublishMode::CreateNew {
             return Err(invalid(
                 "directory publication requires an absent destination",
@@ -1614,9 +1707,10 @@ impl Directory {
         if identity(&publishing)? != id {
             return Err(changed());
         }
-        snapshot(&publishing, private, true)?;
         let destination = parent.path.join(name);
-        rename_handle(&publishing, &destination, mode)?;
+        self.publish_staged_directory(&publishing, private, name, || {
+            rename(&publishing, &destination, mode)
+        })?;
         sync_directory_metadata(&publishing)?;
         // DELETE authority is needed only for publication. Returning that handle would
         // conflict with ordinary readers that exclude delete sharing while traversing this
@@ -1645,9 +1739,60 @@ impl Directory {
         Ok(self)
     }
 
+    // NTFS can deny an otherwise authorized directory rename while a reader has a
+    // newly published child file open, including in owner-managed snapshot trees.
+    // Keep the same DELETE handle, original ACL policy and CreateNew destination.
+    fn publish_staged_directory(
+        &self,
+        source: &File,
+        private: bool,
+        name: &OsStr,
+        mut rename: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+            Storage::FileSystem::FILE_ADD_SUBDIRECTORY,
+        };
+
+        let original = snapshot(source, private, true)?;
+        for delay_ms in [1, 4, 16, 64] {
+            let Err(error) = rename() else { return Ok(()) };
+            if !matches!(
+                error.raw_os_error(),
+                Some(code) if code == ERROR_ACCESS_DENIED.cast_signed()
+                    || code == ERROR_SHARING_VIOLATION.cast_signed()
+            ) {
+                return Err(error);
+            }
+            // Check actual permission to add a directory before treating access
+            // denial as contention. The original parent remains pinned throughout.
+            let parent = open_file(
+                self.path(),
+                FILE_READ_ATTRIBUTES | FILE_ADD_SUBDIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                OPEN_EXISTING,
+                true,
+                false,
+            )?;
+            if identity(&parent)? != self.identity()? {
+                return Err(changed());
+            }
+            if self.child_reader_optional(name)?.is_some() {
+                return Err(error);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            self.revalidate()?;
+            if snapshot(source, private, true)? != original {
+                return Err(changed());
+            }
+        }
+        rename()
+    }
+
     // The public removal bracket owns full entry and every-result exit custody.
     pub(super) fn remove_private_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, true, None, LinkPolicy::Single)
+        self.remove_file_native(name, true, None, LinkPolicy::Single, |_| Ok(()))
+            .map(|removed| removed.is_some())
     }
 
     pub(super) fn remove_private_if_snapshot_native(
@@ -1655,15 +1800,22 @@ impl Directory {
         name: &OsStr,
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
-        self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
+        self.remove_file_native(name, true, Some(expected), LinkPolicy::Single, |_| Ok(()))
+            .map(|removed| removed.is_some())
     }
 
-    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::Single)
+    pub(super) fn remove_regular_native(
+        &self,
+        name: &OsStr,
+        expected: Option<&FileSnapshot>,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
+        self.remove_file_native(name, false, expected, LinkPolicy::Single, removed)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::Counted)
+        self.remove_file_native(name, false, None, LinkPolicy::Counted, |_| Ok(()))
+            .map(|removed| removed.is_some())
     }
 
     fn remove_file_native(
@@ -1672,7 +1824,8 @@ impl Directory {
         private: bool,
         expected: Option<&FileSnapshot>,
         links: LinkPolicy,
-    ) -> io::Result<bool> {
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
         let snapshot = |file: &File| {
             if private {
                 journal_snapshot(file)
@@ -1690,7 +1843,7 @@ impl Directory {
             false,
         ) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         let before = snapshot(&file)?;
@@ -1726,17 +1879,28 @@ impl Directory {
             return Err(changed());
         }
         drop(named);
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: this exact no-reparse regular file owns DELETE access and excludes
-        // write/delete sharing. Its full snapshot includes the admitted link count;
-        // only the explicit Cargo-output policy permits multiple initial links.
-        unsafe {
-            win_ok(SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                from_ref(&disposition).cast(),
-                native_size::<FILE_DISPOSITION_INFO>()?,
-            ))?;
+        if !private && links == LinkPolicy::Single {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx,
+            };
+            // Retire the directory entry even when a cooperating reader still holds its
+            // bytes. Ordinary delete-pending would keep an otherwise empty height alive.
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            };
+            // SAFETY: this admitted single-link original has DELETE access, excludes writers
+            // and other deleters, and is not a reparse point. Read-only protection remains.
+            unsafe {
+                win_ok(SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfoEx,
+                    from_ref(&disposition).cast(),
+                    native_size::<FILE_DISPOSITION_INFO_EX>()?,
+                ))?;
+            }
+        } else {
+            custody_io::dispose(&file)?;
         }
         if let Some(security) = &build_security {
             // NTFS decrements the admitted link count when disposition is set,
@@ -1756,8 +1920,9 @@ impl Directory {
             }
         }
         drop(file);
+        removed(before.0.id)?;
         sync_directory_metadata(&self.current().file)?;
-        Ok(true)
+        Ok(Some(before.0.id))
     }
 
     pub(super) fn reconcile_atomic_staging(
@@ -1981,10 +2146,6 @@ impl<D: Borrow<Directory>, N: AsRef<OsStr>> RetainedFile<D, N> {
         Ok(retained)
     }
 
-    fn open_build_input(directory: D, name: N) -> io::Result<Self> {
-        Self::open_with_links(directory, name, false, false, LinkPolicy::Counted)
-    }
-
     fn open_with_links(
         directory: D,
         name: N,
@@ -2126,7 +2287,7 @@ fn validate_current_owner(file: &File) -> io::Result<()> {
 }
 
 fn create_directory(path: &Path) -> io::Result<()> {
-    let path = wide(path.as_os_str())?;
+    let path = wide_path(path)?;
     with_owner_security_attributes(|attributes| {
         // SAFETY: terminated path and descriptor remain alive through creation.
         unsafe { win_ok(CreateDirectoryW(path.as_ptr(), attributes.cast())) }
@@ -2174,6 +2335,64 @@ fn sync_retained_directory_link(original: &Link) -> io::Result<()> {
     sync_directory_metadata(&writable)
 }
 
+impl OwnerDirectory {
+    /// Repair a possibly interrupted NTFS directory creation, from the original leaf to the root.
+    ///
+    /// As in directory creation, a write-through metadata change on each owned directory
+    /// orders its creation. Pre-existing system ancestors remain pinned and validated.
+    /// The observer runs before each step, including the trusted system prefix.
+    ///
+    /// # Errors
+    /// Refuses changed custody, any failed observation or any failed native barrier.
+    pub fn sync_owned_ancestry(
+        &self,
+        mut before: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.inner.require_current_owner()?;
+        for link in self.inner.links.iter().rev() {
+            before(&link.path)?;
+            if validate_acl(&link.file, link.private, true)? {
+                sync_retained_directory_link(link)?;
+            }
+        }
+        self.inner.require_current_owner()
+    }
+
+    /// Flush the exact regular file previously compared through this retained directory.
+    ///
+    /// Windows requires write access for a flush. Keep the original reader alive while
+    /// acquiring a matching handle that excludes writers and deletion. No bytes are written.
+    ///
+    /// # Errors
+    /// Refuses missing, changed or shared originals, lost custody and native flush errors.
+    pub fn sync_regular_file(
+        &self,
+        name: impl AsRef<OsStr>,
+        expected: crate::FileSnapshot,
+    ) -> io::Result<()> {
+        let name = checked_name(name.as_ref())?;
+        self.revalidate()?;
+        let file = open_file(
+            &self.path().join(name),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            OPEN_EXISTING,
+            false,
+            false,
+        )?;
+        let check = || {
+            if crate::FileSnapshot::of(&file, false)? != expected {
+                return Err(changed());
+            }
+            self.require_same_regular_file(name, &file)
+        };
+        check()?;
+        let result = file.sync_all();
+        let final_check = check();
+        result.and(final_check)
+    }
+}
+
 #[cfg(test)]
 mod retained_sync_tests;
 
@@ -2198,7 +2417,7 @@ fn rename_handle_with_policy(
     destination: &Path,
     mode: NativeRename,
 ) -> io::Result<()> {
-    let name = wide(destination.as_os_str())?;
+    let name = wide_path(destination)?;
     let name_bytes = (name.len() - 1)
         .checked_mul(2)
         .ok_or_else(|| invalid("native rename length overflow"))?;
@@ -2357,6 +2576,152 @@ mod tests {
             let _allocation = LocalAllocation(sid);
             assert_eq!(is_system_sid(sid), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn staged_directory_rename_survives_a_transient_child_reader_on_the_original_handle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = PrivateDirectory::open_or_create(temporary.path().join("private")).unwrap();
+        let stage = parent.create_child(temporary_name()).unwrap();
+        stage
+            .write_atomic("record", b"first", PublishMode::CreateNew)
+            .unwrap();
+        let path = stage.path().to_owned();
+        let id = stage.identity().unwrap();
+        let mut reader = Some(
+            open_file(
+                &path.join("record"),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                OPEN_EXISTING,
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        drop(stage);
+        let source = open_file(
+            &path,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+            true,
+            false,
+        )
+        .unwrap();
+        let original = snapshot(&source, true, true).unwrap();
+        assert_eq!(original.id, id);
+        let name = OsStr::new("published");
+        let destination = parent.path().join(name);
+        let mut attempts = 0;
+        parent
+            .inner
+            .publish_staged_directory(&source, true, name, || {
+                attempts += 1;
+                let result = rename_handle(&source, &destination, PublishMode::CreateNew);
+                if let Some(held) = reader.take() {
+                    assert!(matches!(
+                        result.as_ref().unwrap_err().raw_os_error(),
+                        Some(5 | 32)
+                    ));
+                    drop(held);
+                }
+                result
+            })
+            .unwrap();
+        assert!((2..=5).contains(&attempts));
+        drop(source);
+        let published = parent.open_child(name).unwrap();
+        assert_eq!(published.identity().unwrap(), id);
+        assert_eq!(published.read("record", 5).unwrap().as_slice(), b"first");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn owner_directory_rename_retries_on_the_same_handle_after_a_child_reader_closes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join(".snapshot-generation-original");
+        std::fs::create_dir(&path).unwrap();
+        let payload = path.join("payload");
+        std::fs::write(&payload, b"original").unwrap();
+        let stage = OwnerDirectory::open(&path).unwrap();
+        let id = stage.identity().unwrap();
+        assert!(!stage.inner.current().private);
+        let mut reader = Some(
+            open_file(
+                &payload,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                OPEN_EXISTING,
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        let mut first = None;
+        let mut attempts = 0;
+        let published = stage
+            .inner
+            .rename_to_sibling_with(
+                OsStr::new("published"),
+                PublishMode::CreateNew,
+                |source, destination, mode| {
+                    attempts += 1;
+                    assert_eq!(mode, PublishMode::CreateNew);
+                    let handle = source.as_raw_handle();
+                    assert_eq!(*first.get_or_insert(handle), handle);
+                    assert_eq!(identity(source).unwrap(), id);
+                    let result = rename_handle(source, destination, mode);
+                    if let Some(held) = reader.take() {
+                        assert!(matches!(
+                            result.as_ref().unwrap_err().raw_os_error(),
+                            Some(5 | 32)
+                        ));
+                        drop(held);
+                    }
+                    result
+                },
+            )
+            .unwrap();
+        assert!((2..=5).contains(&attempts));
+        assert!(!published.current().private);
+        assert_eq!(published.identity().unwrap(), id);
+        assert_eq!(
+            std::fs::read(published.path().join("payload")).unwrap(),
+            b"original"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn staged_directory_contention_never_overwrites_or_retries_changed_custody() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = PrivateDirectory::open_or_create(temporary.path().join("private")).unwrap();
+        let existing = parent.create_child("taken").unwrap();
+        let before = existing.inner.snapshot_directory().unwrap();
+        let stage = parent.create_child(temporary_name()).unwrap();
+        let source = &stage.inner.current().file;
+        for name in ["taken", "changed", "denied"] {
+            let mut calls = 0;
+            let result =
+                parent
+                    .inner
+                    .publish_staged_directory(source, true, OsStr::new(name), || {
+                        calls += 1;
+                        if name == "changed" {
+                            sync_directory_metadata(source).unwrap();
+                        }
+                        if name == "denied" {
+                            return Err(denied("private custody refused"));
+                        }
+                        Err(io::Error::from_raw_os_error(5))
+                    });
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+        }
+        assert_eq!(existing.inner.snapshot_directory().unwrap(), before);
+        assert!(parent.open_child_optional("changed").unwrap().is_none());
+        assert!(parent.open_child_optional("denied").unwrap().is_none());
     }
 
     #[test]
@@ -2552,6 +2917,33 @@ mod build_input_snapshot_tests {
 #[cfg(test)]
 mod private_child_parent_sharing_tests {
     use super::*;
+
+    #[test]
+    fn reopening_an_existing_child_keeps_its_inventory_snapshot() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = crate::OwnerDirectory::open(temporary.path()).unwrap();
+        let child = parent.create_private_child("journal").unwrap();
+        let observe = || snapshot(&child.inner.current().file, true, true).unwrap();
+        let original = observe();
+        assert_eq!(
+            parent.open_child("journal").unwrap().identity().unwrap(),
+            original.id
+        );
+        assert_eq!(observe(), original);
+        assert_eq!(
+            parent.ensure_child("journal").unwrap().identity().unwrap(),
+            original.id
+        );
+        assert_eq!(observe(), original);
+        let reopened = parent
+            .open_private_child_optional("journal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.identity().unwrap(), original.id);
+        assert_eq!(observe(), original);
+        reopened.sync().unwrap();
+        assert_ne!(observe().modified, original.modified);
+    }
 
     #[test]
     fn private_child_adds_one_handle_and_shares_the_complete_original_parent_chain() {

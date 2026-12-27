@@ -125,6 +125,8 @@ publication shell, replacing exhausted bookkeeping only after complete admission
 Refusal returns the original owner and input; intermediate edits stay private.
 Initial root and reader blocks retain their exact charges through reclamation.
 Exclusive checkpoints borrow current and saved-root values in either map mode.
+Only prepaid checkpoints retain a separate link to the parent's tracking
+buffers. Ordinary checkpoints have no displaced buffers to return on apply.
 Abort restores the original parent root without allocating; prepaid mode also
 restores its exact tracking buffers, including at full capacity. Nested apply
 keeps edits private; only the original writer can publish. A caught edit or
@@ -144,9 +146,14 @@ Real MV budget regressions exercise this public boundary. Production Storage
 uses the same B+tree engine for current and block-undo data, retaining both
 original generations through snapshots and publication retries. Ordinary block
 opening no longer deep-clones prior undo values before clearing them. Transactions
-retain both parent checkpoints and borrow their original preimages; abort restores
-both roots without inverse edits, allocation or cloning. Apply resolves both
-checkpoints only after checking failures and dropping transaction touch keys.
+retain both parent checkpoints and borrow their original preimages. Abort restores
+both roots without inverse edits, allocation or cloning. Ordinary transactions
+install the touch set and cleanup guard at the first attempted edit. Until then
+both checkpoints stay unopened. Applying an untouched child checks both cursors
+and verifies both guards are still deferred before advancing the parent’s applied
+count. Only borrows and scalars remain in this case, so the empty destructors
+are elided. Edited children release their touch keys under the failure guard
+before applying either checkpoint.
 Both retained checkpoint successors transfer before either retired allocation is
 destroyed; cleanup stays under the original parent failure guard.
 `Storage<K, V, Prepaid<P>>::try_new_admitted` constructs this same storage family

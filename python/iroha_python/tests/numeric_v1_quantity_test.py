@@ -16,7 +16,7 @@ from iroha_python.repo import (
     RepoCashLeg,
     RepoCollateralLeg,
 )
-from iroha_python.settlement import SettlementLeg
+from iroha_python.settlement import EscrowValue, OracleCondition, SettlementLeg
 
 
 def test_quantity_modules_do_not_load_native_crypto() -> None:
@@ -67,6 +67,29 @@ def test_asset_quantity_builder_boundary_is_exact_and_canonical() -> None:
         _normalize_quantity("1." + "0" * 10_000)
     with pytest.raises(ValueError):
         _normalize_quantity(1 << 511)
+
+
+@pytest.mark.parametrize("quantity", ["0", "12.5", "0." + "0" * 27 + "1", str((1 << 511) - 1)])
+def test_escrow_quantity_constructors_match_factories(quantity: str) -> None:
+    assert EscrowValue("Quantity", quantity) == EscrowValue.quantity(quantity)
+    assert OracleCondition(
+        "amount", "QuantityAtMost", quantity, "oracle@payments", 1
+    ) == OracleCondition.quantity_at_most("amount", quantity, "oracle@payments", order=1)
+
+
+@pytest.mark.parametrize(
+    "quantity",
+    ["-7", "01", "1.0", "1e3", "NaN", "0." + "0" * 28 + "1", str(1 << 511)],
+)
+def test_escrow_quantity_constructors_reject_invalid_strings(quantity: str) -> None:
+    with pytest.raises(ValueError):
+        EscrowValue("Quantity", quantity)
+    with pytest.raises(ValueError):
+        EscrowValue.quantity(quantity)
+    with pytest.raises(ValueError):
+        OracleCondition("amount", "QuantityAtMost", quantity, "oracle@payments", 1)
+    with pytest.raises(ValueError):
+        OracleCondition.quantity_at_most("amount", quantity, "oracle@payments", order=1)
 
 
 @pytest.mark.parametrize(

@@ -272,10 +272,8 @@ fn monetary_staking_keeps_all_values_exact_original_custody_and_codec_identity()
         assert_eq!(owner.get(), &expected);
         assert!(owner.belongs_to(&budget));
         assert!(!owner.belongs_to(&foreign));
-        let custody = &owner.custody;
-        let exact = custody.minimum.layout().size()
-            + custody.escrow.bytes().unwrap()
-            + custody.sink.bytes().unwrap();
+        // The accounts are IDs and retain nothing: the minimum is the only leaf.
+        let exact = owner.custody.minimum.layout().size();
         assert_eq!(
             budget.reserved_bytes(),
             exact,
@@ -308,24 +306,12 @@ fn monetary_fees_keep_all_rates_exact_array_ledger_and_original_custody() {
         assert!(owner.belongs_to(&budget));
         assert!(!owner.belongs_to(&foreign));
         let custody = &owner.custody;
-        let exact = custody.sink.bytes().unwrap()
-            + custody.sponsor.bytes().unwrap()
-            + custody
-                .rates
-                .iter()
-                .map(|charge| charge.layout().size())
-                .sum::<usize>()
-            + custody.exemptions.accounts.layout().size()
-            + Layout::array::<ControllerCustody>(custody.exemptions.identities.capacity())
-                .unwrap()
-                .size()
-            + custody
-                .exemptions
-                .identities
-                .as_slice()
-                .iter()
-                .map(|charge| charge.bytes().unwrap())
-                .sum::<usize>();
+        let exact = custody
+            .rates
+            .iter()
+            .map(|charge| charge.layout().size())
+            .sum::<usize>()
+            + custody.exemptions.accounts.layout().size();
         assert_eq!(
             budget.reserved_bytes(),
             exact,
@@ -385,19 +371,17 @@ fn monetary_original_peak_refusal_retries_same_source_and_refunds_partial_graph(
 }
 
 #[test]
-fn monetary_exemption_array_and_ledger_physical_refusals_keep_typed_allocator_error() {
+fn monetary_exemption_array_physical_refusal_keeps_typed_allocator_error() {
     let source = json::to_json(&fees().successful_claim_fee_exempt_authorities).unwrap();
-    for layout in [
-        Layout::array::<AccountId>(2).unwrap(),
-        Layout::array::<ControllerCustody>(2).unwrap(),
-    ] {
+    {
+        let layout = Layout::array::<AccountId>(2).unwrap();
         let budget = AllocationBudget::new(1 << 20);
         let (result, denied) = with_exact_allocation_denial(layout, || {
             document(&source, |p| {
                 decode_exemptions(p, &mut AdmittedDestination { budget: &budget })
             })
         });
-        assert!(denied, "requested original array/ledger is exercised");
+        assert!(denied, "the requested original array is exercised");
         assert!(
             matches!(result, Err(MonetaryJsonAdmissionError::Allocation(ChargedBufferError::Allocator { requested_bytes })) if requested_bytes == layout.size())
         );

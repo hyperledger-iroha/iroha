@@ -48,7 +48,7 @@ final class ConnectEnvelopeTests: XCTestCase {
             "ed25519\n",
             "\u{00A0}ed25519",
             "ed25519\u{00A0}",
-            "secp256k1",
+            "Secp256k1",
             "ed\t25519",
             "ed\u{200B}25519",
             "\u{0435}d25519",

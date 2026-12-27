@@ -247,9 +247,14 @@ fn stateful_privacy_refusal_retains_original_cause_and_forbids_settlement() {
     else {
         panic!("actual owner did not retain the original capacity source");
     };
-    let error =
-        StateBlock::validate_stateful_admission(&tx, &mut overlay, native, &policy_route, None)
-            .expect_err("unfinished privacy acquisition must stop admission");
+    let error = StateBlock::validate_stateful_admission(
+        &crate::executor::ExecutionFeeInput::new(&tx),
+        &mut overlay,
+        native,
+        &policy_route,
+        None,
+    )
+    .expect_err("unfinished privacy acquisition must stop admission");
     assert!(matches!(error, TransactionRejectionReason::Validation(_)));
     assert!(overlay.is_execution_deferred());
     let original = overlay

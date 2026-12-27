@@ -9,7 +9,7 @@
 // and 31, §11.4).
 
 /// `GLOBALID` (0xF835): the `global_id` of config parameter 19
-/// (TON mainnet = -239).
+/// (TON mainnet = -239, TON testnet = -3).
 // SAFETY: `GLOBALID` pops nothing and pushes one integer.
 @pure
 fun sccpGlobalId(): int

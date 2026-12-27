@@ -153,7 +153,7 @@ pub fn process(block: &mut StateBlock<'_>) -> Result<(), ExecutionOutputAttemptE
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sumeragi::test_chain::CertifiedTestChain;
     use crate::validation_fee::tests::{
@@ -164,7 +164,7 @@ mod tests {
 
     const NOW: u64 = 1_735_650_000_000;
 
-    fn archived_revision_fixture() -> CertifiedTestChain {
+    pub(crate) fn archived_revision_fixture() -> CertifiedTestChain {
         let (mut chain, mut binding) = signed_payout_lifecycle_registry_fixture();
         while chain.height() < 20 {
             chain.commit_at((chain.height() + 1) * 1_000, Vec::new());

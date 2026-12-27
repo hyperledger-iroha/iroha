@@ -42,8 +42,15 @@ class CommittedTransactionInclusionBridgeTest {
         }
         assertFailsWith<IllegalArgumentException> {
             CommittedTransactionInclusionBridge.finalizeCommittedTransactionQuery(
-                network, "wallet", transaction, 1, nonce, ByteArray(63),
+                network, "wallet", transaction, 1, nonce, ByteArray(32) { 9 }, ByteArray(63),
             )
+        }
+        for (key in listOf(ByteArray(0), ByteArray(31) { 9 }, ByteArray(33) { 9 })) {
+            assertFailsWith<IllegalArgumentException> {
+                CommittedTransactionInclusionBridge.finalizeCommittedTransactionQuery(
+                    network, "wallet", transaction, 1, nonce, key, ByteArray(64) { 1 },
+                )
+            }
         }
         assertFailsWith<IllegalArgumentException> {
             CommittedTransactionInclusionBridge.verify(

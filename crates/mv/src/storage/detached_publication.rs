@@ -64,13 +64,21 @@ impl<'a, K: Key, V: Value, M: MapMode + NodeCloning<K, V>> Role<'a, K, V, M> {
             }
         }
     }
+    // A failed validation has acquired a physical writer, but has not edited
+    // the original map. Terminal cleanup and recovery perform the exact same
+    // abort. Keep one pair of release and poison callbacks for each map type.
+    fn abort_acquired(
+        acquired: ReleaseGuard<'a, BptreeMapOwnedAcquisition<'a, K, V, M>>,
+        target: &BptreeMap<K, V, M>,
+        batch: &mut DeferredReleaseBatch,
+    ) -> BptreeMapOwned<K, V, M> {
+        acquired
+            .try_release_into_observed(batch, |a| a.abort(), || target.is_poisoned())
+            .unwrap_or_else(|_| unreachable!("original acquired map release source"))
+    }
     fn release(&mut self, target: &BptreeMap<K, V, M>, batch: &mut DeferredReleaseBatch) {
         *self = match std::mem::replace(self, Self::Empty) {
-            Self::Acquired(acquired) => Self::Owned(
-                acquired
-                    .try_release_into_observed(batch, |a| a.abort(), || target.is_poisoned())
-                    .unwrap_or_else(|_| unreachable!("original acquired map release source")),
-            ),
+            Self::Acquired(acquired) => Self::Owned(Self::abort_acquired(acquired, target, batch)),
             Self::Writer(writer) => Self::Abandoned {
                 _original: writer
                     .try_release_into_observed(
@@ -90,9 +98,7 @@ impl<'a, K: Key, V: Value, M: MapMode + NodeCloning<K, V>> Role<'a, K, V, M> {
     ) -> BptreeMapOwned<K, V, M> {
         match self {
             Self::Owned(original) => original,
-            Self::Acquired(acquired) => acquired
-                .try_release_into_observed(batch, |a| a.abort(), || target.is_poisoned())
-                .unwrap_or_else(|_| unreachable!("original acquired map release source")),
+            Self::Acquired(acquired) => Self::abort_acquired(acquired, target, batch),
             Self::Writer(writer) => writer
                 .try_release_into_observed(batch, |w| w.detach(), || target.is_poisoned())
                 .unwrap_or_else(|_| unreachable!("original map writer release source")),

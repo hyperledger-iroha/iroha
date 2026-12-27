@@ -39,6 +39,7 @@ fn identity(journal: &Journal, name: &str) -> iroha_fs::FileIdentity {
 #[test]
 fn native_relative_journal_reopens_and_serializes_the_original_lock() {
     const CHILD: &str = "IROHA_TEST_WINDOWS_RELATIVE_JOURNAL";
+    const COMPLETED: &str = "IROHA_WINDOWS_RELATIVE_JOURNAL_VERIFIED";
     if std::env::var_os(CHILD).is_some() {
         let journal = Journal::open(Path::new("fresh"), true).unwrap();
         assert_eq!(journal.path, std::env::current_dir().unwrap().join("fresh"));
@@ -60,6 +61,7 @@ fn native_relative_journal_reopens_and_serializes_the_original_lock() {
             reopened.read_json::<String>("retained.json").unwrap(),
             "original bytes"
         );
+        eprintln!("{COMPLETED}");
         return;
     }
     let temporary = tempfile::tempdir().unwrap();
@@ -74,11 +76,12 @@ fn native_relative_journal_reopens_and_serializes_the_original_lock() {
         .env(CHILD, "1")
         .output()
         .unwrap();
+    // Libtest also exits successfully when an exact selector matches no test.
+    let stderr = String::from_utf8_lossy(&child.stderr);
     assert!(
-        child.status.success(),
-        "{}\n{}",
+        child.status.success() && stderr.lines().filter(|line| *line == COMPLETED).count() == 1,
+        "{}\n{stderr}",
         String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
     );
 }
 
@@ -187,10 +190,10 @@ fn refresh_success_and_stale_expected_preserve_exact_current_original() {
 }
 
 #[test]
+#[ignore = "crash entry invoked by the native refresh recovery tests"]
 fn refresh_crash_child() {
-    let Some(path) = std::env::var_os("IROHA_TEST_WINDOWS_REFRESH_ROOT") else {
-        return;
-    };
+    let path = std::env::var_os("IROHA_TEST_WINDOWS_REFRESH_ROOT")
+        .expect("the parent must supply a private refresh journal");
     let stop = std::env::var("IROHA_TEST_WINDOWS_REFRESH_STEP").unwrap();
     let journal = Journal::open(Path::new(&path), false).unwrap();
     journal
@@ -216,7 +219,7 @@ fn crash(journal: Journal, step: Step) -> PathBuf {
     let test = concat!(module_path!(), "::refresh_crash_child");
     let test = test.split_once("::").unwrap().1;
     let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env("IROHA_TEST_WINDOWS_REFRESH_ROOT", &path)
         .env("IROHA_TEST_WINDOWS_REFRESH_STEP", format!("{step:?}"))
         .output()

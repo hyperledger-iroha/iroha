@@ -65,7 +65,7 @@ mod model {
         Dataspace(DataSpaceId),
     }
     /// Internal balance-bucket identifier for a concrete owner/scope bucket.
-    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Getters, Decode, Encode, IntoSchema)]
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Getters, Decode, IntoSchema)]
     #[getset(get = "pub")]
     #[norito(decode_fields)]
     #[derive(norito::NoritoSchema)]
@@ -78,6 +78,73 @@ mod model {
         /// Balance partition scope for this ownership bucket.
         #[norito(default)]
         pub scope: AssetBalanceScope,
+    }
+}
+
+/// Archived Norito representation of [`AssetId`].
+pub type ArchivedAssetId = norito::core::Archived<AssetId>;
+
+impl SerializePayload for AssetId {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        use crate::account::commitment::ACCOUNT_ID_LEN;
+        use norito::core::{EncodeValueDepthGuard, WireLayout, write_len_prefixed};
+
+        let _depth = EncodeValueDepthGuard::enter()?;
+        let Self {
+            account,
+            definition,
+            scope,
+        } = self;
+        if !norito::core::encode_work_accounting_active()
+            && !norito::core::decode_limits_active()
+            && norito::core::effective_decode_flags()
+                .unwrap_or_else(norito::core::default_encode_flags)
+                == WireLayout::Compact.code()
+        {
+            // In compact layout AccountId carries a u64 count followed by raw ID
+            // bytes. The UUID is a fixed array of individually framed bytes.
+            // Both lengths are single-byte varints. Keep the ordinary scope
+            // framing so its nesting check still precedes its length on streams.
+            const COUNT: usize = size_of::<u64>();
+            const ACCOUNT: usize = COUNT + ACCOUNT_ID_LEN;
+            const UUID_BYTES: usize = 16;
+            const DEFINITION: usize = 2 * UUID_BYTES;
+            // Pin both fixed widths at the borrow so a wire shape change requires
+            // revisiting the one-byte prefixes rather than silently narrowing them.
+            let account_bytes: &[u8; 50] = account.id_bytes().as_bytes();
+            let uuid: &[u8; UUID_BYTES] = &definition.aid_bytes;
+            let mut prefix = [0_u8; 1 + ACCOUNT + 1 + DEFINITION];
+            let (id, rest) = prefix.split_at_mut(1 + ACCOUNT);
+            id[0] = ACCOUNT as u8;
+            id[1..=COUNT].copy_from_slice(&(ACCOUNT_ID_LEN as u64).to_le_bytes());
+            id[1 + COUNT..].copy_from_slice(account_bytes);
+            rest[0] = DEFINITION as u8;
+            for (field, &byte) in rest[1..=DEFINITION].chunks_exact_mut(2).zip(uuid) {
+                field.copy_from_slice(&[1, byte]);
+            }
+            writer.write_array(&prefix)?;
+            norito::core::note_compact_len_emitted();
+        } else {
+            write_len_prefixed(writer, account)?;
+            write_len_prefixed(writer, definition)?;
+        }
+        write_len_prefixed(writer, scope)
+    }
+
+    fn encoded_len_hint(&self) -> Option<usize> {
+        use norito::core::{EncodeValueDepthGuard, add_framed_field_len};
+        let _depth = EncodeValueDepthGuard::enter().ok()?;
+        let n = add_framed_field_len(0, self.account.encoded_len_hint())?;
+        let n = add_framed_field_len(n, self.definition.encoded_len_hint())?;
+        add_framed_field_len(n, self.scope.encoded_len_hint())
+    }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        use norito::core::{EncodeValueDepthGuard, add_framed_field_len};
+        let _depth = EncodeValueDepthGuard::enter().ok()?;
+        let n = add_framed_field_len(0, self.account.encoded_len_exact())?;
+        let n = add_framed_field_len(n, self.definition.encoded_len_exact())?;
+        add_framed_field_len(n, self.scope.encoded_len_exact())
     }
 }
 
@@ -469,6 +536,152 @@ mod tests {
     fn checked_random_keypair() -> KeyPair {
         KeyPair::try_random().expect("generate checked asset id fixture keypair")
     }
+
+    // The same three field types in declaration order, using the ordinary derive.
+    #[derive(norito::SerializePayload)]
+    struct DerivedFields(AccountId, AssetDefinitionId, AssetBalanceScope);
+
+    fn asset_fields(scope: AssetBalanceScope) -> (AssetId, DerivedFields) {
+        let account = AccountId::from_id_bytes(
+            crate::account::commitment::AccountIdBytes::single_key(
+                iroha_crypto::Algorithm::Ed25519,
+                &[0xab; 32],
+            )
+            .unwrap(),
+        );
+        let definition = AssetDefinitionId::from_uuid_bytes([
+            0, 1, 0x7f, 0x80, 0xfe, 0xff, 0x4a, 7, 0xb8, 9, 10, 11, 12, 13, 14, 15,
+        ])
+        .unwrap();
+        (
+            AssetId::with_scope(definition.clone(), account.clone(), scope),
+            DerivedFields(account, definition, scope),
+        )
+    }
+
+    #[test]
+    fn asset_id_payload_matches_derived_fields_in_every_layout() {
+        use norito::core::{DecodeFlagsGuard, Encoder, WireLayout};
+        for scope in [
+            AssetBalanceScope::Global,
+            AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
+        ] {
+            let (id, fields) = asset_fields(scope);
+            for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                let _flags = DecodeFlagsGuard::enter(layout.code());
+                let mut expected = Vec::new();
+                fields
+                    .serialize(&mut Encoder::for_buffer(&mut expected))
+                    .unwrap();
+                let mut actual = Vec::new();
+                id.serialize(&mut Encoder::new(&mut actual)).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(id.encoded_len_hint(), fields.encoded_len_hint());
+                assert_eq!(id.encoded_len_exact(), fields.encoded_len_exact());
+                norito::codec::verify_exact_payload_with_layout(&id, &expected, layout).unwrap();
+                let frame = norito::encode_canonical_with_layout(&id, layout).unwrap();
+                let decoded: AssetId =
+                    norito::decode_canonical_with_layout(&frame, layout).unwrap();
+                assert_eq!(decoded, id);
+            }
+        }
+    }
+
+    #[test]
+    fn asset_id_payload_preserves_scoped_work_and_nesting() {
+        use norito::core::{
+            EncodeValueDepthGuard, EncodeWorkBudget, EncodeWorkLimits, Encoder,
+            MAX_VALUE_NESTING_DEPTH, with_bounded_encode_work, with_cumulative_encode_work,
+        };
+        let (id, fields) = asset_fields(AssetBalanceScope::Global);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 256,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: MAX_VALUE_NESTING_DEPTH,
+        };
+        let measure = |value: &dyn SerializePayload| {
+            let mut budget = EncodeWorkBudget::new(limits.max_byte_visits, limits.max_operations);
+            let mut bytes = Vec::new();
+            with_cumulative_encode_work(&mut budget, || {
+                with_bounded_encode_work(limits, || value.serialize(&mut Encoder::new(&mut bytes)))
+            })
+            .unwrap()
+            .unwrap();
+            (
+                bytes,
+                budget.remaining_byte_visits(),
+                budget.remaining_operations(),
+            )
+        };
+        let reference = measure(&fields);
+        assert_eq!(measure(&id), reference);
+        let visits = usize::MAX - reference.1;
+        let serializers: [&dyn SerializePayload; 2] = [&id, &fields];
+        for value in serializers {
+            let run = |max_byte_visits| {
+                let mut bytes = Vec::new();
+                with_bounded_encode_work(
+                    EncodeWorkLimits {
+                        max_byte_visits,
+                        ..limits
+                    },
+                    || value.serialize(&mut Encoder::new(&mut bytes)),
+                )
+            };
+            run(visits).unwrap();
+            assert!(matches!(
+                run(visits - 1),
+                Err(norito::core::BoundedEncodeWorkError::Refused(
+                    norito::core::EncodeWorkRefusal::ByteVisits
+                ))
+            ));
+        }
+        #[derive(Default)]
+        struct Writes(Vec<usize>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let trace = |value: &dyn SerializePayload| {
+            let mut writes = Writes::default();
+            value.serialize(&mut Encoder::new(&mut writes)).unwrap();
+            writes.0
+        };
+        assert!(trace(&id).len() < trace(&fields).len());
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(256), || {
+            assert_eq!(trace(&id), trace(&fields));
+        });
+        fn nested(
+            value: &dyn SerializePayload,
+            depth: usize,
+            sink: &mut dyn std::io::Write,
+        ) -> Result<(), norito::Error> {
+            if depth == 0 {
+                return value.serialize(&mut Encoder::new(sink));
+            }
+            let _depth = EncodeValueDepthGuard::enter()?;
+            nested(value, depth - 1, sink)
+        }
+        nested(&id, MAX_VALUE_NESTING_DEPTH - 2, &mut std::io::sink()).unwrap();
+        // A streaming sink with room for just the first two fields must
+        // observe scope depth refusal before any attempt to write its size.
+        for value in serializers {
+            let mut bytes = [0; 92];
+            let mut sink = bytes.as_mut_slice();
+            assert!(matches!(
+                nested(value, MAX_VALUE_NESTING_DEPTH - 1, &mut sink),
+                Err(norito::Error::NestingDepthExceeded { .. })
+            ));
+            assert!(sink.is_empty());
+        }
+    }
+
     #[test]
     fn debug_formats_without_recursion() {
         let kp = checked_random_keypair();

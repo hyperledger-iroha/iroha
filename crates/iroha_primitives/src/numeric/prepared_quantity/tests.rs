@@ -375,6 +375,66 @@ fn prepared_quantity_planning_cannot_replenish_nested_scope_and_fill_retains_ref
 }
 
 #[test]
+fn prepared_quantity_retires_exact_mantissa_before_rejecting_its_trailing_byte() {
+    use norito::core::{DecodeLimits, WireLayout, with_decode_limits_measured};
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _flags = DecodeFlagsGuard::enter(layout.code());
+        let valid = payload(BigInt::one(), 0);
+        let required = QuantityDecodePlan::decode_payload(&valid)
+            .unwrap()
+            .allocation_layout()
+            .size();
+        let (size, prefix) = norito::core::read_len_dyn_slice(&valid).unwrap();
+        let mut extra = valid.clone();
+        // Widen the first field, leaving a valid one-digit BigInt and scale.
+        // For this short length the low byte is first in all three layouts.
+        extra[0] += 1;
+        extra.insert(prefix + size, 0x55);
+        for bytes in [&valid, &extra] {
+            for allowance in [required - 1, required] {
+                let limits = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, allowance, 32);
+                let (ordinary, expected) =
+                    with_decode_limits_measured(limits, || Quantity::decode_from_slice(bytes));
+                let pool = AllocationBudget::new(required);
+                let (actual, work) = with_decode_limits_measured(limits, || {
+                    PreparedQuantityDecode::try_decode_payload(bytes, &pool)
+                });
+                assert_eq!(expected, work);
+                match (ordinary, actual) {
+                    (Ok((value, used)), Ok(owned)) => {
+                        assert_eq!(used, bytes.len());
+                        assert_eq!(owned.get(), &value);
+                        assert!(owned.belongs_to(&pool));
+                        assert_eq!(pool.reserved_bytes(), required);
+                    }
+                    (Err(ordinary), Err(QuantityDecodeAdmissionError::Codec(prepared))) => {
+                        assert_eq!(
+                            ordinary.decode_resource_error(),
+                            prepared.decode_resource_error()
+                        );
+                        if allowance == required {
+                            assert!(matches!(prepared, norito::Error::LengthMismatch));
+                        } else {
+                            assert!(prepared.is_decode_resource_limit());
+                        }
+                    }
+                    _ => panic!("canonical and prepared quantity outcomes diverged"),
+                }
+                assert_eq!(pool.reserved_bytes(), 0);
+            }
+            let short = AllocationBudget::new(required - 1);
+            assert!(matches!(
+                PreparedQuantityDecode::try_decode_payload(bytes, &short),
+                Err(QuantityDecodeAdmissionError::Allocation(
+                    ChargedBufferError::Admission(_)
+                ))
+            ));
+            assert_eq!(short.reserved_bytes(), 0);
+        }
+    }
+}
+
+#[test]
 fn one_pass_quantity_matches_canonical_values_rejections_and_exact_original_digits() {
     for flags in [0, header_flags::COMPACT_LEN] {
         let _flags = DecodeFlagsGuard::enter(flags);

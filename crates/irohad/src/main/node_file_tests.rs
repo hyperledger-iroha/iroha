@@ -366,6 +366,7 @@ fn generated_localnet_peers_pass_the_daemon_check_config_path() {
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("mode");
     let options = iroha_deploy::localnet::LocalnetOptions {
         perf_profile: None,
+        npos_epoch_blocks: None,
         peers: std::num::NonZeroU16::new(4).expect("non-zero"),
         seed: Some("irohad-localnet-data-dir".to_owned()),
         bind_host: "127.0.0.1".to_owned(),

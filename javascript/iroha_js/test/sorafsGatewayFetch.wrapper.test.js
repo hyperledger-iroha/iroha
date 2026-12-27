@@ -16,6 +16,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const MANIFEST_HEX = "aa".repeat(32);
+const MANIFEST_CID_HEX = "01711f20" + "ab".repeat(32);
 const PROVIDER_ID_HEX = "bb".repeat(32);
 const SECOND_PROVIDER_ID_HEX = "cc".repeat(32);
 const GATEWAY_PUBLIC_KEY_HEX = "dd".repeat(32);
@@ -140,7 +141,7 @@ function createStubResult() {
       telemetry_region: "iad-prod",
       gateway_manifest_provided: true,
       gateway_manifest_id: MANIFEST_HEX,
-      gateway_manifest_cid: MANIFEST_HEX,
+      gateway_manifest_cid: MANIFEST_CID_HEX,
       write_mode: "read-only",
       write_mode_enforces_pq: false,
       allow_implicit_metadata: false,
@@ -177,17 +178,18 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
   ];
 
   const options = {
-    manifestEnvelopeB64: "ZW52ZWxvcGU=",
-    manifestCidHex: MANIFEST_HEX,
+    // A full 64 KiB approval header must reach the native verifier unchanged.
+    manifestEnvelopeB64: Buffer.alloc(48 * 1024, 0x41).toString("base64"),
+    manifestCidHex: MANIFEST_CID_HEX,
     clientId: "ci-client",
     telemetryRegion: "ci-region",
     maxPeers: 4,
     retryBudget: 5,
     transportPolicy: "soranet-first",
     anonymityPolicy: "anon-guard-pq",
-    writeMode: "upload-pq-only",
+    writeMode: "read-only",
     policyOverride: {
-      transportPolicy: "soranet-strict",
+      transportPolicy: "direct-only",
       anonymityPolicy: "anon-strict-pq",
     },
     localProxy: {
@@ -200,7 +202,7 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
       circuitTtlHintSecs: 300,
       noritoBridge: { spoolDir: "/tmp/norito", extension: "norito" },
       carBridge: { cacheDir: "/tmp/car", extension: "car", allowZst: false },
-      kaigiBridge: { spoolDir: "/tmp/kaigi", extension: "norito", roomPolicy: "authenticated" },
+      kaigiBridge: { spoolDir: "/tmp/kaigi", extension: "norito", roomPolicy: "public" },
     },
     scoreboardOutPath: "/tmp/scoreboard.json",
     scoreboardNowUnixSecs: 1_700_000_000n,
@@ -208,6 +210,17 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
     scoreboardAllowImplicitMetadata: true,
   };
 
+  for (const roomPolicy of [undefined, "", "authenticated"]) {
+    const kaigiBridge = { ...options.localProxy.kaigiBridge, roomPolicy };
+    assert.throws(
+      () => sorafsGatewayFetch(MANIFEST_HEX, "sorafs.sf1@1.0.0", "[]", providers, {
+        ...options,
+        localProxy: { ...options.localProxy, kaigiBridge },
+        __nativeBinding: stubBinding,
+      }),
+      /roomPolicy must be `public`/,
+    );
+  }
   const result = sorafsGatewayFetch(MANIFEST_HEX, "sorafs.sf1@1.0.0", "[]", providers, { ...options, __nativeBinding: stubBinding });
 
   assert.equal(result.manifestIdHex, MANIFEST_HEX);
@@ -238,7 +251,7 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
   assert.equal(result.metadata.gatewayProviderCount, 2);
   assert.equal(result.metadata.providerMix, "gateway-only");
   assert.equal(result.metadata.gatewayManifestId, MANIFEST_HEX);
-  assert.equal(result.metadata.gatewayManifestCid, MANIFEST_HEX);
+  assert.equal(result.metadata.gatewayManifestCid, MANIFEST_CID_HEX);
   assert.equal(result.metadata.transportPolicy, "soranet-first");
   assert.equal(result.metadata.anonymityPolicy, "anon-guard-pq");
   assert.equal(result.metadata.writeMode, "read-only");
@@ -257,14 +270,16 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
   assert.equal(providerArgs[0].privacy_events_url, "https://gateway.test/privacy/events");
   assert.equal(providerArgs[1].provider_id_hex, SECOND_PROVIDER_ID_HEX);
   assert.equal(optionArg.telemetry_region, "ci-region");
+  assert.equal(optionArg.manifest_cid_hex, MANIFEST_CID_HEX);
+  assert.equal(optionArg.manifest_envelope_b64, options.manifestEnvelopeB64);
   assert(optionArg.local_proxy);
   assert.equal(optionArg.local_proxy.kaigi_bridge.spool_dir, "/tmp/kaigi");
-  assert.equal(optionArg.local_proxy.kaigi_bridge.room_policy, "authenticated");
+  assert.equal(optionArg.local_proxy.kaigi_bridge.room_policy, "public");
   assert.equal(optionArg.scoreboard_out_path, "/tmp/scoreboard.json");
   assert.equal(optionArg.scoreboard_now_unix_secs, 1_700_000_000n);
   assert.equal(optionArg.scoreboard_telemetry_label, "ci-fixture");
   assert.equal(optionArg.scoreboard_allow_implicit_metadata, true);
-  assert.equal(optionArg.write_mode, "upload-pq-only");
+  assert.equal(optionArg.write_mode, "read-only");
   const policyFixturePath = path.join(
     __dirname,
     "../../..",
@@ -274,9 +289,45 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
     "override.json",
   );
   const policyFixture = JSON.parse(fs.readFileSync(policyFixturePath, "utf8"));
-  assert.deepEqual(optionArg.policy_override, policyFixture.policy_override);
-  assert.equal(optionArg.policy_override.transport_policy, "soranet-strict");
+  assert.deepEqual(optionArg.policy_override, {
+    ...policyFixture.policy_override,
+    transport_policy: "direct-only",
+  });
   assert.equal(optionArg.policy_override.anonymity_policy, "anon-strict-pq");
+  for (const required of [
+    { transportPolicy: "soranet-strict", policyOverride: { transportPolicy: "direct-only" } },
+    { policyOverride: { transportPolicy: policyFixture.policy_override.transport_policy } },
+    { writeMode: "upload-pq-only" },
+  ]) {
+    assert.throws(
+      () => sorafsGatewayFetchWithBinding(stubBinding, MANIFEST_HEX, "sorafs.sf1@1.0.0", "[]", providers, required),
+      /requires an established SoraNet route/,
+    );
+  }
+  assert.equal(calls.length, 1);
+});
+
+test("sorafsGatewayFetch rejects noncanonical root CIDs before native dispatch", () => {
+  let calls = 0;
+  const stubBinding = { sorafsGatewayFetch: () => { calls += 1; return createStubResult(); } };
+  const providers = [PROVIDER_ID_HEX, SECOND_PROVIDER_ID_HEX].map((providerIdHex, i) => ({
+    name: `provider-${i}`, providerIdHex, gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+    baseUrl: "https://gateway.test/", streamTokenB64: "dG9rZW4=",
+  }));
+  for (const manifestCidHex of [
+    MANIFEST_HEX, "", null, 7, MANIFEST_CID_HEX.toUpperCase(),
+    ` ${MANIFEST_CID_HEX}`, `${MANIFEST_CID_HEX} `, `0x${MANIFEST_CID_HEX}`,
+    "00711f20" + "ab".repeat(32), "01551f20" + "ab".repeat(32),
+    "01711220" + "ab".repeat(32), "01711f1f" + "ab".repeat(32),
+    "01711f20" + "00".repeat(32), MANIFEST_CID_HEX + "00",
+    "8100711f20" + "ab".repeat(32),
+  ]) {
+    assert.throws(() => sorafsGatewayFetch(
+      MANIFEST_HEX, "sorafs.sf1@1.0.0", "[]", providers,
+      { manifestCidHex, __nativeBinding: stubBinding },
+    ), /manifestCidHex must be a canonical 36-byte CIDv1/);
+  }
+  assert.equal(calls, 0);
 });
 
 test("sorafsGatewayFetch rejects policy aliases before native dispatch", () => {
@@ -548,17 +599,22 @@ test("sorafsGatewayFetch rejects invalid manifest envelopes", () => {
       streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
     },
   ];
-  assert.throws(
-    () =>
-      sorafsGatewayFetch(
-        MANIFEST_HEX,
-        "sorafs.sf1@1.0.0",
-        "[]",
-        providers,
-        { manifestEnvelopeB64: "not*base64", __nativeBinding: stubBinding },
-      ),
-    /manifestEnvelopeB64 must be a valid base64 string/,
-  );
+  for (const manifestEnvelopeB64 of [
+    null, 7, false, "", " ", "not*base64", " YQ==", "YQ== ", "Y Q==", "YQ", "YR==",
+    "A".repeat(64 * 1024 + 4),
+  ]) {
+    assert.throws(
+      () =>
+        sorafsGatewayFetch(
+          MANIFEST_HEX,
+          "sorafs.sf1@1.0.0",
+          "[]",
+          providers,
+          { manifestEnvelopeB64, __nativeBinding: stubBinding },
+        ),
+      /manifestEnvelopeB64 must be canonical standard base64/,
+    );
+  }
   assert.equal(calls, 0);
 });
 

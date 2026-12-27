@@ -162,20 +162,29 @@ impl FastpqProofEngine for ObservedRealEngine {
         self.produced.fetch_add(1, Ordering::SeqCst);
         Ok(output)
     }
+    fn verify(
+        &self,
+        artifact: &[u8],
+        expected: ExpectedExecutionEffects<'_>,
+        budget: &AllocationBudget,
+        reservation: &mut AllocationReservation,
+    ) -> Result<offline_compact::VerifiedArtifact, offline_compact::VerificationError> {
+        self.inner.verify(artifact, expected, budget, reservation)
+    }
 }
 
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, output: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in std::fs::read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
-            let kind = entry.file_type().unwrap();
-            if kind.is_dir() {
-                visit(root, &entry.path(), output);
+            let path = entry.unwrap().path();
+            let metadata = iroha_fs::FileMetadata::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                visit(root, &path, output);
             } else {
-                assert!(kind.is_file(), "fixture custody contains no symlinks");
+                assert!(metadata.is_file(), "fixture custody contains no symlinks");
                 output.insert(
-                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(entry.path()).unwrap(),
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    crate::unit_test_support::read_fixture_extent(&path, &metadata),
                 );
             }
         }
@@ -183,6 +192,22 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut output = BTreeMap::new();
     visit(root, root, &mut output);
     output
+}
+
+#[cfg(windows)]
+#[test]
+fn file_census_includes_the_live_empty_lock_and_every_payload_byte() {
+    let root = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create_new(root.path().join("lock")).unwrap();
+    lock.lock().unwrap();
+    std::fs::write(root.path().join("payload"), b"\0record\0").unwrap();
+    assert_eq!(
+        files(root.path()),
+        BTreeMap::from([
+            (PathBuf::from("lock"), Vec::new()),
+            (PathBuf::from("payload"), b"\0record\0".to_vec()),
+        ])
+    );
 }
 
 // This census records only immutable statement-position identities. Both later
@@ -466,11 +491,7 @@ fn reject_foreign_artifact(
     let job = restarted.job.as_mut().unwrap();
     let original = std::ptr::from_ref(job.source.entry(0).unwrap().effects());
     assert!(matches!(
-        job.recover_next(
-            &foreign,
-            ProvingLimits::default(),
-            &ExecutionEffectVerificationLimits::default(),
-        ),
+        job.recover_next(&foreign, &RealProofEngine::with_defaults()),
         Err(durable::DurableError::Verification(_))
     ));
     assert_eq!(job.next_statement, 0);
@@ -569,10 +590,7 @@ async fn missing_nonempty_h1_h2_complete_real_proofs_and_recover_after_restart_w
     let produced = Arc::new(AtomicUsize::new(0));
     let activity = Arc::new(parking_lot::Mutex::new(ProofActivity::default()));
     let engine: Arc<dyn FastpqProofEngine> = Arc::new(ObservedRealEngine {
-        inner: RealProofEngine {
-            proving: ProvingLimits::default(),
-            verification: ExecutionEffectVerificationLimits::default(),
-        },
+        inner: RealProofEngine::with_defaults(),
         calls: Arc::clone(&calls),
         produced: Arc::clone(&produced),
         activity: Arc::clone(&activity),

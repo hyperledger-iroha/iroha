@@ -13,12 +13,11 @@ use super::{
     aggregate_stark::{self as aggregate, AggregateOpenedRowEvaluatorV1},
     proof_phase_diagnostics::{ManagedNotePhaseCursorV1, ProofPhaseInvocationV1, ProofPhaseV1},
     transparent_stark::{
-        GOLDILOCKS_GENERATOR_V1, GoldilocksColumnInterpolatorV1, GoldilocksColumnLdeTablesV1,
-        GoldilocksFieldV1 as F, GoldilocksFp4DotV1, GoldilocksFp4V1 as E, PrivacyOuterDigestV1,
-        ReplayableTraceMaskV1, TransparentStarkErrorV1, TransparentTranscriptV1,
-        goldilocks_fp4_evaluate_coset_v1, goldilocks_primitive_root_v1, grind_nonce_v1,
-        privacy_outer_digest_frame_v1, sample_trace_mask_v1, transparent_stark_zk_mask_geometry_v1,
-        verify_grinding_nonce_v1,
+        GOLDILOCKS_GENERATOR_V1, GoldilocksColumnLdeTablesV1, GoldilocksFieldV1 as F,
+        GoldilocksFp4DotV1, GoldilocksFp4V1 as E, PrivacyOuterDigestV1, TransparentStarkErrorV1,
+        TransparentTranscriptV1, goldilocks_fp4_evaluate_coset_v1, goldilocks_primitive_root_v1,
+        goldilocks_words_mut_v1, grind_nonce_v1, privacy_outer_digest_frame_v1,
+        sample_trace_mask_v1, transparent_stark_zk_mask_geometry_v1, verify_grinding_nonce_v1,
     },
 };
 #[cfg(test)]
@@ -29,8 +28,10 @@ use iroha_data_model::privacy::{
 use rand::TryRng;
 use rayon::prelude::*;
 use thiserror::Error;
+use zeroize::Zeroize as _;
 #[path = "proof_managed_note_stark_fixed_queries.rs"]
 mod fixed_queries;
+mod mask_inventory;
 /// Number of byte-copy cells in every shared note row.
 pub const NOTE_COPY_WIDTH_V1: usize = 8;
 /// Independent copy-permutation lanes.
@@ -277,10 +278,11 @@ pub struct ProofManagedNoteStarkProtocolV1 {
     /// Relation-specific domain embedded in the ordered layout frame.
     pub(crate) relation_layout_domain: &'static [u8],
 }
-fn validate_note_fri_soundness_v1(
+/// Layout of the largest trace a profile admits.
+fn maximum_note_layout_v1(
     parameters: aggregate::AggregateStarkParametersV1,
-) -> Result<aggregate::AggregateFriTheorem2BoundV1, ProofManagedNoteStarkErrorV1> {
-    let layout = aggregate::AggregateProofLayoutV1::new(
+) -> Result<aggregate::AggregateProofLayoutV1, ProofManagedNoteStarkErrorV1> {
+    aggregate::AggregateProofLayoutV1::new(
         parameters,
         vec![aggregate::AggregateTraceGroupLayoutV1 {
             native_trace_log2: parameters.maximum_trace_log2,
@@ -289,7 +291,26 @@ fn validate_note_fri_soundness_v1(
             aux_width: parameters.maximum_aux_columns_per_instance,
         }],
     )
-    .map_err(map_aggregate_error_v1)?;
+    .map_err(map_aggregate_error_v1)
+}
+/// Descriptor clause naming a masked quotient decomposition.
+///
+/// `cap` is the exclusive coefficient cap of each opened block, `stride` the coefficient
+/// distance between blocks and `cap - stride` the coefficient count of each boundary mask.
+pub(crate) fn masked_quotient_descriptor_clause_v1(
+    chunks: usize,
+    cap: usize,
+    stride: usize,
+) -> String {
+    format!(
+        ":quotient=adjacent-masked-monomial-blocks:blocks={chunks}:cap={cap}:stride={stride}:boundary-mask={}-fp4:",
+        cap.saturating_sub(stride)
+    )
+}
+fn validate_note_fri_soundness_v1(
+    parameters: aggregate::AggregateStarkParametersV1,
+) -> Result<aggregate::AggregateFriTheorem2BoundV1, ProofManagedNoteStarkErrorV1> {
+    let layout = maximum_note_layout_v1(parameters)?;
     let fold_count = u8::try_from(
         layout
             .fri_rounds(parameters)
@@ -325,6 +346,69 @@ fn validate_note_fri_soundness_v1(
         .map_err(map_aggregate_error_v1)
 }
 impl ProofManagedNoteStarkProtocolV1 {
+    /// Public quotient geometry `(cap, stride, boundary-mask coefficients)` of the profile.
+    ///
+    /// # Errors
+    /// Returns `InvalidProfile` when the parameters admit no layout or no masked split.
+    pub(crate) fn masked_quotient_geometry_v1(
+        &self,
+    ) -> Result<(usize, usize, usize), ProofManagedNoteStarkErrorV1> {
+        let layout = maximum_note_layout_v1(self.parameters)?;
+        let cap = layout
+            .fri_degree_cap(self.parameters)
+            .map_err(map_aggregate_error_v1)?;
+        let stride = layout
+            .composition_stride_v1(self.parameters)
+            .map_err(map_aggregate_error_v1)?;
+        let masks = cap
+            .checked_sub(stride)
+            .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+        Ok((cap, stride, masks))
+    }
+    /// Require the masked quotient decomposition and a descriptor that names its geometry.
+    ///
+    /// A proof opens every quotient block at each query position and at the DEEP point. Only
+    /// the private boundary masks give those individual answers randomness beyond their
+    /// AIR-determined sum (ZK-AUDIT-37). A profile without them, with more than one trace
+    /// size or whose descriptor does not name the derived geometry is refused, so it can
+    /// neither prove, verify nor compile. Profile preparation separately requires the masked
+    /// blocks to hold the largest honest quotient.
+    fn validate_masked_quotient_v1(&self) -> Result<(), ProofManagedNoteStarkErrorV1> {
+        #[cfg(test)]
+        if self.parameters.proof_magic == quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1 {
+            return Ok(());
+        }
+        let parameters = self.parameters;
+        // A geometry clause is shared across relations and cannot identify the
+        // verifier or the prover-only SHAKE domain. Require the entire compiled
+        // protocol for this prefix, including the descriptor and byte ceiling.
+        let compiled = match &parameters.proof_magic {
+            b"IPS1" => super::ivm_private_note::stark::private_note_protocol_v1(),
+            b"PQS1" => super::pq_masp::stark::pq_masp_protocol_v1(),
+            b"APZ1" => super::atomic_private_settlement::stark::settlement_protocol_v1(),
+            b"APX1" => super::private_swap::private_swap_stark_protocol_v1(),
+            #[cfg(test)]
+            b"PMN1" => *self,
+            _ => return Err(ProofManagedNoteStarkErrorV1::InvalidProfile),
+        };
+        if compiled != *self
+            || parameters.quotient_mask_domain.is_none()
+            || parameters.minimum_trace_log2 != parameters.maximum_trace_log2
+        {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
+        }
+        let (cap, stride, _) = self.masked_quotient_geometry_v1()?;
+        let clause =
+            masked_quotient_descriptor_clause_v1(parameters.composition_degree_chunks, cap, stride);
+        if !self
+            .profile_descriptor
+            .windows(clause.len())
+            .any(|window| window == clause.as_bytes())
+        {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
+        }
+        Ok(())
+    }
     /// Enforce the sole first-release security profile and unique domains.
     pub(crate) fn validate(self) -> Result<(), ProofManagedNoteStarkErrorV1> {
         self.parameters.validate().map_err(map_aggregate_error_v1)?;
@@ -337,6 +421,7 @@ impl ProofManagedNoteStarkProtocolV1 {
             return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
         }
         let fri_soundness = validate_note_fri_soundness_v1(self.parameters)?;
+        self.validate_masked_quotient_v1()?;
         let mask_geometry = transparent_stark_zk_mask_geometry_v1(
             usize::from(
                 self.maximum_constraint_degree
@@ -728,6 +813,24 @@ pub fn build_note_copy_aux_columns_v1(
     {
         return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
     }
+    let (rows, balanced) =
+        note_copy_aux_rows_v1(base_columns, fixed_columns, challenges, trace_size)?;
+    if !balanced {
+        return Err(ProofManagedNoteStarkErrorV1::Copy);
+    }
+    let columns =
+        ZeroizingBaseFieldMatrixV1::from(rows_to_columns_v1(&rows, NOTE_COPY_AUX_WIDTH_V1)?);
+    Ok(columns.into_inner())
+}
+/// Copy-chip auxiliary rows, and whether the running products end equal. They end equal
+/// exactly when every copy cycle carries one value, up to the challenges' soundness error.
+/// The caller has checked the column shapes.
+fn note_copy_aux_rows_v1(
+    base_columns: &[Vec<F>],
+    fixed_columns: &[Vec<F>],
+    challenges: NoteCopyChallengesV1,
+    trace_size: usize,
+) -> Result<(ZeroizingBaseFieldMatrixV1, bool), ProofManagedNoteStarkErrorV1> {
     // The copy chip reads only its eight base cells and identity/sigma labels. Keep the
     // full input shape checks above, but never transpose unrelated witness/profile columns.
     let mut rows =
@@ -772,12 +875,7 @@ pub fn build_note_copy_aux_columns_v1(
             row[lane_offset + COPY_DENOMINATOR_AFTER] = running_denominator[lane];
         }
     }
-    if running_numerator != running_denominator {
-        return Err(ProofManagedNoteStarkErrorV1::Copy);
-    }
-    let columns =
-        ZeroizingBaseFieldMatrixV1::from(rows_to_columns_v1(&rows, NOTE_COPY_AUX_WIDTH_V1)?);
-    Ok(columns.into_inner())
+    Ok((rows, running_numerator == running_denominator))
 }
 fn push_boolean_residue_v1(residues: &mut Vec<F>, value: F) {
     residues.push(value.mul(value.sub(F::ONE)));
@@ -804,13 +902,11 @@ pub fn note_copy_constraint_residues_v1(
         for bit in bits {
             push_boolean_residue_v1(&mut residues, *bit);
         }
-        let packed = bits
-            .iter()
-            .copied()
-            .enumerate()
-            .fold(F::ZERO, |sum, (bit, value)| {
-                sum.add(value.mul(F(1_u64 << bit)))
-            });
+        // The eight limbs need not be Boolean off the trace. Even at the largest
+        // field value this sum is below 2^64 * 255, so a single reduction suffices.
+        let packed = F::reduce(bits.iter().enumerate().fold(0_u128, |sum, (bit, value)| {
+            sum + (u128::from(value.0) << bit)
+        }));
         residues.push(current_base[cell].sub(packed));
         residues.push(fixed[COPY_FIXED_INACTIVE_OFFSET + cell].mul(current_base[cell]));
         residues.push(
@@ -925,6 +1021,34 @@ struct PreparedNoteProfileV1 {
     constraint_count: usize,
     layout: aggregate::AggregateProofLayoutV1,
     fixed_columns: Vec<Vec<F>>,
+}
+impl PreparedNoteProfileV1 {
+    /// Couple each attempt's actual draw counts to the exact public layout.
+    /// The verifier checks only its disclosure bound and transcript schedule.
+    fn mask_inventory_v1(&self) -> Result<mask_inventory::Inventory, ProofManagedNoteStarkErrorV1> {
+        let p = self.protocol.parameters;
+        let cap = self
+            .layout
+            .fri_degree_cap(p)
+            .map_err(map_aggregate_error_v1)?;
+        let stride = self
+            .layout
+            .composition_stride_v1(p)
+            .map_err(map_aggregate_error_v1)?;
+        #[cfg(test)]
+        if stride == cap && p.proof_magic != quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1 {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
+        }
+        mask_inventory::Inventory::new(
+            (self.base_width, self.aux_width),
+            self.layout.common_lde_size(),
+            cap,
+            stride,
+            self.layout
+                .fri_mask_coefficient_count(p)
+                .map_err(map_aggregate_error_v1)?,
+        )
+    }
 }
 fn canonical_columns_v1(
     columns: &[Vec<F>],
@@ -1095,26 +1219,35 @@ fn row_at_columns_v1(
 }
 /// Rows whose constraint residues one worker evaluates from one gathered block.
 const NOTE_ROW_BLOCK_V1: usize = 64;
-/// One worker's row-major current/next windows for a block of rows of column-major traces.
-///
-/// A block is gathered one column at a time, so each column is read in one short ascending run
-/// instead of one scattered load per row. The windows keep a fixed size: every slot is either
-/// overwritten by the current block or holds a value of an earlier block of the same worker, and
-/// Drop wipes all of them.
+/// One worker's row-major windows. A successor usually occurs later in the
+/// same block. Gather those rows once, appending only the missing tail (which
+/// can wrap to zero). Fixed columns have no successor window. Allocation is
+/// fixed for the worker and Drop wipes every slot, including an unused tail.
 struct NoteRowBlockV1 {
-    current_base: ZeroizingBaseFieldValuesV1,
-    next_base: ZeroizingBaseFieldValuesV1,
-    current_aux: ZeroizingBaseFieldValuesV1,
-    next_aux: ZeroizingBaseFieldValuesV1,
+    base: ZeroizingBaseFieldValuesV1,
+    aux: ZeroizingBaseFieldValuesV1,
     fixed: ZeroizingBaseFieldValuesV1,
     widths: (usize, usize, usize),
+    shift: usize,
     rows: usize,
 }
 impl NoteRowBlockV1 {
-    fn new(prepared: &PreparedNoteProfileV1) -> Result<Self, ProofManagedNoteStarkErrorV1> {
-        let zeroed = |width: usize| {
+    fn new(
+        prepared: &PreparedNoteProfileV1,
+        stride: usize,
+        next_stride: usize,
+    ) -> Result<Self, ProofManagedNoteStarkErrorV1> {
+        if stride == 0 {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
+        }
+        let shift = if next_stride.is_multiple_of(stride) {
+            (next_stride / stride).min(NOTE_ROW_BLOCK_V1)
+        } else {
+            NOTE_ROW_BLOCK_V1
+        };
+        let zeroed = |width: usize, extra: usize| {
             let slots = width
-                .checked_mul(NOTE_ROW_BLOCK_V1)
+                .checked_mul(NOTE_ROW_BLOCK_V1 + extra)
                 .ok_or(ProofManagedNoteStarkErrorV1::Resource)?;
             let mut values = ZeroizingBaseFieldValuesV1::from(Vec::new());
             values
@@ -1125,20 +1258,18 @@ impl NoteRowBlockV1 {
             Ok::<_, ProofManagedNoteStarkErrorV1>(values)
         };
         Ok(Self {
-            current_base: zeroed(prepared.base_width)?,
-            next_base: zeroed(prepared.base_width)?,
-            current_aux: zeroed(prepared.aux_width)?,
-            next_aux: zeroed(prepared.aux_width)?,
-            fixed: zeroed(prepared.fixed_width)?,
+            base: zeroed(prepared.base_width, shift)?,
+            aux: zeroed(prepared.aux_width, shift)?,
+            fixed: zeroed(prepared.fixed_width, 0)?,
             widths: (
                 prepared.base_width,
                 prepared.aux_width,
                 prepared.fixed_width,
             ),
+            shift,
             rows: 0,
         })
     }
-    /// Gather trace rows and their successors, with independently indexed fixed-policy rows.
     /// Composition evaluates fixed policy on its smaller quotient subgroup.
     fn gather(
         &mut self,
@@ -1147,20 +1278,25 @@ impl NoteRowBlockV1 {
         next: &[usize],
         fixed_current: &[usize],
     ) -> Result<(), ProofManagedNoteStarkErrorV1> {
-        if current.len() != next.len()
-            || current.len() != fixed_current.len()
-            || current.len() > NOTE_ROW_BLOCK_V1
-        {
+        self.rows = 0;
+        let count = current.len();
+        if count != next.len() || count != fixed_current.len() || count > NOTE_ROW_BLOCK_V1 {
             return Err(ProofManagedNoteStarkErrorV1::Internal);
         }
+        let offset = self.shift.min(count);
+        let overlap = count - offset;
+        if current[offset..] != next[..overlap] {
+            return Err(ProofManagedNoteStarkErrorV1::Internal);
+        }
+        let mut indices = [0; 2 * NOTE_ROW_BLOCK_V1];
+        indices[..count].copy_from_slice(current);
+        indices[count..count + offset].copy_from_slice(&next[overlap..]);
+        let indices = &indices[..count + offset];
         let (base_width, aux_width, fixed_width) = self.widths;
-        self.rows = 0;
-        transpose_rows_v1(base, base_width, current, &mut self.current_base)?;
-        transpose_rows_v1(base, base_width, next, &mut self.next_base)?;
-        transpose_rows_v1(aux, aux_width, current, &mut self.current_aux)?;
-        transpose_rows_v1(aux, aux_width, next, &mut self.next_aux)?;
+        transpose_rows_v1(base, base_width, indices, &mut self.base)?;
+        transpose_rows_v1(aux, aux_width, indices, &mut self.aux)?;
         transpose_rows_v1(fixed, fixed_width, fixed_current, &mut self.fixed)?;
-        self.rows = current.len();
+        self.rows = count;
         Ok(())
     }
     fn residues<A: ProofManagedNoteStarkAdapterV1>(
@@ -1170,7 +1306,7 @@ impl NoteRowBlockV1 {
         prepared: &PreparedNoteProfileV1,
         copy_challenges: NoteCopyChallengesV1,
         profile_challenges: &A::ProfileChallenges,
-    ) -> Result<ZeroizingBaseFieldValuesV1, ProofManagedNoteStarkErrorV1> {
+    ) -> Result<NoteConstraintResiduesV1, ProofManagedNoteStarkErrorV1> {
         if row >= self.rows {
             return Err(ProofManagedNoteStarkErrorV1::Internal);
         }
@@ -1179,12 +1315,12 @@ impl NoteRowBlockV1 {
             adapter,
             prepared,
             (
-                row_window_v1(&self.current_base, row, base_width),
-                row_window_v1(&self.next_base, row, base_width),
+                row_window_v1(&self.base, row, base_width),
+                row_window_v1(&self.base, row + self.shift.min(self.rows), base_width),
             ),
             (
-                row_window_v1(&self.current_aux, row, aux_width),
-                row_window_v1(&self.next_aux, row, aux_width),
+                row_window_v1(&self.aux, row, aux_width),
+                row_window_v1(&self.aux, row + self.shift.min(self.rows), aux_width),
             ),
             row_window_v1(&self.fixed, row, fixed_width),
             copy_challenges,
@@ -1255,9 +1391,8 @@ impl ZeroizingBaseFieldValuesV1 {
     }
 
     fn zeroize_v1(&mut self) {
-        for value in &mut self.0 {
-            value.zeroize_v1();
-        }
+        // Keep volatile writes for every word with one compiler fence per slice.
+        goldilocks_words_mut_v1(&mut self.0).zeroize();
     }
 }
 impl core::ops::Deref for ZeroizingBaseFieldValuesV1 {
@@ -1294,9 +1429,7 @@ impl ZeroizingBaseFieldMatrixV1 {
 
     fn zeroize_v1(&mut self) {
         for column in &mut self.0 {
-            for value in column {
-                value.zeroize_v1();
-            }
+            goldilocks_words_mut_v1(column).zeroize();
         }
     }
 }
@@ -1500,7 +1633,8 @@ fn masked_lde_columns_v1<R: TryRng>(
     trace_log2: u8,
     lde_log2: u8,
     rng: &mut R,
-) -> Result<(Vec<Vec<F>>, Vec<ReplayableTraceMaskV1>), ProofManagedNoteStarkErrorV1> {
+) -> Result<(ZeroizingBaseFieldMatrixV1, ZeroizingBaseFieldMatrixV1), ProofManagedNoteStarkErrorV1>
+{
     if columns.is_empty() {
         return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
     }
@@ -1549,20 +1683,32 @@ fn masked_lde_columns_v1<R: TryRng>(
     // Masks live until every bounded transform succeeds, so their Drop implementation wipes the
     // sampled coefficients on success, ordinary error, and unwind. The transform itself likewise
     // guards and wipes the witness-interpolating coefficient vector.
-    let lde_columns = collect_bounded_parallel_columns_v1(columns.len(), |column_index| {
+    let columns = collect_bounded_parallel_columns_v1(columns.len(), |column_index| {
         tables
-            .masked_lde_column_v1(&columns[column_index], masks[column_index].coefficients())
-            .map(ZeroizingBaseFieldValuesV1::from)
+            .masked_lde_with_coefficients_v1(
+                &columns[column_index],
+                masks[column_index].coefficients(),
+            )
+            .map(|(rows, coefficients)| {
+                (
+                    ZeroizingBaseFieldValuesV1::from(rows),
+                    ZeroizingBaseFieldValuesV1::from(coefficients),
+                )
+            })
             .map_err(map_transparent_error_v1)
     })?;
-    let mut protected_columns = ZeroizingBaseFieldMatrixV1(Vec::new());
-    protected_columns
-        .try_reserve_exact(lde_columns.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for column in lde_columns {
-        protected_columns.push(column.into_inner());
+    let mut evaluations = ZeroizingBaseFieldMatrixV1(Vec::new());
+    let mut coefficients = ZeroizingBaseFieldMatrixV1(Vec::new());
+    for matrix in [&mut evaluations, &mut coefficients] {
+        matrix
+            .try_reserve_exact(columns.len())
+            .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
     }
-    Ok((protected_columns.into_inner(), masks))
+    for (rows, values) in columns {
+        evaluations.push(rows.into_inner());
+        coefficients.push(values.into_inner());
+    }
+    Ok((evaluations, coefficients))
 }
 /// `point^0, ..., point^(count - 1)`.
 fn fp4_powers_v1(point: E, count: usize) -> Result<Vec<E>, ProofManagedNoteStarkErrorV1> {
@@ -1584,95 +1730,49 @@ fn evaluate_base_coefficients_with_powers_v1(coefficients: &[F], powers: &[E]) -
     value.add_products(powers, coefficients);
     value.finish()
 }
-/// Coefficients of every masked native column, `trace(X) + (X^n - 1) * mask(X)`.
-///
-/// These are the polynomials whose coset evaluations the masked LDE committed. The DEEP openings
-/// and the DEEP/FRI codeword are both derived from them, so each column is interpolated once.
-fn masked_native_coefficients_v1(
-    columns: &[Vec<F>],
-    masks: &[ReplayableTraceMaskV1],
-    trace_log2: u8,
-) -> Result<ZeroizingBaseFieldMatrixV1, ProofManagedNoteStarkErrorV1> {
-    let trace_size = checked_trace_size_v1(trace_log2)?;
-    if columns.is_empty()
-        || columns.len() != masks.len()
-        || columns.iter().any(|column| column.len() != trace_size)
-        || masks
-            .iter()
-            .any(|mask| mask.coefficients().len() != PROOF_MANAGED_NOTE_MASK_DEGREE_V1 + 1)
-    {
-        return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
-    }
-    // Each worker owns one zeroizing coefficient vector. Results are reduced serially in column
-    // order, so malformed inputs keep their deterministic error precedence.
-    let interpolator =
-        GoldilocksColumnInterpolatorV1::new_v1(trace_log2).map_err(map_transparent_error_v1)?;
-    let coefficients = collect_bounded_parallel_columns_v1(columns.len(), |column_index| {
-        interpolator
-            .masked_coefficients_v1(&columns[column_index], masks[column_index].coefficients())
-            .map(ZeroizingBaseFieldValuesV1::from)
-            .map_err(map_transparent_error_v1)
-    })?;
-    let mut matrix = ZeroizingBaseFieldMatrixV1(Vec::new());
-    matrix
-        .try_reserve_exact(coefficients.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for column in coefficients {
-        matrix.push(column.into_inner());
-    }
-    Ok(matrix)
-}
-/// Evaluate masked column polynomials at the DEEP point and its next-row point.
+/// Open both trace groups at z and zh using the same public powers.
+/// The two groups have the same mask length and native domain. Their output order
+/// is part of the transcript even if auxiliary columns finish first.
 fn evaluate_masked_coefficients_at_deep_v1(
-    coefficients: &[Vec<F>],
+    base: &[Vec<F>],
+    aux: &[Vec<F>],
     trace_log2: u8,
     point: E,
-) -> Result<(Vec<E>, Vec<E>), ProofManagedNoteStarkErrorV1> {
-    let length = coefficients
+) -> Result<[(Vec<E>, Vec<E>); 2], ProofManagedNoteStarkErrorV1> {
+    let length = base
         .first()
         .map(Vec::len)
         .ok_or(ProofManagedNoteStarkErrorV1::InvalidTrace)?;
-    if coefficients.iter().any(|column| column.len() != length) {
+    if length == 0 || aux.is_empty() || base.iter().chain(aux).any(|column| column.len() != length)
+    {
         return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
     }
     let native_root = goldilocks_primitive_root_v1(trace_log2).map_err(map_transparent_error_v1)?;
-    // Both points are public. One shared power table per point turns every Horner chain into an
-    // exact dot product that reduces once per extension coefficient.
-    let powers = [
-        fp4_powers_v1(point, length)?,
-        fp4_powers_v1(point.mul_base(native_root), length)?,
-    ];
-    let evaluations = coefficients
-        .par_iter()
-        .map(|column| {
-            (
-                evaluate_base_coefficients_with_powers_v1(column, &powers[0]),
-                evaluate_base_coefficients_with_powers_v1(column, &powers[1]),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut current = Vec::new();
-    let mut next = Vec::new();
-    current
-        .try_reserve_exact(evaluations.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    next.try_reserve_exact(evaluations.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for (current_value, next_value) in evaluations {
-        current.push(current_value);
-        next.push(next_value);
-    }
-    Ok((current, next))
-}
-#[cfg(test)]
-fn evaluate_masked_native_columns_at_deep_v1(
-    columns: &[Vec<F>],
-    masks: &[ReplayableTraceMaskV1],
-    trace_log2: u8,
-    point: E,
-) -> Result<(Vec<E>, Vec<E>), ProofManagedNoteStarkErrorV1> {
-    let coefficients = masked_native_coefficients_v1(columns, masks, trace_log2)?;
-    evaluate_masked_coefficients_at_deep_v1(&coefficients, trace_log2, point)
+    let (current, next) = rayon::join(
+        || fp4_powers_v1(point, length),
+        || fp4_powers_v1(point.mul_base(native_root), length),
+    );
+    let powers = [current?, next?];
+    let open = |columns: &[Vec<F>]| -> Result<_, ProofManagedNoteStarkErrorV1> {
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        for output in [&mut current, &mut next] {
+            output
+                .try_reserve_exact(columns.len())
+                .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
+            output.resize(columns.len(), E::ZERO);
+        }
+        columns
+            .par_iter()
+            .zip(current.par_iter_mut().zip(next.par_iter_mut()))
+            .for_each(|(column, (at_z, at_zh))| {
+                *at_z = evaluate_base_coefficients_with_powers_v1(column, &powers[0]);
+                *at_zh = evaluate_base_coefficients_with_powers_v1(column, &powers[1]);
+            });
+        Ok((current, next))
+    };
+    let (base, aux) = rayon::join(|| open(base), || open(aux));
+    Ok([base?, aux?])
 }
 fn new_note_transcript_v1(
     prepared: &PreparedNoteProfileV1,
@@ -1788,6 +1888,31 @@ fn derive_deep_mixes_v1(
         .map_err(map_aggregate_error_v1)?;
     Ok(mixes)
 }
+/// Keep the two secret-bearing buffers in their original owners. The transcript
+/// assigns coefficients to the shared copy constraints first, then to the profile.
+struct NoteConstraintResiduesV1 {
+    shared: ZeroizingBaseFieldValuesV1,
+    profile: ZeroizingBaseFieldValuesV1,
+}
+impl NoteConstraintResiduesV1 {
+    fn iter(&self) -> impl Iterator<Item = &F> {
+        self.shared.iter().chain(self.profile.iter())
+    }
+
+    fn weighted_sum(&self, alphas: &[E]) -> Result<E, ProofManagedNoteStarkErrorV1> {
+        // The dot product zips its inputs. Reject either mismatch before it
+        // can truncate a constraint or silently leave a coefficient unused.
+        let (shared, profile) = alphas
+            .split_at_checked(self.shared.len())
+            .filter(|(_, tail)| tail.len() == self.profile.len())
+            .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+        let mut numerator = GoldilocksFp4DotV1::default();
+        numerator.add_products(shared, &self.shared);
+        numerator.add_products(profile, &self.profile);
+        Ok(numerator.finish())
+    }
+}
+
 fn all_constraint_residues_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
     prepared: &PreparedNoteProfileV1,
@@ -1796,7 +1921,7 @@ fn all_constraint_residues_v1<A: ProofManagedNoteStarkAdapterV1>(
     fixed: &[F],
     copy_challenges: NoteCopyChallengesV1,
     profile_challenges: &A::ProfileChallenges,
-) -> Result<ZeroizingBaseFieldValuesV1, ProofManagedNoteStarkErrorV1> {
+) -> Result<NoteConstraintResiduesV1, ProofManagedNoteStarkErrorV1> {
     let (current_base, next_base) = base_rows;
     let (current_aux, next_aux) = auxiliary_rows;
     if current_base.len() != prepared.base_width
@@ -1830,17 +1955,8 @@ fn all_constraint_residues_v1<A: ProofManagedNoteStarkAdapterV1>(
     {
         return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
     }
-    let mut residues = ZeroizingBaseFieldValuesV1::from(Vec::new());
-    residues
-        .0
-        .try_reserve_exact(prepared.constraint_count)
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    residues.0.extend_from_slice(&shared);
-    residues.0.extend_from_slice(&profile);
-    if residues.len() != prepared.constraint_count {
-        return Err(ProofManagedNoteStarkErrorV1::Internal);
-    }
-    Ok(residues)
+    // note_copy_constraint_residues_v1 checks the shared count on construction.
+    Ok(NoteConstraintResiduesV1 { shared, profile })
 }
 fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
@@ -1858,7 +1974,7 @@ fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
         .into_par_iter()
         .step_by(NOTE_ROW_BLOCK_V1)
         .map_init(
-            || NoteRowBlockV1::new(prepared),
+            || NoteRowBlockV1::new(prepared, 1, 1),
             |block, first| -> Result<(), ProofManagedNoteStarkErrorV1> {
                 let block = block.as_mut().map_err(|error| *error)?;
                 let last = first
@@ -1890,13 +2006,83 @@ fn validate_native_constraints_v1<A: ProofManagedNoteStarkAdapterV1>(
     results.into_iter().collect()
 }
 type NoteLdeColumnsV1<'a> = (&'a [Vec<F>], &'a [Vec<F>], &'a [Vec<F>]);
-fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
+
+/// Each candidate uses fresh source bytes whitened by a profile-specific
+/// stream from a separate secret draw. Even conditioned on that stream, XOR
+/// preserves independent uniform source draws for canonical rejection sampling.
+struct NoteQuotientMaskRngV1<'a, R> {
+    source: &'a mut R,
+    stream: shake::Shake256Reader,
+    poisoned: bool,
+}
+
+impl<'a, R: TryRng> NoteQuotientMaskRngV1<'a, R> {
+    fn new(source: &'a mut R, domain: &[u8]) -> Result<Self, ProofManagedNoteStarkErrorV1> {
+        use shake::{ExtendableOutput, Shake256, Update};
+        let mut seed = zeroize::Zeroizing::new([0_u8; 64]);
+        source
+            .try_fill_bytes(seed.as_mut())
+            .map_err(|_| ProofManagedNoteStarkErrorV1::Randomness)?;
+        let mut state = Shake256::default();
+        state.update(domain);
+        state.update(seed.as_slice());
+        Ok(Self {
+            source,
+            stream: state.finalize_xof(),
+            poisoned: false,
+        })
+    }
+}
+
+impl<R: TryRng> TryRng for NoteQuotientMaskRngV1<'_, R> {
+    type Error = ProofManagedNoteStarkErrorV1;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = zeroize::Zeroizing::new([0_u8; 4]);
+        self.try_fill_bytes(bytes.as_mut())?;
+        Ok(u32::from_le_bytes(*bytes))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = zeroize::Zeroizing::new([0_u8; 8]);
+        self.try_fill_bytes(bytes.as_mut())?;
+        Ok(u64::from_le_bytes(*bytes))
+    }
+    fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), Self::Error> {
+        use shake::XofReader;
+        // Keep one source call and one uninterrupted XOF stream on success.
+        // A partial draw must not leave bytes in the destination or allow an
+        // interrupted stream to be reused after an error or caught unwind.
+        super::prover_randomness::guarded_entropy_write_v1(output, |output| {
+            if self.poisoned {
+                return Err(ProofManagedNoteStarkErrorV1::Randomness);
+            }
+            self.poisoned = true;
+            self.source
+                .try_fill_bytes(output)
+                .map_err(|_| ProofManagedNoteStarkErrorV1::Randomness)?;
+            let mut pad = zeroize::Zeroizing::new([0_u8; 64]);
+            for chunk in output.chunks_mut(pad.len()) {
+                self.stream.read(&mut pad[..chunk.len()]);
+                for (byte, tweak) in chunk.iter_mut().zip(pad.iter()) {
+                    *byte ^= *tweak;
+                }
+            }
+            self.poisoned = false;
+            Ok(())
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
     prepared: &PreparedNoteProfileV1,
     lde_columns: NoteLdeColumnsV1<'_>,
     copy_challenges: NoteCopyChallengesV1,
     profile_challenges: &A::ProfileChallenges,
     alphas: &[Vec<E>],
+    rng: &mut impl TryRng,
+    boundary_draws: mask_inventory::Draws,
+    mode: NoteProverModeV1,
 ) -> Result<Vec<Vec<Vec<E>>>, ProofManagedNoteStarkErrorV1> {
     let (base_lde, aux_lde, fixed_lde) = lde_columns;
     if alphas.len() != PROOF_MANAGED_NOTE_SECURITY_LANES_V1
@@ -1949,7 +2135,7 @@ fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
             .into_par_iter()
             .step_by(NOTE_ROW_BLOCK_V1)
             .map_init(
-                || NoteRowBlockV1::new(prepared),
+                || NoteRowBlockV1::new(prepared, stride, next_stride),
                 |block, first| {
                     let block = block.as_mut().map_err(|error| *error)?;
                     let last = first.saturating_add(NOTE_ROW_BLOCK_V1).min(batch_end);
@@ -1978,9 +2164,9 @@ fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
                             inverse_vanishing_period[index % inverse_vanishing_period.len()];
                         let mut value = [E::ZERO; PROOF_MANAGED_NOTE_SECURITY_LANES_V1];
                         for (lane, slot) in value.iter_mut().enumerate() {
-                            let mut numerator = GoldilocksFp4DotV1::default();
-                            numerator.add_products(&alphas[lane], &residues);
-                            *slot = numerator.finish().mul_base(inverse_vanishing);
+                            *slot = residues
+                                .weighted_sum(&alphas[lane])?
+                                .mul_base(inverse_vanishing);
                         }
                         values.push(ZeroizingExtensionFieldRowV1(value));
                     }
@@ -1996,23 +2182,69 @@ fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
             }
         }
     }
+    mode.admit_quotient_v1(&mut lanes, evaluation_log2, prepared)?;
     let mut compositions = ZeroizingExtensionFieldCubeV1(Vec::new());
     compositions
         .try_reserve_exact(lanes.len())
         .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for lane in lanes.iter() {
-        compositions.push(
-            aggregate::split_composition_subgroup_evaluations_v1(
-                lane,
-                evaluation_log2,
-                prepared.protocol.parameters,
-                &prepared.layout,
-            )
-            .map_err(map_aggregate_error_v1)?,
-        );
+    let parameters = prepared.protocol.parameters;
+    // Tests build an unmasked control proof under a reserved prefix; no other build has it.
+    #[cfg(test)]
+    if parameters.proof_magic == quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1 {
+        for lane in lanes.iter() {
+            compositions.push(
+                aggregate::split_composition_subgroup_coefficients_v1(
+                    lane,
+                    evaluation_log2,
+                    parameters,
+                    &prepared.layout,
+                )
+                .map_err(map_aggregate_error_v1)?,
+            );
+        }
+        return Ok(compositions.into_inner());
     }
+    let domain = parameters
+        .quotient_mask_domain
+        .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+    let geometry =
+        super::composition_masking::QuotientChunkGeometryV1::new_v1(&prepared.layout, parameters)
+            .map_err(map_aggregate_error_v1)?;
+    let mut mask_rng = NoteQuotientMaskRngV1::new(rng, domain)?;
+    boundary_draws.sample(&mut mask_rng, |counted| {
+        for lane in lanes.iter_mut() {
+            compositions.push(
+                geometry
+                    .blinded_subgroup_coefficients_v1(
+                        core::mem::take(lane),
+                        evaluation_log2,
+                        counted,
+                    )
+                    .map_err(map_aggregate_error_v1)?,
+            );
+        }
+        Ok(())
+    })?;
     Ok(compositions.into_inner())
 }
+/// The verifier opens codewords, while the DEEP builder works on their exact coefficients.
+fn evaluate_composition_lanes_v1(
+    coefficients: &[Vec<Vec<E>>],
+    lde_log2: u8,
+) -> Result<ZeroizingExtensionFieldCubeV1, ProofManagedNoteStarkErrorV1> {
+    let mut lanes = ZeroizingExtensionFieldCubeV1(Vec::new());
+    lanes
+        .try_reserve_exact(coefficients.len())
+        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
+    for lane in coefficients {
+        lanes.push(
+            aggregate::evaluate_composition_coefficients_v1(lane, lde_log2)
+                .map_err(map_aggregate_error_v1)?,
+        );
+    }
+    Ok(lanes)
+}
+
 /// Smallest LDE subgroup that determines the quotient: more points than its maximum degree,
 /// and at least the native trace, so every next-row index of a point is again a point.
 fn quotient_evaluation_log2_v1(
@@ -2033,34 +2265,13 @@ fn quotient_evaluation_log2_v1(
     }
     Ok(log2)
 }
-fn try_for_each_ordered_deep_batch_v1<Batch>(
-    rows: usize,
-    mut batch: Batch,
-) -> Result<(), ProofManagedNoteStarkErrorV1>
-where
-    Batch: FnMut(usize, usize) -> Result<(), ProofManagedNoteStarkErrorV1>,
-{
-    let mut start = 0_usize;
-    while start < rows {
-        let end = start
-            .checked_add(aggregate::DEEP_FRI_BASE_BATCH_ROWS_V1)
-            .map_or(rows, |end| end.min(rows));
-        if end <= start {
-            return Err(ProofManagedNoteStarkErrorV1::Resource);
-        }
-        batch(start, end)?;
-        start = end;
-    }
-    Ok(())
-}
-#[allow(clippy::too_many_arguments)]
 /// Degrees combined per task when mixing column coefficients.
 const MIXED_COEFFICIENT_CHUNK_V1: usize = 1 << 8;
 /// Build one lane's DEEP-ALI/FRI base codeword from the masked column polynomials.
 ///
 /// `base_coefficients` and `aux_coefficients` are the coefficients of the polynomials whose
-/// coset evaluations the trace commitments hold. Mixing them by degree before one coset FFT per
-/// DEEP point gives every row exactly the mixed sum of its committed LDE values.
+/// coset evaluations the trace commitments hold. Mix by degree, divide at the two DEEP points,
+/// and evaluate the sum of the two quotients with a single forward coset FFT.
 fn mixed_deep_fri_base_v1(
     base_coefficients: &[Vec<F>],
     aux_coefficients: &[Vec<F>],
@@ -2091,11 +2302,8 @@ fn mixed_deep_fri_base_v1(
         .first()
         .filter(|_| mix.trace_groups.len() == 1)
         .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
-    let rows = composition
-        .first()
-        .map(Vec::len)
-        .ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
-    let length = base_coefficients
+    let rows = layout.common_lde_size();
+    let trace_len = base_coefficients
         .first()
         .map(Vec::len)
         .ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
@@ -2109,28 +2317,26 @@ fn mixed_deep_fri_base_v1(
         || deep_trace.aux_current.len() != aux_coefficients.len()
         || deep_trace.aux_next.len() != aux_coefficients.len()
         || deep_composition.len() != composition.len()
-        || rows != layout.common_lde_size()
-        || length > rows
-        || composition.iter().any(|chunk| chunk.len() != rows)
+        || trace_len == 0
+        || trace_len > rows
+        || composition.iter().any(|chunk| chunk.len() > rows)
         || base_coefficients
             .iter()
             .chain(aux_coefficients)
-            .any(|column| column.len() != length)
+            .any(|column| column.len() != trace_len)
     {
         return Err(ProofManagedNoteStarkErrorV1::Internal);
     }
-    let native_log2 = layout
+    let trace_group = layout
         .trace_groups()
         .first()
         .filter(|_| layout.trace_groups().len() == 1)
-        .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?
-        .native_trace_log2;
-    let native_root =
-        goldilocks_primitive_root_v1(native_log2).map_err(map_transparent_error_v1)?;
-    let deep_next_point = deep_point.mul_base(native_root);
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2()).map_err(map_transparent_error_v1)?;
-    // Mix the current and next trace polynomials by degree in one pass over the coefficients.
+        .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+    let lde_log2 = layout.common_lde_log2();
+    let native_root = goldilocks_primitive_root_v1(trace_group.native_trace_log2)
+        .map_err(map_transparent_error_v1)?;
+    let lde_root = goldilocks_primitive_root_v1(lde_log2).map_err(map_transparent_error_v1)?;
+    let length = composition.iter().map(Vec::len).fold(trace_len, usize::max);
     let mut current_coefficients = ZeroizingExtensionFieldValuesV1(Vec::new());
     let mut next_coefficients = ZeroizingExtensionFieldValuesV1(Vec::new());
     for coefficients in [&mut current_coefficients, &mut next_coefficients] {
@@ -2155,43 +2361,27 @@ fn mixed_deep_fri_base_v1(
                 let degree = first + offset;
                 let mut current_sum = GoldilocksFp4DotV1::default();
                 let mut next_sum = GoldilocksFp4DotV1::default();
-                for (column_index, column) in base_coefficients.iter().enumerate() {
-                    let value = column[degree];
-                    current_sum.add_product(trace_mix.base_current[column_index], value);
-                    next_sum.add_product(trace_mix.base_next[column_index], value);
-                }
-                for (column_index, column) in aux_coefficients.iter().enumerate() {
-                    let value = column[degree];
-                    current_sum.add_product(trace_mix.aux_current[column_index], value);
-                    next_sum.add_product(trace_mix.aux_next[column_index], value);
+                if degree < trace_len {
+                    for (column_index, column) in base_coefficients.iter().enumerate() {
+                        let value = column[degree];
+                        current_sum.add_product(trace_mix.base_current[column_index], value);
+                        next_sum.add_product(trace_mix.base_next[column_index], value);
+                    }
+                    for (column_index, column) in aux_coefficients.iter().enumerate() {
+                        let value = column[degree];
+                        current_sum.add_product(trace_mix.aux_current[column_index], value);
+                        next_sum.add_product(trace_mix.aux_next[column_index], value);
+                    }
                 }
                 *current = current_sum.finish();
+                for (chunk, weight) in composition.iter().zip(&mix.composition) {
+                    if let Some(&coefficient) = chunk.get(degree) {
+                        *current = current.add(coefficient.mul(*weight));
+                    }
+                }
                 *next = next_sum.finish();
             }
         });
-    let evaluate = |coefficients: &ZeroizingExtensionFieldValuesV1| {
-        goldilocks_fp4_evaluate_coset_v1(
-            &coefficients.0,
-            rows,
-            lde_root,
-            F(GOLDILOCKS_GENERATOR_V1),
-        )
-        .map(ZeroizingExtensionFieldValuesV1)
-        .map_err(map_transparent_error_v1)
-    };
-    let current_trace = evaluate(&current_coefficients)?;
-    drop(current_coefficients);
-    let next_trace = evaluate(&next_coefficients)?;
-    drop(next_coefficients);
-    let mut result = ZeroizingExtensionFieldValuesV1(Vec::new());
-    result
-        .0
-        .try_reserve_exact(rows)
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    result.0.resize(rows, E::ZERO);
-    // Distributivity permits one denominator multiplication per current/next sum.
-    // The DEEP openings and mix coefficients are public and invariant across rows.
-    // Keep them outside the row loop; base-field trace values need only mul_base.
     let current_offset = deep_trace
         .base_current
         .iter()
@@ -2209,50 +2399,37 @@ fn mixed_deep_fri_base_v1(
         .fold(E::ZERO, |sum, (value, coefficient)| {
             sum.add(value.mul(*coefficient))
         });
-    // Fallible denominator construction and inversion run one canonical batch at a time. Only the
-    // now-infallible row arithmetic is parallel, preserving the earliest batch error while keeping
-    // denominator and prefix scratch bounded to one 4,096-row batch.
-    try_for_each_ordered_deep_batch_v1(rows, |start, end| {
-        let output = &mut result.0[start..end];
-        let denominator_count = output
-            .len()
-            .checked_mul(2)
-            .ok_or(ProofManagedNoteStarkErrorV1::Resource)?;
-        let mut inverse_denominators = Vec::new();
-        inverse_denominators
-            .try_reserve_exact(denominator_count)
-            .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-        let exponent = u128::try_from(start).map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-        let mut x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(exponent));
-        for _ in output.iter() {
-            let query_point = E::from_base(x);
-            inverse_denominators.push(query_point.sub(deep_point));
-            inverse_denominators.push(query_point.sub(deep_next_point));
-            x = x.mul(lde_root);
-        }
-        aggregate::batch_invert_fp4_nonzero_v1(&mut inverse_denominators)
-            .map_err(map_aggregate_error_v1)?;
-        output
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(local_index, quotient_slot)| {
-                let index = start + local_index;
-                let current_inverse = inverse_denominators[2 * local_index];
-                let next_inverse = inverse_denominators[2 * local_index + 1];
-                let mut current = current_trace.0[index];
-                let next = next_trace.0[index];
-                for (chunk, coefficient) in composition.iter().zip(&mix.composition) {
-                    current = current.add(chunk[index].mul(*coefficient));
-                }
-                *quotient_slot = current
-                    .sub(current_offset)
-                    .mul(current_inverse)
-                    .add(next.sub(next_offset).mul(next_inverse));
-            });
-        Ok(())
-    })?;
-    Ok(result.into_inner())
+    // Linearity moves the random mix ahead of division. The two remainders
+    // must be the same openings already absorbed into the transcript.
+    let current_remainder = divide_by_linear_v1(&mut current_coefficients.0, deep_point);
+    let next_remainder =
+        divide_by_linear_v1(&mut next_coefficients.0, deep_point.mul_base(native_root));
+    if current_remainder != current_offset || next_remainder != next_offset {
+        return Err(ProofManagedNoteStarkErrorV1::Composition);
+    }
+    for (current, next) in current_coefficients.0.iter_mut().zip(&next_coefficients.0) {
+        *current = current.add(*next);
+    }
+    goldilocks_fp4_evaluate_coset_v1(
+        &current_coefficients.0,
+        rows,
+        lde_root,
+        F(GOLDILOCKS_GENERATOR_V1),
+    )
+    .map_err(map_transparent_error_v1)
 }
+/// Replace the coefficients of P by those of (P(X)-P(z))/(X-z), returning P(z).
+/// The high slot becomes zero. The loop length depends only on public geometry.
+fn divide_by_linear_v1(coefficients: &mut [E], z: E) -> E {
+    let mut carry = E::ZERO;
+    for slot in coefficients.iter_mut().rev() {
+        let coefficient = *slot;
+        *slot = carry;
+        carry = coefficient.add(carry.mul(z));
+    }
+    carry
+}
+
 fn absorb_grinding_nonce_v1(
     transcript: &mut TransparentTranscriptV1,
     nonce: u64,
@@ -2261,12 +2438,81 @@ fn absorb_grinding_nonce_v1(
         .absorb(NOTE_GRINDING_LABEL_V1, &[&nonce.to_be_bytes()])
         .map_err(map_transparent_error_v1)
 }
+/// Whether the prover may commit to columns that violate the AIR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteProverModeV1 {
+    /// Refuse any constraint or copy violation before the first commitment.
+    Honest,
+    /// Test-only dishonest prover: skip the native pre-check, build the copy products even
+    /// when they do not close, and drop the quotient coefficients above the admitted degree
+    /// instead of refusing them. The verifier alone must then refuse the proof.
+    #[cfg(test)]
+    Forged,
+}
+impl NoteProverModeV1 {
+    /// Fit each composition lane (values on the quotient subgroup) to the admitted degree.
+    /// An honest quotient already fits; the split that follows refuses any excess.
+    fn admit_quotient_v1(
+        self,
+        lanes: &mut [Vec<E>],
+        evaluation_log2: u8,
+        prepared: &PreparedNoteProfileV1,
+    ) -> Result<(), ProofManagedNoteStarkErrorV1> {
+        match self {
+            Self::Honest => {
+                let _ = (lanes, evaluation_log2, prepared);
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Forged => truncate_forged_quotient_v1(lanes, evaluation_log2, prepared),
+        }
+    }
+}
+/// Test-only: replace each lane by the lowest admitted coefficients of its interpolant.
+#[cfg(test)]
+fn truncate_forged_quotient_v1(
+    lanes: &mut [Vec<E>],
+    evaluation_log2: u8,
+    prepared: &PreparedNoteProfileV1,
+) -> Result<(), ProofManagedNoteStarkErrorV1> {
+    let parameters = prepared.protocol.parameters;
+    let admitted = if parameters.masked_note_quotient_v1() {
+        super::composition_masking::QuotientChunkGeometryV1::new_v1(&prepared.layout, parameters)
+            .map_err(map_aggregate_error_v1)?
+            .stride_v1()
+    } else {
+        prepared
+            .layout
+            .fri_degree_cap(parameters)
+            .map_err(map_aggregate_error_v1)?
+    }
+    .checked_mul(parameters.composition_degree_chunks)
+    .ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
+    let size = checked_trace_size_v1(evaluation_log2)?;
+    let root = goldilocks_primitive_root_v1(evaluation_log2).map_err(map_transparent_error_v1)?;
+    let shift = F(GOLDILOCKS_GENERATOR_V1);
+    let inverse_shift = shift.inv().ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
+    for lane in lanes {
+        super::transparent_stark::goldilocks_fp4_ifft_v1(lane, root)
+            .map_err(map_transparent_error_v1)?;
+        let mut power = F::ONE;
+        for coefficient in lane.iter_mut() {
+            *coefficient = coefficient.mul_base(power);
+            power = power.mul(inverse_shift);
+        }
+        lane.truncate(admitted.min(size));
+        *lane = goldilocks_fp4_evaluate_coset_v1(lane, size, root, shift)
+            .map_err(map_transparent_error_v1)?;
+    }
+    Ok(())
+}
 /// Opaque proof construction output that has not passed independent verification.
 ///
 /// Only the shared builder can create this value. Releasing its owned wire bytes
 /// consumes it and runs the complete verifier against the caller's public adapter.
 pub struct ProofManagedNoteCandidateV1 {
-    encoded: Vec<u8>,
+    // Rejection, cancellation and unwinding must erase unpublished wire bytes.
+    encoded: zeroize::Zeroizing<Vec<u8>>,
 }
 impl core::fmt::Debug for ProofManagedNoteCandidateV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2282,12 +2528,26 @@ impl ProofManagedNoteCandidateV1 {
     /// No bytes are returned on failure. This is the sole owned-byte extraction
     /// operation, with no unchecked conversion or verification skip mode.
     pub(crate) fn verify_into_bytes_v1<A: ProofManagedNoteStarkAdapterV1>(
-        self,
+        mut self,
         adapter: &A,
     ) -> Result<Vec<u8>, ProofManagedNoteStarkErrorV1> {
         verify_proof_managed_note_stark_v1(adapter, &self.encoded)?;
-        Ok(self.encoded)
+        Ok(core::mem::take(&mut *self.encoded))
     }
+}
+/// Test-only dishonest prover: commit to `base_columns` as they are and return the wire
+/// without verifying it (see [`NoteProverModeV1::Forged`]).
+#[cfg(test)]
+pub(crate) fn prove_forged_proof_managed_note_stark_v1_with_rng<
+    A: ProofManagedNoteStarkAdapterV1,
+    R: TryRng,
+>(
+    adapter: &A,
+    base_columns: &[Vec<F>],
+    rng: &mut R,
+) -> Result<Vec<u8>, ProofManagedNoteStarkErrorV1> {
+    prove_note_stark_v1(adapter, base_columns, rng, NoteProverModeV1::Forged)
+        .map(|mut candidate| core::mem::take(&mut *candidate.encoded))
 }
 /// Construct an opaque canonical proof candidate with injected masking entropy.
 ///
@@ -2298,6 +2558,14 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
     adapter: &A,
     base_columns: &[Vec<F>],
     rng: &mut R,
+) -> Result<ProofManagedNoteCandidateV1, ProofManagedNoteStarkErrorV1> {
+    prove_note_stark_v1(adapter, base_columns, rng, NoteProverModeV1::Honest)
+}
+fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
+    adapter: &A,
+    base_columns: &[Vec<F>],
+    rng: &mut R,
+    mode: NoteProverModeV1,
 ) -> Result<ProofManagedNoteCandidateV1, ProofManagedNoteStarkErrorV1> {
     let phase_invocation = ProofPhaseInvocationV1::new_managed_note();
     let mut phases = ManagedNotePhaseCursorV1::new(phase_invocation.as_ref());
@@ -2310,9 +2578,10 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         let lde_log2 = prepared.layout.common_lde_log2();
         let lde_size = prepared.layout.common_lde_size();
         phases.advance(ProofPhaseV1::BaseLde);
-        let (base_lde, base_masks) =
-            masked_lde_columns_v1(base_columns, prepared.trace_log2, lde_log2, rng)?;
-        let base_lde = ZeroizingBaseFieldMatrixV1::from(base_lde);
+        let inventory = prepared.mask_inventory_v1()?;
+        let (base_lde, base_coefficients) = inventory.base.sample(rng, |counted| {
+            masked_lde_columns_v1(base_columns, prepared.trace_log2, lde_log2, counted)
+        })?;
         phases.advance(ProofPhaseV1::BaseCommitment);
         let base_tree = aggregate::row_tree_v1(
             prepared.protocol.domains.digest_context,
@@ -2340,12 +2609,27 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         let copy_challenges = derive_note_copy_challenges_v1(&mut transcript)?;
         let profile_challenges =
             adapter.derive_profile_challenges_v1(&mut transcript, copy_challenges)?;
-        let copy_aux = ZeroizingBaseFieldMatrixV1::from(build_note_copy_aux_columns_v1(
-            base_columns,
-            &prepared.fixed_columns,
-            copy_challenges,
-            prepared.trace_size,
-        )?);
+        let copy_aux = match mode {
+            NoteProverModeV1::Honest => {
+                ZeroizingBaseFieldMatrixV1::from(build_note_copy_aux_columns_v1(
+                    base_columns,
+                    &prepared.fixed_columns,
+                    copy_challenges,
+                    prepared.trace_size,
+                )?)
+            }
+            // A forger commits to the products whether or not they close.
+            #[cfg(test)]
+            NoteProverModeV1::Forged => {
+                let (rows, _balanced) = note_copy_aux_rows_v1(
+                    base_columns,
+                    &prepared.fixed_columns,
+                    copy_challenges,
+                    prepared.trace_size,
+                )?;
+                ZeroizingBaseFieldMatrixV1::from(rows_to_columns_v1(&rows, NOTE_COPY_AUX_WIDTH_V1)?)
+            }
+        };
         let mut profile_aux =
             ZeroizingBaseFieldMatrixV1::from(adapter.build_profile_aux_columns_v1(
                 base_columns,
@@ -2363,18 +2647,20 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         aux_columns.append(&mut profile_aux);
         canonical_columns_v1(&aux_columns, prepared.aux_width, prepared.trace_size)?;
         phases.advance(ProofPhaseV1::NativeConstraints);
-        validate_native_constraints_v1(
-            adapter,
-            &prepared,
-            base_columns,
-            &aux_columns,
-            copy_challenges,
-            &profile_challenges,
-        )?;
+        if mode == NoteProverModeV1::Honest {
+            validate_native_constraints_v1(
+                adapter,
+                &prepared,
+                base_columns,
+                &aux_columns,
+                copy_challenges,
+                &profile_challenges,
+            )?;
+        }
         phases.advance(ProofPhaseV1::AuxiliaryLde);
-        let (aux_lde, aux_masks) =
-            masked_lde_columns_v1(&aux_columns, prepared.trace_log2, lde_log2, rng)?;
-        let aux_lde = ZeroizingBaseFieldMatrixV1::from(aux_lde);
+        let (aux_lde, aux_coefficients) = inventory.aux.sample(rng, |counted| {
+            masked_lde_columns_v1(&aux_columns, prepared.trace_log2, lde_log2, counted)
+        })?;
         phases.advance(ProofPhaseV1::AuxiliaryCommitment);
         let aux_tree = aggregate::row_tree_v1(
             prepared.protocol.domains.digest_context,
@@ -2402,15 +2688,20 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             quotient_evaluation_log2_v1(&prepared)?,
         )?;
         phases.advance(ProofPhaseV1::CompositionValues);
-        let compositions = ZeroizingExtensionFieldCubeV1::from(composition_lanes_v1(
-            adapter,
-            &prepared,
-            (&base_lde, &aux_lde, &fixed_lde),
-            copy_challenges,
-            &profile_challenges,
-            &alphas,
-        )?);
+        let composition_coefficients =
+            ZeroizingExtensionFieldCubeV1::from(composition_lane_coefficients_v1(
+                adapter,
+                &prepared,
+                (&base_lde, &aux_lde, &fixed_lde),
+                copy_challenges,
+                &profile_challenges,
+                &alphas,
+                rng,
+                inventory.boundary,
+                mode,
+            )?);
         drop(fixed_lde);
+        let compositions = evaluate_composition_lanes_v1(&composition_coefficients, lde_log2)?;
         phases.advance(ProofPhaseV1::CompositionCommitments);
         let mut composition_trees = Vec::with_capacity(PROOF_MANAGED_NOTE_SECURITY_LANES_V1);
         let mut composition_roots = Vec::with_capacity(PROOF_MANAGED_NOTE_SECURITY_LANES_V1);
@@ -2432,13 +2723,15 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         )
         .map_err(map_aggregate_error_v1)?;
         phases.advance(ProofPhaseV1::FriMaskOracles);
-        let fri_masks = aggregate::build_fri_mask_oracles_v1(
-            prepared.protocol.parameters,
-            &prepared.protocol.domains,
-            &prepared.layout,
-            rng,
-        )
-        .map_err(map_aggregate_error_v1)?;
+        let fri_masks = inventory.fri.sample(rng, |counted| {
+            aggregate::build_fri_mask_oracles_v1(
+                prepared.protocol.parameters,
+                &prepared.protocol.domains,
+                &prepared.layout,
+                counted,
+            )
+            .map_err(map_aggregate_error_v1)
+        })?;
         let fri_mask_roots = fri_masks
             .iter()
             .map(|mask| mask.tree.root())
@@ -2463,29 +2756,13 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
-        let base_coefficients =
-            masked_native_coefficients_v1(base_columns, &base_masks, prepared.trace_log2)?;
-        let aux_coefficients =
-            masked_native_coefficients_v1(&aux_columns, &aux_masks, prepared.trace_log2)?;
-        drop(base_masks);
-        drop(aux_masks);
-        let (base_current, base_next) = evaluate_masked_coefficients_at_deep_v1(
-            &base_coefficients,
-            prepared.trace_log2,
-            deep_point,
-        )?;
-        let (aux_current, aux_next) = evaluate_masked_coefficients_at_deep_v1(
-            &aux_coefficients,
-            prepared.trace_log2,
-            deep_point,
-        )?;
-        let deep_compositions = aggregate::evaluate_composition_chunks_at_deep_v1(
-            &compositions,
-            prepared.protocol.parameters,
-            &prepared.layout,
-            deep_point,
-        )
-        .map_err(map_aggregate_error_v1)?;
+        let [(base_current, base_next), (aux_current, aux_next)] =
+            evaluate_masked_coefficients_at_deep_v1(
+                &base_coefficients,
+                &aux_coefficients,
+                prepared.trace_log2,
+                deep_point,
+            )?;
         let deep = aggregate::AggregateDeepProofV1 {
             trace_groups: vec![aggregate::AggregateDeepTraceGroupOpeningV1 {
                 base_current: base_current
@@ -2505,11 +2782,15 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
                     .map(|value| value.coefficients().map(F::value))
                     .collect(),
             }],
-            composition_values: deep_compositions
-                .into_iter()
+            composition_values: composition_coefficients
+                .iter()
                 .map(|lane| {
-                    lane.into_iter()
-                        .map(|value| value.coefficients().map(F::value))
+                    lane.iter()
+                        .map(|chunk| {
+                            aggregate::evaluate_fp4_coefficients_at_fp4_v1(chunk, deep_point)
+                                .coefficients()
+                                .map(F::value)
+                        })
                         .collect()
                 })
                 .collect(),
@@ -2541,7 +2822,7 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             let mut fri_base = ZeroizingExtensionFieldValuesV1::from(mixed_deep_fri_base_v1(
                 &base_coefficients,
                 &aux_coefficients,
-                &compositions[lane],
+                &composition_coefficients[lane],
                 &deep,
                 deep_point,
                 &mixes[lane],
@@ -2580,6 +2861,7 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
+        inventory.openings.check(&query_indices)?;
         let queries = query_indices
             .into_iter()
             .map(|index| {
@@ -2645,7 +2927,9 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
-        let candidate = ProofManagedNoteCandidateV1 { encoded };
+        let candidate = ProofManagedNoteCandidateV1 {
+            encoded: zeroize::Zeroizing::new(encoded),
+        };
         phases.finish(true);
         Ok(candidate)
     })();
@@ -2654,6 +2938,41 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         phases.finish(false);
     }
     result
+}
+/// Class of an opened-row residue failure, as the aggregate callback reports it.
+///
+/// Classification only: every failure stays a failure. `map_aggregate_error_v1`
+/// maps the returned value back, so a failed allocation stays `Resource`, a
+/// broken local invariant `Internal` and a broken profile `InvalidProfile`.
+/// In `all_constraint_residues_v1` and the compiled adapters these three come
+/// from allocation and from the compiled profile, never from opened values.
+/// Every other failure stays a constraint opening that the proof does not
+/// satisfy, as before.
+fn opened_row_residue_error_v1(
+    error: ProofManagedNoteStarkErrorV1,
+) -> aggregate::AggregateStarkErrorV1 {
+    match error {
+        ProofManagedNoteStarkErrorV1::Resource => {
+            aggregate::AggregateStarkErrorV1::AllocationFailure
+        }
+        ProofManagedNoteStarkErrorV1::Internal => {
+            aggregate::AggregateStarkErrorV1::InternalInvariant
+        }
+        ProofManagedNoteStarkErrorV1::InvalidProfile => {
+            aggregate::AggregateStarkErrorV1::InvalidLayout
+        }
+        ProofManagedNoteStarkErrorV1::InvalidTrace
+        | ProofManagedNoteStarkErrorV1::Copy
+        | ProofManagedNoteStarkErrorV1::Constraint
+        | ProofManagedNoteStarkErrorV1::ProofWire
+        | ProofManagedNoteStarkErrorV1::TraceOpening
+        | ProofManagedNoteStarkErrorV1::Composition
+        | ProofManagedNoteStarkErrorV1::Fri
+        | ProofManagedNoteStarkErrorV1::Transcript
+        | ProofManagedNoteStarkErrorV1::Randomness => {
+            aggregate::AggregateStarkErrorV1::ConstraintOpening
+        }
+    }
 }
 struct NoteOpenedRowEvaluatorV1<'a, A: ProofManagedNoteStarkAdapterV1> {
     adapter: &'a A,
@@ -2696,7 +3015,7 @@ impl<A: ProofManagedNoteStarkAdapterV1> AggregateOpenedRowEvaluatorV1
             self.copy_challenges,
             self.profile_challenges,
         )
-        .map_err(|_| aggregate::AggregateStarkErrorV1::ConstraintOpening)?;
+        .map_err(opened_row_residue_error_v1)?;
         let x = F(GOLDILOCKS_GENERATOR_V1).mul(self.lde_root.pow(query_index as u128));
         let inverse_vanishing = x
             .pow(self.prepared.trace_size as u128)
@@ -2704,11 +3023,8 @@ impl<A: ProofManagedNoteStarkAdapterV1> AggregateOpenedRowEvaluatorV1
             .inv()
             .ok_or(aggregate::AggregateStarkErrorV1::ConstraintOpening)?;
         let composition = residues
-            .iter()
-            .zip(alphas)
-            .fold(E::ZERO, |sum, (residue, alpha)| {
-                sum.add(alpha.mul_base(*residue))
-            })
+            .weighted_sum(alphas)
+            .map_err(opened_row_residue_error_v1)?
             .mul_base(inverse_vanishing);
         Ok(aggregate::AggregateExpectedOpeningV1 {
             composition,
@@ -2790,7 +3106,7 @@ fn highest_finite_difference_v1(values: &[E]) -> E {
 /// low-degree polynomials, and requires
 ///
 /// ```text
-/// sum_j z^(j*cap) * H_j(z) = (sum_i alpha_i * C_i(T(z), T(z*omega_H), fixed(z))) / (z^n - 1)
+/// sum_j z^(j*stride) * H_j(z) = (sum_i alpha_i * C_i(T(z), T(z*omega_H), fixed(z))) / (z^n - 1)
 /// ```
 ///
 /// The residue evaluator is written over the base field. An opened Fp4 row is a cubic
@@ -2853,14 +3169,7 @@ fn verify_deep_point_relation_v1<A: ProofManagedNoteStarkAdapterV1>(
             profile_challenges,
         )?;
         for (sums, lane_alphas) in lane_sums.iter_mut().zip(alphas) {
-            sums.push(
-                residues
-                    .iter()
-                    .zip(lane_alphas)
-                    .fold(E::ZERO, |sum, (residue, alpha)| {
-                        sum.add(alpha.mul_base(*residue))
-                    }),
-            );
+            sums.push(residues.weighted_sum(lane_alphas)?);
         }
     }
     let weights = deep_point_curve_weights_v1(interpolation_nodes)?;
@@ -2869,12 +3178,6 @@ fn verify_deep_point_relation_v1<A: ProofManagedNoteStarkAdapterV1>(
         .sub(E::ONE)
         .inv()
         .ok_or(ProofManagedNoteStarkErrorV1::Composition)?;
-    let chunk_power = deep_point.pow(
-        prepared
-            .layout
-            .fri_degree_cap(parameters)
-            .map_err(map_aggregate_error_v1)? as u128,
-    );
     for (sums, composition_values) in lane_sums.iter().zip(&deep.composition_values) {
         if highest_finite_difference_v1(sums) != E::ZERO {
             return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
@@ -2890,17 +3193,32 @@ fn verify_deep_point_relation_v1<A: ProofManagedNoteStarkAdapterV1>(
             parameters.composition_degree_chunks,
         )
         .map_err(map_aggregate_error_v1)?;
-        let mut power = E::ONE;
-        let mut composition = E::ZERO;
-        for chunk in chunks {
-            composition = composition.add(chunk.mul(power));
-            power = power.mul(chunk_power);
-        }
+        let composition = aggregate::recompose_deep_composition_value_v1(
+            &chunks,
+            deep_point,
+            parameters,
+            &prepared.layout,
+        )
+        .map_err(map_aggregate_error_v1)?;
         if composition != expected {
             return Err(ProofManagedNoteStarkErrorV1::Composition);
         }
     }
     Ok(())
+}
+/// Exact canonical wire length of every proof of one adapter's profile.
+///
+/// The encoder pads to this length and the decoder refuses any other length,
+/// so it depends only on the profile parameters and trace layout.
+pub(crate) fn proof_managed_note_stark_wire_bytes_v1<A: ProofManagedNoteStarkAdapterV1>(
+    adapter: &A,
+) -> Result<usize, ProofManagedNoteStarkErrorV1> {
+    let prepared = prepare_note_profile_with_fixed_v1(adapter, false)?;
+    aggregate::maximum_encoded_proof_with_deep_bytes_v1(
+        prepared.protocol.parameters,
+        &prepared.layout,
+    )
+    .map_err(map_aggregate_error_v1)
 }
 /// Verify the exact canonical proof wire against one statement-derived adapter.
 pub fn verify_proof_managed_note_stark_v1<A: ProofManagedNoteStarkAdapterV1>(
@@ -2994,6 +3312,10 @@ pub fn verify_proof_managed_note_stark_v1<A: ProofManagedNoteStarkAdapterV1>(
         &prepared.layout,
     )
     .map_err(map_aggregate_error_v1)?;
+    prepared
+        .mask_inventory_v1()?
+        .openings
+        .check(&expected_indices)?;
     aggregate::verify_all_merkle_openings_v1(
         &proof,
         prepared.protocol.parameters,
@@ -3049,6 +3371,50 @@ pub fn verify_proof_managed_note_stark_v1<A: ProofManagedNoteStarkAdapterV1>(
 pub mod fixed_query_audit {
     use super::*;
     use std::{collections::BTreeMap, time::Duration};
+
+    /// Replay the verified proof's transcript through the DEEP point for an
+    /// independent check of its openings under the supplied public profile.
+    pub(in crate::privacy_engines) fn replay_deep_challenges_v1<
+        A: ProofManagedNoteStarkAdapterV1,
+    >(
+        adapter: &A,
+        decoded: &aggregate::AggregateStarkProofV1,
+    ) -> (E, NoteCopyChallengesV1, Vec<Vec<E>>) {
+        let prepared = prepare_note_profile_with_fixed_v1(adapter, false).expect("geometry");
+        let parameters = prepared.protocol.parameters;
+        let domains = &prepared.protocol.domains;
+        let public_digest = adapter.public_input_digest_v1().expect("public digest");
+        let mut transcript = new_note_transcript_v1(&prepared, &public_digest).expect("transcript");
+        aggregate::absorb_base_roots_v1(&mut transcript, domains, &decoded.trace_groups)
+            .expect("base roots");
+        let copy_challenges =
+            derive_note_copy_challenges_v1(&mut transcript).expect("copy challenges");
+        adapter
+            .derive_profile_challenges_v1(&mut transcript, copy_challenges)
+            .expect("profile challenges");
+        aggregate::absorb_aux_roots_v1(&mut transcript, domains, &decoded.trace_groups)
+            .expect("aux roots");
+        let alphas = derive_constraint_alphas_v1(&mut transcript, prepared.constraint_count)
+            .expect("constraint alphas");
+        aggregate::absorb_composition_roots_v1(
+            &mut transcript,
+            parameters,
+            domains,
+            &decoded.composition_roots,
+        )
+        .expect("composition roots");
+        aggregate::absorb_fri_mask_roots_v1(
+            &mut transcript,
+            parameters,
+            domains,
+            &decoded.fri_mask_roots,
+        )
+        .expect("FRI mask roots");
+        let deep_point =
+            aggregate::derive_deep_point_v1(&mut transcript, parameters, &prepared.layout)
+                .expect("DEEP point");
+        (deep_point, copy_challenges, alphas)
+    }
 
     fn fixture_geometry<A: ProofManagedNoteStarkAdapterV1>(
         adapter: &A,
@@ -3534,6 +3900,59 @@ mod tests {
         }
     }
     #[test]
+    fn row_block_shares_only_exact_successors_and_handles_wrapped_tails() {
+        let prepared = prepare_note_profile_v1(&MockAdapterV1::default()).unwrap();
+        let columns = |width: usize| {
+            (0..width)
+                .map(|i| {
+                    (0..256)
+                        .map(|j| F((256 * i + j) as u64))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let base = columns(prepared.base_width);
+        let aux = columns(prepared.aux_width);
+        let fixed = columns(prepared.fixed_width);
+        for (stride, next_stride) in [(1, 1), (2, 8), (2, 3), (1, 96), (1, 0)] {
+            let mut block = NoteRowBlockV1::new(&prepared, stride, next_stride).unwrap();
+            for count in [64, 1, 3, 0, 63] {
+                let end = 256 / stride;
+                let (current, mut next, _) =
+                    block_rows_v1(end - count, end, stride, next_stride, 256);
+                let rows = &current[..count];
+                block
+                    .gather((&base, &aux, &fixed), rows, &next[..count], rows)
+                    .unwrap();
+                for row in 0..count {
+                    for (window, source) in [(&block.base, &base), (&block.aux, &aux)] {
+                        let width = source.len();
+                        for (slot, index) in [
+                            (row, current[row]),
+                            (row + block.shift.min(count), next[row]),
+                        ] {
+                            assert!(
+                                row_window_v1(window, slot, width)
+                                    .iter()
+                                    .copied()
+                                    .eq(source.iter().map(|column| column[index]))
+                            );
+                        }
+                    }
+                }
+                if block.shift < count {
+                    next[0] ^= 1;
+                    assert!(
+                        block
+                            .gather((&base, &aux, &fixed), rows, &next[..count], rows)
+                            .is_err()
+                    );
+                    assert_eq!(block.rows, 0);
+                }
+            }
+        }
+    }
+    #[test]
     fn row_blocks_transpose_exact_rows_and_reject_mismatched_shapes() {
         let columns = (0..3_u64)
             .map(|column| {
@@ -3576,7 +3995,7 @@ mod tests {
     use rand::{Rng, SeedableRng as _};
     use rand_chacha::ChaCha12Rng;
     use std::sync::OnceLock;
-    const MOCK_PROFILE_DESCRIPTOR_V1: &[u8] = b"proof-managed-note-mock-relation-v1:wire=PMN1-v1:trace=2^13:base=8:profile-aux=0:profile-fixed=0:profile-constraints=1:constraint-degree=2:max-proof=4194304";
+    const MOCK_PROFILE_DESCRIPTOR_V1: &[u8] = b"proof-managed-note-mock-relation-v1:wire=PMN1-v1:trace=2^13:base=8:profile-aux=0:profile-fixed=0:profile-constraints=1:constraint-degree=2:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=138-fp4:max-proof=4194304";
     const MOCK_TRACE_LOG2_V1: u8 = 13;
     const MOCK_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
         aggregate::AggregateStarkDomainsV1 {
@@ -3603,6 +4022,7 @@ mod tests {
     fn mock_parameters_v1() -> aggregate::AggregateStarkParametersV1 {
         aggregate::AggregateStarkParametersV1 {
             proof_magic: *b"PMN1",
+            quotient_mask_domain: Some(b"proof-managed-note-mock-quotient-boundary-masks-v1"),
             proof_version: 1,
             fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
             security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -3824,21 +4244,17 @@ mod tests {
                 .expect("private test thread pool")
                 .install(|| {
                     let mut rng = ChaCha12Rng::from_seed([0x9B; 32]);
-                    let (masked, masks) = masked_lde_columns_v1(&columns, 3, 10, &mut rng)
+                    let (masked, coefficients) = masked_lde_columns_v1(&columns, 3, 10, &mut rng)
                         .expect("masked LDE columns");
                     let fixed = fixed_lde_columns_v1(&columns, 3, 10).expect("fixed LDE columns");
-                    let deep = evaluate_masked_native_columns_at_deep_v1(
-                        &columns,
-                        &masks,
+                    let deep = evaluate_masked_coefficients_at_deep_v1(
+                        &coefficients[..1],
+                        &coefficients[1..],
                         3,
                         E::from_base(F(19)),
                     )
                     .expect("deep column openings");
-                    let mask_coefficients = masks
-                        .iter()
-                        .map(|mask| mask.coefficients().to_vec())
-                        .collect::<Vec<_>>();
-                    (masked, fixed, deep, mask_coefficients)
+                    (masked.into_inner(), fixed, deep, coefficients.into_inner())
                 })
         };
         assert_eq!(run(1), run(4));
@@ -3893,11 +4309,17 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
 
-        let mut base_values = ZeroizingBaseFieldValuesV1::from(vec![F::ONE; 3]);
-        base_values.zeroize_v1();
-        assert!(base_values.iter().all(|value| *value == F::ZERO));
-        let mut base_matrix = ZeroizingBaseFieldMatrixV1::from(vec![vec![F::ONE; 3]; 2]);
+        let max = F::ZERO.sub(F::ONE);
+        for len in [0, 1, 3, NOTE_COPY_CONSTRAINT_COUNT_V1] {
+            let mut base_values = ZeroizingBaseFieldValuesV1::from(vec![max; len]);
+            base_values.zeroize_v1();
+            assert_eq!(base_values.len(), len);
+            assert!(base_values.iter().all(|value| *value == F::ZERO));
+        }
+        let mut base_matrix =
+            ZeroizingBaseFieldMatrixV1::from(vec![vec![F::ONE; 3], vec![], vec![max; 65]]);
         base_matrix.zeroize_v1();
+        assert!(base_matrix.iter().map(Vec::len).eq([3, 0, 65]));
         assert!(base_matrix.iter().flatten().all(|value| *value == F::ZERO));
         let mut extension_values = ZeroizingExtensionFieldValuesV1::from(vec![E::ONE; 3]);
         extension_values.zeroize_v1();
@@ -4037,31 +4459,28 @@ mod tests {
     }
 
     #[test]
-    fn ordered_deep_batches_cover_partial_tail_and_stop_at_earliest_error() {
-        let batch = aggregate::DEEP_FRI_BASE_BATCH_ROWS_V1;
-        let rows = batch * 2 + 17;
-        let mut visited = Vec::new();
-        try_for_each_ordered_deep_batch_v1(rows, |start, end| {
-            visited.push((start, end));
-            Ok(())
-        })
-        .expect("ordered partial-tail traversal");
-        assert_eq!(
-            visited,
-            vec![(0, batch), (batch, batch * 2), (batch * 2, rows)]
-        );
-
-        let mut visited = Vec::new();
-        let error = try_for_each_ordered_deep_batch_v1(batch * 3 + 17, |start, end| {
-            visited.push((start, end));
-            if start == batch {
-                Err(ProofManagedNoteStarkErrorV1::Composition)
-            } else {
-                Ok(())
+    fn synthetic_division_matches_the_divided_difference_at_every_test_point() {
+        let z = E::canonical([2, 3, 5, 7]).unwrap();
+        for n in [0, 1, 2, 25] {
+            let original = (0..n)
+                .map(|i| E::canonical([i, 17, 3 * i, 2]).unwrap())
+                .collect::<Vec<_>>();
+            let mut quotient = original.clone();
+            let value = divide_by_linear_v1(&mut quotient, z);
+            assert_eq!(
+                value,
+                aggregate::evaluate_fp4_coefficients_at_fp4_v1(&original, z)
+            );
+            for i in 0..32 {
+                let x = E::from_base(F(i));
+                assert_eq!(
+                    aggregate::evaluate_fp4_coefficients_at_fp4_v1(&quotient, x)
+                        .mul(x.sub(z))
+                        .add(value),
+                    aggregate::evaluate_fp4_coefficients_at_fp4_v1(&original, x)
+                );
             }
-        });
-        assert_eq!(error, Err(ProofManagedNoteStarkErrorV1::Composition));
-        assert_eq!(visited, vec![(0, batch), (batch, batch * 2)]);
+        }
     }
 
     #[test]
@@ -4110,6 +4529,225 @@ mod tests {
             run(4, &invalid),
             Err(ProofManagedNoteStarkErrorV1::Constraint)
         );
+    }
+
+    /// The same prepared profile under the test-only unmasked control prefix.
+    fn unmasked_control_v1(prepared: &PreparedNoteProfileV1) -> PreparedNoteProfileV1 {
+        let mut control = prepared.clone();
+        control.protocol.parameters.proof_magic = quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1;
+        control.protocol.parameters.quotient_mask_domain = None;
+        control
+    }
+
+    #[test]
+    fn unmasked_quotient_split_is_reachable_only_under_the_test_control_prefix() {
+        let adapter = MockAdapterV1::default();
+        let mut prepared = prepare_note_profile_v1(&adapter).expect("mock profile");
+        prepared.protocol.parameters.quotient_mask_domain = None;
+        let lde_size = prepared.layout.common_lde_size();
+        let (base, aux) = (
+            vec![vec![F::ZERO; lde_size]; NOTE_COPY_WIDTH_V1],
+            vec![vec![F::ZERO; lde_size]; NOTE_COPY_AUX_WIDTH_V1],
+        );
+        let evaluation_log2 = quotient_evaluation_log2_v1(&prepared).expect("quotient subgroup");
+        let fixed = fixed_lde_columns_v1(
+            &prepared.fixed_columns,
+            prepared.trace_log2,
+            evaluation_log2,
+        )
+        .expect("fixed subgroup");
+        let copy = NoteCopyChallengesV1 {
+            lanes: std::array::from_fn(|_| NoteCopyLaneChallengesV1 {
+                beta: F(3),
+                gamma: F(5),
+            }),
+        };
+        let alphas = vec![vec![E::ONE; prepared.constraint_count]];
+        // Supply the same valid draw budget even for a malformed protocol:
+        // this control must still reach the quotient builder's own refusal.
+        let masked = prepare_note_profile_v1(&adapter).expect("mock profile");
+        let compose = |prepared: &PreparedNoteProfileV1| {
+            composition_lane_coefficients_v1(
+                &adapter,
+                prepared,
+                (&base, &aux, &fixed),
+                copy,
+                &(),
+                &alphas,
+                &mut ChaCha12Rng::from_seed([0x6e; 32]),
+                masked.mask_inventory_v1()?.boundary,
+                NoteProverModeV1::Honest,
+            )
+            .map(|_| ())
+        };
+        assert_eq!(compose(&masked), Ok(()));
+        // A profile without masks that reaches the quotient builder is refused unless it
+        // carries the test-only control prefix.
+        assert_eq!(
+            compose(&prepared),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        );
+        assert_eq!(compose(&unmasked_control_v1(&prepared)), Ok(()));
+    }
+
+    #[test]
+    fn note_profiles_without_their_masked_quotient_geometry_are_refused() {
+        let adapter = MockAdapterV1::default();
+        let protocol = adapter.protocol_v1();
+        assert_eq!(protocol.validate(), Ok(()));
+        assert_eq!(
+            protocol.masked_quotient_geometry_v1(),
+            Ok((9_216, 9_078, 138))
+        );
+        let refused = |protocol: ProofManagedNoteStarkProtocolV1| {
+            assert_eq!(
+                protocol.validate(),
+                Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+            );
+        };
+        let mut unmasked = protocol;
+        unmasked.parameters.quotient_mask_domain = None;
+        refused(unmasked);
+        // One clause names one geometry, so a profile admits exactly one trace size.
+        let mut ranged = protocol;
+        ranged.parameters.minimum_trace_log2 -= 1;
+        refused(ranged);
+        assert_eq!(
+            masked_quotient_descriptor_clause_v1(4, 9_216, 9_078),
+            ":quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=138-fp4:"
+        );
+        let clause = "quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=138-fp4:";
+        let descriptor =
+            core::str::from_utf8(MOCK_PROFILE_DESCRIPTOR_V1).expect("ASCII descriptor");
+        for replacement in [
+            // The pre-repair APX1 statement of the geometry.
+            "quotient=4-masked-blocks:cap9216:stride9079:boundary137fp4:",
+            "quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9079:boundary-mask=137-fp4:",
+            "quotient=adjacent-masked-monomial-blocks:blocks=4:cap=9216:stride=9078:boundary-mask=139-fp4:",
+            "quotient=adjacent-masked-monomial-blocks:blocks=3:cap=9216:stride=9078:boundary-mask=138-fp4:",
+            "",
+        ] {
+            let mut stale = protocol;
+            stale.profile_descriptor = Box::leak(
+                descriptor
+                    .replace(clause, replacement)
+                    .into_bytes()
+                    .into_boxed_slice(),
+            );
+            assert_ne!(stale.profile_descriptor, MOCK_PROFILE_DESCRIPTOR_V1);
+            refused(stale);
+        }
+        // Every proving and verifying entry point validates the profile first.
+        let mut unmasked_adapter = adapter.clone();
+        unmasked_adapter.parameters.quotient_mask_domain = None;
+        assert!(matches!(
+            prepare_note_profile_v1(&unmasked_adapter),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        ));
+        assert!(matches!(
+            prove_proof_managed_note_stark_v1_with_rng(
+                &unmasked_adapter,
+                &mock_base_columns_v1(),
+                &mut ChaCha12Rng::from_seed([0x6f; 32]),
+            ),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        ));
+        let (_, _, proof) = proof_fixture_v1();
+        assert_eq!(
+            verify_proof_managed_note_stark_v1(&unmasked_adapter, proof),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        );
+        // The unmasked control exists only in test builds and only under its reserved prefix.
+        let mut control = unmasked;
+        control.parameters.proof_magic = quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1;
+        assert_eq!(control.validate(), Ok(()));
+    }
+
+    // Independent coefficient oracle for the masked note split. Work in a
+    // rectangular coefficient matrix and explicitly place both signed terms.
+    fn reference_masked_quotient_v1(
+        evaluations: &[E],
+        prepared: &PreparedNoteProfileV1,
+    ) -> Vec<Vec<E>> {
+        use crate::privacy_engines::transparent_stark::{
+            goldilocks_fp4_ifft_v1, random_goldilocks_fp4_v1,
+        };
+        let mut coefficients = evaluations.to_vec();
+        let log = u8::try_from(evaluations.len().ilog2()).unwrap();
+        goldilocks_fp4_ifft_v1(
+            &mut coefficients,
+            goldilocks_primitive_root_v1(log).unwrap(),
+        )
+        .unwrap();
+        let shift = F(GOLDILOCKS_GENERATOR_V1);
+        let inverse = shift.inv().unwrap();
+        let mut power = F::ONE;
+        let parameters = prepared.protocol.parameters;
+        let cap = prepared.layout.fri_degree_cap(parameters).unwrap();
+        // Every note profile reserves one coefficient for the DEEP opening and one unopened mask.
+        let reserve = parameters.query_count + 2;
+        let stride = cap - reserve;
+        let mut blocks = vec![vec![E::ZERO; cap]; parameters.composition_degree_chunks];
+        for (degree, coefficient) in coefficients.into_iter().enumerate() {
+            if degree / stride < blocks.len() {
+                blocks[degree / stride][degree % stride] = coefficient.mul_base(power);
+            } else {
+                assert_eq!(coefficient, E::ZERO);
+            }
+            power = power.mul(inverse);
+        }
+        let mut source = ChaCha12Rng::from_seed([0x6d; 32]);
+        let mut rng = NoteQuotientMaskRngV1::new(
+            &mut source,
+            parameters.quotient_mask_domain.expect("masked profile"),
+        )
+        .unwrap();
+        for boundary in 1..blocks.len() {
+            for term in 0..reserve {
+                let mask = random_goldilocks_fp4_v1(&mut rng).unwrap();
+                blocks[boundary - 1][stride + term] = mask;
+                blocks[boundary][term] = blocks[boundary][term].sub(mask);
+            }
+        }
+        let root = goldilocks_primitive_root_v1(prepared.layout.common_lde_log2()).unwrap();
+        blocks
+            .into_iter()
+            .map(|block| {
+                goldilocks_fp4_evaluate_coset_v1(
+                    &block,
+                    prepared.layout.common_lde_size(),
+                    root,
+                    shift,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
+        adapter: &A,
+        prepared: &PreparedNoteProfileV1,
+        columns: NoteLdeColumnsV1<'_>,
+        copy: NoteCopyChallengesV1,
+        challenges: &A::ProfileChallenges,
+        alphas: &[Vec<E>],
+        rng: &mut impl TryRng,
+    ) -> Result<Vec<Vec<Vec<E>>>, ProofManagedNoteStarkErrorV1> {
+        let coefficients = ZeroizingExtensionFieldCubeV1::from(composition_lane_coefficients_v1(
+            adapter,
+            prepared,
+            columns,
+            copy,
+            challenges,
+            alphas,
+            rng,
+            prepared.mask_inventory_v1()?.boundary,
+            NoteProverModeV1::Honest,
+        )?);
+        Ok(
+            evaluate_composition_lanes_v1(&coefficients, prepared.layout.common_lde_log2())?
+                .into_inner(),
+        )
     }
 
     #[test]
@@ -4190,7 +4828,7 @@ mod tests {
             .iter()
             .map(|column| column.iter().step_by(stride).copied().collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        let run = |threads| {
+        let run = |threads, prepared: &PreparedNoteProfileV1| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -4198,11 +4836,12 @@ mod tests {
                 .install(|| {
                     composition_lanes_v1(
                         &adapter,
-                        &prepared,
+                        prepared,
                         (&base_lde, &aux_lde, &fixed_subgroup),
                         copy_challenges,
                         &(),
                         &alphas,
+                        &mut ChaCha12Rng::from_seed([0x6d; 32]),
                     )
                     .expect("parallel composition lanes")
                 })
@@ -4254,20 +4893,31 @@ mod tests {
             }
             x = x.mul(step);
         }
+        let control = unmasked_control_v1(&prepared);
         let serial = serial_lanes
             .iter()
             .map(|lane| {
                 aggregate::split_composition_subgroup_evaluations_v1(
                     lane,
                     evaluation_log2,
-                    prepared.protocol.parameters,
-                    &prepared.layout,
+                    control.protocol.parameters,
+                    &control.layout,
                 )
                 .expect("serial composition split")
             })
             .collect::<Vec<_>>();
-        assert_eq!(run(1), serial);
-        assert_eq!(run(4), serial);
+        assert_eq!(run(1, &control), serial);
+        assert_eq!(run(4, &control), serial);
+        let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &prepared)];
+        assert_eq!(run(1, &prepared), expected);
+        assert_eq!(run(4, &prepared), expected);
+        let mut settlement = prepared.clone();
+        settlement.protocol.parameters.proof_magic = *b"APZ1";
+        settlement.protocol.parameters.quotient_mask_domain =
+            Some(b"iroha.privacy.atomic-private-settlement.quotient-boundary-masks.v1");
+        let expected = vec![reference_masked_quotient_v1(&serial_lanes[0], &settlement)];
+        assert_eq!(run(1, &settlement), expected);
+        assert_eq!(run(4, &settlement), expected);
     }
 
     #[test]
@@ -4283,7 +4933,7 @@ mod tests {
         );
         let base = mock_base_columns_v1();
         let mut rng = ChaCha12Rng::from_seed([0x5A; 32]);
-        let (base_lde, _base_masks) =
+        let (base_lde, _base_coefficients) =
             masked_lde_columns_v1(&base, prepared.trace_log2, lde_log2, &mut rng)
                 .expect("masked base LDE");
         let copy_challenges = NoteCopyChallengesV1 {
@@ -4299,7 +4949,7 @@ mod tests {
             prepared.trace_size,
         )
         .expect("copy auxiliary columns");
-        let (aux_lde, _aux_masks) =
+        let (aux_lde, _aux_coefficients) =
             masked_lde_columns_v1(&aux, prepared.trace_log2, lde_log2, &mut rng)
                 .expect("masked auxiliary LDE");
         let fixed_lde =
@@ -4333,13 +4983,15 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         ];
+        let control = unmasked_control_v1(&prepared);
         let subgroup = composition_lanes_v1(
             &adapter,
-            &prepared,
+            &control,
             (&base_lde, &aux_lde, &fixed_subgroup),
             copy_challenges,
             &(),
             &alphas,
+            &mut ChaCha12Rng::from_seed([0x6d; 32]),
         )
         .expect("subgroup composition");
         let inverse_vanishing = aggregate::trace_vanishing_inverse_period_v1(
@@ -4381,11 +5033,23 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = aggregate::split_composition_evaluations_v1(
             &full,
-            prepared.protocol.parameters,
-            &prepared.layout,
+            control.protocol.parameters,
+            &control.layout,
         )
         .expect("full-domain split");
         assert_eq!(subgroup, vec![expected]);
+        let masked = prepared;
+        let subgroup = composition_lanes_v1(
+            &adapter,
+            &masked,
+            (&base_lde, &aux_lde, &fixed_subgroup),
+            copy_challenges,
+            &(),
+            &alphas,
+            &mut ChaCha12Rng::from_seed([0x6d; 32]),
+        )
+        .expect("masked subgroup composition");
+        assert_eq!(subgroup, vec![reference_masked_quotient_v1(&full, &masked)]);
     }
 
     fn proof_fixture_v1() -> &'static (MockAdapterV1, Vec<Vec<F>>, Vec<u8>) {
@@ -4416,9 +5080,121 @@ mod tests {
         }
     }
     #[test]
+    fn note_mask_partial_source_failure_erases_and_quarantines_the_attempt() {
+        struct Fault {
+            calls: usize,
+            unwind: bool,
+        }
+        impl TryRng for Fault {
+            type Error = std::io::Error;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                unreachable!("the source only supplies canonical bytes")
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                unreachable!("the source only supplies canonical bytes")
+            }
+            fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Self::Error> {
+                self.calls += 1;
+                if self.calls < 3 {
+                    out.fill(0x51);
+                    return Ok(());
+                }
+                out[..3].fill(0x57);
+                assert!(!self.unwind, "injected public test failure");
+                Err(std::io::Error::other("SOURCE_DETAIL_SENTINEL"))
+            }
+        }
+        for unwind in [false, true] {
+            let mut source = Fault { calls: 0, unwind };
+            let mut stream = NoteQuotientMaskRngV1::new(&mut source, b"test").unwrap();
+            let mut out = [0xEE; 83];
+            stream.try_fill_bytes(&mut out).unwrap();
+            assert!(out.iter().any(|v| *v != 0));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stream.try_fill_bytes(&mut out)
+            }));
+            assert!(out.iter().all(|byte| *byte == 0));
+            if unwind {
+                assert!(result.is_err());
+            } else {
+                let refusal = result.unwrap().unwrap_err();
+                assert_eq!(refusal, ProofManagedNoteStarkErrorV1::Randomness);
+                assert!(!format!("{refusal:?} {refusal}").contains("SOURCE_DETAIL_SENTINEL"));
+            }
+            out.fill(0xEE);
+            assert!(stream.try_fill_bytes(&mut out).is_err());
+            assert!(out.iter().all(|byte| *byte == 0));
+            assert!(stream.try_next_u32().is_err());
+            assert!(stream.try_next_u64().is_err());
+            assert_eq!(source.calls, 3, "a failed source must never be retried");
+        }
+    }
+
+    #[test]
+    fn settlement_quotient_mask_rng_matches_domain_separated_shake_and_fresh_draws() {
+        // SHAKE256(label || [0xff; 64]), XOR the separate all-ff candidate bytes.
+        // The test source is deterministic so the purpose string and both word
+        // encodings are independently pinned.
+        let mut source = MaxValueRng;
+        let domain =
+            crate::privacy_engines::atomic_private_settlement::stark::SETTLEMENT_PARAMETERS_V1
+                .quotient_mask_domain
+                .expect("APZ1 masks the quotient");
+        let mut rng = NoteQuotientMaskRngV1::new(&mut source, domain).unwrap();
+        assert_eq!(rng.try_next_u32().unwrap(), 0x87a2_7ec1);
+        assert_eq!(rng.try_next_u64().unwrap(), 0x4f80_ceb4_fbb1_aad6);
+        let mut tail = [0_u8; 8];
+        rng.try_fill_bytes(&mut tail).unwrap();
+        assert_eq!(tail, [0xa9, 0xb5, 0xbd, 0xaf, 0x4b, 0x5a, 0x0e, 0xde]);
+    }
+    /// Pin each SHAKE domain independently using a synthetic all-ff source. Then run
+    /// fresh test streams concurrently and compare each with its serial sequence.
+    /// A replay of an RNG snapshot *does* repeat masks. Prefix checks cannot detect it.
+    #[test]
+    fn note_boundary_streams_are_invocation_local_and_domain_separated() {
+        use crate::privacy_engines::prover_randomness::HealthCheckedTryCryptoRngV1;
+        use crate::privacy_engines::{
+            atomic_private_settlement, ivm_private_note, pq_masp, private_swap,
+        };
+        for (profile, expected) in [
+            (
+                ivm_private_note::stark::private_note_protocol_v1(),
+                0xe442_24ea_0641_8913,
+            ),
+            (pq_masp::stark::pq_masp_protocol_v1(), 0x672a_3c79_36a1_16d2),
+            (
+                atomic_private_settlement::stark::settlement_protocol_v1(),
+                0xfbb1_aad6_87a2_7ec1,
+            ),
+            (
+                private_swap::private_swap_stark_protocol_v1(),
+                0x3ef9_369f_5e62_56b8,
+            ),
+        ] {
+            let domain = profile.parameters.quotient_mask_domain.unwrap();
+            let mut synthetic = MaxValueRng;
+            let mut pinned = NoteQuotientMaskRngV1::new(&mut synthetic, domain).unwrap();
+            assert_eq!(pinned.try_next_u64().unwrap(), expected);
+            let run = |seed: u64| {
+                let mut source = ChaCha12Rng::seed_from_u64(seed);
+                std::array::from_fn::<_, 2, _>(|_| {
+                    let mut checked = HealthCheckedTryCryptoRngV1::new(&mut source).unwrap();
+                    let mut masks = NoteQuotientMaskRngV1::new(&mut checked, domain).unwrap();
+                    let mut out = [0; 64];
+                    masks.try_fill_bytes(&mut out).unwrap();
+                    out
+                })
+            };
+            let (a, b) = rayon::join(|| run(741), || run(742));
+            assert!(a == run(741) && b == run(742));
+            assert!(a[0] != a[1] && b[0] != b[1] && a.iter().all(|v| !b.contains(v)));
+        }
+    }
+
+    #[test]
     fn candidate_debug_exposes_length_without_encoded_bytes() {
         let candidate = ProofManagedNoteCandidateV1 {
-            encoded: b"OPAQUE_PROOF_SENTINEL".to_vec(),
+            encoded: zeroize::Zeroizing::new(b"OPAQUE_PROOF_SENTINEL".to_vec()),
         };
         let debug = format!("{candidate:?}");
         assert!(debug.contains("encoded_len: 21"));
@@ -4436,25 +5212,29 @@ mod tests {
         let mut public_adapter = adapter.clone();
         public_adapter.public_input_reads = Some(reads.clone());
         let candidate = ProofManagedNoteCandidateV1 {
-            encoded: bytes.clone(),
+            encoded: zeroize::Zeroizing::new(bytes.clone()),
         };
+        let original = candidate.encoded.as_ptr();
         let verified = candidate
             .verify_into_bytes_v1(&public_adapter)
             .expect("valid candidate releases bytes");
+        assert_eq!(original, verified.as_ptr());
         assert_eq!(&verified, bytes);
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
         let mut corrupted = bytes.clone();
         corrupted[0] ^= 1;
         assert!(
-            ProofManagedNoteCandidateV1 { encoded: corrupted }
-                .verify_into_bytes_v1(&public_adapter)
-                .is_err()
+            ProofManagedNoteCandidateV1 {
+                encoded: zeroize::Zeroizing::new(corrupted)
+            }
+            .verify_into_bytes_v1(&public_adapter)
+            .is_err()
         );
         public_adapter.public_digest = PrivacyOuterDigestV1::from_bytes([0x25; 48]);
         assert!(
             ProofManagedNoteCandidateV1 {
-                encoded: bytes.clone()
+                encoded: zeroize::Zeroizing::new(bytes.clone())
             }
             .verify_into_bytes_v1(&public_adapter)
             .is_err()
@@ -4578,17 +5358,19 @@ mod tests {
         let aux_coefficients = vec![polynomial(13)];
         let base_lde = base_coefficients.iter().map(lde).collect::<Vec<_>>();
         let aux_lde = aux_coefficients.iter().map(lde).collect::<Vec<_>>();
+        let composition_coefficients = (0..parameters.composition_degree_chunks)
+            .map(|chunk| {
+                (0..32 + chunk * 8)
+                    .map(|i| E::canonical([i as u64, chunk as u64, 3 * i as u64 + 7, 19]).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         let compositions = vec![
-            (0..parameters.composition_degree_chunks)
-                .map(|chunk| {
-                    (0..rows)
-                        .map(|index| {
-                            E::from_base(F(u64::try_from(index * (chunk + 3) + chunk + 19)
-                                .expect("small composition evaluation")))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>(),
+            aggregate::evaluate_composition_coefficients_v1(
+                &composition_coefficients,
+                layout.common_lde_log2(),
+            )
+            .expect("composition codewords"),
         ];
         let base_tree = aggregate::row_tree_v1(
             MOCK_DOMAINS_V1.digest_context,
@@ -4658,7 +5440,7 @@ mod tests {
                     mixed_deep_fri_base_v1(
                         &base_coefficients,
                         &aux_coefficients,
-                        &compositions[0],
+                        &composition_coefficients,
                         &deep,
                         deep_point,
                         &mix,
@@ -4711,9 +5493,26 @@ mod tests {
         }
     }
     #[test]
-    fn replayed_native_masks_match_materialized_lde_at_both_deep_points() {
+    fn shared_deep_powers_reject_empty_and_mismatched_trace_columns() {
+        let base = [vec![F(1), F(2)]];
+        let short = [vec![F(3)]];
+        let empty: &[Vec<F>] = &[];
+        for (left, right) in [
+            (base.as_slice(), short.as_slice()),
+            (empty, &base),
+            (&base, empty),
+        ] {
+            assert!(matches!(
+                evaluate_masked_coefficients_at_deep_v1(left, right, 3, E::from_base(F(19))),
+                Err(ProofManagedNoteStarkErrorV1::InvalidTrace)
+            ));
+        }
+    }
+
+    #[test]
+    fn retained_masked_coefficients_match_materialized_lde_at_both_deep_points() {
         // Match the valid, bounded differential geometry used immediately
-        // above so mask replay is tested without a production-sized fixture.
+        // above to check the retained coefficients against both materialized openings.
         const MASK_DIFFERENTIAL_TRACE_LOG2_V1: u8 = 9;
         let trace_log2 = MASK_DIFFERENTIAL_TRACE_LOG2_V1;
         let lde_log2 = trace_log2 + PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1;
@@ -4727,7 +5526,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         ];
         let mut rng = ChaCha12Rng::from_seed([0xD4; 32]);
-        let (lde, masks) =
+        let (lde, coefficients) =
             masked_lde_columns_v1(&columns, trace_log2, lde_log2, &mut rng).expect("masked LDE");
         let deep_point = E::canonical([7, 3, 1, 0]).expect("canonical extension-field DEEP point");
         let mut parameters = mock_parameters_v1();
@@ -4750,9 +5549,13 @@ mod tests {
             aggregate::deep_point_is_admissible_v1(deep_point, parameters, &layout)
                 .expect("DEEP admissibility")
         );
-        let (current, next) =
-            evaluate_masked_native_columns_at_deep_v1(&columns, &masks, trace_log2, deep_point)
-                .expect("replayed native masks");
+        let openings = evaluate_masked_coefficients_at_deep_v1(
+            &coefficients[..1],
+            &coefficients[1..],
+            trace_log2,
+            deep_point,
+        )
+        .expect("retained masked coefficients");
         let native_root = goldilocks_primitive_root_v1(trace_log2).expect("native root");
         let next_point = deep_point.mul_base(native_root);
         for (column_index, codeword) in lde.iter().enumerate() {
@@ -4762,8 +5565,8 @@ mod tests {
                 &[deep_point, next_point],
             )
             .expect("materialized LDE interpolation");
-            assert_eq!(current[column_index], materialized[0]);
-            assert_eq!(next[column_index], materialized[1]);
+            assert_eq!(openings[column_index].0, [materialized[0]]);
+            assert_eq!(openings[column_index].1, [materialized[1]]);
         }
     }
     // Frozen pre-optimization row-matrix algorithm, kept only as an equivalence oracle.
@@ -4893,6 +5696,92 @@ mod tests {
             compare(&base, &bad_fixed, challenges),
             Err(ProofManagedNoteStarkErrorV1::InvalidTrace)
         );
+    }
+
+    #[test]
+    fn split_residues_match_ordered_fold_and_refuse_wrong_alpha_counts() {
+        let adapter = MockAdapterV1::default();
+        let mut prepared = prepare_note_profile_v1(&adapter).unwrap();
+        let max = F::ZERO.sub(F::ONE);
+        let base = [max; NOTE_COPY_WIDTH_V1];
+        let aux = [max; NOTE_COPY_AUX_WIDTH_V1];
+        let fixed = [F(23); NOTE_COPY_FIXED_WIDTH_V1];
+        let challenges = NoteCopyChallengesV1 {
+            lanes: core::array::from_fn(|i| NoteCopyLaneChallengesV1 {
+                beta: F(13 + i as u64),
+                gamma: F(47 + i as u64),
+            }),
+        };
+        let row = |profile: &PreparedNoteProfileV1| {
+            all_constraint_residues_v1(
+                &adapter,
+                profile,
+                (&base, &base),
+                (&aux, &aux),
+                &fixed,
+                challenges,
+                &(),
+            )
+        };
+        let residues = row(&prepared).unwrap();
+        let mut expected =
+            note_copy_constraint_residues_v1(&base, &aux, &aux, &fixed, challenges).unwrap();
+        expected.push(base[0]); // The mock profile contributes one final constraint.
+        assert!(residues.iter().eq(&expected));
+        let alphas = (0..=expected.len())
+            .map(|i| E::canonical([i as u64, max.0, 5, 7]).unwrap())
+            .collect::<Vec<_>>();
+        let scalar = expected
+            .iter()
+            .zip(&alphas)
+            .fold(E::ZERO, |sum, (r, a)| sum.add(a.mul_base(*r)));
+        assert_eq!(residues.weighted_sum(&alphas[..expected.len()]), Ok(scalar));
+        for n in [
+            0,
+            NOTE_COPY_CONSTRAINT_COUNT_V1 - 1,
+            expected.len() - 1,
+            alphas.len(),
+        ] {
+            assert_eq!(
+                residues.weighted_sum(&alphas[..n]),
+                Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+            );
+        }
+        prepared.constraint_count += 1;
+        assert!(matches!(
+            row(&prepared),
+            Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+        ));
+    }
+
+    #[test]
+    fn copy_byte_packing_matches_termwise_sum_off_the_trace() {
+        let challenges = NoteCopyChallengesV1 {
+            lanes: core::array::from_fn(|i| NoteCopyLaneChallengesV1 {
+                beta: F(13 + i as u64),
+                gamma: F(47 + i as u64),
+            }),
+        };
+        let max = F::ZERO.sub(F::ONE);
+        let base = [max; NOTE_COPY_WIDTH_V1];
+        let fixed = [F::ZERO; NOTE_COPY_FIXED_WIDTH_V1];
+        let mut aux = [max; NOTE_COPY_AUX_WIDTH_V1];
+        let mut rng = ChaCha12Rng::from_seed([0x56; 32]);
+        for _ in 0..8 {
+            let residues =
+                note_copy_constraint_residues_v1(&base, &aux, &aux, &fixed, challenges).unwrap();
+            for (cell, bits) in aux[..NOTE_COPY_BIT_COLUMNS_V1].chunks_exact(8).enumerate() {
+                let value = bits
+                    .iter()
+                    .enumerate()
+                    .fold(F::ZERO, |sum, (i, bit)| sum.add(bit.mul(F(1_u64 << i))));
+                // Eight Boolean checks, one packing check and two policy checks per cell.
+                assert_eq!(residues[11 * cell + 8], base[cell].sub(value));
+            }
+            for value in &mut aux[..NOTE_COPY_BIT_COLUMNS_V1] {
+                *value = F::reduce(u128::from(rng.try_next_u64().unwrap()));
+            }
+        }
     }
 
     #[test]
@@ -5076,6 +5965,50 @@ mod tests {
             Err(ProofManagedNoteStarkErrorV1::Copy)
         ));
     }
+    /// The validator runs verification outside Rayon. Exercise that exact
+    /// caller with the only global worker occupied by an independent prover.
+    #[test]
+    fn verification_progresses_while_the_only_rayon_worker_is_busy() {
+        use std::{sync::mpsc, time::Duration};
+        const CHILD: &str = "IROHA_TEST_SINGLE_WORKER_VERIFIER";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("verification_progresses_while_the_only_rayon_worker_is_busy")
+                .arg("--test-threads=1")
+                .env(CHILD, "1")
+                .env("RAYON_NUM_THREADS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child verifier failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(rayon::current_num_threads(), 1);
+        assert!(rayon::current_thread_index().is_none());
+        let (adapter, _, proof) = proof_fixture_v1();
+        let (ready, started) = mpsc::sync_channel(0);
+        let (release, gate) = mpsc::sync_channel(0);
+        let (done, result) = mpsc::sync_channel(1);
+        rayon::spawn(move || {
+            ready.send(()).unwrap();
+            // A regression must fail instead of hanging the test process.
+            let released = gate.recv_timeout(Duration::from_secs(10)).is_ok();
+            done.send(released).unwrap();
+        });
+        started.recv().unwrap();
+        verify_proof_managed_note_stark_v1(adapter, proof).expect("canonical proof verifies");
+        let _ = release.send(());
+        assert!(
+            result.recv().unwrap(),
+            "verification waited for the occupied pool"
+        );
+    }
+
     #[test]
     fn canonical_proof_roundtrips_and_is_statement_bound() {
         let (adapter, _base, proof) = proof_fixture_v1();
@@ -5457,6 +6390,7 @@ mod tests {
         // n = 8192, mask degree = 975, terminal degree = 143, six folds.
         // Quotients span four coefficient chunks; their combined degree is
         // compared with the composition capacity, not one FRI input chunk.
+        // Masked blocks start every 9,216 - 138 = 9,078 coefficients.
         let maximum_composition_degree = prepared
             .layout
             .maximum_composition_degree(prepared.protocol.parameters)
@@ -5464,7 +6398,7 @@ mod tests {
         assert_eq!(maximum_trace_degree, 9_167);
         assert_eq!(maximum_quotient_degree, 10_142);
         assert_eq!(maximum_fri_input_degree, 9_215);
-        assert_eq!(maximum_composition_degree, 36_863);
+        assert_eq!(maximum_composition_degree, 4 * 9_078 - 1);
         assert!(maximum_trace_degree <= maximum_fri_input_degree);
         assert!(maximum_quotient_degree > maximum_fri_input_degree);
         assert!(maximum_quotient_degree <= maximum_composition_degree);
@@ -5506,7 +6440,8 @@ mod tests {
         assert_eq!(degree_four_quotient, 53_052);
         assert_eq!(degree_nine_quotient, 139_847);
         assert_eq!(production_fri_input_capacity, 18_431);
-        assert_eq!(production_composition_capacity, 73_727);
+        // Masked blocks start every 18,432 - 138 = 18,294 coefficients.
+        assert_eq!(production_composition_capacity, 4 * 18_294 - 1);
         assert!(
             maximum_masked_trace_degree_v1(production_trace_size).expect("production trace degree")
                 <= production_fri_input_capacity
@@ -5528,41 +6463,14 @@ mod tests {
     fn deep_point_relation_fixture_v1() -> DeepPointRelationFixtureV1 {
         let (adapter, _, proof) = proof_fixture_v1();
         let prepared = prepare_note_profile_with_fixed_v1(adapter, false).expect("geometry");
-        let parameters = prepared.protocol.parameters;
-        let domains = &prepared.protocol.domains;
-        let (decoded, deep) =
-            aggregate::decode_proof_with_deep_v1(proof, parameters, &prepared.layout)
-                .expect("exact proof wire");
-        let public_digest = adapter.public_input_digest_v1().expect("public digest");
-        let mut transcript = new_note_transcript_v1(&prepared, &public_digest).expect("transcript");
-        aggregate::absorb_base_roots_v1(&mut transcript, domains, &decoded.trace_groups)
-            .expect("base roots");
-        let copy_challenges =
-            derive_note_copy_challenges_v1(&mut transcript).expect("copy challenges");
-        adapter
-            .derive_profile_challenges_v1(&mut transcript, copy_challenges)
-            .expect("profile challenges");
-        aggregate::absorb_aux_roots_v1(&mut transcript, domains, &decoded.trace_groups)
-            .expect("aux roots");
-        let alphas = derive_constraint_alphas_v1(&mut transcript, prepared.constraint_count)
-            .expect("constraint alphas");
-        aggregate::absorb_composition_roots_v1(
-            &mut transcript,
-            parameters,
-            domains,
-            &decoded.composition_roots,
+        let (decoded, deep) = aggregate::decode_proof_with_deep_v1(
+            proof,
+            prepared.protocol.parameters,
+            &prepared.layout,
         )
-        .expect("composition roots");
-        aggregate::absorb_fri_mask_roots_v1(
-            &mut transcript,
-            parameters,
-            domains,
-            &decoded.fri_mask_roots,
-        )
-        .expect("FRI mask roots");
-        let deep_point =
-            aggregate::derive_deep_point_v1(&mut transcript, parameters, &prepared.layout)
-                .expect("DEEP point");
+        .expect("exact proof wire");
+        let (deep_point, copy_challenges, alphas) =
+            fixed_query_audit::replay_deep_challenges_v1(adapter, &decoded);
         let (_, fixed_at_deep_point) = fixed_queries::query_rows_and_deep_point_v1(
             prepare_fixed_columns_v1(adapter, prepared.trace_size, prepared.fixed_width)
                 .expect("fixed columns"),
@@ -5643,6 +6551,16 @@ mod tests {
         }
     }
 
+    /// What a probe does to the one residue evaluation it faults.
+    #[derive(Clone, Copy, Debug)]
+    enum ResidueFaultV1 {
+        /// Return this error, as a failed allocation, a broken invariant or a
+        /// broken profile would.
+        Error(ProofManagedNoteStarkErrorV1),
+        /// Add one to the first profile residue, as an opened row that does not
+        /// satisfy the AIR would.
+        Mismatch,
+    }
     /// Fixture adapter that observes, and can change, the first residue evaluations.
     struct ResidueProbeV1<'a> {
         inner: &'a MockAdapterV1,
@@ -5651,6 +6569,8 @@ mod tests {
         changed_calls: usize,
         /// Power of base column one added to a changed residue; zero adds one.
         added_power: u128,
+        /// The evaluation, counted from zero, that is faulted, and how.
+        fault: Option<(usize, ResidueFaultV1)>,
     }
     impl<'a> ResidueProbeV1<'a> {
         fn new(inner: &'a MockAdapterV1, changed_calls: usize, added_power: u128) -> Self {
@@ -5659,7 +6579,12 @@ mod tests {
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 changed_calls,
                 added_power,
+                fault: None,
             }
+        }
+        fn with_fault(mut self, call: usize, fault: ResidueFaultV1) -> Self {
+            self.fault = Some((call, fault));
+            self
         }
     }
     impl ProofManagedNoteStarkAdapterV1 for ResidueProbeV1<'_> {
@@ -5727,6 +6652,13 @@ mod tests {
             profile_challenges: &Self::ProfileChallenges,
         ) -> Result<Vec<F>, ProofManagedNoteStarkErrorV1> {
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fault = self
+                .fault
+                .filter(|(faulted, _)| *faulted == call)
+                .map(|(_, fault)| fault);
+            if let Some(ResidueFaultV1::Error(error)) = fault {
+                return Err(error);
+            }
             let mut residues = self.inner.profile_constraint_residues_v1(
                 base_rows,
                 current_aux,
@@ -5737,6 +6669,9 @@ mod tests {
             )?;
             if call < self.changed_calls {
                 residues[0] = residues[0].add(base_rows.0[1].pow(self.added_power));
+            }
+            if let Some(ResidueFaultV1::Mismatch) = fault {
+                residues[0] = residues[0].add(F::ONE);
             }
             Ok(residues)
         }
@@ -5778,6 +6713,53 @@ mod tests {
             verify_proof_managed_note_stark_v1(&overdegree, proof),
             Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
         );
+    }
+    /// The opened-row callback keeps a local fault a local fault. Each fault is
+    /// injected into the adapter's residues of the first and of the last opened
+    /// row, after the DEEP-point relation has passed, so it goes through the
+    /// callback's conversion to an aggregate error and back. A failed
+    /// allocation, a broken invariant and a broken profile reach the caller as
+    /// `Resource`, `Internal` and `InvalidProfile`; the settlement facade maps
+    /// them to `ResourceLimit` and `ProverInvariant`, which sidecar admission
+    /// does not remember. An opened row that does not satisfy the AIR, and a
+    /// row of the wrong shape, stay `Composition`: an invalid proof. The
+    /// verifier keeps no state, so the identical proof verifies right after
+    /// every fault.
+    #[test]
+    fn opened_row_faults_keep_their_class_and_the_same_proof_verifies_after_them() {
+        use ProofManagedNoteStarkErrorV1::{
+            Composition, Internal, InvalidProfile, InvalidTrace, Resource,
+        };
+
+        let (adapter, _, proof) = proof_fixture_v1();
+        let first_row = mock_deep_point_evaluations_v1();
+        let last_row = first_row
+            + PROOF_MANAGED_NOTE_QUERY_COUNT_V1 * PROOF_MANAGED_NOTE_SECURITY_LANES_V1
+            - 1;
+        let cases = [
+            (ResidueFaultV1::Error(Resource), Resource),
+            (ResidueFaultV1::Error(Internal), Internal),
+            (ResidueFaultV1::Error(InvalidProfile), InvalidProfile),
+            (ResidueFaultV1::Error(InvalidTrace), Composition),
+            (ResidueFaultV1::Mismatch, Composition),
+        ];
+        for call in [first_row, last_row] {
+            for (fault, expected) in cases {
+                let faulted = ResidueProbeV1::new(adapter, 0, 0).with_fault(call, fault);
+                assert_eq!(
+                    verify_proof_managed_note_stark_v1(&faulted, proof),
+                    Err(expected),
+                    "{fault:?} at residue evaluation {call}"
+                );
+                assert_eq!(
+                    faulted.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    call + 1,
+                    "verification stops at the faulted opened row"
+                );
+                verify_proof_managed_note_stark_v1(&ResidueProbeV1::new(adapter, 0, 0), proof)
+                    .expect("the identical proof verifies once the fault is gone");
+            }
+        }
     }
     #[test]
     fn deep_point_curve_interpolates_base_field_residues_at_extension_values() {
@@ -5834,3 +6816,11 @@ mod tests {
         assert_eq!(highest_finite_difference_v1(&[]), E::ZERO);
     }
 }
+
+#[cfg(test)]
+#[path = "apz1_simulator.rs"]
+pub(in crate::privacy_engines) mod apz1_simulator;
+
+#[cfg(test)]
+#[path = "quotient_mask_audit.rs"]
+pub(in crate::privacy_engines) mod quotient_mask_audit;

@@ -42,7 +42,7 @@ def _archive(files):
     return gzip.compress(output.getvalue(), mtime=0)
 
 
-def _originals(*, alter=None):
+def _originals(*, alter=None, alter_location="node_modules/@scure/bip39"):
     value, originals = _lock_value(), {}
     for location, version in dependencies.VERSIONS.items():
         row = value["packages"][location]
@@ -50,7 +50,7 @@ def _originals(*, alter=None):
                    "dependencies": row.get("dependencies", {}), "engines": row.get("engines", {}),
                    "scripts": {"test": "this inert fixture is never executed"}}
         files = {"package.json": _json(package), "index.js": location.encode()}
-        if alter is not None and location == "node_modules/@scure/bip39":
+        if alter is not None and location == alter_location:
             alter(package, files)
         raw = _archive(files)
         row["integrity"] = "sha512-" + base64.b64encode(hashlib.sha512(raw).digest()).decode()
@@ -65,7 +65,9 @@ def test_actual_candidate_lock_preserves_the_shared_hashes_owner_and_exact_versi
     assert parsed.sdk_version == _lock_value()["version"]
     assert [(row.location, row.version) for row in parsed.dependencies] == list(dependencies.VERSIONS.items())
     hashes = [row for row in parsed.dependencies if row.name == "@noble/hashes"]
-    assert [row.version for row in hashes] == ["2.4.0"]
+    assert [row.version for row in hashes] == ["2.4.0", "1.8.0"]
+    assert hashes[1].location == "node_modules/sm-crypto-v2/node_modules/@noble/hashes"
+    assert len(parsed.dependencies) == 13
     assert hashes[0].location == "node_modules/@noble/hashes"
     assert hashes[0].engines == (("node", ">= 20.19.0"),)
 
@@ -87,6 +89,11 @@ def test_independent_lock_pin_is_required(pin):
     lambda row: row["packages"][""].update(workspaces=["other"]),
     lambda row: row["packages"].update({"node_modules/unowned": {"version": "1.0.0"}}),
     lambda row: row["packages"].pop("node_modules/@noble/hashes"),
+    lambda row: row["packages"].pop("node_modules/sm-crypto-v2/node_modules/@noble/hashes"),
+    lambda row: row["packages"]["node_modules/sm-crypto-v2/node_modules/@noble/curves"].update(
+        dependencies={"@noble/hashes": "2.4.0"}),
+    lambda row: row["packages"]["node_modules/@noble/post-quantum"].update(dependencies={}),
+    lambda row: row["packages"]["node_modules/@li0ard/gost"].update(dependencies={}),
     lambda row: row["packages"].update({"node_modules/@scure/bip39/node_modules/@noble/hashes": dict(row["packages"]["node_modules/@noble/hashes"])}),
     lambda row: row["packages"]["node_modules/@noble/hashes"].update(dev=1),
     lambda row: row["packages"]["node_modules/@noble/hashes"].update(dev=True),
@@ -127,8 +134,8 @@ def test_original_archive_content_and_location_are_joined_without_io(monkeypatch
         patch.setattr(subprocess, "run", forbidden)
         patch.setattr(subprocess, "Popen", forbidden)
         parsed = dependencies.parse_dependency_archives(lock, originals)
-    assert len(parsed) == 7
-    assert sum(row.archive.tar_size for row in parsed) == 7 * 10240
+    assert len(parsed) == 13
+    assert sum(row.archive.tar_size for row in parsed) == 13 * 10240
     for row in parsed:
         assert row.archive.raw is originals[row.dependency.location]
         assert row.archive.files()["index.js"] == row.dependency.location.encode()
@@ -217,9 +224,9 @@ def test_aggregate_compressed_and_inflated_capacity_exact_then_one_under(monkeyp
     lock, originals = _originals()
     compressed = sum(map(len, originals.values()))
     monkeypatch.setattr(dependencies, "MAX_ARCHIVES_BYTES", compressed)
-    monkeypatch.setattr(dependencies, "MAX_TARS_BYTES", 7 * 10240)
-    assert len(dependencies.parse_dependency_archives(lock, originals)) == 7
-    monkeypatch.setattr(dependencies, "MAX_TARS_BYTES", 7 * 10240 - 1)
+    monkeypatch.setattr(dependencies, "MAX_TARS_BYTES", 13 * 10240)
+    assert len(dependencies.parse_dependency_archives(lock, originals)) == 13
+    monkeypatch.setattr(dependencies, "MAX_TARS_BYTES", 13 * 10240 - 1)
     with pytest.raises(dependencies.ArchiveError, match="tar byte bound"):
         dependencies.parse_dependency_archives(lock, originals)
     monkeypatch.setattr(dependencies, "MAX_ARCHIVES_BYTES", compressed - 1)
@@ -253,7 +260,54 @@ def test_metadata_admission_exact_then_over(monkeypatch):
     largest = max(len(row.archive.files()["package.json"])
                   for row in dependencies.parse_dependency_archives(lock, originals))
     monkeypatch.setattr(dependencies, "MAX_PACKAGE_JSON_BYTES", largest)
-    assert len(dependencies.parse_dependency_archives(lock, originals)) == 7
+    assert len(dependencies.parse_dependency_archives(lock, originals)) == 13
     monkeypatch.setattr(dependencies, "MAX_PACKAGE_JSON_BYTES", largest - 1)
     with pytest.raises(dependencies.ArchiveError, match="JSON byte bound"):
+        dependencies.parse_dependency_archives(lock, originals)
+
+@pytest.mark.parametrize("name", ("ciphers", "curves", "hashes"))
+def test_root_and_nested_archives_cannot_be_swapped_even_if_the_lock_is_resealed(name):
+    lock, originals = _originals()
+    value = json.loads(lock.raw)
+    root = "node_modules/@noble/" + name
+    nested = "node_modules/sm-crypto-v2/" + root
+    originals[nested] = originals[root]
+    value["packages"][nested]["integrity"] = value["packages"][root]["integrity"]
+    with pytest.raises(dependencies.ArchiveError, match="metadata differs"):
+        dependencies.parse_dependency_archives(_parse(value), originals)
+
+
+@pytest.mark.parametrize("location", ("node_modules/@li0ard/gost", "node_modules/sm-crypto-v2"))
+def test_publication_metadata_is_bound_to_one_original_at_one_location(monkeypatch, location):
+    def publish(package, files):
+        package["publishConfig"] = {"access": "public"}
+        if location == "node_modules/sm-crypto-v2":
+            package.update(miniprogram="miniprogram_dist", jest={"testEnvironment": "jsdom"},
+                           packageManager="pnpm@8.12.1", scripts={"prepublish": "npm run build"})
+        files["package.json"] = _json(package)
+    lock, originals = _originals(alter=publish, alter_location=location)
+    with pytest.raises(dependencies.ArchiveError, match="metadata exceeds"):
+        dependencies.parse_dependency_archives(lock, originals)
+    integrity = json.loads(lock.raw)["packages"][location]["integrity"]
+    monkeypatch.setitem(dependencies._PUBLICATION_ORIGINALS, location, integrity)
+    assert len(dependencies.parse_dependency_archives(lock, originals)) == 13
+
+    def changed(package, files):
+        publish(package, files)
+        files["index.js"] += b"changed"
+    resealed, archives = _originals(alter=changed, alter_location=location)
+    with pytest.raises(dependencies.ArchiveError, match="metadata exceeds"):
+        dependencies.parse_dependency_archives(resealed, archives)
+
+
+@pytest.mark.parametrize("hooks", ({"preinstall": "npm run build"}, {"prepublish": "npm run other"},
+                                   {"prepublish": "npm run build", "install": "npm run build"}))
+def test_even_a_reviewed_sm_archive_cannot_introduce_another_hook(monkeypatch, hooks):
+    location = "node_modules/sm-crypto-v2"
+    def alter(package, files):
+        files["package.json"] = _json(package | {"scripts": hooks})
+    lock, originals = _originals(alter=alter, alter_location=location)
+    monkeypatch.setitem(dependencies._PUBLICATION_ORIGINALS, location,
+                        json.loads(lock.raw)["packages"][location]["integrity"])
+    with pytest.raises(dependencies.ArchiveError, match="lifecycle script"):
         dependencies.parse_dependency_archives(lock, originals)

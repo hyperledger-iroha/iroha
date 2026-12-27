@@ -572,7 +572,7 @@ impl Workspace {
         Ok(plan)
     }
     fn location(&self, source: SourceRange) -> Option<norito::json::Value> {
-        Some(json_object(vec![
+        Some(json_object([
             (
                 "uri",
                 norito::json::Value::from(self.uris.get(&source.source)?.as_str()),
@@ -585,28 +585,15 @@ impl Workspace {
     }
     fn document(&self, message: &norito::json::Value) -> Option<SourceId> {
         let uri = message.pointer("/params/textDocument/uri")?.as_str()?;
-        Some(
-            *self
-                .uris
-                .iter()
-                .find(|(_, candidate)| candidate.as_str() == uri)?
-                .0,
-        )
-    }
-    fn position(&self, message: &norito::json::Value) -> Option<(SourceId, u32)> {
-        let source = self.document(message)?;
-        let line = message.pointer("/params/position/line")?.as_u64()?;
-        let character = message.pointer("/params/position/character")?.as_u64()?;
-        Some((
-            source,
-            utf16_offset(self.snapshot.source(source)?.text(), line, character)?,
-        ))
+        self.uris
+            .iter()
+            .find_map(|(&id, candidate)| (candidate == uri).then_some(id))
     }
     fn document_symbol_value(
         text: &str,
         symbol: kotodama_lang::editor::EditorSymbol,
     ) -> norito::json::Value {
-        json_object(vec![
+        json_object([
             ("name", symbol.name.into()),
             ("detail", symbol.detail.into()),
             ("kind", symbol.kind.into()),
@@ -660,81 +647,62 @@ impl Workspace {
                     .collect(),
             ),
             "textDocument/semanticTokens/full" => {
-                let mut data = Vec::new();
-                let (mut previous_line, mut previous_start) = (0_u64, 0_u64);
-                for token in self.snapshot.semantic_tokens(source) {
-                    let (line, start) = lsp_offset_position(text, token.range.start);
+                // Tokens arrive in source order. Each delta spans just the text
+                // between consecutive token starts, including any line breaks.
+                let tokens = self.snapshot.semantic_tokens(source);
+                let mut data = Vec::with_capacity(tokens.len() * 5);
+                let mut previous = 0;
+                for token in tokens {
+                    let start = text.floor_char_boundary(token.range.start as usize);
+                    let (lines, columns) = lsp_position_delta(&text[previous..start]);
                     let length = text
                         .get(token.range.start as usize..token.range.end as usize)
-                        .map_or(0, |slice| slice.encode_utf16().count() as u64);
-                    let delta_start = if line == previous_line {
-                        start - previous_start
-                    } else {
-                        start
-                    };
+                        .map_or(0, |slice| slice.encode_utf16().count());
                     data.extend([
-                        line - previous_line,
-                        delta_start,
-                        length,
-                        u64::from(token.token_type),
-                        u64::from(token.modifiers),
+                        lines.into(),
+                        columns.into(),
+                        length.into(),
+                        token.token_type.into(),
+                        token.modifiers.into(),
                     ]);
-                    (previous_line, previous_start) = (line, start);
+                    previous = start;
                 }
-                json_object(vec![(
-                    "data",
-                    norito::json::Value::Array(data.into_iter().map(Into::into).collect()),
-                )])
-            }
-            "textDocument/codeLens" => {
-                let uri = self.uris.get(&source)?;
-                // `koto test run` needs a file on disk; unsaved buffers get no lens.
-                let Some(path) =
-                    lsp_file_uri_path(uri).and_then(|path| path.to_str().map(ToOwned::to_owned))
-                else {
-                    return Some(norito::json::Value::Array(Vec::new()));
-                };
-                norito::json::Value::Array(
-                    self.snapshot
-                        .test_lenses(source)
-                        .into_iter()
-                        .map(|lens| {
-                            let arguments = [
-                                "test",
-                                "run",
-                                "--filter",
-                                lens.name.as_str(),
-                                "--exact",
-                                path.as_str(),
-                            ]
-                            .into_iter()
-                            .map(norito::json::Value::from)
-                            .collect();
-                            json_object(vec![
-                                ("range", lsp_text_range(text, lens.range)),
-                                (
-                                    "command",
-                                    json_object(vec![
-                                        ("title", "Run test".into()),
-                                        ("command", "kotodama.runTest".into()),
-                                        (
-                                            "arguments",
-                                            norito::json::Value::Array(vec![json_object(vec![
-                                                ("uri", uri.as_str().into()),
-                                                ("name", lens.name.into()),
-                                                ("args", norito::json::Value::Array(arguments)),
-                                            ])]),
-                                        ),
-                                    ]),
-                                ),
-                            ])
-                        })
-                        .collect(),
-                )
+                json_object([("data", norito::json::Value::Array(data))])
             }
             _ => return None,
         })
     }
+    /// Emit each test lens with the command for its selected target.
+    pub(super) fn test_lenses(
+        &self,
+        message: &norito::json::Value,
+        context: Option<&TestContext>,
+        options: &ServerOptions,
+    ) -> Option<norito::json::Value> {
+        use norito::json::Value;
+        let source = self.document(message)?;
+        let text = self.snapshot.source(source)?.text();
+        let uri = self.uris.get(&source)?;
+        // Running a test needs a file on disk. Unsaved buffers get no lens.
+        let path = lsp_file_uri_path(uri);
+        let Some(path) = path.as_deref().and_then(Path::to_str) else {
+            return Some(Value::Array(Vec::new()));
+        };
+        let lenses = self.snapshot.test_lenses(source).into_iter().map(|lens| {
+            let argument = test_lens_argument(uri, path, &lens.name, context, options);
+            let command = json_object([
+                ("title", "Run test".into()),
+                ("command", "kotodama.runTest".into()),
+                ("arguments", Value::Array(vec![argument])),
+            ]);
+            json_object([
+                ("range", lsp_text_range(text, lens.range)),
+                ("command", command),
+            ])
+        });
+        Some(Value::Array(lenses.collect()))
+    }
+
     /// Workspace symbols matching `query` in this snapshot, skipping already reported URIs.
     pub(super) fn workspace_symbols(
         &self,
@@ -757,7 +725,7 @@ impl Workspace {
                 ("kind", symbol.kind.into()),
                 (
                     "location",
-                    json_object(vec![
+                    json_object([
                         ("uri", uri.as_str().into()),
                         ("range", lsp_text_range(file.text(), symbol.selection)),
                     ]),
@@ -776,12 +744,15 @@ impl Workspace {
         method: &str,
         message: &norito::json::Value,
     ) -> Result<norito::json::Value, String> {
-        if let Some(source) = self.document(message)
-            && let Some(response) = self.document_response(method, source)
-        {
+        let Some(source) = self.document(message) else {
+            return Ok(norito::json::Value::Null);
+        };
+        if let Some(response) = self.document_response(method, source) {
             return Ok(response);
         }
-        let Some((source, offset)) = self.position(message) else {
+        let Some(offset) = message.pointer("/params/position").and_then(|position| {
+            PositionKind::Cursor.byte_offset(self.snapshot.source(source)?.text(), position)
+        }) else {
             return Ok(norito::json::Value::Null);
         };
         Ok(match method {
@@ -806,7 +777,7 @@ impl Workspace {
                             ),
                             (
                                 "documentation",
-                                json_object(vec![
+                                json_object([
                                     ("kind", "markdown".into()),
                                     ("value", completion.documentation.into()),
                                 ]),
@@ -823,7 +794,7 @@ impl Workspace {
                     .collect();
                 // Candidates never depend on the partially typed word, so clients filter
                 // locally instead of re-requesting on every keystroke.
-                json_object(vec![
+                json_object([
                     ("isIncomplete", false.into()),
                     ("items", norito::json::Value::Array(items)),
                 ])
@@ -854,7 +825,7 @@ impl Workspace {
                         .highlights(source, offset)
                         .into_iter()
                         .map(|highlight| {
-                            json_object(vec![
+                            json_object([
                                 ("range", lsp_text_range(text, highlight.range)),
                                 ("kind", highlight.kind.into()),
                             ])
@@ -865,9 +836,9 @@ impl Workspace {
             "textDocument/hover" => self.snapshot.hover(source, offset).map_or(
                 norito::json::Value::Null,
                 |(detail, documentation)| {
-                    json_object(vec![(
+                    json_object([(
                         "contents",
-                        json_object(vec![
+                        json_object([
                             ("kind", "markdown".into()),
                             (
                                 "value",
@@ -881,14 +852,14 @@ impl Workspace {
                 norito::json::Value::Null,
                 |(signature, active)| {
                     let active = active.min(signature.parameters.len().saturating_sub(1));
-                    json_object(vec![
+                    json_object([
                         (
                             "signatures",
-                            norito::json::Value::Array(vec![json_object(vec![
+                            norito::json::Value::Array(vec![json_object([
                                 ("label", signature.label().into()),
                                 (
                                     "documentation",
-                                    json_object(vec![
+                                    json_object([
                                         ("kind", "markdown".into()),
                                         ("value", signature.documentation.clone().into()),
                                     ]),
@@ -900,7 +871,7 @@ impl Workspace {
                                             .parameters
                                             .iter()
                                             .map(|parameter| {
-                                                json_object(vec![(
+                                                json_object([(
                                                     "label",
                                                     format!(
                                                         "{} {}{}",
@@ -937,7 +908,7 @@ impl Workspace {
                             && offset < range.range.end
                     })
                     .ok_or("No exact identifier range at this position.")?;
-                json_object(vec![
+                json_object([
                     (
                         "range",
                         lsp_text_range(
@@ -964,13 +935,10 @@ impl Workspace {
                         .snapshot
                         .source(range.source)
                         .ok_or("Rename source is unavailable.")?;
-                    changes
-                        .entry(uri.clone())
-                        .or_default()
-                        .push(json_object(vec![
-                            ("range", lsp_text_range(file.text(), range.range)),
-                            ("newText", name.into()),
-                        ]));
+                    changes.entry(uri.clone()).or_default().push(json_object([
+                        ("range", lsp_text_range(file.text(), range.range)),
+                        ("newText", name.into()),
+                    ]));
                 }
                 for export in plan.exports {
                     let manifest = self
@@ -991,7 +959,7 @@ impl Workspace {
                                 .ok_or("Export manifest URI is unavailable.")?,
                         )
                         .or_default()
-                        .push(json_object(vec![
+                        .push(json_object([
                             ("range", lsp_text_range(manifest.text(), range)),
                             (
                                 "newText",
@@ -1001,7 +969,7 @@ impl Workspace {
                             ),
                         ]));
                 }
-                json_object(vec![(
+                json_object([(
                     "documentChanges",
                     norito::json::Value::Array(
                         changes
@@ -1012,13 +980,10 @@ impl Workspace {
                                     .get(&uri)
                                     .copied()
                                     .map_or(norito::json::Value::Null, norito::json::Value::from);
-                                json_object(vec![
+                                json_object([
                                     (
                                         "textDocument",
-                                        json_object(vec![
-                                            ("uri", uri.into()),
-                                            ("version", version),
-                                        ]),
+                                        json_object([("uri", uri.into()), ("version", version)]),
                                     ),
                                     ("edits", norito::json::Value::Array(edits)),
                                 ])
@@ -1032,29 +997,29 @@ impl Workspace {
     }
 }
 /// `workspace/symbol` over the project graphs of every open document.
-pub(super) fn workspace_symbol_response(
+pub(super) fn project_symbols(
     documents: &HashMap<String, String>,
     project: Option<&LoadedSourceProject>,
     zk: bool,
     query: &str,
-) -> norito::json::Value {
+) -> Vec<norito::json::Value> {
     let mut reported = BTreeSet::new();
     let mut symbols = Vec::new();
-    let mut uris = documents.keys().cloned().collect::<Vec<_>>();
+    let mut uris = documents.keys().collect::<Vec<_>>();
     uris.sort();
     for uri in uris {
-        if reported.contains(&uri) {
+        if reported.contains(uri) {
             continue;
         }
-        let workspace = Workspace::new(documents, project, &uri, zk);
+        let workspace = Workspace::new(documents, project, uri, zk);
         symbols.extend(workspace.workspace_symbols(query, &mut reported));
         reported.extend(workspace.covered_uris().map(ToOwned::to_owned));
     }
-    norito::json::Value::Array(symbols)
+    symbols
 }
 /// Legend advertised for `textDocument/semanticTokens`.
 pub(super) fn semantic_tokens_legend() -> norito::json::Value {
-    json_object(vec![
+    json_object([
         (
             "tokenTypes",
             norito::json::Value::Array(
@@ -1075,40 +1040,20 @@ pub(super) fn semantic_tokens_legend() -> norito::json::Value {
         ),
     ])
 }
-fn utf16_offset(source: &str, line: u64, character: u64) -> Option<u32> {
-    let line = usize::try_from(line).ok()?;
-    let character = usize::try_from(character).ok()?;
-    let start = if line == 0 {
-        0
-    } else {
-        source.match_indices('\n').nth(line - 1)?.0 + 1
-    };
-    let text = source[start..].split('\n').next()?;
-    let mut utf16 = 0;
-    for (byte, ch) in text.char_indices() {
-        if utf16 == character {
-            return u32::try_from(start + byte).ok();
-        }
-        utf16 += ch.len_utf16();
-        if utf16 > character {
-            return None;
-        }
-    }
-    (utf16 == character)
-        .then(|| u32::try_from(start + text.len()).ok())
-        .flatten()
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn positions_preserve_japanese_and_reject_half_surrogates() {
         let text = "金庫😀x\n次";
-        assert_eq!(utf16_offset(text, 0, 2), Some(6));
-        assert_eq!(utf16_offset(text, 0, 3), None);
-        assert_eq!(utf16_offset(text, 0, 4), Some(10));
+        let cursor = |line: u64, column: u64| {
+            PositionKind::Cursor.byte_offset(text, &lsp_position(line, column))
+        };
+        assert_eq!(cursor(0, 2), Some(6));
+        assert_eq!(cursor(0, 3), None);
+        assert_eq!(cursor(0, 4), Some(10));
         assert_eq!(
-            utf16_offset(text, 1, 1),
+            cursor(1, 1),
             Some(u32::try_from(text.len()).expect("fixture source length fits u32"))
         );
     }
@@ -1247,18 +1192,8 @@ exports = ["v\u0061lue"]
                 .map(|edit| {
                     let start = edit.pointer("/range/start").unwrap();
                     let end = edit.pointer("/range/end").unwrap();
-                    let start = utf16_offset(
-                        text,
-                        start.get("line").unwrap().as_u64().unwrap(),
-                        start.get("character").unwrap().as_u64().unwrap(),
-                    )
-                    .unwrap() as usize;
-                    let end = utf16_offset(
-                        text,
-                        end.get("line").unwrap().as_u64().unwrap(),
-                        end.get("character").unwrap().as_u64().unwrap(),
-                    )
-                    .unwrap() as usize;
+                    let start = PositionKind::Cursor.byte_offset(text, start).unwrap() as usize;
+                    let end = PositionKind::Cursor.byte_offset(text, end).unwrap() as usize;
                     (
                         start,
                         end,
@@ -1330,9 +1265,10 @@ exports = ["v\u0061lue"]
             selected_target: None,
         };
         assert!(matches!(
-            selected_project(&snapshot, &module_uri, &library_documents)
+            selected_target(&snapshot, &module_uri, &library_documents)
                 .unwrap()
                 .unwrap()
+                .project
                 .graph,
             LoadedProjectGraph::Package(_)
         ));
@@ -1350,7 +1286,7 @@ exports = ["v\u0061lue"]
             })
             .collect();
         assert!(
-            selected_project(&snapshot, &module_uri, &library_documents).is_err(),
+            selected_target(&snapshot, &module_uri, &library_documents).is_err(),
             "different nominal ownership requires explicit selection"
         );
         let mut external = project.clone();
@@ -1438,6 +1374,34 @@ exports = ["v\u0061lue"]
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_file_uris_keep_saved_and_unsaved_source_identity() {
+        let directory = SourceDirectory::new();
+        let path = directory.0.join("new folder").join("α#%.ko");
+        let uri = lsp_path_file_uri(&path).expect("local drive URI");
+        assert!(uri.starts_with("file:///"));
+        assert!(uri.ends_with("/new%20folder/%CE%B1%23%25.ko"), "{uri}");
+        assert!(!uri.contains("%5C"), "{uri}");
+        assert_eq!(lsp_file_uri_path(&uri).as_ref(), Some(&path));
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "module Local {}").unwrap();
+        assert_eq!(lsp_file_uri_path(&uri).as_ref(), Some(&path));
+        let escaped_drive = format!(
+            "file://{}",
+            uri.strip_prefix("file://").unwrap().replace(':', "%3A")
+        );
+        assert_eq!(lsp_file_uri_path(&escaped_drive).as_ref(), Some(&path));
+        for remote in [
+            "file://host/project/a.ko",
+            "file:////host/project/a.ko",
+            "file:///%5C%5Chost%5Cproject%5Ca.ko",
+            "file:///C:relative.ko",
+        ] {
+            assert!(lsp_file_uri_path(remote).is_none(), "{remote}");
+        }
+        assert!(lsp_path_file_uri(Path::new(r"\\host\project\a.ko")).is_none());
     }
     #[test]
     fn multifile_unsaved_overlays_drive_navigation_rename_and_changed_edges() {
@@ -1826,8 +1790,10 @@ exports = ["v\u0061lue"]
     }
     #[test]
     fn document_features_cover_outline_folding_tokens_highlights_and_lenses() {
-        let uri = "file:///features.ko";
+        let directory = SourceDirectory::new();
+        let uri = &directory.uri("features.ko");
         let text = "// Features.\n// Second line.\nseiyaku Features { permission CanSet; \n    state int value;\n    hajimari() {\n        value = 0;\n    }\n    言挙げ fn set(int next) authorize(CanSet) {\n        value = next;\n    }\n    #[test]\n    fn sets_value() {\n        test::assert(condition: true);\n    }\n}\n";
+        std::fs::write(directory.0.join("features.ko"), text).expect("write source for test lens");
         let documents = HashMap::from([(uri.to_owned(), text.to_owned())]);
         let workspace = Workspace::new(&documents, None, uri, false);
         let symbols = workspace
@@ -1861,14 +1827,35 @@ exports = ["v\u0061lue"]
             .get("data")
             .and_then(norito::json::Value::as_array)
             .unwrap();
-        assert_eq!(data.len() % 5, 0);
+        let (tokens, remainder) = data.as_chunks::<5>();
+        assert!(remainder.is_empty());
+        // Decode the relative positions and compare against absolute compiler ranges.
+        let source = workspace.document(&document_request(uri)).unwrap();
+        let expected = workspace.snapshot.semantic_tokens(source);
+        assert_eq!(tokens.len(), expected.len());
+        let (mut line, mut column) = (0, 0);
+        for (encoded, token) in tokens.iter().zip(expected) {
+            let delta = encoded[0].as_u64().unwrap();
+            line += delta;
+            if delta != 0 {
+                column = 0;
+            }
+            column += encoded[1].as_u64().unwrap();
+            assert_eq!((line, column), lsp_offset_position(text, token.range.start));
+            let slice = &text[token.range.start as usize..token.range.end as usize];
+            assert_eq!(
+                encoded[2].as_u64(),
+                Some(slice.encode_utf16().count() as u64)
+            );
+        }
         let branded = SEMANTIC_TOKEN_TYPES
             .iter()
             .position(|name| *name == "brandedKeyword")
             .unwrap() as u64;
         // `seiyaku`, `hajimari` and `言挙げ` all use the one branded token type.
         assert_eq!(
-            data.chunks(5)
+            tokens
+                .iter()
                 .filter(|token| token[3].as_u64() == Some(branded))
                 .count(),
             3
@@ -1881,7 +1868,7 @@ exports = ["v\u0061lue"]
             .unwrap();
         assert_eq!(highlights.as_array().unwrap().len(), 3);
         let lenses = workspace
-            .response("textDocument/codeLens", &document_request(uri))
+            .test_lenses(&document_request(uri), None, &ServerOptions::default())
             .unwrap();
         let lens = &lenses.as_array().unwrap()[0];
         assert_eq!(
@@ -1900,11 +1887,9 @@ exports = ["v\u0061lue"]
             arguments[..5],
             ["test", "run", "--filter", "sets_value", "--exact"]
         );
-        let workspace_symbols = workspace_symbol_response(&documents, None, false, "set");
+        let workspace_symbols = project_symbols(&documents, None, false, "set");
         assert_eq!(
             workspace_symbols
-                .as_array()
-                .unwrap()
                 .iter()
                 .filter_map(|symbol| symbol.get("name").and_then(norito::json::Value::as_str))
                 .collect::<Vec<_>>(),
@@ -2039,19 +2024,18 @@ exports = ["v\u0061lue"]
     }
     #[test]
     fn code_actions_follow_the_requested_range_and_offer_both_spellings() {
-        let session = CompilerSession::default();
         let uri = "file:///english.ko";
         let source = "contract Counter {\n    state int value;\n}\n";
+        let file = SourceFile::new(SourceId(0), uri, source);
+        let diagnostics = kotodama_lang::parser::parse_source(&file, FrontendBudget::v1())
+            .expect_err("English declaration word");
         let actions = |range| {
-            lsp_code_actions_from_bundle(
-                collect_lsp_diagnostics(&session, uri, source),
-                uri,
-                source,
-                range,
-            )
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+            let norito::json::Value::Array(items) =
+                lsp_code_actions_from_bundle(diagnostics.clone(), uri, source, range)
+            else {
+                panic!("expected code actions");
+            };
+            items
         };
         let all = actions(None);
         let summary = all
@@ -2078,21 +2062,12 @@ exports = ["v\u0061lue"]
             summary.contains(&("Replace `contract` with `誓約`".to_owned(), false)),
             "{summary:?}"
         );
-        let second_line = lsp_byte_range(
-            source,
-            &norito::json!({"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}}),
-        )
-        .expect("range");
-        assert_eq!(
-            &source[second_line.start as usize..second_line.end as usize],
-            "state"
-        );
-        assert!(actions(Some(second_line)).is_empty());
-        let first_line = lsp_byte_range(
-            source,
-            &norito::json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}),
-        );
-        assert_eq!(actions(first_line).len(), all.len());
+        let second_line = lsp_range(1, 4, 1, 9);
+        let state = lsp_byte_range(source, &second_line).expect("range");
+        assert_eq!(&source[state.start as usize..state.end as usize], "state");
+        assert!(actions(Some(state)).is_empty());
+        let first_line = lsp_byte_range(source, &lsp_range(0, 0, 0, 1)).expect("range");
+        assert_eq!(actions(Some(first_line)).len(), all.len());
     }
     #[test]
     fn served_code_actions_offer_both_branded_spellings_for_english_words() {

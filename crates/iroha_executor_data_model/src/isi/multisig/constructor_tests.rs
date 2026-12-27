@@ -2,6 +2,7 @@
 
 use super::*;
 use iroha_crypto::{Algorithm, Hash, KeyPair};
+use iroha_data_model::account::MultisigMember;
 
 fn account(seed: u8) -> AccountId {
     AccountId::of(
@@ -126,10 +127,9 @@ fn state_constructors_preserve_fields_and_const_api() {
 }
 
 #[test]
-fn spec_constructor_preserves_weights_and_does_not_validate_quorum() {
+fn spec_constructor_preserves_policy_and_ttl() {
     assert_constructor!(MultisigSpec {
-        signatories: BTreeMap<AccountId, u8> = BTreeMap::from([(account(1), 0), (account(2), u8::MAX)]),
-        quorum: NonZeroU16 = NonZeroU16::new(u16::MAX).expect("nonzero quorum"),
+        policy: MultisigPolicy = policy(u16::MAX, &[(1, u16::MAX), (2, 1)]),
         transaction_ttl_ms: NonZeroU64 = NonZeroU64::new(u64::MAX).expect("nonzero TTL"),
     });
 }
@@ -159,8 +159,7 @@ fn instruction_conversions_preserve_all_five_variants_and_custom_payloads() {
         account(1),
         None,
         MultisigSpec::new(
-            BTreeMap::from([(account(2), 1)]),
-            NonZeroU16::new(1).expect("nonzero quorum"),
+            policy(1, &[(2, 1)]),
             NonZeroU64::new(100).expect("nonzero TTL"),
         ),
     );
@@ -180,5 +179,86 @@ fn instruction_conversions_preserve_all_five_variants_and_custom_payloads() {
     assert_conversion(
         invalidate.clone(),
         MultisigInstructionBox::InvalidateOutstanding(invalidate),
+    );
+}
+
+fn key(seed: u8) -> iroha_crypto::PublicKey {
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+        .expect("fixture key")
+        .public_key()
+        .clone()
+}
+
+fn policy(threshold: u16, members: &[(u8, u16)]) -> MultisigPolicy {
+    MultisigPolicy::new(
+        threshold,
+        members
+            .iter()
+            .map(|(seed, weight)| MultisigMember::new(key(*seed), *weight).expect("member"))
+            .collect(),
+    )
+    .expect("policy")
+}
+
+#[test]
+fn spec_identity_is_the_commitment_of_its_policy() {
+    let ttl = NonZeroU64::new(5).expect("nonzero TTL");
+    let expected = policy(2, &[(1, 2), (2, 1)]);
+    let spec = MultisigSpec::new(expected.clone(), ttl);
+    assert_eq!(spec.policy(), &expected);
+    assert_eq!(spec.account_id(), AccountId::new_multisig(expected));
+    assert_eq!(
+        spec.member_accounts(),
+        BTreeMap::from([(AccountId::new(key(1)), 2), (AccountId::new(key(2)), 1)])
+    );
+    let heavy = MultisigSpec::new(policy(3, &[(4, 1), (5, 2), (6, 256)]), ttl);
+    assert_eq!(
+        heavy.member_accounts().get(&AccountId::new(key(6))),
+        Some(&256)
+    );
+    assert_eq!(heavy.policy().threshold(), 3);
+}
+
+/// A policy member is a key, so no member can be a multisig (or any non-key) account: the
+/// type admits none, and a specification naming one does not decode. This replaces the
+/// executor's runtime refusal of nested signatories (`specs/account_id_commitment.md`
+/// section 7.3).
+#[test]
+fn spec_with_a_member_that_is_not_a_key_does_not_decode() {
+    let ttl = NonZeroU64::new(60_000).expect("nonzero TTL");
+    let inner = MultisigSpec::new(policy(1, &[(7, 1)]), ttl);
+    let outer = MultisigSpec::new(policy(2, &[(8, 1), (9, 1)]), ttl);
+    let encoded = json::to_json(&outer).expect("serialize specification");
+    assert_eq!(
+        json::from_str::<MultisigSpec>(&encoded).expect("untampered specification decodes"),
+        outer
+    );
+    let member_key = key(8).to_string();
+    assert!(
+        encoded.contains(&member_key),
+        "the fixture names the member's key"
+    );
+    for not_a_key in [inner.account_id().to_string(), "not-a-key".to_owned()] {
+        let tampered = encoded.replace(&member_key, &not_a_key);
+        assert!(
+            json::from_str::<MultisigSpec>(&tampered).is_err(),
+            "a member `{not_a_key}` that is not a key must not decode"
+        );
+        assert!(
+            json::from_str::<MultisigRegister>(&format!(
+                "{{\"account\":\"{}\",\"home_domain\":null,\"spec\":{tampered}}}",
+                outer.account_id()
+            ))
+            .is_err(),
+            "a registration whose policy names a non-key member must not decode"
+        );
+    }
+    // The binary form carries the same member type: its canonical decode re-validates
+    // every member key.
+    let bytes = norito::codec::Encode::encode(&outer);
+    assert_eq!(
+        <MultisigSpec as norito::codec::DecodeAll>::decode_all(&mut bytes.as_slice())
+            .expect("canonical specification decodes"),
+        outer
     );
 }

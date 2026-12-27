@@ -20,6 +20,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from client_test_support import CANONICAL_OWNER  # noqa: E402
 from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
     Account,
+    AccountControllerRead,
     AccountAsset,
     AggregateMetric,
     AggregateSpec,
@@ -213,9 +214,9 @@ def test_list_sends_the_canonical_body_and_decodes_typed_rows() -> None:
 
 def test_iter_follows_cursors_lazily_and_pages_reuse_the_query() -> None:
     client, session = _client(
-        _response(payload={"items": [{"id": "a"}], "next_cursor": "c1"}),
-        _response(payload={"items": [{"id": "b"}], "next_cursor": "c2"}),
-        _response(payload={"items": [{"id": "c"}], "next_cursor": None}),
+        _response(payload={"items": [{"id": "a", "controller": {"status": "absent"}}], "next_cursor": "c1"}),
+        _response(payload={"items": [{"id": "b", "controller": {"status": "too_large"}}], "next_cursor": "c2"}),
+        _response(payload={"items": [{"id": "c", "controller": {"status": "absent"}}], "next_cursor": None}),
     )
 
     iterator = client.accounts.iter(filter="label is not null", limit=1)
@@ -240,6 +241,30 @@ def test_pages_accept_a_query_value_and_stop_on_the_last_page() -> None:
     assert [len(page) for page in pages] == [1, 0]
     assert isinstance(pages[0].items[0], Nft)
     assert pages[0].items[0].metadata == {"k": 1}
+
+
+@pytest.mark.parametrize(("method", "options", "expected"), [
+    ("list", {"include_total": False}, {}),
+    ("pages", {"include_total": False}, {}),
+    ("iter", {}, {"include_total": True}),
+    ("rows", {"select": ["id"], "include_total": False}, {"select": ["id"]}),
+    ("iter_rows", {"select": ["id"]}, {"select": ["id"], "include_total": True}),
+])
+def test_collection_controls_override_only_supplied_query_fields(
+    method: str, options: dict, expected: dict
+) -> None:
+    client, session = _client(_response())
+    query = ListQuery(filter="id is not null", sort="-id", limit=10, include_total=True)
+    original = query.to_json()
+
+    result = getattr(client.domains, method)(query, sort=[], limit=2, cursor="resume", **options)
+    if method in ("pages", "iter", "iter_rows"):
+        assert session.calls == []
+        list(result)
+    assert [_body(call) for call in session.calls] == [
+        {"filter": "id is not null", "limit": 2, "cursor": "resume", **expected}
+    ]
+    assert query.to_json() == original
 
 
 def test_quantities_are_exact_decimals_and_reject_floats() -> None:
@@ -334,6 +359,7 @@ def test_configured_credentials_sign_queries_once_without_redirects() -> None:
         network_id=NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda message: captured.append(message) or b"\x5a" * 64,
+        public_key=bytes(32),
     )
     client, session = _client(_response(), canonical_request_auth=auth)
 
@@ -652,12 +678,14 @@ def test_explorer_collections_share_bounded_queries_and_pages(name: str, path: s
         _response(payload={"items": [{"id": "one"}], "next_cursor": None}),
     )
     collection = getattr(client, name)
+    assert collection.path == f"/v1/explorer/{path}"
+    assert repr(collection) == f"<Collection Explorer {path} {collection.path}>"
     assert list(collection.iter_rows(filter='status = "active"', limit=5)) == [{"id": "one"}]
     assert [call["path"] for call in session.calls] == [f"/v1/explorer/{path}/query"] * 2
     assert _body(session.calls[0]) == {"filter": 'status = "active"', "limit": 5}
     assert _body(session.calls[1])["cursor"] == "older"
     for controls in [{"sort": "id"}, {"include_total": True}, {"aggregate": AggregateSpec(metrics=[AggregateMetric("n", "count")])}]:
-        with pytest.raises(ListQueryError):
+        with pytest.raises(ListQueryError, match=f"`{name}`"):
             collection.rows(**controls)
     assert len(session.calls) == 2
 
@@ -672,3 +700,49 @@ def test_explorer_collection_rejects_retired_or_oversized_pages(payload: dict) -
     client, _ = _client(_response(payload=payload))
     with pytest.raises(ValueError, match="malformed page"):
         client.explorer_accounts.list(limit=1)
+
+
+_RECORDED_SINGLE = {"status": "recorded", "record": {"kind": "Single", "payload": "ed0120" + "AB" * 32}}
+_RECORDED_MULTISIG = {
+    "status": "recorded",
+    "record": {
+        "kind": "Multisig",
+        "payload": {"version": 1, "threshold": 1, "members": [{"public_key": "ed0120" + "CD" * 32, "weight": 1}]},
+    },
+}
+
+
+@pytest.mark.parametrize("controller", [_RECORDED_SINGLE, _RECORDED_MULTISIG, {"status": "absent"}, {"status": "too_large"}])
+def test_account_rows_carry_the_three_state_controller(controller: dict) -> None:
+    client, _ = _client(
+        _response(payload={"items": [{"id": "a", "controller": controller}], "next_cursor": None}),
+        _response(payload={"items": [{"id": "a", "controller": controller}], "next_cursor": None}),
+    )
+    account = client.accounts.list().items[0]
+    assert account.controller == AccountControllerRead(controller["status"], controller.get("record"))
+    assert client.explorer_accounts.list().items == ({"id": "a", "controller": controller},)
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "a"},
+    {"id": "a", "controller": None},
+    {"id": "a", "controller": {"status": "unknown"}},
+    {"id": "a", "controller": {"status": "Recorded", "record": _RECORDED_SINGLE["record"]}},
+    {"id": "a", "controller": {"status": "recorded"}},
+    {"id": "a", "controller": {"status": "absent", "record": _RECORDED_SINGLE["record"]}},
+    {"id": "a", "controller": {"status": "too_large", "extra": 1}},
+    {"id": "a", "controller": {**_RECORDED_SINGLE, "extra": 1}},
+    {"id": "a", "controller": {"status": "recorded", "record": {"kind": "Single", "payload": ""}}},
+    {"id": "a", "controller": {"status": "recorded", "record": {"kind": "Multisig", "payload": []}}},
+    {"id": "a", "controller": {"status": "recorded", "record": {"kind": "Protocol", "payload": "x"}}},
+])
+def test_account_rows_refuse_a_missing_or_unknown_controller(row: dict) -> None:
+    for name in ("accounts", "explorer_accounts"):
+        client, _ = _client(_response(payload={"items": [row], "next_cursor": None}))
+        with pytest.raises(ValueError, match="controller"):
+            getattr(client, name).list()
+
+
+def test_projected_account_rows_need_no_controller() -> None:
+    client, _ = _client(_response(payload={"items": [{"id": "a"}], "next_cursor": None}))
+    assert client.accounts.rows(select=["id"]).items == ({"id": "a"},)

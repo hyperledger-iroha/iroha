@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using Hyperledger.Iroha.Norito;
+using Hyperledger.Iroha.Transactions;
 
 namespace Hyperledger.Iroha.Privacy;
 
@@ -64,12 +65,8 @@ public static partial class PrivacyExact12FixtureCodecV1
         X509Equal(row.TransactionIntentProjectionNoritoSpan, actionStatement, "ActionStatement projection");
         X509Equal(row.TransactionIntentDigestSpan, actionDigest, "ActionStatement digest");
         X509Equal(originalAttachments, X509Attachments(action, actionDigest, proof, Blake3.Hash(proof)), "original occurrence");
-        var signed = row.SignedTransactionVersionedNoritoSpan;
-        if (signed.Length == 0 || signed[0] != 1) throw X509Invalid("signed version");
-        var signedFields = X509Fields(signed[1..], 3, MaxSignedTransactionBytes);
-        if (signedFields[0].Length == 0) throw X509Invalid("signature");
-        X509Equal(signedFields[1], row.UnsignedTransactionPayloadNoritoSpan, "signed payload");
-        X509Equal(signedFields[2], new byte[] { 0 }, "multisig marker");
+        var signed = SignedTransactionEnvelope.FromNativeSignedBytes(row.SignedTransactionVersionedNorito);
+        X509Equal(signed.PayloadBytes, row.UnsignedTransactionPayloadNoritoSpan, "signed payload");
         X509Equal(row.SignedTransactionHashSpan, IrohaHash.Hash(X509Tagged(0, row.UnsignedTransactionPayloadNorito)), "transaction hash");
     }
 

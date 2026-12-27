@@ -16,6 +16,21 @@ use iroha_data_model::{
 use mv::storage::StorageReadOnly;
 
 impl ExecutionOutputProducer<'_, '_, '_> {
+    /// With no reserved slots and no live Pipeline candidates, no callback
+    /// can change either registry during this phase. Network execution may
+    /// have changed the registries since the capacity snapshot.
+    pub(super) fn can_skip_pipeline_events(&self, maximum: u32) -> bool {
+        maximum == 0
+            && norito::core::unmetered_encode_root()
+            && self.state.world.triggers.pipeline_triggers().is_empty()
+            && self
+                .state
+                .world
+                .c10_trigger_candidates
+                .iter()
+                .all(|(_, kind)| *kind != iroha_data_model::events::TriggeringEventType::Pipeline)
+    }
+
     pub(super) fn execute_pipeline_outputs(&mut self) -> Result<(), ExecutionAttemptError<String>> {
         let result = (|| {
             if self.failed
@@ -29,6 +44,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             self.pipeline_started = true;
             self.skip_uninvoked(ExecutionOutputPhase::Pipeline, 0)?;
             let maximum = self.state.pipeline_trigger_candidate_limit()?;
+            let skip_events = self.can_skip_pipeline_events(maximum);
             for index in 0..self.source.network_entrypoint_count() {
                 let input = self
                     .source
@@ -61,6 +77,11 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                 let route = self
                     .network_route(index)
                     .ok_or("Pipeline event lacks frozen routing")?;
+                // The phase transition above already resolved the zero-slot
+                // budget. Keep every signed source, position and route check.
+                if skip_events {
+                    continue;
+                }
                 let position = PipelineEventPositionV1::Network(input_index);
                 let hash = signed.hash();
                 let block_height = Some(self.source.header().height());
@@ -107,6 +128,9 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                         )?;
                     }
                 }
+            }
+            if skip_events {
+                return Ok(());
             }
             self.execute_pipeline_event(
                 PipelineEventPositionV1::BlockApproved,

@@ -2,6 +2,33 @@
 
 use super::*;
 
+// The reference must use the scalar weights and expanded cubic even when
+// production factors the same equations on arbitrary extension-field cells.
+fn pack_bits<A: PolynomialAirFieldV1>(bits: &[A]) -> A {
+    bits.iter().enumerate().fold(A::ZERO, |sum, (i, &value)| {
+        sum.add(value.mul_base(F(1_u64 << i)))
+    })
+}
+
+fn sigma_expected_bit_v1<A: PolynomialAirFieldV1>(
+    input: &[A],
+    bit: usize,
+    rotate_first: usize,
+    rotate_second: usize,
+    third: SigmaThirdV1,
+) -> A {
+    let x = input[(bit + rotate_first) % 32];
+    let y = input[(bit + rotate_second) % 32];
+    let z = match third {
+        SigmaThirdV1::Rotate(d) => input[(bit + usize::from(d)) % 32],
+        SigmaThirdV1::Shift(d) => input.get(bit + usize::from(d)).copied().unwrap_or(A::ZERO),
+    };
+    x.add(y)
+        .add(z)
+        .sub(x.mul(y).add(x.mul(z)).add(y.mul(z)).mul_base(F(2)))
+        .add(x.mul(y).mul(z).mul_base(F(4)))
+}
+
 /// Evaluate the preserved pre-streaming equation body.
 #[allow(clippy::too_many_lines)]
 pub fn original_evaluate_zk_x509_sha_word_stark_residues_over_field_v1<A: PolynomialAirFieldV1>(

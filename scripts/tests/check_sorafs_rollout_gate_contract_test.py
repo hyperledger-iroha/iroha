@@ -2059,7 +2059,11 @@ def test_moderation_local_snapshot_reads_have_no_empty_projection_fallback() -> 
 
 
 def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
-    cli = read_iroha_cli_sorafs_with_tests()
+    reward_files = sorted((IROHA_CLI_SORAFS_RS.parent / "sorafs").glob("reward_*.rs"))
+    reward_sources = {path.name: read(path) for path in reward_files}
+    reward_state = reward_sources["reward_state.rs"]
+    reward_shadow = reward_sources["reward_shadow.rs"]
+    cli = "\n".join((read_iroha_cli_sorafs_with_tests(), *reward_sources.values()))
     reward_engine = read(SORAFS_ORCHESTRATOR_INCENTIVES_RS)
     init_args = cli.split("pub struct IncentivesServiceInitArgs", 1)[1].split(
         "impl Run for IncentivesServiceInitArgs", 1
@@ -2067,12 +2071,15 @@ def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
     init_run = cli.split("impl Run for IncentivesServiceInitArgs", 1)[1].split(
         "#[derive(clap::Args, Debug)]\npub struct IncentivesServiceProcessArgs", 1
     )[0]
-    shadow_args = cli.split("pub struct IncentivesServiceShadowRunArgs", 1)[1].split(
-        "impl Run for IncentivesServiceShadowRunArgs", 1
+    shadow_args = reward_shadow.split("pub struct IncentivesServiceShadowRunArgs", 1)[1].split(
+        "\n}", 1
     )[0]
-    shadow_run = cli.split("impl Run for IncentivesServiceShadowRunArgs", 1)[1].split(
-        "#[derive(clap::Args, Debug)]\npub struct IncentivesServiceReconcileArgs", 1
+    shadow_report = reward_shadow.split("\nfn build_report(", 1)[1].split("\n}", 1)[0]
+    shadow_run = reward_shadow.split("impl Run for IncentivesServiceShadowRunArgs", 1)[1].split(
+        "\n}", 1
     )[0]
+    load_state = reward_state.split("pub(super) fn load_state_service(", 1)[1].split("\n}", 1)[0]
+    engine_new = reward_engine.split("impl RelayRewardEngine", 1)[1].split("fn build(", 1)[0]
     daemon_args = cli.split("pub struct IncentivesServiceDaemonArgs", 1)[1].split(
         "impl Run for IncentivesServiceDaemonArgs", 1
     )[0]
@@ -2090,19 +2097,24 @@ def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
     assert "proceeding without budget_approval_id" not in cli
     assert "config.budget_approval_id.is_none()" in init_run
     assert "reward_config.budget_approval_id is required for incentives" in init_run
-    assert (
-        "require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?"
-        in shadow_run
-    )
-    assert "Some(&expected_budget)" in shadow_run
+    # The engine accepts only the budget that the operator names, and never a missing one.
+    assert "config.validate()?" in engine_new
+    assert "config.budget_approval_id != Some(approved_budget)" in engine_new
+    assert "Err(RewardConfigError::MissingBudgetApprovalId)" in reward_engine
+    assert "pub approved_budget: String" in shadow_args
+    assert "build_report(&self, unix_now())?" in shadow_run
+    assert "parse_approved_budget(&args.approved_budget)?" in shadow_report
+    assert "RelayRewardEngine::new(config, approved)" in shadow_report
     assert "allow-missing-budget-approval" not in init_args
     assert "allow-missing-budget-approval" not in shadow_args
     assert "allow-missing-budget-approval" not in daemon_args
-    assert "load_state_service(&self.state)" in daemon_run
-    assert "require_budget_approval_id" in daemon_run
+    assert "load_state_service(&self.state, &self.approved_budget)" in daemon_run
+    assert "build_payout_service(&state, parse_approved_budget(approved_budget)?)?" in load_state
+    assert "let expected_budget = parse_approved_budget(&self.approved_budget)?" in daemon_run
+    assert "Some(&expected_budget)" in daemon_run
     assert "incentives_service_init_rejects_missing_budget_id" in cli
     assert "incentives_service_process_rejects_state_without_budget_id" in cli
-    assert "incentives_service_shadow_run_rejects_state_without_budget_id" in cli
+    assert "incentives_shadow_run_rejects_a_config_without_budget_id" in cli
     assert "incentives_daemon_rejects_state_without_budget_id" in cli
     assert "incentives_daemon_rejects_missing_budget_after_lab_init_override" not in cli
     assert "incentives_daemon_allows_missing_budget_with_override" not in cli
@@ -2152,25 +2164,13 @@ def test_sorafs_soranet_handshake_admission_has_no_relaxation_path() -> None:
     )[0]
     client_pow_summary = client_api.split(
         "pub struct SoranetHandshakePowSummary", 1
-    )[1].split("/// Summary of the Argon2 puzzle gate.", 1)[0]
+    )[1].split("\n}", 1)[0]
     client_puzzle_update = client_api.split(
         "pub struct SoranetHandshakePuzzleUpdate", 1
-    )[1].split("impl SoranetHandshakePuzzleUpdate", 1)[0]
+    )[1].split("\n}", 1)[0]
     client_pow_update = client_api.split(
         "pub struct SoranetHandshakePowUpdate", 1
-    )[1].split("impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary", 1)[0]
-    client_puzzle_summary_parser = client_api.split(
-        "impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary", 1
-    )[1].split("impl JsonDeserialize for SoranetHandshakePuzzleSummary", 1)[0]
-    client_puzzle_update_parser = client_api.split(
-        "fn parse_soranet_puzzle_update", 1
-    )[1].split("/// Directive describing how to update the handshake resume hash.", 1)[0]
-    client_pow_summary_parser = client_api.split(
-        "impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary", 1
-    )[1].split("impl JsonDeserialize for SoranetHandshakePowSummary", 1)[0]
-    client_pow_update_parser = client_api.split(
-        "impl<'a> FastFromJson<'a> for SoranetHandshakePowUpdate", 1
-    )[1].split("impl JsonDeserialize for SoranetHandshakePowUpdate", 1)[0]
+    )[1].split("\n}", 1)[0]
 
     for stale in (
         "pow-required",
@@ -2207,14 +2207,17 @@ def test_sorafs_soranet_handshake_admission_has_no_relaxation_path() -> None:
     assert "pub puzzle: SoranetHandshakePuzzleSummary" in client_pow_summary
     assert "pub enabled:" not in client_puzzle_update
     assert "pub required:" not in client_pow_update
-    assert "unknown field" in client_puzzle_summary_parser
-    assert "unknown field" in client_puzzle_update_parser
-    assert "unknown field" in client_pow_summary_parser
-    assert "unknown field" in client_pow_update_parser
-    assert "_ => w.skip_value()?" not in client_puzzle_summary_parser
-    assert "_ => w.skip_value()?" not in client_puzzle_update_parser
-    assert "_ => w.skip_value()?" not in client_pow_summary_parser
-    assert "_ => w.skip_value()?" not in client_pow_update_parser
+    for record in (
+        "SoranetHandshakePuzzleSummary",
+        "SoranetHandshakePuzzleUpdate",
+        "SoranetHandshakePowSummary",
+        "SoranetHandshakePowUpdate",
+    ):
+        parser = client_api.split(
+            f"impl<'a> FastFromJson<'a> for {record} {{", 1
+        )[1].split("\n}", 1)[0]
+        assert "unknown field" in parser, record
+        assert "_ => w.skip_value()?" not in parser, record
     parsed_user_pow = user_config.split("impl SoranetHandshakePow", 1)[1].split(
         "/// Puzzle configuration supplied at the user level.", 1
     )[0]
@@ -2291,7 +2294,7 @@ def test_sorafs_soranet_orchestrator_has_no_masque_bypass_path() -> None:
         "impl RelayPathHint", 1
     )[0]
     circuit = soranet.split("struct Circuit", 1)[1].split("impl Circuit", 1)[0]
-    circuit_info = soranet.split("pub struct CircuitInfo", 1)[1].split(
+    circuit_info = soranet.split("pub struct RoutePlan", 1)[1].split(
         "pub enum CircuitRetirementReason", 1
     )[0]
     manager_config = soranet.split("pub struct CircuitManagerConfig", 1)[1].split(
@@ -7750,7 +7753,13 @@ def test_android_codegen_sorafs_fixture_replay_uses_no_follow_io() -> None:
     assert "FIXTURE_METADATA_FIELD_DIAGNOSTIC" in replay
     assert "PROFILE_HANDLE_RE" in replay
     assert "STORAGE_CLASSES" in replay
-    assert "if not plan_rendered_path_is_safe(path)" in replay
+    assert 'REGISTER_PIN_EXAMPLE_FILENAME = "iroha.instruction.v1::sorafs::RegisterPinManifest.json"' in replay
+    assert 'if path.name == REGISTER_PIN_EXAMPLE_FILENAME' in replay
+    assert 'and path.parent.name == "instruction_examples"' in replay
+    assert "if not plan_rendered_path_is_safe(preflight_path)" in replay
+    assert "if path.is_absolute() or not plan_rendered_path_is_safe(path)" in replay
+    assert "def test_canonical_example_name_preserves_parent_and_near_match_refusals" in replay_test
+    assert "def test_canonical_example_name_still_refuses_symlink_ownership" in replay_test
     assert "def require_relative_fixture_path" in replay
     assert "path.is_absolute()" in replay
     assert "def require_fixture_name" in replay
@@ -20171,7 +20180,7 @@ def test_reference_sdk_release_distribution_work_stays_open_in_docs() -> None:
     normalized = re.sub(r"\s+", " ", source)
 
     required_open = (
-        "Remaining SF-11 work is native qualification, release evidence, and SDK distribution: clean five-target ABI-33 rebuilds, skip-free parity replay, published archives and bindings, signed manifests, and live operator smokes.",
+        "Remaining SF-11 work is native qualification, release evidence, and SDK distribution: clean five-target ABI-34 rebuilds, skip-free parity replay, published archives and bindings, signed manifests, and live operator smokes.",
         "Remaining downstream work is signed release packaging, publication, and live SDK smoke evidence for those bindings.",
         "Cross-target release evidence is still a production gate; archive published checksums and smoke outputs for each supported release target and require the SF-11 release evidence gate to pass before declaring those artifacts production-ready.",
         "Final release-specific URLs, signatures, and package versions remain SF-11 release evidence.",
@@ -25337,7 +25346,10 @@ def test_gateway_compliance_docs_keep_rollout_contract_markers() -> None:
         "including a checker-backed `evidence_contract` map with the schema and required payload fields for each selected evidence kind.",
         "Every non-promotion artifact must carry the same lowercase `catalog_digest_hex` as the single valid `catalog_promotion` artifact.",
         "at least two signed acknowledgements from gateways with distinct `administration_id` values.",
-        "record exact HTTP 451 responses with `error = \"gateway_compliance_denied\"`",
+        'HTTP 451 responses after validating the canonical Torii JSON envelope',
+        '`code="gateway_compliance_denied"`',
+        '`error` records the validated code, `source` records `details.reject_code`',
+        '`catalog_digest_hex` records `details.actual`',
         "Controller and gateway-reload evidence carry both `predecessor_catalog_digest_hex` and `predecessor_catalog_sequence`",
         "Enforcement source coverage is derived from `routes[].source` and must include both recognized denial paths.",
         "Adversarial coverage is derived from `probes[].attack` and must include exactly `stale_catalog`, `wrong_predecessor`, `invalid_signature`, and `split_gateway_catalog`",

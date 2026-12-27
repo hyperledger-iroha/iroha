@@ -685,11 +685,29 @@ impl RootedDirectory {
         }
         Ok(())
     }
+    /// A concurrent initializer can advance a directory's timestamps between Windows
+    /// metadata samples. Resample only that same open handle, before validating its
+    /// identity and permissions. Never retry a path lookup, mutation or policy refusal.
+    fn inspect_directory_metadata(
+        handle: &File,
+        mut inspect: impl FnMut(&File) -> io::Result<NativeMetadata>,
+    ) -> io::Result<NativeMetadata> {
+        #[cfg(windows)]
+        for _ in 1..4 {
+            match inspect(handle) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+        inspect(handle)
+    }
+
     /// Revalidate this directory's retained handle and parent-relative binding.
     pub(super) fn verify(&self) -> io::Result<()> {
         self.verify_handle()?;
         if let Some(binding) = &self.binding {
-            let parent_metadata = native_metadata(&binding.parent)?;
+            let parent_metadata =
+                Self::inspect_directory_metadata(&binding.parent, native_metadata)?;
             validate_directory_metadata(&self.display_path, &parent_metadata)?;
             if file_identity(&parent_metadata)? != binding.parent_identity {
                 return Err(io::Error::other(format!(
@@ -698,7 +716,7 @@ impl RootedDirectory {
                 )));
             }
             let linked = platform::open_directory(&binding.parent, &binding.name, self.writable)?;
-            let linked_metadata = native_metadata(&linked)?;
+            let linked_metadata = Self::inspect_directory_metadata(&linked, native_metadata)?;
             validate_directory_metadata(&self.display_path, &linked_metadata)?;
             if file_identity(&linked_metadata)? != self.identity {
                 return Err(io::Error::other(format!(
@@ -726,7 +744,7 @@ impl RootedDirectory {
         Ok(digest)
     }
     fn verify_handle(&self) -> io::Result<()> {
-        let before = native_metadata(&self.handle)?;
+        let before = Self::inspect_directory_metadata(&self.handle, native_metadata)?;
         validate_directory_metadata(&self.display_path, &before)?;
         if file_identity(&before)? != self.identity {
             return Err(io::Error::other(format!(
@@ -746,7 +764,7 @@ impl RootedDirectory {
         }
         #[cfg(not(windows))]
         platform::validate_directory_acl(&self.handle, &self.display_path)?;
-        let after = native_metadata(&self.handle)?;
+        let after = Self::inspect_directory_metadata(&self.handle, native_metadata)?;
         validate_directory_metadata(&self.display_path, &after)?;
         if file_identity(&after)? != self.identity {
             return Err(io::Error::other(format!(

@@ -3,10 +3,11 @@
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     account::{
-        AccountController, AccountId,
+        AccountClass, AccountController, AccountId,
         signing_key::{AccountSigningKeyRecordV1, AccountSigningKeyReservationV1},
     },
     isi::account_signing_key::SetAccountSigningKeyV1,
+    query::error::FindError,
 };
 use mv::storage::StorageReadOnly;
 
@@ -24,14 +25,30 @@ fn refused(reason: &str) -> Error {
     Error::InvariantViolation(reason.to_owned().into())
 }
 
-/// Whether `key` is a member of `controller`.
-fn controller_contains(controller: &AccountController, key: &PublicKey) -> bool {
-    match controller {
-        AccountController::Single(signatory) => signatory == key,
-        AccountController::Multisig(policy) => policy
-            .members()
-            .iter()
-            .any(|member| member.public_key() == key),
+/// Whether `key` is a member of `account`'s controller (`specs/account_id_commitment.md`
+/// section 7.1): a single-key account's key is the one its ID derives from, a multisig
+/// account's members are read from its controller record, and a protocol account has no
+/// member.
+///
+/// # Errors
+///
+/// `FindError::AccountController` for a multisig account without a record.
+fn controller_contains(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    key: &PublicKey,
+) -> Result<bool, Error> {
+    match account.class() {
+        AccountClass::SingleKey => Ok(AccountId::new(key.clone()) == *account),
+        AccountClass::Multisig => match world.account_controller(account) {
+            Some(AccountController::Multisig(policy)) => Ok(policy
+                .members()
+                .iter()
+                .any(|member| member.public_key() == key)),
+            Some(AccountController::Single(signatory)) => Ok(signatory == key),
+            None => Err(Error::Find(FindError::AccountController(account.clone()))),
+        },
+        AccountClass::Protocol => Ok(false),
     }
 }
 
@@ -82,7 +99,7 @@ impl Execute for SetAccountSigningKeyV1 {
         let previous_key = previous.and_then(|record| record.public_key);
         match self.signing_key {
             Some(signing_key) => {
-                if controller_contains(self.account.controller(), &signing_key) {
+                if controller_contains(&state.world, &self.account, &signing_key)? {
                     return Err(refused(
                         "an off-chain signing key must not be a member of the account's controller",
                     ));

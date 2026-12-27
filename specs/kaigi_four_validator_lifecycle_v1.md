@@ -1,12 +1,21 @@
 # Final Kaigi four-validator lifecycle gate
 
-The opt-in `network_functional` gate exercises the production final Kaigi authorization and
-usage circuits against four real permissioned validators. It runs as a local diagnostic
-against a debug daemon; this document does not assert deployment qualification.
+Two ignored tests run Kaigi on four real validators. A run against a local debug daemon
+provides diagnostic evidence only.
 
-`iroha_core::privacy_release_evidence::kaigi` owns pure fixture construction under the
+| Test | Calls | Covers |
+| --- | --- | --- |
+| [Baseline lifecycle](#state-and-authority-assertions) | Baseline record, from genesis | Production authorization and usage circuits, both room policies, concurrent joins, eviction, expiry, signed relay leases, two cold restarts |
+| [Typed calls](#typed-calls-after-parliaments-vote) | [Typed calls](kaigi_sessions.md) | Activation by Parliament, certified membership, encrypted media, payment, cold restarts, strict replay |
+
+Neither sends media through a relay. `cargo test -p iroha_kaigi_route` runs a call through real
+relay and hub code in one process ([Kaigi over SoraNet](soranet/kaigi_over_soranet.md#tests)).
+
+`iroha_core::privacy_release_evidence::kaigi` builds the fixtures of both tests.
+
+The helper owns pure fixture construction under the
 nonshipping `privacy-release-evidence` feature. It uses the migrated native PIPA-R
-`kaigi_zk` owner and entropy dependencies. The helper returns
+`kaigi_zk` owner and entropy dependencies. It returns
 ordinary configuration references, `RegisterVerifyingKey` instructions and real canonical
 proof carriers. It never reads or mutates `StateTransaction`, installs a key or grants
 permission. Fixed fixture openings are unsuitable for production; proof generation uses
@@ -21,40 +30,112 @@ must remain enforced: a stale daemon failure cannot be repaired by altering gene
 
 ## State and authority assertions
 
-The single ignored network leaf is
+The baseline leaf is
 `kaigi_privacy_network::four_validator_kaigi_private_lifecycle_replay_and_restart`.
 
-- Seed the universal host/participant identities through ordinary genesis, and fund the
-  independently signing participant with an Applied transfer of the default fee asset.
+- Seed the universal host and two participant identities through ordinary genesis.
+  Fund each independent signer with an Applied transfer of the default fee asset.
   Signed genesis installs both governed keys, because the default executor refuses
   post-genesis key registration even with `CanManageVerifyingKeys`.
+- Sign generated genesis with its first transaction dated 25 hours before the
+  run. The genesis signer creates a transparent public call and registers a
+  relay under its primary alias. Peer clocks and protocol deadlines are unchanged.
+  After the first funded block, require Torii to report the call as expired
+  while the stored call still awaits finalization. Reject a late join and an
+  explicit end timestamp. An unrelated registered signer submits only the call
+  ID and every peer records the exact 24-hour deadline as the end time.
+- Fund three independent operators, bind their primary aliases and register
+  their ML-KEM descriptors. Accept a route expiring exactly at the earliest
+  lease and reject an extension of one millisecond. Reject a matching descriptor
+  from the expired genesis lease, a spoofed update, and key rotation or removal
+  while a live manifest pins a relay. Renew an unchanged descriptor without
+  extending the route. Shorten the route and record health.
+  After its deadline, retire one relay and rotate another while the call remains
+  active. Reject stale feedback. Compare the historical manifest, descriptors,
+  leases, feedback rows and finalized call on all peers after each restart.
+- In a public room with a private roster, prove two joins from one snapshot,
+  then apply them on either side of a usage update. Prepare the first departure
+  before the second join and the other departure before the first leave.
+- In a second, authenticated private room, reject a non-host invitation. Grant
+  both invitations with one host transaction. Check that neither grant adds a
+  member or discloses the host through the invitee's standing. Reject a private
+  join that supplies the global root in place of the subject's digest and
+  require both invitations to survive.
+- Generate both participant proofs from the same invited record. Quote and
+  sign both transactions before submitting either. Submit concurrently through
+  two different validators without re-proving or retrying. Require both exact
+  transactions to succeed on all four peers. Accept either commit order and
+  check the complete record against that order, including the matching
+  nullifier order and consumption of both grants. The transactions may land
+  in different blocks.
+- Evict one authenticated participant with an artifact-free host signature.
+  Only that participant's sequence advances. The other commitment and all
+  nullifiers survive. After restart, reject a valid sequence-two join until
+  the host issues a fresh invitation. Reject the original proof on its spent
+  nullifier, then accept the same sequence-two proof with the surviving grant.
 - Sign Create, Join, Usage, Leave, Rejoin and End as their actual host or participant.
   Every positive submission must converge as the exact successful external transaction
   on all four peers, with identical complete call records and expected private counters,
   commitments, roots, nullifiers, original identity and sequence.
 - Reject forbidden envelope metadata, an actual native proof-byte mutation, host
   impersonation, altered usage billing, repeated Join/Usage, the old Join after departure
-  and restart, a Join proved against a superseded roster root, repeated End and recreation.
-  Require the exact typed native rejection, which the signer reads through the signed
-  transaction-details route because the public status route carries none;
-  transport, timeout and unrelated failures cannot count. After each rejection, an
+  and restart, an End proved against a superseded roster root, repeated End and recreation.
+  Require the exact native error variant and message. The signer reads the
+  rejection through the signed transaction-details route because the public
+  status route carries none. Transport, timeout and unrelated failures cannot
+  count. After each rejection, an
   independently Applied barrier must converge before comparing the unchanged record.
-- Cold-restart one validator after Leave and after End. Commit a new barrier with the
-  remaining three; restart the fourth with its persisted configuration and storage,
-  require a changed process ID, catch up that exact transaction, and compare records.
-  The original Create must remain visible after both restarts.
-- Read each signer's own standing from `/v1/kaigi/calls/{call_id}/participation` at every
-  lifecycle step and compare it with the retained record. A private host stays hidden from
-  an account with no retained participation.
-- Validate structural revision-4 status on all peers, exact four-validator/three-vote
-  summaries and a common committed subject. This is not an independent certificate
-  signature verifier; the normal daemon owns authenticated QCs and signed RS16 data
-  availability. No consensus bypass or observer padding is introduced.
+- Cold-restart one validator after voluntary departures in the public room and
+  eviction in the authenticated room. Restart it again after both rooms end.
+  Each time, commit a new barrier with the remaining three, restart the fourth
+  with its persisted configuration and storage, require a changed process ID,
+  catch up that exact transaction, and compare both complete records. The
+  original public-room Create must remain visible after both restarts.
+- Read each signer's own standing from `/v1/kaigi/calls/{call_id}/participation`
+  and check admission separately from active membership. Compare the sequence,
+  live commitment, expiry, segment count and root with the retained record.
+- Authenticate the signed genesis bundle and validator proofs of possession.
+  Challenge the first validator for its latest durable tip. Use the native
+  Sumeragi verifier to check every missing decision from genesis before taking
+  a clock reading from a certified Global header. Require all four status
+  responses to pass protocol-version checks, report no halt and agree on the
+  final verified height. The harness compares domain reads across peers.
+  This comparison does not authenticate individual State rows.
 
 The shared test helper owns a 32-MiB parent thread and four 32-MiB Tokio worker stacks.
 Each validator receives one GiB of ordinary local storage. Fee checks, proof byte limits,
 verification timeout, RS16 admission and exact quorum rules keep their production values.
 Do not set `RUST_MIN_STACK` globally, since daemon children would inherit it.
+
+## Typed calls after Parliament's vote
+
+The leaf is
+`four_validators_enact_typed_calls_and_certify_membership_media_and_payment` in
+[`parliament/kaigi.rs`](../integration_tests/tests/taira_keyed_state_campaign/parliament/kaigi.rs).
+It uses the governed keyed State activation: the network takes its certified steps, installs the
+Parliament family, and a real vote with notice and all four support signatures selects
+`iroha.kaigi.sessions.v1`. Neither the ledger nor a client gets a test switch for it.
+
+Every member uses the SDK against its own validator. Its trust is the signed genesis: it verifies
+each decision up to the validator's tip with the native Sumeragi verifier, takes the State schema that
+the harness computes from the enacted selection, and accepts rows only with a proof against that
+block.
+
+| Step | Required result |
+| --- | --- |
+| Admission | A guest without an invitation, and a guest who admits another, get the exact native refusal. An invitation opens the roster to its reader and adds no member. |
+| Two joins at once through two validators | All four validators prove the same call and the same three seats to the host. Three rooms exchange keys and hear one frame each. |
+| Incomplete, reordered, hidden and changed rows, an earlier block, an earlier schema | Each fails verification of a batch that verified before. The reader takes no earlier block. |
+| An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
+| Eviction while the guest's validator is down | The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation to return. |
+| Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
+| Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
+| End, refund and removal in one transaction | Payer and host together hold what the payer had at first. |
+| A private call | Joins, a leave, a return at sequence 2, two usage segments and the end with real proofs. The end was proven before anyone joined and is still valid. |
+| Strict replay | A fresh State replays all blocks and reaches the same certified roots. |
+
+The daemon differs from a release build in the genesis identity that the Taira certificates name, so
+this leaf is no evidence for a signed release.
 
 ## Focused compile and execution inventory
 
@@ -70,8 +151,16 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Core: `privacy_release_evidence::kaigi::tests::real_kaigi_release_builders_preserve_governed_keys_and_final_carriers`
 - Network harness: `kaigi_privacy_network::kaigi_rejection_control_requires_exact_native_reason`
 - Network harness: `kaigi_privacy_network::kaigi_proof_corruption_preserves_framing_and_public_instances`
+- Network harness: `kaigi_privacy_network::kaigi_standing_requires_exact_admission_and_usage`
+- Core: `privacy_release_evidence::kaigi::tests::typed_call_proofs_bind_the_constant_authorization_root`
+- Campaign harness: `signed_genesis_with_kaigi_keys_fits_the_input_limit` in the module of the typed leaf
 
-The real leaf needs `--ignored --exact --nocapture --test-threads=1` and explicitly
+The typed leaf belongs to the test target `taira_keyed_state_campaign` with the feature
+`privacy-release-evidence`. It builds two daemons for its own genesis with
+`scripts/tests/taira_parliament_campaign_daemons.py`, so it takes hours and needs the variables that
+script names.
+
+Each network leaf needs `--ignored --exact --nocapture --test-threads=1` and explicitly
 `IROHA_TEST_REQUIRE_NETWORK=1`; a skipped network fails the gate. For a local diagnostic,
 use an absolute newly built `TEST_NETWORK_BIN_IROHAD` and `IROHA_TEST_SKIP_BUILD=1`,
 preserving source, binary and invocation hashes. The daemon needs no feature for this:
@@ -83,5 +172,5 @@ bundle consumed by `iroha_test_network`'s release runner.
 Retain the source seal, exact Cargo artifact/features, raw test log, four process logs,
 signed genesis, effective configuration, Kura/state stores, restart observations and
 pre/post binary hashes. Keep raw disposable signing configuration private. Successful
-execution covers this lifecycle only: relay transport, independent audits, physical
+execution covers these lifecycles only: relay transport, independent audits, physical
 hardware and complete product qualification remain separate gates.

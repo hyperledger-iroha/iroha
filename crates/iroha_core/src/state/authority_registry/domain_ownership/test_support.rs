@@ -13,7 +13,12 @@ pub(in crate::state) type OwnerRows = BTreeSet<(AccountId, DomainId)>;
 /// Original owner membership preimages retained by the fixture.
 pub(in crate::state) type OwnerUndo = BTreeMap<(AccountId, DomainId), Option<()>>;
 
-/// Construct a domain in the fixture dataspace.
+/// An account commitment stores a header, a curve byte and a 48-byte digest.
+pub(in crate::state) const ACCOUNT_WORK: u64 = 1 + 1 + 48;
+/// Both scans of both images of one live.universal membership with no undo.
+pub(in crate::state) const LIVE_WORK: u64 = 8 + 8 * (ACCOUNT_WORK + 4 + 9);
+
+/// Construct a domain in the fixture data space.
 pub(in crate::state) fn id(name: &str) -> DomainId {
     DomainId::try_new(name, "universal").unwrap()
 }

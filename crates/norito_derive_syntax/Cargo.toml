@@ -1,0 +1,16 @@
+[package]
+name = "norito_derive_syntax"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+syn = { workspace = true, features = ["default", "full"] }
+
+[dev-dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }

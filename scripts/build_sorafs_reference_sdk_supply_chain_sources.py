@@ -950,7 +950,8 @@ def _candidate_evidence(
         "target": target,
         "archive": archive_name,
         "archive_sha256": archive_digest,
-        "clean_smoke_binary_count": 3,
+        # Only Unix archives include the signer and its runtime-provider broker.
+        "clean_smoke_binary_count": 3 if target == "x86_64-pc-windows-msvc" else 5,
     }
     for field, expected in expected_values.items():
         if first_payload.get(field) != expected:

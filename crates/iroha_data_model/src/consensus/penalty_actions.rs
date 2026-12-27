@@ -1,12 +1,11 @@
 //! Immutable native penalty actions with exact original decoded allocation custody.
 //!
 //! This is the existing ordered action sequence, with no new wire layout or authority.
-//! Prepared values retain all actual arrays, peer/controller keys and Quantity digits.
-//! TODO: extend original-pool ownership to the parent-service certificate, evidence
-//! validation graph and Core effect construction before claiming complete effects custody.
+//! Prepared and locally planned actions retain their arrays, peer/controller keys and
+//! Quantity digits. Evidence admission and validation have separate custody requirements.
 
 use super::NposPenaltyAction;
-use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedShared};
+use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedShared, RetainedPayload};
 use iroha_schema::{IntoSchema, MetaMap, Metadata, TypeId, VecMeta};
 use norito::core as ncore;
 use std::{alloc::Layout, cmp::Ordering, fmt};
@@ -26,6 +25,7 @@ pub struct NposPenaltyActions {
 enum Storage {
     Untrusted(Vec<NposPenaltyAction>),
     Admitted(ChargedShared<Funded>),
+    Planned(ChargedShared<RetainedPayload<Vec<NposPenaltyAction>>>),
 }
 impl Default for Storage {
     fn default() -> Self {
@@ -52,12 +52,49 @@ impl NposPenaltyActions {
             storage: Storage::Untrusted(values),
         }
     }
+    /// Share the original producer's action array and its complete nested charge ledger.
+    /// Allocation custody confers no authority to apply the actions.
+    ///
+    /// # Errors
+    /// A foreign pool or refused shared control returns the unchanged funded input.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Refusal returns the exact original graph without allocating an error box."
+    )]
+    pub fn try_from_retained(
+        actions: RetainedPayload<Vec<NposPenaltyAction>>,
+        pool: &AllocationBudget,
+    ) -> Result<
+        Self,
+        (
+            RetainedPayload<Vec<NposPenaltyAction>>,
+            NposPenaltyActionsCustodyError,
+        ),
+    > {
+        if !actions.belongs_to(pool) {
+            return Err((actions, NposPenaltyActionsCustodyError::ForeignPool));
+        }
+        if actions.get().capacity() == 0 {
+            return Ok(Self::default());
+        }
+        let layout = ChargedShared::<RetainedPayload<Vec<NposPenaltyAction>>>::allocation_layout();
+        let mut reservation = match pool.try_reserve(layout) {
+            Ok(reservation) => reservation,
+            Err(error) => return Err((actions, error.into())),
+        };
+        let owner = ChargedShared::from_reservation(actions, &mut reservation)
+            .map_err(|(actions, error)| (actions, NposPenaltyActionsCustodyError::from(error)))?;
+        Ok(Self {
+            storage: Storage::Planned(owner),
+        })
+    }
     /// Borrow the exact ordered actions without mutable or allocation escape.
     #[must_use]
     pub fn as_slice(&self) -> &[NposPenaltyAction] {
         match &self.storage {
             Storage::Untrusted(values) => values,
             Storage::Admitted(owner) => owner.values.as_slice(),
+            Storage::Planned(owner) => owner.get().as_slice(),
         }
     }
     /// Iterate the original ordered sequence.
@@ -80,6 +117,9 @@ impl NposPenaltyActions {
         match &self.storage {
             Storage::Untrusted(_) => false,
             Storage::Admitted(owner) => owner.belongs_to(pool) && Funded::belongs_to(owner, pool),
+            Storage::Planned(owner) => {
+                owner.belongs_to(pool) && RetainedPayload::belongs_to(owner, pool)
+            }
         }
     }
     /// Whether admitted clones retain the same immutable physical owner.
@@ -89,6 +129,7 @@ impl NposPenaltyActions {
             (Storage::Admitted(left), Storage::Admitted(right)) => {
                 ChargedShared::ptr_eq(left, right)
             }
+            (Storage::Planned(left), Storage::Planned(right)) => ChargedShared::ptr_eq(left, right),
             _ => false,
         }
     }
@@ -107,6 +148,7 @@ impl Clone for NposPenaltyActions {
             storage: match &self.storage {
                 Storage::Untrusted(values) => Storage::Untrusted(values.clone()),
                 Storage::Admitted(owner) => Storage::Admitted(owner.clone()),
+                Storage::Planned(owner) => Storage::Planned(owner.clone()),
             },
         }
     }

@@ -298,7 +298,7 @@ public sealed class SignedIterableQueryBuilder
         }
 
         var context = new TransactionEncodingContext(AuthorityAccountId);
-        context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
+        var authorityKey = context.EnsureAuthorityMatchesPrivateKey(privateKeySeed);
 
         var payloadBytes = EncodeQueryRequestWithAuthority(
             context,
@@ -311,6 +311,9 @@ public sealed class SignedIterableQueryBuilder
         var signedQuery = new CanonicalNoritoWriter();
         signedQuery.WriteField(context.EncodeConstVec(signatureBytes));
         signedQuery.WriteField(payloadBytes);
+        // authority_key: the single-key witness, outside the signed payload
+        // (specs/account_id_commitment.md section 5.5).
+        signedQuery.WriteField(AuthorityWitnessCodec.Encode(context.Layout, authorityKey));
         var signedQueryBytes = signedQuery.ToArray();
 
         var versionedNoritoBytes = new byte[signedQueryBytes.Length + 1];
@@ -519,15 +522,8 @@ public sealed class SignedIterableQueryBuilder
     private static string NormalizeAccountId(string value, string paramName)
     {
         var exact = NormalizeRequiredValue(value, paramName);
-        try
-        {
-            _ = AccountAddress.Parse(exact);
-            return exact;
-        }
-        catch (AccountAddressException exception)
-        {
-            throw new ArgumentException("Account id must be a canonical I105 account id.", paramName, exception);
-        }
+        _ = AccountIdCodec.RequireCanonical(exact, paramName);
+        return exact;
     }
 
     private static byte[] EncodeSingleFieldStruct(byte[] field)

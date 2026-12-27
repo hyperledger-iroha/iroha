@@ -281,6 +281,9 @@ pub struct PortablePrefixVerifierV1 {
     genesis_hash: HashOf<BlockHeader>,
     schedule: ConsensusSchedule,
     tip: Arc<Tip>,
+    // Retain the exact certified result, without copying the committee or
+    // trusting a preparation supplied by the activating frame itself.
+    selecting_tip: Option<Arc<Tip>>,
     last_parent: Option<PortableCertifiedBlockV1>,
 }
 
@@ -295,11 +298,12 @@ impl PortablePrefixVerifierV1 {
         selected: &SumeragiFinalityVerifier,
         genesis_result_preimage: &[u8],
     ) -> Result<Self, FinalityReadError> {
+        let genesis = selected.signed_genesis()?;
         let scope = selected.root_scope();
         let certified_result = CertifiedResultV1::decode(genesis_result_preimage, scope.into())
             .map_err(FinalityReadError::from)?;
         certified_result
-            .check_block(1, selected.genesis.header().creation_time_ms)
+            .check_block(1, genesis.header().creation_time_ms)
             .map_err(malformed)?;
         need(
             certified_result.commitment().schedule.current == *selected.initial_epoch(),
@@ -324,19 +328,20 @@ impl PortablePrefixVerifierV1 {
         })
         .map_err(FinalityReadError::from)?;
         Ok(Self {
-            network: NetworkId::from_genesis_hash(selected.genesis.hash()),
+            network: NetworkId::from_genesis_hash(genesis.hash()),
             chain: Arc::from(selected.chain_id()),
             instance: selected.instance(),
             scope,
-            genesis_hash: selected.genesis.hash(),
+            genesis_hash: genesis.hash(),
             schedule,
             tip: Arc::new(Tip {
                 core_header: None,
-                core_hash: Hash32(Hash::from(selected.genesis.hash()).into()),
+                core_hash: Hash32(Hash::from(genesis.hash()).into()),
                 result,
                 certified_result,
             }),
             last_parent: None,
+            selecting_tip: None,
         })
     }
 
@@ -408,6 +413,16 @@ impl PortablePrefixVerifierV1 {
         )
         .verify_qc(&qc)
         .map_err(|error| FinalityError(format!("portable commit certificate: {error:?}")))?;
+        if let Some(boundary) = &result.commitment().schedule.boundary {
+            super::preparation::validate_outcome(
+                &selected.epoch,
+                &boundary.next,
+                self.selecting_tip
+                    .as_ref()
+                    .and_then(|tip| tip.certified_result.commitment().schedule.boundary.as_ref())
+                    .and_then(|selection| selection.preparation.as_ref()),
+            )?;
+        }
         let availability: AvailabilityFrame = decode_component(&frame.availability)?;
         let verified = verify_availability(
             self.instance,
@@ -507,6 +522,9 @@ impl PortablePrefixVerifierV1 {
             published_root,
             successor: Arc::clone(&next),
         };
+        if let Some(boundary) = &next.certified_result.commitment().schedule.boundary {
+            self.selecting_tip = boundary.preparation.as_ref().map(|_| Arc::clone(&next));
+        }
         self.tip = next;
         self.schedule = prepared.schedule;
         self.last_parent = Some(parent);

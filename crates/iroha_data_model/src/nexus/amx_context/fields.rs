@@ -677,11 +677,11 @@ mod tests {
 
     fn sample() -> Context {
         Context {
-            lanes: vec![lane(0, "core", 0), lane(5, "bpng", 9)],
-            dataspaces: vec![(0, "universal"), (9, "bpng")],
+            lanes: vec![lane(0, "core", 0), lane(5, "bank", 9)],
+            dataspaces: vec![(0, "universal"), (9, "bank")],
             rules: vec![
                 (0, Some(0), None, Some("governance")),
-                (5, Some(9), Some("*@bpng"), None),
+                (5, Some(9), Some("*@bank"), None),
             ],
             exit_teu: 50_000_000,
         }
@@ -786,7 +786,7 @@ mod tests {
         for (path, origin, value) in [
             ("nexus.lane_count", NodeConfig, "8"),
             ("nexus.lane_catalog[index=5].version", Genesis, "1"),
-            ("nexus.lane_catalog[index=5].alias", NodeConfig, "\"bpng\""),
+            ("nexus.lane_catalog[index=5].alias", NodeConfig, "\"bank\""),
             (
                 "nexus.lane_catalog[index=5].storage",
                 NodeConfig,
@@ -806,7 +806,7 @@ mod tests {
             (
                 "nexus.lane_catalog[index=5].dataspace",
                 NodeConfig,
-                "9 (\"bpng\")",
+                "9 (\"bank\")",
             ),
             (
                 "nexus.dataspace_catalog[id=9].fault_tolerance",
@@ -821,7 +821,7 @@ mod tests {
             (
                 "nexus.routing_policy.rules[1].matcher.account",
                 NodeConfig,
-                "\"*@bpng\"",
+                "\"*@bank\"",
             ),
             (
                 "nexus.routing_policy.rules[1].matcher.instruction",
@@ -998,7 +998,7 @@ mod tests {
         );
         assert_eq!(
             summary("nexus.dataspace_catalog[id=9]").expected.as_deref(),
-            Some("alias \"bpng\", fault_tolerance 1")
+            Some("alias \"bank\", fault_tolerance 1")
         );
         assert_eq!(summary("nexus.lane_catalog[index=5]").actual, None);
         assert_eq!(summary("nexus.lane_catalog[index=5]").origin, NodeConfig);
@@ -1017,7 +1017,7 @@ mod tests {
     fn alias_annotations_never_create_differences_of_their_own() {
         let signed = sample();
         let mut node = signed.clone();
-        node.dataspaces[1].1 = "bank";
+        node.dataspaces[1].1 = "renamed";
         // Lane 5 and the second rule render dataspace 9 with its alias, but their own
         // encoded values are unchanged: only the renamed alias differs.
         assert_eq!(
@@ -1025,8 +1025,8 @@ mod tests {
             [NexusAmxContextFieldDiffV1 {
                 path: "nexus.dataspace_catalog[id=9].alias".to_owned(),
                 origin: NodeConfig,
-                expected: Some("\"bpng\"".to_owned()),
-                actual: Some("\"bank\"".to_owned()),
+                expected: Some("\"bank\"".to_owned()),
+                actual: Some("\"renamed\"".to_owned()),
             }]
         );
     }

@@ -148,6 +148,7 @@ mod tests {
             wide::control::JAL,
             wide::memory::LOAD64,
             wide::memory::LDI64,
+            wide::memory::LDLIT,
         ] {
             assert!(public_scalar_operands(enc::encode_rr(opcode, 4, 5, 6)).is_none());
         }

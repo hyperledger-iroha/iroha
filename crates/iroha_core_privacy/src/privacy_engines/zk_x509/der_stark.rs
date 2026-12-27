@@ -1361,12 +1361,7 @@ pub fn build_zk_x509_der_stark_base_v1(
     })
 }
 fn pack_bits_v1<A: PolynomialAirFieldV1>(bits: &[A]) -> A {
-    bits.iter()
-        .copied()
-        .enumerate()
-        .fold(A::ZERO, |sum, (bit, value)| {
-            sum.add(value.mul(A::from_base(F(1_u64 << bit))))
-        })
+    A::pack_bits_v1(bits)
 }
 #[cfg(test)]
 fn equality_selector_from_bits_v1(bits: &[F], value: usize) -> F {

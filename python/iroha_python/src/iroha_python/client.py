@@ -14,8 +14,9 @@ import re
 import secrets
 import time
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
-from decimal import Decimal
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal
 from enum import Enum
 from itertools import pairwise
 from pathlib import Path
@@ -48,6 +49,11 @@ from iroha_torii_client._strict_json_response import (
     decode_exact_json_bytes,
     expect_status_without_body,
     read_bounded_identity_response,
+)
+from iroha_torii_client.orderbook_submission import response_header as _submission_header
+from iroha_torii_client.transaction_submission import (
+    TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1,
+    TRANSACTION_SUBMISSION_ROUTE_V1,
 )
 from iroha_torii_client.canonical_request_v1 import (
     require_zero_retry_adapter as _require_zero_retry_adapter,
@@ -85,14 +91,20 @@ from iroha_torii_client.client import (
     VpnSession,
     VpnSessionCreateRequest,
     _read_bounded_response_body,
+    _read_header_value,
+    _validate_explorer_account_qr,
     build_canonical_request_headers,
     canonical_network_request_signature_message,
     canonical_query_string,
     canonical_request_message,
     inspect_i105_network_prefix,
+    protected_namespace_list,
 )
 from iroha_torii_client.client import (
     ElectionTally as ElectionTally,
+)
+from iroha_torii_client.client import (
+    ProtectedNamespacesDraft as ProtectedNamespacesDraft,
 )
 from iroha_torii_client.client import (
     ToriiClient as _BaseToriiClient,
@@ -210,6 +222,7 @@ from .address import (
     normalize_i105_discriminant,
 )
 from .address import (
+    is_asset_balance_scope as _is_asset_balance_scope,
     require_canonical_asset_definition_id as _require_canonical_asset_definition_id,
 )
 from .connect import (
@@ -260,18 +273,20 @@ from .stream_events import (
     decode_event,
 )
 from .torii_client_config_normalization import (
-    _coerce_duration_seconds,
-    _coerce_float,
+    _DEFAULT_RETRY_METHODS,
+    _DEFAULT_RETRY_STATUSES,
+    _HTTP_METHODS,
     _coerce_int,
-    _coerce_timeout_seconds,
     _normalize_headers,
-    _parse_retry_methods,
-    _parse_retry_statuses,
+    _normalize_retry_methods,
+    _normalize_retry_statuses,
+    _retry_options,
 )
 from .torii_client_governance_ballots import (
     bind_governance_ballot_network_id,
     create_torii_client_governance_ballot_mixin,
 )
+from .torii_client_identifiers import ToriiClientIdentifiersMixin
 from .torii_client_iso20022 import (
     OperatorSigningContext,
     ToriiClientIsoOperatorContextMixin,
@@ -283,10 +298,13 @@ from .torii_client_iso20022 import (
     is_iso_status_terminal as _is_iso_status_terminal,
 )
 from .torii_client_iso20022 import (
+    normalize_iso_lifecycle as _normalize_iso_lifecycle,
+)
+from .torii_client_iso20022 import (
     normalize_iso_optional_string as _normalize_iso_optional_string,
 )
 from .torii_client_iso20022 import (
-    normalize_iso_status as _normalize_iso_status,
+    normalize_iso_payload as _normalize_iso_payload,
 )
 from .torii_client_iso20022 import (
     normalize_iso_string_array as _normalize_iso_string_array,
@@ -294,12 +312,11 @@ from .torii_client_iso20022 import (
 from .torii_client_iso20022 import (
     normalize_iso_wait_kwargs as _normalize_iso_wait_kwargs,
 )
-from .torii_client_iso20022 import (
-    normalize_pacs002_code as _normalize_pacs002_code,
-)
 from .torii_client_pipeline_status import (
     _extract_pipeline_status_kind,
     _normalize_transaction_status_scope,
+    _transaction_receipt_hash_hex,
+    _validate_transaction_wait_options,
 )
 from .torii_client_runtime_auth import (
     _validate_client_data_model,
@@ -317,6 +334,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         PrivacyExact12CapabilityManifestV1,
         SignedTransactionEnvelope,
     )
+    from .kaigi import KaigiIdV1  # noqa: F401
+    from .kaigi_participation import KaigiCallViewV1, KaigiParticipationV1  # noqa: F401
     from .tx import AssetTransferAvailability, QuantityLike, TransactionDraft
 else:  # pragma: no cover - runtime type aliases
     Instruction = Any  # type: ignore[assignment]
@@ -343,7 +362,7 @@ def _json_safe_value(value: Any) -> Any:
 
 DEFAULT_I105_DISCRIMINANT = 0x02F1
 # Must match `iroha_data_model::DATA_MODEL_VERSION` on the node.
-DATA_MODEL_VERSION = 4
+DATA_MODEL_VERSION = 5
 ACCOUNT_FAUCET_POW_ALGORITHM = "scrypt-leading-zero-bits-v1"
 ACCOUNT_FAUCET_POW_DOMAIN_SEPARATOR = b"iroha:accounts:faucet:pow:v1"
 ACCOUNT_FAUCET_MAX_SCRYPT_ROMIX_BYTES = 64 * 1024 * 1024
@@ -902,7 +921,6 @@ def _verify_prepared_transaction_authentication_v1(
     chain_discriminant: int,
     context: str,
 ) -> None:
-    from .crypto import AccountId as ExactAccountId
     from .crypto import (
         hash_blake2b_32,
         verify_ed25519,
@@ -951,9 +969,11 @@ def _verify_prepared_transaction_authentication_v1(
     )
     if not hmac.compare_digest(envelope.hash_hex(), str(prepared["transaction_hash_hex"])):
         raise ValueError(f"{context} transaction hash differs from the exact signed wire")
-    public_key = bytes.fromhex(ExactAccountId(expected_authority).public_key_hex)
-    if not hmac.compare_digest(public_key, bytes(envelope.public_key)):
-        raise ValueError(f"{context} prepared authority differs from the trust pin")
+    # The native verifier requires the transaction authority to equal the pin
+    # and binds the carried authority witness to it before the signature, so
+    # the envelope key is the pinned authority's key; it is never read from the
+    # account ID (`specs/account_id_commitment.md` sections 5.3 and 6.2).
+    public_key = bytes(envelope.public_key)
     signature = bytes.fromhex(str(prepared["server_signature"]))
     digest = hash_blake2b_32(_prepared_signature_transcript(prepared, context))
     if not verify_ed25519(public_key, digest, signature):
@@ -1006,8 +1026,14 @@ def _copy_account_onboarding_receipt_v1(
     from .crypto import verify_account_onboarding_receipt_v1
 
     receipt = _require_mapping(value, context)
-    if set(receipt) != {"body", "plan_hash", "signature"}:
+    if set(receipt) != {"body", "plan_hash", "signature", "authority_public_key"}:
         raise TypeError(f"{context} must contain exactly the V1 receipt fields")
+    # The carried key is outside the signed body; the native verifier binds it
+    # to the pinned authority before the signature
+    # (`specs/account_id_commitment.md` section 6.2).
+    decode_canonical_public_key_multihash(
+        receipt.get("authority_public_key"), f"{context}.authority_public_key"
+    )
     body = _require_mapping(receipt.get("body"), f"{context}.body")
     expected_body_fields = {
         "version",
@@ -1066,9 +1092,15 @@ def _copy_account_onboarding_proof_required_v1(
     *,
     expected_binding: Mapping[str, Any],
     expected_receipt: Mapping[str, Any],
-    expected_authority: str,
     context: str,
 ) -> Dict[str, Any]:
+    """Authenticate one proof-required outcome under ``expected_receipt``.
+
+    ``expected_receipt`` must come from ``_copy_account_onboarding_receipt_v1``,
+    which has bound its ``authority_public_key`` to the pinned authority; that
+    key verifies the server signature.
+    """
+
     proof_required = _require_mapping(value, context)
     expected_fields = {
         "schema",
@@ -1124,7 +1156,12 @@ def _copy_account_onboarding_proof_required_v1(
         or not any(bytes.fromhex(signature))
     ):
         raise ValueError(f"{context}.server_signature is not one exact Ed25519 signature")
-    from .crypto import AccountId as ExactAccountId
+    _key_literal, (key_algorithm, public_key) = decode_canonical_public_key_multihash(
+        expected_receipt.get("authority_public_key"),
+        f"{context}.receipt.authority_public_key",
+    )
+    if key_algorithm != 0:
+        raise ValueError(f"{context}.receipt.authority_public_key is not an Ed25519 key")
     from .crypto import hash_blake2b_32, verify_ed25519
 
     transcript = _prepared_binding_transcript(
@@ -1141,7 +1178,6 @@ def _copy_account_onboarding_proof_required_v1(
         ("disposition", "no_op"),
     ):
         transcript.extend(_prepared_signature_field(label, field_value))
-    public_key = bytes.fromhex(ExactAccountId(expected_authority).public_key_hex)
     digest = hash_blake2b_32(bytes(transcript))
     if not verify_ed25519(public_key, digest, bytes.fromhex(signature)):
         raise ValueError(f"{context}.server_signature is invalid")
@@ -2352,6 +2388,9 @@ def _normalize_sorafs_reputation_provider_id(value: Any, context: str) -> str:
     return provider_id
 
 
+# A call record holds at most 1 MiB of JSON, and its view adds a few short fields.
+_KAIGI_CALL_RESPONSE_MAX_BYTES = 2_097_152
+_KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES = 65_536
 _SORAFS_REPUTATION_RESPONSE_MAX_BYTES = 4_194_304
 _SORAFS_REPUTATION_SSE_MAX_EVENT_BYTES = 65_536
 _SORAFS_REPUTATION_U64_MAX = (1 << 64) - 1
@@ -3076,6 +3115,7 @@ _SORAFS_REPUTATION_CANONICAL_AUTH_HEADERS = frozenset(
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
+        "x-iroha-public-key",
         "x-iroha-witness",
     }
 )
@@ -3166,9 +3206,15 @@ def _sorafs_reputation_request_auth(
             ),
         )
 
+    # A witness request is multisig: it names no signing key.
     proof_fields = [
         name
-        for name in ("x-iroha-signature", "x-iroha-timestamp-ms", "x-iroha-nonce")
+        for name in (
+            "x-iroha-signature",
+            "x-iroha-timestamp-ms",
+            "x-iroha-nonce",
+            "x-iroha-public-key",
+        )
         if name in entries
     ]
     if proof_fields:
@@ -4103,8 +4149,8 @@ _DEFAULT_RESOLVED_CONFIG = _ToriiClientConfigDefaults(
     backoff_initial=0.5,
     backoff_multiplier=2.0,
     max_backoff=5.0,
-    retry_statuses=frozenset({429, 502, 503, 504}),
-    retry_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+    retry_statuses=_DEFAULT_RETRY_STATUSES,
+    retry_methods=_DEFAULT_RETRY_METHODS,
     default_headers={"Accept": "application/json"},
     auth_token=None,
     api_token=None,
@@ -4385,51 +4431,7 @@ class ExplorerAccountQrSnapshot:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "ExplorerAccountQrSnapshot":
-        if not isinstance(payload, Mapping):
-            raise TypeError("explorer account qr payload must be an object")
-
-        def _require_string(key: str, label: str) -> str:
-            raw = payload.get(key)
-            if not isinstance(raw, str) or not raw.strip():
-                raise TypeError(f"{label} must be a non-empty string")
-            return raw.strip()
-
-        def _require_positive_int(key: str, label: str) -> int:
-            value = _coerce_int(payload.get(key), label, allow_zero=False)
-            if value is None:
-                raise TypeError(f"{label} must be provided")
-            return value
-
-        canonical_id = _require_string(
-            "canonical_id",
-            "explorer_account_qr.canonical_id",
-        )
-        literal = _require_string("literal", "explorer_account_qr.literal")
-        error_correction = _require_string(
-            "error_correction",
-            "explorer_account_qr.error_correction",
-        )
-        svg = _require_string("svg", "explorer_account_qr.svg")
-
-        network_prefix = _require_positive_int(
-            "network_prefix",
-            "explorer_account_qr.network_prefix",
-        )
-        modules = _require_positive_int("modules", "explorer_account_qr.modules")
-        qr_version = _require_positive_int(
-            "qr_version",
-            "explorer_account_qr.qr_version",
-        )
-
-        return cls(
-            canonical_id=canonical_id,
-            literal=literal,
-            network_prefix=network_prefix,
-            error_correction=error_correction,
-            modules=modules,
-            qr_version=qr_version,
-            svg=svg,
-        )
+        return cls(**_validate_explorer_account_qr(payload))
 
 
 @dataclass(frozen=True)
@@ -4524,11 +4526,7 @@ class IsoStatusHistoryRecord:
     ) -> "IsoStatusHistoryRecord":
         if not isinstance(payload, Mapping):
             raise TypeError(f"{context} must be a JSON object")
-        status = _normalize_iso_status(payload.get("status"), f"{context}.status")
-        pacs002_code = _normalize_pacs002_code(
-            payload.get("pacs002_code"),
-            f"{context}.pacs002_code",
-        )
+        status, pacs002_code = _normalize_iso_lifecycle(payload, context)
         if pacs002_code is None:
             raise ValueError(f"{context}.pacs002_code must be present")
         updated_at_field = payload.get("updated_at_ms")
@@ -4627,11 +4625,10 @@ class IsoSubmissionRecord:
         if not isinstance(payload, Mapping):
             raise TypeError(f"{context} must be a JSON object")
         record = dict(payload)
-        message_id = _require_non_empty_string(record.get("message_id"), f"{context}.message_id")
-        status = _normalize_iso_status(record.get("status"), f"{context}.status")
-        pacs002_code = _normalize_pacs002_code(
-            record.get("pacs002_code"), f"{context}.pacs002_code"
+        message_id = _require_exact_non_empty_string(
+            record.get("message_id"), f"{context}.message_id"
         )
+        status, pacs002_code = _normalize_iso_lifecycle(record, context)
         transaction_hash = _normalize_iso_optional_string(
             record.get("transaction_hash"),
             f"{context}.transaction_hash",
@@ -4653,10 +4650,9 @@ class IsoSubmissionRecord:
             f"{context}.business_message_id",
         )
         uetr = _normalize_iso_optional_string(record.get("uetr"), f"{context}.uetr")
-        payload_hash = _normalize_iso_optional_string(
-            record.get("payload_hash"),
-            f"{context}.payload_hash",
-        )
+        payload_hash = record.get("payload_hash")
+        if payload_hash is not None:
+            payload_hash = _require_exact_non_empty_string(payload_hash, f"{context}.payload_hash")
         reference_snapshot_id = _normalize_iso_optional_string(
             record.get("reference_snapshot_id"),
             f"{context}.reference_snapshot_id",
@@ -9780,10 +9776,10 @@ class RuntimeNotice:
 class RuntimeUpgradeListItem:
     """One recorded change set returned by `/v1/runtime/upgrades`.
 
-    The typed fields are the ones a client acts on. ``record`` keeps the
-    complete ``ChangeSetRecordV1`` object as Torii returned it: the change set
-    with its published definitions and transitions, the approval times and the
-    validator attestations.
+    The support window starts at ``effective_height`` and lasts
+    ``support_window_blocks`` blocks. ``record`` keeps the complete
+    ``ChangeSetRecordV1`` returned by Torii, including published definitions,
+    transitions, approval times and validator attestations.
     """
 
     id_hex: str
@@ -9792,6 +9788,7 @@ class RuntimeUpgradeListItem:
     successor_hex: str
     status: RuntimeChangeSetStatus
     notice: RuntimeNotice
+    support_window_blocks: int
     record: Dict[str, Any]
 
     @classmethod
@@ -9811,6 +9808,7 @@ class RuntimeUpgradeListItem:
                 "approved_height",
                 "approved_ms",
                 "notice",
+                "support_window_blocks",
                 "attestations",
             ),
             context=record_context,
@@ -9819,6 +9817,11 @@ class RuntimeUpgradeListItem:
         change_set = _require_mapping(record["change_set"], change_set_context)
         for name in ("proposed_ms", "approved_height", "approved_ms"):
             _require_u64(record[name], f"{record_context}.{name}")
+        support_window_blocks = _require_u64(
+            record["support_window_blocks"], f"{record_context}.support_window_blocks"
+        )
+        if support_window_blocks == 0:
+            raise ValueError(f"{record_context}.support_window_blocks must be positive")
         attestations = record["attestations"]
         if not isinstance(attestations, list) or not all(
             isinstance(attestation, Mapping) for attestation in attestations
@@ -9837,6 +9840,7 @@ class RuntimeUpgradeListItem:
             ),
             status=RuntimeChangeSetStatus.from_payload(record["status"]),
             notice=RuntimeNotice.from_payload(record["notice"]),
+            support_window_blocks=support_window_blocks,
             record=dict(record),
         )
 
@@ -9847,15 +9851,15 @@ class RuntimeUpgradesSnapshot:
 
     ``selection_id_hex`` is the identity a new change set names as its
     predecessor and ``selection`` the committed ``RootSelectionV1`` object.
-    ``committee`` lists the validator public keys that attest a change set
-    before it activates, and ``committee_digest_hex`` is the digest each
-    attestation binds. ``items`` are ordered by effective height, then identity.
+    ``committee`` lists the validator keys scheduled for the next block.
+    Membership can change before activation. Signed support follows
+    the validator key.
+    ``items`` are ordered by effective height, then identity.
     """
 
     selection_id_hex: str
     selection: Dict[str, Any]
     committee: List[str]
-    committee_digest_hex: str
     items: List[RuntimeUpgradeListItem]
 
     @classmethod
@@ -9868,7 +9872,6 @@ class RuntimeUpgradesSnapshot:
                 "selection_id_hex",
                 "selection",
                 "committee",
-                "committee_digest_hex",
                 "items",
             ),
             context=context,
@@ -9884,9 +9887,6 @@ class RuntimeUpgradesSnapshot:
             decode_canonical_public_key_multihash(key, f"{context}.committee[{index}]")[0]
             for index, key in enumerate(committee_payload)
         ]
-        committee_digest_hex = _require_runtime_hex32(
-            record["committee_digest_hex"], f"{context}.committee_digest_hex"
-        )
         items_payload = record["items"]
         if not isinstance(items_payload, list):
             raise TypeError(f"{context}.items must be a list")
@@ -9903,7 +9903,6 @@ class RuntimeUpgradesSnapshot:
             selection_id_hex=selection_id_hex,
             selection=dict(selection),
             committee=committee,
-            committee_digest_hex=committee_digest_hex,
             items=items,
         )
 
@@ -10701,7 +10700,6 @@ _PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
         "signature_batch_max_bls",
         "overlay_max_instructions",
         "ivm_max_cycles_upper_bound",
-        "ivm_admission_cycle_limit",
         "ivm_max_decoded_instructions",
     ),
     "queue": ("size", "queued", "inflight"),
@@ -10721,7 +10719,6 @@ _PIPELINE_PREFLIGHT_POSITIVE_FIELDS = frozenset(
     {
         ("sumeragi", "block_cadence_ms"),
         ("pipeline", "ivm_max_cycles_upper_bound"),
-        ("pipeline", "ivm_admission_cycle_limit"),
     }
 )
 _PIPELINE_PREFLIGHT_FEE_STRINGS = (
@@ -10803,6 +10800,8 @@ class ToriiPipelinePreflight:
             if value < minimum:
                 qualifier = "positive" if positive else "non-negative"
                 raise ValueError(f"{context} must be {qualifier}")
+            if value > (1 << 64) - 1:
+                raise ValueError(f"{context} must be an unsigned 64-bit integer")
             return value
 
         sections: Dict[str, Dict[str, Any]] = {}
@@ -10963,56 +10962,7 @@ def resolve_torii_client_config(
             },
             context="torii_client config",
         )
-        for milliseconds_key, seconds_key in (
-            ("timeout_ms", "timeout"),
-            ("backoff_initial_ms", "backoff_initial"),
-            ("max_backoff_ms", "max_backoff"),
-        ):
-            if source.get(milliseconds_key) is not None and source.get(seconds_key) is not None:
-                raise TypeError(
-                    f"torii_client config cannot contain both {milliseconds_key} "
-                    f"and {seconds_key}"
-                )
-        timeout = _coerce_timeout_seconds(
-            source.get("timeout_ms"),
-            default_value=source.get("timeout"),
-        )
-        if timeout is not None:
-            state["timeout"] = timeout
-        max_retries = _coerce_int(
-            source.get("max_retries"),
-            "max_retries",
-            allow_zero=True,
-        )
-        if max_retries is not None:
-            state["max_retries"] = max_retries
-        backoff_initial = _coerce_duration_seconds(
-            source.get("backoff_initial_ms"),
-            default_value=source.get("backoff_initial"),
-        )
-        if backoff_initial is not None:
-            state["backoff_initial"] = backoff_initial
-        backoff_multiplier = _coerce_float(
-            source.get("backoff_multiplier"),
-            "backoff_multiplier",
-            allow_zero=False,
-        )
-        if backoff_multiplier is not None:
-            if backoff_multiplier < 1.0:
-                raise ValueError("backoff_multiplier must be at least 1")
-            state["backoff_multiplier"] = backoff_multiplier
-        max_backoff = _coerce_duration_seconds(
-            source.get("max_backoff_ms"),
-            default_value=source.get("max_backoff"),
-        )
-        if max_backoff is not None:
-            state["max_backoff"] = max_backoff
-        statuses = _parse_retry_statuses(source.get("retry_statuses"))
-        if statuses is not None:
-            state["retry_statuses"] = statuses
-        methods = _parse_retry_methods(source.get("retry_methods"))
-        if methods is not None:
-            state["retry_methods"] = methods
+        state.update(_retry_options(source))
         headers = _copy_http_headers(
             _normalize_headers(source.get("default_headers")),
             "default_headers",
@@ -11095,6 +11045,44 @@ def _extract_torii_client_section(config: Optional[Mapping[str, Any]]) -> Mappin
     return config
 
 
+def _pipeline_request_target(
+    session: requests.Session, method: str, url: str, params: Mapping[str, Any]
+) -> tuple[str, Dict[str, Any]]:
+    """Bind adapter selection and response checks to the same query Requests sends."""
+
+    merged = requests.sessions.merge_setting(params, getattr(session, "params", None))
+    # Preparing the expected URL must not consume a single-use sequence before
+    # dispatch. Pass the materialized values back as explicit request parameters.
+    query = {
+        key: tuple(value)
+        if isinstance(value, Iterable) and not isinstance(value, (str, bytes))
+        else value
+        for key, value in merged.items()
+    }
+    endpoint = requests.Request(method, url, params=query).prepare().url
+    if not endpoint:
+        raise ValueError("pipeline request has no URL")
+    if endpoint != url:
+        # _request checks the bare URL. A more specific adapter can be mounted
+        # on a normalized origin or a URL prefix that includes the query.
+        _require_zero_retry_adapter(session, endpoint)
+    return endpoint, query
+
+
+def _require_pipeline_response_endpoint(
+    response: requests.Response, endpoint: str, context: str
+) -> None:
+    """Reject misrouted responses before interpreting success or error evidence."""
+
+    try:
+        url = getattr(response, "url", None)
+        if getattr(response, "history", None) or (url is not None and url != endpoint):
+            raise RuntimeError(f"{context} did not come from the pipeline endpoint")
+    except BaseException:
+        response.close()
+        raise
+
+
 def _normalize_public_pipeline_status(payload: Any, expected_hash: str) -> Dict[str, Any]:
     """Validate and copy the metadata-only public pipeline response."""
 
@@ -11138,8 +11126,8 @@ def _normalize_public_pipeline_status(payload: Any, expected_hash: str) -> Dict[
     status: Dict[str, Any] = {"kind": kind}
     if "block_height" in status_value:
         block_height = status_value["block_height"]
-        if isinstance(block_height, bool) or not isinstance(block_height, int) or block_height <= 0:
-            raise ValueError(f"{context}.status.block_height must be a positive integer")
+        if type(block_height) is not int or not 0 < block_height < 1 << 64:
+            raise ValueError(f"{context}.status.block_height must be a positive u64")
         status["block_height"] = block_height
 
     scope = _require_exact_non_empty_string(payload.get("scope"), f"{context}.scope")
@@ -11151,6 +11139,8 @@ def _normalize_public_pipeline_status(payload: Any, expected_hash: str) -> Dict[
     )
     if resolved_from not in {"cache", "queue", "state"}:
         raise ValueError(f"{context}.resolved_from is unsupported")
+    if kind == "Applied" and resolved_from == "state" and "block_height" not in status:
+        raise ValueError(f"{context}.status.block_height is required for state-resolved Applied")
     return {
         "hash": observed_hash,
         "status": status,
@@ -11499,9 +11489,16 @@ __all__ = [
 _PIPELINE_STATUS_KINDS = frozenset(
     {"Queued", "Approved", "Committed", "Applied", "Rejected", "Expired"}
 )
-_DEFAULT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
-_DEFAULT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_HTTP_METHODS = frozenset({"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
+_PIPELINE_STATUS_NOT_FOUND_CODE = "pipeline_transaction_status_not_found"
+_PIPELINE_STATUS_NOT_FOUND_MAX_BYTES = 4096
+_PIPELINE_STATUS_MAX_BYTES = 64 * 1024
+
+# A custom status reader can delegate to get_transaction_status. Keep the original
+# wait budget scoped to its synchronous call without changing the reader API or
+# sharing a mutable deadline between concurrent waits on one client.
+_STATUS_WAIT_BUDGET: ContextVar[tuple[object, Optional[Callable[[], Optional[float]]]]] = (
+    ContextVar("_STATUS_WAIT_BUDGET", default=(None, None))
+)
 _ZK_X509_PRIVACY_PROTOCOL_ID_V1 = "iroha-zk-x509-stark-p256-v1"
 _CONTRACT_CALL_BATCH_BINDING_DOMAIN_V1 = b"iroha:contract-call-batch-binding:v1\0"
 _CONTRACT_CALL_BATCH_ARGUMENTS_DOMAIN_V1 = b"iroha:contract-call-batch-arguments:v1\0"
@@ -11588,56 +11585,6 @@ def _require_retry_count(value: Any) -> int:
     return value
 
 
-def _normalize_retry_statuses(value: Optional[Iterable[Any]]) -> frozenset[int]:
-    if value is None:
-        return _DEFAULT_RETRY_STATUSES
-    if isinstance(value, (str, bytes, bytearray)):
-        raise TypeError("retry_on_status must be an iterable of HTTP status integers")
-    result: set[int] = set()
-    for status in value:
-        if isinstance(status, bool) or not isinstance(status, int):
-            raise TypeError("retry_on_status entries must be HTTP status integers")
-        if not 400 <= status <= 599:
-            raise ValueError("retry_on_status entries must be HTTP error statuses (400..599)")
-        result.add(status)
-    return frozenset(result)
-
-
-def _normalize_retry_methods(value: Optional[Iterable[Any]]) -> frozenset[str]:
-    if value is None:
-        return _DEFAULT_RETRY_METHODS
-    if isinstance(value, (str, bytes, bytearray)):
-        raise TypeError("retry_on_methods must be an iterable of HTTP method strings")
-    result: set[str] = set()
-    for method in value:
-        if not isinstance(method, str) or not method or method != method.strip():
-            raise TypeError("retry_on_methods entries must be non-empty HTTP method strings")
-        normalized = method.upper()
-        if normalized not in _HTTP_METHODS:
-            raise ValueError(f"retry_on_methods contains unsupported HTTP method {method!r}")
-        result.add(normalized)
-    return frozenset(result)
-
-
-def _transaction_wait_seconds(value: Any, *, context: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{context} must be a finite non-negative number")
-    seconds = float(value)
-    if not math.isfinite(seconds) or seconds < 0.0:
-        raise ValueError(f"{context} must be a finite non-negative number")
-    return seconds
-
-
-def _transaction_wait_max_attempts(value: Any, *, context: str) -> Optional[int]:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{context} must be a positive integer")
-    if value <= 0:
-        raise ValueError(f"{context} must be a positive integer")
-    return value
-
-
 websocket: Optional[ModuleType]
 try:  # pragma: no cover - optional dependency
     import websocket
@@ -11655,6 +11602,87 @@ class TransactionStatusError(RuntimeError):
         super().__init__(f"transaction {hash_hex} reported failure status {status_repr}")
 
 
+def _invoke_transaction_waiter(
+    waiter: Callable[..., Any],
+    hash_hex: str,
+    options: Mapping[str, Any],
+    *,
+    deadline: Optional[float],
+    clock: Callable[[], float],
+) -> Any:
+    """Keep a delegated waiter's result separate from its observer's copy."""
+    observer = options.get("on_status")
+    if observer is None:
+        return waiter(hash_hex, **options)
+
+    def notify(kind: Optional[str], payload: Any, attempt: int) -> None:
+        if observer is None or (deadline is not None and clock() >= deadline):
+            return
+        snapshot = None if payload is None else _normalize_public_pipeline_status(payload, hash_hex)
+        if snapshot is not None and snapshot["scope"] != "global":
+            raise ValueError("transaction status observer requires global scope")
+        observed_kind = _extract_pipeline_status_kind(snapshot)
+        if kind != observed_kind:
+            raise ValueError("transaction status observer kind does not match its observation")
+        # Copying a delegated mapping can consume the remaining time. A worker
+        # can also finish its clock check after the waiter has closed.
+        if deadline is not None and clock() >= deadline:
+            return
+        callback = observer
+        if callback is not None:
+            callback(observed_kind, snapshot, attempt)
+
+    try:
+        return waiter(hash_hex, **{**options, "on_status": notify})
+    finally:
+        # A custom waiter may retain the callback even after cancellation.
+        observer = None
+
+
+def _wait_for_submitted_transaction(
+    waiter: Callable[..., Any],
+    hash_hex: str,
+    *,
+    timeout: Optional[float],
+    **options: Any,
+) -> Dict[str, Any]:
+    """Require a timely, matching global result even when the waiter is delegated."""
+    deadline = None if timeout is None else time.monotonic() + float(timeout)
+
+    def check_deadline(cause: Optional[Exception] = None) -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"transaction {hash_hex} did not reach finality within {timeout} seconds"
+            ) from cause
+
+    try:
+        try:
+            observation = _invoke_transaction_waiter(
+                waiter, hash_hex, {**options, "timeout": timeout},
+                deadline=deadline, clock=time.monotonic,
+            )
+            check_deadline()
+            status = _normalize_public_pipeline_status(observation, hash_hex)
+        except TimeoutError:
+            # The built-in poller can report a more specific deadline or attempt limit.
+            raise
+        except Exception as error:
+            check_deadline(error)
+            raise
+        check_deadline()
+        kind = status["status"]["kind"]
+        if status["scope"] == "global" and status["resolved_from"] == "state":
+            if kind == "Applied":
+                return status
+            if kind in {"Rejected", "Expired"}:
+                raise TransactionStatusError(hash_hex, kind, status)
+        raise ValueError(f"transaction {hash_hex} requires global state-resolved Applied finality")
+    except BaseException as exc:
+        # Propagate the original error or interruption with the identity to reconcile.
+        exc.__dict__["signed_transaction_hash_hex"] = hash_hex
+        raise
+
+
 class DataModelMismatchError(RuntimeError):
     """Raised when the node data model version does not match the SDK."""
 
@@ -11667,7 +11695,6 @@ class DataModelMismatchError(RuntimeError):
         self.actual = actual
 
 _ToriiClientStreamingQueryMixin: type[Any] = create_torii_client_streaming_query_mixin(
-    require_crypto=_require_crypto,
     expect_sorafs_reputation_status=expect_status_without_body,
 )
 
@@ -11825,6 +11852,7 @@ class _StakingPreparationHTTPError(requests.HTTPError):
 
 
 class ToriiClient(
+    ToriiClientIdentifiersMixin,
     _ToriiClientSpaceDirectoryMixin,
     ToriiClientIsoOperatorContextMixin,
     _ToriiClientRuntimeAuthMixin,
@@ -12179,30 +12207,125 @@ class ToriiClient(
     def submit_transaction(self, payload: bytes) -> Optional[Any]:
         """Submit a Norito-encoded transaction payload to `/v1/pipeline/transactions`.
 
+        Authenticate the exact signed bytes, dispatch once and bind the HTTP 202
+        headers and any receipt to their hash. An empty acknowledgment returns
+        None. If the response is lost, check the signed transaction's status by hash.
+
         Raises :class:`DataModelMismatchError` when the node data model version mismatches.
         A failure carrying Torii's canonical error envelope raises a ``ToriiError``
         whose ``code`` and ``message`` are the envelope's.
         """
 
-        self._ensure_data_model_validation()
-        response = self._request(
-            "POST",
-            "/v1/pipeline/transactions",
-            data=payload,
-            headers={
-                "Content-Type": "application/x-norito",
-                "Accept": "application/x-norito, application/json",
-            },
+        return self._submit_signed_transaction(payload)
+
+    @staticmethod
+    def _signed_submission_hash(payload: bytes, expected_hash: Optional[str]) -> str:
+        """Authenticate the exact bytes before trusting the caller's envelope identity."""
+        if type(payload) is not bytes:
+            raise TypeError("signed transaction must be exact immutable bytes")
+        crypto = _require_crypto()
+        hash_hex = _require_exact_pipeline_transaction_hash(
+            crypto.canonical_signed_transaction_hash_v1(payload).hex(), "signed transaction hash"
         )
+        if expected_hash is not None and not hmac.compare_digest(hash_hex, expected_hash):
+            raise ValueError("signed transaction hash does not match the supplied envelope hash")
+        return hash_hex
+
+    def _signed_submission_target(self, path: str) -> tuple[str, Dict[str, Any]]:
+        # Session state can change during preflight. Digest auth and response
+        # hooks can resend a POST even with adapter retries and redirects off.
+        _reject_session_route_secrets(self._session)
+        if any(getattr(self._session, "hooks", {}).values()):
+            raise ValueError("transaction submission forbids session response hooks")
+        return _pipeline_request_target(self._session, "POST", self._base_url + path, {})
+
+    def _submit_signed_transaction(
+        self,
+        payload: bytes,
+        expected_hash: Optional[str] = None,
+        *,
+        return_pending_on_timeout: bool = False,
+    ) -> Optional[Any]:
+        hash_hex = self._signed_submission_hash(payload, expected_hash)
+        self._ensure_data_model_validation()
+        endpoint, query = self._signed_submission_target(TRANSACTION_SUBMISSION_ROUTE_V1)
+        # A timeout during the capabilities check cannot represent a lost
+        # acknowledgment. Only dispatch and receipt transport can be ambiguous.
+        response = None
+        try:
+            response = self._request(
+                "POST",
+                TRANSACTION_SUBMISSION_ROUTE_V1,
+                params=query or None,
+                data=payload,
+                headers={
+                    "Content-Type": "application/x-norito",
+                    "Accept": "application/x-norito, application/json",
+                    "Accept-Encoding": "identity",
+                },
+                allow_retry=False,
+                stream=True,
+            )
+            return self._read_transaction_acknowledgment(response, endpoint, hash_hex)
+        except BaseException as exc:
+            if (
+                return_pending_on_timeout
+                and isinstance(exc, (
+                    requests.Timeout, requests.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError, TimeoutError,
+                ))
+                and not isinstance(exc, requests.ConnectTimeout)
+                and (response is None or response.status_code == 202)
+            ):
+                return {
+                    "ok": False,
+                    "status": "submission_timeout_pending_status",
+                    "error": str(exc),
+                }
+            # Only the validated wire hash is authoritative after dispatch starts.
+            exc.__dict__["signed_transaction_hash_hex"] = hash_hex
+            raise
+
+    def _read_transaction_acknowledgment(
+        self, response: requests.Response, endpoint: str, hash_hex: str
+    ) -> Optional[Any]:
+        _require_pipeline_response_endpoint(response, endpoint, "transaction acknowledgment")
         self._expect_status(
             response,
-            {200, 201, 202, 204},
+            {202},
             decode_error_envelope=decode_typed_error_envelope_v1,
         )
-        receipt = type(self)._maybe_transaction_receipt(response)
-        if receipt is not None:
-            return receipt
-        return type(self)._maybe_json(response)
+        context = "transaction submission"
+        limit = TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1
+        try:
+            if _submission_header(response, "x-iroha-reject-code", context) is not None:
+                raise RuntimeError("transaction HTTP 202 contains contradictory rejection evidence")
+            for name in ("x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"):
+                if _submission_header(response, name, context) != hash_hex:
+                    raise RuntimeError(f"{context} {name} does not match the signed transaction")
+            encoding = _submission_header(response, "Content-Encoding", context)
+            if encoding is not None and encoding.lower() != "identity":
+                raise RuntimeError("transaction acknowledgment must use identity Content-Encoding")
+            _submission_header(response, "Content-Length", context)
+        except BaseException:
+            response.close()
+            raise
+        try:
+            body = _read_bounded_response_body(response, limit, context)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not body:
+            # A proxy can preserve admission even when it cannot sign a receipt.
+            return None
+        content_type = _submission_header(response, "Content-Type", context)
+        if content_type and content_type.strip(" \t").lower() == "application/x-norito":
+            body = _require_crypto().decode_transaction_receipt_json(body).encode("utf-8")
+        else:
+            self._require_application_json_media_type(response, context)
+        receipt = decode_exact_json_bytes(body.strip(b" \t\r\n"), context, maximum_bytes=limit)
+        if _transaction_receipt_hash_hex(receipt) != hash_hex:
+            raise RuntimeError("transaction receipt does not match the signed transaction")
+        return receipt
 
     @staticmethod
     def _native_query_signing_key(
@@ -12551,8 +12674,9 @@ class ToriiClient(
     def submit_transaction_envelope(self, envelope: "SignedTransactionEnvelope") -> Optional[Any]:
         """Submit a transaction using a :class:`SignedTransactionEnvelope`."""
 
-        payload = envelope.signed_transaction_versioned
-        return self.submit_transaction(bytes(payload))
+        return self._submit_signed_transaction(
+            envelope.signed_transaction_versioned, self._envelope_hash_hex(envelope)
+        )
 
     def submit_transaction_draft(
         self,
@@ -12602,6 +12726,10 @@ class ToriiClient(
     ) -> Any:
         """Sign a draft, submit it, and wait for the transaction to reach a terminal status."""
 
+        _validate_transaction_wait_options(
+            interval=interval, timeout=timeout, max_attempts=max_attempts,
+            on_status=on_status, submitting=True,
+        )
         envelope = self._sign_transaction_draft(
             draft,
             private_key=private_key,
@@ -12666,9 +12794,15 @@ class ToriiClient(
         """Submit a signed transaction and wait for its terminal status."""
 
         hash_hex = self._envelope_hash_hex(envelope)
-        self.submit_transaction_envelope(envelope)
+        _validate_transaction_wait_options(
+            interval=interval, timeout=timeout, max_attempts=max_attempts,
+            on_status=on_status, submitting=True,
+        )
+        waiter = self._submission_waiter()
+        self._submit_signed_transaction(envelope.signed_transaction_versioned, hash_hex)
 
-        return self.wait_for_transaction_status(
+        return _wait_for_submitted_transaction(
+            waiter,
             hash_hex,
             interval=interval,
             timeout=timeout,
@@ -12996,19 +13130,14 @@ class ToriiClient(
         self,
         account_id: str,
     ) -> Mapping[str, Any]:
-        """Fetch explorer QR metadata via `GET /v1/explorer/accounts/{account_id}/qr`."""
+        """Fetch Explorer QR metadata for an exact I105 on the configured chain."""
 
-        canonical_account_id = self._normalize_canonical_account_id(account_id, "account_id")
+        canonical_account_id = self._exact_account_identity_pin(account_id, "account_id")
         response = self._get_explorer_response(
             f"/v1/explorer/accounts/{quote(canonical_account_id, safe='')}/qr"
         )
         self._expect_status(response, (200,))
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("explorer account qr endpoint returned no payload")
-        if not isinstance(payload, Mapping):
-            raise TypeError("explorer account qr response must be a JSON object")
-        return payload
+        return self._explorer_account_qr_response(response, canonical_account_id)
 
     def get_explorer_account_qr_typed(
         self,
@@ -13016,8 +13145,7 @@ class ToriiClient(
     ) -> ExplorerAccountQrSnapshot:
         """Typed QR wrapper for :meth:`get_explorer_account_qr`."""
 
-        payload = self.get_explorer_account_qr(account_id)
-        return ExplorerAccountQrSnapshot.from_payload(payload)
+        return ExplorerAccountQrSnapshot(**self.get_explorer_account_qr(account_id))
 
     def get_explorer_rwa_detail(self, rwa_id: str) -> Mapping[str, Any]:
         """Fetch a single explorer RWA detail via `GET /v1/explorer/rwas/{rwa_id}`."""
@@ -13138,12 +13266,15 @@ class ToriiClient(
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
         encoded_id = quote(normalized_id, safe="")
-        return _get_iso_message_status(
+        payload = _get_iso_message_status(
             self,
             f"/v1/iso20022/messages/{encoded_id}",
             timeout=timeout,
             context="get_iso_message_status",
         )
+        if payload is not None and payload.get("message_id") != normalized_id:
+            raise RuntimeError("ISO status response message_id does not match the request")
+        return payload
 
     def get_iso_message_status_typed(
         self,
@@ -13158,6 +13289,8 @@ class ToriiClient(
             return None
         if not isinstance(payload, Mapping):
             raise RuntimeError("ISO status endpoint returned a non-object payload")
+        if payload.get("message_id") != message_id.strip():
+            raise RuntimeError("ISO status response message_id does not match the request")
         return IsoSubmissionRecord.from_payload(payload, context="iso status response")
 
     def wait_for_iso_message_status(
@@ -13170,30 +13303,60 @@ class ToriiClient(
         timeout: Optional[float] = None,
         on_poll: Optional[Callable[[Optional[IsoSubmissionRecord], int], None]] = None,
     ) -> IsoSubmissionRecord:
-        """Poll the ISO bridge until the message reaches a terminal state."""
+        """Wait for rejection or settlement (Accepted with pacs.002 ACSC).
+
+        Set ``resolve_on_accepted=True`` to return on acceptance before settlement.
+        """
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
-        if poll_interval < 0.0:
-            raise ValueError("poll_interval must be non-negative")
+        wait_kwargs = _normalize_iso_wait_kwargs(
+            {
+                "poll_interval": poll_interval,
+                "max_attempts": max_attempts,
+                "resolve_on_accepted": resolve_on_accepted,
+                "timeout": timeout,
+                "on_poll": on_poll,
+            },
+            context="wait_for_iso_message_status",
+        )
+        return self._poll_iso_message_status(normalized_id, None, **wait_kwargs)
+
+    def _poll_iso_message_status(
+        self,
+        message_id: str,
+        payload_hash: Optional[str],
+        *,
+        hash_reported: bool = False,
+        poll_interval: float = _DEFAULT_ISO_POLL_INTERVAL_SECONDS,
+        max_attempts: int = _DEFAULT_ISO_WAIT_ATTEMPTS,
+        resolve_on_accepted: bool = False,
+        timeout: Optional[float] = None,
+        on_poll: Optional[Callable[[Optional[IsoSubmissionRecord], int], None]] = None,
+    ) -> IsoSubmissionRecord:
+        """Keep a reused message ID from changing the payment observed by this wait."""
+
         if 0.0 < poll_interval < _MIN_ISO_POLL_INTERVAL_SECONDS:
             poll_interval = _MIN_ISO_POLL_INTERVAL_SECONDS
-        if max_attempts <= 0:
-            raise ValueError("max_attempts must be positive")
-        if on_poll is not None and not callable(on_poll):
-            raise TypeError("wait.on_poll must be callable when provided")
 
         attempts = 0
-        last_status: Optional[IsoSubmissionRecord] = None
         while True:
             attempts += 1
-            status_payload = self.get_iso_message_status_typed(normalized_id, timeout=timeout)
-            last_status = status_payload
+            status_payload = self.get_iso_message_status_typed(message_id, timeout=timeout)
+            if status_payload is not None:
+                reported = status_payload.payload_hash
+                # A submit-and-wait knows the XML digest before Torii first reports it.
+                # Once a digest appears, every later status must include it.
+                if hash_reported or reported is not None:
+                    if payload_hash is not None and reported != payload_hash:
+                        raise RuntimeError("ISO status response payload_hash does not match the payment")
+                    payload_hash = reported
+                    hash_reported = True
             if on_poll is not None:
                 on_poll(status_payload, attempts)
             if status_payload and _is_iso_status_terminal(status_payload, resolve_on_accepted):
                 return status_payload
             if attempts >= max_attempts:
-                raise IsoMessageTimeoutError(normalized_id, attempts, last_status)
+                raise IsoMessageTimeoutError(message_id, attempts, status_payload)
             if poll_interval > 0.0:
                 time.sleep(poll_interval)
 
@@ -13208,16 +13371,22 @@ class ToriiClient(
     ) -> IsoSubmissionRecord:
         """Submit a pacs.008 payload and wait for a terminal status."""
 
+        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs008_and_wait.wait")
+        payload = _normalize_iso_payload(message, "submit_iso_pacs008.message")
         submission = self.submit_iso_pacs008_typed(
-            message,
+            payload,
             content_type=content_type,
             profile=profile,
             timeout=timeout,
         )
         if submission is None:
             raise RuntimeError("ISO pacs.008 submission did not return a message_id")
-        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs008_and_wait.wait")
-        return self.wait_for_iso_message_status(submission.message_id, **wait_kwargs)
+        return self._poll_iso_message_status(
+            submission.message_id,
+            submission.payload_hash or hashlib.sha256(payload).hexdigest(),
+            hash_reported=submission.payload_hash is not None,
+            **wait_kwargs,
+        )
 
     def submit_iso_pacs009_and_wait(
         self,
@@ -13230,16 +13399,22 @@ class ToriiClient(
     ) -> IsoSubmissionRecord:
         """Submit a pacs.009 payload and wait for a terminal status."""
 
+        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs009_and_wait.wait")
+        payload = _normalize_iso_payload(message, "submit_iso_pacs009.message")
         submission = self.submit_iso_pacs009_typed(
-            message,
+            payload,
             content_type=content_type,
             profile=profile,
             timeout=timeout,
         )
         if submission is None:
             raise RuntimeError("ISO pacs.009 submission did not return a message_id")
-        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs009_and_wait.wait")
-        return self.wait_for_iso_message_status(submission.message_id, **wait_kwargs)
+        return self._poll_iso_message_status(
+            submission.message_id,
+            submission.payload_hash or hashlib.sha256(payload).hexdigest(),
+            hash_reported=submission.payload_hash is not None,
+            **wait_kwargs,
+        )
 
     # ------------------------------------------------------------------
     # Repo agreements
@@ -13269,26 +13444,44 @@ class ToriiClient(
         *,
         timeout: Optional[float] = None,
     ) -> SorafsPinRegisterResponse:
-        """Submit one already-signed native pin-registration transaction."""
+        """Dispatch one signed registration and require a matching queue admission."""
 
-        payload = bytes(transaction.signed_transaction_versioned)
-        if not payload:
-            raise ValueError("transaction must contain non-empty versioned signed bytes")
-        response = self._request(
-            "POST",
-            "/v1/sorafs/pin/register",
-            data=payload,
-            headers={
-                "Content-Type": "application/x-norito",
-                "Accept": "application/json",
-            },
-            timeout=timeout,
-        )
-        self._expect_status(response, (202,))
-        body = type(self)._maybe_json(response)
-        if not isinstance(body, Mapping):
-            raise RuntimeError("sorafs pin register endpoint returned malformed payload")
-        return SorafsPinRegisterResponse.from_payload(body, "sorafs_pin_register")
+        path = "/v1/sorafs/pin/register"
+        payload = transaction.signed_transaction_versioned
+        hash_hex = self._signed_submission_hash(payload, self._envelope_hash_hex(transaction))
+        endpoint, query = self._signed_submission_target(path)
+        context = "SoraFS pin registration"
+        try:
+            response = self._request(
+                "POST", path, params=query or None, data=payload,
+                headers={"Content-Type": "application/x-norito", "Accept": "application/json"},
+                timeout=timeout, allow_retry=False, stream=True,
+            )
+            _require_pipeline_response_endpoint(response, endpoint, context)
+            self._expect_status(response, (202,))
+            try:
+                if _submission_header(response, "x-iroha-reject-code", context) is not None:
+                    raise RuntimeError(f"{context} HTTP 202 contains contradictory rejection evidence")
+                # The pin route returns its identity in JSON. A proxy may also echo it.
+                for name in ("x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"):
+                    value = _submission_header(response, name, context)
+                    if value is not None and value != hash_hex:
+                        raise RuntimeError(f"{context} {name} does not match the signed transaction")
+            except BaseException:
+                response.close()
+                raise
+            body = self._bounded_strict_json_object_response(
+                response, TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1, context
+            )
+            if body is None:
+                raise RuntimeError(f"{context} returned an empty admission")
+            admission = SorafsPinRegisterResponse.from_payload(body, "sorafs_pin_register")
+            if admission.tx_hash_hex != hash_hex:
+                raise RuntimeError(f"{context} does not match the signed transaction")
+            return admission
+        except BaseException as exc:
+            exc.__dict__["signed_transaction_hash_hex"] = hash_hex
+            raise
 
     def get_sorafs_orderbook(
         self,
@@ -13774,6 +13967,7 @@ class ToriiClient(
             body=b"",
             timestamp_ms=signer_auth.timestamp_ms,
             nonce=signer_auth.nonce,
+            public_key=signer_auth.public_key,
         )
         for name, value in signed_headers.items():
             _set_exact_header(final_headers, name, value)
@@ -14137,6 +14331,7 @@ class ToriiClient(
             body=body,
             timestamp_ms=signer_auth.timestamp_ms,
             nonce=signer_auth.nonce,
+            public_key=signer_auth.public_key,
         )
         for name, value in signed_headers.items():
             _set_exact_header(final_headers, name, value)
@@ -14473,22 +14668,28 @@ class ToriiClient(
     def record_sorafs_por_proof(
         self,
         *,
+        witnesses: Union[bytes, bytearray, memoryview, str],
         proof: Optional[Union[bytes, bytearray, memoryview]] = None,
         proof_b64: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> SorafsPorSubmissionResponse:
-        """Submit a `PorProofV1` record for a provider."""
+        """Submit a signed PoR proof with the matching canonical CAR witness rows."""
 
+        witness_b64 = _normalize_base64_payload(
+            None, witnesses, "record_sorafs_por_proof.witnesses"
+        )
+        if not witness_b64:
+            raise ValueError("record_sorafs_por_proof.witnesses cannot be empty")
         payload = {
+            "witnesses_b64": witness_b64,
             "proof_b64": _normalize_base64_payload(
                 proof_b64, proof, "record_sorafs_por_proof.proof"
             )
         }
-        response = self._request(
-            "POST",
+        response = self._operator_post(
             "/v1/sorafs/capacity/por-proof",
-            json_body=payload,
-            headers={"Accept": "application/json"},
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            context="record_sorafs_por_proof",
             timeout=timeout,
         )
         self._expect_status(response, (200,))
@@ -14511,11 +14712,10 @@ class ToriiClient(
                 verdict_b64, verdict, "record_sorafs_por_verdict.verdict"
             )
         }
-        response = self._request(
-            "POST",
+        response = self._operator_post(
             "/v1/sorafs/capacity/por-verdict",
-            json_body=payload,
-            headers={"Accept": "application/json"},
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            context="record_sorafs_por_verdict",
             timeout=timeout,
         )
         self._expect_status(response, (200,))
@@ -15177,10 +15377,10 @@ class ToriiClient(
             raise TypeError("pipeline preflight response must be a JSON object")
         return ToriiPipelinePreflight.from_payload(payload)
 
-    def get_health(self) -> Optional[Any]:
-        """Return Torii health information (`GET /v1/health`)."""
+    def get_health(self) -> str:
+        """Return Torii's plain-text liveness response from `GET /health`."""
 
-        return self.request_json("GET", "/v1/health", expected_status=(200,))
+        return self.get_health_status()
 
     def get_configuration(self) -> ConfigurationSnapshot:
         """Return the validated operator-authenticated node configuration."""
@@ -15289,6 +15489,76 @@ class ToriiClient(
                 raise TypeError(f"telemetry peers[{index}] must be an object")
             entries.append(PeerTelemetryInfo.from_payload(entry))
         return entries
+
+    def get_kaigi_call(self, call_id: "KaigiIdV1") -> "KaigiCallViewV1":
+        """Read one Kaigi call as the ledger shows it to everyone. The read is not signed.
+
+        A missing call raises ``ToriiNotFoundError`` and an answer for another call
+        ``KaigiProofErrorV1``.
+        """
+
+        from .kaigi import _kaigi_id
+        from .kaigi_participation import KaigiCallViewV1
+
+        context = "Kaigi call"
+        network_id = self._require_local_signing_context("get_kaigi_call").network_id
+        _kaigi_id(call_id, "call_id")
+        response = self._request(
+            "GET",
+            f"/v1/kaigi/calls/{quote(str(call_id), safe='')}",
+            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+            stream=True,
+        )
+        expect_status_without_body(response, (200,), context)
+        payload = self._bounded_strict_json_object_response(
+            response, _KAIGI_CALL_RESPONSE_MAX_BYTES, context
+        )
+        return KaigiCallViewV1._accept(network_id, call_id, payload)
+
+    def get_kaigi_call_participation(
+        self,
+        call_id: "KaigiIdV1",
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        original_account_id: Optional[str] = None,
+    ) -> "KaigiParticipationV1":
+        """Read the signing account's own standing in one Kaigi call.
+
+        A missing call raises ``ToriiNotFoundError`` and a refused signature
+        ``ToriiUnauthorizedError`` or ``ToriiForbiddenError``. An answer for another call
+        or account raises ``KaigiProofErrorV1``. ``original_account_id`` is the identity
+        that the ledger keeps across rekeys: pass it when the signing account was rekeyed.
+        The error for another account names it as ``named_account_id``: pass that one if it
+        is a former ID of yours.
+        """
+
+        from .kaigi import _account_id, _kaigi_id
+        from .kaigi_participation import KaigiParticipationV1
+
+        context = "Kaigi call participation"
+        network_id = self._require_local_signing_context("get_kaigi_call_participation").network_id
+        _kaigi_id(call_id, "call_id")
+        account = canonical_auth.account_id if original_account_id is None else original_account_id
+        _account_id(account, "original_account_id")
+        response = self._account_request(
+            "GET",
+            f"/v1/kaigi/calls/{quote(str(call_id), safe='')}/participation",
+            canonical_auth=canonical_auth,
+            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+            stream=True,
+            context=context,
+        )
+        expect_status_without_body(response, (200,), context)
+        body = read_bounded_identity_response(
+            response,
+            _KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES,
+            context,
+            expected_content_type="application/json",
+        )
+        payload = decode_exact_json_bytes(
+            body, context, maximum_bytes=_KAIGI_PARTICIPATION_RESPONSE_MAX_BYTES
+        )
+        return KaigiParticipationV1._accept(network_id, call_id, account, payload)
 
     def list_kaigi_relays(self) -> Optional[Any]:
         """List registered Kaigi relays with exact-network operator authentication."""
@@ -15684,6 +15954,7 @@ class ToriiClient(
         _operation_deadline_ns: Optional[int] = None,
         _maximum_body_bytes: Optional[int] = None,
         _response_media_type: Optional[str] = None,
+        _retry_remaining: Optional[Callable[[], Optional[float]]] = None,
     ) -> requests.Response:
         bounded = any(value is not None for value in (
             _operation_deadline_ns, _maximum_body_bytes, _response_media_type,
@@ -15754,7 +16025,7 @@ class ToriiClient(
             if type(self) is not ToriiClient:
                 raise TypeError("bounded staking preparation requires the canonical ToriiClient")
             check_alias_state(self._sorafs_alias_metrics, self._last_sorafs_alias_evaluation)
-            response = send_bounded_request(
+            return send_bounded_request(
                 session=self._session, method=method_upper,
                 url=f"{bounded_client['base_url']}{normalized_path}", headers=signed_headers,
                 body=payload, timeout=request_timeout, deadline_ns=_operation_deadline_ns,
@@ -15763,19 +16034,6 @@ class ToriiClient(
                 alias_warning_hook=self._sorafs_alias_warning_hook,
                 alias_logger=self._sorafs_alias_logger,
             )
-            # The worker already ran the canonical proof policy and emitted each
-            # admitted warning once. Only closed in-memory data is touched here.
-            check_alias_state(self._sorafs_alias_metrics, self._last_sorafs_alias_evaluation)
-            evaluation = response._iroha_alias_evaluation
-            self._last_sorafs_alias_evaluation = evaluation
-            if evaluation is not None:
-                metrics = self._sorafs_alias_metrics
-                metrics["total"] = metrics.get("total", 0) + 1
-                label = evaluation.status_label or evaluation.state
-                metrics[label] = metrics.get(label, 0) + 1
-                if evaluation.state == "refresh_window" or evaluation.rotation_due:
-                    metrics["warnings"] = metrics.get("warnings", 0) + 1
-            return response
 
         if isinstance(
             signed_headers,
@@ -15803,6 +16061,12 @@ class ToriiClient(
 
         delay = self._backoff_initial
         for attempt in range(max_attempts):
+            remaining = _retry_remaining() if _retry_remaining else None
+            attempt_timeout = request_timeout
+            if remaining is not None:
+                attempt_timeout = (
+                    min(request_timeout, remaining) if request_timeout is not None else remaining
+                )
             try:
                 response = self._session.request(
                     method_upper,
@@ -15810,14 +16074,15 @@ class ToriiClient(
                     params=params,
                     headers=signed_headers or None,
                     data=payload,
-                    timeout=request_timeout,
+                    timeout=attempt_timeout,
                     allow_redirects=allow_redirects,
                     stream=stream,
                 )
             except requests.RequestException:
+                remaining = _retry_remaining() if _retry_remaining else None
                 if attempt == max_attempts - 1:
                     raise
-                delay = self._apply_backoff(delay)
+                delay = self._apply_backoff(delay, remaining)
                 continue
 
             if (
@@ -15826,9 +16091,15 @@ class ToriiClient(
                 and attempt < max_attempts - 1
             ):
                 response.close()
-                delay = self._apply_backoff(delay)
+                delay = self._apply_backoff(delay, _retry_remaining() if _retry_remaining else None)
                 continue
 
+            if _retry_remaining is not None:
+                try:
+                    _retry_remaining()
+                except TimeoutError:
+                    response.close()
+                    raise
             self._enforce_sorafs_alias_policy(response)
             return response
 
@@ -15841,7 +16112,7 @@ class ToriiClient(
         proof; execution rechecks every effect and expiry. Transport dispatches
         once, rejects redirects, byte-bounds success/error streams, and closes
         after completion or failure. A private Requests worker owns blocking
-        I/O under the original absolute deadline on POSIX. Unsupported custom
+        I/O under the original absolute deadline on POSIX and Windows. Unsupported custom
         Sessions/adapters are rejected before dispatch; there is no fallback.
 
         A non-200 raises ``requests.HTTPError`` retaining the bounded body as
@@ -15852,7 +16123,7 @@ class ToriiClient(
         would reject with; any canonical Torii error envelope is decoded so.
         """
         started_ns = time.monotonic_ns()
-        from .requests_deadline import _remaining, check_preparation_inputs
+        from .requests_deadline import _remaining, check_alias_state, check_preparation_inputs
         original_timeout, network, request = check_preparation_inputs(self, request, xor_asset_definition_id)
         if original_timeout > (((1 << 64) - 1 - started_ns) // 1_000_000_000):
             raise ValueError("staking preparation timeout exceeds the absolute deadline range")
@@ -15885,17 +16156,30 @@ class ToriiClient(
                 raise _StakingPreparationHTTPError.from_response(response, raw)
             prepared = decode_staking_preparation_frame_v1(StakingPreparationV1, raw)
             validated = validate_staking_preparation_v1(prepared, request, network, xor_asset_definition_id)
+            # The worker checked the proof and emitted any admitted warning.
+            # Publish its evaluation only after the complete observation has
+            # passed validation within the original deadline.
+            metrics = self._sorafs_alias_metrics
+            check_alias_state(metrics, self._last_sorafs_alias_evaluation)
+            evaluation = response._iroha_alias_evaluation
             _remaining(deadline_ns)
+            self._last_sorafs_alias_evaluation = evaluation
+            if evaluation is not None:
+                metrics["total"] = metrics.get("total", 0) + 1
+                label = evaluation.status_label or evaluation.state
+                metrics[label] = metrics.get(label, 0) + 1
+                if evaluation.state == "refresh_window" or evaluation.rotation_due:
+                    metrics["warnings"] = metrics.get("warnings", 0) + 1
             return validated
         finally:
             response.close()
 
-    def _apply_backoff(self, current_delay: float) -> float:
+    def _apply_backoff(self, current_delay: float, remaining: Optional[float] = None) -> float:
         delay = current_delay
         if delay <= 0.0 and self._backoff_initial > 0.0:
             delay = self._backoff_initial
         if delay > 0.0:
-            time.sleep(delay)
+            time.sleep(delay if remaining is None else min(delay, remaining))
         if delay <= 0.0:
             return 0.0
         next_delay = delay * self._backoff_multiplier
@@ -15929,6 +16213,11 @@ class ToriiClient(
         domain; labels and bare hash bytes are rejected.
         """
 
+        if wait:
+            _validate_transaction_wait_options(
+                interval=interval, timeout=timeout, max_attempts=max_attempts,
+                on_status=on_status, submitting=True,
+            )
         crypto = _require_crypto()
         envelope = crypto.build_signed_transaction(
             network_id,
@@ -15971,26 +16260,66 @@ class ToriiClient(
         scope: str = "global",
         timeout: Optional[float] = None,
     ) -> Optional[Any]:
-        """Fetch only non-sensitive public pipeline metadata for one transaction."""
+        """Fetch public metadata or return None for an exact hash- and scope-bound absence."""
 
         normalized_hash = _require_exact_pipeline_transaction_hash(
             hash_hex,
             "get_transaction_status.hash_hex",
         )
         scope = _normalize_transaction_status_scope(scope, "get_transaction_status.scope")
+        path = "/v1/pipeline/transactions/status"
+        endpoint, params = _pipeline_request_target(
+            self._session, "GET", self._base_url + path, {"hash": normalized_hash, "scope": scope}
+        )
+        owner, remaining = _STATUS_WAIT_BUDGET.get()
+        if owner is not self:
+            remaining = None
         response = self._request(
             "GET",
-            "/v1/pipeline/transactions/status",
-            params={"hash": normalized_hash, "scope": scope},
+            path,
+            params=params,
+            headers={"Accept": "application/json"},
             timeout=timeout,
+            stream=True,
+            _retry_remaining=remaining,
         )
+        _require_pipeline_response_endpoint(response, endpoint, "transaction status")
+        self._expect_status(response, {200, 404})
         if response.status_code == 404:
+            code = _PIPELINE_STATUS_NOT_FOUND_CODE
+            try:
+                reject = _submission_header(response, "x-iroha-reject-code", "transaction status")
+                if reject is not None and reject != code:
+                    raise RuntimeError("transaction status HTTP 404 has a conflicting x-iroha-reject-code")
+            except BaseException:
+                response.close()
+                raise
+            envelope = self._bounded_strict_json_object_response(
+                response, _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES, "transaction status absence",
+                check_deadline=remaining,
+            )
+            if (
+                envelope is None
+                or set(envelope) != {"code", "message", "details"}
+                or envelope["code"] != code
+                or not isinstance(envelope["message"], str)
+                or envelope["details"] != {code: {"hash": normalized_hash, "scope": scope}}
+            ):
+                raise ValueError(
+                    "transaction status absence must match the requested hash and scope"
+                )
             return None
-        self._expect_status(response, {200})
-        return _normalize_public_pipeline_status(
-            self._maybe_json(response),
-            normalized_hash,
+        if _read_header_value(response.headers, "x-iroha-reject-code") is not None:
+            response.close()
+            raise RuntimeError("transaction status HTTP 200 must not include x-iroha-reject-code")
+        payload = self._bounded_strict_json_object_response(
+            response, _PIPELINE_STATUS_MAX_BYTES, "transaction status response",
+            check_deadline=remaining,
         )
+        status = _normalize_public_pipeline_status(payload, normalized_hash)
+        if status["scope"] != scope:
+            raise ValueError("transaction status response.scope does not match the requested scope")
+        return status
 
     def get_pipeline_transaction_details(
         self,
@@ -16085,6 +16414,13 @@ class ToriiClient(
             "trigger_completions": list(trigger_completions),
         }
 
+    def _submission_waiter(self) -> Callable[..., Any]:
+        """Bind the wait implementation before a POST can change client state."""
+        waiter = getattr(self, "wait_for_transaction_status", None)
+        if not callable(waiter):
+            raise TypeError("submission requires a callable wait_for_transaction_status")
+        return waiter
+
     def wait_for_transaction_status(
         self,
         hash_hex: str,
@@ -16098,64 +16434,80 @@ class ToriiClient(
 
         State-resolved ``Rejected`` and ``Expired`` are the only failures.
         Queue/cache observations and every other status remain progress only.
+        The wait deadline covers status reads, their transport retries and backoff,
+        and observer callbacks. A zero timeout prevents the first read.
         """
 
         normalized_hash = _require_exact_pipeline_transaction_hash(
             hash_hex,
             "wait_for_transaction_status.hash_hex",
         )
-        interval_seconds = _transaction_wait_seconds(
-            interval,
-            context="wait_for_transaction_status.interval",
+        _validate_transaction_wait_options(
+            interval=interval, timeout=timeout, max_attempts=max_attempts, on_status=on_status
         )
-        timeout_seconds = (
-            None
-            if timeout is None
-            else _transaction_wait_seconds(
-                timeout,
-                context="wait_for_transaction_status.timeout",
-            )
-        )
-        maximum_attempts = _transaction_wait_max_attempts(
-            max_attempts,
-            context="wait_for_transaction_status.max_attempts",
-        )
-        if on_status is not None and not callable(on_status):
-            raise TypeError("wait_for_transaction_status.on_status must be callable")
+        interval_seconds = float(interval)
+        timeout_seconds = None if timeout is None else float(timeout)
 
         attempts = 0
         deadline = (
             None if timeout_seconds is None else time.monotonic() + timeout_seconds
         )
 
-        while True:
-            request_timeout = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    raise TimeoutError(
-                        f"transaction {normalized_hash} did not reach a terminal status "
-                        f"within {timeout_seconds} seconds"
-                    )
-                request_timeout = (
-                    remaining if self._timeout is None else min(self._timeout, remaining)
+        def remaining_seconds() -> Optional[float]:
+            if deadline is None:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"transaction {normalized_hash} did not reach a terminal status "
+                    f"within {timeout_seconds} seconds"
                 )
+            return remaining
+
+        while True:
+            request_timeout = remaining_seconds()
+            if request_timeout is not None and self._timeout is not None:
+                request_timeout = min(self._timeout, request_timeout)
             attempts += 1
-            payload = self.get_transaction_status(
-                normalized_hash,
-                scope="global",
-                timeout=request_timeout,
-            )
-            status = _extract_pipeline_status_kind(payload)
-
-            if on_status is not None:
-                on_status(status, payload, attempts)
-
-            if payload is not None:
+            token = _STATUS_WAIT_BUDGET.set((self, remaining_seconds))
+            try:
+                observation = self.get_transaction_status(
+                    normalized_hash,
+                    scope="global",
+                    timeout=request_timeout,
+                )
+            except Exception:
+                remaining_seconds()
+                raise
+            finally:
+                _STATUS_WAIT_BUDGET.reset(token)
+            remaining_seconds()
+            # A custom reader can reuse its mappings. Bind this observation to
+            # the requested hash and snapshot it before notifying the observer.
+            payload = None
+            if observation is not None:
+                try:
+                    payload = _normalize_public_pipeline_status(observation, normalized_hash)
+                except Exception:
+                    remaining_seconds()
+                    raise
                 if payload["scope"] != "global":
                     raise ValueError(
                         "transaction status response.scope must be exactly global while waiting"
                     )
+            status = _extract_pipeline_status_kind(payload)
+            remaining_seconds()
+
+            if on_status is not None:
+                # Keep observer edits separate from the evidence used for finality.
+                try:
+                    on_status(status, copy.deepcopy(payload), attempts)
+                except Exception:
+                    remaining_seconds()
+                    raise
+                remaining_seconds()
+
+            if payload is not None:
                 authoritative_status = (
                     status if payload["resolved_from"] == "state" else None
                 )
@@ -16168,16 +16520,10 @@ class ToriiClient(
                         payload,
                     )
 
-            if maximum_attempts is not None and attempts >= maximum_attempts:
+            if max_attempts is not None and attempts >= max_attempts:
                 raise TimeoutError(
                     f"transaction {normalized_hash} did not reach a terminal status "
                     f"after {attempts} attempts"
-                )
-
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"transaction {normalized_hash} did not reach a terminal status "
-                    f"within {timeout_seconds} seconds"
                 )
 
             if interval_seconds > 0.0:
@@ -16202,20 +16548,17 @@ class ToriiClient(
         *,
         scope: Optional[str] = None,
     ) -> str:
-        """Build a canonical asset balance bucket literal."""
+        """Build a global balance ID or use an exact `dataspace:<u64>` scope."""
 
-        definition = _require_non_empty_string(
-            asset_definition_id,
-            "compose_asset_id.asset_definition_id",
+        definition = _require_canonical_asset_definition_id(
+            asset_definition_id, "compose_asset_id.asset_definition_id"
         )
-        account = _require_non_empty_string(account_id, "compose_asset_id.account_id")
-        literal = f"{definition}#{account}"
-        if scope:
-            scope_text = _require_non_empty_string(scope, "compose_asset_id.scope")
-            if scope_text.isdigit():
-                scope_text = f"dataspace:{scope_text}"
-            literal = f"{literal}#{scope_text}"
-        return literal
+        account = _normalize_exact_any_i105_account_id(account_id, "compose_asset_id.account_id")
+        if scope is None:
+            return f"{definition}#{account}"
+        if not _is_asset_balance_scope(scope):
+            raise ValueError("compose_asset_id.scope must use canonical dataspace:<u64> syntax")
+        return f"{definition}#{account}#{scope}"
 
     @staticmethod
     def _envelope_hash_hex(envelope: "SignedTransactionEnvelope") -> str:
@@ -16284,29 +16627,30 @@ class ToriiClient(
         max_attempts: Optional[int] = None,
         on_status: Optional[Callable[[Optional[str], Any, int], None]] = None,
     ) -> Mapping[str, Any]:
+        waiter = None
+        if wait:
+            _validate_transaction_wait_options(
+                interval=interval, timeout=timeout, max_attempts=max_attempts,
+                on_status=on_status, submitting=True,
+            )
+            waiter = self._submission_waiter()
         envelope = self._sign_transaction_draft(
             draft,
             private_key=private_key,
             private_key_hex=private_key_hex,
         )
         hash_hex = self._envelope_hash_hex(envelope)
-        try:
-            status = self.submit_transaction_envelope(envelope)
-        except (requests.RequestException, TimeoutError) as exc:
-            if wait:
-                raise
-            status = {
-                "ok": False,
-                "status": "submission_timeout_pending_status",
-                "error": str(exc),
-            }
+        status = self._submit_signed_transaction(
+            envelope.signed_transaction_versioned, hash_hex, return_pending_on_timeout=not wait
+        )
         result: Dict[str, Any] = {
             "envelope": envelope,
             "hash": hash_hex,
             "submission": status,
         }
-        if wait:
-            result["terminal"] = self.wait_for_transaction_status(
+        if waiter is not None:
+            result["terminal"] = _wait_for_submitted_transaction(
+                waiter,
                 hash_hex,
                 interval=interval,
                 timeout=timeout,
@@ -17512,11 +17856,14 @@ class ToriiClient(
         if scope is not None:
             scope = _require_non_empty_string(scope, "scope")
             condition = condition & (F.scope == scope)
+        # Even adding zero rounds a wide V1 quantity under Decimal's default
+        # precision. Keep arithmetic independent of the caller's context.
+        arithmetic = Context(prec=MAX_PREC, Emin=MIN_EMIN, Emax=MAX_EMAX)
         total = Decimal(0)
         for bucket in self.accounts.assets(account_id).iter(filter=condition):
             selector = bucket.asset_alias if by_alias else bucket.asset
             if selector == definition and (scope is None or bucket.scope == scope):
-                total += bucket.quantity
+                total = arithmetic.add(total, bucket.quantity)
         return total
 
     def get_asset_definition(
@@ -18166,7 +18513,6 @@ class ToriiClient(
                     payload,
                     expected_binding=exact_binding,
                     expected_receipt=exact_receipt,
-                    expected_authority=canonical_authority,
                     context="prepare_account_onboarding.response",
                 )
             else:
@@ -18240,7 +18586,6 @@ class ToriiClient(
             proof_required,
             expected_binding=exact_binding,
             expected_receipt=exact_receipt,
-            expected_authority=canonical_authority,
             context="prove_account_onboarding_current_state.proof_required",
         )
         expected_account_id = str(exact_proof_required["account_id"])
@@ -18271,6 +18616,7 @@ class ToriiClient(
                 body=current_state_body,
                 timestamp_ms=exact_canonical_auth.timestamp_ms,
                 nonce=exact_canonical_auth.nonce,
+                public_key=exact_canonical_auth.public_key,
             ),
         }
 
@@ -18528,14 +18874,14 @@ class ToriiClient(
         record = payload.get("record") if isinstance(payload, Mapping) else None
         return isinstance(record, Mapping) and record.get("status") == "Active"
 
-    def submit_zk_verifying_key_registration(
+    def request_zk_verifying_key_registration_draft(
         self,
         payload: Mapping[str, Any],
     ) -> requests.Response:
         """Send the low-level unsigned registration-draft request."""
 
         request = _normalize_zk_verifying_key_registration_payload(payload)
-        self._require_local_signing_context("submit_zk_verifying_key_registration")
+        self._require_local_signing_context("request_zk_verifying_key_registration_draft")
         return self._request(
             "POST",
             "/v1/zk/vk/register",
@@ -18571,14 +18917,14 @@ class ToriiClient(
             request=request,
         )
 
-    def submit_zk_verifying_key_update(
+    def request_zk_verifying_key_update_draft(
         self,
         payload: Mapping[str, Any],
     ) -> requests.Response:
         """Send the low-level unsigned update-draft request."""
 
         request = _normalize_zk_verifying_key_update_payload(payload)
-        self._require_local_signing_context("submit_zk_verifying_key_update")
+        self._require_local_signing_context("request_zk_verifying_key_update_draft")
         return self._request(
             "POST",
             "/v1/zk/vk/update",
@@ -18781,7 +19127,8 @@ class ToriiClient(
                         normalized_status,
                     )
             final_payloads.append(
-                self.wait_for_transaction_status(
+                _wait_for_submitted_transaction(
+                    self._submission_waiter(),
                     tx_hash,
                     interval=interval,
                     timeout=None if timeout_ms is None else timeout_ms / 1000.0,
@@ -19711,24 +20058,35 @@ class ToriiClient(
     # ------------------------------------------------------------------
     # Governance API
     # ------------------------------------------------------------------
-    def set_protected_namespaces(self, namespaces: Sequence[str]) -> Optional[Any]:
-        """Apply the `gov_protected_namespaces` parameter via `POST /v1/gov/protected-namespaces`."""
+    def draft_protected_namespaces(
+        self,
+        namespaces: Sequence[str],
+        *,
+        authority: Optional[str] = None,
+    ) -> ProtectedNamespacesDraft:
+        """Draft the transaction that replaces the protected contract namespaces.
 
-        if isinstance(namespaces, str):
-            raw_values: Sequence[Any] = [namespaces]
-        else:
-            raw_values = namespaces
-        values = []
-        for index, value in enumerate(raw_values):
-            namespace = _require_exact_token_string(value, f"namespaces[{index}]")
-            if not namespace.isascii():
-                raise ValueError(f"namespaces[{index}] must contain only ASCII characters")
-            values.append(namespace)
-        return self.request_json(
-            "POST",
+        ``namespaces`` is the complete new list. The request is signed with the
+        client's ``operator_signing_context`` and changes nothing on the chain.
+        A draft that carries any other change is refused. Sign and submit the
+        returned one with an account that holds ``CanSetParameters``.
+        ``signable_transaction_b64`` is ``None`` unless ``authority`` names that
+        account.
+        """
+
+        request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
+        if authority is not None:
+            request["authority"] = authority
+        response = self._operator_post(
             "/v1/gov/protected-namespaces",
-            json_body={"namespaces": values},
-            expected_status=(200,),
+            json.dumps(request, separators=(",", ":")).encode("utf-8"),
+            context="draft_protected_namespaces",
+        )
+        self._expect_status(response, (200,))
+        return ProtectedNamespacesDraft.from_payload(
+            self._maybe_json(response),
+            request,
+            network_id=self.operator_signing_context.network_id.to_bytes(),
         )
 
     def get_protected_namespaces(

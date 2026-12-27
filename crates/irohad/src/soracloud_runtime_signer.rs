@@ -553,7 +553,9 @@ mod tests {
             if matches!(mutation, Some(TestTransactionMutation::Multisig)) {
                 let payload_signature = signed.signature().0.clone();
                 signed.set_multisig_signatures(MultisigSignatures::new(vec![
-                    MultisigSignature::new(self.key_pair.public_key().clone(), payload_signature),
+                    // A sidecar naming member 0 of a policy the single-key
+                    // authority does not have.
+                    MultisigSignature::new(0, payload_signature),
                 ]));
             }
             Ok(signed)

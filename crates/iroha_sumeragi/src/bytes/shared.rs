@@ -66,6 +66,16 @@ impl fmt::Display for ByteAdmissionError {
 impl std::error::Error for ByteAdmissionError {}
 
 impl<D: SharedDomain> ByteSequence<SharedBytes<D>> {
+    // Editing a detached signature never changes a shared or charged original.
+    pub(crate) fn make_untrusted_mut(&mut self) -> &mut [u8] {
+        if !matches!(self.storage.owner, Owner::Untrusted { pending: None, .. }) {
+            *self = Self::from_untrusted(self.as_slice().to_vec()).expect("existing bounded bytes");
+        }
+        let Owner::Untrusted { source, .. } = &mut self.storage.owner else {
+            unreachable!()
+        };
+        Arc::make_mut(source).as_mut_slice()
+    }
     /// Keep explicitly untrusted decoded/fixture bytes; this grants no production admission.
     pub fn from_untrusted(bytes: Vec<u8>) -> Result<Self, ByteAdmissionError> {
         Self::check_len(bytes.len())?;

@@ -1,6 +1,6 @@
 //! Explicit-layout transaction codecs backed by the canonical Rust data model.
 
-use iroha_crypto::{Algorithm, Hash, HashOf, PrivateKey};
+use iroha_crypto::{Hash, HashOf, PrivateKey};
 use iroha_data_model::{
     account::address::ChainDiscriminantGuard,
     transaction::{SignedTransaction, TransactionBuilder, TransactionPayload},
@@ -268,8 +268,8 @@ pub fn sign_transaction_payload(
         &expected_network,
         "JavaScript payload signer",
     )?;
-    let key =
-        PrivateKey::from_bytes(Algorithm::Ed25519, secret.as_ref()).map_err(norito_to_napi)?;
+    let algorithm = crate::transaction_signing_algorithm(&builder.payload().authority, None)?;
+    let key = PrivateKey::from_bytes(algorithm, secret.as_ref()).map_err(norito_to_napi)?;
     let signed = sign(builder, &key, options.layout)?;
     Ok(Buffer::from(encode_signed(&signed, options)?))
 }

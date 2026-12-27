@@ -65,6 +65,49 @@ fn taikai_car_cli_generates_bundle() {
     assert!(ingest_path.exists(), "ingest metadata JSON should exist");
 }
 #[test]
+fn rehydrate_uses_recorded_da_chunk_width() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().canonicalize().expect("canonical tempdir");
+    let payload = path.join("source.m4s");
+    let archive = path.join("source.car");
+    let envelope = path.join("source.to");
+    let recovered = path.join("copy.to");
+    let summary = path.join("summary.json");
+    fs::write(&payload, [0x55; 2049]).unwrap();
+    let mut bundle = cargo_bin_cmd!("taikai_car");
+    bundle
+        .arg("--payload")
+        .arg(&payload)
+        .arg("--car-out")
+        .arg(&archive)
+        .arg("--envelope-out")
+        .arg(&envelope)
+        .arg("--summary-out")
+        .arg(&summary);
+    push_metadata_args(&mut bundle, ("", ""));
+    bundle.assert().success();
+    let mut rehydrate = cargo_bin_cmd!("taikai_car");
+    rehydrate
+        .arg("--car-in")
+        .arg(&archive)
+        .arg("--car-out")
+        .arg(path.join("copy.car"))
+        .arg("--envelope-out")
+        .arg(&recovered)
+        .arg("--summary-in")
+        .arg(&summary);
+    rehydrate.assert().success();
+    let bytes = fs::read(envelope).unwrap();
+    assert_eq!(bytes, fs::read(recovered).unwrap());
+    let decoded: TaikaiSegmentEnvelopeV1 = norito::decode_from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.ingest.chunk_count, 3);
+    rehydrate
+        .args(["--da-chunk-size", "2048"])
+        .assert()
+        .failure();
+}
+
+#[test]
 fn taikai_car_cli_rejects_noncanonical_operator_inputs() {
     let cases = vec![
         ("--bitrate-kbps", "08000".to_string(), "leading zeros"),
@@ -81,6 +124,8 @@ fn taikai_car_cli_rejects_noncanonical_operator_inputs() {
             "1702560000000 ".to_string(),
             "whitespace",
         ),
+        ("--da-chunk-size", "01024".to_string(), "leading zeros"),
+        ("--da-chunk-size", "1025".to_string(), "power of two"),
         ("--ingest-latency-ms", "000".to_string(), "leading zeros"),
         ("--live-edge-drift-ms", "-00".to_string(), "leading zeros"),
         (
@@ -341,6 +386,7 @@ fn push_metadata_args(cmd: &mut Command, override_pair: (&str, &str)) {
     push_pair(cmd, "--segment-start-pts", "3600000", override_pair);
     push_pair(cmd, "--segment-duration", "2000000", override_pair);
     push_pair(cmd, "--wallclock-unix-ms", "1702560000000", override_pair);
+    push_pair(cmd, "--da-chunk-size", "1024", override_pair);
     push_pair(cmd, "--manifest-hash", &"11".repeat(32), override_pair);
     push_pair(cmd, "--storage-ticket", &"22".repeat(32), override_pair);
     push_pair(cmd, "--ingest-latency-ms", "7", override_pair);

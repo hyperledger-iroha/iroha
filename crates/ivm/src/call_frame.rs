@@ -195,6 +195,8 @@ struct Frame {
     entry_pc: u64,
 }
 
+const _: () = assert!(size_of::<Frame>() <= crate::execution_memory::FRAME_SLOT_BYTES);
+
 #[cfg(test)]
 /// Exact frame slot layout for cross-module pool-accounting tests.
 pub(crate) const fn frame_backing_bytes_for_test() -> usize {

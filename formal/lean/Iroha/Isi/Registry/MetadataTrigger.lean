@@ -70,8 +70,12 @@ def pinned (s : State) (id : Nat) : Bool := Id.run do
   return r.owner == b.treasury && entry == b.entry && enabled s r
 
 def reserved (k : String) : Bool :=
-  ["__registered_block_height", "__registered_at_ms", "__data_scope_authorization_v1",
+  ["__registered_block_height", "__registered_at_ms", "__billing_deferred_at_ms",
+   "__data_scope_authorization_v1",
    "__data_scope_authorization_grantee_v1", "__native_progress_remaining"].contains k
+
+-- Only native Time maintenance can advance an unselected billing occurrence.
+example : reserved "__billing_deferred_at_ms" = true := by decide
 
 /-- The authoritative native row selected by the two-store lookup. -/
 def target (s : State) (id : Nat) : Option (Kind × Action) :=

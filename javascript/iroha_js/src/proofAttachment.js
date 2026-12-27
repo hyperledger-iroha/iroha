@@ -1,5 +1,7 @@
 import { Buffer } from "buffer";
 
+import { isStandardBase64Text } from "./strictLosslessJson.js";
+
 /** Maximum complete encoded ProofBox budget used by the Rust data model. */
 export const PROOF_BOX_MAX_ENCODED_BYTES = 64 * 1024 * 1024;
 /** Maximum UTF-8 length of each portable verifier-key id component. */
@@ -137,7 +139,7 @@ export function canonicalBase64DecodedLength(value, context = "base64") {
     typeof value !== "string" ||
     value.length === 0 ||
     value.length % 4 !== 0 ||
-    !/^[A-Za-z0-9+/]*={0,2}$/u.test(value)
+    !isStandardBase64Text(value)
   ) {
     throw new TypeError(`${context} must be canonical standard base64`);
   }

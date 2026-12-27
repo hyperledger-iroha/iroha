@@ -47,45 +47,25 @@ impl StorageBackend {
     /// that CID. No manifest metadata is copied.
     #[must_use]
     pub fn resolve_manifest_reference(&self, reference: &str) -> Option<String> {
-        let state = self.state.read().expect("storage state poisoned");
-        let canonical = reference.to_ascii_lowercase();
-        if state.manifests.contains_key(canonical.as_str()) {
-            return Some(canonical);
+        if reference.len() == 64 {
+            let canonical = reference.to_ascii_lowercase();
+            let state = self.state.read().expect("storage state poisoned");
+            return state
+                .manifests
+                .contains_key(&canonical)
+                .then_some(canonical);
         }
-        let cid = hex::decode(reference).ok()?;
-        state
-            .manifests
-            .iter()
-            .find(|(_, manifest)| manifest.manifest_cid() == cid.as_slice())
-            .map(|(manifest_id, _)| manifest_id.clone())
+        let mut cid = [0; sorafs_manifest::MAX_MANIFEST_ROOT_CID_BYTES];
+        hex::decode_to_slice(reference, &mut cid).ok()?;
+        let state = self.state.read().expect("storage state poisoned");
+        state.manifest_cids.lowest_digest(&cid).map(hex::encode)
     }
-    /// Return the deterministic preferred manifest for a content CID without cloning the store.
-    ///
-    /// Site manifests (those with a root `index.html`) rank ahead of blob-only variants, followed
-    /// by file count, manifest digest, and manifest identifier. The final two keys preserve the
-    /// previous deterministic tie-breaking of the sorted full-snapshot implementation while this
-    /// lookup retains only a shared handle to the selected manifest.
+    /// Select a shared descriptor for this CID in logarithmic time. Root `index.html` ranks
+    /// ahead of blob-only variants, followed by file count and the canonical manifest digest.
     #[must_use]
     pub fn manifest_by_cid_prefer_site(&self, cid: &[u8]) -> Option<Arc<StoredManifest>> {
         let state = self.state.read().expect("storage state poisoned");
-        state
-            .manifests
-            .values()
-            .filter(|manifest| manifest.manifest_cid() == cid)
-            .max_by(|left, right| {
-                let left_has_index = left
-                    .files()
-                    .iter()
-                    .any(|file| file.path.len() == 1 && file.path[0] == "index.html");
-                let right_has_index = right
-                    .files()
-                    .iter()
-                    .any(|file| file.path.len() == 1 && file.path[0] == "index.html");
-                (left_has_index, left.files().len())
-                    .cmp(&(right_has_index, right.files().len()))
-                    .then_with(|| left.manifest_digest().cmp(right.manifest_digest()))
-                    .then_with(|| left.manifest_id().cmp(right.manifest_id()))
-            })
-            .cloned()
+        let digest = state.manifest_cids.preferred_digest(cid)?;
+        state.manifests.get(&hex::encode(digest)).cloned()
     }
 }

@@ -1,5 +1,6 @@
+import type { CryptoAlgorithm } from "./index.js";
 import type { NexusTransactionCodec } from "./nexus-app.js";
-import type { NetworkId } from "./index.js";
+import type { NetworkId, NativeAccountIdentity } from "./index.js";
 
 /** Browser-safe structural view of the runtime KotodamaQuantity class. */
 export interface BrowserKotodamaQuantity {
@@ -68,7 +69,15 @@ export interface BrowserTransferInput {
   networkPrefix: number;
 }
 
-export interface BrowserInstructionTransactionInput {
+/** Native I105 admission for direct game instructions in a browser. Supply both fields together. */
+export interface BrowserGameAuthorityInspection {
+  readonly nativeIdentity?: NativeAccountIdentity;
+  readonly baseUrl?: string | URL;
+  /** A second, fresh Torii inspection for the sole ClaimGamePayoutV1 destination. */
+  readonly payoutIdentity?: NativeAccountIdentity;
+}
+
+export interface BrowserInstructionTransactionInput extends BrowserGameAuthorityInspection {
   networkId: NetworkId;
   chain?: never;
   chainId?: never;
@@ -117,7 +126,7 @@ export interface BrowserExecutableBatchInput {
   networkPrefix: number;
 }
 
-export interface BrowserTransactionSignable {
+export interface BrowserTransactionSignable extends BrowserGameAuthorityInspection {
   /** Application-pinned exact NetworkId expected in payloadBytes. */
   networkId: NetworkId;
   networkPrefix: number;
@@ -125,7 +134,7 @@ export interface BrowserTransactionSignable {
   payloadHashHex?: string;
   authority: string;
   signingPublicKey?: BrowserTransactionBytes | string;
-  signatureAlgorithm?: "ed25519" | 0;
+  signatureAlgorithm?: CryptoAlgorithm;
 }
 
 export interface BrowserTransactionSignableConstraints {
@@ -135,19 +144,19 @@ export interface BrowserTransactionSignableConstraints {
   signingPublicKey?: BrowserTransactionBytes | string | null;
 }
 
-export interface ValidatedBrowserTransactionSignable {
+export interface ValidatedBrowserTransactionSignable extends BrowserGameAuthorityInspection {
   networkId: NetworkId;
   networkPrefix: number;
   payloadBytes: Uint8Array;
   payloadHashHex: string;
   authority: string;
   signingPublicKey: Uint8Array;
-  signatureAlgorithm: "ed25519";
+  signatureAlgorithm: CryptoAlgorithm;
 }
 
 export interface BrowserTransactionSignatureObject {
-  algorithm?: "ed25519" | 0;
-  alg?: "ed25519" | 0;
+  algorithm?: CryptoAlgorithm;
+  alg?: CryptoAlgorithm;
   signature?: BrowserTransactionBytes | string;
   bytes?: BrowserTransactionBytes | string;
   payload?: BrowserTransactionBytes | string;
@@ -208,6 +217,13 @@ export function decodeCanonicalVerifyingKeyTransactionPayload(
 export function buildBrowserExecutableBatchPayload(
   input: BrowserExecutableBatchInput,
 ): Uint8Array;
+
+/** External transaction ID for already validated bytes. Does not check signatures or execution. */
+export function browserTransactionIntentHashHex(
+  payloadBytes: BrowserTransactionBytes,
+  networkPrefix: number,
+  options?: BrowserNoritoLayoutOptions,
+): string;
 
 export function browserTransactionPayloadHashHex(
   payloadBytes: BrowserTransactionBytes,

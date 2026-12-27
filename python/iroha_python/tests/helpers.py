@@ -1,10 +1,28 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 import requests
 from requests.structures import CaseInsensitiveDict
+
+
+def transaction_receipt_fixture() -> Dict[str, Any]:
+    """Return the signed transaction and its matching JSON and Norito receipts."""
+
+    path = Path(__file__).resolve().parents[3] / "fixtures/sdk/transaction_submission_receipt_v1.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def signed_transaction_fixture() -> tuple[bytes, str]:
+    """Return the exact signed wire and its authenticated transaction hash."""
+
+    fixture = transaction_receipt_fixture()
+    return (
+        bytes.fromhex(fixture["signed_transaction_versioned_hex"]),
+        fixture["signed_transaction_hash_hex"],
+    )
 
 
 class StubResponse(requests.Response):

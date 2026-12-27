@@ -130,12 +130,12 @@ fn bench_numeric_limb_work(c: &mut Criterion) {
     entry_program.extend_from_slice(&entry_instruction.to_le_bytes());
     entry_program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     // Keep the benchmark denominator scoped to the staged numeric lifecycle.
-    // The VM additionally charges the generic SCALLX opcode, which is asserted
+    // The VM additionally charges the generic SCALL opcode, which is asserted
     // below but deliberately excluded from the numeric-constant calibration.
     let staged_entry_failure_gas =
         ivm::numeric_gas::NUMERIC_ENTRY_GAS + ivm::numeric_gas::POINTER_HEADER_BYTES;
     let total_entry_failure_gas = staged_entry_failure_gas
-        + ivm::gas::cost_of(entry_instruction).expect("SCALLX has a gas schedule entry");
+        + ivm::gas::cost_of(entry_instruction).expect("SCALL has a gas schedule entry");
     {
         let mut vm = IVM::new(u64::MAX);
         vm.load_program(&entry_program)

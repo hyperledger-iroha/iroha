@@ -22,6 +22,18 @@ use crate::{
     scoped_chain_discriminant_for_literal,
 };
 
+#[path = "stock_settlement.rs"]
+mod stock_settlement;
+pub use stock_settlement::{
+    JsStockEvidencePartsV1, JsStockHistoryV1, advance_stock_history_v1, canonical_stock_session_v1,
+    clear_stock_history_review_v1, create_stock_history_v1, derive_stock_settlement_v1,
+    fork_stock_history_v1, inspect_stock_lobby_v1, inspect_stock_recovery_v1,
+    receipt_stock_history_v1, review_stock_history_v1, split_stock_evidence_v1,
+    verify_stock_checkpoint_v1, verify_stock_claim_v1, verify_stock_finality_v1,
+    verify_stock_open_receipt_v1, verify_stock_pq_beacon_policy_v1, verify_stock_receipt_v1,
+    verify_stock_settlement_v1,
+};
+
 /// Upper bound for JSON accepted by these helpers.
 const LIFECYCLE_JSON_MAX_BYTES: usize = 1024 * 1024;
 
@@ -223,6 +235,10 @@ pub struct JsAccountFaucetPreparedVerification {
     pub binding_json: String,
     /// Trusted faucet authority account.
     pub policy_authority: String,
+    /// The retained faucet advertisement's `authority_public_key`. The
+    /// verifier binds it to `policy_authority` before it verifies the envelope
+    /// (`specs/account_id_commitment.md` sections 6.2 and 6.7).
+    pub policy_authority_public_key: String,
     /// Trusted faucet asset definition.
     pub policy_asset_definition_id: String,
     /// Trusted faucet issuance amount.
@@ -246,6 +262,11 @@ pub fn verify_account_faucet_prepared_transaction_json(
     )?)
     .map_err(|error| invalid(format!("prepared faucet transaction: {error}")))?;
     let authority = parse_account_id(&input.policy_authority, "faucet policy authority")?;
+    let authority_public_key: iroha_crypto::PublicKey =
+        input
+            .policy_authority_public_key
+            .parse()
+            .map_err(|error| invalid(format!("faucet policy authority public key: {error}")))?;
     let asset_definition_id: AssetDefinitionId = input
         .policy_asset_definition_id
         .parse()
@@ -254,8 +275,13 @@ pub fn verify_account_faucet_prepared_transaction_json(
         .policy_amount
         .parse()
         .map_err(|error| invalid(format!("faucet policy amount: {error}")))?;
-    let policy = AccountFaucetPolicyV1::try_new(authority, asset_definition_id, amount)
-        .map_err(|error| invalid(format!("{error:#}")))?;
+    let policy = AccountFaucetPolicyV1::try_new(
+        authority,
+        authority_public_key,
+        asset_definition_id,
+        amount,
+    )
+    .map_err(|error| invalid(format!("{error:#}")))?;
     let transaction = verify_account_faucet_prepared_transaction_v1(
         network_id,
         &prepared,
@@ -351,7 +377,11 @@ mod tests {
             .strip_prefix("hash:")
             .and_then(|rest| rest.split('#').next())
             .expect("hash literal body");
-        let input = |amount: &str| JsAccountFaucetPreparedVerification {
+        let signer_key = vector["signer_public_key"]
+            .as_str()
+            .expect("signer key")
+            .to_owned();
+        let input = |amount: &str, key: &str| JsAccountFaucetPreparedVerification {
             network_id: Buffer::from(hex::decode(body).expect("network bytes")),
             prepared_json: json::to_json(response).expect("prepared JSON"),
             claim_json: json::to_json(&response["claim"]).expect("claim JSON"),
@@ -360,6 +390,7 @@ mod tests {
                 .as_str()
                 .expect("signer")
                 .to_owned(),
+            policy_authority_public_key: key.to_owned(),
             policy_asset_definition_id: response["asset_definition_id"]
                 .as_str()
                 .expect("asset definition")
@@ -367,12 +398,27 @@ mod tests {
             policy_amount: amount.to_owned(),
         };
         assert_eq!(
-            verify_account_faucet_prepared_transaction_json(input("5")).expect("verified"),
+            verify_account_faucet_prepared_transaction_json(input("5", &signer_key))
+                .expect("verified"),
             response["transaction_hash_hex"]
                 .as_str()
                 .expect("transaction hash")
         );
-        assert!(verify_account_faucet_prepared_transaction_json(input("6")).is_err());
+        assert!(verify_account_faucet_prepared_transaction_json(input("6", &signer_key)).is_err());
+        // A forged retained key is refused when the policy is constructed, by
+        // its binding to the trusted authority, before any envelope check.
+        let forged_key = KeyPair::try_from_seed(vec![0x7f; 32], Algorithm::Ed25519)
+            .expect("forged key")
+            .public_key()
+            .to_string();
+        let error = verify_account_faucet_prepared_transaction_json(input("5", &forged_key))
+            .expect_err("a forged faucet key must not verify");
+        assert!(
+            error.reason.contains("does not match the account"),
+            "{}",
+            error.reason
+        );
+        assert!(verify_account_faucet_prepared_transaction_json(input("5", "ed0120")).is_err());
     }
 
     #[test]

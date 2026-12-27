@@ -41,10 +41,15 @@ pub fn global_threshold_beacon_seat_readiness_challenge_v1(
 ) -> Result<(Hash, u16), GlobalThresholdBeaconSeatReadinessErrorV1> {
     use GlobalThresholdBeaconSeatReadinessErrorV1::InvalidBinding;
     context.validate().map_err(|_| InvalidBinding)?;
-    // Readiness names the candidate authority generation; its native record calls it generation.
-    let expected_authority_generation = generation.generation;
-    if context.network_id != generation.network_id
-        || context.authority_generation != expected_authority_generation
+    // A reused roster can sign for several generations. Bind the caller's challenge
+    // to the actual signed DKG before requesting any operation from the provider.
+    let dkg = &session.record().adaptive_dkg.session;
+    if (context.network_id, context.authority_generation)
+        != (generation.network_id, generation.generation)
+        || (!cfg!(all(test, sumeragi_core_mutation = "HC979"))
+            && (dkg.authority_generation == 0
+                || (dkg.authority_generation, dkg.attempt_id)
+                    != (context.authority_generation, context.transition_id)))
         || context.authority_id != generation.generation_id().map_err(|_| InvalidBinding)?
         || session.record().network_id != context.network_id
         || context.beacon.session_id != session.record().session_id
@@ -167,6 +172,8 @@ mod tests {
             .map(|key| PeerId::new(key.public_key().clone()))
             .collect::<Vec<_>>();
         let mut dkg = adaptive_dkg_session_fixture();
+        dkg.authority_generation = 1;
+        dkg.attempt_id = [0xA1; 32];
         dkg.roster_hash = global_threshold_beacon_roster_hash_v1(&peers);
         let fixture = adaptive_beacon_fixture_for_session_and_keys(
             dkg,
@@ -184,7 +191,7 @@ mod tests {
         let context = ValidatorSeatReadinessContextV1 {
             version: 1,
             network_id: dkg.network_id,
-            transition_id: [0xA1; 32],
+            transition_id: dkg.attempt_id,
             target_epoch: 2,
             authority_generation: 1,
             authority_id: authority.generation_id().unwrap(),
@@ -197,6 +204,31 @@ mod tests {
             },
         };
         let custody = RuntimeGlobalThresholdBeaconShareCustodyV1::new();
+        let mut foreign = context;
+        foreign.transition_id[0] ^= 1;
+        let mut relabeled = authority.clone();
+        relabeled.generation += 1;
+        let mut other_generation = context;
+        other_generation.authority_generation = relabeled.generation;
+        other_generation.authority_id = relabeled.generation_id().unwrap();
+        let mut other_network = context;
+        other_network.network_id = crate::beacon::fixtures::beacon_fixture_network_id(0x82);
+        for (roster, request) in [
+            (&authority, foreign),
+            (&relabeled, other_generation),
+            (&authority, other_network),
+        ] {
+            assert_eq!(
+                prove_global_threshold_beacon_seat_readiness_v1(
+                    &custody,
+                    &fixture.session,
+                    roster,
+                    &request,
+                ),
+                Err(GlobalThresholdBeaconSeatReadinessErrorV1::InvalidBinding),
+                "the signed DKG must reject a relabeled challenge before custody lookup"
+            );
+        }
         assert_eq!(
             prove_global_threshold_beacon_seat_readiness_v1(
                 &custody,

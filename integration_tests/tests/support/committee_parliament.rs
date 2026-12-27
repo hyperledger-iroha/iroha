@@ -47,6 +47,26 @@ fn citizen_key(index: usize) -> Result<KeyPair> {
     .map_err(Into::into)
 }
 
+/// Account of one bonded citizen.
+pub fn citizen(index: usize) -> Result<AccountId> {
+    ensure!(index < CITIZENS, "unknown citizen {index}");
+    Ok(AccountId::new(citizen_key(index)?.public_key().clone()))
+}
+
+/// Client that signs as one bonded citizen and reads through the first validator.
+pub fn citizen_client(network: &Network, account: &AccountId) -> Result<Client> {
+    for index in 0..CITIZENS {
+        let key = citizen_key(index)?;
+        if AccountId::new(key.public_key().clone()) == *account {
+            return Ok(rebind_blocking_client(
+                &network.validators()[0].client_for(account, key.private_key().clone()),
+                |builder| builder.transaction_status_timeout = WAIT,
+            ));
+        }
+    }
+    Err(eyre!("{account} is not one of this ledger's citizens"))
+}
+
 fn citizenship_escrow() -> Result<AccountId> {
     Ok(AccountId::new(
         KeyPair::try_from_seed(
@@ -61,7 +81,7 @@ fn citizenship_escrow() -> Result<AccountId> {
 // The exact read peer must apply funding before a citizen's local fee quote and
 // apply a request before its local attempt read. Quote retains its existing 300s
 // bound; preparation, one submission and local completion share the 600s phase.
-async fn submit_and_observe(
+pub async fn submit_and_observe(
     admin: &Client,
     instructions: impl IntoIterator<Item = impl Into<InstructionBox>>,
     deadline: Instant,
@@ -136,7 +156,7 @@ pub fn genesis(mut builder: NetworkBuilder) -> Result<NetworkBuilder> {
 
 /// Fund exact account-owned XOR after bootstrap, then bind each citizen's own signed bond.
 pub async fn fund_and_register_citizens(
-    network: &sandbox::SerializedNetwork,
+    network: &Network,
     admin: &Client,
     xor: &AssetDefinitionId,
     signed_genesis_hash: iroha::crypto::HashOf<iroha::data_model::block::BlockHeader>,
@@ -360,7 +380,8 @@ pub async fn stage_proposal(admin: &Client) -> Result<ProposalKind> {
     Ok(proposal)
 }
 
-async fn attempt(admin: &Client, id: GovernanceAttemptId) -> Result<ParliamentAttemptStateV1> {
+/// Read the exact reducer state of one Parliament attempt.
+pub async fn attempt(admin: &Client, id: GovernanceAttemptId) -> Result<ParliamentAttemptStateV1> {
     let response = read_on_dedicated_thread({
         let client = admin.client().clone();
         move || client.get_parliament_attempt(id)

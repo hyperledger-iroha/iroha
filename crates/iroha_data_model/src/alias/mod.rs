@@ -4,7 +4,8 @@
 //! attestation tracking, and Merkle snapshot bookkeeping. Iroha v1 does not
 //! define or expose an OPRF/VOPRF protocol for alias lookup.
 pub use self::model::*;
-use iroha_crypto::{Hash, HashOf, Signature};
+use crate::account::SignerKeyError;
+use iroha_crypto::{Hash, HashOf, PublicKey, Signature};
 use iroha_data_model_derive::model;
 use iroha_schema::IntoSchema;
 use norito::{Decode, codec::Encode};
@@ -54,6 +55,12 @@ mod model {
         pub signature: Signature,
         /// Optional context for the signature domain separation (future use).
         pub context: Vec<u8>,
+        /// The attester's key, carried last and outside the signature preimage
+        /// over the record and attester (`specs/account_id_commitment.md`
+        /// section 6.2). Private to the alias module, whatever the API feature:
+        /// it is read only through [`AliasAttestation::attester_key`], which
+        /// binds it to `attester`.
+        pub(super) attester_key: PublicKey,
     }
     /// Merkle bookkeeping snapshot for alias storage.
     #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema)]
@@ -115,20 +122,41 @@ impl AliasRecord {
     }
 }
 impl AliasAttestation {
-    /// Construct a new attestation payload.
+    /// Construct a new attestation payload carrying the attester's key.
+    /// Nothing is checked here: [`Self::attester_key`] binds the key and a
+    /// verifier checks the signature, as for a decoded attestation.
     #[must_use]
     pub fn new(
         alias: iroha_model_base::name::Name,
         attester: crate::account::AccountId,
         signature: Signature,
         context: Vec<u8>,
+        attester_key: PublicKey,
     ) -> Self {
         Self {
             alias,
             attester,
             signature,
             context,
+            attester_key,
         }
+    }
+    /// The carried attester key, once it binds [`Self::attester`] as
+    /// `AccountId::new(attester_key) == attester`
+    /// (`specs/account_id_commitment.md` section 6.2). The class is checked
+    /// first.
+    ///
+    /// After the alias and context checks a verifier maps the error to
+    /// `AliasError::InvalidAttestation("attester key does not match the
+    /// attester")` before it verifies the signature.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol attester,
+    /// and [`SignerKeyError::KeyMismatch`] for a key that is not the
+    /// attester's.
+    pub fn attester_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.attester.bind_signer_key(&self.attester_key)
     }
 }
 /// Domain separation tag for alias frontier hashing.
@@ -205,6 +233,7 @@ mod tests {
                     .expect("alias attestation tracking fixture signature passes admission")
             },
             Vec::new(),
+            checked_random_keypair().public_key().clone(),
         );
         let hash = HashOf::from_untyped_unchecked(iroha_crypto::Hash::new([0u8; 32]));
         record.push_attestation(hash);
@@ -222,6 +251,97 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+    fn fixture_signature() -> Signature {
+        Signature::try_from_bytes(&[0xAA_u8; 64])
+            .expect("alias attestation fixture signature passes admission")
+    }
+    fn attestation_by(attester: AccountId, key: &KeyPair) -> AliasAttestation {
+        AliasAttestation::new(
+            Name::from_str("demo").expect("valid alias"),
+            attester,
+            fixture_signature(),
+            b"context".to_vec(),
+            key.public_key().clone(),
+        )
+    }
+    #[test]
+    fn alias_attestation_carries_the_attester_key_last() {
+        #[derive(Encode)]
+        struct ExpectedLayout {
+            alias: Name,
+            attester: AccountId,
+            signature: Signature,
+            context: Vec<u8>,
+            attester_key: PublicKey,
+        }
+        let key_pair = checked_random_keypair();
+        let attestation = attestation_by(AccountId::new(key_pair.public_key().clone()), &key_pair);
+        let expected = ExpectedLayout {
+            alias: attestation.alias.clone(),
+            attester: attestation.attester.clone(),
+            signature: attestation.signature.clone(),
+            context: attestation.context.clone(),
+            attester_key: key_pair.public_key().clone(),
+        };
+        assert_eq!(attestation.encode(), expected.encode());
+    }
+    #[test]
+    fn alias_attestation_attester_key_binds_the_carried_key_to_the_attester() {
+        let key_pair = checked_random_keypair();
+        let mut attestation =
+            attestation_by(AccountId::new(key_pair.public_key().clone()), &key_pair);
+        assert_eq!(attestation.attester_key(), Ok(key_pair.public_key()));
+
+        // The forgery: the attestation names one attester and carries another
+        // key, which would verify a signature its holder made.
+        let forger = checked_random_keypair();
+        let forged = attestation_by(AccountId::new(key_pair.public_key().clone()), &forger);
+        assert_eq!(forged.attester_key(), Err(SignerKeyError::KeyMismatch));
+
+        let policy = crate::account::MultisigPolicy::new(
+            2,
+            vec![
+                crate::account::MultisigMember::new(key_pair.public_key().clone(), 1)
+                    .expect("member"),
+                crate::account::MultisigMember::new(forger.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy");
+        attestation.attester = AccountId::new_multisig(policy);
+        assert_eq!(
+            attestation.attester_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+    }
+    #[test]
+    fn alias_attestation_decodes_what_it_encodes_and_requires_the_attester_key() {
+        let key_pair = checked_random_keypair();
+        let attestation = attestation_by(AccountId::new(key_pair.public_key().clone()), &key_pair);
+        let bytes = attestation.encode();
+        assert_eq!(
+            <AliasAttestation as norito::codec::Decode>::decode(&mut bytes.as_slice())
+                .expect("decode attestation"),
+            attestation
+        );
+        // The key is the last field, so one prefix is exactly the attestation
+        // without it.
+        for cut in 0..bytes.len() {
+            assert!(
+                <AliasAttestation as norito::codec::Decode>::decode(&mut &bytes[..cut]).is_err(),
+                "an attestation cut at byte {cut} decodes"
+            );
+        }
+        // The attestation hash recorded in `AliasRecord` covers the key.
+        let other = attestation_by(attestation.attester.clone(), &checked_random_keypair());
+        assert_ne!(
+            HashOf::new(&attestation),
+            HashOf::new(&other),
+            "attestations differing only in the carried key hash apart"
+        );
     }
     #[test]
     fn frontier_digest_is_order_independent_and_height_scoped() {

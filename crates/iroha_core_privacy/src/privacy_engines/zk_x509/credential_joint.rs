@@ -225,8 +225,8 @@ impl JointOriginalOpeningsV1 {
         }
         Ok(values)
     }
-    /// Both complete local DEEP records, including MAIN's31 key openings, are
-    /// absorbed locally first. Their states plus all132 translated openings
+    /// Both complete local DEEP records, including MAIN's 36 key-plan openings, are
+    /// absorbed locally first. Their states plus all 132 translated openings
     /// then enter both local transcripts before any DEEP batching coefficients.
     pub(crate) fn bind_both_v1(
         &self,

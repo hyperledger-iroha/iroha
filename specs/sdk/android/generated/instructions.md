@@ -549,7 +549,7 @@ Declarative read/write key hints stored inside smart-contract manifests.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `read_keys` | `Vec<String>` | Canonical keys (e.g., `account:sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D`) the contract expects to read. |
+| `read_keys` | `Vec<String>` | Canonical keys (e.g., `account:soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8`) the contract expects to read. |
 | `write_keys` | `Vec<String>` | Keys that the contract expects to write during execution. |
 
 #### EntrypointDescriptor fields

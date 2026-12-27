@@ -21,6 +21,7 @@ import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 class HttpClientTransportGovernanceTest {
     private val networkId = NetworkId.parse(
@@ -30,7 +31,7 @@ class HttpClientTransportGovernanceTest {
     @Test
     fun getGovernanceContractParsesResponse() {
         val contractAddress = "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
-        val owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val u64Max = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)
         val executor = StubResponseExecutor(
             statusCode = 200,
@@ -82,7 +83,7 @@ class HttpClientTransportGovernanceTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_100L,
-            "governance-read",
+            "governance-read", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val response = transport.getGovernanceContract(contractAddress, auth).join()
 
@@ -111,7 +112,7 @@ class HttpClientTransportGovernanceTest {
     @Test
     fun governanceContractResponseRejectsShapeAndCrossFieldDrift() {
         val contractAddress = "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
-        val owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val active = """
             {
               "found": true,
@@ -181,7 +182,7 @@ class HttpClientTransportGovernanceTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_100L,
-            "parliament-attempt-read",
+            "parliament-attempt-read", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val attemptId = "44".repeat(32)
 
@@ -218,7 +219,7 @@ class HttpClientTransportGovernanceTest {
                         .setStatusCode(200)
                         .setBody(
                             (
-                                "{\"data_model_version\":4,\"signed_transaction_schema_hash_hex\":" +
+                                "{\"data_model_version\":5,\"signed_transaction_schema_hash_hex\":" +
                                     "\"7ab5ff9c572efb316deac478f19209c5\"}"
                                 ).toByteArray(StandardCharsets.UTF_8),
                         )

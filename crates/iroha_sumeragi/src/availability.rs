@@ -5,10 +5,11 @@
 //! runs authoring, acquisition and transport jobs outside the consensus event loop.
 mod artifact;
 mod json;
+pub(crate) use artifact::verified_manifest_statement;
 pub use artifact::{
     AcquisitionError, AuthoredBody, AuthoringError, AvailabilityError, AvailabilityFrame,
     AvailabilitySource, AvailableBody, BodyRestoration, MAX_AVAILABILITY_FRAME_BYTES,
-    PayloadAcquisition, PayloadAuthoring, PayloadBytes, RestorationError, RowBytes,
+    PayloadAcquisition, PayloadAuthoring, PayloadBytes, RestorationError, RowBytes, SourceConfig,
     VerifiedAvailability, VerifiedManifest, VerifiedMaterial, content_digest, row_digest,
     verify_availability, verify_manifest,
 };

@@ -7,7 +7,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-fn build_mixed_code() -> Vec<u8> {
+/// Scalar instructions shared by the predecoder and trigger fixtures.
+pub(crate) fn build_mixed_code() -> Vec<u8> {
     let mut code = Vec::new();
     // 1) Wide ADD r3 = r1 + r2
     code.extend_from_slice(

@@ -115,11 +115,12 @@ final class TransactionParityFixturesTests: XCTestCase {
                 )
             }
         }
-        let legacyMinamotoLiteral =
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+        let minamotoLiteral =
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
+        _ = try AccountAddress.parseEncoded(minamotoLiteral, expectedPrefix: 753)
         XCTAssertThrowsError(
             try AccountAddress.parseEncoded(
-                legacyMinamotoLiteral,
+                minamotoLiteral,
                 expectedPrefix: TairaTestnetProfile.i105Discriminant
             )
         )

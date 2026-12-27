@@ -5,6 +5,7 @@ use super::*;
 fn parameters_v1() -> AggregateStarkParametersV1 {
     AggregateStarkParametersV1 {
         proof_magic: *b"X5C2",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: 1,

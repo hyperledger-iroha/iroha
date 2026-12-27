@@ -19,7 +19,7 @@ def shareAt (s : State) (key : ShareKey) : Except Err Share := do
   return share
 
 def canonicalPending (id : Nat) (u : Unbond) :=
-  id == u.id && u.amount > 0 && u.slashThrough > 0 && u.liabilityRelease >= u.slashThrough
+  id == u.id && u.amount > 0 && validLots u.lots u.amount && u.slashThrough > 0 && u.liabilityRelease >= u.slashThrough
 
 def liabilityHeight (s : State) (through : Nat) : Except Err Nat := do
   let p ← get (← policy s)
@@ -45,11 +45,46 @@ def addQuantity (a b : Nat) := get (checkedAdd a b) .arithmetic
 def selfAfterUnbond (v : Validator) (k : VKey) (staker : AccountId) (amount : Nat) : Except Err Nat :=
   if staker == k.2 || staker == v.stakeAccount then subQuantity v.selfStake amount else pure v.selfStake
 
-def prepareUnbond (s : State) (l : Ledger) (x : UnbondRequest) : Except Err ScheduleChanges := do
+/-- Reconcile every intermediate amount, including a partial lot's residual.
+A representable total does not imply representable intermediate differences. -/
+def remainingAfterLots (lots : Lots) (amount : Nat) : Option Nat :=
+  lots.foldlM (init := amount) fun left lot =>
+    if left == 0 then some 0
+    else if lot.2 <= left then checkedSub left lot.2
+    else (checkedSub lot.2 left).map fun _ => 0
+
+/-- Oldest lots move first. The caller checks the exact requested amount. -/
+def takeLots : Lots → Nat → Lots × Lots
+  | [], _ => ([],[])
+  | lots, 0 => ([],lots)
+  | (h,q)::rest, n+1 =>
+    if n+1 < q then ([(h,n+1)], (h,q-(n+1))::rest)
+    else
+      let (taken,kept) := takeLots rest (n+1-q)
+      ((h,q)::taken,kept)
+
+def operatorRefund (s : State) (a : AccountId) (k : ShareKey) : Bool :=
+  a == k.2.1 && a != k.2.2 && (s.validators.lookup (validatorKey k)).any fun v =>
+    (v.status matches .exited | .slashed _) && v.deactivation.any (· <= s.height)
+
+def nominationFloor (s : State) (amount : Nat) : Except Err Unit := do
+  if amount > 0 then check (amount >= (← admissionPolicy s).minNomination)
+
+def afterSelfUnbond (s : State) (v : Validator) (k : ShareKey) (endHeight : Nat) :
+    Except Err Validator := do
+  if k.2.1 == k.2.2 && v.selfStake == 0 && v.electionExit.isNone then
+    let stopped ← deactivate v endHeight (k.1 == 0)
+    return {stopped with status := .exiting s.nowMs}
+  return v
+
+def prepareUnbond (s : State) (l : Ledger) (a : AccountId) (x : UnbondRequest) : Except Err ScheduleChanges := do
   check (x.amount > 0)
   let money ← s.monetary.read
   check (x.atMs-s.nowMs >= money.delayMs)
   check (x.atMs >= s.nowMs)
+  if x.key.2.1 != x.key.2.2 then
+    let p ← admissionPolicy s
+    check (x.atMs <= sat64 (s.nowMs + money.delayMs + p.epoch * s.cadenceMs))
   let key := validatorKey x.key
   let asset ← retained s l key
   let spec ← get (l.spec asset.definition)
@@ -63,15 +98,19 @@ def prepareUnbond (s : State) (l : Ledger) (x : UnbondRequest) : Except Err Sche
   check ((share.pending.lookup x.id).isNone)
   check (share.pending.length < money.maxPending)
   check (share.bonded >= x.amount)
+  check (!operatorRefund s a x.key || share.bonded == x.amount)
   check (v.totalStake >= x.amount)
   let totalStake ← subQuantity v.totalStake x.amount
   let selfStake ← selfAfterUnbond v key x.key.2.2 x.amount
-  let v := {v with totalStake, selfStake}
+  let v ← afterSelfUnbond s {v with totalStake, selfStake} x.key endHeight
   frozen s v
   let bonded ← subQuantity share.bonded x.amount
-  let u : Unbond := ⟨x.id,x.amount,x.atMs,through,release⟩
+  if x.key.2.1 != x.key.2.2 then nominationFloor s bonded
+  check (validLots share.lots share.bonded && remainingAfterLots share.lots x.amount == some 0)
+  let (taken,kept) := takeLots share.lots x.amount
+  let u : Unbond := ⟨x.id,x.amount,x.atMs,through,release,taken⟩
   let pending := (share.pending ++ [(x.id,u)]).mergeSort (fun a b => a.1 <= b.1)
-  return ⟨v, {share with bonded, pending}, through, release⟩
+  return ⟨v, {share with bonded, pending, lots := kept}, through, release⟩
 
 def scheduleAfter (s : State) (x : UnbondRequest) (c : ScheduleChanges) : State :=
   {s with validators := updateRow s.validators (validatorKey x.key) c.validator
@@ -79,15 +118,16 @@ def scheduleAfter (s : State) (x : UnbondRequest) (c : ScheduleChanges) : State 
 
 def scheduleUnbond (a : AccountId) (x : UnbondRequest) : Prog State Unit := do
   common x.key.1
-  require (a == x.key.2.2) .unauthorized
   let w ← view
   let s ← readResult (lifecycle w.fam)
-  let c ← readResult (prepareUnbond s w.ledger x)
+  require (a == x.key.2.2 || operatorRefund s a x.key) .unauthorized
+  let c ← readResult (prepareUnbond s w.ledger a x)
   setFam (scheduleAfter s x c)
 
 theorem schedule_ok (a x) (w w' : World State) :
-    (scheduleUnbond a x).run w = .ok ((),w') ↔ eligibleLane w.fam x.key.1 ∧ a = x.key.2.2 ∧
-    ∃ s c, lifecycle w.fam = .ok s ∧ prepareUnbond s w.ledger x = .ok c ∧
+    (scheduleUnbond a x).run w = .ok ((),w') ↔ eligibleLane w.fam x.key.1 ∧
+    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ operatorRefund s a x.key) ∧
+    ∃ c, prepareUnbond s w.ledger a x = .ok c ∧
     w' = {w with fam := scheduleAfter s x c} := by
   isi_ok [scheduleUnbond, common_ok, eligibleLane, readResult_ok]
 
@@ -95,7 +135,10 @@ theorem schedule_within (a x) : (scheduleUnbond a x).Within Effects.tables := by
   unfold scheduleUnbond; effects [common_within, readResult_within]
 
 theorem schedule_authority (a x) {w w' : World State}
-    (h : (scheduleUnbond a x).run w = .ok ((),w')) : a = x.key.2.2 := ((schedule_ok ..).mp h).2.1
+    (h : (scheduleUnbond a x).run w = .ok ((),w')) :
+    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ operatorRefund s a x.key) := by
+  obtain ⟨_,s,hs,ha,_⟩ := (schedule_ok ..).mp h
+  exact ⟨s,hs,ha⟩
 
 theorem schedule_conservation (a x) {w w' : World State}
     (h : (scheduleUnbond a x).run w = .ok ((),w')) :
@@ -108,6 +151,9 @@ isi "iroha.instruction.v1::staking::SchedulePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staker_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
+    "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn take_bonded_lots(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_validator_lifecycle(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn retained_stake_context(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn assert_stake_amount_matches_spec(",
@@ -115,6 +161,7 @@ isi "iroha.instruction.v1::staking::SchedulePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_public_lane_validator_record_matches_key(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_public_lane_stake_share_matches_key(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share("]
   model := scheduleUnbond

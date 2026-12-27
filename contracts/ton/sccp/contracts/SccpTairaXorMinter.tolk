@@ -1,5 +1,6 @@
-// SccpTairaXorMinter: TEP-74 Jetton master of Taira XOR on TON with the SCCP
-// v1 bridge built in (specs/sccp.md §5.1, §5.3).
+// SccpTairaXorMinter: TEP-74 Jetton master of a Taira asset on TON (XOR, or
+// KUSD on the KUSD route) with the SCCP v1 bridge built in (specs/sccp.md
+// §5.1, §5.3).
 //
 // There is no owner, admin, upgrade path or setter. The minter trusts one
 // thing: a Sumeragi `CommitQC` of Taira's current committee generation over a
@@ -12,6 +13,12 @@
 // and three checkpoint slots: it does not grow with rotations.
 // Replay flags live in `SccpConsumedBucket` children (512 nonces each), which
 // the minter activates once per index (§5.3.4 step 2).
+//
+// One code serves every TON route. A deployment binds its profile tag in
+// `MinterConfig.profileTag`; every entry point requires the chain to report
+// that profile's `GLOBALID` (`WrongChain`), and the lane, payload domain,
+// asset id, route id and token metadata are those of the bound profile
+// (`sccp-profile.tolk`).
 //
 // Every asynchronous step reserves bounded prepaid custody before dispatch.
 // Authenticated receipt deletion completes it; permissionless `sccp_retry`
@@ -28,14 +35,16 @@ import "sccp-errors"
 import "sccp-fees"
 import "sccp-finality"
 import "sccp-messages"
+import "sccp-profile"
 import "sccp-recovery"
+import "sccp-refusal"
 import "sccp-storage"
 import "sccp-verify"
 
 contract SccpTairaXorMinter {
     author: "Hyperledger Iroha"
     version: "1.0.0"
-    description: "SCCP v1 Taira XOR Jetton master with the bridge built in (TEP-74, TEP-89)"
+    description: "SCCP v1 Taira XOR or KUSD Jetton master with the bridge built in (TEP-74, TEP-89)"
     storage: MinterStorage
     incomingMessages: MinterMessage
 }
@@ -458,7 +467,8 @@ fun handleRecoveryAck(sender: address, incoming: coins, msg: SccpRecoveryAck) {
 /// Checks, in this order (§5.1.2 "Check order and errors", §5.3.4 finalize
 /// step 1); the first failure is the exit code:
 ///
-/// 1. `initialized` (`NotInitialized`) and `GLOBALID` (`WrongChain`);
+/// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
+///    profile (`WrongChain`);
 /// 2. the proof cell and the payload with its recipient (`BadSnake`,
 ///    `BadPayload`, `BadRecipient`), before `X`, because the required value
 ///    depends on the payload nonce;
@@ -493,13 +503,18 @@ fun handleConsumeRequest(
 ) {
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
-    assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
-    val isMint = kind == SCCP_CONSUME_KIND_MINT;
     val config = st.config.load();
+    val profile = sccpRequireBoundChain(config.profileTag);
+    val isMint = kind == SCCP_CONSUME_KIND_MINT;
     val proof = sccpOpenMessageProof(message);
     val minter = contract.getAddress();
     val minterHash = minter.accountId();
-    val payload = sccpParseInboundPayload(proof.payload, config.routeRevision, minterHash);
+    val payload = sccpParseInboundPayload(
+        profile,
+        proof.payload,
+        config.routeRevision,
+        minterHash,
+    );
     val idx = payload.nonce >> SCCP_BUCKET_SHIFT;
     val deployed = st.deployedBuckets;
     val deployCount = bucketDeployCount(idx, deployed);
@@ -534,7 +549,7 @@ fun handleConsumeRequest(
     } else {
         assert (nowMs > payload.deadlineMs) throw SccpErrors.DeadlineNotReached;
     }
-    val messageId = sccpInboundMessageId(config.tairaNetworkId, payload.payloadHash);
+    val messageId = sccpInboundMessageId(profile, config.tairaNetworkId, payload.payloadHash);
     sccpVerifyLeaf(
         sccpTransferLeaf(messageId, minterHash),
         proof.leafIndex,
@@ -613,14 +628,15 @@ fun handleConsumeRequest(
 ///
 /// Checks, in this order; the first failure is the exit code:
 ///
-/// 1. `initialized` (`NotInitialized`) and `GLOBALID` (`WrongChain`);
+/// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
+///    profile (`WrongChain`);
 /// 2. the proof cell (`BadSnake`);
 /// 3. the entry value (`NotEnoughValue`), before any signature work;
 /// 4. `X` and `Live` (`obtainX`);
 /// 5. the block reference (`BadSnake`, `BadProof`);
 /// 6. the leaf path of the §3.4 control leaf, computed from the minter's own
-///    network id, account id and revision and the supplied fields (`BadSnake`,
-///    `BadProof`);
+///    profile, network id, account id and revision and the supplied fields
+///    (`BadSnake`, `BadProof`);
 /// 7. the §3.4 constraints (`BadControl`);
 /// 8. `control_nonce` above the stored one (`StaleControl`). Gaps are
 ///    allowed: only the newest control needs to be applied.
@@ -638,14 +654,14 @@ fun handleApplyControl(
 ) {
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
-    assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+    val config = st.config.load();
+    val profile = sccpRequireBoundChain(config.profileTag);
     val proof = sccpOpenControlProof(control);
     val required = sccpApplyControlRequiredValue();
     // §5.3.5: the value is checked before any signature is verified.
     sccpCheckEntryValue(valueCoins, required);
 
     val nowMs = sccpNowMs();
-    val config = st.config.load();
     val obtained = obtainX(
         source,
         isInline,
@@ -659,6 +675,7 @@ fun handleApplyControl(
     val (sccpRoot, messageCount) = sccpCheckBlockRef(proof.block, obtained.x);
     sccpVerifyLeaf(
         sccpControlLeaf(
+            profile,
             config.tairaNetworkId,
             contract.getAddress().accountId(),
             config.routeRevision,
@@ -713,7 +730,8 @@ fun handleApplyControl(
 ///
 /// Checks, in this order; the first failure is the exit code:
 ///
-/// 1. `initialized` (`NotInitialized`) and `GLOBALID` (`WrongChain`);
+/// 1. `initialized` (`NotInitialized`) and `GLOBALID` equal to the bound
+///    profile (`WrongChain`);
 /// 2. the entry value (`NotEnoughValue`), before any signature work;
 /// 3. `Live` (`Equivocated` when latched, `CommitteeNotAccepted` when
 ///    expired);
@@ -726,9 +744,10 @@ fun handleApplyControl(
 /// violating certificate latches whatever `nextKeys` holds.
 ///
 /// Otherwise the updates of §5.1.2 apply: the checkpoint is recorded when its
-/// height is absent and a slot takes it (`sccp_checkpointed`), `high` rises,
-/// and a rotation installs the successor (`sccp_committee_rotated`). A
-/// rotation to another root requires `nextKeys` with the keys of
+/// height is absent and a slot takes it, `high` rises and a rotation installs
+/// the successor. Every installation emits the checked `sccp_checkpointed`
+/// immediately before `sccp_committee_rotated`, including a handoff already
+/// recorded inline. A rotation to another root requires `nextKeys` with the keys of
 /// `X.next_committee_root` (`BadCommittee`, `BadSnake`), which replace the
 /// stored `KeyChunk` chain; a heartbeat keeps the chain and does not read
 /// `nextKeys`. A successor that is already expired is installed all the same:
@@ -744,7 +763,8 @@ fun handleCheckpoint(
 ) {
     var st = lazy MinterStorage.load();
     assert (st.initialized) throw SccpErrors.NotInitialized;
-    assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+    val config = st.config.load();
+    sccpRequireBoundChain(config.profileTag);
     val required = sccpCheckpointRequiredValue();
     // §5.3.5: the value is checked before any signature is verified.
     sccpCheckEntryValue(valueCoins, required);
@@ -752,7 +772,6 @@ fun handleCheckpoint(
     val nowMs = sccpNowMs();
     var committee = st.committee.load();
     sccpRequireLive(st.equivocated, committee.untilMs, nowMs);
-    val config = st.config.load();
     var cps = Checkpoints.load(st.checkpoints);
     val verified = sccpVerifyCertificate(
         cert,
@@ -821,7 +840,9 @@ fun handleCheckpoint(
     if (verified.fullPath) {
         emitCertificate(x.height, x.generation, cert);
     }
-    if (recorded) {
+    // A cached rotation passed the exact stored-id check. Repeat that binding
+    // for this transaction's proof without rewriting the slot or republishing a QC.
+    if (recorded | isRotation) {
         emitEvent(SccpCheckpointedEvent {
             height: x.height,
             id: x.id,
@@ -841,17 +862,104 @@ fun handleCheckpoint(
 // ---------------------------------------------------------------------------
 // Message dispatch.
 
+/// A refused bounceable message throws. For a non-bounceable refusal during
+/// dispatch, restore the prior data and return the excess to the sender,
+/// except for an incoming `excesses` message. An underfunded `burn_notification`
+/// fails before dispatch and can only return value by bouncing.
 fun onInternalMessage(in: InMessage) {
-    val msg = lazy MinterMessage.fromSlice(in.body);
+    // §5.3.5: prices can rise between a wallet's burn step and this one. A
+    // burn notification is checked against this step at this transaction's
+    // prices before anything else, so a burn that this step could not complete
+    // is refused for the least gas the code allows, and its bounce, which
+    // still carries almost all of its value, restores the tokens. A step that
+    // ran out of gas would keep the whole value and send no bounce.
+    if (in.body.remainingBitsCount() >= 32) {
+        // `burn_notification` (BurnNotificationForMinter)
+        if (in.body.preloadUint(32) == 0x7bdd97de) {
+            assert (in.valueCoins >= sccpBurnMinterValue()) throw SccpErrors.NotEnoughValue;
+        }
+    }
+    val data = contract.getData();
+    try {
+        dispatchMinterMessage(in.senderAddress, in.valueCoins, in.body);
+    } catch (exitCode) {
+        if (!sccpReturnsRefusal(in.body)) {
+            throw exitCode;
+        }
+        contract.setData(data);
+        sccpDropActions();
+        sccpReserveBouncePriorBalance(in.valueCoins);
+        returnExcess(in.senderAddress, sccpQueryIdOf(in.body));
+        commitContractDataAndActions();
+        throw exitCode;
+    }
+}
+
+@inline
+fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice) {
+    val msg = lazy MinterMessage.fromSlice(body);
 
     match (msg) {
+        BurnNotificationForMinter => {
+            var st = lazy MinterStorage.load();
+            assert (st.initialized) throw SccpErrors.NotInitialized;
+            val config = st.config.load();
+            val profile = sccpRequireBoundChain(config.profileTag);
+            val owner = msg.burnInitiator;
+            assert (
+                senderAddress == sccpWalletAddress(owner, contract.getAddress(), config.walletCode)
+            ) throw SccpErrors.NotValidWallet;
+            assert (sccpIsBasechainStd(owner)) throw SccpErrors.WrongWorkchain;
+            val amount = msg.jettonAmount;
+            assert ((amount > 0) & (amount < SCCP_TON_AMOUNT_LIMIT)) throw SccpErrors.BadAmount;
+            val (recipientChunks, recipientLen) = sccpParseBurnToTaira(msg.sccp);
+
+            // §5.1.7: source nonces are 0 ..= 2^64 − 2. An exhausted counter
+            // throws `BadNonce` here, before any state change, and the bounce
+            // of `burn_notification` restores the wallet balance.
+            val nonce = st.outboundNonce;
+            val nextNonce = sccpNextOutboundNonce(nonce);
+            val payload = sccpBuildOutboundPayload(
+                profile,
+                nonce,
+                config.routeRevision,
+                amount,
+                owner.accountId(),
+                recipientChunks,
+                recipientLen,
+            );
+            val messageId = sccpOutboundMessageId(
+                profile,
+                config.tairaNetworkId,
+                payload.payloadHash,
+            );
+            st.totalSupply -= amount;
+            st.outboundNonce = nextNonce;
+            st.opCount = sccpBumpedOpCount(st.opCount);
+            st.save();
+
+            // §5.3.5: a burn never pays toward the minter floor, and a failed
+            // event bounces `burn_notification`, which restores the wallet.
+            sccpReservePriorBalance(valueCoins);
+            emitEvent(SccpTransferToTairaEvent {
+                messageId,
+                nonce,
+                sender: owner,
+                amount,
+                payload: payload.cell,
+            });
+            if (msg.sendExcessesTo != null) {
+                returnExcess(msg.sendExcessesTo, msg.queryId);
+            }
+        }
+
         SccpCheckpoint => {
-            handleCheckpoint(in.valueCoins, msg.queryId, msg.response, msg.cert, msg.nextKeys);
+            handleCheckpoint(valueCoins, msg.queryId, msg.response, msg.cert, msg.nextKeys);
         }
 
         SccpFinalize => {
             handleConsumeRequest(
-                in.valueCoins,
+                valueCoins,
                 SCCP_CONSUME_KIND_MINT,
                 msg.queryId,
                 msg.response,
@@ -864,7 +972,7 @@ fun onInternalMessage(in: InMessage) {
 
         SccpFinalizeCheckpoint => {
             handleConsumeRequest(
-                in.valueCoins,
+                valueCoins,
                 SCCP_CONSUME_KIND_MINT,
                 msg.queryId,
                 msg.response,
@@ -877,7 +985,7 @@ fun onInternalMessage(in: InMessage) {
 
         SccpVoidExpired => {
             handleConsumeRequest(
-                in.valueCoins,
+                valueCoins,
                 SCCP_CONSUME_KIND_VOID,
                 msg.queryId,
                 msg.response,
@@ -890,7 +998,7 @@ fun onInternalMessage(in: InMessage) {
 
         SccpVoidExpiredCheckpoint => {
             handleConsumeRequest(
-                in.valueCoins,
+                valueCoins,
                 SCCP_CONSUME_KIND_VOID,
                 msg.queryId,
                 msg.response,
@@ -903,7 +1011,7 @@ fun onInternalMessage(in: InMessage) {
 
         SccpApplyControl => {
             handleApplyControl(
-                in.valueCoins,
+                valueCoins,
                 msg.queryId,
                 msg.response,
                 msg.cert,
@@ -914,7 +1022,7 @@ fun onInternalMessage(in: InMessage) {
 
         SccpApplyControlCheckpoint => {
             handleApplyControl(
-                in.valueCoins,
+                valueCoins,
                 msg.queryId,
                 msg.response,
                 msg.ref,
@@ -924,14 +1032,15 @@ fun onInternalMessage(in: InMessage) {
         }
 
         SccpRecoveryAck => {
-            handleRecoveryAck(in.senderAddress, in.valueCoins, msg);
+            handleRecoveryAck(senderAddress, valueCoins, msg);
         }
 
         SccpVoidFrozen => {
             // §5.1.8: the range is checked before `Frozen`.
             var st = lazy MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            sccpRequireBoundChain(config.profileTag);
             val first = msg.firstNonce;
             val count = msg.count;
             assert ((count >= 1) & (count <= SCCP_MAX_VOID_FROZEN_RANGE)) throw SccpErrors.BadRange;
@@ -949,7 +1058,7 @@ fun onInternalMessage(in: InMessage) {
             requireActiveOrNewBucket(recovery, idx, deployed);
             recovery.requireRoom(deployCount + 1);
             val required = sccpVoidFrozenRequiredValue(deployCount);
-            sccpCheckEntryValue(in.valueCoins, required);
+            sccpCheckEntryValue(valueCoins, required);
             val tail = ConsumeTail {
                 kind: SCCP_CONSUME_KIND_VOID,
                 recipient: null,
@@ -976,11 +1085,11 @@ fun onInternalMessage(in: InMessage) {
             }
             st.recovery = recovery.toCell();
             st.save();
-            sccpReserveMinterFloor(in.valueCoins, required);
+            sccpReserveMinterFloor(valueCoins, required);
             dispatchRecovery(
                 firstId,
                 recovery.operations.mustGet(firstId).load(),
-                st.config.load(),
+                config,
                 msg.queryId,
                 msg.response,
             );
@@ -989,7 +1098,8 @@ fun onInternalMessage(in: InMessage) {
         SccpDeployBuckets => {
             var st = MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            sccpRequireBoundChain(config.profileTag);
             val count = msg.count;
             assert (
                 (count >= 1) & (count <= SCCP_MAX_DEPLOY_BUCKETS_PER_CALL)
@@ -998,7 +1108,7 @@ fun onInternalMessage(in: InMessage) {
             requireActiveOrNewBucket(recovery, st.deployedBuckets, st.deployedBuckets);
             recovery.requireRoom(count);
             val required = sccpDeployBucketsRequiredValue(count);
-            sccpCheckEntryValue(in.valueCoins, required);
+            sccpCheckEntryValue(valueCoins, required);
             val tail = ConsumeTail {
                 kind: SCCP_CONSUME_KIND_VOID,
                 recipient: null,
@@ -1015,11 +1125,11 @@ fun onInternalMessage(in: InMessage) {
             st.deployedBuckets += count;
             st.recovery = recovery.toCell();
             st.save();
-            sccpReserveMinterFloor(in.valueCoins, required);
+            sccpReserveMinterFloor(valueCoins, required);
             dispatchRecovery(
                 firstId,
                 recovery.operations.mustGet(firstId).load(),
-                st.config.load(),
+                config,
                 msg.queryId,
                 msg.response,
             );
@@ -1028,16 +1138,16 @@ fun onInternalMessage(in: InMessage) {
         SccpRetry => {
             var st = MinterStorage.load();
             assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            sccpRequireBoundChain(config.profileTag);
             val required = sccpRetryRequiredValue();
-            sccpCheckEntryValue(in.valueCoins, required);
+            sccpCheckEntryValue(valueCoins, required);
             var recovery = st.recovery.load();
             val found = recovery.operations.get(msg.operationId);
             assert (found.isFound) throw SccpErrors.NothingToRetry;
             var operation = found.loadValue().load();
             assert (operation.phase != SCCP_RECOVERY_QUEUED) throw SccpErrors.BadRecovery;
-            val config = st.config.load();
-            sccpReserveMinterFloor(in.valueCoins, required);
+            sccpReserveMinterFloor(valueCoins, required);
             if (operation.phase == SCCP_RECOVERY_FAILED) {
                 operation.retry();
                 recovery.operations.set(msg.operationId, operation.toCell());
@@ -1062,62 +1172,16 @@ fun onInternalMessage(in: InMessage) {
             }
         }
 
-        BurnNotificationForMinter => {
-            var st = lazy MinterStorage.load();
-            assert (st.initialized) throw SccpErrors.NotInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
-            val config = st.config.load();
-            val owner = msg.burnInitiator;
-            assert (
-                in.senderAddress ==
-                sccpWalletAddress(owner, contract.getAddress(), config.walletCode)
-            ) throw SccpErrors.NotValidWallet;
-            assert (sccpIsBasechainStd(owner)) throw SccpErrors.WrongWorkchain;
-            val amount = msg.jettonAmount;
-            assert ((amount > 0) & (amount < SCCP_TON_AMOUNT_LIMIT)) throw SccpErrors.BadAmount;
-            val (recipientChunks, recipientLen) = sccpParseBurnToTaira(msg.sccp);
-
-            // §5.1.7: source nonces are 0 ..= 2^64 − 2. An exhausted counter
-            // throws `BadNonce` here, before any state change, and the bounce
-            // of `burn_notification` restores the wallet balance.
-            val nonce = st.outboundNonce;
-            val nextNonce = sccpNextOutboundNonce(nonce);
-            val payload = sccpBuildOutboundPayload(
-                nonce,
-                config.routeRevision,
-                amount,
-                owner.accountId(),
-                recipientChunks,
-                recipientLen,
-            );
-            val messageId = sccpOutboundMessageId(config.tairaNetworkId, payload.payloadHash);
-            st.totalSupply -= amount;
-            st.outboundNonce = nextNonce;
-            st.opCount = sccpBumpedOpCount(st.opCount);
-            st.save();
-
-            // §5.3.5: a burn never pays toward the minter floor, and a failed
-            // event bounces `burn_notification`, which restores the wallet.
-            sccpReservePriorBalance(in.valueCoins);
-            emitEvent(SccpTransferToTairaEvent {
-                messageId,
-                nonce,
-                sender: owner,
-                amount,
-                payload: payload.cell,
-            });
-            if (msg.sendExcessesTo != null) {
-                returnExcess(msg.sendExcessesTo, msg.queryId);
-            }
-        }
-
         SccpInit => {
             // §5.3.1: completes the deployment, once and for anyone. Taira
             // recomputes the minter address from the canonical initial data
-            // (§4.14.3 P3); these checks hold the deployed data to it.
+            // (§4.14.3 P3); these checks hold the deployed data to it. The
+            // data binds the TON profile: this chain must be the one of
+            // `config.profileTag`.
             var st = MinterStorage.load();
             assert (!st.initialized) throw SccpErrors.AlreadyInitialized;
-            assert (sccpGlobalId() == SCCP_TON_GLOBAL_ID) throw SccpErrors.WrongChain;
+            val config = st.config.load();
+            sccpRequireBoundChain(config.profileTag);
             // Canonical initial data: no latch, zero counters and supplies,
             // no pause, no bucket, no checkpoint and no retry.
             assert (
@@ -1131,13 +1195,15 @@ fun onInternalMessage(in: InMessage) {
                 Checkpoints.isCanonicalEmpty(st.checkpoints) &
                 (st.recovery.hash() == RecoveryBook.empty().toCell().hash())
             ) throw SccpErrors.BadConfig;
-            // A deployable configuration and pin (§5.1.1). The cap is below
-            // 2^96, as `RegisterRoute` requires: supply never leaves the TON
-            // amount range (§3.2).
-            val config = st.config.load();
+            // A deployable configuration and pin (§5.1.1). The bound tag
+            // names one of the TON profiles, so no profile lookup after
+            // this point meets an unknown tag. The cap is below 2^96,
+            // as `RegisterRoute` requires: supply never leaves the TON amount
+            // range (§3.2).
             val pin = config.initial.load();
             assert (
-                (config.tairaNetworkId != 0) & (config.consensusInstance != 0) &
+                sccpIsTonProfileTag(config.profileTag) & (config.tairaNetworkId != 0) &
+                (config.consensusInstance != 0) &
                 (config.routeRevision != 0) &
                 (config.maxSupply != 0) &
                 (config.maxSupply < SCCP_TON_AMOUNT_LIMIT) &
@@ -1179,7 +1245,7 @@ fun onInternalMessage(in: InMessage) {
             }
             val respondMsg = createMessage({
                 bounce: BounceMode.NoBounce,
-                dest: in.senderAddress,
+                dest: senderAddress,
                 value: 0,
                 body: ResponseWalletAddress {
                     queryId: msg.queryId,
@@ -1197,7 +1263,7 @@ fun onInternalMessage(in: InMessage) {
         }
 
         else => {
-            assert (in.body.isEmpty()) throw SccpErrors.InvalidMessage;
+            assert (body.isEmpty()) throw SccpErrors.InvalidMessage;
         }
     }
 }
@@ -1264,11 +1330,15 @@ fun onBouncedMessage(in: InMessageBounced) {
 // ---------------------------------------------------------------------------
 // Get methods (§5.3.6).
 
-/// TEP-64 on-chain content built at run time from constants (§5.3.1).
-fun buildJettonContent(): Cell<OnchainMetadataReply> {
+/// TEP-64 on-chain content of `profile`'s token, built at run time from
+/// constants (§5.3.1). Both assets have 9 decimals on Taira and on TON.
+fun buildJettonContent(profile: SccpTonProfile): Cell<OnchainMetadataReply> {
+    val kusd = profile.isKusd();
+    val name = kusd ? "Taira KUSD" : "Taira XOR";
+    val symbol = kusd ? "tKUSD" : "tXOR";
     var metadata: OnchainMetadataReply = { contentDict: [] };
-    metadata.contentDict.set("name".sha256(), "Taira XOR".prefixWith00());
-    metadata.contentDict.set("symbol".sha256(), "tXOR".prefixWith00());
+    metadata.contentDict.set("name".sha256(), name.prefixWith00());
+    metadata.contentDict.set("symbol".sha256(), symbol.prefixWith00());
     metadata.contentDict.set("decimals".sha256(), "9".prefixWith00());
     return metadata.toCell();
 }
@@ -1280,7 +1350,7 @@ get fun get_jetton_data(): JettonDataReply {
         totalSupply: st.totalSupply,
         mintable: true,
         adminAddress: null,
-        jettonContent: buildJettonContent(),
+        jettonContent: buildJettonContent({ tag: config.profileTag }),
         jettonWalletCode: config.walletCode,
     };
 }

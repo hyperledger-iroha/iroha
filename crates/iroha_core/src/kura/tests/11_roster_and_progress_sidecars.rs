@@ -3538,7 +3538,9 @@ fn bound_prepend_intent_sizes_match_canonical_frames_at_the_full_window_bound() 
     let data = parent.join("window.data");
     let index = parent.join("window.index");
     let payload = norito::to_bytes(&DummySidecar { height: 1 }).unwrap();
-    fs::write(&data, &payload).unwrap();
+    sidecar_physical_stage_file(&data, &payload);
+    // Subsequent in-place window rewrites preserve the admitted file's private ACL.
+    sidecar_physical_stage_file(&index, &[]);
     for count in [1_u64, 4_095, 65_535] {
         let len = INDEXED_SIDECAR_BASE_HEADER_SIZE_U64 + count * PIPELINE_INDEX_ENTRY_SIZE_U64;
         let mut bytes = SidecarIndexLayout::base_header(2).to_vec();
@@ -3595,7 +3597,7 @@ fn bound_prepend_intent_sizes_match_canonical_frames_at_the_full_window_bound() 
             intent
         );
         let journal = Kura::bound_progress_append_intent_path(&index);
-        fs::write(&journal, &encoded).unwrap();
+        sidecar_physical_stage_file(&journal, &encoded);
         let mut file = std::fs::File::open(&journal).unwrap();
         assert_eq!(
             Kura::decode_bound_progress_append_intent(

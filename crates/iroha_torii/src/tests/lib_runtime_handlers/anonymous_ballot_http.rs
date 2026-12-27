@@ -46,6 +46,14 @@ async fn anonymous_ballot_http_reads_open_records_and_admits_the_genuine_envelop
         .state()
         .world
         .install_parliament_opening_for_testing(attempt, board, registrations);
+    {
+        // A surrounding decoder must not change the layout that counted against the
+        // reducer's attempt limit or the public bytes a remote verifier receives.
+        let _dense = norito::core::DecodeFlagsGuard::enter(norito::core::WireLayout::Dense.code());
+        let bytes = crate::gov::handle_gov_anonymous_parliament_attempt_read(chain.state(), &id)
+            .expect("canonical attempt projection under an ambient dense layout");
+        assert_eq!(bytes, attempt_bytes);
+    }
     let mut app = mk_native_app_state_for_tests();
     let writable = Arc::get_mut(&mut app).expect("isolated service fixture");
     writable.state = Arc::clone(chain.state());

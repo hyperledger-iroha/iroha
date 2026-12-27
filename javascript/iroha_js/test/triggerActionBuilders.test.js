@@ -9,7 +9,7 @@ import {
 import { AccountAddress } from "../src/address.js";
 import { makeNativeTest } from "./helpers/native.js";
 
-const CANONICAL_AUTHORITY = AccountAddress.fromAccount({ publicKey: Buffer.from(
+const CANONICAL_AUTHORITY = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(
     "CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03",
     "hex",
   ),

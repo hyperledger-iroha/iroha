@@ -14,7 +14,7 @@ fn policy_id() -> IdentifierPolicyId {
 }
 
 fn public_key(seed: u8) -> iroha_crypto::PublicKey {
-    KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa87)
         .unwrap()
         .public_key()
         .clone()
@@ -94,6 +94,41 @@ fn change_policy(world: &mut World, mutate: impl FnOnce(&mut IdentifierPolicy)) 
 fn restored_signed_hkdf_phone_claim_accepts_inactive_policies() {
     // Deactivation prevents new claims; it does not invalidate retained bindings.
     world().validate_identifier_claims().unwrap();
+}
+
+#[test]
+fn snapshot_parser_rejects_downgraded_authorities_without_any_claims() {
+    let other = KeyPair::try_from_seed(vec![44; 32], Algorithm::Ed25519).unwrap();
+    let registered = world();
+    for role in ["resolver", "opening", "attestor"] {
+        let mut source = World::new();
+        source.identifier_policies = registered
+            .identifier_policies
+            .view()
+            .iter()
+            .map(|(id, policy)| (id.clone(), policy.clone()))
+            .collect();
+        source.ram_lfe_program_policies = registered
+            .ram_lfe_program_policies
+            .view()
+            .iter()
+            .map(|(id, program)| (id.clone(), program.clone()))
+            .collect();
+        let key = other.public_key().clone();
+        match role {
+            "resolver" => change_program(&mut source, |program| program.resolver_public_key = key),
+            "opening" => change_program(&mut source, |program| {
+                program.output_opening_public_key = key
+            }),
+            _ => change_policy(&mut source, |policy| {
+                policy.phone_retail_attestor_public_key = Some(key)
+            }),
+        }
+        let error = deserialize::decode_world_component_for_testing(&source)
+            .err()
+            .expect("all configured authorities require ML-DSA-87");
+        assert!(error.to_string().contains("ML-DSA-87"), "{role}: {error}");
+    }
 }
 
 #[test]

@@ -60,6 +60,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 APPLIED_MESSAGE = "sumeragi block applied"
 DURABLE_MESSAGE = "sumeragi record durable"
 AUDIT_TARGET = "iroha_core::sumeragi::driver::audit"
+LANE_SOAK_SOURCE = "integration_tests/tests/sumeragi_lanes_soak.rs"
 # Log filter that enables both audit events on a node (the durable-record line is DEBUG).
 AUDIT_LOG_FILTER = f"info,{AUDIT_TARGET}=debug"
 
@@ -1235,11 +1236,27 @@ def live_bound_ms(params: LiveBoundParams) -> float:
 def missing_requested_faults(requested: object, observed: Iterable[str]) -> list[str]:
     """Missing kinds of an explicit fault contract; malformed contracts are refused."""
     if not isinstance(requested, (list, tuple)) or any(
-        not isinstance(kind, str) or kind not in ("kill", "disk", "net")
+        not isinstance(kind, str) or kind not in ("kill", "disk", "net", "restart")
         for kind in requested
     ) or len(set(requested)) != len(requested):
-        raise ValueError("faults must be a list of distinct kill, disk or net kinds")
+        raise ValueError("faults must be a list of distinct kill, disk, net or restart kinds")
     return sorted(set(requested) - set(observed))
+
+
+def completed_lane_lifecycle(row: object) -> bool:
+    """The lane test publishes this record only after replay of the replacement merge."""
+    heights = ("closing", "anchor_freshness", "retired_at", "created_at", "active_from", "merged_at")
+    if not isinstance(row, dict) or any(type(row.get(name)) is not int or row[name] <= 0 for name in heights):
+        return False
+    return (
+        all(isinstance(row.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", row[key])
+            for key in ("original", "replacement"))
+        and row["original"] != row["replacement"]
+        and row["retired_at"] == row["closing"] + row["anchor_freshness"] + 1
+        and row["retired_at"] < row["created_at"]
+        and row["active_from"] == row["created_at"] + 2
+        and row["merged_at"] > row["active_from"]
+    )
 
 
 def build_verdict(
@@ -1262,6 +1279,9 @@ def build_verdict(
             window.kind for window in timeline.windows
             if timeline.start_ms <= window.start_ms < window.end_ms <= timeline.end_ms
         })
+        if run.get("source") == LANE_SOAK_SOURCE or "restart" in observed:
+            if run.get("faults") != ["restart"] or not completed_lane_lifecycle(run.get("lane_lifecycle")):
+                harness.append(Violation("HARNESS", "lane-lifecycle-incomplete", {}))
         try:
             missing_faults = missing_requested_faults(run.get("faults"), observed)
         except ValueError as error:

@@ -343,8 +343,10 @@ fn generated_native_top_up_binds_only_exact_successful_original_request() {
             .unwrap()
     );
     assert_eq!(
-        operator.account.try_signatory(),
-        Some(operator.key_pair.public_key())
+        operator
+            .account
+            .bind_signer_key(operator.key_pair.public_key()),
+        Ok(operator.key_pair.public_key())
     );
     let (mut native, policy, terms, registered, register) =
         registered_native(&prepared, &coordinator, &manager, &operator);

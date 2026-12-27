@@ -1,5 +1,47 @@
 // Runtime storage-budget and fail-closed daemon configuration regressions.
 #[test]
+fn the_keyed_state_rehearsal_needs_a_replay_and_excludes_other_continuations() {
+    let accepted =
+        crate::Args::try_parse_from(["iroha3d", "--check-replay", "--rehearse-taira-keyed-state"])
+            .expect("explicit copied-State keyed rehearsal");
+    assert!(accepted.startup.rehearse_taira_keyed_state);
+    assert!(
+        !crate::Args::try_parse_from(["iroha3d", "--check-replay"])
+            .expect("plain replay")
+            .startup
+            .rehearse_taira_keyed_state
+    );
+    for invalid in [
+        vec!["--rehearse-taira-keyed-state"],
+        vec![
+            "--check-replay",
+            "--rehearse-taira-keyed-state",
+            "--export-runtime-checkpoint",
+            "10",
+            "--runtime-checkpoint-output",
+            "checkpoint",
+        ],
+        vec![
+            "--check-replay",
+            "--rehearse-taira-keyed-state",
+            "--rehearse-taira-activation",
+            "pool.json",
+        ],
+        vec![
+            "--check-replay",
+            "--rehearse-taira-keyed-state",
+            "--rehearse-sorafs-repair",
+            "tx.to",
+            "--repair-execution-time-ms",
+            "1",
+        ],
+    ] {
+        let mut arguments = vec!["iroha3d"];
+        arguments.extend(invalid);
+        assert!(crate::Args::try_parse_from(arguments).is_err());
+    }
+}
+#[test]
 fn sponsor_stage_flags_require_the_discarded_activation_and_exclude_other_continuations() {
     let accepted = crate::Args::try_parse_from([
         "iroha3d",
@@ -89,6 +131,7 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
             check_storage: false,
             check_replay: false,
             attest_runtime_floor: None,
+            export_taira_history: None,
             export_runtime_checkpoint: None,
             receive_runtime_checkpoint_from: None,
             runtime_checkpoint_api_token_file: None,
@@ -96,6 +139,9 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
             rehearse_sorafs_repair: None,
             rehearse_taira_activation: None,
             rehearse_taira_sponsor_stage: None,
+            rehearse_taira_keyed_state: false,
+            recover_stock_row: None,
+            stock_row_output: None,
             repair_execution_time_ms: None,
             runtime_addition_review_request: None,
             runtime_addition_review_output: None,
@@ -103,10 +149,12 @@ fn runtime_reconciliation_keeps_read_only_key_config_bytes_mode_and_inode() -> e
             world_payout_export_output: None,
             ironwood_context_export_request: None,
             ironwood_context_export_output: None,
+            fee_evidence: Default::default(),
             require_genesis_inrou_deployment_authority: None,
             trace_config: false,
             config_blake3: None,
             sumeragi_assert_fresh_key: false,
+            sumeragi_storage_restored: false,
             managed_listeners: None,
             managed_listener_deadline_ns: None,
         },

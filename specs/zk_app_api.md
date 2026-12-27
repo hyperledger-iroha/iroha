@@ -53,8 +53,9 @@ instruction) through the ordinary transaction pipeline.
 
 Runtime-critical surfaces such as governance ballots/tallies, confidential
 assets, and registry-backed STARK/native PIPA-R flows use the guarded core verifier
-path instead. `IvmProved` admission fails closed until the complete execution
-relation is available.
+path instead. No profile of this release admits `IvmProved`: the queue refuses
+it, and a block that carries one commits the fixed rejection after the binding
+checks, until the complete execution relation is available.
 
 ## Confidential-tree read endpoints
 
@@ -131,9 +132,12 @@ response shape and a complete State-owned finalized anchor are available. Raw
 private witnesses belong solely in local native proving and never in Torii
 requests.
 
-Production Core rejects `IvmProved` until one complete native STARK execution
-relation proves every admitted transition and verified effects can be checked
-against the authoritative finalized state. The retired Halo2 and STARK binding
+Production Core refuses `IvmProved` at queue admission
+(`PRTRY:PROVED_EXECUTION_UNAVAILABLE`); a block that carries one commits
+`NotPermitted("zk_proof: IvmProved requires the complete native STARK execution
+relation")` after the binding checks. This holds until one complete native STARK
+execution relation proves every admitted transition and verified effects can be
+checked against the authoritative finalized state. The retired Halo2 and STARK binding
 circuits cannot be registered as IVM execution verifier keys. Generic proof
 verification and unrelated circuits continue under their own rules.
 

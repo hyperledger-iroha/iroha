@@ -125,7 +125,7 @@ pub enum SccpPendingReasonV1 {
     #[codec(index = 5)]
     #[norito(rename = "block_leaves_full")]
     BlockLeavesFull,
-    /// A forgery hold, quarantine or authenticated fast pause prevents settlement.
+    /// A forgery hold, quarantine, fast pause or gross release limit prevents settlement.
     #[codec(index = 6)]
     #[norito(rename = "held")]
     Held,

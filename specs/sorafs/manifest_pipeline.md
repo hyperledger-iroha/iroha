@@ -36,21 +36,23 @@ a Norito-encoded manifest suitable for pinning in the SoraFS registry.
      Registry.
 
 3. **Publish**
-   - Submit the manifest digest through governance (council signature, alias
-     proofs) and pin the manifest bytes to SoraFS using the deterministic
-     pipeline.
+   - Register the exact canonical manifest bytes through `RegisterPinManifest`.
+     When council approval is required, relay the signed approval envelope
+     through `ApprovePinManifest`.
    - Ensure the CAR file (and optional CAR index) referenced by the manifest is
      stored in the same SoraFS pin set.
 
 ### CLI quickstart
 
+Set `COUNCIL_SIGNING_KEY_FILE` to the runtime-only seed file described below
+and `RETENTION_EPOCH` to the intended retention deadline in Unix seconds, later
+than the consensus-derived registration time.
+
 ```bash
-cargo run -p sorafs_car --bin sorafs_manifest_builder \
+cargo run -p sorafs_car --features cli --bin sorafs_manifest_builder -- \
   ./docs.tar \
-  --root-cid=0155aa \
-  --car-cid=017112... \
-  --alias-file=docs:sora:alias_proof.bin \
-  --council-signature-file=0123...cafe:council.sig \
+  --retention-epoch="$RETENTION_EPOCH" \
+  --council-signing-key-file="$COUNCIL_SIGNING_KEY_FILE" \
   --metadata=build:ci-123 \
   --manifest-out=docs.manifest \
   --manifest-signatures-out=docs.manifest.signatures.json \
@@ -75,29 +77,42 @@ manifest/CAR artifacts for downstream automation. The report's explicit
 top-level `payload_digest_hex` is the raw-payload commitment; consumers never
 substitute `manifest.car_digest_hex` for it.
 
-When `--manifest-signatures-out` is provided (alongside at least one
-`--council-signature*` flag) the tool also writes a
-`manifest_signatures.json` envelope containing the manifest BLAKE3 digest, the
-aggregated chunk plan SHA3-256 digest (offsets, lengths, and chunk BLAKE3
-digests), and the supplied council
-signatures. The envelope now records the chunker profile in canonical
-`namespace.name@semver` form. First-release admission accepts only the canonical
-form and canonical lowercase signature encodings. Distribute the envelope with
-the manifest and CAR artifacts. When you receive an envelope from an external
-signer, add `--manifest-signatures-in=<path>` to have the CLI confirm the digests
-and verify each Ed25519 signature against the freshly computed manifest digest.
+`--manifest-signatures-out` requires both `--manifest-out` and explicit
+`--council-signing-key-file` custody. Embedded council signatures authenticate
+the canonical unsigned manifest digest. The approval-envelope signature instead
+authenticates the final canonical manifest digest, including those embedded
+signatures. The builder creates this separate signature with the retained seed;
+it never reuses an embedded signature for approval. Detached-only inputs cannot
+produce an approval envelope and are refused before payload I/O.
 
-For controlled local fixture generation, `--council-signing-key-file=<path>`
-accepts exactly one raw 32-byte Ed25519 seed and signs the canonical unsigned
-manifest digest before encoding the completed manifest. This file-only option
-is mutually exclusive with every detached council-signature/public-key input;
-the CLI rejects symlinked files or parents, non-regular files, hard links,
-non-exact lengths, and any Unix mode that grants group or other access. The
-completed signature is verified before any manifest or report is written.
-Keep real council keys outside the repository and pass them only through a
-mode-`0600` runtime file. The Android codegen replay uses a documented public
-TEST-ONLY seed created inside its private temporary directory and deletes it
-with that directory; it is never included in generated reports or fixtures.
+The resulting Norito JSON envelope contains the final manifest BLAKE3 digest,
+the chunk-plan SHA3-256 digest (offsets, lengths and chunk BLAKE3 digests), the
+canonical `namespace.name@semver` profile, a manifest filename and one fresh
+Ed25519 signature. Filenames must contain 1–255 UTF-8 bytes, have no surrounding
+whitespace and contain no control characters. Output and input envelopes are
+bounded to one MiB. With `--manifest-signatures-in=<path>`, the builder confirms
+the commitments and verifies each supplied signature against the final manifest
+digest before writing artifacts.
+
+This output is a signed approval submission. `ApprovePinManifest` still requires
+the configured active council roster and quorum. One generated signature does
+not establish approval. Preserve the exact approved envelope bytes with the
+manifest and CAR artifacts. Torii authenticates its local manifest for reads.
+When a token-bearing request supplies a council envelope, its digest must
+match the active pin's retained approval. An automatically approved paid pin
+without this commitment can serve through local validation alone, but cannot
+support a client claim of council approval.
+
+`--council-signing-key-file=<path>` accepts exactly one raw 32-byte Ed25519 seed
+and is mutually exclusive with every detached council-signature/public-key
+input. The CLI rejects symlinked files or parents, non-regular files, hard links,
+non-exact lengths and any Unix mode that grants group or other access. It verifies
+the completed embedded signature before writing artifacts and zeroizes the
+retained seed after approval output. Keep real council keys outside the repository
+and pass them only through a mode-`0600` runtime file. The Android codegen replay
+uses a documented public TEST-ONLY seed created inside its private temporary
+directory and deletes it with that directory; it is never included in generated
+reports or fixtures.
 
 When submitting through Torii, construct one exact-network canonical
 `SignedTransaction` containing exactly one `RegisterPinManifest`. Its
@@ -143,8 +158,7 @@ with `--chunker-profile-id=<id>`. The flag maps to the numeric identifiers in
 the emitted manifest reference the same `(namespace, name, semver)` tuple.
 Prefer the canonical handle form in automation (`--chunker-profile=sorafs.sf1@1.0.0`),
 which avoids hard-coding numeric IDs. Run `sorafs_manifest_chunk_store --list-profiles`
-to view the current registry entries (the output mirrors the listing provided
-by `sorafs_manifest_chunk_store`), or use `--promote-profile=<handle>` to export
+to view the current registry entries or use `--promote-profile=<handle>` to export
 the canonical handle and alias metadata when preparing a registry update.
 
 Auditors can request the full Proof-of-Retrievability tree via
@@ -176,7 +190,7 @@ ingestion continues. Retired bare arrays are rejected.
 
 ### Local orchestration smoke-test
 
-The `sorafs_car` crate now ships `sorafs-fetch`, a developer CLI that consumes the
+The `sorafs_car` crate now ships `sorafs_fetch`, a developer CLI that consumes the
 strict payload-bound V1 envelope and simulates multi-provider retrieval from
 local files. Point it at the JSON emitted by `--chunk-fetch-plan-out`, provide one or more
 provider payload paths (optionally with `#N` to increase concurrency), and it will
@@ -184,8 +198,9 @@ verify chunks, reassemble the payload, and print a JSON report summarising provi
 success/failure counts and per-chunk receipts:
 
 ```
-cargo run -p sorafs_car --bin sorafs_fetch -- \
+cargo run -p sorafs_car --features cli --bin sorafs_fetch -- \
   --plan=chunk_fetch_plan.json \
+  --allow-implicit-provider-metadata \
   --provider=alpha=./providers/alpha.bin \
   --provider=beta=./providers/beta.bin#4@3 \
   --output=assembled.bin \
@@ -194,17 +209,20 @@ cargo run -p sorafs_car --bin sorafs_fetch -- \
   --scoreboard-out=scoreboard.json
 ```
 
-Use this flow to validate orchestrator behaviour or to compare provider payloads
-before wiring actual network transports into the SoraFS node.
+Both local provider files must contain the same raw payload used for the plan.
+The implicit metadata option is for local replay. Use authenticated provider
+adverts for deployment checks.
 
-When you need to hit a live Torii gateway instead of local files, swap the
-`--provider=/path` flags for the new HTTP-oriented options:
+For a live gateway, supply the provider ID in hex, the trusted Ed25519
+gateway public key in hex, the issued base64 stream token and the final
+manifest digest (`MANIFEST_ID`) in lowercase hex.
 
 ```
-sorafs-fetch \
+sorafs_fetch \
   --plan=chunk_fetch_plan.json \
-  --gateway-provider=name=gw-a,provider-id=<hex>,gateway-key=<ed25519-public-key-hex>,base-url=https://gw-a.example/,stream-token=<base64> \
-  --gateway-manifest-id=<manifest_id_hex> \
+  --manifest=docs.manifest \
+  --gateway-provider="name=gw-a,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token=$STREAM_TOKEN" \
+  --gateway-manifest-id="$MANIFEST_ID" \
   --gateway-chunker-handle=sorafs.sf1@1.0.0 \
   --gateway-client-id=ci-orchestrator \
   --json-out=gateway_fetch_report.json
@@ -216,10 +234,10 @@ records the gateway metadata alongside the usual provider receipts so operators
 can archive the report as rollout evidence (see the deployment handbook for the
 full blue/green flow).
 
-If you pass `--provider-advert=name=/path/to/advert.to`, the CLI now decodes the
+With `--network-id=<network-id>` and `--provider-advert=name=/path/to/advert.to`, the CLI now decodes the
 Norito envelope, verifies the Ed25519 signature, and enforces that the provider
 advertises the `chunk_range_fetch` capability. This keeps the multi-source fetch
-simulation aligned with the governance admission policy and prevents accidental
+simulation aligned with the governance admission policy and prevents use of incompatible adverts.
 
 The `#N` suffix increases the provider’s concurrency limit, while `@W` sets its
 scheduling weight (defaults to 1 when omitted). When adverts or gateway

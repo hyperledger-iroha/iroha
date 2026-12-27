@@ -17,8 +17,12 @@ the product profile to `iroha3` and the configuration to `nexus`.
 
 Each tarball contains:
 
-- `bin/` — `iroha3d`, `iroha`, and `kagami` built with the deploy profile.
-- `config/` — profile-specific genesis/client configuration (single vs. nexus). Nexus bundles include `config.toml` with lane and DA parameters.
+- `bin/` contains `iroha3d`, `iroha`, `kagami`, `sorafs_governance_dag` and
+  `attachment_sanitizer` built with the deploy profile. Windows adds `.exe`.
+  Linux and macOS include `sorafs_external_software_signer` and an identical
+  `libexec/iroha-runtime-provider-broker-v1`.
+- `config/` contains the Nexus templates `client.toml` and `config.toml`.
+  Each deployment must supply its own signed genesis and expected hash.
 - `PROFILE.toml` — metadata describing the canonical product, config, version,
   commit, OS/arch, and enabled feature set.
 - Metadata artefacts written alongside the tarball:

@@ -1,0 +1,218 @@
+--- a/src/recursive/compact.rs
++++ b/src/recursive/compact.rs
+@@ -28,7 +28,7 @@
+ // The end of the compact transcript is root || slot:2,seq:3,op:3 || tag.
+ const STATEMENT_BYTES: usize = HEAD_BYTES + 1 + HEAD_BYTES;
+ const _: () = assert!(WALLETS == 4 && EVENTS == 8 && COUNT == u32::BITS as usize);
+-const MARKER: &[u8] = b"KP/CYCLE/1";
++const MARKER: &[u8] = b"KP/PADDED1";
+ // The standalone compact argument is a single field in a redemption.
+ const LIMIT: usize = 1 << 20;
+
+--- a/src/recursive/packed/circuit/top.rs
++++ b/src/recursive/packed/circuit/top.rs
+@@ -1,11 +1,11 @@
+-//! Share three top levels of a binary tree among all queries. Each path
+-//! still supplies every sibling. The four high-bit pairs are common to the
++//! Share three top levels of a binary tree among all queries. The private witness
++//! has one cell per upper node, shared across all paths. The four high-bit pairs are common to the
+ //! initial trees and all three folds because FRI drops only low bits.
+
+ use super::*;
+ use plonky2::hash::hash_types::MerkleCapTarget;
+
+-const DEPTH: usize = 3;
++pub(super) const DEPTH: usize = 3;
+ const BASE: usize = 1 << DEPTH;
+ pub(super) struct Top([Hash; 2 * BASE]);
+ pub(super) struct Visits([BoolTarget; 4]);
+@@ -43,25 +43,16 @@
+         path: &MerkleProofTarget,
+     ) {
+         let n = bits.len();
+-        assert_eq!(path.siblings.len(), n);
+-        let (lower, upper) = path.siblings.split_at(n - DEPTH);
+-        // This also constrains the computed lower digest to the selected
+-        // frontier node, using the original three most significant bits.
++        assert_eq!(path.siblings.len() + DEPTH, n);
++        // Each path ends at exactly the node chosen by its high bits.
++        // finish() checks the remaining three hashes through that shared
++        // subtree. No query-specific copies of those nodes exist here.
+         b.verify_merkle_proof_to_cap::<H>(
+             leaf,
+             bits,
+             &MerkleCapTarget(self.0[BASE..].to_vec()),
+-            &MerkleProofTarget {
+-                siblings: lower.to_vec(),
+-            },
++            path,
+         );
+-        for (depth, &sibling) in (1..=DEPTH).rev().zip(upper) {
+-            let start = 1 << depth;
+-            let pos = b.le_sum(bits[n - depth..].iter());
+-            let siblings = (0..start).map(|j| self.0[start + (j ^ 1)]).collect();
+-            let expected = b.random_access_hash(pos, siblings);
+-            b.connect_hashes(sibling, expected);
+-        }
+     }
+
+     pub(super) fn finish(&self, b: &mut B, visits: &Visits) {
+@@ -154,7 +145,10 @@
+             visits.add(&mut b, &original);
+             let leaf = b.constants(row);
+             let path = MerkleProofTarget {
+-                siblings: siblings.iter().map(|&h| b.constant_hash(h)).collect(),
++                siblings: siblings[..4 - DEPTH]
++                    .iter()
++                    .map(|&h| b.constant_hash(h))
++                    .collect(),
+             };
+             tree.verify(&mut b, leaf, &bits, &path);
+         }
+--- a/src/recursive/packed/circuit.rs
++++ b/src/recursive/packed/circuit.rs
+@@ -16,11 +16,11 @@
+     },
+     plonk::{vanishing_poly::eval_vanishing_poly_circuit, vars::EvaluationTargets},
+ };
+-type Ext = ExtensionTarget<2>;
++pub(super) type Ext = ExtensionTarget<2>;
+ type Hash = HashOutTarget;
+-type Transcript = RecursiveChallenger<F, H, 2>;
++pub(super) type Transcript = RecursiveChallenger<F, H, 2>;
+ mod top;
+-use top::{Assignment, Top, Visits};
++use top::{Assignment, DEPTH, Top, Visits};
+ pub(in crate::recursive) struct Parent {
+     trees: [Top; 7],
+     public: Vec<Target>,
+@@ -56,8 +56,34 @@
+             tree.set(pw, target)?;
+         }
+         pw.set_target_arr(&self.public, public)?;
+-        pw.set_target_arr(&self.fields, &p.fields()[..self.fields.len()])?;
+-        set_fri_proof_target(pw, &self.tail, &p.tail.proof)
++        // Assignment::path checks every duplicate before coalescing
++        // upper nodes. The full wire paths also pass native verification.
++        let mut source = Vec::with_capacity(self.fields.len());
++        for cap in p.caps {
++            source.extend(cap.elements);
++        }
++        for value in &p.claims {
++            source.extend(value.0);
++        }
++        for opening in p.queries.iter().flatten() {
++            source.extend_from_slice(&opening.row);
++            ensure!(opening.siblings.len() == BITS);
++            for sibling in &opening.siblings[..BITS - DEPTH] {
++                source.extend(sibling.elements);
++            }
++        }
++        ensure!(source.len() == self.fields.len());
++        pw.set_target_arr(&self.fields, &source)?;
++        let mut local = p.tail.proof.clone();
++        for step in local
++            .query_round_proofs
++            .iter_mut()
++            .flat_map(|r| &mut r.steps)
++        {
++            let path = &mut step.merkle_proof.siblings;
++            path.truncate(path.len() - DEPTH);
++        }
++        set_fri_proof_target(pw, &self.tail, &local)
+     }
+ }
+ struct Reader(std::vec::IntoIter<Target>);
+@@ -76,7 +102,7 @@
+             let n = WIDTHS[j] + if j == 0 { 0 } else { SALT };
+             let leaf: Vec<_> = (0..n).map(|_| self.next()).collect();
+             values.extend_from_slice(&leaf[..WIDTHS[j]]);
+-            let siblings = (0..BITS).map(|_| self.digest()).collect();
++            let siblings = (0..BITS - DEPTH).map(|_| self.digest()).collect();
+             tree.verify(b, leaf, bits, &MerkleProofTarget { siblings });
+         }
+         values
+@@ -133,6 +159,7 @@
+         // This also checks the non-base challenge and the joint sumcheck.
+         let plan = tensor::circuit::bind(b, c, common, z, &claims);
+         assert_eq!(plan.values().len(), 10);
++        pad_circuit::bind(b, c, &plan, y);
+         let weights = c.get_n_extension_challenges(b, GROUPS + 2);
+         let [left, right] = [weights[40].0, weights[41].0];
+         let cross = b.mul(left[1], right[0]);
+@@ -185,7 +212,7 @@
+     [key, fixed]: [Hash; 2],
+     public: Vec<Target>,
+ ) -> Parent {
+-    let fields = b.add_virtual_targets(wire::WORDS - fri::WORDS);
++    let fields = b.add_virtual_targets(wire::WORDS - fri::WORDS - QUERIES * 4 * DEPTH * 4);
+     let mut read = Reader(fields.clone().into_iter());
+     let [wire, products, quotient] = std::array::from_fn(|_| read.digest());
+     let y: Vec<_> = (0..CLAIMS)
+@@ -244,7 +271,15 @@
+         b.connect_extension(actual, expected);
+     }
+     let params = fri::params();
+-    let tail = b.add_virtual_fri_proof(&[], &params);
++    let mut tail = b.add_virtual_fri_proof(&[], &params);
++    for step in tail
++        .query_round_proofs
++        .iter_mut()
++        .flat_map(|r| &mut r.steps)
++    {
++        let path = &mut step.merkle_proof.siblings;
++        path.truncate(path.len() - DEPTH);
++    }
+     let ch = c.fri_challenges(
+         b,
+         &tail.commit_phase_merkle_caps,
+--- a/src/recursive/packed/mod.rs
++++ b/src/recursive/packed/mod.rs
+@@ -36,6 +36,8 @@
+ mod fri;
+ #[cfg(test)]
+ mod mask_test;
++mod pad_circuit;
++mod padding;
+ mod table;
+ mod tree;
+ mod wire;
+@@ -59,7 +61,7 @@
+ const Z: usize = 30;
+ const GROUPS: usize = 42;
+ const QUERIES: usize = 22;
+-const DOMAIN: &[u8] = b"KP/CYCLE4/MASK/1";
++const DOMAIN: &[u8] = b"KP/PAD/CYCLE4/1";
+ const _: () = assert!(tree::CHUNK == D);
+
+ #[derive(Clone)]
+@@ -124,6 +126,7 @@
+     c.observe_extension_elements::<2>(claims);
+     let plan = tensor::bind(c, common, z, &raw)?;
+     ensure!(plan.values().len() == 10);
++    padding::bind(c, &plan, claims)?;
+     // All local and shifted residues are committed before these independent
+     // weights, including the two full mask groups. The last word guards degree.
+     let weights = c.get_n_extension_challenges::<2>(GROUPS + 2);
+--- a/src/recursive/packed/wire.rs
++++ b/src/recursive/packed/wire.rs
+@@ -2,7 +2,7 @@
+ use super::*;
+ use norito::{DecodeLimits, NoritoDeserialize, NoritoSchema, NoritoSerialize};
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+-#[norito_schema(name = "iroha::kagemusha_pq::CycleOpeningV1")]
++#[norito_schema(name = "iroha::kagemusha_pq::PaddedOpeningV1")]
+ struct Frame {
+     version: u8,
+     words: Vec<u8>,
+--- a/src/recursive.rs
++++ b/src/recursive.rs
+@@ -95,7 +95,7 @@
+ fn builder(role: u8) -> B {
+     let mut b = B::new(config());
+     let mut domain =
+-        b"IROHA-KAGEMUSHA-PQ/CYCLIC-RESIDUE/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
++        b"IROHA-KAGEMUSHA-PQ/CYCLIC-PADDED/1/QP1.6.0/P2/W53-R40/22-6-1/INTENT/TEN".to_vec();
+     domain.push(role);
+     b.set_domain_separator(domain.into_iter().map(F::from_canonical_u8).collect());
+     b

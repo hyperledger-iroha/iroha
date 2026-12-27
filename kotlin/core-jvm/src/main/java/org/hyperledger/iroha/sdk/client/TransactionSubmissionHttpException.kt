@@ -3,7 +3,8 @@ package org.hyperledger.iroha.sdk.client
 import org.hyperledger.iroha.sdk.json.JsonObject
 
 /**
- * Raised when transaction submission returns anything other than the canonical HTTP 202.
+ * Raised for an unambiguous HTTP failure from the transaction submission endpoint.
+ * An uncertain outcome raises [AmbiguousTransactionSubmissionException] instead.
  *
  * [status], [code], [details] and [rejectCode] come from the response (see [ToriiApiException]);
  * [responseBody] is a bounded excerpt of the server's error text.

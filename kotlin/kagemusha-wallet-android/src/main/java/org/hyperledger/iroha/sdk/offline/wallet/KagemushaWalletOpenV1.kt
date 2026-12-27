@@ -3,15 +3,24 @@ package org.hyperledger.iroha.sdk.offline.wallet
 import java.io.Closeable
 import org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridge
 
-/** Exact original frames, authenticated exclusively by Native. Defensive copies are retained. */
-class KagemushaWalletOpenOriginalsV1(credential: ByteArray, enrollmentCertificates: ByteArray, account: ByteArray, assetScope: ByteArray) {
+/** Exact original frames, authenticated exclusively by Native. Defensive copies are retained.
+ * [accountPublicKey] is the account's 32-byte Ed25519 public key: Native requires a single-key
+ * account, clear curve 0x01, a canonical key and `AccountId::new(key) == account` before use. */
+class KagemushaWalletOpenOriginalsV1(credential: ByteArray, enrollmentCertificates: ByteArray, account: ByteArray, accountPublicKey: ByteArray, assetScope: ByteArray) {
     private val originals: List<ByteArray>
     init {
         val values = listOf(credential, enrollmentCertificates, account, assetScope)
         require(values.zip(listOf(1_024, 10_034, 4_096, 1_024)).all { (bytes, bound) -> bytes.isNotEmpty() && bytes.size <= bound }) { "bounded original owner frames" }
-        originals = values.map { it.copyOf() }
+        require(accountPublicKey.size == ACCOUNT_PUBLIC_KEY_BYTES) { "32-byte account public key" }
+        originals = listOf(credential, enrollmentCertificates, account, accountPublicKey, assetScope).map { it.copyOf() }
     }
+    /** Credential, certificates, account, account key and asset, in the native argument order. */
     internal fun frames(): List<ByteArray> = originals.map { it.copyOf() }
+    internal fun accountPublicKey(): ByteArray = originals[3].copyOf()
+    companion object {
+        /** Ed25519 account public key length (`specs/account_id_commitment.md` section 6.5). */
+        const val ACCOUNT_PUBLIC_KEY_BYTES = 32
+    }
 }
 
 /** A handle returned by the embedding app's trusted native startup loader, never trust pins. */
@@ -48,7 +57,7 @@ class KagemushaWalletRuntimeV1 internal constructor(nativeRuntimeHandle: Long, p
     @Synchronized internal fun startEnrollment(session: KagemushaWalletEnrollmentSessionOriginalsV1): KagemushaWalletEnrollmentV1 {
         val id = handle()
         val frames = session.frames()
-        val result = reply(KagemushaWalletNativeCallsV1.enrollment(id, 11, frames[0], frames[1], frames[2], emptyArray()))
+        val result = reply(KagemushaWalletNativeCallsV1.enrollment(id, 11, frames[0], frames[1], byteArrayOf(), frames[2], emptyArray()))
         if (result.status != 37 || result.sequenceLow != id || result.sequenceHigh != 0L || result.detail != 0 || result.bytes().size !in 5..1028) {
             throw KagemushaWalletExceptionV1(KagemushaWalletExceptionV1.INVALID_NATIVE_OUTPUT)
         }
@@ -60,15 +69,17 @@ class KagemushaWalletRuntimeV1 internal constructor(nativeRuntimeHandle: Long, p
     @Synchronized fun begin(originals: KagemushaWalletOpenOriginalsV1): KagemushaWalletPendingOpenV1 {
         val id = handle()
         val frames = originals.frames()
-        val result = reply(KagemushaWalletNativeCallsV1.openBegin(id, frames[0], frames[1], frames[2], frames[3]))
+        val result = reply(KagemushaWalletNativeCallsV1.openBegin(id, frames[0], frames[1], frames[2], frames[3], frames[4]))
         if (result.status != KagemushaWalletCallV1.ACCOUNT_CHALLENGE || result.sequenceLow != id || result.sequenceHigh != 0L || result.detail != 0 || result.bytes().size != 32 || result.bytes().all { it==0.toByte() }) throw KagemushaWalletExceptionV1(KagemushaWalletExceptionV1.INVALID_NATIVE_OUTPUT)
         val challenge = result.bytes()
         return pending.select(challenge) { KagemushaWalletPendingOpenV1(this, challenge) }
     }
-    /** Begin admission using exact native-retained E5/E6 originals after enrollment handoff. */
-    @Synchronized fun beginEnrolled(): KagemushaWalletPendingOpenV1 {
+    /** Begin admission using exact native-retained E5/E6 originals after enrollment handoff.
+     * [accountPublicKey] is the account's 32-byte key, checked by Native against the retained account. */
+    @Synchronized fun beginEnrolled(accountPublicKey: ByteArray): KagemushaWalletPendingOpenV1 {
+        require(accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES)
         val id = handle()
-        val result = reply(KagemushaWalletNativeCallsV1.enrollment(id, 8, byteArrayOf(), byteArrayOf(), byteArrayOf(), emptyArray()))
+        val result = reply(KagemushaWalletNativeCallsV1.enrollment(id, 8, byteArrayOf(), byteArrayOf(), accountPublicKey.copyOf(), byteArrayOf(), emptyArray()))
         if (result.status != KagemushaWalletCallV1.ACCOUNT_CHALLENGE || result.sequenceLow != id || result.sequenceHigh != 0L || result.detail != 0 || result.bytes().size != 32 || result.bytes().all { it == 0.toByte() }) {
             throw KagemushaWalletExceptionV1(KagemushaWalletExceptionV1.INVALID_NATIVE_OUTPUT)
         }
@@ -76,23 +87,25 @@ class KagemushaWalletRuntimeV1 internal constructor(nativeRuntimeHandle: Long, p
         return pending.select(challenge) { KagemushaWalletPendingOpenV1(this, challenge) }
     }
     /** Reopen persisted full E6 DATA through ordinary Native account/journal admission. */
-    @Synchronized internal fun beginEnrolledResult(original: ByteArray, account: ByteArray): KagemushaWalletPendingOpenV1 {
-        require(original.size in 1..KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES && account.size in 1..4096)
+    @Synchronized internal fun beginEnrolledResult(original: ByteArray, account: ByteArray, accountPublicKey: ByteArray): KagemushaWalletPendingOpenV1 {
+        require(original.size in 1..KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES && account.size in 1..4096 &&
+            accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES)
         val id = handle()
-        val result = reply(KagemushaWalletNativeCallsV1.enrollment(id, 12, original.copyOf(), account.copyOf(), byteArrayOf(), emptyArray()))
+        val result = reply(KagemushaWalletNativeCallsV1.enrollment(id, 12, original.copyOf(), account.copyOf(), accountPublicKey.copyOf(), byteArrayOf(), emptyArray()))
         if (result.status != KagemushaWalletCallV1.ACCOUNT_CHALLENGE || result.sequenceLow != id || result.sequenceHigh != 0L || result.detail != 0 || result.bytes().size != 32 || result.bytes().all { it == 0.toByte() }) throw KagemushaWalletExceptionV1(KagemushaWalletExceptionV1.INVALID_NATIVE_OUTPUT)
         return pending.select(result.bytes()) { KagemushaWalletPendingOpenV1(this, result.bytes()) }
     }
-    private fun finishNative(signature: ByteArray): KagemushaWalletV1 {
+    private fun finishNative(accountPublicKey: ByteArray, signature: ByteArray): KagemushaWalletV1 {
+        require(accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES)
         val id = handle()
-        val result = reply(KagemushaWalletNativeCallsV1.openFinish(id, signature.copyOf()))
+        val result = reply(KagemushaWalletNativeCallsV1.openFinish(id, accountPublicKey.copyOf(), signature.copyOf()))
         if (result.status != KagemushaWalletCallV1.OPENED || result.sequenceLow != id || result.sequenceHigh != 0L || result.detail != 0 || result.bytes().isNotEmpty()) throw KagemushaWalletExceptionV1(KagemushaWalletExceptionV1.INVALID_NATIVE_OUTPUT)
         val wallet = KagemushaWalletV1(id)
         owner = 0
         return wallet
     }
-    @Synchronized internal fun finish(selected: KagemushaWalletPendingOpenV1, signature: ByteArray): KagemushaWalletV1 =
-        pending.finish(selected) { finishNative(signature) }
+    @Synchronized internal fun finish(selected: KagemushaWalletPendingOpenV1, accountPublicKey: ByteArray, signature: ByteArray): KagemushaWalletV1 =
+        pending.finish(selected) { finishNative(accountPublicKey, signature) }
     @Synchronized internal fun cancel(selected: KagemushaWalletPendingOpenV1) {
         pending.abandon(selected) { cancelNative() }
     }
@@ -104,9 +117,10 @@ class KagemushaWalletRuntimeV1 internal constructor(nativeRuntimeHandle: Long, p
     @Synchronized fun cancelPendingOpen() {
         pending.complete { cancelNative() }
     }
-    /** Retry the retained challenge or recover interrupted finish delivery/registration. */
-    @Synchronized fun retryOpenCompletion(accountSignature: ByteArray): KagemushaWalletV1 =
-        pending.complete { finishNative(accountSignature) }
+    /** Retry the retained challenge or recover interrupted finish delivery/registration. Native
+     * refuses an account key other than the one begin retained before the signature. */
+    @Synchronized fun retryOpenCompletion(accountPublicKey: ByteArray, accountSignature: ByteArray): KagemushaWalletV1 =
+        pending.complete { finishNative(accountPublicKey, accountSignature) }
     /** Successful finish transfers ownership to the wallet; closing this runtime then does nothing. */
     @Synchronized override fun close() { closeFailure?.let{throw it}; closeAttempt() }
     /** Explicit cleanup retry on the same Native ID; operations remain permanently retired. */
@@ -134,9 +148,11 @@ class KagemushaWalletPendingOpenV1 internal constructor(private val runtime: Kag
     private val original = challenge.copyOf()
     /** The existing Ed25519 account signs these exact native bytes. */
     fun challenge(): ByteArray = original.copyOf()
-    /** Ordinary refusal retains this pending owner for retry; success transfers ownership. */
-    @Synchronized fun finish(accountSignature: ByteArray): KagemushaWalletV1 =
-        runtime.finish(this, accountSignature)
+    /** Ordinary refusal, including an account key Native refuses, retains this pending owner for
+     * retry; success transfers ownership. [accountPublicKey] is the account's 32-byte key that
+     * begin presented; Native checks it against the account before the signature. */
+    @Synchronized fun finish(accountPublicKey: ByteArray, accountSignature: ByteArray): KagemushaWalletV1 =
+        runtime.finish(this, accountPublicKey, accountSignature)
     /** Abandon this challenge without admitting ownership or releasing native custody. */
     @Synchronized override fun close() {
         runtime.cancel(this)

@@ -269,6 +269,38 @@ pub fn validate_protected_contract_namespaces(
     }
     Ok(())
 }
+/// Whether a protected-contract namespace list covers `contract_address`.
+///
+/// Direct deployment and contract calls both decide membership here. An entry covers the address
+/// when it is `*`, the exact contract address, `dataspace:<id>` with the decimal ID of the
+/// address's data space, or an alias that `dataspace_catalog` resolves to that data space. Any
+/// other entry covers nothing.
+///
+/// Every [`ContractAddress`] has a readable data space: parsing is the only way to build one, and
+/// it runs the same payload checks as [`ContractAddress::dataspace_id`].
+#[must_use]
+pub(crate) fn protected_contract_namespaces_cover(
+    namespaces: &[String],
+    contract_address: &ContractAddress,
+    dataspace_catalog: &iroha_data_model::nexus::DataSpaceCatalog,
+) -> bool {
+    if namespaces
+        .iter()
+        .any(|namespace| namespace == "*" || namespace == contract_address.as_str())
+    {
+        return true;
+    }
+    let Ok(dataspace_id) = contract_address.dataspace_id() else {
+        return false;
+    };
+    let dataspace_token = format!("dataspace:{}", dataspace_id.as_u64());
+    namespaces.iter().any(|namespace| {
+        *namespace == dataspace_token
+            || dataspace_catalog
+                .by_alias(namespace)
+                .is_some_and(|entry| entry.id == dataspace_id)
+    })
+}
 /// Decode the persisted protected-contract namespace policy.
 ///
 /// `Ok(None)` means the parameter is absent. A present parameter is always decoded and validated;
@@ -276,24 +308,41 @@ pub fn validate_protected_contract_namespaces(
 ///
 /// # Errors
 ///
-/// Returns [`ProtectedContractNamespacesError`] when a present payload is not canonical.
+/// `Rejected` with [`ProtectedContractNamespacesError`] when a present payload is not canonical.
+/// `Deferred` when this node could not finish reading it. Another node may read the same policy, so
+/// a caller must never turn `Deferred` into a rejection.
 pub fn protected_contract_namespaces(
     parameters: &Parameters,
-) -> Result<Option<Vec<String>>, ProtectedContractNamespacesError> {
+) -> Result<Option<Vec<String>>, ExecutionAttemptError<ProtectedContractNamespacesError>> {
     let id = CustomParameterId::new(
         PROTECTED_CONTRACT_NAMESPACES_PARAMETER
             .parse::<Name>()
             .expect("protected-contract namespace parameter name must remain valid"),
     );
-    let Some(custom) = parameters.custom().get(&id) else {
-        return Ok(None);
-    };
-    let namespaces = custom
-        .payload()
-        .try_into_any_norito::<Vec<String>>()
-        .map_err(|_| ProtectedContractNamespacesError::InvalidPayload)?;
+    parameters
+        .custom()
+        .get(&id)
+        .map(decode_protected_contract_namespaces)
+        .transpose()
+}
+/// Decode and validate the payload of one protected-contract namespace parameter.
+///
+/// `SetParameter` and [`protected_contract_namespaces`] share this parser, so a list that can be
+/// committed is a list that can be read back.
+///
+/// # Errors
+///
+/// `Rejected` when the payload is not canonical. `Deferred` when this node could not finish
+/// reading it, which says nothing about the payload.
+pub(crate) fn decode_protected_contract_namespaces(
+    custom: &iroha_data_model::parameter::CustomParameter,
+) -> Result<Vec<String>, ExecutionAttemptError<ProtectedContractNamespacesError>> {
+    let namespaces: Vec<String> =
+        crate::execution_attempt::metadata_field(custom.payload(), |_| {
+            ProtectedContractNamespacesError::InvalidPayload
+        })?;
     validate_protected_contract_namespaces(&namespaces)?;
-    Ok(Some(namespaces))
+    Ok(namespaces)
 }
 /// Reserved physical durable-state namespace for consensus-managed contract lifecycle markers.
 ///
@@ -554,33 +603,8 @@ pub(crate) fn validate_contract_lifecycle_completion(
     }
     Ok(())
 }
-/// Whether a stored artifact's fixed program header names an IVM ABI other than this binary's.
-///
-/// Such an artifact was admitted under a retired ABI, for example with a predecessor World
-/// imported at an upgrade checkpoint, and can be neither verified nor executed here.
-fn stored_artifact_has_retired_abi(
-    world: &impl WorldReadOnly,
-    address: &ContractAddress,
-    code_hash: Hash,
-) -> Result<bool, ExecutionAttemptError<ValidationFail>> {
-    let artifact_id = ContractArtifactId::for_address(address, code_hash)
-        .map_err(|error| ValidationFail::InternalError(error.to_string()))?;
-    let Some(bytes) = world.contract_code().get(&artifact_id) else {
-        return Ok(false);
-    };
-    // The fixed header is read in the layout of the profile resolved for these bytes in this
-    // root; the interface profile's is the baseline's (the anchor's offsets).
-    let profile = super::ivm::profile::resolve_artifact(world, bytes);
-    let layout = profile.engine().header_layout();
-    Ok(bytes.len() >= layout.size
-        && bytes[0..4] == ivm_abi::metadata::MAGIC[..]
-        && bytes[layout.abi_version_offset] == 1
-        && bytes[layout.abi_hash_offset..layout.size] != profile.abi()[..])
-}
-/// Read immutable admitted artifacts and compute the exact new scalar initialization obligations.
-///
-/// A predecessor with a retired ABI has no interface this binary can compare. It never runs
-/// again, so its fully admitted replacement carries no added-scalar obligations.
+/// Authenticate both immutable artifacts before comparing their state schemas.
+/// A missing or invalid predecessor cannot establish initialization obligations.
 pub(crate) fn contract_upgrade_added_scalars(
     world: &impl WorldReadOnly,
     budget: &iroha_allocation::AllocationBudget,
@@ -625,10 +649,6 @@ pub(crate) fn contract_upgrade_added_scalars(
         }
         Ok(artifact.contract_interface)
     };
-    if stored_artifact_has_retired_abi(world, address, previous_code_hash)? {
-        admitted(replacement_code_hash)?;
-        return Ok(Vec::new());
-    }
     let previous = admitted(previous_code_hash)?;
     let replacement = admitted(replacement_code_hash)?;
     let plan = ivm_abi::upgrade::validate_contract_upgrade(&previous, &replacement)
@@ -1323,8 +1343,11 @@ mod tests {
     use iroha_executor_data_model::permission::parameter::CanSetParameters;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::topology::DataSpaceId;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("smart contract code fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("smart contract code fixture key generation should succeed")
     }
     fn protected_namespaces_parameter(payload: iroha_primitives::json::Json) -> CustomParameter {
         CustomParameter::new(
@@ -1337,8 +1360,8 @@ mod tests {
         )
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn protected_namespace_policy_distinguishes_absent_valid_and_malformed_state() {
@@ -1359,9 +1382,32 @@ mod tests {
         parameters.set_parameter(Parameter::Custom(protected_namespaces_parameter(
             iroha_primitives::json::Json::new("apps"),
         )));
-        assert_eq!(
+        assert!(matches!(
             protected_contract_namespaces(&parameters),
-            Err(ProtectedContractNamespacesError::InvalidPayload)
+            Err(ExecutionAttemptError::Rejected(
+                ProtectedContractNamespacesError::InvalidPayload
+            ))
+        ));
+    }
+    #[test]
+    fn an_unfinished_protected_namespace_read_is_deferred_and_can_be_retried() {
+        let mut parameters = Parameters::default();
+        parameters.set_parameter(Parameter::Custom(protected_namespaces_parameter(
+            iroha_primitives::json::Json::new(vec!["apps".to_owned()]),
+        )));
+        let no_allocation =
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::with_decode_limits_scope(no_allocation, || {
+            protected_contract_namespaces(&parameters)
+        });
+        assert!(
+            matches!(&refused, Err(ExecutionAttemptError::Deferred(original))
+                if original.decode_refusal().is_some()),
+            "{refused:?}"
+        );
+        assert_eq!(
+            protected_contract_namespaces(&parameters).expect("the same policy is readable"),
+            Some(vec!["apps".to_owned()])
         );
     }
     #[test]
@@ -1388,16 +1434,99 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn protected_namespace_membership_has_exactly_four_forms() {
+        use iroha_data_model::nexus::{DataSpaceCatalog, DataSpaceMetadata};
+        use iroha_model_base::topology::DataSpaceId;
+        let network_id: iroha_data_model::NetworkId =
+            "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .expect("canonical test network id");
+        let deployer = AccountId::new(checked_keypair().public_key().clone());
+        let derive = |nonce, dataspace| {
+            ContractAddress::derive(&network_id, &deployer, nonce, dataspace)
+                .expect("contract address")
+        };
+        let catalog = DataSpaceCatalog::new(vec![
+            DataSpaceMetadata::default(),
+            DataSpaceMetadata {
+                id: DataSpaceId::new(9),
+                alias: "bank".to_owned(),
+                ..DataSpaceMetadata::default()
+            },
+        ])
+        .expect("two distinct data spaces");
+        let universal = derive(0, DataSpaceId::UNIVERSAL);
+        let bank = derive(0, DataSpaceId::new(9));
+        let covers = |entries: &[&str], address| {
+            let entries: Vec<_> = entries.iter().map(|&entry| entry.to_owned()).collect();
+            protected_contract_namespaces_cover(&entries, address, &catalog)
+        };
+        for (entry, covers_universal, covers_bank) in [
+            ("*", true, true),
+            (universal.as_str(), true, false),
+            (bank.as_str(), false, true),
+            ("dataspace:0", true, false),
+            ("dataspace:9", false, true),
+            ("universal", true, false),
+            ("bank", false, true),
+            // Accepted by the validator, but none of the four forms.
+            ("apps", false, false),
+            ("Universal", false, false),
+            ("dataspace:09", false, false),
+            ("dataspace:*", false, false),
+            (derive(1, DataSpaceId::UNIVERSAL).as_str(), false, false),
+        ] {
+            assert_eq!(covers(&[entry], &universal), covers_universal, "{entry}");
+            assert_eq!(covers(&[entry], &bank), covers_bank, "{entry}");
+        }
+        assert!(!covers(&[], &universal), "an empty list protects nothing");
+        assert!(
+            covers(&["apps", "bank"], &bank),
+            "one matching entry is enough"
+        );
+    }
+    #[test]
+    fn every_contract_address_has_a_readable_data_space() {
+        use iroha_model_base::topology::DataSpaceId;
+        let network_id: iroha_data_model::NetworkId =
+            "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
+                .parse()
+                .expect("canonical test network id");
+        let deployer = AccountId::new(checked_keypair().public_key().clone());
+        for dataspace_id in [0, 1, u64::MAX].map(DataSpaceId::new) {
+            let address = ContractAddress::derive(&network_id, &deployer, 0, dataspace_id)
+                .expect("contract address");
+            let bytes = norito::to_bytes(&address).expect("encode the address");
+            let decoded: ContractAddress =
+                norito::decode_from_bytes(&bytes).expect("decode the address");
+            for address in [address, decoded] {
+                assert_eq!(address.dataspace_id(), Ok(dataspace_id));
+            }
+        }
+        // Valid Bech32m, but `dataspace_id` could not read these payloads. Neither is an address.
+        for literal in [
+            // Payload version 2.
+            "irohac1qgqqqqqqqqqqqqzudkaymtar80ks74yh9u6nftj5antqjcs7gkm7r",
+            // Version 1, cut one byte short of the end of the data space ID.
+            "irohac1qyqqqqqqqqqqqd244vf",
+        ] {
+            assert!(literal.parse::<ContractAddress>().is_err(), "{literal}");
+            assert!(
+                norito::json::from_str::<ContractAddress>(&format!("\"{literal}\"")).is_err(),
+                "{literal}"
+            );
+        }
+    }
     pub(super) fn minimal_contract_artifact(
         abi_version: u8,
     ) -> (
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        // The interface profile's baseline header declares its cycle limit (the anchor's 4).
         minimal_contract_artifact_with_header(
             ivm::ProgramMetadata {
-                max_cycles: 4,
+                max_cycles: 0,
                 abi_version,
                 ..ivm::ProgramMetadata::default()
             },
@@ -1462,8 +1591,8 @@ mod tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let code = crate::ivm_test_support::baseline_unit_return();
-        let mut out = crate::ivm_test_support::baseline_header(meta);
+        let code = crate::ivm_test_support::unit_return();
+        let mut out = meta.encode();
         out.extend_from_slice(&interface.encode_section());
         out.extend_from_slice(&code);
         let verified = ivm::verify_contract_artifact_with_declared_profile(&out)
@@ -2019,7 +2148,7 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
         );
     }
     #[test]
-    fn retired_abi_predecessor_is_replaced_in_place_without_scalar_obligations() {
+    fn upgrade_rejects_an_unauthenticated_predecessor_without_changing_the_binding() {
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         let (state, authority, keypair) = test_state();
         let mut block = state.block(default_header(1));
@@ -2071,37 +2200,57 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
             &mut transaction,
         )
         .expect("activate v1");
-        // A World imported at an upgrade checkpoint keeps the predecessor's retired ABI stamp.
         let artifact_id =
             ContractArtifactId::for_address(&contract_address, v1_hash).expect("artifact id");
-        let mut retired = transaction
+        let original = transaction
             .world
             .contract_code
             .get(&artifact_id)
             .cloned()
             .expect("stored v1 bytecode");
-        for prefix_len in [
-            0,
-            ivm_abi::baseline::HEADER_SIZE - 1,
-            ivm_abi::baseline::HEADER_SIZE,
-        ] {
-            transaction
-                .world
-                .contract_code
-                .insert(artifact_id.clone(), retired[..prefix_len].to_vec());
-            assert!(
-                !stored_artifact_has_retired_abi(&transaction.world, &contract_address, v1_hash)
-                    .expect("bounded fixed-header inspection"),
-                "a truncated or current fixed header cannot identify a retired ABI"
-            );
-        }
-        retired[ivm_abi::baseline::HEADER_ABI_HASH_OFFSET..ivm_abi::baseline::HEADER_SIZE]
-            .fill(0x5e);
-        transaction.world.contract_code.insert(artifact_id, retired);
         let v2_hash = register(
             r"seiyaku RetiredTwo { permission CanRunRetired; kotoage fn run() authorize(CanRunRetired) {} }",
             &mut transaction,
         );
+        let mut unknown_abi = original.clone();
+        unknown_abi[ivm_abi::metadata::HEADER_ABI_HASH_OFFSET..ivm_abi::metadata::HEADER_SIZE]
+            .fill(0x5e);
+        for invalid in [
+            Vec::new(),
+            original[..ivm_abi::metadata::HEADER_SIZE - 1].to_vec(),
+            original[..ivm_abi::metadata::HEADER_SIZE].to_vec(),
+            unknown_abi,
+        ] {
+            transaction
+                .world
+                .contract_code
+                .insert(artifact_id.clone(), invalid);
+            activate_instance(
+                &authority,
+                contract_address.clone(),
+                2,
+                v2_hash,
+                &mut transaction,
+            )
+            .expect_err("an invalid predecessor cannot skip upgrade validation");
+            assert_eq!(
+                transaction
+                    .world
+                    .contract_instances()
+                    .get(&contract_address)
+                    .copied(),
+                Some(v1_hash)
+            );
+            assert_eq!(
+                pending_contract_lifecycle(&transaction.world, &contract_address)
+                    .expect("valid lifecycle state"),
+                None
+            );
+        }
+        transaction
+            .world
+            .contract_code
+            .insert(artifact_id, original);
         activate_instance(
             &authority,
             contract_address.clone(),
@@ -2109,28 +2258,14 @@ seiyaku LifecycleTwo { permission CanRunLifecycleTwo;
             v2_hash,
             &mut transaction,
         )
-        .expect("a retired-ABI predecessor is replaced in place");
-        assert_eq!(
-            transaction
-                .world
-                .contract_instances()
-                .get(&contract_address)
-                .copied(),
-            Some(v2_hash)
-        );
-        assert_eq!(
-            pending_contract_lifecycle(&transaction.world, &contract_address)
-                .expect("valid lifecycle state"),
-            None,
-            "a replacement without kaizen/改善 stages nothing"
-        );
+        .expect("both authenticated interfaces permit the upgrade");
         validate_contract_lifecycle_call(
             &transaction.world,
             &contract_address,
             v2_hash,
             EntryPointKind::Kotoage,
         )
-        .expect("ordinary calls run on the replacement at once");
+        .expect("the authenticated replacement is callable");
     }
     #[test]
     fn upgrades_require_exact_storage_and_actual_new_scalar_initialization() {
@@ -2660,13 +2795,19 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
         }
     }
     #[test]
-    fn register_code_rejects_zero_cycle_ceiling() {
+    fn register_code_rejects_missing_zk_trace_bound() {
         let (state, authority, _kp) = test_state();
         let mut block = state.block(default_header(1));
         let mut stx = block.transaction();
-        let (mut code, _) = minimal_contract_artifact(1);
-        code[ivm_abi::baseline::HEADER_BUDGET_OFFSET..ivm_abi::baseline::HEADER_ABI_VERSION_OFFSET]
-            .copy_from_slice(&0_u64.to_le_bytes());
+        let (mut code, _) = minimal_contract_artifact_with_header(
+            ivm::ProgramMetadata {
+                mode: ivm::ivm_mode::ZK,
+                max_cycles: 4,
+                ..ivm::ProgramMetadata::default()
+            },
+            ivm::CONTRACT_FEATURE_BIT_ZK,
+        );
+        code[ivm::HEADER_BUDGET_OFFSET..ivm::HEADER_ABI_VERSION_OFFSET].fill(0);
         let code_hash = ivm::contract_code_hash(&code);
         let error = register_code_bytes(
             &authority,
@@ -2674,15 +2815,11 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
             code,
             &mut stx,
         )
-        .expect_err("zero-cycle artifact registration must fail closed");
+        .expect_err("a ZK contract must declare a trace bound");
         assert!(
             matches!(
                 &error,
-                RegistryError::Instruction(
-                    InstructionExecutionError::InvalidParameter(
-                        InvalidParameterError::SmartContract(message)
-                    )
-                ) if message.contains("omits a non-zero `max_cycles`")
+                RegistryError::InvalidCode(message) if message.contains("declares no trace bound")
             ),
             "unexpected registration error: {error:?}"
         );
@@ -2716,10 +2853,14 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
         let mut block = state.block(default_header(1));
         assert_eq!(block.pipeline.ivm_max_cycles_upper_bound.get(), 1);
         let mut stx = block.transaction();
-        // The committed ceiling bounds every baseline artifact's cycle limit.
-        let (mut code, _) = minimal_contract_artifact(1);
-        code[ivm_abi::baseline::HEADER_BUDGET_OFFSET..ivm_abi::baseline::HEADER_ABI_VERSION_OFFSET]
-            .copy_from_slice(&2_u64.to_le_bytes());
+        let (code, _) = minimal_contract_artifact_with_header(
+            ivm::ProgramMetadata {
+                mode: ivm::ivm_mode::ZK,
+                max_cycles: 2,
+                ..ivm::ProgramMetadata::default()
+            },
+            ivm::CONTRACT_FEATURE_BIT_ZK,
+        );
         let code_hash = ivm::contract_code_hash(&code);
         let error = register_code_bytes(
             &authority,
@@ -3096,41 +3237,24 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
     }
 }
 
-/// The caller retains its query admission error separately from the native root owner.
-#[derive(Debug)]
-pub(crate) enum ContractObservationAttemptError<E> {
-    Admission(E),
-    Native(ExecutionAttemptError<ValidationFail>),
-}
-
 /// Observe one active native relationship without owning a derived key or authority.
 /// Broad resolver call sites are unchanged. The FI assertion and admitted FI query
-/// share this narrow observation path; the caller admits every hash-to-point attempt.
-pub(crate) fn try_borrow_active_contract_subject_for_observation<'a, E>(
+/// share this narrow observation path. The subject is the address's protocol account
+/// (`specs/account_id_commitment.md` section 6.10), one fixed-size hash with no
+/// per-attempt work to admit.
+pub(crate) fn try_borrow_active_contract_subject_for_observation<'a>(
     world: &'a impl WorldReadOnly,
     address: &ContractAddress,
     height: u64,
-    mut admit_subject_attempt: impl FnMut(usize) -> Result<(), E>,
-) -> Result<Option<&'a AccountId>, ContractObservationAttemptError<E>> {
+) -> Result<Option<&'a AccountId>, ExecutionAttemptError<ValidationFail>> {
     let Some(code_hash) = world.contract_instances().get(address) else {
         return Ok(None);
     };
-    crate::executor::root_scope::ensure_committed_address_artifact_scope(world, address)
-        .map_err(ContractObservationAttemptError::Native)?;
+    crate::executor::root_scope::ensure_committed_address_artifact_scope(world, address)?;
     let Some(binding) = world.contract_subject_bindings().get(address) else {
         return Ok(None);
     };
-    let expected = address.try_subject_key_bytes(|bytes| {
-        admit_subject_attempt(bytes).map_err(ContractObservationAttemptError::Admission)
-    })?;
-    let subject_matches = binding
-        .subject
-        .try_signatory()
-        .and_then(|key| key.borrowed_parts().ok())
-        .is_some_and(|(algorithm, bytes)| {
-            algorithm == iroha_crypto::Algorithm::Ed25519 && bytes == expected
-        });
-    if !subject_matches
+    if binding.subject != address.subject_id()
         || binding.lifecycle.validate().is_err()
         || binding.lifecycle.active_code_hash.as_ref() != Some(code_hash)
         || binding.lifecycle.is_held_at(height)
@@ -3173,11 +3297,9 @@ mod fi_context_observation_tests {
         f.install(&mut tx);
         let address = &f.context.contract_address;
         let observe = |world: &crate::state::WorldTransaction<'_, '_>, height| {
-            try_borrow_active_contract_subject_for_observation(world, address, height, |_| {
-                Ok::<_, core::convert::Infallible>(())
-            })
-            .unwrap()
-            .cloned()
+            try_borrow_active_contract_subject_for_observation(world, address, height)
+                .unwrap()
+                .cloned()
         };
         assert_eq!(
             observe(tx.world(), 1),
@@ -3255,7 +3377,7 @@ mod fi_context_observation_tests {
         assert!(observe(tx.world(), 1).is_none());
     }
     #[test]
-    fn fi_context_controller_observation_keeps_subject_and_root_admission_errors() {
+    fn fi_context_controller_observation_keeps_root_admission_errors() {
         let (f, state) = FiLinkReaderFixture::new();
         let mut block = state.block(iroha_data_model::block::BlockHeader::new(
             std::num::NonZeroU64::new(1).unwrap(),
@@ -3267,16 +3389,6 @@ mod fi_context_observation_tests {
         let mut tx = block.transaction();
         f.install(&mut tx);
         let address = &f.context.contract_address;
-        let refusal =
-            try_borrow_active_contract_subject_for_observation(tx.world(), address, 1, |_| {
-                Err("subject-work-refusal")
-            });
-        assert!(matches!(
-            refusal,
-            Err(ContractObservationAttemptError::Admission(
-                "subject-work-refusal"
-            ))
-        ));
         let artifact =
             ContractArtifactId::for_address(address, Hash::new("observation-root")).unwrap();
         let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);

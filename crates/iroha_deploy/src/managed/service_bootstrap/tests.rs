@@ -474,15 +474,24 @@ fn readonly_and_expired_bootstrap_never_create_child_transactions_or_renew_origi
     let (_temporary, prepared) = fixture("bootstrap-readonly");
     let mut owner = ManagedServiceBootstrap::open(&prepared).unwrap();
     let mut opts = options();
-    opts.deadline = Instant::now() + Duration::from_secs(2);
+    // Select and persist the original before starting the short epoch. The
+    // authorization still runs the real graph, census and deadline checks.
+    let original = Original::select(&owner.authority, Fees::from_options(&opts).unwrap()).unwrap();
+    owner
+        .validate_child_inventory(&original.policies, None)
+        .unwrap();
+    let directory = retain(&owner, &original);
+    let retained = encode(&original, MAX_ORIGINAL_BYTES).unwrap();
+    // The deadline includes the real graph and census reads before the epoch is issued.
+    opts.deadline = Instant::now() + Duration::from_secs(10);
     let authorization = owner.authorize_test_startup(&opts).unwrap().unwrap();
-    let directory = owner.authority.directory.open_child("initial").unwrap();
     let original = read_original(&directory, &owner.authority)
         .unwrap()
         .unwrap();
-    let retained = encode(&original, MAX_ORIGINAL_BYTES).unwrap();
+    assert_eq!(encode(&original, MAX_ORIGINAL_BYTES).unwrap(), retained);
     let epoch_root = directory.open_child("epochs").unwrap();
     let epoch_names = epoch_root.entries(64).unwrap();
+    assert_eq!(epoch_names, vec![std::ffi::OsString::from("0001.nrt")]);
     let epoch_bytes = epoch_root.read("0001.nrt", 64 * 1024).unwrap();
     let terms_bytes = encode(authorization.test_terms(), 64 * 1024).unwrap();
     let mut peers = UnavailablePeers::start(&prepared);
@@ -505,7 +514,9 @@ fn readonly_and_expired_bootstrap_never_create_child_transactions_or_renew_origi
     // Let the actually issued epoch expire. Neither recovery nor an advance with the old
     // capability may mint another epoch, rewrite UTC, or fabricate an enrollment body.
     let utc = authorization.test_terms().signing_deadline_unix_ms;
-    let wait_limit = Instant::now() + Duration::from_secs(3);
+    assert!(utc <= authorization.test_terms().requested_deadline_unix_ms);
+    // Bound the UTC observation from the original deadline, even after a slow recovery.
+    let wait_limit = opts.deadline + Duration::from_secs(1);
     loop {
         let now = now_ms().unwrap();
         if now >= utc {

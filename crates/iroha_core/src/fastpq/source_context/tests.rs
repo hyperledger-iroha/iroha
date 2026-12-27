@@ -4,6 +4,16 @@ use super::*;
 use iroha_crypto::HashOf;
 use iroha_data_model::NetworkId;
 
+#[test]
+fn sealed_projection_fits_the_existing_capture_slot() {
+    type CaptureSlot = (
+        BTreeMap<Hash, FastpqCapturedTranscriptSource>,
+        Option<FastpqSourceCaptureError>,
+        bool,
+    );
+    assert!(size_of::<FastpqSourceCaptureAccumulator>() <= size_of::<CaptureSlot>());
+}
+
 fn snapshot() -> FastpqBlockStartSourceContext {
     FastpqBlockStartSourceContext {
         source: FastpqSourceStatementContextV1 {
@@ -284,7 +294,10 @@ fn healthy_empty_merges_preserve_open_and_sealed_destinations() {
             }
             captures.merge(empty);
             assert_eq!(captures.sources().unwrap().get(&hash), Some(&original));
-            assert_eq!(captures.sealed, destination_sealed);
+            assert_eq!(
+                matches!(captures.status, CaptureStatus::Sealed(_)),
+                destination_sealed
+            );
             assert_eq!(captures.sealed_sources().is_ok(), destination_sealed);
         }
     }
@@ -306,7 +319,7 @@ fn sealing_and_late_merges_preserve_the_first_existing_failure() {
         captures.record(Ok(original));
         captures.record(Err(first));
         assert_eq!(captures.seal(), Err(first));
-        assert!(!captures.sealed);
+        assert!(!matches!(captures.status, CaptureStatus::Sealed(_)));
         assert_eq!(captures.sealed_sources(), Err(first));
         let mut pending = FastpqSourceCaptureAccumulator::default();
         pending.record(Ok(original));

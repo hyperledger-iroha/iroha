@@ -11,7 +11,6 @@ pub(super) fn prepare(program: &[u8], destination: Option<&mut IVM>) -> Result<(
 }
 
 /// Named-profile admission selected by the caller, retained through installation.
-/// The engine of the caller's policy prepares the image; no other engine is consulted.
 pub(super) fn prepare_for_policy(
     program: &[u8],
     destination: Option<&mut IVM>,
@@ -20,37 +19,8 @@ pub(super) fn prepare_for_policy(
     prepare_for_profile(program, destination, IvmProfileId::of_policy(policy))
 }
 
-/// Admission under one explicitly resolved profile; its engine prepares the image.
+/// Admit a contract or generic program using the caller’s resolved host profile.
 pub(super) fn prepare_for_profile(
-    program: &[u8],
-    destination: Option<&mut IVM>,
-    profile: IvmProfileId,
-) -> Result<(), VMError> {
-    engine::prepare(program, destination, profile)
-}
-
-/// Preparation of the consolidated (C10) engine for one of its named profiles.
-pub(super) fn prepare_c10(
-    program: &[u8],
-    destination: Option<&mut IVM>,
-    profile: IvmProfileId,
-) -> Result<(), VMError> {
-    prepare_with_engine_rules(program, destination, profile)
-}
-
-/// Preparation of the frozen baseline engine: the anchor loader, read in the 49-byte header
-/// layout, with baseline opcode validation, syscall decoding and gas pricing.
-pub(super) fn prepare_baseline(
-    program: &[u8],
-    destination: Option<&mut IVM>,
-    profile: IvmProfileId,
-) -> Result<(), VMError> {
-    prepare_with_engine_rules(program, destination, profile)
-}
-
-/// The loader sequence both engines share: fixed header, then the contract or generic image,
-/// every engine-specific rule taken from `profile`'s engine.
-fn prepare_with_engine_rules(
     program: &[u8],
     destination: Option<&mut IVM>,
     profile: IvmProfileId,
@@ -97,7 +67,6 @@ fn prepare_generic_image<'a>(
     budget: Option<&AllocationBudget>,
 ) -> Result<ProgramLoadImage<'a>, VMError> {
     let parsed = header.parse_sections()?;
-    let engine = parsed.profile.engine();
     let strict_return_integrity = false;
     let header_len = parsed.header_len;
     let literal_prefix = parsed.prefix_len();
@@ -131,18 +100,13 @@ fn prepare_generic_image<'a>(
             )?,
             None => crate::ivm_cache::global_get(instruction_region)?,
         };
-        if parsed.profile == IvmProfileId::C10_GENERIC_CARRIER {
-            validate_carrier_program_syscalls(decoded.as_ref())?;
-        } else {
-            validate_generic_program_syscalls(decoded.as_ref(), engine)?;
-        }
+        validate_generic_program_syscalls(decoded.as_ref(), parsed.profile)?;
         let prepared = prepare_instruction_stream(
             instruction_region,
             decoded.as_ref(),
             entry_pc,
             literal_table.entries(),
             budget,
-            engine,
         )?;
         (Some(decoded), Some(prepared))
     };
@@ -150,7 +114,6 @@ fn prepare_generic_image<'a>(
         code_region,
         metadata: meta,
         profile: parsed.profile,
-        vector_length: parsed.vector_length,
         contract_interface: parsed.contract_interface.map(|interface| {
             let exclusively_owned = interface
                 .entrypoints
@@ -170,24 +133,6 @@ fn prepare_generic_image<'a>(
     Ok(image)
 }
 
-/// The separately named carrier profile has its own closed generic instruction surface.
-/// Existing generic profiles retain their original validator and rejection precedence.
-fn validate_carrier_program_syscalls(
-    decoded: &[crate::ivm_cache::DecodedOp],
-) -> Result<(), VMError> {
-    for operation in decoded {
-        if let Some(number) = IvmEngine::C10.syscall_number(operation.inst)
-            && !crate::syscalls::is_generic_program_syscall_allowed(
-                SyscallPolicy::AbiV1GenericCarrier,
-                number,
-            )
-        {
-            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,7 +140,7 @@ mod tests {
     #[test]
     fn exact_carrier_profile_alone_admits_its_closed_state_syscall_surface() {
         fn image(profile: IvmProfileId, number: u32) -> Vec<u8> {
-            let mut image = ProgramMetadata::default().encode_for_profile(profile, 0);
+            let mut image = ProgramMetadata::default().encode_for_profile(profile);
             image.extend_from_slice(&crate::encoding::wide::encode_scall(number).to_le_bytes());
             image.extend_from_slice(&crate::encoding::wide::encode_halt().to_le_bytes());
             image
@@ -222,9 +167,22 @@ mod tests {
             crate::syscalls::SYSCALL_STATE_SET,
             crate::syscalls::SYSCALL_STATE_DEL,
         ] {
-            assert!(
-                matches!(IVM::validate_program_for_profile(&image(IvmProfileId::C10_ABI_V1, number), IvmProfileId::C10_ABI_V1), Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall })) if syscall == number)
-            );
+            let interface = IvmProfileId::C10_ABI_V1;
+            assert!(matches!(
+                IVM::validate_program_for_profile(&image(interface, number), interface),
+                Err(VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall })) if syscall == number
+            ));
+            // Lifecycle admission requires CNTR before any instruction is checked.
+            let lifecycle = IvmProfileId::C10_RUNTIME_LIFECYCLE;
+            let raw = image(lifecycle, number);
+            assert!(matches!(
+                IVM::validate_program_for_profile(&raw, lifecycle),
+                Err(VMError::Trap(VmTrap::InvalidMetadata))
+            ));
+            assert!(matches!(
+                IVM::new(10_000).load_program_for_profile(&raw, lifecycle),
+                Err(VMError::Trap(VmTrap::InvalidMetadata))
+            ));
         }
     }
     use crate::error::{VmDeferral, VmTrap};
@@ -317,7 +275,7 @@ mod tests {
         let mut truncated = generic(b"LTLB");
         truncated.extend_from_slice(&1_u32.to_le_bytes());
         same_static_verdict(&truncated, false);
-        let mut contract = kotodama_lang::compiler::Compiler::new_c10()
+        let mut contract = kotodama_lang::compiler::Compiler::new()
             .compile_source(
                 "seiyaku Admission { view fn main() authorize(anyone) -> bool { true } }",
             )
@@ -330,7 +288,7 @@ mod tests {
 
     #[test]
     fn static_admission_preserves_local_preparation_refusal_and_retry() {
-        let contract = kotodama_lang::compiler::Compiler::new_c10()
+        let contract = kotodama_lang::compiler::Compiler::new()
             .compile_source(
                 "seiyaku Admission { view fn main() authorize(anyone) -> bool { true } }",
             )

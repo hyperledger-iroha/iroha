@@ -48,6 +48,61 @@ final class KagemushaWalletLedgerFinalitySyncV1Tests: XCTestCase {
     }
   }
 
+  func testLostUnloadReplyRequiresAReadableOriginalBeforeReturningHistory() async throws {
+    // Simulate a lost reply after Native retained the verdict. The only
+    // authority on retry is a fresh outcome read for this same signed claim.
+    for status in [Int32(69), 70] {
+      let counts = Counts()
+      let claim = try KagemushaWalletCallV1(status: 48, sequenceLow: 0, sequenceHigh: 0,
+        detail: 0, bytes: Data([0x40, 1])).unloadClaimOriginal()
+      let attempt = KagemushaWalletLedgerAttemptV1.unload(claim: claim, signedWire: Data([0x21, 2]))
+      let lost = KagemushaWalletErrorV1.native(status: -6, reason: 3, platformCode: 0)
+      let terminal = try KagemushaWalletLedgerOutcomeV1(KagemushaWalletCallV1(
+        status: status, sequenceLow: commit.height, sequenceHigh: 0, detail: 0, bytes: commit.commitHash))
+      var selected = KagemushaWalletLedgerOutcomeV1.awaiting(entrypoint: entrypoint)
+      func pass(_ refusal: KagemushaWalletErrorV1? = nil) async throws -> KagemushaWalletLedgerConfirmationV1 {
+        guard case .unload(let original, let wire) = attempt else { throw KagemushaWalletErrorV1.invalidInput }
+        return try await kagemushaWalletConfirmLedgerAttemptV1(
+          requireCurrentOwner: {},
+          outcome: {
+            counts.outcomes += 1
+            let read = try KagemushaWalletSetupInputV1(selector: 33, first: original, second: wire)
+            XCTAssertFalse(read.requiresExchange)
+            XCTAssertEqual(read.first, claim)
+            XCTAssertEqual(read.second, Data([0x21, 2]))
+            if let refusal { throw refusal }
+            return selected
+          },
+          fetch: { hash in
+            counts.fetches += 1
+            XCTAssertEqual(hash, self.entrypoint)
+            return .original(Data([3]))
+          },
+          ingest: { bytes in
+            counts.ingests += 1
+            XCTAssertEqual(bytes, Data([3]))
+            selected = terminal
+            throw lost
+          },
+          synchronize: { _, _ in counts.syncs += 1; throw KagemushaWalletErrorV1.invalidNativeOutput })
+      }
+      do {
+        _ = try await pass()
+        XCTFail("lost reply became an outcome")
+      } catch { XCTAssertEqual(error as? KagemushaWalletErrorV1, lost) }
+      for reason in [Int32(103), 104] {
+        let refusal = KagemushaWalletErrorV1.native(status: -7, reason: reason, platformCode: 0)
+        do {
+          _ = try await pass(refusal)
+          XCTFail("unreadable custody became an outcome")
+        } catch { XCTAssertEqual(error as? KagemushaWalletErrorV1, refusal) }
+      }
+      let restored = try await pass()
+      XCTAssertEqual(restored, .init(outcome: terminal, advanced: false))
+      XCTAssertEqual([counts.outcomes, counts.fetches, counts.ingests, counts.syncs], [4, 1, 1, 0])
+    }
+  }
+
   func testAwaitingMakesOneReadByNativeEntrypointAndOneIngest() async throws {
     let counts = Counts()
     let result = try await confirm(counts, retained: .awaiting(entrypoint: entrypoint),

@@ -2,8 +2,8 @@
 
 use super::{
     GlobalThresholdBeaconDkgSnapshotV1, GlobalThresholdBeaconError,
-    GlobalThresholdBeaconSessionError, adaptive_beacon_parameters,
-    global_threshold_beacon_roster_hash_v1,
+    GlobalThresholdBeaconSessionError, adaptive_beacon_parameters, dkg_identity_algorithm,
+    dkg_roster_algorithm, global_threshold_beacon_roster_hash_v1,
     session_owner::{DkgMessageWorkspace, PendingRow, SessionGraphError},
     validation::{DkgSignaturePreimage, DkgSnapshotRef},
 };
@@ -54,6 +54,9 @@ pub enum LocalGlobalThresholdBeaconDkgErrorV1 {
     /// The original BLS producer failed before publishing its output.
     #[error(transparent)]
     Signing(#[from] iroha_crypto::PrepaidBlsSignatureError),
+    /// The original ML-DSA identity producer failed before publishing its output.
+    #[error(transparent)]
+    MlDsaSigning(#[from] iroha_crypto::PrepaidMlDsaSignatureError),
     /// The original hybrid producer failed before publishing a key or capsule.
     #[error(transparent)]
     Hybrid(#[from] iroha_crypto::hybrid::HybridError),
@@ -110,6 +113,30 @@ struct LocalOutputs {
     acceptances: ChargedBuffer<RetainedPayload<GlobalThresholdBeaconDkgShareAcceptanceV1>>,
     shares: ChargedBuffer<DasRenPrivateShare<BeaconPurpose>>,
 }
+// The producer and aggregate-only restart must derive exactly the same frame
+// geometry from the full authenticated roster, including the local seat.
+fn local_identity_algorithm(
+    session: &GlobalThresholdBeaconDkgSessionV1,
+    roster: &[PeerId],
+    seat: u16,
+    signer: &KeyPair,
+) -> Result<iroha_crypto::Algorithm, GlobalThresholdBeaconError> {
+    super::validate_dkg_session(session)?;
+    if roster.len() != usize::from(session.committee_size)
+        || seat == 0
+        || seat > session.committee_size
+        || roster[usize::from(seat - 1)].public_key() != signer.public_key()
+    {
+        return Err(GlobalThresholdBeaconError::InvalidDkgSession);
+    }
+    let algorithm =
+        dkg_roster_algorithm(roster).ok_or(GlobalThresholdBeaconError::InvalidDkgSession)?;
+    if global_threshold_beacon_roster_hash_v1(roster) != session.roster_hash {
+        return Err(GlobalThresholdBeaconError::InvalidDkgSession);
+    }
+    Ok(algorithm)
+}
+
 impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
     /// Admit and physically construct all publication, edge, acceptance and scratch storage.
     ///
@@ -125,21 +152,12 @@ impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
         signer: &KeyPair,
         budget: &AllocationBudget,
     ) -> Result<Self, LocalGlobalThresholdBeaconDkgErrorV1> {
-        super::validate_dkg_session(&session)?;
+        let algorithm = local_identity_algorithm(&session, ordered_roster, seat_index, signer)?;
         let seats = usize::from(session.committee_size);
-        if seats != ordered_roster.len()
-            || seat_index == 0
-            || usize::from(seat_index) > seats
-            || ordered_roster[usize::from(seat_index - 1)].public_key() != signer.public_key()
-            || signer.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal
-            || global_threshold_beacon_roster_hash_v1(ordered_roster) != session.roster_hash
-        {
-            return Err(GlobalThresholdBeaconError::InvalidDkgSession.into());
-        }
         // Derivation and schedule checks precede both real output allocation and secret production.
         let parameters = adaptive_beacon_parameters(&session)?;
         let recipient = PendingRow::recipient(seat_index, signer.public_key(), budget)?;
-        let dealer = PendingRow::dealer(seat_index, session.threshold, budget)?;
+        let dealer = PendingRow::dealer(seat_index, session.threshold, algorithm, budget)?;
         let mut reservation = budget
             .try_reserve_layouts([
                 Layout::array::<Option<PendingRow<GlobalThresholdBeaconDkgEncryptedShareV1>>>(
@@ -172,8 +190,8 @@ impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
             .encoded_len()
             .max(DkgSignaturePreimage::DealerCommitment(&session, dealer.record()).encoded_len());
         for index in 1..=session.committee_size {
-            let edge = PendingRow::edge(seat_index, index, budget)?;
-            let acceptance = PendingRow::acceptance(index, seat_index, budget)?;
+            let edge = PendingRow::edge(seat_index, index, algorithm, budget)?;
+            let acceptance = PendingRow::acceptance(index, seat_index, algorithm, budget)?;
             max_message = max_message
                 .max(DkgSignaturePreimage::EncryptedShare(&session, edge.record()).encoded_len())
                 .max(
@@ -712,16 +730,14 @@ mod tests {
     pub(super) fn signed_session(
         seats: u16,
     ) -> (GlobalThresholdBeaconDkgSessionV1, Vec<KeyPair>, Vec<PeerId>) {
-        let mut signers = (1..=seats)
-            .map(|index| {
-                KeyPair::try_from_seed(
-                    vec![u8::try_from(index).expect("test seat fits u8"); 32],
-                    Algorithm::BlsNormal,
-                )
-                .expect("BLS signer")
-            })
-            .collect::<Vec<_>>();
-        signers.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+        signed_session_with_algorithm(seats, Algorithm::BlsNormal)
+    }
+
+    pub(super) fn signed_session_with_algorithm(
+        seats: u16,
+        algorithm: Algorithm,
+    ) -> (GlobalThresholdBeaconDkgSessionV1, Vec<KeyPair>, Vec<PeerId>) {
+        let signers = crate::beacon::fixtures::adaptive_fixture_signing_keys_for(seats, algorithm);
         let roster = signers
             .iter()
             .map(|signer| PeerId::new(signer.public_key().clone()))
@@ -747,8 +763,42 @@ mod tests {
 
     #[test]
     fn local_seats_complete_only_their_own_signed_edges_at_four_and_seven() {
-        for seats in [4, 7] {
-            let (session, signers, roster) = signed_session(seats);
+        complete_ceremonies(&[4, 7], Algorithm::BlsNormal);
+    }
+
+    #[test]
+    fn mldsa_identity_ceremony_seals_exact_prepared_transcript() {
+        complete_ceremonies(&[4], Algorithm::MlDsa);
+    }
+
+    #[test]
+    fn mixed_dkg_identity_roster_is_rejected_before_reservation() {
+        let (mut session, keys, mut roster) = signed_session_with_algorithm(4, Algorithm::MlDsa);
+        let (_, _, other) = signed_session(4);
+        roster[3] = other[3].clone();
+        session.roster_hash = global_threshold_beacon_roster_hash_v1(&roster);
+        let budget = AllocationBudget::new(0);
+        assert!(matches!(
+            PreparedLocalGlobalThresholdBeaconDkgSeatV1::new(
+                session, &roster, 1, &keys[0], &budget
+            ),
+            Err(LocalGlobalThresholdBeaconDkgErrorV1::Invalid(
+                GlobalThresholdBeaconError::InvalidDkgSession
+            ))
+        ));
+        assert!(matches!(
+            PreparedGlobalBeaconAggregateRestoreV1::prepare_public_source(
+                session, &roster, 1, &keys[0], &budget
+            ),
+            Err(LocalGlobalThresholdBeaconDkgErrorV1::Invalid(
+                GlobalThresholdBeaconError::InvalidDkgSession
+            ))
+        ));
+    }
+
+    fn complete_ceremonies(sizes: &[u16], algorithm: Algorithm) {
+        for &seats in sizes {
+            let (session, signers, roster) = signed_session_with_algorithm(seats, algorithm);
             let budget = crate::beacon::fixtures::fixture_budget();
             let mut local = signers
                 .iter()
@@ -785,6 +835,10 @@ mod tests {
             let mut public = GlobalThresholdBeaconDkgStateV1::new(session, &crypto, &budget)
                 .expect("public reducer");
             for key in &keys {
+                assert_eq!(
+                    key.signature.payload().len(),
+                    algorithm.signature_payload_len()
+                );
                 public.record_recipient_key(1, key).expect("signed key");
             }
             for commitment in &commitments {
@@ -792,6 +846,8 @@ mod tests {
                     .record_dealer_commitment(1, commitment, &crypto)
                     .expect("signed commitment");
             }
+            let first =
+                norito::encode_canonical(public.public_snapshot().unwrap().record()).unwrap();
             for (owner, signer) in local.iter_mut().zip(&signers) {
                 let edges = owner
                     .deliver(&keys, &commitments, 2, signer)
@@ -847,6 +903,37 @@ mod tests {
                 &record, &binding, &budget,
             )
             .expect("complete authenticated public graph");
+            // A restarted aggregate owner must predict the canonical extents
+            // from authenticated public inputs alone, before any secret work.
+            let (bounds, verifier) = PreparedGlobalBeaconAggregateRestoreV1::prepare_public_source(
+                session,
+                &roster,
+                1,
+                &signers[0],
+                &budget,
+            )
+            .unwrap();
+            let second = norito::encode_canonical(snapshot.record()).unwrap();
+            let third = norito::encode_canonical(&record).unwrap();
+            assert_eq!(bounds, [first.len(), second.len(), third.len()]);
+            let mut inputs = crate::beacon::PreparedGlobalThresholdBeaconDkgInputsV1::new(
+                session, &roster, &budget,
+            )
+            .unwrap();
+            inputs
+                .decode_commitments(&first, norito::canonical_decode_limits(first.len()))
+                .unwrap();
+            inputs
+                .decode_deliveries(&second, norito::canonical_decode_limits(second.len()))
+                .unwrap();
+            inputs
+                .decode_final_session(&third, norito::canonical_decode_limits(third.len()))
+                .unwrap();
+            let replay = verifier
+                .seal(inputs.take_final_session().unwrap(), &binding)
+                .unwrap_or_else(|(_, _, error)| panic!("replayed DKG session: {error}"));
+            assert_eq!(replay.record(), sealed.record());
+
             let components = local
                 .iter()
                 .map(|owner| {

@@ -13,7 +13,6 @@ use crate::{
     VMError,
     execution_memory::{ExecutionMemoryLease, ExecutionMemoryPlan},
     parallel::REGISTER_COUNT,
-    registers::BASELINE_REGISTER_COUNT,
 };
 use iroha_allocation::{AllocationBudget, AllocationScope};
 use iroha_crypto::zeroize_value_for_confidential_discard as erase;
@@ -46,24 +45,6 @@ impl TraceCell for (usize, u64, bool) {
         erase(&mut self.2);
     }
 }
-/// The baseline engine's complete register image at one observation.
-#[derive(Clone)]
-struct BaselineRegisterState {
-    pc: u64,
-    gpr: [u64; BASELINE_REGISTER_COUNT],
-    tags: [bool; BASELINE_REGISTER_COUNT],
-}
-/// The preceding observation's complete image, in the register geometry of the engine that
-/// recorded it: C10's 32 registers or the baseline's 256.
-#[derive(Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "inline like the image it replaces: boxing would allocate outside the funded trace budget"
-)]
-enum LastImage {
-    C10(RegisterState),
-    Baseline(BaselineRegisterState),
-}
 #[derive(Clone, Copy)]
 struct Pending {
     rows: usize,
@@ -73,14 +54,11 @@ struct Pending {
 
 /// Move-only delta storage. No vector adoption or uncharged clone is provided.
 ///
-/// A log records the register geometry of the engine that runs: C10 observations through
-/// `prepare_batch` and `record_reserved` (32 registers), baseline observations
-/// through `prepare_baseline_batch` and `record_baseline_reserved` (256). The
-/// first observation of a geometry records the complete image.
+/// The first observation records all registers. Later rows store only changes.
 pub struct DeltaTraceLog {
     rows: TraceRows<Row>,
     changes: TraceRows<(usize, u64, bool)>,
-    last: Option<LastImage>,
+    last: Option<RegisterState>,
     pending: Option<Pending>,
     original: Option<AllocationBudget>,
 }
@@ -115,46 +93,7 @@ impl DeltaTraceLog {
         repeated_changes: usize,
         scope: Option<&AllocationScope<'_>>,
     ) -> Result<(), VMError> {
-        let continues = matches!(self.last, Some(LastImage::C10(_)));
-        self.prepare_geometry(
-            REGISTER_COUNT,
-            continues,
-            rows,
-            first_changes,
-            repeated_changes,
-            scope,
-        )
-    }
-    /// Reserve a batch of baseline observations: `prepare_batch` over the baseline
-    /// engine's 256 registers. The first baseline observation needs all 256.
-    pub(crate) fn prepare_baseline_batch(
-        &mut self,
-        rows: usize,
-        first_changes: usize,
-        repeated_changes: usize,
-        scope: Option<&AllocationScope<'_>>,
-    ) -> Result<(), VMError> {
-        let continues = matches!(self.last, Some(LastImage::Baseline(_)));
-        self.prepare_geometry(
-            BASELINE_REGISTER_COUNT,
-            continues,
-            rows,
-            first_changes,
-            repeated_changes,
-            scope,
-        )
-    }
-    /// Reserve `rows` observations of a `width`-register image. `continues` says whether the
-    /// preceding observation has the same geometry; otherwise the first row needs `width`.
-    fn prepare_geometry(
-        &mut self,
-        width: usize,
-        continues: bool,
-        rows: usize,
-        first_changes: usize,
-        repeated_changes: usize,
-        scope: Option<&AllocationScope<'_>>,
-    ) -> Result<(), VMError> {
+        let width = REGISTER_COUNT;
         self.validate_scope(scope)?;
         if self.pending.is_some() || rows == 0 || first_changes > width || repeated_changes > width
         {
@@ -162,7 +101,11 @@ impl DeltaTraceLog {
                 crate::error::ExecutionDeferral::TraceOwnerUnavailable,
             )));
         }
-        let first = if continues { first_changes } else { width };
+        let first = if self.last.is_some() {
+            first_changes
+        } else {
+            width
+        };
         let slots = (rows - 1)
             .checked_mul(repeated_changes)
             .and_then(|slots| slots.checked_add(first))
@@ -242,10 +185,10 @@ impl DeltaTraceLog {
         tags: [bool; REGISTER_COUNT],
     ) {
         let pending = self.pending.expect("admitted delta observation batch");
-        let previous = match &self.last {
-            Some(LastImage::C10(last)) => Some((&last.gpr[..], &last.tags[..])),
-            _ => None,
-        };
+        let previous = self
+            .last
+            .as_ref()
+            .map(|last| (&last.gpr[..], &last.tags[..]));
         record_changes(
             &mut self.rows,
             &mut self.changes,
@@ -256,46 +199,7 @@ impl DeltaTraceLog {
             &tags,
         );
         self.clear_last();
-        self.last = Some(LastImage::C10(RegisterState { pc, gpr, tags }));
-        self.advance(pending);
-    }
-    /// Record one baseline observation: `record_reserved` over the baseline engine's
-    /// 256 registers, against the preceding baseline image.
-    pub(crate) fn record_baseline_reserved(
-        &mut self,
-        pc: u64,
-        gpr: &[u64; BASELINE_REGISTER_COUNT],
-        tags: &[bool; BASELINE_REGISTER_COUNT],
-    ) {
-        let pending = self.pending.expect("admitted delta observation batch");
-        let previous = match &self.last {
-            Some(LastImage::Baseline(last)) => Some((&last.gpr[..], &last.tags[..])),
-            _ => None,
-        };
-        record_changes(
-            &mut self.rows,
-            &mut self.changes,
-            pending,
-            pc,
-            previous,
-            gpr,
-            tags,
-        );
-        match &mut self.last {
-            Some(LastImage::Baseline(last)) => {
-                last.pc = pc;
-                last.gpr = *gpr;
-                last.tags = *tags;
-            }
-            _ => {
-                self.clear_last();
-                self.last = Some(LastImage::Baseline(BaselineRegisterState {
-                    pc,
-                    gpr: *gpr,
-                    tags: *tags,
-                }));
-            }
-        }
+        self.last = Some(RegisterState { pc, gpr, tags });
         self.advance(pending);
     }
     /// Move to the next observation of the admitted batch.
@@ -350,18 +254,10 @@ impl DeltaTraceLog {
         Ok(plan.requested_bytes())
     }
     fn clear_last(&mut self) {
-        match &mut self.last {
-            Some(LastImage::C10(last)) => {
-                erase(&mut last.pc);
-                erase(&mut last.gpr);
-                erase(&mut last.tags);
-            }
-            Some(LastImage::Baseline(last)) => {
-                erase(&mut last.pc);
-                erase(&mut last.gpr);
-                erase(&mut last.tags);
-            }
-            None => {}
+        if let Some(last) = &mut self.last {
+            erase(&mut last.pc);
+            erase(&mut last.gpr);
+            erase(&mut last.tags);
         }
         self.last = None;
     }

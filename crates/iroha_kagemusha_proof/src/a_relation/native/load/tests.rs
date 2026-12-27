@@ -1,7 +1,9 @@
 //! Pure exact-original and homogeneous-frame rejection tests, never an admitted Load.
 
 use super::*;
+use crate::a_relation::native::support::trivial_vesta_claim;
 use iroha_pasta::PastaAffine;
+use iroha_plonk_recursion::K;
 
 fn original() -> Inputs {
     let state = StateWitness {
@@ -161,26 +163,6 @@ fn final_digest_has_exact52_fields_and_keeps_high_foreign_challenge_limbs() {
     assert_eq!(
         terminal_public(&fields, &short, &predecessor),
         Err(Error::Input)
-    );
-}
-
-#[test]
-fn original_key_bounds_reject_empty_oversized_and_excess_domain() {
-    let config = ReadConfig {
-        maximum_bytes: 16,
-        maximum_rows: 1 << 16,
-        coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
-        msm_budget: MemoryBudget::DEFAULT,
-    };
-    assert_eq!(original_bounds(&[1; 16], 1 << 16, config), Ok(()));
-    assert_eq!(original_bounds(&[], 1 << 16, config), Err(Error::Artifact));
-    assert_eq!(
-        original_bounds(&[1; 17], 1 << 16, config),
-        Err(Error::Artifact)
-    );
-    assert_eq!(
-        original_bounds(&[1], (1 << 16) + 1, config),
-        Err(Error::Artifact)
     );
 }
 

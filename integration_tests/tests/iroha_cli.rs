@@ -1594,6 +1594,19 @@ async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_pl
         "--provenance-attestation-hash", Hash::new(b"attestation-v1").to_string(),
         "--torii-url", network.client().client().endpoint().to_string(),
     );
+    // Rollback requires a previously promoted version. Registering the
+    // weights alone does not establish that they passed the promotion gate.
+    let _promote_v1 = run_bounded_soracloud_success!(
+        cli,
+        SoracloudSuccessCase::new("model-weight-promote #1");
+        "model", "weight-promote",
+        "--service-name", &service_name,
+        "--model-name", model_name,
+        "--weight-version", "1.0.0",
+        "--gate-approved",
+        "--gate-report-hash", Hash::new(b"gate-report-v1").to_string(),
+        "--torii-url", network.client().client().endpoint().to_string(),
+    );
     let _training_start_2 = run_bounded_soracloud_success!(
         cli,
         SoracloudSuccessCase::new("training-job-start #2");
@@ -1664,7 +1677,7 @@ async fn soracloud_training_and_model_weight_lifecycle_use_live_torii_control_pl
     );
     let _promote_v2 = run_bounded_soracloud_success!(
         cli,
-        SoracloudSuccessCase::new("model-weight-promote");
+        SoracloudSuccessCase::new("model-weight-promote #2");
         "model", "weight-promote",
         "--service-name", &service_name,
         "--model-name", model_name,
@@ -2928,7 +2941,7 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
             .route
             .as_ref()
             .map(|route| route.path_prefix.as_str()),
-        Some("/")
+        Some("/api/site")
     );
     assert_eq!(
         webapp_service
@@ -3111,7 +3124,7 @@ async fn soracloud_templates_deploy_site_and_webapp_with_rollout_and_rollback() 
             .and_then(Value::as_object)
             .and_then(|revision| revision.get("route_path_prefix"))
             .and_then(Value::as_str),
-        Some("/")
+        Some("/api/site")
     );
     assert_eq!(
         webapp_snapshot

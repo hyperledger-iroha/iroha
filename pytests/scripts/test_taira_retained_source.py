@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import stat
 import struct
@@ -24,6 +25,24 @@ import taira_source_capture as source
 
 
 class SourceWireTests(unittest.TestCase):
+    def test_archive_workers_keep_validator_sudo_and_local_agent(self):
+        retry = owner.retry
+        argv = ["/usr/bin/ssh", "-p", "2222", retry.OVH_DESTINATION, retry.OVH_VALIDATOR_COMMAND]
+        route = {"argv": argv, "pins": []}
+        for module in (owner, common):
+            with self.subTest(module=module.__name__), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {"SSH_AUTH_SOCK": "/fixture/agent", "OTHER": "discard"}), \
+                 patch.object(retry, "validate_ovh_guest", return_value=argv) as validate, \
+                 patch.object(module.subprocess, "Popen") as launch:
+                launch.return_value.wait.return_value = 0
+                with module.session(route, {}, {name: b"" for name in module.MODULES}, Path(tmp) / "stderr"):
+                    pass
+                validate.assert_called_once_with(route)
+                self.assertEqual(launch.call_args.args[0], [*argv[:-1], retry.ovh_validator_command(module.BOOTSTRAP)])
+                self.assertEqual(launch.call_args.kwargs["env"]["SSH_AUTH_SOCK"], "/fixture/agent")
+                self.assertNotIn("OTHER", launch.call_args.kwargs["env"])
+                self.assertEqual(argv[-1], retry.OVH_VALIDATOR_COMMAND)
+
     @contextlib.contextmanager
     def reader(self, raw):
         with tempfile.TemporaryFile() as stream:
@@ -117,6 +136,9 @@ class RetainedSourceFixture:
 
     @classmethod
     def setUpClass(cls):
+        # The fixture is composed here, so unittest cannot discover its own class prerequisite.
+        if not (shutil.which("git") and shutil.which("gpg")):
+            raise unittest.SkipTest("Git and GnuPG are required for the archived GPG releases")
         fixture_module.SignedSourceCaptureTests.setUpClass()
 
     @classmethod
@@ -691,12 +713,17 @@ class RetainedDeltaPackTests(RetainedSourceFixture, unittest.TestCase):
 
 
 class ClosedPlanTests(unittest.TestCase):
+    def test_source_receiver_rejects_retired_architecture_before_any_operation(self):
+        with patch.object(owner.sys, "platform", "linux"), patch.object(owner.platform, "machine", return_value="aarch64"), \
+             patch.object(owner.os, "geteuid", return_value=0), self.assertRaisesRegex(ValueError, "x86_64"):
+            owner.remote(dict(operation="retire"))
+
     def plan(self):
         runtime = "/private/runtime/taira-public-reset"
         ref = lambda name: dict(path=runtime + "/" + name, sha256="a" * 64)
-        return dict(schema=owner.SCHEMA, provider="macstadium-dublin",
-            controller=dict(commit="b" * 40, signer="C" * 40), guest_ssh={}, backing_ssh={},
-            backing_path="/Users/administrator/approved-backing", deployment=ref("deployment.json"),
+        return dict(schema=owner.SCHEMA, provider="ovh",
+            controller=dict(commit="b" * 40, signer="C" * 40), guest_ssh={}, edge_ssh={},
+            deployment=ref("deployment.json"),
             current_inventory=ref("assembly94/inventory.json"),
             units=[dict(path=f"/etc/systemd/system/iroha3d-taira-validator-{i}.service", sha256="d" * 64) for i in range(1, 5)],
             releases=[dict(inventory=ref("assembly85/inventory.json"), terminal=ref("journal-v1/rolled-back/" + "a" * 64 + ".json"),

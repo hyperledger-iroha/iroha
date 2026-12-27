@@ -21,7 +21,7 @@ use iroha_core::{
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
-    account::AccountId,
+    account::{AccountController, AccountId},
     asset::AssetId,
     executor::ValidationFail,
     isi::{
@@ -53,7 +53,7 @@ use iroha_wallet::operations::{
     InitialGatewaySetupSelection, InitialReputationPolicyRequest, InitialReputationPolicySelection,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -205,8 +205,30 @@ pub(in crate::managed) fn native_configured_gateway(
             max_tracked_tokens: 128,
             lease_ttl_ms: 30_000,
         },
-        operators: BTreeSet::from([operator.clone()]),
-        observers: BTreeSet::from([observer.clone()]),
+        // Each role's controller is its generated credential's key, as the generated service
+        // policy takes it (`specs/account_id_commitment.md` section 6.2).
+        operators: BTreeMap::from([(
+            operator.clone(),
+            AccountController::single(
+                authority
+                    .provider_role_key(
+                        authority.provider_id().unwrap(),
+                        StreamTokenAuthorityRole::GatewayOperator,
+                    )
+                    .unwrap(),
+            ),
+        )]),
+        observers: BTreeMap::from([(
+            observer.clone(),
+            AccountController::single(
+                authority
+                    .provider_role_key(
+                        authority.provider_id().unwrap(),
+                        StreamTokenAuthorityRole::GatewayObserver,
+                    )
+                    .unwrap(),
+            ),
+        )]),
         valid_from_unix_ms: start,
         valid_until_unix_ms: start + 1_200_000,
         max_observation_age_ms: 30_000,

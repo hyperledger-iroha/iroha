@@ -15,6 +15,7 @@ pub(crate) mod source_prefix_lengths;
 pub(crate) mod source_reservation;
 pub(crate) use source_capture::FastpqSourceTranscriptUsage;
 mod source_context;
+mod transfer_digest_plan;
 pub use quantity_statement::{
     FastpqQuantityStatement, quantity_statement_from_finalized_transcripts,
 };
@@ -28,6 +29,7 @@ pub(crate) use source_context::{FastpqBlockStartSourceContext, FastpqSourceCaptu
 pub use source_context::{
     FastpqCapturedSourceRoute, FastpqCapturedTranscriptSource, FastpqSourceCaptureError,
 };
+pub(crate) use transfer_digest_plan::PreparedTransferDigests;
 #[cfg(test)]
 mod digest_backend_tests;
 #[cfg(test)]
@@ -47,7 +49,6 @@ use iroha_config::parameters::actual::FastpqExecutionMode;
 #[cfg(any(test, feature = "fastpq-gpu"))]
 use iroha_config::parameters::actual::{Fastpq, FastpqPoseidonMode};
 use iroha_crypto::Hash;
-#[cfg(test)]
 use iroha_data_model::account::AccountId;
 #[cfg(test)]
 use iroha_data_model::fastpq::{FastpqPublicTransferStatementV1, FastpqPublicTransferTranscriptV1};
@@ -79,8 +80,6 @@ pub const ENTRY_HASH_METADATA_KEY: &str = "entry_hash";
 pub const TRANSCRIPT_COUNT_METADATA_KEY: &str = "transcript_count";
 /// Canonical FASTPQ parameter name used across the host and CLI helpers.
 pub const FASTPQ_CANONICAL_PARAMETER_SET: &str = fastpq_isi::FASTPQ_FINAL_V1_ID;
-/// Production rejection shared by host and block admission for unanchored remote spends.
-pub(crate) const AXT_UNANCHORED_REMOTE_SPEND_REJECTION: &str = "handle-backed FASTPQ remote spend is unavailable until authoritative finalized source roots and transaction set, and fresh issuer authorization of the exact intent, proof, and effective amount, are authenticated";
 const DIGEST_FINALIZE_PARALLEL_THRESHOLD: usize = 32;
 const DIGEST_FINALIZE_GPU_THRESHOLD: usize = 64;
 /// Accelerator digests recomputed on the CPU before a batch is accepted.
@@ -268,12 +267,19 @@ pub(crate) fn poseidon_preimage_digest_with_scratch(
     batch_hash: &Hash,
     scratch: &mut PoseidonDigestScratch,
 ) -> Hash {
-    scratch.words.clear();
-    scratch
-        .words
-        .reserve(POSEIDON_DIGEST_WORDS_PER_TRANSCRIPT_HINT);
-    append_transfer_digest_words(&mut scratch.words, delta, batch_hash);
-    Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(&scratch.words))
+    Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
+        scratch.pack(delta, batch_hash),
+    ))
+}
+
+impl PoseidonDigestScratch {
+    fn pack(&mut self, delta: &TransferDeltaTranscript, call: &Hash) -> &[u64] {
+        self.words.clear();
+        self.words
+            .reserve(POSEIDON_DIGEST_WORDS_PER_TRANSCRIPT_HINT);
+        append_transfer_digest_words(&mut self.words, delta, call);
+        &self.words
+    }
 }
 #[inline]
 fn append_encoded_words<W, T>(writer: &mut W, value: &T)
@@ -358,11 +364,29 @@ fn append_transfer_digest_words(
     delta: &TransferDeltaTranscript,
     batch_hash: &Hash,
 ) {
+    append_transfer_fields(
+        words,
+        &delta.from_account,
+        &delta.to_account,
+        &delta.asset_definition,
+        &delta.amount,
+        batch_hash,
+    );
+}
+
+fn append_transfer_fields(
+    words: &mut Vec<u64>,
+    from: &AccountId,
+    to: &AccountId,
+    asset: &AssetDefinitionId,
+    amount: &Quantity,
+    batch_hash: &Hash,
+) {
     let mut packer = PoseidonWordPacker::new(words);
-    append_encoded_words(&mut packer, &delta.from_account);
-    append_encoded_words(&mut packer, &delta.to_account);
-    append_encoded_words(&mut packer, &delta.asset_definition);
-    append_encoded_words(&mut packer, &delta.amount);
+    append_encoded_words(&mut packer, from);
+    append_encoded_words(&mut packer, to);
+    append_encoded_words(&mut packer, asset);
+    append_encoded_words(&mut packer, amount);
     packer.update(batch_hash.as_ref());
     packer.finish();
 }
@@ -526,6 +550,14 @@ pub(crate) fn finalize_transfer_transcript_digests_in_map_with_pending(
     for entries in transcripts.values() {
         debug_assert_precomputed_transfer_transcript_digests(entries);
     }
+    fill_missing_transfer_digests_in_map(transcripts, pending);
+}
+
+/// Fill only absent singleton digests after the caller has checked supplied values.
+pub(crate) fn fill_missing_transfer_digests_in_map(
+    transcripts: &mut BTreeMap<Hash, Vec<TransferTranscript>>,
+    pending: Option<PendingTransferTranscriptDigests>,
+) {
     let digest_count = transcripts
         .values()
         .map(|entries| missing_single_delta_transcript_count(entries))
@@ -734,18 +766,7 @@ fn finalize_transfer_transcript_digest_with_scratch(
     let [delta] = transcript.deltas.as_slice() else {
         return;
     };
-    if let Some(existing) = transcript.poseidon_preimage_digest {
-        #[cfg(debug_assertions)]
-        {
-            let canonical =
-                poseidon_preimage_digest_with_scratch(delta, &transcript.batch_hash, scratch);
-            debug_assert_eq!(
-                existing, canonical,
-                "precomputed FASTPQ transfer transcript digest must match canonical digest",
-            );
-        }
-        #[cfg(not(debug_assertions))]
-        let _ = existing;
+    if transcript.poseidon_preimage_digest.is_some() {
         return;
     }
     let digest = poseidon_preimage_digest_with_scratch(delta, &transcript.batch_hash, scratch);
@@ -783,31 +804,33 @@ fn debug_assert_precomputed_transfer_transcript_digests(transcripts: &[TransferT
 ///
 /// This check never repairs or mutates a supplied digest. Missing digests retain
 /// the existing finalizer path; the strict producer owns multi-delta digest policy.
-/// Canonical CPU hashing is intentional here, independently of acceleration mode.
+/// Supplied values must match the CPU digest of the exact preimage. Returns true
+/// when the finalizer still owes a missing singleton.
 ///
 /// # Errors
 /// Rejects a supplied single-delta digest that differs from its canonical preimage.
 pub(crate) fn validate_precomputed_transfer_transcript_digests_in_map(
     transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
-) -> Result<(), String> {
+    prepared: &PreparedTransferDigests,
+) -> Result<bool, String> {
+    let mut missing = false;
     let mut scratch = PoseidonDigestScratch::default();
     for transcript in transcripts.values().flatten() {
         let Some(existing) = transcript.poseidon_preimage_digest else {
+            missing |= is_single_delta_transcript(transcript);
             continue;
         };
         let [delta] = transcript.deltas.as_slice() else {
             continue;
         };
-        if existing
-            != poseidon_preimage_digest_with_scratch(delta, &transcript.batch_hash, &mut scratch)
-        {
+        if existing != prepared.digest(delta, &transcript.batch_hash, &mut scratch) {
             return Err(
                 "FASTPQ precomputed transfer transcript digest differs from its canonical preimage"
                     .into(),
             );
         }
     }
-    Ok(())
+    Ok(missing)
 }
 /// Build a FASTPQ public input template for the supplied block witness.
 #[must_use]
@@ -1077,6 +1100,8 @@ where
                 .map_err(|source| TranscriptBatchError::TransferWitness { source })?,
         )
     };
+    #[cfg(debug_assertions)]
+    debug_assert_precomputed_transfer_transcript_digests(&transcripts);
     finalize_transfer_transcripts_serial(&mut transcripts);
     let mut batch = TransitionBatch::new(parameter_set, public_inputs_from_dto(&public_inputs));
     if let Some((old_root, new_root)) = transfer_roots {
@@ -1425,10 +1450,12 @@ mod tests {
     use std::{collections::BTreeMap, num::NonZeroU64};
     #[test]
     fn authority_digest_matches_known_vector() {
+        // BLAKE2b-256 over the authority domain and the first 58 bytes of the
+        // transfer preimage below, with the final byte's low bit set.
         let digest = authority_digest(&ALICE_ID);
         assert_eq!(
             hex::encode(digest.as_ref()),
-            "e1e0bb25f044ba013bfb99711a2f409472d1f941b68e6716a677ac6d1bcd5fcb"
+            "5947c88bf7d6f221228b2e47d986cb1282fc8166260d9bde82fa85bada07f6f9"
         );
     }
     #[test]
@@ -1470,27 +1497,26 @@ mod tests {
         assert_eq!(
             hex::encode(&encoded_preimage),
             concat!(
-                "000000004a2100000000000000010001ce017f01a4016c019d01ce017e01a401",
-                "b1012501e201e3016b01db016301ea01330107013e0175019001ac0192018101",
-                "6a01e101e8016101b70104018b0103000000004a210000000000000001000104",
-                "01ff015b01810104016d01dc01cf011901e201e4015101c4015d01fb016f0153",
-                "0175019d014e01b3010f01a201ef01a801070128014d011c01c30130011601a1",
-                "0158016b019b01e10164014b01040188019a018801c0018e0140011501440501",
-                "0000002a04000000001111111111111111111111111111111111111111111111",
-                "111111111111111111",
+                "32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed2",
+                "84a678cf12e5f953624d128951abaa77e534eafebe148a5c3745320000000000",
+                "000004018f3254c9ee0cc6432fad3085555d1fc4a539d6520450821964d49b96",
+                "4a0c8a2c9a59a502be9c2596ea8145402972ed9f01a10158016b019b01e10164",
+                "014b01040188019a018801c0018e01400115014405010000002a040000000011",
+                "11111111111111111111111111111111111111111111111111111111111111",
             )
         );
         let raw_digest = halo2_poseidon::hash_bytes(&encoded_preimage);
         assert_eq!(
             hex::encode(raw_digest),
-            "f34ee22cc4cd0b2ea90f03d303ce3c92ac5172d067a663cf2c687de7b95c2f1c"
+            "66d9c755ae7262ab9e93a7e5a91098fdb9191174aee82c13a04e4899b4bc1b1d"
         );
         let digest = poseidon_preimage_digest(&delta, &batch_hash);
         assert_eq!(digest, Hash::prehashed(raw_digest));
-        // Hash reserves the low bit of its final byte for its nonzero invariant.
+        // The first digest already has its nonzero marker. A second call
+        // exercises setting the bit on a field result ending in 0x0a.
         assert_eq!(
-            hex::encode(digest.as_ref()),
-            "f34ee22cc4cd0b2ea90f03d303ce3c92ac5172d067a663cf2c687de7b95c2f1d"
+            hex::encode(poseidon_preimage_digest(&delta, &Hash::prehashed([0x15; 32])).as_ref()),
+            "7ff7175ede752c3ccef8419198ce3595eecd6ceccb5537947594b22a04e5480b"
         );
     }
     #[test]

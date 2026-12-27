@@ -26,7 +26,7 @@ fn standard_launcher_qualifies_and_supervises_governance_dag_service_adapters() 
         .expect("launcher eventually shares the embedded SoraFS node");
     // Startup preparation owns the opened State until activation admits providers.
     let state_open = compact_source
-        .find("Box::pin(PreparedStartup::prepare(config,genesis)).await?")
+        .find("Box::pin(PreparedStartup::prepare(config,genesis,runtime_deps.sumeragi_pq_finality.as_deref(),)).await?")
         .expect("launcher prepares persistent state before provider activation");
     assert!(
         state_open < qualification

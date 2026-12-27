@@ -1,5 +1,6 @@
 //! Offline minting, inspection, and revocation tooling for SoraNet admission tokens.
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use iroha_fs::FileMetadata;
 use norito::json::{self, Value};
 use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 use soranet_pq::MlDsaSuite;
@@ -10,7 +11,7 @@ use soranet_relay::token_tool::{
 };
 use std::{
     fmt,
-    fs::{self, File, Metadata as FsMetadata, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     process,
@@ -23,11 +24,11 @@ const DEFAULT_TTL_SECS: u64 = 900;
 const ADMISSION_TOKEN_V1_FIXED_FRAME_BYTES: usize = 4 + 1 + 1 + 8 + 8 + 32 + 32 + 16 + 32 + 2;
 const ADMISSION_TOKEN_V1_MAX_FILE_BYTES: usize =
     ADMISSION_TOKEN_V1_FIXED_FRAME_BYTES + u16::MAX as usize;
-// ML-DSA-87 is the largest suite supported by this CLI. Keep these literals
-// source-coupled to `MlDsaSuite` with the boundary test below so backend width
-// changes cannot silently widen file-backed inputs.
-const ML_DSA_MAX_PUBLIC_KEY_BYTES_V1: usize = 2_592;
-const ML_DSA_MAX_SECRET_KEY_BYTES_V1: usize = 4_896;
+// Relays accept ML-DSA-44 only. Keep these literals source-coupled to
+// `MlDsaSuite` with the boundary test below so backend width changes cannot
+// silently widen file-backed inputs.
+const ML_DSA_MAX_PUBLIC_KEY_BYTES_V1: usize = 1_312;
+const ML_DSA_MAX_SECRET_KEY_BYTES_V1: usize = 2_560;
 const ML_DSA_MAX_PUBLIC_KEY_HEX_BYTES_V1: usize = ML_DSA_MAX_PUBLIC_KEY_BYTES_V1 * 2;
 const ML_DSA_MAX_SECRET_KEY_HEX_BYTES_V1: usize = ML_DSA_MAX_SECRET_KEY_BYTES_V1 * 2;
 // Key files are single-value operator artifacts. This corridor preserves trim
@@ -67,80 +68,31 @@ impl Drop for SecretBytes {
         self.clear();
     }
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const TOKEN_FILE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-compile_error!("SoraNet admission-token file loading requires a defined no-follow flag");
-#[cfg(unix)]
-type TokenFileIdentity = (u64, u64);
 #[cfg(windows)]
-type TokenFileIdentity = (Option<u32>, Option<u64>);
-#[cfg(not(any(unix, windows)))]
-type TokenFileIdentity = ();
-#[cfg(unix)]
-fn token_file_identity(metadata: &FsMetadata) -> TokenFileIdentity {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
-}
-#[cfg(windows)]
-fn token_file_identity(metadata: &FsMetadata) -> TokenFileIdentity {
-    use std::os::windows::fs::MetadataExt as _;
-    (metadata.volume_serial_number(), metadata.file_index())
-}
-#[cfg(not(any(unix, windows)))]
-fn token_file_identity(_metadata: &FsMetadata) -> TokenFileIdentity {}
-#[cfg(unix)]
-const fn token_file_identity_available(_identity: TokenFileIdentity) -> bool {
-    true
-}
-#[cfg(windows)]
-const fn token_file_identity_available(identity: TokenFileIdentity) -> bool {
-    identity.0.is_some() && identity.1.is_some()
-}
-#[cfg(not(any(unix, windows)))]
-const fn token_file_identity_available(_identity: TokenFileIdentity) -> bool {
-    false
-}
-#[cfg(windows)]
-fn token_file_is_reparse_point(metadata: &FsMetadata) -> bool {
+fn token_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
-fn token_file_is_reparse_point(_metadata: &FsMetadata) -> bool {
+fn token_file_is_reparse_point(_metadata: &FileMetadata) -> bool {
     false
 }
 fn validate_token_file_metadata(
-    metadata: &FsMetadata,
+    metadata: &FileMetadata,
     artifact: &str,
     expected_private_owner: Option<u32>,
 ) -> io::Result<()> {
+    #[cfg(not(unix))]
+    if expected_private_owner.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private token-file owner checks require Unix custody",
+        ));
+    }
     if metadata.file_type().is_symlink()
         || token_file_is_reparse_point(metadata)
         || !metadata.file_type().is_file()
-        || !token_file_identity_available(token_file_identity(metadata))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -171,7 +123,9 @@ fn current_process_owner_uid() -> io::Result<u32> {
 fn open_token_file_direct(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut options = OpenOptions::new();
-    options.read(true).custom_flags(TOKEN_FILE_O_NOFOLLOW_FLAG);
+    options
+        .read(true)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     options.open(path)
 }
 #[cfg(windows)]
@@ -192,9 +146,9 @@ fn open_token_file_direct(_path: &Path) -> io::Result<File> {
     ))
 }
 #[cfg(unix)]
-fn token_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn token_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    token_file_identity(left) == token_file_identity(right)
+    left.identity() == right.identity()
         && left.len() == right.len()
         && left.mtime() == right.mtime()
         && left.mtime_nsec() == right.mtime_nsec()
@@ -203,17 +157,17 @@ fn token_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool 
         && left.mode() == right.mode()
 }
 #[cfg(windows)]
-fn token_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn token_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
-    token_file_identity_available(token_file_identity(left))
-        && token_file_identity(left) == token_file_identity(right)
+    left.identity() == right.identity()
+        && left.links() == right.links()
         && left.file_size() == right.file_size()
         && left.last_write_time() == right.last_write_time()
         && left.creation_time() == right.creation_time()
         && left.file_attributes() == right.file_attributes()
 }
 #[cfg(not(any(unix, windows)))]
-fn token_file_metadata_unchanged(_left: &FsMetadata, _right: &FsMetadata) -> bool {
+fn token_file_metadata_unchanged(_left: &FileMetadata, _right: &FileMetadata) -> bool {
     false
 }
 #[cfg(test)]
@@ -317,7 +271,7 @@ fn read_bounded_direct_file_with_owner(
     artifact: &str,
     expected_private_owner: Option<u32>,
 ) -> io::Result<Vec<u8>> {
-    let before = fs::symlink_metadata(path)?;
+    let before = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&before, artifact, expected_private_owner)?;
     let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
     if before.len() > maximum_u64 {
@@ -332,7 +286,7 @@ fn read_bounded_direct_file_with_owner(
     #[cfg(test)]
     replace_token_file_for_test(path)?;
     let mut file = open_token_file_direct(path)?;
-    let opened = file.metadata()?;
+    let opened = FileMetadata::of(&file)?;
     validate_token_file_metadata(&opened, artifact, expected_private_owner)?;
     if !token_file_metadata_unchanged(&before, &opened) {
         return Err(io::Error::new(
@@ -369,8 +323,8 @@ fn read_bounded_direct_file_with_owner(
             format!("{artifact} grew while being read or exceeds its {maximum}-byte limit"),
         ));
     }
-    let after_file = file.metadata()?;
-    let after_path = fs::symlink_metadata(path)?;
+    let after_file = FileMetadata::of(&file)?;
+    let after_path = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&after_file, artifact, expected_private_owner)?;
     validate_token_file_metadata(&after_path, artifact, expected_private_owner)?;
     if !token_file_metadata_unchanged(&opened, &after_file)
@@ -429,8 +383,6 @@ struct MintArgs {
     format: OutputFormat,
     #[arg(long)]
     output: Option<PathBuf>,
-    #[arg(long, value_enum, default_value_t = SuiteArg::MlDsa44)]
-    suite: SuiteArg,
 }
 #[derive(Args, Debug)]
 struct InspectArgs {
@@ -465,21 +417,8 @@ enum OutputFormat {
     Json,
     Base64,
     Hex,
-}
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum SuiteArg {
-    MlDsa44,
-    MlDsa65,
-    MlDsa87,
-}
-impl From<SuiteArg> for MlDsaSuite {
-    fn from(value: SuiteArg) -> Self {
-        match value {
-            SuiteArg::MlDsa44 => MlDsaSuite::MlDsa44,
-            SuiteArg::MlDsa65 => MlDsaSuite::MlDsa65,
-            SuiteArg::MlDsa87 => MlDsaSuite::MlDsa87,
-        }
-    }
+    /// The raw frame that `inspect` and `revoke --token-file` read.
+    Binary,
 }
 fn main() {
     if let Err(err) = run() {
@@ -523,10 +462,10 @@ fn command_mint(args: MintArgs) -> Result<(), String> {
             .checked_add(Duration::from_secs(ttl))
             .ok_or_else(|| "expiry timestamp overflowed SystemTime".to_owned())?
     };
-    let suite: MlDsaSuite = args.suite.into();
     let issuer_secret = load_secret_hex_source(&args.issuer_secret_file)?;
     let request = MintRequest {
-        suite,
+        // Relays accept no other suite.
+        suite: MlDsaSuite::MlDsa44,
         issuer_public_key: &issuer_public,
         issuer_secret_key: issuer_secret.as_slice(),
         relay_id,
@@ -562,7 +501,7 @@ fn command_revoke(args: RevokeArgs) -> Result<(), String> {
         bundle.metadata.token_id
     };
     let inserted = if args.dry_run {
-        let mut list = RevocationList::load_or_default(&args.list)
+        let mut list = RevocationList::load(&args.list)
             .map_err(|err| format!("failed to load {}: {err}", args.list.display()))?;
         list.insert(token_id)
             .map_err(|err| format!("failed to preview revocation: {err}"))?
@@ -669,6 +608,7 @@ fn render_bundle(bundle: &TokenBundle, format: OutputFormat) -> Result<SecretByt
             text.push('\n');
             text
         }
+        OutputFormat::Binary => return Ok(SecretBytes::new(bundle.token.encode())),
     };
     Ok(SecretBytes::new(text.into_bytes()))
 }
@@ -756,12 +696,15 @@ fn write_owner_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(TOKEN_FILE_O_NOFOLLOW_FLAG)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags())
         .open(path)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    let opened = file.metadata()?;
-    let path_metadata = fs::symlink_metadata(path)?;
+    if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+        // A part of a token is useless, and it would block the next attempt.
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    let opened = FileMetadata::of(&file)?;
+    let path_metadata = FileMetadata::symlink_metadata(path)?;
     validate_token_file_metadata(&opened, "admission-token output", Some(owner))?;
     validate_token_file_metadata(&path_metadata, "admission-token output", Some(owner))?;
     if !token_file_metadata_unchanged(&opened, &path_metadata) {
@@ -1002,20 +945,10 @@ mod tests {
         assert_eq!(secret.0.capacity(), 64);
     }
     #[test]
-    fn key_file_limits_match_largest_supported_mldsa_suite() {
-        let suites = [
-            MlDsaSuite::MlDsa44,
-            MlDsaSuite::MlDsa65,
-            MlDsaSuite::MlDsa87,
-        ];
-        assert_eq!(
-            suites.iter().copied().map(MlDsaSuite::public_key_len).max(),
-            Some(ML_DSA_MAX_PUBLIC_KEY_BYTES_V1)
-        );
-        assert_eq!(
-            suites.iter().copied().map(MlDsaSuite::secret_key_len).max(),
-            Some(ML_DSA_MAX_SECRET_KEY_BYTES_V1)
-        );
+    fn key_file_limits_match_the_suite_of_the_relays() {
+        let suite = MlDsaSuite::MlDsa44;
+        assert_eq!(suite.public_key_len(), ML_DSA_MAX_PUBLIC_KEY_BYTES_V1);
+        assert_eq!(suite.secret_key_len(), ML_DSA_MAX_SECRET_KEY_BYTES_V1);
     }
     #[test]
     fn key_files_accept_exact_payload_and_whitespace_limits() {
@@ -1071,12 +1004,25 @@ mod tests {
             assert!(error.contains("first-release limit"), "{error}");
         }
         let excessive_padding = dir.path().join("excessive-padding.hex");
-        let mut text = "ef".repeat(MlDsaSuite::MlDsa44.public_key_len());
+        // One byte less of the key keeps the file within its size limit.
+        let mut text = "ef".repeat(MlDsaSuite::MlDsa44.public_key_len() - 1);
         text.push_str(&" ".repeat(ML_DSA_KEY_FILE_MAX_SURROUNDING_WHITESPACE_BYTES_V1 + 1));
         fs::write(&excessive_padding, text).expect("write excessive padding");
         let error = load_public_hex_source(None, Some(&excessive_padding))
             .expect_err("surrounding whitespace limit + 1 must fail");
         assert!(error.contains("surrounding whitespace bytes"), "{error}");
+    }
+    /// The flag has a different value on ARM Linux, so the open itself must refuse, without the checks
+    /// around it.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_open_of_a_token_file_refuses_a_symlink() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (target, link) = (dir.path().join("target"), dir.path().join("link"));
+        std::fs::write(&target, b"ab").expect("target");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(open_token_file_direct(&target).is_ok());
+        assert!(open_token_file_direct(&link).is_err());
     }
     #[cfg(unix)]
     #[test]
@@ -1204,6 +1150,18 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn a_minted_binary_token_can_be_inspected() {
+        let frame = encoded_token_fixture();
+        let bundle = inspect_token(&frame).expect("inspect fixture token");
+        let output = render_bundle(&bundle, OutputFormat::Binary).expect("render");
+        let dir = tempdir().expect("tmp");
+        let path = dir.path().join("minted.token");
+        write_secret_output(Some(&path), output.as_slice()).expect("write");
+        let read = read_admission_token_source(&path).expect("read");
+        assert_eq!(read.as_slice(), frame);
+    }
+    #[cfg(unix)]
+    #[test]
     fn token_file_limit_accepts_exact_and_rejects_plus_one() {
         assert_eq!(ADMISSION_TOKEN_V1_MAX_FILE_BYTES, 65_671);
         let dir = tempdir().expect("tmp");
@@ -1262,6 +1220,23 @@ mod tests {
             Some((configured.clone(), replacement));
         let error = read_admission_token_file(&configured).expect_err("path replacement must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn public_key_reader_rejects_equal_byte_replacement_and_keeps_tokens_private() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("issuer");
+        let replacement = dir.path().join("replacement");
+        fs::write(&path, b"abcd").unwrap();
+        fs::write(&replacement, b"abcd").unwrap();
+        let read = || read_bounded_direct_file(&path, 4, "issuer public key");
+        assert_eq!(read().unwrap(), b"abcd");
+        *TOKEN_FILE_READ_REPLACEMENT.lock().unwrap() = Some((path.clone(), replacement));
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_admission_token_file(&path).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
     #[cfg(unix)]
     #[test]

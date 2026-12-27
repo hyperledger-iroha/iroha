@@ -1,4 +1,5 @@
 //! Tests for truncated payloads and checksum mismatches.
+use super::stream::stream_frames;
 use iroha_schema::IntoSchema;
 use norito::{decode_from_bytes, to_bytes};
 #[test]
@@ -25,8 +26,7 @@ fn checksum_mismatch_detected() {
     );
 }
 #[test]
-fn truncated_compressed_payload_yields_length_mismatch() {
-    // Ensure compression is enabled in default features; the helper will decode either form.
+fn truncated_stream_payload_is_rejected() {
     #[derive(
         Debug,
         PartialEq,
@@ -38,14 +38,12 @@ fn truncated_compressed_payload_yields_length_mismatch() {
     #[norito_schema(name = "norito.test.truncation.Blob")]
     struct Blob(Vec<u8>);
     let v = Blob((0..8192u32).map(|i| (i as u8).wrapping_mul(31)).collect());
-    let mut bytes = norito::to_compressed_bytes(&v, Some(norito::CompressionConfig::default()))
-        .expect("encode compressed");
-    // Truncate near the end to simulate a broken compressed stream.
-    bytes.truncate(bytes.len() - 7);
-    let err = decode_from_bytes::<Blob>(&bytes).expect_err("truncation should error");
-    match err {
-        norito::Error::LengthMismatch => {}
-        norito::Error::Io(_) => {}
-        other => panic!("unexpected error: {other:?}"),
+    for mut bytes in stream_frames(&v) {
+        bytes.truncate(bytes.len() - 7);
+        let err = decode_from_bytes::<Blob>(&bytes).expect_err("truncation should error");
+        assert!(
+            matches!(err, norito::Error::LengthMismatch | norito::Error::Io(_)),
+            "unexpected error: {err:?}"
+        );
     }
 }

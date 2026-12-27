@@ -123,7 +123,8 @@ class SourceKeeper:
     This owner is synchronous; overlapping readers are refused.
     """
 
-    def __init__(self, root: Path, *, maximum_members: int = 1_000_000, native_module=None):
+    def __init__(self, root: Path, *, maximum_members: int = 1_000_000, native_module=None,
+                 prepare_directories: Iterable[str] = ()):
         self.root = Path(root)
         if not self.root.is_absolute() or Path(os.path.abspath(root)) != self.root:
             raise SourceCustodyError("source root must be absolute and normalized")
@@ -159,21 +160,43 @@ class SourceKeeper:
                     raise SourceCustodyError("source ancestry is not a real directory")
             if self._native is not None:
                 self._native.require_local_ntfs(self.root, self.originals[self.root])
+                # The first open of a freshly populated NTFS directory can deliver
+                # its pending last-write notification. Pin known directories from
+                # the root down before arming the watches. Keep those same handles
+                # through capture and revalidation, including the initial check.
+                for index, relative in enumerate(prepare_directories):
+                    if index >= self.maximum_members:
+                        raise SourceCustodyError("source census exceeds its member bound")
+                    path = self._path(relative)
+                    if not self._retain_parents(path):
+                        continue
+                    try:
+                        metadata = self._io_path(path).lstat()
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(metadata.st_mode):
+                        self._retain(path)
                 # These handles are never reset. The parent covers root-only ACL
                 # or metadata changes, which a subtree watch does not report.
-                self.watches.append(self._native.ChangeLatch(self.root, recursive=True))
-                self.watches.append(self._native.ChangeLatch(self.root.parent, recursive=False))
+                self.watches.append(self._native.ChangeLatch(self._io_path(self.root), recursive=True))
+                self.watches.append(self._native.ChangeLatch(self._io_path(self.root.parent), recursive=False))
             self.revalidate()
         except BaseException:
             self.close()
             raise
+
+    def _io_path(self, path: Path) -> Path:
+        """Open normalized local NTFS names beyond MAX_PATH while keeping logical keys."""
+        if self._native is not None and len(path.drive) == 2:
+            return Path("\\\\?\\" + str(path))
+        return path
 
     def _retain(self, path: Path, *, ancestor: bool = False):
         if path in self.originals:
             return self.originals[path]
         if len(self.originals) >= self.maximum_members * 2 + len(self.root.parents) + 1:
             raise SourceCustodyError("source original ancestry exceeds its bounded inventory")
-        original = self._original_type(path, ancestor=ancestor)
+        original = self._original_type(self._io_path(path), ancestor=ancestor)
         self.originals[path] = original
         return original
 
@@ -186,6 +209,18 @@ class SourceKeeper:
         if selected == self.root or not selected.is_relative_to(self.root):
             raise SourceCustodyError("source member escapes its retained root")
         return selected
+
+    def _retain_parents(self, path: Path) -> bool:
+        """Pin each real parent before descending, or retain the first absence."""
+        for parent in reversed(path.parents):
+            if parent.is_relative_to(self.root):
+                try:
+                    if self._retain(parent).kind != "directory":
+                        raise SourceCustodyError("source parent is not a real directory")
+                except FileNotFoundError:
+                    self.absent.add(parent)
+                    return False
+        return True
 
     def capture(self, paths: Iterable[str]) -> None:
         """Retain the supplied path set; this does not choose or hash a census."""
@@ -201,17 +236,7 @@ class SourceKeeper:
                     raise SourceCustodyError("source census exceeds its member bound")
             for relative in sorted(selected, key=os.fsencode):
                 path = self._path(relative)
-                missing_parent = False
-                for parent in reversed(path.parents):
-                    if parent.is_relative_to(self.root):
-                        try:
-                            if self._retain(parent).kind != "directory":
-                                raise SourceCustodyError("source parent is not a real directory")
-                        except FileNotFoundError:
-                            self.absent.add(parent)
-                            missing_parent = True
-                            break
-                if missing_parent:
+                if not self._retain_parents(path):
                     self.absent.add(path)
                     continue
                 try:
@@ -279,7 +304,7 @@ class SourceKeeper:
             for original in self.originals.values():
                 original.revalidate()
             for path in self.absent:
-                if os.path.lexists(path):
+                if os.path.lexists(self._io_path(path)):
                     raise SourceCustodyError("an absent source member appeared")
             self._check_latches()
         except BaseException:

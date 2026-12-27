@@ -33,8 +33,6 @@ structure Rekey where
   previous : List AccountId
   storedLabel : Label
   provenance : List Bool
-  signatory : Option Nat
-  keys : List Nat
 
 structure DomainRow where
   owner : AccountId

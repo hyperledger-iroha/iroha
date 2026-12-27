@@ -16,6 +16,17 @@ use std::{
     time::Duration,
 };
 
+/// Bound on each wait for a publication response after the blocker is released.
+///
+/// Before the release a refused publication must return while the fences are
+/// held, so those waits keep their 5 s bound: that bound is the property under
+/// test. After the release the publication runs to completion and
+/// `worker.join()` waits for it anyway, so this bound only stops a hung
+/// publication from blocking the test forever. A publication that writes the
+/// durable cursor journal and appends to Kura can take well over 5 s on a
+/// loaded machine, so the bound is generous.
+const POST_RELEASE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn original_writers_are_free(state: &State) -> bool {
     let fences = state.state_write_lock.try_lock().is_some()
         && state.state_commit_lock.try_lock().is_some()
@@ -174,11 +185,13 @@ fn check_original_index_contention(writer: bool) {
                     if commands.send(()).is_err() {
                         break;
                     }
-                    if let Ok(observation) = response_rx.recv_timeout(Duration::from_secs(5)) {
+                    if let Ok(observation) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT)
+                    {
                         observations.push(observation);
                     }
                 }
-            } else if let Ok(observation) = response_rx.recv_timeout(Duration::from_secs(5)) {
+            } else if let Ok(observation) = response_rx.recv_timeout(POST_RELEASE_RESPONSE_TIMEOUT)
+            {
                 observations.push(observation);
             }
         }

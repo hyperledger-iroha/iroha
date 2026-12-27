@@ -65,7 +65,7 @@ def _copy_fixture_tree(destination: Path) -> Path:
 def test_checked_in_inventory_seals_current_consumers() -> None:
     stats = checker.validate_manifest(ROOT, MANIFEST)
     assert stats.fixtures == 317
-    assert stats.tests == 711
+    assert stats.tests == 719
     entries = json.loads(MANIFEST.read_text(encoding="utf-8"))["source_files"]
     for boundary_test in (
         "data_refs_retain_canonical_decimal_text_across_the_host_word_boundary",

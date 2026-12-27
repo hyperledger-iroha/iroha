@@ -107,8 +107,7 @@ impl FastpqWitnessJob {
     pub(super) fn recover_next(
         &mut self,
         kura: &Kura,
-        proving: ProvingLimits,
-        verification: &ExecutionEffectVerificationLimits,
+        engine: &dyn FastpqProofEngine,
     ) -> Result<bool, DurableError> {
         if self.next_statement == self.source.leaves().len() {
             return Ok(false);
@@ -117,19 +116,19 @@ impl FastpqWitnessJob {
         let Some(artifact) = kura.read_fastpq_producer_record(key)? else {
             return Ok(false);
         };
+        let (proving, verification) = engine.limits();
         let mut prepared = source::prepare_for_verification(
             &self.source,
             self.next_statement,
             proving,
-            verification,
+            &verification,
         )?;
-        let verified = offline_compact::verify_quantity_ordinary_artifact(
+        let verified = engine.verify(
             &artifact,
             ExpectedExecutionEffects {
                 source: prepared.original.leaf(),
                 statement: prepared.expectations,
             },
-            verification,
             prepared.original.pool(),
             &mut prepared.reservation,
         )?;
@@ -190,12 +189,8 @@ mod tests {
         let key = position(&job).unwrap();
         let kura = store(1024);
         assert!(
-            !job.recover_next(
-                &kura,
-                ProvingLimits::default(),
-                &ExecutionEffectVerificationLimits::default()
-            )
-            .unwrap()
+            !job.recover_next(&kura, &RealProofEngine::with_defaults())
+                .unwrap()
         );
         assert_eq!(job.next_statement, 0);
         let bytes = b"not a verified proof";
@@ -204,11 +199,7 @@ mod tests {
         assert_eq!(receipt.reference().digest(), *Hash::new(bytes).as_ref());
         assert_eq!(receipt.reference().byte_len(), bytes.len() as u64);
         assert!(matches!(
-            job.recover_next(
-                &kura,
-                ProvingLimits::default(),
-                &ExecutionEffectVerificationLimits::default()
-            ),
+            job.recover_next(&kura, &RealProofEngine::with_defaults()),
             Err(DurableError::Verification(_))
         ));
         assert_eq!(job.next_statement, 0);
@@ -241,10 +232,7 @@ mod tests {
         let source_hash = job.block_hash();
         let key = position(&job).unwrap();
         let original = std::ptr::from_ref(job.source.entry(0).unwrap().effects());
-        let engine: Arc<dyn FastpqProofEngine> = Arc::new(RealProofEngine {
-            proving: ProvingLimits::default(),
-            verification: ExecutionEffectVerificationLimits::default(),
-        });
+        let engine: Arc<dyn FastpqProofEngine> = Arc::new(RealProofEngine::with_defaults());
         let output = prove_entry(&engine, &job).expect("actual canonical full-effect producer");
         let completed = FastpqCompletedEntry {
             job,
@@ -311,21 +299,13 @@ mod tests {
         assert_eq!(position(&recovered).unwrap(), key);
         assert!(
             recovered
-                .recover_next(
-                    kura,
-                    ProvingLimits::default(),
-                    &ExecutionEffectVerificationLimits::default()
-                )
+                .recover_next(kura, &RealProofEngine::with_defaults())
                 .unwrap()
         );
         assert_eq!(recovered.next_statement, 1);
         assert!(
             !recovered
-                .recover_next(
-                    kura,
-                    ProvingLimits::default(),
-                    &ExecutionEffectVerificationLimits::default()
-                )
+                .recover_next(kura, &RealProofEngine::with_defaults())
                 .unwrap()
         );
     }

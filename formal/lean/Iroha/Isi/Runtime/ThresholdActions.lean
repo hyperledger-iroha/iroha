@@ -35,6 +35,7 @@ def beaconGuards (c : Crypto) (cert : Cert) (s : State) : Guards :=
      (b.activated.isNone && b.retired.isNone && b.session == cert.session && b.transcript == cert.transcript &&
        b.network == cert.network, .policy),
      ((s.beacons cert.session).isNone, .alreadyExists), (s.authority.isSome, .policy),
+     (s.authority.any (fun a => a.beacon != .pqV1), .policy),
      (s.authority.any (fun a => authorityOk b a (s.roster.getD []) s), .policy),
      (s.authority.any (fun a => if s.activeBeacon.isNone then bootstrapOk c b a (s.roster.getD [])
         else successorOk c b a s), .policy)]

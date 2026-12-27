@@ -137,6 +137,7 @@ fn private_predecessor_schedules_match_the_complete_four_source_fold() {
                 None,
                 &entropy,
                 purpose,
+                None,
             ),
             Err("generator source dimension")
         ));
@@ -150,6 +151,7 @@ fn private_predecessor_schedules_match_the_complete_four_source_fold() {
                 incoming,
                 &entropy,
                 purpose,
+                None,
             )
             .unwrap();
             let all = if joined {
@@ -175,7 +177,15 @@ fn private_predecessor_schedules_match_the_complete_four_source_fold() {
             let [mut wrong, other] = parents;
             wrong.g = other.g;
             assert!(matches!(
-                prove_predecessors(&gens, relation, [wrong, other], incoming, &entropy, purpose),
+                prove_predecessors(
+                    &gens,
+                    relation,
+                    [wrong, other],
+                    incoming,
+                    &entropy,
+                    purpose,
+                    None
+                ),
                 Err("wallet predecessor generator claim")
             ));
         }

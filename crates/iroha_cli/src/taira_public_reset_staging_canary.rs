@@ -50,6 +50,9 @@ pub(super) struct StageCanary {
     /// Independently selected canonical faucet authority.
     #[arg(long)]
     faucet_authority: String,
+    /// The faucet authority's exact canonical public key; it must bind `--faucet-authority`.
+    #[arg(long)]
+    faucet_authority_public_key: String,
     /// Independently selected canonical fee asset definition.
     #[arg(long)]
     faucet_asset_id: String,
@@ -146,6 +149,7 @@ struct StageIdentityV1 {
     executable: FileIdentityV1,
     journal_lock: FileIdentityV1,
     faucet_authority: String,
+    faucet_authority_public_key: String,
     faucet_asset_id: String,
     faucet_amount: String,
     fee_payment: FeePaymentIntent,
@@ -987,6 +991,7 @@ impl StageCanary {
         .selection()?;
         let faucet = crate::taira::parse_write_canary_faucet_policy(
             Some(&self.faucet_authority),
+            Some(&self.faucet_authority_public_key),
             Some(&self.faucet_asset_id),
             Some(&self.faucet_amount),
             "faucet",
@@ -1028,6 +1033,7 @@ impl StageCanary {
             executable: FileIdentityV1::from_pin(&executable)?,
             journal_lock: FileIdentityV1::from_pin(&lock.0)?,
             faucet_authority: self.faucet_authority.clone(),
+            faucet_authority_public_key: self.faucet_authority_public_key.clone(),
             faucet_asset_id: self.faucet_asset_id.clone(),
             faucet_amount: self.faucet_amount.clone(),
             fee_payment: fee_payment.clone(),
@@ -1248,6 +1254,7 @@ mod tests {
             fee_payment: FeePaymentIntent::authority(Vec::new(), None),
             faucet_policy: iroha::client::AccountFaucetPolicyV1::try_new(
                 account,
+                key.public_key().clone(),
                 crate::taira::DEFAULT_GAS_ASSET_ID.parse().expect("asset"),
                 "1".parse().expect("amount"),
             )

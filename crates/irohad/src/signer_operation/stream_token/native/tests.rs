@@ -10,7 +10,7 @@ use sorafs_manifest::signer::stream_token_evidence::{
     SignerStreamTokenObservationExpectedV1, SignerStreamTokenObservationPhaseV1,
     verify_stream_token_signer_current_evidence_v1,
 };
-use std::{fs, time::SystemTime};
+use std::time::SystemTime;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -40,9 +40,7 @@ fn write(path: &Path, bytes: &[u8]) {
         .unwrap();
 }
 fn config(fixture: &Fixture) -> (tempfile::TempDir, actual::SorafsStorage) {
-    let parent = std::env::current_dir().unwrap().join("target");
-    fs::create_dir_all(&parent).unwrap();
-    let dir = tempfile::tempdir_in(parent).unwrap();
+    let dir = crate::runtime_credential::credential_fixture_directory(".stream-token-signer-");
     let private = iroha_fs::PrivateDirectory::open_or_create(dir.path().join("private")).unwrap();
     let root = private.path().to_path_buf();
     for (name, seed) in [("role", 4), ("operator", 2), ("observer", 3)] {
@@ -296,6 +294,33 @@ fn native_constructor_rejects_wrong_operator_credential_and_substituted_record()
         .as_mut()
         .unwrap();
     native.operator_credential = correct;
+    let operator = native.operator.clone();
+    native.operator = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    Fixture::key(2).public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    assert!(
+        runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
+            .is_err()
+    );
+    let native = storage
+        .stream_tokens
+        .signer
+        .as_mut()
+        .unwrap()
+        .native
+        .as_mut()
+        .unwrap();
+    native.operator = operator;
     let mut record = fixture.record.clone();
     let index = record.len() - 1;
     record[index] ^= 1;
@@ -304,6 +329,45 @@ fn native_constructor_rejects_wrong_operator_credential_and_substituted_record()
         runtime::build_native_stream_token_runtime_v1(&storage, fixture.state.clone(), queue())
             .is_err()
     );
+}
+
+#[test]
+fn native_transactions_require_the_key_that_binds_the_operator() {
+    let fixture = Fixture::new_at(now_ms());
+    let build = |operator: AccountId| {
+        NativeTransactionsV1::new(
+            fixture.state.clone(),
+            queue(),
+            operator,
+            Fixture::key(2),
+            Fixture::key(3),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            Duration::from_secs(10),
+        )
+    };
+    assert!(build(AccountId::new(Fixture::key(2).public_key().clone())).is_ok());
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    Fixture::key(2).public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for operator in [
+        AccountId::new(Fixture::key(4).public_key().clone()),
+        multisig,
+    ] {
+        assert!(matches!(
+            build(operator),
+            Err(SignerOperationErrorV1::InvalidOperation)
+        ));
+    }
 }
 
 #[test]
@@ -534,8 +598,21 @@ fn native_current_authority_disappears_when_its_durable_qc_is_removed() {
     );
 }
 
+fn pending_native_transactions(
+    state: &State,
+    queue: &Queue,
+) -> Vec<iroha_core::tx::AcceptedTransaction<'static>> {
+    // The signer spends most of each interval verifying the last finalized
+    // phase. Avoid opening a full State view on every idle worker poll.
+    if queue.queued_len() == 0 {
+        return Vec::new();
+    }
+    queue.all_transactions(&state.view()).collect()
+}
+
 fn commit_native_with_timing(
     fixture: &mut Fixture,
+    queue: &Queue,
     signed: iroha_data_model::transaction::SignedTransaction,
     scenario: &str,
     sequence: usize,
@@ -587,11 +664,18 @@ fn commit_native_with_timing(
         }
     };
     let transaction_expiry = signed.creation_time() + signed.time_to_live().unwrap();
+    let entrypoint = signed.hash_as_entrypoint();
     let begin_elapsed_ms = started.elapsed().as_millis();
     let requested_block_time_ms = now_ms();
     let executed = fixture.commit_signed(signed, requested_block_time_ms);
     let finish_elapsed_ms = started.elapsed().as_millis();
     let finished_at_ms = now_ms();
+    if executed {
+        // Mirror native post-commit cleanup. A later poll must not retain and
+        // rescan every previous signed phase while the next deadline runs.
+        assert!(fixture.state.has_committed_entrypoint(entrypoint));
+        assert_eq!(queue.remove_committed_hashes_for_testing([entrypoint]), 1);
+    }
     // Successful signing has 22 instructions; recovery and the issuer add fresh Checks.
     // Bound diagnostic output while always including the first failed execution.
     if sequence <= 32 || !executed {
@@ -652,16 +736,13 @@ fn issue_and_recover(token_lifetime_secs: u64) {
     let worker = std::thread::spawn(move || {
         let mut applied = std::collections::HashSet::new();
         while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-            let transactions = {
-                let view = state.view();
-                queue.all_transactions(&view).collect::<Vec<_>>()
-            };
-            for tx in transactions {
+            for tx in pending_native_transactions(&state, &queue) {
                 let signed = tx.external().unwrap().clone();
                 if applied.insert(signed.hash()) {
                     assert!(
                         commit_native_with_timing(
                             &mut fixture,
+                            &queue,
                             signed,
                             "native_issue_and_recovery",
                             applied.len(),
@@ -729,8 +810,9 @@ fn native_production_issuer_releases_verifiable_cid_token_and_rechecks_revocatio
     // operations and durable 3-of-4 validator finality. It does not qualify the separate HTTP
     // operator authentication or deployment-owned gateway quota/sequencer/reputation services.
     let mut fixture = Fixture::new_at(now_ms() - 5_000);
-    let (_directory, mut storage) = config(&fixture);
-    storage.stream_tokens.default_ttl_secs = 60;
+    // The worker executes each signed phase through real consensus. Use the
+    // configured lifetime so a loaded host can complete all checks before expiry.
+    let (_directory, storage) = config(&fixture);
     let state = fixture.state.clone();
     let queue = queue();
     let runtime =
@@ -757,11 +839,7 @@ fn native_production_issuer_releases_verifiable_cid_token_and_rechecks_revocatio
         let mut applied = std::collections::HashSet::new();
         let mut actions = Vec::new();
         while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-            let transactions = {
-                let view = state.view();
-                queue.all_transactions(&view).collect::<Vec<_>>()
-            };
-            for tx in transactions {
+            for tx in pending_native_transactions(&state, &queue) {
                 let signed = tx.external().unwrap().clone();
                 if applied.insert(signed.hash()) {
                     let Executable::Instructions(instructions) = signed.instructions() else {
@@ -777,6 +855,7 @@ fn native_production_issuer_releases_verifiable_cid_token_and_rechecks_revocatio
                     }
                     assert!(commit_native_with_timing(
                         &mut fixture,
+                        &queue,
                         signed,
                         "native_production_issuer",
                         applied.len(),
@@ -826,7 +905,10 @@ fn native_production_issuer_releases_verifiable_cid_token_and_rechecks_revocatio
         token.body.requests_per_minute,
         storage.stream_tokens.default_requests_per_minute
     );
-    assert_eq!(token.body.ttl_epoch - token.body.issued_at, 60);
+    assert_eq!(
+        token.body.ttl_epoch - token.body.issued_at,
+        iroha_config::parameters::defaults::sorafs::storage::tokens::DEFAULT_TTL_SECS
+    );
     assert_eq!(
         actions
             .iter()

@@ -517,6 +517,58 @@ fn original_credentials_command_decode_refusal_has_no_publication_and_retries() 
 }
 
 #[test]
+fn credentials_must_leave_a_full_seat_response_block() {
+    let (mut chain, owner_key, command) = original_preparation();
+    let owner = AccountId::new(owner_key.public_key().clone());
+    let (_, authorization) = current_authority(&chain.state().view()).unwrap();
+    let cutoff = authorization.last_height;
+    let before = chain
+        .state()
+        .view()
+        .world()
+        .validator_committee_transitions()
+        .get(&2)
+        .unwrap()
+        .clone();
+    assert!(before.credentials.is_none());
+    assert!(chain.height() < cutoff - 2);
+    for height in [cutoff - 2, cutoff - 1] {
+        while chain.height() + 1 < height {
+            let next = chain.height() + 1;
+            chain.commit_at(next * 1_000, Vec::new());
+            assert_eq!(chain.height(), next);
+        }
+        // Discard the successful B−2 overlay. The same installed DKG and
+        // exact target owner must not start a new challenge one block later.
+        let proposal = chain.proposal(Some(height * 1_000), Vec::new());
+        let mut block = chain.state().block(proposal.header());
+        let mut tx = block.transaction();
+        let result = tx.apply_validator_committee_operation(&owner, command.clone());
+        if height == cutoff - 2 {
+            result.unwrap();
+            assert!(
+                tx.world
+                    .validator_committee_transitions
+                    .get(&2)
+                    .unwrap()
+                    .credentials
+                    .is_some()
+            );
+        } else {
+            assert!(
+                matches!(result, Err(Attempt::Rejected(reason))
+                    if reason.contains("a full block for seat readiness")),
+                "new credentials must leave a full block for seat readiness"
+            );
+            assert_eq!(
+                tx.world.validator_committee_transitions.get(&2),
+                Some(&before)
+            );
+        }
+    }
+}
+
+#[test]
 fn original_credentials_authority_refusal_keeps_command_and_same_source_retry() {
     let (mut chain, owner_key, command) = original_preparation();
     let before = chain
@@ -615,6 +667,37 @@ fn malformed_committee_command_is_terminal_and_never_installs_credentials() {
     assert!(tx.world.validator_committee_transitions.is_empty());
     drop(tx);
     assert!(block.world.validator_committee_transitions.is_empty());
+}
+
+/// The PQ direction is in `sumeragi::pq_beacon::tests::rotation::refusals`.
+#[test]
+fn threshold_epoch_refuses_a_pq_seat_acknowledgement() {
+    use iroha_data_model::nexus::{AdmitPqSeatV1, PqSeatReadinessV1};
+    let (chain, owner_key) = original_incumbent();
+    let owner = AccountId::new(owner_key.public_key().clone());
+    let (_, authorization) = current_authority(&chain.state().view()).unwrap();
+    assert_eq!(authorization.beacon, BeaconEpochBindingV1::Bootstrap);
+    // No attempt is frozen at H2, so a missing protocol check would report that instead.
+    let command = ValidatorCommitteeOperationV1::AdmitPqSeat(AdmitPqSeatV1 {
+        transition_id: [1; 32],
+        target_epoch: 2,
+        readiness: PqSeatReadinessV1 {
+            validator_index: 0,
+            signature: vec![0; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES],
+        },
+    });
+    let proposal = chain.proposal(Some(2_000), Vec::new());
+    let mut block = chain.state().block(proposal.header());
+    let mut tx = block.transaction();
+    match tx.apply_validator_committee_operation(&owner, command) {
+        Err(Attempt::Rejected(reason)) => assert_eq!(
+            reason,
+            "committee command differs from the signed beacon protocol"
+        ),
+        other => panic!("a PQ command must be a completed refusal: {other:?}"),
+    }
+    assert!(!tx.is_execution_deferred());
+    assert!(tx.world.validator_committee_transitions.is_empty());
 }
 
 #[test]

@@ -69,12 +69,31 @@ fn public_account_cli_requires_explicit_phase_and_independent_trust() {
             "/runtime/coffee",
             "--issuer",
             "operator",
+            "--issuer-public-key",
+            "operator-key",
             "--asset-definition",
             DEFAULT_GAS_ASSET_ID,
             "--amount",
             "10"
         ])
         .is_ok()
+    );
+    // The issuer key is required: no faucet claim derives it from the issuer.
+    assert!(
+        TestCli::try_parse_from([
+            "account",
+            "faucet",
+            "prepare",
+            "--journal",
+            "/runtime/coffee",
+            "--issuer",
+            "operator",
+            "--asset-definition",
+            DEFAULT_GAS_ASSET_ID,
+            "--amount",
+            "10"
+        ])
+        .is_err()
     );
     assert!(
         TestCli::try_parse_from([

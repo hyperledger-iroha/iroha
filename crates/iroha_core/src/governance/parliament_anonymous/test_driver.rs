@@ -346,15 +346,34 @@ impl Driver {
 
     /// The same lifecycle driver with an exact alternate proposal, used by runtime G3 tests.
     pub(super) fn for_proposal(proposal: ProposalKind, risk: RiskTierV1) -> Self {
+        Self::for_purpose_and_proposal(candidate(), proposal, risk)
+    }
+
+    /// [`Self::for_proposal`] under an explicit purpose.
+    pub(super) fn for_purpose_and_proposal(
+        purpose: ParliamentBallotPurposeV1,
+        proposal: ProposalKind,
+        risk: RiskTierV1,
+    ) -> Self {
+        Self::for_policy_and_proposal(purpose, policy(), proposal, risk)
+    }
+
+    /// [`Self::for_purpose_and_proposal`] under an explicit frozen policy.
+    pub(super) fn for_policy_and_proposal(
+        purpose: ParliamentBallotPurposeV1,
+        policy: FrozenParliamentAttemptPolicyV1,
+        proposal: ProposalKind,
+        risk: RiskTierV1,
+    ) -> Self {
         let snapshot =
             AnonymousGovernanceAttemptV1::new_v1(ProposalContentId::derive_v1(&proposal), 0, risk);
         let expected = GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
             subject_id: proposal.governed_subject_id_v1().expect("proposal subject"),
         });
         let state = AnonymousParliamentAttemptStateV1::try_new(
-            candidate(),
+            purpose,
             snapshot,
-            policy(),
+            policy,
             proposal,
             expected,
             AnonymousAttemptOriginV1 {
@@ -624,7 +643,14 @@ impl Driver {
         driver.qualify();
         driver.register_initial();
         driver.advance_to_slot();
-        for body in pipeline() {
+        let bodies: Vec<_> = driver
+            .state
+            .policy()
+            .required_bodies
+            .iter()
+            .map(|entry| entry.body)
+            .collect();
+        for body in bodies.iter().copied() {
             if body != ParliamentBody::ConfirmationJury {
                 driver.answer(body, Answer::Primaries);
             }
@@ -636,9 +662,11 @@ impl Driver {
                 .all(|item| matches!(item, AnonymousLifecycleItemV1::CloseInvitations { .. })),
             "{closed:?}"
         );
-        assert_eq!(closed.len(), pipeline().len() - 1);
-        for body in public_bodies() {
-            driver.conclude_public(body);
+        assert_eq!(closed.len(), bodies.len() - 1);
+        for body in bodies {
+            if BodyDecisionModeV1::of(body) == BodyDecisionModeV1::PublicFinding {
+                driver.conclude_public(body);
+            }
         }
         driver.deliberate(ParliamentBody::PolicyJury);
         driver.assert_restores();

@@ -17,7 +17,18 @@ fn fixture(
     Vec<iroha_crypto::KeyPair>,
     Vec<PeerId>,
 ) {
-    let keys = adaptive_fixture_signing_keys(seats);
+    fixture_for(seats, Algorithm::BlsNormal)
+}
+
+fn fixture_for(
+    seats: u16,
+    algorithm: Algorithm,
+) -> (
+    AdaptiveBeaconFixture,
+    Vec<iroha_crypto::KeyPair>,
+    Vec<PeerId>,
+) {
+    let keys = adaptive_fixture_signing_keys_for(seats, algorithm);
     let roster = keys
         .iter()
         .map(|key| PeerId::new(key.public_key().clone()))
@@ -50,6 +61,114 @@ fn phases(fixture: &AdaptiveBeaconFixture) -> [Vec<u8>; 3] {
         deliveries,
         norito::encode_canonical(fixture.session.record()).unwrap(),
     ]
+}
+
+#[test]
+fn prepared_mldsa_banks_decode_all_original_frames_on_retry_without_late_allocation() {
+    let (fixture, _, roster) = fixture_for(4, Algorithm::MlDsa);
+    let session = fixture.session.adaptive_dkg.session;
+    let frames = phases(&fixture);
+    let pool = fixture_budget();
+    for width in [
+        1 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES,
+        iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
+    ] {
+        let (result, refused) =
+            refuse_one_layout_during(Layout::array::<u8>(width).unwrap(), || {
+                PreparedGlobalThresholdBeaconDkgInputsV1::new(session, &roster, &pool)
+            });
+        assert!(refused && result.is_err());
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    let mut inputs =
+        PreparedGlobalThresholdBeaconDkgInputsV1::new(session, &roster, &pool).unwrap();
+    let before = pool.reserved_bytes();
+    let error =
+        norito::core::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), || {
+            inputs.decode_commitments(&frames[0], norito::canonical_decode_limits(frames[0].len()))
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        GlobalThresholdBeaconInputErrorV1::Decode(PreparedDecodeError::Codec(ref original))
+            if original.kind() == DecodeAttemptErrorKind::EnclosingLimit
+    ));
+    assert!(inputs.commitments().is_none());
+    assert_eq!(pool.reserved_bytes(), before);
+    let replaced = frames[0].clone();
+    assert!(matches!(
+        inputs.decode_commitments(&replaced, norito::canonical_decode_limits(replaced.len())),
+        Err(GlobalThresholdBeaconInputErrorV1::SourceChanged)
+    ));
+    let blocker = pool.try_reserve_bytes(pool.limit_bytes() - before).unwrap();
+    let mut graph = None;
+    assert_eq!(
+        allocations_during(|| {
+            inputs
+                .decode_commitments(&frames[0], norito::canonical_decode_limits(frames[0].len()))
+                .unwrap();
+            inputs
+                .decode_deliveries(&frames[1], norito::canonical_decode_limits(frames[1].len()))
+                .unwrap();
+            inputs
+                .decode_final_session(&frames[2], norito::canonical_decode_limits(frames[2].len()))
+                .unwrap();
+            graph = Some(inputs.take_final_session().unwrap());
+        }),
+        0
+    );
+    assert_eq!(graph.as_ref().unwrap().get(), fixture.session.record());
+    drop((graph, inputs, blocker, error));
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn prepared_mldsa_destinations_reject_mixed_rosters_and_cross_suite_leaves() {
+    let (fixture, _, mut roster) = fixture_for(4, Algorithm::MlDsa);
+    let mut session = fixture.session.adaptive_dkg.session;
+    let pool = fixture_budget();
+    let bls = iroha_crypto::KeyPair::try_from_seed(vec![0x72; 32], Algorithm::BlsNormal).unwrap();
+    let bls_peer = PeerId::new(bls.public_key().clone());
+    for leaf in 0..5 {
+        let mut record = fixture.session.record().clone();
+        let transcript = &mut record.adaptive_dkg;
+        let wrong = Signature::from_bytes(&[1; iroha_crypto::bls::consensus::SIGNATURE_LEN]);
+        match leaf {
+            0 => transcript.recipient_keys[0].validator = bls_peer.clone(),
+            1 => transcript.recipient_keys[0].signature = wrong,
+            2 => transcript.dealer_commitments[0].signature = wrong,
+            3 => transcript.encrypted_shares[0].signature = wrong,
+            4 => transcript.share_acceptances[0].signature = wrong,
+            _ => unreachable!(),
+        }
+        let frame = norito::encode_canonical(&record).unwrap();
+        let mut bank =
+            PreparedGlobalThresholdBeaconFinalSessionInputV1::new(session, &roster, &pool).unwrap();
+        let before = pool.reserved_bytes();
+        assert!(matches!(
+            bank.decode_final_session(&frame, norito::canonical_decode_limits(frame.len())),
+            Err(GlobalThresholdBeaconInputErrorV1::Decode(PreparedDecodeError::Codec(error)))
+                if error.kind() == DecodeAttemptErrorKind::Invalid
+        ));
+        assert!(bank.final_session().is_none());
+        assert!(bank.take_final_session().is_err());
+        assert_eq!(pool.reserved_bytes(), before);
+        drop(bank);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    roster.swap(0, 1);
+    assert!(PreparedGlobalThresholdBeaconDkgInputsV1::new(session, &roster, &pool).is_err());
+    roster[0] = bls_peer;
+    roster.sort();
+    // Even a session hash exactly committing to a mixed roster cannot select a suite.
+    session.roster_hash = global_threshold_beacon_roster_hash_v1(&roster);
+    assert!(
+        PreparedGlobalThresholdBeaconDkgPublicationV1::new(session, &roster, 1, &pool).is_err()
+    );
+    assert!(
+        PreparedGlobalThresholdBeaconFinalSessionInputV1::new(session, &roster, &pool).is_err()
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]

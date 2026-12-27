@@ -78,6 +78,7 @@ impl<F: Scalar> UniformCircuit<F> {
             verifier_only: Some(metadata),
             label: self.label,
             arrays: vec![],
+            packed: None,
             pi: vec![],
             counts: vec![],
             shape: self.shape,
@@ -123,6 +124,7 @@ impl<F: Scalar> UniformCircuit<F> {
             readers: OnceLock::new(),
             m_plans: OnceLock::new(),
             plan: self.plan,
+            mounted: self.mounted,
         }
     }
 }

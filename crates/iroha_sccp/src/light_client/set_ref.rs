@@ -3,6 +3,7 @@
 //! These projections reproduce the sole public set frame byte for byte. They do not clone
 //! rosters or change the schema identity when the backing owner is a charged buffer.
 
+use iroha_data_model::bridge::SccpNetworkV1;
 use norito::{
     NoritoSchema,
     core::{Encoder, SerializePayload, write_len_prefixed},
@@ -27,8 +28,15 @@ impl<'a, T> SetFrameRef<'a, T> {
     pub(super) const fn bsc(value: &'a T) -> Self {
         Self { tag: 1, value }
     }
-    pub(super) const fn ton(value: &'a T) -> Self {
-        Self { tag: 2, value }
+    pub(super) const fn ton(network: SccpNetworkV1, value: &'a T) -> Self {
+        Self {
+            tag: match network {
+                SccpNetworkV1::TonMainnet => 2,
+                SccpNetworkV1::TonTestnet => 3,
+                _ => panic!("expected TON profile"),
+            },
+            value,
+        }
     }
 }
 
@@ -234,7 +242,8 @@ mod tests {
                 stake_held_for: 120,
             };
             assert_eq!(
-                norito::encode_canonical(&SetFrameRef::ton(&borrowed)).unwrap(),
+                norito::encode_canonical(&SetFrameRef::ton(SccpNetworkV1::TonMainnet, &borrowed))
+                    .unwrap(),
                 ton.to_frame().unwrap()
             );
         }

@@ -29,7 +29,7 @@ pub struct CarVerificationReport {
 ///
 /// The retained parsed view lets security-sensitive consumers make repeated bounded passes over
 /// the authenticated raw payload without cloning it out of the CAR. No instance is returned until
-/// the supplied multi-file plan has reproduced the exact canonical container and roots.
+/// the supplied or derived plan has reproduced the exact canonical container and roots.
 pub struct VerifiedCanonicalCarV1<'a> {
     parsed: ParsedCar<'a>,
     stats: CarWriteStats,
@@ -44,6 +44,11 @@ impl VerifiedCanonicalCarV1<'_> {
     #[must_use]
     pub fn into_stats(self) -> CarWriteStats {
         self.stats
+    }
+    /// BLAKE3 digest of the raw payload, excluding all archive framing.
+    #[must_use]
+    pub fn payload_digest(&self) -> Hash {
+        self.parsed.payload_digest()
     }
     /// Open a fresh reader over the authenticated raw payload sections.
     ///
@@ -92,32 +97,17 @@ impl CarVerifier {
         car_bytes: &'a [u8],
     ) -> Result<VerifiedCanonicalCarV1<'a>, CarVerifyError> {
         let parsed = ParsedCar::parse(car_bytes)?;
-        validate_plan(plan, &parsed)?;
-        ensure_plan_offsets(plan)?;
-        let mut canonical_car = CanonicalCarComparator::new(car_bytes);
-        let mut payload_reader = parsed.payload_reader();
-        let stats = CarStreamingWriter::new(plan)
-            .write_from_reader(&mut payload_reader, &mut canonical_car)
-            .map_err(CarVerifyError::CanonicalCar)?;
-        if stats.root_cids != parsed.roots() {
-            return Err(CarVerifyError::PlanRootMismatch);
-        }
-        if !canonical_car.matches_exactly() {
-            return Err(CarVerifyError::NonCanonicalCar);
-        }
-        Ok(VerifiedCanonicalCarV1 { parsed, stats })
+        verify_retained_car(parsed, plan, car_bytes, CarVerifyError::PlanRootMismatch)
     }
 
-    /// Verify a canonical single-file CAR using the default SoraFS chunk profile.
-    ///
-    /// The build plan and chunk store are reconstructed directly from borrowed CAR sections, so
-    /// verification does not allocate a second payload-sized buffer.
+    /// Reconstruct the canonical SF-1 plan and verify the complete single-file archive.
+    /// The retained view allows independent DA chunking without copying the payload.
     pub fn verify_canonical_single_file_car(
         car_bytes: &[u8],
-    ) -> Result<CarVerificationReport, CarVerifyError> {
+    ) -> Result<VerifiedCanonicalCarV1<'_>, CarVerifyError> {
         let parsed = ParsedCar::parse(car_bytes)?;
         let plan = plan_from_parsed_payload(&parsed, ChunkProfile::DEFAULT)?;
-        verify_parsed_car_with_plan(parsed, &plan, car_bytes, CarVerifyError::PlanRootMismatch)
+        verify_retained_car(parsed, &plan, car_bytes, CarVerifyError::PlanRootMismatch)
     }
     /// Verifies a canonical single-file `dag-scope=full` CAR response against
     /// the supplied manifest.
@@ -297,6 +287,23 @@ fn verify_parsed_car_with_plan(
     car_bytes: &[u8],
     root_mismatch: CarVerifyError,
 ) -> Result<CarVerificationReport, CarVerifyError> {
+    let verified = verify_retained_car(parsed, plan, car_bytes, root_mismatch)?;
+    let mut chunk_store = ChunkStore::with_profile(plan.chunk_profile);
+    chunk_store
+        .ingest_plan_stream(plan, &mut verified.payload_reader())
+        .map_err(CarVerifyError::ChunkStore)?;
+    Ok(CarVerificationReport {
+        stats: verified.into_stats(),
+        chunk_store,
+    })
+}
+
+pub(crate) fn verify_retained_car<'a>(
+    parsed: ParsedCar<'a>,
+    plan: &CarBuildPlan,
+    car_bytes: &[u8],
+    root_mismatch: CarVerifyError,
+) -> Result<VerifiedCanonicalCarV1<'a>, CarVerifyError> {
     validate_plan(plan, &parsed)?;
     ensure_plan_offsets(plan)?;
     let mut canonical_car = CanonicalCarComparator::new(car_bytes);
@@ -310,16 +317,12 @@ fn verify_parsed_car_with_plan(
     if !canonical_car.matches_exactly() {
         return Err(CarVerifyError::NonCanonicalCar);
     }
-    let mut chunk_store = ChunkStore::with_profile(plan.chunk_profile);
-    let mut payload_reader = parsed.payload_reader();
-    chunk_store
-        .ingest_plan_stream(plan, &mut payload_reader)
-        .map_err(CarVerifyError::ChunkStore)?;
-    Ok(CarVerificationReport {
+    Ok(VerifiedCanonicalCarV1 {
+        parsed,
         stats: canonical_stats,
-        chunk_store,
     })
 }
+
 fn match_ordered_chunk_range(
     plan: &CarBuildPlan,
     sections: &[ParsedChunkSection],

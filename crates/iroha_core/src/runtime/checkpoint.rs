@@ -10,7 +10,8 @@
 //! `runtime_checkpoint_policy_v1`, which governance sets like the other runtime policies.
 //!
 //! - **Commitment.** `ratify_anchor` and `raise_floor` check what committed State decides:
-//!   the committed block hash at the record's height, the transition rules and the statement of
+//!   a keyed commitment for the executing root, the committed block hash at the record's
+//!   height, the transition rules and the statement of
 //!   every validator of the current committee. Those statements are the authority, so any
 //!   account relays a record.
 //! - **Attestation.** What State cannot decide, each validator vouches for. A node derives the
@@ -153,6 +154,15 @@ fn refused(reason: impl core::fmt::Display) -> InstructionExecutionError {
     InstructionExecutionError::InvariantViolation(format!("runtime boundary: {reason}").into())
 }
 
+/// A World-only store must replay from genesis. It cannot honor a boundary
+/// that would authorize deleting the code needed for that replay.
+fn require_keyed(selection: &RootSelectionV1) -> Result<(), InstructionExecutionError> {
+    if !super::keyed_state::selected(selection) {
+        return Err(refused("a history boundary requires keyed State"));
+    }
+    Ok(())
+}
+
 /// The committee whose every member signs a boundary, the committed tip and the committed block
 /// hashes the executing block builds on.
 fn committed_chain<'a>(
@@ -195,6 +205,7 @@ pub(crate) fn ratify_anchor(
     state_transaction: &mut StateTransaction<'_, '_>,
     anchor: RuntimeAdoptionAnchorV1,
 ) -> Result<(), InstructionExecutionError> {
+    require_keyed(state_transaction.world.runtime_selection.get())?;
     {
         let (committee, committed_height, block_hash_at) = committed_chain(state_transaction);
         let lowest = state_transaction
@@ -234,6 +245,7 @@ pub(crate) fn raise_floor(
     floor: StartupFloorV1,
     attestations: Vec<SignedStartupFloorAttestationV1>,
 ) -> Result<(), InstructionExecutionError> {
+    require_keyed(state_transaction.world.runtime_selection.get())?;
     let latest = latest_floor(&state_transaction.world);
     let raised = {
         let (committee, committed_height, block_hash_at) = committed_chain(state_transaction);

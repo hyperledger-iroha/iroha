@@ -1,7 +1,7 @@
 // SCCP v1 route-governance intake, its per-subject Parliament head, and the
 // fail-closed generic bridge-proof verifier gate.
-// TODO(ws33): drive certificate enactment end to end (including due-certificate
-// execution failures) in `crates/iroha_core/tests/sccp_governance.rs`.
+// TODO(ws33): exercise certificate enactment end to end, including failures
+// when executing a due certificate. The adapter tests here cover individual steps.
 
 fn sccp_route_governance_test_proposal(
     network_id: iroha_data_model::NetworkId,
@@ -138,6 +138,29 @@ world_test!(sccp_route_governance_storage_records_once_and_replays_idempotently 
         .expect_err("a bonded citizen or existing record cannot bypass the ballot gate");
     assert!(error.to_string().contains("ParliamentBallotUnavailable"));
     assert_eq!(stx.world.governance_proposals.get(&proposal_id).map(norito::codec::Encode::encode), Some(before));
+    assert_eq!(stx.world.internal_event_buf.len(), events);
+});
+
+world_test!(sccp_stored_proposal_cannot_start_an_unqualified_parliament_attempt {
+    blank_test_state_transaction!(checked state, block, stx);
+    let proposal = sccp_route_governance_test_proposal(stx.network_id);
+    record_sccp_route_governance_proposal(proposal.clone(), &ALICE_ID, &mut stx)
+        .expect("stored proposal fixture");
+    let proposal = sccp_route_governance_test_kind(&proposal);
+    let id = proposal.fingerprint();
+    let events = stx.world.internal_event_buf.len();
+    let error = gov::CreateParliamentGovernanceAttemptV1 {
+        proposal,
+        attempt_sequence: 0,
+    }
+    .execute(&ALICE_ID, &mut stx)
+    .expect_err("stored proposal data cannot authorize an attempt");
+    assert!(error.to_string().contains("ParliamentBallotUnavailable"), "{error}");
+    assert!(stx.world.parliament_attempts.iter().next().is_none());
+    assert_eq!(
+        stx.world.governance_proposals.get(&id).unwrap().status,
+        crate::state::GovernanceProposalStatus::Proposed
+    );
     assert_eq!(stx.world.internal_event_buf.len(), events);
 });
 

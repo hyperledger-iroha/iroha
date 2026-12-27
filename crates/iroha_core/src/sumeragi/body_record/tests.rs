@@ -14,6 +14,18 @@ use crate::sumeragi::durable_record_codec::FixedWriter;
 use iroha_crypto::{Algorithm, KeyPair};
 
 pub fn fixture(size: usize) -> (AvailableBody, AvailabilitySource, AllocationBudget) {
+    let budget = AllocationBudget::new(1 << 25);
+    let (body, source) = fixture_in(size, 1, &budget);
+    (body, source, budget)
+}
+
+/// A signed original body of `size` payload bytes at `height` of the fixture instance, admitted
+/// to `budget` (several bodies of one store share its original pool).
+pub fn fixture_in(
+    size: usize,
+    height: u64,
+    budget: &AllocationBudget,
+) -> (AvailableBody, AvailabilitySource) {
     let crypto = BlsCrypto::new();
     let mut signers: Vec<_> = (1..=4)
         .map(|seed| {
@@ -43,18 +55,17 @@ pub fn fixture(size: usize) -> (AvailableBody, AvailabilitySource, AllocationBud
         .unwrap(),
         params: ChainParams::default(),
     };
-    let budget = AllocationBudget::new(1 << 25);
-    let mut bytes = ChargedBuffer::new(size, &budget).unwrap();
+    let mut bytes = ChargedBuffer::new(size, budget).unwrap();
     for index in 0..size {
         bytes.push_reserved(u8::try_from(index % 251).expect("fixture value fits u8"));
     }
-    let payload = PayloadBytes::from_charged(bytes, &budget)
+    let payload = PayloadBytes::from_charged(bytes, budget)
         .unwrap_or_else(|_| panic!("original payload admission"));
     let instance = Hash32([0x53; 32]);
     let header = BlockHeader {
         instance,
         epoch: config.epoch.id,
-        height: 1,
+        height,
         origin_view: 0,
         parent_hash: Hash32([1; 32]),
         parent_result: Hash32([2; 32]),
@@ -66,7 +77,7 @@ pub fn fixture(size: usize) -> (AvailableBody, AvailabilitySource, AllocationBud
         control_witness: ControlWitness::empty(),
     };
     let authored = PayloadAuthoring::new(header, payload)
-        .complete(instance, &config, &budget, &crypto, &signers[0])
+        .complete(instance, &config, budget, &crypto, &signers[0])
         .unwrap_or_else(|_| panic!("authenticated original authoring"));
     let body = authored.body;
     drop(authored.codeword);
@@ -77,7 +88,7 @@ pub fn fixture(size: usize) -> (AvailableBody, AvailabilitySource, AllocationBud
         config,
     )
     .unwrap();
-    (body, source, budget)
+    (body, source)
 }
 
 pub fn decode_record(
@@ -135,6 +146,19 @@ fn borrowed_write_matches_the_one_owned_record_and_restores_exact_signed_materia
             frame_pointer
         );
         assert_eq!(prepared.prepare(&budget).unwrap().as_ptr(), output_pointer);
+    }
+}
+
+/// Admission measures a body by exactly the bytes its prepared record occupies on disk.
+#[test]
+fn record_len_is_the_prepared_record_length() {
+    for size in [1, 1025, 23572] {
+        let (body, _, budget) = fixture(size);
+        let measured = record_len(&body).unwrap();
+        let mut prepared = PreparedBodyWrite::new(body);
+        let written = u64::try_from(prepared.prepare(&budget).unwrap().len()).unwrap();
+        assert_eq!(measured, written);
+        assert!(measured > u64::try_from(size).unwrap());
     }
 }
 

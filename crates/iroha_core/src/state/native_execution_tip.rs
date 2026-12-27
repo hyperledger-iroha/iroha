@@ -12,12 +12,18 @@ use iroha_allocation::{AllocationBudget, AllocationCharge};
 use iroha_data_model::sumeragi_finality::KeyedStateRoot;
 use iroha_sumeragi::types::Hash32;
 
+mod taira;
+pub(in crate::state) use taira::TairaCertifiedBlock;
+pub(crate) use taira::{advance_taira_current, taira_proof_error};
+
 /// One authenticated result observed during restoration, with its authority source explicit.
 pub(in crate::state) enum RestoredCertifiedBlock<'a> {
     /// Original complete native carrier and exact quorum.
     Native(&'a CertifiedBlock),
     /// Body-independent parent authenticated by the exact certified successor.
     Portable(&'a iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1),
+    /// Genesis-rooted Taira decision, checked by the adoption walk.
+    Taira(TairaCertifiedBlock<'a>),
 }
 
 impl RestoredCertifiedBlock<'_> {
@@ -26,6 +32,7 @@ impl RestoredCertifiedBlock<'_> {
         match self {
             Self::Native(block) => block.height(),
             Self::Portable(block) => block.header().height().get(),
+            Self::Taira(block) => block.header().height().get(),
         }
     }
 }
@@ -86,6 +93,18 @@ impl NativeExecutionTip {
     #[must_use]
     pub const fn result(self) -> Hash32 {
         Hash32(self.0.result)
+    }
+}
+
+#[cfg(test)]
+impl NativeExecutionTip {
+    /// Alter one field of a genuine tip to exercise a consumer's refusal.
+    pub(in crate::state) fn altered_for_test(
+        mut self,
+        alter: impl FnOnce(&mut NativeExecutionTipRecord),
+    ) -> Self {
+        alter(&mut self.0);
+        self
     }
 }
 
@@ -239,6 +258,15 @@ impl NativeExecutionTipSnapshot {
         observe: &mut dyn FnMut(RestoredCertifiedBlock<'_>) -> Result<(), TipRestoreError>,
     ) -> Result<RestoredNativeTip, TipRestoreError> {
         let height = u64::try_from(hashes.len()).map_err(|error| error.to_string())?;
+        if kura.has_taira_archive()
+            && kura
+                .taira_encoding_boundary()
+                .is_none_or(|cut| height <= cut.last_archived)
+        {
+            return Err(
+                "Taira recovery requires a current snapshot above the archived prefix".into(),
+            );
+        }
         if height == 0 {
             if self.blocks.is_some() || self.revert.is_some() {
                 return Err("empty history cannot carry native execution tip or undo".into());
@@ -254,15 +282,17 @@ impl NativeExecutionTipSnapshot {
             // A decoded H1 result never authorizes World or bypasses original replay.
             return Err(TipRestoreError::GenesisReplayRequired);
         }
-        let successor = height + 1;
+        let successor = height
+            .checked_add(1)
+            .ok_or(TipRestoreError::SuccessorRequired { height })?;
         let successor_hash = usize::try_from(successor)
             .ok()
             .and_then(core::num::NonZeroUsize::new)
             .and_then(|successor| kura.get_block_hash(successor))
             .ok_or(TipRestoreError::SuccessorRequired { height })?;
-        let mut pinned = Vec::with_capacity(hashes.len() + 1);
-        pinned.extend_from_slice(hashes);
-        pinned.push(successor_hash);
+        if kura.has_taira_archive() {
+            return self.restore_taira(budget, chain_id, network, hashes, kura, observe);
+        }
         let mut observer_error = None;
         let portable =
             kura.walk_checkpoint_prefix(chain_id, *network, hashes, &mut |block| match observe(
@@ -282,8 +312,9 @@ impl NativeExecutionTipSnapshot {
             return Err(original);
         }
         let portable = portable.map_err(portable_history_error)?;
-        let chain = CertifiedChain::from_pinned(chain_id, network, &pinned, kura, budget)
-            .map_err(TipRestoreError::from)?;
+        let chain =
+            CertifiedChain::for_snapshot(chain_id, network, &hashes, successor_hash, kura, budget)
+                .map_err(TipRestoreError::from)?;
         // One verified walk over the native prefix authenticates the tip and its
         // predecessor and records history checkpoints for off-chain readers.
         let checkpoints = kura.history_checkpoints();

@@ -2,18 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.hyperledger.iroha.sdk.offline.wallet
 
-/** Synchronous ABI33 SDK boundary. Exchange controls bypass worker queues. */
+/** Synchronous native SDK boundary. Exchange controls bypass worker queues. */
 internal object KagemushaWalletNativeCallsV1 {
     private val worker get() = KagemushaWalletNativeWorkerV1.shared
 
     fun revision() = KagemushaWalletNativeV1.revision()
-    fun openBegin(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, asset: ByteArray) =
+    fun openBegin(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, accountPublicKey: ByteArray, asset: ByteArray) =
         WalletCallObservationsV1.shared.call(WalletCallBoundaryV1.OPEN_BEGIN) {
-            worker.run { KagemushaWalletNativeV1.openBegin(runtime, credential, certificates, account, asset) }
+            worker.run { KagemushaWalletNativeV1.openBeginWithAccountKey(runtime, credential, certificates, account, accountPublicKey, asset) }
         }
-    fun openFinish(runtime: Long, signature: ByteArray) =
+    fun openFinish(runtime: Long, accountPublicKey: ByteArray, signature: ByteArray) =
         WalletCallObservationsV1.shared.call(WalletCallBoundaryV1.OPEN_FINISH) {
-            worker.run { KagemushaWalletNativeV1.openFinish(runtime, signature) }
+            worker.run { KagemushaWalletNativeV1.openFinishWithAccountKey(runtime, accountPublicKey, signature) }
         }
     fun openCancel(runtime: Long) = KagemushaWalletNativeV1.openCancel(runtime)
     // Never queue control behind a fold or payment which it must cancel/join.
@@ -24,9 +24,9 @@ internal object KagemushaWalletNativeCallsV1 {
         KagemushaWalletNativeV1.activity(handle, foreground, charging)
     fun call(handle: Long, operation: Int, first: ByteArray, second: ByteArray) =
         worker.run(fold = operation == 3) { KagemushaWalletNativeV1.call(handle, operation, first, second) }
-    fun enrollment(runtime: Long, selector: Int, first: ByteArray, second: ByteArray, third: ByteArray, certificates: Array<ByteArray>) =
+    fun enrollment(runtime: Long, selector: Int, first: ByteArray, second: ByteArray, accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>) =
         WalletCallObservationsV1.shared.call(WalletCallBoundaryV1.ENROLLMENT, selector) {
-            worker.run { KagemushaWalletNativeV1.enrollment(runtime, selector, first, second, third, certificates) }
+            worker.run { KagemushaWalletNativeV1.enrollmentWithAccountKey(runtime, selector, first, second, accountPublicKey, third, certificates) }
         }
     fun enrollmentRefusal(code: Int, android: Boolean) = KagemushaWalletNativeV1.enrollmentRefusal(code, android)
     fun setup(handle: Long, exchangeId: Long, setupId: ByteArray, selector: Int, amountLow: Long, amountHigh: Long, token: Long, first: ByteArray, second: ByteArray, third: ByteArray) =

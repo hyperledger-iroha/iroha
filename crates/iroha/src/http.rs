@@ -3,11 +3,16 @@ use core::borrow::Borrow;
 use eyre::{Result, eyre};
 use http::header::{HeaderName, HeaderValue};
 pub use http::{Method, Response, StatusCode};
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use url::Url;
 
 mod public;
 pub mod tls;
+#[cfg(any(
+    feature = "tls-rustls-native-roots",
+    feature = "tls-rustls-webpki-roots"
+))]
+pub use crate::http_default::scoped_tls::https_transport_with_root;
 pub use public::{MAX_PUBLIC_READ_BYTES, PublicHttpClient, PublicHttpError};
 
 /// Fully prepared HTTP request passed to an injected client transport.
@@ -60,6 +65,16 @@ pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<Response<Vec<u
 /// signed submissions. The SDK shares one implementation among clones of the
 /// same client context and never shares it with separately constructed clients.
 pub trait HttpTransport: std::fmt::Debug + Send + Sync {
+    /// Obtain a fresh transport for one unsigned Parliament ballot request or public read.
+    ///
+    /// Preserve origin restrictions, trust roots and routing. Never share connections,
+    /// TLS sessions, credentials, cookies or tracing state with account traffic. Do not
+    /// follow redirects. A backend that cannot provide isolation must return `None`.
+    /// These requests then fail before dispatch, without changing transports.
+    fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        None
+    }
+
     // TODO: Remove synchronous transport dispatch after the remaining synchronous
     // `client::Client` route methods move behind `iroha::blocking::Client`.
     /// Dispatch one request through the remaining synchronous path.

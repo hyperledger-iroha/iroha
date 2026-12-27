@@ -9,6 +9,7 @@ import org.hyperledger.iroha.sdk.client.transport.TransportExecutor
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.client.transport.TransportStreamResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import java.io.ByteArrayInputStream
 import java.net.URI
@@ -165,7 +166,7 @@ class SorafsReputationClientTest {
                 "reputation-reader@sora",
                 RequestSigner.ed25519(keyPair.private),
                 TIMESTAMP_MS,
-                null,
+                null, TestEd25519Keys.rawPublicKey(keyPair.public),
             )
         }
         assertTrue(executor.requests.isEmpty())
@@ -367,7 +368,7 @@ class SorafsReputationClientTest {
             "reputation-reader@sora",
             RequestSigner.ed25519(keyPair.private),
             TIMESTAMP_MS,
-            "nonce-$nonceSuffix",
+            "nonce-$nonceSuffix", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
 
     private fun assertExactSignedGet(

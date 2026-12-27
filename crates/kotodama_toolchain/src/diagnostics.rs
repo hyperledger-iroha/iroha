@@ -7,17 +7,37 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
-fn display_path(path: &Path) -> String {
+/// Format a physical source name for CLI output, relative to the working directory when possible.
+pub fn display_path(path: &Path) -> String {
     let relative = std::env::current_dir().ok().and_then(|cwd| {
         let cwd = cwd.canonicalize().unwrap_or(cwd);
         let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         absolute.strip_prefix(&cwd).ok().map(Path::to_path_buf)
     });
-    relative
+    let name = relative
+        .as_deref()
         .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or_else(|| path.to_path_buf())
-        .display()
-        .to_string()
+        .unwrap_or(path);
+    source_path_text(name)
+}
+/// Use forward slashes for reported source names, leaving physical lookup paths untouched.
+pub(crate) fn source_path_text(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => return text[4..].replace('\\', "/"),
+                Prefix::VerbatimUNC(..) => return format!("//{}", text[8..].replace('\\', "/")),
+                _ => {}
+            }
+        }
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    text.into_owned()
 }
 /// Resolve logical names using an unambiguous caller-owned source map.
 pub fn remap_project_diagnostic_sources<S: std::hash::BuildHasher>(

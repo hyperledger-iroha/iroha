@@ -15,10 +15,7 @@ use iroha_data_model::{
     parameter::{Parameter, RuntimeCheckpointPolicyV1},
     runtime::{
         checkpoint::{StartupFloorAttestationV1, StartupFloorV1},
-        lifecycle::{
-            ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-            committee_digest,
-        },
+        lifecycle::{ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1},
     },
 };
 
@@ -117,10 +114,10 @@ fn retirement_publication_capacity_counts_only_genuinely_new_definitions_before_
         );
     }
     let empty = std::collections::BTreeMap::new();
-    check_publication_capacity(&block, block.runtime_selection.get(), &empty).unwrap();
+    check_publication_capacity(&block, block.runtime_selection.get(), &empty, &[]).unwrap();
     let (id, descriptor) = block.runtime_definitions.iter().next().unwrap();
     let duplicate = std::collections::BTreeMap::from([(*id, descriptor.clone())]);
-    check_publication_capacity(&block, block.runtime_selection.get(), &duplicate).unwrap();
+    check_publication_capacity(&block, block.runtime_selection.get(), &duplicate, &[]).unwrap();
     let (id, descriptor) = crate::runtime::release_catalog()
         .unwrap()
         .definitions
@@ -131,10 +128,50 @@ fn retirement_publication_capacity_counts_only_genuinely_new_definitions_before_
         })
         .unwrap();
     let published = std::collections::BTreeMap::from([(*id, descriptor.clone())]);
-    assert!(check_publication_capacity(&block, block.runtime_selection.get(), &published).is_err());
+    assert!(
+        check_publication_capacity(&block, block.runtime_selection.get(), &published, &[]).is_err()
+    );
     assert!(
         block.runtime_definitions.get(id).is_none(),
         "rejected preflight cannot publish"
+    );
+    // Excluding an identity this root never published starts one permanent row, so it is
+    // counted exactly like a publication. One that already has its row adds nothing.
+    let exclude = |id: DefinitionId| {
+        [
+            SelectionTransitionV1::Restrict {
+                definition: id,
+                restriction: RestrictionKindV1::Disabled,
+            },
+            SelectionTransitionV1::Deactivate(id),
+        ]
+    };
+    assert!(
+        check_publication_capacity(&block, block.runtime_selection.get(), &empty, &exclude(*id))
+            .is_err()
+    );
+    assert!(
+        check_publication_capacity(
+            &block,
+            block.runtime_selection.get(),
+            &empty,
+            &[SelectionTransitionV1::Deactivate(*id)]
+        )
+        .is_ok(),
+        "a deactivation without its governed restriction starts no row"
+    );
+    let counted = DefinitionId(Hash::new(0_usize.to_le_bytes()).into());
+    assert!(block.runtime_retirements.get(&counted).is_some());
+    check_publication_capacity(
+        &block,
+        block.runtime_selection.get(),
+        &empty,
+        &exclude(counted),
+    )
+    .unwrap();
+    assert!(
+        block.runtime_retirements.get(id).is_none(),
+        "rejected preflight cannot start history"
     );
 }
 
@@ -164,7 +201,7 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 .unwrap(),
             ));
             let mut chain = CertifiedTestChain::start(config).unwrap();
-            let change = {
+            let mut change = {
                 let view = chain.state().view();
                 crate::runtime::release_catalog()
                     .unwrap()
@@ -195,11 +232,47 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     .map(|(id, descriptor)| (*id, descriptor.clone()))
                     .expect("an independently compiled, never-selected native definition")
             };
-            let committee: Vec<_> = fixture_keys()
-                .into_iter()
-                .map(|key| key.public_key().clone())
-                .collect();
+            // Two more compiled native definitions that this root never publishes. Governance
+            // excludes the first by identity in the same change; nothing names the second.
+            let (unpublished, unpublished_descriptor, stranger) = {
+                let view = chain.state().view();
+                let mut absent = crate::runtime::release_catalog()
+                    .unwrap()
+                    .definitions
+                    .iter()
+                    .filter(|(id, descriptor)| {
+                        matches!(descriptor, DefinitionDescriptorV1::Implementation(implementation)
+                            if matches!(implementation.code, ImplementationCodeV1::Native { .. }))
+                            && **id != never_active
+                            && view.world().runtime_definitions().get(id).is_none()
+                            && !change
+                                .publish
+                                .iter()
+                                .any(|value| value.id().unwrap() == **id)
+                    })
+                    .map(|(id, descriptor)| (*id, descriptor.clone()));
+                let (unpublished, descriptor) = absent.next().unwrap();
+                (unpublished, descriptor, absent.next().unwrap().0)
+            };
+            change.transitions.extend([
+                SelectionTransitionV1::Restrict {
+                    definition: unpublished,
+                    restriction: RestrictionKindV1::Disabled,
+                },
+                SelectionTransitionV1::Deactivate(unpublished),
+            ]);
+            {
+                let view = chain.state().view();
+                let applied = change
+                    .apply(
+                        view.world().runtime_selection(),
+                        &PublishedDefinitions(view.world().runtime_definitions()),
+                    )
+                    .expect("excluding an unpublished identity keeps the drafted successor");
+                assert!(!applied.published.contains_key(&unpublished));
+            }
             let mut record = ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: change.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -221,7 +294,6 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                         change_set: change.id().unwrap(),
                         predecessor: change.predecessor,
                         successor: change.successor,
-                        committee: committee_digest(&committee).unwrap(),
                         tested_checkpoint: 1,
                         valid_from: 0,
                         valid_until: u64::MAX,
@@ -253,6 +325,24 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     assert_eq!(row.last_required, Some(3));
                     assert!(row.receipt.is_none());
                 }
+                // The identity excluded without publication has history but no descriptor and
+                // no height that needed it; the unnamed one has neither.
+                assert!(
+                    view.world()
+                        .runtime_definitions()
+                        .get(&unpublished)
+                        .is_none()
+                );
+                assert_eq!(
+                    view.world().runtime_retirements().get(&unpublished),
+                    Some(&RuntimeRetirementStateV1 {
+                        history_started: 3,
+                        last_required: None,
+                        governed_excluded_at: Some(3),
+                        receipt: None,
+                    })
+                );
+                assert!(view.world().runtime_retirements().get(&stranger).is_none());
             }
             let last = chain
                 .state()
@@ -275,7 +365,15 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 Some(3),
                 "the successful governed Disable/Deactivate survives removal of its restriction"
             );
-            log(&mut chain); // H4: disabled metadata must stop advancing the old code high water.
+            // Upstream approval was installed on the World-only predecessor.
+            // Adopt keyed State through both governed steps before certifying
+            // the floor. Neither adoption may renew use of the retired code.
+            crate::runtime::keyed_state::activate_for_test(&mut chain);
+            assert!(crate::runtime::keyed_state::selected(
+                chain.state().world_view().runtime_selection()
+            ));
+            log(&mut chain);
+            let floor_height = chain.height();
             assert_eq!(
                 chain
                     .state()
@@ -291,10 +389,19 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 &mut chain,
                 RetireRuntimeDefinitionV1 { definition: old }
             ));
-            let floor_block = chain.committed(4);
+            assert!(
+                !commit(
+                    &mut chain,
+                    RetireRuntimeDefinitionV1 {
+                        definition: unpublished
+                    }
+                ),
+                "an identity exclusion still waits for an effective startup floor"
+            );
+            let floor_block = chain.committed(floor_height);
             let floor = StartupFloorV1 {
                 network: chain.network_id(),
-                height: 4,
+                height: floor_height,
                 block_hash: *floor_block.block_hash().as_ref(),
                 committed_ms: floor_block.block_time_ms(),
             };
@@ -338,6 +445,81 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 unapproved.receipt.is_none(),
                 "publication and inactivity cannot authorize censorship"
             );
+            assert!(
+                !commit(
+                    &mut chain,
+                    RetireRuntimeDefinitionV1 {
+                        definition: stranger
+                    }
+                ),
+                "an identity no governed change excluded has no history to finalize"
+            );
+            assert!(
+                chain
+                    .state()
+                    .view()
+                    .world()
+                    .runtime_retirements()
+                    .get(&stranger)
+                    .is_none()
+            );
+            assert!(commit(
+                &mut chain,
+                RetireRuntimeDefinitionV1 {
+                    definition: unpublished
+                }
+            ));
+            {
+                let view = chain.state().view();
+                let proof = crate::runtime::retirement::receipt_proof(&view, unpublished)
+                    .unwrap()
+                    .expect("the identity exclusion is an ordinary certified retirement write");
+                assert_eq!(proof.receipt.history_started, 3);
+                assert_eq!(proof.receipt.last_required, None);
+                assert_eq!(proof.receipt.excluded_at, chain.height());
+                assert_eq!(proof.receipt.startup_floor, floor);
+                let coverage = crate::runtime::retirement::verify_coverage(
+                    &view,
+                    unpublished,
+                    &proof,
+                    &mut |_| panic!("no registered child root"),
+                )
+                .unwrap();
+                assert_eq!(coverage.definition(), unpublished);
+                let original = chain.state().runtime_retirement_cut().unwrap();
+                crate::runtime::retirement::source_candidate::verify_local_receipt(
+                    original.view(),
+                    proof.receipt.root,
+                    unpublished,
+                    &proof,
+                )
+                .expect("the source join accepts a receipt for a never-published identity");
+                validate_root(view.world(), proof.receipt.root, chain.height()).unwrap();
+                assert!(
+                    view.world()
+                        .runtime_definitions()
+                        .get(&unpublished)
+                        .is_none(),
+                    "the root still holds no descriptor of the excluded code"
+                );
+                // The receipt is permanent: this root can never publish that identity, while
+                // an identity nothing excluded stays publishable.
+                let selection = view.world().runtime_selection();
+                let publish = |id, descriptor| {
+                    check_publication_capacity(
+                        view.world(),
+                        selection,
+                        &std::collections::BTreeMap::from([(id, descriptor)]),
+                        &[],
+                    )
+                };
+                assert_eq!(
+                    publish(unpublished, unpublished_descriptor.clone()).unwrap_err(),
+                    "change set publishes a permanently excluded runtime definition"
+                );
+                let catalog = crate::runtime::release_catalog().unwrap();
+                publish(stranger, catalog.definitions[&stranger].clone()).unwrap();
+            }
             assert!(commit(
                 &mut chain,
                 RetireRuntimeDefinitionV1 { definition: old }
@@ -408,7 +590,9 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 // The joined API requires the State-owned complete-World observation, then
                 // refuses the same still-unretired compiled alias without granting deletion.
                 {
-                    use crate::runtime::retirement::{source_candidate, source_ownership::*};
+                    use crate::runtime::retirement::{
+                        source_candidate, source_ownership::*, tests::change_retained_source,
+                    };
                     use sha2::Digest as _;
                     let directory = tempfile::tempdir().unwrap();
                     let bytes = b"fn reviewed_retirement_owner() {}\n";
@@ -459,7 +643,11 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     assert_eq!(missing, Some(missing_alias));
                     // The retained native file owner detects changed custody before the digest
                     // comparison. Preserve that original I/O refusal instead of reclassifying it.
-                    std::fs::write(directory.path().join("retired.rs"), b"changed").unwrap();
+                    change_retained_source(
+                        &sources,
+                        directory.path().join("retired.rs"),
+                        b"changed",
+                    );
                     assert!(matches!(
                         source_candidate::verify_source_candidate(
                             &sources,
@@ -521,12 +709,15 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 .is_err()
             );
             drop(view);
-            // Authenticated restore cannot erase a member of the conservative census.
-            chain.setup_world_at(20_000, |tx| {
-                tx.world.runtime_retirements.remove(old);
-            });
+            // Test a missing census member on a disposable restore candidate.
+            // No fixture edit can republish the already certified keyed tip.
+            {
+                let mut incomplete = chain.state().world.block();
+                incomplete.runtime_retirements.remove(old);
+                assert!(validate_root(&incomplete, first.receipt.root, chain.height()).is_err());
+            }
             let view = chain.state().view();
-            assert!(validate_root(view.world(), first.receipt.root, chain.height()).is_err());
+            validate_root(view.world(), first.receipt.root, chain.height()).unwrap();
         })
         .unwrap()
         .join()

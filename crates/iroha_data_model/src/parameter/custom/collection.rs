@@ -91,6 +91,16 @@ impl CustomParameters {
         self.position(id).ok().map(|index| &self.entries[index])
     }
 
+    /// Look up an exact canonical name without allocating a parameter ID.
+    /// The immutable entry's name is the entire ordered key.
+    #[must_use]
+    pub fn get_by_name(&self, name: &str) -> Option<&CustomParameter> {
+        self.entries
+            .binary_search_by(|parameter| parameter.id.name().as_ref().cmp(name))
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+
     /// Test whether an exact identity is present.
     #[must_use]
     pub fn contains_key(&self, id: &CustomParameterId) -> bool {

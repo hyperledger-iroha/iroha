@@ -26,6 +26,7 @@ impl OneCallPrivateSettlementError {
         use OneCallPrivateSettlementError as E;
         match self {
             E::Binding => WorkflowErrorCode::BindingMismatch,
+            E::RetentionPolicy => WorkflowErrorCode::InvalidInput,
             E::Capacity | E::Worker(_) | E::Storage(_) => {
                 WorkflowErrorCode::LocalResourceUnavailable
             }
@@ -46,10 +47,10 @@ impl OneCallPrivateSettlementError {
 fn wallet_custody_code(error: &PrivateSettlementWalletStorageError) -> WorkflowErrorCode {
     use PrivateSettlementWalletStorageError as E;
     match error {
-        E::Binding | E::InputReserved | E::Consumed | E::Aborted => {
+        E::Binding | E::InputReserved | E::Consumed | E::Aborted | E::Withdrawn => {
             WorkflowErrorCode::BindingMismatch
         }
-        E::Missing => WorkflowErrorCode::EvidenceUnavailable,
+        E::Missing | E::IncompleteHistory => WorkflowErrorCode::EvidenceUnavailable,
         E::Capacity | E::Busy | E::Io(_) | E::Encryption(_) => {
             WorkflowErrorCode::LocalResourceUnavailable
         }
@@ -90,13 +91,22 @@ fn native_decode_code(error: &NativeFinalityDecodeError) -> WorkflowErrorCode {
 fn finality_read_code(error: &FinalityReadError) -> WorkflowErrorCode {
     match error {
         FinalityReadError::Invalid(_)
-        | FinalityReadError::Genesis(GenesisReadError::Invalid(_)) => {
-            WorkflowErrorCode::ProofInvalid
-        }
+        | FinalityReadError::Genesis(
+            GenesisReadError::Invalid(_)
+            | GenesisReadError::MessageUnencoded(
+                iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+            ),
+        ) => WorkflowErrorCode::ProofInvalid,
         FinalityReadError::DecodeResource(error) => decode_code(error),
-        FinalityReadError::ScratchLimit(_) | FinalityReadError::Allocator(_) => {
-            WorkflowErrorCode::LocalResourceUnavailable
-        }
+        // A genesis witness this build cannot parse or verify, or a signed genesis
+        // message this node could not encode, is not proof rejection: a node with
+        // that implementation and memory reads the same bytes.
+        FinalityReadError::ScratchLimit(_)
+        | FinalityReadError::Allocator(_)
+        | FinalityReadError::Genesis(
+            GenesisReadError::CryptoImplementationUnavailable(_)
+            | GenesisReadError::MessageUnencoded(_),
+        ) => WorkflowErrorCode::LocalResourceUnavailable,
         FinalityReadError::Genesis(GenesisReadError::Json(error)) => {
             if error.is_decode_resource_limit() {
                 // JSON currently preserves its bound, but not classified original scope.
@@ -108,6 +118,9 @@ fn finality_read_code(error: &FinalityReadError) -> WorkflowErrorCode {
     }
 }
 fn provider_code(error: &eyre::Report) -> WorkflowErrorCode {
+    if let Some(refusal) = error.downcast_ref::<iroha::client::PrivateSettlementAdmissionError>() {
+        return refusal.workflow_code();
+    }
     let http_code = |status| match status {
         401 | 403 => WorkflowErrorCode::AuthorizationDenied,
         404 | 405 | 501 => WorkflowErrorCode::UnsupportedOperation,
@@ -179,6 +192,11 @@ fn preparation_code(error: &AtomicPrivateSettlementPreparationErrorV1) -> Workfl
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     match error {
         E::Binding => WorkflowErrorCode::BindingMismatch,
+        // A leg's exact plaintext exceeds its governed class: a deterministic resource limit,
+        // not a transient local shortage. A first-pass fit refusal maps to
+        // ResourceLimitExceeded for the caller. It writes no failure code or byte count to the
+        // journal.
+        E::CapsuleFit(_) => WorkflowErrorCode::ResourceLimitExceeded,
         // These producer variants erase the original codec cause; do not guess its origin.
         E::Encoding => WorkflowErrorCode::EvidenceUnavailable,
         E::Wallet(error) => match error {
@@ -214,7 +232,9 @@ fn preparation_code(error: &AtomicPrivateSettlementPreparationErrorV1) -> Workfl
 }
 fn settlement_code(error: &PrivateSettlementError) -> WorkflowErrorCode {
     match error {
+        PrivateSettlementError::Admission(refusal) => refusal.workflow_code(),
         PrivateSettlementError::Binding => WorkflowErrorCode::BindingMismatch,
+        PrivateSettlementError::CarrierConflict => WorkflowErrorCode::JournalConflict,
         PrivateSettlementError::Workflow(error) => error.code,
         PrivateSettlementError::Custody(error) => match error.kind {
             WorkflowStorageErrorKind::Conflict => WorkflowErrorCode::JournalConflict,
@@ -257,6 +277,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opposing_terminal_carrier_is_a_journal_conflict() {
+        let error = OneCallPrivateSettlementError::from(PrivateSettlementError::CarrierConflict);
+        assert_eq!(error.workflow_code(), WorkflowErrorCode::JournalConflict);
+    }
+
+    #[test]
     fn native_worker_lifecycle_is_a_direct_local_failure_owner() {
         for failure in [
             NativeWorkerError::RuntimeUnavailable,
@@ -290,7 +316,9 @@ mod tests {
             (E::InputReserved, WorkflowErrorCode::BindingMismatch),
             (E::Consumed, WorkflowErrorCode::BindingMismatch),
             (E::Aborted, WorkflowErrorCode::BindingMismatch),
+            (E::Withdrawn, WorkflowErrorCode::BindingMismatch),
             (E::Missing, WorkflowErrorCode::EvidenceUnavailable),
+            (E::IncompleteHistory, WorkflowErrorCode::EvidenceUnavailable),
             (E::Capacity, WorkflowErrorCode::LocalResourceUnavailable),
             (E::Busy, WorkflowErrorCode::LocalResourceUnavailable),
             (
@@ -311,6 +339,62 @@ mod tests {
             assert_eq!(
                 OneCallPrivateSettlementError::WalletCustody(original).workflow_code(),
                 expected
+            );
+        }
+    }
+
+    /// A governed-class fit refusal is the deterministic `ResourceLimitExceeded`, directly and
+    /// through wallet custody, while a transient local shortage stays
+    /// `LocalResourceUnavailable`. Its Display and Debug, the only text a caller could forward,
+    /// carry the leg and class but never the private plaintext length.
+    #[test]
+    fn capsule_fit_refusal_is_a_resource_limit_distinct_from_transient_capacity() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::check_atomic_private_settlement_capsule_fit_v1;
+        use iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1;
+
+        let fit = check_atomic_private_settlement_capsule_fit_v1(
+            2,
+            PrivateSettlementCapsulePaddingV1::KiB4,
+            4_313,
+        )
+        .expect_err("4,313 bytes exceed the 4 KiB class");
+        assert_eq!(fit.plaintext_bytes(), 4_313);
+        let direct = OneCallPrivateSettlementError::Preparation(
+            AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(fit),
+        );
+        let custody = OneCallPrivateSettlementError::WalletCustody(
+            PrivateSettlementWalletStorageError::Authorization(
+                AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(fit),
+            ),
+        );
+        for error in [&direct, &custody] {
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::ResourceLimitExceeded
+            );
+        }
+        for text in [
+            format!("{direct}"),
+            format!("{direct:?}"),
+            format!("{direct:#?}"),
+            format!("{custody}"),
+            format!("{custody:?}"),
+        ] {
+            assert!(
+                !text.contains("4313") && !text.contains("4_313") && !text.contains("4,313"),
+                "{text}"
+            );
+        }
+        assert!(format!("{direct:?}").contains("KiB4"));
+        for transient in [
+            OneCallPrivateSettlementError::Capacity,
+            OneCallPrivateSettlementError::WalletCustody(
+                PrivateSettlementWalletStorageError::Capacity,
+            ),
+        ] {
+            assert_eq!(
+                transient.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable
             );
         }
     }
@@ -508,6 +592,52 @@ mod tests {
             assert_eq!(
                 error.workflow_code(),
                 WorkflowErrorCode::LocalResourceUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_genesis_crypto_implementation_stays_local_through_direct_and_provider_errors() {
+        for provider in [false, true] {
+            let original =
+                FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(
+                    iroha_crypto::UnsupportedImplementation {
+                        algorithm: iroha_crypto::Algorithm::MlDsa,
+                        operation: iroha_crypto::CryptoOperation::VerifySignature,
+                    },
+                ));
+            let error = if provider {
+                OneCallPrivateSettlementError::Provider(eyre::Report::new(original))
+            } else {
+                OneCallPrivateSettlementError::FinalityRead(original)
+            };
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable,
+                "a build without the verifier defers; it does not reject the proof"
+            );
+        }
+    }
+
+    #[test]
+    fn a_genesis_message_this_node_cannot_encode_stays_local() {
+        let completed = OneCallPrivateSettlementError::FinalityRead(FinalityReadError::Genesis(
+            GenesisReadError::MessageUnencoded(
+                iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+            ),
+        ));
+        assert_eq!(completed.workflow_code(), WorkflowErrorCode::ProofInvalid);
+        for refusal in [
+            iroha_data_model::transaction::signed::EncodeRefusal::Allocation,
+            iroha_data_model::transaction::signed::EncodeRefusal::EncodeWork,
+        ] {
+            let error = OneCallPrivateSettlementError::FinalityRead(FinalityReadError::Genesis(
+                GenesisReadError::MessageUnencoded(refusal),
+            ));
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable,
+                "a node that could not encode the signed genesis defers; it does not reject the proof"
             );
         }
     }

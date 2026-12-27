@@ -51,12 +51,40 @@ impl NativeFixture {
         authority: &ServiceAuthority,
         signed: &SignedTransaction,
     ) -> FinalityVerifier {
+        use iroha_core::state::WorldReadOnly as _;
+        use norito::codec::Encode as _;
+
         let height = self.chain.height() + 1;
+        let first_write = self
+            .chain
+            .state()
+            .view()
+            .world()
+            .account_controller(signed.authority())
+            .is_none();
         assert_eq!(
             self.chain.commit(vec![signed.clone()]),
             vec![true],
             "{}",
             self.bootstrap_commit_refusal_diagnostic(height),
+        );
+        // Account ID commitment §7.1, write 3. Bootstrap instructions never rotate a
+        // controller. Only a previously absent authority record adds its write charge.
+        let controller_gas = if first_write {
+            let view = self.chain.state().view();
+            let controller = view
+                .world()
+                .account_controller(signed.authority())
+                .expect("successful bootstrap records the authority controller");
+            assert!(signed.authority().is_bound_to(controller));
+            64 + u64::try_from(controller.encode().len()).unwrap()
+        } else {
+            0
+        };
+        assert!(
+            self.bootstrap_controller_gas
+                .insert(height, controller_gas)
+                .is_none()
         );
         let verifier = self.observe(authority);
         let tip = verifier.verified_tip().unwrap();
@@ -607,13 +635,13 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "Borrow the original owners without constructing another fixture aggregate"
+        reason = "Release the parent lease and directory independently of the borrowed child owners"
     )]
     fn assert_original_offline_recovery(
         prepared: &PreparedLocalnet,
         original: &Original,
-        authorization: &GeneratedBootstrapAuthorization,
-        directory: &PrivateDirectory,
+        authorization: GeneratedBootstrapAuthorization,
+        directory: PrivateDirectory,
         parent_bytes: &[u8],
         requested_utc: u64,
         previous_terms: &crate::managed::native_operation::Terms,
@@ -659,7 +687,7 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
             let advance_started = Instant::now();
             let ((), passes) = phases::test_passes::count(|| {
                 assert_eq!(
-                    finalities(owner.advance(authorization, fresh.deadline).unwrap()),
+                    finalities(owner.advance(&authorization, fresh.deadline).unwrap()),
                     expected
                 );
             });
@@ -800,7 +828,28 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
         // Remove only parent custody after all 29 genuine wallet/native originals exist. Neither
         // a missing initial directory nor an empty replacement may reconstruct the paid parent.
         let saved = temporary.path().join("retained-parent-original");
-        std::fs::rename(directory.path(), &saved).unwrap();
+        let initial = directory.path().to_owned();
+        let identity = directory.identity().unwrap();
+        #[cfg(windows)]
+        {
+            // The startup lease independently pins the parent after closing the test reader.
+            drop(directory);
+            let error = std::fs::rename(&initial, &saved).unwrap_err();
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+            assert!(!saved.exists());
+            assert_eq!(
+                owner
+                    .authority
+                    .directory
+                    .open_child("initial")
+                    .unwrap()
+                    .identity()
+                    .unwrap(),
+                identity
+            );
+            drop(authorization);
+        }
+        std::fs::rename(&initial, &saved).unwrap();
         for initial_exists in [false, true] {
             if initial_exists {
                 owner.authority.directory.ensure_child("initial").unwrap();
@@ -847,8 +896,18 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
                 );
             }
         }
-        std::fs::remove_dir(owner.authority.directory.path().join("initial")).unwrap();
-        std::fs::rename(&saved, owner.authority.directory.path().join("initial")).unwrap();
+        std::fs::remove_dir(&initial).unwrap();
+        std::fs::rename(&saved, &initial).unwrap();
+        assert_eq!(
+            owner
+                .authority
+                .directory
+                .open_child("initial")
+                .unwrap()
+                .identity()
+                .unwrap(),
+            identity
+        );
         assert_eq!(
             finalities(
                 owner
@@ -899,7 +958,12 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
             .expect("actual native fee settlement");
         receipt.validate_for_network_input(input, height).unwrap();
         assert_eq!(receipt.schedule.instruction_count, instruction_count as u64);
-        assert_eq!(receipt.schedule.gas_used, gas);
+        assert_eq!(
+            receipt.schedule.gas_used,
+            gas.checked_add(native.bootstrap_controller_gas[&height])
+                .unwrap(),
+            "bootstrap fee basis at height {height}"
+        );
         assert!(receipt.fee_amount <= *options.max_total_fees.get(&receipt.fee_asset_id).unwrap());
         assert_eq!(
             receipt.schedule.per_instruction_fee,
@@ -1115,8 +1179,8 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
     assert_original_offline_recovery(
         &prepared,
         &original,
-        &authorization,
-        &directory,
+        authorization,
+        directory,
         &parent_bytes,
         requested_utc,
         &previous_terms,

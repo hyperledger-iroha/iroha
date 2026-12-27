@@ -22,6 +22,19 @@ structure State where
 
 abbrev W := World State
 
+inductive ServiceOperation where
+  | release | config | secret | state
+
+/-- Exact service and operation pair. Numbered verbs denote distinct canonical strings. -/
+def ServiceOperation.token (op : ServiceOperation) (sv : Nat) : Perm :=
+  ⟨"CanManageSoracloudService", [sv, match op with
+    | .release => 0 | .config => 1 | .secret => 2 | .state => 3]⟩
+
+/-- The global grant can be inherited. The scoped grant must be direct and active. -/
+def serviceOp (w : W) (a : AccountId) (sv : Nat) (op : ServiceOperation) : Bool :=
+  w.authz.holds a manage ||
+    (w.fam.env.servicePermissionActive && (w.authz.direct a).contains (op.token sv))
+
 /-- `next_soracloud_audit_sequence`. -/
 def State.next (s : State) : Option Nat := addMax maxU64 s.seq 1
 

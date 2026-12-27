@@ -54,7 +54,6 @@ const MERGED_VALUE_TABLES: &[(&[&str], bool)] = &[
     (&["soracloud_runtime", "cache_budgets"], false),
     (&["soracloud_runtime", "inrou"], false),
     (&["soracloud_runtime", "submission"], false),
-    (&["soracloud_runtime", "egress"], false),
     (&["torii", "faucet"], true),
     (&["torii", "account_onboarding"], true),
 ];

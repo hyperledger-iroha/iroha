@@ -16,7 +16,6 @@ use ivm_abi::{IvmProfileId, SyscallPolicy, VMError, metadata::ProgramMetadata};
 pub struct AdmittedProgramSeal {
     metadata: ProgramMetadata,
     profile: IvmProfileId,
-    vector_length: u8,
     header_len: usize,
     code_offset: usize,
     code_hash: Hash,
@@ -27,7 +26,6 @@ impl AdmittedProgramSeal {
     pub(super) fn new(
         metadata: &ProgramMetadata,
         profile: IvmProfileId,
-        vector_length: u8,
         header_len: usize,
         code_offset: usize,
         code_hash: Hash,
@@ -35,7 +33,6 @@ impl AdmittedProgramSeal {
         Self {
             metadata: metadata.clone(),
             profile,
-            vector_length,
             header_len,
             code_offset,
             code_hash,
@@ -94,12 +91,11 @@ impl VerifiedContractArtifact {
         let seal = &self.admitted_program;
         if self.syscall_policy != seal.profile.policy()
             || self.profile != seal.profile
-            || self.vector_length != seal.vector_length
             || self.code_hash != seal.code_hash
             || self.header_len != seal.header_len
             || self.code_offset != seal.code_offset
             || !same_metadata(&self.metadata, &seal.metadata)
-            || seal.header_len != seal.profile.engine().header_layout().size
+            || seal.header_len != ivm_abi::metadata::HEADER_SIZE
             || seal.code_offset < seal.header_len
             || ivm_abi::metadata::contract_code_hash(artifact) != seal.code_hash
         {
@@ -122,7 +118,7 @@ mod tests {
     use ivm_abi::error::VmTrap;
 
     fn actual() -> (Vec<u8>, VerifiedContractArtifact) {
-        let bytes = kotodama_lang::compiler::Compiler::new_c10()
+        let bytes = kotodama_lang::compiler::Compiler::new()
             .compile_source(
                 "seiyaku AdmittedRange { view fn value() authorize(anyone) -> int { return 7; } }",
             )
@@ -154,7 +150,7 @@ mod tests {
         let bytes = kotodama_lang::compiler::Compiler::new_with_options(
             kotodama_lang::compiler::CompilerOptions {
                 host_policy: policy,
-                ..kotodama_lang::compiler::CompilerOptions::c10()
+                ..kotodama_lang::compiler::CompilerOptions::default()
             },
         )
         .compile_source("seiyaku NamedRange { view fn main() authorize(anyone) { () } }")

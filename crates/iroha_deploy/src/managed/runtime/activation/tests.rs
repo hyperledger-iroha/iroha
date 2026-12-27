@@ -268,6 +268,26 @@ fn phase_failures_and_late_or_cancelled_results_use_only_closed_diagnostics() {
             "publishing the original provider advertisement",
         ),
         (
+            Phase::GatewayValidation,
+            "checking the owned gateways and their launch configuration",
+        ),
+        (
+            Phase::DiscoveryPreparation,
+            "checking the original provider plans and enrollments",
+        ),
+        (
+            Phase::ProviderObservation,
+            "checking each provider observation and its signed expiry",
+        ),
+        (
+            Phase::AggregateObservation,
+            "checking the combined provider observations",
+        ),
+        (
+            Phase::FinalValidation,
+            "revalidating the owned gateways after native discovery",
+        ),
+        (
             Phase::Discovery,
             "authenticating current native provider and signer discovery",
         ),

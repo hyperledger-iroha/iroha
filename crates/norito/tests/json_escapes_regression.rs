@@ -90,6 +90,7 @@ fn bounded_display_and_custom_sink_preserve_chunk_escaping_and_first_error() {
     }
     for (display, prefix) in [
         (chunks, r#""ab🦀\u00"#),
+        (Chunks(&["é\t", "\u{01}after"]), r#""é\t\u000"#),
         (Chunks(&["ab1more", "next"]), r#""ab"#),
     ] {
         let mut sink = RefuseOne::default();

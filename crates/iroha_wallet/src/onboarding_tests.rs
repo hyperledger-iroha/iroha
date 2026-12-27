@@ -84,6 +84,11 @@ fn faucet_fixture() -> (Config, OperationJournalV1) {
             requested_fee: prepared.fee_payment.clone(),
             issuer: AccountId::parse_encoded(fixture["signer_account_id"].as_str().unwrap())
                 .unwrap(),
+            issuer_public_key: fixture["signer_public_key"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
             asset_definition: prepared.asset_definition_id.parse().unwrap(),
             amount: prepared.amount.clone(),
             claim: prepared.claim.clone(),
@@ -169,6 +174,41 @@ fn proof_required_retains_authenticated_result_without_inventing_a_transaction()
         onboarding.issuer
     );
     assert!(canonical_issuer("not-an-account").is_err());
+}
+
+#[test]
+fn multisig_issuer_is_refused_before_any_request() {
+    use iroha::data_model::account::{MultisigMember, MultisigPolicy};
+    let _profile = ChainDiscriminantGuard::enter(0x02f1);
+    let (config, operation) = onboarding_fixture(false);
+    let OperationV1::Onboarding(onboarding) = operation.operation else {
+        unreachable!()
+    };
+    let member = MultisigMember::new(config.key_pair.public_key().clone(), 1).unwrap();
+    let issuer = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    assert_eq!(
+        canonical_issuer(&issuer.to_string())
+            .unwrap_err()
+            .to_string(),
+        "issuer must be an exact canonical single-signatory account ID"
+    );
+    let request = OnboardingRequest {
+        alias: onboarding.request.alias.clone(),
+        issuer,
+        permissions: onboarding.request.permissions.clone(),
+        fee_payment: operation.fee_payment,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("multisig-issuer");
+    let error = OnboardingService::new(config)
+        .unwrap()
+        .prepare_onboarding(&request, "token", &PreparationOptions::default(), &path)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "onboarding issuer must be single-signatory"
+    );
+    assert!(!path.exists());
 }
 
 #[test]
@@ -462,6 +502,7 @@ fn faucet_recovery_binds_original_trusted_request_before_network_or_submission()
     };
     let request = FaucetRequest {
         issuer: faucet.issuer.clone(),
+        issuer_public_key: faucet.issuer_public_key.clone(),
         asset_definition: faucet.asset_definition.clone(),
         amount: faucet.amount.clone(),
         fee_payment: faucet.requested_fee.clone(),
@@ -482,7 +523,13 @@ fn faucet_recovery_binds_original_trusted_request_before_network_or_submission()
         panic!("faucet fixture uses authority-paid fees");
     };
     fee.gas_limit = std::num::NonZeroU64::new(1);
-    for changed in [changed_amount, changed_fee] {
+    // A substituted issuer key differs from the retained trusted request.
+    let mut changed_key = request.clone();
+    changed_key.issuer_public_key =
+        KeyPair::from_seed(vec![0x7f; 32], iroha_crypto::Algorithm::Ed25519)
+            .public_key()
+            .clone();
+    for changed in [changed_amount, changed_fee, changed_key] {
         assert!(service.verify_faucet_journal(&path, &changed).is_err());
         for submit in [false, true] {
             let result = if submit {

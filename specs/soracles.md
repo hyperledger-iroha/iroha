@@ -43,6 +43,14 @@ scheduling and automated off-chain pacemaking remain future work.
     - Fault classes: honest (`ResourceUnavailable | Timeout | Other`),
       misconfigured (`AuthFailed`), missing (`Missing`, no payload/parse error).
   - Hash and signature helpers: `ObservationBody::hash()` and `Observation::hash()`.
+- `Observation` — `{body, signature, provider_key}`. The signature covers
+  `body` alone. `provider_key` is the provider's key, carried after the
+  signature and read only through `Observation::provider_key()`, which requires
+  a single-key provider and `AccountId::new(provider_key) == body.provider_id`
+  (`specs/account_id_commitment.md` section 6.2). Verifiers report a key that
+  does not bind before checking the signature, and never slash for it.
+  `Observation::try_sign(body, private_key)` signs and carries the key;
+  `Observation::new` assembles a signature made elsewhere.
 - `ReportBody` — `{feed_id, feed_config_version, slot, request_hash, entries[],
   submitter}` where `entries` are sorted by `oracle_id`.
   - `ReportEntry` — `{oracle_id, observation_hash, value, outlier}`.
@@ -125,7 +133,8 @@ For tooling:
 
 These fixtures use the canonical hash literal form (`hash:...#...`), uppercase
 signatures, and i105 provider IDs derived from deterministic ed25519 keys (e.g.,
-`sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D`).
+`soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8`); each observation
+carries its provider's key as `provider_key`.
 
 For social/PII-bearing feeds, `ObservationValue::from_hash`, `from_keyed_hash`,
 and `from_uaid` derive deterministic fixed-point values from hashed identifiers

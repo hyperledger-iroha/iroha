@@ -1457,7 +1457,12 @@ def test_evm_runtime_is_locked_audited_native_edr_that_mines_reverts() -> None:
     package = json.loads((tooling / "package.json").read_text(encoding="utf-8"))
     package_lock = json.loads((tooling / "package-lock.json").read_text(encoding="utf-8"))
     assert package["dependencies"] == {"@noble/curves": "2.4.0", "@noble/hashes": "2.4.0", "ethers": "6.17.0", "@nomicfoundation/edr": "0.25.0"}
-    assert package["overrides"] == {"ws": "8.21.0"}
+    assert package["overrides"] == {"ws": "8.23.2"}
+    assert {
+        path: entry["version"]
+        for path, entry in package_lock["packages"].items()
+        if path.endswith("node_modules/ws")
+    } == {"node_modules/ws": package["overrides"]["ws"]}
     assert_registry_locked(package_lock)
     assert package_lock["packages"][""]["dependencies"] == package["dependencies"]
     for name, version in package["dependencies"].items():

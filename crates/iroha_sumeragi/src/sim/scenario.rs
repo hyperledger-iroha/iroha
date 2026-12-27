@@ -59,6 +59,11 @@ pub struct Profile {
     pub block_write_extra: Millis,
     /// Ingress without priority lanes (FIFO; only to show that `det_l12` detects ML12).
     pub fifo_ingress: bool,
+    /// Capacity of the body-store device in payload bytes (`None`: unbounded). An owned body
+    /// write that would hold more fails like a full store and is counted in
+    /// `Stats::capacity_refusals`; hosts that own their I/O receive the capacity at start
+    /// (`Start::body_capacity`) and must never ask for such a write.
+    pub body_capacity: Option<u64>,
 }
 
 impl Default for Profile {
@@ -83,6 +88,7 @@ impl Default for Profile {
             apply_ms: 5,
             block_write_extra: 0,
             fifo_ingress: false,
+            body_capacity: None,
         }
     }
 }
@@ -115,8 +121,8 @@ pub enum Fault {
     RetireKey(usize, usize),
     /// Drop the last `k` blocks of a replica's block store (Kura tail loss, R5/R6).
     TruncateStore(usize, usize, usize),
-    /// Replace the parent `CommitQC` in a replica's durable record by a forged one, with a
-    /// valid checksum (a consistent but wrong record; R5 must refuse it).
+    /// Simulate a forged parent `CommitQC` with a valid checksum at the proposal
+    /// reservation stage. The durable record must reach R5 and halt there.
     ForgeRecordParent(usize, usize),
     /// Anything else, with full access to the world.
     Custom(Box<dyn Fn(&mut World)>),
@@ -321,6 +327,10 @@ pub struct Checks {
     pub cq: bool,
     /// Machines allowed to halt (injected corruption or divergence), for O-HALT.
     pub may_halt: Vec<usize>,
+    /// Machine, instance and mandatory restart outcome for a targeted record fault.
+    pub required_halt: Option<(usize, usize, crate::api::HaltReason)>,
+    /// Machine and instance pairs that must restart unanchored and recover via R2.
+    pub required_reanchor: Vec<(usize, usize)>,
     /// Machines allowed to report executor failures or mismatches (injected divergence,
     /// O-FAULT).
     pub may_fault: Vec<usize>,
@@ -343,6 +353,8 @@ impl Default for Checks {
             txp: false,
             cq: false,
             may_halt: Vec::new(),
+            required_halt: None,
+            required_reanchor: Vec::new(),
             may_fault: Vec::new(),
             no_view_change: false,
             stalled: Vec::new(),

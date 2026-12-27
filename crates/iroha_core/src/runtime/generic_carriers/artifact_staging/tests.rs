@@ -165,8 +165,7 @@ fn absent_selection_unknown_account_foreign_scope_hash_and_profile_are_refused()
     wrong_hash.code.push(0);
     assert!(wrong_hash.execute(&ALICE_ID, &mut transaction).is_err());
     let mut native = request();
-    native.code =
-        ivm::ProgramMetadata::default().encode_for_profile(ivm::IvmProfileId::C10_ABI_V1, 0);
+    native.code = ivm::ProgramMetadata::default().encode_for_profile(ivm::IvmProfileId::C10_ABI_V1);
     native
         .code
         .extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());

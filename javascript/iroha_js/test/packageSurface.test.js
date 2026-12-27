@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { npmCommand } from "../scripts/npm-command.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -12,8 +13,7 @@ const BACKUP_ARTIFACT_SUFFIX = /(?:\.bak|\.backup|\.old|\.orig|\.rej|\.save|\.tm
 
 function readPackManifest() {
   const packed = spawnSync(
-    "npm",
-    ["pack", "--dry-run", "--ignore-scripts", "--json"],
+    ...npmCommand(["pack", "--dry-run", "--ignore-scripts", "--json"]),
     { cwd: PACKAGE_ROOT, encoding: "utf8" },
   );
   assert.equal(

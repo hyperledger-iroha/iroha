@@ -53,7 +53,7 @@ KR2 has two distinct scheduling prerequisites before the phone journey:
   on physical phones cover activity changes during a synchronous fold, close
   failures, teardown and reopen without stale callbacks reaching a new owner.
   Source review alone does not qualify OS notification timing or fold progress.
-- Qualify the implemented Core admission, Native source barrier and ABI33 C/JNI/SDK
+- Qualify the implemented Core admission, Native source barrier and current-ABI C/JNI/SDK
   integration around the [deferred ArchiveSent queue](../crates/iroha_core_zk/src/kagemusha_wallet_state_v1/deferred_archive.rs)
   required by §5.3. Exact Credited originals enter custody before verification;
   first verified receipt and age observations remain bound to their actual Send.
@@ -79,10 +79,58 @@ KR2 has two distinct scheduling prerequisites before the phone journey:
   requery Native source and time. Qualify this automatic progress, event/park
   races, explicit retry of observed failures and close ownership; source
   integration alone does not establish runtime liveness.
-  Rebuild matching ABI33 consumers and execute authored queue, admission,
+  Rebuild matching current-ABI consumers and execute authored queue, admission,
   recovery, cancellation and lifecycle regressions, genuine native fixtures,
   four-validator journeys and phone probes. Source checks and read-only delivery
   projections do not establish runtime durability, liveness or phone timing.
+
+### Ordinary redemption accounting
+
+The proposed native implementation `iroha.kagemusha.redemption.v1` rebinds
+`KagemushaWalletLedgerV1` through the governed catalog. It leaves the baseline
+selection unchanged. The first cut requires the original binding and no retained
+issuance or payouts. Earlier payout records lack the asset incarnation, so an
+unindexed root with issuance retains its completion graph until an authenticated
+migration can prove the allocation. Each restored generation with unattributed
+issuance must still execute the ledger interface and its bound implementation.
+The Spartan guard remains independent.
+
+For each root, immutable scheme and asset registration (including the reserve
+account and balance scope), remaining principal equals funded Loads minus gross
+paid Unloads minus paid fee credits. A Load's separate online charge never
+increases the principal. Offline movement conserves it. Begin, Append, abandoned
+stages and refused transactions discharge nothing. Finalize and a direct Unload
+each discharge the actual reserve debit, including any charge split. A Send fee
+remains inside principal until payment of its own credit ID. Exact retries return
+the existing record before entering the batch. A deposit alone creates no claim.
+
+Ledger tags 19–22 encode one checked u128 balance per funded registration,
+Unload and fee attributions keyed by replay identity, and one u64 count of
+positive balances per root. Each attribution binds the asset, scoped reserve
+digest and exact Norito payout. One transaction commits these rows, the original
+receipt or replay marker and the numeric effects. A payout adds three index
+writes and an issuance adds two. Both snapshot generations reconstruct totals
+from the immutable history with checked carry and one accumulator per
+registration. With or without indexes, the sum of next Load ordinals across
+wallets in each registration must equal the retained issuance count. Each
+issuance requires its event path and the total path count must match the total
+issuance count. A reusable bitmap checks distinct in-range ordinals for each
+wallet in canonical key order. It needs one bit per ordinal of the largest
+wallet, rounded to bytes, bounded by half the snapshot row count in bits.
+Together these checks cover every ordinal from zero up to each next Load,
+regardless of request order. Each positive bucket must have a validated original verifier
+installation for its scheme and sufficient numeric balance in its exact registered
+reserve on the same cut. The asset incarnation, scale and balance home must
+match. Excess deposits never increase the liability. A fully drained bucket
+requires no positive balance. Only restoration scans these buckets. Each funded
+generation also needs an executable redemption closure under its own published
+selection. A completion-only restriction preserves redemption. Disabling that
+path is valid after the last claim drains.
+Activation reads ordered tag ranges and the count, without
+enumerating wallets. Disabling or rebinding a required dependency is refused
+while exposure survives. Completion-only admits payouts and retains replay
+evidence. A drained registration and unrelated reserve funds can remain after
+disablement. This candidate has no authority to activate itself.
 
 ## Verified source starting points
 
@@ -154,3 +202,64 @@ actual hardware identity before declaring the device population; do not transfer
 captures between models. The four-validator monetary harness requires the maintained
 controller, actual issuer configuration and a catalog built from that campaign's
 actual emitted genesis; starting its ignored test alone cannot complete the campaign.
+
+## KR1 Payment publication contract
+
+The stock-phone provider refuses new Send under both current anchor policies.
+After resolving existing requests, the state owner refuses fresh Send before
+financial review, speculative proof, durable preparation or capsule publication.
+Resume rechecks the complete Selected marker after reading the frozen original,
+including its operation and sequence. Source changes require a fresh observation.
+A Selected Send remains pending through restart, even with a staged completion.
+It cannot be refunded, re-signed, or promoted to Released. Reopening a Released
+Send does not authorize Payment delivery through operation retry, request retry,
+native peer export or Spartan completion lookup. A missing publication premise
+leaves private history in place for reconciliation, Archive and outstanding
+claims. The host unit-test model can explicitly assume irreversible succession.
+There is no corresponding production callback, runtime option or simulator grant.
+
+Opening Send requires a persistent non-replayable commitment covering the
+installation, scheme, wallet, key identity, slot, selected generation,
+predecessor, successor, operation and capsule digest. Before the first byte of
+a Payment can leave, every supported restoration of an older head must either
+detect that commitment and refuse the head, or permanently lose use of the
+same payment key. A call returning success, a matching read, backup exclusion,
+and two independent writes do not supply this contract. Keep KR1 and KR3 open.
+Diagnostic history containing Send or ArchiveSent, a fee claim containing a
+Payment and CloseLoads with a signed Send package also require that authority.
+Refusal precedes selecting a new CloseLoads plan and covers previously selected
+ones. Spartan CreditStatus from a later Send also carries the signed statement
+and proof. Only Receive-based evidence remains available on these providers.
+Private receipt reconciliation checks the exact retained completion without
+publishing it. A Spartan ArchiveSent recovery witness includes the original
+Send completion. Rust preparation and resume expose only an opaque review,
+its display fields and identity. The runtime keeps the frozen witness private. The owner retains unpaid claims, permits proof of final payout
+and preserves native conversion of an already held claim frame. Managed
+credit-ID lookup still requires a private export. Setup selector 60 lets a
+holder supply an already held Payment, its completed Request and the historical
+beneficiary to a wallet of that scheme with at least one released head. An
+unrelated later Pending operation does not block conversion of caller-held
+originals (selectors 21, 22, 26 and 60). The provider still reconciles its
+authenticated incarnation. No private claim or snapshot is read. A pending
+Bootstrap cannot admit these conversions. Native returns the canonical
+ledger claim only after the existing binding checks. This supplies no fee
+index, signature or settlement verdict.
+
+During a later Pending operation the wallet can reconstruct a prior completed
+Unload from its exact retained request, enrollment account and charge originals.
+Setup selectors 33 and 37 can return a previously certified Unload or Activate
+outcome for the exact signed wire. Activate requires a retained attempt and
+reports the family's winning confirmation if one exists. A rejection applies
+only to its own attempt. No unresolved read returns Awaiting while Pending.
+These reads do not accept new attempts or ingest finality. They check the
+inherited checkpoint, indexed sequence and predecessor capsule, then recheck
+the checkpoint and complete Pending marker before reporting a result, including
+an invalid request, a conflict or a proof rejection. Pending and unfinished
+local reads retain their original errors.
+While a later successor is Pending, setup selector 19 can replay only a signed
+non-Send CloseLoads original under its existing request ID in the inherited
+checkpoint. Native checks the source, credential, proofs and signed bytes,
+then rechecks the checkpoint and pending marker. The lookup neither resumes
+the selected operation nor creates or signs a plan. A private-only fee claim or closure that depends on disclosing
+a Send needs a governed resolution or qualified custody. Earlier installations and restoration of older heads still
+require separate redemption and retirement review.

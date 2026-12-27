@@ -448,7 +448,7 @@ public struct SorafsProviderIngestCompletionAuthorityV1: Equatable, Sendable {
             do {
                 let prefix = try AccountAddress
                     .inspectI105NetworkPrefix(account).chainDiscriminant
-                let address = try AccountAddress.parseCanonicalI105(
+                let address = try AccountAddress.fromI105(
                     account,
                     expectedPrefix: prefix
                 )

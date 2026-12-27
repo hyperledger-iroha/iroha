@@ -110,8 +110,13 @@ impl Client {
                 "faucet policy does not match the wallet's exact network identity"
             ));
         }
+        // Construction binds the advertised key to the advertised authority
+        // before the advertisement is retained ("faucet policy authority key is
+        // invalid", `specs/account_id_commitment.md` section 6.2); the retained
+        // key is bound again before any prepared faucet envelope verifies under it.
         AccountFaucetPolicyV1::try_new(
             policy.authority.clone(),
+            policy.authority_public_key.clone(),
             policy.asset_definition_id.clone(),
             policy.amount.clone(),
         )?;

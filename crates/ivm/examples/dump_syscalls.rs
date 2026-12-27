@@ -1,7 +1,9 @@
 //! Quick helper to compile an inline Kotodama source string and dump SCALLs.
+use iroha_data_model::account::AccountId;
 use ivm::{Memory, ProgramMetadata, decode as ivm_decode};
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
-fn dump(src: &str) {
+fn dump(src: &str) -> Vec<u32> {
+    let mut calls = Vec::new();
     let code = KotodamaCompiler::new()
         .compile_source(src)
         .expect("compile");
@@ -18,6 +20,7 @@ fn dump(src: &str) {
         let opcode = ivm::instruction::wide::opcode(w);
         if opcode == ivm::instruction::wide::system::SCALL {
             let number = ivm::encoding::wide::decode_scall(w);
+            calls.push(number);
             println!("SCALL @+{pc} number=0x{number:06x}");
         }
         if count < 32 {
@@ -26,14 +29,64 @@ fn dump(src: &str) {
         }
         pc += 4;
     }
+    calls
 }
+
+const METADATA_SOURCE: &str = "seiyaku Sample1 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::create_for_all_users(); ledger::account::set_metadata(account: context::authority(), key: Name::parse(\"cursor\"), value: Json::parse(\"{\\\"cursor\\\":1,\\\"query\\\":\\\"sc_dummy\\\"}\")); } }";
 fn main() {
-    // Case 1: create_nfts_for_all_users + set_account_detail
-    let src1 = "seiyaku Sample1 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::create_for_all_users(); ledger::account::set_metadata(account: context::authority(), key: Name::parse(\"cursor\"), value: Json::parse(\"{\\\"cursor\\\":1,\\\"query\\\":\\\"sc_dummy\\\"}\")); } }";
     println!("-- case 1 --");
-    dump(src1);
+    dump(METADATA_SOURCE);
     // Case 2: typed NFT syscalls
-    let src2 = "seiyaku Sample2 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::mint(NftId::parse(\"n0$wonderland\"), AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\")); ledger::nft::transfer(source: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), nft: NftId::parse(\"n0$wonderland\"), destination: AccountId::parse(\"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76\")); } }";
     println!("-- case 2 --");
-    dump(src2);
+    dump(&typed_nft_source());
+}
+
+/// Published sample keys `ALICE` and `BOB` (`iroha_test_samples`).
+const ALICE_PUBLIC_KEY: &str =
+    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
+const BOB_PUBLIC_KEY: &str =
+    "ed012004FF5B81046DDCCF19E2E451C45DFB6F53759D4EB30FA2EFA807284D1CC33016";
+
+/// The SORA-network I105 literal of the single-key account of `public_key`,
+/// built from the key so that it takes the account ID layout of the build.
+fn account_literal(public_key: &str) -> String {
+    let key = public_key
+        .parse::<iroha_crypto::PublicKey>()
+        .expect("sample public key");
+    AccountId::new(key)
+        .to_i105_for_discriminant(0x02F1)
+        .expect("SORA I105 literal")
+}
+
+/// Case 2: mint an NFT to Alice and transfer it to Bob.
+fn typed_nft_source() -> String {
+    let alice = account_literal(ALICE_PUBLIC_KEY);
+    let bob = account_literal(BOB_PUBLIC_KEY);
+    format!(
+        "seiyaku Sample2 {{ permission Admin;  kotoage fn run() authorize(Admin) {{ ledger::nft::mint(nft: NftId::parse(\"n0$wonderland.universal\"), owner: AccountId::parse(\"{alice}\")); ledger::nft::transfer(source: AccountId::parse(\"{alice}\"), nft: NftId::parse(\"n0$wonderland.universal\"), destination: AccountId::parse(\"{bob}\")); }} }}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_samples_decode_the_expected_syscalls() {
+        let metadata = dump(METADATA_SOURCE);
+        assert!(metadata.contains(&ivm::syscalls::SYSCALL_CREATE_NFTS_FOR_ALL_USERS));
+        assert!(metadata.contains(&ivm::syscalls::SYSCALL_SET_ACCOUNT_DETAIL));
+        let nft = dump(&typed_nft_source());
+        assert!(nft.contains(&ivm::syscalls::SYSCALL_NFT_MINT_ASSET));
+        assert!(nft.contains(&ivm::syscalls::SYSCALL_NFT_TRANSFER_ASSET));
+    }
+
+    /// Keep the two I105 commitments in the compiled sample tied to its public keys.
+    #[test]
+    fn typed_nft_source_uses_committed_accounts() {
+        assert_eq!(
+            typed_nft_source(),
+            "seiyaku Sample2 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::mint(nft: NftId::parse(\"n0$wonderland.universal\"), owner: AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\")); ledger::nft::transfer(source: AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"), nft: NftId::parse(\"n0$wonderland.universal\"), destination: AccountId::parse(\"soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P\")); } }"
+        );
+    }
 }

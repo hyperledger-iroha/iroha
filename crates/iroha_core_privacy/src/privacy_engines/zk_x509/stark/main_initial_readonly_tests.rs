@@ -26,6 +26,7 @@ fn evaluator(device_columns: usize) -> MainTraceCosetEvaluatorV1 {
 fn fixture(width: usize) -> (Plan, Plan, aggregate::AggregateStarkDomainsV1) {
     let parameters = aggregate::AggregateStarkParametersV1 {
         proof_magic: *b"ROI1",
+        quotient_mask_domain: None,
         proof_version: 1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Paired,
         security_lanes: 2,

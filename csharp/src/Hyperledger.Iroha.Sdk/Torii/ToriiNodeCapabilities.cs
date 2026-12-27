@@ -8,7 +8,7 @@ namespace Hyperledger.Iroha.Torii;
 public sealed record class ToriiNodeCapabilities
 {
     /// <summary>Current first-release data-model version encoded by this SDK.</summary>
-    public const int ExpectedDataModelVersion = 4;
+    public const int ExpectedDataModelVersion = 5;
 
     /// <summary>
     /// Current <c>SignedTransaction</c> Norito schema hash encoded by this SDK.

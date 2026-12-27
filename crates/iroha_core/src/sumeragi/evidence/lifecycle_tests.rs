@@ -54,10 +54,19 @@ fn replace_record(
     key: Hash,
     record: crate::state::RetainedEvidenceRecord,
 ) {
-    let mut records = state.world.consensus_evidence.block();
-    records.remove(original_key);
-    records.insert(key, record);
-    records.commit();
+    state
+        .world
+        .consensus_evidence
+        // Replace only the H5 image, preserving the actual H4 pending row.
+        .try_with_admitted_replacement(|records| {
+            records
+                .try_remove_admitted(original_key)
+                .map_err(|(_, error)| error)?;
+            records
+                .try_insert_admitted(key, record)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
 }
 fn assert_refusal_preserves_original_tip(
     state: &State,
@@ -106,6 +115,216 @@ fn original_pending_and_due_applied_records_restore_against_actual_certified_car
     assert!(carrier.block().npos_consensus_effects().unwrap().penalty_actions.iter().any(|action| matches!(action, NposPenaltyAction::MarkConsensusEvidenceApplied(mark) if mark.evidence_key == key && mark.height == 5)));
     drop(view);
     validate_persisted_records(chain.state()).unwrap();
+}
+
+#[test]
+fn applied_native_evidence_requires_the_exact_pending_preimage() {
+    let (chain, key, applied) = applied_chain();
+    let state = chain.state();
+    let mut pending = applied.clone();
+    pending.penalty_status = EvidencePenaltyStatus::Pending;
+    let install = |row| {
+        state
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|records| {
+                records
+                    .try_insert_admitted(key, row)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
+    };
+    let mut forged = pending.clone();
+    forged.recorded_at_ms += 1;
+    install(forged);
+    install(applied.clone());
+    let tip = state.view().native_execution_tip();
+    assert!(
+        matches!(validate_persisted_records(state), Err(EvidenceAdmissionError::Invalid(message))
+            if message.contains("original preimage")),
+        "HC994 a terminal marker must retain the exact original pending preimage"
+    );
+    assert_eq!(state.view().native_execution_tip(), tip);
+    assert_eq!(
+        state.world.consensus_evidence.view().get(&key),
+        Some(&applied)
+    );
+    for wrong in [None, Some(None), Some(Some(applied.clone()))] {
+        assert!(restoration::validate_native_preimage(&applied, wrong.as_ref(), 5).is_err());
+    }
+    assert!(restoration::validate_native_preimage(&pending, None, 3).is_err());
+    assert!(
+        restoration::validate_native_preimage(&pending, Some(&Some(pending.clone())), 3).is_err()
+    );
+    assert!(restoration::validate_native_preimage(&pending, Some(&None), 4).is_err());
+    install(pending);
+    install(applied);
+    validate_persisted_records(state).unwrap();
+}
+
+#[test]
+fn terminal_prune_reserves_only_due_keys_and_retries_the_original_cut() {
+    let (chain, key, applied) = applied_chain();
+    let state = chain.state();
+    let budget = state.evidence_preparation_budget();
+    let retained = budget.reserved_bytes();
+    let free = budget.limit_bytes() - retained;
+    let bytes = std::mem::size_of::<Hash>();
+    let last = applied.attribution.height + horizon(state.view().world()).unwrap().unwrap();
+    let plan = |height| committed_evidence_prune_keys_from_state(state, height);
+
+    let full = budget.try_reserve_bytes(free).unwrap();
+    assert_eq!(plan(last).unwrap().capacity(), 0);
+    drop(full);
+    let short = budget.try_reserve_bytes(free - bytes + 1).unwrap();
+    assert!(matches!(
+        plan(last + 1),
+        Err(EvidenceAdmissionError::Preparation(EvidencePreparationError::Admission(
+            iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. }
+        ))) if requested_bytes == bytes
+    ));
+    drop(short);
+    let exact = budget.try_reserve_bytes(free - bytes).unwrap();
+    let due = plan(last + 1).unwrap();
+    assert_eq!(due.as_slice(), &[key]);
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
+    drop(due);
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes() - bytes);
+    drop(exact);
+    assert_eq!(budget.reserved_bytes(), retained);
+    assert_eq!(
+        state.world.consensus_evidence.view().get(&key),
+        Some(&applied)
+    );
+}
+
+#[test]
+fn pruned_native_preimage_authenticates_the_original_carrier_and_terminal_height() {
+    use crate::{state::World, sumeragi::test_chain::TestChainConfig};
+    use iroha_data_model::parameter::{
+        Parameter,
+        system::{SumeragiConsensusMode, SumeragiNposParameters},
+    };
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    config.consensus_mode = SumeragiConsensusMode::Npos;
+    config.genesis_parameters.push(Parameter::Custom(
+        SumeragiNposParameters {
+            evidence_horizon_blocks: 3,
+            slashing_delay_blocks: 2,
+            ..Default::default()
+        }
+        .into_custom_parameter(),
+    ));
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    chain.commit(Vec::new());
+    let proof = super::tests::conflict(&chain, 2);
+    let key = evidence_key(&Evidence::from_native(&proof).unwrap());
+    assert!(observe(chain.state(), &proof).unwrap());
+    for _ in 3..=5 {
+        chain.commit(Vec::new());
+    }
+    let remove = || {
+        chain
+            .state()
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|records| {
+                records.try_remove_admitted(key).map_err(|(_, error)| error)
+            })
+            .unwrap()
+    };
+    let applied = chain
+        .state()
+        .world
+        .consensus_evidence
+        .view()
+        .get(&key)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        applied.penalty_status,
+        EvidencePenaltyStatus::Applied { height: 5 }
+    );
+    remove();
+    assert!(
+        matches!(validate_persisted_records(chain.state()), Err(EvidenceAdmissionError::Invalid(message))
+        if message.contains("original terminal prune"))
+    );
+    // Recreate the exact certified current and previous images before extending H5.
+    let mut pending = applied.clone();
+    pending.penalty_status = EvidencePenaltyStatus::Pending;
+    for row in [pending, applied.clone()] {
+        chain
+            .state()
+            .world
+            .consensus_evidence
+            .try_with_admitted_block(|records| {
+                records
+                    .try_insert_admitted(key, row)
+                    .map_err(|(_, error)| error)
+            })
+            .unwrap();
+    }
+    validate_persisted_records(chain.state()).unwrap();
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let cut = state.world.consensus_evidence.snapshot();
+    assert!(cut.current().get(&key).is_none());
+    assert_eq!(cut.revert_map().get(&key), Some(&Some(applied.clone())));
+    drop(cut);
+    validate_persisted_records(state).unwrap();
+    // Keep the authentic H5 undo row and undo only the required H6 deletion.
+    // The two records agree byte-for-byte, but H6 may no longer retain it.
+    let tip = state.view().native_execution_tip();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_replacement(|records| {
+            records
+                .try_insert_admitted(key, applied.clone())
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
+    assert!(
+        matches!(validate_persisted_records(state), Err(EvidenceAdmissionError::Invalid(message))
+            if message.contains("survived its mandatory terminal prune")),
+        "HC998 a restored terminal row must be absent at its first prune height"
+    );
+    assert_eq!(state.view().native_execution_tip(), tip);
+    assert_eq!(
+        state.world.consensus_evidence.view().get(&key),
+        Some(&applied)
+    );
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_replacement(|records| {
+            records.try_remove_admitted(key).map_err(|(_, error)| error)
+        })
+        .unwrap();
+    validate_persisted_records(state).unwrap();
+    let mut forged = applied;
+    forged.recorded_at_view += 1;
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records
+                .try_insert_admitted(key, forged)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records.try_remove_admitted(key).map_err(|(_, error)| error)
+        })
+        .unwrap();
+    assert!(
+        matches!(validate_persisted_records(state), Err(EvidenceAdmissionError::Invalid(message))
+        if message.contains("original recorded carrier"))
+    );
 }
 
 #[test]

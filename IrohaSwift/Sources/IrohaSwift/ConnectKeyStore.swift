@@ -29,7 +29,7 @@ public enum ConnectKeyStoreError: Error, LocalizedError {
     }
 }
 
-/// Persistent keystore for Connect X25519 keypairs with lightweight attestation.
+/// Persistent keystore for Connect ML-KEM-768 keypairs with lightweight attestation.
 public struct ConnectKeyStore {
     public struct Configuration: Sendable {
         public let appGroup: String?
@@ -131,7 +131,8 @@ public struct ConnectKeyStore {
 
     private func validate(attestation: Attestation, keyPair: ConnectKeyPair) throws {
         let expectedDigest = Data(SHA256.hash(data: keyPair.publicKey))
-        guard attestation.publicKeyDigest == expectedDigest else {
+        guard attestation.publicKeyDigest == expectedDigest,
+              try ConnectCrypto.publicKey(fromPrivateKey: keyPair.privateKey) == keyPair.publicKey else {
             throw ConnectKeyStoreError.integrityMismatch
         }
     }

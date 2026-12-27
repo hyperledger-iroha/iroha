@@ -102,7 +102,7 @@ pub async fn handler(
                     Ok(body)
                 },
             )
-            .map_err(|_| unavailable())?;
+            .map_err(snapshot_error)?;
         check_request_stop(deadline, &cancelled)?;
         body.memory = Some(memory);
         let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
@@ -216,6 +216,20 @@ fn selectors(
         .parse()
         .map_err(|_| conversion_error("invalid proposal occurrence".into()))?;
     Ok((native, *entrypoint.as_ref(), proposal, instructions))
+}
+/// Preserve unavailable cuts and distinguish local capacity from a corrupt terminal.
+fn snapshot_error(error: iroha_core::state::WorldStateSnapshotError) -> Error {
+    use iroha_core::state::WorldStateSnapshotError;
+    match error {
+        WorldStateSnapshotError::MultisigTerminalRead(_)
+        | WorldStateSnapshotError::Allocation(_) => capacity(),
+        WorldStateSnapshotError::MultisigTerminalDecode => {
+            Error::Query(iroha_data_model::ValidationFail::InternalError(
+                "stored multisig terminal failed to decode".into(),
+            ))
+        }
+        _ => unavailable(),
+    }
 }
 fn unavailable() -> Error {
     Error::AppServiceUnavailable {code: "multisig_execution_evidence_unavailable", message: "Both immutable execution records are not yet available in the current certified native cut.".into()}
@@ -341,6 +355,33 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multisig_snapshot_projection_keeps_capacity_and_storage_distinct() {
+        use iroha_core::state::WorldStateSnapshotError;
+        let refusal = norito::core::classify_decode_attempt(|| {
+            Err::<(), _>(norito::Error::AllocationFailed { bytes: 256 })
+        })
+        .unwrap_err()
+        .into_local_refusal()
+        .unwrap();
+        for (error, expected) in [
+            (
+                WorldStateSnapshotError::MultisigTerminalRead(refusal),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                WorldStateSnapshotError::MultisigTerminalDecode,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                WorldStateSnapshotError::Invalid("missing terminal".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            assert_eq!(snapshot_error(error).into_response().status(), expected);
+        }
+    }
+
     #[test]
     fn immutable_selectors_admit_exact_native_identities_and_refuse_alternate_spellings() {
         let account = iroha_test_samples::ALICE_ID.to_string();

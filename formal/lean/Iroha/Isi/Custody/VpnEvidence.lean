@@ -40,7 +40,7 @@ structure Receipt where
 structure Crypto extends Codec where
   verifyReceipt : Receipt → Bool
   verifyVoucher : Voucher → Bool
-  hashAccount : AccountId → Nat
+  hashAccount : AccountId → Nat → Nat
   hashReceipt : Receipt → Nat
   hashVoucher : Voucher → Nat
   hashTariff : Tariff → Nat
@@ -102,7 +102,7 @@ def feeFor (t : Tariff) (ingress egress active : Nat) : Option Nat := do
 def verifyEvidence (c : Crypto) (r : Record) (p : Receipt) (v : Voucher) : Option Nat := do
   guard (c.verifyReceipt p)
   guard (p.session == r.session && v.session == r.session && p.quoteId == r.quoteId && v.quoteId == r.quoteId &&
-    p.relay == r.relay && v.relay == r.relay && p.payment == r.openTx && p.account == c.hashAccount r.client &&
+    p.relay == r.relay && v.relay == r.relay && p.payment == r.openTx && p.account == c.hashAccount r.client r.session &&
     v.key == r.meteringKey && c.edKey v.key && c.verifyVoucher v && p.voucherHash == c.hashVoucher v &&
     p.seqNo == v.sequence)
   guard (p.started ≤ p.ended)

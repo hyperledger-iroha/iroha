@@ -156,6 +156,36 @@ def test_authenticated_prebuilt_manifest_creates_private_binary_snapshot(
     assert snapshot.stat().st_mode & 0o777 == 0o755
 
 
+@pytest.mark.parametrize("bundle_claim", (False, True))
+def test_cpu_prebuilt_requires_matching_source_and_manifest(tmp_path: Path, bundle_claim: bool) -> None:
+    from scripts.tests.release_builder_fixture import write_cuda_approval_source
+
+    verifier, directory, binary, cargo_lock, write_manifest = prepare_prebuilt(tmp_path)
+    write_cuda_approval_source(tmp_path, present=False)
+    cuda = tmp_path / "crates/ivm/cuda"
+    (cuda / "provenance.v1").unlink()
+    (cuda / "provenance.v1.pub").unlink()
+    for source in (REPO / "crates/ivm/cuda").glob("*.cu"):
+        shutil.copyfile(source, cuda / source.name)
+
+    digest = write_manifest()
+    output = tmp_path / "snapshot"
+    if bundle_claim:
+        with pytest.raises(verifier.ReleaseArtifactError, match="CPU-only source"):
+            verify(verifier, directory, cargo_lock, digest, output)
+        assert not output.exists()
+        return
+
+    path = directory / verifier.MANIFEST_NAME
+    manifest = json.loads(path.read_bytes())
+    manifest["acceleration"].update(cuda_trusted_key_sha256=None, cuda_bundle_sha256=None)
+    payload = verifier.canonical_json_bytes(manifest)
+    path.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    assert verify(verifier, directory, cargo_lock, digest, output) == digest
+    assert (output / "iroha3d").read_bytes() == binary.read_bytes()
+
+
 def test_prebuilt_binary_tampering_cannot_be_self_attested(tmp_path: Path) -> None:
     verifier, directory, binary, cargo_lock, write_manifest = prepare_prebuilt(
         tmp_path

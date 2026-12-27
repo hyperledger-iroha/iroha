@@ -55,6 +55,16 @@ def monetary (s : Monetary) (a : AccountId) : Guards :=
    (!st.any (·.names a),.policy), (!s.pending.fees.any (·.names a),.policy),
    (!s.pending.stake.any (·.names a),.policy)]
 
+/-- The accounts of one cut that a rekey may not retire. Unlike removal, a rekey does not look at
+the claim-fee exemptions, and an absent policy names nobody. -/
+def Cut.pays (c : Cut) (a : AccountId) : Bool :=
+  c.fees.any (fun f => f.sink == a || f.sponsorVault == a) || c.stake.any (·.names a)
+
+/-- `ensure_account_rekey_preserves_monetary_policy`: both cuts are bound, so a pending
+replacement does not release an account that this block still pays. -/
+def Monetary.rekeyClear (s : Monetary) (a : AccountId) : Bool :=
+  !s.predecessor.pays a && !s.pending.pays a
+
 structure Lock where
   key : AccountId
   owner : AccountId
@@ -96,6 +106,9 @@ structure References where
   repos : List (AccountId × AccountId × Option AccountId)
   receipts : List Retention.Receipt
   proposers : List AccountId
+  /-- Accounts with a row in `world.citizen_referendum_proposers`: every author of a citizen
+  referendum, closed or not. -/
+  referendumAuthors : List AccountId
   slashes : List (List AccountId)
   content : List AccountId
   twitterProviders : List AccountId
@@ -136,6 +149,7 @@ def live (s : References) (a : AccountId) : Guards :=
 def audit (s : References) (a : AccountId) : Guards :=
   [(!(s.repos.any fun (i,c,k) => i == a || c == a || k == some a),.policy),
    (Retention.receiptsClear s.receipts a,.policy), (!s.proposers.contains a,.policy),
+   (!s.referendumAuthors.contains a,.policy),
    (!(s.locks.any (·.any fun l => l.key == a || l.owner == a)),.policy),
    (!(s.slashes.any (·.contains a)),.policy), (!s.content.contains a,.policy),
    (!s.twitterProviders.contains a,.policy), (!s.viralSenders.contains a,.policy),

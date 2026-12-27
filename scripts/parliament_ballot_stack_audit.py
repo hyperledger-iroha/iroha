@@ -42,6 +42,26 @@ stlur stlurb stp str strb strh stur sturb sturh sub subs swpab swpal swpb swplb 
 sxtw tst ubfiz ubfx udiv umaddl umaxp umaxv uminv umov umulh umull uqsub ushl ushll ushll2
 ushr uzp1 xar xtn zip1
 """.split())
+# Exact Apple LLVM forms reached in the integrated workers. Keep these
+# separate from STRAIGHT so the terminal-callee rule stays unchanged.
+X_REGISTER = r"x(?:[12]?[0-9]|30)"
+VECTOR_REGISTER = r"v(?:[12]?[0-9]|3[01])"
+Q_REGISTER = r"q(?:[12]?[0-9]|3[01])"
+WORKER_FORMS = {
+    "adc": (X_REGISTER,) * 3,
+    "adcs": (X_REGISTER,) * 3,
+    "ldumax": (X_REGISTER, X_REGISTER, rf"\[{X_REGISTER}\]"),
+    "ldseta": (X_REGISTER, X_REGISTER, rf"\[{X_REGISTER}\]"),
+    "rev32.16b": (VECTOR_REGISTER,) * 2,
+    "zip2.2d": (VECTOR_REGISTER,) * 3,
+    "pmull.1q": (VECTOR_REGISTER,) * 3,
+    "pmull2.1q": (VECTOR_REGISTER,) * 3,
+    "sha256h.4s": (Q_REGISTER, Q_REGISTER, VECTOR_REGISTER),
+    "sha256h2.4s": (Q_REGISTER, Q_REGISTER, VECTOR_REGISTER),
+    "sha256su0.4s": (VECTOR_REGISTER,) * 2,
+    "sha256su1.4s": (VECTOR_REGISTER,) * 3,
+}
+WORKER_FAMILIES = {name.partition(".")[0] for name in WORKER_FORMS}
 CONDITIONAL = {"cbz", "cbnz", "tbz", "tbnz"} | {
     "b." + suffix for suffix in "eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv".split()
 }
@@ -121,6 +141,10 @@ def stack_effect(op, operands, sp, fp):
     """
     old_sp, old_fp = sp, fp
     family = op.split(".", 1)[0]
+    if family in WORKER_FAMILIES:
+        form = WORKER_FORMS.get(op)
+        if form is None or re.fullmatch(", ".join(form), operands) is None:
+            raise ValueError(f"unsupported {op} register form")
     if family in {"stlur", "ldursb", "eon", "orn"} and "." in op:
         raise ValueError("unsupported scalar instruction suffix")
     # STLUR (FEAT_LRCPC2) stores a W/X register at base + signed imm9;
@@ -194,7 +218,10 @@ def stack_effect(op, operands, sp, fp):
         sp += delta
     elif re.search(r"\[sp[^\]]*\](?:!|,)", operands):
         raise ValueError("unparsed SP writeback")
-    writes_first = not op.startswith("st") and op not in READ_ONLY_FIRST
+    # These LSE atomics have no base writeback. Rs is the source and Rt
+    # receives the old value, even if both operands name the same register.
+    atomic_result_second = op in {"ldumax", "ldseta"}
+    writes_first = not op.startswith("st") and op not in READ_ONLY_FIRST and not atomic_result_second
     if first in {"sp", "wsp"} and writes_first:
         if first != "sp":
             raise ValueError("32-bit SP write")
@@ -224,7 +251,7 @@ def stack_effect(op, operands, sp, fp):
         fp = None
     if op == "ldp" and fp_registers.intersection(fields[:2]):
         fp = None
-    elif op.startswith(("ldadd", "swp")) and len(fields) > 1 and fields[1] in fp_registers:
+    elif (atomic_result_second or op.startswith(("ldadd", "swp"))) and len(fields) > 1 and fields[1] in fp_registers:
         fp = None
     elif first in {"x29", "w29"} and writes_first:
         match = re.fullmatch(r"x29, sp, (.+)", operands)
@@ -300,6 +327,14 @@ def terminal_callee_fact(start, end, instructions, starts, stubs, image_binding_
     return fact
 
 
+def restores_caller_frame(target, depth, instructions, starts):
+    """Recognize only a positive ADD-immediate restoring this frame and a plain RET."""
+    if target % 4 or not 0 < depth < 4096 or depth % 16 or target + 4 in starts:
+        return False
+    return (instructions.get(target) in {("add", f"sp, sp, #{depth}"), ("add", f"sp, sp, #{depth:#x}")}
+            and instructions.get(target + 4) == ("ret", ""))
+
+
 def analyze_function(start, end, instructions, starts, stubs, name,
                      no_return_callees=None, image_binding_sha256=None):
     """Explore ordinary CFG paths and direct-call depths for one function."""
@@ -327,6 +362,16 @@ def analyze_function(start, end, instructions, starts, stubs, name,
             key = address, target, depth, kind
             if key not in seen_calls:
                 seen_calls.add(key)
+                # LLVM can outline just the stack release and RET. An unlinked
+                # branch enters these two instructions with the caller's SP.
+                # Its existing frame and red zone already cover both. Preserve
+                # every other edge, including a BL to the very same address.
+                if (kind == "tail" and target not in stubs
+                        and restores_caller_frame(target, depth, instructions, starts)):
+                    result.setdefault("shared_returns", []).append({
+                        "address": hex(address), "target": hex(target), "caller_depth_bytes": depth,
+                    })
+                    return
                 result["calls"].append({"address": hex(address), "target": hex(target), "kind": kind, "caller_depth_bytes": depth})
         elif target in stubs:
             gap(address, "native_edge", stubs[target], depth)
@@ -350,7 +395,8 @@ def analyze_function(start, end, instructions, starts, stubs, name,
         op, operands = instructions[address]
         is_conditional = op in CONDITIONAL
         is_control = op in {"b", "bl", "br", "blr", "ret", "brk", "udf", "hlt"} or is_conditional
-        if not is_control and op.split(".", 1)[0] not in STRAIGHT:
+        family = op.partition(".")[0]
+        if not is_control and family not in STRAIGHT and family not in WORKER_FAMILIES:
             gap(address, "unsupported_instruction", f"{op} {operands}", -sp, True)
             continue
         try:

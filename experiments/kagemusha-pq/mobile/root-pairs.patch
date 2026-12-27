@@ -1,0 +1,164 @@
+--- a/src/fri/recursive_verifier.rs
++++ b/src/fri/recursive_verifier.rs
+@@ -18,6 +18,7 @@
+ use crate::gates::gate::Gate;
+ use crate::gates::random_access::RandomAccessGate;
+ use crate::hash::hash_types::{MerkleCapTarget, RichField};
++use crate::hash::merkle_proofs::RootPair;
+ use crate::iop::ext_target::{flatten_target, ExtensionTarget};
+ use crate::iop::target::{BoolTarget, Target};
+ use crate::plonk::circuit_builder::CircuitBuilder;
+@@ -158,6 +159,7 @@
+             )
+         );
+
++        let mut pairs = vec![None; initial_merkle_caps.len() + params.reduction_arity_bits.len()];
+         for (i, round_proof) in proof.query_round_proofs.iter().enumerate() {
+             // To minimize noise in our logs, we will only record a context for a single FRI query.
+             // The very first query will have some extra gates due to constants being registered, so
+@@ -174,6 +176,7 @@
+                 level,
+                 &format!("verify one (of {num_queries}) query rounds"),
+                 self.fri_verifier_query_round::<C>(
++                    &mut pairs,
+                     instance,
+                     challenges,
+                     &precomputed_reduced_evals,
+@@ -283,6 +286,7 @@
+
+     fn fri_verify_initial_proof<H: AlgebraicHasher<F>>(
+         &mut self,
++        pairs: &mut [Option<RootPair>],
+         x_index_bits: &[BoolTarget],
+         proof: &FriInitialTreeProofTarget,
+         initial_merkle_caps: &[MerkleCapTarget],
+@@ -297,12 +301,13 @@
+             with_context!(
+                 self,
+                 &format!("verify {i}'th initial Merkle proof"),
+-                self.verify_merkle_proof_to_cap_with_cap_index::<H>(
++                self.verify_merkle_path::<H>(
+                     evals.clone(),
+                     x_index_bits,
+                     cap_index,
+                     cap,
+-                    merkle_proof
++                    merkle_proof,
++                    &mut pairs[i],
+                 )
+             );
+         }
+@@ -472,6 +477,7 @@
+
+     fn fri_verifier_query_round<C: GenericConfig<D, F = F>>(
+         &mut self,
++        pairs: &mut [Option<RootPair>],
+         instance: &FriInstanceInfoTarget<F, D>,
+         challenges: &FriChallengesTarget<D>,
+         precomputed_reduced_evals: &crate::plonk::tensor::circuit::Reduction<D>,
+@@ -498,6 +504,7 @@
+             self,
+             "check FRI initial proof",
+             self.fri_verify_initial_proof::<C::Hasher>(
++                pairs,
+                 &x_index_bits,
+                 &round_proof.initial_trees_proof,
+                 initial_merkle_caps,
+@@ -556,12 +563,13 @@
+             with_context!(
+                 self,
+                 "verify FRI round Merkle proof.",
+-                self.verify_merkle_proof_to_cap_with_cap_index::<C::Hasher>(
++                self.verify_merkle_path::<C::Hasher>(
+                     flatten_target(evals),
+                     &coset_index_bits,
+                     cap_index,
+                     &proof.commit_phase_merkle_caps[i],
+                     &round_proof.steps[i].merkle_proof,
++                    &mut pairs[initial_merkle_caps.len() + i],
+                 )
+             );
+
+--- a/src/hash/merkle_proofs.rs
++++ b/src/hash/merkle_proofs.rs
+@@ -20,6 +20,16 @@
+ use crate::plonk::circuit_builder::CircuitBuilder;
+ use crate::plonk::circuit_data::VerifierCircuitTarget;
+ use crate::plonk::config::AlgebraicHasher;
++
++/// An ordered pair just below the root in the first query, with its
++/// direction bit. Scope this to one verifier and one Merkle tree.
++#[derive(Clone, Copy)]
++pub(crate) struct RootPair {
++    root: HashOutTarget,
++    first: HashOutTarget,
++    sibling: HashOutTarget,
++    bit: BoolTarget,
++}
+
+ /// Circuit representation of a Merkle proof.
+ #[derive(Clone, Debug, Eq, PartialEq)]
+@@ -71,15 +81,61 @@
+         merkle_cap: &MerkleCapTarget,
+         proof: &MerkleProofTarget,
+     ) {
++        self.verify_merkle_path::<H>(
++            leaf_data,
++            leaf_index_bits,
++            cap_index,
++            merkle_cap,
++            proof,
++            &mut None,
++        );
++    }
++
++    // At cap height zero every path in a tree has exactly the same
++    // two root children. Verify their compression once. Constrain both
++    // inputs, including the supplied sibling, on every later path.
++    pub(crate) fn verify_merkle_path<H: AlgebraicHasher<F>>(
++        &mut self,
++        leaf_data: Vec<Target>,
++        leaf_index_bits: &[BoolTarget],
++        cap_index: Target,
++        merkle_cap: &MerkleCapTarget,
++        proof: &MerkleProofTarget,
++        pair: &mut Option<RootPair>,
++    ) {
+         debug_assert!(H::AlgebraicPermutation::RATE >= NUM_HASH_OUT_ELTS);
+
+         let zero = self.zero();
+         let mut state: HashOutTarget = self.hash_leaf::<H>(leaf_data);
+         debug_assert_eq!(state.elements.len(), NUM_HASH_OUT_ELTS);
+
+-        for (&bit, &sibling) in leaf_index_bits.iter().zip(&proof.siblings) {
++        assert!(leaf_index_bits.len() >= proof.siblings.len());
++        for (level, (&bit, &sibling)) in leaf_index_bits.iter().zip(&proof.siblings).enumerate() {
+             debug_assert_eq!(sibling.elements.len(), NUM_HASH_OUT_ELTS);
+-
++            if level + 1 == proof.siblings.len() && merkle_cap.0.len() == 1 {
++                if let Some(saved) = *pair {
++                    assert_eq!(saved.root, merkle_cap.0[0]);
++                    // For constrained bits the squared difference is XOR.
++                    let d = self.sub(bit.target, saved.bit.target);
++                    let flip = self.mul(d, d);
++                    for i in 0..NUM_HASH_OUT_ELTS {
++                        let a = saved.first.elements[i];
++                        let b = saved.sibling.elements[i];
++                        let delta = self.sub(b, a);
++                        let current = self.mul_add(flip, delta, a);
++                        let other = self.arithmetic(F::NEG_ONE, F::ONE, flip, delta, b);
++                        self.connect(current, state.elements[i]);
++                        self.connect(other, sibling.elements[i]);
++                    }
++                    return;
++                }
++                *pair = Some(RootPair {
++                    root: merkle_cap.0[0],
++                    first: state,
++                    sibling,
++                    bit,
++                });
++            }
+             let mut perm_inputs = H::AlgebraicPermutation::default();
+             perm_inputs.set_from_slice(&state.elements, 0);
+             perm_inputs.set_from_slice(&sibling.elements, NUM_HASH_OUT_ELTS);

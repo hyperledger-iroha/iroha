@@ -1,6 +1,4 @@
 //! Consolidated integration-test harness for Kotodama language coverage.
-#[path = "baseline_v1_corpus.rs"]
-mod baseline_v1_corpus;
 #[path = "branded_declarations.rs"]
 mod branded_declarations;
 #[path = "compile_fail_goldens.rs"]
@@ -21,6 +19,8 @@ mod parser_recovery;
 mod secret_security_diagnostics;
 #[path = "simple_contracts.rs"]
 mod simple_contracts;
+#[path = "statement_provenance.rs"]
+mod statement_provenance;
 #[path = "sugar_zero_cost.rs"]
 mod sugar_zero_cost;
 #[path = "v1_contract_edges.rs"]

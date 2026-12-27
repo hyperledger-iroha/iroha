@@ -15,8 +15,8 @@ class KagemushaWalletEpochSyncV1Test {
 
     @Test fun `epoch input and output are bounded DATA`() {
         KagemushaWalletSetupInputV1(52)
-        KagemushaWalletSetupInputV1(53, amount = KagemushaWalletUInt128V1(-1, 0), first = ByteArray(262_144))
-        for (bytes in listOf(byteArrayOf(), ByteArray(262_145))) {
+        KagemushaWalletSetupInputV1(53, amount = KagemushaWalletUInt128V1(-1, 0), first = ByteArray(1_048_576))
+        for (bytes in listOf(byteArrayOf(), ByteArray(1_048_577))) {
             assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(53, first = bytes) }
         }
         assertFailsWith<IllegalArgumentException> { KagemushaWalletSetupInputV1(53, amount = KagemushaWalletUInt128V1(0, 1), first = byteArrayOf(1)) }

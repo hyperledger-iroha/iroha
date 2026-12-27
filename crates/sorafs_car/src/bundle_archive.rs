@@ -3,13 +3,15 @@
 //! The reader validates framing as it advances and returns success only after validating the
 //! complete archive. Each file payload is streamed through a size-bounded visitor, so callers can
 //! materialize entries without retaining the decoded archive in memory. Paths are returned as
-//! validated components so callers never need to split or normalize untrusted archive names.
+//! validated components. Each directory, including an implicit parent, has one ASCII spelling
+//! throughout the archive so the tree is portable across case-sensitive and case-insensitive hosts.
 use flate2::{Compression, GzBuilder, bufread::GzDecoder};
 use std::{
     collections::BTreeMap,
     error::Error as StdError,
     fmt,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
+    ops::Bound::{Excluded, Included, Unbounded},
 };
 use thiserror::Error;
 const TAR_BLOCK_BYTES: usize = 512;
@@ -272,6 +274,12 @@ fn validate_bundle_archive_files_for_write<'a>(
             "canonical bundle archive must contain at least one regular file",
         ));
     }
+    if files.len() > BUNDLE_ARCHIVE_PROTOCOL_MAX_ENTRIES as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "canonical bundle archive exceeds the protocol entry ceiling",
+        ));
+    }
     let mut ordered = Vec::<&BundleArchiveFile<'a>>::new();
     ordered.try_reserve_exact(files.len()).map_err(|_| {
         io::Error::new(
@@ -281,8 +289,8 @@ fn validate_bundle_archive_files_for_write<'a>(
     })?;
     ordered.extend(files);
     ordered.sort_unstable_by(|left, right| left.path.cmp(right.path));
-    let mut paths = BTreeMap::<Vec<String>, PathRecord>::new();
-    for (index, file) in ordered.iter().enumerate() {
+    let mut paths = BTreeMap::new();
+    for (entry_number, file) in (1_u32..).zip(&ordered) {
         if !matches!(file.mode, 0o644 | 0o755) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -290,18 +298,6 @@ fn validate_bundle_archive_files_for_write<'a>(
                     "canonical bundle archive file `{}` mode must be 0644 or 0755",
                     file.path
                 ),
-            ));
-        }
-        let entry_number = u32::try_from(index + 1).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "canonical bundle archive exceeds the protocol entry ceiling",
-            )
-        })?;
-        if entry_number > BUNDLE_ARCHIVE_PROTOCOL_MAX_ENTRIES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "canonical bundle archive exceeds the protocol entry ceiling",
             ));
         }
         let (path, path_components) =
@@ -328,8 +324,7 @@ fn validate_bundle_archive_files_for_write<'a>(
             mode: file.mode,
             size,
         };
-        check_path_conflicts(&paths, &entry).map_err(invalid_write_input)?;
-        insert_path(&mut paths, &entry);
+        register_path(&mut paths, &entry).map_err(invalid_write_input)?;
     }
     Ok(ordered)
 }
@@ -423,10 +418,6 @@ enum ArchiveError {
     InvalidLimits(&'static str),
     #[error("failed to read compressed bundle archive: {0}")]
     CompressedRead(#[source] io::Error),
-    #[error("compressed bundle archive exceeds {limit} bytes")]
-    CompressedLimit { limit: u64 },
-    #[error("failed to reserve memory for compressed bundle archive")]
-    CompressedAllocation,
     #[error("bundle archive must use the canonical gzip header 1f8b08000000000000ff")]
     InvalidGzipHeader,
     #[error("failed to decode bundle archive while reading {context}: {source}")]
@@ -481,13 +472,13 @@ enum ArchiveError {
     NoRegularFiles,
     #[error("bundle archive has decoded data after exactly two USTAR terminator blocks")]
     TarTrailer,
-    #[error("gzip stream is followed by {bytes} trailing compressed bytes")]
-    TrailingCompressedData { bytes: usize },
+    #[error("gzip stream is followed by trailing compressed data")]
+    TrailingCompressedData,
 }
 /// Validate and stream a gzip-compressed canonical USTAR native bundle.
 ///
-/// The compressed input is buffered only up to `limits.max_compressed_bytes` so that the parser can
-/// prove the gzip stream has exactly one member with the fixed ten-byte header
+/// Compressed input is streamed through a fixed buffer, with independent limits on source and
+/// decoded bytes. The parser requires exactly one gzip member with the fixed ten-byte header
 /// `1f8b08000000000000ff`. The accepted USTAR profile permits only regular files (`0644` or `0755`)
 /// and directories (`0755`), with zero identity, timestamp, device, link, user-name, group-name,
 /// and reserved fields. Paths use one deterministic name/prefix split and strict lexicographic
@@ -502,8 +493,8 @@ enum ArchiveError {
 /// walking [`BundleArchiveEntry::path_components`]. It should not reconstruct a host path from the
 /// raw display path. A filesystem visitor must use no-follow, component-relative operations and
 /// exclusive file creation so a pre-existing link cannot redirect extraction. Because the visitor
-/// runs while later entries are still being validated, side effects must target a disposable
-/// staging area that is published only after this function returns `Ok`.
+/// can run before the complete compressed stream, its byte count and its footer have been
+/// validated, side effects must target a disposable staging area published only on `Ok`.
 ///
 /// # Errors
 ///
@@ -520,24 +511,28 @@ where
     F: FnMut(&BundleArchiveEntry, &mut dyn Read) -> io::Result<()>,
 {
     let limits = limits.validate()?;
-    let compressed = read_compressed(reader, limits.max_compressed_bytes)?;
-    validate_gzip_header(&compressed)?;
-    let compressed_bytes =
-        u64::try_from(compressed.len()).map_err(|_| ArchiveError::CompressedAllocation)?;
-    let gzip = GzDecoder::new(compressed.as_slice());
-    let mut decoded = LimitedDecodedReader::new(gzip, limits.max_decoded_bytes);
+    let mut source = LimitedArchiveReader::new(reader, limits.max_compressed_bytes, "compressed");
+    validate_gzip_header(&mut source)?;
+    let mut buffered = BufReader::with_capacity(64 * 1024, source);
+    // Replay the verified header to the single-member decoder. Its bytes have already
+    // been charged to the compressed budget.
+    let gzip = GzDecoder::new(CANONICAL_GZIP_HEADER.as_slice().chain(&mut buffered));
+    let mut decoded = LimitedArchiveReader::new(gzip, limits.max_decoded_bytes, "decoded");
     let state = visit_ustar_entries(&mut decoded, limits, &mut visitor)?;
-    let decoded_bytes = decoded.bytes_read();
-    let gzip = decoded.into_inner();
-    let trailing = gzip.into_inner();
-    if !trailing.is_empty() {
-        return Err(ArchiveError::TrailingCompressedData {
-            bytes: trailing.len(),
-        }
-        .into());
+    let decoded_bytes = decoded.bytes_read;
+    // Gzip EOF proves only that its footer was consumed. Check decoder read-ahead first,
+    // then probe the source once to establish physical EOF without draining a suffix.
+    if !buffered.buffer().is_empty()
+        || buffered
+            .get_mut()
+            .read(&mut [0])
+            .map_err(ArchiveError::CompressedRead)?
+            != 0
+    {
+        return Err(ArchiveError::TrailingCompressedData.into());
     }
     Ok(BundleArchiveSummary {
-        compressed_bytes,
+        compressed_bytes: buffered.get_ref().bytes_read,
         decoded_bytes,
         entry_count: state.entry_count,
         file_count: state.file_count,
@@ -546,7 +541,7 @@ where
 }
 #[derive(Debug, Default)]
 struct ArchiveState {
-    paths: BTreeMap<Vec<String>, PathRecord>,
+    paths: BTreeMap<Vec<u8>, PathRecord>,
     previous_path: Option<String>,
     entry_count: u32,
     file_count: u32,
@@ -582,7 +577,7 @@ where
                 limit: limits.max_entries,
             })?;
         let entry = parse_header(&header, entry_number)?;
-        validate_entry(&state, &entry, limits)?;
+        validate_entry(&mut state, &entry, limits)?;
         visit_entry_payload(decoded, &entry, visitor)?;
         read_payload_padding(decoded, &entry)?;
         state.commit(entry, entry_number);
@@ -606,11 +601,11 @@ fn validate_terminator<R: Read>(
     require_decoded_eof(decoded)
 }
 fn validate_entry(
-    state: &ArchiveState,
+    state: &mut ArchiveState,
     entry: &BundleArchiveEntry,
     limits: BundleArchiveLimits,
 ) -> Result<(), BundleArchiveError> {
-    check_path_conflicts(&state.paths, entry)?;
+    register_path(&mut state.paths, entry)?;
     if let Some(previous) = &state.previous_path
         && entry.path.as_str() <= previous.as_str()
     {
@@ -678,100 +673,65 @@ impl ArchiveState {
             self.file_count += 1;
             self.total_file_bytes += entry.size;
         }
-        insert_path(&mut self.paths, &entry);
         self.previous_path = Some(entry.path);
         self.entry_count = entry_number;
     }
 }
-fn validate_gzip_header(compressed: &[u8]) -> Result<(), BundleArchiveError> {
-    if !compressed.starts_with(&CANONICAL_GZIP_HEADER) {
-        return Err(ArchiveError::InvalidGzipHeader.into());
-    }
-    Ok(())
-}
-fn read_compressed<R: Read>(mut reader: R, limit: u64) -> Result<Vec<u8>, BundleArchiveError> {
-    let mut compressed = Vec::new();
-    let mut total = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let remaining = limit.saturating_sub(total);
-        let requested = if remaining == 0 {
-            1
-        } else {
-            usize::try_from(remaining.min(buffer.len() as u64))
-                .map_err(|_| ArchiveError::CompressedAllocation)?
-        };
-        let read = reader
-            .read(&mut buffer[..requested])
-            .map_err(ArchiveError::CompressedRead)?;
-        if read > requested {
-            return Err(ArchiveError::CompressedRead(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "compressed archive reader returned more bytes than requested",
-            ))
-            .into());
+fn validate_gzip_header(source: &mut impl Read) -> Result<(), BundleArchiveError> {
+    let mut header = [0_u8; CANONICAL_GZIP_HEADER.len()];
+    match source.read_exact(&mut header) {
+        Ok(()) if header == CANONICAL_GZIP_HEADER => Ok(()),
+        Ok(()) => Err(ArchiveError::InvalidGzipHeader.into()),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(ArchiveError::InvalidGzipHeader.into())
         }
-        if read == 0 {
-            return Ok(compressed);
-        }
-        if remaining == 0 {
-            return Err(ArchiveError::CompressedLimit { limit }.into());
-        }
-        total = total
-            .checked_add(u64::try_from(read).map_err(|_| ArchiveError::CompressedAllocation)?)
-            .ok_or(ArchiveError::CompressedLimit { limit })?;
-        if total > limit {
-            return Err(ArchiveError::CompressedLimit { limit }.into());
-        }
-        compressed
-            .try_reserve_exact(read)
-            .map_err(|_| ArchiveError::CompressedAllocation)?;
-        compressed.extend_from_slice(&buffer[..read]);
+        Err(error) => Err(ArchiveError::CompressedRead(error).into()),
     }
 }
-struct LimitedDecodedReader<R> {
+struct LimitedArchiveReader<R> {
     inner: R,
     limit: u64,
     bytes_read: u64,
+    layer: &'static str,
 }
-impl<R> LimitedDecodedReader<R> {
-    fn new(inner: R, limit: u64) -> Self {
+impl<R> LimitedArchiveReader<R> {
+    fn new(inner: R, limit: u64, layer: &'static str) -> Self {
         Self {
             inner,
             limit,
             bytes_read: 0,
+            layer,
         }
     }
-    fn bytes_read(&self) -> u64 {
-        self.bytes_read
-    }
-    fn into_inner(self) -> R {
-        self.inner
-    }
 }
-impl<R: Read> Read for LimitedDecodedReader<R> {
+impl<R: Read> Read for LimitedArchiveReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        if self.bytes_read == self.limit {
-            let mut probe = [0_u8; 1];
-            return match self.inner.read(&mut probe)? {
-                0 => Ok(0),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("decoded bundle archive exceeds {} bytes", self.limit),
-                )),
-            };
+        if self.bytes_read >= self.limit {
+            if self.bytes_read == self.limit && self.inner.read(&mut [0])? == 0 {
+                return Ok(0);
+            }
+            // Both validated protocol ceilings leave room for a one-byte overflow marker.
+            // Keep the error sticky even if the visitor retries a failed payload read.
+            self.bytes_read = self.limit + 1;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} bundle archive exceeds {} bytes", self.layer, self.limit),
+            ));
         }
         let remaining = self.limit - self.bytes_read;
         let allowed = usize::try_from(remaining.min(buffer.len() as u64))
-            .expect("allowed decoded read length fits usize");
+            .expect("allowed read length fits usize");
         let read = self.inner.read(&mut buffer[..allowed])?;
-        self.bytes_read = self
-            .bytes_read
-            .checked_add(u64::try_from(read).expect("read length fits u64"))
-            .expect("decoded byte count is bounded by a u64 limit");
+        if read > allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive reader returned more bytes than requested",
+            ));
+        }
+        self.bytes_read += read as u64;
         Ok(read)
     }
 }
@@ -1192,66 +1152,79 @@ fn is_reserved_component(component: &[u8]) -> bool {
 }
 #[derive(Debug)]
 struct PathRecord {
-    original: Vec<String>,
+    original: String,
     kind: BundleArchiveEntryKind,
 }
-fn folded_components(components: &[String]) -> Vec<String> {
-    components
-        .iter()
-        .map(|component| component.to_ascii_lowercase())
-        .collect()
-}
-fn display_components(components: &[String]) -> String {
-    components.join("/")
-}
-fn check_path_conflicts(
-    paths: &BTreeMap<Vec<String>, PathRecord>,
+fn register_path(
+    paths: &mut BTreeMap<Vec<u8>, PathRecord>,
     entry: &BundleArchiveEntry,
 ) -> Result<(), BundleArchiveError> {
-    let folded = folded_components(&entry.path_components);
-    if let Some(existing) = paths.get(&folded) {
-        if existing.original == entry.path_components {
-            return Err(ArchiveError::DuplicatePath(entry.path.clone()).into());
-        }
-        return Err(ArchiveError::CaseFoldCollision {
-            path: entry.path.clone(),
-            existing: display_components(&existing.original),
-        }
-        .into());
+    // NUL sorts before every legal component byte. This makes a directory and all its
+    // descendants one interval, even when a sibling name starts with the same bytes.
+    let folded: Vec<u8> = entry
+        .path
+        .bytes()
+        .map(|b| if b == b'/' { 0 } else { b.to_ascii_lowercase() })
+        .collect();
+    let key = folded.as_slice();
+    let predecessor = paths
+        .range::<[u8], _>((Unbounded, Excluded(key)))
+        .next_back();
+    let successor = paths.range::<[u8], _>((Included(key), Unbounded)).next();
+    // Every shared component prefix forms an interval. If any registered path shares
+    // it, at least one neighbor does. The existing paths already agree on its spelling.
+    for (_, neighbor) in predecessor.into_iter().chain(successor) {
+        check_path_neighbor(entry, neighbor)?;
     }
-    for depth in 1..folded.len() {
-        if let Some(parent) = paths.get(&folded[..depth])
-            && parent.kind == BundleArchiveEntryKind::File
-        {
-            return Err(ArchiveError::FileParentConflict {
-                path: entry.path.clone(),
-                file: display_components(&parent.original),
-            }
-            .into());
-        }
-    }
-    if entry.kind == BundleArchiveEntryKind::File
-        && let Some((_, descendant)) = paths
-            .range(folded.clone()..)
-            .take_while(|(candidate, _)| candidate.starts_with(&folded))
-            .find(|(candidate, _)| candidate.len() > folded.len())
-    {
-        return Err(ArchiveError::FileParentConflict {
-            path: display_components(&descendant.original),
-            file: entry.path.clone(),
-        }
-        .into());
-    }
-    Ok(())
-}
-fn insert_path(paths: &mut BTreeMap<Vec<String>, PathRecord>, entry: &BundleArchiveEntry) {
     paths.insert(
-        folded_components(&entry.path_components),
+        folded,
         PathRecord {
-            original: entry.path_components.clone(),
+            original: entry.path.clone(),
             kind: entry.kind,
         },
     );
+    Ok(())
+}
+fn check_path_neighbor(
+    entry: &BundleArchiveEntry,
+    neighbor: &PathRecord,
+) -> Result<(), BundleArchiveError> {
+    for (component, other) in entry
+        .path_components
+        .iter()
+        .zip(neighbor.original.split('/'))
+    {
+        if component == other {
+            continue;
+        }
+        if component.eq_ignore_ascii_case(other) {
+            return Err(ArchiveError::CaseFoldCollision {
+                path: entry.path.clone(),
+                existing: neighbor.original.clone(),
+            }
+            .into());
+        }
+        return Ok(());
+    }
+    // All components of the shorter path matched exactly.
+    match entry.path.len().cmp(&neighbor.original.len()) {
+        std::cmp::Ordering::Equal => Err(ArchiveError::DuplicatePath(entry.path.clone()).into()),
+        std::cmp::Ordering::Greater if neighbor.kind == BundleArchiveEntryKind::File => {
+            Err(ArchiveError::FileParentConflict {
+                path: entry.path.clone(),
+                file: neighbor.original.clone(),
+            }
+            .into())
+        }
+        std::cmp::Ordering::Less if entry.kind == BundleArchiveEntryKind::File => {
+            Err(ArchiveError::FileParentConflict {
+                path: neighbor.original.clone(),
+                file: entry.path.clone(),
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1838,5 +1811,11 @@ mod tests {
         let error = visit_gzip_ustar(Cursor::new(archive), limits(), |_entry, _payload| Ok(()))
             .unwrap_err();
         assert!(error.to_string().contains("unread payload bytes"));
+    }
+    mod path_tests {
+        include!("bundle_archive/path_tests.rs");
+    }
+    mod stream_tests {
+        include!("bundle_archive/stream_tests.rs");
     }
 }

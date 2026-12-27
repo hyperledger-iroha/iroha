@@ -46,6 +46,16 @@ impl PolicyDecodeControls {
         Ok(Self(original))
     }
 
+    /// Lend the original workspace to a prepared graph decoder. The decoder checks
+    /// pool identity before visiting fields. Reclamation callbacks run after unlock.
+    pub(crate) fn with_workspace<R>(
+        &self,
+        decode: impl FnOnce(&mut PreparedDecodeWorkspace) -> R,
+        pool: &AllocationBudget,
+    ) -> R {
+        pool.with_deferred_refund_notifications(|_| decode(&mut self.0.lock()))
+    }
+
     /// Decode the current row through the same canonical kernel and original controls.
     pub(crate) fn decode<T>(
         &self,

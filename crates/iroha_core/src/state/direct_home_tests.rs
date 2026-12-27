@@ -661,7 +661,7 @@ fn lifecycle_keeps_dataspace_classes_and_lanes_for_homed_dataspaces() {
         core::num::NonZeroU32::new(3).unwrap(),
         vec![
             lane(0, "core", 0, LaneVisibility::Public),
-            lane(1, "bpng", 5, LaneVisibility::Public),
+            lane(1, "bank", 5, LaneVisibility::Public),
             lane(2, "cbsi", 6, LaneVisibility::Restricted),
         ],
     )

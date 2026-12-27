@@ -1695,23 +1695,23 @@ mod tests {
     use iroha_primitives::numeric::Numeric;
 
     #[test]
-    fn alias_dataspace_bootstrap_grant_roundtrip_binds_exact_bpng_identity() {
+    fn alias_dataspace_bootstrap_grant_roundtrip_binds_exact_public_identity() {
         let key = KeyPair::from_seed(vec![0xB3; 32], Algorithm::Ed25519);
         let owner = AccountId::new(key.public_key().clone());
-        let grant = AliasDataspaceBootstrapGrantV1::try_new("bpng", owner.clone())
-            .expect("canonical BPNG grant");
+        let grant = AliasDataspaceBootstrapGrantV1::try_new("public", owner.clone())
+            .expect("canonical public grant");
         assert_eq!(grant.owner, owner);
         assert_eq!(
             grant.dataspace.dataspace_id.as_u64(),
-            8_648_377_547_929_788_715
+            3_023_328_293_465_740_382
         );
         assert_eq!(
             hex::encode(grant.name_hash),
-            "2ba1d10b8f3505785f8fbeab47ff6d701d6134f62cd959a00d401d06e0727192"
+            "5ed4698b1005f52907eeb45c5abd55c8c4716948700d09dd0ab5e74561d689d1"
         );
         assert_eq!(
             grant.parameter_id().expect("canonical key").to_string(),
-            "alias_dataspace_bootstrap_grant_v1_bpng"
+            "alias_dataspace_bootstrap_grant_v1_public"
         );
         let encoded = norito::to_bytes(&grant).expect("encode grant Norito frame");
         let decoded: AliasDataspaceBootstrapGrantV1 =
@@ -1732,8 +1732,8 @@ mod tests {
     fn alias_dataspace_bootstrap_grant_rejects_identity_key_and_schema_drift() {
         let key = KeyPair::from_seed(vec![0xB4; 32], Algorithm::Ed25519);
         let owner = AccountId::new(key.public_key().clone());
-        let grant = AliasDataspaceBootstrapGrantV1::try_new("bpng", owner.clone())
-            .expect("canonical BPNG grant");
+        let grant = AliasDataspaceBootstrapGrantV1::try_new("public", owner.clone())
+            .expect("canonical public grant");
         assert!(AliasDataspaceBootstrapGrantV1::try_new("universal", owner).is_err());
         let mut invalid_payloads = Vec::new();
         let mut invalid = grant.clone();
@@ -1746,7 +1746,7 @@ mod tests {
         invalid.dataspace.dataspace_id = DataSpaceId::new(10);
         invalid_payloads.push(invalid);
         let mut invalid = grant.clone();
-        invalid.dataspace.canonical_name = "BPNG".parse().expect("syntactic uppercase name");
+        invalid.dataspace.canonical_name = "PUBLIC".parse().expect("syntactic uppercase name");
         invalid_payloads.push(invalid);
         for invalid in invalid_payloads {
             assert!(invalid.clone().into_custom_parameter().is_err());
@@ -1761,7 +1761,7 @@ mod tests {
             .into_custom_parameter()
             .expect("grant parameter");
         let mismatched_key = crate::parameter::CustomParameter::new(
-            AliasDataspaceBootstrapGrantV1::parameter_id_for(&"mibank".parse().expect("name"))
+            AliasDataspaceBootstrapGrantV1::parameter_id_for(&"banka".parse().expect("name"))
                 .expect("canonical foreign key"),
             custom.payload().clone(),
         );
@@ -1911,19 +1911,18 @@ mod tests {
         body: FixtureAccountOnboardingPlanBodyV1,
         plan_hash: Hash,
         signature: Signature,
+        authority_public_key: iroha_crypto::PublicKey,
     }
     impl FixtureAccountOnboardingPlanReceiptV1 {
+        // The carried key binds `body.authority` before the signature check
+        // (`specs/account_id_commitment.md` section 6.2).
         fn verify(&self) -> bool {
             self.plan_hash == self.body.canonical_hash()
                 && self
                     .body
                     .authority
-                    .try_signatory()
-                    .is_some_and(|signatory| {
-                        self.signature
-                            .verify(signatory, self.plan_hash.as_ref())
-                            .is_ok()
-                    })
+                    .bind_signer_key(&self.authority_public_key)
+                    .is_ok_and(|key| self.signature.verify(key, self.plan_hash.as_ref()).is_ok())
         }
     }
     #[derive(
@@ -2067,6 +2066,7 @@ mod tests {
             body,
             plan_hash,
             signature,
+            authority_public_key: onboarding_signer.public_key().clone(),
         };
         SharedAccountOnboardingReceiptVector {
             name: "sponsored_account_alias_create".to_owned(),
@@ -2310,6 +2310,17 @@ mod tests {
             hex::encode_upper(onboarding.receipt_json.signature.payload())
         );
         assert!(onboarding.receipt_json.verify());
+        let forged = KeyPair::try_from_seed(vec![0x7f; 32], Algorithm::Ed25519)
+            .expect("derive forged onboarding key");
+        let mut forged_receipt = onboarding.receipt_json.clone();
+        forged_receipt.authority_public_key = forged.public_key().clone();
+        forged_receipt.signature =
+            Signature::try_new(forged.private_key(), forged_receipt.plan_hash.as_ref())
+                .expect("forged receipt signature");
+        assert!(
+            !forged_receipt.verify(),
+            "a carried key that does not bind the authority is refused before its signature"
+        );
         for case in fixture.account_alias_cases {
             let parsed: AccountAliasName = case.input.parse().expect("fixture account alias");
             assert_eq!(parsed.to_string(), case.canonical);

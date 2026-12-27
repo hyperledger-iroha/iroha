@@ -316,7 +316,11 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         if claim.payout.is_some() {
             return Ok(None);
         }
-        self.read_fee_claim(&claim, credit).map(Some)
+        // Exporting an earned claim also publishes its original Payment. Private
+        // verification and final payout acknowledgement must remain independent.
+        let original = self.read_fee_claim(&claim, credit)?;
+        self.custody.require_payment_authority()?;
+        Ok(Some(original))
     }
 
     /// Record an exact finalized fee payout before deleting either separate Payment copy.

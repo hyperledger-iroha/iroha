@@ -1,8 +1,8 @@
 //! JNI projections of the same authenticated experimental native owner.
-use super::kagemusha_wallet_advance::{read, response_class};
+use super::kagemusha_wallet_advance::{fixed, read, response_class};
 use crate::kagemusha_wallet_ffi::{
     self as wallet,
-    spartan::{self, Action},
+    spartan::{self, Action, PqTransfer},
 };
 use iroha_core_zk::kagemusha_spartan_native::native;
 use jni::{
@@ -16,11 +16,6 @@ fn reply(env: &mut Env<'_>, result: wallet::Result<wallet::Response>) -> jobject
         result,
         jni::jni_str!("org/hyperledger/iroha/sdk/offline/wallet/KagemushaSpartanReplyV1"),
     )
-}
-fn fixed(env: &mut Env<'_>, bytes: &JByteArray<'_>) -> wallet::Result<[u8; 32]> {
-    read(env, bytes, 32)?
-        .try_into()
-        .map_err(|_| wallet::Failure::code(wallet::INVALID))
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_install(
@@ -73,6 +68,125 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
         reply(env, result)
     })
 }
+// Deliberately explicit direction. Missing Receive data never selects Send.
+fn pq_transfer<'a>(
+    kind: jint,
+    request_id: &[u8],
+    payment: &'a [u8],
+    signature: &'a [u8],
+) -> wallet::Result<PqTransfer<'a>> {
+    match kind {
+        3 if request_id.is_empty() && payment.is_empty() && signature.is_empty() => {
+            Ok(PqTransfer::Send)
+        }
+        4 if request_id.len() == 32
+            && request_id != [0; 32]
+            && (1..=native::MAX_EXCHANGE_REPORT_PAYMENT_BYTES).contains(&payment.len())
+            && signature.len() == 3309 =>
+        {
+            Ok(PqTransfer::Receive {
+                id: request_id
+                    .try_into()
+                    .map_err(|_| wallet::Failure::code(wallet::INVALID))?,
+                payment: (payment, signature),
+            })
+        }
+        _ => Err(wallet::Failure::code(wallet::INVALID)),
+    }
+}
+
+/// Bound all arrays before entering the installed native owner. The additional
+/// authentication has a distinct JNI method and cannot change the IPM1 decoder.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_preparePq(
+    env: jni::EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    slot: JByteArray<'_>,
+    kind: jint,
+    policy: JByteArray<'_>,
+    issuer: JByteArray<'_>,
+    receiver: JByteArray<'_>,
+    receiver_key: JByteArray<'_>,
+    receiver_authorization: JByteArray<'_>,
+    payer: JByteArray<'_>,
+    payer_key: JByteArray<'_>,
+    payer_authorization: JByteArray<'_>,
+    request: JByteArray<'_>,
+    request_signature: JByteArray<'_>,
+    request_id: JByteArray<'_>,
+    payment: JByteArray<'_>,
+    payment_signature: JByteArray<'_>,
+) -> jobject {
+    crate::platform_jni::with_java_env(env, |env| {
+        let result = wallet::run(|| {
+            let slot = fixed(env, &slot)?;
+            let policy = fixed(env, &policy)?;
+            let issuer = read(env, &issuer, 1952)?;
+            let receiver = read(env, &receiver, 596)?;
+            let receiver_key = read(env, &receiver_key, 1952)?;
+            let receiver_authorization = read(env, &receiver_authorization, 3309)?;
+            let payer = read(env, &payer, 596)?;
+            let payer_key = read(env, &payer_key, 1952)?;
+            let payer_authorization = read(env, &payer_authorization, 3309)?;
+            let request = read(env, &request, native::MAX_EXCHANGE_REPORT_REQUEST_BYTES)?;
+            let request_signature = read(env, &request_signature, 3309)?;
+            let request_id = read(env, &request_id, 32)?;
+            let payment = read(env, &payment, native::MAX_EXCHANGE_REPORT_PAYMENT_BYTES)?;
+            let payment_signature = read(env, &payment_signature, 3309)?;
+            let transfer = pq_transfer(kind, &request_id, &payment, &payment_signature)?;
+            if receiver.len() != 596
+                || payer.len() != 596
+                || issuer.len() != 1952
+                || receiver_authorization.len() != 3309
+                || payer_authorization.len() != 3309
+                || receiver_key.len() != 1952
+                || payer_key.len() != 1952
+                || request.is_empty()
+                || request_signature.len() != 3309
+            {
+                return Err(wallet::Failure::code(wallet::INVALID));
+            }
+            spartan::call(
+                handle as u64,
+                Action::PreparePq {
+                    slot,
+                    policy,
+                    issuer: &issuer,
+                    receiver: (&receiver, &receiver_key, &receiver_authorization),
+                    payer: (&payer, &payer_key, &payer_authorization),
+                    request: (&request, &request_signature),
+                    transfer,
+                },
+            )
+        });
+        reply(env, result)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn pq_transfer_requires_an_explicit_complete_role() {
+    let id = [1; 32];
+    let sig = [2; 3309];
+    assert!(matches!(
+        pq_transfer(3, &[], &[], &[]),
+        Ok(PqTransfer::Send)
+    ));
+    assert!(matches!(
+        pq_transfer(4, &id, &[1], &sig),
+        Ok(PqTransfer::Receive { .. })
+    ));
+    for kind in [0, 3, 4, 5] {
+        assert!(pq_transfer(kind, &id, &[], &sig).is_err());
+        assert!(pq_transfer(kind, &id, &[1], &sig[..3308]).is_err());
+        assert!(pq_transfer(kind, &[0; 32], &[1], &sig).is_err());
+    }
+    assert!(pq_transfer(3, &id, &[1], &sig).is_err());
+    assert!(pq_transfer(4, &[], &[], &[]).is_err());
+    assert!(pq_transfer(4, &id, &[1; 12183], &sig).is_err());
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_execute(
     env: jni::EnvUnowned<'_>,
@@ -126,6 +240,48 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
     })
 }
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPqPayment(
+    env: jni::EnvUnowned<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    slot: JByteArray<'_>,
+    kind: jint,
+    origin_id: JByteArray<'_>,
+    request: JByteArray<'_>,
+    payment: JByteArray<'_>,
+    payer: JByteArray<'_>,
+) -> jobject {
+    crate::platform_jni::with_java_env(env, |env| {
+        let result = wallet::run(|| {
+            use iroha_core_zk::kagemusha_spartan_native::pq::PaymentOrigin;
+            let slot = fixed(env, &slot)?;
+            let id = fixed(env, &origin_id)?;
+            let origin = match kind {
+                3 => PaymentOrigin::Send(id),
+                4 => PaymentOrigin::Request(id),
+                _ => return Err(wallet::Failure::code(wallet::INVALID)),
+            };
+            let request = read(env, &request, native::MAX_EXCHANGE_REPORT_REQUEST_BYTES)?;
+            let payment = read(env, &payment, native::MAX_EXCHANGE_REPORT_PAYMENT_BYTES)?;
+            let payer = read(env, &payer, 596)?;
+            if id == [0; 32] || payer.len() != 596 || payment.is_empty() || request.is_empty() {
+                return Err(wallet::Failure::code(wallet::INVALID));
+            }
+            spartan::call(
+                handle as u64,
+                Action::VerifyPqPayment {
+                    slot,
+                    origin,
+                    request: &request,
+                    payment: &payment,
+                    payer: &payer,
+                },
+            )
+        });
+        reply(env, result)
+    })
+}
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_discard(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
@@ -141,13 +297,14 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     handle: jlong,
     credential: JByteArray<'_>,
     certificate: JByteArray<'_>,
     account: JByteArray<'_>,
+    account_public_key: JByteArray<'_>,
     asset: JByteArray<'_>,
 ) -> jobject {
     crate::platform_jni::with_java_env(env, |env| {
@@ -159,6 +316,8 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
             // refuses every other tuple before any owner is looked up.
             let certificate = read(env, &certificate, 172)?;
             let account = read(env, &account, wallet::open::BOUNDS[2])?;
+            // Both forms take the account's 32-byte key; Native runs the section 6.5 checks.
+            let account_public_key = fixed(env, &account_public_key)?;
             let asset = read(env, &asset, wallet::open::BOUNDS[3])?;
             let credential = read(
                 env,
@@ -167,23 +326,31 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
             )?;
             spartan::call(
                 handle as u64,
-                spartan::begin_account_action([&credential, &certificate, &account, &asset])?,
+                spartan::begin_account_action(
+                    [&credential, &certificate, &account, &asset],
+                    &account_public_key,
+                )?,
             )
         });
         reply(env, result)
     })
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     handle: jlong,
+    account_public_key: JByteArray<'_>,
     signature: JByteArray<'_>,
 ) -> jobject {
     crate::platform_jni::with_java_env(env, |env| {
         let result = wallet::run(|| {
+            let account_public_key = fixed(env, &account_public_key)?;
             let signature = read(env, &signature, 4096)?;
-            spartan::call(handle as u64, Action::AuthorizeAccount(&signature))
+            spartan::call(
+                handle as u64,
+                Action::AuthorizeAccount(&account_public_key, &signature),
+            )
         });
         reply(env, result)
     })

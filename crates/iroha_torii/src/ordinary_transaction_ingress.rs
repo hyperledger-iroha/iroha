@@ -23,6 +23,12 @@ pub fn contains_exact_committed_input(
         message: "committed transaction history could not be authenticated".to_owned(),
     };
     let transaction_hash = transaction.hash();
+    // A miss in the committed membership index takes the ordinary, fenced
+    // queue path. Only a hit needs a coherent hash journal and authenticated
+    // history. Membership alone cannot acknowledge an input.
+    if !state.has_committed_entrypoint(transaction_hash) {
+        return Ok(false);
+    }
     let capture = || -> Result<_, Error> {
         let view = state.view();
         let Some(height) = view.transactions.get(&transaction_hash) else {
@@ -76,8 +82,27 @@ pub fn validate_retry_route(
 ) -> Result<RoutingDecision, Error> {
     let current = app
         .queue
-        .route_plan_with_state(transaction, app.state.as_ref())
-        .map_err(|error| routing_resolve_error_to_torii_error(app, error))?;
+        .route_plan_with_state(transaction, app.state.as_ref());
+    checked_retry_route(app, current, expected)
+}
+
+/// [`validate_retry_route`] against a shared admission's committed view.
+pub(crate) fn validate_retry_route_in_admission(
+    app: &SharedAppState,
+    admission: &mut iroha_core::queue::IngressAdmission<'_, '_>,
+    transaction: &iroha_core::tx::AcceptedTransaction<'_>,
+    expected: &RoutingPlan,
+) -> Result<RoutingDecision, Error> {
+    let current = admission.route_plan(transaction);
+    checked_retry_route(app, current, expected)
+}
+
+fn checked_retry_route(
+    app: &SharedAppState,
+    current: Result<RoutingPlan, iroha_core::queue::RoutingResolveError>,
+    expected: &RoutingPlan,
+) -> Result<RoutingDecision, Error> {
+    let current = current.map_err(|error| routing_resolve_error_to_torii_error(app, error))?;
     require_current_transaction_route(&current)?;
     if &current != expected {
         return Err(Error::AppServiceUnavailable {
@@ -109,6 +134,38 @@ fn certificate(transaction: &SignedTransaction) -> Option<&ThresholdKeyLifecycle
         .map(|instruction| &instruction.certificate)
 }
 
+/// Detect even a malformed or mixed lifecycle envelope before any roster read.
+fn lifecycle_input(transaction: &TransactionEntrypoint) -> Option<&SignedTransaction> {
+    let signed = match transaction {
+        TransactionEntrypoint::External(signed) => signed,
+        TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
+        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
+            return None;
+        }
+    };
+    signed
+        .instructions()
+        .explicit_instructions()
+        .any(|instruction| {
+            instruction
+                .as_any()
+                .downcast_ref::<ApplyThresholdKeyLifecycleCertificateV1>()
+                .is_some()
+        })
+        .then_some(signed)
+}
+
+/// Replay authentication and lifecycle verification can each acquire fresh State
+/// readers. Publication can hold the membership writer while waiting for this
+/// admission's fence to retire fees. Resume those entries outside the fence.
+pub(super) fn requires_separate_batch_admission(
+    admission: &queue::IngressAdmission<'_, '_>,
+    transaction: &iroha_core::tx::AcceptedTransaction<'static>,
+) -> bool {
+    admission.requires_separate_replay_check(transaction)
+        || lifecycle_input(transaction.entrypoint()).is_some()
+}
+
 /// Enforce single-route ingress and authenticate any signed lifecycle certificate.
 ///
 /// Inputs without signed instructions have no lifecycle certificate to check here.
@@ -125,25 +182,9 @@ pub fn authenticate_lifecycle_certificate(
                 .to_owned(),
         );
     }
-    let signed = match transaction {
-        TransactionEntrypoint::External(signed) => signed,
-        TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
-        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
-            return Ok(());
-        }
-    };
-    if !signed
-        .instructions()
-        .explicit_instructions()
-        .any(|instruction| {
-            instruction
-                .as_any()
-                .downcast_ref::<ApplyThresholdKeyLifecycleCertificateV1>()
-                .is_some()
-        })
-    {
+    let Some(signed) = lifecycle_input(transaction) else {
         return Ok(());
-    }
+    };
     let certificate = certificate(signed)
         .ok_or_else(|| "lifecycle instruction must be one exact certificate".to_owned())?;
     let global_route = resolve_torii_route_for_dataspace_id(app, DataSpaceId::UNIVERSAL)
@@ -180,6 +221,29 @@ pub fn authenticate_lifecycle_certificate(
         );
     }
     Ok(())
+}
+
+/// The physical admission of [`submit`] for one input of a shared admission.
+///
+/// [`requires_separate_batch_admission`] ruled out both lifecycle instructions
+/// and committed replay on this immutable entrypoint. The push evaluates against the
+/// admission's committed view under its lifecycle fence.
+pub(crate) fn admit_in_admission(
+    app: &SharedAppState,
+    admission: &mut iroha_core::queue::IngressAdmission<'_, '_>,
+    accepted: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: RoutingPlan,
+) -> Result<RoutingDecision, Error> {
+    require_current_transaction_route(&routing_plan)?;
+    authenticate_lifecycle_certificate(app, accepted.entrypoint(), &routing_plan)
+        .map_err(|message| Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)))?;
+    routing::push_accepted_transaction_in_admission(
+        &app.queue,
+        &app.state,
+        admission,
+        accepted,
+        routing_plan,
+    )
 }
 
 pub async fn submit(

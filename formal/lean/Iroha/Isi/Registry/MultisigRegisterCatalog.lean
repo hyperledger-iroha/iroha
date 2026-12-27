@@ -14,53 +14,71 @@ theorem members_within (c who r) : (members c who r).Within bounds := by
     (fun _ => Signatory.membership_within _ _ _ _ _)))) (fun _ => ?_)
   exact Prog.Within.bind Prog.Within.view (fun _ => Prog.Within.setFam rfl _)
 
-theorem create_within (who i) : (create who i).Within bounds := by
-  unfold create
-  refine Prog.Within.bind (Prog.Within.modifyFam rfl _) (fun _ => ?_)
-  refine Prog.Within.bind (Prog.Within.lift _ ?_) (fun _ => Prog.Within.modifyFam rfl _)
-  exact Prog.Within.mono (c := AccountCreation.effectClass) (c' := bounds) (fun _ => rfl) (fun _ => rfl)
-    (by intro e; cases e <;> simp [AccountCreation.effectClass,bounds,Effects.allows]) (AccountCreation.within _ _)
+/-- The class of the whole program: the native writes and a fee that is transferred or burned. -/
+def feeBounds : Effects := {fam := true, authz := true, registers := true, moves := true, burns := true}
 
-theorem exec_within (c who i) : (exec c who i).Within bounds := by
+theorem bounds_to {e : Effects} (hf : e.fam = true) (ha : e.authz = true) (hm : e.moves = true)
+    (hr : e.registers = true) {σ α} {p : Prog σ α} (h : p.Within bounds) : p.Within e :=
+  Prog.Within.mono (c := bounds) (c' := e) (fun _ => hf) (fun _ => ha)
+    (by intro x; cases x <;> simp [bounds,Effects.allows,hm,hr]) h
+
+theorem create_within_of {charge : AccountCreation.Charge} {e : Effects} (hf : e.fam = true)
+    (hm : e.moves = true) (hr : e.registers = true)
+    (hc : ∀ p a f, (charge p a f).Within e) (c who i) : (create charge c who i).Within e := by
+  unfold create
+  refine Prog.Within.bind (Prog.Within.modifyFam hf _) (fun _ => ?_)
+  refine Prog.Within.bind (Prog.Within.lift _ ?_) (fun _ => Prog.Within.modifyFam hf _)
+  exact AccountCreation.register_within_of hf hm hr hc _ _
+
+theorem exec_within_of {charge : AccountCreation.Charge} {e : Effects} (hf : e.fam = true)
+    (ha : e.authz = true) (hm : e.moves = true) (hr : e.registers = true)
+    (hc : ∀ p a f, (charge p a f).Within e) (c who i) : (exec charge c who i).Within e := by
   unfold exec
   refine Prog.Within.bind Prog.Within.view (fun w => ?_)
   refine Prog.Within.bind (readResult_within _ _) (fun _ => ?_)
   refine Prog.Within.bind (readResult_within _ _) (fun _ => ?_)
   split
-  · refine Prog.Within.bind (readResult_within _ _) (fun r => Prog.Within.lift _ ?_)
+  · refine Prog.Within.bind (readResult_within _ _) (fun r => Prog.Within.lift _ (bounds_to hf ha hm hr ?_))
     unfold reconcile
     refine Prog.Within.bind (Prog.Within.modifyFam rfl _) (fun _ => ?_)
     refine Prog.Within.bind (Whole.members_bounds (Prog.Within.lift _ (Members.reconcile_within _ _ _ _ _))) (fun _ => ?_)
     exact Prog.Within.bind Prog.Within.view (fun _ => Prog.Within.setFam rfl _)
   · unfold fresh
-    refine Prog.Within.bind (create_within _ _) (fun _ => ?_)
     refine Prog.Within.bind Prog.Within.view (fun m => ?_)
     refine Prog.Within.bind (readResult_within _ _) (fun r => ?_)
-    exact Prog.Within.bind (Prog.Within.lift _ (Signatory.identity_within _ _ _)) (fun _ =>
-      Prog.Within.lift _ (members_within _ _ _))
+    exact Prog.Within.bind (create_within_of hf hm hr hc _ _ _)
+      (fun _ => Prog.Within.lift _ (bounds_to hf ha hm hr (members_within _ _ _)))
 
-/-- A fresh registration never consults its signer. -/
-theorem fresh_permissionless {c who i} {w v : World State} (other : AccountId)
-    (h : (exec c who i).run w = .ok ((),v)) (new : w.ledger.account i.account = false) :
-    (exec c other i).run w = .ok ((),v) := by
+theorem exec_within {charge : AccountCreation.Charge}
+    (hc : ∀ p a f, (charge p a f).Within AccountCreation.feeClass) (c who i) :
+    (exec charge c who i).Within feeBounds :=
+  exec_within_of rfl rfl rfl rfl (fun p a f => Prog.Within.mono (c := AccountCreation.feeClass)
+    (c' := feeBounds) (fun _ => rfl) (fun _ => rfl)
+    (by intro x; cases x <;> simp [AccountCreation.feeClass,feeBounds,Effects.allows]) (hc p a f)) c who i
+
+/-- A fresh registration consults its signer only as the payer of the implicit-creation fee. -/
+theorem fresh_permissionless {charge c who i} {w v : World State} (other : AccountId)
+    (payer : charge who i.account = charge other i.account)
+    (h : (exec charge c who i).run w = .ok ((),v)) (new : w.ledger.account i.account = false) :
+    (exec charge c other i).run w = .ok ((),v) := by
   rw [exec_ok] at h ⊢
-  obtain ⟨hv,ha,⟨live,_⟩ | ⟨_,m,hm,rest⟩⟩ := h
+  obtain ⟨ha,hv,⟨live,_⟩ | ⟨_,r,hr,m,hm,rest⟩⟩ := h
   · rw [new] at live; cases live
-  · refine ⟨hv,ha,Or.inr ⟨new,m,?_,rest⟩⟩
-    obtain ⟨n,⟨a,b,hb,q⟩,rfl⟩ := hm
-    exact ⟨n,⟨a,b,by simpa [AccountCreation.labelled,payload,AccountCreation.prepareLabel] using hb,q⟩,rfl⟩
+  · refine ⟨ha,hv,Or.inr ⟨new,r,hr,m,?_,rest⟩⟩
+    obtain ⟨n,⟨a,l,hl,s,b,hb,q⟩,rfl⟩ := hm
+    have payer' : charge who (payload c i).account = charge other (payload c i).account := payer
+    rw [payer'] at hl
+    exact ⟨n,⟨a,l,hl,s,b,by simpa [AccountCreation.labelled,payload,AccountCreation.prepareLabel] using hb,q⟩,rfl⟩
 
 /-- A replay cannot change the identity, home, signatories, quorum or universal identity. -/
-theorem replay_immutable {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v))
+theorem replay_immutable {charge c who i} {w v : World State} (h : (exec charge c who i).run w = .ok ((),v))
     (live : w.ledger.account i.account = true) :
     ∃ r, Native.read c.members.toNativeCodec (nativeWorld (wholeWorld w)) i.account = .ok (some r) ∧
       r.home = i.home ∧ r.spec.signatories = i.spec.signatories ∧ r.spec.quorum = i.spec.quorum ∧
       w.fam.whole.dir.bindings.uaid i.account = i.uaid := by
   obtain ⟨_,_,⟨_,r,hr,_⟩ | ⟨no,_⟩⟩ := (exec_ok ..).1 h
   · simp only [replayed] at hr
-    obtain ⟨ctl,_,g1⟩ := Whole.bind_ok hr
-    obtain ⟨_,_,g2⟩ := Whole.bind_ok g1
-    obtain ⟨_,hu,g3⟩ := Whole.bind_ok g2
+    obtain ⟨_,hu,g3⟩ := Whole.bind_ok hr
     obtain ⟨o,ho,g4⟩ := Whole.bind_ok g3
     obtain ⟨p,hp,g5⟩ := Whole.bind_ok g4
     obtain ⟨_,hh,g6⟩ := Whole.bind_ok g5
@@ -74,43 +92,45 @@ theorem replay_immutable {c who i} {w v : World State} (h : (exec c who i).run w
     exact ⟨p,by rw [ho,e],beq_iff_eq.1 (Whole.check_ok hh),hs'.1,hs'.2,beq_iff_eq.1 (Whole.check_ok hu)⟩
   · rw [live] at no; cases no
 
-theorem conservation {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v)) :
-    v.ledger.supply = w.ledger.supply := (exec_within ..).supply_eq rfl rfl rfl h
+/-- A fee that is transferred, not burned, keeps every total. -/
+theorem conservation {charge c who i} {w v : World State}
+    (hc : ∀ p a f, (charge p a f).Within {moves := true})
+    (h : (exec charge c who i).run w = .ok ((),v)) : v.ledger.supply = w.ledger.supply :=
+  (exec_within_of (e := bounds) rfl rfl rfl rfl (fun p a f => Prog.Within.mono (c := {moves := true})
+    (c' := bounds) (fun _ => rfl) (fun _ => rfl) (by intro x; cases x <;> simp [bounds,Effects.allows])
+    (hc p a f)) c who i).supply_eq rfl rfl rfl h
 
-theorem backed {c who i} {w v : World State} {ks : List AssetKey} (h : (exec c who i).run w = .ok ((),v))
-    (covers : ∀ k ∈ touchedKeys ((exec c who i).trace w), k ∈ ks) (nd : ks.Nodup)
+theorem backed {charge c who i} {w v : World State} {ks : List AssetKey}
+    (h : (exec charge c who i).run w = .ok ((),v))
+    (covers : ∀ k ∈ touchedKeys ((exec charge c who i).trace w), k ∈ ks) (nd : ks.Nodup)
     (initial : w.ledger.Backed ks) : v.ledger.Backed ks := run_backed h nd covers initial
 
-theorem derived_ok {c i w r} (h : derived c i w = .ok r) : r.next.spec = i.spec ∧ r.next.home = i.home ∧
-    ∃ ctl, controller c.members.toNativeCodec i.spec = .ok ctl ∧ r.next.account = c.members.account ctl := by
-  simp only [derived] at h
-  obtain ⟨_,_,g1⟩ := Whole.bind_ok h
-  obtain ⟨ctl,hc,g2⟩ := Whole.bind_ok g1
+theorem admitted_ok {c i w r} (h : admitted c i w = .ok r) : r = ⟨i.account,i.home,i.spec⟩ ∧
+    ∃ ctl, controller c.members.toNativeCodec i.spec = .ok ctl ∧ c.members.account ctl = i.account := by
+  simp only [admitted] at h
+  obtain ⟨ctl,hc,g1⟩ := Whole.bind_ok h
+  obtain ⟨_,hb,g2⟩ := Whole.bind_ok g1
   obtain ⟨_,_,g3⟩ := Whole.bind_ok g2
   obtain ⟨_,_,g4⟩ := Whole.bind_ok g3
-  clear h g1 g2 g3
-  split at g4
-  · cases g4; exact ⟨rfl,rfl,ctl,hc,rfl⟩
-  · obtain ⟨_,_,g5⟩ := Whole.bind_ok g4
-    obtain ⟨_,_,g6⟩ := Whole.bind_ok g5
-    obtain ⟨_,_,g7⟩ := Whole.bind_ok g6
-    cases g7; exact ⟨rfl,rfl,ctl,hc,rfl⟩
+  cases g4
+  exact ⟨rfl,ctl,hc,beq_iff_eq.1 (Whole.check_ok hb)⟩
 
-/-- A fresh registration stores a native record with a positive quorum its signatories reach. -/
-theorem record {c who i} {w v : World State} (h : (exec c who i).run w = .ok ((),v))
-    (new : w.ledger.account i.account = false) : ∃ r : Ready,
-      v.fam.whole.native.native r.next.account = some (some r.next) ∧ r.next.spec = i.spec ∧
-      r.next.home = i.home ∧ i.spec.quorum ≠ 0 ∧ i.spec.quorum.toNat ≤ Native.weight i.spec := by
-  obtain ⟨_,_,⟨live,_⟩ | ⟨_,m,_,r,hr,x,_,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
+/-- A fresh registration stores, under the named identity, a native record with the requested
+home and specification and a positive quorum its signatories reach. -/
+theorem record {charge c who i} {w v : World State} (h : (exec charge c who i).run w = .ok ((),v))
+    (new : w.ledger.account i.account = false) :
+      v.fam.whole.native.native i.account = some (some ⟨i.account,i.home,i.spec⟩) ∧
+      i.spec.quorum ≠ 0 ∧ i.spec.quorum.toNat ≤ Native.weight i.spec := by
+  obtain ⟨_,_,⟨live,_⟩ | ⟨_,r,hr,m,_,y,hy,rfl⟩⟩ := (exec_ok ..).1 h
   · rw [new] at live; cases live
-  obtain ⟨hs,hh,ctl,hc,_⟩ := derived_ok hr
+  obtain ⟨rfl,ctl,hc,_⟩ := admitted_ok hr
   obtain ⟨q1,q2⟩ := Signatory.controller_quorum hc
-  refine ⟨r,?_,hs,hh,q1,q2⟩
+  refine ⟨?_,q1,q2⟩
   simp only [members,bind_ok_iff,modifyFam_ok_iff,Whole.lift_ok,view_ok_iff,setFam_ok_iff] at hy
   obtain ⟨⟨⟩,_,rfl,⟨⟩,_,⟨n,⟨⟨⟩,s,h1,h2⟩,rfl⟩,_,_,⟨rfl,rfl⟩,rfl⟩ := hy
   have e := (Signatory.stored h1).1
   rw [← Signatory.membership_native h2] at e
-  show n.fam.native.native r.next.account = _
+  show n.fam.native.native i.account = _
   rw [e]
   simp [put]
 

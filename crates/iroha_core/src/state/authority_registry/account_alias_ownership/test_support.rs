@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::test_allocations::allocations_during;
-use iroha_data_model::account::{AccountController, AccountDetails};
+use iroha_data_model::account::AccountDetails;
 use iroha_model_base::topology::DataSpaceId;
 use iroha_test_samples::{ALICE_ID, BOB_ID};
 
@@ -33,18 +33,9 @@ pub(in crate::state) fn without_allocations<T>(run: impl FnOnce() -> T) -> T {
     assert_eq!(allocations_during(|| result = Some(run())), 0);
     result.unwrap()
 }
-fn account_bytes(account: &AccountId) -> u64 {
-    match account.controller() {
-        AccountController::Single(key) => 2 + key.input_payload_len() as u64,
-        AccountController::Multisig(policy) => {
-            12 + policy.members().len() as u64
-                + policy
-                    .members()
-                    .iter()
-                    .map(|member| 3 + member.public_key().input_payload_len() as u64)
-                    .sum::<u64>()
-        }
-    }
+fn account_bytes(_account: &AccountId) -> u64 {
+    // An account ID is the fixed 50-byte commitment of every class.
+    iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64
 }
 fn alias_bytes(alias: &AccountAlias) -> u64 {
     alias.label.as_ref().len() as u64

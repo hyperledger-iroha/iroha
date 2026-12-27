@@ -1373,7 +1373,7 @@ mod tests {
             );
             assert_eq!(
                 payload.routing.coefficient_bytes,
-                4 * (slots * slots + slots)
+                2 * (slots * slots + slots)
             );
             assert_eq!(payload.routing.preparation_scratch_bytes, 4 * (slots + 1));
             assert_eq!(payload.trace_plaintext_bytes, 8 * degree);

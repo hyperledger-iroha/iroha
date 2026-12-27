@@ -22,18 +22,21 @@ use iroha::{
         },
         isi::{InstructionBox, Log, Mint, Register, SetKeyValue, SetParameter, Transfer},
         nexus::UniversalAccountId,
-        parameter::{BlockParameter, Parameter, system::SumeragiNposParameters},
+        parameter::{
+            BlockParameter, Parameter,
+            system::{BlockParameters, SumeragiNposParameters},
+        },
         prelude::{Action, FindAssetById, Quantity, Repeats},
         ram_lfe::{
-            RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload,
-            RamLfeProgramId, RamLfeReceiptAttestation,
+            RamLfeAttestationPayload, RamLfeExecutionReceiptPayload, RamLfeOutputOpening,
+            RamLfeOutputOpeningPayload, RamLfeProgramId, RamLfeReceiptAttestation,
         },
         trigger::Trigger,
     },
 };
 use iroha_crypto::{
-    Hash, RamLfeBackend, RamLfeVerificationMode, Signature, SignatureOf,
-    identifier_hashes_from_output_hash, ram_lfe_output_hash,
+    Hash, RamLfeBackend, RamLfeVerificationMode, identifier_hashes_from_output_hash,
+    ram_lfe_output_hash,
 };
 use iroha_data_model::HasMetadata;
 use iroha_model_base::domain::DomainId;
@@ -67,8 +70,8 @@ use toml::{Table, Value as TomlValue};
 mod idle_chain;
 #[path = "../../crates/iroha_test_network/tests/support/multiroute.rs"]
 mod multiroute;
-#[path = "sumeragi_localnet_smoke/status_retry.rs"]
-mod status_retry;
+#[path = "support/status_poll.rs"]
+mod status_poll;
 use multiroute::{ROUTE_VALIDATOR_FEE_SEED_AMOUNT, route_fee_asset_definition_id};
 static LOCALNET_SMOKE_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 const SMOKE_PIPELINE_TIME: Duration = Duration::from_secs(2);
@@ -84,10 +87,9 @@ const SOAK_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SOAK_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOAK_STALL_THRESHOLD: Duration = Duration::from_secs(90);
 const SOAK_CLIENT_TTL: Duration = Duration::from_hours(2);
-const THROUGHPUT_PIPELINE_TIME: Duration = Duration::from_secs(2);
-const THROUGHPUT_BLOCK_CADENCE_MS: u64 = 1_000;
+const THROUGHPUT_BLOCK_CADENCE_MS: u64 = BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS;
 const THROUGHPUT_COMMIT_SLO_BASE_MS: u64 = 1_000;
-const THROUGHPUT_BLOCK_MAX_TXS: u64 = 10_000;
+const THROUGHPUT_BLOCK_MAX_TXS: u64 = BlockParameters::LOG_BENCHMARK_INPUTS.get() as u64;
 const THROUGHPUT_LANE_TEU_FLOOR: i64 = 1;
 const THROUGHPUT_LANE_TEU_CAPACITY: i64 = 1_000_000_000;
 const THROUGHPUT_SUBMIT_BATCH: u64 = 512;
@@ -96,8 +98,8 @@ const THROUGHPUT_QUEUE_SOFT_LIMIT: u64 = 20_000;
 const THROUGHPUT_STALL_THRESHOLD: Duration = Duration::from_secs(60);
 const THROUGHPUT_COMMIT_TIME_MAX_MULTIPLIER: u64 = 2;
 const THROUGHPUT_CLIENT_TTL: Duration = Duration::from_hours(2);
-const THROUGHPUT_WARMUP_BLOCKS: u64 = 10;
-const THROUGHPUT_STEADY_BLOCKS: u64 = 30;
+const THROUGHPUT_WARMUP_BLOCKS: u64 = 100;
+const THROUGHPUT_STEADY_BLOCKS: u64 = 300;
 const THROUGHPUT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const THROUGHPUT_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const THROUGHPUT_METRICS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -598,8 +600,8 @@ fn realistic_ram_lfe_email_address(index: u64, rng_seed: u64) -> String {
 fn diagnostic_identifier_receipt(
     context: &DiagnosticIdentifierContext,
     resolver: &KeyPair,
-    account_id: &AccountId,
-    uaid: UniversalAccountId,
+    opening_authority: &KeyPair,
+    account: &DiagnosticIdentifierAccount,
     index: u64,
     rng_seed: u64,
 ) -> IdentifierResolutionReceipt {
@@ -638,9 +640,9 @@ fn diagnostic_identifier_receipt(
         expires_at_ms: None,
     };
     let opening = RamLfeOutputOpening {
-        signature: SignatureOf::try_new(resolver.private_key(), &opening_payload)
-            .expect("sign RAM-LFE output opening fixture")
-            .into(),
+        signature: opening_payload
+            .sign_attestation(opening_authority.private_key())
+            .expect("sign RAM-LFE output opening fixture"),
         payload: opening_payload,
     };
     let payload = IdentifierResolutionReceiptPayload {
@@ -655,12 +657,12 @@ fn diagnostic_identifier_receipt(
         opening,
         opaque_id: OpaqueAccountId::from(opaque_id),
         receipt_hash,
-        uaid,
-        account_id: account_id.clone(),
+        uaid: account.uaid,
+        account_id: account.id.clone(),
     };
-    let signature: Signature = SignatureOf::try_new(resolver.private_key(), &payload)
-        .expect("sign RAM-LFE identifier receipt fixture")
-        .into();
+    let signature = payload
+        .sign_attestation(resolver.private_key())
+        .expect("sign RAM-LFE identifier receipt fixture");
     IdentifierResolutionReceipt {
         payload,
         attestation: RamLfeReceiptAttestation::Signed(signature),
@@ -3440,6 +3442,49 @@ async fn permissioned_localnet_soak_thousands() -> Result<()> {
     }
     Ok(())
 }
+fn log_throughput_network() -> Result<NetworkBuilder> {
+    use iroha_config::parameters::defaults::network::{
+        LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS, benchmark_transaction_gossip,
+    };
+    let (period_ms, resend_ticks) = benchmark_transaction_gossip(
+        THROUGHPUT_BLOCK_CADENCE_MS,
+        BlockParameters::LOG_BENCHMARK_INPUTS,
+    );
+    let mut builder = NetworkBuilder::new()
+        .with_peers(7)
+        .with_auto_populated_trusted_peers()
+        .with_real_genesis_keypair()
+        .with_block_cadence(Duration::from_millis(THROUGHPUT_BLOCK_CADENCE_MS))
+        .with_config_layer(move |layer| {
+            let horizon = i64::try_from(LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS).unwrap();
+            layer
+                .write(
+                    ["network", "transaction_gossip_period_ms"],
+                    i64::try_from(period_ms).unwrap(),
+                )
+                .write(
+                    ["network", "transaction_gossip_resend_ticks"],
+                    i64::from(resend_ticks),
+                )
+                .write(
+                    ["network", "transaction_gossip_public_target_reshuffle_ms"],
+                    horizon,
+                )
+                .write(
+                    [
+                        "network",
+                        "transaction_gossip_restricted_target_reshuffle_ms",
+                    ],
+                    horizon,
+                );
+        });
+    let block = BlockParameters::throughput_benchmark(BlockParameters::LOG_BENCHMARK_INPUTS)
+        .map_err(|reason| eyre!(reason))?;
+    for parameter in block.parameters() {
+        builder = builder.with_genesis_instruction(SetParameter::new(Parameter::Block(parameter)));
+    }
+    Ok(builder)
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "long-running 7-peer localnet throughput regression (10k tps target)"]
 #[allow(clippy::too_many_lines)]
@@ -3455,18 +3500,10 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
         "IROHA_TEST_CLIENT_TTL_MS",
         format!("{}ms", THROUGHPUT_CLIENT_TTL.as_millis()),
     );
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
+    let builder = log_throughput_network()?
         .with_permissioned_consensus()
         .with_config_layer(|layer| {
             let _ = layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
                 .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
@@ -3477,8 +3514,7 @@ async fn permissioned_localnet_throughput_10k_tps() -> Result<()> {
                 .write(["network", "p2p_queue_cap_low"], 65536_i64)
                 .write(["network", "disconnect_on_post_overflow"], false)
                 // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
+                // synthetic Log workload uses a high lane capacity.
                 .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
                 .write(
                     ["nexus", "fusion", "exit_teu"],
@@ -3995,21 +4031,13 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
         format!("{}ms", THROUGHPUT_CLIENT_TTL.as_millis()),
     );
     let npos_params = SumeragiNposParameters::default();
-    let builder = NetworkBuilder::new()
-        .with_peers(7)
-        .with_auto_populated_trusted_peers()
-        .with_real_genesis_keypair()
-        .with_block_cadence(THROUGHPUT_PIPELINE_TIME)
-        .with_genesis_instruction(SetParameter::new(Parameter::Block(
-            BlockParameter::MaxTransactions(nonzero!(THROUGHPUT_BLOCK_MAX_TXS)),
-        )))
+    let builder = log_throughput_network()?
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos_params.into_custom_parameter(),
         )))
         .with_npos_consensus()
         .with_config_layer(|layer| {
             layer
-                .write(["network", "transaction_gossip_period_ms"], 200_i64)
                 .write(["network", "transaction_gossip_public_target_cap"], 3_i64)
                 .write(
                     ["network", "transaction_gossip_restricted_target_cap"],
@@ -4020,8 +4048,7 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
                 .write(["network", "p2p_queue_cap_low"], 65536_i64)
                 .write(["network", "disconnect_on_post_overflow"], false)
                 // Keep the generated-load run focused on consensus/network stability. The
-                // default Nexus lane TEU cap is sized for live economic scheduling, not
-                // synthetic 10k-log blocks.
+                // synthetic Log workload uses a high lane capacity.
                 .write(["nexus", "fusion", "floor_teu"], THROUGHPUT_LANE_TEU_FLOOR)
                 .write(
                     ["nexus", "fusion", "exit_teu"],
@@ -4233,6 +4260,14 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
         let warmup_metrics =
             collect_metrics_snapshots(&network, &http, THROUGHPUT_METRICS_TIMEOUT).await?;
         let steady_start_statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
+        let steady_start_approved = steady_start_statuses
+            .iter()
+            .map(|status| status.txs_approved)
+            .min()
+            .unwrap_or(baseline_approved);
+        // The clock covers the submission too: transactions approved while the load is still being
+        // submitted count towards the rate.
+        let steady_start = Instant::now();
         let steady_submit_elapsed = submit_logs(
             warmup_txs,
             steady_txs,
@@ -4245,7 +4280,6 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
             rng_seed,
         )
         .await?;
-        let steady_start = Instant::now();
         let mut samples: Vec<ThroughputSample> = Vec::new();
         let mut last_progress = Instant::now();
         let mut last_min_non_empty = warmup_target_height;
@@ -4341,19 +4375,12 @@ async fn npos_localnet_throughput_10k_tps() -> Result<()> {
             commit_time_quantiles(&warmup_metrics, &after_metrics);
         let commit_p95_ms = commit_p95_ms.unwrap_or_default();
         let commit_p99_ms = commit_p99_ms.unwrap_or_default();
-        let steady_approved = after_statuses
+        let committed_approved = after_statuses
             .iter()
             .map(|status| status.txs_approved)
             .min()
-            .unwrap_or_default()
-            .saturating_sub(
-                steady_start_statuses
-                    .iter()
-                    .map(|status| status.txs_approved)
-                    .min()
-                    .unwrap_or_default(),
-            );
-        let committed_approved = steady_approved.saturating_sub(baseline_approved);
+            .unwrap_or(steady_start_approved)
+            .saturating_sub(steady_start_approved);
         let committed_tps = if steady_elapsed.as_secs_f64() > 0.0 {
             committed_approved as f64 / steady_elapsed.as_secs_f64()
         } else {
@@ -4515,40 +4542,19 @@ async fn collect_statuses(
     network: &Network,
     status_timeout: Duration,
 ) -> Result<Vec<iroha_torii_shared::status::Status>> {
+    let deadline = tokio::time::Instant::now() + status_timeout;
     try_join_all(network.peers().iter().map(|peer| async move {
-        tokio::time::timeout(status_timeout, status_retry::read(|| peer.status()))
+        status_poll::read_until(deadline, || peer.status())
             .await
-            .map_or_else(
-                |_| {
-                    eprintln!(
-                        "status request timed out for peer {} after {:?} (best_effort={:?}, last_known_peers={:?}, stdout={:?})",
-                        peer.mnemonic(),
-                        status_timeout,
-                        peer.best_effort_block_height(),
-                        peer.last_known_peers(),
-                        peer.latest_stdout_log_path()
-                    );
-                    Err(eyre!(
-                        "status request timed out after {:?} for peer {}",
-                        status_timeout,
-                        peer.mnemonic()
-                    ))
-                },
-                |result| {
-                    result
-                        .map_err(|err| {
-                            eprintln!(
-                                "status request failed for peer {}: {err:?} (best_effort={:?}, last_known_peers={:?}, stdout={:?})",
-                                peer.mnemonic(),
-                                peer.best_effort_block_height(),
-                                peer.last_known_peers(),
-                                peer.latest_stdout_log_path()
-                            );
-                            err
-                        })
-                        .wrap_err_with(|| format!("status request failed for peer {}", peer.mnemonic()))
-                },
-            )
+            .wrap_err_with(|| {
+                format!(
+                    "status request failed for peer {} within {status_timeout:?} (best_effort={:?}, last_known_peers={:?}, stdout={:?})",
+                    peer.mnemonic(),
+                    peer.best_effort_block_height(),
+                    peer.last_known_peers(),
+                    peer.latest_stdout_log_path()
+                )
+            })
     }))
     .await
 }
@@ -5669,14 +5675,18 @@ fn realistic_npos_fee_funding_instruction_chunks_target_fee_asset() {
 fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
     let resolver = checked_localnet_smoke_keypair(
         b"integration_tests::realistic-ram-lfe-email-receipt-test".to_vec(),
-        Algorithm::Ed25519,
+        Algorithm::MlDsa87,
     );
-    // Synthetic metadata exercises typed signature bindings only; it is never
+    let opening_authority = checked_localnet_smoke_keypair(
+        b"integration_tests::realistic-ram-lfe-email-opening-test".to_vec(),
+        Algorithm::MlDsa87,
+    );
+    // Synthetic metadata exercises the two attestation roles only. It is never
     // registered, submitted, or presented as successful encrypted execution.
     let program_id = realistic_ram_lfe_email_program_id();
     let context = DiagnosticIdentifierContext {
         policy_id: realistic_ram_lfe_email_policy_id(),
-        program_id_bytes: norito::to_bytes(&program_id).expect("encode program id"),
+        program_id_bytes: norito::encode_canonical(&program_id).expect("encode program id"),
         program_id,
         program_digest: Hash::new(b"diagnostic program"),
         parameter_digest: Hash::new(b"diagnostic parameters"),
@@ -5684,9 +5694,10 @@ fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
         backend: RamLfeBackend::BfvProgrammedV1,
         verification_mode: RamLfeVerificationMode::Signed,
     };
-    let account = diagnostic_identifier_accounts(1, 9).pop().expect("account");
+    let accounts = diagnostic_identifier_accounts(2, 9);
+    let account = &accounts[0];
     let receipt =
-        diagnostic_identifier_receipt(&context, &resolver, &account.id, account.uaid, 7, 9);
+        diagnostic_identifier_receipt(&context, &resolver, &opening_authority, account, 7, 9);
     assert_ne!(
         receipt.payload.opening.payload.opened_output_hash,
         receipt.payload.execution.output_ciphertext_hash
@@ -5694,6 +5705,12 @@ fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
     receipt
         .verify(resolver.public_key())
         .expect("receipt signature should verify");
+    let opening = &receipt.payload.opening;
+    opening
+        .verify_signature(opening_authority.public_key())
+        .expect("opening signature should verify");
+    assert!(opening.verify_signature(resolver.public_key()).is_err());
+    assert!(receipt.verify(opening_authority.public_key()).is_err());
     assert_eq!(receipt.payload.policy_id, context.policy_id);
     assert_eq!(receipt.payload.account_id, account.id);
     assert_eq!(receipt.payload.uaid, account.uaid);
@@ -5702,6 +5719,22 @@ fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
         receipt.payload.execution.associated_data_hash,
         Hash::new(&context.program_id_bytes)
     );
+    let mut changed = receipt.clone();
+    changed.payload.account_id = accounts[1].id.clone();
+    assert!(changed.verify(resolver.public_key()).is_err());
+    let mut changed = receipt.clone();
+    changed.payload.uaid = accounts[1].uaid;
+    assert!(changed.verify(resolver.public_key()).is_err());
+    let mut changed = receipt;
+    changed.payload.opening.payload.opened_output_hash = Hash::new(b"changed opening");
+    assert!(
+        changed
+            .payload
+            .opening
+            .verify_signature(opening_authority.public_key())
+            .is_err()
+    );
+    assert!(changed.verify(resolver.public_key()).is_err());
 }
 #[test]
 fn localnet_smoke_fixture_keypairs_use_checked_seed_derivation() {

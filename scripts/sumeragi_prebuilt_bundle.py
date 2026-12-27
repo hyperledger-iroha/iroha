@@ -28,11 +28,14 @@ class NativeFailure(PrebuiltBundleError):
 
 
 def _path(value: str) -> Path:
-    if not os.path.isabs(value) or os.path.normpath(value) != value:
+    # Python 3.12's ntpath.isabs accepts a rooted name without a drive.
+    # Match the native publisher before passing any path to the entry.
+    path = Path(value)
+    if not path.is_absolute() or os.path.normpath(value) != value:
         raise PrebuiltBundleError("paths require normalized absolute spelling")
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
         raise PrebuiltBundleError("paths contain control characters")
-    return Path(value)
+    return path
 
 
 def _digest(value: str) -> str:

@@ -18,6 +18,7 @@ use iroha_torii_shared::route_catalog::{
     RouteEffect, RouteProjections, RouteTransport,
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     sync::Arc,
@@ -59,7 +60,7 @@ pub struct MountedRouteManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedRouteMetadata {
     stable_route_id: &'static str,
-    path_template: Arc<str>,
+    path_template: Cow<'static, str>,
     surface: Option<ApiSurface>,
     listener: Option<Listener>,
     effect: Option<RouteEffect>,
@@ -137,7 +138,7 @@ impl MatchedRouteMetadata {
     pub(crate) fn from_descriptor(descriptor: RouteDescriptor) -> Self {
         Self {
             stable_route_id: descriptor.stable_route_id(),
-            path_template: Arc::from(descriptor.path()),
+            path_template: Cow::Borrowed(descriptor.path()),
             surface: Some(descriptor.surface()),
             listener: Some(descriptor.listener()),
             effect: Some(descriptor.effect()),
@@ -166,7 +167,7 @@ impl MatchedRouteMetadata {
     }
     fn framework(
         stable_route_id: &'static str,
-        path_template: impl Into<Arc<str>>,
+        path_template: impl Into<Cow<'static, str>>,
         surface: Option<ApiSurface>,
         listener: Option<Listener>,
         effect: Option<RouteEffect>,
@@ -213,12 +214,14 @@ impl MountedRouteIndex {
         if let Some(descriptor) = self.explicit.get(&("ANY", path_template)) {
             return MatchedRouteMetadata::from_descriptor(*descriptor);
         }
-        if method == Method::OPTIONS && self.cors_paths.contains(path_template) {
+        if method == Method::OPTIONS
+            && let Some(&template) = self.cors_paths.get(path_template)
+        {
             let descriptor = self.by_path.get(path_template).copied();
             let private_no_store = self.private_no_store_paths.contains(path_template);
             return MatchedRouteMetadata::framework(
                 "http.cors_preflight",
-                Arc::<str>::from(path_template),
+                template,
                 descriptor.map(RouteDescriptor::surface),
                 descriptor.map(RouteDescriptor::listener),
                 descriptor.map(RouteDescriptor::effect),
@@ -230,7 +233,7 @@ impl MountedRouteIndex {
             let private_no_store = self.private_no_store_paths.contains(path_template);
             return MatchedRouteMetadata::framework(
                 "http.method_not_allowed",
-                Arc::<str>::from(path_template),
+                descriptor.path(),
                 Some(descriptor.surface()),
                 Some(descriptor.listener()),
                 Some(descriptor.effect()),
@@ -243,7 +246,7 @@ impl MountedRouteIndex {
         // rather than an alternate registration path.
         MatchedRouteMetadata::framework(
             "catalog.unregistered",
-            Arc::<str>::from(path_template),
+            path_template.to_owned(),
             None,
             None,
             None,
@@ -775,13 +778,21 @@ impl CatalogMethodRouter<SharedAppState, ToriiDefaultAuthentication> {
         }
     }
     /// Apply Torii's request-signature middleware bound to the submitted identity.
+    ///
+    /// The middleware is the outermost route layer and reads at most
+    /// `max_body_bytes` (never more than the operator-wide limit) before it
+    /// verifies the signature. Pass the largest legal request for the route.
     #[must_use]
     pub(crate) fn authenticated_identity_bound(
         self,
         app_state: SharedAppState,
+        max_body_bytes: usize,
     ) -> CatalogMethodRouter<SharedAppState, SealedAuthentication> {
         let layer = axum::middleware::from_fn_with_state(
-            app_state,
+            operator_signatures::IdentityBoundSignatureState {
+                app: app_state,
+                max_body_bytes,
+            },
             operator_signatures::enforce_identity_bound_signature,
         );
         CatalogMethodRouter {
@@ -1447,6 +1458,7 @@ mod tests {
             .route_index()
             .resolve(&Method::GET, Some(READ.path()));
         assert_eq!(matched.effect(), Some(RouteEffect::ReadOnly));
+        assert!(matches!(matched.path_template, Cow::Borrowed(_)));
         assert_eq!(matched.admission(), Some(AdmissionPolicy::Public));
         assert_eq!(matched.transport(), Some(RouteTransport::Http));
         let head = manifest
@@ -1454,6 +1466,15 @@ mod tests {
             .resolve(&Method::HEAD, Some(READ.path()));
         assert_eq!(head.stable_route_id(), "http.method_not_allowed");
         assert_eq!(head.transport(), None);
+        assert!(matches!(head.path_template, Cow::Borrowed(_)));
+        let index = manifest.route_index();
+        let cors = index.resolve(&Method::OPTIONS, Some(READ.path()));
+        assert_eq!(cors.stable_route_id(), "http.cors_preflight");
+        assert_eq!(cors.path_template(), READ.path());
+        assert!(matches!(cors.path_template, Cow::Borrowed(_)));
+        let unregistered = index.resolve(&Method::GET, Some(&String::from("/unregistered/{id}")));
+        assert_eq!(unregistered.stable_route_id(), "catalog.unregistered");
+        assert_eq!(unregistered.path_template(), "/unregistered/{id}");
         let response = router
             .clone()
             .oneshot(

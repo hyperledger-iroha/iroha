@@ -97,7 +97,7 @@ async function main() {
       asBuffer(requireValue(args, "--session-key", process.env.SESSION_KEY_HEX), "session key"),
     );
   } else {
-    const generated = generateKeyPair();
+    const generated = generateKeyPair({ algorithm: "ed25519" });
     sessionPrivate = normalizePrivateKeySeed(generated.privateKey);
     sessionPublicHex = generated.publicKey.toString("hex");
   }
@@ -105,7 +105,8 @@ async function main() {
   const sponsorId =
     trimToNull(args.get("--sponsor")) ??
     trimToNull(process.env.SPONSOR_ID) ??
-    AccountAddress.fromAccount({ publicKey: publicKeyFromPrivate(sessionPrivate),
+    AccountAddress.fromAccount({
+      publicKey: publicKeyFromPrivate(sessionPrivate, { algorithm: "ed25519" }),
     }).toI105();
 
   const instructions = [

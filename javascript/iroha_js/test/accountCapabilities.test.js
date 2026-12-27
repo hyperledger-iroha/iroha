@@ -151,6 +151,61 @@ for (const [name, Client] of CLIENTS) {
     assert.equal(cancelled, true);
   });
 
+  test(`${name}: account capabilities reject a different final URL before reading`, async () => {
+    let cancelled = false;
+    const client = new Client("https://torii.example/prefix", {
+      fetchImpl: async (url) => {
+        assert.equal(String(url), "https://torii.example/prefix/v1/accounts/capabilities");
+        return {
+          status: 200, url: "https://torii.example/v1/accounts/capabilities",
+          headers: new Headers({ "content-type": "application/json" }),
+          body: {
+            getReader() { assert.fail("must not read another endpoint's advert"); },
+            cancel() { cancelled = true; },
+          },
+        };
+      },
+    });
+    await assert.rejects(client.getAccountCapabilities(), /URL/u);
+    assert.equal(cancelled, true);
+  });
+
+  test(`${name}: account capabilities stop waiting for Fetch and cancel late bodies`, { timeout: 1500 }, async () => {
+    const controller = new AbortController();
+    const reason = new Error("changed endpoint");
+    const started = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    let cancelled = false;
+    const client = new Client("https://torii.example", {
+      fetchImpl: () => {
+        started.resolve();
+        return reply.promise;
+      },
+    });
+    const pending = client.getAccountCapabilities({ signal: controller.signal });
+    await started.promise;
+    controller.abort(reason);
+    try {
+      await assert.rejects(pending, (error) => error === reason);
+    } finally {
+      reply.resolve(new Response(new ReadableStream({ cancel() { cancelled = true; } })));
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(cancelled, true);
+  });
+
+  test(`${name}: account capability timeout covers stalled response bodies`, { timeout: 1500 }, async () => {
+    let cancelled = false;
+    const client = new Client("https://torii.example", {
+      timeoutMs: 10,
+      fetchImpl: async () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    await assert.rejects(client.getAccountCapabilities(), /timed out/u);
+    assert.equal(cancelled, true);
+  });
+
   test(`${name}: account capabilities abort a stalled body read`, { timeout: 1500 }, async () => {
     let cancelled = false;
     let beginFetch;
@@ -178,18 +233,6 @@ test("account capability network prefixes include both valid u16 edges", () => {
   for (const network_prefix of [0, 65535]) {
     assert.equal(normalizeAccountCapabilitiesV1({ ...CAPABILITIES, network_prefix }).network_prefix, network_prefix);
   }
-});
-
-test("browser account capability timeout covers stalled response bodies", { timeout: 1500 }, async () => {
-  let cancelled = false;
-  const client = new ToriiBrowserClient("https://torii.example", {
-    timeoutMs: 10,
-    fetchImpl: async () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
-      headers: { "content-type": "application/json" },
-    }),
-  });
-  await assert.rejects(client.getAccountCapabilities(), /timed out/u);
-  assert.equal(cancelled, true);
 });
 
 test("account capabilities preserve unique canonical names without an order or signer preference", () => {

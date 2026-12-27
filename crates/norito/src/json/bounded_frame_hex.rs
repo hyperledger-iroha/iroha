@@ -1,8 +1,43 @@
-//! Checked uppercase-hex JSON strings containing exact Norito frames.
+//! Checked uppercase-hex JSON strings for byte slices and exact Norito frames.
 
 use super::{BoundedJsonError, JsonWriteSink};
 use crate::core::NoritoSerialize;
 use std::io::{self, Write};
+
+#[inline]
+pub(super) fn upper_hex_pair(byte: u8) -> [u8; 2] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
+}
+
+#[inline]
+fn write_hex_digits(bytes: &[u8], output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+    for &byte in bytes {
+        for digit in upper_hex_pair(byte) {
+            output.push(char::from(digit))?;
+        }
+    }
+    Ok(())
+}
+
+// Keep the concrete String sink and digit loop in this crate so array writers
+// in downstream crates avoid a virtual call for each digit.
+pub(super) fn write_upper_hex_json_string(bytes: &[u8], output: &mut String) {
+    super::write_with_unbounded_sink(output, |sink| write_upper_hex_json_string_to(bytes, sink));
+}
+
+/// Stream bytes as one uppercase-hex JSON string through a checked sink.
+#[doc(hidden)]
+#[inline]
+pub fn write_upper_hex_json_string_to(
+    bytes: &[u8],
+    output: &mut dyn JsonWriteSink,
+) -> Result<(), BoundedJsonError> {
+    output.reserve(bytes.len().saturating_mul(2).saturating_add(2))?;
+    output.push('"')?;
+    write_hex_digits(bytes, output)?;
+    output.push('"')
+}
 
 struct HexWriter<'a> {
     output: &'a mut dyn JsonWriteSink,
@@ -14,14 +49,9 @@ impl Write for HexWriter<'_> {
         if self.refusal.is_some() {
             return Err(io::Error::other("JSON sink already refused frame hex"));
         }
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        for byte in bytes {
-            for digit in [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]] {
-                if let Err(error) = self.output.push(char::from(digit)) {
-                    self.refusal = Some(error);
-                    return Err(io::Error::other("JSON sink refused frame hex"));
-                }
-            }
+        if let Err(error) = write_hex_digits(bytes, self.output) {
+            self.refusal = Some(error);
+            return Err(io::Error::other("JSON sink refused frame hex"));
         }
         Ok(bytes.len())
     }

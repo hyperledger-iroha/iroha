@@ -109,7 +109,11 @@ execution is pending.
 `observer_transaction::FinalPromotionObserverTransactionsV1` now consumes the
 original Core prepared receipt/account Checks while signing their exact observer
 transactions. It pins both protected public bindings, a distinct Ed25519 observer,
-and separately approved fee intent. It compares each Check's complete retained
+the observer's configured public key and separately approved fee intent. The key
+must bind the observer (`bind_signer_key`, `specs/account_id_commitment.md`
+section 6.2); construction refuses any other key before any key I/O, and each
+provider signature is verified against that key, never read from the observer
+identity. It compares each Check's complete retained
 binding, including provider/key references, revisions, policy and chain identity.
 Before key I/O it compares the sole direct instruction, network, authority and fees
 and applies the canonical envelope bound.

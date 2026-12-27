@@ -1400,6 +1400,23 @@ class MapTest(TreeCase):
         self.assert_error(document, f"{KDF} uses HKDF but no hkdf section classifies it")
         self.assert_error(document, f"{KDF} has role unrelated_hkdf but hkdf.unrelated_preserve does not list it")
 
+    def test_bfv_policy_references_do_not_cover_the_hkdf_claim_requirement(self) -> None:
+        path = "formal/lean/Iroha/Isi/Identity/Catalog.lean"
+        claim = "g.backend = .hkdf ∧ g.valid = true"
+        self.write(path, f"-- ram_lfe.rs::taira_bfv_parameter_digests\ntheorem ClaimId.production : {claim}\n")
+        document = valid_map()
+        document["file_groups"].append({
+            "id": "identity", "role": "consumer", "summary": "Lean identity policy and claim model.",
+            "files": [{"path": path, "patterns": ["bfv", "hkdf", "ram_lfe"]}],
+        })
+        self.assert_error(document, f"{path} uses HKDF but no hkdf section classifies it")
+        document["hkdf"]["ram_lfe_backend"]["users"].append({
+            "path": path, "kind": "source_anchor", "literals": ["theorem ClaimId.production", claim],
+        })
+        self.assertEqual(self.errors(document), [])
+        self.replace(path, "g.valid = true", "g.valid = false")
+        self.assert_error(document, f"hkdf backend user {path} does not contain {claim!r}")
+
     def test_unrelated_hkdf_beside_ram_lfe_needs_evidence(self) -> None:
         self.replace(KDF, "let hkdf_salt = 1;", "let hkdf_salt = 1;\n    let ram_lfe_route = 2;")
         document = valid_map()

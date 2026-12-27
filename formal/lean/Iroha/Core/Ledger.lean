@@ -12,7 +12,7 @@ production write to those tables and refuses a new one.
 
 Rust counterparts: `state/fastpq_quantity_capture.rs` (`assign_prechecked_quantity_balance`,
 `remove_quantity_balance`, `assign_quantity_supply`), `state.rs`
-(`precheck_asset_total_amount_change`, `remove_asset_and_metadata`) and
+(`asset_quantity_fields`, `precheck_asset_total_amount_change`, `remove_asset_and_metadata`) and
 `smartcontracts/isi/asset.rs` (`precheck_numeric_asset_transfer_delta_exact_with_control_policy`,
 `precheck_numeric_asset_debit`, `precheck_numeric_asset_credit_exact`).
 -/

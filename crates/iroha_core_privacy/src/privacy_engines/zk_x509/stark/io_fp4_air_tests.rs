@@ -46,6 +46,19 @@ fn evaluate<A: PolynomialAirFieldV1>(rows: &[Vec<A>; 5]) -> Vec<A> {
 }
 
 #[test]
+fn hiding_io_bits_affect_only_the_current_row() {
+    let original = rows();
+    let baseline = evaluate(&original);
+    for bit in EXEC_BITS..EXEC_BITS + 8 {
+        let mut changed = original.clone();
+        changed[1][bit] = changed[1][bit].add(E::ONE);
+        assert_eq!(evaluate(&changed), baseline);
+        changed[0][bit] = changed[0][bit].add(E::ONE);
+        assert_ne!(evaluate(&changed), baseline);
+    }
+}
+
+#[test]
 fn io_fp4_matches_independent_base_interpolation_and_embedding() {
     let rows = rows();
     let actual = evaluate(&rows);

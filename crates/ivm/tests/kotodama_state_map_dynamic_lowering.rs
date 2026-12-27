@@ -14,7 +14,7 @@ fn dynamic_map_set_uses_durable_state() {
             }
         }
     "#;
-    let code = KotodamaCompiler::new_c10()
+    let code = KotodamaCompiler::new()
         .compile_source(src)
         .expect("compile");
     let mut vm = IVM::new(u64::MAX);

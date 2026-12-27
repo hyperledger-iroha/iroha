@@ -13,6 +13,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import org.hyperledger.iroha.sdk.IrohaKeyManager
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.KeyManagementException
 import org.hyperledger.iroha.sdk.crypto.KeyProviderMetadata
 import org.junit.jupiter.api.Test
@@ -53,7 +54,10 @@ class SystemAndroidKeystoreBackendProbeV1Test {
                 return backend.generate(alias, parameters)
             }
         }
-        val manager = IrohaKeyManager.fromProviders(listOf(KeystoreKeyProvider(counting, KeyGenParameters())))
+        val manager = IrohaKeyManager.fromProviders(
+            listOf(KeystoreKeyProvider(counting, KeyGenParameters())),
+            SigningAlgorithm.ED25519,
+        )
         assertFailsWith<KeyManagementException> {
             manager.generateOrLoad("alias", KeySecurityPreference.HARDWARE_PREFERRED)
         }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { computeIvmArtifactHashes, IVM_PROGRAM_HEADER_LENGTH } from "../src/ivmArtifact.js";
 import { normalizeCompilerResult } from "../src/kotodamaCompiler/normalize.js";
 import { parseStrictLosslessIntegerJson } from "../src/strictLosslessJson.js";
 import { makeNativeTest, nativeBinding } from "./helpers/native.js";
@@ -25,6 +26,30 @@ nativeTest("native Kotodama success uses an explicit null diagnostics sentinel",
   assert.ok(normalized.output.sourceMap.some((entry) => entry.source_kind === "function"));
   assert.ok(normalized.output.sourceMap.some((entry) => entry.source_kind === "statement"));
   assert.ok(normalized.output.sourceMap.length > normalized.output.budgetReport.length);
+});
+
+nativeTest("ordinary and ZK builds share the ABI V1 header and only ZK declares a trace bound", async () => {
+  const source = "seiyaku Demo { view fn ping() authorize(anyone) -> int { return 1; } }";
+  const hashes = [];
+  for (const zk of [false, true]) {
+    const result = normalizeCompilerResult(
+      await nativeBinding.compileKotodama({ artifacts: [], source, zk }),
+    );
+    assert.equal(result.ok, true);
+    const { artifactBytes, manifest, abiHashHex, codeHashHex } = result.output;
+    const bytes = Buffer.from(artifactBytes);
+    assert.equal(IVM_PROGRAM_HEADER_LENGTH, 48);
+    assert.equal(bytes[6], Number(zk));
+    assert.equal(manifest.features_bitmap, Number(zk));
+    assert.equal(bytes.readBigUInt64LE(7), zk ? 1_000_000n : 0n);
+    assert.equal(bytes[15], 1);
+    assert.equal(bytes.toString("hex", 16, IVM_PROGRAM_HEADER_LENGTH), abiHashHex);
+    assert.equal(bytes.toString("ascii", IVM_PROGRAM_HEADER_LENGTH, IVM_PROGRAM_HEADER_LENGTH + 4), "CNTR");
+    assert.equal(computeIvmArtifactHashes(bytes).codeHashHex, codeHashHex);
+    hashes.push({ abiHashHex, codeHashHex });
+  }
+  assert.equal(hashes[0].abiHashHex, hashes[1].abiHashHex);
+  assert.notEqual(hashes[0].codeHashHex, hashes[1].codeHashHex);
 });
 
 nativeTest("native Kotodama compiler matches the generated current Rust artifact fixture", async () => {

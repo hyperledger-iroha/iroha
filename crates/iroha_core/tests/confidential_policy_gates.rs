@@ -34,8 +34,9 @@ fn checked_random_confidential_policy_account_id() -> AccountId {
 }
 #[test]
 fn confidential_policy_fixture_uses_checked_randomness() {
+    // The keys only name seeded accounts and sign nothing, so they keep the default algorithm.
     let key_pair = checked_random_confidential_policy_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
 }
 fn init_state() -> (
     State,

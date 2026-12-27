@@ -14,23 +14,23 @@ from __future__ import annotations
 import argparse
 from fractions import Fraction
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = Path("scripts/check_parliament_ballot_resource_accounting.py")
+PRODUCTS_PATH = Path("scripts/parliament_ballot_field_products.py")  # Imported by the model.
 INTERCEPT = 4096
 SLOPE = Fraction(2_750_672 + 65_536, 740)
-# The current review preserves the logical PRG-input/hash-dispatch schedule.
-# Provider bytes remain guarded custody inputs, not a provider-cost certificate.
-# See docs/validation/parliament_ballot_request_accounting_20261104.
-REVIEWED_SOURCE_SHA256 = "a2dd0a3faf9c2fe9da86054411a72a0893660d513f4cd8370f321776cdc651b1"
+# Batching changes field operations and storage. The request accounting
+# counts logical AES blocks and sponge permutations across those batches.
+REVIEWED_SOURCE_SHA256 = "79e0ec69c5109baa4480a96fdc7657b4048096e0bc428549094a76e1fe11ccec"
 
 
 def source_inventory(root: Path) -> dict[str, str]:
     """Hash the reviewed protocol/provider sources and imported count formulas."""
-    paths = {MODEL_PATH.as_posix()}
+    paths = {MODEL_PATH.as_posix(), PRODUCTS_PATH.as_posix()}
     for directory in ("crates/iroha_parliament_ballot_proof/src",
                       "crates/iroha_zkp_vole/src", "vendor/aes/src"):
         paths.update(path.relative_to(root).as_posix()
@@ -46,12 +46,20 @@ def inventory_digest(inventory: dict[str, str]) -> str:
                                     separators=(",", ":")).encode()).hexdigest()
 
 
-def load_model(root: Path):
-    """Load only the already reviewed pure count functions, without its CLI."""
-    spec = importlib.util.spec_from_file_location("request_count_model", root / MODEL_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def load_model(root: Path, sources: dict[str, str]):
+    """Compile the reviewed bytes directly so timestamp-based bytecode cannot replace them."""
+    loaded = []
+    for name, path in (("request_count_model", MODEL_PATH), ("request_field_products", PRODUCTS_PATH)):
+        payload = (root / path).read_bytes()
+        if hashlib.sha256(payload).hexdigest() != sources[path.as_posix()]:
+            raise ValueError("formula helper changed during loading")
+        module = ModuleType(name)
+        module.__file__ = str(root / path)
+        exec(compile(payload, module.__file__, "exec"), module.__dict__)
+        loaded.append(module)
+    model, products = loaded
+    model.field_products = lambda: products
+    return model
 
 
 def rational(value: Fraction | int) -> dict[str, int]:
@@ -127,7 +135,7 @@ def report(root: Path = ROOT) -> dict:
             "complete_gate_or_memory_bound": False, "profile_qualified": False}
     if actual != REVIEWED_SOURCE_SHA256:
         return {**base, "failure": "reviewed request sources changed; re-review before repinning"}
-    model = load_model(root)
+    model = load_model(root, sources)
     candidate_tables = model.table_inventory(root, "candidate")
     cases = [request_case(model, "candidate", "registration", 3, candidate_tables)]
     # Check every admitted roster size, not only the measurement sizes.
@@ -141,6 +149,8 @@ def report(root: Path = ROOT) -> dict:
     comparator = request_case(model, "comparator", "vote", 1000,
                               model.table_inventory(root, "comparator"))
     comparator_covered = all(item["inequality_holds"] for item in comparator["stages"])
+    if source_inventory(root) != sources:
+        return {**base, "source_matched": False, "failure": "request sources changed during accounting"}
     return {**base, "candidate_request_component_checked": checked and monotone,
             "failure": None if checked and monotone else "candidate stage inequality failed",
             "request_intercept": INTERCEPT, "per_backend_query_slope": rational(SLOPE),
@@ -153,7 +163,7 @@ def report(root: Path = ROOT) -> dict:
                 "candidate": "ordinary and diagnostic builds",
                 "comparator": "unit tests or the non-default diagnostics feature only"},
             "primitive_accounting_scope": {
-                "AES256_blocks": "input blocks supplied by Prg::fill; provider-internal batching, key schedules and implementation work are not counted",
+                "AES256_blocks": "logical counter blocks supplied to the PRG, excluding provider-internal batching and key schedules",
                 "keccak_f1600": "one permutation per source dispatch call; runtime backend implementation work is not counted",
                 "provider_or_compiler_qualified": False,
                 "allocation_or_layout_bound": False},

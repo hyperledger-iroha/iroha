@@ -165,6 +165,7 @@ def canonical_auth(
         account_id="reputation-reader@sora",
         signer=signer or (lambda _message: b"\x7c" * 64),
         nonce=nonce,
+        public_key=bytes(32),
     )
 
 
@@ -552,7 +553,7 @@ def test_sorafs_reputation_rejects_adapter_retries_before_signing() -> None:
 def test_sorafs_reputation_auth_honors_client_chain_discriminant() -> None:
     public_key = Ed25519KeyPair.from_private_key(bytes([0x5A]) * 32).public_key
     testnet_account = AccountAddress.from_account(
-        public_key=public_key,
+        algorithm="ed25519", public_key=public_key,
     ).to_i105(0x0171)
     session = SequencedSession([StubResponse(200, snapshot_payload())])
     client = ToriiClient(
@@ -566,6 +567,7 @@ def test_sorafs_reputation_auth_honors_client_chain_discriminant() -> None:
             network_id=REPUTATION_NETWORK_ID.literal,
             account_id=testnet_account,
             signer=lambda _message: b"\x7c" * 64,
+            public_key=bytes(32),
         )
     )
 
@@ -599,7 +601,7 @@ def test_sorafs_reputation_witness_auth_is_exact_and_stream_is_single_attempt() 
     client = ToriiClient("http://torii.example", session=session, max_retries=9, chain_discriminant=753)
     witness = base64_witness()
     public_key = Ed25519KeyPair.from_private_key(bytes([0x36]) * 32).public_key
-    account = AccountAddress.from_account(public_key=public_key)
+    account = AccountAddress.from_account(algorithm="ed25519", public_key=public_key)
     account_i105 = account.to_i105(0x02F1)
     headers = {
         "X-Iroha-Witness": witness,

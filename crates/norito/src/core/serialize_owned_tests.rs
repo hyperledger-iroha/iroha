@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 static EXACT_CALLS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Copy)]
 struct ExactLen(u8);
@@ -21,14 +21,13 @@ fn serialize_owned_counts_real_payload_instead_of_trusting_exact_hint() {
     let value = Box::new(ExactLen(0xAB));
     let mut buf = Vec::new();
     serialize_to_buffer(&value, &mut buf).expect("serialize owned payload");
-    let (payload, used) = parse_owned_payload(&buf).expect("parse owned payload");
+    let (payload, used) = take_length_prefixed_field(&buf, 0).expect("parse owned payload");
     assert_eq!(used, buf.len());
     assert_eq!(payload, &[0xAB]);
     assert_eq!(EXACT_CALLS.load(Ordering::Relaxed), 0);
     reset_decode_state();
 }
-#[derive(Clone, Copy)]
-#[derive(crate::NoritoSchema)]
+#[derive(Clone, Copy, crate::NoritoSchema)]
 #[norito_schema(name = "norito.test.core.serialize_owned_tests.BadExactLen")]
 struct BadExactLen;
 
@@ -47,7 +46,7 @@ fn serialize_owned_ignores_an_incorrect_exact_length_hint() {
     let value = Box::new(BadExactLen);
     let mut buf = Vec::new();
     serialize_to_buffer(&value, &mut buf).expect("counted owned payload");
-    let (payload, used) = parse_owned_payload(&buf).expect("parse owned payload");
+    let (payload, used) = take_length_prefixed_field(&buf, 0).expect("parse owned payload");
     assert_eq!(used, buf.len());
     assert_eq!(payload, &[0xAA, 0xBB]);
     assert!(crate::to_bytes(&value).is_ok());
@@ -68,7 +67,7 @@ fn serialize_owned_streams_when_exact_length_is_unavailable() {
     let value = Box::new(UnknownLen(0xAB));
     let mut buf = Vec::new();
     serialize_to_buffer(&value, &mut buf).expect("serialize unknown-length owned payload");
-    let (payload, used) = parse_owned_payload(&buf).expect("parse owned payload");
+    let (payload, used) = take_length_prefixed_field(&buf, 0).expect("parse owned payload");
     assert_eq!(used, buf.len());
     assert_eq!(payload, &[0xAB, 0xAC]);
     reset_decode_state();
@@ -78,7 +77,7 @@ fn serialize_owned_rejects_a_changed_second_pass() {
     use std::cell::Cell;
     struct Growing(Cell<usize>);
 
-impl SerializePayload for Growing {
+    impl SerializePayload for Growing {
         fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
             let pass = self.0.get();
             self.0.set(pass + 1);
@@ -101,7 +100,7 @@ impl SerializePayload for Growing {
         Err(Error::LengthMismatch)
     ));
     assert_eq!(value.0.get(), 2);
-    let (payload, used) = parse_owned_payload(&buf).expect("bounded partial payload");
+    let (payload, used) = take_length_prefixed_field(&buf, 0).expect("bounded partial payload");
     assert_eq!(used, buf.len());
     assert_eq!(payload, &[0x11]);
     assert_eq!(buf.capacity(), initial_capacity);
@@ -110,7 +109,7 @@ impl SerializePayload for Growing {
     let mut framed = Vec::new();
     serialize_to_buffer(&value, &mut framed).expect("single-pass owned payload");
     assert_eq!(value.0.get(), 1);
-    let (payload, used) = parse_owned_payload(&framed).expect("parse owned payload");
+    let (payload, used) = take_length_prefixed_field(&framed, 0).expect("parse owned payload");
     assert_eq!(used, framed.len());
     assert_eq!(payload, &[0x11]);
     reset_decode_state();

@@ -14,8 +14,20 @@ use crate::sumeragi::certified_chain::{
 use iroha_data_model::block::{SharedSignedBlock, consensus::SumeragiRootScope};
 use iroha_sumeragi::types::Hash32;
 
+mod archived;
+
+/// A historical slot is admitted only after a complete authenticated negative
+/// check for Submit. It cannot be converted to a current signed transaction.
+enum Input {
+    Current(SharedSignedBlock),
+    ArchivedWithoutSubmissions {
+        header: BlockHeader,
+        genesis_delay: Option<u64>,
+    },
+}
+
 struct Pending {
-    source: SharedSignedBlock,
+    source: Input,
     core: Hash32,
     result: Hash32,
     read: LanePayloadRead,
@@ -28,7 +40,7 @@ impl Pending {
     fn new(source: CommittedBlock, bytes: ChargedBuffer<u8>, capture: &HistoryCapture) -> Self {
         let read = LanePayloadRead::new(bytes, capture.budget.clone(), capture.network, &source);
         Self {
-            source: source.block().clone(),
+            source: Input::Current(source.block().clone()),
             core: source.core_hash(),
             result: source.result(),
             read,
@@ -37,14 +49,32 @@ impl Pending {
 }
 /// One original committed carrier and exact funded archived preimage. No public constructor.
 pub struct SccpCarrier {
-    source: SharedSignedBlock,
+    source: Input,
     core: Hash32,
     result: Hash32,
     payload: LanePayload,
 }
 impl SccpCarrier {
-    pub(crate) fn block(&self) -> &SharedSignedBlock {
-        &self.source
+    pub(crate) fn header(&self) -> BlockHeader {
+        match &self.source {
+            Input::Current(block) => block.header(),
+            Input::ArchivedWithoutSubmissions { header, .. } => *header,
+        }
+    }
+    pub(crate) fn current(&self) -> Option<&SharedSignedBlock> {
+        match &self.source {
+            Input::Current(block) => Some(block),
+            Input::ArchivedWithoutSubmissions { .. } => None,
+        }
+    }
+    pub(crate) fn archived_genesis_delay(&self) -> Option<u64> {
+        match &self.source {
+            Input::ArchivedWithoutSubmissions {
+                header,
+                genesis_delay,
+            } if header.height().get() == 1 => *genesis_delay,
+            _ => None,
+        }
     }
     pub(crate) fn core(&self) -> Hash32 {
         self.core
@@ -66,6 +96,8 @@ impl SccpCarrier {
 /// restoration reducer consumes it; no public restoration authority is returned mid-stream.
 pub struct SccpHistoryRead {
     capture: HistoryCapture,
+    taira: Option<taira::LaneHistory>,
+    archived_proof: Option<iroha_data_model::sumeragi_finality::SumeragiFinalityProof>,
     archive: Option<NativeContextArchive>,
     read: Option<NativeContextRead>,
     ready: Option<SccpCarrier>,
@@ -89,6 +121,8 @@ impl SccpHistoryRead {
     pub(in crate::sumeragi) fn new(capture: HistoryCapture) -> Self {
         Self {
             capture,
+            taira: None,
+            archived_proof: None,
             archive: None,
             read: None,
             ready: None,
@@ -166,10 +200,20 @@ impl SccpHistoryRead {
                 .ready
                 .as_ref()
                 .expect("one authenticated pending carrier");
-            if source.block().header().height().get() != self.consumed + 1 {
+            if source.header().height().get() != self.consumed + 1 {
                 return Err(E::from(invalid("SCCP consume order changed").into()));
             }
-            let instance = self.prefix.as_ref().expect("original prefix").as_slice()[0].instance();
+            let instance = if self.taira.is_some() {
+                self.capture
+                    .kura
+                    .taira_origin()
+                    .ok_or_else(|| {
+                        E::from(invalid("missing authenticated Taira SCCP origin").into())
+                    })?
+                    .instance()
+            } else {
+                self.prefix.as_ref().expect("original prefix").as_slice()[0].instance()
+            };
             consume(source, instance)?;
             // This commit is infallible and follows consumer success. The exact payload is
             // retained if consume returns any error; no source is read or pushed twice.
@@ -183,6 +227,12 @@ impl SccpHistoryRead {
         }
         if self.capture.original_tip.root_scope() != SumeragiRootScope::Global {
             return Err(invalid("SCCP restoration requires the original Global root").into());
+        }
+        if self.capture.kura.has_taira_archive() && self.taira.is_none() {
+            self.taira = Some(
+                taira::LaneHistory::open(&self.capture)?
+                    .ok_or_else(|| invalid("commissioned SCCP archive disappeared"))?,
+            );
         }
         if self.archive.is_none() && self.read.is_none() {
             self.archive = Some(
@@ -225,11 +275,15 @@ impl SccpHistoryRead {
             if self.next > self.capture.original_tip.height() {
                 break;
             }
-            if self.current.is_none() {
-                let index = usize::try_from(self.next)
-                    .ok()
-                    .and_then(NonZeroUsize::new)
-                    .ok_or_else(|| invalid("SCCP history height overflows"))?;
+            let index = usize::try_from(self.next)
+                .ok()
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(|| invalid("SCCP history height overflows"))?;
+            let archived = self
+                .taira
+                .as_ref()
+                .is_some_and(|history| self.next <= history.boundary.last_archived);
+            if !archived && self.current.is_none() {
                 let block = self
                     .capture
                     .kura
@@ -245,14 +299,21 @@ impl SccpHistoryRead {
                 }
                 self.current = Some(block);
             }
-            let block = self.current.as_ref().expect("original carrier");
+            let hash = if archived {
+                self.capture
+                    .kura
+                    .get_durable_block_hash(index)
+                    .ok_or_else(|| invalid("missing archived SCCP journal slot"))?
+            } else {
+                self.current.as_ref().expect("original carrier").hash()
+            };
             if self.bytes.is_none() {
                 if self.read.is_none() {
                     self.read = Some(
                         self.archive
                             .take()
                             .expect("original archive")
-                            .read_job(self.next, block.hash()),
+                            .read_job(self.next, hash),
                     );
                 }
                 let bytes = loop {
@@ -267,7 +328,10 @@ impl SccpHistoryRead {
                 self.archive = Some(self.read.take().expect("completed read").into_archive());
                 self.bytes = Some(bytes);
             }
-            if self.next == 1 {
+            if self.taira.is_some() {
+                self.prepare_taira(hash)?;
+            } else if self.next == 1 {
+                let block = self.current.as_ref().expect("original genesis");
                 if self.prefix.is_none() {
                     self.prefix = Some(
                         self.initialization
@@ -282,6 +346,7 @@ impl SccpHistoryRead {
                 }
                 self.genesis = self.bytes.take();
             } else {
+                let block = self.current.as_ref().expect("original carrier");
                 if self.prepared.is_none() {
                     let read = self.artifacts.take().unwrap_or_else(|| {
                         PrefixArtifactsRead::new(block.clone(), self.capture.budget.clone())

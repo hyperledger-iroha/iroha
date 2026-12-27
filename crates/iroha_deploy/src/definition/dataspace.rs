@@ -432,13 +432,14 @@ torii_port = 30002
         .unwrap();
         assert!(definition.is_local());
         assert_eq!(definition.f(), Some(1));
+        let base = std::path::absolute("/defs/dataspaces").unwrap();
         assert_eq!(
             definition.dataspace.network,
-            NetworkRef::Definition(PathBuf::from("/defs/dataspaces/../networks/dev.toml"))
+            NetworkRef::Definition(base.join("../networks/dev.toml"))
         );
         assert_eq!(
             definition.dataspace.owner_key,
-            PathBuf::from("/defs/dataspaces/keys/acme-owner.key")
+            base.join("keys/acme-owner.key")
         );
         assert_eq!(definition.dataspace.visibility, Visibility::Restricted);
         assert_eq!(definition.dataspace.lease_years, 1);

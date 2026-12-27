@@ -158,10 +158,12 @@ impl IdentifierResolutionService {
         execution: &RamLfeExecutionDraft,
     ) -> Result<RamLfeOutputOpening, IdentifierResolutionError> {
         require_supported_program_policy(program_policy)?;
+        execution.backend.require_production_support()?;
+        if execution.verification_mode != RamLfeVerificationMode::Signed {
+            return Err(IdentifierResolutionError::ProofModeUnsupported);
+        }
         let runtime = self.runtime(program_policy)?;
-        if runtime.signer.public_key() != &program_policy.output_opening_public_key
-            || execution.backend != RamLfeBackend::HkdfSha3_512PrfV1
-        {
+        if runtime.signer.public_key() != &program_policy.output_opening_public_key {
             return Err(IdentifierResolutionError::SignerMismatch);
         }
         validate_owner_prf_lease(execution.executed_at_ms, execution.expires_at_ms)?;
@@ -190,16 +192,15 @@ impl IdentifierResolutionService {
         canonicality: Option<PhoneRetailCanonicalityAttestationV1>,
         network_id: &iroha_data_model::NetworkId,
     ) -> Result<IdentifierResolutionDraft, IdentifierResolutionError> {
+        require_supported_program_policy(program_policy)?;
+        let attestor = identifier_attestor(policy, program_policy)?;
         let normalized = zeroize::Zeroizing::new(
             policy
                 .normalization
                 .normalize(normalized_input)
                 .map_err(|error| IdentifierResolutionError::Encoding(error.to_string()))?,
         );
-        if policy.program_id != program_policy.program_id
-            || policy.owner != program_policy.owner
-            || normalized.as_str() != normalized_input
-        {
+        if normalized.as_str() != normalized_input {
             return Err(IdentifierResolutionError::InvalidOutputOpening(
                 "owner input is not canonically normalized for its exact policy".to_owned(),
             ));
@@ -213,38 +214,12 @@ impl IdentifierResolutionService {
                 "opening differs from native PRF output".to_owned(),
             ));
         }
-        let phone_like = policy.id.kind.as_ref() == "phone"
-            || policy.normalization == IdentifierNormalization::PhoneE164
-            || policy.program_id.to_string() == "phone_retail";
-        if phone_like {
-            if !policy.id.is_phone_retail()
-                || policy.normalization != IdentifierNormalization::PhoneE164
-                || policy.program_id.to_string() != "phone_retail"
-            {
-                return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
-                    "exact phone#retail contract required".to_owned(),
-                ));
-            }
+        if let Some(pinned_key) = attestor {
             let attestation = canonicality.as_ref().ok_or_else(|| {
                 IdentifierResolutionError::InvalidPhoneCanonicality(
                     "independent phone attestation required".to_owned(),
                 )
             })?;
-            let pinned_key = policy
-                .phone_retail_attestor_public_key
-                .as_ref()
-                .ok_or_else(|| {
-                    IdentifierResolutionError::InvalidPhoneCanonicality(
-                        "attestor key is not pinned".to_owned(),
-                    )
-                })?;
-            if pinned_key == &program_policy.resolver_public_key
-                || pinned_key == &program_policy.output_opening_public_key
-            {
-                return Err(IdentifierResolutionError::InvalidPhoneCanonicality(
-                    "attestor must be independent of native resolver and opener".to_owned(),
-                ));
-            }
             let statement = &attestation.payload;
             let now = owner_prf_now_ms()?;
             if statement.network_id != *network_id
@@ -307,19 +282,20 @@ mod owner_prf_current_tests {
         iroha_data_model::NetworkId,
     ) {
         let signer =
-            KeyPair::try_from_seed(vec![71; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+            KeyPair::try_from_seed(vec![71; 32], iroha_crypto::Algorithm::MlDsa87).unwrap();
         let owner = AccountId::new(signer.public_key().clone());
         let id = "email#retail".parse().unwrap();
         let program: RamLfeProgramId = "email_retail".parse().unwrap();
         let secret = RamLfeSecret::try_from(vec![72; 32]).unwrap();
         let commitment = iroha_crypto::policy_commitment(secret.as_ref(), Vec::new()).unwrap();
-        let policy = IdentifierPolicy::new(
+        let mut policy = IdentifierPolicy::new(
             id,
             owner.clone(),
             IdentifierNormalization::EmailAddress,
             program.clone(),
         );
-        let native = RamLfeProgramPolicy::new(
+        policy.active = true;
+        let mut native = RamLfeProgramPolicy::new(
             program.clone(),
             owner,
             RamLfeBackend::HkdfSha3_512PrfV1,
@@ -327,14 +303,17 @@ mod owner_prf_current_tests {
             commitment,
             signer.public_key().clone(),
         );
+        native.active = true;
         let service = IdentifierResolutionService::new();
-        service.register_program_runtime(
-            program,
-            secret,
-            iroha_crypto::default_bfv_programmed_hidden_program(),
-            signer,
-            Some(30_000),
-        );
+        service
+            .register_program_runtime(
+                program,
+                secret,
+                iroha_crypto::default_bfv_programmed_hidden_program(),
+                signer,
+                Some(30_000),
+            )
+            .expect("registered ML-DSA-87 runtime");
         let network = iroha_data_model::NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"owner-prf-test-network")),
         );
@@ -377,6 +356,20 @@ mod owner_prf_current_tests {
             .execute_owner_prf(&program, "alice@example.test", &[1; 32], &network)
             .unwrap();
         let opening = service.owner_prf_opening(&program, &execution).unwrap();
+        let mut proof = execution.clone();
+        proof.verification_mode = RamLfeVerificationMode::Proof;
+        assert!(matches!(
+            service.owner_prf_opening(&program, &proof),
+            Err(IdentifierResolutionError::ProofModeUnsupported)
+        ));
+        let mut diagnostic = execution.clone();
+        diagnostic.backend = RamLfeBackend::BfvAffineV1;
+        assert!(matches!(
+            service.owner_prf_opening(&program, &diagnostic),
+            Err(IdentifierResolutionError::Evaluation(
+                RamLfeError::InsecureBfvProfile
+            ))
+        ));
         let draft = service
             .derive_owner_prf(
                 (&policy, &program),
@@ -408,7 +401,7 @@ mod owner_prf_current_tests {
         }
         let mut substituted = program.clone();
         substituted.output_opening_public_key =
-            KeyPair::try_from_seed(vec![73; 32], iroha_crypto::Algorithm::Ed25519)
+            KeyPair::try_from_seed(vec![73; 32], iroha_crypto::Algorithm::MlDsa87)
                 .unwrap()
                 .public_key()
                 .clone();
@@ -429,7 +422,7 @@ mod owner_prf_current_tests {
     fn owner_prf_original_opening_lease_is_never_optional_extended_or_renewed() {
         let (service, policy, program, network) = fixture();
         let signer =
-            KeyPair::try_from_seed(vec![71; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+            KeyPair::try_from_seed(vec![71; 32], iroha_crypto::Algorithm::MlDsa87).unwrap();
         let execution = service
             .execute_owner_prf(&program, "alice@example.test", &[1; 32], &network)
             .unwrap();
@@ -441,9 +434,10 @@ mod owner_prf_current_tests {
         ] {
             let mut changed = original.clone();
             changed.payload.expires_at_ms = lease;
-            changed.signature = SignatureOf::try_new(signer.private_key(), &changed.payload)
-                .unwrap()
-                .into();
+            changed.signature = changed
+                .payload
+                .sign_attestation(signer.private_key())
+                .unwrap();
             assert!(
                 service
                     .derive_owner_prf(
@@ -476,25 +470,28 @@ mod owner_prf_current_tests {
     fn independent_phone_signature_covers_original_scope_nullifier_beneficiary_and_lease() {
         let (_, _, mut program, network) = fixture();
         let resolver_key =
-            KeyPair::try_from_seed(vec![71; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+            KeyPair::try_from_seed(vec![71; 32], iroha_crypto::Algorithm::MlDsa87).unwrap();
         let attestor =
-            KeyPair::try_from_seed(vec![74; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+            KeyPair::try_from_seed(vec![74; 32], iroha_crypto::Algorithm::MlDsa87).unwrap();
         program.program_id = "phone_retail".parse().unwrap();
         let service = IdentifierResolutionService::new();
-        service.register_program_runtime(
-            program.program_id.clone(),
-            RamLfeSecret::try_from(vec![72; 32]).unwrap(),
-            iroha_crypto::default_bfv_programmed_hidden_program(),
-            resolver_key.clone(),
-            Some(30_000),
-        );
-        let policy = IdentifierPolicy::new(
+        service
+            .register_program_runtime(
+                program.program_id.clone(),
+                RamLfeSecret::try_from(vec![72; 32]).unwrap(),
+                iroha_crypto::default_bfv_programmed_hidden_program(),
+                resolver_key.clone(),
+                Some(30_000),
+            )
+            .expect("registered ML-DSA-87 runtime");
+        let mut policy = IdentifierPolicy::new(
             "phone#retail".parse().unwrap(),
             program.owner.clone(),
             IdentifierNormalization::PhoneE164,
             program.program_id.clone(),
         )
         .with_phone_retail_attestor_public_key(attestor.public_key().clone());
+        policy.active = true;
         let execution = service
             .execute_owner_prf(&program, "+6771234567", &[1; 32], &network)
             .unwrap();
@@ -520,9 +517,7 @@ mod owner_prf_current_tests {
             expires_at_ms: opening.payload.expires_at_ms.unwrap(),
         };
         let proof = PhoneRetailCanonicalityAttestationV1 {
-            signature: SignatureOf::try_new(attestor.private_key(), &statement)
-                .unwrap()
-                .into(),
+            signature: statement.sign_attestation(attestor.private_key()).unwrap(),
             payload: statement.clone(),
         };
         let draft = service
@@ -540,6 +535,38 @@ mod owner_prf_current_tests {
             .unwrap();
         receipt.verify(resolver_key.public_key()).unwrap();
         assert_eq!(receipt.phone_retail_canonicality, Some(proof.clone()));
+        for algorithm in [
+            iroha_crypto::Algorithm::Ed25519,
+            iroha_crypto::Algorithm::MlDsa,
+        ] {
+            let signer = KeyPair::try_from_seed(vec![74; 32], algorithm).unwrap();
+            let mut downgraded = policy.clone();
+            downgraded.phone_retail_attestor_public_key = Some(signer.public_key().clone());
+            assert!(matches!(
+                identifier_attestor(&downgraded, &program),
+                Err(IdentifierResolutionError::InvalidPhoneCanonicality(_))
+            ));
+            assert!(matches!(
+                service.issue_claim_receipt(
+                    &downgraded,
+                    &program,
+                    &draft,
+                    uaid,
+                    beneficiary.clone()
+                ),
+                Err(IdentifierResolutionError::InvalidPhoneCanonicality(_))
+            ));
+            let mut forged = draft.clone();
+            forged.phone_retail_canonicality.as_mut().unwrap().signature = Signature::try_new(
+                signer.private_key(),
+                &statement.attestation_message().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                service.issue_claim_receipt(&policy, &program, &forged, uaid, beneficiary.clone()),
+                Err(IdentifierResolutionError::InvalidPhoneCanonicality(_))
+            ));
+        }
         assert!(
             service
                 .issue_claim_receipt(&policy, &program, &draft, uaid, program.owner.clone())
@@ -586,9 +613,7 @@ mod owner_prf_current_tests {
                 _ => unreachable!(),
             }
             let changed = PhoneRetailCanonicalityAttestationV1 {
-                signature: SignatureOf::try_new(attestor.private_key(), &altered)
-                    .unwrap()
-                    .into(),
+                signature: altered.sign_attestation(attestor.private_key()).unwrap(),
                 payload: altered,
             };
             assert!(

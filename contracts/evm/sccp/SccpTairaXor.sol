@@ -104,7 +104,7 @@ contract SccpTairaXor {
     event SccpVoided(bytes32 indexed messageId, uint64 indexed nonce);
     /// @notice A rotation installed committee generation `generation`.
     event SccpCommitteeRotated(uint64 indexed generation, bytes32 root, uint64 untilMs, uint64 startHeight);
-    /// @notice A checkpoint was stored for `height`; `header` is `keccak256(X)`.
+    /// @notice A checkpoint was stored or confirmed at rotation. `header` is `keccak256(X)`.
     event SccpCheckpointed(uint64 indexed height, bytes32 header);
     /// @notice The current generation signed a conflict and the destination latched (§5.1.2).
     /// `reason` 1: two headers at one height (`a` the stored id, `b` the new one); 2: a height
@@ -654,6 +654,10 @@ contract SccpTairaXor {
         }
         changed = _recordCheckpoint(x, stored);
         if (x.rotation) {
+            // An inline call can store a handoff before its installation. A receipt
+            // proving rotation must always bind the immediately preceding checkpoint.
+            // V1 ruled out a different stored id, so no second write is needed.
+            if (stored != bytes32(0)) emit SccpCheckpointed(x.height, x.id);
             stopped = _rotate(x, nowMs);
             changed = true;
         }

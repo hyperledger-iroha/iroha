@@ -1,4 +1,5 @@
 //! Production supervision for finalized reserve-event transparency ingestion.
+use crate::sorafs_service_supervision::stopped_until_shutdown;
 use eyre::{Result, bail};
 use iroha_config::parameters::actual::SorafsReserveTransparencyRuntime;
 use iroha_core::state::{State, WorldStateSnapshot as _};
@@ -15,6 +16,7 @@ use sorafs_node::{
 };
 use std::{sync::Arc, time::Duration};
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const SERVICE: &str = "finalized reserve transparency";
 struct StateReserveTransparencyCommittedProjectionV1 {
     state: Arc<State>,
 }
@@ -113,8 +115,8 @@ pub(crate) fn start(
                 () = shutdown_signal.receive() => return,
             };
             let Ok((returned_scanner, result)) = joined else {
-                iroha_logger::error!("finalized reserve transparency scanner task failed closed");
-                shutdown_signal.send();
+                stopped_until_shutdown(SERVICE, "the scanner task panicked", &shutdown_signal)
+                    .await;
                 return;
             };
             scanner = returned_scanner;
@@ -140,11 +142,7 @@ pub(crate) fn start(
                     retry_delay
                 }
                 Err(error) => {
-                    iroha_logger::error!(
-                        %error,
-                        "finalized reserve transparency scanner failed closed"
-                    );
-                    shutdown_signal.send();
+                    stopped_until_shutdown(SERVICE, error, &shutdown_signal).await;
                     return;
                 }
             };

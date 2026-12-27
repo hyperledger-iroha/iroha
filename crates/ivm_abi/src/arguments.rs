@@ -742,14 +742,23 @@ pub fn argument_record_from_json_detailed(
                 .join(", ")
         )
     };
-    let value: njson::Value = payload.try_into_any_norito().map_err(|_| {
-        ArgumentDecodeError::at(
-            "",
-            expected_object(),
-            "malformed JSON",
-            VMError::Trap(VmTrap::DecodeError),
-        )
-    })?;
+    let value: njson::Value =
+        norito::core::classify_decode_attempt(|| payload.try_into_any_norito()).map_err(
+            |error| match error.into_local_refusal() {
+                Ok(original) => ArgumentDecodeError::at(
+                    "",
+                    expected_object(),
+                    "an unfinished JSON read",
+                    VMError::Deferred(crate::error::VmDeferral::DecodeDeferred(original)),
+                ),
+                Err(_) => ArgumentDecodeError::at(
+                    "",
+                    expected_object(),
+                    "malformed JSON",
+                    VMError::Trap(VmTrap::DecodeError),
+                ),
+            },
+        )?;
     let object = value.as_object().ok_or_else(|| {
         ArgumentDecodeError::at(
             "",
@@ -828,6 +837,7 @@ pub fn encode_argument_record_from_json_detailed(
 ///
 /// # Errors
 /// Rejects invalid boundary values or a complete record exceeding the inclusive V1 byte limit.
+/// Returns the original local deferral if the JSON parser cannot finish.
 pub fn encode_argument_record_from_json(
     schema: &EntrypointArgumentSchemaV1,
     payload: &Json,
@@ -1069,6 +1079,17 @@ mod tests {
             fields: vec![field("space", leaf(EntrypointValueKindV1::DataSpaceId))],
         };
         let payload = Json::from(norito::json!({ "space": 7 }));
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            encode_argument_record_from_json(&schema, &payload)
+        });
+        assert!(
+            matches!(&refusal,
+                Err(VMError::Deferred(crate::error::VmDeferral::DecodeDeferred(original)))
+                    if original.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit
+            ),
+            "{refusal:?}"
+        );
         assert_eq!(
             encode_argument_record_from_json_detailed(&schema, &payload).ok(),
             encode_argument_record_from_json(&schema, &payload).ok()

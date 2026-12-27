@@ -92,24 +92,12 @@ fn cohort() -> Cohort {
     }
 }
 
-fn make_output(path: &Path) {
+fn make_output(path: &Path) -> iroha_fs::OwnerDirectory {
     assert!(
         path.is_absolute() && !path.exists(),
         "fresh absolute output directory required"
     );
-    fs::create_dir(path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-}
-fn finish_output(path: &Path) {
-    File::open(path).unwrap().sync_all().unwrap();
-    File::open(path.parent().unwrap())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    create_export_directory(path)
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -194,7 +182,7 @@ fn history(setup: &ExecutedKagemushaSetup, output: &Path) -> Vec<norito::json::V
 }
 fn export_setup(cohort: &Cohort, output: &Path) {
     let base_setup_sha256 = verify_base_setup(&cohort.setup);
-    make_output(output);
+    let directory = make_output(output);
     let owners: Vec<_> = cohort
         .accounts
         .iter()
@@ -222,7 +210,7 @@ fn export_setup(cohort: &Cohort, output: &Path) {
         "cohort.json",
         norito::json::to_json(&manifest).unwrap().as_bytes(),
     );
-    finish_output(output);
+    sync_export_directory(directory);
 }
 fn selected_setup(cohort: &Cohort) -> [u8; 32] {
     let path = selected("KAGEMUSHA_NATIVE_ENROLLMENT_COHORT_SETUP");
@@ -438,7 +426,7 @@ fn execute_and_export(mut cohort: Cohort, output: &Path) {
         signed_activations.push(signed);
         activations.push((raw, typed.credential.body.wallet_id, account_digest));
     }
-    make_output(output);
+    let directory = make_output(output);
     let began = Instant::now();
     let setup = &mut cohort.setup;
     let register = KagemushaWalletLedgerV1::new(
@@ -577,7 +565,7 @@ fn execute_and_export(mut cohort: Cohort, output: &Path) {
         "finality.json",
         norito::json::to_json(&manifest).unwrap().as_bytes(),
     );
-    finish_output(output);
+    sync_export_directory(directory);
 }
 
 #[test]

@@ -179,20 +179,31 @@ impl RoutingPlan {
     #[must_use]
     pub fn digest(&self) -> Hash {
         match self {
-            Self::Single(leg) => routing_plan_digest(&[leg.route]),
+            Self::Single(leg) => single_route_digest(leg.route),
             Self::NativeAmx(plan) => plan.plan_digest,
         }
     }
 }
 
-fn routing_plan_digest(routes: &[RoutingDecision]) -> Hash {
-    let mut bytes = Vec::with_capacity(16 + routes.len() * 12);
-    bytes.extend_from_slice(b"iroha:routing-plan:v1");
-    for route in routes {
-        bytes.extend_from_slice(&route.lane_id.as_u32().to_le_bytes());
-        bytes.extend_from_slice(&route.dataspace_id.as_u64().to_le_bytes());
+// The digest preimage is exactly the fixed domain and these two integers.
+// Each input still resolves its route against the current policy. Never
+// remember a route lookup or include native AMX plans in this slot.
+fn single_route_digest(route: RoutingDecision) -> Hash {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(RoutingDecision, Hash)>> = const { std::cell::Cell::new(None) };
     }
-    Hash::new(bytes)
+    if let Some((prior, digest)) = LAST.get()
+        && prior == route
+    {
+        return digest;
+    }
+    let digest = Hash::new_from_chunks(&[
+        b"iroha:routing-plan:v1",
+        &route.lane_id.as_u32().to_le_bytes(),
+        &route.dataspace_id.as_u64().to_le_bytes(),
+    ]);
+    LAST.set(Some((route, digest)));
+    digest
 }
 fn native_amx_plan_digest(coordinator: RoutingDecision, participants: &[RouteLeg]) -> Hash {
     let mut bytes = Vec::with_capacity(24 + participants.len() * 13);

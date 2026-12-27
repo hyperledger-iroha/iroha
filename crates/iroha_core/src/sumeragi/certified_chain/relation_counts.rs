@@ -6,6 +6,7 @@ use std::cell::RefCell;
 pub struct Counts {
     pub(crate) frames: Vec<u64>,
     pub(crate) qcs: Vec<u64>,
+    pub(crate) projected_queries: Vec<u64>,
 }
 thread_local! { static ACTIVE: RefCell<Option<Counts>> = const { RefCell::new(None) }; }
 
@@ -13,6 +14,13 @@ pub(super) fn frame(height: u64) {
     ACTIVE.with_borrow_mut(|active| {
         if let Some(counts) = active {
             counts.frames.push(height);
+        }
+    });
+}
+pub(super) fn projected_query(height: u64) {
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(counts) = active {
+            counts.projected_queries.push(height);
         }
     });
 }

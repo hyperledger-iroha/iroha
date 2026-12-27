@@ -10,7 +10,11 @@
 use crate::zk::hash_vk;
 use ff::PrimeField as _;
 use iroha_config::parameters::actual::VerifyingKeyRef;
-use iroha_core_zk::{ZK_BACKEND_NATIVE_PIPA_R, native_pipa_r};
+/// Ledger state that one authorization is about.
+pub use iroha_core_zk::kaigi_client_v1::KaigiAuthorizationStateV1;
+use iroha_core_zk::{
+    ZK_BACKEND_NATIVE_PIPA_R, kaigi_client_v1::kaigi_authorization_context_v1, native_pipa_r,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::{
     NetworkId,
@@ -32,8 +36,8 @@ pub use kaigi_zk::authorization_v1::KaigiAuthorizationActionV1;
 use kaigi_zk::native::NativeRelationV1;
 use kaigi_zk::{
     authorization_v1::{
-        KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1, KaigiAuthorizationContextV1,
-        KaigiAuthorizationPublicInputsV1, KaigiAuthorizationWitnessV1, compute_authorization_v1,
+        KAIGI_AUTHORIZATION_INSTANCE_ROWS_V1, KaigiAuthorizationPublicInputsV1,
+        KaigiAuthorizationWitnessV1, compute_authorization_v1,
     },
     usage_v1::{
         KAIGI_USAGE_INSTANCE_ROWS_V1, KaigiUsageContextV1, KaigiUsagePublicInputsV1,
@@ -104,7 +108,7 @@ pub struct KaigiReleaseAuthorizationV1 {
     pub commitment: KaigiParticipantCommitment,
     /// Action-separated canonical nullifier.
     pub nullifier: KaigiParticipantNullifier,
-    /// Exact pre-action roster root supplied by the caller.
+    /// The action-specific pre-state digest bound by the proof.
     pub root: Hash,
     /// Canonical real `OpenVerifyEnvelope` proof bytes.
     pub proof: Vec<u8>,
@@ -194,25 +198,31 @@ pub fn build_kaigi_release_authorization_v1(
     sequence: u64,
     action: KaigiAuthorizationActionV1,
 ) -> KaigiReleaseAuthorizationV1 {
-    let blinding = match action {
-        KaigiAuthorizationActionV1::HostCreate | KaigiAuthorizationActionV1::HostEnd => {
+    let state = KaigiAuthorizationStateV1::from_record(record, subject, action).unwrap();
+    authorize_kaigi_release_state_v1(network, &record.id, &record.host, subject, sequence, state)
+}
+
+/// Prove one final authorization for a call in either store. The caller reads `state` and
+/// `sequence` from the ledger. A typed call needs no record for this.
+#[must_use]
+pub fn authorize_kaigi_release_state_v1(
+    network: NetworkId,
+    call: &KaigiId,
+    host: &AccountId,
+    subject: &AccountId,
+    sequence: u64,
+    state: KaigiAuthorizationStateV1,
+) -> KaigiReleaseAuthorizationV1 {
+    let blinding = match state {
+        KaigiAuthorizationStateV1::HostCreate | KaigiAuthorizationStateV1::HostEnd(_) => {
             HOST_BLINDING
         }
-        KaigiAuthorizationActionV1::Join | KaigiAuthorizationActionV1::Leave => {
+        KaigiAuthorizationStateV1::Join | KaigiAuthorizationStateV1::Leave(_) => {
             PARTICIPANT_BLINDING
         }
     };
-    let identity = KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, subject)
-        .expect("full canonical identity");
-    let context = KaigiAuthorizationContextV1 {
-        network_id: *network.as_bytes(),
-        call_id: identity.call_id.words(),
-        host_id: identity.host_id.words(),
-        subject_id: identity.subject_id.words(),
-        participation_sequence: sequence,
-        action,
-        pre_roster_root: record.roster_root().into(),
-    };
+    let context =
+        kaigi_authorization_context_v1(network, call, host, subject, sequence, state).unwrap();
     let witness = witness(blinding);
     let outputs =
         compute_authorization_v1(&context, &witness).expect("final authorization outputs");
@@ -226,7 +236,7 @@ pub fn build_kaigi_release_authorization_v1(
         nullifier: KaigiParticipantNullifier {
             digest: KaigiAuthorizationScalarV1::from_le_bytes(outputs.nullifier.to_repr()).unwrap(),
         },
-        root: record.roster_root(),
+        root: Hash::from_marked_bytes(context.pre_roster_root).unwrap(),
         proof: norito::encode_canonical(
             &native_pipa_r::prove_kaigi_authorization(context, witness).unwrap(),
         )
@@ -237,15 +247,34 @@ pub fn build_kaigi_release_authorization_v1(
 /// Prove the next fixed-duration usage segment against the complete caller-supplied host context.
 #[must_use]
 pub fn build_kaigi_release_usage_v1(network: NetworkId, record: &KaigiRecord) -> RecordKaigiUsage {
-    let identity =
-        KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, &record.host)
-            .unwrap();
+    prove_kaigi_release_usage_v1(
+        network,
+        &record.id,
+        &record.host,
+        record.host_commitment.as_ref().unwrap(),
+        record.roster_root(),
+        record.segments_recorded,
+    )
+}
+
+/// Prove usage segment `segment` for a call in either store. `root` is the roster root of a
+/// record, or the constant authorization root of a typed call.
+#[must_use]
+pub fn prove_kaigi_release_usage_v1(
+    network: NetworkId,
+    call: &KaigiId,
+    host: &AccountId,
+    host_commitment: &KaigiParticipantCommitment,
+    root: Hash,
+    segment: u32,
+) -> RecordKaigiUsage {
+    let identity = KaigiAuthorizationIdentitiesV1::new(network, call, host, host).unwrap();
     let context = KaigiUsageContextV1 {
         network_id: *network.as_bytes(),
         call_id: identity.call_id.words(),
         host_id: identity.host_id.words(),
-        pre_roster_root: record.roster_root().into(),
-        segment_index: record.segments_recorded,
+        pre_roster_root: root.into(),
+        segment_index: segment,
         duration_ms: 1_200,
         billed_gas: 345,
     };
@@ -253,17 +282,12 @@ pub fn build_kaigi_release_usage_v1(network: NetworkId, record: &KaigiRecord) ->
     let outputs = compute_usage_v1(&context, &witness).unwrap();
     assert_eq!(
         outputs.host_commitment.to_repr(),
-        record
-            .host_commitment
-            .as_ref()
-            .unwrap()
-            .commitment
-            .to_le_bytes()
+        host_commitment.commitment.to_le_bytes()
     );
     let instance = KaigiUsagePublicInputsV1 { context, outputs }.instance();
     assert_eq!(instance.len(), KAIGI_USAGE_INSTANCE_ROWS_V1);
     RecordKaigiUsage {
-        call_id: record.id.clone(),
+        call_id: call.clone(),
         duration_ms: context.duration_ms,
         billed_gas: context.billed_gas,
         usage_commitment: Some(

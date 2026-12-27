@@ -78,20 +78,17 @@ function baseOptions() {
     endToEndId: env("ISO_END_TO_END_ID"),
     transactionId: env("ISO_TRANSACTION_ID"),
     businessMessageId: env("ISO_BUSINESS_MESSAGE_ID"),
+    businessService: env("ISO_BUSINESS_SERVICE"),
+    fromBic: env("ISO_FROM_BIC"),
+    toBic: env("ISO_TO_BIC"),
     messageDefinitionId: env("ISO_MESSAGE_DEFINITION_ID"),
     settlementDate: env("ISO_SETTLEMENT_DATE"),
     amount: {
-      currency: env("ISO_CURRENCY") ?? "EUR",
-      value: env("ISO_AMOUNT") ?? "100.00",
+      currency: env("ISO_CURRENCY"),
+      value: env("ISO_AMOUNT"),
     },
-    instigatingAgent: {
-      bic: env("ISO_INSTG_BIC") ?? "DEUTDEFF",
-      lei: env("ISO_INSTG_LEI"),
-    },
-    instructedAgent: {
-      bic: env("ISO_INSTD_BIC") ?? "COBADEFF",
-      lei: env("ISO_INSTD_LEI"),
-    },
+    instigatingAgent: agentFromEnv("ISO_INSTG"),
+    instructedAgent: agentFromEnv("ISO_INSTD"),
     debtorAgent: agentFromEnv("ISO_DEBTOR_AGENT"),
     creditorAgent: agentFromEnv("ISO_CREDITOR_AGENT"),
     debtor: partyFromEnv("ISO_DEBTOR"),
@@ -122,12 +119,14 @@ async function loadConfigOverrides() {
 }
 
 function mergeOptions(base, overrides) {
+  // Keep currency and value together. A partial amount must fail validation.
+  // JSON.parse may already have rounded a number before the SDK sees it.
+  if (typeof overrides.amount?.value === "number") {
+    throw new TypeError("ISO_BUILDER_CONFIG amount.value must be a decimal string");
+  }
   const merged = { ...base, ...overrides };
   if (overrides.nexusSettlement) {
     merged.nexusSettlement = { ...base.nexusSettlement, ...overrides.nexusSettlement };
-  }
-  if (overrides.amount) {
-    merged.amount = { ...base.amount, ...overrides.amount };
   }
   if (overrides.instigatingAgent) {
     merged.instigatingAgent = { ...base.instigatingAgent, ...overrides.instigatingAgent };
@@ -165,14 +164,11 @@ async function main() {
     throw new TypeError("ISO_KIND must be pacs.008 or pacs.009");
   }
   const options = parseConfiguredNativeIntent(mergeOptions(baseOptions(), overrides));
-  const xml =
-    ISO_KIND === "pacs.009" ? buildPacs009Message(options) : buildPacs008Message(options);
-
   if (!ISO_SUBMIT || ISO_DRY_RUN) {
+    const xml =
+      ISO_KIND === "pacs.009" ? buildPacs009Message(options) : buildPacs008Message(options);
     console.log(xml);
-    if (!ISO_SUBMIT || ISO_DRY_RUN) {
-      return;
-    }
+    return;
   }
 
   const waitOptions = {
@@ -187,10 +183,11 @@ async function main() {
   };
 
   const client = await createIsoOperatorClient(TORII_URL, options.nexusSettlement.networkId);
-  const usePacs009 = ISO_KIND === "pacs.009";
-  const response = usePacs009
-    ? await client.submitIsoPacs009AndWait(xml, { wait: waitOptions })
-    : await client.submitIsoPacs008AndWait(xml, { wait: waitOptions });
+  const response = await client.submitIsoMessage(options, {
+    kind: ISO_KIND,
+    profile: env("ISO_PROFILE"),
+    wait: waitOptions,
+  });
   // This observation is not an independently verified monetary receipt.
   const txHash = response.transaction_hash ?? "<pending>";
   console.log(

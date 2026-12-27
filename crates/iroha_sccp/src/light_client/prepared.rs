@@ -222,6 +222,25 @@ impl SccpNativeEventV1 {
     pub fn into_detached(self) -> super::proof::SccpNormalizedEventV1 {
         use super::proof::SccpNormalizedEventV1 as Event;
         match self {
+            Event::Rotation {
+                emitter,
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                checkpoint_id,
+                source_time_ms,
+                locator,
+            } => Event::Rotation {
+                emitter,
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                checkpoint_id,
+                source_time_ms,
+                locator,
+            },
             Event::Finalized {
                 emitter,
                 message_id,

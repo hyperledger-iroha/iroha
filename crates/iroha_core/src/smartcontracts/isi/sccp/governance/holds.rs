@@ -1,6 +1,7 @@
-//! Parliament-only progress and quarantine effects over original retained route state.
+//! Parliament progress is limited by authenticated deployment facts. A proven frozen
+//! void still needs a clean-history review before releasing historical liabilities.
 
-use super::{Error, controls::ControlCauseV1, refuse, store};
+use super::{Error, controls::ControlCauseV1, light_clients, refuse, store};
 use crate::state::StateTransaction;
 use iroha_data_model::sccp::{
     events::{SccpEvent, SccpRevisionForgeryReleasedV1, SccpRevisionQuarantinedV1},
@@ -44,6 +45,54 @@ pub(super) fn attest(
         .revisions
         .get_mut(&action.revision)
         .ok_or_else(|| refuse("attested revision does not exist"))?;
+    match action.at {
+        // Only a finalized voidFrozen from this deployment sets this bit. A local
+        // pause, a frozen light client or a past pin deadline proves no such thing.
+        SccpDeploymentProgressV1::Frozen => {
+            super::super::risk::require_selected(world)?;
+            let proof = super::super::risk::get(world, (action.network, action.revision));
+            if !revision.destination_frozen
+                || light_clients::progress_revision(stx, action.network)
+                    != Some(proof.frozen_void_client_revision)
+            {
+                return Err(refuse(
+                    "deployment freeze needs a proven frozen void from the current unfrozen client",
+                ));
+            }
+        }
+        SccpDeploymentProgressV1::Generation { .. } if floor > revision.forgery_floor => {
+            // The proof establishes installation. Parliament separately takes responsibility
+            // for reviewing earlier certificates, mints and outstanding obligations.
+            super::super::risk::require_selected(world)?;
+            let risk = super::super::risk::get(world, (action.network, action.revision));
+            // Destinations advance monotonically. A newer proof cannot invalidate
+            // a pending review or authorize more than its independently checked floor.
+            let pin = risk
+                .proven_rotation
+                .filter(|pin| pin.generation >= floor && pin.is_well_formed())
+                .ok_or_else(|| refuse("deployment progress needs a proven rotation"))?;
+            if revision.destination_frozen
+                || light_clients::progress_revision(stx, action.network)
+                    != Some(risk.rotation_client_revision)
+                || pin.generation > *store::committee_current::get(world)
+                || store::committee_generations::get(world, &pin.generation).is_none_or(|record| {
+                    !record.is_well_formed()
+                        || !record.matches_rotation_pin(
+                            &pin,
+                            store::committee_generations::get(
+                                world,
+                                &pin.generation.saturating_sub(1),
+                            ),
+                        )
+                })
+            {
+                return Err(refuse(
+                    "rotation proof differs from retained deployment progress",
+                ));
+            }
+        }
+        _ => {}
+    }
     let was_held = revision.forgery_held(maximum);
     revision.forgery_floor = if cfg!(all(test, sumeragi_core_mutation = "HC285")) {
         floor

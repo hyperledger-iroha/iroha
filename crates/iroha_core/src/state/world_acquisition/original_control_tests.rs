@@ -18,7 +18,8 @@ fn world_on(source: &AllocationBudget) -> World {
 // share one original refund scope, just as they do in World acquisition.
 pub(in crate::state) fn prepaid_world_table_writer_bytes(mode: BlockMode, freeze: bool) -> usize {
     use crate::state::{
-        ArtifactStorage, CarrierStorage, LightClientSetStorage, sccp_reconciliation_store,
+        ArtifactStorage, CarrierStorage, EvidenceStorage, LightClientSetStorage,
+        sccp_reconciliation_store,
     };
     use mv::BlockCapture;
     let source = AllocationBudget::new(1 << 20);
@@ -57,6 +58,7 @@ pub(in crate::state) fn prepaid_world_table_writer_bytes(mode: BlockMode, freeze
     }
     measure!(ArtifactStorage);
     measure!(CarrierStorage);
+    measure!(EvidenceStorage);
     measure!(CommitteeStorage);
     measure!(AnchorStorage);
     measure!(OffenceStorage);

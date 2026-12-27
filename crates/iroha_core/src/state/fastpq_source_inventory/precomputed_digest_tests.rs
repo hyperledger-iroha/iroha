@@ -26,12 +26,21 @@ fn precomputed_transcript(hash: Hash) -> TransferTranscript {
 fn precomputed_validation_preserves_values_and_canonical_layout_for_valid_inputs() {
     let hash = Hash::new(b"canonical precomputed digest validation");
     let original = BTreeMap::from([(hash, vec![precomputed_transcript(hash)])]);
-    assert!(validate_precomputed_transfer_transcript_digests_in_map(&BTreeMap::new()).is_ok());
+    assert!(
+        validate_precomputed_transfer_transcript_digests_in_map(
+            &BTreeMap::new(),
+            &Default::default()
+        )
+        .is_ok()
+    );
     for flags in
         (u8::MIN..=u8::MAX).filter(|&flags| norito::core::validate_header_flags(flags).is_ok())
     {
         let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
-        assert!(validate_precomputed_transfer_transcript_digests_in_map(&original).is_ok());
+        assert!(
+            validate_precomputed_transfer_transcript_digests_in_map(&original, &Default::default())
+                .is_ok()
+        );
         assert_eq!(norito::core::effective_decode_flags(), Some(flags));
         assert_eq!(original[&hash][0], precomputed_transcript(hash));
     }

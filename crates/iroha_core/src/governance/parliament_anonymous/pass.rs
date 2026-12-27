@@ -114,6 +114,11 @@ fn role_index(role: SccpPanelRoleV1) -> u64 {
 }
 
 impl GovernancePassItemV1 {
+    /// Order a segment (or a bounded prefix of one owner) by the shared cursor's key.
+    pub(crate) fn order(items: &mut [Self]) {
+        items.sort_unstable_by_key(|item| item.key());
+    }
+
     fn key(self) -> (GovernancePassSegmentV1, u64, u8, ItemIdentity) {
         use GovernancePassSegmentV1 as Segment;
         use ItemIdentity as Key;
@@ -253,9 +258,16 @@ impl SharedGovernancePassV1 {
     /// Begin once for the original block, reading the committed shared clock policy.
     /// Only the Parliament owner can construct a cursor. Its selected service must call
     /// this once and retain the original cursor through all SCCP continuations.
-    pub(super) fn begin<E>(state: &StateBlock<'_>) -> Result<Self, GovernancePassErrorV1<E>> {
-        let policy = crate::smartcontracts::isi::sccp::keepalive::clock_parameters(&state.world)
-            .map_err(GovernancePassErrorV1::Policy)?;
+    pub(super) fn begin(
+        state: &StateBlock<'_>,
+    ) -> Result<
+        Self,
+        crate::execution_attempt::ExecutionAttemptError<
+            iroha_data_model::isi::error::InstructionExecutionError,
+        >,
+    > {
+        let policy =
+            crate::smartcontracts::isi::sccp::keepalive::checked_clock_parameters(&state.world)?;
         Ok(Self {
             source: state
                 .world
@@ -277,6 +289,16 @@ impl SharedGovernancePassV1 {
     /// The work units left to the items after the first.
     pub(crate) const fn remaining(&self) -> u32 {
         self.remaining
+    }
+
+    /// Number of independent unit-cost occurrences this cursor can still reach. The
+    /// unconditional first occurrence consumes its normal charge, even at a zero budget.
+    pub(super) fn reachable_unit_items(&self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        usize::try_from(self.remaining().max(u32::from(self.processed() == 0)))
+            .unwrap_or(usize::MAX)
     }
 
     /// Run one frozen segment snapshot. `inspect` reads the current original State, and
@@ -318,7 +340,7 @@ impl SharedGovernancePassV1 {
         {
             return Err(GovernancePassErrorV1::Source);
         }
-        items.sort_unstable_by_key(|item| item.key());
+        GovernancePassItemV1::order(&mut items);
         if items
             .iter()
             .any(|item| item.key().0 != segment || !item.is_due(&self.header))
@@ -394,7 +416,7 @@ pub(crate) fn order_for_test(
     items: Vec<GovernancePassItemV1>,
     seen: &mut Vec<GovernancePassItemV1>,
 ) {
-    let mut pass = SharedGovernancePassV1::begin::<()>(state).expect("a cursor");
+    let mut pass = SharedGovernancePassV1::begin(state).expect("a cursor");
     let mut earlier = Some(GovernancePassSegmentV1::G1);
     while let Some(current) = earlier.filter(|current| *current != segment) {
         pass.run_segment::<()>(
@@ -497,7 +519,7 @@ mod tests {
     fn one_budget_stops_every_later_segment_without_skipping_a_large_item() {
         let state = blank_state();
         let mut block = state.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         pass.remaining = 43;
         let draws = vec![
             GovernancePassItemV1::Draw {
@@ -524,6 +546,7 @@ mod tests {
         .unwrap();
         assert_eq!(positions.len(), 2);
         assert_eq!(pass.remaining, 10);
+        assert_eq!(pass.reachable_unit_items(), 0, "stopped on the next draw");
         assert_eq!(pass.processed(), 2);
         pass.run_segment(
             &mut block,
@@ -540,8 +563,9 @@ mod tests {
     fn first_live_item_always_runs_and_lapsed_items_take_no_position() {
         let state = blank_state();
         let mut block = state.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         pass.remaining = 0;
+        assert_eq!(pass.reachable_unit_items(), 1);
         pass.run_segment::<()>(
             &mut block,
             GovernancePassSegmentV1::G1,
@@ -567,13 +591,14 @@ mod tests {
         .unwrap();
         assert_eq!(pass.processed(), 1);
         assert_eq!(pass.remaining, 0);
+        assert_eq!(pass.reachable_unit_items(), 0);
     }
 
     #[test]
     fn owner_failure_poisoning_prevents_retry_and_preserves_the_original_error() {
         let state = blank_state();
         let mut block = state.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         assert_eq!(
             pass.run_segment(
                 &mut block,
@@ -597,7 +622,7 @@ mod tests {
         let mut block = state.block(header(2));
         let other = blank_state();
         let mut foreign = other.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         assert_eq!(
             pass.run_segment(
                 &mut foreign,
@@ -608,7 +633,7 @@ mod tests {
             ),
             Err(GovernancePassErrorV1::Source)
         );
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         assert_eq!(
             pass.run_segment(
                 &mut block,
@@ -625,7 +650,7 @@ mod tests {
     fn full_casting_capacity_stops_openings_but_keeps_enactment_budget() {
         let state = blank_state();
         let mut block = state.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         for segment in [
             GovernancePassSegmentV1::G1,
             GovernancePassSegmentV1::G2a,
@@ -665,7 +690,7 @@ mod tests {
     fn g2a_executes_the_union_by_due_time_with_shared_positions() {
         let state = blank_state();
         let mut block = state.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         pass.run_segment(
             &mut block,
             GovernancePassSegmentV1::G1,
@@ -731,7 +756,7 @@ mod tests {
                 GovernancePassErrorV1::Items,
             ),
         ] {
-            let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+            let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
             assert_eq!(
                 pass.run_segment(
                     &mut block,
@@ -747,7 +772,7 @@ mod tests {
                 Err(GovernancePassErrorV1::Segment)
             );
         }
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         pass.run_segment(&mut block, GovernancePassSegmentV1::G1, vec![], live, noop)
             .unwrap();
         assert_eq!(
@@ -778,9 +803,7 @@ mod tests {
             .into_iter()
             .map(GovernancePassItemV1::Lifecycle)
             .collect();
-        let mut pass =
-            SharedGovernancePassV1::begin::<super::super::AnonymousParliamentErrorV1>(&block)
-                .unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         pass.run_segment::<super::super::AnonymousParliamentErrorV1>(
             &mut block,
             GovernancePassSegmentV1::G1,
@@ -831,7 +854,7 @@ mod tests {
     fn committed_output_capacity_defers_the_item_and_every_later_segment() {
         let state = blank_state();
         let mut block = state.block(header(2));
-        let mut pass = SharedGovernancePassV1::begin::<()>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         pass.run_segment(
             &mut block,
             GovernancePassSegmentV1::G1,

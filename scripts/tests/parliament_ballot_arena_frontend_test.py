@@ -149,13 +149,14 @@ def test_universal_frontend_bounds_check_profile_premise(monkeypatch):
         M.frontend_bounds()
 
 
-def test_source_guard_detects_changed_input(tmp_path):
+@pytest.mark.parametrize("relative", [M.FRONT_SOURCE_PATHS[0], "crates/iroha_parliament_ballot_proof/src/vote.rs"])
+def test_source_guard_detects_changed_input(tmp_path, relative):
     assert M.source_inventory()["sha256"] == M.REVIEWED_SOURCE_SHA256
     for name in M.FRONT_SOURCE_PATHS:
         dest = tmp_path / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes((M.ROOT / name).read_bytes())
-    changed = tmp_path / M.FRONT_SOURCE_PATHS[0]
+    changed = tmp_path / relative
     changed.write_bytes(changed.read_bytes() + b"\n// drift\n")
     with pytest.raises(ValueError, match="source changed"):
         M.source_inventory(tmp_path)

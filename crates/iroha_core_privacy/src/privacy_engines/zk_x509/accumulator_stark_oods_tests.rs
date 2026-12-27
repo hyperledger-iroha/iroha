@@ -54,6 +54,50 @@ fn rows() -> [Vec<E>; 5] {
     })
 }
 #[test]
+fn hiding_ca_coordinates_are_current_only_with_distinct_unit_residues() {
+    let (public, _) = public_and_claims();
+    let (sha, io) = challenges();
+    let evaluate = |r: &[Vec<E>; 5]| {
+        evaluate_ca_accumulator_local_residues_v1(
+            &public, &r[0], &r[1], &r[2], &r[3], &r[4], sha, &io,
+        )
+        .unwrap()
+    };
+    let original = rows();
+    let baseline = evaluate(&original);
+    for bit in CA_DIGEST_BYTE_BITS_START..CA_DIGEST_BYTE_BITS_START + 8 {
+        let mut changed = original.clone();
+        changed[1][bit] = changed[1][bit].add(E::ONE);
+        assert_eq!(evaluate(&changed), baseline);
+        changed[0][bit] = changed[0][bit].add(E::ONE);
+        assert_ne!(evaluate(&changed), baseline);
+    }
+    let lanes = ZK_X509_SHA_BUS_LANES_V1;
+    let source = ZK_X509_CA_ACCUMULATOR_BASE_CONSTRAINT_COUNT_V1;
+    let digest = source + (SOURCE_PAIR_STEPS_V1 + 1) * lanes;
+    let coordinates = (0..lanes)
+        .flat_map(|lane| {
+            [
+                (source_aux_cell_v1(0, lane), source + lane),
+                (digest_aux_cell_v1(0, lane), digest + lane),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(coordinates.len(), 8);
+    for &(column, index) in &coordinates {
+        let mut changed = original.clone();
+        changed[3][column] = changed[3][column].add(E::ONE);
+        assert_eq!(evaluate(&changed), baseline);
+        changed[2][column] = changed[2][column].add(E::ONE);
+        let actual = evaluate(&changed);
+        for &(_, row) in &coordinates {
+            let delta = if row == index { E::ONE } else { E::ZERO };
+            assert_eq!(actual[row].sub(baseline[row]), delta);
+        }
+    }
+}
+
+#[test]
 fn ca_fp4_residues_match_independent_base_polynomial_lifting() {
     let (public, claims) = public_and_claims();
     let (sha, io) = challenges();
@@ -278,4 +322,74 @@ fn ca_complete_deep_constraint_check_rejects_trace_and_composition_substitution(
     let mut changed = deep;
     changed.trace_groups[0].base_current.pop();
     assert!(check(&changed).is_err());
+}
+
+/// Structural degree in committed columns, all columns, and the univariate
+/// honest and restored polynomials. No cancellation or selector idempotence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaDegrees([usize; 4]);
+
+impl PolynomialAirFieldV1 for CaDegrees {
+    const ZERO: Self = Self([0; 4]);
+    const ONE: Self = Self::ZERO;
+
+    fn from_base(value: F) -> Self {
+        assert!(value.is_canonical());
+        Self::ZERO
+    }
+
+    fn is_canonical(self) -> bool {
+        // Constants are checked on entry. No field values are retained.
+        true
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i].max(other.0[i])))
+    }
+
+    fn sub(self, other: Self) -> Self {
+        self.add(other)
+    }
+
+    fn mul(self, other: Self) -> Self {
+        Self(core::array::from_fn(|i| {
+            self.0[i].checked_add(other.0[i]).unwrap()
+        }))
+    }
+
+    fn mul_base(self, coefficient: F) -> Self {
+        self.mul(Self::from_base(coefficient))
+    }
+}
+
+#[test]
+fn local_ca_residues_charge_both_fixed_selectors_before_division() {
+    let rows = ZK_X509_CA_ACCUMULATOR_TRACE_ROWS_V1;
+    let honest = rows + CA_MASK_DEGREE_V1;
+    let restored = (CA_TERMINAL_DEGREE_BOUND_V1 + 1) << ZK_X509_CA_FRI_ROUNDS_V1;
+    let committed = CaDegrees([1, 1, honest, restored]);
+    let selector = CaDegrees([0, 1, rows - 1, rows - 1]);
+    let base = vec![committed; ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1];
+    let aux = [committed; ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1];
+    let fixed = [selector; ZK_X509_CA_ACCUMULATOR_FIXED_WIDTH_V1];
+    let (public, _) = public_and_claims();
+    let (sha, io) = challenges();
+    let residues = evaluate_ca_accumulator_local_residues_v1(
+        &public, &base, &base, &aux, &aux, &fixed, sha, &io,
+    )
+    .expect("local CA equations");
+    assert_eq!(residues.len(), 1_363);
+    let upper = residues.into_iter().fold(CaDegrees::ZERO, CaDegrees::add);
+    // A running product times two dynamic SHA words, each selected by FIX_NODE.
+    let selected = selector.mul(committed);
+    assert_eq!(upper, committed.mul(selected).mul(selected));
+    assert_eq!(upper.0, [3, 5, 26_775, 35_838]);
+    let request = ca_accumulator_resource_request_v1(2, 1, CA_QUERY_COUNT_V1).unwrap();
+    let envelope = checked_ca_accumulator_resource_envelope_v1(request).unwrap();
+    assert_eq!(upper.0[2] - rows, envelope.maximum_quotient_degree);
+    let stride = restored - CA_QUERY_COUNT_V1 - 1;
+    let cleared = restored + (CA_COMPOSITION_DEGREE_CHUNKS_V1 - 1) * stride + rows;
+    assert_eq!(cleared, 40_549);
+    assert!(upper.0[3].max(cleared) < 4 * restored + rows);
+    assert!(upper.mul(selector).0[2] - rows > envelope.maximum_quotient_degree);
 }

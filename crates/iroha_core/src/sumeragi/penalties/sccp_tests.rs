@@ -39,9 +39,15 @@ fn sccp_penalty_fixture(start_height: u64) -> (State, Hash, AccountId) {
     )
     .unwrap();
     let key = Hash::prehashed(owner.sccp_evidence_id().unwrap());
-    let mut records = state.world.consensus_evidence.block();
-    records.insert(key, owner);
-    records.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|records| {
+            records
+                .try_insert_admitted(key, owner)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     (state, key, validator)
 }
 
@@ -120,7 +126,7 @@ fn sccp_penalty_uses_captured_tuple_start_and_record_delay_without_generation_or
             &mut tx,
             &NposConsensusEffects {
                 parent_service_commit_qc: None,
-                evidence_admissions: Vec::new(),
+                evidence_admissions: Default::default(),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                     actions.as_slice().to_vec(),
                 ),
@@ -317,12 +323,14 @@ fn sccp_penalty_root_start_filters_pending_unbonds_inclusively() {
     let mut shares = state.world.public_lane_stake_shares.block();
     let share = shares.get_mut(&share_key).unwrap();
     share.bonded = Quantity::from(4_000_u64);
+    share.lots = [(1, 3_000u64.into()), (6, 1_000u64.into())].into();
     for (seed, end) in [(0u8, 4), (1, 5)] {
         let id = Hash::new([seed]);
         share.pending_unbonds.insert(
             id,
             PublicLaneUnbonding {
                 request_id: id,
+                lots: [(1, Quantity::from(3_000_u64))].into(),
                 amount: Quantity::from(3_000_u64),
                 release_at_ms: 10_000,
                 slashable_through_height: end,
@@ -336,7 +344,7 @@ fn sccp_penalty_root_start_filters_pending_unbonds_inclusively() {
         .unwrap();
     assert!(
         matches!(&actions[0], NposPenaltyAction::ConsensusSlash(slash)
-        if slash.evidence_key == key && slash.amount == Quantity::from(7_000_u64))
+        if slash.evidence_key == key && slash.amount == Quantity::from(6_000_u64))
     );
 }
 
@@ -389,7 +397,7 @@ fn sccp_penalty_later_sink_failure_rolls_back_slash_and_applied_marker() {
     let mut proposal = iroha_data_model::block::builder::BlockBuilder::new(penalty_header(2));
     proposal.set_npos_consensus_effects(Some(NposConsensusEffects {
         parent_service_commit_qc: None,
-        evidence_admissions: Vec::new(),
+        evidence_admissions: Default::default(),
         penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
             actions.as_slice().to_vec(),
         ),
@@ -427,7 +435,7 @@ fn sccp_penalty_later_sink_failure_rolls_back_slash_and_applied_marker() {
             &mut block,
             &NposConsensusEffects {
                 parent_service_commit_qc: None,
-                evidence_admissions: Vec::new(),
+                evidence_admissions: Default::default(),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                     actions.as_slice().to_vec()
                 )
@@ -529,9 +537,14 @@ fn sccp_penalty_multiple_generations_share_remaining_exposure_without_double_sla
     .unwrap();
     let second_key = Hash::prehashed(second.sccp_evidence_id().unwrap());
     assert_ne!(first, second_key);
-    let mut rows = state.world.consensus_evidence.block();
-    rows.insert(second_key, second);
-    rows.commit();
+    state
+        .world
+        .consensus_evidence
+        .try_with_admitted_block(|rows| {
+            rows.try_insert_admitted(second_key, second)
+                .map_err(|(_, error)| error)
+        })
+        .unwrap();
     let (actions, _) = PenaltyApplier::new(&state, None)
         .derive_npos_penalty_actions(&penalty_header(2))
         .unwrap();
@@ -599,7 +612,7 @@ fn sccp_penalty_late_marker_refusal_rolls_back_prior_child_monetary_effects() {
             &mut tx,
             &NposConsensusEffects {
                 parent_service_commit_qc: None,
-                evidence_admissions: Vec::new(),
+                evidence_admissions: Default::default(),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                     actions.as_slice().to_vec(),
                 ),

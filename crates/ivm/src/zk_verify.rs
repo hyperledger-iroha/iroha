@@ -6,6 +6,8 @@ use iroha_zkp_halo2::{
 };
 /// Verify a Halo2 IPA polynomial opening encoded as a Norito envelope (outer TLV payload).
 pub fn verify_open_envelope(raw: &[u8]) -> Result<bool, iroha_zkp_halo2::Error> {
+    // TODO: Return a node-local decode refusal instead of a verification failure
+    // before a consensus path calls this helper; only tests call it today.
     let env: OpenVerifyEnvelope = ivm_abi::codec::decode_canonical_norito(raw)
         .map_err(|_| iroha_zkp_halo2::Error::VerificationFailed)?;
     let decoded = nh::decode_envelope(&env)?;

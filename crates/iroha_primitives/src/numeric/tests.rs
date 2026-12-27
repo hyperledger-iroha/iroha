@@ -20,6 +20,87 @@ fn aligned_quantity_sum_limbs_covers_the_complete_decimal_scale() {
     );
 }
 #[test]
+fn quantity_add_and_sub_match_decimal_at_integer_and_fractional_boundaries() {
+    let amounts = [
+        Quantity::zero(),
+        Quantity::one(),
+        Quantity::from(u64::MAX - 1),
+        Quantity::from(u64::MAX),
+        Quantity::from(u128::from(u64::MAX) + 1),
+        Quantity::from(u128::MAX),
+        Quantity::from_canonical_numeric(Numeric::new(signed_maximum(), 0)).unwrap(),
+        Quantity::from_canonical_numeric(Numeric::new(1, MAX_DECIMAL_SCALE)).unwrap(),
+        quantity("0.03"),
+        quantity("0.1"),
+        quantity("0.2"),
+        quantity("0.9"),
+        quantity("1.2"),
+    ];
+    for lhs in &amounts {
+        for rhs in &amounts {
+            let sum = lhs
+                .as_numeric()
+                .try_decimal_add(rhs.as_numeric())
+                .and_then(Quantity::from_canonical_numeric);
+            let difference = lhs
+                .as_numeric()
+                .try_decimal_sub(rhs.as_numeric())
+                .and_then(|value| {
+                    if value.mantissa().is_negative() {
+                        Err(NumericOperationError::QuantityUnderflow)
+                    } else {
+                        Quantity::from_canonical_numeric(value)
+                    }
+                });
+            assert_eq!(lhs.try_add(rhs), sum, "{lhs} + {rhs}");
+            assert_eq!(lhs.try_sub(rhs), difference, "{lhs} - {rhs}");
+            if let Ok(expected) = &sum {
+                assert!(lhs.checked_add_equals(rhs, expected), "{lhs} + {rhs}");
+            }
+            for candidate in &amounts {
+                assert_eq!(
+                    lhs.checked_add_equals(rhs, candidate),
+                    sum.as_ref() == Ok(candidate),
+                    "{lhs} + {rhs} == {candidate}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn checked_add_equals_matches_decimal_carries_at_every_scale() {
+    for scale in 0..=MAX_DECIMAL_SCALE {
+        let amount = |mantissa: u64| {
+            Quantity::from_canonical_numeric(Numeric::new(mantissa, scale)).unwrap()
+        };
+        for (left, right) in [(11, 12), (9, 1), (u64::MAX - 1, 1), (u64::MAX, 2)] {
+            let lhs = amount(left);
+            let rhs = amount(right);
+            let sum = lhs
+                .as_numeric()
+                .try_decimal_add(rhs.as_numeric())
+                .and_then(Quantity::from_canonical_numeric)
+                .unwrap();
+            assert!(lhs.checked_add_equals(&rhs, &sum), "{lhs} + {rhs}");
+            // The final pair wraps to a mantissa of one in unchecked arithmetic.
+            assert!(!lhs.checked_add_equals(&rhs, &amount(1)), "{lhs} + {rhs}");
+        }
+    }
+}
+#[test]
+fn checked_add_equals_requires_the_exact_high_limbs_and_final_carry() {
+    let max = Quantity::from(u128::MAX);
+    let one = Quantity::one();
+    let high = max.checked_add(&one).unwrap();
+    assert!(max.checked_add_equals(&one, &high));
+    assert!(one.checked_add_equals(&max, &high));
+    assert!(!max.checked_add_equals(&one, &Quantity::zero()));
+    assert!(!max.checked_add_equals(&one, &high.checked_add(&high).unwrap()));
+    assert!(!one.checked_add_equals(&Quantity::zero(), &high.checked_add(&one).unwrap()));
+    assert!(!Quantity::zero().checked_add_equals(&Quantity::zero(), &high));
+}
+
+#[test]
 fn checked_add_equals_matches_canonical_arithmetic_at_boundaries() {
     let one = Quantity::one();
     let zero = Quantity::zero();
@@ -250,12 +331,28 @@ fn check_json_roundtrip() {
     assert_eq!(s, "\"10.02\"");
     let num2 = norito::json::from_str(&s).expect("failed to deserialize numeric");
     assert_eq!(num1, num2);
+    // Canonicality applies to the decoded text, including escaped digits.
+    assert_eq!(json::from_str::<Numeric>(r#""1\u0030.02""#).unwrap(), num1);
     for noncanonical in ["+1", "01", "-0", "1.0", ".5", "1."] {
         let source = format!("\"{noncanonical}\"");
         assert!(
             norito::json::from_str::<Numeric>(&source).is_err(),
             "alternate decimal spelling must be rejected: {source}"
         );
+    }
+}
+#[test]
+fn numeric_json_distinguishes_invalid_and_noncanonical_text() {
+    for (source, expected) in [
+        (
+            r#""NaN""#,
+            format!("invalid numeric `NaN`: {}", NumericError::Malformed),
+        ),
+        (r#""1.0""#, "noncanonical numeric `1.0`".to_owned()),
+    ] {
+        let error = json::from_str::<Numeric>(source).unwrap_err();
+        assert!(matches!(error, json::Error::InvalidField { field, message }
+            if field == "numeric" && message == expected));
     }
 }
 #[test]
@@ -278,6 +375,40 @@ fn numeric_spec_json_roundtrip() {
         duplicate,
         norito::json::Error::DuplicateField { ref field } if field == "scale"
     ));
+    assert_eq!(
+        json::from_str::<NumericSpec>(r#"{"extra":[{}],"sc\u0061le":5}"#).unwrap(),
+        NumericSpec::fractional(5)
+    );
+    assert!(matches!(
+        json::from_str::<NumericSpec>(r#"{"sc\u0061le":null,"scale":0}"#),
+        Err(json::Error::DuplicateField { field }) if field == "scale"
+    ));
+}
+
+#[test]
+fn integer_conversions_respect_width_sign_and_scale() {
+    for number in [
+        Numeric::from(i64::MIN),
+        Numeric::from(u32::MAX),
+        Numeric::from(u64::MAX),
+        Numeric::new(i128::MIN, 0),
+        Numeric::new(i128::MAX, 0),
+        Numeric::new(u128::MAX, 0),
+        Numeric::new(signed_minimum(), 0),
+        Numeric::new(signed_maximum(), MAX_DECIMAL_SCALE),
+        decimal("0.00"),
+        decimal("1.00"),
+        decimal("0.01"),
+        decimal("4294967296"),
+        decimal("18446744073709551616"),
+    ] {
+        let text = number.to_string();
+        let mantissa = number.mantissa().to_string();
+        assert_eq!(number.try_mantissa_i128(), mantissa.parse().ok());
+        assert_eq!(number.try_mantissa_u128(), mantissa.parse().ok());
+        assert_eq!(u32::try_from(number.clone()).ok(), text.parse().ok());
+        assert_eq!(u64::try_from(number).ok(), text.parse().ok());
+    }
 }
 #[test]
 fn numeric_spec_rejects_scales_outside_the_v1_domain_on_every_boundary() {
@@ -385,6 +516,30 @@ fn signed_minimum() -> BigInt {
     let mut bytes = vec![0_u8; MAX_MANTISSA_BYTES - 1];
     bytes.push(0x80);
     BigInt::from_twos_bytes(&bytes).expect("signed minimum")
+}
+#[test]
+fn telemetry_f64_matches_decimal_parsing_bitwise_across_scales() {
+    for scale in 0..=MAX_DECIMAL_SCALE {
+        for magnitude in [
+            0_i64,
+            1,
+            5,
+            7,
+            125,
+            999_999_999,
+            2_147_483_647,
+            2_147_483_648,
+            2_147_483_649,
+            9_007_199_254_740_993,
+            9_007_199_254_740_995,
+        ] {
+            for signed in [magnitude, -magnitude] {
+                let value = Numeric::try_new(signed, scale).unwrap();
+                let parsed = value.to_string().parse::<f64>().unwrap();
+                assert_eq!(value.to_f64_lossy().to_bits(), parsed.to_bits(), "{value}");
+            }
+        }
+    }
 }
 #[test]
 fn lossy_f64_conversion_is_explicit_and_finite_across_the_domain() {
@@ -747,6 +902,20 @@ fn rounded_aggregate_decimal_product_rejects_more_than_sixty_four_factors() {
         ),
         Err(DecimalProductError::TooManyFactors)
     );
+}
+#[test]
+fn quantity_order_matches_full_width_alignment_for_balances_and_reserves() {
+    let mut amounts = vec![Quantity::zero(), Quantity::one(), Quantity::from(u64::MAX)];
+    for scale in 0..=MAX_DECIMAL_SCALE {
+        for mantissa in [BigInt::from(1_u64), BigInt::from(123_u64), signed_maximum()] {
+            amounts.push(Quantity::from_canonical_numeric(Numeric::new(mantissa, scale)).unwrap());
+        }
+    }
+    for left in &amounts {
+        for right in &amounts {
+            assert_eq!(left.cmp(right), left.cmp_mul_u64(1, right, 1));
+        }
+    }
 }
 #[test]
 fn multiplied_quantity_comparison_never_materializes_bounded_products() {

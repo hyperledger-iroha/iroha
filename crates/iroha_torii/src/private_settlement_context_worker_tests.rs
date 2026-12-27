@@ -94,7 +94,20 @@ fn worker_boundary_case(revoke: bool) {
             // the first recheck from a later guard or a generic producer refusal.
             unique.proof_egress_limiter = limits::RateLimiter::new_u64(Some(1), Some(1));
         }
-        require_permission(&app, &account, &selectors).unwrap();
+        let auth = HistoryProducerOwner::authentication_read(&app).unwrap();
+        require_permission(&app, &auth, &account, &selectors).unwrap();
+        drop(auth);
+        // Leave room for exactly one authentication owner and one worker.
+        // Every permission recheck must fit while the paid output is held.
+        let pool = &app.query_fanout_inflight;
+        let bytes = u64::try_from(app.query_fanout_working_set_bytes).unwrap();
+        let pair = pool.permits_for_parts([bytes, bytes]).unwrap().get();
+        let available = u32::try_from(pool.available_permits()).unwrap();
+        let pressure = pool
+            .semaphore
+            .clone()
+            .try_acquire_many_owned(available - pair)
+            .unwrap();
         let general = app.query_inflight.clone();
         let heavy = app.query_heavy_inflight.clone();
         let router = routed_context(app.clone());
@@ -223,6 +236,25 @@ fn worker_boundary_case(revoke: bool) {
                 .unwrap();
         }
         drop(completed);
+        // Success transfers the worker reservation to the original outbound
+        // bytes. A revoked read exposes only the uncharged permission error.
+        let retained = if revoke {
+            0
+        } else {
+            let weight = u64::try_from(app.query_fanout_working_set_bytes).unwrap();
+            pool.permits_for_parts([weight]).unwrap().get()
+        };
+        assert_eq!(
+            pool.available_permits(),
+            usize::try_from(pair - retained).unwrap()
+        );
+        drop(bytes);
+        assert_eq!(pool.available_permits(), usize::try_from(pair).unwrap());
+        drop(pressure);
+        assert_eq!(
+            pool.available_permits(),
+            usize::try_from(available).unwrap()
+        );
         assert_eq!(general.available_permits(), 1);
     });
 }

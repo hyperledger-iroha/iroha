@@ -21,12 +21,12 @@ pub(in super::super::super) struct PrepareDispatcherTransition {
     import_root: PathBuf,
     #[arg(long)]
     expected_result_sha256: String,
-    /// Owner-signed Darwin artifact and prepared native Mac guard authorization.
+    /// Owner-signed Linux artifact and prepared native Linux guard authorization.
     #[arg(long)]
     native_edge_candidate: PathBuf,
     #[arg(long)]
     expected_native_edge_candidate_sha256: String,
-    /// Retained public copy of the Darwin CLI; this command never executes it.
+    /// Retained public copy of the Linux CLI; this command never executes it.
     #[arg(long)]
     native_edge_cli: PathBuf,
     #[arg(long)]
@@ -128,7 +128,7 @@ fn candidate(
     let native_pin = observed.pin(&command.native_edge_candidate, None, 16 * 1024)?;
     need(
         native_pin.sha256 == command.expected_native_edge_candidate_sha256,
-        "native Darwin candidate envelope public pin differs",
+        "native Linux candidate envelope public pin differs",
     )?;
     let native_edge_candidate: super::super::super::host_pair::SignedNativeEdgeCandidateV1 =
         json::from_slice(&admission::read(&native_pin)?)?;
@@ -158,7 +158,7 @@ fn candidate(
             && native_cli.sha256 == signed_cli.sha256
             && native_cli.size == signed_cli.size
             && native_cli.mode == u32::from(signed_cli.mode),
-        "retained Darwin artifact copy differs from its independently signed native candidate",
+        "retained Linux artifact copy differs from its independently signed native candidate",
     )?;
     let candidate = PreparedCandidate {
         commit: text(&value, "commit")?.into(),
@@ -221,7 +221,7 @@ pub(super) fn validate_runtime(runtime: &CurrentRuntime) -> Result<()> {
         validate_lower_hex("current configuration revision", &prior.commit, 40)?;
         need(
             prior.release_root == format!("{service}/releases/{}", prior.commit)
-                && prior.service_state.stopped_state().is_some(),
+                && prior.service_state.is_stopped(),
             "exact stopped configuration binding required",
         )?;
         occupied::validate_prior_binding(prior, &service, &format!("iroha3d-{slug}.service"))?;
@@ -296,6 +296,20 @@ fn runtime_roles(runtime: &CurrentRuntime, observed: &mut Observed) -> Result<Ve
     Ok(roles)
 }
 
+/// The rollback restored the signed release on the signed state directory. The predecessor of the
+/// replacement may have been signed as running. The transition needs it stopped, and so records it.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn is_restored_release(
+    signed: &super::super::super::ValidatorAdmittedReleaseV1,
+    captured: &super::super::super::ValidatorAdmittedReleaseV1,
+) -> Result<bool> {
+    let mut stopped = signed.clone();
+    stopped.service_state = super::super::super::PriorValidatorServiceStateV1::Stopped(
+        signed.service_state.state_identity().clone(),
+    );
+    Ok(json::to_vec(&stopped)? == json::to_vec(captured)?)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn validate_rolled_back_inventory(
     bytes: &[u8],
@@ -324,8 +338,7 @@ fn validate_rolled_back_inventory(
         need(
             row.slug == SLUGS[index]
                 && row.endpoint.upload_guard_sha256 == predecessor.guards[index].sha256
-                && json::to_vec(row.admitted_release()?)?
-                    == json::to_vec(&runtime.validators[index])?,
+                && is_restored_release(row.admitted_release()?, &runtime.validators[index])?,
             "rolled-back validator is not the restored stopped release",
         )?;
     }
@@ -568,7 +581,7 @@ mod tests {
             .map(|validator| {
                 let mut release = validator.admitted_release().unwrap().clone();
                 release.service_state =
-                    reset::PriorValidatorServiceStateV1::Stopped(reset::StoppedValidatorStateV1 {
+                    reset::PriorValidatorServiceStateV1::Stopped(reset::ValidatorStateIdentityV1 {
                         device: 1,
                         inode: 2,
                     });
@@ -598,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_requires_four_stopped_guest_roles_and_a_signed_native_mac_capture() {
+    fn runtime_requires_four_stopped_guest_roles_and_a_signed_linux_edge_capture() {
         let runtime = runtime_fixture();
         validate_runtime(&runtime).unwrap();
         let bytes = json::to_vec(&runtime).unwrap();
@@ -608,19 +621,9 @@ mod tests {
             let mut changed = runtime.clone();
             match mutation {
                 0 => changed.validators.push(changed.validators[0].clone()),
-                1 => {
-                    changed.host_identity_sha256 = changed
-                        .hosts
-                        .native_edge
-                        .endpoint
-                        .host_identity_sha256
-                        .clone()
-                }
+                1 => changed.host_identity_sha256 = "5".repeat(64),
                 2 => changed.native_edge.claims.release.config_sha256 = "e".repeat(64),
-                3 => {
-                    changed.native_edge.claims.host_identity_sha256 =
-                        changed.host_identity_sha256.clone()
-                }
+                3 => changed.native_edge.claims.host_identity_sha256 = "6".repeat(64),
                 _ => changed.native_edge.signature_hex = "0".repeat(128),
             }
             assert!(validate_runtime(&changed).is_err(), "mutation {mutation}");
@@ -641,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_producer_requires_owner_signed_darwin_candidate_and_explicit_copy() {
+    fn transition_producer_requires_owner_signed_linux_candidate_and_explicit_copy() {
         use clap::Parser as _;
         let arguments = vec![
             "iroha",
@@ -669,7 +672,7 @@ mod tests {
             "--expected-native-edge-candidate-sha256",
             "native",
             "--native-edge-cli",
-            "/darwin/iroha",
+            "/linux/iroha",
             "--source-manifest",
             "/source-manifest",
             "--output",

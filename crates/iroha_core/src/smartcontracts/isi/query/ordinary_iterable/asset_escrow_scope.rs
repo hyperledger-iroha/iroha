@@ -12,23 +12,7 @@ fn decode<T>(bytes: &[u8], graph: &mut RetainedDecodeBudget) -> Result<T, QueryA
 where
     T: NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
 {
-    let elements = bytes.len().checked_mul(8).ok_or(Error::CapacityLimit)?;
-    let limits =
-        norito::DecodeLimits::new(elements, bytes.len(), elements, graph.next_limit()?, 64);
-    let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
-        norito::decode_canonical_for_admission(bytes, limits)
-    });
-    let owned = result.map_err(|error| -> QueryAttemptError {
-        match error.into_local_refusal() {
-            Ok(original) => {
-                crate::execution_attempt::ExecutionAttemptError::Deferred(original.into())
-            }
-            Err(error) if error.error().is_decode_resource_limit() => Error::CapacityLimit.into(),
-            Err(_) => Error::Conversion("invalid canonical escrow scope source".into()).into(),
-        }
-    })?;
-    graph.record_decoded(usage.total_allocated_bytes())?;
-    Ok(owned)
+    graph.decode_native_row(bytes, "asset_escrow_scope")
 }
 
 pub(super) fn collect(

@@ -187,6 +187,30 @@ fn complete_names_borrowed_wire_and_bounded_json_are_exact_owned_layout() {
 }
 
 #[test]
+fn complete_names_carrier_decodes_beyond_the_generic_archive_ceiling() {
+    let mut value = fixture().clone();
+    let mut row = value.dataspace_names[0].clone();
+    row.raw_value = vec![0x5a; 1024 * 1024];
+    value.dataspace_names = vec![row; 65];
+    let bytes = norito::encode_canonical(&value).unwrap();
+    let generic = norito::core::max_archive_len();
+    assert!(bytes.len() > 64 * 1024 * 1024);
+    assert_eq!(
+        decode_unverified_native_resource_names_state_v1(&bytes).unwrap(),
+        value
+    );
+    assert_eq!(norito::core::max_archive_len(), generic);
+    let limits = norito::DecodeLimits::new(8, 16, 64, 1024, 8);
+    let nested = norito::with_decode_limits(limits, || {
+        decode_unverified_native_resource_names_state_v1(&bytes)
+    });
+    assert!(
+        nested.is_err(),
+        "the caller's stricter budget still applies"
+    );
+}
+
+#[test]
 fn complete_names_carrier_refuses_noncanonical_trailing_and_oversized_inputs() {
     let mut bytes = norito::encode_canonical(fixture()).unwrap();
     bytes.push(0);

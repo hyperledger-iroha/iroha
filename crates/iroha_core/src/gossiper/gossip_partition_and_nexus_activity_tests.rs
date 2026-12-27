@@ -32,12 +32,14 @@ fn partition_respects_frame_cap() {
         GossipPlane::Public,
         vec![
             GossipBatchEntry {
+                incarnation: 1,
                 hash: small_accepted.hash_as_entrypoint(),
                 routing: RoutingDecision::default(),
                 routing_plan: default_plan(),
                 payload: payload_for(&small_signed),
             },
             GossipBatchEntry {
+                incarnation: 2,
                 hash: large_accepted.hash_as_entrypoint(),
                 routing: RoutingDecision::default(),
                 routing_plan: default_plan(),
@@ -59,7 +61,7 @@ fn partition_respects_frame_cap() {
         partitioned.encoded_len,
         norito::codec::Encode::encode(&partitioned.message).len()
     );
-    assert_eq!(partitioned.requeue, vec![large_signed.hash_as_entrypoint()]);
+    assert_eq!(partitioned.requeue, vec![2]);
 }
 #[test]
 fn transaction_gossip_decode_accepts_canonical_sequence_limit() {
@@ -215,6 +217,7 @@ fn partition_gossip_batch_keeps_sealed_commitments() {
         usize::MAX,
         GossipPlane::Public,
         vec![GossipBatchEntry {
+            incarnation: 1,
             hash: accepted.hash_as_entrypoint(),
             routing: RoutingDecision::default(),
             routing_plan: default_plan(),
@@ -475,6 +478,7 @@ fn partition_yields_empty_when_cap_too_small() {
         cap,
         GossipPlane::Public,
         vec![GossipBatchEntry {
+            incarnation: 1,
             hash: accepted.hash_as_entrypoint(),
             routing: RoutingDecision::default(),
             routing_plan: default_plan(),
@@ -483,7 +487,7 @@ fn partition_yields_empty_when_cap_too_small() {
     );
     assert!(partitioned.message.txs.is_empty());
     assert!(partitioned.message.routes.is_empty());
-    assert_eq!(partitioned.requeue, vec![signed.hash_as_entrypoint()]);
+    assert_eq!(partitioned.requeue, vec![1]);
 }
 #[test]
 fn partition_respects_max_count() {
@@ -515,12 +519,14 @@ fn partition_respects_max_count() {
         GossipPlane::Public,
         vec![
             GossipBatchEntry {
+                incarnation: 1,
                 hash: tx_a_accepted.hash_as_entrypoint(),
                 routing: RoutingDecision::default(),
                 routing_plan: default_plan(),
                 payload: payload_for(&tx_a_signed),
             },
             GossipBatchEntry {
+                incarnation: 2,
                 hash: tx_b_accepted.hash_as_entrypoint(),
                 routing: RoutingDecision::default(),
                 routing_plan: default_plan(),
@@ -538,7 +544,7 @@ fn partition_respects_max_count() {
         inputs,
         vec![TransactionEntrypoint::External(tx_a_signed.clone())]
     );
-    assert_eq!(partitioned.requeue, vec![tx_b_signed.hash_as_entrypoint()]);
+    assert_eq!(partitioned.requeue, vec![2]);
 }
 #[test]
 fn validate_route_rejects_missing_lane() {
@@ -656,7 +662,7 @@ fn disabled_nexus_gossip_activity_contains_only_canonical_single_lane() {
 
     let nexus = state.nexus_snapshot();
     assert_eq!(
-        active_gossip_lane_ids(&state, &nexus),
+        active_gossip_lane_ids(&nexus, |lane| state.is_lane_active_for_authority(lane)),
         BTreeSet::from([LaneId::SINGLE])
     );
 }

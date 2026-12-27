@@ -1,3 +1,4 @@
+//! Distinguish verified slice capacity refusals from unverified stream declarations.
 use norito::{self, Error, core};
 #[cfg(target_pointer_width = "32")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,13 +37,7 @@ fn rejects_payloads_exceeding_configured_limit() {
         Ok(_) => panic!("from_compressed_bytes accepted oversize payload"),
         Err(err) => err,
     };
-    assert!(matches!(
-        err,
-        Error::ArchiveLengthExceeded {
-            length,
-            limit: lim
-        } if length == limit + 1 && lim == limit
-    ));
+    assert!(matches!(err, Error::LengthMismatch));
     let err = match norito::deserialize_stream::<_, Vec<u8>>(Cursor::new(&inflated)) {
         Ok(_) => panic!("deserialize_stream accepted oversize payload"),
         Err(err) => err,
@@ -184,10 +179,154 @@ fn rejects_lengths_overflowing_usize_on_32bit() {
             Ok(_) => panic!("from_compressed_bytes accepted overflow length"),
             Err(err) => err,
         };
-        assert!(matches!(
-            err,
-            Error::ArchiveLengthExceeded { length, limit }
-                if length == pointer_cap + 1 && limit == pointer_cap
-        ));
+        assert!(matches!(err, Error::LengthMismatch));
     });
+}
+
+/// Run both ceilings in an isolated harness because this setting is process-wide.
+#[test]
+fn verified_slice_ceiling_follows_every_frame_check() {
+    const CHILD: &str = "NORITO_VERIFIED_SLICE_CEILING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("verified_slice_ceiling_follows_every_frame_check")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let value = vec![7_u8; 128];
+    let frame = norito::encode_canonical(&value).unwrap();
+    let header = core::Header::read(frame.as_slice()).unwrap();
+    let fixed = core::FixedFrameLayout::<Vec<u8>>::new(
+        usize::try_from(header.length).unwrap(),
+        header.layout_code(),
+    )
+    .unwrap();
+    let narrow = header.length - 1;
+    let wide = header.length + 1;
+    let short = &frame[..frame.len() - 1];
+    let mut corrupt = frame.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let decode = |bytes: &[u8]| {
+        [
+            fixed.payload(bytes).map(drop),
+            core::from_bytes::<Vec<u8>>(bytes).map(drop),
+            core::from_compressed_bytes::<Vec<u8>>(bytes).map(drop),
+            core::from_bytes_view(bytes).map(drop),
+            norito::decode_from_bytes::<Vec<u8>>(bytes).map(drop),
+            norito::decode_canonical::<Vec<u8>>(bytes).map(drop),
+            norito::canonical_frame_payload::<Vec<u8>>(bytes, header.layout_code()).map(drop),
+        ]
+    };
+    for limit in [narrow, wide] {
+        core::set_max_archive_len(limit);
+        for result in decode(short) {
+            assert!(matches!(result, Err(Error::LengthMismatch)), "{result:?}");
+        }
+        for result in decode(&corrupt) {
+            assert!(matches!(result, Err(Error::ChecksumMismatch)), "{result:?}");
+        }
+        for result in decode(&frame) {
+            if limit == narrow {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, Error::ConfiguredArchiveLimit(_)),
+                    "{error:?}"
+                );
+                assert!(core::decode_error_matches_active_limits(&error));
+                let json = norito::json::Error::from_decode_resource(error);
+                let observed =
+                    core::classify_decode_attempt(|| Err::<(), _>(json.into_core_error()))
+                        .unwrap_err();
+                assert_eq!(
+                    observed.kind(),
+                    core::DecodeAttemptErrorKind::EnclosingLimit
+                );
+                assert!(observed.refused_by_enclosing_layer());
+                let original = observed.local_refusal().unwrap();
+                assert_eq!(
+                    original.kind(),
+                    core::DecodeLocalRefusalKind::EnclosingLimit
+                );
+                assert_eq!(original.allocation_bytes(), None);
+                assert_eq!(observed.into_local_refusal().unwrap(), original);
+                assert!(matches!(
+                    original.into_error(),
+                    Error::ConfiguredArchiveLimit(_)
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+        let explicit = norito::canonical_frame_payload_with_archive_limit::<Vec<u8>>(
+            &frame,
+            header.layout_code(),
+            narrow,
+        )
+        .unwrap_err();
+        assert!(matches!(explicit, Error::ArchiveLengthExceeded { .. }));
+        assert!(!core::decode_error_matches_active_limits(&explicit));
+    }
+    core::set_max_archive_len(narrow);
+    let stream = norito::deserialize_stream::<_, Vec<u8>>(frame.as_slice()).unwrap_err();
+    assert!(matches!(stream, Error::ArchiveLengthExceeded { .. }));
+    assert!(!core::decode_error_matches_active_limits(&stream));
+
+    #[cfg(feature = "compression")]
+    {
+        core::set_max_archive_len(0);
+        let stored = norito::to_storage_bytes(&value).unwrap();
+        let storage_header = core::Header::read(stored.as_slice()).unwrap();
+        assert_eq!(storage_header.compression, core::Compression::Zstd);
+        let mut checksum = stored.clone();
+        checksum[core::Header::SIZE - 9] ^= 1;
+        let mut suffix = stored.clone();
+        suffix.push(0);
+        let excessive = mutate_header_len(&stored, 1 << 20);
+        let short_expansion = mutate_header_len(&stored, storage_header.length + 1);
+        let compressed = |bytes: &[u8]| {
+            [
+                core::from_compressed_bytes::<Vec<u8>>(bytes).map(drop),
+                norito::decode_from_bytes::<Vec<u8>>(bytes).map(drop),
+                norito::decode_storage_bytes_bounded::<Vec<u8>>(bytes, 2 << 20, 1 << 20).map(drop),
+            ]
+        };
+        for limit in [storage_header.length - 1, 2 << 20] {
+            core::set_max_archive_len(limit);
+            for result in compressed(&excessive) {
+                assert!(
+                    matches!(result, Err(Error::TotalAllocationExceeded { .. })),
+                    "{result:?}"
+                );
+            }
+            for result in compressed(&short_expansion)
+                .into_iter()
+                .chain(compressed(&suffix))
+            {
+                assert!(matches!(result, Err(Error::LengthMismatch)), "{result:?}");
+            }
+            for result in compressed(&checksum) {
+                assert!(matches!(result, Err(Error::ChecksumMismatch)), "{result:?}");
+            }
+            for result in compressed(&stored) {
+                if limit < storage_header.length {
+                    assert!(
+                        matches!(result, Err(Error::ConfiguredArchiveLimit(_))),
+                        "{result:?}"
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
 }

@@ -1,7 +1,7 @@
 {
   "artifacts": [
     {
-      "artifact_sha256": "c63d96e8e219c1806b8526a2aff8066d6d0585df22e4ed863ddc9f2ad0ed89ab",
+      "artifact_sha256": "f3f38b1ea81ffa719d91076d110d71445a08043828aecf7462efb8db2f4c3953",
       "file": "artifact_v1_1_mode00_cycles0_abi1.to",
       "meta": {
         "abi_version": 1,
@@ -12,7 +12,7 @@
       }
     },
     {
-      "artifact_sha256": "c0803669295a1564fa5535f7479fca9dea18ca3a4dcc37c561fd1c092d498fe1",
+      "artifact_sha256": "9fb0b21a0de5b4081f65000f4895c7b452a317414c9085b3bbba7e98c36c8559",
       "file": "artifact_v1_1_mode01_cycles1000_abi1.to",
       "meta": {
         "abi_version": 1,

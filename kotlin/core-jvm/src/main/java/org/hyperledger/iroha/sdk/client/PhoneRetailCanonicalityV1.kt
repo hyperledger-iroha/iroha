@@ -26,6 +26,14 @@ class PhoneRetailCanonicalityPayloadV1(
         for (hash in listOf(inputCiphertextHash, outputCiphertextHash, openedOutputHash, canonicalPhoneNullifier)) require(IdentifierOwnerInputV1.rawHash32(hash, "phone.hash") == hash) { "phone hashes must be canonical lower hex" }
         require(canonicalPhoneNullifier == openedOutputHash && openedOutputHash == outputCiphertextHash) { "phone nullifier differs from native opaque output hash" }
     }
+    /**
+     * Complete message for the independently pinned phone attestor.
+     * Use pure ML-DSA-87 with an empty FIPS context and no prehash.
+     */
+    fun attestationMessage(): ByteArray =
+        "iroha.identifier.phone_retail_canonicality.v1\u0000".toByteArray(Charsets.US_ASCII) +
+            IdentifierReceiptCanonicalEncoder.encodePhonePayload(this)
+
     internal fun toJsonMap(): Map<String, Any> = linkedMapOf(
         "network_id" to networkId.literal, "policy_id" to linkedMapOf("kind" to "phone", "business_rule" to "retail"), "program_id" to linkedMapOf("name" to programId),
         "input_ciphertext_hash" to IdentifierOwnerInputV1.modelHashLiteral(inputCiphertextHash), "output_ciphertext_hash" to IdentifierOwnerInputV1.modelHashLiteral(outputCiphertextHash),

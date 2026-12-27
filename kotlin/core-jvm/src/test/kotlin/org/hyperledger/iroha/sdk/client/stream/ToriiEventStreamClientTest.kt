@@ -21,6 +21,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.client.CanonicalRequestSigner
 import org.hyperledger.iroha.sdk.client.LocalSigningContext
@@ -28,6 +29,7 @@ import org.hyperledger.iroha.sdk.client.ToriiCanonicalRequestAuth
 import org.hyperledger.iroha.sdk.client.transport.TransportExecutor
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 class ToriiEventStreamClientTest {
@@ -52,7 +54,7 @@ class ToriiEventStreamClientTest {
                     "alice@universal",
                     RequestSigner.ed25519(keyPair.private),
                     timestampMs,
-                    nonce,
+                    nonce, TestEd25519Keys.rawPublicKey(keyPair.public),
                 ),
             )
             .build()
@@ -521,6 +523,25 @@ class ToriiEventStreamClientTest {
     }
 
     @Test
+    fun transactionRejectionsKeepTheirTypedPipelineEvent() {
+        val hash = "ab".repeat(32)
+        val codes = mapOf(
+            "ivm_fault" to TransactionRejectionCode.IVM_FAULT,
+            "anonymous_ballot" to TransactionRejectionCode.ANONYMOUS_BALLOT,
+        )
+        for ((wire, code) in codes) {
+            val json = """
+                {"category":"Pipeline","event":"Transaction","hash":"$hash","lane_id":0,
+                 "dataspace_id":7,"block_height":9,"status":"Rejected","rejection_code":"$wire"}
+            """.trimIndent()
+            val event = assertIs<ToriiEvent.Transaction>(ToriiEvent.parse(json))
+            assertEquals(TransactionEventStatus.REJECTED, event.status)
+            assertEquals(code, event.rejectionCode)
+            assertEquals(hash, event.hash)
+        }
+    }
+
+    @Test
     fun eventsCutOffByTheEndOfTheStreamAreDiscarded() {
         val body = "data: one\n\n" +
             "event: ping\nid: 7\n\n" +
@@ -534,7 +555,7 @@ class ToriiEventStreamClientTest {
 
     @Test
     fun oversizedLinesFailTheStream() {
-        val failure = AtomicReference<Throwable?>()
+        val listenerError = CompletableFuture<Throwable>()
         val client = ToriiEventStreamClient(
             baseUri = URI.create("http://example.com/base"),
             transport = object : TransportExecutor {
@@ -554,12 +575,17 @@ class ToriiEventStreamClientTest {
                 override fun onEvent(event: ServerSentEvent) = Unit
 
                 override fun onError(error: Throwable) {
-                    failure.set(error)
+                    listenerError.complete(error)
                 }
             },
         )
-        assertFailsWith<ExecutionException> { stream.completion().get(5, TimeUnit.SECONDS) }
-        assertContains(assertNotNull(failure.get()).cause?.message.orEmpty(), "exceeds")
+        val failure = assertFailsWith<ExecutionException> {
+            stream.completion().get(5, TimeUnit.SECONDS)
+        }
+        // The reader can complete the stream before it invokes onError.
+        val observed = listenerError.get(5, TimeUnit.SECONDS)
+        assertSame(failure.cause, observed)
+        assertContains(observed.cause?.message.orEmpty(), "exceeds")
     }
 
     private fun collectEvents(body: String): List<ServerSentEvent> {

@@ -49,6 +49,42 @@ fn assert_hex(schema: &Value, value: &Value, bytes: usize) {
 }
 
 #[test]
+fn sccp_external_network_contract_matches_the_registered_profiles() {
+    use iroha_data_model::sccp::registry::{SCCP_ROUTE_NETWORKS_V1, SCCP_SOURCE_CHAINS_V1};
+
+    let document = canonical_document();
+    let schemas = &document["components"]["schemas"];
+    let keys = SCCP_ROUTE_NETWORKS_V1.map(|network| Value::from(network.profile_key()));
+    let names = SCCP_ROUTE_NETWORKS_V1
+        .map(|network| norito::json::to_value(&network).unwrap()["network"].clone());
+    assert_eq!(
+        schemas["SccpExternalNetworkV1"]["properties"]["network"]["enum"]
+            .as_array()
+            .unwrap()
+            .as_slice(),
+        &names[..]
+    );
+    for field in ["profiles", "light_client_profiles"] {
+        assert_eq!(
+            schemas["SccpCapabilitiesV1"]["properties"][field]["maxItems"].as_u64(),
+            Some(SCCP_SOURCE_CHAINS_V1.len() as u64)
+        );
+    }
+    let parameters =
+        document["paths"]["/v1/sccp/outbound/{network}/{revision}"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+    let selector = parameters
+        .iter()
+        .find(|parameter| parameter["name"].as_str() == Some("network"))
+        .unwrap();
+    assert_eq!(
+        selector["schema"]["enum"].as_array().unwrap().as_slice(),
+        &keys[..]
+    );
+}
+
+#[test]
 fn sccp_native_routes_match_catalog_and_exact_selectors() {
     use iroha_torii_shared::route_catalog::sccp;
     let document = canonical_document();
@@ -486,7 +522,33 @@ fn sccp_forgery_hold_schema_is_the_typed_scalar_reconciliation_view() {
         certificate_id: [7; 32],
         since_height: 1,
     };
+    let source = iroha_data_model::sccp::light_client::SccpLcPointV1 {
+        source_time_ms: 3,
+        source_height: 4,
+        block_hash: [9; 32],
+    };
+    let window = iroha_data_model::sccp::risk::SccpProofWindowV1 {
+        source,
+        light_client_revision: 5,
+        start_lc: 6,
+        window_ms: 7,
+        refund_shortfall: None,
+    };
+    let risk = iroha_data_model::sccp::risk::SccpRiskV1 {
+        rotation_client_revision: 2,
+        proven_rotation: Some(iroha_data_model::sccp::deployment::SccpCommitteePinV1 {
+            generation: 3,
+            start_height: 42,
+            committee_root: [7; 32],
+            until_ms: 1_000_000,
+        }),
+        proof_window: Some(window),
+        pending_inbound_amount: u128::MAX,
+        ..Default::default()
+    };
     let row = SccpForgeryHoldRevisionV1 {
+        pending_refunds: Some(u128::MAX),
+        risk: Some(risk),
         network: SccpNetworkV1::EthereumMainnet,
         revision: 1,
         forgery_floor: 2,
@@ -508,6 +570,12 @@ fn sccp_forgery_hold_schema_is_the_typed_scalar_reconciliation_view() {
             })
             .unwrap(),
         ),
+        (
+            "SccpProofWindowV1",
+            norito::json::to_value(&window).unwrap(),
+        ),
+        ("SccpRiskV1", norito::json::to_value(&risk).unwrap()),
+        ("SccpLcPointV1", norito::json::to_value(&source).unwrap()),
         (
             "SccpReconciliationRatioV1",
             norito::json::to_value(&ratio).unwrap(),
@@ -719,7 +787,12 @@ fn sccp_fast_pause_and_anchor_schemas_match_original_named_records() {
         );
         assert_eq!(variant["properties"]["role"]["const"], value["role"]);
     }
-    for (field, bound) in [("rounds", 6), ("active", 3), ("suspended", 3)] {
+    let networks = iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1.len() as u64;
+    for (field, bound) in [
+        ("rounds", 2 * networks),
+        ("active", networks),
+        ("suspended", networks),
+    ] {
         assert_eq!(
             schemas["SccpFastPauseViewV1"]["properties"][field]["maxItems"].as_u64(),
             Some(bound)
@@ -760,6 +833,10 @@ fn sccp_governance_schema_uses_native_pin_and_current_parameters() {
         &schemas,
         "SccpParametersV1",
         &norito::json::to_value(&SccpParametersV1::taira_default()).unwrap(),
+    );
+    assert_eq!(
+        schemas["SccpParametersV1"]["properties"]["outbound_ttl_ms"]["maximum"].as_u64(),
+        Some(iroha_data_model::sccp::params::SCCP_MAX_OUTBOUND_TTL_MS_V1)
     );
     let registration = SccpRegisterRouteActionV1 {
         network: iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,
@@ -823,9 +900,9 @@ fn sccp_governance_schema_uses_native_pin_and_current_parameters() {
 
 #[test]
 fn sccp_governance_readiness_schema_preserves_unavailable_and_exact_native_fields() {
-    use iroha_data_model::governance::types::{
-        GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceAttemptV1, GovernanceStageV1,
-        ProposalContentId, RiskTierV1,
+    use iroha_data_model::governance::{
+        anonymous_ballot::AnonymousGovernanceAttemptV1,
+        types::{ProposalContentId, RiskTierV1},
     };
     use iroha_sccp::api::{
         SccpGovernanceActiveAttemptV1, SccpGovernanceBodySizesV1, SccpGovernanceReadinessV1,
@@ -847,14 +924,7 @@ fn sccp_governance_readiness_schema_preserves_unavailable_and_exact_native_field
     };
     let content = ProposalContentId::new([3; 32]);
     let active = SccpGovernanceActiveAttemptV1 {
-        attempt: GovernanceAttemptV1 {
-            id: GovernanceAttemptId::derive_v1(content, 0),
-            proposal_content_id: content,
-            sequence: 0,
-            risk_tier: RiskTierV1::Standard,
-            stage: GovernanceStageV1::Qualification,
-            status: GovernanceAttemptStatusV1::Active,
-        },
+        attempt: AnonymousGovernanceAttemptV1::new_v1(content, 0, RiskTierV1::Constitutional),
         due_available: false,
         next_due_height: None,
         next_due_timestamp_ms: None,

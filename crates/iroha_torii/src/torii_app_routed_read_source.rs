@@ -170,6 +170,80 @@ fn with_query_fanout_source_owner(
     let response = COLLECTION_READ_MEMORY_RESERVATION.sync_scope(reservation.clone(), work);
     hold_query_fanout_memory_in_response_body(response, reservation)
 }
+/// An account object a routed read returns, whose `controller`
+/// (`specs/account_id_commitment.md` section 7.1) the route can withhold.
+trait ToriiAccountObject {
+    /// Replace a carried record with `too_large`.
+    fn withhold_controller(&mut self);
+}
+impl ToriiAccountObject for AccountReadResponse {
+    fn withhold_controller(&mut self) {
+        self.controller = iroha_torii_shared::AccountControllerRead::TooLarge;
+    }
+}
+impl ToriiAccountObject for InternalAccountReadResponse {
+    fn withhold_controller(&mut self) {
+        self.controller = iroha_torii_shared::AccountControllerRead::TooLarge;
+    }
+}
+/// Materialize one account object whose four `leading` fields precede its
+/// three-state `controller` (`specs/account_id_commitment.md` section 7.1)
+/// through the admitted corridor.
+///
+/// The status depends only on `record` and the route's own byte bound, and the
+/// bounded writers decide it: `absent` without a record; for Norito,
+/// `too_large` when the exact canonical frame with the record exceeds the
+/// configured route body bound; for JSON, `too_large` when the bounded JSON
+/// writer refuses the body with the record at the configured final body bound.
+/// Every other refusal, the owner's memory phases included, keeps the route's
+/// existing error.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn torii_account_object_source_response<'a, T>(
+    leading: [&'a dyn norito::core::SerializePayload; 4],
+    record: Option<&'a iroha_data_model::account::AccountController>,
+    format: ResponseFormat,
+    mut budget: ToriiRoutedReadMemoryBudget,
+) -> Result<Response, Response>
+where
+    T: ToriiAccountObject + JsonSerialize + norito::core::NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    let [id, second, uaid, opaque_ids] = leading;
+    let mut controller = iroha_torii_shared::AccountControllerReadView::of(record);
+    if controller.is_recorded() && matches!(format, ResponseFormat::Norito) {
+        let recorded =
+            ToriiBorrowedRoutedReadStruct::<T, 5>::new([id, second, uaid, opaque_ids, &controller]);
+        let frame_bytes = {
+            let _canonical_flags = DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            norito::core::encoded_frame_len(&recorded)
+                .map_err(|_| torii_routed_read_norito_encode_response())?
+        };
+        if budget.route_body_bound_refuses(frame_bytes) {
+            controller = iroha_torii_shared::AccountControllerReadView::TooLarge;
+        }
+    }
+    let source =
+        ToriiBorrowedRoutedReadStruct::<T, 5>::new([id, second, uaid, opaque_ids, &controller]);
+    let mut payload = torii_bounded_routed_read_source_payload::<T, _>(&source, &mut budget)?;
+    if controller.is_recorded() && matches!(format, ResponseFormat::Json) {
+        if let Some(body) = budget.json_body_within(&payload.value)? {
+            drop(payload);
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )
+                .body(Body::from(Bytes::from(body)))
+                .expect("build preflighted source-bounded account JSON response"));
+        }
+        payload.value.withhold_controller();
+    }
+    torii_bounded_routed_read_payload_response(payload, format, &budget)
+}
 fn execute_torii_account_local_source_read(
     app: &SharedAppState,
     account_literal: &str,
@@ -209,18 +283,17 @@ fn execute_torii_account_local_source_read_admitted(
     };
     let details = account.value().as_ref();
     let no_label = None::<iroha_data_model::account::AccountAlias>;
-    let source = ToriiBorrowedRoutedReadStruct::<AccountReadResponse, 4>::new([
-        account.id(),
-        &no_label,
-        &details.uaid,
-        &details.opaque_ids,
-    ]);
     let budget = match torii_local_routed_read_budget(app) {
         Ok(budget) => budget,
         Err(response) => return response,
     };
-    torii_bounded_routed_read_source_response::<AccountReadResponse, _>(&source, format, budget)
-        .unwrap_or_else(|response| response)
+    torii_account_object_source_response::<AccountReadResponse>(
+        [account.id(), &no_label, &details.uaid, &details.opaque_ids],
+        world.account_controller(&account_id),
+        format,
+        budget,
+    )
+    .unwrap_or_else(|response| response)
 }
 fn execute_torii_internal_account_local_source_read(
     app: &SharedAppState,
@@ -254,18 +327,20 @@ fn execute_torii_internal_account_local_source_read_admitted(
         }
     };
     let details = account.value().as_ref();
-    let source = ToriiBorrowedRoutedReadStruct::<InternalAccountReadResponse, 4>::new([
-        account.id(),
-        &details.metadata,
-        &details.uaid,
-        &details.opaque_ids,
-    ]);
     let budget = match torii_local_routed_read_budget(app) {
         Ok(budget) => budget,
         Err(response) => return response,
     };
-    torii_bounded_routed_read_source_response::<InternalAccountReadResponse, _>(
-        &source, format, budget,
+    torii_account_object_source_response::<InternalAccountReadResponse>(
+        [
+            account.id(),
+            &details.metadata,
+            &details.uaid,
+            &details.opaque_ids,
+        ],
+        world.account_controller(&account_id),
+        format,
+        budget,
     )
     .unwrap_or_else(|response| response)
 }

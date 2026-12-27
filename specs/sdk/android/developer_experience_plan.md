@@ -44,18 +44,7 @@ Implementation notes:
    - `./gradlew :examples:retail-wallet:bundleRelease` produces signed bundle + SBOM using the workspace `cyclonedx` plugin.
 2. **CLI scripts**
    - `scripts/android_sample_env.sh` bootstraps the Torii mock, multi-provider SoraFS fixture (via `ci/check_sorafs_orchestrator_adoption.sh`), and telemetry exporters so demos/rehearsals share the AND7 harness. Each run drops `artifacts/android/telemetry/<timestamp>/` containing the SoraFS scoreboard/summary plus `telemetry/load-generator.log`; DevRel must archive that directory with their enablement notes and follow up with `./ci/check_android_dashboard_parity.sh` so the portal-ready parity diff stays in sync with SRE governance evidence. The helper also records `ANDROID_SAMPLE_SORAFS_SCOREBOARD_SHA256` / `ANDROID_SAMPLE_SORAFS_SUMMARY_SHA256` inside the exported `.env` file so adoption gates and readiness packets can cite the exact digest that the SF-6c checks verified.
-   - `scripts/publish_android_sdk.sh` runs the SDK + sample tests, generates SBOM/provenance bundles, publishes artifacts into `artifacts/android/maven/<version>` (and optionally a remote Maven repository), and writes `publish_summary.json` / `checksums.txt` so the release bundle has deterministic evidence. Example:
-
-     ```bash
-     scripts/publish_android_sdk.sh \
-       --version 0.9.0 \
-       --repo-url https://maven.example.org/releases \
-       --username "$MAVEN_USER" \
-       --password "$MAVEN_TOKEN"
-     ```
-
-   - `deploy/android/publish_ga.sh` wraps the publish script during the go/no-go window, copying the Maven repo + SBOM bundle into `artifacts/releases/android/<version>/` and producing the README that Release Engineering drops into the compliance packet. The Iroha 3 release pipeline accepts `--publish-android-sdk [--android-sdk-repo-url …]` to run the same flow automatically when `scripts/run_release_pipeline.py` is used.
-   - `scripts/check_android_maven_repo.py` replays the hash/metadata validation described in `specs/sdk/android/maven_staging_plan.md`, ensuring `publish_summary.json`, `checksums.txt`, and `maven-metadata.xml` stay in sync before a staging drop is announced. Emit both the JSON and Markdown reports (`--json-out … --markdown-out …`) so AND5 evidence bundles have a machine-readable artefact and a governance-ready summary side-by-side.
+   - [Android Maven staging](maven_staging_plan.md) uses `scripts/publish_android_sdk.sh` for all three Kotlin modules. It validates the local Maven graph, signs the SBOMs and writes the publication receipt outside the source tree. `scripts/run_release_pipeline.py --publish-android-sdk` collects those outputs and the release README. Use `--android-sdk-repo-url` only for an authorized remote publish.
    - `scripts/check_android_samples.sh` builds the SDK module plus both sample apps; wire it into CI once Gradle is available on runners.
 3. **CI Hooks**
 - `ci/check_android_samples.sh` shells out to `scripts/check_android_samples.sh` so manifest gating stays centralized, then runs the release lint/unit-test permutations for both samples and refreshes Gradle dependency locks (`gradle -q dependencies --write-locks`). CI fails if lockfiles drift; local runs can set `ANDROID_SAMPLES_SKIP_{BUILD,LINT_TEST,LOCKS}=1` when the Android toolchain is unavailable.

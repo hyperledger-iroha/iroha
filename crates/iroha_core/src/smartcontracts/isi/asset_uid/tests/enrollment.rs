@@ -206,3 +206,86 @@ fn enrolled_expiry_returns_existing_ownership_to_closed_payer_without_new_link_o
         .expect_err("a terminal refund cannot move the same reserve twice");
     assert_eq!(f.balance(&tx, &f.first), Quantity::from(40_u32));
 }
+
+#[test]
+fn enrolling_the_staking_currency_keeps_slash_custody_eligible() {
+    use crate::smartcontracts::isi::domain::monetary_test_support;
+    use iroha_data_model::parameter::Parameter;
+    let (f, mut state) = fixture(20, 20);
+    let mut policy = monetary_test_support::staking();
+    policy.stake_asset_id = f.definition.clone();
+    policy.stake_escrow_account_id = f.payee.clone();
+    policy.slash_sink_account_id = f.attestor.clone();
+    state
+        .world
+        .set_parameter_for_testing(Parameter::Custom(policy.into_custom_parameter().unwrap()))
+        .unwrap();
+    let mut block = state.block(header(1, 1_000));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new("uid-staking-custody"));
+    f.configure(&mut tx, 1, 50, 100);
+    system(&f, &mut tx, &f.owner, 1, true);
+    // The sink holds nothing yet, so reconciliation alone would not require it.
+    for (account, revision, enabled) in [(&f.payee, 1, true), (&f.attestor, 1, false)] {
+        activate(&f, &mut tx).expect_err("a due slash could not reach its sink");
+        system(&f, &mut tx, account, revision, enabled);
+    }
+    activate(&f, &mut tx).expect_err("a disabled sink refuses a due slash");
+    system(&f, &mut tx, &f.attestor, 2, true);
+    assert!(!tx.is_execution_deferred());
+    activate(&f, &mut tx).unwrap();
+    for (account, revision) in [(&f.payee, 2), (&f.attestor, 3)] {
+        let error = SetAssetUidSystemAccountV1 {
+            account: AssetUidSystemAccountV1 {
+                asset_definition_id: f.definition.clone(),
+                account_id: account.clone(),
+                revision,
+                enabled: false,
+            },
+        }
+        .execute(&f.owner, &mut tx)
+        .expect_err("slash custody stays enabled");
+        assert!(error.to_string().contains("staking custody"), "{error}");
+    }
+    system(&f, &mut tx, &f.owner, 2, false);
+}
+
+/// Every handler that classifies an account defers when this node cannot read a row: a rejection
+/// would commit a local shortage as an outcome that no other node reaches.
+#[test]
+fn enrollment_handlers_defer_a_local_read_refusal() {
+    let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);
+    let (f, state) = fixture(20, 20);
+    let change = |revision| SetAssetUidSystemAccountV1 {
+        account: AssetUidSystemAccountV1 {
+            asset_definition_id: f.definition.clone(),
+            account_id: f.owner.clone(),
+            revision,
+            enabled: false,
+        },
+    };
+    for reactivate in [false, true] {
+        let mut block = state.block(header(1, 1_000));
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new("uid-local-refusal"));
+        f.configure(&mut tx, 1, 50, 100);
+        system(&f, &mut tx, &f.owner, 1, true);
+        if reactivate {
+            activate(&f, &mut tx).unwrap();
+        }
+        assert!(!tx.is_execution_deferred());
+        // `false`: the institutional row of the owner; `true`: the activated enrollment itself.
+        norito::with_decode_limits_scope(limits, || activate(&f, &mut tx))
+            .expect_err("a refused read cannot classify an account");
+        assert!(tx.is_execution_deferred());
+    }
+    let mut block = state.block(header(1, 1_000));
+    let mut tx = block.transaction_for_fastpq_testing(Hash::new("uid-local-refusal"));
+    f.configure(&mut tx, 1, 50, 100);
+    system(&f, &mut tx, &f.owner, 1, true);
+    change(3)
+        .execute(&f.owner, &mut tx)
+        .expect_err("a skipped revision is a ledger verdict");
+    assert!(!tx.is_execution_deferred());
+    norito::with_decode_limits_scope(limits, || change(2).execute(&f.owner, &mut tx))
+        .expect_err("a refused read cannot revise an enrollment");
+    assert!(tx.is_execution_deferred());
+}

@@ -77,6 +77,9 @@ isi "soracloud::RegisterSoracloudModelWeight" where
 
 isi "soracloud::PromoteSoracloudModelWeight" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::PromoteSoracloudModelWeight {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_model_weight_selection(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_active_sorafs_uploaded_model_pin(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn service_allows_uploaded_model_plane(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_model_weight_promote_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_model_weight_version("]
   model := Promote.exec
@@ -87,6 +90,9 @@ isi "soracloud::PromoteSoracloudModelWeight" where
 
 isi "soracloud::RollbackSoracloudModelWeight" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RollbackSoracloudModelWeight {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_model_weight_selection(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_active_sorafs_uploaded_model_pin(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn service_allows_uploaded_model_plane(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_model_weight_rollback_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn validate_model_weight_reason("]
   model := Rollback.exec
@@ -94,7 +100,7 @@ isi "soracloud::RollbackSoracloudModelWeight" where
   effects := [Rollback.within]
   authority := [Rollback.authority]
   invariant := [Rollback.rolls_back]
-  property := [Rollback.ungated_counterexample, Rollback.promoted_irrelevant]
+  property := [Rollback.prior_promotion, Rollback.rejects_unpromoted]
 
 isi "soracloud::RegisterSoracloudUploadedModelBundle" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RegisterSoracloudUploadedModelBundle {",
@@ -121,6 +127,6 @@ isi "soracloud::FinalizeSoracloudUploadedModelBundle" where
   effects := [Finalize.within]
   authority := [Finalize.authority]
   invariant := [Finalize.finalizes, Finalize.no_replay]
-  property := [Finalize.ungated_counterexample]
+  property := [Finalize.keeps_selection]
 
 end Iroha.Isi.Soracloud.Model

@@ -44,7 +44,7 @@
   "fixture_version": 1,
   "generator": "ivm_abi::arguments::encode_argument_record_from_json",
   "torii_boundary": {
-    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
     "contract_alias": "argument-record-fixture::universal",
     "entrypoint": "quote",
     "fee_payment": {

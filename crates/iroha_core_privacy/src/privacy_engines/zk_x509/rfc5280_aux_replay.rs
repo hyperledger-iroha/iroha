@@ -148,9 +148,7 @@ impl ColumnStateV1 {
             if gate == F::ONE {
                 let child_count = if table { row[BASE_D] } else { row[BASE_G] };
                 self.product = self.product.mul(grammar_ordinal_factor_v1(
-                    row[BASE_DOCUMENT],
-                    row[BASE_PARENT],
-                    row[BASE_CHILD],
+                    row,
                     child_count,
                     lane,
                     challenges,

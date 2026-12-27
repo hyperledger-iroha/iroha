@@ -1,6 +1,6 @@
 //! Fallible exact-layout ownership for the upstream `blst` pairing context.
 //!
-//! This is the allocation boundary used by both aggregate suites. The raw calls
+//! This is the allocation boundary for single and aggregate verification. The raw calls
 //! below are the same calls made by `blst::Pairing`, but allocation is fallible and
 //! cannot abort between logical admission and creation of the caller's owner.
 //! Both owners refuse an unsupported linked context size before entering C;
@@ -8,7 +8,8 @@
 
 use core::alloc::Layout;
 
-use blst::{blst_fp12, blst_p1_affine, blst_p2_affine};
+use blstrs::{G1Affine, G2Affine};
+use group::prime::PrimeCurveAffine as _;
 
 /// Failure to acquire an explicitly owned aggregate verification context.
 #[derive(Debug)]
@@ -36,10 +37,10 @@ pub enum AggregateScratchError<E> {
 }
 
 /// The linked `blst` pairing context does not fit the bounded stack storage of the
-/// verdict-only aggregate adapters.
+/// verdict-only adapters.
 ///
 /// Those adapters (including dynamic QC/TC verification) would reject every valid
-/// aggregate as a bad signature, so a node must not run on this build.
+/// signature, so a node must not run on this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnsupportedPairingGeometry {
     /// `blst_pairing_sizeof()` reported by the linked implementation.
@@ -62,7 +63,7 @@ impl core::fmt::Display for UnsupportedPairingGeometry {
 impl std::error::Error for UnsupportedPairingGeometry {}
 
 /// Check that the linked `blst` pairing context fits the bounded stack storage of
-/// every verdict-only aggregate adapter.
+/// every verdict-only adapter.
 ///
 /// This is one pointer-free size query; it allocates nothing and enters no context.
 /// The heap scratch owners accept any nonzero size, so passing this check also
@@ -114,6 +115,42 @@ impl StackPairing {
         Some(pairing)
     }
 
+    /// Check a single normal signature after both points passed their suite's
+    /// canonical, nonidentity and subgroup checks. The caller hashes the message.
+    pub(super) fn verify_normal(
+        dst: &'static [u8],
+        public_key: &G1Affine,
+        message: &G2Affine,
+        signature: &G2Affine,
+    ) -> bool {
+        let Some(mut stack) = Self::new(dst) else {
+            return false;
+        };
+        let mut pairing = stack.context();
+        pairing.add_message(public_key, message);
+        pairing.verify_normal(signature)
+    }
+
+    /// Compact orientation, with the generator in G2 and the signature in G1.
+    pub(super) fn verify_small(
+        dst: &'static [u8],
+        public_key: &G2Affine,
+        message: &G1Affine,
+        signature: &G1Affine,
+    ) -> bool {
+        let Some(mut stack) = Self::new(dst) else {
+            return false;
+        };
+        // A neutral message term cannot match a checked nonidentity signature.
+        if bool::from(message.is_identity()) {
+            return false;
+        }
+        let mut pairing = stack.context();
+        pairing.raw_aggregate(public_key, message);
+        pairing.raw_aggregate(&-G2Affine::generator(), signature);
+        pairing.verify_product()
+    }
+
     fn fits_context(bytes: usize) -> bool {
         bytes > 0 && bytes <= Self::BYTES
     }
@@ -121,6 +158,7 @@ impl StackPairing {
     pub(super) fn context(&mut self) -> PairingContext<'_> {
         PairingContext {
             words: &mut self.words,
+            last_message_is_identity: false,
         }
     }
 }
@@ -128,6 +166,7 @@ impl StackPairing {
 /// Unique borrow of initialized, suitably sized and aligned heap or stack words.
 pub(super) struct PairingContext<'a> {
     words: &'a mut [u64],
+    last_message_is_identity: bool,
 }
 
 #[allow(
@@ -177,6 +216,7 @@ impl FalliblePairing {
     pub(super) fn context(&mut self) -> PairingContext<'_> {
         PairingContext {
             words: &mut self.words,
+            last_message_is_identity: false,
         }
     }
 
@@ -192,6 +232,7 @@ impl FalliblePairing {
 )]
 impl PairingContext<'_> {
     pub(super) fn init(&mut self, hash_or_encode: bool, dst: &'static [u8]) {
+        self.last_message_is_identity = false;
         // SAFETY: the unique context has at least blst_pairing_sizeof() writable
         // bytes at upstream's required alignment. blst retains the DST pointer;
         // requiring a static slice keeps it alive across every reset and move.
@@ -205,32 +246,104 @@ impl PairingContext<'_> {
         }
     }
 
-    pub(super) fn raw_aggregate(&mut self, q: &blst_p2_affine, p: &blst_p1_affine) {
-        // SAFETY: context is initialized and uniquely borrowed; fixed point
-        // inputs live through this synchronous call and are not retained.
-        unsafe { blst::blst_pairing_raw_aggregate(self.words.as_mut_ptr().cast(), q, p) }
+    pub(super) fn add_message(&mut self, public_key: &G1Affine, message: &G2Affine) {
+        self.last_message_is_identity = bool::from(message.is_identity());
+        self.raw_aggregate(message, public_key);
     }
 
-    pub(super) fn commit(&mut self) {
+    /// By bilinearity, `Π e(pk_i, H_i) = e(g1, σ)` iff `Π e(pk_i, H_i) · e(-g1, σ) = 1`.
+    /// Append the inverse term before the final flush so blst shares the Miller
+    /// loop squarings with any buffered messages. The signature is already
+    /// canonical, nonidentity and in the subgroup.
+    pub(super) fn verify_normal(&mut self, signature: &G2Affine) -> bool {
+        // blst's single-pair loop handles infinity specially. Preserve its
+        // original handling of a final neutral hash by flushing it separately.
+        if self.last_message_is_identity {
+            self.commit();
+        }
+        self.raw_aggregate(signature, &-G1Affine::generator());
+        self.verify_product()
+    }
+
+    fn raw_aggregate(&mut self, q: &G2Affine, p: &G1Affine) {
+        // SAFETY: context is initialized and uniquely borrowed. The fixed point
+        // inputs live through this synchronous call and are not retained.
+        unsafe {
+            blst::blst_pairing_raw_aggregate(self.words.as_mut_ptr().cast(), q.as_ref(), p.as_ref())
+        }
+    }
+
+    fn commit(&mut self) {
         // SAFETY: initialized, uniquely borrowed upstream context.
         unsafe { blst::blst_pairing_commit(self.words.as_mut_ptr().cast()) }
     }
 
-    pub(super) fn finalverify(&self, signature: Option<&blst_fp12>) -> bool {
-        // SAFETY: initialized context is shared immutably and the optional fixed
-        // target-group value remains alive for the synchronous read-only call.
-        unsafe {
-            blst::blst_pairing_finalverify(
-                self.words.as_ptr().cast(),
-                signature.map_or(core::ptr::null(), core::ptr::from_ref),
-            )
-        }
+    fn verify_product(&mut self) -> bool {
+        self.commit();
+        // SAFETY: the context is committed. With only raw terms and no separate
+        // signature, a null target asks blst to compare the reduced product to one.
+        unsafe { blst::blst_pairing_finalverify(self.words.as_ptr().cast(), core::ptr::null()) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_verification_matches_separate_pairings_in_both_orientations() {
+        use blstrs::{Scalar, pairing};
+        use group::Curve as _;
+
+        let dst = super::super::uncached::HASH_TO_FIELD_DST;
+        let g1 = G1Affine::generator();
+        let g2 = G2Affine::generator();
+        let sk = Scalar::from(17_u64);
+        let key1 = (g1 * sk).to_affine();
+        let key2 = (g2 * sk).to_affine();
+        let hash = Scalar::from(23_u64);
+        let hash1 = (g1 * hash).to_affine();
+        let hash2 = (g2 * hash).to_affine();
+        let sig1 = (hash1 * sk).to_affine();
+        let sig2 = (hash2 * sk).to_affine();
+        for message in [hash2, -hash2, G2Affine::identity()] {
+            assert_eq!(
+                crate::test_allocations::without_allocations(|| {
+                    StackPairing::verify_normal(dst, &key1, &message, &sig2)
+                }),
+                pairing(&key1, &message) == pairing(&g1, &sig2)
+            );
+        }
+        for message in [hash1, -hash1, G1Affine::identity()] {
+            assert_eq!(
+                crate::test_allocations::without_allocations(|| {
+                    StackPairing::verify_small(dst, &key2, &message, &sig1)
+                }),
+                pairing(&message, &key2) == pairing(&sig1, &g2)
+            );
+        }
+    }
+
+    #[test]
+    fn final_neutral_message_after_full_buffer_keeps_the_signature_term() {
+        use blstrs::Scalar;
+        use group::Curve as _;
+
+        let dst = super::super::uncached::HASH_TO_FIELD_DST;
+        let key = G1Affine::generator();
+        let message = G2Affine::generator();
+        let signature = (message * Scalar::from(8_u64)).to_affine();
+        let mut stack = StackPairing::new(dst).unwrap();
+        for offered in [signature, -signature] {
+            let mut pairing = stack.context();
+            pairing.init(true, dst);
+            for _ in 0..8 {
+                pairing.add_message(&key, &message);
+            }
+            pairing.add_message(&key, &G2Affine::identity());
+            assert_eq!(pairing.verify_normal(&offered), offered == signature);
+        }
+    }
 
     #[test]
     #[allow(unsafe_code)]

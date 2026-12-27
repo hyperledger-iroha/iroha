@@ -53,9 +53,9 @@ pub(crate) use ordinary_iterable::predicate_json_value_for_execution as ordinary
 pub use ordinary_memory::{
     ORDINARY_ABI_VERSION_SOURCE_BYTES, ORDINARY_NAME_ID_SOURCE_BYTES,
     ORDINARY_QUERY_FIXED_CONTAINER_OVERHEAD_BYTES, ORDINARY_QUERY_RETAINED_ITEM_OVERHEAD_BYTES,
-    OrdinaryQueryExecutionLimitError, OrdinaryQueryExecutionLimits, OrdinaryQueryMemoryLease,
-    OrdinaryQueryMemoryReservation, SIGNED_QUERY_SHAPE_NOT_ADMITTED, TORII_COLLECTION_ENDPOINTS,
-    signed_query_shape_not_admitted,
+    ORDINARY_TRIGGER_SOURCE_BYTES, OrdinaryQueryExecutionLimitError, OrdinaryQueryExecutionLimits,
+    OrdinaryQueryMemoryLease, OrdinaryQueryMemoryReservation, SIGNED_QUERY_SHAPE_NOT_ADMITTED,
+    TORII_COLLECTION_ENDPOINTS, signed_query_shape_not_admitted,
 };
 pub(crate) use ordinary_memory::{
     OrdinaryQueryCursorBinding, OrdinaryQueryCursorMemory, OrdinaryQueryCursorPolicy,
@@ -67,9 +67,10 @@ pub use singular_memory::SingularQueryOutputLimits;
 pub(crate) use singular_memory::encode_singular_query_source_for_test;
 pub(crate) use singular_memory::{
     BorrowedSingularOption, BorrowedSingularStruct, SingularQueryCurrentAllocation,
-    SingularQueryRetainedVec, SingularQueryVecBuilder, own_singular_query_serialized_source,
-    own_singular_query_struct, own_singular_query_value, own_singular_query_values,
-    singular_query_decode_limits, singular_query_frame_limit, singular_query_limits_active,
+    SingularQueryRetainedVec, SingularQueryVecBuilder, decode_singular_query_json,
+    own_singular_query_serialized_source, own_singular_query_struct, own_singular_query_value,
+    own_singular_query_values, singular_query_decode_limits, singular_query_frame_limit,
+    singular_query_limits_active,
 };
 use std::{
     cell::Cell,
@@ -782,14 +783,125 @@ impl SortableQueryOutput for iroha_data_model::asset::uid::AssetUidPolicyViewV1 
         bounded_bare_encoded_len(&self.policy.uid, limit)
     }
 }
-type QueryAttemptError = crate::execution_attempt::ExecutionAttemptError<Error>;
+/// Query outcomes before choosing the client or VM projection.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum QueryAttemptError {
+    /// A completed query rejection.
+    #[error("{0}")]
+    Rejected(#[from] Error),
+    /// A node-local refusal, retaining its owner until projection.
+    #[error("{0}")]
+    Deferred(crate::execution_attempt::ExecutionDeferred),
+    /// A committed row cannot be decoded. Never carry its bytes or diagnostics.
+    #[error("stored query row failed to decode in {table}")]
+    StoredRowDecode {
+        /// Static source name, for node diagnostics only.
+        table: &'static str,
+    },
+}
 
-// Transport projection is used only after leaving consensus execution.
-pub(crate) fn query_transport_error(error: QueryAttemptError) -> Error {
+impl From<crate::execution_attempt::ExecutionAttemptError<Error>> for QueryAttemptError {
+    fn from(error: crate::execution_attempt::ExecutionAttemptError<Error>) -> Self {
+        use crate::execution_attempt::ExecutionAttemptError;
+        match error {
+            ExecutionAttemptError::Rejected(error) => Self::Rejected(error),
+            ExecutionAttemptError::Deferred(owner) => Self::Deferred(owner),
+        }
+    }
+}
+
+impl QueryAttemptError {
+    /// A stored-state fault cannot determine a contract's result on this node.
+    pub(crate) fn into_execution(self) -> crate::execution_attempt::ExecutionAttemptError<Error> {
+        use crate::execution_attempt::ExecutionAttemptError;
+        match self {
+            Self::Rejected(error) => ExecutionAttemptError::Rejected(error),
+            Self::Deferred(owner) => ExecutionAttemptError::Deferred(owner),
+            Self::StoredRowDecode { .. } => ExecutionAttemptError::Deferred(
+                ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+            ),
+        }
+    }
+}
+
+/// Keep the observer's original refusal owner. An inner protocol limit is a
+/// completed failure even if its numerical ceiling equals the query's.
+pub(crate) fn stored_decode_error(
+    error: norito::core::DecodeAttemptError,
+    table: &'static str,
+) -> QueryAttemptError {
+    match error.into_local_refusal() {
+        Ok(original) => QueryAttemptError::Deferred(original.into()),
+        Err(_) => QueryAttemptError::StoredRowDecode { table },
+    }
+}
+
+/// At the client boundary only, retain execution errors or report a fixed internal failure.
+pub(crate) fn query_transport_error(
+    error: QueryAttemptError,
+) -> crate::query::snapshot::SnapshotQueryError {
+    use crate::query::snapshot::SnapshotQueryError;
+    match error {
+        QueryAttemptError::Rejected(error) => SnapshotQueryError::Execution(error),
+        QueryAttemptError::Deferred(owner) if owner.decode_refusal().is_some() => {
+            SnapshotQueryError::Execution(Error::CapacityLimit)
+        }
+        QueryAttemptError::Deferred(_) => SnapshotQueryError::Execution(Error::GasBudgetExceeded),
+        QueryAttemptError::StoredRowDecode { table } => {
+            iroha_logger::error!(table, "stored query row failed to decode");
+            SnapshotQueryError::Validation(ValidationFail::InternalError(
+                "stored query row failed to decode".to_owned(),
+            ))
+        }
+    }
+}
+
+/// History reads do not decode the bounded native tables. Keep their narrower contract.
+pub(crate) fn history_transport_error(
+    error: crate::execution_attempt::ExecutionAttemptError<Error>,
+) -> Error {
     match error {
         crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
         crate::execution_attempt::ExecutionAttemptError::Deferred(_) => Error::GasBudgetExceeded,
     }
+}
+
+// In debug builds a match can reserve space for the temporaries of every
+// expanded arm at once. Give each typed query its own frame so an IVM lookup
+// only pays for the selected decoder, iterator and result conversions.
+#[inline(never)]
+fn execute_query_variant<T, E>(execute: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    execute()
+}
+
+/// Verify the failure at the last typed boundary before Torii maps it to HTTP.
+#[cfg(test)]
+fn assert_stored_row_projection(table: &'static str, read: impl Fn() -> QueryAttemptError) {
+    use crate::query::snapshot::SnapshotQueryError;
+    let invalid = read();
+    assert!(
+        matches!(&invalid, QueryAttemptError::StoredRowDecode { table: name } if *name == table)
+    );
+    assert!(matches!(
+        query_transport_error(invalid),
+        SnapshotQueryError::Validation(ValidationFail::InternalError(message))
+        if message == "stored query row failed to decode"
+    ));
+    let local =
+        norito::core::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), &read);
+    assert!(
+        matches!(&local, QueryAttemptError::Deferred(owner) if owner.decode_refusal().is_some())
+            || matches!(&local, QueryAttemptError::Rejected(Error::CapacityLimit)),
+        "{local:?}"
+    );
+    assert!(matches!(
+        query_transport_error(local),
+        SnapshotQueryError::Execution(Error::CapacityLimit)
+    ));
+    assert!(matches!(
+        read().into_execution(),
+        crate::execution_attempt::ExecutionAttemptError::Deferred(_)
+    ));
 }
 
 trait ExecuteSingularQuery {
@@ -817,9 +929,9 @@ impl ExecuteSingularQuery for SingularQueryBox {
                     SingularQueryBox::FindSorafsCitizenBondSnapshot(_) => {
                         Err(Error::Find(FindError::SorafsCitizenBondSnapshot).into())
                     }
-                    $(SingularQueryBox::$variant(q) => {
+                    $(SingularQueryBox::$variant(q) => execute_query_variant(|| {
                         Ok(SingularQueryOutputBox::from(q.execute(state)?))
-                    })+
+                    }),)+
                 }
             };
         }
@@ -828,6 +940,7 @@ impl ExecuteSingularQuery for SingularQueryBox {
             FindExecutorDataModel,
             FindParameters,
             FindAccountById,
+            FindAccountController,
             FindAccountByAlias,
             FindAliasesByAccountId,
             FindAccountRecoveryPolicyByAlias,
@@ -840,6 +953,7 @@ impl ExecuteSingularQuery for SingularQueryBox {
             FindAssetDefinitionDirectHome,
             FindNftSaleOfferById,
             FindGameSessionById,
+            FindReplayGameSessionById,
             FindExecutionProofVerificationById,
             FindAssetEscrowById,
             FindBondById,
@@ -1134,20 +1248,31 @@ fn compare_sorted_query_keys<K: Ord>(
         }
     }
 }
-fn compare_sorted_query_indices<T: SortableQueryOutput>(
-    left_index: usize,
-    right_index: usize,
+// Both query paths sort indices into already charged keys. Keep selection and
+// sorting independent of the source iterator and the result value type.
+fn prepare_sorted_query_prefix<K: Ord>(
+    indices: &mut [usize],
+    keep: usize,
     sort_keys: &[Option<Json>],
-    tiebreak_keys: &[T::TiebreakKey],
+    tiebreak_keys: &[K],
     order: SortOrder,
-) -> core::cmp::Ordering {
-    compare_sorted_query_keys(
-        sort_keys[left_index].as_ref(),
-        &tiebreak_keys[left_index],
-        sort_keys[right_index].as_ref(),
-        &tiebreak_keys[right_index],
-        order,
-    )
+) {
+    if keep == 0 {
+        return;
+    }
+    let compare = |&left: &usize, &right: &usize| {
+        compare_sorted_query_keys(
+            sort_keys[left].as_ref(),
+            &tiebreak_keys[left],
+            sort_keys[right].as_ref(),
+            &tiebreak_keys[right],
+            order,
+        )
+    };
+    if keep < indices.len() {
+        indices.select_nth_unstable_by(keep - 1, compare);
+    }
+    indices[..keep].sort_by(compare);
 }
 struct EphemeralSortedEntry<T: SortableQueryOutput> {
     value: T,
@@ -1396,7 +1521,7 @@ fn collect_sorted_transaction_prefix(
         return Err(Error::GasBudgetExceeded);
     }
     let mut heap = BinaryHeap::new();
-    heap.try_reserve(keep).map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(heap.try_reserve(keep))?;
     let mut matched = 0_u64;
     let processed_items = Cell::new(0_u64);
     let processed_bytes = Cell::new(0_u64);
@@ -2018,14 +2143,12 @@ where
     let first_len = available.min(fetch_size_usize);
     let mut requested_values = values.into_iter().skip(offset).take(available);
     let mut first_values = Vec::new();
-    first_values
-        .try_reserve_exact(first_len)
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(first_values.try_reserve_exact(first_len))?;
     first_values.extend(requested_values.by_ref().take(first_len));
     let mut deferred_values = Vec::new();
-    deferred_values
-        .try_reserve_exact(available.saturating_sub(first_len))
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(
+        deferred_values.try_reserve_exact(available.saturating_sub(first_len)),
+    )?;
     deferred_values.extend(requested_values);
     let selector_for_deferred = selector.clone();
     let mut batch_iter = ErasedQueryIterator::new(first_values.into_iter(), selector, fetch_size);
@@ -2247,9 +2370,9 @@ where
         skipped = skipped.checked_add(1).ok_or(Error::GasBudgetExceeded)?;
     }
     let mut first_batch_values = Vec::new();
-    first_batch_values
-        .try_reserve_exact(first_take.min(fetch_size_usize))
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(
+        first_batch_values.try_reserve_exact(first_take.min(fetch_size_usize)),
+    )?;
     while first_batch_values.len() < first_take {
         let Some(value) = iter.next() else {
             break;
@@ -2289,9 +2412,9 @@ where
             ordinary.max_cursor_value_bytes()
         });
     let mut deferred_values = Vec::new();
-    deferred_values
-        .try_reserve_exact(retained_item_limit)
-        .map_err(|_| Error::CapacityLimit)?;
+    crate::execution_attempt::query_reservation(
+        deferred_values.try_reserve_exact(retained_item_limit),
+    )?;
     let mut retained_bytes = 0_u64;
     while deferred_values.len() < retained_item_limit {
         let Some(value) = iter.next() else {
@@ -2407,7 +2530,7 @@ where
     I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync + 'static,
     QueryOutputBatchBox: From<Vec<I::Item>>,
     Q: ValidQuery<E, Item = I::Item> + Clone + Send + Sync + 'static,
-    E: Into<QueryAttemptError>,
+    E: Into<crate::execution_attempt::ExecutionAttemptError<Error>>,
 {
     let (first_batch, batch_len, has_more) =
         collect_unsorted_bounded_page(iter, selector.clone(), params, limits, 0)?;
@@ -2425,7 +2548,7 @@ where
         let view = state.query_view();
         let iter = ValidQuery::execute(query.clone(), predicate.clone(), &view)
             .map_err(Into::into)
-            .map_err(query_transport_error)?;
+            .map_err(history_transport_error)?;
         let (batch, batch_len, has_more) = collect_unsorted_bounded_page(
             iter,
             selector.clone(),
@@ -2579,19 +2702,13 @@ impl<T: SortableQueryOutput> IncrementalSortedValues<T> {
         if required <= self.prepared {
             return;
         }
-        let sort_keys = &self.sort_keys;
-        let tiebreak_keys = &self.tiebreak_keys;
-        let order = self.order;
-        let additional = required - self.prepared;
-        let tail = &mut self.order_indices[self.prepared..];
-        if additional < tail.len() {
-            tail.select_nth_unstable_by(additional - 1, |left, right| {
-                compare_sorted_query_indices::<T>(*left, *right, sort_keys, tiebreak_keys, order)
-            });
-        }
-        tail[..additional].sort_by(|left, right| {
-            compare_sorted_query_indices::<T>(*left, *right, sort_keys, tiebreak_keys, order)
-        });
+        prepare_sorted_query_prefix(
+            &mut self.order_indices[self.prepared..],
+            required - self.prepared,
+            &self.sort_keys,
+            &self.tiebreak_keys,
+            self.order,
+        );
         self.prepared = required;
     }
 }
@@ -2817,27 +2934,14 @@ where
         let mut order_indices: Vec<_> = (0..values.len()).collect();
         if batch_len > 0 {
             let keep = offset.saturating_add(batch_len);
-            if keep < order_indices.len() {
-                order_indices.select_nth_unstable_by(keep - 1, |left, right| {
-                    compare_sorted_query_indices::<I::Item>(
-                        *left,
-                        *right,
-                        &sort_keys,
-                        &tiebreak_keys,
-                        order,
-                    )
-                });
-                order_indices.truncate(keep);
-            }
-            order_indices.sort_by(|left, right| {
-                compare_sorted_query_indices::<I::Item>(
-                    *left,
-                    *right,
-                    &sort_keys,
-                    &tiebreak_keys,
-                    order,
-                )
-            });
+            prepare_sorted_query_prefix(
+                &mut order_indices,
+                keep,
+                &sort_keys,
+                &tiebreak_keys,
+                order,
+            );
+            order_indices.truncate(keep);
         }
         let batch_values: Vec<_> = order_indices
             .into_iter()
@@ -2973,9 +3077,7 @@ where
                     .unwrap_or(materialized_item_limit)
                     .min(materialized_item_limit);
                 let requested = usize::try_from(requested).map_err(|_| Error::CapacityLimit)?;
-                output
-                    .try_reserve_exact(requested)
-                    .map_err(|_| Error::CapacityLimit)?;
+                crate::execution_attempt::query_reservation(output.try_reserve_exact(requested))?;
             }
             let mut iter = iter;
             while skipped < offset {
@@ -3081,8 +3183,8 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         );
         let mut file = NamedTempFile::new().expect("temp config file");
         file.write_all(config.as_bytes()).expect("write config");
-        let source =
-            iroha_config::base::toml::TomlSource::from_file(file.path()).expect("read config");
+        let path = file.into_temp_path();
+        let source = iroha_config::base::toml::TomlSource::from_file(&path).expect("read config");
         ConfigRoot::from_toml_source(source).expect("load minimal config")
     }
     /// A State whose World commits `pipeline_validity_policy_v1` with the given
@@ -3336,8 +3438,11 @@ mod tests {
     use mv::storage::StorageReadOnly as _;
     use norito::core::SerializePayload;
     use std::{borrow::Cow, sync::Arc};
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("query fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("query fixture key generation should succeed")
     }
     fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm)
@@ -3735,7 +3840,10 @@ mod tests {
         let error = request
             .execute_ephemeral(&handle, &state_view, &ALICE_ID)
             .expect_err("trailing escrow payload bytes must fail closed");
-        assert!(matches!(error, Error::Conversion(_)));
+        assert!(matches!(
+            query_transport_error(error),
+            crate::query::snapshot::SnapshotQueryError::Execution(Error::Conversion(_))
+        ));
     }
     #[test]
     fn fresh_client_facade_rejects_bare_continue_before_store_lookup() {
@@ -3990,6 +4098,57 @@ mod tests {
         );
     }
     #[test]
+    fn typed_query_dispatch_fits_on_a_bounded_stack() {
+        use iroha_data_model::query::asset::prelude::FindAssetDefinitionById;
+
+        let state = State::new_for_testing(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        // The executor and VM are still on the stack when a contract queries
+        // State. Exercise dispatch with only a fraction of a test thread's stack.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn_scoped(scope, || {
+                    let view = state.query_view();
+                    let handle = view.query_handle();
+                    let (id, _) = view.world().asset_definitions().iter().next().unwrap();
+                    let lookup = || ValidQueryRequest {
+                        request: QueryRequest::Singular(
+                            FindAssetDefinitionById::new(id.clone()).into(),
+                        ),
+                        limits: QueryLimits::default(),
+                    };
+                    let response = lookup()
+                        .execute_ephemeral(handle, &view, &ALICE_ID)
+                        .unwrap();
+                    assert!(matches!(
+                        &response,
+                        QueryResponse::Singular(SingularQueryOutputBox::AssetDefinition(asset))
+                            if asset.id() == id
+                    ));
+                    assert_eq!(
+                        lookup().execute(handle, &view, &ALICE_ID).unwrap(),
+                        response
+                    );
+
+                    let domains =
+                        || domain_request_with_payload(norito::codec::Encode::encode(&FindDomains));
+                    assert_eq!(
+                        domains()
+                            .execute_ephemeral(handle, &view, &ALICE_ID)
+                            .unwrap(),
+                        domains().execute(handle, &view, &ALICE_ID).unwrap(),
+                    );
+                })
+                .expect("spawn bounded query thread")
+                .join()
+                .expect("dispatch on a bounded stack");
+        });
+    }
+    #[test]
     fn metered_singular_alias_query_preserves_ivm_execution() {
         let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
         let state = State::new_for_testing(
@@ -4071,7 +4230,9 @@ mod tests {
             );
             assert_eq!(
                 crate::execution_attempt::expect_completed_rejection(
-                    (query.execute(&view)).expect_err("completed rejection")
+                    (query.execute(&view))
+                        .expect_err("completed rejection")
+                        .into_execution()
                 ),
                 Error::Find(expected)
             );
@@ -4110,6 +4271,187 @@ mod tests {
             error,
             QueryAttemptError::Rejected(Error::NotFound)
         ));
+    }
+    fn multisig_policy_of(
+        members: impl IntoIterator<Item = KeyPair>,
+        threshold: u16,
+    ) -> iroha_data_model::account::MultisigPolicy {
+        iroha_data_model::account::MultisigPolicy::new(
+            threshold,
+            members
+                .into_iter()
+                .map(|pair| {
+                    iroha_data_model::account::MultisigMember::new(pair.public_key().clone(), 1)
+                        .expect("member")
+                })
+                .collect(),
+        )
+        .expect("policy")
+    }
+    #[test]
+    fn find_account_controller_returns_the_record_and_refuses_without_one() {
+        use iroha_data_model::{
+            account::{AccountController, prelude::Account},
+            query::{account::prelude::FindAccountController, error::FindError},
+        };
+        let policy = multisig_policy_of(
+            [0x51_u8, 0x52].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)),
+            2,
+        );
+        let multisig = AccountId::new_multisig(policy.clone());
+        let unrevealed = iroha_test_samples::CARPENTER_ID.clone();
+        let mut world = World::with(
+            [],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(multisig.clone()).build(&ALICE_ID),
+                Account::new(unrevealed.clone()).build(&ALICE_ID),
+            ],
+            [],
+        );
+        // Constructor-supplied accounts have no controller record of their own.
+        world.record_account_controllers_for_tests([
+            AccountController::Single(ALICE_KEYPAIR.public_key().clone()),
+            AccountController::Multisig(policy.clone()),
+        ]);
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        assert_eq!(
+            FindAccountController::new(ALICE_ID.clone())
+                .execute(&view)
+                .expect("single-key record"),
+            AccountController::Single(ALICE_KEYPAIR.public_key().clone())
+        );
+        assert_eq!(
+            FindAccountController::new(multisig.clone())
+                .execute(&view)
+                .expect("multisig record"),
+            AccountController::Multisig(policy)
+        );
+        // Neither an unseen ID nor a registered bare account has a record.
+        for id in [BOB_ID.clone(), unrevealed.clone()] {
+            assert_eq!(
+                FindAccountController::new(id.clone())
+                    .execute(&view)
+                    .expect_err("no record"),
+                Error::Find(FindError::AccountController(id))
+            );
+        }
+        // The boxed query routes to the same handler and output variant.
+        let boxed =
+            SingularQueryBox::FindAccountController(FindAccountController::new(ALICE_ID.clone()));
+        let budget = QueryExecutionBudget::from_weighted_limit(u64::MAX, 0, 1);
+        let record = view
+            .world()
+            .account_controller(&ALICE_ID)
+            .expect("stored record");
+        assert_eq!(
+            ordinary_memory::preflight_server_singular_source_materialization(
+                &boxed, &view, budget, false,
+            )
+            .expect("the record is a proven-bounded source"),
+            bounded_bare_encoded_len(record, u64::MAX).expect("record length"),
+        );
+        for id in [BOB_ID.clone(), unrevealed] {
+            let absent = SingularQueryBox::FindAccountController(FindAccountController::new(id));
+            assert_eq!(
+                ordinary_memory::preflight_server_singular_source_materialization(
+                    &absent, &view, budget, false,
+                )
+                .expect("an absent record charges nothing"),
+                0,
+            );
+        }
+    }
+    /// No policy record is longer than its policy bound
+    /// (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, open item 45), which keeps
+    /// every record under the transaction floor. The largest ML-DSA-87 record
+    /// (50 members) materializes under a budget of its own length, and of the
+    /// default transaction cap, and is refused one byte below its length.
+    #[test]
+    fn find_account_controller_admits_the_largest_record_the_policy_bound_allows() {
+        use iroha_data_model::{
+            account::{
+                AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigMember,
+                MultisigPolicy, MultisigPolicyError, prelude::Account,
+            },
+            query::account::prelude::FindAccountController,
+        };
+        let cap = iroha_data_model::parameter::system::TransactionParameters::default()
+            .max_tx_bytes()
+            .get();
+        // ML-DSA-87 members, the largest keys: add members until the policy
+        // bound refuses one more.
+        let members: Vec<MultisigMember> = (0_u32..=50)
+            .map(|index| {
+                let mut seed = vec![0x87; 32];
+                seed[..4].copy_from_slice(&index.to_le_bytes());
+                let pair = KeyPair::from_seed(seed, Algorithm::MlDsa87);
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            })
+            .collect();
+        let policy_of = |count: usize| MultisigPolicy::new(1, members[..count].to_vec());
+        let count = (1..=members.len())
+            .take_while(|&count| policy_of(count).is_ok())
+            .last()
+            .expect("one member fits");
+        assert_eq!(
+            count, 50,
+            "50 ML-DSA-87 members fit the bound (section 7.1)"
+        );
+        assert!(matches!(
+            policy_of(count + 1),
+            Err(MultisigPolicyError::PolicyTooLarge { max_bytes, .. })
+                if max_bytes == MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
+        ));
+        let policy = policy_of(count).expect("the largest policy");
+        assert!(policy.canonical_encoded_len() <= MULTISIG_POLICY_MAX_ENCODED_BYTES_V1);
+        let controller = AccountController::Multisig(policy.clone());
+        let record_len = bounded_bare_encoded_len(&controller, u64::MAX).expect("record length");
+        assert!(
+            record_len < cap,
+            "{record_len} bytes under the transaction cap {cap}"
+        );
+        let multisig = AccountId::new_multisig(policy.clone());
+        let mut world = World::with([], [Account::new(multisig.clone()).build(&ALICE_ID)], []);
+        world.record_account_controllers_for_tests([AccountController::Multisig(policy)]);
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        let query =
+            SingularQueryBox::FindAccountController(FindAccountController::new(multisig.clone()));
+        for budget in [cap, record_len] {
+            assert_eq!(
+                ordinary_memory::preflight_server_singular_source_materialization(
+                    &query,
+                    &view,
+                    QueryExecutionBudget::from_weighted_limit(budget, 0, 1),
+                    false,
+                )
+                .expect("the largest record materializes"),
+                record_len,
+            );
+        }
+        ordinary_memory::preflight_server_singular_source_materialization(
+            &query,
+            &view,
+            QueryExecutionBudget::from_weighted_limit(record_len - 1, 0, 1),
+            false,
+        )
+        .expect_err("one byte below the record refuses before materialization");
+        assert_eq!(
+            FindAccountController::new(multisig)
+                .execute(&view)
+                .expect("record"),
+            controller
+        );
     }
     #[test]
     fn server_singular_preflight_charges_synthesized_account_and_asset_shapes() {
@@ -4939,6 +5281,25 @@ mod tests {
             other => panic!("unexpected batch variant: {other:?}"),
         }
     }
+    #[test]
+    fn sorted_query_prefix_preserves_ties_and_missing_keys_across_pages() {
+        let keys =
+            [None, Some(2_u32), Some(1), None, Some(2), Some(1)].map(|key| key.map(Json::new));
+        let ties = [8, 6, 5, 3, 1, 7];
+        for (order, expected) in [
+            (SortOrder::Asc, [2, 5, 4, 1, 3, 0]),
+            (SortOrder::Desc, [4, 1, 2, 5, 3, 0]),
+        ] {
+            for keep in 0..=keys.len() {
+                let mut indices = [0, 1, 2, 3, 4, 5];
+                prepare_sorted_query_prefix(&mut indices, keep, &keys, &ties, order);
+                assert_eq!(indices[..keep], expected[..keep]);
+                let tail = &mut indices[keep..];
+                prepare_sorted_query_prefix(tail, tail.len(), &keys, &ties, order);
+                assert_eq!(indices, expected);
+            }
+        }
+    }
     fn sample_sorted_domains() -> Vec<Domain> {
         let mut d1 = Domain::new(DomainId::try_new("d1", "universal").unwrap()).build(&ALICE_ID);
         let mut d2 = Domain::new(DomainId::try_new("d2", "universal").unwrap()).build(&ALICE_ID);
@@ -4957,6 +5318,41 @@ mod tests {
         d5.metadata_mut()
             .insert("rank".parse().unwrap(), Json::from(norito::json!(2)));
         vec![d6, d5, d4, d3, d2, d1]
+    }
+    #[test]
+    fn ephemeral_sort_past_streaming_limit_keeps_page_and_charges_all_rows() {
+        use iroha_data_model::query::parameters::{FetchSize, Pagination, Sorting};
+        let key = "rank".parse::<Name>().unwrap();
+        let mut first =
+            Domain::new(DomainId::try_new("first", "universal").unwrap()).build(&ALICE_ID);
+        first.metadata_mut().insert(key.clone(), Json::new(0_u32));
+        let mut rows = vec![first; STREAMING_SORTED_PREFIX_LIMIT];
+        rows.extend(sample_sorted_domains());
+        let total = u64::try_from(rows.len()).unwrap();
+        let params = QueryParams {
+            pagination: Pagination {
+                offset: u64::try_from(STREAMING_SORTED_PREFIX_LIMIT).unwrap(),
+                limit: None,
+            },
+            sorting: Sorting::by_metadata_key(key),
+            fetch_size: FetchSize::new(NonZeroU64::new(2)),
+        };
+        let (output, stats) = apply_query_postprocessing_ephemeral_with_budget(
+            rows.into_iter(),
+            SelectorTuple::<Domain>::default(),
+            &params,
+            QueryLimits::default(),
+            None,
+        )
+        .expect("postprocess past the streaming prefix");
+        let (batch, remaining, cursor) = output.into_parts();
+        assert_eq!(stats.processed_items(), total);
+        assert_eq!(remaining, 4);
+        assert!(cursor.is_none());
+        assert_eq!(
+            domain_ids_from_batch(batch),
+            ["d2", "d3"].map(|name| DomainId::try_new(name, "universal").unwrap())
+        );
     }
     #[tokio::test]
     async fn stored_sorted_fast_start_matches_legacy_first_batch_variants() {
@@ -7454,7 +7850,7 @@ mod tests {
             )
             .expect_err("every original genesis and successor work unit must be charged");
             assert_eq!(
-                crate::execution_attempt::expect_completed_rejection(rejected),
+                crate::execution_attempt::expect_completed_rejection(rejected.into_execution()),
                 Error::GasBudgetExceeded
             );
         }
@@ -7508,7 +7904,7 @@ mod tests {
                 )
                 .expect_err("exact full-history scan must exceed a one-item budget");
             assert_eq!(
-                crate::execution_attempt::expect_completed_rejection(err),
+                crate::execution_attempt::expect_completed_rejection(err.into_execution()),
                 Error::GasBudgetExceeded
             );
         }
@@ -7563,7 +7959,7 @@ mod tests {
                 )
                 .expect_err("eager carrier projection must be precharged before proof work");
             assert_eq!(
-                crate::execution_attempt::expect_completed_rejection(err),
+                crate::execution_attempt::expect_completed_rejection(err.into_execution()),
                 Error::GasBudgetExceeded
             );
             assert_eq!(
@@ -7617,7 +8013,10 @@ mod tests {
                     Some(1),
                 )
                 .expect_err("stored start must enforce its projection budget");
-            assert_eq!(err, Error::GasBudgetExceeded);
+            assert!(matches!(
+                err,
+                QueryAttemptError::Rejected(Error::GasBudgetExceeded)
+            ));
             assert_eq!(
                 crate::smartcontracts::isi::tx::canonical_network_projection_calls_for_test(),
                 0,
@@ -7963,7 +8362,9 @@ mod tests {
         let err = validated
             .execute(&query_handle, &state_view, &ALICE_ID)
             .expect_err("borrowed stored execution cannot safely retain a transaction tail");
-        assert!(matches!(err, Error::Conversion(message) if message.contains("replay-capable")));
+        assert!(
+            matches!(err, QueryAttemptError::Rejected(Error::Conversion(message)) if message.contains("replay-capable"))
+        );
         let terminal_params = QueryParams {
             pagination: Pagination::new(Some(nonzero!(2_u64)), 0),
             ..params
@@ -8037,7 +8438,8 @@ mod tests {
             .execute_ephemeral(&query_handle, &state_view, &ALICE_ID)
             .expect_err("exact query must validate corrupt selected history");
         assert_eq!(
-            err, expected_error,
+            crate::execution_attempt::expect_completed_rejection(err.into_execution()),
+            expected_error,
             "exact history must propagate the complete canonical source refusal"
         );
     }
@@ -8072,7 +8474,10 @@ mod tests {
             let err = validated
                 .execute_ephemeral(&query_handle, &state_view, &ALICE_ID)
                 .expect_err("unsafe sorted prefix must be rejected");
-            assert_eq!(err, Error::GasBudgetExceeded);
+            assert!(matches!(
+                err,
+                QueryAttemptError::Rejected(Error::GasBudgetExceeded)
+            ));
         }
     }
     #[tokio::test]

@@ -346,7 +346,7 @@ impl PreparedNativeFinalityJournal {
             self.workspace
                 .decode_canonical_into::<NativeFinalityJournal, _>(
                     bytes,
-                    self.limits.decode_limits()?,
+                    self.limits.journal_decode_limits()?,
                     &mut destination,
                 )?;
             self.count = destination.count;

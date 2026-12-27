@@ -101,6 +101,19 @@ fn phase1_preview_matches_actual_proof_on_both_curves() {
 pub(crate) fn phased_fixture<S: Scalar>(
     table_last: u64,
 ) -> (UniformCircuit<S>, Instance<S>, Witness<S>) {
+    let (c, i, w, _) = phased_fixture_with_placement(table_last, None);
+    (c, i, w.expect("dense fixture"))
+}
+
+fn phased_fixture_with_placement<S: Scalar>(
+    table_last: u64,
+    indexed: Option<&mut dyn r1cs::IndexedPlacement<S>>,
+) -> (
+    UniformCircuit<S>,
+    Instance<S>,
+    Option<Witness<S>>,
+    Vec<r1cs::RowFill>,
+) {
     use crate::uniform::{Array, Copies, Export, Import, LinkPhase, constant, link, own, plus};
     let one = || constant(vec![S::ONE]);
     let io = |name| Array {
@@ -211,7 +224,7 @@ pub(crate) fn phased_fixture<S: Scalar>(
         },
         ..Default::default()
     };
-    UniformCircuit::build_with_copies(
+    UniformCircuit::build_rows_grouped::<3>(
         "phase1 fixed-link-lookup",
         arrays,
         vec![0],
@@ -221,6 +234,10 @@ pub(crate) fn phased_fixture<S: Scalar>(
         10,
         4,
         b"phase1 fixed-link-lookup witness",
+        None,
+        |_| {},
+        None,
+        indexed,
     )
 }
 
@@ -390,4 +407,75 @@ fn check_phased<C: PastaCurve>() {
 fn phase1_preview_preserves_fixed_link_and_lookup_schedule_on_both_curves() {
     check_phased::<iroha_pasta::Ep>();
     check_phased::<iroha_pasta::Eq>();
+}
+
+#[test]
+fn direct_placement_matches_dense_cells_commitments_and_final_proof() {
+    fn check<C: PastaCurve>() {
+        use crate::r1cs::IndexedPlacement;
+        let (dense, io, values, fill) = phased_fixture_with_placement::<F<C>>(15, None);
+        let mut output = None;
+        let (direct, direct_io, unused, direct_fill) =
+            phased_fixture_with_placement::<F<C>>(15, Some(&mut output));
+        assert!(unused.is_none());
+        let values = values.expect("dense fixture");
+        assert_eq!(direct_fill, fill);
+        assert_eq!(direct.row_presence(), dense.row_presence());
+        assert_eq!(direct.program_digest(), dense.program_digest());
+        assert_eq!(direct_io.io, io.io);
+        for (i, value) in values.w.iter().enumerate() {
+            assert_eq!(output.read(i), *value, "dense-indexed cell {i}");
+        }
+        let packed = output.unwrap();
+        let gens = Gens::<C>::new(direct.shape.cols());
+        let seed = b"direct first phase";
+        let mut reference_rng = SpikeRng::new(seed);
+        let d = prepare_linked_phase1_built(
+            &dense.shape,
+            &gens,
+            &io,
+            &values,
+            &fill,
+            &mut reference_rng,
+            &dense,
+        );
+        let mut rng = SpikeRng::new(seed);
+        let prepared = retain_linked_witness(
+            &direct.shape,
+            &gens,
+            &direct_io,
+            ProverWitness::Packed(packed),
+            &mut rng,
+            &direct,
+        );
+        assert_eq!(prepared.digest(), d);
+        assert_eq!(reference_rng.scalar::<F<C>>(), rng.scalar::<F<C>>());
+        assert!(prepared.retained_bytes() < values.w.len() * size_of::<F<C>>());
+        let fallback = |_: &[u8; 32]| panic!("the phased circuit binds R");
+        let (_, rho, r) = prove_linked_circuit(
+            &dense.shape,
+            &gens,
+            &io,
+            &values,
+            &mut SpikeRng::new(b"direct second phase"),
+            &Link::Second { d, rlc: &fallback },
+            &dense,
+        );
+        let link = Link::First { rho, r };
+        let (reference, expected_d, expected_r) = prove_linked_built(
+            &dense.shape,
+            &gens,
+            &io,
+            &values,
+            &fill,
+            &mut SpikeRng::new(seed),
+            &link,
+            &dense,
+        );
+        let (proof, actual_d, actual_r) = prepared.prove_first(rho, r);
+        assert_eq!(proof.to_bytes(), reference.to_bytes());
+        assert_eq!((actual_d, actual_r), (expected_d, expected_r));
+    }
+    check::<iroha_pasta::Ep>();
+    check::<iroha_pasta::Eq>();
 }

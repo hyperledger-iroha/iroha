@@ -14,7 +14,8 @@ inductive Step (v : Verifier) : World State → World State → Prop
   | block : w'.fam.clients = w.fam.clients → Step v w w'
 
 /-- A frozen client stays frozen for the same reason at the same head: neither instruction unfreezes
-or advances it. Only a Parliament re-initialization, which is not an instruction, replaces it. -/
+or advances it. Governance re-initialization, through Parliament or the genesis-bound operator,
+lies outside these light-client steps. -/
 theorem step_frozen {v w w'} (h : Step v w w') (n : Nat) (c : Client) (hc : w.fam.clients n = some c)
     (hf : c.frozen ≠ none) : w'.fam.clients n = some c := by
   cases h with
@@ -51,11 +52,11 @@ namespace Panel
 def Seated (s : State) : Prop := ∀ p, s.panel = some p → ∀ a ∈ p.accepted, a ∈ p.drawn
 
 /-- Eligible seat holders are drawn members. -/
-theorem counts_drawn {s : State} {p : Standing} {k : Nat} {r : Role} {a : AccountId}
-    (h : counts s p k r a = true) : a ∈ p.drawn := by
+theorem counts_drawn {w : World State} {p : Standing} {k : Nat} {r : Role} {a : AccountId}
+    (h : counts w p k r a = true) : a ∈ p.drawn := by
   unfold counts at h
   simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at h
-  obtain ⟨i, _, _, hi⟩ := h
+  obtain ⟨_, i, _, hi⟩ := h
   exact List.mem_of_getElem? hi
 
 inductive Step : World State → World State → Prop
@@ -79,7 +80,7 @@ theorem step_seated {w w' : World State} (hs : Seated w.fam) (h : Step w w') : S
   | endorse h =>
     rename_i a i
     obtain ⟨p, q, r, hp, hq, hr, hc, hw⟩ := Endorse.context h
-    have hd := counts_drawn (hc (counts w.fam q p.seats r a, .unauthorized) (by simp [Endorse.panelChecks]))
+    have hd := counts_drawn (hc (counts w q p.seats r a, .unauthorized) (by simp [Endorse.panelChecks]))
     intro x hx b hb
     rw [hw] at hx
     simp only [Endorse.after, hp, hq, hr, Option.bind_some, Option.some.injEq] at hx

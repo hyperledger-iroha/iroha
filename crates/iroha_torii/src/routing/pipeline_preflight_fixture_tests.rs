@@ -69,7 +69,6 @@ fn sample_response() -> PipelinePreflightResponse {
             signature_batch_max_bls: 24,
             overlay_max_instructions: 2_048,
             ivm_max_cycles_upper_bound: 2_000_000,
-            ivm_admission_cycle_limit: 1_000_000,
             ivm_max_decoded_instructions: 131_072,
         },
         queue: PipelinePreflightQueue {

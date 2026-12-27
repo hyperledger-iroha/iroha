@@ -493,12 +493,14 @@ pub struct SccpGovernanceProposalStatusV1 {
     pub created_height: u64,
     /// The proposal.
     pub proposal: iroha_data_model::sccp::governance::SccpGovernanceProposalV1,
-    /// A new attempt would pass the SCCP preflight: every base revision is current and every
-    /// registered destination word is unused.
+    /// Base revisions are current, destination words unused, and any TON initialization has
+    /// a qualified latency bound. Attempt creation also verifies the TON bootstrap through
+    /// that bound under its executing block's time and active profile.
     pub admissible: bool,
     /// The newest Parliament attempt, if any.
     #[norito(required)]
-    pub latest_attempt: Option<iroha_data_model::governance::types::GovernanceAttemptV1>,
+    pub latest_attempt:
+        Option<iroha_data_model::governance::anonymous_ballot::AnonymousGovernanceAttemptV1>,
 }
 
 /// The light-client profile one source chain runs under for the next Taira block (§4.13.2, §6).
@@ -590,11 +592,12 @@ pub struct SccpCapabilitiesV1 {
     /// Current committed generation and deadline, absent before initialization.
     #[norito(required)]
     pub current_generation: Option<SccpCurrentGenerationV1>,
-    /// Sum of the `f + 1` smallest actual per-member maximum penalties in the
-    /// current generation. Each penalty rounds toward zero at its exposure's
-    /// canonical scale; an already-recorded generation/member offence contributes
-    /// zero additional seizure. Absent only before SCCP initialization; unavailable or
-    /// inconsistent original member custody makes the whole request unavailable.
+    /// Sum of the `f + 1` smallest maximum penalties in the current generation.
+    /// Apply `max_slash_bps` to each validator's remaining eligible exposure
+    /// and round down to 0.000000001 XOR before ranking and summing. A recorded
+    /// offence for that generation and validator contributes zero, even while
+    /// the penalty is pending. Absent only before SCCP initialization. Missing
+    /// or inconsistent original member custody makes the request unavailable.
     #[norito(required)]
     pub coalition_slashable_floor: Option<iroha_crypto::numeric::Quantity>,
     /// Current committed liability clock.

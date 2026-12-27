@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import iroha_torii_client.parliament_api as parliament_api_module
 import pytest
 import requests
 from client_test_support import CANONICAL_OWNER
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from iroha_torii_client import (
     PARLIAMENT_ATTEMPT_CREATE_WIRE_ID_V1,
     PARLIAMENT_ATTEMPT_DRAFT_PATH_V1,
@@ -25,7 +27,9 @@ from iroha_torii_client import (
     ParliamentTransitionDraftResponseV1,
     ToriiCanonicalRequestAuth,
     ToriiClient,
+    canonical_network_request_signature_message,
 )
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_torii_client.norito_frame import (
     schema_hash_for_type_name,
     validate_opaque_norito_frame,
@@ -84,6 +88,7 @@ def _auth(
         signer=sign,
         timestamp_ms=4_102_444_801_000,
         nonce="python-parliament-api-test",
+        public_key=bytes(32),
     )
 
 
@@ -224,7 +229,7 @@ def _capabilities() -> dict[str, Any]:
         "current_height": "20",
         "network_prefix": "753",
         "abi_version": "1",
-        "data_model_version": "4",
+        "data_model_version": "5",
         "proposal_backed_referendum_ballots_supported": False,
         "standalone_plain_ballots_supported": False,
         "standalone_zk_ballots_supported": False,
@@ -1440,7 +1445,7 @@ def test_json_media_parameters_and_integer_tokens_are_strict() -> None:
 
 def test_capabilities_reject_unsupported_data_model_version() -> None:
     payload = _capabilities()
-    payload["data_model_version"] = "5"
+    payload["data_model_version"] = "4"
     session = RecordingSession()
     session.queue(_json_response(payload))
     with pytest.raises(TypeError, match="unsupported data-model version"):
@@ -1527,3 +1532,88 @@ def test_capabilities_reject_retired_kagemusha_proposal_kinds(
         ToriiClient(
             "https://node.test", session=session
         ).get_governance_capabilities_v1(canonical_auth=_auth())
+
+
+@pytest.fixture(params=["attempts", "transitions", "credentials"])
+def public_anonymous_draft(request):
+    import base64
+
+    path = Path(__file__).resolve().parents[3] / "fixtures/governance/anonymous_ballot_http_v1/drafts.json"
+    kind = request.param
+    fixture = json.loads(path.read_text())[kind]
+    instruction = fixture["request"]
+    if kind == "credentials":
+        proof = bytes([fixture["proof_byte"]]) * fixture["proof_bytes"]
+        instruction["registration"]["proof"] = base64.b64encode(proof).decode("ascii")
+        frame = bytes.fromhex(fixture["payload_prefix_hex"]) + proof
+    else:
+        frame = bytes.fromhex(fixture["payload_hex"])
+    response = {"wire_id": fixture["wire_id"], "payload_hex": frame.hex()}
+    return kind, fixture["path"], instruction, frame, response, fixture["refused_fields"]
+
+
+def test_anonymous_draft_checks_every_local_frame_and_exact_response(public_anonymous_draft) -> None:
+    from unittest.mock import patch
+
+    kind, path, instruction, frame, response, refused = public_anonymous_draft
+    client = ToriiClient("https://node.test", session=RecordingSession())
+    auth = _auth()
+    with patch.object(client, "_parliament_json", return_value=response) as post:
+        result = client.draft_anonymous_parliament_instruction_v1(
+            kind, instruction, expected_frame=frame, canonical_auth=auth
+        )
+        assert result.wire_id == response["wire_id"]
+        assert result.payload_hex == response["payload_hex"]
+        post.assert_called_once_with(
+            "POST", path, context="anonymous Parliament draft", canonical_auth=auth,
+            maximum_response_bytes=2 * len(frame) + 4096, body_payload=instruction,
+        )
+        for bad in ({"wire_id": "wrong"}, {"payload_hex": frame[:-1].hex()}, {"extra": 1}):
+            post.return_value = {**response, **bad}
+            with pytest.raises((ValueError, TypeError)):
+                client.draft_anonymous_parliament_instruction_v1(
+                    kind, instruction, expected_frame=frame, canonical_auth=auth
+                )
+        post.reset_mock()
+        for fields in [*refused, {"private_key": "forbidden"}, {"ballot": {}}]:
+            with pytest.raises((ValueError, TypeError)):
+                client.draft_anonymous_parliament_instruction_v1(
+                    kind, {**instruction, **fields}, expected_frame=frame, canonical_auth=auth
+                )
+        with pytest.raises(ValueError):
+            client.draft_anonymous_parliament_instruction_v1(
+                kind, instruction, expected_frame=frame[:-1], canonical_auth=auth
+            )
+        post.assert_not_called()
+
+
+def test_anonymous_draft_has_normal_account_authentication(public_anonymous_draft) -> None:
+    kind, path, instruction, frame, response, _ = public_anonymous_draft
+    session = RecordingSession()
+    session.queue(_json_response(response))
+    key = Ed25519PrivateKey.generate()
+    public_key = key.public_key().public_bytes_raw()
+    owner = AccountIdBytes.single_key("ed25519", public_key)
+    auth = ToriiCanonicalRequestAuth(
+        network_id=NETWORK_ID,
+        account_id=owner.to_i105(753),
+        signer=key.sign,
+        public_key=public_key,
+    )
+    result = ToriiClient("https://node.test", session=session).draft_anonymous_parliament_instruction_v1(
+        kind, instruction, expected_frame=frame, canonical_auth=auth
+    )
+    assert result.payload_hex == response["payload_hex"]
+    call, = session.calls
+    assert call["url"] == "https://node.test" + path
+    assert call["method"] == "POST" and not call["allow_redirects"]
+    assert json.loads(call["data"]) == instruction
+    headers = call["headers"]
+    assert headers["X-Iroha-Account"] == "0x" + owner.bytes.hex()
+    assert base64.b64decode(headers["X-Iroha-Public-Key"], validate=True) == public_key
+    message = canonical_network_request_signature_message(
+        NETWORK_ID, "POST", path, call["data"],
+        timestamp_ms=int(headers["X-Iroha-Timestamp-Ms"]),
+        nonce=headers["X-Iroha-Nonce"],
+    )
+    key.public_key().verify(base64.b64decode(headers["X-Iroha-Signature"], validate=True), message)

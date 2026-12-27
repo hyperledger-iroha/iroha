@@ -62,7 +62,7 @@ def exec (source : PolicySource) (a : AccountId) : Prog State Unit := do
   if row.isSome then
     let reg ← readResult (registry source)
     let policy ← expect (reg.effective source.height source.now) .policy
-    let k : AssetKey := ⟨a,policy.asset,.global⟩
+    let k := w.fam.amx.paymentAsset a policy.asset
     settleKnown source (reg.prices.map price) k
     let m ← view
     let r ← expect (← readResult (m.fam.wallets a)) .policy

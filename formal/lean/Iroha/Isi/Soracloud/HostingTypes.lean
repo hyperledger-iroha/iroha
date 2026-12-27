@@ -5,13 +5,15 @@ import Iroha.Isi.Soracloud.LeaseRules
 namespace Iroha.Isi.Soracloud
 
 inductive ServiceAction where
-  | deploy | upgrade | rollback | rollout | config | secret | stateMutation | fheRevoke
+  | deploy | upgrade | rollback | rollout | config | secret | stateMutation | fheRegister | fheRotate | fheRun | fheRevoke
   | decryption | leaseUsage | epochRollover
   deriving DecidableEq, Repr
 
 structure ServiceEvent where
   seq : Nat
   height : Nat
+  /-- `block_timestamp_ms`. -/
+  atMs : Nat
   action : ServiceAction
   service : Nat
   fromVersion : Option Nat
@@ -31,6 +33,13 @@ structure RuntimeState where
   bundleHash : Nat
   deriving DecidableEq, Repr
 
+/-- Only an admitted ciphertext or a computed output has trusted bound metadata. -/
+structure FheBound where
+  publicKey : Nat
+  exact : Bool
+  bound : Nat
+  deriving DecidableEq, Repr
+
 structure StateEntry where
   service : Nat
   binding : Nat
@@ -41,6 +50,7 @@ structure StateEntry where
   commitment : Nat
   updated : Nat
   linkage : Nat
+  fheBound : Option FheBound
   deriving DecidableEq, Repr
 
 structure DecryptionRecord where
@@ -91,6 +101,10 @@ structure Receipt where
   deriving DecidableEq, Repr
 
 structure ServiceTables where
+  /-- Immutable projection of `is_taira_testnet(chain_id)` and the public fixture digest.
+  Neither comes from transaction arguments or the replaceable block environment. -/
+  taira : Bool
+  fixtureKey : Nat
   revisions : Nat → Nat → Option Bundle
   deployments : List Deployment
   events : List ServiceEvent
@@ -117,6 +131,18 @@ structure Host where
   fmtOk : Bool
   deriving DecidableEq, Repr
 
+/-- `SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1`. -/
+def maxAdvertMs : Nat := 3600000
+
+/-- `is_withdrawn`: an ended advert keeps its signing time as the watermark for the next one. -/
+def Host.withdrawn (h : Host) : Bool := h.heartbeatExpires == h.advertisedAt
+/-- `withdraw`. -/
+def Host.withdraw (h : Host) : Host := { h with heartbeatExpires := h.advertisedAt }
+/-- `is_active_at`. -/
+def Host.activeAt (h : Host) (now : Nat) : Bool := !h.withdrawn && decide (now < h.heartbeatExpires)
+/-- `watermark_lapsed_at`. Its saturating sum agrees for every time below the `u64` limit. -/
+def Host.lapsed (h : Host) (now : Nat) : Bool := decide (h.advertisedAt + maxAdvertMs ≤ now)
+
 structure PlacementRecord where
   service : Nat
   version : Nat
@@ -141,6 +167,9 @@ structure ReplicaRuntime where
   epoch : Nat
   bytes : Nat
   updatedAt : Nat
+  /-- Service process and configuration that the observed guest runs. -/
+  process : Nat
+  configGen : Nat
   deriving DecidableEq, Repr
 
 structure InrouTables where

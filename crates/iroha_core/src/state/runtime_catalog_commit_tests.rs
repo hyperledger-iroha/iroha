@@ -35,7 +35,11 @@ fn staged_catalog_fixture(
         .unwrap();
     (
         transaction.nexus.clone(),
-        transaction.pending_lane_lifecycle.clone().unwrap(),
+        transaction
+            .pending_lane_lifecycle
+            .as_deref()
+            .unwrap()
+            .clone(),
     )
 }
 
@@ -203,7 +207,11 @@ fn runtime_catalog_final_overlay_rejects_unstaged_changed_and_removed_parameter(
         transaction
             .stage_consensus_catalog_transition(&payload)
             .unwrap();
-        let pending = transaction.pending_lane_lifecycle.clone().unwrap();
+        let pending = transaction
+            .pending_lane_lifecycle
+            .as_deref()
+            .unwrap()
+            .clone();
         validate_runtime_catalog_block_overlay(
             transaction.world.parameters.get_before_block(),
             &transaction.world,
@@ -350,7 +358,11 @@ fn runtime_catalog_final_overlay_rechecks_late_validator_invalidation() {
             transaction
                 .stage_consensus_catalog_transition(&payload)
                 .unwrap();
-            let pending = transaction.pending_lane_lifecycle.clone().unwrap();
+            let pending = transaction
+                .pending_lane_lifecycle
+                .as_deref()
+                .unwrap()
+                .clone();
             validate_runtime_catalog_block_overlay(
                 transaction.world.parameters.get_before_block(),
                 &transaction.world,

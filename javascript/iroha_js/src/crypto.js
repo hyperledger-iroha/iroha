@@ -24,6 +24,8 @@ import {
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
   sampleKaigiBlindingV1,
 } from "./kaigiScalarV1.js";
+import { kaigiStaleStateV1 } from "./kaigiStaleStateV1.js";
+import { encodeKaigiStatementV1 } from "./kaigiStatementV1.js";
 import {
   CRYPTO_ALGORITHMS,
   normalizeCryptoAlgorithm,
@@ -51,7 +53,7 @@ const RECOVERY_ENTROPY_LENGTH_TO_WORD_COUNT = new Map([
 export const SM2_PRIVATE_KEY_LENGTH = 32;
 export const SM2_PUBLIC_KEY_LENGTH = 65;
 export const SM2_SIGNATURE_LENGTH = 64;
-export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 33;
+export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 34;
 export const PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES = 256 * 1024;
 export const PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1 = Object.freeze({
   VALID: 0,
@@ -139,7 +141,8 @@ function normalizeNativeKeyPair(result, algorithm) {
 }
 
 /**
- * Generate a key pair. Ed25519 remains available in all Node builds; other algorithms require the native binding.
+ * Generate an ML-DSA-65 key pair by default using the native binding.
+ * Explicit Ed25519 generation is also available in portable builds.
  *
  * If supplied, `seed` must be a 32-byte secret generated with at least 256
  * bits of entropy. It is a deterministic key-generation seed, not a password.
@@ -149,17 +152,14 @@ function normalizeNativeKeyPair(result, algorithm) {
  */
 function generateKeyPairWithRuntime(nativeRuntime, options = {}) {
   const algorithm = normalizeCryptoAlgorithm(options.algorithm);
+  const seed = options.seed === undefined ? undefined : normalizeSeed(options.seed);
   if (algorithm !== CRYPTO_ALGORITHMS.ED25519) {
     const native = ensureGenericCryptoNative(
       resolveNativeRuntimeBinding(nativeRuntime),
       "cryptoKeypair",
     );
-    const seed =
-      options.seed === undefined ? undefined : normalizeSeed(options.seed);
     return normalizeNativeKeyPair(native.cryptoKeypair(algorithm, seed), algorithm);
   }
-  const seed =
-    options.seed === undefined ? undefined : normalizeSeed(options.seed);
   const native = resolveOptionalNativeRuntimeBinding(nativeRuntime);
   if (typeof native?.ed25519Keypair === "function") {
     const result = native.ed25519Keypair(seed);
@@ -212,6 +212,7 @@ function loadKeyPairWithRuntime(nativeRuntime, privateKey, options = {}) {
       publicKey: publicKeyFromPrivateWithRuntime(
         nativeRuntime,
         privateKeyBuffer,
+        { algorithm },
       ),
       privateKey: extractSeed(privateKeyBuffer),
       distid: null,
@@ -744,7 +745,7 @@ function verifySm2WithRuntime(
 
 const KAIGI_AUTHORIZATION_ACTIONS_V1 = new Set(["hostCreate", "join", "leave", "hostEnd"]);
 const KAIGI_AUTHORIZATION_OPTION_KEYS_V1 = new Set([
-  "networkId", "callId", "hostId", "subjectId", "participationSequence", "action", "preRosterRoot", "blinding",
+  "networkId", "callId", "hostId", "subjectId", "participationSequence", "action", "preRosterRoot", "activeCommitment", "hostCommitment", "blinding",
 ]);
 const KAIGI_PASTA_FP_MODULUS_V1 = BigInt("0x40000000000000000000000000000000224698fc094cf91b992d30ed00000001");
 const clearKaigiBlindingV1 = Uint8Array.prototype.fill;
@@ -806,11 +807,26 @@ function buildKaigiAuthorizationProofV1WithRuntime(nativeRuntime, options) {
       throw new TypeError("participationSequence must be an unsigned 64-bit bigint");
     }
     if (!KAIGI_AUTHORIZATION_ACTIONS_V1.has(action)) throw new TypeError("unknown Kaigi authorization action");
-    const root = kaigiBytesV1(options.preRosterRoot, "preRosterRoot");
+    const hostAction = action === "hostCreate" || action === "hostEnd";
+    if (!hostAction && "preRosterRoot" in options) {
+      throw new TypeError("Kaigi membership proofs derive their own root from the participant's standing");
+    }
+    if (action !== "leave" && "activeCommitment" in options) {
+      throw new TypeError("only a Kaigi leave takes activeCommitment");
+    }
+    if (action !== "hostEnd" && "hostCommitment" in options) {
+      throw new TypeError("only a Kaigi hostEnd takes hostCommitment");
+    }
+    const state = hostAction ? kaigiBytesV1(options.preRosterRoot, "preRosterRoot")
+      : action === "leave" ? kaigiScalarV1(options.activeCommitment, "activeCommitment")
+      : Buffer.alloc(0);
+    const hostCommitment = action === "hostEnd"
+      ? kaigiScalarV1(options.hostCommitment, "hostCommitment")
+      : Buffer.alloc(0);
     const native = resolveNativeRuntimeBinding(nativeRuntime);
     if (typeof native.buildKaigiAuthorizationProofV1 !== "function") throw new Error("Native binding does not expose buildKaigiAuthorizationProofV1");
     const raw = native.buildKaigiAuthorizationProofV1(network, domainId, callName, hostId,
-      subjectId, sequence, action, root, blinding);
+      subjectId, sequence, action, state, hostCommitment, blinding);
     const proofBytes = raw.proof;
     const result = {
       commitment: kaigiScalarV1(raw.commitment, "commitment"),
@@ -819,7 +835,12 @@ function buildKaigiAuthorizationProofV1WithRuntime(nativeRuntime, options) {
       preRosterRoot: kaigiBytesV1(raw.preRosterRoot, "preRosterRoot"),
       proof: kaigiBytesV1(proofBytes, "proof", proofBytes?.byteLength),
     };
-    if (result.proof.length === 0 || !result.preRosterRoot.equals(root)) throw new Error("Native Kaigi proof returned an empty proof or different pre-state root");
+    if (result.proof.length === 0 || (result.preRosterRoot[31] & 1) !== 1 ||
+        (hostAction && !result.preRosterRoot.equals(state)) ||
+        (action === "leave" && !result.commitment.equals(state)) ||
+        (action === "hostEnd" && !result.commitment.equals(hostCommitment))) {
+      throw new Error("Native Kaigi proof returned an empty proof or inconsistent pre-state");
+    }
     return Object.freeze(result);
   } finally {
     Reflect.apply(clearKaigiBlindingV1, blinding, [0]);
@@ -839,6 +860,9 @@ export function generateKaigiBlindingV1() {
 /**
  * Prove one final Kaigi V1 action against its exact network, identities and pre-state.
  * The supplied mutable blinding is consumed and cleared on success or failure.
+ *
+ * `leave` and `hostEnd` take the commitment that the call stores. A blinding that does not open
+ * it is refused before any proof work with `error.code === "BLINDING_MISMATCH"`.
  */
 export function buildKaigiAuthorizationProofV1(options) {
   return buildKaigiAuthorizationProofV1WithRuntime(defaultNativeRuntime, options);
@@ -905,6 +929,98 @@ function buildKaigiUsageProofV1WithRuntime(nativeRuntime, options) {
 export function buildKaigiUsageProofV1(options) {
   return buildKaigiUsageProofV1WithRuntime(defaultNativeRuntime, options);
 }
+
+const KAIGI_VERIFICATION_COMMON_KEYS_V1 = [
+  "networkId", "callId", "hostId", "action", "preRosterRoot", "proof", "verifyingKeyHash",
+];
+const KAIGI_AUTHORIZATION_VERIFICATION_KEYS_V1 = new Set([
+  ...KAIGI_VERIFICATION_COMMON_KEYS_V1, "subjectId", "participationSequence", "commitment", "nullifier",
+]);
+const KAIGI_USAGE_VERIFICATION_KEYS_V1 = new Set([
+  ...KAIGI_VERIFICATION_COMMON_KEYS_V1, "segmentIndex", "durationMs", "billedGas", "hostCommitment", "usageCommitment",
+]);
+
+function kaigiU64V1(value, name) {
+  if (typeof value !== "bigint" || value < 0n || value > 0xffff_ffff_ffff_ffffn) {
+    throw new TypeError(`${name} must be an unsigned 64-bit bigint`);
+  }
+  return value;
+}
+
+function verifyKaigiProofV1WithRuntime(nativeRuntime, options) {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("verifyKaigiProofV1 options must be an object");
+  }
+  const { action } = options;
+  const usage = action === "usage";
+  if (!usage && !KAIGI_AUTHORIZATION_ACTIONS_V1.has(action)) throw new TypeError("unknown Kaigi proof action");
+  const allowed = usage ? KAIGI_USAGE_VERIFICATION_KEYS_V1 : KAIGI_AUTHORIZATION_VERIFICATION_KEYS_V1;
+  for (const key of Object.keys(options)) {
+    if (!allowed.has(key)) throw new TypeError(`unknown Kaigi verification option: ${key}`);
+  }
+  const call = options.callId;
+  if (!call || typeof call !== "object" || Array.isArray(call) ||
+      Object.keys(call).some((key) => key !== "domainId" && key !== "callName")) {
+    throw new TypeError("callId must contain exactly domainId and callName");
+  }
+  const statement = {
+    network: Buffer.from(networkIdBytes(options.networkId)),
+    domainId: call.domainId,
+    callName: call.callName,
+    hostId: options.hostId,
+    action,
+    commitment: usage
+      ? kaigiScalarV1(options.hostCommitment, "hostCommitment")
+      : kaigiScalarV1(options.commitment, "commitment"),
+    preRosterRoot: kaigiBytesV1(options.preRosterRoot, "preRosterRoot"),
+  };
+  if (usage) {
+    const segment = options.segmentIndex;
+    if (!Number.isInteger(segment) || segment < 0 || segment > 0xffff_ffff) {
+      throw new TypeError("segmentIndex must be an unsigned 32-bit integer");
+    }
+    statement.segmentIndex = segment;
+    statement.durationMs = kaigiU64V1(options.durationMs, "durationMs");
+    statement.billedGas = kaigiU64V1(options.billedGas, "billedGas");
+  } else {
+    statement.subjectId = options.subjectId;
+    statement.participationSequence = kaigiU64V1(options.participationSequence, "participationSequence");
+    if ((action === "hostCreate" || action === "hostEnd") &&
+        (statement.subjectId !== statement.hostId || statement.participationSequence !== 0n)) {
+      throw new TypeError("a Kaigi host action has the host as its subject and sequence zero");
+    }
+  }
+  const nullifier = usage
+    ? kaigiScalarV1(options.usageCommitment, "usageCommitment")
+    : kaigiScalarV1(options.nullifier, "nullifier");
+  const proof = options.proof;
+  if (!(proof instanceof Uint8Array) || proof.byteLength === 0) {
+    throw new TypeError("proof must be a nonempty Uint8Array");
+  }
+  const keyHash = kaigiBytesV1(options.verifyingKeyHash, "verifyingKeyHash");
+  const native = resolveNativeRuntimeBinding(nativeRuntime);
+  if (typeof native.verifyKaigiProofV1 !== "function") throw new Error("Native binding does not expose verifyKaigiProofV1");
+  native.verifyKaigiProofV1(
+    encodeKaigiStatementV1(statement),
+    Buffer.concat([statement.commitment, nullifier, statement.preRosterRoot, proof]),
+    keyHash,
+  );
+}
+
+/**
+ * Verify a Kaigi proof under the key hash that the network's certified ZK policy pins.
+ *
+ * Takes the context of the two proof builders, the proof's public outputs and its
+ * envelope. For `leave`, `hostEnd` and `usage` pass the commitment stored by the ledger,
+ * and for `hostEnd` and `usage` the certified `roster_root_hex` as `preRosterRoot`.
+ * Returns only if the envelope proves exactly this statement; throws otherwise. Call
+ * state, sequence ownership and nullifier freshness remain the ledger's decision.
+ */
+export function verifyKaigiProofV1(options) {
+  verifyKaigiProofV1WithRuntime(defaultNativeRuntime, options);
+}
+
+export { kaigiStaleStateV1 };
 
 /**
  * Derive the confidential key hierarchy from a 32-byte spend key.
@@ -1296,6 +1412,7 @@ export function _createCryptoApi(nativeRuntime) {
   return Object.freeze({
     buildKaigiAuthorizationProofV1: (options) => buildKaigiAuthorizationProofV1WithRuntime(nativeRuntime, options),
     buildKaigiUsageProofV1: (options) => buildKaigiUsageProofV1WithRuntime(nativeRuntime, options),
+    verifyKaigiProofV1: (options) => verifyKaigiProofV1WithRuntime(nativeRuntime, options),
     supportedCryptoAlgorithms: () =>
       supportedCryptoAlgorithmsWithRuntime(nativeRuntime),
     generateKeyPair: (options = {}) =>
@@ -1368,15 +1485,6 @@ export function _createCryptoApi(nativeRuntime) {
       sm2FixtureFromSeedWithRuntime(nativeRuntime, distid, seed, message),
   });
 }
-
-/** Standalone native FIPS 204 functions using exact raw keys and an explicit context. */
-export const mlDsa87 = Object.freeze({
-  generate: () => resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87Generate(),
-  fromFipsSeed: (seed) => resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87FromFipsSeed(seed),
-  fromPrivateKey: (key) => resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87FromPrivateKey(key),
-  verify: (key, context, message, signature) =>
-    resolveNativeRuntimeBinding(defaultNativeRuntime).mlDsa87Verify(key, context, message, signature),
-});
 
 export function supportedCryptoAlgorithms() {
   return supportedCryptoAlgorithmsWithRuntime(defaultNativeRuntime);

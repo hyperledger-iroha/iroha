@@ -1,3 +1,4 @@
+//! Basic archive and stream round trips.
 #![allow(clippy::manual_div_ceil)]
 use norito::{
     Compression,
@@ -50,6 +51,7 @@ fn roundtrip_no_compression() {
     let decoded: TestData = deserialize_from(buf.as_slice()).unwrap();
     assert_eq!(data, decoded);
 }
+#[cfg(feature = "compression")]
 #[test]
 fn roundtrip_zstd() {
     let data = TestData { a: 7, b: false };

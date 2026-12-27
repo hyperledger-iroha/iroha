@@ -52,8 +52,11 @@ theorem principal_wallets {p : Numeric.Plan} {w v} (hs : Unenrolled w p.source.a
 
 private theorem control_ledger {w v : Numeric.W} {k r} (hu : Unenrolled w k.account)
     (h : (Numeric.updateControl k r).run w = .ok ((),v)) : v.ledger = w.ledger := by
-  obtain ⟨_,m,settle,write⟩ := bind_ok_iff.mp h
-  have eq := settle_eq (k := ⟨k.account,r.definition,.global⟩) hu settle
+  obtain ⟨_,_,hw,rest⟩ := bind_ok_iff.mp h
+  rw [view_ok_iff] at hw
+  rw [hw.1, hw.2] at rest
+  obtain ⟨_,m,settle,write⟩ := bind_ok_iff.mp rest
+  have eq := settle_eq (k := w.fam.maintenance.amx.paymentAsset k.account r.definition) hu settle
   subst m
   obtain ⟨_,_,rfl⟩ := Numeric.mutate_ok.mp write
   rfl
@@ -196,7 +199,7 @@ theorem fund_vault (a d i src) (w w' : FullW) {r : Record} {f : Flow} (load : w.
     have global' : (accountAfter (numericWorld w) r'.vault).fam.routing.restricted r'.terms.payment = false := by
       rw [accountAfter_family]; exact global
     have both := movement_balances (s := key r'.terms.payment a) (t := key r'.terms.payment r'.vault)
-      payer' vault' global' global' rfl rfl legs.2
+      payer' vault' global' global' rfl rfl legs
     simpa [accountAfter_amount,numericWorld] using both.2
 
 private theorem redemption_frame {b a k q w v}

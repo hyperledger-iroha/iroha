@@ -17,9 +17,40 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         }) {
             return Err(Error::Invalid("Unload beneficiary original bound"));
         }
-        let (_, manifest) = self.manifest()?;
+        let status = self.status()?;
+        if matches!(status, SlotStatus::Pending(_)) {
+            return self.read_pending_predecessor(
+                &status,
+                "Unload claim pending checkpoint",
+                "Unload claim pending source changed",
+                |wallet, manifest| {
+                    wallet.selected_unload_claim(
+                        manifest,
+                        request_id,
+                        account,
+                        beneficiary_original,
+                    )
+                },
+            );
+        }
+        let (root, manifest) = self.manifest()?;
+        let bytes =
+            self.selected_unload_claim(&manifest, request_id, account, beneficiary_original)?;
+        if self.manifest()?.0 != root || self.status()? != status {
+            return Err(Error::WitnessLost("Unload claim source changed"));
+        }
+        Ok(bytes)
+    }
+
+    fn selected_unload_claim(
+        &mut self,
+        manifest: &manifest::Manifest,
+        request_id: &[u8; 32],
+        account: &AccountId,
+        beneficiary_original: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
         let entry = self
-            .preparation_entry(&manifest, request_id)?
+            .preparation_entry(manifest, request_id)?
             .ok_or(Error::Invalid("unknown Unload request"))?;
         let original = self
             .archive
@@ -101,7 +132,11 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             account,
             beneficiary_original,
         )?;
-        self.require_retained_output(&operation, &retained)?;
+        if self.verify_retained_output_at(&operation, &retained, Some(manifest))?
+            != KagemushaWalletOperationKindV1::Unload
+        {
+            return Err(Error::WitnessLost("Unload completion kind"));
+        }
         Ok(claim)
     }
 }

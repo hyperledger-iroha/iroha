@@ -5,7 +5,7 @@ ROOT_DIR="${PRIVACY_JS_SDK_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
 NODE_OVERRIDE="${PRIVACY_JS_SDK_NODE_BIN:-}"
 PYTHON_BIN="${PRIVACY_JS_SDK_PYTHON_BIN:-python3}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ABI33_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
+ABI_CHECKER="${ROOT_DIR}/scripts/check_native_sdk_artifact.py"
 NATIVE_BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/iroha-privacy-js-native.XXXXXX")"
 
 # Preserve the tracked root source authority and the independently sealed
@@ -145,16 +145,16 @@ export PYTHONDONTWRITEBYTECODE=1
 "${NODE_BIN}" scripts/build-native.mjs
 "${NODE_BIN}" scripts/copy-native.mjs
 NATIVE_ARTIFACT="${IROHA_JS_NATIVE_DIR}/iroha_js_host.node"
-NATIVE_MANIFEST="${NATIVE_BUILD_ROOT}/node-native-abi33.json"
+NATIVE_MANIFEST="${NATIVE_BUILD_ROOT}/node-native-abi.json"
 NATIVE_TARGET="$("${NODE_BIN}" --eval 'process.stdout.write(`${process.platform}-${process.arch}-node${process.versions.node.split(".")[0]}`)')"
-"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" record \
+"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" record \
   --artifact "${NATIVE_ARTIFACT}" \
   --manifest "${NATIVE_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
   --node "${NODE_BIN}" \
   --sdk node \
   --target "${NATIVE_TARGET}"
-"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" verify \
+"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" verify \
   --artifact "${NATIVE_ARTIFACT}" \
   --manifest "${NATIVE_MANIFEST}" \
   --source-root "${ROOT_DIR}" \
@@ -162,24 +162,27 @@ NATIVE_TARGET="$("${NODE_BIN}" --eval 'process.stdout.write(`${process.platform}
 
 "${NODE_BIN}" scripts/build-dist.mjs
 "${NODE_BIN}" --test test/privacyNative.integration.test.js
-"${NODE_BIN}" --test \
-  test/privacyFfiContractParity.test.js \
-  test/privacyCatalogParity.test.js \
-  test/privacyNative.test.js \
-  test/privacyCapabilities.test.js
-"${NODE_BIN}" --test --test-name-pattern "verifier ids use|complete ProofBox|exact canonical base64|commitments and envelope|support lane privacy|reject empty lane|malformed and impossible|non-canonical lane|invalid ids and extra tails" \
-  test/instructionBuilders.test.js
+# One file for each call: Node exits 0 when only some of several files exist.
+"${NODE_BIN}" --test test/privacyFfiContractParity.test.js
+"${NODE_BIN}" --test test/privacyCatalogParity.test.js
+"${NODE_BIN}" --test test/privacyNative.test.js
+"${NODE_BIN}" --test test/privacyExact12CapabilityManifest.test.js
+"${NODE_BIN}" scripts/run-named-tests.mjs test/instructionBuilders.test.js -- \
+  "verifier ids use" "complete ProofBox" "exact canonical base64" "commitments and envelope" \
+  "support lane privacy" "reject empty lane" "malformed and impossible" "non-canonical lane" \
+  "invalid ids and extra tails"
 "${NODE_BIN}" --test test/proofAttachmentParity.test.js
 "${NODE_BIN}" --test test/privacyExact12Network.test.js
 "${NODE_BIN}" --test test/privacyExact12FixtureBundle.test.js
-"${NODE_BIN}" --test --test-name-pattern "package dist entrypoint exports only the canonical privacy compiled-profile catalog bridge|package declarations expose readonly snapshot metadata without retired privacy types" \
-  test/package_dist.test.js
-"${NODE_BIN}" --test --test-name-pattern "strict NodeNext resolves the root and every public subpath from a packed layout" \
-  test/packageTypes.test.js
-"${NODE_BIN}" --test --test-name-pattern "browser crypto exposes only the privacy compiled-profile catalog bridge as a safe stub" \
-  test/crypto.browser.test.js
+"${NODE_BIN}" scripts/run-named-tests.mjs test/package_dist.test.js -- \
+  "package dist entrypoint exports only the canonical local privacy catalog bridge" \
+  "package declarations expose the Exact12 manifest without retired privacy types"
+"${NODE_BIN}" scripts/run-named-tests.mjs test/packageTypes.test.js -- \
+  "strict NodeNext resolves the root and every public subpath from a packed layout"
+"${NODE_BIN}" scripts/run-named-tests.mjs test/crypto.browser.test.js -- \
+  "mapped browser crypto keeps the native-only local catalog fail closed"
 
-"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" verify \
+"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" verify \
   --artifact "${NATIVE_ARTIFACT}" \
   --manifest "${NATIVE_MANIFEST}" \
   --source-root "${ROOT_DIR}" \

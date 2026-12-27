@@ -25,13 +25,21 @@ use std::{str::FromStr, time::Duration};
 fn checked_random_fraud_monitoring_keypair() -> KeyPair {
     KeyPair::try_random().expect("generate checked fraud monitoring keypair")
 }
+/// The transaction signer is Ed25519: the fixture chain's signed genesis does not admit the
+/// ML-DSA default algorithm. Attester keys keep the default algorithm.
+fn checked_random_fraud_monitoring_signer() -> KeyPair {
+    KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+        .expect("generate checked fraud monitoring signer keypair")
+}
 #[test]
 fn fraud_monitoring_fixture_uses_checked_randomness() {
     let key_pair = checked_random_fraud_monitoring_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
+    let signer = checked_random_fraud_monitoring_signer();
+    assert_eq!(signer.public_key().algorithm(), Algorithm::Ed25519);
 }
 fn build_state(settings: FraudMonitoring) -> (CertifiedTestChain, NetworkId, AccountId, KeyPair) {
-    let key_pair = checked_random_fraud_monitoring_keypair();
+    let key_pair = checked_random_fraud_monitoring_signer();
     let account_id = AccountId::new(key_pair.public_key().clone());
     let domain_id = DomainId::try_new("wonderland", "universal").expect("static domain id");
     let domain = Domain::new(domain_id).build(&account_id);

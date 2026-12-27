@@ -311,6 +311,34 @@ fn instruction_box_direct_serialize_matches_tuple_wire_layout() {
     }
 }
 #[test]
+fn instruction_pair_prefix_borrows_each_name_and_measures_each_concrete_frame() {
+    let log = Log::new(Level::INFO, "x".repeat(128));
+    let receipt = RecordBridgeReceipt::new(bridge_receipt(&[0xaa, 0xbb]));
+    let cases: [(&str, &dyn Instruction); 2] = [
+        (Log::WIRE_ID, &log),
+        (RECORD_BRIDGE_RECEIPT_WIRE_ID, &receipt),
+    ];
+    for flags in [0, norito::core::header_flags::COMPACT_LEN] {
+        let _flags = norito::core::DecodeFlagsGuard::enter(flags);
+        for (wire_id, instruction) in cases {
+            let name = wire_id.to_owned();
+            let mut frame = Vec::new();
+            instruction.dyn_write_frame(&mut frame).unwrap();
+            let expected = bare_instruction_pair(&name, frame);
+            let mut buffered = Vec::new();
+            let mut streamed = Vec::new();
+            instruction
+                .dyn_write_pair(&mut norito::core::Encoder::for_buffer(&mut buffered), &name)
+                .unwrap();
+            instruction
+                .dyn_write_pair(&mut norito::core::Encoder::new(&mut streamed), &name)
+                .unwrap();
+            assert_eq!(buffered, expected);
+            assert_eq!(streamed, expected);
+        }
+    }
+}
+#[test]
 fn instruction_box_encoded_len_exact_matches_norito() {
     let boxed = InstructionBox::from(Log {
         level: Level::INFO,
@@ -945,8 +973,8 @@ fn ordering_is_preserved_across_roundtrip() {
     assert_eq!(instrs, rt_sorted);
 }
 include!("default_registry_tail_test.rs");
-/// SCCP v1 instruction registration (`specs/sccp.md` §4): every instruction boxes, carries its
-/// `iroha.instruction.v1::sccp::<Name>` wire id and round-trips through the default registry.
+/// Every SCCP v1 baseline and governed instruction boxes and round-trips through
+/// the default registry with its exact wire identity (`specs/sccp.md` §4).
 pub mod sccp_instruction_enum {
     use super::RegistryGuard;
     use crate::{
@@ -955,9 +983,10 @@ pub mod sccp_instruction_enum {
             Instruction, InstructionBox,
             sccp::{
                 AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
-                InitializeSccpV1, ProveSccpForgedMintV1, RecordSccpMessage,
-                ReportSccpLightClientEquivocationV1, SettleSccpV1, SubmitSccpForgeryEvidenceV1,
-                SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
+                FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1,
+                ProveSccpRotationV1, RecordSccpMessage, ReportSccpLightClientEquivocationV1,
+                SettleSccpV1, SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
+                SubmitSccpOutboundVoidV1,
             },
         },
         sccp::{
@@ -1119,6 +1148,30 @@ pub mod sccp_instruction_enum {
                 "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1",
                 endorse_pause().into(),
             ),
+            (
+                FundSccpReconciliationV1::WIRE_ID,
+                FundSccpReconciliationV1 {
+                    network: SccpNetworkV1::EthereumMainnet,
+                    revision: 3,
+                    quarantine_certificate_id: [7; 32],
+                    opened_at_ms: 4,
+                    expected_liability: 5,
+                    amount: Numeric::new(1_u64, 9),
+                }
+                .into(),
+            ),
+            (
+                ProveSccpRotationV1::WIRE_ID,
+                ProveSccpRotationV1 {
+                    network: SccpNetworkV1::EthereumMainnet,
+                    revision: 3,
+                    proof: submit_void().proof,
+                    header: [4; 221],
+                    result_body: [5; 32],
+                    anchor: submit_forgery().anchor,
+                }
+                .into(),
+            ),
         ]
     }
 
@@ -1126,7 +1179,7 @@ pub mod sccp_instruction_enum {
     fn sccp_instructions_use_their_v1_wire_ids() {
         let registry = crate::instruction_registry::default();
         let samples = boxed_samples();
-        assert_eq!(samples.len(), 11, "the complete SCCP v1 instruction set");
+        assert_eq!(samples.len(), 13, "the complete SCCP v1 instruction set");
         for (wire_id, instruction) in &samples {
             let type_name = Instruction::id(&**instruction);
             assert!(
@@ -1292,7 +1345,36 @@ pub mod sccp_instruction_enum {
                 "iroha.instruction.v1::sccp::ProveSccpForgedMintV1",
                 "iroha.instruction.v1::sccp::AcceptSccpPausePanelSeatV1",
                 "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1",
+                "iroha.sccp.fund_reconciliation.v1",
+                "iroha.sccp.prove_rotation.v1",
             ]
         );
+    }
+}
+
+#[test]
+fn controller_record_admission_errors_roundtrip_in_norito_and_json() {
+    use crate::isi::error::{AccountAdmissionError, InstructionExecutionError};
+    use norito::codec::{DecodeAll, Encode};
+    for error in [
+        AccountAdmissionError::MultisigRegistrationRequired,
+        AccountAdmissionError::AccountControllerConflict,
+        AccountAdmissionError::AccountControllerMismatch,
+        AccountAdmissionError::AccountControllerRequired,
+        AccountAdmissionError::InvalidAccountController("threshold above total weight".into()),
+        AccountAdmissionError::ProtocolAccountRegistration,
+        AccountAdmissionError::ProtocolAccountNotCreated,
+        AccountAdmissionError::UnassignedCurve(0),
+    ] {
+        let wrapped = InstructionExecutionError::AccountAdmission(error.clone());
+        let bytes = Encode::encode(&wrapped);
+        let decoded = InstructionExecutionError::decode_all(&mut bytes.as_slice())
+            .expect("decode admission error");
+        assert_eq!(decoded, wrapped);
+        let json = norito::json::to_json(&error).expect("serialize admission error");
+        let decoded: AccountAdmissionError =
+            norito::json::from_json(&json).expect("deserialize admission error");
+        assert_eq!(decoded, error);
+        assert!(!error.to_string().is_empty());
     }
 }

@@ -10,7 +10,8 @@ default = []
 # CPU references used by the backend hardware parity tests only.
 test-fixtures = []
 
-[dev-dependencies]
+[dependencies]
+# One standard host decoder for the Rust API and both native plugins.
 zstd = { workspace = true }
 
 [lints.rust]

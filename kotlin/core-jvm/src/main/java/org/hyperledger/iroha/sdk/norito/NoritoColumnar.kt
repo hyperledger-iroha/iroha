@@ -5,13 +5,11 @@ package org.hyperledger.iroha.sdk.norito
 
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
+import java.util.BitSet
+import java.util.function.ToLongFunction
 
-private const val DESC_U64_BYTES_BOOL_VALUE = 0x14
-private const val DESC_U64_OPTSTR_BOOL_VALUE = 0x1B
-private const val DESC_U64_OPTU32_BOOL_VALUE = 0x1C
 private const val DESC_U64_DELTA_STR_BOOL = 0x53
 private const val DESC_U64_DELTA_BYTES_BOOL = 0x54
 private const val DESC_U64_DELTA_OPTSTR_BOOL = 0x5B
@@ -19,13 +17,10 @@ private const val DESC_U64_DELTA_OPTU32_BOOL = 0x5C
 private const val DESC_U64_DICT_STR_BOOL = 0x93
 private const val DESC_U64_OPTIONAL_BYTES = 0x71
 private const val DESC_U64_ENUM_BOOL = 0x61
-private const val DESC_U64_DELTA_ENUM_BOOL = 0x63
-private const val DESC_U64_ENUM_BOOL_CODEDELTA = 0x65
-private const val DESC_U64_DELTA_ENUM_BOOL_CODEDELTA = 0x67
-private const val DESC_U64_ENUM_BOOL_DICT = 0xE1
-private const val DESC_U64_DELTA_ENUM_BOOL_DICT = 0xE3
-private const val DESC_U64_ENUM_BOOL_DICT_CODEDELTA = 0xE5
-private const val DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA = 0xE7
+private const val ENUM_DELTA_IDS = 0x02
+private const val ENUM_DELTA_CODES = 0x04
+private const val ENUM_NAME_DICTIONARY = 0x80
+private const val ENUM_OPTIONS = ENUM_DELTA_IDS or ENUM_DELTA_CODES or ENUM_NAME_DICTIONARY
 
 private const val TAG_ENUM_NAME = 0
 private const val TAG_ENUM_CODE = 1
@@ -35,9 +30,7 @@ private const val ADAPTIVE_TAG_NCB = 0x01
 
 private const val AOS_NCB_SMALL_N = 64
 private const val COMBO_NO_DELTA_SMALL_N_IF_EMPTY = 2
-private const val COMBO_ID_DELTA_MIN_ROWS = 2
-private const val COMBO_ENABLE_ID_DELTA = true
-private const val COMBO_ENABLE_NAME_DICT = true
+private const val DELTA_MIN_ROWS = 2
 private const val COMBO_DICT_RATIO_MAX = 0.40
 private const val COMBO_DICT_AVG_LEN_MIN = 8.0
 private const val U32_MAX = 0xFFFF_FFFFL
@@ -46,9 +39,9 @@ object NoritoColumnar {
 
     const val DESC_U64_STR_BOOL = 0x13
     const val DESC_U64_BYTES = 0x21
-    const val DESC_U64_BYTES_BOOL = DESC_U64_BYTES_BOOL_VALUE
-    const val DESC_U64_OPTSTR_BOOL = DESC_U64_OPTSTR_BOOL_VALUE
-    const val DESC_U64_OPTU32_BOOL = DESC_U64_OPTU32_BOOL_VALUE
+    const val DESC_U64_BYTES_BOOL = 0x14
+    const val DESC_U64_OPTSTR_BOOL = 0x1B
+    const val DESC_U64_OPTU32_BOOL = 0x1C
 
     data class StrBoolRow(
         @JvmField val id: Long,
@@ -155,686 +148,234 @@ object NoritoColumnar {
 
     @JvmStatic
     fun encodeNcbU64StrBool(rows: List<StrBoolRow>): ByteArray {
-        val dict = buildDict(rows)
-        if (dict.useDict) return encodeNcbDict(rows, dict)
-        if (shouldUseIdDelta(rows)) return encodeNcbDelta(rows)
-        return encodeNcbOffsets(rows)
+        val names = rows.asSequence().map { it.name }
+        val dictionary = nameDictionary(names, rows.size)
+        val fixedIds = dictionary != null ||
+            (rows.size <= COMBO_NO_DELTA_SMALL_N_IF_EMPTY && rows.any { it.name.isEmpty() })
+        val descriptor = if (dictionary == null) DESC_U64_STR_BOOL else DESC_U64_DICT_STR_BOOL
+        val deltaDescriptor = if (fixedIds) null else DESC_U64_DELTA_STR_BOOL
+        val out = startBlock(rows, descriptor, deltaDescriptor) { it.id }
+        out.names(names, rows.size, dictionary)
+        out.bits(rows) { it.flag }
+        return out.toByteArray()
     }
 
     @JvmStatic
-    fun encodeRowsU64StrBoolAdaptive(rows: List<StrBoolRow>): ByteArray {
-        if (rows.size <= AOS_NCB_SMALL_N) {
-            val aos = NoritoAoS.encodeU64StrBool(rows)
-            val ncb = encodeNcbU64StrBool(rows)
-            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
-            return concat(ADAPTIVE_TAG_AOS, aos)
-        }
-        return concat(ADAPTIVE_TAG_AOS, NoritoAoS.encodeU64StrBool(rows))
-    }
+    fun encodeRowsU64StrBoolAdaptive(rows: List<StrBoolRow>): ByteArray =
+        encodeAdaptive(rows, NoritoAoS::encodeU64StrBool, ::encodeNcbU64StrBool)
 
     @JvmStatic
-    fun decodeRowsU64StrBoolAdaptive(payload: ByteArray): List<StrBoolRow> {
-        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
-        val tag = payload[0].toInt() and 0xFF
-        val body = payload.copyOfRange(1, payload.size)
-        return when (tag) {
-            ADAPTIVE_TAG_AOS -> NoritoAoS.decodeU64StrBool(body)
-            ADAPTIVE_TAG_NCB -> decodeNcbU64StrBool(body)
-            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
-        }
-    }
+    fun decodeRowsU64StrBoolAdaptive(payload: ByteArray): List<StrBoolRow> =
+        decodeAdaptive(payload, NoritoAoS::decodeU64StrBool, ::decodeNcbU64StrBool)
 
     @JvmStatic
     fun decodeNcbU64StrBool(data: ByteArray): List<StrBoolRow> {
-        require(data.size >= 5) { "NCB payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        require(desc == DESC_U64_STR_BOOL || desc == DESC_U64_DELTA_STR_BOOL || desc == DESC_U64_DICT_STR_BOOL) {
-            "Unsupported descriptor 0x${"%02x".format(desc)}"
-        }
-        val ids = ArrayList<Long>(n)
-        offset = align(offset, 8)
-        if (desc == DESC_U64_DELTA_STR_BOOL) {
-            val base = readU64(data, offset)
-            offset += 8
-            ids.add(base)
-            while (ids.size < n) {
-                val res = Varint.decode(data, offset)
-                offset = res.nextOffset
-                val delta = zigzagDecode(res.value)
-                ids.add(ids[ids.size - 1] + delta)
-            }
-        } else {
-            for (i in 0 until n) {
-                ids.add(readU64(data, offset))
-                offset += 8
-            }
-        }
-        offset = align(offset, 4)
-        val names = ArrayList<String>(n)
-        if (desc == DESC_U64_DICT_STR_BOOL) {
-            val dictLen = readU32(data, offset)
-            offset += 4
-            val offs = IntArray(dictLen + 1)
-            for (i in 0..dictLen) {
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[dictLen]
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            val dictionary = Array(dictLen) {
-                String(blob, offs[it], offs[it + 1] - offs[it], StandardCharsets.UTF_8)
-            }
-            offset = align(offset, 4)
-            for (i in 0 until n) {
-                val code = readU32(data, offset)
-                offset += 4
-                names.add(dictionary[code])
-            }
-        } else {
-            val offs = IntArray(n + 1)
-            for (i in 0..n) {
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[n]
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            for (i in 0 until n) {
-                names.add(String(blob, offs[i], offs[i + 1] - offs[i], StandardCharsets.UTF_8))
-            }
-        }
-        val bitBytes = (n + 7) / 8
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        val rows = ArrayList<StrBoolRow>(n)
-        for (i in 0 until n) {
-            val flag = ((flags[i / 8].toInt() shr (i % 8)) and 1) != 0
-            rows.add(StrBoolRow(ids[i], names[i], flag))
-        }
-        return rows
+        val block = Block(data, "string")
+        val ids = block.ids(DESC_U64_STR_BOOL, DESC_U64_DELTA_STR_BOOL, DESC_U64_DICT_STR_BOOL)
+        block.align(4)
+        val names = block.names(ids.size, block.descriptor == DESC_U64_DICT_STR_BOOL)
+        val flags = block.flags()
+        return List(ids.size) { i -> StrBoolRow(ids[i], names[i], flags[i]) }
     }
 
     @JvmStatic
     fun encodeNcbU64EnumBool(rows: List<EnumBoolRow>): ByteArray {
-        val useDeltaIds = shouldUseIdDeltaEnum(rows)
-        val useNameDict = shouldUseNameDictEnum(rows)
-        val useCodeDelta = shouldUseCodeDeltaEnum(rows)
-        return encodeNcbU64EnumBool(rows, useDeltaIds, useNameDict, useCodeDelta)
+        val names = rows.asSequence().mapNotNull { (it.value as? EnumName)?.name }
+        val codes = rows.asSequence().mapNotNull { it.value as? EnumCode }
+        val nameCount = rows.count { it.value is EnumName }
+        val dictionary = nameDictionary(names, nameCount)
+        val deltaCodes = deltasSaveSpace(codes, rows.size - nameCount, Int.SIZE_BYTES) { it.code }
+        val descriptor = DESC_U64_ENUM_BOOL or
+            (if (dictionary != null) ENUM_NAME_DICTIONARY else 0) or
+            (if (deltaCodes) ENUM_DELTA_CODES else 0)
+        val out = startBlock(rows, descriptor, descriptor or ENUM_DELTA_IDS) { it.id }
+        for (row in rows) {
+            when (row.value) {
+                is EnumName -> out.write(TAG_ENUM_NAME)
+                is EnumCode -> out.write(TAG_ENUM_CODE)
+            }
+        }
+        out.names(names, nameCount, dictionary)
+        out.align(4)
+        out.integers(codes, Int.SIZE_BYTES, deltaCodes) { it.code }
+        out.bits(rows) { it.flag }
+        return out.toByteArray()
     }
 
     @JvmStatic
-    fun encodeRowsU64EnumBoolAdaptive(rows: List<EnumBoolRow>): ByteArray {
-        if (rows.size <= AOS_NCB_SMALL_N) {
-            val aos = NoritoAoS.encodeU64EnumBool(rows)
-            val ncb = encodeNcbU64EnumBool(rows)
-            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
-            return concat(ADAPTIVE_TAG_AOS, aos)
-        }
-        return concat(ADAPTIVE_TAG_AOS, NoritoAoS.encodeU64EnumBool(rows))
-    }
+    fun encodeRowsU64EnumBoolAdaptive(rows: List<EnumBoolRow>): ByteArray =
+        encodeAdaptive(rows, NoritoAoS::encodeU64EnumBool, ::encodeNcbU64EnumBool)
 
     @JvmStatic
-    fun decodeRowsU64EnumBoolAdaptive(payload: ByteArray): List<EnumBoolRow> {
-        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
-        val tag = payload[0].toInt() and 0xFF
-        val body = payload.copyOfRange(1, payload.size)
-        return when (tag) {
-            ADAPTIVE_TAG_AOS -> NoritoAoS.decodeU64EnumBool(body)
-            ADAPTIVE_TAG_NCB -> decodeNcbU64EnumBool(body)
-            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
-        }
-    }
+    fun decodeRowsU64EnumBoolAdaptive(payload: ByteArray): List<EnumBoolRow> =
+        decodeAdaptive(payload, NoritoAoS::decodeU64EnumBool, ::decodeNcbU64EnumBool)
 
     @JvmStatic
     fun decodeNcbU64EnumBool(data: ByteArray): List<EnumBoolRow> {
-        require(data.size >= 5) { "NCB enum payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        val descriptor = parseEnumDescriptor(desc)
-        val ids = ArrayList<Long>(n)
-        offset = align(offset, 8)
-        if (descriptor.deltaIds) {
-            if (n > 0) {
-                val base = readU64(data, offset)
-                offset += 8
-                ids.add(base)
-                while (ids.size < n) {
-                    val res = Varint.decode(data, offset)
-                    offset = res.nextOffset
-                    val delta = zigzagDecode(res.value)
-                    ids.add(ids[ids.size - 1] + delta)
-                }
-            }
-        } else {
-            for (i in 0 until n) {
-                ids.add(readU64(data, offset))
-                offset += 8
+        val block = Block(data, "enum")
+        val descriptor = block.descriptor
+        require(descriptor and ENUM_OPTIONS.inv() == DESC_U64_ENUM_BOOL) { "Unsupported NCB enum descriptor" }
+        val ids = block.ids(descriptor and ENUM_DELTA_IDS != 0)
+        val tags = block.bytes(ids.size)
+        val nameCount = ids.indices.count { i ->
+            when (tags[i].toInt()) {
+                TAG_ENUM_NAME -> true
+                TAG_ENUM_CODE -> false
+                else -> throw IllegalArgumentException("Invalid enum tag")
             }
         }
-        require(offset + n <= data.size) { "NCB enum payload truncated (tags)" }
-        val tags = data.copyOfRange(offset, offset + n)
-        offset += n
-        var nameCount = 0
-        for (tag in tags) {
-            val value = tag.toInt() and 0xFF
-            if (value == TAG_ENUM_NAME) {
-                nameCount += 1
-            } else {
-                require(value == TAG_ENUM_CODE) { "Invalid enum tag: $value" }
-            }
-        }
-        val codeCount = n - nameCount
-        val names = ArrayList<String>(nameCount)
-        if (descriptor.nameDict) {
-            offset = align(offset, 4)
-            require(offset + 4 <= data.size) { "NCB enum payload truncated (dict len)" }
-            val dictLen = readU32(data, offset)
-            offset += 4
-            val offs = IntArray(dictLen + 1)
-            for (i in 0..dictLen) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (dict offsets)" }
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[dictLen]
-            require(offset + blobLen <= data.size) { "NCB enum payload truncated (dict blob)" }
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            val dictionary = Array(dictLen) {
-                String(blob, offs[it], offs[it + 1] - offs[it], StandardCharsets.UTF_8)
-            }
-            offset = align(offset, 4)
-            for (i in 0 until nameCount) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (dict codes)" }
-                val code = readU32(data, offset)
-                offset += 4
-                require(code in 0 until dictLen) { "NCB enum payload invalid dict index" }
-                names.add(dictionary[code])
-            }
-        } else {
-            offset = align(offset, 4)
-            val offs = IntArray(nameCount + 1)
-            for (i in 0..nameCount) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (name offsets)" }
-                offs[i] = readU32(data, offset)
-                offset += 4
-            }
-            val blobLen = offs[nameCount]
-            require(offset + blobLen <= data.size) { "NCB enum payload truncated (name blob)" }
-            val blob = data.copyOfRange(offset, offset + blobLen)
-            offset += blobLen
-            for (i in 0 until nameCount) {
-                names.add(String(blob, offs[i], offs[i + 1] - offs[i], StandardCharsets.UTF_8))
-            }
-        }
-        offset = align(offset, 4)
-        val codes = ArrayList<Long>(codeCount)
-        if (codeCount > 0) {
-            if (descriptor.codeDelta) {
-                require(offset + 4 <= data.size) { "NCB enum payload truncated (code base)" }
-                val base = Integer.toUnsignedLong(readU32(data, offset))
-                offset += 4
-                codes.add(base)
-                var prev = base
-                while (codes.size < codeCount) {
-                    val res = Varint.decode(data, offset)
-                    offset = res.nextOffset
-                    val delta = zigzagDecode(res.value)
-                    val next = (prev + delta) and U32_MAX
-                    codes.add(next)
-                    prev = next
-                }
-            } else {
-                for (i in 0 until codeCount) {
-                    require(offset + 4 <= data.size) { "NCB enum payload truncated (codes)" }
-                    codes.add(Integer.toUnsignedLong(readU32(data, offset)))
-                    offset += 4
-                }
-            }
-        }
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB enum payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after enum decode" }
-        val rows = ArrayList<EnumBoolRow>(n)
+        block.align(4)
+        val names = block.names(nameCount, descriptor and ENUM_NAME_DICTIONARY != 0)
+        // The code column is aligned even when there are no Code rows.
+        block.align(4)
+        val codes = block.codes(ids.size - nameCount, descriptor and ENUM_DELTA_CODES != 0)
+        val flags = block.flags()
         var nameIndex = 0
         var codeIndex = 0
-        for (i in 0 until n) {
-            val tag = tags[i].toInt() and 0xFF
-            val value: EnumValue = if (tag == TAG_ENUM_NAME) {
-                require(nameIndex < names.size) { "Enum name column underflow" }
+        return List(ids.size) { i ->
+            val value = if (tags[i].toInt() == TAG_ENUM_NAME) {
                 EnumName(names[nameIndex++])
-            } else if (tag == TAG_ENUM_CODE) {
-                require(codeIndex < codes.size) { "Enum code column underflow" }
-                EnumCode(codes[codeIndex++])
             } else {
-                throw IllegalArgumentException("Invalid enum tag: $tag")
+                EnumCode(codes[codeIndex++])
             }
-            val flag = ((flags[i / 8].toInt() shr (i % 8)) and 1) != 0
-            rows.add(EnumBoolRow(ids[i], value, flag))
+            EnumBoolRow(ids[i], value, flags[i])
         }
-        return rows
     }
 
     @JvmStatic
     fun encodeNcbU64Bytes(rows: List<BytesRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        writeU32(out, rows.size)
-        out.write(DESC_U64_BYTES)
-        padTo(out, 8)
-        for (row in rows) {
-            writeU64(out, row.id)
-        }
-        padTo(out, 4)
-        val offs = IntArray(rows.size + 1)
-        var acc = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (i in rows.indices) {
-            val value = rows[i].dataRaw()
-            acc += value.size
-            offs[i + 1] = acc
-            blob.write(value)
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
+        val out = startBlock(rows, DESC_U64_BYTES) { it.id }
+        out.bytes(rows.asSequence().map { it.dataRaw() }, rows.size)
         return out.toByteArray()
     }
 
     @JvmStatic
     fun decodeNcbU64Bytes(data: ByteArray): List<BytesRow> {
-        require(data.size >= 5) { "NCB payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        require(desc == DESC_U64_BYTES) { "Unsupported descriptor 0x${"%02x".format(desc)}" }
-        val ids = ArrayList<Long>(n)
-        offset = align(offset, 8)
-        for (i in 0 until n) {
-            ids.add(readU64(data, offset))
-            offset += 8
-        }
-        offset = align(offset, 4)
-        val offs = IntArray(n + 1)
-        for (i in 0..n) {
-            offs[i] = readU32(data, offset)
-            offset += 4
-        }
-        val blobLen = offs[n]
-        require(offset + blobLen <= data.size) { "Invalid blob length in columnar payload" }
-        val blob = data.copyOfRange(offset, offset + blobLen)
-        offset += blobLen
-        require(offset == data.size) { "Trailing bytes after columnar decode" }
-        val rows = ArrayList<BytesRow>(n)
-        for (i in 0 until n) {
-            val start = offs[i]
-            val end = offs[i + 1]
-            require(start <= end && end <= blob.size) { "Invalid offset table in columnar payload" }
-            rows.add(BytesRow(ids[i], blob.copyOfRange(start, end)))
-        }
-        return rows
+        val block = Block(data, "bytes")
+        val ids = block.ids(DESC_U64_BYTES)
+        val offsets = block.byteOffsets()
+        block.finish()
+        return List(ids.size) { i -> BytesRow(ids[i], data.copyOfRange(offsets[i], offsets[i + 1])) }
     }
 
     @JvmStatic
-    fun encodeRowsU64BytesAdaptive(rows: List<BytesRow>): ByteArray {
-        if (rows.size <= AOS_NCB_SMALL_N) {
-            val aos = NoritoAoS.encodeU64Bytes(rows)
-            val ncb = encodeNcbU64Bytes(rows)
-            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
-            return concat(ADAPTIVE_TAG_AOS, aos)
-        }
-        return concat(ADAPTIVE_TAG_AOS, NoritoAoS.encodeU64Bytes(rows))
-    }
+    fun encodeRowsU64BytesAdaptive(rows: List<BytesRow>): ByteArray =
+        encodeAdaptive(rows, NoritoAoS::encodeU64Bytes, ::encodeNcbU64Bytes)
 
     @JvmStatic
-    fun decodeRowsU64BytesAdaptive(payload: ByteArray): List<BytesRow> {
-        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
-        val tag = payload[0].toInt() and 0xFF
-        val body = payload.copyOfRange(1, payload.size)
-        return when (tag) {
-            ADAPTIVE_TAG_AOS -> NoritoAoS.decodeU64Bytes(body)
-            ADAPTIVE_TAG_NCB -> decodeNcbU64Bytes(body)
-            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
-        }
-    }
+    fun decodeRowsU64BytesAdaptive(payload: ByteArray): List<BytesRow> =
+        decodeAdaptive(payload, NoritoAoS::decodeU64Bytes, ::decodeNcbU64Bytes)
 
     @JvmStatic
     fun encodeNcbU64OptionalBytes(rows: List<BytesOptionalRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        writeU32(out, rows.size)
-        out.write(DESC_U64_OPTIONAL_BYTES)
-        padTo(out, 8)
-        for (row in rows) {
-            writeU64(out, row.id)
-        }
-        padTo(out, 4)
-        val offs = IntArray(rows.size + 1)
-        var acc = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (i in rows.indices) {
-            val value = rows[i].dataRaw()
-            if (value != null) {
-                acc += value.size
-                blob.write(value)
-            }
-            offs[i + 1] = acc
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
-        out.write(buildPresenceFlags(rows))
+        val out = startBlock(rows, DESC_U64_OPTIONAL_BYTES) { it.id }
+        out.bytes(rows.asSequence().map { it.dataRaw() }, rows.size)
+        out.bits(rows) { it.isPresent }
         return out.toByteArray()
     }
 
     @JvmStatic
     fun decodeNcbU64OptionalBytes(data: ByteArray): List<BytesOptionalRow> {
-        require(data.size >= 5) { "NCB payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        require(desc == DESC_U64_OPTIONAL_BYTES) { "Unsupported descriptor 0x${"%02x".format(desc)}" }
-        val ids = ArrayList<Long>(n)
-        offset = align(offset, 8)
-        for (i in 0 until n) {
-            ids.add(readU64(data, offset))
-            offset += 8
+        val block = Block(data, "optional bytes")
+        val ids = block.ids(DESC_U64_OPTIONAL_BYTES)
+        val offsets = block.byteOffsets()
+        val presence = block.flags()
+        return List(ids.size) { i ->
+            val start = offsets[i]
+            val end = offsets[i + 1]
+            require(presence[i] || start == end) { "Absent entry must have zero-length slice" }
+            BytesOptionalRow(ids[i], if (presence[i]) data.copyOfRange(start, end) else null)
         }
-        offset = align(offset, 4)
-        val offs = IntArray(n + 1)
-        for (i in 0..n) {
-            offs[i] = readU32(data, offset)
-            offset += 4
-        }
-        val blobLen = offs[n]
-        require(offset + blobLen <= data.size) { "Invalid blob length in optional columnar payload" }
-        val blob = data.copyOfRange(offset, offset + blobLen)
-        offset += blobLen
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "Optional columnar payload missing presence bitmap" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after optional columnar decode" }
-        val rows = ArrayList<BytesOptionalRow>(n)
-        for (i in 0 until n) {
-            val present = ((flags[i / 8].toInt() shr (i % 8)) and 1) != 0
-            val start = offs[i]
-            val end = offs[i + 1]
-            require(start <= end && end <= blob.size) { "Invalid offset table in optional columnar payload" }
-            if (present) {
-                rows.add(BytesOptionalRow(ids[i], blob.copyOfRange(start, end)))
-            } else {
-                require(end == start) { "Absent entry must have zero-length slice" }
-                rows.add(BytesOptionalRow(ids[i], null))
-            }
-        }
-        return rows
     }
 
     @JvmStatic
     fun encodeNcbU64OptionalStringBool(rows: List<OptionalStringBoolRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        val useDelta = shouldUseIdDeltaOptionalString(rows)
-        writeU32(out, rows.size)
-        out.write(if (useDelta) DESC_U64_DELTA_OPTSTR_BOOL else DESC_U64_OPTSTR_BOOL)
-        writeIds(out, rows, useDelta) { it.id }
-        writeOptionalStringColumn(out, rows)
-        out.write(buildOptionalStringFlags(rows))
+        val out = startBlock(rows, DESC_U64_OPTSTR_BOOL, DESC_U64_DELTA_OPTSTR_BOOL) { it.id }
+        val present = out.presence(rows) { it.value != null }
+        out.nameTable(rows.asSequence().mapNotNull { it.value }, present)
+        out.bits(rows) { it.flag }
         return out.toByteArray()
     }
 
     @JvmStatic
     fun decodeNcbU64OptionalStringBool(data: ByteArray): List<OptionalStringBoolRow> {
-        require(data.size >= 5) { "NCB optional string payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        require(desc == DESC_U64_OPTSTR_BOOL || desc == DESC_U64_DELTA_OPTSTR_BOOL) {
-            "Unsupported descriptor 0x${"%02x".format(desc)}"
+        val block = Block(data, "optional string")
+        val ids = block.ids(DESC_U64_OPTSTR_BOOL, DESC_U64_DELTA_OPTSTR_BOOL)
+        val presence = block.presence()
+        val names = block.names(presence.cardinality())
+        val flags = block.flags()
+        var index = 0
+        return List(ids.size) { i ->
+            OptionalStringBoolRow(ids[i], if (presence[i]) names[index++] else null, flags[i])
         }
-        val decodedIds = decodeIds(data, offset, n, desc == DESC_U64_DELTA_OPTSTR_BOOL, "optional string")
-        val ids = decodedIds.ids
-        offset = decodedIds.offset
-
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB optional string payload missing presence bitmap" }
-        val presence = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(presence, n, "optional string presence")
-        val present = countSetBits(presence)
-        offset += bitBytes + localPadding(bitBytes, 4)
-
-        val offs = readOffsetTable(data, offset, present + 1, "optional string offsets")
-        offset += (present + 1) * 4
-        val blobLen = offs[present]
-        require(offset + blobLen <= data.size) { "NCB optional string payload truncated (blob)" }
-        validateOffsets(offs, blobLen, "optional string")
-        val blob = data.copyOfRange(offset, offset + blobLen)
-        offset += blobLen
-
-        require(offset + bitBytes <= data.size) { "NCB optional string payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(flags, n, "optional string flags")
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after optional string columnar decode" }
-
-        val rows = ArrayList<OptionalStringBoolRow>(n)
-        var presentIndex = 0
-        for (i in 0 until n) {
-            var value: String? = null
-            if (bitIsSet(presence, i)) {
-                val start = offs[presentIndex]
-                val end = offs[presentIndex + 1]
-                value = decodeUtf8Strict(blob, start, end)
-                presentIndex += 1
-            }
-            rows.add(OptionalStringBoolRow(ids[i], value, bitIsSet(flags, i)))
-        }
-        return rows
     }
 
     @JvmStatic
-    fun encodeRowsU64OptionalStringBoolAdaptive(rows: List<OptionalStringBoolRow>): ByteArray {
-        if (rows.size <= AOS_NCB_SMALL_N) {
-            val aos = NoritoAoS.encodeU64OptionalStringBool(rows)
-            val ncb = encodeNcbU64OptionalStringBool(rows)
-            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
-            return concat(ADAPTIVE_TAG_AOS, aos)
-        }
-        return concat(ADAPTIVE_TAG_AOS, NoritoAoS.encodeU64OptionalStringBool(rows))
-    }
+    fun encodeRowsU64OptionalStringBoolAdaptive(rows: List<OptionalStringBoolRow>): ByteArray =
+        encodeAdaptive(rows, NoritoAoS::encodeU64OptionalStringBool, ::encodeNcbU64OptionalStringBool)
 
     @JvmStatic
-    fun decodeRowsU64OptionalStringBoolAdaptive(payload: ByteArray): List<OptionalStringBoolRow> {
-        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
-        val tag = payload[0].toInt() and 0xFF
-        val body = payload.copyOfRange(1, payload.size)
-        return when (tag) {
-            ADAPTIVE_TAG_AOS -> NoritoAoS.decodeU64OptionalStringBool(body)
-            ADAPTIVE_TAG_NCB -> decodeNcbU64OptionalStringBool(body)
-            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
-        }
-    }
+    fun decodeRowsU64OptionalStringBoolAdaptive(payload: ByteArray): List<OptionalStringBoolRow> =
+        decodeAdaptive(payload, NoritoAoS::decodeU64OptionalStringBool, ::decodeNcbU64OptionalStringBool)
 
     @JvmStatic
     fun encodeNcbU64OptionalU32Bool(rows: List<OptionalU32BoolRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        val useDelta = shouldUseIdDeltaOptionalU32(rows)
-        writeU32(out, rows.size)
-        out.write(if (useDelta) DESC_U64_DELTA_OPTU32_BOOL else DESC_U64_OPTU32_BOOL)
-        writeIds(out, rows, useDelta) { it.id }
-        writeOptionalU32Column(out, rows)
-        out.write(buildOptionalU32Flags(rows))
+        val out = startBlock(rows, DESC_U64_OPTU32_BOOL, DESC_U64_DELTA_OPTU32_BOOL) { it.id }
+        out.presence(rows) { it.value != null }
+        for (row in rows) {
+            row.value?.let { out.u32(it.toInt()) }
+        }
+        out.bits(rows) { it.flag }
         return out.toByteArray()
     }
 
     @JvmStatic
     fun decodeNcbU64OptionalU32Bool(data: ByteArray): List<OptionalU32BoolRow> {
-        require(data.size >= 5) { "NCB optional u32 payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        require(desc == DESC_U64_OPTU32_BOOL || desc == DESC_U64_DELTA_OPTU32_BOOL) {
-            "Unsupported descriptor 0x${"%02x".format(desc)}"
+        val block = Block(data, "optional u32")
+        val ids = block.ids(DESC_U64_OPTU32_BOOL, DESC_U64_DELTA_OPTU32_BOOL)
+        val presence = block.presence()
+        val codes = block.codes(presence.cardinality())
+        val flags = block.flags()
+        var index = 0
+        return List(ids.size) { i ->
+            OptionalU32BoolRow(ids[i], if (presence[i]) codes[index++] else null, flags[i])
         }
-        val decodedIds = decodeIds(data, offset, n, desc == DESC_U64_DELTA_OPTU32_BOOL, "optional u32")
-        val ids = decodedIds.ids
-        offset = decodedIds.offset
-
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB optional u32 payload missing presence bitmap" }
-        val presence = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(presence, n, "optional u32 presence")
-        val present = countSetBits(presence)
-        offset += bitBytes + localPadding(bitBytes, 4)
-
-        val valuesLen = present * 4
-        require(offset + valuesLen <= data.size) { "NCB optional u32 payload truncated (values)" }
-        val values = LongArray(present)
-        for (i in 0 until present) {
-            values[i] = Integer.toUnsignedLong(readU32(data, offset))
-            offset += 4
-        }
-
-        require(offset + bitBytes <= data.size) { "NCB optional u32 payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(flags, n, "optional u32 flags")
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after optional u32 columnar decode" }
-
-        val rows = ArrayList<OptionalU32BoolRow>(n)
-        var presentIndex = 0
-        for (i in 0 until n) {
-            var value: Long? = null
-            if (bitIsSet(presence, i)) {
-                value = values[presentIndex++]
-            }
-            rows.add(OptionalU32BoolRow(ids[i], value, bitIsSet(flags, i)))
-        }
-        return rows
     }
 
     @JvmStatic
-    fun encodeRowsU64OptionalU32BoolAdaptive(rows: List<OptionalU32BoolRow>): ByteArray {
-        if (rows.size <= AOS_NCB_SMALL_N) {
-            val aos = NoritoAoS.encodeU64OptionalU32Bool(rows)
-            val ncb = encodeNcbU64OptionalU32Bool(rows)
-            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
-            return concat(ADAPTIVE_TAG_AOS, aos)
-        }
-        return concat(ADAPTIVE_TAG_AOS, NoritoAoS.encodeU64OptionalU32Bool(rows))
-    }
+    fun encodeRowsU64OptionalU32BoolAdaptive(rows: List<OptionalU32BoolRow>): ByteArray =
+        encodeAdaptive(rows, NoritoAoS::encodeU64OptionalU32Bool, ::encodeNcbU64OptionalU32Bool)
 
     @JvmStatic
-    fun decodeRowsU64OptionalU32BoolAdaptive(payload: ByteArray): List<OptionalU32BoolRow> {
-        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
-        val tag = payload[0].toInt() and 0xFF
-        val body = payload.copyOfRange(1, payload.size)
-        return when (tag) {
-            ADAPTIVE_TAG_AOS -> NoritoAoS.decodeU64OptionalU32Bool(body)
-            ADAPTIVE_TAG_NCB -> decodeNcbU64OptionalU32Bool(body)
-            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
-        }
-    }
+    fun decodeRowsU64OptionalU32BoolAdaptive(payload: ByteArray): List<OptionalU32BoolRow> =
+        decodeAdaptive(payload, NoritoAoS::decodeU64OptionalU32Bool, ::decodeNcbU64OptionalU32Bool)
 
     @JvmStatic
     fun encodeNcbU64BytesBool(rows: List<BytesBoolRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        val useDelta = shouldUseIdDeltaBytesBool(rows)
-        writeU32(out, rows.size)
-        out.write(if (useDelta) DESC_U64_DELTA_BYTES_BOOL else DESC_U64_BYTES_BOOL)
-        writeIds(out, rows, useDelta) { it.id }
-        padTo(out, 4)
-        val offs = IntArray(rows.size + 1)
-        var acc = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (i in rows.indices) {
-            val value = rows[i].dataRaw()
-            acc += value.size
-            offs[i + 1] = acc
-            blob.write(value)
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
-        out.write(buildBytesBoolFlags(rows))
+        val fixedIds = rows.size <= COMBO_NO_DELTA_SMALL_N_IF_EMPTY && rows.any { it.dataRaw().isEmpty() }
+        val deltaDescriptor = if (fixedIds) null else DESC_U64_DELTA_BYTES_BOOL
+        val out = startBlock(rows, DESC_U64_BYTES_BOOL, deltaDescriptor) { it.id }
+        out.bytes(rows.asSequence().map { it.dataRaw() }, rows.size)
+        out.bits(rows) { it.flag }
         return out.toByteArray()
     }
 
     @JvmStatic
     fun decodeNcbU64BytesBool(data: ByteArray): List<BytesBoolRow> {
-        require(data.size >= 5) { "NCB bytes bool payload too short" }
-        var offset = 0
-        val n = readU32(data, offset)
-        offset += 4
-        val desc = data[offset++].toInt() and 0xFF
-        require(desc == DESC_U64_BYTES_BOOL || desc == DESC_U64_DELTA_BYTES_BOOL) {
-            "Unsupported descriptor 0x${"%02x".format(desc)}"
-        }
-        val decodedIds = decodeIds(data, offset, n, desc == DESC_U64_DELTA_BYTES_BOOL, "bytes bool")
-        val ids = decodedIds.ids
-        offset = align(decodedIds.offset, 4)
-
-        val offs = readOffsetTable(data, offset, n + 1, "bytes bool offsets")
-        offset += (n + 1) * 4
-        val blobLen = offs[n]
-        require(offset + blobLen <= data.size) { "NCB bytes bool payload truncated (blob)" }
-        validateOffsets(offs, blobLen, "bytes bool")
-        val blob = data.copyOfRange(offset, offset + blobLen)
-        offset += blobLen
-
-        val bitBytes = (n + 7) / 8
-        require(offset + bitBytes <= data.size) { "NCB bytes bool payload truncated (flags)" }
-        val flags = data.copyOfRange(offset, offset + bitBytes)
-        validateBitsetPadding(flags, n, "bytes bool flags")
-        offset += bitBytes
-        require(offset == data.size) { "Trailing bytes after bytes bool columnar decode" }
-
-        val rows = ArrayList<BytesBoolRow>(n)
-        for (i in 0 until n) {
-            val start = offs[i]
-            val end = offs[i + 1]
-            rows.add(BytesBoolRow(ids[i], blob.copyOfRange(start, end), bitIsSet(flags, i)))
-        }
-        return rows
+        val block = Block(data, "bytes")
+        val ids = block.ids(DESC_U64_BYTES_BOOL, DESC_U64_DELTA_BYTES_BOOL)
+        val offsets = block.byteOffsets()
+        val flags = block.flags()
+        return List(ids.size) { i -> BytesBoolRow(ids[i], data.copyOfRange(offsets[i], offsets[i + 1]), flags[i]) }
     }
 
     @JvmStatic
-    fun encodeRowsU64BytesBoolAdaptive(rows: List<BytesBoolRow>): ByteArray {
-        if (rows.size <= AOS_NCB_SMALL_N) {
-            val aos = NoritoAoS.encodeU64BytesBool(rows)
-            val ncb = encodeNcbU64BytesBool(rows)
-            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
-            return concat(ADAPTIVE_TAG_AOS, aos)
-        }
-        return concat(ADAPTIVE_TAG_AOS, NoritoAoS.encodeU64BytesBool(rows))
-    }
+    fun encodeRowsU64BytesBoolAdaptive(rows: List<BytesBoolRow>): ByteArray =
+        encodeAdaptive(rows, NoritoAoS::encodeU64BytesBool, ::encodeNcbU64BytesBool)
 
     @JvmStatic
-    fun decodeRowsU64BytesBoolAdaptive(payload: ByteArray): List<BytesBoolRow> {
-        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
-        val tag = payload[0].toInt() and 0xFF
-        val body = payload.copyOfRange(1, payload.size)
-        return when (tag) {
-            ADAPTIVE_TAG_AOS -> NoritoAoS.decodeU64BytesBool(body)
-            ADAPTIVE_TAG_NCB -> decodeNcbU64BytesBool(body)
-            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
-        }
-    }
+    fun decodeRowsU64BytesBoolAdaptive(payload: ByteArray): List<BytesBoolRow> =
+        decodeAdaptive(payload, NoritoAoS::decodeU64BytesBool, ::decodeNcbU64BytesBool)
 
     private fun concat(tag: Int, payload: ByteArray): ByteArray {
         val out = ByteArray(payload.size + 1)
@@ -843,551 +384,314 @@ object NoritoColumnar {
         return out
     }
 
-    private fun encodeNcbOffsets(rows: List<StrBoolRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        writeU32(out, rows.size)
-        out.write(DESC_U64_STR_BOOL)
-        padTo(out, 8)
-        for (row in rows) {
-            writeU64(out, row.id)
-        }
-        padTo(out, 4)
-        val offs = IntArray(rows.size + 1)
-        var acc = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (i in rows.indices) {
-            val encoded = rows[i].name.toByteArray(StandardCharsets.UTF_8)
-            acc += encoded.size
-            offs[i + 1] = acc
-            blob.write(encoded)
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
-        out.write(buildFlags(rows))
-        return out.toByteArray()
-    }
-
-    private fun encodeNcbDelta(rows: List<StrBoolRow>): ByteArray {
-        val out = ByteArrayOutputStream()
-        writeU32(out, rows.size)
-        out.write(DESC_U64_DELTA_STR_BOOL)
-        padTo(out, 8)
-        val base = rows[0].id
-        writeU64(out, base)
-        var prev = base
-        for (i in 1 until rows.size) {
-            val delta = rows[i].id - prev
-            out.write(Varint.encode(zigzagEncode(delta)))
-            prev = rows[i].id
-        }
-        padTo(out, 4)
-        val offs = IntArray(rows.size + 1)
-        var acc = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (i in rows.indices) {
-            val encoded = rows[i].name.toByteArray(StandardCharsets.UTF_8)
-            acc += encoded.size
-            offs[i + 1] = acc
-            blob.write(encoded)
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
-        out.write(buildFlags(rows))
-        return out.toByteArray()
-    }
-
-    private fun encodeNcbDict(rows: List<StrBoolRow>, dict: DictResult): ByteArray {
-        val out = ByteArrayOutputStream()
-        writeU32(out, rows.size)
-        out.write(DESC_U64_DICT_STR_BOOL)
-        padTo(out, 8)
-        for (row in rows) {
-            writeU64(out, row.id)
-        }
-        padTo(out, 4)
-        writeU32(out, dict.dictionary.size)
-        val offs = IntArray(dict.dictionary.size + 1)
-        var acc = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (i in dict.dictionary.indices) {
-            val encoded = dict.dictionary[i].toByteArray(StandardCharsets.UTF_8)
-            acc += encoded.size
-            offs[i + 1] = acc
-            blob.write(encoded)
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
-        padTo(out, 4)
-        for (row in rows) {
-            writeU32(out, dict.mapping[row.name]!!)
-        }
-        out.write(buildFlags(rows))
-        return out.toByteArray()
-    }
-
-    private fun encodeNcbU64EnumBool(
-        rows: List<EnumBoolRow>,
-        useDeltaIds: Boolean,
-        useNameDict: Boolean,
-        useCodeDelta: Boolean,
-    ): ByteArray {
-        val out = ByteArrayOutputStream()
-        writeU32(out, rows.size)
-        val desc = (if (useNameDict) DESC_U64_ENUM_BOOL_DICT else DESC_U64_ENUM_BOOL) or
-            (if (useDeltaIds) 0x02 else 0) or
-            (if (useCodeDelta) 0x04 else 0)
-        out.write(desc)
-        padTo(out, 8)
-        if (useDeltaIds && rows.isNotEmpty()) {
-            val base = rows[0].id
-            writeU64(out, base)
-            var prev = base
-            for (i in 1 until rows.size) {
-                val delta = rows[i].id - prev
-                out.write(Varint.encode(zigzagEncode(delta)))
-                prev = rows[i].id
-            }
-        } else {
-            for (row in rows) {
-                writeU64(out, row.id)
-            }
-        }
-        val tags = ByteArray(rows.size)
-        val names = ArrayList<String>()
-        val codes = ArrayList<Long>()
-        for (i in rows.indices) {
-            when (val value = rows[i].value) {
-                is EnumName -> {
-                    tags[i] = TAG_ENUM_NAME.toByte()
-                    names.add(value.name)
-                }
-                is EnumCode -> {
-                    tags[i] = TAG_ENUM_CODE.toByte()
-                    codes.add(value.code)
-                }
-            }
-        }
-        out.write(tags)
-        if (useNameDict) {
-            val mapping = HashMap<String, Int>()
-            val dictionary = ArrayList<String>()
-            for (name in names) {
-                if (!mapping.containsKey(name)) {
-                    mapping[name] = dictionary.size
-                    dictionary.add(name)
-                }
-            }
-            padTo(out, 4)
-            writeU32(out, dictionary.size)
-            val offs = IntArray(dictionary.size + 1)
-            var acc = 0
-            val blob = ByteArrayOutputStream()
-            offs[0] = 0
-            for (i in dictionary.indices) {
-                val encoded = dictionary[i].toByteArray(StandardCharsets.UTF_8)
-                acc += encoded.size
-                offs[i + 1] = acc
-                blob.write(encoded)
-            }
-            for (value in offs) {
-                writeU32(out, value)
-            }
-            out.write(blob.toByteArray())
-            padTo(out, 4)
-            for (name in names) {
-                writeU32(out, mapping[name]!!)
-            }
-        } else {
-            padTo(out, 4)
-            val offs = IntArray(names.size + 1)
-            var acc = 0
-            val blob = ByteArrayOutputStream()
-            offs[0] = 0
-            for (i in names.indices) {
-                val encoded = names[i].toByteArray(StandardCharsets.UTF_8)
-                acc += encoded.size
-                offs[i + 1] = acc
-                blob.write(encoded)
-            }
-            for (value in offs) {
-                writeU32(out, value)
-            }
-            out.write(blob.toByteArray())
-        }
-        padTo(out, 4)
-        if (useCodeDelta && codes.isNotEmpty()) {
-            val base = codes[0]
-            writeU32(out, base.toInt())
-            var prev = base
-            for (i in 1 until codes.size) {
-                val delta = codes[i] - prev
-                out.write(Varint.encode(zigzagEncode(delta)))
-                prev = codes[i]
-            }
-        } else {
-            for (code in codes) {
-                writeU32(out, code.toInt())
-            }
-        }
-        out.write(buildEnumFlags(rows))
-        return out.toByteArray()
-    }
-
-    private fun buildFlags(rows: List<StrBoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].flag) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildEnumFlags(rows: List<EnumBoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].flag) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildPresenceFlags(rows: List<BytesOptionalRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].isPresent) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildOptionalStringPresenceFlags(rows: List<OptionalStringBoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].value != null) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildOptionalStringFlags(rows: List<OptionalStringBoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].flag) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildOptionalU32PresenceFlags(rows: List<OptionalU32BoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].value != null) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildOptionalU32Flags(rows: List<OptionalU32BoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].flag) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun buildBytesBoolFlags(rows: List<BytesBoolRow>): ByteArray {
-        val bytes = (rows.size + 7) / 8
-        val bits = ByteArray(bytes)
-        for (i in rows.indices) {
-            if (rows[i].flag) {
-                bits[i / 8] = (bits[i / 8].toInt() or (1 shl (i % 8))).toByte()
-            }
-        }
-        return bits
-    }
-
-    private fun writeOptionalStringColumn(out: ByteArrayOutputStream, rows: List<OptionalStringBoolRow>) {
-        val presence = buildOptionalStringPresenceFlags(rows)
-        out.write(presence)
-        out.write(ByteArray(localPadding(presence.size, 4)))
-        val present = countSetBits(presence)
-        val offs = IntArray(present + 1)
-        var acc = 0
-        var presentIndex = 0
-        val blob = ByteArrayOutputStream()
-        offs[0] = 0
-        for (row in rows) {
-            val value = row.value
-            if (value != null) {
-                val encoded = value.toByteArray(StandardCharsets.UTF_8)
-                acc += encoded.size
-                presentIndex += 1
-                offs[presentIndex] = acc
-                blob.write(encoded)
-            }
-        }
-        for (value in offs) {
-            writeU32(out, value)
-        }
-        out.write(blob.toByteArray())
-    }
-
-    private fun writeOptionalU32Column(out: ByteArrayOutputStream, rows: List<OptionalU32BoolRow>) {
-        val presence = buildOptionalU32PresenceFlags(rows)
-        out.write(presence)
-        out.write(ByteArray(localPadding(presence.size, 4)))
-        for (row in rows) {
-            val value = row.value
-            if (value != null) {
-                writeU32(out, value.toInt())
-            }
-        }
-    }
-
-    private fun buildDict(rows: List<StrBoolRow>): DictResult {
-        if (!COMBO_ENABLE_NAME_DICT || rows.isEmpty()) return DictResult.disabled()
-        val mapping = HashMap<String, Int>()
-        var totalLen = 0
-        for (row in rows) {
-            totalLen += row.name.length
-            mapping.computeIfAbsent(row.name) { mapping.size }
-        }
-        val ratio = mapping.size.toDouble() / rows.size
-        val avg = totalLen.toDouble() / rows.size
-        if (ratio <= COMBO_DICT_RATIO_MAX && avg >= COMBO_DICT_AVG_LEN_MIN) {
-            val dictionary = ArrayList<String>(mapping.size)
-            repeat(mapping.size) { dictionary.add("") }
-            for ((key, value) in mapping) {
-                dictionary[value] = key
-            }
-            return DictResult.enabled(mapping, dictionary)
-        }
-        return DictResult.disabled()
-    }
-
-    private fun shouldUseIdDelta(rows: List<StrBoolRow>): Boolean {
-        if (!COMBO_ENABLE_ID_DELTA || rows.size < COMBO_ID_DELTA_MIN_ROWS) return false
-        if (rows.size <= COMBO_NO_DELTA_SMALL_N_IF_EMPTY) {
-            for (row in rows) {
-                if (row.name.isEmpty()) return false
-            }
-        }
-        var prev = rows[0].id
-        var varintBytes = 0
-        for (i in 1 until rows.size) {
-            val delta = rows[i].id - prev
-            val zz = zigzagEncode(delta)
-            varintBytes += varintLength(zz)
-            if (varintBytes >= 8 * (rows.size - 1)) return false
-            prev = rows[i].id
-        }
-        return true
-    }
-
-    private fun shouldUseIdDeltaOptionalString(rows: List<OptionalStringBoolRow>): Boolean =
-        shouldUseIdDeltaGeneric(rows) { it.id }
-
-    private fun shouldUseIdDeltaOptionalU32(rows: List<OptionalU32BoolRow>): Boolean =
-        shouldUseIdDeltaGeneric(rows) { it.id }
-
-    private fun shouldUseIdDeltaBytesBool(rows: List<BytesBoolRow>): Boolean {
-        if (!COMBO_ENABLE_ID_DELTA || rows.size < COMBO_ID_DELTA_MIN_ROWS) return false
-        if (rows.size <= COMBO_NO_DELTA_SMALL_N_IF_EMPTY) {
-            for (row in rows) {
-                if (row.dataRaw().isEmpty()) return false
-            }
-        }
-        return shouldUseIdDeltaGeneric(rows) { it.id }
-    }
-
-    private fun <T> shouldUseIdDeltaGeneric(rows: List<T>, getter: (T) -> Long): Boolean {
-        if (!COMBO_ENABLE_ID_DELTA || rows.size < COMBO_ID_DELTA_MIN_ROWS) return false
-        var prev = getter(rows[0])
-        var varintBytes = 0
-        for (i in 1 until rows.size) {
-            val current = getter(rows[i])
-            val delta = current - prev
-            val zz = zigzagEncode(delta)
-            varintBytes += varintLength(zz)
-            if (varintBytes >= 8 * (rows.size - 1)) return false
-            prev = current
-        }
-        return true
-    }
-
-    private fun shouldUseIdDeltaEnum(rows: List<EnumBoolRow>): Boolean {
-        if (rows.size < 2) return false
-        var prev = rows[0].id
-        var varintBytes = 0
-        for (i in 1 until rows.size) {
-            val delta = rows[i].id - prev
-            val zz = zigzagEncode(delta)
-            varintBytes += varintLength(zz)
-            if (varintBytes >= 8 * (rows.size - 1)) return false
-            prev = rows[i].id
-        }
-        return true
-    }
-
-    private fun shouldUseNameDictEnum(rows: List<EnumBoolRow>): Boolean {
-        var totalLen = 0
-        var nameCount = 0
-        val distinct = HashMap<String, Int>()
-        for (row in rows) {
-            val value = row.value
-            if (value is EnumName) {
-                totalLen += value.name.length
-                nameCount += 1
-                distinct.computeIfAbsent(value.name) { distinct.size }
-            }
-        }
-        if (nameCount == 0) return false
-        val ratio = distinct.size.toDouble() / nameCount
-        val avg = totalLen.toDouble() / nameCount
-        return ratio <= COMBO_DICT_RATIO_MAX && avg >= COMBO_DICT_AVG_LEN_MIN
-    }
-
-    private fun shouldUseCodeDeltaEnum(rows: List<EnumBoolRow>): Boolean {
-        val codes = ArrayList<Long>()
-        for (row in rows) {
-            val value = row.value
-            if (value is EnumCode) {
-                codes.add(value.code)
-            }
-        }
-        if (codes.size < 2) return false
-        var prev = codes[0]
-        var varintBytes = 0
-        for (i in 1 until codes.size) {
-            val delta = codes[i] - prev
-            val zz = zigzagEncode(delta)
-            varintBytes += varintLength(zz)
-            if (varintBytes >= 4 * (codes.size - 1)) return false
-            prev = codes[i]
-        }
-        return true
-    }
-
-    private fun <T> writeIds(
-        out: ByteArrayOutputStream,
+    private inline fun <T> encodeAdaptive(
         rows: List<T>,
-        useDelta: Boolean,
-        getter: (T) -> Long,
-    ) {
-        padTo(out, 8)
-        if (useDelta && rows.isNotEmpty()) {
-            val base = getter(rows[0])
-            writeU64(out, base)
-            var prev = base
-            for (i in 1 until rows.size) {
-                val current = getter(rows[i])
-                val delta = current - prev
-                out.write(Varint.encode(zigzagEncode(delta)))
-                prev = current
-            }
-        } else {
-            for (row in rows) {
-                writeU64(out, getter(row))
-            }
+        encodeAos: (List<T>) -> ByteArray,
+        encodeNcb: (List<T>) -> ByteArray,
+    ): ByteArray {
+        val aos = encodeAos(rows)
+        if (rows.size <= AOS_NCB_SMALL_N) {
+            val ncb = encodeNcb(rows)
+            if (ncb.size < aos.size) return concat(ADAPTIVE_TAG_NCB, ncb)
+        }
+        return concat(ADAPTIVE_TAG_AOS, aos)
+    }
+
+    private inline fun <T> decodeAdaptive(
+        payload: ByteArray,
+        decodeAos: (ByteArray) -> List<T>,
+        decodeNcb: (ByteArray) -> List<T>,
+    ): List<T> {
+        require(payload.isNotEmpty()) { "Adaptive payload is empty" }
+        return when (val tag = payload[0].toInt() and 0xFF) {
+            ADAPTIVE_TAG_AOS -> decodeAos(payload.copyOfRange(1, payload.size))
+            ADAPTIVE_TAG_NCB -> decodeNcb(payload.copyOfRange(1, payload.size))
+            else -> throw IllegalArgumentException("Unknown adaptive tag: $tag")
         }
     }
 
-    private fun decodeIds(
-        data: ByteArray,
-        initialOffset: Int,
-        n: Int,
-        useDelta: Boolean,
-        context: String,
-    ): DecodeIdsResult {
-        var offset = align(initialOffset, 8)
-        val ids = ArrayList<Long>(n)
-        if (useDelta) {
-            if (n > 0) {
-                require(offset + 8 <= data.size) { "NCB $context payload truncated (id base)" }
-                val base = readU64(data, offset)
-                offset += 8
-                ids.add(base)
-                while (ids.size < n) {
-                    val res = Varint.decode(data, offset)
-                    offset = res.nextOffset
-                    val delta = zigzagDecode(res.value)
-                    ids.add(ids[ids.size - 1] + delta)
+    // A missing delta descriptor means this layout requires fixed-width IDs.
+    private fun <T> startBlock(
+        rows: List<T>,
+        fixedDescriptor: Int,
+        deltaDescriptor: Int? = null,
+        id: ToLongFunction<T>,
+    ): BlockWriter {
+        val ids = rows.asSequence()
+        val delta = deltaDescriptor != null && deltasSaveSpace(ids, rows.size, Long.SIZE_BYTES, id::applyAsLong)
+        return BlockWriter().apply {
+            u32(rows.size)
+            write(if (delta) deltaDescriptor else fixedDescriptor)
+            align(8)
+            integers(ids, Long.SIZE_BYTES, delta, id::applyAsLong)
+        }
+    }
+
+    // The signed delta must move the unsigned value in the same direction.
+    // Long.MAX_VALUE and Long.MIN_VALUE are consecutive u64 values.
+    private fun wrapsUnsigned(previous: Long, delta: Long, current: Long): Boolean =
+        (current.toULong() < previous.toULong()) != (delta < 0)
+
+    private inline fun <T> deltasSaveSpace(
+        rows: Sequence<T>,
+        count: Int,
+        width: Int,
+        value: (T) -> Long,
+    ): Boolean {
+        if (count < DELTA_MIN_ROWS) return false
+        // The first value is fixed-width in either layout. Ties stay fixed.
+        var remaining = width.toLong() * (count - 1)
+        val iterator = rows.iterator()
+        var previous = value(iterator.next())
+        while (iterator.hasNext()) {
+            val current = value(iterator.next())
+            val delta = current - previous
+            if (wrapsUnsigned(previous, delta, current)) return false
+            remaining -= Varint.unsignedLength(zigzagEncode(delta))
+            if (remaining <= 0) return false
+            previous = current
+        }
+        return true
+    }
+
+    // Preserve first-occurrence codes and the JVM policy's UTF-16 length thresholds.
+    private fun nameDictionary(names: Sequence<String>, count: Int): Map<String, Int>? {
+        // Once the next distinct name exceeds the ratio, no later row can restore it.
+        val maxEntries = (count * COMBO_DICT_RATIO_MAX).toInt()
+        if (maxEntries == 0) return null
+        val codes = LinkedHashMap<String, Int>()
+        var totalLength = 0L
+        for (name in names) {
+            totalLength += name.length
+            codes.getOrPut(name) {
+                if (codes.size == maxEntries) return null
+                codes.size
+            }
+        }
+        return codes.takeIf { totalLength.toDouble() / count >= COMBO_DICT_AVG_LEN_MIN }
+    }
+
+    // Each encoder owns its stream. Append individual tag, integer and
+    // varint bytes locally and let ByteArrayOutputStream handle growth.
+    private class BlockWriter : ByteArrayOutputStream() {
+        override fun write(value: Int) {
+            if (count == buf.size) super.write(value) else buf[count++] = value.toByte()
+        }
+
+        fun u32(value: Int) = fixed(value.toLong(), Int.SIZE_BYTES)
+
+        fun fixed(value: Long, width: Int) {
+            for (i in 0 until width) write((value ushr (8 * i)).toInt())
+        }
+
+        fun align(width: Int, relativeTo: Int = 0) {
+            repeat(localPadding(size() - relativeTo, width)) { write(0) }
+        }
+
+        inline fun <T> integers(rows: Sequence<T>, width: Int, delta: Boolean, value: (T) -> Long) {
+            var previous = 0L
+            for ((i, row) in rows.withIndex()) {
+                val current = value(row)
+                if (delta && i > 0) {
+                    Varint.writeUnsigned(this, zigzagEncode(current - previous))
+                } else {
+                    fixed(current, width)
+                }
+                previous = current
+            }
+        }
+
+        fun <T> bits(rows: List<T>, bit: (T) -> Boolean): Int {
+            var packed = 0
+            var set = 0
+            for ((i, row) in rows.withIndex()) {
+                if (bit(row)) {
+                    packed = packed or (1 shl (i % 8))
+                    set++
+                }
+                if (i % 8 == 7) {
+                    write(packed)
+                    packed = 0
                 }
             }
-        } else {
-            for (i in 0 until n) {
-                require(offset + 8 <= data.size) { "NCB $context payload truncated (ids)" }
-                ids.add(readU64(data, offset))
-                offset += 8
+            if (rows.size % 8 != 0) write(packed)
+            return set
+        }
+
+        fun <T> presence(rows: List<T>, present: (T) -> Boolean): Int {
+            // Align relative to this bitmap, even if delta IDs end mid-word.
+            val start = size()
+            val set = bits(rows, present)
+            align(4, relativeTo = start)
+            return set
+        }
+
+        fun names(names: Sequence<String>, nameCount: Int, dictionary: Map<String, Int>?) {
+            align(4)
+            if (dictionary == null) {
+                nameTable(names, nameCount)
+                return
+            }
+            u32(dictionary.size)
+            nameTable(dictionary.keys.asSequence(), dictionary.size)
+            align(4)
+            for (name in names) u32(dictionary.getValue(name))
+        }
+
+        fun bytes(values: Sequence<ByteArray?>, entries: Int) {
+            align(4)
+            fields(values, entries, "byte")
+        }
+
+        fun nameTable(names: Sequence<String>, entries: Int) {
+            fields(names.map { it.encodeToByteArray() }, entries, "name")
+        }
+
+        // Reserve the offsets in the same stream as the blob. Strings arrive
+        // already filtered for presence. Absent byte fields repeat an offset.
+        private fun fields(values: Sequence<ByteArray?>, entries: Int, kind: String) {
+            val start = count + 4L * (entries + 1L)
+            require(start <= Int.MAX_VALUE) { "NCB $kind column exceeds JVM array size" }
+            var offset = count + 4
+            while (count < start) write(0)
+            for (bytes in values) {
+                if (bytes != null) {
+                    require(bytes.size <= Int.MAX_VALUE - count) { "NCB $kind column exceeds JVM array size" }
+                    write(bytes, 0, bytes.size)
+                }
+                // write() can grow the stream. Always use the current buffer.
+                val end = count - start.toInt()
+                for (i in 0 until Int.SIZE_BYTES) buf[offset++] = (end ushr (8 * i)).toByte()
             }
         }
-        return DecodeIdsResult(ids, offset)
     }
 
-    private fun readOffsetTable(data: ByteArray, offset: Int, count: Int, context: String): IntArray {
-        require(count >= 1) { "Offset table must include a sentinel" }
-        require(offset + count * 4 <= data.size) { "NCB payload truncated ($context)" }
-        val offs = IntArray(count)
-        var cursor = offset
-        for (i in 0 until count) {
-            offs[i] = readU32(data, cursor)
-            cursor += 4
+    private class Block(private val data: ByteArray, private val context: String) {
+        private val input = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        private val size: Int
+        val descriptor: Int
+
+        init {
+            require(data.size >= 5) { "NCB payload too short" }
+            size = input.int
+            descriptor = input.get().toInt() and 0xFF
         }
-        require(offs[0] == 0) { "Invalid offset table in $context" }
-        return offs
-    }
 
-    private fun validateOffsets(offs: IntArray, blobLen: Int, context: String) {
-        var prev = 0
-        for (off in offs) {
-            require(off >= prev && off <= blobLen) { "Invalid offset table in $context payload" }
-            prev = off
+        fun ids(fixed: Int, delta: Int? = null, dictionary: Int? = null): LongArray {
+            require(descriptor == fixed || descriptor == delta || descriptor == dictionary) {
+                "Unsupported NCB $context descriptor"
+            }
+            return ids(descriptor == delta)
+        }
+
+        fun ids(useDelta: Boolean): LongArray {
+            align(8)
+            return integers(size, Long.SIZE_BYTES, useDelta)
+        }
+
+        fun codes(count: Int, useDelta: Boolean = false): LongArray =
+            integers(count, Int.SIZE_BYTES, useDelta)
+
+        private fun integers(count: Int, width: Int, useDelta: Boolean): LongArray {
+            // A nonempty delta column needs a full base and at least one byte per gap.
+            val minimum = if (useDelta && count > 0) width.toLong() + count - 1 else width.toLong() * count
+            require(count >= 0 && minimum <= input.remaining()) { "Invalid NCB $context row count" }
+            val values = LongArray(count)
+            for (i in values.indices) {
+                if (!useDelta || i == 0) {
+                    values[i] = if (width == Long.SIZE_BYTES) input.long else Integer.toUnsignedLong(input.int)
+                    continue
+                }
+                val previous = values[i - 1]
+                val delta = zigzagDecode(Varint.decode(input).value)
+                val next = previous + delta
+                if (width == Long.SIZE_BYTES) {
+                    require(!wrapsUnsigned(previous, delta, next)) { "NCB ID delta out of range" }
+                } else {
+                    require(next in 0..U32_MAX) { "NCB enum code delta out of range" }
+                }
+                values[i] = next
+            }
+            return values
+        }
+
+        fun align(alignment: Int, relativeTo: Int = 0) {
+            val padding = localPadding(input.position() - relativeTo, alignment)
+            require(padding <= input.remaining()) { "Truncated NCB alignment padding" }
+            repeat(padding) { require(input.get().toInt() == 0) { "Nonzero NCB alignment padding" } }
+        }
+
+        fun byteOffsets(): IntArray {
+            align(4)
+            return offsets(size)
+        }
+
+        // Validate relative offsets and return absolute ranges into the original input.
+        private fun offsets(count: Int): IntArray {
+            // Each entry needs one u32 offset, plus the mandatory initial zero.
+            require(count in 0 until input.remaining() / 4) { "Invalid NCB offset count" }
+            val start = input.position() + 4 * (count + 1)
+            require(input.int == 0) { "NCB offsets must start at zero" }
+            val offsets = IntArray(count + 1)
+            offsets[0] = start
+            var previous = 0
+            for (i in 1..count) {
+                val end = input.int
+                require(end in previous..(data.size - start)) { "Invalid NCB offset" }
+                offsets[i] = start + end
+                previous = end
+            }
+            input.position(offsets.last())
+            return offsets
+        }
+
+        fun names(count: Int, dictionary: Boolean = false): List<String> {
+            val entries = if (dictionary) {
+                require(input.remaining() >= 4) { "Missing NCB dictionary size" }
+                input.int
+            } else {
+                count
+            }
+            val offsets = offsets(entries)
+            val names = List(entries) { i -> decodeUtf8Strict(data, offsets[i], offsets[i + 1]) }
+            if (!dictionary) return names
+            align(4)
+            require(count <= input.remaining() / 4) { "Truncated NCB dictionary indices" }
+            return List(count) {
+                val index = input.int
+                require(index in names.indices) { "Invalid NCB dictionary index" }
+                names[index]
+            }
+        }
+
+        fun bytes(count: Int): ByteBuffer {
+            require(count in 0..input.remaining()) { "NCB $context payload truncated" }
+            val column = input.slice()
+            column.limit(count)
+            input.position(input.position() + count)
+            return column
+        }
+
+        private fun bitmap(): BitSet {
+            val bits = BitSet.valueOf(bytes((size + 7) / 8))
+            require(bits.length() <= size) { "Nonzero unused NCB bitmap bits" }
+            return bits
+        }
+
+        fun presence(): BitSet {
+            val start = input.position()
+            val bits = bitmap()
+            // The sparse column aligns relative to its own start, even after delta IDs.
+            align(4, relativeTo = start)
+            return bits
+        }
+
+        fun flags(): BitSet = bitmap().also { finish() }
+
+        fun finish() {
+            require(!input.hasRemaining()) { "Trailing bytes after NCB $context payload" }
         }
     }
-
-    private fun validateBitsetPadding(bits: ByteArray, rows: Int, context: String) {
-        val usedBits = rows % 8
-        if (usedBits == 0 || bits.isEmpty()) return
-        val mask = 0xFF shl usedBits
-        require((bits[bits.size - 1].toInt() and mask) == 0) {
-            "Non-zero padding bits in $context bitmap"
-        }
-    }
-
-    private fun countSetBits(bits: ByteArray): Int {
-        var count = 0
-        for (bit in bits) {
-            count += Integer.bitCount(bit.toInt() and 0xFF)
-        }
-        return count
-    }
-
-    private fun bitIsSet(bits: ByteArray, index: Int): Boolean =
-        ((bits[index / 8].toInt() shr (index % 8)) and 1) != 0
 
     private fun localPadding(length: Int, alignment: Int): Int {
         val mis = length % alignment
@@ -1395,97 +699,12 @@ object NoritoColumnar {
     }
 
     private fun decodeUtf8Strict(bytes: ByteArray, start: Int, end: Int): String = try {
-        StandardCharsets.UTF_8
-            .newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(bytes, start, end - start))
-            .toString()
+        bytes.decodeToString(start, end, throwOnInvalidSequence = true)
     } catch (ex: CharacterCodingException) {
         throw IllegalArgumentException("Invalid UTF-8 in columnar string payload", ex)
-    }
-
-    private fun varintLength(value: Long): Int {
-        var length = 1
-        var v = value
-        while (v >= 0x80) {
-            v = v ushr 7
-            length += 1
-        }
-        return length
     }
 
     private fun zigzagEncode(value: Long): Long = (value shl 1) xor (value shr 63)
 
     private fun zigzagDecode(value: Long): Long = (value ushr 1) xor -(value and 1L)
-
-    private fun writeU32(out: ByteArrayOutputStream, value: Int) {
-        out.write(value and 0xFF)
-        out.write((value ushr 8) and 0xFF)
-        out.write((value ushr 16) and 0xFF)
-        out.write((value ushr 24) and 0xFF)
-    }
-
-    private fun writeU64(out: ByteArrayOutputStream, value: Long) {
-        out.write((value and 0xFF).toInt())
-        out.write(((value ushr 8) and 0xFF).toInt())
-        out.write(((value ushr 16) and 0xFF).toInt())
-        out.write(((value ushr 24) and 0xFF).toInt())
-        out.write(((value ushr 32) and 0xFF).toInt())
-        out.write(((value ushr 40) and 0xFF).toInt())
-        out.write(((value ushr 48) and 0xFF).toInt())
-        out.write(((value ushr 56) and 0xFF).toInt())
-    }
-
-    private fun padTo(out: ByteArrayOutputStream, alignment: Int) {
-        val mis = out.size() % alignment
-        if (mis != 0) {
-            val pad = alignment - mis
-            out.write(ByteArray(pad), 0, pad)
-        }
-    }
-
-    private fun align(offset: Int, alignment: Int): Int {
-        val mis = offset % alignment
-        return if (mis == 0) offset else offset + (alignment - mis)
-    }
-
-    private fun readU32(data: ByteArray, offset: Int): Int =
-        (data[offset].toInt() and 0xFF) or
-            ((data[offset + 1].toInt() and 0xFF) shl 8) or
-            ((data[offset + 2].toInt() and 0xFF) shl 16) or
-            ((data[offset + 3].toInt() and 0xFF) shl 24)
-
-    private fun readU64(data: ByteArray, offset: Int): Long {
-        var value = 0L
-        for (i in 0 until 8) {
-            value = value or ((data[offset + i].toLong() and 0xFF) shl (8 * i))
-        }
-        return value
-    }
-
-    private fun parseEnumDescriptor(desc: Int): EnumDescriptor = when (desc) {
-        DESC_U64_ENUM_BOOL -> EnumDescriptor(deltaIds = false, nameDict = false, codeDelta = false)
-        DESC_U64_DELTA_ENUM_BOOL -> EnumDescriptor(deltaIds = true, nameDict = false, codeDelta = false)
-        DESC_U64_ENUM_BOOL_CODEDELTA -> EnumDescriptor(deltaIds = false, nameDict = false, codeDelta = true)
-        DESC_U64_DELTA_ENUM_BOOL_CODEDELTA -> EnumDescriptor(deltaIds = true, nameDict = false, codeDelta = true)
-        DESC_U64_ENUM_BOOL_DICT -> EnumDescriptor(deltaIds = false, nameDict = true, codeDelta = false)
-        DESC_U64_DELTA_ENUM_BOOL_DICT -> EnumDescriptor(deltaIds = true, nameDict = true, codeDelta = false)
-        DESC_U64_ENUM_BOOL_DICT_CODEDELTA -> EnumDescriptor(deltaIds = false, nameDict = true, codeDelta = true)
-        DESC_U64_DELTA_ENUM_BOOL_DICT_CODEDELTA -> EnumDescriptor(deltaIds = true, nameDict = true, codeDelta = true)
-        else -> throw IllegalArgumentException("Unsupported enum descriptor 0x${"%02x".format(desc)}")
-    }
-
-    private data class EnumDescriptor(val deltaIds: Boolean, val nameDict: Boolean, val codeDelta: Boolean)
-
-    private data class DecodeIdsResult(val ids: List<Long>, val offset: Int)
-
-    private data class DictResult(val useDict: Boolean, val mapping: Map<String, Int>, val dictionary: List<String>) {
-        companion object {
-            fun enabled(mapping: Map<String, Int>, dictionary: List<String>) =
-                DictResult(true, mapping, dictionary)
-
-            fun disabled() = DictResult(false, emptyMap(), emptyList())
-        }
-    }
 }

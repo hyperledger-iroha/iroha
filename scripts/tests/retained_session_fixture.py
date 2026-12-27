@@ -142,7 +142,7 @@ class SessionFixture:
             'network_shutdown_observed':True,'coordinator_reaped_observed':True}))
         upstream=self.send('adapter_worker','child_to_owner','session_completed',{'worker_terminal':terminal})
         group={'process_group':f.worker,'members':[],'utility_sha256':'c'*64}
-        tick=self.number*1000000+(f.index+2)*1000+2000
+        tick=f.wall_start+2_000_000_000
         pids=[f.worker]+[row['pid'] for row in ready['process_inventory']]
         lifecycle=self.records.publish(prefix+'/adapter-lifecycle.json',control.canonical({**identity,
             'kind':'benchmark_session_worker_lifecycle','worker_terminal':terminal,

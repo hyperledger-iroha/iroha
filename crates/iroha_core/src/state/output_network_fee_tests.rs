@@ -142,11 +142,15 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
             vec![input(&state, body.clone(), payment(&asset, 3), false)],
         );
         let (mut block, _recording) = recorded_network_block(&state, &source);
-        block.gas_limit_per_block = if exact { gas } else { gas - 1 };
+        let record_gas = alice_controller_record_gas(&block.world);
+        block.gas_limit_per_block = gas + record_gas - u64::from(!exact);
         let fragments = block.committed_fragment_count();
         execute(&mut block, &source).unwrap();
         assert!(network_row(&block, 0).result.is_err());
-        assert_eq!(block.gas_used_in_block, if exact { gas } else { 0 });
+        assert_eq!(
+            block.gas_used_in_block,
+            if exact { gas + record_gas } else { 0 }
+        );
         assert_eq!(
             balance(&block, &asset, &ALICE_ID),
             Quantity::from(if exact { 7_u32 } else { 10 })
@@ -155,6 +159,9 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
             block.committed_fragment_count(),
             fragments + usize::from(exact)
         );
+        // Write 3 persists exactly when the rejection is charged: the settlement writes the
+        // record again, and an uncharged refusal leaves none (section 7.1, ruling 4).
+        assert_eq!(block.world.account_controller(&ALICE_ID).is_some(), exact);
         assert!(
             block
                 .world
@@ -467,9 +474,39 @@ fn actual_failed_execution_fee_authority_is_once_only_and_bound_to_its_source_co
                 .crypto_admission_policy()
                 .expect("original block fixture policy"),
             source.header().creation_time(),
-            false,
+            None,
         )
         .unwrap();
+        let compact = crate::tx::AdmittedEntrypoint::validate(
+            &entry,
+            &state.network_id,
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            block.crypto_admission_policy().unwrap(),
+            source.header().creation_time(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            std::mem::size_of_val(&compact),
+            std::mem::size_of::<&TransactionEntrypoint>()
+        );
+        assert!(std::ptr::eq(
+            compact.entrypoint(),
+            accepted.admitted().entrypoint()
+        ));
+        assert!(!std::ptr::eq(compact.entrypoint(), &foreign));
+        assert!(
+            crate::tx::AdmittedEntrypoint::validate_genesis(
+                &entry,
+                parameters.sumeragi().max_clock_drift(),
+                signed.authority(),
+                source.header().creation_time()
+            )
+            .expect("external input")
+            .is_err(),
+            "ordinary admission cannot authorize genesis"
+        );
         let mut cache = IvmCache::with_prepared_contract_cache(
             block.pipeline.cache_size,
             block.pipeline_ivm_prepared_cache.clone(),
@@ -487,7 +524,7 @@ fn actual_failed_execution_fee_authority_is_once_only_and_bound_to_its_source_co
             .expect("completed original physical policy capture");
         assert!(
             StateBlock::execute_accepted_transaction_in_overlay(
-                accepted,
+                accepted.admitted(),
                 &mut failed,
                 &mut cache,
                 route,
@@ -591,14 +628,15 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
     };
     let _fee_guard = crate::status::operator_status_test_guard();
     let (state, asset) = priced_fixture(None);
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     for _ in 0..100 {
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 5,
                 5,
                 1,
@@ -606,7 +644,7 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
             .to_le_bytes(),
         );
     }
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let gas_limit = 3;
     let fee = FeePaymentIntent::authority(
         vec![FeeChargeLimit::new(
@@ -623,7 +661,9 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
         .sign(ALICE_KEYPAIR.private_key());
     let source = carrier(&state, vec![TransactionEntrypoint::External(signed)]);
     let (mut block, _recording) = recorded_network_block(&state, &source);
-    block.gas_limit_per_block = gas_limit;
+    // The signed VM cap stays at three units after the controller reservation.
+    let record_gas = alice_controller_record_gas(&block.world);
+    block.gas_limit_per_block = gas_limit + record_gas;
     let fragments = block.committed_fragment_count();
     execute(&mut block, &source).unwrap();
     let result = network_row(&block, 0).result.as_ref();
@@ -637,7 +677,7 @@ fn actual_raw_vm_rejection_retains_and_charges_consumed_work_once() {
         fault.site.position,
         IvmFaultPositionV1::Execute { .. }
     ));
-    assert_eq!(block.gas_used_in_block, gas_limit);
+    assert_eq!(block.gas_used_in_block, gas_limit + record_gas);
     assert_eq!(balance(&block, &asset, &ALICE_ID), Quantity::from(9_u32));
     assert_eq!(
         balance(&block, &asset, &iroha_test_samples::BOB_ID),
@@ -666,20 +706,21 @@ fn local_vm_refusal_publishes_no_network_result_or_fee_and_same_source_can_retry
         ExecutionDeferral::VerifierArtifactsUnavailable,
     ] {
         let (state, asset) = priced_fixture(None);
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 5,
                 5,
                 1,
             )
             .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         let fee = FeePaymentIntent::authority(
             vec![FeeChargeLimit::new(
                 FeeChargeKind::Nexus,
@@ -791,6 +832,8 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
     let work_after_refusal;
     {
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        // Both attempts must account for the same first-use controller write.
+        let record_gas = alice_controller_record_gas(&block.world);
         let fragments = block.committed_fragment_count();
         let probe = fee_decode_test_scope::refuse_actual_fee_decode();
         let outcome = execute(&mut block, &source);
@@ -816,10 +859,10 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
         ));
         assert_eq!(block.committed_fragment_count(), fragments);
         assert_fee_tail_state(&block, &asset, 10);
-        // Direct work is retained exactly once in this poisoned, disposable block.
+        // Direct work and the controller reservation each count once in the disposable block.
         // Neither fixture has governance ballot penalties or confidential operations.
         work_after_refusal = fee_tail_work(&block);
-        assert_eq!(work_after_refusal, (gas, 0, 0, 0, 0));
+        assert_eq!(work_after_refusal, (gas + record_gas, 0, 0, 0, 0));
         assert!(
             execute(&mut block, &source).is_err(),
             "a poisoned block cannot retry in place"
@@ -838,6 +881,7 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
     let (mut retry, _recording) = recorded_network_block(&state, &source);
     let fragments = retry.committed_fragment_count();
     assert_eq!(retry.gas_used_in_block, 0);
+    assert!(retry.world.account_controller(&ALICE_ID).is_none());
     assert_fee_tail_state(&retry, &asset, 10);
     execute(&mut retry, &source).expect("same source completes after the fee decoder recovers");
     assert_eq!(source.hash(), source_hash);

@@ -198,6 +198,9 @@ fn parse_wallet_signature_rejects_malformed_ed25519_r_before_storage() {
         fields
             .set_item("signature", PyBytes::new(py, signature.payload()))
             .expect("set valid wallet signature");
+        fields
+            .set_item("algorithm", Algorithm::Ed25519.as_static_str())
+            .expect("set wallet signature algorithm");
         parse_wallet_signature(&fields).expect("valid wallet signature parses");
         for (label, replacement_r) in [
             ("small-order", SMALL_ORDER_R),

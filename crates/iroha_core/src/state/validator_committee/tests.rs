@@ -218,6 +218,7 @@ pub fn fixture_with_native_selection(
             },
         }),
         readiness: Vec::new(),
+        pq_readiness: Vec::new(),
         outcome: None,
     };
     for (index, signer) in signers.iter().enumerate() {
@@ -276,7 +277,7 @@ fn successor_authorization(
     authorization
 }
 
-fn outcome(fixture: &Fixture, activate: bool) -> ValidatorEpochAuthorizationV1 {
+pub(crate) fn outcome(fixture: &Fixture, activate: bool) -> ValidatorEpochAuthorizationV1 {
     let credentials = fixture.transition.credentials.as_ref().unwrap();
     ValidatorEpochAuthorizationV1 {
         epoch: 2,
@@ -307,6 +308,165 @@ fn outcome(fixture: &Fixture, activate: bool) -> ValidatorEpochAuthorizationV1 {
         },
         ..fixture.authorization
     }
+}
+
+#[test]
+fn frozen_owner_can_submit_proof_with_only_pending_global_custody() {
+    let mut world = World::new();
+    let key = KeyPair::from_seed(vec![7; 32], Algorithm::BlsNormal);
+    let peer = PeerId::new(key.public_key().clone());
+    let owner = AccountId::new(key.public_key().clone());
+    let escrow = iroha_data_model::asset::AssetId::new(
+        SumeragiNposParameters::default().xor_asset_definition_id,
+        owner.clone(),
+    );
+    let record = |lane_id| PublicLaneValidatorRecord {
+        lane_id,
+        validator: owner.clone(),
+        peer_id: peer.clone(),
+        stake_account: owner.clone(),
+        total_stake: Quantity::zero(),
+        self_stake: Quantity::zero(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::Exiting(100),
+        activation_height: 1,
+        election_exit_height: Some(10),
+        deactivation_height: None,
+    };
+    let foreign = (LaneId::new(17), owner.clone());
+    world
+        .public_lane_validators
+        .insert(foreign.clone(), record(foreign.0));
+    world
+        .public_lane_stake_custody
+        .insert(foreign, (escrow.clone(), Quantity::one()));
+    assert!(!owns_validator(&world.view(), &owner, &peer));
+    let global = (LaneId::SINGLE, owner.clone());
+    world
+        .public_lane_validators
+        .insert(global.clone(), record(global.0));
+    assert!(!owns_validator(&world.view(), &owner, &peer));
+    world
+        .public_lane_stake_custody
+        .insert(global, (escrow, Quantity::one()));
+    assert!(owns_validator(&world.view(), &owner, &peer));
+}
+
+#[test]
+fn certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat() {
+    let mut fixture = fixture(7);
+    let mut updates = StakingBoundaryUpdates {
+        validators: Vec::new(),
+        shares: Vec::new(),
+    };
+    for seat in &fixture.transition.preparation.committee {
+        let owner = AccountId::new(seat.validator.public_key().clone());
+        fixture.world.public_lane_validators.insert(
+            (LaneId::SINGLE, owner.clone()),
+            PublicLaneValidatorRecord {
+                lane_id: LaneId::SINGLE,
+                validator: owner.clone(),
+                peer_id: seat.validator.clone(),
+                stake_account: owner,
+                total_stake: 1_000_u64.into(),
+                self_stake: 1_000_u64.into(),
+                metadata: Metadata::default(),
+                status: PublicLaneValidatorStatus::Active,
+                activation_height: 1,
+                election_exit_height: None,
+                deactivation_height: None,
+            },
+        );
+    }
+    fixture.transition.readiness.remove(1);
+    let missing = fixture.transition.preparation.committee[1]
+        .validator
+        .clone();
+    stage_missed_readiness(&fixture.world.view(), &fixture.transition, &mut updates);
+    assert!(
+        updates.validators.is_empty(),
+        "the preparation is not yet terminal"
+    );
+    fixture.transition.outcome = Some(outcome(&fixture, false));
+    verify_progress(&fixture.world.view(), &fixture.transition).unwrap();
+    let mut unprepared = fixture.transition.clone();
+    unprepared.readiness.clear();
+    unprepared.credentials = None;
+    stage_missed_readiness(&fixture.world.view(), &unprepared, &mut updates);
+    assert!(
+        updates.validators.is_empty(),
+        "no individual challenge was issued"
+    );
+    stage_missed_readiness(&fixture.world.view(), &fixture.transition, &mut updates);
+    assert_eq!(updates.validators.len(), 1);
+    let (key, mut waiting) = updates.validators.pop().unwrap();
+    assert_eq!(waiting.peer_id, missing);
+    assert_eq!(
+        waiting.status,
+        PublicLaneValidatorStatus::AwaitingReadiness(2)
+    );
+    assert!(waiting.deactivation_height.is_none());
+    fixture
+        .world
+        .validator_committee_transitions
+        .insert(2, fixture.transition.clone());
+    fixture
+        .world
+        .public_lane_validators
+        .insert(key.clone(), waiting.clone());
+    validate_persisted_progress(&fixture.world.view()).unwrap();
+    assert_eq!(
+        readiness_cutoff_height(&fixture.world.view(), &waiting, 2).unwrap(),
+        20
+    );
+    let mut wrong_seat = waiting.clone();
+    wrong_seat.peer_id = fixture.transition.preparation.committee[0]
+        .validator
+        .clone();
+    fixture
+        .world
+        .public_lane_validators
+        .insert(key.clone(), wrong_seat);
+    assert!(validate_persisted_progress(&fixture.world.view()).is_err());
+
+    // A new draw two epochs later is possible after fresh consent. It
+    // permanently rules out restoring the old suspension and reusing its hash.
+    let preparing = successor_authorization(
+        &fixture.transition.outcome.unwrap(),
+        &fixture.incumbent,
+        40,
+        fixture.authorization.beacon,
+        ValidatorEpochDecisionV1::Retain,
+        [0; 32],
+    );
+    let mut later = unprepared;
+    later.outcome = None;
+    later.preparation.selection_epoch = 2;
+    later.preparation.selection_height = 30;
+    later.preparation.target_epoch = 4;
+    later.preparation.first_height = 41;
+    later.preparation.last_height = 50;
+    later.preparation.preparing_authorization_id = preparing.authorization_id().unwrap();
+    later
+        .preparation
+        .validate_against_preparing_authorization(&preparing)
+        .unwrap();
+    fixture
+        .world
+        .validator_committee_transitions
+        .insert(4, later);
+    fixture
+        .world
+        .public_lane_validators
+        .insert(key.clone(), waiting.clone());
+    assert!(
+        matches!(validate_persisted_progress(&fixture.world.view()),
+            Err(reason) if reason.contains("predates a later selection")),
+        "a new draw must supersede an earlier readiness suspension"
+    );
+    waiting.status = PublicLaneValidatorStatus::Active;
+    fixture.world.public_lane_validators.insert(key, waiting);
+    validate_persisted_progress(&fixture.world.view()).unwrap();
 }
 
 #[test]
@@ -555,7 +715,7 @@ fn committee_retention_extends_exit_and_pending_unbond_liability() {
             stake_account: owner.clone(),
             total_stake: Quantity::zero(),
             self_stake: Quantity::zero(),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Exiting(0),
             activation_height: 1,
             election_exit_height: Some(21),
@@ -569,12 +729,14 @@ fn committee_retention_extends_exit_and_pending_unbond_liability() {
             lane_id: key.0,
             validator: owner.clone(),
             staker: owner,
+            lots: Default::default(),
             bonded: Quantity::zero(),
             metadata: Metadata::default(),
             pending_unbonds: std::collections::BTreeMap::from([(
                 request,
                 PublicLaneUnbonding {
                     request_id: request,
+                    lots: [(1, Quantity::from(100u64))].into(),
                     amount: Quantity::from(100u64),
                     release_at_ms: 0,
                     slashable_through_height: 20,
@@ -583,6 +745,21 @@ fn committee_retention_extends_exit_and_pending_unbond_liability() {
             )]),
         },
     );
+    let self_key = (key.0, key.1.clone(), key.1.clone());
+    let mut nomination = fixture
+        .world
+        .public_lane_stake_shares
+        .view()
+        .get(&self_key)
+        .unwrap()
+        .clone();
+    nomination.staker = iroha_test_samples::BOB_ID.clone();
+    nomination.metadata = crate::smartcontracts::isi::staking::tests::delegation_fixture_terms();
+    let nominator_key = (key.0, key.1.clone(), nomination.staker.clone());
+    fixture
+        .world
+        .public_lane_stake_shares
+        .insert(nominator_key.clone(), nomination);
     let mut parameters = crate::state::parameter_cell_block_for_testing(&fixture.world)
         .expect("funded original parameter-only fixture block");
     crate::state::set_parameter_cell_for_testing(
@@ -628,6 +805,21 @@ fn committee_retention_extends_exit_and_pending_unbond_liability() {
     assert!(
         retained.validators.is_empty(),
         "retention must not close the tenure"
+    );
+    assert_eq!(
+        retained.shares.len(),
+        1,
+        "retention extends only the operator"
+    );
+    assert_eq!(retained.shares[0].0, self_key);
+    let shares = fixture.world.public_lane_stake_shares.view();
+    let departing = &shares.get(&nominator_key).unwrap().pending_unbonds[&request];
+    assert_eq!(
+        (
+            departing.slashable_through_height,
+            departing.liability_release_height
+        ),
+        (20, 23)
     );
     let pending = &retained.shares[0].1.pending_unbonds[&request];
     assert_eq!(

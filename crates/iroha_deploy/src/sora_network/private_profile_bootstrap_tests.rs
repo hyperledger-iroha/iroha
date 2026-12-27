@@ -20,12 +20,6 @@ fn private_profiles_seed_exact_sns_owners_and_least_privilege_permissions() {
             dataspace_id: LOCALNET_CBUAE_ALIAS_DATASPACE_ID,
             domains: &[],
         },
-        Case {
-            profile: SoraProfile::PrivateBpng,
-            alias: "bpng",
-            dataspace_id: LOCALNET_BPNG_DATASPACE_ID,
-            domains: BPNG_BOOTSTRAP_DOMAINS,
-        },
     ] {
         let seed = format!("private-profile-sns-bootstrap-{}", case.alias);
         let opts = NetworkOptions {
@@ -441,7 +435,6 @@ fn private_profiles_stage_and_sign_role_based_restricted_read_bootstrap() {
     for (profile, alias, base_api_port, base_p2p_port) in [
         (SoraProfile::PrivateSbp, "sbp", 39_080, 43_337),
         (SoraProfile::PrivateCbuae, "cbuae", 49_080, 53_337),
-        (SoraProfile::PrivateBpng, "bpng", 29_080, 33_337),
     ] {
         let temp = crate::sora_network::localnet_test_helpers::private_tempdir()
             .expect("create private-profile signing directory");
@@ -484,8 +477,7 @@ fn private_profiles_stage_and_sign_role_based_restricted_read_bootstrap() {
                 Some(false),
                 "localnet must explicitly preserve disabled embedded SoraFS storage when --sora is applied"
             );
-            let expected_sorafs_dir = fs::canonicalize(&opts.out_dir)
-                .expect("canonical private-profile output directory")
+            let expected_sorafs_dir = generated_root(&opts.out_dir)
                 .join("state")
                 .join(format!("peer{peer_index}"))
                 .join("sorafs");
@@ -522,18 +514,18 @@ fn private_profiles_stage_and_sign_role_based_restricted_read_bootstrap() {
 }
 
 #[test]
-fn private_bpng_profile_rejects_public_taira_before_writing() {
+fn private_profile_rejects_public_taira_before_writing() {
     let temp = crate::sora_network::localnet_test_helpers::private_tempdir()
-        .expect("create BPNG output parent");
+        .expect("create private output parent");
     let opts = NetworkOptions {
-        sora_profile: SoraProfile::PrivateBpng,
+        sora_profile: SoraProfile::PrivateSbp,
         peers: NonZeroU16::new(4).expect("non-zero"),
         seed: None,
         bind_host: DEFAULT_PUBLIC_HOST.to_owned(),
         public_host: DEFAULT_PUBLIC_HOST.to_owned(),
         base_api_port: 29_080,
         base_p2p_port: 33_337,
-        out_dir: temp.path().join("bpng"),
+        out_dir: temp.path().join("sbp"),
         block_cadence_ms: None,
     };
     let error = generate_network_with_chain(
@@ -542,7 +534,7 @@ fn private_bpng_profile_rejects_public_taira_before_writing() {
         Some(PUBLIC_TAIRA_CHAIN_ID),
         None,
     )
-    .expect_err("a local BPNG preset must not become public Taira allocation");
+    .expect_err("a local private preset must not become public Taira allocation");
     assert!(error.to_string().contains("Nexus Sora profile"));
     assert!(!opts.out_dir.exists());
 }

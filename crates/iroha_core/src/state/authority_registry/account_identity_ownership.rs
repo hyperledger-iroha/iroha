@@ -9,7 +9,7 @@ use super::{borrowed_controller_work::prepay_account_id, original_images::RawSto
 use crate::state::World;
 use iroha_crypto::Hash;
 use iroha_data_model::{
-    account::{AccountId, AccountValue, OpaqueAccountId},
+    account::{AccountId, AccountValue, OpaqueAccountId, commitment::ACCOUNT_ID_LEN},
     nexus::UniversalAccountId,
 };
 #[cfg(test)]
@@ -68,11 +68,11 @@ impl From<PublicationPreparationError<Infallible>> for IdentityOwnershipError {
     }
 }
 
-/// Local reference for one Single Ed25519 account, one UAID and one opaque id.
-/// Both original images cost 2 * (264 + 134 + 200) without undo. Wider keys,
-/// longer member vectors and quadratic cuts may need a larger local allowance;
-/// this is never a controller, row, gas, ledger or identifier validity limit.
-pub(super) const ACCOUNT_IDENTITY_WORK_PER_ROW: u64 = 2 * (264 + 134 + 200);
+/// Local reference for one 50-byte account ID, one UAID and one opaque ID.
+/// Each image without undo pays for the account, UAID and opaque scans.
+/// Longer opaque lists and quadratic scans may need a larger local allowance.
+pub(super) const ACCOUNT_IDENTITY_WORK_PER_ROW: u64 =
+    2 * (10 + 6 * ACCOUNT_ID_LEN as u64 + 12 * Hash::LENGTH as u64);
 
 struct Work(u64);
 impl Work {

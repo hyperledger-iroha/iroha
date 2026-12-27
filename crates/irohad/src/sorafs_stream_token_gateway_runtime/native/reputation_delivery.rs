@@ -19,29 +19,26 @@ impl NativeGateway {
         original: &Record,
         deadline: Instant,
         may_submit: bool,
+        admission: Option<Verified>,
     ) -> Result<DeliveryStep, Error> {
         self.check_deadline(deadline)?;
-        let prepared = begin_stream_token_reputation_delivery_v1(
-            self.state.clone(),
-            *self.state.network_id_ref(),
-            self.qualification,
-            self.transactions.operator().clone(),
-            self.transactions.observer().clone(),
-            *original,
-            deadline,
-        )
-        .map_err(observation_error)?;
-        let signed = self
-            .transactions
-            .sign(prepared.instruction(), true, deadline)?;
-        let pending =
-            complete_binding(prepared.bind_signed_transaction(signed)).map_err(binding_error)?;
-        self.transactions
-            .submit_and_wait(pending.signed_transaction(), pending.deadline())?;
-        let proof = complete_check(pending.verify_finalized(|| self.time()), |failure| {
-            failure.into_pending().verify_finalized(|| self.time())
-        })
-        .map_err(verification_error)?;
+        let proof = if let Some(proof) = admission {
+            // The signed Pending poll normally advanced State. Core returns the original
+            // signed Admission for fresh verification before entering the signing callback.
+            proof
+        } else {
+            let prepared = begin_stream_token_reputation_delivery_v1(
+                self.state.clone(),
+                *self.state.network_id_ref(),
+                self.qualification,
+                self.transactions.operator().clone(),
+                self.transactions.observer().clone(),
+                *original,
+                deadline,
+            )
+            .map_err(observation_error)?;
+            self.complete_prepared_check(prepared)?
+        };
         // A failed source recheck returns before this callback runs. A retry re-verifies the
         // same signed Check; signing the Append is entered once, only after the final fence.
         let consume = |proof: Verified| {
@@ -72,14 +69,13 @@ impl NativeGateway {
         self.check_deadline(deadline)?;
         Ok(step)
     }
-}
-
-impl StreamTokenReputationDeliveryV1 for NativeGateway {
-    fn configured_qualification(&self) -> Qualification {
-        self.qualification
-    }
-    fn deliver(&self, record: &Record, deadline: Instant) -> Result<(), Error> {
-        let step = self.delivery_step(record, deadline, true)?;
+    fn deliver_original(
+        &self,
+        record: &Record,
+        deadline: Instant,
+        admission: Option<Verified>,
+    ) -> Result<(), Error> {
+        let step = self.delivery_step(record, deadline, true, admission)?;
         let submitted = match step {
             DeliveryStep::Closed => return self.check_deadline(deadline),
             DeliveryStep::Append(signed) => self
@@ -92,10 +88,38 @@ impl StreamTokenReputationDeliveryV1 for NativeGateway {
         };
         // Even an ambiguous queue result may have committed. Recover only this original source;
         // never sign or submit another Append during this call, and never renew its deadline.
-        match self.delivery_step(record, deadline, false) {
+        match self.delivery_step(record, deadline, false, None) {
             Ok(DeliveryStep::Closed) => self.check_deadline(deadline),
             Ok(_) => Err(Error::Ambiguous),
             Err(error) => Err(submitted.err().unwrap_or(error)),
         }
+    }
+}
+
+impl StreamTokenReputationDeliveryV1 for NativeGateway {
+    fn configured_qualification(&self) -> Qualification {
+        self.qualification
+    }
+    fn deliver(&self, record: &Record, deadline: Instant) -> Result<(), Error> {
+        self.deliver_original(record, deadline, None)
+    }
+    fn deliver_from_admission(
+        &self,
+        request: &Request,
+        record: &Record,
+        deadline: Instant,
+        proof: Verified,
+    ) -> Result<(), Error> {
+        self.check_deadline(deadline)?;
+        if proof.deadline() != deadline
+            || !proof.matches_source(
+                &self.state,
+                &self.expected(Selector::Admission(request.clone())),
+            )
+            || !matches!(proof.readback(), VerifiedReadback::Admission(result) if &result.record == record)
+        {
+            return Err(Error::SubstitutedOutcome);
+        }
+        self.deliver_original(record, deadline, Some(proof))
     }
 }

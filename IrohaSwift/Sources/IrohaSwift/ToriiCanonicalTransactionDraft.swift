@@ -110,8 +110,7 @@ struct ToriiCanonicalTransactionDraft {
     equals accountId: String,
     context: String
   ) throws {
-    let expected = try AccountAddress.parseEncoded(accountId)
-      .compactNoritoAccountControllerPayload()
+    let expected = try AccountIdCodec.encode(AccountAddress.parseEncoded(accountId))
     guard payload.authority == expected else {
       throw ToriiClientError.invalidPayload(
         "\(context) changed the requested transaction authority."
@@ -124,35 +123,35 @@ struct ToriiCanonicalTransactionDraft {
     publicKey: Data,
     signature: Data
   ) throws -> DetachedTransactionFinalizationResult {
+    let payloadSigningHash = IrohaHash.hash(transactionPayload)
     guard publicKey.count == 32,
       signature.count == 64,
       let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
-      key.isValidSignature(signature, for: IrohaHash.hash(transactionPayload))
+      key.isValidSignature(signature, for: payloadSigningHash)
     else {
       throw ToriiClientError.invalidPayload(
         "detached signature is not a valid Ed25519 signature of the exact transaction payload."
       )
     }
 
-    var signatureBytes = CompactNoritoWriter()
-    signatureBytes.writeUInt64LE(UInt64(signature.count))
-    signatureBytes.writeByteFields(signature)
-    var signatureSet = CompactNoritoWriter()
-    signatureSet.writeField(signatureBytes.data)
-    var signed = CompactNoritoWriter()
-    signed.writeField(signatureSet.data)
-    signed.writeField(transactionPayload)
-    signed.writeField(Data([0]))
-    var versioned = Data([1])
-    versioned.append(signed.data)
+    // The signed transaction carries the signer key as its authority witness, which must
+    // build the payload's authority (`specs/account_id_commitment.md` section 5.2).
+    let envelope: SignedTransactionEnvelope
+    do {
+      envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+        transactionPayload: transactionPayload,
+        signature: signature,
+        authorityWitness: .single(algorithm: .ed25519, publicKey: publicKey)
+      )
+    } catch {
+      throw ToriiClientError.invalidPayload(
+        "detached signer key does not build the transaction authority."
+      )
+    }
 
-    var entrypoint = CompactNoritoWriter()
-    entrypoint.writeUInt32LE(0)
-    entrypoint.writeField(transactionPayload)
-    let payloadSigningHash = IrohaHash.hash(transactionPayload)
-    let transactionHash = IrohaHash.hash(entrypoint.data)
+    let transactionHash = envelope.transactionHash
     return DetachedTransactionFinalizationResult(
-      signedTransaction: versioned,
+      signedTransaction: envelope.norito,
       finalization: DetachedTransactionFinalization(
         payloadSigningHash: payloadSigningHash,
         transactionHash: transactionHash,
@@ -221,9 +220,12 @@ struct ToriiCanonicalTransactionDraft {
   /// Inspect one bare `SignedTransaction` in the layout its owner names.
   ///
   /// The bytes must be the exact canonical encoding of one Ed25519 signature,
-  /// one payload and no attachments in `layout`, and the signature must verify
-  /// over the Iroha hash of the payload bytes of that layout. A transaction of
-  /// another layout is refused: nothing here infers or retries a layout.
+  /// one payload, no multisig bundle and a single-key Ed25519 authority witness
+  /// in `layout`. The witness must build the payload's authority
+  /// (`specs/account_id_commitment.md` sections 5.2 and 5.3), and the signature
+  /// must verify under the witness key over the Iroha hash of the payload bytes
+  /// of that layout. A transaction of another layout is refused: nothing here
+  /// infers or retries a layout.
   static func inspectSignedTransaction(
     _ signedTransaction: Data,
     layout: NoritoWireLayout,
@@ -238,15 +240,16 @@ struct ToriiCanonicalTransactionDraft {
     var reader = CanonicalNoritoReader(data: signedTransaction)
     let signatureWrapper = try reader.readField(layout: layout)
     let transactionPayload = try reader.readField(layout: layout)
-    let attachments = try reader.readField(layout: layout)
+    let multisigSignatures = try reader.readField(layout: layout)
+    let authorityWitness = try reader.readField(layout: layout)
     guard reader.remaining() == 0,
-      attachments == Data([0]),
+      multisigSignatures == Data([0]),
       !signatureWrapper.isEmpty,
       !transactionPayload.isEmpty,
       transactionPayload.count <= maximumTransactionPayloadBytes
     else {
       throw ToriiClientError.invalidPayload(
-        "\(context) must contain exactly one signature, one payload, and no attachments."
+        "\(context) must contain exactly one signature, one payload, no multisig bundle and one authority witness."
       )
     }
     let signature = try decodeEd25519Signature(
@@ -260,11 +263,21 @@ struct ToriiCanonicalTransactionDraft {
       context: context,
       layout: layout
     )
-    let signerPublicKey = try decodeEd25519Authority(
-      payload.authority,
-      context: "\(context).authority",
-      layout: layout
-    )
+    let witness: AuthorityWitness
+    do {
+      witness = try AuthorityWitness.decode(authorityWitness, layout: layout)
+    } catch {
+      throw ToriiClientError.invalidPayload("\(context).authority_witness is not one canonical witness.")
+    }
+    guard case let .single(algorithm, signerPublicKey) = witness,
+      algorithm == .ed25519,
+      Ed25519PublicKeyAdmission.isValidPublicKey(signerPublicKey)
+    else {
+      throw ToriiClientError.invalidPayload("\(context).authority_witness must be one Ed25519 key.")
+    }
+    guard AccountIdCodec.binds(witness, authorityPayload: payload.authority, layout: layout) else {
+      throw ToriiClientError.invalidPayload("\(context).authority_witness does not build the authority.")
+    }
     guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: signerPublicKey),
       key.isValidSignature(signature, for: IrohaHash.hash(transactionPayload))
     else {
@@ -277,9 +290,10 @@ struct ToriiCanonicalTransactionDraft {
     canonicalSigned.writeField(signatureWrapper)
     canonicalSigned.writeField(transactionPayload)
     canonicalSigned.writeField(Data([0]))
+    canonicalSigned.writeField(witness.encode(layout: layout))
     guard canonicalSigned.data == signedTransaction else {
       throw ToriiClientError.invalidPayload(
-        "\(context) is not one canonical fixed-V1 signed transaction."
+        "\(context) is not a canonical signed transaction."
       )
     }
     return InspectedSignedTransaction(
@@ -418,12 +432,12 @@ struct ToriiCanonicalTransactionDraft {
       throw ToriiClientError.invalidPayload(
         "\(context) attachments must use the exact None encoding.")
     }
-    guard AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
+    guard AccountIdCodec.isCanonical(
       authority,
       layout: layout
     ) else {
       throw ToriiClientError.invalidPayload(
-        "\(context) authority is not one canonical AccountId controller."
+        "\(context) authority is not one canonical AccountId."
       )
     }
     let networkId = try decodeNetworkDomain(domain, context: context, layout: layout)
@@ -501,35 +515,6 @@ struct ToriiCanonicalTransactionDraft {
       )
     }
     return signature
-  }
-
-  static func decodeEd25519Authority(
-    _ bytes: Data,
-    context: String,
-    layout: NoritoWireLayout = .compact
-  ) throws -> Data {
-    var authority = ToriiVerifyingKeyCompactReader(bytes, layout: layout)
-    guard try authority.takeEnumTag("\(context).kind") == 0 else {
-      throw ToriiClientError.invalidPayload("\(context) must be one single-key authority.")
-    }
-    let encodedController = try authority.takeField("\(context).controller")
-    guard authority.isFinished else {
-      throw ToriiClientError.invalidPayload("\(context) contains trailing fields.")
-    }
-    let controller = try decodeConstVec(
-      encodedController,
-      exactCount: 1 + Ed25519PublicKeyAdmission.publicKeyLength,
-      context: "\(context).controller",
-      layout: layout
-    )
-    guard controller.first == SigningAlgorithm.ed25519.noritoDiscriminant else {
-      throw ToriiClientError.invalidPayload("\(context) must use Ed25519.")
-    }
-    let publicKey = Data(controller.dropFirst())
-    guard Ed25519PublicKeyAdmission.isValidPublicKey(publicKey) else {
-      throw ToriiClientError.invalidPayload("\(context) carries an invalid Ed25519 key.")
-    }
-    return publicKey
   }
 
   private static func decodeConstVec(

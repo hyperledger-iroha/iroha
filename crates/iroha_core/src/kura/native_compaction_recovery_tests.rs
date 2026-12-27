@@ -44,8 +44,10 @@ fn exact_compaction_stage_restores_missing_live_data_or_index() {
         let data_temp = store.eviction_compaction_data_path();
         let index_temp = store.eviction_compaction_index_path();
         for (path, bytes) in [(&data_temp, &first_wire), (&index_temp, &index_wire)] {
-            std::fs::write(path, bytes).unwrap();
-            std::fs::File::open(path).unwrap().sync_all().unwrap();
+            // Windows requires a writable handle for FlushFileBuffers.
+            let mut staged = std::fs::File::create(path).unwrap();
+            staged.write_all(bytes).unwrap();
+            staged.sync_all().unwrap();
         }
         store.write_da_block_bytes(2, &second_wire).unwrap();
         let (data_len, data_digest) = BlockStore::eviction_file_digest(&data_temp).unwrap();

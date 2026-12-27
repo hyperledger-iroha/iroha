@@ -684,9 +684,9 @@ pub fn configured_initial_genesis_state(
         .0
         .external_transactions()
         .next()
-        .and_then(|transaction| transaction.authority().try_signatory())
+        .map(|transaction| transaction.authority())
+        .filter(|authority| authority.class() == iroha_data_model::account::AccountClass::SingleKey)
         .cloned()
-        .map(AccountId::new)
         .ok_or_else(|| {
             eyre!("prepared genesis authority must be one canonical single-key account")
         })?;
@@ -1370,8 +1370,13 @@ mod tests {
             Some(1_700_000_000_000),
         )
         .unwrap();
-        let (mut state, _, _) = configured_initial_genesis_state(&raw, None, &provisional)
+        let (mut state, _, authority) = configured_initial_genesis_state(&raw, None, &provisional)
             .expect("construct the actual fresh-node World and State");
+        assert_eq!(
+            authority,
+            AccountId::new(key.public_key().clone()),
+            "the staged authority is the single-key genesis signer"
+        );
         let original = state.ivm_execution_budget();
         let reserved = original.reserved_bytes();
         assert!(

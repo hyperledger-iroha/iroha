@@ -118,10 +118,30 @@ public enum PetalWorkKind
 /// <param name="Count">The bands read for <see cref="PetalWorkKind.Bands"/>; one otherwise.</param>
 public readonly record struct PetalWork(PetalWorkKind Kind, int Count = 1);
 
+/// <summary>Display state after one camera capture.</summary>
+public enum PetalScanPhase
+{
+    /// <summary>No card located.</summary>
+    Searching,
+
+    /// <summary>Card located, awaiting a checked beacon.</summary>
+    Synchronizing,
+
+    /// <summary>Locked to a stream, gathering independent atoms.</summary>
+    Receiving,
+
+    /// <summary>Locked, but rank has stopped growing.</summary>
+    Stalled,
+
+    /// <summary>Payload recovered and verified against its CRC.</summary>
+    Complete,
+}
+
 /// <summary>The result of offering one camera frame.</summary>
 public sealed class PetalScanOutcome
 {
     internal PetalScanOutcome(
+        PetalScanPhase phase,
         PetalDecodeError? error,
         string lanes,
         string merged,
@@ -130,6 +150,7 @@ public sealed class PetalScanOutcome
         PetalProgress progress,
         PetalCompletedPayload? completed)
     {
+        Phase = phase;
         Error = error;
         Lanes = lanes;
         Merged = merged;
@@ -138,6 +159,20 @@ public sealed class PetalScanOutcome
         Progress = progress;
         Completed = completed;
     }
+
+    /// <summary>Display state after this capture.</summary>
+    public PetalScanPhase Phase { get; }
+
+    /// <summary>Framing guidance. Applications can localize this using <see cref="Phase"/>.</summary>
+    public string Guidance => Phase switch
+    {
+        PetalScanPhase.Searching => "Fit all four blossoms in view.",
+        PetalScanPhase.Synchronizing => "Hold the card steady and in focus.",
+        PetalScanPhase.Receiving => "Keep the card in view.",
+        PetalScanPhase.Stalled => "Adjust the angle to avoid glare and bring the whole card into focus.",
+        PetalScanPhase.Complete => "Transfer verified.",
+        _ => throw new InvalidOperationException("Unknown scan phase."),
+    };
 
     /// <summary>
     /// Why the frame produced nothing, when it did not.
@@ -189,7 +224,7 @@ public sealed class PetalScanOutcome
 /// pose is older than <see cref="TrackWindowMilliseconds"/>.
 /// </para>
 /// <para>
-/// A camera sees each shown frame two to four times, and noise, display banding or
+/// A camera can capture a recovery card several times, and noise, display banding or
 /// hand shake can cost every one of those captures a field lane. When a capture reads
 /// some lane but not every field lane, the session keeps its
 /// <see cref="PetalFieldEvidence"/> under the shown frame its decoded lane headers name
@@ -217,16 +252,12 @@ public sealed class PetalScanOutcome
 /// the bands, or too blurred for their glyphs and polarity).
 /// </para>
 /// <para>
-/// The bands go first. A capture whose bands read a kana lane tries the turn lanes too only when it
-/// has time to spare: when the work it has done (finding or following the code, a merge, the bands)
-/// and what the session's last turn try took fit together in <see cref="CaptureBudgetMilliseconds"/>,
-/// a 30 fps camera's frame time (before the first turn try, twice the work done stands in for it).
-/// Otherwise the turn lanes of that shown frame wait for its next capture. On a slow phone core a
-/// turn try costs five tracked decodes and a band try one, so reading both on one capture overran the
-/// time a frame is shown at 12 fps and the session missed the next shown frames; a fast decoder reads
-/// both at once, which matters when its camera gives it few frames a second. A band try that reads
-/// nothing (bands out of view, too blurred, or a torn capture) leaves the turn lanes to the same
-/// capture.
+/// The bands go first. A capture that reads no band can try turns immediately.
+/// Otherwise, tracked captures can use 90% of the shorter of the last two capture
+/// intervals, with <see cref="CaptureBudgetMilliseconds"/> as a baseline. Three
+/// steady intervals allow up to 95% of the shortest, capped at 180 ms. An
+/// occasional turn read can span two intervals if the next capture's base work
+/// still fits. Verified payloads need no more repair lanes.
 /// </para>
 /// <para>
 /// The session times its work on the monotonic clock (<see cref="Stopwatch"/>); a work cost given to
@@ -243,6 +274,9 @@ public sealed class PetalScanSession
 {
     /// <summary>How long (in milliseconds) a decoded pose stays usable for tracking the next frames.</summary>
     public const long TrackWindowMilliseconds = 500;
+
+    /// <summary>Delay before guiding a user to reframe when rank stops advancing.</summary>
+    public const long StallMilliseconds = 1_500;
 
     /// <summary>Shown frames whose captures are held for merging.</summary>
     public const int MergeWindow = 6;
@@ -263,9 +297,7 @@ public sealed class PetalScanSession
     public const int KanaBackoff = 8;
 
     /// <summary>
-    /// The time a capture's work may take in milliseconds, turn lanes included, for a capture whose
-    /// bands read a lane to try the turn lanes too: a 30 fps camera's frame time, so a decoder that
-    /// keeps to it misses no camera frame.
+    /// Baseline for optional turn reads after a band succeeds, in milliseconds.
     /// </summary>
     public const double CaptureBudgetMilliseconds = 1000.0 / 30.0;
 
@@ -276,6 +308,7 @@ public sealed class PetalScanSession
     private long? startedMs;
     private long progressMs;
     private int lastRank;
+    private bool captureAccepted = true;
     private uint frames;
     private uint located;
     private uint readable;
@@ -302,6 +335,10 @@ public sealed class PetalScanSession
 
     /// <summary>What the last turn try cost, in milliseconds.</summary>
     private double? turnCostMs;
+    private long? lastCaptureMs;
+    private ulong lastGapMs;
+    private ulong olderGapMs;
+    private bool triedTurns;
 
     /// <summary>Creates a session.</summary>
     /// <param name="limits">Limits; <see cref="PetalScanLimits.Default"/> when omitted.</param>
@@ -333,11 +370,42 @@ public sealed class PetalScanSession
     public void Reset()
     {
         assembler.Reset();
-        startedMs = null;
-        lastRank = 0;
         lastPose = null;
+        lastCaptureMs = null;
+        lastGapMs = 0;
+        olderGapMs = 0;
+        triedTurns = false;
+        ForgetStream();
+    }
+
+    private void ForgetStream()
+    {
+        startedMs = null;
+        progressMs = 0;
+        lastRank = 0;
+        captureAccepted = true;
         held.Clear();
         ForgetTurns();
+    }
+
+    /// <summary>Records the current interval and returns the optional turn budget in milliseconds.
+    /// A single missed capture cannot raise it. Three regular intervals can reclaim up to
+    /// five percentage points, less the observed timing spread.</summary>
+    internal double ObserveCadence(long nowMilliseconds, bool followed)
+    {
+        var gap = lastCaptureMs is { } last ? Elapsed(nowMilliseconds, last) : 0UL;
+        gap = gap <= TrackWindowMilliseconds ? Math.Min(200UL, gap) : 0UL;
+        var shorter = Math.Min(lastGapMs, gap);
+        var shortest = Math.Min(olderGapMs, shorter);
+        var spread = Math.Max(olderGapMs, Math.Max(lastGapMs, gap)) - shortest;
+        olderGapMs = lastGapMs;
+        lastGapMs = gap;
+        lastCaptureMs = nowMilliseconds;
+        if (!followed)
+            return CaptureBudgetMilliseconds;
+
+        var steady = Math.Min(180.0, 0.95 * shortest - spread);
+        return Math.Max(CaptureBudgetMilliseconds, Math.Max(0.90 * shorter, steady));
     }
 
     /// <summary>Offers one camera luma plane captured at monotonic time <paramref name="nowMilliseconds"/>.</summary>
@@ -354,6 +422,7 @@ public sealed class PetalScanSession
             Reset();
         }
 
+        var turnsBefore = turnTries;
         frames++;
         var pushStarted = Stopwatch.GetTimestamp();
         var followed = lastPose is not null && Elapsed(nowMilliseconds, lastPoseMs) <= TrackWindowMilliseconds
@@ -361,6 +430,7 @@ public sealed class PetalScanSession
             : null;
         if (followed is not null)
             tracked++;
+        var budget = ObserveCadence(nowMilliseconds, followed is not null);
         var result = followed is not null ? PetalDecodeResult.Ok(followed) : PetalDecoder.Decode(image, Limits.Decode);
         var lanes = string.Empty;
         var merged = string.Empty;
@@ -376,31 +446,36 @@ public sealed class PetalScanSession
             var spent = Cost(new PetalWork(followed is not null ? PetalWorkKind.Track : PetalWorkKind.Search), pushStarted);
             var mergesBefore = merges;
             var partStarted = Stopwatch.GetTimestamp();
-            merged = Merge(image, result.Frame);
+            if (captureAccepted)
+                merged = Merge(image, result.Frame);
             if (merges > mergesBefore)
                 spent += Cost(new PetalWork(PetalWorkKind.Merge), partStarted);
-            var bandsBefore = kanaTries;
-            partStarted = Stopwatch.GetTimestamp();
-            kanaLanesRead = Kana(image, result.Frame);
-            var bands = (int)(kanaTries - bandsBefore);
-            if (bands > 0)
-                spent += Cost(new PetalWork(PetalWorkKind.Bands, bands), partStarted);
-            // a capture whose bands read a lane tries the turn lanes only with time to spare (see the
-            // class remarks)
-            if (kanaLanesRead.Length == 0)
+            // A rejected identity can share the active stream's short tag.
+            if (captureAccepted && !assembler.Progress.Complete)
             {
-                turnedLanes = Turn(image, result.Frame);
-            }
-            else if (spent + (turnCostMs ?? 2 * spent) <= CaptureBudgetMilliseconds)
-            {
-                var triesBefore = turnTries;
-                turnedLanes = Turn(image, result.Frame);
-                if (turnTries > triesBefore)
-                    spareTurns++;
+                var bandsBefore = kanaTries;
+                partStarted = Stopwatch.GetTimestamp();
+                kanaLanesRead = Kana(image, result.Frame);
+                var bands = (int)(kanaTries - bandsBefore);
+                if (bands > 0)
+                    spent += Cost(new PetalWork(PetalWorkKind.Bands, bands), partStarted);
+                var estimate = turnCostMs ?? 2 * spent;
+                // Reserve time for the next capture and never borrow twice in succession.
+                var fitsPair = budget > CaptureBudgetMilliseconds && !triedTurns
+                    && spent + estimate <= 1.5 * budget && 2 * spent + estimate <= 2 * budget;
+                if (!assembler.Progress.Complete &&
+                    (kanaLanesRead.Length == 0 || spent + estimate <= budget || fitsPair))
+                {
+                    turnedLanes = Turn(image, result.Frame);
+                    if (kanaLanesRead.Length != 0 && turnTries > turnsBefore)
+                        spareTurns++;
+                }
             }
         }
 
-        if (result.Error is not (PetalDecodeError.NoFinders or PetalDecodeError.UnsupportedImage))
+        triedTurns = turnTries > turnsBefore;
+        var found = result.Error is not (PetalDecodeError.NoFinders or PetalDecodeError.UnsupportedImage);
+        if (found)
             located++;
         var progress = assembler.Progress;
         if (progress.Rank > lastRank || (progress.Meta is not null && startedMs is null))
@@ -410,8 +485,17 @@ public sealed class PetalScanSession
         }
 
         lastRank = progress.Rank;
-        return new PetalScanOutcome(result.Error, lanes, merged, turnedLanes, kanaLanesRead, progress, assembler.TakeCompleted());
+        var phase = PhaseAt(nowMilliseconds, found);
+        return new PetalScanOutcome(phase, result.Error, lanes, merged, turnedLanes, kanaLanesRead, progress, assembler.TakeCompleted());
     }
+
+    internal PetalScanPhase PhaseAt(long nowMilliseconds, bool found) => Progress switch
+    {
+        { Complete: true } => PetalScanPhase.Complete,
+        { Meta: null } => found ? PetalScanPhase.Synchronizing : PetalScanPhase.Searching,
+        _ when Elapsed(nowMilliseconds, progressMs) >= StallMilliseconds => PetalScanPhase.Stalled,
+        _ => PetalScanPhase.Receiving,
+    };
 
     /// <summary>What <paramref name="work"/> cost, given that it started at <paramref name="started"/> (a <see cref="Stopwatch"/> timestamp).</summary>
     private double Cost(PetalWork work, long started) =>
@@ -432,11 +516,10 @@ public sealed class PetalScanSession
         if (lanes.Length > 0)
             readable++;
         var previousMeta = assembler.Progress.Meta;
-        frame.Feed(assembler);
+        captureAccepted = frame.TryFeed(assembler);
         if (previousMeta is not null && assembler.Progress.Meta != previousMeta)
         {
-            held.Clear();
-            ForgetTurns();
+            ForgetStream();
         }
 
         return lanes;
@@ -637,6 +720,7 @@ public sealed class PetalScanSession
             return string.Empty;
         merges++;
         var results = PetalDecoder.MergeFields(item.Evidence, item.Done);
+        var packets = new List<PetalAtomPacket>(PetalLayout.Sectors);
         var merged = string.Empty;
         foreach (var lane in PetalLanes.Fields)
         {
@@ -647,13 +731,17 @@ public sealed class PetalScanSession
             if (packet.Header != shown)
                 continue;
             item.Done[sector] = true;
-            assembler.PushAtoms(packet);
+            packets.Add(packet);
             mergedLanes++;
             merged += PetalLanes.Letter(lane);
         }
 
         if (item.AllDone)
             item.Evidence.Clear();
+        var previousMeta = assembler.Progress.Meta;
+        captureAccepted = assembler.PushPackets(null, packets);
+        if (previousMeta is not null && assembler.Progress.Meta != previousMeta)
+            ForgetStream();
         return merged;
     }
 

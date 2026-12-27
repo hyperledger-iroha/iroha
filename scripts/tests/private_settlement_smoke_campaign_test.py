@@ -90,8 +90,8 @@ def hash_literal(number: int, *, mark: bool = True) -> str:
     return f"hash:{body}#{crc:04X}"
 
 
-def observation(peer: int, finalized: bool, *, staged: bool = False, local_only: bool = False, baseline_height: int = 302,
-                finalized_height: int = 306) -> dict:
+def observation(peer: int, finalized: bool, *, staged: bool = False, local_only: bool = False,
+                registered: bool = False, baseline_height: int = 302, finalized_height: int = 306) -> dict:
     """Build bound synthetic raw state bytes with the current two-input/three-output counts."""
     counts = {name: 0 for name in M.release_runner.FAULT_STATE_COUNT_FIELDS}
     counts.update(governance=3, pools=3, roots=3, commitments=6)
@@ -99,13 +99,16 @@ def observation(peer: int, finalized: bool, *, staged: bool = False, local_only:
         for name, delta in {"roots": 3, "nullifiers": 6, "commitments": 9, "encrypted_outputs": 9,
                             "replay_markers": 1, "receipts": 1}.items():
             counts[name] += delta
+    replicated = registered or (staged and not local_only)
+    if replicated:
+        counts["replicated_staged_locks"] = 25
     if staged:
-        counts.update(staged_pool_heads=1, staged_nullifiers=2, staged_output_commitments=3,
-                      staged_locks=6, replicated_staged_locks=0 if local_only else 28)
+        counts.update(staged_nullifiers=2, staged_output_commitments=3,
+                      staged_locks=5)
     response = {"format_version": 1, "height": finalized_height if finalized else baseline_height,
                 "commitment": hash_literal(24 if finalized else 23),
                 "ledger_commitment": hash_literal(12 if finalized else 11),
-                "replicated_staged_lock_commitment": hash_literal(14 if staged and not local_only else 13),
+                "replicated_staged_lock_commitment": hash_literal(14 if replicated else 13),
                 "staged_lock_commitment": hash_literal(16 if staged else 15), "counts": counts}
     raw = M.canonical(response)
     return {"peer_index": peer, "response_sha256": M.sha(raw), "response_hex": raw.hex(),
@@ -226,13 +229,25 @@ def evidence_fixture(index: int, validator_sha: str, *, authority_height: int = 
     req = request(index)
     identities = [f"ea0130{index * 16 + peer + 1:096X}" for peer in range(16)]
     network = [hash_literal(900 + 2 * index)]
-    manifest = {"version": 1, "bundle_id": hash_literal(1000 + 2 * index), "network_id": network,
+    manifest = {"version": 1, "bundle_id": hash_literal(1000 + 2 * index), "network_id": network, "sponsor_policy": None,
                 "authority_context_height": authority_height, "expiry_height": expiry_height, "legs": []}
     authorities, rosters, deltas, prepares, commits, legs = [], [], [], [], [], []
     prepared_digest = hash_literal(3000 + index)
     for ordinal in range(3):
         route = {"lane_id": ordinal + 1, "dataspace_id": ordinal + 1, "lane_incarnation": hash_literal(3100 + ordinal)}
-        delta = {"leg_ordinal": ordinal, "route": route}
+        pool = {"pool_id": [[ordinal + 1] * 32], "asset_binding_commitment": hash_literal(4000 + 2 * ordinal),
+                "audit_policy_digest": hash_literal(4100 + 2 * ordinal)}
+        outputs = [[[20 + 3 * ordinal + slot] * 32] for slot in range(3)]
+        delta = {**pool, "version": 1, "bundle_id": manifest["bundle_id"], "leg_ordinal": ordinal,
+                 "route": route, "account_batch_digest": None, "anchor_epoch": 1,
+                 "anchor_root": [[5 + ordinal] * 32], "audit_key_epoch": 1,
+                 "nullifiers": [[[10 + 2 * ordinal + slot] * 32] for slot in range(2)],
+                 "output_commitments": outputs,
+                 "encrypted_outputs": [{"commitment": commitment, "recipient": [[40 + slot] * 32],
+                                        "ephemeral_public_key": [[50 + slot] * 32], "ciphertext": "AQID"}
+                                       for slot, commitment in enumerate(outputs)],
+                 "statement_digest": hash_literal(4200 + 2 * ordinal), "proof_digest": hash_literal(4300 + 2 * ordinal),
+                 "capsule_digest": hash_literal(4400 + 2 * ordinal)}
         authority = {"route": route, "validator_set_hash": hash_literal(3200 + ordinal),
             "validators": identities[(ordinal+1)*4:(ordinal+2)*4], "validator_pops": [[1]*96 for _ in range(4)]}
         body = {"network_id": network, "bundle_id": manifest["bundle_id"], "manifest_digest": hash_literal(3300),
@@ -249,7 +264,7 @@ def evidence_fixture(index: int, validator_sha: str, *, authority_height: int = 
         prepares.append(certificates[0])
         commits.append(certificates[1])
         legs.append({"delta": delta, "prepare": certificates[0], "commit": certificates[1]})
-        manifest["legs"].append({"ordinal": ordinal, "route": route, "delta_digest": body["delta_digest"]})
+        manifest["legs"].append({**pool, "ordinal": ordinal, "route": route, "delta_digest": body["delta_digest"]})
     catalog = {"rosters": rosters, "leg_roster_indices": [0, 1, 2]}
     inventory = [{"peer_index": peer, "peer_id": identity, "committee_index": peer // 4,
         "validator_index": peer % 4, "pid": 100 + peer, "executable_sha256": validator_sha,
@@ -264,8 +279,11 @@ def evidence_fixture(index: int, validator_sha: str, *, authority_height: int = 
         "restarts.json": [{"peer_index": peer, "before_pid": 100+peer, "after_pid": 200+peer} for peer in range(16)]}
     evidence.update(size_evidence())
     for phase in M.STATE_PHASES:
+        registered = phase in ("registered", "commit-certified")
         evidence[f"state-{phase}.json"] = {"label": "after-finalized-retry" if phase == "replay" else f"smoke-{phase}",
-            "validators": [observation(peer, phase in ("finalized", "replay"), baseline_height=authority_height, finalized_height=finalized_height)
+            "validators": [observation(peer, phase in ("finalized", "replay"), baseline_height=authority_height,
+                                       finalized_height=finalized_height, registered=registered,
+                                       staged=registered and peer >= 4 and peer % 4 != 3)
                            for peer in range(16)]}
     for peer in range(16):
         evidence[f"state-restarted-{peer:02}.json"] = {"label": "smoke-restarted",
@@ -351,6 +369,105 @@ def as_cold_fixture(evidence: dict, result: dict) -> None:
         "original_case_limit_ms": 3_600_000, "original_deadline_unix_ms": 1_000_000_000,
         "child_report_bound_bytes": M.COLD_REPORT_MAX, "child_log_bound_bytes": M.COLD_LOG_MAX,
         "read_only_before_every_continuation": True}
+
+
+class ReadOnlyRestartValidationTests(unittest.TestCase):
+    """Single-run readback evidence must remain distinct from a carrier retry."""
+
+    kind = "read_only_restart"
+    selector = "nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_read_only_restart"
+    sha = "b" * 64
+
+    def fixture(self):
+        evidence, result = evidence_fixture(0, self.sha)
+        req = M.new_request(COMMIT, 0, kind=self.kind)
+        result.update(kind=self.kind, request=req, request_sha256=M.sha(M.canonical(req) + b"\n"))
+        evidence["request.json"] = req
+        evidence["state-read-only.json"] = evidence.pop("state-replay.json")
+        evidence["state-read-only.json"]["label"] = "smoke-read-only"
+        return evidence, result
+
+    def test_read_only_diagnostic_is_bound_to_one_ignored_test_and_excluded_from_campaigns(self):
+        evidence, result = self.fixture()
+        self.assertEqual(M.selected_test(self.kind), self.selector)
+        listing = f"{self.selector}: test\n\n1 test, 0 benchmarks\n"
+        M.validate_discovery(listing, kind=self.kind)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store_evidence(root, evidence, result)
+            summary = M.validate_run(root, result["request"], self.sha, kind=self.kind)
+            self.assertEqual((summary["continuous_checks"], summary["finalized_height"]), (64, 306))
+            for kind in ("smoke", "happy_day", "cold_one_call"):
+                with self.subTest(kind=kind), self.assertRaises(M.CampaignError):
+                    M.validate_run(root, result["request"], self.sha, kind=kind)
+                with self.subTest(owner=kind), self.assertRaises(M.CampaignError):
+                    M.validate_discovery(listing, kind=kind)
+            with self.assertRaisesRegex(M.CampaignError, "unknown campaign selection"):
+                M.validate_campaign(root, kind=self.kind)
+            with self.assertRaisesRegex(M.CampaignError, "separate happy-day owner"):
+                M.run_campaign(root, root, root, COMMIT, kind=self.kind)
+
+    def test_rehashed_readback_rejects_other_requests_and_missing_or_changed_seats(self):
+        cases = {
+            "other request": lambda e: e.update({"request.json": M.new_request(COMMIT, 0, kind=self.kind)}),
+            "wrong owner": lambda e: e.update({"request.json": request(0)}),
+            "retry alias": lambda e: e.update({"state-replay.json": e.pop("state-read-only.json")}),
+            "retry label": lambda e: e["state-read-only.json"].update(label="after-finalized-retry"),
+            "missing seat": lambda e: e["restarts.json"].pop(),
+            "copied seat": lambda e: e["restarts.json"].__setitem__(15, e["restarts.json"][0]),
+            "missing restored finality": lambda e: e.pop("finality-after-15.json"),
+            "stale read": lambda e: e["state-read-only.json"]["validators"].__setitem__(15, observation(15, False)),
+            "unreleased lock": lambda e: e["state-restarted-15.json"]["validators"].__setitem__(
+                0, observation(0, True, staged=True, local_only=True)),
+            "incomplete terminal": lambda e: e["continuous-15.json"]["observations"].pop(),
+            "changed restored height": lambda e: e["finality-after-15.json"]["block_header"].update(height=307),
+            "changed ingress": lambda e: e["finality-before-transport-15.json"].update(pid=100),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                evidence, result = self.fixture()
+                mutate(evidence)
+                root = Path(tmp).resolve()
+                store_evidence(root, evidence, result)
+                with self.assertRaises(M.release_runner.RunnerError):
+                    M.validate_run(root, result["request"], self.sha, kind=self.kind)
+
+    def test_rehashed_request_file_must_match_the_rust_request(self):
+        evidence, result = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store_evidence(root, evidence, result)
+            put(root / "request.json", M.new_request(COMMIT, 0, kind=self.kind))
+            result["request_sha256"] = M.sha((root / "request.json").read_bytes())
+            put(root / "rust-result.json", result)
+            with self.assertRaisesRegex(M.CampaignError, "retained diagnostic request differs"):
+                M.validate_run(root, result["request"], self.sha, kind=self.kind)
+
+    def test_exact_read_only_markers_bind_all_restart_pids_and_final_height(self):
+        evidence, result = self.fixture()
+        restarts = evidence["restarts.json"]
+        markers = ["APS read_only_restart restart verified: peer_index={peer_index} "
+                   "before_pid={before_pid} after_pid={after_pid}\n".format(**row) for row in restarts]
+        output = (f"running 1 test\ntest {self.selector} ... APS_N3_CADENCE_MS 4000\n" + "".join(markers)
+                  + "APS read_only_restart completed: participants=3 processes=16 restarted=16 finalized_height=306\n"
+                  + "ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.0s\n")
+        M.terminal_success(output, kind=self.kind)
+        M._validate_read_only_restart_output(output, restarts, result["finalized_height"])
+        for changed in (output.replace(self.selector, M.TEST_NAME),
+                        output.replace("APS_N3_CADENCE_MS 4000", "APS_N3_CADENCE_MS 1000"),
+                        output.replace(markers[-1], ""), output.replace(markers[-1], markers[0]),
+                        output.replace("after_pid=215", "after_pid=214"),
+                        output.replace("after_pid=215", "after_pid=115"),
+                        output.replace("restarted=16", "restarted=15"),
+                        output.replace("finalized_height=306", "finalized_height=0"),
+                        output + "APS_DIAGNOSTIC_TIMING_V1 kind=begin phase=replay_validation span=1\n",
+                        output + "APS smoke completed: another experiment\n"):
+            with self.subTest(changed=changed), self.assertRaises(M.CampaignError):
+                M.terminal_success(changed, kind=self.kind)
+        for changed in (output.replace("after_pid=215", "after_pid=315"),
+                        output.replace("finalized_height=306", "finalized_height=307")):
+            with self.subTest(changed=changed), self.assertRaises(M.CampaignError):
+                M._validate_read_only_restart_output(changed, restarts, result["finalized_height"])
 
 
 class ColdSelectionRegressionTests(unittest.TestCase):
@@ -511,10 +628,12 @@ class ColdOneCallEvidenceTests(unittest.TestCase):
             self.validate()
 
     def test_cold_outer_terminal_refuses_prepared_substitution(self):
-        log = f"running 1 test\ntest {M.COLD_ONE_CALL_TEST_NAME} ... APS cold_one_call completed: synthetic\nok\n"
+        log = (f"running 1 test\ntest {M.COLD_ONE_CALL_TEST_NAME} ... APS_N3_CADENCE_MS 4000\n"
+               "APS cold_one_call completed: synthetic\nok\n")
         log += "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
         M.terminal_success(log, kind="cold_one_call")
         for changed in (log.replace(M.COLD_ONE_CALL_TEST_NAME, M.TEST_NAME),
+                        log.replace("APS_N3_CADENCE_MS 4000", "APS_N3_CADENCE_MS 1000"),
                         log + "APS smoke completed: substituted\n", log + self.evidence["sdk-child-00-stdout.log"].decode()):
             with self.assertRaises(M.release_runner.RunnerError):
                 M.terminal_success(changed, kind="cold_one_call")
@@ -538,6 +657,55 @@ class SmokeEvidenceTests(unittest.TestCase):
     def test_complete_synthetic_contract_and_live_staged_observation(self) -> None:
         self.assertEqual(self.validate()["continuous_checks"], 64)
         self.assertEqual(len(M.EVIDENCE_NAMES), 114)
+
+    def test_retained_sdk_vectors_use_the_same_norito_delta_shape(self) -> None:
+        path = SCRIPT.parents[1] / "fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"
+        vectors = M.release_runner.strict_json_loads(path.read_text(), "SDK vectors")["retained_vectors"]
+        for name in ("proof_response", "capsule_response"):
+            with self.subTest(name=name):
+                delta, manifest = vectors[name]["delta"], vectors[name]["manifest"]
+                M.validate_smoke_delta(delta, manifest["legs"][delta["leg_ordinal"]], manifest["bundle_id"])
+
+    def test_rehashed_agreeing_certificates_still_require_fresh_private_note_legs(self) -> None:
+        # Both carriers share the synthetic manifest and deltas. Rehashing both
+        # records must not let another profile or a retired delta qualify.
+        original = self.evidence["receipt.json"]["legs"][1]["delta"]
+        replacements = {
+            "account": {"account_batch_digest": hash_literal(5010)},
+            "extra root": {"new_root": [[7] * 32]},
+            "zero root": {"anchor_root": [[0] * 32]},
+            "short root": {"anchor_root": [[1] * 31]},
+            "boolean root": {"anchor_root": [[True] * 32]},
+            "unwrapped root": {"anchor_root": [1] * 32},
+            "boolean epoch": {"anchor_epoch": True},
+            "later epoch": {"anchor_epoch": 2},
+            "other pool": {"pool_id": [[99] * 32]},
+            "other bundle": {"bundle_id": hash_literal(5012)},
+            "duplicate input": {"nullifiers": original["nullifiers"][:1] * 2},
+            "missing output": {"output_commitments": original["output_commitments"][:2]},
+            "swapped ciphertexts": {"encrypted_outputs": original["encrypted_outputs"][::-1]},
+            "other policy": {"audit_policy_digest": hash_literal(5014)},
+        }
+        for case in (*replacements, "missing account", "multisig", "missing policy", "retired roots", "barrier boolean"):
+            with self.subTest(case=case):
+                self.evidence, self.result = evidence_fixture(0, self.sha)
+                manifest = self.evidence["receipt.json"]["manifest"]
+                delta = self.evidence["receipt.json"]["legs"][1]["delta"]
+                if case == "missing account":
+                    del delta["account_batch_digest"]
+                elif case == "multisig":
+                    manifest["sponsor_policy"] = {}
+                elif case == "missing policy":
+                    del manifest["sponsor_policy"]
+                elif case == "retired roots":
+                    delta.update(old_root=delta.pop("anchor_root"), old_epoch=delta.pop("anchor_epoch"),
+                                 new_root=[[7] * 32], new_epoch=2)
+                elif case == "barrier boolean":
+                    self.evidence["prepare-barrier.json"]["deltas"][1] = {**delta, "anchor_epoch": True}
+                else:
+                    delta.update(replacements[case])
+                with self.assertRaises(M.release_runner.RunnerError):
+                    self.validate()
 
     def test_size_measurements_are_required_and_retained_hash_bound(self) -> None:
         for name in size_evidence():
@@ -728,15 +896,17 @@ class SmokeEvidenceTests(unittest.TestCase):
         before = M.state_identity(observation(0, False), 0, "before")
         after = M.state_identity(observation(0, True), 0, "after")
         self.assertEqual(M.validate_continuous(continuous(0, bundle, reconciling=True),
-                                             0, bundle, before, after), 4)
+                                             0, bundle, before, after, registered=hash_literal(14),
+                                             finalized_height=306), 4)
         for reconciling in (False, True):
             with self.assertRaises(M.release_runner.RunnerError):
                 M.validate_continuous(continuous(0, bundle, reconciling=reconciling,
                                                 terminal_staged=True),
-                                      0, bundle, before, after)
+                                      0, bundle, before, after, registered=hash_literal(14),
+                                      finalized_height=306)
         pending = M.state_identity(observation(0, True, staged=True, local_only=True), 0, "pending")
         local = M.release_runner._validate_finalized_local_reconciliation(pending, after, None)
-        self.assertEqual(local[0], 6)
+        self.assertEqual(local[0], 5)
         M.release_runner._validate_finalized_local_reconciliation(after, after, local)
         for invalid in (
                 M.state_identity(observation(0, True, staged=True), 0, "replicated"),
@@ -855,6 +1025,70 @@ class SmokeEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(M.CampaignError, "predates finality|restart changed"):
             self.validate()
 
+    def test_prepared_replay_and_every_restart_keep_the_exact_finalize_tip(self) -> None:
+        for phase in ("finalized", "replay", "restarted-15"):
+            with self.subTest(phase=phase):
+                self.evidence, self.result = evidence_fixture(0, self.sha)
+                self.evidence[f"state-{phase}.json"]["validators"][15] = observation(
+                    15, True, finalized_height=self.result["finalized_height"] + 1)
+                with self.assertRaisesRegex(M.CampaignError, "advanced beyond"):
+                    self.validate()
+
+    def test_rehashed_continuous_stream_binds_its_actual_endpoints_and_registration(self) -> None:
+        for phase in ("before", "replay", "registered"):
+            with self.subTest(phase=phase):
+                self.evidence, self.result = evidence_fixture(0, self.sha)
+                # Preserve a coherent financial state and valid response chains. Change
+                # only the separate snapshot the live evidence must agree with.
+                names = ("registered", "commit-certified") if phase == "registered" else (phase,)
+                for name in names:
+                    for row in self.evidence[f"state-{name}.json"]["validators"]:
+                        raw = M.release_runner.strict_json_loads(
+                            bytes.fromhex(row["response_hex"]).decode(), "state")
+                        field = "replicated_staged_lock_commitment" if phase == "registered" else "commitment"
+                        row[field] = raw[field] = hash_literal(91)
+                        encoded = M.canonical(raw)
+                        row.update(response_hex=encoded.hex(), response_sha256=M.sha(encoded))
+                with self.assertRaisesRegex(M.release_runner.RunnerError, "continuous .*endpoint|replicated Prepare"):
+                    self.validate()
+
+    def test_registered_map_must_reach_every_peer_and_persist_through_commit(self) -> None:
+        # The fourth participant need not have local Prepare custody. All peers
+        # must nevertheless agree on the sponsor's exact replicated reservation.
+        for phase in ("registered", "commit-certified"):
+            for peer in (0, 15):
+                for change in ("missing", "different", "empty_commitment"):
+                    with self.subTest(phase=phase, peer=peer, change=change):
+                        self.evidence, self.result = evidence_fixture(0, self.sha)
+                        validators = self.evidence[f"state-{phase}.json"]["validators"]
+                        if change == "missing":
+                            validators[peer] = observation(peer, False)
+                        else:
+                            row = validators[peer]
+                            raw = M.release_runner.strict_json_loads(bytes.fromhex(row["response_hex"]).decode(), "state")
+                            commitment = hash_literal(99 if change == "different" else 13)
+                            raw["replicated_staged_lock_commitment"] = commitment
+                            encoded = M.canonical(raw)
+                            row.update(replicated_staged_lock_commitment=commitment,
+                                       response_hex=encoded.hex(), response_sha256=M.sha(encoded))
+                        with self.assertRaisesRegex(M.CampaignError, "replicated Prepare"):
+                            self.validate()
+
+    def test_note_registration_rejects_an_account_pin_per_leg_after_rehash(self) -> None:
+        for phase in ("registered", "commit-certified"):
+            for row in self.evidence[f"state-{phase}.json"]["validators"]:
+                raw = M.release_runner.strict_json_loads(bytes.fromhex(row["response_hex"]).decode(), "state")
+                raw["counts"]["replicated_staged_locks"] = 28
+                encoded = M.canonical(raw)
+                row.update(counts=raw["counts"], response_hex=encoded.hex(), response_sha256=M.sha(encoded))
+        with self.assertRaisesRegex(M.release_runner.RunnerError, "replicated staged-lock shape"):
+            self.validate()
+
+    def test_replicated_map_cannot_precede_registration(self) -> None:
+        self.evidence["state-prepared.json"]["validators"][0] = observation(0, False, registered=True)
+        with self.assertRaisesRegex(M.CampaignError, "replicated Prepare"):
+            self.validate()
+
     def test_process_identity_pid_config_and_executable_substitutions(self) -> None:
         mutations = (
             lambda e: e["processes-before.json"][8].update(peer_id=e["processes-before.json"][0]["peer_id"]),
@@ -883,6 +1117,21 @@ class SmokeEvidenceTests(unittest.TestCase):
             mutate(self.evidence["continuous-00.json"])
             with self.assertRaises(M.release_runner.RunnerError):
                 self.validate()
+
+    def test_live_preflight_and_receipt_height_are_mandatory(self) -> None:
+        bundle = bytes(32)
+        before = M.state_identity(observation(0, False), 0, "before")
+        after = M.state_identity(observation(0, True), 0, "after")
+        for case in ("preflight", "regression", "premature", "advanced"):
+            with self.subTest(case=case):
+                stream = continuous(0, bundle, finalized_height={"premature": 305, "advanced": 307}.get(case, 306))
+                if case == "preflight":
+                    stream["summary"]["phase_coverage"][0]["successful_observations"] = 1
+                if case == "regression":
+                    stream["observations"][1] = observation(0, False, baseline_height=301)
+                with self.assertRaisesRegex(M.CampaignError, "live preflight|height regressed|predates"):
+                    M.validate_continuous(stream, 0, bundle, before, after,
+                                          registered=hash_literal(14), finalized_height=306)
 
     def test_finality_wire_pop_height_roster_and_consistency(self) -> None:
         mutations = (
@@ -1164,8 +1413,9 @@ class DriverBoundaryTests(unittest.TestCase):
         self.assertEqual(validator[validator.index("--features") + 1], "test-network-private-settlement-route-control")
 
     def test_exact_terminal_and_discovery_reject_zero_ignored_skipped_or_duplicate(self) -> None:
-        good = f"running 1 test\ntest {M.TEST_NAME} ... APS smoke completed: synthetic fixture only\nok\n" + (
-            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n")
+        good = (f"running 1 test\ntest {M.TEST_NAME} ... APS_N3_CADENCE_MS 4000\n"
+                "APS smoke completed: synthetic fixture only\nok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n")
         M.terminal_success(good)
         for bad in (good.replace("1 passed", "0 passed"), good.replace("0 ignored", "1 ignored"),
                     good + "network skipped\n", good + good, good.replace("running 1", "running 0")):
@@ -1178,16 +1428,35 @@ class DriverBoundaryTests(unittest.TestCase):
 
     def test_terminal_accounting_keeps_exact_owners_with_interleaved_logs(self) -> None:
         for kind, name in (("smoke", M.TEST_NAME), ("happy_day", M.HAPPY_DAY_TEST_NAME)):
-            marker = f"APS {kind} completed: synthetic fixture only"
+            marker = f"APS_N3_CADENCE_MS 4000\nAPS {kind} completed: synthetic fixture only"
             summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
             for terminal in (f"test {name} ... ok\n{marker}\n",
                              f"test {name} ... {{\"logger\":\"interleaved\"}}\n{marker}\nok\n"):
                 with self.subTest(kind=kind, terminal=terminal):
                     M.terminal_success("running 1 test\n" + terminal + summary, kind=kind)
 
+    def test_terminal_requires_one_exact_correctness_cadence_for_the_selected_test(self) -> None:
+        marker = "APS_N3_CADENCE_MS 4000\n"
+        header = "running 1 test\n"
+        owner = f"test {M.TEST_NAME} ... "
+        completion = "APS smoke completed: synthetic fixture only\n"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
+        good = header + owner + marker + completion + "ok\n" + summary
+        M.terminal_success(good)
+        for replacement in ("", marker * 2, marker.replace("4000", "1000"),
+                            marker + "APS_N3_CADENCE_MS 1000\n", marker.replace("4000", "04000"),
+                            "log: " + marker, marker.rstrip() + " extra\n", marker.replace(" ", "\t")):
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(M.CampaignError, "cadence"):
+                M.terminal_success(good.replace(marker, replacement))
+        for misplaced in (header + marker + owner + completion + "ok\n" + summary,
+                          header + owner + completion + marker + "ok\n" + summary,
+                          header + owner + completion + "ok\n" + summary + marker):
+            with self.subTest(output=misplaced), self.assertRaisesRegex(M.CampaignError, "cadence"):
+                M.terminal_success(misplaced)
+
     def test_terminal_accounting_rejects_missing_foreign_duplicate_and_contradictory_owners(self) -> None:
         for kind, name in (("smoke", M.TEST_NAME), ("happy_day", M.HAPPY_DAY_TEST_NAME)):
-            marker = f"APS {kind} completed: synthetic fixture only\n"
+            marker = f"APS_N3_CADENCE_MS 4000\nAPS {kind} completed: synthetic fixture only\n"
             summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
             good = f"running 1 test\ntest {name} ... " + marker + "ok\n" + summary
             attacks = {
@@ -1437,7 +1706,7 @@ class SerialCampaignTests(unittest.TestCase):
         (self.repo / "scripts").mkdir()
         self.driver = self.repo / "scripts" / SCRIPT.name
         self.driver.write_text("# Synthetic signed source path; never executed.\n")
-        self.target = self.repo / "target" / "synthetic"
+        self.target = self.root / "target" / "synthetic"
         self.validator = self.target / "release" / "iroha3d"
         self.integration = self.target / "release" / "deps" / "nexus_and_streaming-synthetic"
         self.output = self.root / "campaign"
@@ -1497,7 +1766,8 @@ class SerialCampaignTests(unittest.TestCase):
                 exit_code = 101
                 output = "running 1 test\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.0s\n"
             else:
-                output = f"running 1 test\ntest {arguments[1]} ... APS {req['kind']} completed: synthetic test only\nok\n"
+                output = (f"running 1 test\ntest {arguments[1]} ... APS_N3_CADENCE_MS 4000\n"
+                          f"APS {req['kind']} completed: synthetic test only\nok\n")
                 output += "".join(
                     "TEST_NETWORK peer exited with status ExitStatus(unix_wait_status(" +
                     ("9" if req["run"] == self.bad_exit_run and index == 0 else "0") + "))\n"
@@ -1537,6 +1807,20 @@ class SerialCampaignTests(unittest.TestCase):
         receipt["worker_environment"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
         put(self.output / "build-validator.json", receipt)
         with self.assertRaisesRegex(M.CampaignError, "worker environment"):
+            M.validate_campaign(self.output, expected_commit=COMMIT, kind="registered_release_smoke")
+
+    def test_registered_smoke_rejects_rehashed_exploratory_cadence(self):
+        campaign = M.run_campaign(self.repo, self.output, self.target, COMMIT, kind="registered_release_smoke")
+        directory = self.output / "run-00"
+        output = M.read_bytes(directory / "stdout.log").replace(
+            b"APS_N3_CADENCE_MS 4000", b"APS_N3_CADENCE_MS 1000")
+        record = M.read_json(directory / "stdout.json")
+        record["log_sha256"] = M.sha(output)
+        campaign["runs"][0]["command_sha256"] = M.sha(M.canonical(record))
+        (directory / "stdout.log").write_bytes(output)
+        put(directory / "stdout.json", record)
+        put(self.output / "campaign.json", campaign)
+        with self.assertRaisesRegex(M.CampaignError, "cadence"):
             M.validate_campaign(self.output, expected_commit=COMMIT, kind="registered_release_smoke")
 
     def test_cold_campaign_ten_serial_runs_and_explicit_readonly_selection(self):
@@ -1651,6 +1935,17 @@ class SerialCampaignTests(unittest.TestCase):
         with self.assertRaisesRegex(M.CampaignError, "fresh build target"):
             self.run_driver()
         self.assertEqual(self.invocations, [])
+
+    def test_checkout_build_target_refused_at_launch_and_retained_replay(self) -> None:
+        inside = self.repo / "target" / "fresh"
+        with self.assertRaisesRegex(M.CampaignError, "outside the repository"):
+            M.run_campaign(self.repo, self.output, inside, COMMIT)
+        self.assertEqual(self.invocations, [])
+        campaign = self.run_driver()
+        campaign["target"] = str(inside)
+        put(self.output / "campaign.json", campaign)
+        with self.assertRaisesRegex(M.CampaignError, "outside the repository"):
+            M.validate_campaign(self.output, expected_commit=COMMIT)
 
 
 if __name__ == "__main__":

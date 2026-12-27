@@ -12,6 +12,44 @@ use norito::core::{DecodeFlagsGuard, Header, frame_bare_with_header_flags, heade
 use std::fmt::Debug;
 
 #[test]
+fn sdk_submission_receipt_binds_the_exact_signed_transaction() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use iroha_data_model::transaction::receipt::TransactionSubmissionReceipt;
+
+    // Separate Ed25519 fixture keys sign the external intent and the node receipt.
+    let fixture: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../fixtures/sdk/transaction_submission_receipt_v1.json"
+    ))
+    .unwrap();
+    let wire = hex::decode(
+        fixture["signed_transaction_versioned_hex"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let tx = SignedTransaction::decode_all_versioned(&wire).unwrap();
+    tx.verify_signature().unwrap();
+    assert_eq!(tx.encode_wire_v1().unwrap(), wire);
+    assert_eq!(
+        hex::encode(tx.hash().as_ref()),
+        fixture["signed_transaction_hash_hex"].as_str().unwrap()
+    );
+
+    let frame = STANDARD
+        .decode(fixture["receipt_norito_base64"].as_str().unwrap())
+        .unwrap();
+    let receipt: TransactionSubmissionReceipt = norito::decode_from_bytes(&frame).unwrap();
+    receipt.verify().unwrap();
+    assert_eq!(receipt.payload.entrypoint_hash, tx.hash_as_entrypoint());
+    assert_eq!(receipt.payload.signed_transaction_hash, Some(tx.hash()));
+    assert_eq!(norito::to_bytes(&receipt).unwrap(), frame);
+    assert_eq!(
+        norito::json::to_value(&receipt).unwrap(),
+        fixture["receipt"]
+    );
+}
+
+#[test]
 fn independent_storage_records_restore_signed_rpc_frames() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -36,8 +74,6 @@ fn independent_storage_records_restore_captured_block_wire() {
         include_bytes!("../../../fixtures/core/first_release_history/block-1.wire").as_slice(),
         include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").as_slice(),
         include_bytes!("../../../fixtures/core/first_release_history/block-3.wire").as_slice(),
-        include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt")
-            .as_slice(),
     ];
     for wire in history {
         let block = decode_framed_signed_block(wire).unwrap();
@@ -364,17 +400,24 @@ fn compact_chain_payload_sizes_stay_within_budget() {
     let tx = sample_transaction(8);
     let entrypoint = TransactionEntrypoint::from(sample_transaction(8));
     let block = sample_block(4, 4);
+    // The transaction and entrypoint budgets include the authority witness
+    // field (`specs/account_id_commitment.md` section 5.2): the sample's
+    // Ed25519 witness is 50 bytes plus a one-byte compact length prefix.
+    assert_eq!(tx.carried_authority_witness().encoded_len().ok(), Some(50));
+    let tx_len = tx.encode_versioned().len();
     assert!(
-        tx.encode_versioned().len() <= 1050,
-        "signed transaction compact versioned payload grew beyond budget"
+        tx_len <= 1050 + 51,
+        "signed transaction compact versioned payload grew beyond budget: {tx_len}"
     );
+    let entrypoint_len = entrypoint.encode_versioned().len();
     assert!(
-        entrypoint.encode_versioned().len() <= 1060,
-        "transaction entrypoint compact versioned payload grew beyond budget"
+        entrypoint_len <= 1060 + 51,
+        "transaction entrypoint compact versioned payload grew beyond budget: {entrypoint_len}"
     );
+    let block_len = block.encode_wire().expect("encode signed block wire").len();
     assert!(
-        block.encode_wire().expect("encode signed block wire").len() <= 8800,
-        "signed block compact wire payload grew beyond budget"
+        block_len <= 8800,
+        "signed block compact wire payload grew beyond budget: {block_len}"
     );
 }
 #[test]

@@ -3,15 +3,16 @@
 use std::{collections::BTreeSet, time::Instant};
 
 use iroha::config::Config;
-use iroha_crypto::Algorithm;
+use iroha_crypto::PublicKey;
 use iroha_data_model::{account::AccountId, asset::AssetDefinitionId};
 use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::Quantity;
 use norito::{Decode, Encode};
 
 use super::*;
+use crate::verify::http::is_validator_endpoint_key;
 
-/// Explicit endpoint hint for a BLS validator; it cannot grant voting membership.
+/// Explicit endpoint hint for a native validator. It cannot grant voting membership.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_deploy::bootstrap::BootstrapPeerV1")]
 pub struct BootstrapPeer {
@@ -31,6 +32,9 @@ pub struct FaucetPolicy {
     pub torii_root: String,
     /// Independently trusted single-signatory faucet issuer.
     pub issuer: AccountId,
+    /// The issuer's key from the retained native faucet advertisement; validation binds it to
+    /// `issuer` (`specs/account_id_commitment.md` section 6.2).
+    pub issuer_public_key: PublicKey,
     /// Sole currency available for automatic fees and namespace rent.
     pub asset_definition_id: AssetDefinitionId,
     /// Exact positive allowance delivered by one faucet claim.
@@ -63,7 +67,7 @@ pub(super) fn validate(metadata: &NetworkMetadata) -> Result<()> {
     }
     let mut peers = BTreeSet::new();
     for peer in &metadata.peers {
-        if peer.node_id.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
+        if !is_validator_endpoint_key(&peer.node_id)
             || !peers.insert(&peer.node_id)
             || !metadata.torii_roots.contains(&peer.torii_root)
         {
@@ -75,6 +79,7 @@ pub(super) fn validate(metadata: &NetworkMetadata) -> Result<()> {
     if let Some(faucet) = &metadata.faucet {
         iroha::client::AccountFaucetPolicyV1::try_new(
             faucet.issuer.clone(),
+            faucet.issuer_public_key.clone(),
             faucet.asset_definition_id.clone(),
             faucet.amount.clone(),
         )

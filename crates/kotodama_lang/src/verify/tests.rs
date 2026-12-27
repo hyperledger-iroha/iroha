@@ -2,12 +2,92 @@
 
 use super::{ObligationKind, ObligationStatus, VerificationOptions, VerificationReport};
 
+mod decimal_domains;
+mod ledger;
 mod lists;
 mod pages;
+mod progress;
+mod upgrade;
 use crate::{
     compiler::CompilerOptions,
     session::{CompileRequest, CompilerSession},
 };
+
+#[test]
+fn post_state_bounds_can_be_skipped_only_for_checked_proofs() {
+    use kotodama_verify::{
+        Verdict,
+        kernel::{self, Obligation},
+        prove,
+        search::Limits,
+        term::Arena,
+    };
+
+    let mut arena = Arena::new();
+    let goal = arena.bool_var("goal");
+    let bounds: std::collections::BTreeSet<_> = (0..16)
+        .map(|i| arena.bool_var(&format!("bound.{i}")))
+        .collect();
+    let limits = Limits {
+        depth: 4,
+        ..Limits::default()
+    };
+    let long = Obligation {
+        assumptions: bounds.iter().copied().chain([goal]).collect(),
+        goal,
+    };
+    assert!(matches!(
+        prove(&mut arena, &long, limits),
+        Verdict::Unknown(_)
+    ));
+    let Verdict::Proved(proof) = super::prove_source(&mut arena, &long, &bounds, limits) else {
+        panic!("expected a short proof of the final hypothesis");
+    };
+    assert!(kernel::check(&mut arena, &long, &proof).is_ok());
+    let bound = *bounds.first().unwrap();
+    let needed = Obligation {
+        assumptions: vec![goal, bound],
+        goal: bound,
+    };
+    let Verdict::Proved(proof) = super::prove_source(&mut arena, &needed, &bounds, limits) else {
+        panic!("a counterexample missing a needed premise must be discarded");
+    };
+    assert!(kernel::check(&mut arena, &needed, &proof).is_ok());
+    let false_claim = Obligation {
+        assumptions: vec![bound, goal],
+        goal: arena.not(bound),
+    };
+    assert!(matches!(
+        super::prove_source(&mut arena, &false_claim, &bounds, limits),
+        Verdict::Refuted(_)
+    ));
+}
+
+#[test]
+fn certificate_replay_keeps_all_required_premises() {
+    use kotodama_verify::{
+        Verdict,
+        kernel::{self, Obligation},
+        prove,
+        term::Arena,
+    };
+    let mut arena = Arena::new();
+    let p = arena.bool_var("needed");
+    let q = arena.bool_var("irrelevant");
+    let original = Obligation {
+        assumptions: vec![p, q],
+        goal: p,
+    };
+    let Verdict::Proved(proof) = prove(&mut arena, &original, Default::default()) else {
+        panic!("identity");
+    };
+    let mut reduced = super::replay_obligation(&mut arena, original, &proof);
+    assert_eq!(reduced.assumptions, vec![p]);
+    assert_eq!(reduced.goal, p);
+    assert!(kernel::check(&mut arena, &reduced, &proof).is_ok());
+    reduced.assumptions.clear();
+    assert!(kernel::check(&mut arena, &reduced, &proof).is_err());
+}
 
 fn session() -> CompilerSession {
     CompilerSession::new(CompilerOptions::default())
@@ -42,12 +122,145 @@ fn describe(report: &VerificationReport) -> String {
         .collect()
 }
 
+#[test]
+fn auction_keeps_counterexamples_distinct_from_incomplete_proofs() {
+    let mut options = VerificationOptions::default();
+    // Bound the nonlinear search. The accounting counterexamples must still replay.
+    options.limits.steps = 400;
+    let report = session()
+        .verify(
+            CompileRequest {
+                source: include_str!("../../../../mochi/fixtures/proofs/auction.ko"),
+                source_name: Some("auction.ko"),
+            },
+            &options,
+        )
+        .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render_human()));
+    assert!(!report.is_proved());
+    for (name, status) in [
+        ("bid", ObligationStatus::Refuted),
+        ("close", ObligationStatus::Refuted),
+        ("extend", ObligationStatus::Proved),
+        ("weight", ObligationStatus::Unknown),
+        ("countdown", ObligationStatus::Unsupported),
+    ] {
+        assert!(
+            report
+                .obligations()
+                .any(|(unit, item)| unit.name == name && item.status == status),
+            "{name} {status:?}\n{}",
+            describe(&report)
+        );
+    }
+}
+
 #[track_caller]
 fn proved(source: &str) -> VerificationReport {
     let report = verify(source);
     assert!(report.is_proved(), "{}", describe(&report));
     assert!(report.count(ObligationStatus::Proved) > 0);
     report
+}
+
+#[test]
+fn registration_frames_principal_and_commits_only_its_own_global_policy() {
+    let source = r#"seiyaku Launch {
+        permission Admin;
+        kotoage fn create(AssetDefinitionId a, AssetDefinitionId b, DomainId home,
+                          AccountId owner, quantity amount) authorize(Admin)
+            ensures(forall(AssetDefinitionId coin:
+                ledger::asset::total_supply(asset_definition: coin) ==
+                    old(ledger::asset::total_supply(asset_definition: coin)) +
+                    (coin == a ? amount : 0)))
+            ensures(forall(AccountId who, AssetDefinitionId coin:
+                ledger::asset::balance(account: who, asset_definition: coin) ==
+                    old(ledger::asset::balance(account: who, asset_definition: coin)) +
+                    (who == owner && coin == a ? amount : 0)))
+        {
+            ledger::asset::register(asset_definition: a, name: "SALE",
+                spec: NumericSpec::fractional(28), mintable: Mintable::Once, owning_domain: home);
+            prove(forall(AssetDefinitionId coin:
+                ledger::asset::total_supply(asset_definition: coin) ==
+                    old(ledger::asset::total_supply(asset_definition: coin))));
+            ledger::asset::mint(account: owner, asset_definition: a, amount: amount);
+        }
+    }"#;
+    proved(source);
+    // The same mint can target a restricted partition when it is not
+    // the definition just registered. Registration may also fail later.
+    for changed in [
+        source.replace(
+            "register(asset_definition: a",
+            "register(asset_definition: b",
+        ),
+        source
+            .replace(
+                "ledger::asset::register(",
+                "if a == b { ledger::asset::register(",
+            )
+            .replace("owning_domain: home);", "owning_domain: home); }"),
+        source.replace("who == owner && coin == a", "who == owner && coin == b"),
+        // Unregistration can retire an existing incarnation. A subsequent
+        // registration must not restore the old balance projection.
+        source.replace(
+            "ledger::asset::register(",
+            "ledger::asset::unregister(asset_definition: a);
+             ledger::asset::register(",
+        ),
+        // A returned error rolls back registration and mint together.
+        source
+            .replace(
+                "permission Admin;",
+                "permission Admin; error enum E { Stop = 1 }",
+            )
+            .replace("authorize(Admin)", "authorize(Admin) -> Result<int, E>")
+            .replace(
+                "amount: amount);",
+                "amount: amount); return Result::err(E::Stop);",
+            ),
+    ] {
+        let report = verify(&changed);
+        assert!(
+            report.obligations().any(|(_, item)| {
+                item.kind == Some(ObligationKind::Ensures)
+                    && item.title.contains("balance")
+                    && item.status != ObligationStatus::Proved
+            }),
+            "{}",
+            describe(&report)
+        );
+    }
+    let zero = source.replace(
+        "ensures(forall(AccountId",
+        "ensures(old(ledger::asset::total_supply(asset_definition: a)) == 0)
+         ensures(forall(AccountId",
+    );
+    let report = verify(&zero);
+    assert!(
+        report.obligations().any(|(_, item)| {
+            item.kind == Some(ObligationKind::Ensures)
+                && item.title.ends_with("== 0")
+                && item.status != ObligationStatus::Proved
+        }),
+        "{}",
+        describe(&report)
+    );
+    let premature = source.replace(
+        "amount: amount);",
+        "amount: amount);
+         prove(ledger::asset::balance(account: owner, asset_definition: a) ==
+             old(ledger::asset::balance(account: owner, asset_definition: a)) + amount);",
+    );
+    let report = verify(&premature);
+    assert!(
+        report.obligations().any(|(_, item)| {
+            item.kind == Some(ObligationKind::Prove)
+                && item.title.contains("balance")
+                && item.status != ObligationStatus::Proved
+        }),
+        "{}",
+        describe(&report)
+    );
 }
 
 #[track_caller]
@@ -279,6 +492,56 @@ seiyaku Accounts {
 }
 
 #[test]
+fn universal_map_summaries_compose_at_an_intermediate_state() {
+    let source = r"
+seiyaku Book {
+    permission Operator;
+    state StateMap<Name, quantity> units;
+    fn add(Name id, quantity amount)
+        ensures(forall(Name key: units.get(key).unwrap_or(0) ==
+            old(units.get(key).unwrap_or(0)) + (key == id ? amount : 0)))
+    {
+        units[id] = units.get(id).unwrap_or(0) + amount;
+    }
+    kotoage fn twice(Name id, quantity q) authorize(Operator)
+        ensures(forall(Name key: units.get(key).unwrap_or(0) ==
+            old(units.get(key).unwrap_or(0)) + (key == id ? q + q : 0)))
+    {
+        add(id, q);
+        add(id, q);
+    }
+}
+";
+    for default in ["0", "7"] {
+        let book = source.replace("unwrap_or(0)", &format!("unwrap_or({default})"));
+        proved(&book);
+        // Both a lost credit and a second credit on the wrong row must fail.
+        assert!(!verify(&book.replace("q + q", "q")).is_proved());
+        let reversed = book.replace("key == id ? q + q : 0", "key == id ? q : q");
+        assert!(!verify(&reversed).is_proved());
+    }
+}
+
+#[test]
+fn a_nonzero_default_is_distinct_from_an_absent_numeric_leaf() {
+    let source = r"
+seiyaku Fallback {
+    permission Operator;
+    state StateMap<Name, int> units;
+    kotoage fn observe() authorize(Operator)
+        ensures(forall(Name key: units.contains(key) || units.get(key).unwrap_or(0) == 0))
+        ensures(forall(Name key: units.get(key).unwrap_or(0) <= LIMIT))
+        ensures(forall(Name key: units.get(key).unwrap_or(7) ==
+                (units.contains(key) ? units.get(key).unwrap_or(0) : 7)))
+    {}
+}
+";
+    let source = source.replace("LIMIT", &super::value::max_int().to_string());
+    proved(&source);
+    assert!(!verify(&source.replace(" : 7)", " : 0)")).is_proved());
+}
+
+#[test]
 fn quantified_invariants_cover_every_key() {
     let source = r"
 seiyaku Positive {
@@ -333,6 +596,147 @@ seiyaku Loops {
 }
 ",
     );
+}
+
+#[test]
+fn storage_only_summaries_preserve_the_callers_pending_ledger() {
+    let members = "
+    state int count;
+    state StateMap<int, int> slots;
+    hajimari() { count = 0; }
+    fn record(int index) {
+        slots[index] = index;
+        count = count + 1;
+    }
+    fn checkpoint(int index) ensures(true) {
+        record(index);
+    }
+    kotoage fn pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount)
+        authorize(Operator)
+        requires(source != destination, E::Bad)
+        ensures(ledger::asset::balance(account: source, asset_definition: asset) ==
+            old(ledger::asset::balance(account: source, asset_definition: asset)) - amount)
+        ensures(ledger::asset::balance(account: destination, asset_definition: asset) ==
+            old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount)
+        ensures(forall(AssetDefinitionId coin: ledger::asset::total_supply(asset_definition: coin) ==
+            old(ledger::asset::total_supply(asset_definition: coin))))
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+        checkpoint(5);
+    }";
+    proved(&seiyaku(members));
+    // The frame does not grant preservation of scalar or map storage.
+    for claim in [
+        "count == old(count)",
+        "slots.get(5).unwrap_or(0) == old(slots.get(5).unwrap_or(0))",
+    ] {
+        not_proved(&members.replace(
+            "ensures(ledger::asset::balance(account: source",
+            &format!("ensures({claim}) ensures(ledger::asset::balance(account: source"),
+        ));
+    }
+}
+
+#[test]
+fn a_call_inside_a_map_value_can_invalidate_the_ledger_frame() {
+    let members = "
+    state StateMap<int, int> slots;
+    hajimari() {}
+    fn debit(AccountId owner, AssetDefinitionId asset) -> int {
+        ledger::asset::burn(account: owner, asset_definition: asset, amount: 1);
+        return 1;
+    }
+    fn write(AccountId owner, AssetDefinitionId asset) {
+        slots[0] = debit(owner, asset);
+    }
+    fn checkpoint(AccountId owner, AssetDefinitionId asset) ensures(true) {
+        write(owner, asset);
+    }
+    kotoage fn run(AccountId owner, AssetDefinitionId asset) authorize(Operator)
+        ensures(ledger::asset::total_supply(asset_definition: asset) ==
+            old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+        checkpoint(owner, asset);
+    }";
+    let report = verify(&seiyaku(members));
+    assert!(!report.is_proved(), "{}", describe(&report));
+    assert!(!describe(&report).contains("unsupported"));
+}
+
+#[test]
+fn a_ledger_after_effects_the_model_does_not_follow_may_be_negative() {
+    // The projection counts principal movements only, so after a summarized effectful call a
+    // balance of it may be below zero; only the entry ledger is a nonnegative snapshot.
+    let members = "
+    fn spend(AccountId account, AssetDefinitionId asset)
+        ensures(true)
+    {
+        ledger::asset::burn(account: account, asset_definition: asset, amount: 1);
+    }
+    kotoage fn run(AccountId account, AssetDefinitionId asset) authorize(Operator)
+        ensures(ledger::asset::balance(account: account, asset_definition: asset) >= 0)
+    {
+        spend(account, asset);
+    }";
+    let report = verify(&seiyaku(members));
+    assert!(!report.is_proved(), "{}", describe(&report));
+    let text = describe(&report);
+    assert!(!text.contains("unsupported"), "{text}");
+}
+
+#[test]
+fn private_summaries_and_loop_steps_cannot_assume_a_fresh_ledger() {
+    for read in [
+        "ledger::asset::balance(account: account, asset_definition: asset)",
+        "ledger::asset::total_supply(asset_definition: asset)",
+    ] {
+        // A public entry has a nonnegative projection before any queued effects.
+        // A storage-only helper preserves the projection it receives, including
+        // any deficit. The disjunction cannot turn that frame into a sign bound.
+        let source = seiyaku(&format!(
+            "state int count;
+    hajimari() {{ count = 0; }}
+    fn spend(AccountId account, AssetDefinitionId asset) ensures(true) {{
+        ledger::asset::burn(account: account, asset_definition: asset, amount: 1);
+    }}
+    fn checkpoint(AccountId account, AssetDefinitionId asset)
+        ensures({read} >= 0 || {read} != old({read}))
+    {{
+        count = count + 1;
+    }}
+    kotoage fn run(AccountId account, AssetDefinitionId asset) authorize(Operator)
+        ensures({read} >= 0)
+    {{
+        spend(account, asset);
+        checkpoint(account, asset);
+    }}
+    kotoage fn repeat_write(AccountId account, AssetDefinitionId asset) authorize(Operator)
+        ensures(old({read}) >= 0)
+        ensures({read} >= 0)
+    {{
+        spend(account, asset);
+        for i in range(100) invariant(i <= 100) {{ count = count + 1; }}
+    }}"
+        ));
+        let report = verify(&source);
+        let text = describe(&report);
+        assert!(!text.contains("unsupported"), "{text}");
+        for (name, claim, expected) in [
+            ("checkpoint", format!("{read} >= 0 ||"), false),
+            ("repeat_write", format!("old({read}) >= 0"), true),
+            ("repeat_write", format!("{read} >= 0"), false),
+        ] {
+            assert!(
+                report.obligations().any(|(unit, item)| {
+                    unit.name == name
+                        && item.kind == Some(ObligationKind::Ensures)
+                        && item.title.contains(&claim)
+                        && (item.status == ObligationStatus::Proved) == expected
+                }),
+                "{text}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -621,7 +1025,7 @@ fn every_call_proves_the_precondition() {
 }
 
 #[test]
-fn the_error_of_a_public_requires_can_leave_the_function() {
+fn the_error_of_a_public_requires_cannot_leave_the_function() {
     let source = seiyaku(
         "state int total;
     hajimari() { total = 0; }
@@ -634,20 +1038,21 @@ fn the_error_of_a_public_requires_can_leave_the_function() {
         ensures(result.is_ok())
     { Result::ok(1) }",
     );
-    fails(
-        &source,
-        ObligationStatus::Refuted,
-        Some(ObligationKind::Ensures),
-        "result.is_ok()",
-    );
-    proved(&source.replace(
-        "ensures(result.is_ok())",
-        "ensures(result.is_ok() || value > 10)",
-    ));
+    let errors = session()
+        .verify(
+            CompileRequest {
+                source: &source,
+                source_name: Some("test.ko"),
+            },
+            &VerificationOptions::default(),
+        )
+        .expect_err("an error argument cannot return before the check");
+    assert!(errors.diagnostics.iter().any(|d| d.code == "E_SPEC_IMPURE"));
+    proved(&source.replace("pick(value)?", "E::Bad"));
 }
 
 #[test]
-fn a_rollback_undoes_the_public_checks() {
+fn public_checks_cannot_write_state_before_old_is_taken() {
     let source = seiyaku(
         "state int total;
     hajimari() { total = 0; }
@@ -657,9 +1062,23 @@ fn a_rollback_undoes_the_public_checks() {
         ensures(total == old(total) - 1)
     { Result::err(E::Worse) }",
     );
-    proved(&source);
+    let errors = session()
+        .build(CompileRequest {
+            source: &source,
+            source_name: Some("test.ko"),
+        })
+        .expect_err("an error helper cannot change the entry state");
+    assert!(errors.diagnostics.iter().any(|d| d.code == "E_SPEC_IMPURE"));
+    // A body write still rolls back to the entry value on an outer Err.
+    let source = source
+        .replace("value > 0, count()", "value > 0, E::Bad")
+        .replace(
+            "{ Result::err(E::Worse) }",
+            "{ let _ = count(); Result::err(E::Worse) }",
+        );
+    proved(&source.replace("total == old(total) - 1", "total == old(total)"));
     fails(
-        &source.replace("total == old(total) - 1", "total == old(total)"),
+        &source,
         ObligationStatus::Refuted,
         Some(ObligationKind::Ensures),
         "total",
@@ -882,7 +1301,15 @@ fn a_verified_migration_reads_only_what_it_wrote() {
         let value = added;
     }",
     );
-    assert!(verify(&source).is_proved());
+    // A read dominated by the write has no remaining presence obligation.
+    // That alone must not earn an empty proof report a positive verdict.
+    let checked = verify(&source);
+    assert_eq!(checked.obligations().count(), 0, "{}", describe(&checked));
+    assert!(!checked.is_proved());
+    proved(&source.replace(
+        "let value = added;",
+        "let value = added; prove(value == 1);",
+    ));
     fails(
         &source.replace("        added = 1;\n", ""),
         ObligationStatus::Unknown,
@@ -997,4 +1424,307 @@ fn invariants_do_not_rest_on_account_aliases() {
         None,
         "alias",
     );
+}
+
+#[test]
+fn state_frames_preserve_presence_and_compare_the_entry_state() {
+    let members = r"
+        state StateMap<int, int> data;
+        state int count;
+        hajimari() { count = 0; }
+        kotoage fn record(int key, int other) authorize(Operator)
+            ensures(unchanged(count))
+            ensures(unchanged_except(data, key, other))
+        {
+            data[key] = 0;
+            data[other] = 1;
+        }
+    ";
+    proved(&seiyaku(members));
+    not_proved(&members.replace("data[other] = 1;", "data[other] = 1; count = 5;"));
+    not_proved(&members.replace("data[other] = 1;", "data[other] = 1; data[3] = 0;"));
+    let one = members
+        .replace("data[other] = 1;", "")
+        .replace("data, key, other", "data, key");
+    proved(&seiyaku(&one));
+    let none = one.replace("unchanged_except(data, key)", "unchanged(data)");
+    not_proved(&none);
+    proved(&seiyaku(&none.replace("data[key] = 0;", "")));
+    for invalid in [
+        "unchanged(key)",
+        "unchanged_except(count, key)",
+        "unchanged_except(data, true)",
+    ] {
+        let source = seiyaku(&members.replace("unchanged(count)", invalid));
+        let err = session()
+            .verify(
+                CompileRequest {
+                    source: &source,
+                    source_name: None,
+                },
+                &VerificationOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            err.render_human().contains("E_SPEC_TYPE"),
+            "{}",
+            err.render_human()
+        );
+    }
+}
+
+#[test]
+fn rollback_only_is_separate_from_an_unreachable_return() {
+    let source = seiyaku(
+        r"
+      kotoage fn refuse() authorize(Operator) -> Result<int, E>
+          ensures(result.is_err())
+      { Result::err(E::Bad) }
+      view fn ordinary() authorize(anyone) -> int { 1 }
+    ",
+    );
+    let report = proved(&source);
+    assert_eq!(
+        report.entries[0].success,
+        super::ReturnFeasibility::RollbackOnly
+    );
+    assert_eq!(
+        report.entries[1].success,
+        super::ReturnFeasibility::NotChecked
+    );
+    let strict = session()
+        .verify(
+            CompileRequest {
+                source: &source,
+                source_name: None,
+            },
+            &VerificationOptions {
+                bytecode: true,
+                require_coverage: true,
+                ..VerificationOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(!strict.is_proved());
+}
+
+#[test]
+fn ghost_snapshots_are_local_immutable_and_erased() {
+    let member = r"
+        state int count;
+        hajimari() { count = 0; }
+        kotoage fn change(int x) authorize(Operator) {
+            count = x;
+            ghost let first = count;
+            count = 4;
+            ghost let difference = count - first;
+            prove(difference == 4 - x);
+        }
+    ";
+    let source = seiyaku(member);
+    proved(&source);
+    not_proved(&member.replace("4 - x", "4 - x + 1"));
+    let plain = source
+        .lines()
+        .filter(|line| !line.contains("ghost let") && !line.contains("prove("))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let build = |source: &str| {
+        session().build(CompileRequest {
+            source,
+            source_name: Some("snapshot.ko"),
+        })
+    };
+    assert_eq!(
+        build(&source).unwrap().artifact,
+        build(&plain).unwrap().artifact
+    );
+    for changed in [
+        source.replace("count = 4;", "count = first;"),
+        source.replace("count = 4;", "first = 4;"),
+        source.replace("count = 4;", "let first = 4;"),
+        source.replace(
+            "ghost let first = count;",
+            "if x > 0 { ghost let first = count; }",
+        ),
+        source.replace(
+            "ghost let first = count;",
+            "ghost let first = { count = 4; count };",
+        ),
+    ] {
+        assert!(build(&changed).is_err(), "{changed}");
+    }
+}
+
+#[test]
+fn transition_rules_apply_to_every_ordinary_entry_but_are_never_assumed() {
+    let members = r"
+        state bool closed;
+        state int rounds;
+        invariant valid(rounds >= 0);
+        transition irreversible(implies(old(closed), closed));
+        transition progress(rounds >= old(rounds));
+        hajimari() { closed = false; rounds = 0; }
+        kotoage fn close() authorize(Operator) { closed = true; }
+        kotoage fn advance() authorize(Operator) { rounds += 1; }
+        kotoage fn try_again() authorize(Operator) -> Result<int, E> {
+            closed = false; Result::err(E::Bad)
+        }
+    ";
+    let report = proved(&seiyaku(members));
+    assert!(
+        report
+            .entries
+            .iter()
+            .filter(|e| e.kind == "kotoage")
+            .all(|e| e.transitions == 2)
+    );
+    for mutation in [
+        members.replace("rounds += 1;", "rounds = 0;"),
+        members.replace("rounds += 1;", "closed = false;"),
+        members.replace("Result::err(E::Bad)", "Result::ok(1)"),
+        members.replace(
+            "kotoage fn close()",
+            "kotoage fn reset() authorize(Operator) { closed = false; } kotoage fn close()",
+        ),
+    ] {
+        let changed = verify(&seiyaku(&mutation));
+        assert!(
+            changed
+                .obligations()
+                .any(|(_, o)| o.kind == Some(ObligationKind::Transition)
+                    && o.status == ObligationStatus::Refuted),
+            "{}",
+            describe(&changed)
+        );
+    }
+    not_proved("transition empty(true); view fn quote() authorize(anyone) -> int { 1 }");
+}
+
+#[test]
+fn lemmas_require_universal_proofs_even_when_unused_and_erase_from_code() {
+    let source = r#"seiyaku Order {
+        #[lemma] fn ordered(int x, int y) -> bool { x <= y || y < x }
+        view fn echo(int x) authorize(anyone) -> int ensures(ordered(result, x)) {
+            prove(ordered(x, 0));
+            x
+        }
+    }"#;
+    let report = proved(source);
+    assert!(report.obligations().any(|(unit, _)| unit.name == "ordered"));
+    let build = |source: &str| {
+        session().build(CompileRequest {
+            source,
+            source_name: Some("order.ko"),
+        })
+    };
+    let plain = "seiyaku Order { view fn echo(int x) authorize(anyone) -> int { x } }";
+    assert_eq!(
+        build(source).unwrap().artifact,
+        build(plain).unwrap().artifact
+    );
+    let unused = source
+        .replace(" ensures(ordered(result, x))", "")
+        .replace("prove(ordered(x, 0));", "");
+    assert!(
+        proved(&unused)
+            .obligations()
+            .any(|(unit, _)| unit.name == "ordered")
+    );
+    for invalid in [
+        unused.replace("x <= y || y < x", "x < y || y < x"),
+        unused.replace("x <= y || y < x", "x + 1 > x"),
+        source.replace("x <= y || y < x", "x == y"),
+    ] {
+        let report = verify(&invalid);
+        assert!(!report.is_proved(), "{}", describe(&report));
+        assert!(build(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn settlement_projects_the_actual_burn_on_success_and_on_charged_rejection() {
+    let members = r"
+       kotoage fn pay(AccountId src, AccountId dst, AccountId sponsor, AssetDefinitionId asset,
+                       AssetDefinitionId fee, quantity amount, quantity cost, bool accepted) authorize(Operator)
+           requires(src != dst, E::Bad)
+           ensures(settlement::balance(account: src, payer: sponsor, asset_definition: asset,
+               fee_asset: fee, applied: accepted, charge: cost)
+               == old(ledger::asset::balance(account: src, asset_definition: asset))
+                   - (accepted ? amount : 0) - (src == sponsor && asset == fee ? cost : 0))
+           ensures(settlement::total_supply(asset_definition: fee, fee_asset: fee,
+               applied: accepted, charge: cost)
+               == old(ledger::asset::total_supply(asset_definition: fee)) - cost)
+       {
+           ledger::asset::transfer(source: src, destination: dst, asset_definition: asset, amount: amount);
+       }
+    ";
+    proved(&seiyaku(members));
+    not_proved(&members.replace("accepted ? amount : 0", "amount"));
+    not_proved(&members.replace(
+        "src == sponsor && asset == fee",
+        "accepted && src == sponsor && asset == fee",
+    ));
+    not_proved(&members.replace("src == sponsor && asset == fee", "asset == fee"));
+    not_proved(&members.replace("fee)) - cost", "fee))"));
+    let rejection = members
+        .replace("applied: accepted", "applied: false")
+        .replace("accepted ? amount : 0", "cost - cost");
+    proved(&seiyaku(&rejection));
+    // Rejecting the payment must not assume that there were sufficient funds to apply it.
+    not_proved(&rejection.replace(
+        "charge: cost)\n               == old(ledger::asset::balance",
+        "charge: cost) >= amount + old(ledger::asset::balance",
+    ));
+}
+
+#[test]
+fn strict_coverage_requires_a_contract_for_every_public_entry() {
+    let options = VerificationOptions {
+        bytecode: true,
+        require_coverage: true,
+        ..VerificationOptions::default()
+    };
+    let checked = |members: &str| {
+        let source = seiyaku(members);
+        session()
+            .verify(
+                CompileRequest {
+                    source: &source,
+                    source_name: None,
+                },
+                &options,
+            )
+            .unwrap_or_else(|e| panic!("{}", e.render_human()))
+    };
+    let good =
+        "#[verified] view fn quote(int x) authorize(anyone) -> int ensures(result == x) { x }";
+    assert!(checked(good).is_proved());
+    for missing in [
+        good.replace("result == x", "true"),
+        good.replace("result == x", "result == result"),
+        good.replace("#[verified]", ""),
+        format!("{good} view fn extra() authorize(anyone) -> int {{ 3 }}"),
+    ] {
+        let report = checked(&missing);
+        assert!(!report.is_proved(), "{missing}");
+        assert!(report.units.iter().any(|unit| unit.kind == "coverage"));
+    }
+    let guards = seiyaku("view fn guard(bool ready) authorize(anyone) requires(ready, E::Bad) {}");
+    for bytecode in [true, false] {
+        let report = session()
+            .verify(
+                CompileRequest {
+                    source: &guards,
+                    source_name: None,
+                },
+                &VerificationOptions {
+                    bytecode,
+                    ..VerificationOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(report.specified);
+        assert!(!report.is_proved());
+    }
 }

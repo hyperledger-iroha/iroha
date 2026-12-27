@@ -192,22 +192,7 @@ impl NativeBeaconProducer {
             .then(|| current.authorization.last_height.checked_sub(1))
             .flatten()
             .filter(|height| *height >= context.height);
-        let local = current
-            .committee
-            .iter()
-            .position(|seat| {
-                seat.validator
-                    .public_key()
-                    .try_to_bytes()
-                    .is_ok_and(|(algorithm, bytes)| {
-                        algorithm == iroha_crypto::Algorithm::BlsNormal
-                            && self
-                                .local_bls
-                                .as_ref()
-                                .is_some_and(|key| key.as_slice() == bytes)
-                    })
-            })
-            .and_then(|index| u16::try_from(index + 1).ok());
+        let local = local_seat(current, self.local_validator.as_ref());
         let mut horizon = BeaconHorizonStatusV1 {
             epoch_length_blocks: if current.mode == ConsensusMode::Npos {
                 current.authorization.last_height - current.authorization.first_height + 1
@@ -219,6 +204,30 @@ impl NativeBeaconProducer {
             session_covers_next_pulse: false,
             local_provider_ready: false,
         };
+        if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            let demand = super::super::required(root_scope, world, current, context.height)
+                .map_err(NativeBeaconError::Source)?;
+            let available = if demand {
+                self.pq_control
+                    .as_ref()
+                    .is_some_and(|(original, _)| original == context)
+            } else if context.height == current.authorization.last_height {
+                self.pq_election.as_ref() == Some(context)
+            } else {
+                true
+            };
+            // No threshold key, signer probe or BLS session participates.
+            // A prepared current frame does not attest future custody.
+            horizon.local_provider_ready = available;
+            *observation = Some(Observation {
+                generation,
+                height: context.height,
+                applied: applied.0,
+                horizon,
+                ready: local.is_none() || available,
+            });
+            return Ok(());
+        }
         if let Some(id) = horizon.active_session_id {
             let record = world.global_beacon_key_sessions().get(&id).ok_or_else(|| {
                 NativeBeaconError::Source("active readiness session is absent".into())

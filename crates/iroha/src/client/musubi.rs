@@ -306,8 +306,6 @@ impl Musubi<'_> {
             // Pricing validation needs a separately trusted policy; this response carries none.
             record.alias.validate().map_err(|_| "alias")?;
             record.target.validate().map_err(|_| "alias_target")?;
-            iroha_data_model::musubi::validate_musubi_account_id_v1(&record.registered_by)
-                .map_err(|_| "alias_registered_by")?;
             if record.alias != query.alias
                 || record.pricing_revision == 0
                 || record.paid_xor == 0
@@ -388,7 +386,13 @@ impl Musubi<'_> {
         query: &Q,
     ) -> Result<QueryResult<R>> {
         let client = &self.account.context;
-        if client.account.controller.single_signatory() != Some(client.key_pair.public_key())
+        // The context key must be the single key of the account itself
+        // (`AccountId::new(key) == account`, `specs/account_id_commitment.md`
+        // section 6.2).
+        if client
+            .account
+            .bind_signer_key(client.key_pair.public_key())
+            .is_err()
             || client
                 .headers
                 .keys()

@@ -172,8 +172,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = store_config(root.path());
         populate_store(&config, 3);
+        // The owner holds the exclusive store-root lock, as a running node does. Fast takes that
+        // lock without the Strict canonical preflight, which refuses this fixture's populated
+        // store because no State ever bound it.
+        let mut owner_kura = config.kura.clone();
+        owner_kura.init_mode = InitMode::Fast;
         let (owner, _) = Kura::new_with_configured_lane_catalog(
-            &config.kura,
+            &owner_kura,
             &config.nexus.lane_config,
             &config.nexus.configured_lane_catalog,
         )

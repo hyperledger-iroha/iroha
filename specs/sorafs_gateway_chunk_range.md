@@ -22,13 +22,21 @@ CAR responses MUST include:
 - `Content-Range: bytes start-end/total`
 - `X-Sora-Chunk-Range: start={start};end={end};chunks={count}`
 - `X-SoraFS-Chunker` echo
-- Echoed `X-SoraFS-Stream-Token`/`X-SoraFS-Nonce`
+- Echoed `X-SoraFS-Nonce` and `Cache-Control: private, no-store`
 
 Chunk responses MUST include:
 - `Content-Type: application/octet-stream`
 - `X-Sora-Chunk-Range: start={offset};end={offset+len-1};chunks=1`
 - `X-SoraFS-Chunk-Digest`
-- Echoed nonce / stream token when supplied
+- Echoed `X-SoraFS-Nonce` and `Cache-Control: private, no-store`
+
+The stream token is request-only. Neither response reflects it. The Rust
+gateway client generates opaque nonces from a fresh per-provider secret and a
+checked counter. Transport errors omit the requested URL and untrusted error
+body. A governed refusal retains only the validated decision fields.
+The native admission record still binds the provider, manifest, route, nonce
+digest, token identity and token-presentation commitment. Grouping adjacent
+chunks reduces the number of these records without hiding the requested range.
 
 ## Stream Token Enforcement
 

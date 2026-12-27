@@ -61,6 +61,42 @@ impl ValidBlock {
         native_payload: &[u8],
         successor_context: &mut crate::sumeragi::certified_chain::SuccessorContextPreparation,
     ) -> Result<NativeHeaderSource<'state>, BlockValidationError> {
+        Self::native_header_source_with_beacon(
+            block,
+            state,
+            native_header,
+            native_payload,
+            successor_context,
+            None,
+        )
+        .map(|(source, _)| source)
+    }
+
+    /// Bind an exact proposal and check its original public evidence under the
+    /// authenticated source policy. The evidence-free entry must refuse both
+    /// PQ control slots, including a missing B−2 marker. A draw is available
+    /// only to the caller that supplies the verified freeze and public opening.
+    #[expect(
+        clippy::result_large_err,
+        reason = "preserve the original native execution refusal without allocation"
+    )]
+    pub(crate) fn native_header_source_with_beacon<'state>(
+        block: &SignedBlock,
+        state: &'state State,
+        native_header: &iroha_sumeragi::message::BlockHeader,
+        native_payload: &[u8],
+        successor_context: &mut crate::sumeragi::certified_chain::SuccessorContextPreparation,
+        evidence: Option<super::pq_beacon::PqEvidence<'_>>,
+    ) -> Result<
+        (
+            NativeHeaderSource<'state>,
+            Option<iroha_data_model::sumeragi_finality::pq_beacon::OutcomeV1>,
+        ),
+        BlockValidationError,
+    > {
+        use iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1;
+
+        successor_context.pq_beacon = None;
         let matches = block
             .matches_resultless_proposal_wire(native_payload)
             .map_err(|error| Self::execution_context_error(error.to_string()))?;
@@ -76,8 +112,6 @@ impl ValidBlock {
                 "native header differs from its exact original work payload",
             ));
         }
-        let pulse = crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)
-            .map_err(|error| Self::execution_context_error(error.to_string()))?;
         let expected_context = iroha_data_model::consensus::GlobalThresholdBeaconPulseContextV1 {
             instance: native_header.instance.0,
             epoch: native_header.epoch.epoch,
@@ -87,8 +121,92 @@ impl ValidBlock {
         };
         let generation = state.state_view_generation();
         let view = state.query_view();
-        let authenticated =
-            successor_context.authenticate(&view, &block.header(), &expected_context);
+        let authenticated = (|| {
+            successor_context.authenticate(&view, &block.header(), &expected_context)?;
+            let current = &view
+                .world()
+                .consensus_schedule()
+                .ready(native_header.height)?
+                .epoch;
+            if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+                let tip = view.native_execution_tip().ok_or_else(|| {
+                    Self::execution_context_error("PQ proposal lacks its authenticated parent")
+                })?;
+                let remaining = current
+                    .authorization
+                    .last_height
+                    .checked_sub(native_header.height);
+                state.pq_beacon_staging.retire_before(tip.height());
+                if evidence.is_none() && !matches!(remaining, Some(1 | 2)) {
+                    state.drive_pq_inbox(native_header.instance.0, native_header.height, None);
+                }
+                let staged = if evidence.is_none() && matches!(remaining, Some(1 | 2)) {
+                    let bytes = native_header.control_witness.as_slice();
+                    let shape = match remaining {
+                        Some(2) => bytes.len() == 48 && bytes != [0; 48],
+                        Some(1) => {
+                            bytes.len() == 112
+                                && bytes[..48] != [0; 48]
+                                && bytes[48..80] != [0; 32]
+                                && bytes[80..] != [0; 32]
+                        }
+                        _ => false,
+                    };
+                    if !shape {
+                        return Err(Self::execution_context_error("malformed native PQ control"));
+                    }
+                    state.drive_pq_inbox(
+                        native_header.instance.0,
+                        native_header.height,
+                        Some(&native_header.control_witness),
+                    );
+                    Some(
+                        state
+                            .pq_beacon_staging
+                            .candidate(tip, native_header.instance.0)
+                            .filter(|entry| entry.control() == native_header.control_witness)
+                            .ok_or(BlockValidationError::PqBeaconPending)?,
+                    )
+                } else {
+                    None
+                };
+                let evidence = evidence.or_else(|| staged.as_ref().map(|entry| entry.evidence()));
+                let draw = super::pq_beacon::validate_control(
+                    tip.root_scope(),
+                    current,
+                    &block.header(),
+                    native_header,
+                    evidence,
+                )
+                .map_err(|error| Self::execution_context_error(error.to_string()))?;
+                let boundary = if remaining == Some(0) {
+                    Some(
+                        state
+                            .pq_beacon_staging
+                            .prepare_election(tip, generation, &view.execution_budget())
+                            .map_err(crate::sumeragi::schedule::boundary_capture_attempt_error)?
+                            .ok_or(BlockValidationError::PqBeaconPending)?,
+                    )
+                } else {
+                    None
+                };
+                successor_context.pq_beacon = Some(super::pq_beacon::CheckedControl::new(
+                    native_header.height,
+                    expected_context,
+                    boundary,
+                ));
+                return Ok((None, draw));
+            }
+            if evidence.is_some() {
+                return Err(Self::execution_context_error(
+                    "unexpected PQ evidence under the signed threshold policy",
+                ));
+            }
+            let pulse =
+                crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)
+                    .map_err(|error| Self::execution_context_error(error.to_string()))?;
+            Ok((pulse, None))
+        })();
         let observed_generation = state.state_view_generation();
         if !crate::state::is_stable_state_view_generation(generation, observed_generation) {
             return Err(BlockValidationError::NativeSourceChanged {
@@ -96,21 +214,24 @@ impl ValidBlock {
                 observed_generation,
             });
         }
-        authenticated.map_err(BlockValidationError::from)?;
-        Ok(NativeHeaderSource {
-            state,
-            generation,
-            header: block.header(),
-            #[cfg(test)]
-            proposal_hash: Hash::new(native_payload),
-            #[cfg(test)]
-            consensus_hash: Hash::prehashed(
-                native_header
-                    .hash(&crate::sumeragi::crypto::BlsCrypto::new())
-                    .0,
-            ),
-            expected_context,
-            pulse,
-        })
+        let (pulse, draw) = authenticated?;
+        Ok((
+            NativeHeaderSource {
+                state,
+                generation,
+                header: block.header(),
+                #[cfg(test)]
+                proposal_hash: Hash::new(native_payload),
+                #[cfg(test)]
+                consensus_hash: Hash::prehashed(
+                    native_header
+                        .hash(&crate::sumeragi::crypto::BlsCrypto::new())
+                        .0,
+                ),
+                expected_context,
+                pulse,
+            },
+            draw,
+        ))
     }
 }

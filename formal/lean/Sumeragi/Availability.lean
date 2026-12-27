@@ -1,0 +1,15 @@
+import Sumeragi.AvailabilityCompletionQueue
+import Sumeragi.AvailabilityCustody
+import Sumeragi.AvailabilityFieldDecoder
+import Sumeragi.AvailabilityKernelDecoder
+import Sumeragi.AvailabilityNativeBroadcast
+import Sumeragi.AvailabilityNativeScan
+import Sumeragi.AvailabilityPairTrace
+import Sumeragi.AvailabilityWeightWorkspace
+import Sumeragi.AvailabilityEncoder
+import Sumeragi.AvailabilityWorkPartition
+import Sumeragi.AvailabilityWitness
+import Sumeragi.ProofAudit
+
+/-! Safety and conditional liveness of signed RS16 payload availability. -/
+run_cmd Sumeragi.auditImportedProofs

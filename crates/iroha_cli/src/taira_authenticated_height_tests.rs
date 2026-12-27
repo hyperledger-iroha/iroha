@@ -939,6 +939,7 @@ mod deployment_prefix {
     fn trust() -> TrustV1 {
         let fixture = fixture();
         TrustV1 {
+            parent_tls: None,
             chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
             account_chain_discriminant: 369,
             genesis_public_key: fixture.genesis.public_key().clone(),
@@ -1422,4 +1423,42 @@ mod deployment_prefix {
         assert!(synchronize(&mut prefix, &authority, &journal, 3, 1).unwrap());
         assert_eq!(prefix.authenticated_rows, 3);
     }
+}
+
+#[test]
+fn authenticated_height_fixture_preserves_original_committed_staking_policy() {
+    use iroha_core::state::WorldReadOnly;
+    use iroha_data_model::{block::consensus::PublicLaneStakingPolicy, parameter::Parameter};
+
+    let original = TestChainConfig::new(World::new(), 10_000);
+    let policies: Vec<_> = original
+        .genesis_parameters
+        .iter()
+        .filter_map(|parameter| match parameter {
+            Parameter::Custom(custom)
+                if custom.id() == &PublicLaneStakingPolicy::parameter_id() =>
+            {
+                Some(PublicLaneStakingPolicy::from_custom_parameter(custom).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(policies.len(), 1, "one original fixture authority");
+    let chain = Fixture::chain();
+    assert_eq!(chain.height(), 1);
+    assert_eq!(
+        chain.validated_genesis().consensus_metadata().mode,
+        iroha_data_model::parameter::system::SumeragiConsensusMode::Npos,
+    );
+    assert_eq!(
+        chain
+            .state()
+            .view()
+            .world()
+            .parameters()
+            .require_staking_policy()
+            .unwrap(),
+        &policies[0],
+        "actual executed genesis must preserve every original staking-policy field",
+    );
 }

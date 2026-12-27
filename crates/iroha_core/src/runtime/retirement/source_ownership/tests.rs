@@ -1,6 +1,7 @@
 //! Review pinning, exact bounded source custody and refusal of retained owners.
 
 use super::*;
+use crate::runtime::retirement::tests::change_retained_source;
 
 fn native(label: &str) -> ImplementationCodeV1 {
     ImplementationCodeV1::Native {
@@ -83,7 +84,11 @@ fn checked_scope_preserves_exact_bytes_and_all_native_owners_without_authorizing
         original
     );
     // Even an unrequested reviewed dependency remains an exact pinned original.
-    std::fs::write(directory.path().join("src/reader.rs"), b"replaced decoder").unwrap();
+    change_retained_source(
+        &checked,
+        directory.path().join("src/reader.rs"),
+        b"replaced decoder",
+    );
     assert!(checked.recheck_preimages().is_err());
 }
 
@@ -370,15 +375,33 @@ fn retained_original_refuses_content_replacement_and_namespace_replacement() {
     let path = directory.path().join(&request.paths[0]);
     let mut different = std::fs::read(&path).unwrap();
     different[0] ^= 1;
-    std::fs::write(&path, different).unwrap();
+    change_retained_source(&checked, &path, &different);
     assert!(checked.recheck_preimages().is_err());
     drop(checked);
     let (directory, manifest, request) = fixture();
     let checked = check(directory.path(), &manifest, &request).unwrap();
     let path = directory.path().join(&request.paths[0]);
     let original = std::fs::read(&path).unwrap();
-    std::fs::rename(&path, directory.path().join("src/original.rs")).unwrap();
-    std::fs::write(&path, original).unwrap();
+    let other = directory.path().join("src/original.rs");
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&path, &other).unwrap();
+        std::fs::write(&path, original).unwrap();
+    }
+    #[cfg(windows)]
+    let (_retained_original, checked) = {
+        let error = std::fs::rename(&path, &other).expect_err("retained source excludes rename");
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        assert!(!other.try_exists().unwrap());
+        checked.recheck_preimages().unwrap();
+        // Exercise the identity check independently of NTFS's earlier exclusion.
+        std::fs::write(&other, original).unwrap();
+        let alternate = open_source(&checked.root, "src/original.rs").unwrap();
+        let mut checked = checked;
+        assert_ne!(checked.sources[0].identity, alternate.identity().unwrap());
+        let retained = std::mem::replace(&mut checked.sources[0].file, alternate);
+        (retained, checked)
+    };
     assert!(
         checked.recheck_preimages().is_err(),
         "equal bytes do not replace the original file owner"

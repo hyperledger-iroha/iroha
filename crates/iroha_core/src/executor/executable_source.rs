@@ -15,7 +15,8 @@ use iroha_data_model::{
 pub(super) enum Body<'source> {
     /// Direct native instructions.
     Instructions(&'source [InstructionBox]),
-    /// The previously verified replay remains a separate owner.
+    /// Proof-carrying IVM. No IVM execution relation exists; the executor commits its fixed
+    /// refusal before dispatch.
     IvmProved,
     /// One contract invocation.
     ContractCall(&'source ContractInvocation),

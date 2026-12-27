@@ -93,6 +93,41 @@ fn generated_discovery_preserves_the_height_selector_under_caller_decode_limits(
 }
 
 #[test]
+fn constructor_binds_distinct_ml_dsa_peers_without_dispatch() {
+    let native =
+        iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture::start_pq(
+            "ml-dsa-http",
+        );
+    let network = native.network_id();
+    let proof = client(network, "https://parent.example/");
+    let peers = native
+        .genesis_proof()
+        .committee
+        .iter()
+        .map(|validator| (PeerId::new(validator.public_key.clone()), proof.clone()))
+        .collect::<Vec<_>>();
+    let build = |bindings| {
+        HttpFinalitySource::new(
+            network,
+            NonZeroU64::new(1).unwrap(),
+            vec![proof.clone()],
+            bindings,
+            Instant::now() + Duration::from_secs(5),
+            native.root_scope(),
+        )
+    };
+    let source = build(peers.clone()).unwrap();
+    assert_eq!(source.peers.len(), peers.len());
+    for (peer, _) in &peers {
+        assert!(source.peers.contains_key(peer));
+    }
+    assert!(matches!(
+        build(vec![peers[0].clone(), peers[0].clone()]),
+        Err(HttpFinalityError::Invalid("committee endpoint identity"))
+    ));
+}
+
+#[test]
 fn constructor_binds_network_and_distinct_bls_peers_without_dispatch() {
     let native = iroha_data_model::testing::native_finality::NativeFinalityFixture::start(
         "http-scope-fixture",

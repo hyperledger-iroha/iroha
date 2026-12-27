@@ -2,24 +2,35 @@ import Foundation
 import NoritoBridge
 
 /// Exact original owner frames. Their contents are authenticated exclusively by Native.
+/// `accountPublicKey` is the account's 32-byte Ed25519 public key: Native requires a single-key
+/// account, clear curve 0x01, a canonical key and `AccountId::new(key) == account` before use
+/// (`specs/account_id_commitment.md` section 6.5).
 public struct KagemushaWalletOpenOriginalsV1: Sendable {
+  /// Ed25519 account public key length (`specs/account_id_commitment.md` section 6.5).
+  public static let ACCOUNT_PUBLIC_KEY_BYTES = 32
+  /// Credential, certificates, account, account key and asset, in the native argument order.
   let originals: [Data]
-  public init(credential: Data, enrollmentCertificates: Data, account: Data, assetScope: Data) throws {
+  public init(credential: Data, enrollmentCertificates: Data, account: Data, accountPublicKey: Data,
+    assetScope: Data) throws {
     let values = [credential, enrollmentCertificates, account, assetScope]
-    guard zip(values, [1_024, 10_034, 4_096, 1_024]).allSatisfy({ !$0.0.isEmpty && $0.0.count <= $0.1 })
+    guard zip(values, [1_024, 10_034, 4_096, 1_024]).allSatisfy({ !$0.0.isEmpty && $0.0.count <= $0.1 }),
+      accountPublicKey.count == Self.ACCOUNT_PUBLIC_KEY_BYTES
     else { throw KagemushaWalletErrorV1.invalidInput }
-    originals = values
+    originals = [credential, enrollmentCertificates, account, accountPublicKey, assetScope]
   }
-  func withRequest<T>(_ body: (UnsafePointer<connect_norito_kagemusha_wallet_open_request_v1>) throws -> T) rethrows -> T {
+  var accountPublicKey: Data { originals[3] }
+  func withRequest<T>(_ body: (UnsafePointer<connect_norito_kagemusha_wallet_open_request_with_account_key_v1>) throws -> T) rethrows -> T {
     try originals[0].withUnsafeBytes { a in try originals[1].withUnsafeBytes { b in
-      try originals[2].withUnsafeBytes { c in try originals[3].withUnsafeBytes { d in
-        var request = connect_norito_kagemusha_wallet_open_request_v1()
+      try originals[2].withUnsafeBytes { c in try originals[3].withUnsafeBytes { k in try originals[4].withUnsafeBytes { d in
+        var request = connect_norito_kagemusha_wallet_open_request_with_account_key_v1()
         request.credential = a.bindMemory(to: UInt8.self).baseAddress; request.credential_length = a.count
         request.certificates = b.bindMemory(to: UInt8.self).baseAddress; request.certificates_length = b.count
         request.account = c.bindMemory(to: UInt8.self).baseAddress; request.account_length = c.count
+        request.account_public_key = k.bindMemory(to: UInt8.self).baseAddress
+        request.account_public_key_length = k.count
         request.asset = d.bindMemory(to: UInt8.self).baseAddress; request.asset_length = d.count
         return try body(&request)
-      }}
+      }}}
     }}
   }
 }
@@ -164,11 +175,12 @@ public final class KagemushaWalletRuntimeV1: KagemushaWalletCleanupResourceV1, @
     }
   }
   /// Begin admission with exact Native-retained E5/E6 originals after enrollment handoff.
-  public func beginEnrolled() throws -> KagemushaWalletPendingOpenV1 {
+  /// `accountPublicKey` is the account's 32-byte key, checked by Native against the retained account.
+  public func beginEnrolled(accountPublicKey: Data) throws -> KagemushaWalletPendingOpenV1 {
     lock.lock(); defer { lock.unlock() }
+    let input = try KagemushaWalletEnrollmentInputV1(8, accountPublicKey: accountPublicKey)
     guard let lease else { throw KagemushaWalletErrorV1.closed }
     let owner = try lease.handle()
-    let input = try KagemushaWalletEnrollmentInputV1(8)
     let result = try driver.result { out in input.withRequest { driver.enrollment(owner, $0, out) } }
     guard result.status == 15 && result.sequenceLow == owner && result.sequenceHigh == 0 && result.detail == 0 && result.bytes.count == 32 && result.bytes.contains(where: { $0 != 0 }) else { throw KagemushaWalletErrorV1.invalidNativeOutput }
     return try pending.select(result.bytes) { identity in
@@ -176,31 +188,37 @@ public final class KagemushaWalletRuntimeV1: KagemushaWalletCleanupResourceV1, @
     }
   }
   /// Reopen persisted full E6 DATA through the same original-account/custody boundary.
-  func beginEnrolledResult(_ original: Data, account: Data) throws -> KagemushaWalletPendingOpenV1 {
+  func beginEnrolledResult(_ original: Data, account: Data, accountPublicKey: Data) throws -> KagemushaWalletPendingOpenV1 {
     lock.lock(); defer { lock.unlock() }
+    let input = try KagemushaWalletEnrollmentInputV1(12, original, account, accountPublicKey: accountPublicKey)
     guard let lease else { throw KagemushaWalletErrorV1.closed }
     let owner = try lease.handle()
-    let input = try KagemushaWalletEnrollmentInputV1(12, original, account)
     let result = try driver.result { out in input.withRequest { driver.enrollment(owner, $0, out) } }
     guard result.status == 15 && result.sequenceLow == owner && result.sequenceHigh == 0 && result.detail == 0 && result.bytes.count == 32 && result.bytes.contains(where: { $0 != 0 }) else { throw KagemushaWalletErrorV1.invalidNativeOutput }
     return try pending.select(result.bytes) { identity in
       KagemushaWalletPendingOpenV1(runtime: self, identity: identity, challenge: result.bytes)
     }
   }
-  // Called exclusively under this Runtime's lock.
-  private func finishNative(_ signature:Data) throws->KagemushaWalletV1 {
+  // Called exclusively under this Runtime's lock. Native refuses an account key other than the
+  // one begin retained before it verifies the signature, and keeps the same Pending challenge.
+  private func finishNative(_ accountPublicKey: Data, _ signature: Data) throws -> KagemushaWalletV1 {
+    guard accountPublicKey.count == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES
+    else { throw KagemushaWalletErrorV1.invalidInput }
     guard let lease else { throw KagemushaWalletErrorV1.closed }
     let owner = try lease.handle()
-    let result = try driver.result { out in signature.withUnsafeBytes { driver.openFinish(owner, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, out) } }
+    let result = try driver.result { out in accountPublicKey.withUnsafeBytes { key in signature.withUnsafeBytes {
+      driver.openFinish(owner, key.bindMemory(to: UInt8.self).baseAddress, key.count,
+        $0.bindMemory(to: UInt8.self).baseAddress, $0.count, out)
+    } } }
     guard result.status == 16 && result.sequenceLow == owner && result.sequenceHigh == 0 && result.detail == 0 && result.bytes.isEmpty else { throw KagemushaWalletErrorV1.invalidNativeOutput }
     // Transfer the same pre-existing lease. No owner ID or callback lifetime is reconstructed.
     let wallet = KagemushaWalletV1(lease: lease, driver: driver)
     self.lease = nil
     return wallet
   }
-  fileprivate func finish(_ identity:KagemushaWalletAdmissionIdentityV1,signature:Data) throws->KagemushaWalletV1 {
+  fileprivate func finish(_ identity:KagemushaWalletAdmissionIdentityV1,accountPublicKey:Data,signature:Data) throws->KagemushaWalletV1 {
     lock.lock();defer{lock.unlock()}
-    return try pending.finish(identity){try finishNative(signature)}
+    return try pending.finish(identity){try finishNative(accountPublicKey,signature)}
   }
   // Called exclusively under this Runtime's lock.
   private func cancelNative() throws {
@@ -216,8 +234,9 @@ public final class KagemushaWalletRuntimeV1: KagemushaWalletCleanupResourceV1, @
   }
   /// Ordinary authorization refusal retains the same Native Pending challenge, recoverable
   /// by begin or retry; interrupted successful finish transfers the same actual owner.
-  public func retryOpenCompletion(accountSignature:Data) throws->KagemushaWalletV1 {
-    lock.lock();defer{lock.unlock()};return try pending.complete{try finishNative(accountSignature)}
+  /// Native refuses an account key other than the one begin retained before the signature.
+  public func retryOpenCompletion(accountPublicKey:Data,accountSignature:Data) throws->KagemushaWalletV1 {
+    lock.lock();defer{lock.unlock()};return try pending.complete{try finishNative(accountPublicKey,accountSignature)}
   }
   /// Close only unadmitted custody; a successful finish transfers ownership to its wallet.
   public func close() throws {
@@ -235,10 +254,12 @@ public final class KagemushaWalletPendingOpenV1: @unchecked Sendable {
   fileprivate init(runtime: KagemushaWalletRuntimeV1, identity: KagemushaWalletAdmissionIdentityV1, challenge: Data) {
     self.runtime = runtime; self.identity = identity; self.challenge = challenge
   }
-  /// Ordinary refusal retains the same Native Pending challenge and managed owner for retry;
-  /// successful finish consumes this managed selection and transfers the actual lease.
-  public func finish(accountSignature: Data) throws -> KagemushaWalletV1 {
-    try runtime.finish(identity, signature: accountSignature)
+  /// Ordinary refusal, including an account key Native refuses, retains the same Native Pending
+  /// challenge and managed owner for retry; successful finish consumes this managed selection
+  /// and transfers the actual lease. `accountPublicKey` is the account's 32-byte key that begin
+  /// presented; Native checks it against the account before the signature.
+  public func finish(accountPublicKey: Data, accountSignature: Data) throws -> KagemushaWalletV1 {
+    try runtime.finish(identity, accountPublicKey: accountPublicKey, signature: accountSignature)
   }
   /// Abandon this challenge without admitting ownership or releasing native custody.
   public func cancel() throws { try runtime.cancel(identity) }

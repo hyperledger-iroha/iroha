@@ -50,6 +50,25 @@ macro_rules! fixed_copy {
         }
     };
 }
+/// Restore-only counters derived from the message rows of a single State cut.
+/// The scratch tree shares the same original pool as the reconciliation records.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingTotals {
+    pub(crate) inbound: u64,
+    pub(crate) refunds: u64,
+    pub(crate) refund_face: u128,
+}
+fixed_copy!(Key, PendingTotals);
+fixed_copy!(Key, Option<PendingTotals>);
+/// Per-deployment totals for replaying one block of inbound settlements on restore.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReleaseTotals {
+    pub(crate) gross: u128,
+    pub(crate) before_unlock: u128,
+    pub(crate) priced_face: u128,
+}
+fixed_copy!(Key, ReleaseTotals);
+fixed_copy!(Key, Option<ReleaseTotals>);
 fixed_copy!(Key, SccpReconciliationStateV1);
 fixed_copy!(Key, Option<SccpReconciliationStateV1>);
 fixed_copy!(Key, u128);
@@ -83,10 +102,8 @@ pub fn valid_record(key: &Key, value: &SccpReconciliationStateV1) -> bool {
     valid_key(key)
         && value.closes_at_ms > value.opened_at_ms
         && value.rho.map_or(value.settled_face == 0, |ratio| {
-            ratio.denominator > 0
-                && ratio.backing <= ratio.denominator
-                && (ratio.backing.checked_add(value.forged_supply) == Some(ratio.denominator)
-                    || (ratio.backing == 0 && value.forged_supply == 0 && ratio.denominator == 1))
+            let denominator = ratio.denominator;
+            denominator > 0 && ratio.backing <= denominator && value.settled_face <= denominator
         })
 }
 /// Only real external networks and nonzero revisions own reconciliation state.

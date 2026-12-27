@@ -51,6 +51,17 @@ theorem rekey_owners {c old new home} {w v : World State} (h : Rekeyed c old new
   show Ownership.after m.fam.owners old new = _
   rw [f]
 
+/-- The authorship rows change exactly as `replace_account_id_in_citizen_referenda` writes them, and
+the new ID had no open referendum. -/
+theorem rekey_referenda {c old new home} {w v : World State} (h : Rekeyed c old new home w v) :
+    v.fam.refs.referenda = References.referendaAfter old new w.fam.refs.referenda ∧
+      w.fam.refs.referenda.openOf new = none := by
+  obtain ⟨r,hp,m,hm,n,_,t,_,rs,_,rfl⟩ := h
+  have f := (settled_between hm).frame
+  refine ⟨References.after_referenda _ _ _ _ _ ?_,(scan_ok hp.scan).2.2.2.2.2.2⟩
+  show m.fam.refs.referenda = _
+  rw [f]
+
 theorem rekey_data {c old new home} {w v : World State} (h : Rekeyed c old new home w v)
     (ne : old ≠ new) : v.fam.data new = w.fam.data old ∧ v.fam.data old = none := by
   obtain ⟨r,_,m,hm,n,_,t,_,rs,_,rfl⟩ := h

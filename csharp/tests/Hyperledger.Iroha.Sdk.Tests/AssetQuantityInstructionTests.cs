@@ -13,7 +13,7 @@ public sealed class AssetQuantityInstructionTests
 {
     private const string NetworkIdLiteral = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private static NetworkId FixtureNetworkId => NetworkId.Parse(NetworkIdLiteral);
-    private const string AccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string AccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
     private static FeePaymentIntent EmptyAuthorityFeePayment =>
         FeePaymentIntent.Authority(Array.Empty<FeeChargeLimit>());

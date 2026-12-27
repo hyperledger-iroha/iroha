@@ -10,6 +10,9 @@ import org.hyperledger.iroha.sdk.client.JsonEncoder
 import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder.Batch
+import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder.BatchLeg
+import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder.BatchMode
 
 /** Exact native scaffold review. The signing digest and canonical unsigned wire hash are distinct. */
 class DetachedTransactionInspection private constructor(
@@ -80,22 +83,19 @@ class DetachedTransactionInspection private constructor(
                 "asset_transfer_batch" -> {
                     value.exact("kind", "mode", "entries")
                     val mode = when (value.text("mode")) {
-                        "atomic" -> DetachedTransferBatchMode.ATOMIC
-                        "independent" -> DetachedTransferBatchMode.INDEPENDENT
+                        "atomic" -> BatchMode.ATOMIC
+                        "independent" -> BatchMode.INDEPENDENT
                         else -> throw IllegalArgumentException("Unknown native batch mode")
                     }
                     val entries = value.list("entries").map {
                         val leg = obj(it)
                         leg.exact("leg_id", "source_account_id", "destination_account_id", "asset_definition_id", "amount")
-                        DetachedTransferBatchLeg(
+                        BatchLeg(
                             leg.text("leg_id"), leg.text("source_account_id"), leg.text("destination_account_id"),
                             leg.text("asset_definition_id"), leg.text("amount"),
                         )
                     }
-                    require(entries.isNotEmpty() && entries.map { it.legId }.toSet().size == entries.size) {
-                        "Native batch legs must have distinct identities"
-                    }
-                    DetachedExecutableInspection.AssetTransferBatch(mode, entries)
+                    DetachedExecutableInspection.AssetTransferBatch(Batch(mode, entries))
                 }
                 "asset_fi_link_transfer" -> {
                     value.exact("kind", "asset_definition_id", "account_id", "amount",
@@ -244,11 +244,9 @@ sealed class DetachedExecutableInspection private constructor() {
         private val owned = transfers.toList()
         val transfers: List<AssetTransfer> get() = owned.toList()
     }
-    class AssetTransferBatch internal constructor(
-        val mode: DetachedTransferBatchMode, entries: List<DetachedTransferBatchLeg>,
-    ) : DetachedExecutableInspection() {
-        private val owned = entries.toList()
-        val entries: List<DetachedTransferBatchLeg> get() = owned.toList()
+    class AssetTransferBatch internal constructor(private val batch: Batch) : DetachedExecutableInspection() {
+        val mode: BatchMode get() = batch.mode
+        val entries: List<BatchLeg> get() = batch.entries
     }
     /** Exact signed fields only: no destination evidence, current link or execution proof. */
     class AssetFiLinkTransfer internal constructor(
@@ -272,14 +270,6 @@ sealed class DetachedExecutableInspection private constructor() {
         val evidenceHashes: List<String> get() = ownedEvidence.toList()
     }
 }
-
-/** Native semantics; independent execution may refuse some legs while committing others. */
-enum class DetachedTransferBatchMode { ATOMIC, INDEPENDENT }
-
-class DetachedTransferBatchLeg internal constructor(
-    val legId: String, val sourceAccountId: String, val destinationAccountId: String,
-    val assetDefinitionId: String, val amount: String,
-)
 
 sealed class DetachedEscrowCondition private constructor() {
     class Oracle internal constructor(

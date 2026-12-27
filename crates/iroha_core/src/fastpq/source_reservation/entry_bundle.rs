@@ -70,6 +70,10 @@ pub struct EntryBundleOwner {
 pub struct EntryBundleReservationLedger {
     inner: ReservationLedger,
     entries: BTreeMap<Hash, EntryOwner>,
+    // Physical fragments usually access the producer's most recently opened
+    // invocation. Keep the immutable binding here, never usage or a verdict.
+    latest: Option<(Hash, EntryOwner)>,
+    created: Vec<Hash>,
     construction_limits: FastpqSourceStatementBuildLimits,
 }
 
@@ -83,6 +87,8 @@ impl EntryBundleReservationLedger {
         Ok(Self {
             inner: ReservationLedger::new(context, policy)?,
             entries: BTreeMap::new(),
+            latest: None,
+            created: Vec::new(),
             construction_limits,
         })
     }
@@ -92,11 +98,15 @@ impl EntryBundleReservationLedger {
         &mut self,
         context: ReservationContext,
     ) -> Result<EntryBundleReservationTransaction<'_>, ReservationError> {
+        let inner = self.inner.transaction(context)?;
+        // Reuse the backing only. A sibling starts with an empty undo list.
+        self.created.clear();
         Ok(EntryBundleReservationTransaction {
-            inner: self.inner.transaction(context)?,
+            inner,
             bindings: PendingBindings {
                 entries: &mut self.entries,
-                created: Vec::new(),
+                latest: &mut self.latest,
+                created: &mut self.created,
                 committed: false,
             },
             construction_limits: self.construction_limits,
@@ -126,14 +136,27 @@ impl EntryBundleReservationLedger {
 
 struct PendingBindings<'a> {
     entries: &'a mut BTreeMap<Hash, EntryOwner>,
-    created: Vec<Hash>,
+    latest: &'a mut Option<(Hash, EntryOwner)>,
+    created: &'a mut Vec<Hash>,
     committed: bool,
 }
 
 impl PendingBindings<'_> {
+    fn get(&self, hash: &Hash) -> Option<&EntryOwner> {
+        if let Some((key, owner)) = self.latest.as_ref()
+            && hash == key
+        {
+            return Some(owner);
+        }
+        self.entries.get(hash)
+    }
+
     fn rollback_to(&mut self, offset: usize) {
         while self.created.len() > offset {
             if let Some(hash) = self.created.pop() {
+                if self.latest.as_ref().is_some_and(|(key, _)| *key == hash) {
+                    *self.latest = None;
+                }
                 self.entries.remove(&hash);
             }
         }
@@ -144,6 +167,10 @@ impl Drop for PendingBindings<'_> {
     fn drop(&mut self) {
         if !self.committed {
             self.rollback_to(0);
+        }
+        self.created.clear();
+        if self.created.capacity() > 4 {
+            *self.created = Vec::new();
         }
     }
 }
@@ -220,14 +247,19 @@ impl EntryBundleReservationTransaction<'_> {
         &mut self,
         entry_hash: Hash,
     ) -> Result<EntryBundleOwner, ReservationError> {
-        let inner = if let Some(owner) = self.bindings.entries.get(&entry_hash) {
-            self.inner.validate_owner(owner)?;
-            owner.clone()
-        } else {
-            let owner = self.inner.open_owner()?;
-            self.bindings.entries.insert(entry_hash, owner.clone());
-            self.bindings.created.push(entry_hash);
-            owner
+        use std::collections::btree_map::Entry;
+        let inner = match self.bindings.entries.entry(entry_hash) {
+            Entry::Occupied(entry) => {
+                self.inner.validate_owner(entry.get())?;
+                entry.get().clone()
+            }
+            Entry::Vacant(entry) => {
+                let owner = self.inner.open_owner()?;
+                self.bindings.created.push(entry_hash);
+                entry.insert(owner.clone());
+                *self.bindings.latest = Some((entry_hash, owner.clone()));
+                owner
+            }
         };
         Ok(EntryBundleOwner { entry_hash, inner })
     }
@@ -237,7 +269,7 @@ impl EntryBundleReservationTransaction<'_> {
         &self,
         entry_hash: Hash,
     ) -> Result<Option<EntryBundleOwner>, ReservationError> {
-        let Some(inner) = self.bindings.entries.get(&entry_hash) else {
+        let Some(inner) = self.bindings.get(&entry_hash) else {
             return Ok(None);
         };
         self.inner.validate_owner(inner)?;
@@ -287,10 +319,10 @@ impl EntryBundleReservationTransaction<'_> {
         let state = self.inner.validate_owner(&owner.inner)?;
         // Only this wrapper can mint its owners. It keeps one replaceable slot;
         // slots and the raw occurrence API are never exposed by the wrapper.
-        if let Some((&id, slot)) = state.slots.first_key_value() {
+        if let Some(slot) = state.slots.get(0) {
             let previous = OccurrenceSlot {
                 owner: owner.inner.binding.clone(),
-                id,
+                id: 0,
                 generation: slot.generation,
             };
             self.inner.replace(&owner.inner, &previous, usage)?;
@@ -303,13 +335,13 @@ impl EntryBundleReservationTransaction<'_> {
     /// Validate an already retained entry against this exact original binding and
     /// generation. Equal public hashes in a foreign journal never substitute.
     pub(crate) fn matches_existing_entry(&self, hash: Hash, owner: &EntryBundleOwner) -> bool {
-        let Some(actual) = self.bindings.entries.get(&hash) else {
+        let Some(actual) = self.bindings.get(&hash) else {
             return false;
         };
         owner.entry_hash == hash
             && std::sync::Arc::ptr_eq(&actual.binding.ledger, &owner.inner.binding.ledger)
             && actual.binding.context == owner.inner.binding.context
-            && actual.binding.id == owner.inner.binding.id
+            && actual.binding.row == owner.inner.binding.row
             && actual.binding.generation == owner.inner.binding.generation
             && self.inner.validate_owner(&owner.inner).is_ok()
     }

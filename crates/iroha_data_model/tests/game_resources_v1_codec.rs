@@ -1,5 +1,5 @@
 //! Native-origin wire fixtures for explicit equipment authorization and custody records.
-use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, derive_non_signing_ed25519_public_key};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
@@ -37,15 +37,15 @@ fn export_resource_admission_wire_fixtures() {
     let role_id = Hash::new(b"native resource fixture role");
     let policy = GameResourceReturnPolicyV1::ReturnToOriginalOwnerAtTerminal;
     let purpose = NftCustodyPurposeV1::GameResource;
-    let custody = AccountId::new(derive_non_signing_ed25519_public_key(
-        b"iroha:nft:custody:v1",
+    let custody = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::NFT_CUSTODY,
         &[
             network.as_bytes(),
             session_id.as_ref(),
             &purpose.encode(),
             &nft_id.encode(),
         ],
-    ));
+    );
     let clause = GameResourceReservationClauseV1 {
         nft_id: nft_id.clone(),
         expected_metadata_hash: metadata_hash,

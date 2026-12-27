@@ -1,20 +1,50 @@
-//! Absolute measurements of canonical record sealing, writing and grant release.
+//! Absolute measurements of canonical record sealing, opening, writing and grant release.
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use iroha_p2p::benchmark::{RecordFixture, ReleaseFixture};
 use std::{hint::black_box, time::Duration};
 
 fn records(c: &mut Criterion) {
+    // Both headers declare a 4 KiB Data body. Neither timing includes a
+    // Data body, so report operations rather than payload bytes per second.
+    let mut controls = c.benchmark_group("receive_credit_control");
+    let fixture = RecordFixture::new(4096);
+    let wire = fixture.seal();
+    controls.throughput(Throughput::Elements(1));
+    controls.bench_function("request_roundtrip/4096", |b| {
+        b.iter(|| black_box(fixture.request_roundtrip()));
+    });
+    controls.bench_function("check_data_header/4096", |b| {
+        b.iter(|| black_box(fixture.check_data_header(black_box(&wire))));
+    });
+    controls.finish();
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let mut group = c.benchmark_group("receive_credit_record");
-    for bytes in [256, 4096, 65_536, 1_048_576] {
+    for bytes in [256, 4096, 65_536, 262_144, 1_048_576] {
         let fixture = RecordFixture::new(bytes);
         group.throughput(Throughput::Bytes(bytes as u64));
         group.bench_with_input(BenchmarkId::new("seal", bytes), &bytes, |b, _| {
             b.iter(|| black_box(fixture.seal()));
         });
+        group.bench_with_input(BenchmarkId::new("open", bytes), &bytes, |b, _| {
+            b.iter_batched_ref(
+                || fixture.seal(),
+                |wire| {
+                    black_box(fixture.open(wire));
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        group.bench_with_input(
+            BenchmarkId::new("encode_and_seal", bytes),
+            &bytes,
+            |b, _| {
+                b.iter(|| black_box(fixture.encode_and_seal()));
+            },
+        );
         for (name, chunk) in [("write_contiguous", usize::MAX), ("write_4k", 4096)] {
             group.bench_with_input(BenchmarkId::new(name, bytes), &bytes, |b, _| {
                 b.iter_batched(

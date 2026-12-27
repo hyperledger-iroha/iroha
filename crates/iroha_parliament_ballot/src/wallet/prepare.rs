@@ -343,8 +343,8 @@ mod tests {
         entropy::ScriptedEntropy,
         registration::verify_registration_v1,
         test_support::{
-            AYE_0, FIXTURE_BALLOTS, account, body_context, fixture_bytes, network_id,
-            proposal_content_id, scoped_context, secret_bytes, tape,
+            AYE_0, account, body_context, fixture_bytes, network_id, proposal_content_id,
+            scoped_context, secret_bytes, tape, verified_fixture,
         },
         wallet::{BallotDisclosureV1, DisclosureStatementV1},
     };
@@ -374,7 +374,7 @@ mod tests {
 
     /// The fixture tape of `AYE_0` and its pinned stamp nonce, as the entropy script.
     fn fixture_script(extra_tapes: usize) -> ScriptedEntropy {
-        let ballot = FIXTURE_BALLOTS[AYE_0];
+        let ballot = verified_fixture(AYE_0);
         let mut chunks: Vec<_> = (0..extra_tapes).map(|_| Some(vec![0xee; 112])).collect();
         chunks.push(Some(tape(ballot.tape).to_vec()));
         chunks.push(Some(ballot.nonce.to_vec()));

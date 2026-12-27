@@ -52,14 +52,13 @@ fn execute(prepared: &PreparedTestChainConfig) -> Box<ExecutedSource<'_>> {
         NativeLaneStateProof::from_witness(&witness, &prepared.state.ivm_execution_budget())
             .unwrap();
     let transition = overlay.world_state_transition().unwrap();
-    let header = overlay.sealed_sccp_finality_header(valid.as_ref()).unwrap();
+    let verified = overlay.verified_execution_output(valid.as_ref()).unwrap();
     let result = execution_result(
         &mut witness,
-        valid.as_ref(),
+        verified,
         &transition,
         inputs,
         lanes,
-        header,
         scope.into(),
     )
     .unwrap();

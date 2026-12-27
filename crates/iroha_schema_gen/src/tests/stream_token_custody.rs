@@ -1,5 +1,5 @@
 //! Native provider custody descriptors retain opaque frames and exclude runtime qualification.
-use super::{IntoSchema, MetaMap, Metadata, find_missing_schema_references};
+use super::{IntoSchema, MetaMap, Metadata, assert_exported};
 use iroha_data_model::{
     isi::sorafs::MutateSorafsStreamTokenCustody,
     sorafs::stream_token_custody::{
@@ -20,19 +20,9 @@ fn custody_schema() -> MetaMap {
 #[test]
 fn stream_token_custody_export_contains_the_complete_canonical_public_schema() {
     let expected = custody_schema();
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted provider custody descriptor: {}",
-            descriptor.type_name
-        );
-    }
+    assert_exported(&expected);
     assert!(expected.contains_key::<SorafsStreamTokenCustodyActionV1>());
     assert!(expected.contains_key::<SorafsStreamTokenCustodyRevocationV1>());
-    assert!(find_missing_schema_references(&expected).is_empty());
 }
 
 #[test]

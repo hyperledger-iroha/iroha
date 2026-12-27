@@ -9,6 +9,10 @@ the serving host's native nginx before activation.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import http.client
+import time
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -21,11 +25,16 @@ DEFAULT_PUBLIC_HOST = "taira.sora.org"
 DEFAULT_EXPLORER_HOST = "taira-explorer.sora.org"
 DEFAULT_TLS_LINEAGE = "taira.sora.org"
 DEFAULT_CERTBOT_ROOT = "/var/www/certbot"
-DEFAULT_EXPLORER_ROOT = "/Users/administrator/dev/iroha2-block-explorer-web/dist"
+DEFAULT_EXPLORER_ROOT = "/var/www/taira-explorer"
 DEFAULT_CID_HOST_SUFFIX = "sorafs.taira.sora.org"
 DEFAULT_MON_HOST_SUFFIX = "mon.taira.sora.net"
 DEFAULT_CLIENT_MAX_BODY_SIZE = "1g"
 DEFAULT_UPSTREAM_KEEPALIVE = 64
+# Every server on the path to Torii admits a request head up to Torii's own limit
+# (`defaults::torii::transport::http::MAX_HEADER_BYTES`, 64 KiB). nginx's default
+# (`4 8k`) refuses any header line over 8 KiB, which a multisig `X-Iroha-Witness` with two
+# ML-DSA-65 signatures already exceeds and an SM2 `X-Iroha-Public-Key` can reach.
+TORII_LARGE_CLIENT_HEADER_BUFFERS = "4 64k"
 DEFAULT_UPSTREAM_FAIL_TIMEOUT = "5s"
 TAIRA_VALIDATOR_COUNT = 4
 ROSTER_TOP_LEVEL_KEYS = frozenset(
@@ -65,13 +74,10 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "https://bokolo-bsp.soramitsu.io",
     "https://bokolo-m-selen.soramitsu.io",
     "https://bokolo-ezipei.soramitsu.io",
-    "https://bpng.soramitsu.io",
-    "https://mibank.soramitsu.io",
-    "https://explorer-bpng.soramitsu.io",
     "https://bokolo-explorer.soramitsu.io",
-    # SORA CARS on SoraFS: the gateway serves each release on its own CID host, so a
-    # repackaged release replaces this exact origin here and in the Taira Torii config.
-    "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
+    # SORA CARS November 10 game release. Replace this exact origin here and
+    # in the Taira Torii config when the next game package is published.
+    "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
 ]
 PUBLIC_TORII_CORS_METHODS = "GET, POST, DELETE, OPTIONS"
 PUBLIC_TORII_CORS_HEADERS = (
@@ -79,9 +85,19 @@ PUBLIC_TORII_CORS_HEADERS = (
     "x-client-app, x-request-id, x-account-id, x-correlation-id, mcp-method, mcp-name, "
     "mcp-protocol-version, x-api-token, x-iroha-onboarding-token, "
     "x-iroha-account, x-iroha-signature, "
-    "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness"
+    "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness, x-iroha-public-key, "
+    "x-iroha-finality-challenge, if-none-match, "
+    "range, dag-scope, x-sorafs-nonce, x-sorafs-chunker, x-sorafs-stream-token, "
+    "sora-name, x-sorafs-manifest-envelope, sora-req-blinded-cid, sora-req-nonce, "
+    "sora-req-salt-epoch"
 )
-PUBLIC_TORII_CORS_EXPOSED_HEADERS = "etag, location, retry-after"
+PUBLIC_TORII_CORS_EXPOSED_HEADERS = (
+    "etag, location, retry-after, x-iroha-entrypoint-hash, x-iroha-signed-transaction-hash, "
+    "x-iroha-transactions-accepted, x-iroha-reject-code, x-iroha-route-lane-id, "
+    "x-iroha-route-dataspace-id, accept-ranges, content-range, x-sora-chunk-range, "
+    "x-sorafs-chunk-digest, x-sorafs-nonce, x-sorafs-chunker, sora-content-cid, "
+    "sora-req-blinded-cid"
+)
 PUBLIC_TORII_CORS_MAX_AGE = "3600"
 CANONICAL_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 CANONICAL_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -566,6 +582,10 @@ def _render_prefix_proxy_location(
 ) -> list[str]:
     lines = [f"  location ^~ {path} {{", f"    proxy_pass http://{upstream};", "    proxy_http_version 1.1;"]
     lines.extend(_render_proxy_headers(host_expr, forwarded_host_expr=forwarded_host_expr, trusted_edge=trusted_edge))
+    if path == "/v1/sorafs/storage/":
+        # Browsers set Accept-Encoding themselves. Torii requires identity
+        # encoding for byte ranges so the client can verify the original bytes.
+        lines.extend(["    proxy_set_header Accept-Encoding identity;", "    gzip off;"])
     if retry_non_idempotent:
         lines.extend(
             [
@@ -596,6 +616,7 @@ def _render_soracloud_alias_server(
         "  http2 on;",
         f"  server_name {route.pretty_host};",
         f"  client_max_body_size {client_max_body_size};",
+        f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
         "",
         f"  ssl_certificate /etc/letsencrypt/live/{route.pretty_host}/fullchain.pem;",
         f"  ssl_certificate_key /etc/letsencrypt/live/{route.pretty_host}/privkey.pem;",
@@ -612,6 +633,57 @@ def _render_soracloud_alias_server(
         )
     )
     lines.extend(["}", ""])
+    return lines
+
+
+def render_taira_mlkem_locations(port: int) -> list[str]:
+    """Pin both roles to one local relay. Preserve the original URI and CORS."""
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise ValueError("Taira ML-KEM requires an unprivileged loopback port")
+    prefix = "/v1/connect/ml-kem-768/v1/"
+    upstream = f"127.0.0.1:{port}"
+    lines = ["  # Dedicated Taira ML-KEM-768 relay. No failover to legacy Torii."]
+    for location in (
+        _render_exact_proxy_location(
+            prefix + "ws", upstream, host_expr="$host", websocket=True, forwarded_host_expr="$host",
+        ),
+        _render_prefix_proxy_location(
+            prefix, upstream, host_expr="$host", forwarded_host_expr="$host",
+        ),
+    ):
+        # No request tokens in access logs, proxy caches or temporary files.
+        lines.extend([
+            location[0],
+            "    access_log off;",
+            "    client_max_body_size 4096;",
+            "    proxy_request_buffering off;",
+            "    proxy_next_upstream off;",
+            "    proxy_cache off;",
+            '    proxy_set_header Cookie "";',
+            *location[1:],
+            "",
+        ])
+    return lines
+
+
+def _render_torii_websocket_locations(
+    upstream: str, *, forwarded_host_expr: str | None = None, trusted_edge: bool = False,
+) -> list[str]:
+    """Forward the Torii route catalog's WebSocket handshakes on their original signed URI."""
+    lines = []
+    for path in (
+        "/v1/connect/ws",
+        "/v1/events/ws",
+        "/v1/blocks/stream",
+        "/v1/sorafs/orderbook/events/ws",
+        "/v1/sorafs/reputation/events/ws",
+        "/v1/sorafs/reserve/events/ws",
+    ):
+        lines.extend(_render_exact_proxy_location(
+            path, upstream, host_expr="$host", websocket=True,
+            forwarded_host_expr=forwarded_host_expr, trusted_edge=trusted_edge,
+        ))
+        lines.append("")
     return lines
 
 
@@ -651,13 +723,6 @@ def _render_connect_stateful_locations(
             forwarded_host_expr=forwarded_host_expr,
         ),
         _render_exact_proxy_location(
-            "/v1/connect/ws",
-            connect_upstream,
-            host_expr=host_expr,
-            websocket=True,
-            forwarded_host_expr=forwarded_host_expr,
-        ),
-        _render_exact_proxy_location(
             "/v1/mcp",
             connect_upstream,
             host_expr=host_expr,
@@ -690,13 +755,13 @@ def _canonical_listen_addresses(values: list[str]) -> list[str]:
     return addresses
 
 
-def _canonical_tls_path(value: str, context: str) -> str:
+def _canonical_nginx_path(value: str, context: str) -> str:
     if (
         not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
         or value.endswith("/")
         or any(part in ("", ".", "..") for part in value.split("/")[1:])
     ):
-        raise ValueError(f"{context} must be a canonical absolute nginx file path")
+        raise ValueError(f"{context} must be a canonical absolute nginx path")
     return value
 
 
@@ -718,10 +783,7 @@ def _render_validator_proxy_locations(
     validator: EdgeValidator, *, trusted_edge: bool = False,
 ) -> list[str]:
     upstream = f"{validator.upstream_name}_upstream"
-    lines = _render_exact_proxy_location(
-        "/v1/connect/ws", upstream, host_expr="$host", websocket=True, trusted_edge=trusted_edge,
-    )
-    lines.append("")
+    lines = _render_torii_websocket_locations(upstream, trusted_edge=trusted_edge)
     lines.extend(_render_exact_proxy_location(
         "/v1/mcp", upstream, host_expr="$host", trusted_edge=trusted_edge,
     ))
@@ -801,6 +863,7 @@ def _render_validator_server(
         "  http2 on;",
         f"  server_name {validator.validator_host};",
         f"  client_max_body_size {client_max_body_size};",
+        f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
         "",
         f"  ssl_certificate {certificate};",
         f"  ssl_certificate_key {certificate_key};",
@@ -836,8 +899,8 @@ def render_validator_listeners_conf(
         raise ValueError(f"exactly {TAIRA_VALIDATOR_COUNT} edge validators are required for Taira")
     _require_canonical_render_inputs(validators, [], mon_host_suffix=DEFAULT_MON_HOST_SUFFIX)
     addresses = _canonical_listen_addresses(listen_addresses)
-    certificate = _canonical_tls_path(tls_certificate, "TLS certificate")
-    certificate_key = _canonical_tls_path(tls_certificate_key, "TLS certificate key")
+    certificate = _canonical_nginx_path(tls_certificate, "TLS certificate")
+    certificate_key = _canonical_nginx_path(tls_certificate_key, "TLS certificate key")
     if certificate == certificate_key:
         raise ValueError("TLS certificate and key paths must be distinct")
     if not re.fullmatch(r"[1-9][0-9]*[kKmMgG]?", client_max_body_size):
@@ -913,7 +976,9 @@ def render_private_backend_listeners_conf(
     for index, validator in enumerate(validators):
         lines.extend([
             "server {", f"  listen {address}:{port_base + index};", "  server_name _;",
-            f"  client_max_body_size {client_max_body_size};", f"  allow {edge};", "  deny all;", "",
+            f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
+            f"  allow {edge};", "  deny all;", "",
             '  if ($http_x_real_ip = "") { return 400; }',
             '  if ($http_x_forwarded_for != $http_x_real_ip) { return 400; }',
             '  if ($http_x_forwarded_proto != "https") { return 400; }', "",
@@ -993,12 +1058,142 @@ def _require_canonical_render_inputs(
         seen_alias_upstream_names.add(route.upstream_name)
 
 
+def _sorafs_site_identity(cid: str, sha256: str, suffix: str) -> str:
+    """Only the canonical CIDv1 DagCBOR BLAKE3-256 layout is routable."""
+    if not re.fullmatch(r"b[a-z2-7]{58}", cid):
+        raise ValueError("SoraFS site requires a canonical CID")
+    raw = base64.b32decode(cid[1:].upper() + "======")
+    if raw[:4] != bytes([1, 0x71, 0x1F, 32]) or (
+        "b" + base64.b32encode(raw).decode().rstrip("=").lower() != cid
+    ):
+        raise ValueError("SoraFS site requires a canonical CID")
+    if not re.fullmatch("[0-9a-f]{64}", sha256):
+        raise ValueError("SoraFS site requires the expected index.html SHA-256")
+    return _require_canonical_dns_name(f"{cid}.{suffix}", "SoraFS site hostname")
+
+
+def probe_sorafs_site(
+    cid: str, sha256: str, suffix: str, *, validator: EdgeValidator | None = None,
+) -> bool:
+    """Read a browser entry document without credentials, proxies or redirects.
+
+    A direct probe may exclude an explicit local miss or unreachable origin.
+    Denied or unverifiable responses abort selection. The public check uses
+    normal HTTPS certificate validation and never contacts another origin.
+    """
+    host = _sorafs_site_identity(cid, sha256, suffix)
+    connection = (
+        http.client.HTTPConnection(validator.upstream_address, timeout=3)
+        if validator else http.client.HTTPSConnection(host, timeout=5)
+    )
+    try:
+        connection.request("GET", "/", headers={"Host": host, "Accept": "text/html"})
+        with connection.getresponse() as response:
+            if (
+                validator and response.status == 503
+                and response.getheader("X-SoraFS-Origin-Availability") == "missing"
+            ):
+                return False
+            if response.status != 200:
+                raise ValueError(f"SoraFS probe for {host} refused HTTP {response.status}")
+            if response.getheader("Sora-Content-Cid") != cid:
+                raise ValueError(f"SoraFS probe for {host} received a different CID")
+            size = response.getheader("Content-Length", "")
+            if not re.fullmatch("[1-9][0-9]{0,6}", size) or int(size) > 8 * 1024 * 1024:
+                raise ValueError(f"SoraFS probe for {host} requires a bounded document")
+            if response.getheader("Transfer-Encoding") or response.getheader("Content-Encoding"):
+                raise ValueError(f"SoraFS probe for {host} requires identity encoding")
+            body = response.read(int(size) + 1)
+            if len(body) != int(size) or hashlib.sha256(body).hexdigest() != sha256:
+                raise ValueError(f"SoraFS probe for {host} failed document verification")
+            return True
+    except (OSError, http.client.HTTPException) as error:
+        if validator:
+            return False
+        raise ValueError(f"SoraFS public GET for {host} failed") from error
+    finally:
+        connection.close()
+
+
+def _render_sorafs_origins(
+    specs: list[str], validators: list[EdgeValidator], suffix: str, keepalive: int,
+) -> list[str]:
+    if not specs:
+        return []
+    if len(specs) > 32:
+        raise ValueError("at most 32 SoraFS sites can be probed per render")
+    by_slug = {validator.slug: validator for validator in validators}
+    sites = {}
+    for spec in specs:
+        identity, _, targets = spec.partition("=")
+        cid, _, sha256 = identity.partition(":")
+        host = _sorafs_site_identity(cid, sha256, suffix)
+        slugs = targets.split(",")
+        if cid in sites or len(slugs) != len(set(slugs)) or not set(slugs) <= by_slug.keys():
+            raise ValueError("SoraFS site requires unique CIDs and exact, unique roster slugs")
+        sites[cid] = host, sha256, [by_slug[slug] for slug in slugs]
+    lines = []
+    host_map = ["map $host $taira_cid_host_origin {", "  default taira_public_edge_upstream;"]
+    path_map = ["map $uri $taira_cid_path_origin {", "  default taira_public_edge_upstream;"]
+    for index, (cid, (host, sha256, candidates)) in enumerate(sites.items()):
+        ready = [
+            gateway for gateway in candidates
+            if probe_sorafs_site(cid, sha256, suffix, validator=gateway)
+        ]
+        if not ready:
+            raise ValueError(f"no verified SoraFS origin serves {host}")
+        name = f"taira_cid_read_{index}"
+        lines.extend(_render_upstream(name, [
+            f"  server {gateway.upstream_address} max_fails=1 fail_timeout=5s;"
+            for gateway in ready
+        ], keepalive))
+        lines.append("")
+        # Use regex keys to avoid nginx's short default map hash bucket size.
+        host_map.append(f"  ~^{re.escape(host)}$ {name};")
+        path_map.append(f"  ~^/(?:v1/)?sorafs/cid/{cid}(?:/|$) {name};")
+    return [*lines, *host_map, "}", "", *path_map, "}", ""]
+
+
+def _render_cid_read_location(path: str, origin: str) -> list[str]:
+    # Only anonymous retrieval traffic may leave the pinned public validator.
+    # Preserve range, origin isolation and browser request context. Never retry
+    # a policy refusal, quota denial, generic 503 or any other HTTP response.
+    return [
+        f"  location ^~ {path} {{",
+        "    if ($request_method !~ ^(GET|HEAD)$) { return 405; }",
+        '    if ($http_x_sorafs_stream_token != "") { return 400; }',
+        '    if ($http_x_sorafs_token_id != "") { return 400; }',
+        f"    proxy_pass http://{origin};",
+        "    proxy_http_version 1.1;",
+        "    proxy_pass_request_headers off;",
+        "    proxy_pass_request_body off;",
+        '    proxy_set_header Content-Length "";',
+        '    proxy_set_header Connection "";',
+        "    proxy_ignore_headers X-Accel-Redirect;",
+        *_render_proxy_headers("$host", forwarded_host_expr="$host"),
+        *[
+            f"    proxy_set_header {header} $http_{header.lower().replace('-', '_')};"
+            for header in ("Accept", "Range", "If-Range", "Origin", "Sec-Fetch-Dest",
+                           "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User")
+        ],
+        "    proxy_next_upstream error timeout;",
+        f"    proxy_next_upstream_tries {TAIRA_VALIDATOR_COUNT};",
+        "    proxy_next_upstream_timeout 12s;",
+        "    proxy_connect_timeout 2s;",
+        "    proxy_read_timeout 5s;",
+        "    proxy_buffering off;",
+        "  }",
+    ]
+
+
 def render_edge_nginx_conf(
     validators: list[EdgeValidator],
     *,
     soracloud_alias_routes: list[SoracloudAliasRoute] | None = None,
+    sorafs_sites: list[str] | None = None,
     public_host: str = DEFAULT_PUBLIC_HOST,
     public_upstream_validator: str | None = None,
+    taira_mlkem_loopback_port: int | None = None,
     explorer_host: str = DEFAULT_EXPLORER_HOST,
     tls_lineage: str = DEFAULT_TLS_LINEAGE,
     certbot_root: str = DEFAULT_CERTBOT_ROOT,
@@ -1010,6 +1205,8 @@ def render_edge_nginx_conf(
     upstream_fail_timeout: str = DEFAULT_UPSTREAM_FAIL_TIMEOUT,
 ) -> str:
     soracloud_alias_routes = soracloud_alias_routes or []
+    _canonical_nginx_path(explorer_root, "Explorer root")
+    _canonical_nginx_path(certbot_root, "Certbot root")
     if len(validators) != TAIRA_VALIDATOR_COUNT:
         raise ValueError(
             f"exactly {TAIRA_VALIDATOR_COUNT} edge validators are required for Taira"
@@ -1105,6 +1302,8 @@ def render_edge_nginx_conf(
         )
         lines.append("")
 
+    lines.extend(_render_sorafs_origins(sorafs_sites or [], validators, cid_host_suffix, upstream_keepalive))
+
     # A public request must observe one coherent validator state. Passive nginx
     # health checks only detect transport failure; they cannot detect a live
     # validator that is hundreds of blocks behind. Keep the public convenience
@@ -1141,6 +1340,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name {public_host};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "  # Stream signed transaction bodies without nginx temporary files.",
             "  proxy_request_buffering off;",
             "",
@@ -1152,6 +1352,16 @@ def render_edge_nginx_conf(
         ]
     )
     lines.extend(_render_public_torii_cors_server_lines())
+    if taira_mlkem_loopback_port is not None:
+        if public_host != DEFAULT_PUBLIC_HOST:
+            raise ValueError("Taira ML-KEM requires the exact Taira public hostname")
+        locations = render_taira_mlkem_locations(taira_mlkem_loopback_port)
+        if any(
+            item.upstream_address == f"127.0.0.1:{taira_mlkem_loopback_port}"
+            for item in [*validators, *soracloud_alias_routes]
+        ) or any(item.https_port == taira_mlkem_loopback_port for item in validators):
+            raise ValueError("Taira ML-KEM requires a dedicated loopback port")
+        lines.extend(locations)
     lines.extend(
         _render_connect_stateful_locations(
             public_validator_upstream,
@@ -1159,7 +1369,13 @@ def render_edge_nginx_conf(
             forwarded_host_expr="$host",
         )
     )
+    # Connect WebSocket authorization must land on the peer that issued the session.
+    lines.extend(_render_torii_websocket_locations(public_validator_upstream, forwarded_host_expr="$host"))
     for path in ("/v1/app-api/", "/v1/sorafs/storage/", "/v1/sorafs/pin/", "/v1/sorafs/cid/", "/sorafs/cid/"):
+        if sorafs_sites and path.endswith("/sorafs/cid/"):
+            lines.extend(_render_cid_read_location(path, "$taira_cid_path_origin"))
+            lines.append("")
+            continue
         lines.extend(
             _render_prefix_proxy_location(
                 path,
@@ -1188,6 +1404,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name {mon_host_suffix};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "",
             f"  ssl_certificate /etc/letsencrypt/live/{mon_host_suffix}/fullchain.pem;",
             f"  ssl_certificate_key /etc/letsencrypt/live/{mon_host_suffix}/privkey.pem;",
@@ -1229,6 +1446,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name *.{mon_host_suffix} {mon_host_pattern};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "",
             "  # Each pretty host receives an exact certificate at Soracloud alias bind time.",
             f"  # Do not use a wildcard certificate here: `*.{mon_host_suffix}` does not",
@@ -1259,6 +1477,7 @@ def render_edge_nginx_conf(
             "  http2 on;",
             f"  server_name *.{cid_host_suffix};",
             f"  client_max_body_size {client_max_body_size};",
+            f"  large_client_header_buffers {TORII_LARGE_CLIENT_HEADER_BUFFERS};",
             "",
             f"  ssl_certificate /etc/letsencrypt/live/{tls_lineage}/fullchain.pem;",
             f"  ssl_certificate_key /etc/letsencrypt/live/{tls_lineage}/privkey.pem;",
@@ -1267,13 +1486,20 @@ def render_edge_nginx_conf(
             "",
         ]
     )
-    lines.extend(
-        _render_prefix_proxy_location(
-            "/",
-            "taira_public_edge_upstream",
-            host_expr="$host",
+    if sorafs_sites:
+        # API routes take precedence over the CID host fallback inside Torii.
+        # Keep the convenience pin for these paths on wildcard hosts, too.
+        for path in ("/v1/", "/sorafs/"):
+            lines.extend(_render_prefix_proxy_location(path, "taira_public_edge_upstream", host_expr="$host"))
+        lines.extend(_render_cid_read_location("/", "$taira_cid_host_origin"))
+    else:
+        lines.extend(
+            _render_prefix_proxy_location(
+                "/",
+                "taira_public_edge_upstream",
+                host_expr="$host",
+            )
         )
-    )
     lines.extend(["}", ""])
 
     for validator in validators:
@@ -1320,8 +1546,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Render the shared-edge Taira nginx config from a validator roster."
     )
-    parser.add_argument("--roster", required=True, help="validator roster TOML")
-    parser.add_argument("--output", required=True, help="nginx config output path")
+    parser.add_argument("--roster", help="validator roster TOML (required for rendering)")
+    parser.add_argument("--output", help="nginx config output path (required for rendering)")
+    parser.add_argument("--sorafs-site", action="append", default=[], metavar="CID:SHA256=SLUG[,SLUG...]",
+                        help="Probe selected roster origins and route anonymous reads for this CID")
+    parser.add_argument("--verify-sorafs-site", metavar="CID:SHA256",
+                        help="Verify a public HTTPS site entry document instead of rendering")
     scopes = parser.add_mutually_exclusive_group()
     scopes.add_argument(
         "--validator-listeners-only", action="store_true",
@@ -1345,6 +1575,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend-port-base", type=int, help="First of four contiguous private backend ports")
     parser.add_argument("--backend-trusted-edge-address", help="Exact authenticated TLS edge source IPv4; all other sources denied")
     parser.add_argument("--public-host", default=DEFAULT_PUBLIC_HOST)
+    parser.add_argument(
+        "--taira-mlkem-loopback-port", type=int,
+        help="Enable only the separate Taira ML-KEM-768 Connect route to this local relay port",
+    )
     parser.add_argument(
         "--public-upstream-validator",
         default=None,
@@ -1374,6 +1608,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        limited_scope = (args.validator_listeners_only or args.validator_verification_listeners_only
+                         or args.private_backend_listeners_only)
+        if args.verify_sorafs_site is not None:
+            if args.output or args.roster or args.sorafs_site or limited_scope:
+                raise ValueError("public SoraFS verification does not render routes")
+            cid, _, sha256 = args.verify_sorafs_site.partition(":")
+            started = time.monotonic()
+            probe_sorafs_site(cid, sha256, args.cid_host_suffix)
+            print(f"verified {cid}.{args.cid_host_suffix} GET / in {(time.monotonic()-started)*1000:.1f} ms")
+            return 0
+        if limited_scope and args.sorafs_site:
+            raise ValueError("SoraFS sites require the shared public edge")
+        if not args.roster or not args.output:
+            raise ValueError("rendering requires --roster and --output")
         validators = load_edge_validators(Path(args.roster))
         soracloud_alias_route_specs = [
             *load_soracloud_alias_route_specs(Path(args.roster)),
@@ -1390,6 +1638,11 @@ def main(argv: list[str] | None = None) -> int:
         backend_arguments = (
             args.backend_listen_address, args.backend_port_base, args.backend_trusted_edge_address,
         )
+        if args.taira_mlkem_loopback_port is not None and (
+            args.validator_listeners_only or args.validator_verification_listeners_only
+            or args.private_backend_listeners_only
+        ):
+            raise ValueError("Taira ML-KEM routing requires the public edge scope")
         if args.validator_listeners_only or args.validator_verification_listeners_only:
             if any(value is not None for value in backend_arguments):
                 raise ValueError("private backend arguments require private backend scope")
@@ -1425,8 +1678,10 @@ def main(argv: list[str] | None = None) -> int:
             rendered = render_edge_nginx_conf(
                 validators,
                 soracloud_alias_routes=soracloud_alias_routes,
+                sorafs_sites=args.sorafs_site,
                 public_host=args.public_host,
                 public_upstream_validator=args.public_upstream_validator,
+                taira_mlkem_loopback_port=args.taira_mlkem_loopback_port,
                 explorer_host=args.explorer_host,
                 tls_lineage=args.tls_lineage,
                 certbot_root=args.certbot_root,

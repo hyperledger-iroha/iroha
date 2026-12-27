@@ -68,6 +68,7 @@ pub enum StreamTokenGatewayCheckSelectorV1 {
 use StreamTokenGatewayCheckSelectorV1 as Selector;
 
 /// Independent policy and account pins; data supplied here never constitutes proof.
+#[derive(PartialEq, Eq)]
 pub struct StreamTokenGatewayCheckExpectedV1 {
     /// Network independently selected by the local daemon configuration.
     pub network_id: NetworkId,
@@ -327,6 +328,46 @@ fn capture_subject(
     }
 }
 
+/// Check the first indexed expiry to schedule optional maintenance before an admission.
+/// This local observation provides no proof of authority, finality or absence of debt.
+/// The native Admit transaction independently refuses any due marker at execution time.
+///
+/// # Errors
+/// Rejects an elapsed operation deadline, malformed time, stale policy or unreadable index.
+pub fn stream_token_gateway_expiry_due_v1(
+    state: &State,
+    qualification: Qualification,
+    through_unix_ms: u64,
+    deadline: Instant,
+) -> Result<bool, Error> {
+    if Instant::now() >= deadline {
+        return Err(Error::Expired);
+    }
+    if through_unix_ms == 0 {
+        return Err(Error::Clock);
+    }
+    let budget = state.ivm_execution_budget();
+    budget.with_deferred_refund_notifications(|_| {
+        let view = state.view();
+        let current =
+            storage::read_current(view.world(), view.network_id(), qualification.gateway_id)
+                .map_err(|_| Error::Authority)?
+                .ok_or(Error::Authority)?;
+        if current.policy.policy.qualification != qualification {
+            return Err(Error::Authority);
+        }
+        let rows = WorldGatewayRows::new(view.world(), view.network_id(), qualification.gateway_id)
+            .map_err(|_| Error::Authority)?;
+        let first = rows
+            .expiry_prefix(through_unix_ms, 1)
+            .map_err(|_| Error::Authority)?;
+        if Instant::now() >= deadline {
+            return Err(Error::Expired);
+        }
+        Ok(!first.is_empty())
+    })
+}
+
 /// Start one challenge before capturing any floor or subject from State.
 ///
 /// Pass the same absolute deadline established before the enclosing HTTP admission to every
@@ -493,7 +534,7 @@ impl VerifiedStreamTokenReputationDeliveryV1<'_> {
 }
 
 impl PreparedStreamTokenGatewayCheckV1 {
-    /// Same-cut pending emptiness, solely for deciding whether to schedule background recovery.
+    /// Same-cut pending emptiness, solely for deciding whether to schedule callback recovery.
     ///
     /// `Some(true)` permits dropping this unsent preparation without claiming an authenticated
     /// empty result. It cannot qualify startup, acknowledge delivery, or authorize serving.
@@ -816,6 +857,19 @@ impl PendingStreamTokenGatewayCheckV1 {
 }
 
 impl VerifiedStreamTokenGatewayCheckV1 {
+    /// Match a move-only handoff to its exact local State owner, pins and complete subject.
+    ///
+    /// This only excludes substitution. The eventual consumer must still reauthenticate the
+    /// signed execution, finality and current permissions under the original deadline.
+    #[must_use]
+    pub fn matches_source(
+        &self,
+        state: &Arc<State>,
+        expected: &StreamTokenGatewayCheckExpectedV1,
+    ) -> bool {
+        Arc::ptr_eq(&self.prepared.state, state) && &self.prepared.expected == expected
+    }
+
     /// Original absolute deadline; proof completion does not create another interval.
     #[must_use]
     pub fn deadline(&self) -> Instant {

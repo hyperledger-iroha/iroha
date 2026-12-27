@@ -13,7 +13,7 @@ lane       cells                                    codeword  data   parity
 =========  =======================================  ========  =====  ======
 D          240 ring slots x 1 bit                   30 B      19 B   11 B
 F0 ... F3  840 field cells of one sector x 1 bit    105 B     83 B   22 B
-T0 ... T3  360 lit petals of one sector x 2 bits    90 B      68 B   22 B
+T0 ... T3  360–424 lit petals x 2 bits              90–106 B  68 B   22–38 B
 =========  =======================================  ========  =====  ======
 
 The katakana tiles of the bands above and below the square carry four more
@@ -72,12 +72,12 @@ __all__ = [
 ATOM_LEN = 16
 #: Bytes of the per-lane header (``tag``, ``frame`` high, ``frame`` low).
 LANE_HEADER_LEN = 3
-#: Atoms carried by lane ``D`` on frames that do not carry a beacon.
+#: Atoms carried by lane ``D`` on frames without a ring beacon.
 D_ATOMS = 1
-#: Atoms carried by each field lane.
+#: Maximum atoms per field lane. One sector uses its last slot for a beacon.
 FIELD_ATOMS = 5
 #: Most atoms one frame can carry (the four field lanes and lane ``D``).
-ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS + D_ATOMS
+ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS - 1 + D_ATOMS
 
 #: Codeword length of lane ``D`` in bytes.
 D_WORD = D_BITS // 8
@@ -150,7 +150,7 @@ class Lane(enum.Enum):
 
     @property
     def atoms(self) -> int:
-        """Atoms carried (lane ``D``: on frames without a beacon)."""
+        """Maximum atom slots, including any slot used for a beacon."""
         return D_ATOMS if self is Lane.D else FIELD_ATOMS
 
     def whitening(self) -> bytes:
@@ -334,7 +334,13 @@ class FrameCells:
         Raises :class:`ValueError` when a codeword has the wrong length.
         """
         # imported here: the turns module builds on this one
-        from .turns import TURN_WORD, carrier_order, carrier_position, carriers
+        from .turns import (
+            TURN_WORD,
+            _extra_parity,
+            carrier_order,
+            carrier_position,
+            physical_carriers,
+        )
 
         if len(words) != SECTORS or any(len(word) != TURN_WORD for word in words):
             raise ValueError("a frame has four turn codewords of 90 bytes")
@@ -342,11 +348,12 @@ class FrameCells:
         for sector, word in enumerate(words):
             for cell in carrier_order(sector):
                 turns[cell] = 0
-            chosen = carriers(self.petals, sector)
+            chosen = physical_carriers(self.petals, sector)
             if chosen is None:
                 continue
+            physical = word + _extra_parity(sector, word) if len(chosen) > 4 * TURN_WORD else word
             for index, cell in enumerate(chosen):
-                turns[cell] = carrier_position(word, index)
+                turns[cell] = carrier_position(physical, index)
         return FrameCells(self.dots, self.petals, tuple(turns), self.kana)
 
     def with_kana(self, words: Sequence[bytes]) -> "FrameCells":
@@ -369,7 +376,7 @@ class FrameCells:
         return FrameCells(self.dots, self.petals, self.turns, tuple(symbols))
 
     def turn_word(self, sector: int) -> Optional[bytes]:
-        """Pack the turns of the carriers of sector ``sector`` into its turn codeword, or
+        """Pack the turns of the carriers of sector ``sector`` into its core word, or
         ``None`` when the sector has too few lit petals to carry one."""
         from .turns import TURN_WORD, carriers, turn_label
 

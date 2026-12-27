@@ -266,6 +266,25 @@ fn state_replay_retryable(error: &crate::state::MergeLedgerCommitError) -> bool 
         _ => false,
     }
 }
+// The terminal cold State check of an isolated replay retries only a local refusal, as its
+// startup counterpart defers one (`specs/sumeragi.md` §16.5 P6). Content that disagrees with the
+// certified root is never retried.
+fn world_root_retryable(error: &crate::state::WorldStateVerificationError) -> bool {
+    use crate::state::{StateAdmissionError as Admission, WorldStateVerificationError as Error};
+    match error {
+        Error::KeyedDeferred(original) => deferred_retryable(original),
+        Error::Acquisition(original) => world_storage_retryable(original),
+        Error::KeyedAdmission(original) => match original.as_ref() {
+            Admission::Storage(original) => storage_admission_retryable(original),
+            Admission::History(original) => original.release_wait().is_some(),
+            Admission::Membership(original) => membership_retryable(original),
+        },
+        Error::KeyedMismatch { .. }
+        | Error::RestoredKeyedMismatch { .. }
+        | Error::Capture(_)
+        | Error::Mismatch { .. } => false,
+    }
+}
 fn replay_retryable(error: &crate::sumeragi::node::IsolatedReplayError) -> bool {
     use crate::{
         execution_attempt::ExecutionAttemptError as Attempt,
@@ -289,6 +308,7 @@ fn replay_retryable(error: &crate::sumeragi::node::IsolatedReplayError) -> bool 
         Error::State(crate::state::IsolatedReplayStateError::State(original)) => {
             state_replay_retryable(original)
         }
+        Error::WorldRoot(original) => world_root_retryable(original),
         Error::Read(Attempt::Rejected(original)) => matches!(
             original.kind(),
             ErrorKind::Interrupted | ErrorKind::WouldBlock
@@ -584,8 +604,7 @@ impl Producer {
             self.job = None;
             return Ok(());
         }
-        let (proving, verification) = engine.limits();
-        if job.recover_next(self.state.kura(), proving, &verification)? {
+        if job.recover_next(self.state.kura(), engine.as_ref())? {
             return check(deadline);
         }
         check(deadline)?;
@@ -1003,6 +1022,53 @@ mod tests {
         // This exact physical allocator category is constructed by the cursor's
         // fallible buffer/key destination owners; it does not imply a pool wake.
         assert!(finality(ExecutionDeferral::AllocationUnavailable.into()).retryable());
+    }
+
+    #[test]
+    fn isolated_replay_retries_a_local_cold_state_refusal_and_never_content() {
+        use crate::{
+            state::WorldStateVerificationError as Check, sumeragi::node::IsolatedReplayError,
+        };
+        use mv::storage::AdmittedStorageError;
+
+        let audit = |check: Check| ProducerError::Replay(IsolatedReplayError::WorldRoot(check));
+        let budget = iroha_allocation::AllocationBudget::new(8);
+        let occupied = budget.try_reserve_bytes(8).unwrap();
+        let capacity = || budget.try_reserve_bytes(1).unwrap_err();
+        // A pool another owner occupies frees: the terminal cold check is retried (§16.5 P6).
+        assert!(audit(Check::KeyedDeferred(capacity().into())).retryable());
+        assert!(
+            audit(Check::Acquisition(AdmittedStorageError::Allocation(
+                capacity()
+            )))
+            .retryable()
+        );
+        assert!(
+            audit(Check::KeyedAdmission(Box::new(
+                crate::state::StateAdmissionError::History(
+                    crate::state::BlockHashAdmissionError::Capacity(capacity())
+                )
+            )))
+            .retryable()
+        );
+        drop(occupied);
+        // Permanent geometry and content never improve on an idle tick.
+        assert!(
+            !audit(Check::Acquisition(AdmittedStorageError::Allocation(
+                AllocationRefusal::DemandOverflow
+            )))
+            .retryable()
+        );
+        assert!(!audit(Check::Capture("a canonical value differs".into())).retryable());
+        assert!(
+            !audit(Check::Mismatch {
+                stored_root: iroha_crypto::Hash::new([1]),
+                stored_entries: 1,
+                captured_root: iroha_crypto::Hash::new([2]),
+                captured_entries: 1,
+            })
+            .retryable()
+        );
     }
 
     #[test]

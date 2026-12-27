@@ -151,12 +151,13 @@ final class PetalMergeTests: XCTestCase {
         let merges = session.stats.merges
         XCTAssertEqual(session.merge(image, frame: partial), "")
         XCTAssertEqual(session.stats.merges, merges, "a completed shown frame releases evidence and stops merging")
-        // the recovered atoms wait for the beacon of their stream
-        XCTAssertEqual(session.progress.atomsReceived, 0)
+        // The merged rotating sector locks the stream before the other recovered atoms.
+        XCTAssertEqual(session.progress.meta, encoder.meta)
+        XCTAssertEqual(session.progress.atomsReceived, 14)
         let beacon = try PetalDecoder.decode(try Support.render(encoder, frame: 12, size: 512, supersample: 2))
         _ = session.absorb(frame(beacon, d: beacon.d))
         XCTAssertEqual(session.progress.meta, encoder.meta)
-        XCTAssertEqual(session.progress.atomsReceived, 15, "the three merged lanes, replayed once the beacon arrives")
+        XCTAssertEqual(session.progress.atomsReceived, 14, "a ring beacon does not replay the merged atoms")
     }
 
     func testTornCapturesWhoseLanesNameDifferentFramesAreNotHeld() throws {
@@ -234,6 +235,7 @@ final class PetalMergeTests: XCTestCase {
         let oldFull = try PetalDecoder.decode(oldImage)
         let newDecoded = try PetalDecoder.decode(newImage)
         let newPartial = frame(newDecoded, d: newDecoded.d)
+        let next = try PetalDecoder.decode(try Support.render(new, frame: 4, size: 512, supersample: 2))
         for wasComplete in [false, true] {
             var session = PetalScanSession()
             let previous = wasComplete ? oldFull : frame(oldFull, d: oldFull.d)
@@ -246,6 +248,8 @@ final class PetalMergeTests: XCTestCase {
             XCTAssertEqual(session.progress.meta, old.meta, "one competing beacon does not switch streams")
             XCTAssertEqual(session.held.count, 1)
             _ = session.absorb(newPartial)
+            XCTAssertEqual(session.progress.meta, old.meta, "a repeated counter is one sighting")
+            _ = session.absorb(frame(next, d: next.d))
             XCTAssertEqual(session.progress.meta, new.meta)
             XCTAssertTrue(session.held.isEmpty, "an accepted metadata switch drops both evidence and done flags")
             XCTAssertEqual(session.merge(newImage, frame: newPartial), "")
@@ -254,6 +258,53 @@ final class PetalMergeTests: XCTestCase {
             XCTAssertEqual(session.merge(newImage, frame: newPartial), "0123")
             XCTAssertEqual(session.stats.mergedLanes, 4)
         }
+    }
+
+    func testRejectedBeaconSkipsSecondaryReadsAndMergedSwitchClearsEvidence() throws {
+        let data = Support.payload(3_000, seed: 2)
+        let old = try PetalStreamEncoder(payload: data, kind: 1)
+        let next = try PetalStreamEncoder(payload: data, kind: 2)
+        let oldImage = try Support.renderCard(old, frame: 0, size: 512, supersample: 2)
+        let newImage = try Support.renderCard(next, frame: 1, size: 512, supersample: 2)
+        var session = PetalScanSession()
+        let before = session.push(oldImage, nowMilliseconds: 0)
+        let stats = session.stats
+        let rejected = session.push(newImage, nowMilliseconds: 100)
+        XCTAssertEqual(rejected.lanes, "D0123")
+        XCTAssertEqual(rejected.merged + rejected.turned + rejected.kana, "")
+        XCTAssertEqual(rejected.progress, before.progress)
+        XCTAssertEqual(session.stats.readable, stats.readable + 1)
+        XCTAssertEqual(session.stats.turnTries, stats.turnTries)
+        XCTAssertEqual(session.stats.kanaTries, stats.kanaTries)
+        XCTAssertEqual(session.held.count, 1)
+
+        // The same identity appears in two merges. Only a fresh counter can confirm it.
+        for counter: UInt16 in [1, 2] {
+            let image = try Support.render(next, frame: counter, size: 512, supersample: 2)
+            let full = try PetalDecoder.decode(image)
+            let partial = frame(full, d: full.d)
+            XCTAssertEqual(session.merge(image, frame: partial), "")
+            let result = session.merge(image, frame: partial)
+            if counter == 1 {
+                XCTAssertNil(result)
+                XCTAssertEqual(session.progress, before.progress)
+                XCTAssertEqual(session.held.map { $0.shown.frame }, [0])
+            } else {
+                XCTAssertEqual(result, "0123")
+                XCTAssertEqual(session.progress.meta, next.meta)
+                XCTAssertTrue(session.held.isEmpty)
+                XCTAssertTrue(session.tried.isEmpty)
+                XCTAssertTrue(session.kanaTried.isEmpty)
+            }
+        }
+
+        var limited = PetalScanSession(limits: PetalScanLimits(
+            assembler: PetalAssemblerLimits(maximumPayloadLength: 100)
+        ))
+        let oversized = limited.push(newImage, nowMilliseconds: 0)
+        XCTAssertEqual(oversized.phase, .synchronizing)
+        XCTAssertEqual(oversized.turned + oversized.kana, "")
+        XCTAssertTrue(limited.held.isEmpty)
     }
 
     func testTheFirstBeaconPreservesEvidenceReceivedBeforeIt() throws {
@@ -274,10 +325,10 @@ final class PetalMergeTests: XCTestCase {
         XCTAssertEqual(session.merge(image, frame: partial), "0123")
     }
 
-    // MARK: - Golden merge sets (`fixtures/petal/petal_captures_v5.json`)
+    // MARK: - Golden merge sets (`fixtures/petal/petal_captures_v6.json`)
 
     private func fixtures() throws -> [String: Any] {
-        try XCTUnwrap(Support.capturesFixture, "fixtures/petal/petal_captures_v5.json is missing")
+        try XCTUnwrap(Support.capturesFixture, "fixtures/petal/petal_captures_v6.json is missing")
     }
 
     /// The recorded data of lane `D` and the four field lanes of a merge set.
@@ -356,6 +407,10 @@ final class PetalMergeTests: XCTestCase {
                 XCTAssertTrue(result.merged.contains(letter), "\(name): the session did not recover lane \(letter) (merged \(result.merged))")
             }
             XCTAssertGreaterThan(result.stats.merges, 0, name)
+            if name == "noisy-480p" {
+                XCTAssertEqual(result.merged, "0132")
+                XCTAssertEqual(result.stats.merges, 2)
+            }
             XCTAssertEqual(Int(result.stats.mergedLanes), result.merged.count, name)
         }
     }

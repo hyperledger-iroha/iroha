@@ -1,4 +1,4 @@
-//! Verifies `fixtures/petal/petal_stream_v5.json` against the reference codec.
+//! Verifies `fixtures/petal/petal_stream_v6.json` against the reference codec.
 //!
 //! The same file is the conformance suite of every SDK port; this test makes
 //! sure the file and the reference implementation cannot drift apart.
@@ -24,6 +24,7 @@ use iroha_petal::layout::{
     SECTORS, SQUARE_TOP, SlotRole, cell_light, data_slots, kana_tiles, sector_cells, slot_roles,
 };
 use iroha_petal::prng::Xorshift32;
+use iroha_petal::render::Palette;
 use iroha_petal::rs::ReedSolomon;
 use iroha_petal::stream::{
     AssemblerLimits, FORMAT_VERSION, LaneHeader, StreamAssembler, StreamEncoder, first_atom_id,
@@ -38,7 +39,7 @@ use norito::json::{self, Value};
 
 fn fixture() -> Value {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.push("../../fixtures/petal/petal_stream_v5.json");
+    path.push("../../fixtures/petal/petal_stream_v6.json");
     let text = std::fs::read_to_string(&path).expect("fixture file");
     json::from_str(&text).expect("fixture json")
 }
@@ -102,9 +103,26 @@ fn float(value: &Value) -> f64 {
 }
 
 #[test]
+fn palette_matches() {
+    let doc = fixture();
+    let palette = field(&doc, "palette");
+    let reference = Palette::default();
+    for (name, rgb) in [
+        ("background", reference.background),
+        ("light", reference.light),
+        ("pink", reference.pink),
+        ("ice", reference.ice),
+        ("backdrop", reference.backdrop),
+        ("ink", reference.ink),
+    ] {
+        assert_eq!(numbers(array(palette, name)), rgb.map(u64::from), "{name}");
+    }
+}
+
+#[test]
 fn constants_and_layout_match() {
     let doc = fixture();
-    assert_eq!(number(&doc, "fixture_version"), 5);
+    assert_eq!(number(&doc, "fixture_version"), 6);
     let constants = field(&doc, "constants");
     assert_eq!(number(constants, "atom_len") as usize, ATOM_LEN);
     assert_eq!(number(constants, "d_parity") as usize, D_PARITY);

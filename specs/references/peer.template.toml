@@ -19,12 +19,12 @@
 telemetry_profile = "operator"  # {disabled, operator, extended, developer, full}
 
 # trusted_peers = [
-#   # Validators must use BLS-Normal keys; non-BLS peers are ignored for consensus.
+#   # Use a single validator suite across the roster. Stock requires ML-DSA-65.
 #   # Supply a matching PoP entry below for every validator.
 #   # "bls0120...@127.0.0.1:1337",
 # ]
 
-## BLS PoP entries corresponding to `trusted_peers`. Required for every validator.
+## Proofs of possession for `trusted_peers`. Required for every validator.
 ## Hex strings may be prefixed with 0x or raw hex.
 # [[trusted_peers_pop]]
 # public_key = "bls0120..."
@@ -50,7 +50,7 @@ expected_hash_file = "genesis.expected_hash"
 # block_gossip_size = 4  # fanout cap for block-sync gossip (peer samples and block-sync updates)
 # peer_gossip_period_ms = 1_000   # clamped to >= 100ms
 # peer_gossip_max_period_ms = 30_000 # clamped to >= peer_gossip_period_ms
-# transaction_gossip_period_ms = 1_000  # clamped to >= 100ms
+# transaction_gossip_period_ms = 1_000  # positive millisecond interval (zero uses 100 ms)
 # transaction_gossip_resend_ticks = 3   # resend after N gossip periods
 # transaction_gossip_size = 500 # Maximum transactions sent or accepted in one gossip batch (canonical ceiling: 512).
 # transaction_gossip_public_target_cap = 16        # public-lane fanout cap (null = broadcast)
@@ -142,7 +142,7 @@ expected_hash_file = "genesis.expected_hash"
 # activation_lead_blocks = 1
 # overlap_grace_blocks = 8
 # expiry_grace_blocks = 0
-# allowed_algorithms = ["bls_normal"]
+# allowed_algorithms = ["bls_normal", "ml-dsa"]
 
 [torii]
 # address =

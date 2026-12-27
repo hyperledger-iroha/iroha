@@ -135,12 +135,12 @@ fn intake_rule3_status_reply_to_members_behind() {
         &h.bh(&old),
         &result_of(&old),
     );
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert_eq!(status_to(&out), vec![vec![h.key_at(behind)]]);
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert!(status_to(&out).is_empty(), "rate-limited per peer");
     h.now += h.local.rebroadcast_interval;
-    let out = h.deliver(behind, WireMessage::Vote(vote));
+    let out = h.deliver(behind, WireMessage::Vote(vote.clone()));
     assert_eq!(status_to(&out).len(), 1);
     // Not from a non-member.
     let stranger = PublicKey::new(vec![0x77; 32]).unwrap();
@@ -247,7 +247,10 @@ fn status_certificates_and_rate_limit() {
 
 #[test]
 fn status_from_a_member_behind_is_answered_and_sources_wants() {
-    let mut h = H::new(4, pick::set_a(0));
+    // A set-A member of `(2, 0)` that does not lead it: the proposal below is signed by that
+    // round's leader, and one signed with this node's key that it never made would be an
+    // uncovered own signature (SR46, §12.5).
+    let mut h = H::new(4, pick::at(2, 0, 1));
     h.auto_fetch = false;
     h.commit_heights(1);
     let peer = h.others(1, &[])[0];
@@ -287,7 +290,7 @@ fn votes_window_equivocation_and_formation_broadcast() {
     let v1 = h.vote(VoteKind::Prepare, o[1], 0, &b);
     let v2 = h.vote(VoteKind::Prepare, o[1], 0, &h.block(0, b"B2"));
     h.deliver(o[1], WireMessage::Vote(v1));
-    let out = h.deliver(o[1], WireMessage::Vote(v2));
+    let out = h.deliver(o[1], WireMessage::Vote(v2.clone()));
     assert!(matches!(
         evidence(&out)[..],
         [Evidence::VoteEquivocation(..)]
@@ -384,6 +387,22 @@ fn det_r4_tc_high_pqc_locks_only() {
         h.core.wants.contains_key(&h.bh(&b)),
         "the locked body is wanted"
     );
+}
+
+/// §6.7: no view follows `u64::MAX`, so a TC of that view is dropped whole: `high_tc` and the
+/// lock stay as they were and the lock never rises above the view (as in Makoto `round_core`).
+#[test]
+fn tc_of_the_last_view_is_dropped_whole() {
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(u64::MAX, b"B");
+    let pqc = h.qc_q(VoteKind::Prepare, u64::MAX, &b);
+    let o = h.others(3, &[]);
+    let tc = h.tc(u64::MAX, &[(o[0], Some(pqc)), (o[1], None), (o[2], None)]);
+    let out = h.deliver(o[0], WireMessage::Tc(Box::new(tc)));
+    assert!(votes(&out).is_empty());
+    assert_eq!(h.core.high_pqc, None, "no lock from a TC of the last view");
+    assert!(h.core.high_tc.is_none());
+    assert_eq!(h.core.view, 0);
 }
 
 #[test]
@@ -597,7 +616,7 @@ fn oversized_payload_waits_for_bounded_rebuild() {
         ..ChainParams::default()
     };
     let local = LocalParams {
-        sync_max_bytes: 1 << 20,
+        sync_max_bytes: crate::pacemaker::FRAME_OVERHEAD + params.max_block_bytes,
         ..LocalParams::default()
     };
     let mut h = H::with(4, local, params, pick::leader(0));
@@ -618,7 +637,7 @@ fn payload_at_the_committed_limit_is_proposed_and_one_byte_over_is_not() {
         ..ChainParams::default()
     };
     let local = LocalParams {
-        sync_max_bytes: 1 << 20,
+        sync_max_bytes: crate::pacemaker::FRAME_OVERHEAD + params.max_block_bytes,
         ..LocalParams::default()
     };
     let mut h = H::with(4, local, params, pick::leader(0));
@@ -849,6 +868,7 @@ fn startup_rejects_bad_input() {
             Box::new(h.v.crypto.clone()),
             h.budget.clone(),
             0,
+            &[],
         )
         .map(|_| ())
     };
@@ -925,6 +945,7 @@ fn startup_rejects_foreign_tip_epoch_and_height_overflow() {
             Box::new(h.v.crypto.clone()),
             h.budget.clone(),
             0,
+            &[],
         )
         .map(|_| ())
     };
@@ -1098,6 +1119,841 @@ fn wanted_row_preserves_authenticated_relay_and_intake_filters() {
                     }
                 )
                 .is_empty()
+        );
+    }
+}
+
+#[test]
+fn durable_prepare_replay_forms_only_exact_delayed_quorum() {
+    let mut h = H::new(4, pick::set_a(0));
+    let block = h.block(0, b"held");
+    h.deliver(
+        h.leader(0),
+        WireMessage::Proposal(Box::new(h.proposal(0, &block, None))),
+    );
+    let actions = h.exec_all();
+    let own = votes_of(&actions, VoteKind::Prepare)[0].clone();
+    let mut signed = h.core.safety.clone().unwrap();
+    assert_eq!(h.core.dispatched_prepare(&signed), Some(own.clone()));
+    signed.prepare_signature = None;
+    assert_eq!(h.core.dispatched_prepare(&signed), None);
+    signed.prepare_signature = Some(own.sig.clone());
+    signed.prepare.as_mut().unwrap().result = Hash32::ZERO;
+    assert_eq!(h.core.dispatched_prepare(&signed), None);
+    let mut forged = own.clone();
+    forged.sig.0[0] ^= 1;
+    h.core.acknowledge_prepare(forged.clone());
+    h.core.request_prepare_replay();
+    assert!(h.core.prepare_replay.votes.is_empty());
+    h.core.acknowledge_prepare(own.clone());
+    h.core.request_prepare_replay();
+    h.enter_view(1);
+    assert!(votes_of(&h.tick(500), VoteKind::Prepare).is_empty());
+    h.enter_view(2);
+    assert_eq!(votes_of(&h.tick(500), VoteKind::Prepare), [own.clone()]);
+    let peers = h.others(3, &[]);
+    let valid = h.vote(VoteKind::Prepare, peers[0], 0, &block);
+    let mut wrong_epoch = valid.clone();
+    wrong_epoch.epoch.epoch += 1;
+    let mut wrong_height = valid.clone();
+    wrong_height.height += 1;
+    let mut tampered = valid.clone();
+    tampered.sig.0[0] ^= 1;
+    for vote in [
+        wrong_epoch,
+        wrong_height,
+        tampered,
+        h.vote(VoteKind::Commit, peers[0], 0, &block),
+        h.vote(VoteKind::Prepare, peers[0], 0, &h.block(0, b"conflict")),
+    ] {
+        h.deliver(peers[0], WireMessage::Vote(vote.clone()));
+        assert_eq!(h.core.prepare_replay.votes, [own.clone()]);
+    }
+    for _ in 0..2 {
+        h.deliver(peers[0], WireMessage::Vote(valid.clone()));
+    }
+    assert_eq!(h.core.prepare_replay.votes.len(), 2);
+    assert_eq!(votes_of(&h.tick(500), VoteKind::Prepare), [own.clone()]);
+    for &peer in &peers[1..] {
+        h.deliver(
+            peer,
+            WireMessage::Vote(h.vote(VoteKind::Prepare, peer, 0, &block)),
+        );
+    }
+    assert_eq!(h.core.prepare_replay.votes.len(), 3);
+    assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+    let qc = sent(&h.tick(500))
+        .into_iter()
+        .find_map(|(_, m)| match m {
+            WireMessage::Qc(q) => Some(q),
+            _ => None,
+        })
+        .expect("a delayed exact quorum must broadcast its certificate");
+    assert_eq!(
+        (qc.kind, qc.view, qc.value()),
+        (VoteKind::Prepare, 0, own.value())
+    );
+    assert_eq!(qc.signers.ones().count(), 3);
+    assert!(h.core.lock().is_none(), "no privileged local adoption");
+    let out = h.deliver(peers[0], WireMessage::Qc(qc.clone()));
+    assert_eq!(h.core.lock(), Some(&qc));
+    assert!(votes_of(&out, VoteKind::Commit).is_empty());
+    assert!(h.core.prepare_replay.votes.is_empty());
+}
+
+/// §15 Q2. Empty-high timeout quorums do not exclude a hidden PrepareQC.
+/// A repeated second share cannot stand in for the collector's withheld vote.
+#[test]
+fn delayed_prepare_below_quorum_survives_empty_timeouts_and_nested_revelation() {
+    use crate::crypto::{FormError, form_qc};
+
+    let mut h = H::new(4, pick::set_a(0));
+    let leader = h.leader(0);
+    let collector = h.proxy_tail(0);
+    let witness = h.others(1, &[leader, collector])[0];
+    let block = h.block(0, b"retained");
+    prop(&mut h, 0, &block, None);
+    let own = votes_of(&h.exec_all(), VoteKind::Prepare)[0].clone();
+    let peer = h.vote(VoteKind::Prepare, leader, 0, &block);
+    assert!(matches!(
+        form_qc(&h.v.crypto, 4, &[&own, &peer]),
+        Err(FormError::TooFew)
+    ));
+    let withheld = h.vote(VoteKind::Prepare, collector, 0, &block);
+    let hidden = form_qc(&h.v.crypto, 4, &[&own, &peer, &withheld]).unwrap();
+    let record = h.core.safety.as_ref().unwrap();
+    assert_eq!(h.core.dispatched_prepare(record), Some(own.clone()));
+    h.core.acknowledge_prepare(own.clone());
+    h.core.request_prepare_replay();
+
+    // All three honest members time out. Neither the collector nor its
+    // certificate participates in this prefix, even when the votes age out.
+    let reproposal = (33..=36).find(|&view| h.leader(view) == leader).unwrap();
+    for view in 0..reproposal - 1 {
+        h.run_until(h.core.view_deadline().unwrap());
+        for sender in [leader, witness] {
+            let timeout = h.timeout(sender, view, None);
+            h.deliver(sender, WireMessage::Timeout(Box::new(timeout)));
+        }
+        assert_eq!(h.core.view, view + 1);
+        assert!(h.core.high_tc.as_ref().unwrap().high_pqc.is_none());
+        assert!(h.core.lock().is_none());
+        if view >= 1 {
+            for sender in [leader, witness] {
+                h.deliver(sender, WireMessage::Vote(peer.clone()));
+            }
+            let out = h.tick(h.local.rebroadcast_interval);
+            assert_eq!(votes_of(&out, VoteKind::Prepare), [own.clone()]);
+            assert_eq!(h.core.prepare_replay.votes, [own.clone(), peer.clone()]);
+        }
+    }
+    assert!(qcs(&h.all).is_empty());
+    assert!(votes_of(&h.all, VoteKind::Commit).is_empty());
+    assert!(h.bodies.contains_key(&own.block_hash));
+
+    // Only the later timeout certificate discloses the original exact QC.
+    let tc = h.tc(
+        reproposal - 1,
+        &[
+            (leader, None),
+            (witness, None),
+            (collector, Some(hidden.clone())),
+        ],
+    );
+    let out = h.deliver(leader, WireMessage::Tc(Box::new(tc.clone())));
+    assert_eq!(h.core.lock(), Some(&hidden));
+    assert!(h.core.prepare_replay.votes.is_empty());
+    assert!(votes_of(&out, VoteKind::Commit).is_empty());
+    prop(&mut h, reproposal, &block, Some(tc));
+    let &(hash, req, _) = h.pending_exec.last().expect("execute the certified block");
+    assert_eq!(hash, own.block_hash);
+    assert!(
+        h.exec_certified[&req],
+        "the hidden PrepareQC must authorize certified execution after empty-high timeouts"
+    );
+
+    // The ordinary three honest seats can now certify and apply that body
+    // without the collector. The old QC never supplied a current-view vote.
+    let mut out = h.exec_all();
+    for kind in [VoteKind::Prepare, VoteKind::Commit] {
+        let vote = votes_of(&out, kind)[0].clone();
+        assert_eq!((vote.view, vote.value()), (reproposal, own.value()));
+        let other = h.vote(kind, leader, reproposal, &block);
+        let third = h.vote(kind, witness, reproposal, &block);
+        let qc = form_qc(&h.v.crypto, 4, &[&vote, &other, &third]).unwrap();
+        out = h.deliver(leader, WireMessage::Qc(qc));
+    }
+    assert!(out.iter().any(|a| matches!(a, Action::CommitBlock { .. })));
+    assert_eq!(h.core.tip.block_hash, own.block_hash);
+    assert_eq!(h.core.applied, own.height);
+}
+
+#[test]
+fn durable_prepare_replay_stops_on_higher_nested_lock_and_restart() {
+    for restart in [false, true] {
+        let mut h = H::new(4, pick::set_a(0));
+        let old = h.block(0, b"old");
+        h.deliver(
+            h.leader(0),
+            WireMessage::Proposal(Box::new(h.proposal(0, &old, None))),
+        );
+        let own = votes_of(&h.exec_all(), VoteKind::Prepare)[0].clone();
+        h.core.acknowledge_prepare(own.clone());
+        h.enter_view(2);
+        let peers = h.others(3, &[]);
+        h.deliver(
+            peers[0],
+            WireMessage::Vote(h.vote(VoteKind::Prepare, peers[0], 0, &old)),
+        );
+        assert_eq!(votes_of(&h.tick(500), VoteKind::Prepare), [own.clone()]);
+        if restart {
+            h.restart();
+            // The ordinary R4 path may retransmit a current-view stored
+            // vote. Leave that view before testing old-vote replay.
+            if h.core.status().view < 2 {
+                h.enter_view(2);
+            }
+        } else {
+            let other = h.block(1, b"other");
+            let higher = h.qc_q(VoteKind::Prepare, 1, &other);
+            let tc = h.tc(
+                2,
+                &[
+                    (peers[0], Some(higher.clone())),
+                    (peers[1], None),
+                    (peers[2], None),
+                ],
+            );
+            h.deliver(peers[0], WireMessage::Tc(Box::new(tc)));
+            h.deliver(
+                peers[0],
+                WireMessage::Qc(h.qc_q(VoteKind::Prepare, 0, &old)),
+            );
+            assert_eq!(h.core.lock(), Some(&higher));
+        }
+        h.core.request_prepare_replay();
+        assert!(h.core.prepare_replay.votes.is_empty());
+        assert!(!votes_of(&h.tick(500), VoteKind::Prepare).contains(&own));
+    }
+}
+
+#[test]
+fn restarted_prepare_replay_uses_only_the_stored_signature_and_original_body() {
+    let mut h = H::new(4, pick::set_a(0));
+    let block = h.block(0, b"stored");
+    h.deliver(
+        h.leader(0),
+        WireMessage::Proposal(Box::new(h.proposal(0, &block, None))),
+    );
+    let own = votes_of(&h.exec_all(), VoteKind::Prepare)[0].clone();
+    h.core.acknowledge_prepare(own.clone());
+    h.enter_view(2);
+    let peers = h.others(3, &[]);
+    h.deliver(
+        peers[0],
+        WireMessage::Vote(h.vote(VoteKind::Prepare, peers[0], 0, &block)),
+    );
+    assert_eq!(h.core.prepare_replay.votes.len(), 2);
+    let mut original = h.core.safety.clone().unwrap();
+    original.high_tc = Some(h.tc_q(1));
+    let body = (own.height, own.block_hash, 1);
+    let restore = |record: &SafetyRecord, stored: &[_]| {
+        let bytes = record.encode(&h.v.crypto).unwrap();
+        let init = h.init(vec![(
+            original.key.clone(),
+            RecordState::Present(bytes),
+            false,
+        )]);
+        let (core, _) = Core::new(
+            h.local,
+            init,
+            vec![std::sync::Arc::new(h.signers[0].clone())],
+            Box::new(h.v.crypto.clone()),
+            h.budget.clone(),
+            h.now,
+            stored,
+        )
+        .unwrap();
+        core
+    };
+    for absent in [
+        vec![],
+        vec![(own.height + 1, own.block_hash, 1)],
+        vec![(own.height, Hash32::ZERO, 1)],
+        vec![(own.height, own.block_hash, 0)],
+    ] {
+        let core = restore(&original, &absent);
+        assert!(core.halted.is_none());
+        assert!(core.prepare_replay.votes.is_empty());
+    }
+    let mut unsigned = original.clone();
+    unsigned.prepare_signature = None;
+    assert!(restore(&unsigned, &[body]).prepare_replay.votes.is_empty());
+    let mut tampered = original.clone();
+    tampered.prepare_signature.as_mut().unwrap().0[0] ^= 1;
+    let corrupt = restore(&tampered, &[body]);
+    assert!(corrupt.halted.is_some());
+    assert!(corrupt.prepare_replay.votes.is_empty());
+    let mut foreign = original.clone();
+    foreign.epoch.epoch += 1;
+    let corrupt = restore(&foreign, &[body]);
+    assert!(corrupt.halted.is_some());
+    assert!(corrupt.prepare_replay.votes.is_empty());
+    let other = h.block(1, b"other");
+    let higher = h.qc_q(VoteKind::Prepare, 1, &other);
+    let mut locked = original.clone();
+    locked.lock = Some(higher.clone());
+    let core = restore(&locked, &[body]);
+    assert_eq!(core.lock(), Some(&higher));
+    assert!(core.prepare_replay.votes.is_empty());
+    let mut nested = original.clone();
+    nested.high_tc = Some(h.tc(
+        2,
+        &[
+            (peers[0], Some(higher.clone())),
+            (peers[1], None),
+            (peers[2], None),
+        ],
+    ));
+    let core = restore(&nested, &[body]);
+    assert!(core.halted.is_none());
+    assert!(core.prepare_replay.votes.is_empty());
+    let count = h.log.signatures().len();
+    h.core = restore(&original, &[body]);
+    assert_eq!(h.core.view, 2);
+    assert_eq!(
+        h.core.prepare_replay.votes,
+        [own.clone()],
+        "restore only the original Prepare"
+    );
+    assert_eq!(h.log.signatures().len(), count);
+    assert!(votes_of(&h.tick(500), VoteKind::Prepare).is_empty());
+    h.core.request_prepare_replay();
+    assert_eq!(votes_of(&h.tick(500), VoteKind::Prepare), [own.clone()]);
+    assert_eq!(h.log.signatures().len(), count);
+    h.deliver(peers[0], WireMessage::Qc(higher.clone()));
+    assert_eq!(h.core.lock(), Some(&higher));
+    assert!(h.core.prepare_replay.votes.is_empty());
+}
+
+/// Seats 0 and 1 reopen the last signed Prepare. Live seats retain both
+/// original votes. No holder starts with a replay request or peer shares.
+fn mixed_restart_prepare_holders<const N: usize>(
+    seats: [ValidatorIndex; N],
+) -> [(H, Vec<Vote>); N] {
+    seats.map(|me| {
+        let mut h = H::new(4, |_| me);
+        let mut signed = Vec::new();
+        for view in 0..=1 {
+            if view > 0 {
+                h.enter_view(view);
+            }
+            let payload = if view == 0 { b"first" } else { b"later" };
+            if h.leader(view) == me {
+                if view == 0 {
+                    h.run_until(h.params.block_time);
+                }
+                h.built(payload);
+            } else {
+                let block = h.block(view, payload);
+                let justify = (view == 1).then(|| h.tc_q(0));
+                h.deliver(
+                    h.leader(view),
+                    WireMessage::Proposal(Box::new(h.proposal(view, &block, justify))),
+                );
+            }
+            h.exec_all();
+            h.run_until(h.now + h.core.pm.t_retx(view));
+            let own = h
+                .core
+                .votes
+                .get(VoteKind::Prepare, view, me)
+                .unwrap_or_else(|| panic!("no Prepare for {me} at {view}"))
+                .clone();
+            signed.push(own.clone());
+            let record = h.core.safety.as_ref().unwrap();
+            assert_eq!(record.prepare_signature, Some(own.sig.clone()));
+            if let Some(vote) = h.core.dispatched_prepare(record) {
+                h.core.acknowledge_prepare(vote);
+            }
+        }
+        h.enter_view(3);
+        h.run_until(h.core.view_deadline().unwrap());
+        if me < 2 {
+            // A timeout enclosing the last signed vote persists the later view.
+            let record = h.core.safety.as_ref().unwrap();
+            let bytes = h.records.get(&record.key).unwrap().clone();
+            assert_eq!(bytes, record.encode(&h.v.crypto).unwrap());
+            let init = h.init(vec![(
+                record.key.clone(),
+                RecordState::Present(bytes),
+                false,
+            )]);
+            let stored = signed
+                .iter()
+                .map(|v| (v.height, v.block_hash, 1))
+                .collect::<Vec<_>>();
+            let (core, _) = Core::new(
+                h.local,
+                init,
+                vec![std::sync::Arc::new(h.signers[0].clone())],
+                Box::new(h.v.crypto.clone()),
+                h.budget.clone(),
+                h.now,
+                &stored,
+            )
+            .unwrap();
+            h.core = core;
+        }
+        assert_eq!(h.core.prepare_replay.votes[0], signed[usize::from(me < 2)]);
+        assert!(h.core.lock().is_none());
+        (h, signed)
+    })
+}
+
+#[test]
+fn mixed_restart_recovers_exact_newer_prepare_without_displacing_the_first() {
+    let mut members = mixed_restart_prepare_holders([0, 1, 2, 3]);
+    let mut votes = Vec::new();
+    for (h, signed) in &mut members {
+        h.core.request_prepare_replay();
+        let count = h.log.signatures().len();
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            let out = h.tick(h.local.rebroadcast_interval);
+            let replay = votes_of(&out, VoteKind::Prepare);
+            assert_eq!(replay.len(), 1, "one replay per normal broadcast interval");
+            sent.push(replay[0].clone());
+        }
+        assert_eq!(h.log.signatures().len(), count);
+        assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+        if h.me >= 2 {
+            assert_eq!(sent[0], signed[0]);
+        }
+        assert_eq!(
+            sent[1], signed[1],
+            "mixed restart must relay the exact newer durable Prepare"
+        );
+        votes.push(sent);
+    }
+    let (h, signed) = &mut members[0];
+    for vote in votes.iter().skip(1).flatten() {
+        h.deliver(vote.signer, WireMessage::Vote(vote.clone()));
+    }
+    let out = h.tick(h.local.rebroadcast_interval);
+    let qc = qcs(&out)
+        .into_iter()
+        .find(|q| q.kind == VoteKind::Prepare)
+        .unwrap();
+    assert_eq!((qc.view, qc.value()), (1, signed[1].value()));
+    assert_eq!(qc.signers.ones().count(), 3);
+    assert!(h.core.lock().is_none());
+    h.deliver(1, WireMessage::Qc(qc.clone()));
+    assert_eq!(h.core.lock(), Some(&qc));
+    assert!(h.core.prepare_replay.votes.is_empty());
+}
+
+/// Only A requests replay. B and C restart with the common latest vote.
+/// The fourth seat is silent throughout the replay.
+#[test]
+fn mixed_restart_recovers_with_one_replay_request_and_lost_broadcasts() {
+    fn replay(h: &mut H, expected: Vote) -> Vote {
+        let out = h.tick(h.local.rebroadcast_interval);
+        assert!(qcs(&out).is_empty());
+        let sent = votes_of(&out, VoteKind::Prepare);
+        assert_eq!(sent, [expected]);
+        sent[0].clone()
+    }
+
+    let [(mut a, live), (mut b, second), (mut c, third)] = mixed_restart_prepare_holders([2, 0, 1]);
+    let counts = [&a, &b, &c].map(|h| h.log.signatures().len());
+    a.core.request_prepare_replay();
+
+    // Neither restarted holder has A's first view in its collector.
+    let first = replay(&mut a, live[0].clone());
+    for h in [&mut b, &mut c] {
+        h.deliver(a.me, WireMessage::Vote(first.clone()));
+        let out = h.tick(h.local.rebroadcast_interval);
+        assert!(votes_of(&out, VoteKind::Prepare).is_empty());
+        assert!(qcs(&out).is_empty());
+    }
+
+    // A's matching broadcast reaches only B. B's own durable vote is
+    // the only matching input that can start C's retransmission.
+    let latest = replay(&mut a, live[1].clone());
+    b.deliver(a.me, WireMessage::Vote(latest.clone()));
+    let from_b = replay(&mut b, second[1].clone());
+    a.deliver(b.me, WireMessage::Vote(from_b.clone()));
+    c.deliver(b.me, WireMessage::Vote(from_b.clone()));
+    let lost = replay(&mut c, third[1].clone());
+
+    // Lose C's first reply. Even when forwarded by C, B's signature
+    // still contributes only once to the view-1 collector.
+    for _ in 0..2 {
+        let out = a.deliver(c.me, WireMessage::Vote(from_b.clone()));
+        assert!(qcs(&out).is_empty());
+    }
+    assert_eq!(
+        a.core.prepare_replay.votes,
+        [first.clone(), latest.clone(), from_b]
+    );
+    replay(&mut a, first);
+    assert!(a.core.lock().is_none());
+
+    let retry = replay(&mut c, lost);
+    a.deliver(c.me, WireMessage::Vote(retry));
+    let out = a.tick(a.local.rebroadcast_interval);
+    assert!(votes_of(&out, VoteKind::Prepare).is_empty());
+    let certs = qcs(&out);
+    assert_eq!(certs.len(), 1);
+    let qc = &certs[0];
+    assert_eq!(
+        (qc.kind, qc.view, qc.value()),
+        (VoteKind::Prepare, latest.view, latest.value())
+    );
+    assert_eq!(qc.signers.ones().collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!([&a, &b, &c].map(|h| h.log.signatures().len()), counts);
+    for h in [&a, &b, &c] {
+        assert!(h.core.lock().is_none());
+        assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+    }
+
+    let out = b.deliver(a.me, WireMessage::Qc(qc.clone()));
+    assert_eq!(b.core.lock(), Some(qc));
+    assert!(b.core.prepare_replay.votes.is_empty());
+    assert!(votes_of(&out, VoteKind::Commit).is_empty());
+}
+
+#[test]
+fn newer_prepare_relay_cannot_supply_the_first_quorum_or_survive_a_nested_lock() {
+    let mut h = H::new(4, |topology| topology.leader(3));
+    let mut originals = Vec::new();
+    for view in 0..3 {
+        if view > 0 {
+            h.enter_view(view);
+        }
+        let block = h.block(view, &[20 + u8::try_from(view).unwrap()]);
+        let tc = h.core.high_tc.clone();
+        h.deliver(
+            h.leader(view),
+            WireMessage::Proposal(Box::new(h.proposal(view, &block, tc))),
+        );
+        h.exec_all();
+        h.run_until(h.now + h.core.pm.t_retx(view));
+        let record = h.core.safety.clone().unwrap();
+        let own = h.core.dispatched_prepare(&record).unwrap();
+        let mut forged = own.clone();
+        forged.sig.0[0] ^= 1;
+        h.core.acknowledge_prepare(forged.clone());
+        assert!(!h.core.prepare_replay.votes.contains(&forged));
+        h.core.acknowledge_prepare(own.clone());
+        assert!(h.core.dispatched_prepare(&record).is_none());
+        originals.push((own, block));
+    }
+    let (first, old_body) = &originals[0];
+    let (latest, new_body) = &originals[2];
+    h.core.acknowledge_prepare(originals[1].0.clone());
+    assert_eq!(h.core.prepare_replay.votes, [first.clone(), latest.clone()]);
+    h.enter_view(4);
+    let peers = h.others(3, &[]);
+    let valid = h.vote(VoteKind::Prepare, peers[0], 2, new_body);
+    let mut tampered = valid.clone();
+    tampered.sig.0[0] ^= 1;
+    h.deliver(peers[0], WireMessage::Vote(tampered));
+    assert!(votes_of(&h.tick(500), VoteKind::Prepare).is_empty());
+    h.deliver(peers[0], WireMessage::Vote(valid.clone()));
+    h.deliver(peers[0], WireMessage::Vote(valid.clone()));
+    assert_eq!(
+        h.core.prepare_replay.votes,
+        [first.clone(), latest.clone(), valid]
+    );
+    assert_eq!(votes_of(&h.tick(500), VoteKind::Prepare), [first.clone()]);
+    h.deliver(
+        peers[0],
+        WireMessage::Vote(h.vote(VoteKind::Prepare, peers[0], 0, old_body)),
+    );
+    let out = h.tick(500);
+    assert!(qcs(&out).is_empty());
+    assert_eq!(votes_of(&out, VoteKind::Prepare), [latest.clone()]);
+    h.deliver(
+        peers[1],
+        WireMessage::Vote(h.vote(VoteKind::Prepare, peers[1], 0, old_body)),
+    );
+    assert_eq!(h.core.prepare_replay.votes.len(), h.q() + 2);
+    assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+    let qc = qcs(&h.tick(500))
+        .into_iter()
+        .find(|q| q.kind == VoteKind::Prepare)
+        .unwrap();
+    assert_eq!((qc.view, qc.value()), (0, first.value()));
+    assert_eq!(qc.signers.ones().count(), h.q());
+    let higher = h.qc_q(VoteKind::Prepare, 3, &h.block(3, b"conflicting"));
+    let tc = h.tc(
+        4,
+        &[
+            (peers[0], Some(higher.clone())),
+            (peers[1], None),
+            (peers[2], None),
+        ],
+    );
+    h.deliver(peers[0], WireMessage::Tc(Box::new(tc)));
+    assert_eq!(h.core.lock(), Some(&higher));
+    assert!(h.core.prepare_replay.votes.is_empty());
+    h.core.request_prepare_replay();
+    assert!(votes_of(&h.tick(500), VoteKind::Prepare).is_empty());
+}
+
+#[test]
+fn replay_preserves_all_collector_slots_without_a_fault_allowance() {
+    // A zero-fault committee retains only its first collector.
+    let mut h = H::new(3, |topology| topology.leader(2));
+    assert_eq!(h.q(), 3);
+    for view in 0..2 {
+        if view > 0 {
+            // A peer-only TC cannot exist for q = n. Complete our own
+            // timeout first, then deliver both original peer timeouts.
+            h.run_until(h.core.view_deadline().unwrap());
+            for peer in h.others(2, &[]) {
+                let timeout = h.timeout(peer, view - 1, None);
+                h.deliver(peer, WireMessage::Timeout(Box::new(timeout)));
+            }
+            assert_eq!(h.core.view, view);
+        }
+        let block = h.block(view, &[30 + u8::try_from(view).unwrap()]);
+        let tc = h.core.high_tc.clone();
+        h.deliver(
+            h.leader(view),
+            WireMessage::Proposal(Box::new(h.proposal(view, &block, tc))),
+        );
+        h.exec_all();
+        h.run_until(h.now + h.core.pm.t_retx(view));
+        let record = h.core.safety.as_ref().unwrap();
+        let local = h.core.dispatched_prepare(record).unwrap();
+        h.core.acknowledge_prepare(local.clone());
+        let votes = &h.core.prepare_replay.votes;
+        assert_eq!(votes.capacity(), 3);
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0].view, 0);
+        assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+    }
+}
+
+#[test]
+fn delayed_prepare_recovers_common_latest_without_restarting_a_holder() {
+    // Two disjoint groups saw different early proposals. All four then
+    // prepared the same third block. No holder restarted or learned a lock.
+    let mut members = Vec::new();
+    for me in 0..4 {
+        let mut h = H::new(4, |_| me);
+        for view in [u64::from(me % 2), 2] {
+            if view > 0 {
+                h.enter_view(view);
+            }
+            let payload = [u8::try_from(view).unwrap()];
+            if h.leader(view) == me {
+                if view == 0 {
+                    h.run_until(h.params.block_time);
+                }
+                h.built(&payload);
+            } else {
+                let block = h.block(view, &payload);
+                let justify = (view > 0).then(|| h.tc_q(view - 1));
+                prop(&mut h, view, &block, justify);
+            }
+            h.exec_all();
+            h.run_until(h.now + h.core.pm.t_retx(view));
+            let own = h
+                .core
+                .dispatched_prepare(h.core.safety.as_ref().unwrap())
+                .unwrap();
+            h.core.acknowledge_prepare(own.clone());
+        }
+        h.enter_view(4);
+        if me == 0 {
+            h.core.request_prepare_replay();
+        }
+        let signed = h.log.signatures().len();
+        members.push((h, signed));
+    }
+    for _ in 0..8 {
+        let mut sent = Vec::new();
+        for (h, count) in &mut members {
+            let out = h.tick(h.local.rebroadcast_interval);
+            let replay = votes_of(&out, VoteKind::Prepare);
+            assert!(replay.len() <= 1);
+            assert_eq!(h.log.signatures().len(), *count);
+            assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+            if let Some(qc) = qcs(&out)
+                .into_iter()
+                .find(|qc| qc.kind == VoteKind::Prepare)
+            {
+                assert!(replay.is_empty());
+                assert_eq!(qc.view, 2);
+                assert_eq!(qc.signers.ones().count(), h.q());
+                assert!(h.core.lock().is_none());
+                h.deliver(h.others(1, &[])[0], WireMessage::Qc(qc.clone()));
+                assert_eq!(h.core.lock(), Some(&qc));
+                assert!(h.core.prepare_replay.votes.is_empty());
+                return;
+            }
+            sent.extend(replay);
+        }
+        for vote in sent {
+            for (h, _) in &mut members {
+                if h.me != vote.signer {
+                    h.deliver(vote.signer, WireMessage::Vote(vote.clone()));
+                }
+            }
+        }
+    }
+    panic!("a common latest Prepare quorum must recover without restarting any holder");
+}
+
+#[test]
+fn newer_prepare_replacement_retires_only_the_superseded_view_and_its_peers() {
+    let mut h = H::new(4, |topology| topology.leader(2));
+    let peer = h.others(1, &[])[0];
+    let mut expected = Vec::new();
+    for view in [0, 1, 3] {
+        if view > 0 {
+            h.enter_view(view);
+        }
+        if view == 3 {
+            // Both original views are now outside the live window. The
+            // same peer can contribute once to each collector.
+            for old in [0, 1] {
+                let block = h.block(old, &[u8::try_from(old).unwrap()]);
+                let vote = h.vote(VoteKind::Prepare, peer, old, &block);
+                h.deliver(peer, WireMessage::Vote(vote.clone()));
+                if old == 0 {
+                    expected.push(vote);
+                }
+            }
+            assert_eq!(h.core.prepare_replay.votes.len(), 4);
+        }
+        let block = h.block(view, &[u8::try_from(view).unwrap()]);
+        let tc = h.core.high_tc.clone();
+        h.deliver(
+            h.leader(view),
+            WireMessage::Proposal(Box::new(h.proposal(view, &block, tc))),
+        );
+        h.exec_all();
+        h.run_until(h.now + h.core.pm.t_retx(view));
+        let local = h
+            .core
+            .dispatched_prepare(h.core.safety.as_ref().unwrap())
+            .unwrap();
+        h.core.acknowledge_prepare(local.clone());
+        if view != 1 {
+            expected.push(local);
+        }
+    }
+    assert_eq!(h.core.prepare_replay.votes, expected);
+    assert!(h.core.status().footprint.within(&h.core.footprint_bound()));
+}
+
+/// A successor write can already be queued when the first write completes.
+#[test]
+fn first_prepare_survives_a_later_reservation_and_restart() {
+    let mut h = H::new(4, |topology| topology.leader(3));
+    let mut signed = Vec::new();
+    for view in 0..2 {
+        if view > 0 {
+            h.enter_view(view);
+        }
+        let block = h.block(view, &[20 + u8::try_from(view).unwrap()]);
+        let tc = h.core.high_tc.clone();
+        h.deliver(
+            h.leader(view),
+            WireMessage::Proposal(Box::new(h.proposal(view, &block, tc))),
+        );
+        h.exec_all();
+        h.run_until(h.now + h.core.pm.t_retx(view));
+        let record = h.core.safety.clone().unwrap();
+        signed.push((h.core.dispatched_prepare(&record).unwrap(), record));
+    }
+    let (first, initial) = signed.remove(0);
+    let (last, mut queued) = signed.remove(0);
+    h.core.retain_first_prepare(&mut queued);
+    assert!(
+        queued.first_prepare.is_none(),
+        "unacknowledged write became a replay seed"
+    );
+    h.core.acknowledge_prepare(first.clone());
+    assert_eq!(h.core.prepare_replay.votes, [first.clone()]);
+    for i in 0..5 {
+        let mut foreign = queued.clone();
+        match i {
+            0 => foreign = initial.clone(),
+            1 => foreign.height += 1,
+            2 => foreign.epoch.epoch += 1,
+            3 => foreign.instance = Hash32::ZERO,
+            _ => foreign.key = h.v.key(h.others(1, &[])[0]),
+        }
+        h.core.retain_first_prepare(&mut foreign);
+        assert!(foreign.first_prepare.is_none());
+    }
+    h.core.retain_first_prepare(&mut queued);
+    assert_eq!(
+        queued.first_prepare,
+        Some((initial.prepare.unwrap(), first.sig.clone())),
+        "dispatch must retain the first acknowledged Prepare"
+    );
+    let original = queued.clone();
+    h.core.retain_first_prepare(&mut queued);
+    assert_eq!(queued, original);
+    queued.high_tc = Some(h.tc_q(2));
+    let restore = |record: &SafetyRecord, stored: &[_]| {
+        let bytes = record.encode(&h.v.crypto).unwrap();
+        assert_eq!(SafetyRecord::decode(&h.v.crypto, &bytes).unwrap(), *record);
+        let init = h.init(vec![(
+            initial.key.clone(),
+            RecordState::Present(bytes),
+            false,
+        )]);
+        let (core, _) = Core::new(
+            h.local,
+            init,
+            vec![std::sync::Arc::new(h.signers[0].clone())],
+            Box::new(h.v.crypto.clone()),
+            h.budget.clone(),
+            h.now,
+            stored,
+        )
+        .unwrap();
+        assert!(core.halted.is_none());
+        core.prepare_replay.votes
+    };
+    let a = (first.height, first.block_hash, 1);
+    let b = (last.height, last.block_hash, 1);
+    assert_eq!(
+        restore(&queued, &[a, b]),
+        [first.clone(), last.clone()],
+        "restart must restore both exact local Prepare seeds"
+    );
+    assert_eq!(restore(&queued, &[a]), [first.clone()]);
+    assert_eq!(restore(&queued, &[b]), [last.clone()]);
+    assert!(restore(&queued, &[]).is_empty());
+    let mut unsigned = queued.clone();
+    unsigned.prepare_signature = None;
+    assert_eq!(restore(&unsigned, &[a, b]), [first.clone()]);
+    for i in 0..5 {
+        let mut invalid = queued.clone();
+        let (early, sig) = invalid.first_prepare.as_mut().unwrap();
+        match i {
+            0 => sig.0[0] ^= 1,
+            1 => early.result = Hash32::ZERO,
+            2 => early.block_hash = Hash32::ZERO,
+            3 => invalid.first_prepare = Some((queued.prepare.unwrap(), last.sig.clone())),
+            _ => {
+                invalid.prepare = None;
+                invalid.prepare_signature = None;
+            }
+        }
+        let bytes = invalid.encode(&h.v.crypto).unwrap();
+        assert!(
+            SafetyRecord::decode(&h.v.crypto, &bytes).is_err(),
+            "restart must reject invalid historical Prepare evidence"
         );
     }
 }

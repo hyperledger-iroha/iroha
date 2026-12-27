@@ -1578,12 +1578,13 @@ fn migrate_fails_on_invalid_bytecode() {
     let mut prog = Vec::new();
     // Start with a fully valid authenticated header so rejection exercises the
     // oversized code section rather than an earlier metadata failure.
-    prog.extend_from_slice(&crate::ivm_test_support::baseline_header(
-        ivm::ProgramMetadata {
-            max_cycles: 1_000,
+    prog.extend_from_slice(
+        &ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default_for(1, 1, 1)
-        },
-    ));
+        }
+        .encode(),
+    );
     // Oversized code
     let heap_start =
         usize::try_from(ivm::Memory::HEAP_START).expect("HEAP_START fits within usize");
@@ -2186,31 +2187,7 @@ fn initial_executor_rejects_malformed_dpn_payloads_even_at_genesis() {
 // Cache residency is process-global. Run only the selected test in a fresh copy of
 // this same harness so unrelated parallel tests cannot change its original budget.
 fn executor_cache_test_in_child(name: &str) -> bool {
-    const CHILD: &str = "IROHA_CORE_EXECUTOR_CACHE_TEST_CHILD";
-    let exact_name = format!("executor::tests::{name}");
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&exact_name)) {
-        return false;
-    }
-    let output = std::process::Command::new(
-        std::env::current_exe().expect("resolve Core cache-test executable"),
-    )
-    .arg(&exact_name)
-    .args(["--exact", "--nocapture", "--test-threads=1"])
-    .env(CHILD, &exact_name)
-    .output()
-    .expect("execute exact cache-test child");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "{exact_name} failed in its isolated harness\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stdout.contains(&format!("test {exact_name} ... ok"))
-            && stdout.contains("test result: ok. 1 passed; 0 failed;"),
-        "{exact_name} did not complete exactly once\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    true
+    crate::unit_test_support::run_in_isolated_harness(&format!("executor::tests::{name}"))
 }
 
 #[test]
@@ -2508,6 +2485,42 @@ fn native_account_grant_reader_preserves_refusal_and_exact_token_shape() {
     );
 }
 
+/// B10: the grant reader shares the one JSON rule. A refusal of a live local scope that an
+/// observer owns arrives scoped; it defers instead of reading as "no grant" (a denial that a
+/// node with the memory does not reach).
+#[test]
+fn native_account_grant_reader_defers_an_observed_local_refusal_instead_of_denying() {
+    let mut world = World::with(
+        [],
+        [
+            Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+            Account::new(BOB_ID.clone()).build(&BOB_ID),
+        ],
+        [],
+    );
+    let exact: Permission = executor_permission::query::CanReadAccountData {
+        account: BOB_ID.clone(),
+    }
+    .into();
+    world
+        .account_permissions
+        .insert(ALICE_ID.clone(), BTreeSet::from([exact]));
+    let read = |world: &World| {
+        super::authority_has_native_account_read_permission(&world.view(), &ALICE_ID, &BOB_ID)
+    };
+    assert!(matches!(read(&world), Ok(true)));
+    let observed = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(96, usize::MAX, usize::MAX, 0, 32),
+        || norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read(&world))).unwrap(),
+    );
+    assert!(
+        matches!(observed, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(ref reason))
+            if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "an observed local refusal of the grant payload became a denial: {observed:?}"
+    );
+    assert!(matches!(read(&world), Ok(true)));
+}
+
 #[test]
 fn completion_permission_payload_requires_exact_nonzero_provider_scope() {
     use iroha_data_model::sorafs::capacity::ProviderId;
@@ -2622,4 +2635,144 @@ fn migration_and_upgrade_keep_one_original_refusal_until_state_terminal() {
         );
         assert!(matches!(&**block.world.executor, super::Executor::Initial));
     }
+}
+
+// B15: a local refusal while execute_multisig_custom_instruction_if_present parses a custom
+// multisig envelope defers the transaction. That dispatch runs under Executor::UserProvided, after
+// the executor's validation verdict (the Executor::Initial path, review F2, has its own test).
+// Before, the parse error made the proposal an ordinary custom instruction, which a node with
+// memory executed as a proposal.
+#[test]
+fn multisig_custom_envelope_refusal_defers_instead_of_falling_through() {
+    use iroha_executor_data_model::isi::multisig::{MultisigProposalNonce, MultisigPropose};
+    let world = World::with(
+        [],
+        [
+            Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+            Account::new(BOB_ID.clone()).build(&BOB_ID),
+        ],
+        [],
+    );
+    let state = state_after_genesis(world);
+    let header = || {
+        BlockHeader::new(
+            nonzero!(2_u64),
+            Some(state.view().latest_block_hash().unwrap()),
+            None,
+            1,
+            0,
+        )
+    };
+    let proposal: InstructionBox = MultisigPropose::new(
+        BOB_ID.clone(),
+        MultisigProposalNonce::new([0x15; 32]).unwrap(),
+        vec![Log::new(Level::INFO, "b15".to_owned()).into()],
+        None,
+    )
+    .into();
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    {
+        let mut block = state.block(header());
+        let mut tx = block.transaction();
+        let refused = norito::with_decode_limits_scope(zero, || {
+            super::execute_multisig_custom_instruction_if_present(&mut tx, &ALICE_ID, &proposal)
+        });
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(tx.is_execution_deferred());
+    }
+    // Not a custom instruction: no parse, no deferral.
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    let log: InstructionBox = Log::new(Level::INFO, "plain".to_owned()).into();
+    let plain = norito::with_decode_limits_scope(zero, || {
+        super::execute_multisig_custom_instruction_if_present(&mut tx, &ALICE_ID, &log)
+    });
+    assert!(matches!(plain, Ok(false)), "{plain:?}");
+    assert!(!tx.is_execution_deferred());
+}
+
+// B15 (review finding 2): the initial executor classifies the multisig parse under one observer
+// that covers it. The proposal carries a tolerant nested envelope (SetAccountSigningKeyV1),
+// whose own observer used to close before the refusal was classified: a local refusal inside it
+// then counted as "not a multisig instruction", and the proposal was refused as an ordinary
+// custom instruction instead of deferred.
+#[test]
+fn initial_executor_defers_a_nested_tolerant_refusal_at_every_ceiling() {
+    use crate::tx::parse_fixtures::{ceilings, proposal, tolerant_instruction, within};
+    let world = World::with([], [Account::new(ALICE_ID.clone()).build(&ALICE_ID)], []);
+    let state = state_after_genesis(world);
+    let mut block = state.block(BlockHeader::new(
+        nonzero!(2_u64),
+        Some(state.view().latest_block_hash().unwrap()),
+        None,
+        1,
+        0,
+    ));
+    let proposal = proposal(ALICE_ID.clone(), vec![tolerant_instruction()]);
+    let mut deferred = 0_usize;
+    let ceiling = ceilings()
+        .find(|ceiling| {
+            let mut tx = block.transaction();
+            let result = within(*ceiling, || {
+                super::Executor::execute_initial_instruction(
+                    &mut tx,
+                    &ALICE_ID,
+                    &proposal,
+                    InstructionExecutionProfile::Bench,
+                    None,
+                    None,
+                )
+            });
+            assert!(
+                !matches!(&result, Err(ValidationFail::NotPermitted(reason))
+                    if reason.contains("custom instructions require an executor upgrade")),
+                "a local refusal at allocation ceiling {ceiling} made the proposal an ordinary \
+                 custom instruction"
+            );
+            if tx.is_execution_deferred() {
+                deferred += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .expect("the proposal never parsed");
+    assert!(
+        deferred > 0,
+        "the sweep never reached the parse (first complete at {ceiling})"
+    );
+}
+
+// B15 (review finding 3): sponsor validation classifies the multisig parse under one observer
+// that covers it, so a local refusal inside a nested tolerant envelope defers instead of making
+// the proposal a native instruction that the sponsor program may not permit.
+#[test]
+fn fee_sponsor_operation_defers_a_nested_tolerant_refusal_at_every_ceiling() {
+    use crate::tx::parse_fixtures::{ceilings, proposal, tolerant_instruction, within};
+    let proposal = proposal(ALICE_ID.clone(), vec![tolerant_instruction()]);
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let selection = &catalog.baseline;
+    let expected = FeeSponsorOperation::Multisig {
+        operation: FeeSponsorMultisigOperation::Propose,
+        account_id: ALICE_ID.clone(),
+    };
+    let mut deferred = 0_usize;
+    let ceiling = ceilings()
+        .find(|ceiling| {
+            match within(*ceiling, || {
+                super::fee_sponsor_instruction_operation(&proposal, selection)
+            }) {
+                Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_)) => {
+                    deferred += 1;
+                    false
+                }
+                Ok(operation) if operation == expected => true,
+                other => panic!("a local refusal at allocation ceiling {ceiling} became {other:?}"),
+            }
+        })
+        .expect("the proposal never parsed");
+    assert!(
+        deferred > 0,
+        "the sweep never reached the parse (first complete at {ceiling})"
+    );
 }

@@ -86,8 +86,15 @@ fn scope_originals_require_matching_pins_and_retained_custody() {
             _ => selected.service_origin.sha256 = saved,
         }
     }
-    fs::write(&selected.release.path, b"replacement release DATA").unwrap();
+    let replacement = b"replacement release DATA";
+    super::super::tests::invalidate_original(&inputs, &selected.release.path, replacement);
     assert!(inputs.revalidate().is_err());
+    #[cfg(windows)]
+    {
+        drop(inputs);
+        fs::remove_file(selected.release.path.with_extension("alias")).unwrap();
+        fs::write(&selected.release.path, replacement).unwrap();
+    }
     assert!(read(&selected, &mut Inputs(Vec::new())).is_err());
 }
 

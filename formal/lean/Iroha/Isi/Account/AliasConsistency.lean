@@ -3,34 +3,36 @@ import Iroha.Isi.Account.AliasReachable
 /-! Agreement checks for primary-label scope caches and the independently held SNS lease. -/
 namespace Iroha.Isi.Account.Alias
 
-theorem Primary.finish_scope_kept {s v : Bindings} {a old next}
-    (h : Primary.finish s a old next = .ok v) : v.scopeDirectory = s.scopeDirectory := by
-  by_cases same : old = next
-  · simp [Primary.finish,same] at h; subst v; rfl
-  · cases next with
-    | none => simp [Primary.finish,same] at h; subst v; rfl
-    | some k =>
-      let m := {s with primaryLabel := put s.primaryLabel a (some k)}
-      cases hm : reassigned m k a with
-      | error e =>
-        change reassigned {s with primaryLabel := put s.primaryLabel a (some k)} k a = _ at hm
-        simp [Primary.finish,same,hm] at h
-      | ok row =>
-        change reassigned {s with primaryLabel := put s.primaryLabel a (some k)} k a = _ at hm
-        simp [Primary.finish,same,hm] at h; subst v; rfl
+/-- Changing or clearing the primary writes a fresh directory entry. Replacing the
+alias history after a successful reassignment does not affect the derived scope. -/
+theorem Primary.finish_scope_refreshed {s v : Bindings} {a old next}
+    (h : Primary.finish s a old next = .ok v) (changed : old ≠ next) :
+    v.scopeDirectory a = some (deriveEntry v a) := by
+  cases next with
+  | none =>
+    simp [Primary.finish,changed] at h
+    subst v
+    exact Primary.setLabel_scope s a none
+  | some k =>
+    cases hm : reassigned (Primary.setLabel s a (some k)) k a with
+    | error e => simp [Primary.finish,changed,hm] at h
+    | ok row =>
+      simp [Primary.finish,changed,hm] at h
+      subst v
+      exact Primary.setLabel_scope s a (some k)
 
-/-- Native primary CAS only writes the primary and history. A change in the recomputed
-spaces consequently leaves an initially aligned materialized entry stale. -/
-theorem Primary.scope_cache_disagrees (a id expected next) (w v : World Bindings)
+/-- A successful compare-and-set preserves agreement with the live scope directory.
+A no-op keeps its original entry. -/
+theorem Primary.scope_cache_agrees (a id expected next) (w v : World Bindings)
     (h : (Primary.exec a id expected next).run w = .ok ((),v))
-    (aligned : ((w.fam.scopeDirectory id).map ScopeEntry.spaces) = some (deriveEntry w.fam id).spaces)
-    (changed : (deriveEntry v.fam id).spaces ≠ (deriveEntry w.fam id).spaces) :
-    ((v.fam.scopeDirectory id).map ScopeEntry.spaces) ≠ some (deriveEntry v.fam id).spaces := by
+    (aligned : w.fam.scopeDirectory id = some (deriveEntry w.fam id)) :
+    v.fam.scopeDirectory id = some (deriveEntry v.fam id) := by
   obtain ⟨_,_,_,_,_,_,_,s,hf,rfl⟩ := (Primary.exec_ok ..).mp h
-  change (s.scopeDirectory id).map ScopeEntry.spaces ≠ some (deriveEntry s id).spaces
-  rw [Primary.finish_scope_kept hf,aligned]
-  intro eq
-  exact changed (Option.some.inj eq).symm
+  by_cases same : w.fam.primaryLabel id = next.map Resolved.label
+  · simp [Primary.finish,same] at hf
+    subst s
+    exact aligned
+  · exact Primary.finish_scope_refreshed hf same
 
 theorem Rebind.lease_kept (a alias old next) (w v : World Bindings)
     (h : (Rebind.exec a alias old next).run w = .ok ((),v)) :

@@ -3,12 +3,11 @@
 
 use super::*;
 use crate::managed::native_operation::attempts::metadata;
-use crate::managed::stream_token_custody::renewal_tests::{Fixture, wait_until};
+use crate::managed::stream_token_custody::renewal_tests::Fixture;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -377,9 +376,10 @@ fn wallet_callback_cannot_reuse_an_earlier_epoch_or_claim_source_image() {
     // Follow the same genuine H4 predecessor and original finite intervals as closed64.
     // Only the unsigned local body/retired wallet and issuer census are exercised here.
     let fixture = Fixture::predecessor_with_renewal_validity(8_000);
+    let share_ms = fixture.policy.max_validity_ms / 2;
     fixture.wait_renewable();
     let (checkpoint, current) = fixture.current();
-    let terms = Terms::new(now_ms().unwrap() + 2_000, &fixture.options()).unwrap();
+    let terms = Terms::new(now_ms().unwrap() + share_ms, &fixture.options()).unwrap();
     let unsigned = fixture
         .owner
         .select_renewal_unsigned(
@@ -406,28 +406,21 @@ fn wallet_callback_cannot_reuse_an_earlier_epoch_or_claim_source_image() {
     journal::explicit(
         directory,
         original,
-        (now_ms().unwrap() + 3_000).min(body_expiry),
+        (now_ms().unwrap() + share_ms).min(body_expiry),
         &fixture.options(),
         &fixture.owner.wallet().unwrap(),
         scope,
     )
     .unwrap();
     let old = history.retained_selected(&fixture.owner).unwrap();
-    wait_until(
-        history.bodies[0]
-            .reservation
-            .unsigned
-            .statement
-            .expires_at_unix_ms,
-        Duration::from_secs(10),
-    );
+    fixture.wait_body_expiry(body_expiry);
     let (checkpoint, current) = fixture.current();
     let mut turn = fixture.renewal_turn();
     let history = open(&fixture).unwrap();
     let authorization = turn
         .authorize_retained(&fixture.owner, &history, fixture.deadline())
         .unwrap();
-    let terms = Terms::new(now_ms().unwrap() + 2_000, &fixture.options()).unwrap();
+    let terms = Terms::new(now_ms().unwrap() + share_ms, &fixture.options()).unwrap();
     let unsigned = fixture
         .owner
         .select_renewal_unsigned(

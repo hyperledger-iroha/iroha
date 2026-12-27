@@ -16,8 +16,8 @@ import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 public final class HttpClientTransportStatusTests {
 
@@ -992,10 +992,12 @@ public final class HttpClientTransportStatusTests {
       throw new IllegalStateException("Failed to encode transaction payload", ex);
     }
     final byte[] signature = new byte[64];
-    final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 1));
-    Arrays.fill(publicKey, (byte) (seed + 2));
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        TestAccountIds.ed25519Witness(0x27),
+        codec.schemaName());
   }
 
   private static final class SequencedExecutor implements HttpTransportExecutor {
@@ -1036,7 +1038,7 @@ public final class HttpClientTransportStatusTests {
         return CompletableFuture.completedFuture(
             new TransportResponse(
                 200,
-                ("{\"data_model_version\":4,"
+                ("{\"data_model_version\":5,"
                         + "\"signed_transaction_schema_hash_hex\":"
                         + "\"7ab5ff9c572efb316deac478f19209c5\"}")
                     .getBytes(StandardCharsets.UTF_8),

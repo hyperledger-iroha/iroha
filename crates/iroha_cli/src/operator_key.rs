@@ -3,7 +3,7 @@ use eyre::{Result, WrapErr as _, bail, eyre};
 use iroha_crypto::{ExposedPrivateKey, KeyPair, PrivateKey};
 use std::path::Path;
 use zeroize::Zeroizing;
-const MAX_PRIVATE_KEY_FILE_BYTES: u64 = 4 * 1024;
+const MAX_PRIVATE_KEY_FILE_BYTES: u64 = iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES as u64;
 
 #[cfg(windows)]
 mod windows;

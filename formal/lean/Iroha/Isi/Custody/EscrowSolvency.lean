@@ -135,7 +135,7 @@ theorem solvent_step {w w' : World State} {ks : List Scope} (hn : ks.Nodup)
   obtain ⟨c,h⟩ := hs
   cases c with
   | fresh m t a =>
-    obtain ⟨p,hp,_,l,hm,_,s,hw,rfl⟩ := fresh_ok.mp h
+    obtain ⟨p,hp,l,hm,_,s,hw,rfl⟩ := fresh_ok.mp h
     obtain ⟨_,_,_,_,_,ham⟩ := prepare_shape hp
     exact ⟨opening_solvent hn hc hi hv hm hw ham,written_indexed hw hi⟩
   | progress p id a =>

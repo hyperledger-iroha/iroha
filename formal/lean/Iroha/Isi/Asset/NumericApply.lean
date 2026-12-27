@@ -82,7 +82,8 @@ theorem observe_within (c : Effects) (hf : c.fam = true) (k : AssetKey) :
     (observe k).Within c := mutate_within c hf _
 
 theorem updateControl_within (c : Effects) (hf : c.fam = true) (hm : c.moves = true) (k r) :
-    (updateControl k r).Within c := Prog.Within.bind (settle_within c hf hm _) (fun _ => mutate_within c hf _)
+    (updateControl k r).Within c := Prog.Within.bind Prog.Within.view fun _ =>
+      Prog.Within.bind (settle_within c hf hm _) (fun _ => mutate_within c hf _)
 
 theorem principal_within (c : Effects) (hf : c.fam = true) (hm : c.moves = true) (p : Plan) :
     (principal p).Within c := by

@@ -20,7 +20,7 @@
 //! driver and CLI also accept an explicit source root. Declaration includes share their owner's
 //! scope, while imported modules expose only declarations marked `export`.
 
-// The spanned and typed specification trees must satisfy the worker Send bounds.
+// The typed program nests deeper than the default 128 when the compiler proves its phases `Send`.
 #![recursion_limit = "256"]
 mod abi_schema;
 pub mod ast;
@@ -57,6 +57,6 @@ pub mod syntax;
 pub mod testing;
 pub mod verify;
 pub use ivm_abi::{
-    IvmEngine, IvmProfileId, Perm, SyscallPolicy, VMError, axt, dev_env, encoding, instruction,
-    metadata, pointer_abi, syscalls,
+    IvmProfileId, Perm, SyscallPolicy, VMError, axt, dev_env, encoding, instruction, metadata,
+    pointer_abi, syscalls,
 };

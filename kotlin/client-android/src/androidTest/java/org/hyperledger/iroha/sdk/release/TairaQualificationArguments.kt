@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.hyperledger.iroha.sdk.release
 
+import android.os.Bundle
 import androidx.test.platform.app.InstrumentationRegistry
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 
@@ -44,7 +45,10 @@ internal class TairaQualificationArguments private constructor(
             check(instrumentation.context.packageName == TEST_PACKAGE) {
                 "Unexpected instrumentation package"
             }
-            val arguments = InstrumentationRegistry.getArguments()
+            return parse(InstrumentationRegistry.getArguments())
+        }
+
+        fun parse(arguments: Bundle): TairaQualificationArguments {
             fun required(name: String): String = checkNotNull(arguments.getString(name)) {
                 "Missing qualification argument $name"
             }
@@ -53,7 +57,7 @@ internal class TairaQualificationArguments private constructor(
                 check(Regex("[1-9][0-9]{0,8}").matches(literal)) { "Invalid $name" }
                 return literal.toInt()
             }
-            val runId = required("bpngEvidenceRunId")
+            val runId = required("irohaEvidenceRunId")
             check(Regex("[0-9a-f]{64}").matches(runId) && runId.any { it != '0' }) {
                 "Invalid evidence run id"
             }
@@ -68,13 +72,13 @@ internal class TairaQualificationArguments private constructor(
                 else -> error("Unknown or mixed qualification selectors")
             }
             if (kind == "native-ledger-wire") {
-                check(required("bpngLiveWire") == "1") { "Read-only live wire opt-in is required" }
+                check(required("irohaLiveWire") == "1") { "Read-only live wire opt-in is required" }
             } else {
-                check(!arguments.containsKey("bpngLiveWire")) { "Live wire argument on managed run" }
+                check(!arguments.containsKey("irohaLiveWire")) { "Live wire argument on managed run" }
             }
             return TairaQualificationArguments(
-                runId, kind, positive("bpngExpectedBridgeAbiVersion"),
-                positive("bpngExpectedNativeSignerContractRevision"),
+                runId, kind, positive("irohaExpectedBridgeAbiVersion"),
+                positive("irohaExpectedNativeSignerContractRevision"),
                 if (kind == "managed-native") MANAGED_TESTS else WIRE_TESTS,
             )
         }

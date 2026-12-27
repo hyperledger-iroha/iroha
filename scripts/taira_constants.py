@@ -6,10 +6,16 @@ from __future__ import annotations
 
 NETWORK_NAME = "taira"
 CHAIN_ID = "fc56984b-2be7-431d-840e-21514d1883f0"
-GENESIS_HASH = "0466da18c70ca8cbd51b8cc60b1d4a4802fc5d7f928d505806d7cd6cb61d60ef"
+GENESIS_HASH = "4978d0bd15fc32b834672b27bbd8a03653b1df060a1eee7e9374d29af3886d91"
 CHAIN_DISCRIMINANT = 369
 PEER_COUNT = 4
 SLUGS = tuple(f"taira-validator-{index}" for index in range(1, PEER_COUNT + 1))
+# The original network owns https://taira.sora.org. A network founded by the native
+# reset has its own names, so publishing it never moves the original one.
+RESET_ORIGIN = "https://reset.sorafs.taira.sora.org"
+RESET_VALIDATOR_ORIGINS = tuple(
+    f"https://reset-{index}.sorafs.taira.sora.org/" for index in range(1, PEER_COUNT + 1)
+)
 
 
 def canonical_network_id(network_id: str) -> str:

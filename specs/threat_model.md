@@ -7,7 +7,7 @@ Maintenance cadence: Security Working Group with component owners (<=90 days). E
 ## Assumptions and Non-Goals
 
 - **Assumptions:** permissioned validator network; peers mutually authenticate via mTLS with key pinning. Clients are untrusted. Operator compromise and Internet-scale DoS are in scope.
-- **Non-goals:** full supply-chain provenance (tracked in build-hardening docs), quantum-resistance, UI/UX phishing. Runtime-relevant supply-chain gates appear here when they affect execution or consensus safety.
+- **Non-goals:** full supply-chain provenance (tracked in build-hardening docs), UI/UX phishing. Quantum resistance of consensus is not provided yet: finality, committee handoffs and signed availability use BLS12-381 only, so an adversary able to forge it breaks them whatever algorithm accounts use. The planned hybrid design is [`sumeragi_pq_finality.md`](sumeragi_pq_finality.md). Runtime-relevant supply-chain gates appear here when they affect execution or consensus safety.
 
 ## Scope
 

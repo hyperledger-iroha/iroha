@@ -15,6 +15,7 @@ import re
 from enum import Enum
 from typing import Any, Callable, Optional, Sequence, Union
 
+from ._public_key_multihash import decode_canonical_public_key_multihash
 from .canonical_transport import OperatorRequestHeaderPlan
 
 __all__ = [
@@ -32,6 +33,37 @@ _RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
 _RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024
 _JSON_MAX_DEPTH = 128
 _JSON_MAX_NODES = 1_000_000
+_PROOF_MAX_BYTES = 8 * 1024 * 1024
+_BASE64_ALPHABET = re.compile(r"[A-Za-z0-9+/]*")
+# Purpose domain that begins every approval signing preimage. A native module
+# built before approvals carried it verified a bare body hash and lacks the
+# domain export, so every restricted-response verifier refuses that module.
+# TODO: rebuild and pin the iroha_python native wheel from this source; wheels
+# built before the domain export are refused.
+_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1 = (
+    b"iroha:nexus:private-settlement:audit-approval-signature:v1\x00"
+)
+
+
+def _require_current_approval_signature_domain(verifier: Any) -> None:
+    report = getattr(
+        verifier, "private_settlement_audit_approval_signature_domain_v1", None
+    )
+    if not callable(report):
+        raise RuntimeError(
+            "native verifier is missing "
+            "private_settlement_audit_approval_signature_domain_v1; "
+            "install/rebuild iroha_python for this SDK version"
+        )
+    reported = report()
+    if (
+        not isinstance(reported, (bytes, bytearray))
+        or bytes(reported) != _AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1
+    ):
+        raise RuntimeError(
+            "native verifier uses another approval signature domain; "
+            "install/rebuild iroha_python for this SDK version"
+        )
 _U64_MAX = (1 << 64) - 1
 _U256_MAX = (1 << 256) - 1
 
@@ -49,7 +81,7 @@ class AtomicPrivateSettlementAuthV1(Enum):
 
 
 class AtomicPrivateSettlementOperationV1(Enum):
-    """Closed catalog of atomic-private-settlement mutation routes."""
+    """Closed catalog of atomic-private-settlement routes with prepared request bodies."""
 
     AVAILABILITY_SHARE = (
         "/v1/nexus/private-settlements/legs/availability-shares",
@@ -80,6 +112,18 @@ class AtomicPrivateSettlementOperationV1(Enum):
         AtomicPrivateSettlementAuthV1.SPONSOR,
         frozenset({"manifest", "audit_policy", "committee_authority", "payload"}),
         32 * 1024 * 1024,
+    )
+    RETAINED_PROOF = (
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        frozenset({"manifest", "availability"}),
+        12 * 1024 * 1024,
+    )
+    RETAINED_CAPSULE = (
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        frozenset({"manifest", "availability", "audit_policy"}),
+        12 * 1024 * 1024,
     )
     AUDITOR_CAPSULE = (
         "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule",
@@ -217,7 +261,26 @@ def _unique_object(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _parse_exact_json_object(data: bytes, label: str) -> dict[str, Any]:
+def _validate_restricted_proof(value: Any) -> None:
+    """Preflight canonical standard Base64 without copying the full proof."""
+    if not isinstance(value, str) or not value or len(value) % 4:
+        raise ValueError("invalid private settlement proof")
+    # Each complete quartet before the last represents exactly three bytes.
+    # Only the final quartet can have padding or nonzero unused bits.
+    end = len(value) - 4
+    tail = value[end:]
+    decoded = base64.b64decode(tail, validate=True)
+    if (
+        end // 4 * 3 + len(decoded) > _PROOF_MAX_BYTES
+        or base64.b64encode(decoded).decode("ascii") != tail
+        or _BASE64_ALPHABET.fullmatch(value, 0, end) is None
+    ):
+        raise ValueError("invalid private settlement proof")
+
+
+def _parse_exact_json_object(
+    data: bytes, label: str, *, proof_response: bool = False,
+) -> dict[str, Any]:
     try:
         text = data.decode("utf-8", "strict")
     except UnicodeDecodeError as error:
@@ -235,6 +298,8 @@ def _parse_exact_json_object(data: bytes, label: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} must be one strict JSON object")
 
+    if proof_response:
+        _validate_restricted_proof(parsed.get("proof"))
     nodes = 0
     stack: list[tuple[Any, int]] = [(parsed, 1)]
     while stack:
@@ -420,6 +485,20 @@ _RESPONSE_FIELDS: tuple[tuple[str, frozenset[str]], ...] = (
         ),
     ),
     (
+        "/retained-proof",
+        frozenset({
+            "authoritative_height", "manifest", "audit_policy", "committee_authority",
+            "statement", "proof", "delta", "audit_capsule_digest", "availability",
+        }),
+    ),
+    (
+        "/retained-capsule",
+        frozenset({
+            "authoritative_height", "manifest", "audit_policy", "access_audit_policy",
+            "committee_authority", "statement", "delta", "audit_capsule", "availability",
+        }),
+    ),
+    (
         "/audit-capsule",
         frozenset(
             {
@@ -487,19 +566,59 @@ def _canonical_attestation_hash(value: Any, context: str) -> str:
     return value
 
 
-def _validate_bls_normal_signature_literal(value: Any, context: str) -> None:
-    # This is only the allocation-bounded syntax preflight. Every restricted
-    # response is subsequently passed to the mandatory native verifier, which
-    # reconstructs the typed Norito preimage and verifies the roster PoP and
-    # BLS-Normal response signature before this client returns it.
-    if not isinstance(value, str):
+# Committee signature suites of ``PrivateSettlementMemberSignatureV1``: the
+# signature width, then the algorithm prefix a responder PeerId literal may
+# carry and the ``decode_canonical_public_key_multihash`` ordinal of its key
+# (BLS-Normal 2, ML-DSA-65 4). A responder signs in its committee's suite.
+_MEMBER_SIGNATURE_SUITES = {
+    "bls_normal": (96, "bls_normal:", 2),
+    "ml_dsa65": (3309, "ml-dsa:", 4),
+}
+
+
+def _is_responder_of_suite(responder: Any, key_prefix: str, key_ordinal: int) -> bool:
+    if not isinstance(responder, str):
+        return False
+    bare = responder[len(key_prefix) :] if responder.startswith(key_prefix) else responder
+    try:
+        _literal, (ordinal, _payload) = decode_canonical_public_key_multihash(
+            bare, "settlement responder"
+        )
+    except TypeError:
+        return False
+    return ordinal == key_ordinal
+
+
+def _validate_member_signature(value: Any, responder: Any, context: str) -> None:
+    # This is only the allocation-bounded syntax preflight of the suite-tagged
+    # ``PrivateSettlementMemberSignatureV1``. Every restricted response is
+    # subsequently passed to the mandatory native verifier, which reconstructs
+    # the typed Norito preimage and verifies the responder's BLS-Normal (with
+    # its roster PoP) or ML-DSA-65 signature before this client returns it.
+    if not isinstance(value, dict) or frozenset(value) != frozenset({"suite", "signature"}):
+        raise ValueError(f"{context} must be a suite-tagged signature object")
+    suite = value.get("suite")
+    shape = _MEMBER_SIGNATURE_SUITES.get(suite) if isinstance(suite, str) else None
+    if shape is None:
+        raise ValueError(f"{context} names an unknown committee signature suite")
+    signature_bytes, key_prefix, key_ordinal = shape
+    inner = value.get("signature")
+    if not isinstance(inner, dict) or frozenset(inner) != frozenset({"bytes"}):
+        raise ValueError(f"{context} must carry one signature bytes object")
+    encoded = inner.get("bytes")
+    if not isinstance(encoded, str) or len(encoded) != 4 * -(-signature_bytes // 3):
         raise ValueError(f"{context} must be exact standard base64")
     try:
-        decoded = base64.b64decode(value, validate=True)
+        decoded = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error) as error:
         raise ValueError(f"{context} must be exact standard base64") from error
-    if len(decoded) != 96 or base64.b64encode(decoded).decode("ascii") != value:
-        raise ValueError(f"{context} must encode exactly 96 bytes")
+    if (
+        len(decoded) != signature_bytes
+        or base64.b64encode(decoded).decode("ascii") != encoded
+    ):
+        raise ValueError(f"{context} must encode exactly {signature_bytes} bytes")
+    if not _is_responder_of_suite(responder, key_prefix, key_ordinal):
+        raise ValueError(f"{context} suite differs from the responder key")
 
 
 def _u8(value: Any, context: str, *, nonzero: bool = False) -> int:
@@ -538,15 +657,17 @@ def _audit_approval_request_context(
             "network_id",
             "bundle_id",
             "leg_ordinal",
-            "dataspace_id",
+            "route",
             "auditor_id",
             "audit_policy_digest",
             "audit_key_epoch",
+            "statement_digest",
             "proof_digest",
             "capsule_digest",
             "delta_digest",
-            "old_root",
-            "new_root",
+            "anchor_root",
+            "authority_digest",
+            "authority_context_height",
             "expiry_height",
         }
     )
@@ -562,6 +683,7 @@ def _audit_approval_request_context(
     )
     for field in (
         "audit_policy_digest",
+        "statement_digest",
         "proof_digest",
         "capsule_digest",
         "delta_digest",
@@ -569,6 +691,14 @@ def _audit_approval_request_context(
         _canonical_attestation_hash(
             body.get(field), f"prepared settlement approval {field}"
         )
+    authority_digest = _canonical_attestation_hash(
+        body.get("authority_digest"), "prepared settlement approval authority_digest"
+    )
+    _u64(
+        body.get("authority_context_height"),
+        "prepared settlement approval authority_context_height",
+        nonzero=True,
+    )
     leg_ordinal = _u8(
         body.get("leg_ordinal"), "prepared settlement approval leg_ordinal"
     )
@@ -578,16 +708,33 @@ def _audit_approval_request_context(
         "network_id": AtomicPrivateSettlementIdentifierV1(network_id),
         "bundle_id": AtomicPrivateSettlementIdentifierV1(bundle_id),
         "leg_ordinal": leg_ordinal,
-        "dataspace_id": _u64(
-            body.get("dataspace_id"),
-            "prepared settlement approval dataspace_id",
+        "route": _settlement_route(
+            body.get("route"), "prepared settlement approval route"
         ),
+        "authority_digest": authority_digest,
         "expiry_height": _u64(
             body.get("expiry_height"),
             "prepared settlement approval expiry_height",
             nonzero=True,
         ),
     }
+
+
+def _settlement_route(value: Any, context: str) -> tuple[int, int, str]:
+    if not isinstance(value, dict) or frozenset(value) != frozenset(
+        {"dataspace_id", "lane_id", "lane_incarnation"}
+    ):
+        raise ValueError(f"{context} is invalid")
+    lane_id = value.get("lane_id")
+    if type(lane_id) is not int or lane_id < 0 or lane_id > 0xFFFF_FFFF:
+        raise ValueError(f"{context} lane_id must be a u32")
+    return (
+        _u64(value.get("dataspace_id"), f"{context} dataspace_id"),
+        lane_id,
+        _canonical_attestation_hash(
+            value.get("lane_incarnation"), f"{context} lane_incarnation"
+        ),
+    )
 
 
 def _validate_auditor_capsule_attestation(
@@ -665,8 +812,9 @@ def _validate_auditor_capsule_attestation(
         != expected_network_id.json_literal
     ):
         raise ValueError("settlement auditor capsule network binding is invalid")
-    _validate_bls_normal_signature_literal(
+    _validate_member_signature(
         attestation.get("signature"),
+        responder,
         "settlement auditor capsule responder signature",
     )
 
@@ -785,16 +933,16 @@ def _validate_audit_approval_acknowledgement_attestation(
         else None
     )
     if (
-        not isinstance(authority_route, dict)
-        or _u64(
-            authority_route.get("dataspace_id"),
-            "settlement approval acknowledgement authority dataspace_id",
+        _settlement_route(
+            authority_route, "settlement approval acknowledgement authority route"
         )
-        != approval_context["dataspace_id"]
+        != approval_context["route"]
+        or body["authority_digest"] != approval_context["authority_digest"]
     ):
         raise ValueError("settlement approval acknowledgement authority is invalid")
-    _validate_bls_normal_signature_literal(
+    _validate_member_signature(
         attestation.get("signature"),
+        responder,
         "settlement approval acknowledgement responder signature",
     )
 
@@ -858,6 +1006,7 @@ def create_atomic_private_settlement_client_mixin(
                             f"native verifier is missing {name}; "
                             "install/rebuild iroha_python for this SDK version"
                         )
+                _require_current_approval_signature_domain(verifier)
             self.__private_settlement_native_verifier = verifier
 
         def _private_settlement_native_verifier(self) -> Any:
@@ -878,12 +1027,14 @@ def create_atomic_private_settlement_client_mixin(
             return verifier
 
         def _private_settlement_native_function(self, name: str) -> Callable[..., Any]:
-            function = getattr(self._private_settlement_native_verifier(), name, None)
+            verifier = self._private_settlement_native_verifier()
+            function = getattr(verifier, name, None)
             if not callable(function):
                 raise RuntimeError(
                     f"native verifier is missing {name}; "
                     "install/rebuild iroha_python for this SDK version"
                 )
+            _require_current_approval_signature_domain(verifier)
             return function
 
         @staticmethod
@@ -1018,7 +1169,10 @@ def create_atomic_private_settlement_client_mixin(
                 )
             try:
                 body = _read_bounded_response(response, maximum_bytes)
-                parsed = _parse_exact_json_object(body, "atomic private settlement response")
+                parsed = _parse_exact_json_object(
+                    body, "atomic private settlement response",
+                    proof_response=route.endswith(("/committee-proof", "/retained-proof")),
+                )
                 if frozenset(parsed) != _response_fields(route):
                     raise ValueError("settlement response has unexpected public fields")
                 if route.endswith("/bundles"):
@@ -1089,6 +1243,8 @@ def create_atomic_private_settlement_client_mixin(
                 if native_verification is not None:
                     native_function, native_arguments = native_verification
                     native_function(body, *native_arguments)
+                    if route.endswith(("/retained-proof", "/retained-capsule")):
+                        return AtomicPrivateSettlementJsonResponseV1(route, body)
                 canonical = json.dumps(
                     parsed,
                     ensure_ascii=False,
@@ -1316,6 +1472,59 @@ def create_atomic_private_settlement_client_mixin(
                 network_id,
                 None,
                 (native_function, (network_id.bytes, identifier.bytes)),
+            )
+
+        def _private_settlement_retained_read(
+            self,
+            payload_digest: Union[str, AtomicPrivateSettlementIdentifierV1],
+            request: AtomicPrivateSettlementPreparedRequestV1,
+            operation: AtomicPrivateSettlementOperationV1,
+            verifier_name: str,
+            signing_context: Any,
+        ) -> AtomicPrivateSettlementJsonResponseV1:
+            if request.operation is not operation:
+                raise ValueError("prepared settlement request is bound to another operation")
+            if not isinstance(signing_context, operator_context_type):
+                raise TypeError("settlement role identity has the wrong signing-context type")
+            identifier = (
+                payload_digest
+                if isinstance(payload_digest, AtomicPrivateSettlementIdentifierV1)
+                else AtomicPrivateSettlementIdentifierV1(payload_digest)
+            )
+            network = AtomicPrivateSettlementIdentifierV1(signing_context.network_id)
+            verify = self._private_settlement_native_function(verifier_name)
+            body = request.bytes()
+            path = operation.path.replace("{payload_digest}", identifier.path_component)
+            response = self._private_settlement_role_request("POST", path, body, signing_context)
+            return self._private_settlement_validate_response(
+                response, path, _RESPONSE_RESTRICTED_MAX_BYTES,
+                native_verification=(verify, (body, network.bytes, identifier.bytes)),
+            )
+
+        def private_settlement_retained_proof_v1(
+            self,
+            payload_digest: Union[str, AtomicPrivateSettlementIdentifierV1],
+            request: AtomicPrivateSettlementPreparedRequestV1,
+            *,
+            validator_signing_context: Any,
+        ) -> AtomicPrivateSettlementJsonResponseV1:
+            """Read the proof covered by a retained share as a leg committee member."""
+            return self._private_settlement_retained_read(
+                payload_digest, request, AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+                "private_settlement_verify_retained_proof_response_v1", validator_signing_context,
+            )
+
+        def private_settlement_retained_capsule_v1(
+            self,
+            payload_digest: Union[str, AtomicPrivateSettlementIdentifierV1],
+            request: AtomicPrivateSettlementPreparedRequestV1,
+            *,
+            auditor_signing_context: Any,
+        ) -> AtomicPrivateSettlementJsonResponseV1:
+            """Read the encrypted capsule covered by a retained share as a governed auditor."""
+            return self._private_settlement_retained_read(
+                payload_digest, request, AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+                "private_settlement_verify_retained_capsule_response_v1", auditor_signing_context,
             )
 
         def private_settlement_auditor_capsule_v1(

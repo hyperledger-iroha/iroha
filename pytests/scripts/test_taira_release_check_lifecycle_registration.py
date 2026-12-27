@@ -115,8 +115,7 @@ class LifecycleRegistrationTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 (self.root / PACKAGE / 'Cargo.toml').write_bytes((REPO / PACKAGE / 'Cargo.toml').read_bytes())
                 if kind == 'undeclared':
-                    self.replace('Cargo.toml', 'test-fixtures = ["iroha_core/iroha-core-tests"]',
-                                 'removed-fixtures = ["iroha_core/iroha-core-tests"]')
+                    self.replace('Cargo.toml', 'test-fixtures = [', 'removed-fixtures = [')
                     expected = 'selected feature is not declared'
                 else:
                     self.replace('Cargo.toml', 'required-features = ["app_api", "test-fixtures"]',

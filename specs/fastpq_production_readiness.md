@@ -27,15 +27,23 @@ at the OOD point; exact numerator division rejects nonzero remainders.
 Independent whole-transcript hiding, soundness and Fiat–Shamir/qROM review remain
 required. Public statement values are not hidden.
 
-Each verifier derives its complete expected statement from independently
-authenticated context. Ordinary roots cover the touched-balance tree, not the
-complete persisted ledger. AXT artifact consistency additionally binds its
-outer context, but does not authenticate source finality or authorize remote
-spending. Core rejects unanchored remote spending and standalone non-null
-`AXT_VERIFY_DS_PROOF` promotion. Finalized relay and fee-vault paths retain
-separate authorization and source-state checks. Opaque metadata carriers cannot
-acquire transfer authority; catalogued mint, burn and other operations need their
-own complete relations.
+Each verifier derives its expected statement from independently authenticated
+context. Ordinary quantity roots cover touched balances. The [standalone AXT
+spend](amx.md#remote-spend-availability) separately binds the complete source
+block State roots and requires the transaction to carry a native certificate,
+signed RS16 availability, the D7 ordinary statement opening and ordered
+quantity effects, and an opening for the keyed post-transaction receipt.
+The source must have selected `iroha.runtime.axt.source_receipts.v1` when
+executing that input. Both openings resolve under the certified ordinary-write
+root. Core checks the source committee, successful execution, exact transfer
+occurrence, deployment and issuer authority. The destination records each
+nonce and physical transfer once with the handle and budget updates.
+
+Offline verification alone grants no authority. Core rejects unanchored
+`RemoteSpend` and standalone non-null `AXT_VERIFY_DS_PROOF` promotion.
+Native relay and fee-vault paths retain separate authorization and source-state
+checks. Opaque metadata carriers cannot acquire transfer authority. Catalogued
+mint, burn and other operations need their own complete relations.
 
 ## Developer and resource contract
 

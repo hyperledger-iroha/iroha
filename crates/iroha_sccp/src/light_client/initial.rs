@@ -42,8 +42,17 @@ where
         SccpLcBootstrapDataV1::Bsc(value) => {
             bsc::verify_bootstrap_into(&profiles.bsc, params, value, now, memory, output)?
         }
-        SccpLcBootstrapDataV1::Ton(value) => {
-            ton::verify_bootstrap_into(&profiles.ton, params, value, now, memory, output)?
+        SccpLcBootstrapDataV1::Ton(value) | SccpLcBootstrapDataV1::TonTestnet(value) => {
+            ton::verify_bootstrap_into(
+                profiles
+                    .ton_for(network)
+                    .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                params,
+                value,
+                now,
+                memory,
+                output,
+            )?
         }
     };
     Ok(InitialMetadata {
@@ -93,15 +102,17 @@ where
                     ethereum::is_aged(&profiles.ethereum, &installed, now)
                 }
                 SccpNetworkV1::BscMainnet => bsc::is_aged(&installed, now),
-                SccpNetworkV1::TonMainnet => {
+                SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
                     ton::weak_subjectivity_deadline_ms_native(
-                        &profiles.ton,
-                        view,
+                        profiles
+                            .ton_for(network)
+                            .ok_or(SccpLcError::UnsupportedNetwork(network))?,
+                        view.consensus_set(network, installed.head.latest_set_id),
                         &installed,
                         memory,
                     )? <= now
                 }
-                SccpNetworkV1::SoraTaira => false,
+                SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => false,
             };
             if !stale {
                 return Err(SccpLcError::UnexpectedLightClientState { network, expected }.into());
@@ -112,14 +123,19 @@ where
     };
     let mut result = bootstrap_into(profiles, network, params, decoded, now, memory, output)?;
     if let Some(installed) = aged {
+        if installed.params.checkpoint_stride != params.checkpoint_stride {
+            return Err(SccpLcError::CheckpointStrideChangeRequiresFreeze.into());
+        }
         result.purge = SccpLcPurgeV1::KeepStored;
         let supersession = match network {
             SccpNetworkV1::EthereumMainnet => {
                 ethereum::aged_supersession(&profiles.ethereum, view, &installed)?
             }
             SccpNetworkV1::BscMainnet => bsc::aged_supersession(view, &installed),
-            SccpNetworkV1::TonMainnet => ton::aged_supersession_native(view, &installed, memory)?,
-            SccpNetworkV1::SoraTaira => None,
+            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+                ton::aged_supersession_native(view, &installed, memory)?
+            }
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => None,
         };
         if let Some(row) = supersession {
             output
@@ -130,9 +146,14 @@ where
     for checkpoint in output.checkpoints() {
         let height = checkpoint.data.source_height;
         if let Some(stored) = view.checkpoint(network, height) {
-            let survives = result.purge == SccpLcPurgeV1::KeepStored
-                || stored.origin == SccpLcCheckpointOriginV1::Parliament;
-            if survives && !state::same_checkpoint_block(&stored.data, &checkpoint.data) {
+            // A permanent pin includes the presence or absence of its optional root.
+            let conflict = if stored.origin == SccpLcCheckpointOriginV1::Parliament {
+                stored.data != checkpoint.data
+            } else {
+                result.purge == SccpLcPurgeV1::KeepStored
+                    && !state::same_checkpoint_block(&stored.data, &checkpoint.data)
+            };
+            if conflict {
                 return Err(
                     SccpLcError::ConflictsWithStoredData(SccpLcConflictV1::Checkpoint {
                         source_height: height,

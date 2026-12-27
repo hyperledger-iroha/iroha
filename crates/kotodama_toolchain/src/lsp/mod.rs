@@ -18,7 +18,6 @@ use kotodama_lang::{
 use kotodama_lang::{
     diagnostic::{DiagnosticLabel, Severity},
     lexer::{V1_KEYWORDS, V1_OPERATORS},
-    session::CompileRequest,
 };
 #[cfg(test)]
 use kotodama_surface::{
@@ -201,11 +200,11 @@ fn reload_projects(
         })
     }
 }
-fn selected_project<'a>(
+fn selected_target<'a>(
     snapshot: &'a ProjectSnapshot,
     uri: &str,
     documents: &HashMap<String, String>,
-) -> Result<Option<&'a LoadedSourceProject>, String> {
+) -> Result<Option<&'a ProjectTarget>, String> {
     let Some(mut path) = lsp_file_uri_path(uri) else {
         return Ok(None);
     };
@@ -240,9 +239,9 @@ fn selected_project<'a>(
         .collect::<Vec<_>>();
     if let Some(selected) = &snapshot.selected_target {
         return candidates
-            .iter()
+            .into_iter()
             .find(|target| &target.name == selected)
-            .map(|target| Some(&target.project))
+            .map(Some)
             .ok_or_else(|| format!(
                 "Selected contract target `{selected}` does not own {} `{}`. Select its declared target with `musubi lsp --contract <target>` or open this source in its own project.",
                 if test_target.is_some() { "the test module's exact contract root" } else { "source" },
@@ -273,12 +272,12 @@ fn selected_project<'a>(
     {
         let library = candidates.iter().find(|target| matches!(&target.project.graph, LoadedProjectGraph::Package(graph) if &graph.package.identity == owner));
         if let Some(library) = library {
-            return Ok(Some(&library.project));
+            return Ok(Some(library));
         }
     }
     match candidates.as_slice() {
         [] => Ok(None),
-        [target] => Ok(Some(&target.project)),
+        [target] => Ok(Some(target)),
         _ => Err(format!(
             "Source belongs to multiple contract targets: {}. Select one with `musubi lsp --contract <target>`.",
             candidates
@@ -289,6 +288,51 @@ fn selected_project<'a>(
         )),
     }
 }
+/// Requests that need the document's selected project and expire on edits.
+fn is_project_request(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/completion"
+            | "textDocument/hover"
+            | "textDocument/signatureHelp"
+            | "textDocument/definition"
+            | "textDocument/references"
+            | "textDocument/documentHighlight"
+            | "textDocument/documentSymbol"
+            | "textDocument/foldingRange"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/codeLens"
+            | "textDocument/prepareRename"
+            | "textDocument/rename"
+            | "textDocument/codeAction"
+    )
+}
+
+/// The reader and dispatcher must interpret full-document changes the same way.
+struct DocumentEdit<'a> {
+    uri: &'a str,
+    text: &'a str,
+    version: Option<i64>,
+}
+
+impl<'a> DocumentEdit<'a> {
+    fn parse(method: &str, message: &'a norito::json::Value) -> Option<Self> {
+        let document = message.pointer("/params/textDocument")?;
+        let text = match method {
+            "textDocument/didOpen" => document.get("text")?,
+            "textDocument/didChange" => message.pointer("/params/contentChanges/0/text")?,
+            _ => return None,
+        };
+        Some(Self {
+            uri: document.get("uri")?.as_str()?,
+            text: text.as_str()?,
+            version: document
+                .get("version")
+                .and_then(norito::json::Value::as_i64),
+        })
+    }
+}
+
 fn language_server_dispatch(
     inbox: &lsp_transport::Inbox,
     transport_output: &mut impl Write,
@@ -304,7 +348,7 @@ fn language_server_dispatch(
     let mut documents = HashMap::<String, String>::new();
     let mut versions = HashMap::<String, i64>::new();
     let mut published_diagnostic_uris = BTreeSet::new();
-    let mut editor_cache = HashMap::<String, editor_lsp::Workspace>::new();
+    let mut editor_cache: Option<(String, editor_lsp::Workspace)> = None;
     let session = CompilerSession::new(CompilerOptions {
         force_zk: zk_enabled,
         chain_discriminant: options.chain_discriminant,
@@ -319,13 +363,10 @@ fn language_server_dispatch(
         // Keep the compiler and immutable semantic workspace on this dispatcher thread.
         // The input thread can invalidate work while this operation is being analyzed.
         let mut output = Vec::new();
-        let mut next_diagnostic_uris = None;
-        let method = message
-            .get("method")
-            .and_then(norito::json::Value::as_str)
-            .map(ToOwned::to_owned);
+        let mut reload = false;
+        let method = message.get("method").and_then(norito::json::Value::as_str);
         let id = message.get("id").cloned();
-        match method.as_deref() {
+        match method {
             Some("initialize") => {
                 write_lsp_response(&mut output, id, lsp_initialize_result())?;
             }
@@ -333,18 +374,10 @@ fn language_server_dispatch(
                 write_lsp_response(&mut output, id, norito::json::Value::Null)?;
             }
             Some("exit") => return Ok(()),
-            Some("textDocument/didOpen") => {
-                if let (Some(uri), Some(text)) = (
-                    message
-                        .pointer("/params/textDocument/uri")
-                        .and_then(norito::json::Value::as_str),
-                    message
-                        .pointer("/params/textDocument/text")
-                        .and_then(norito::json::Value::as_str),
-                ) {
-                    let version = message
-                        .pointer("/params/textDocument/version")
-                        .and_then(norito::json::Value::as_i64);
+            Some(method @ ("textDocument/didOpen" | "textDocument/didChange")) => {
+                if let Some(DocumentEdit { uri, text, version }) =
+                    DocumentEdit::parse(method, message)
+                {
                     if let Some(version) = version
                         && versions
                             .get(uri)
@@ -352,127 +385,17 @@ fn language_server_dispatch(
                     {
                         continue;
                     }
-                    editor_cache.clear();
-                    if let Err(message) = store_lsp_document(&mut documents, uri, text) {
+                    if let Err(error) = store_lsp_document(&mut documents, uri, text) {
+                        versions.remove(uri);
                         publish_lsp_notification(
                             &mut output,
                             "window/showMessage",
-                            json_object(vec![
-                                ("type", norito::json::Value::from(1_u64)),
-                                ("message", norito::json::Value::from(message)),
-                            ]),
+                            json_object([("type", 1_u64.into()), ("message", error.into())]),
                         )?;
+                    } else if let Some(version) = version {
+                        versions.insert(uri.to_owned(), version);
                     }
-                    if documents.contains_key(uri) {
-                        if let Some(version) = version {
-                            versions.insert(uri.to_owned(), version);
-                        }
-                    } else {
-                        versions.remove(uri);
-                    }
-                    match reload_projects(&mut provider, &documents, options) {
-                        Ok(snapshot) => {
-                            projects = snapshot;
-                            project_error = None;
-                        }
-                        Err(error) => {
-                            projects = ProjectSnapshot::default();
-                            project_error = Some(error.clone());
-                            publish_lsp_notification(
-                                &mut output,
-                                "window/showMessage",
-                                json_object(vec![
-                                    ("type", 1_u64.into()),
-                                    ("message", error.into()),
-                                ]),
-                            )?;
-                        }
-                    }
-                    if inbox.is_current(&pending) {
-                        next_diagnostic_uris = Some(publish_lsp_project_diagnostics(
-                            &mut output,
-                            &driver,
-                            &documents,
-                            ProjectDiagnosticContext {
-                                snapshot: &projects,
-                                options,
-                                error: project_error.as_deref(),
-                            },
-                            &versions,
-                            &published_diagnostic_uris,
-                        )?);
-                    }
-                }
-            }
-            Some("textDocument/didChange") => {
-                if let (Some(uri), Some(text)) = (
-                    message
-                        .pointer("/params/textDocument/uri")
-                        .and_then(norito::json::Value::as_str),
-                    message
-                        .pointer("/params/contentChanges/0/text")
-                        .and_then(norito::json::Value::as_str),
-                ) {
-                    let version = message
-                        .pointer("/params/textDocument/version")
-                        .and_then(norito::json::Value::as_i64);
-                    if let Some(version) = version
-                        && versions
-                            .get(uri)
-                            .is_some_and(|previous| *previous >= version)
-                    {
-                        continue;
-                    }
-                    editor_cache.clear();
-                    if let Err(message) = store_lsp_document(&mut documents, uri, text) {
-                        publish_lsp_notification(
-                            &mut output,
-                            "window/showMessage",
-                            json_object(vec![
-                                ("type", norito::json::Value::from(1_u64)),
-                                ("message", norito::json::Value::from(message)),
-                            ]),
-                        )?;
-                    }
-                    if documents.contains_key(uri) {
-                        if let Some(version) = version {
-                            versions.insert(uri.to_owned(), version);
-                        }
-                    } else {
-                        versions.remove(uri);
-                    }
-                    match reload_projects(&mut provider, &documents, options) {
-                        Ok(snapshot) => {
-                            projects = snapshot;
-                            project_error = None;
-                        }
-                        Err(error) => {
-                            projects = ProjectSnapshot::default();
-                            project_error = Some(error.clone());
-                            publish_lsp_notification(
-                                &mut output,
-                                "window/showMessage",
-                                json_object(vec![
-                                    ("type", 1_u64.into()),
-                                    ("message", error.into()),
-                                ]),
-                            )?;
-                        }
-                    }
-                    if inbox.is_current(&pending) {
-                        next_diagnostic_uris = Some(publish_lsp_project_diagnostics(
-                            &mut output,
-                            &driver,
-                            &documents,
-                            ProjectDiagnosticContext {
-                                snapshot: &projects,
-                                options,
-                                error: project_error.as_deref(),
-                            },
-                            &versions,
-                            &published_diagnostic_uris,
-                        )?);
-                    }
+                    reload = true;
                 }
             }
             Some("textDocument/didClose") => {
@@ -482,55 +405,11 @@ fn language_server_dispatch(
                 {
                     documents.remove(uri);
                     versions.remove(uri);
-                    editor_cache.clear();
-                    match reload_projects(&mut provider, &documents, options) {
-                        Ok(snapshot) => {
-                            projects = snapshot;
-                            project_error = None;
-                        }
-                        Err(error) => {
-                            projects = ProjectSnapshot::default();
-                            project_error = Some(error.clone());
-                            publish_lsp_notification(
-                                &mut output,
-                                "window/showMessage",
-                                json_object(vec![
-                                    ("type", 1_u64.into()),
-                                    ("message", error.into()),
-                                ]),
-                            )?;
-                        }
-                    }
-                    if inbox.is_current(&pending) {
-                        next_diagnostic_uris = Some(publish_lsp_project_diagnostics(
-                            &mut output,
-                            &driver,
-                            &documents,
-                            ProjectDiagnosticContext {
-                                snapshot: &projects,
-                                options,
-                                error: project_error.as_deref(),
-                            },
-                            &versions,
-                            &published_diagnostic_uris,
-                        )?);
-                    }
+                    reload = true;
                 }
             }
-            Some(
-                method @ ("textDocument/completion"
-                | "textDocument/hover"
-                | "textDocument/signatureHelp"
-                | "textDocument/definition"
-                | "textDocument/references"
-                | "textDocument/documentHighlight"
-                | "textDocument/documentSymbol"
-                | "textDocument/foldingRange"
-                | "textDocument/semanticTokens/full"
-                | "textDocument/codeLens"
-                | "textDocument/prepareRename"
-                | "textDocument/rename"),
-            ) => {
+            Some("workspace/didChangeWatchedFiles" | "textDocument/didSave") => reload = true,
+            Some(method) if is_project_request(method) => {
                 let uri = message
                     .pointer("/params/textDocument/uri")
                     .and_then(norito::json::Value::as_str)
@@ -540,68 +419,45 @@ fn language_server_dispatch(
                     inbox.complete(&pending, transport_output, &output)?;
                     continue;
                 }
-                let project = match selected_project(&projects, uri, &documents) {
-                    Ok(project) => project,
+                let target = match selected_target(&projects, uri, &documents) {
+                    Ok(target) => target,
                     Err(error) => {
                         write_lsp_error(&mut output, id, -32602, &error)?;
                         inbox.complete(&pending, transport_output, &output)?;
                         continue;
                     }
                 };
-                // A locked graph may span every open URI. Retain one bounded graph snapshot,
-                // rather than duplicating the full graph once for each queried document.
-                editor_cache.retain(|key, _| key == uri);
-                let workspace = editor_cache.entry(uri.to_owned()).or_insert_with(|| {
-                    editor_lsp::Workspace::new(&documents, project, uri, zk_enabled)
-                        .with_versions(&versions)
-                });
-                match workspace.response(method, message) {
-                    Ok(mut result) => {
-                        if method == "textDocument/codeLens" {
-                            let context = project
-                                .and_then(|project| {
-                                    projects.targets.iter().find(|target| {
-                                        std::ptr::eq(&raw const target.project, project)
-                                    })
-                                })
-                                .and_then(|target| target.test_context.as_ref());
-                            project_test_lenses(&mut result, context, options);
-                        }
-                        write_lsp_response(&mut output, id, result)?;
-                    }
-                    Err(error) => write_lsp_error(&mut output, id, -32602, &error)?,
-                }
-            }
-            Some("workspace/didChangeWatchedFiles" | "textDocument/didSave") => {
-                editor_cache.clear();
-                match reload_projects(&mut provider, &documents, options) {
-                    Ok(snapshot) => {
-                        projects = snapshot;
-                        project_error = None;
-                    }
-                    Err(error) => {
-                        projects = ProjectSnapshot::default();
-                        project_error = Some(error.clone());
-                        publish_lsp_notification(
-                            &mut output,
-                            "window/showMessage",
-                            json_object(vec![("type", 1_u64.into()), ("message", error.into())]),
-                        )?;
-                    }
-                }
-                if inbox.is_current(&pending) {
-                    next_diagnostic_uris = Some(publish_lsp_project_diagnostics(
-                        &mut output,
+                let project = target.map(|target| &target.project);
+                let response = if method == "textDocument/codeAction" {
+                    Ok(lsp_project_code_action_items(
                         &driver,
                         &documents,
-                        ProjectDiagnosticContext {
-                            snapshot: &projects,
-                            options,
-                            error: project_error.as_deref(),
-                        },
-                        &versions,
-                        &published_diagnostic_uris,
-                    )?);
+                        project,
+                        uri,
+                        message.pointer("/params/range"),
+                        zk_enabled,
+                    ))
+                } else {
+                    // A locked graph may span every open URI. Retain just one snapshot.
+                    editor_cache.take_if(|(key, _)| key != uri);
+                    let (_, workspace) = editor_cache.get_or_insert_with(|| {
+                        let workspace =
+                            editor_lsp::Workspace::new(&documents, project, uri, zk_enabled)
+                                .with_versions(&versions);
+                        (uri.to_owned(), workspace)
+                    });
+                    if method == "textDocument/codeLens" {
+                        let context = target.and_then(|target| target.test_context.as_ref());
+                        Ok(workspace
+                            .test_lenses(message, context, options)
+                            .unwrap_or(norito::json::Value::Null))
+                    } else {
+                        workspace.response(method, message)
+                    }
+                };
+                match response {
+                    Ok(result) => write_lsp_response(&mut output, id, result)?,
+                    Err(error) => write_lsp_error(&mut output, id, -32602, &error)?,
                 }
             }
             Some("workspace/symbol") => {
@@ -614,52 +470,16 @@ fn language_server_dispatch(
                         .targets
                         .iter()
                         .flat_map(|target| {
-                            editor_lsp::workspace_symbol_response(
+                            editor_lsp::project_symbols(
                                 &documents,
                                 Some(&target.project),
                                 zk_enabled,
                                 query,
                             )
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default()
                         })
                         .collect(),
                 );
                 write_lsp_response(&mut output, id, symbols)?;
-            }
-            Some("textDocument/codeAction") => {
-                if let Some(error) = &project_error {
-                    write_lsp_error(&mut output, id, -32602, error)?;
-                    inbox.complete(&pending, transport_output, &output)?;
-                    continue;
-                }
-
-                let uri = message
-                    .pointer("/params/textDocument/uri")
-                    .and_then(norito::json::Value::as_str)
-                    .unwrap_or("");
-                let project = match selected_project(&projects, uri, &documents) {
-                    Ok(project) => project,
-                    Err(error) => {
-                        write_lsp_error(&mut output, id, -32602, &error)?;
-                        inbox.complete(&pending, transport_output, &output)?;
-                        continue;
-                    }
-                };
-                let actions = if documents.contains_key(uri) {
-                    lsp_project_code_action_items(
-                        &driver,
-                        &documents,
-                        project,
-                        uri,
-                        message.pointer("/params/range"),
-                        zk_enabled,
-                    )
-                } else {
-                    norito::json::Value::Array(Vec::new())
-                };
-                write_lsp_response(&mut output, id, actions)?;
             }
             Some("textDocument/formatting") => {
                 let edits = message
@@ -673,10 +493,10 @@ fn language_server_dispatch(
                         if formatted == source.as_str() {
                             Vec::new()
                         } else {
-                            vec![json_object(vec![
+                            vec![json_object([
                                 (
                                     "range",
-                                    json_object(vec![
+                                    json_object([
                                         ("start", lsp_position(0_u64, 0_u64)),
                                         ("end", lsp_position(u32::MAX, 0_u64)),
                                     ]),
@@ -692,6 +512,39 @@ fn language_server_dispatch(
             }
             Some(_) | None => {}
         }
+        let mut next_diagnostic_uris = None;
+        if reload {
+            editor_cache = None;
+            match reload_projects(&mut provider, &documents, options) {
+                Ok(snapshot) => {
+                    projects = snapshot;
+                    project_error = None;
+                }
+                Err(error) => {
+                    projects = ProjectSnapshot::default();
+                    project_error = Some(error.clone());
+                    publish_lsp_notification(
+                        &mut output,
+                        "window/showMessage",
+                        json_object([("type", 1_u64.into()), ("message", error.into())]),
+                    )?;
+                }
+            }
+            if inbox.is_current(&pending) {
+                next_diagnostic_uris = Some(publish_lsp_project_diagnostics(
+                    &mut output,
+                    &driver,
+                    &documents,
+                    ProjectDiagnosticContext {
+                        snapshot: &projects,
+                        options,
+                        error: project_error.as_deref(),
+                    },
+                    &versions,
+                    &published_diagnostic_uris,
+                )?);
+            }
+        }
         if inbox.complete(&pending, transport_output, &output)?
             && let Some(uris) = next_diagnostic_uris
         {
@@ -700,121 +553,80 @@ fn language_server_dispatch(
     }
     Ok(())
 }
-fn project_test_lenses(
-    result: &mut norito::json::Value,
+/// Build the complete command argument for one editor test action.
+fn test_lens_argument(
+    uri: &str,
+    path: &str,
+    name: &str,
     context: Option<&TestContext>,
     options: &ServerOptions,
-) {
-    let Some(lenses) = result.as_array_mut() else {
-        return;
-    };
-    for lens in lenses {
-        let Some(command) = lens
-            .get_mut("command")
-            .and_then(norito::json::Value::as_object_mut)
-        else {
-            continue;
-        };
-        let Some(argument) = command
-            .get("arguments")
-            .and_then(norito::json::Value::as_array)
-            .and_then(|args| args.first())
-        else {
-            continue;
-        };
-        let (Some(uri), Some(name)) = (
-            argument.get("uri").and_then(norito::json::Value::as_str),
-            argument.get("name").and_then(norito::json::Value::as_str),
-        ) else {
-            continue;
-        };
-        let mut payload = context.map_or_else(
-            || {
-                let mut payload = argument.clone();
-                if let Some(object) = payload.as_object_mut() {
-                    object.insert("tool".into(), "koto".into());
-                }
-                payload
-            },
-            |context| {
-                let manifest = context.manifest_path.to_string_lossy();
-                let args = [
-                    "test",
-                    "--manifest-path",
-                    manifest.as_ref(),
-                    "--package",
-                    context.package.as_str(),
-                    "--contract",
-                    context.contract.as_str(),
-                    "--filter",
-                    name,
-                    "--exact",
-                ]
-                .into_iter()
-                .map(norito::json::Value::from)
-                .collect();
-                json_object(vec![
-                    ("tool", "musubi".into()),
-                    ("uri", uri.into()),
-                    ("name", name.into()),
-                    ("manifestPath", manifest.as_ref().into()),
-                    ("package", context.package.as_str().into()),
-                    ("contract", context.contract.as_str().into()),
-                    (
-                        "network",
-                        context
-                            .network
-                            .as_deref()
-                            .map_or(norito::json::Value::Null, Into::into),
-                    ),
-                    (
-                        "configPath",
-                        context
-                            .config_path
-                            .as_ref()
-                            .map_or(norito::json::Value::Null, |path| {
-                                path.to_string_lossy().as_ref().into()
-                            }),
-                    ),
-                    ("args", norito::json::Value::Array(args)),
-                ])
-            },
+) -> norito::json::Value {
+    use norito::json::Value;
+    let mut fields = vec![
+        ("uri", uri.into()),
+        ("name", name.into()),
+        ("chainDiscriminant", options.chain_discriminant.into()),
+        ("zk", options.zk_enabled.into()),
+    ];
+    let mut args = vec![Value::from("test")];
+    if let Some(context) = context {
+        let manifest = context.manifest_path.to_string_lossy();
+        args.extend(
+            [
+                "--manifest-path",
+                manifest.as_ref(),
+                "--package",
+                &context.package,
+                "--contract",
+                &context.contract,
+            ]
+            .map(Value::from),
         );
-        if let Some(object) = payload.as_object_mut() {
-            object.insert(
-                "chainDiscriminant".into(),
-                u64::from(options.chain_discriminant).into(),
-            );
-            object.insert("zk".into(), options.zk_enabled.into());
-            if let Some(args) = object
-                .get_mut("args")
-                .and_then(norito::json::Value::as_array_mut)
-            {
-                args.push("--chain-discriminant".into());
-                args.push(options.chain_discriminant.to_string().into());
-                if options.zk_enabled {
-                    args.push("--zk".into());
-                }
-                if let Some(context) = context {
-                    args.push("--locked".into());
-                    args.push("--offline".into());
-                    if let Some(network) = &context.network {
-                        args.push("--network".into());
-                        args.push(network.as_str().into());
-                    }
-                    if let Some(path) = &context.config_path {
-                        args.push("--config".into());
-                        args.push(path.to_string_lossy().as_ref().into());
-                    }
-                }
-            }
-        }
-        command.insert(
-            "arguments".into(),
-            norito::json::Value::Array(vec![payload]),
-        );
+        fields.extend([
+            ("tool", "musubi".into()),
+            ("manifestPath", manifest.as_ref().into()),
+            ("package", context.package.as_str().into()),
+            ("contract", context.contract.as_str().into()),
+            (
+                "network",
+                context.network.as_deref().map_or(Value::Null, Value::from),
+            ),
+            (
+                "configPath",
+                context
+                    .config_path
+                    .as_ref()
+                    .map_or(Value::Null, |p| p.to_string_lossy().as_ref().into()),
+            ),
+        ]);
+    } else {
+        fields.push(("tool", "koto".into()));
+        args.push("run".into());
     }
+    args.extend(["--filter", name, "--exact"].map(Value::from));
+    if context.is_none() {
+        args.push(path.into());
+    }
+    args.extend([
+        "--chain-discriminant".into(),
+        options.chain_discriminant.to_string().into(),
+    ]);
+    if options.zk_enabled {
+        args.push("--zk".into());
+    }
+    if let Some(context) = context {
+        args.extend(["--locked".into(), "--offline".into()]);
+        if let Some(network) = &context.network {
+            args.extend(["--network".into(), network.as_str().into()]);
+        }
+        if let Some(config) = &context.config_path {
+            args.extend(["--config".into(), config.to_string_lossy().as_ref().into()]);
+        }
+    }
+    fields.push(("args", Value::Array(args)));
+    json_object(fields)
 }
+
 fn store_lsp_document(
     documents: &mut HashMap<String, String>,
     uri: &str,
@@ -951,7 +763,7 @@ fn write_lsp_response(
 ) -> Result<(), String> {
     write_lsp_message(
         output,
-        &json_object(vec![
+        &json_object([
             ("jsonrpc", norito::json::Value::from("2.0")),
             ("id", id.unwrap_or(norito::json::Value::Null)),
             ("result", result),
@@ -966,12 +778,12 @@ fn write_lsp_error(
 ) -> Result<(), String> {
     write_lsp_message(
         output,
-        &json_object(vec![
+        &json_object([
             ("jsonrpc", norito::json::Value::from("2.0")),
             ("id", id.unwrap_or(norito::json::Value::Null)),
             (
                 "error",
-                json_object(vec![
+                json_object([
                     ("code", norito::json::Value::from(code)),
                     ("message", norito::json::Value::from(message)),
                 ]),
@@ -986,7 +798,7 @@ fn publish_lsp_notification(
 ) -> Result<(), String> {
     write_lsp_message(
         output,
-        &json_object(vec![
+        &json_object([
             ("jsonrpc", norito::json::Value::from("2.0")),
             ("method", norito::json::Value::from(method)),
             ("params", params),
@@ -1533,7 +1345,22 @@ fn lsp_project_with_open_overlays(
     ))
 }
 fn lsp_path_file_uri(path: &Path) -> Option<String> {
-    let text = path.to_str()?;
+    path.to_str()?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        // Only local absolute drive paths have a matching local file URI.
+        let Component::Prefix(prefix) = path.components().next()? else {
+            return None;
+        };
+        if !path.is_absolute()
+            || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return None;
+        }
+    }
+    let text = crate::diagnostics::source_path_text(path);
     let mut uri = String::from("file://");
     if !text.starts_with('/') {
         uri.push('/');
@@ -1605,10 +1432,16 @@ fn lsp_file_uri_path(uri: &str) -> Option<PathBuf> {
     }
     let decoded = String::from_utf8(decoded).ok()?;
     #[cfg(windows)]
-    let decoded = decoded
-        .strip_prefix('/')
-        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
-        .unwrap_or(&decoded);
+    let decoded = {
+        // Reject drive-relative and UNC paths before touching the filesystem.
+        let [b'/', drive, b':', b'/', ..] = decoded.as_bytes() else {
+            return None;
+        };
+        if !drive.is_ascii_alphabetic() || decoded.contains(['\\', '\0']) {
+            return None;
+        }
+        &decoded[1..]
+    };
     let path = PathBuf::from(decoded);
     path.canonicalize().ok().or_else(|| {
         let mut normalized = PathBuf::new();
@@ -1623,7 +1456,20 @@ fn lsp_file_uri_path(uri: &str) -> Option<PathBuf> {
                 component => normalized.push(component.as_os_str()),
             }
         }
-        normalized.is_absolute().then_some(normalized)
+        if !normalized.is_absolute() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            // A new editor buffer has no file to canonicalize. Resolve its existing
+            // ancestor so it shares the verbatim drive prefix of the loaded graph.
+            for ancestor in normalized.ancestors().skip(1) {
+                if let Ok(parent) = ancestor.canonicalize() {
+                    return Some(parent.join(normalized.strip_prefix(ancestor).ok()?));
+                }
+            }
+        }
+        Some(normalized)
     })
 }
 fn decode_hex_digit(byte: u8) -> Option<u8> {
@@ -1755,13 +1601,13 @@ fn publish_lsp_project_diagnostics(
         .iter()
         .filter(|(uri, source)| project_error.is_none() && editor_lsp::is_test_module(uri, source))
     {
-        let bundle = match selected_project(projects, uri, documents) {
-            Ok(project) => editor_lsp::test_module_diagnostics(
+        let bundle = match selected_target(projects, uri, documents) {
+            Ok(target) => editor_lsp::test_module_diagnostics(
                 documents,
                 uri,
                 source,
                 options.zk_enabled,
-                project,
+                target.map(|target| &target.project),
                 options.chain_discriminant,
             ),
             Err(message) => DiagnosticBundle::single(Diagnostic::error(
@@ -1802,10 +1648,10 @@ fn publish_lsp_project_diagnostics(
     Ok(current_uris)
 }
 fn lsp_initialize_result() -> norito::json::Value {
-    json_object(vec![
+    json_object([
         (
             "serverInfo",
-            json_object(vec![
+            json_object([
                 ("name", "koto".into()),
                 ("version", env!("CARGO_PKG_VERSION").into()),
             ]),
@@ -1814,7 +1660,7 @@ fn lsp_initialize_result() -> norito::json::Value {
     ])
 }
 fn lsp_capabilities() -> norito::json::Value {
-    json_object(vec![
+    json_object([
         ("textDocumentSync", norito::json::Value::from(1_u64)),
         ("documentSymbolProvider", true.into()),
         ("workspaceSymbolProvider", true.into()),
@@ -1822,18 +1668,18 @@ fn lsp_capabilities() -> norito::json::Value {
         ("foldingRangeProvider", true.into()),
         (
             "semanticTokensProvider",
-            json_object(vec![
+            json_object([
                 ("legend", editor_lsp::semantic_tokens_legend()),
                 ("full", true.into()),
             ]),
         ),
         (
             "codeLensProvider",
-            json_object(vec![("resolveProvider", false.into())]),
+            json_object([("resolveProvider", false.into())]),
         ),
         (
             "completionProvider",
-            json_object(vec![
+            json_object([
                 ("resolveProvider", norito::json::Value::from(false)),
                 (
                     "triggerCharacters",
@@ -1847,7 +1693,7 @@ fn lsp_capabilities() -> norito::json::Value {
         ),
         (
             "codeActionProvider",
-            json_object(vec![(
+            json_object([(
                 "codeActionKinds",
                 norito::json::Value::Array(vec!["quickfix".into()]),
             )]),
@@ -1857,43 +1703,17 @@ fn lsp_capabilities() -> norito::json::Value {
         ("referencesProvider", true.into()),
         (
             "renameProvider",
-            json_object(vec![("prepareProvider", true.into())]),
+            json_object([("prepareProvider", true.into())]),
         ),
         (
             "signatureHelpProvider",
-            json_object(vec![(
+            json_object([(
                 "triggerCharacters",
                 norito::json::Value::Array(vec!["(".into(), ",".into(), ":".into()]),
             )]),
         ),
         ("positionEncoding", "utf-16".into()),
     ])
-}
-#[cfg(test)]
-fn collect_lsp_diagnostics(session: &CompilerSession, uri: &str, source: &str) -> DiagnosticBundle {
-    // LSP validates reusable modules as well as deployable contracts. Calling
-    // `build` here would add the artifact-only K4003 error to every valid
-    // module document and perform unnecessary code generation while typing.
-    match session.check_with_lints(CompileRequest {
-        source,
-        source_name: Some(uri),
-    }) {
-        Ok(warnings) => DiagnosticBundle::new(
-            warnings
-                .into_iter()
-                .map(|warning| lint_diagnostic(&warning, Path::new(uri)))
-                .collect(),
-        ),
-        Err(bundle) => bundle,
-    }
-}
-#[cfg(test)]
-fn lsp_diagnostics(session: &CompilerSession, uri: &str, source: &str) -> Vec<norito::json::Value> {
-    collect_lsp_diagnostics(session, uri, source)
-        .diagnostics
-        .iter()
-        .map(|diagnostic| lsp_diagnostic_value(diagnostic, source))
-        .collect()
 }
 /// Whether a note is a terminal source excerpt: text lines followed by a caret underline.
 fn is_rendered_source_excerpt(note: &str) -> bool {
@@ -1939,10 +1759,10 @@ fn lsp_diagnostic_value(diagnostic: &Diagnostic, source: &str) -> norito::json::
                 .get(index)
                 .and_then(Option::as_ref)
                 .map_or("", |file| file.text());
-            Some(json_object(vec![
+            Some(json_object([
                 (
                     "location",
-                    json_object(vec![
+                    json_object([
                         ("uri", norito::json::Value::from(uri)),
                         ("range", lsp_source_span_range(label_source, &label.span)),
                     ]),
@@ -1951,7 +1771,7 @@ fn lsp_diagnostic_value(diagnostic: &Diagnostic, source: &str) -> norito::json::
             ]))
         })
         .collect::<Vec<_>>();
-    json_object(vec![
+    json_object([
         ("range", range),
         ("code", norito::json::Value::from(diagnostic.code.clone())),
         (
@@ -1965,26 +1785,13 @@ fn lsp_diagnostic_value(diagnostic: &Diagnostic, source: &str) -> norito::json::
         ("relatedInformation", norito::json::Value::Array(related)),
         (
             "codeDescription",
-            json_object(vec![(
+            json_object([(
                 "href",
                 norito::json::Value::from(documentation_url(&diagnostic.code)),
             )]),
         ),
         ("message", norito::json::Value::from(message)),
     ])
-}
-#[cfg(test)]
-fn lsp_code_action_items(
-    session: &CompilerSession,
-    uri: &str,
-    source: &str,
-) -> norito::json::Value {
-    lsp_code_actions_from_bundle(
-        collect_lsp_diagnostics(session, uri, source),
-        uri,
-        source,
-        None,
-    )
 }
 fn lsp_project_code_action_items(
     driver: &BuildDriver,
@@ -1994,7 +1801,9 @@ fn lsp_project_code_action_items(
     range: Option<&norito::json::Value>,
     zk_enabled: bool,
 ) -> norito::json::Value {
-    let source = documents.get(uri).map_or("", String::as_str);
+    let Some(source) = documents.get(uri) else {
+        return norito::json::Value::Array(Vec::new());
+    };
     let mut diagnostics = collect_lsp_workspace_diagnostics(driver, documents, project);
     editor_lsp::apply_test_module_diagnostics(&mut diagnostics, documents, zk_enabled);
     let bundle = diagnostics
@@ -2007,31 +1816,49 @@ fn lsp_project_code_action_items(
         range.and_then(|range| lsp_byte_range(source, range)),
     )
 }
+/// Cursor locations must be exact. Code actions accept a selection that extends
+/// past a line or file and round a split surrogate pair up to the next scalar.
+enum PositionKind {
+    Cursor,
+    RangeEndpoint,
+}
+
+impl PositionKind {
+    fn byte_offset(self, source: &str, position: &norito::json::Value) -> Option<u32> {
+        let line = usize::try_from(position.get("line")?.as_u64()?).ok()?;
+        let column = usize::try_from(position.get("character")?.as_u64()?).ok()?;
+        let mut offset = if line == 0 {
+            0
+        } else if let Some((newline, _)) = source.match_indices('\n').nth(line - 1) {
+            newline + 1
+        } else {
+            return match self {
+                Self::Cursor => None,
+                Self::RangeEndpoint => u32::try_from(source.len()).ok(),
+            };
+        };
+        let mut units = 0;
+        for ch in source[offset..].chars() {
+            if units >= column || ch == '\n' {
+                break;
+            }
+            offset += ch.len_utf8();
+            units += ch.len_utf16();
+        }
+        if matches!(self, Self::Cursor) && units != column {
+            return None;
+        }
+        u32::try_from(offset).ok()
+    }
+}
+
 /// Byte range of an LSP UTF-16 range in `source`.
 fn lsp_byte_range(
     source: &str,
     range: &norito::json::Value,
 ) -> Option<kotodama_lang::source::TextRange> {
-    let offset = |position: &str| -> Option<u32> {
-        let line = usize::try_from(range.pointer(&format!("/{position}/line"))?.as_u64()?).ok()?;
-        let character =
-            usize::try_from(range.pointer(&format!("/{position}/character"))?.as_u64()?).ok()?;
-        let start = source
-            .split_inclusive('\n')
-            .take(line)
-            .map(str::len)
-            .sum::<usize>();
-        let text = source.get(start..)?.split('\n').next()?;
-        let mut utf16 = 0;
-        for (byte, ch) in text.char_indices() {
-            if utf16 >= character {
-                return u32::try_from(start + byte).ok();
-            }
-            utf16 += ch.len_utf16();
-        }
-        u32::try_from(start + text.len()).ok()
-    };
-    let (start, end) = (offset("start")?, offset("end")?);
+    let start = PositionKind::RangeEndpoint.byte_offset(source, range.get("start")?)?;
+    let end = PositionKind::RangeEndpoint.byte_offset(source, range.get("end")?)?;
     (start <= end).then(|| kotodama_lang::source::TextRange::new(start, end))
 }
 /// Short code-action title naming exactly what the edit does.
@@ -2103,7 +1930,7 @@ fn lsp_code_actions_from_bundle(
             {
                 continue;
             }
-            let edit = json_object(vec![
+            let edit = json_object([
                 ("range", lsp_text_range(source, byte_range)),
                 (
                     "newText",
@@ -2115,7 +1942,7 @@ fn lsp_code_actions_from_bundle(
             else {
                 continue;
             };
-            actions.push(json_object(vec![
+            actions.push(json_object([
                 (
                     "title",
                     norito::json::Value::from(lsp_fix_title(source, fix, &diagnostic.code)),
@@ -2126,7 +1953,7 @@ fn lsp_code_actions_from_bundle(
                     "diagnostics",
                     norito::json::Value::Array(vec![lsp_diagnostic_value(&diagnostic, source)]),
                 ),
-                ("edit", json_object(vec![("changes", changes)])),
+                ("edit", json_object([("changes", changes)])),
             ]));
         }
     }
@@ -2162,23 +1989,14 @@ fn lsp_text_range(source: &str, range: kotodama_lang::source::TextRange) -> nori
     lsp_range(start_line, start_character, end_line, end_character)
 }
 fn lsp_offset_position(source: &str, offset: u32) -> (u64, u64) {
-    let offset = usize::try_from(offset)
-        .unwrap_or(source.len())
-        .min(source.len());
-    let offset = if source.is_char_boundary(offset) {
-        offset
-    } else {
-        let mut boundary = offset;
-        while !source.is_char_boundary(boundary) {
-            boundary = boundary.saturating_sub(1);
-        }
-        boundary
-    };
-    let prefix = &source[..offset];
-    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u64;
-    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
-    let character = prefix[line_start..].encode_utf16().count() as u64;
-    (line, character)
+    lsp_position_delta(&source[..source.floor_char_boundary(offset as usize)])
+}
+
+/// LSP columns count UTF-16 units and restart at each line break.
+fn lsp_position_delta(text: &str) -> (u64, u64) {
+    let lines = text.bytes().filter(|&byte| byte == b'\n').count();
+    let tail = text.rsplit_once('\n').map_or(text, |(_, tail)| tail);
+    (lines as u64, tail.encode_utf16().count() as u64)
 }
 fn lsp_range(
     start_line: u64,
@@ -2186,7 +2004,7 @@ fn lsp_range(
     end_line: u64,
     end_character: u64,
 ) -> norito::json::Value {
-    json_object(vec![
+    json_object([
         ("start", lsp_position(start_line, start_character)),
         ("end", lsp_position(end_line, end_character)),
     ])
@@ -2197,7 +2015,7 @@ fn lsp_completion_items() -> norito::json::Value {
     let mut items = Vec::new();
     let mut push = |label: &'static str, kind: u64| {
         if labels.insert(label) {
-            items.push(json_object(vec![
+            items.push(json_object([
                 ("label", norito::json::Value::from(label)),
                 ("kind", norito::json::Value::from(kind)),
             ]));
@@ -2238,18 +2056,15 @@ fn lsp_completion_items() -> norito::json::Value {
     norito::json::Value::Array(items)
 }
 fn lsp_position(line: impl Into<u64>, character: impl Into<u64>) -> norito::json::Value {
-    json_object(vec![
+    json_object([
         ("line", norito::json::Value::from(line.into())),
         ("character", norito::json::Value::from(character.into())),
     ])
 }
-fn json_object(entries: Vec<(&str, norito::json::Value)>) -> norito::json::Value {
-    norito::json::object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value)),
-    )
-    .unwrap_or(norito::json::Value::Null)
+fn json_object<'a>(
+    entries: impl IntoIterator<Item = (&'a str, norito::json::Value)>,
+) -> norito::json::Value {
+    norito::json::object(entries).unwrap_or(norito::json::Value::Null)
 }
 #[cfg(test)]
 fn fixture_project(
@@ -2450,10 +2265,24 @@ mod tests {
     }
     #[test]
     fn lsp_quick_fixes_are_exact_current_document_workspace_edits() {
-        let session = CompilerSession::default();
-        let uri = "file:///workspace/fixes.ko";
+        let driver = BuildDriver::new(CompilerSession::default(), "koto-lsp");
+        let uri = "untitled:fixes.ko";
+        let actions = |source: &str, range| {
+            let documents = HashMap::from([(uri.to_owned(), source.to_owned())]);
+            lsp_project_code_action_items(&driver, &documents, None, uri, range, false)
+        };
+        let closed =
+            lsp_project_code_action_items(&driver, &HashMap::new(), None, uri, None, false);
+        assert!(closed.as_array().unwrap().is_empty());
         let indexed = "seiyaku C { fn write() { var List<int, 2> values = [1]; values[0] = 2; } }";
-        let indexed_actions = lsp_code_action_items(&session, uri, indexed);
+        let outside = lsp_range(0, 0, 0, 1);
+        assert!(
+            actions(indexed, Some(&outside))
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let indexed_actions = actions(indexed, None);
         let indexed_action = indexed_actions
             .as_array()
             .expect("code action array")
@@ -2499,11 +2328,14 @@ mod tests {
         .expect("indexed edit end fits usize");
         assert_eq!(&indexed[start..end], "values[0] = 2;");
         let unresolved = "seiyaku C { fn f() { target(1, second: 2); } }";
-        let unresolved_diagnostics = collect_lsp_diagnostics(&session, uri, unresolved);
+        let documents = HashMap::from([(uri.to_owned(), unresolved.to_owned())]);
+        let unresolved_diagnostics = collect_lsp_project_diagnostics(&driver, &documents)
+            .remove(uri)
+            .unwrap();
         assert!(unresolved_diagnostics.diagnostics.iter().any(|diagnostic| {
             diagnostic.severity == Severity::Error && diagnostic.fix.is_none()
         }));
-        let unresolved_actions = lsp_code_action_items(&session, uri, unresolved);
+        let unresolved_actions = actions(unresolved, None);
         assert!(
             unresolved_actions
                 .as_array()
@@ -2513,7 +2345,7 @@ mod tests {
         );
         let positional =
             "seiyaku C { struct Pair { int left, int right } fn f() { let pair = Pair(1, 2); } }";
-        let positional_actions = lsp_code_action_items(&session, uri, positional);
+        let positional_actions = actions(positional, None);
         let positional_action = positional_actions
             .as_array()
             .expect("code action array")
@@ -2540,9 +2372,15 @@ mod tests {
     }
     #[test]
     fn lsp_check_accepts_reusable_modules_without_artifact_codegen() {
-        let session = CompilerSession::default();
-        let module = lsp_diagnostics(
-            &session,
+        let driver = BuildDriver::new(CompilerSession::default(), "koto-lsp");
+        let diagnostics = |uri: &str, source: &str| {
+            let documents = HashMap::from([(uri.to_owned(), source.to_owned())]);
+            collect_lsp_project_diagnostics(&driver, &documents)
+                .remove(uri)
+                .expect("diagnostics for the open module")
+                .diagnostics
+        };
+        let module = diagnostics(
             "file:///workspace/math.ko",
             "module Math { export fn value() -> int { return 1; } }",
         );
@@ -2550,8 +2388,7 @@ mod tests {
             module.is_empty(),
             "valid reusable modules must not receive deployable-only K4003: {module:?}",
         );
-        let invalid = lsp_diagnostics(
-            &session,
+        let invalid = diagnostics(
             "file:///workspace/broken.ko",
             "module Broken { export fn value( -> int { return 1; } }",
         );
@@ -2623,10 +2460,7 @@ mod tests {
             manifest_text,
             "value",
         );
-        let app_uri = format!(
-            "file://{}",
-            app.canonicalize().expect("canonical app path").display()
-        );
+        let app_uri = lsp_path_file_uri(&app.canonicalize().expect("canonical app path")).unwrap();
         let overlay =
             "seiyaku App { view fn run() authorize(anyone) -> int { return Math::missing(); } }"
                 .to_owned();
@@ -2738,6 +2572,27 @@ mod tests {
         );
         std::fs::remove_dir_all(root).expect("remove LSP project root");
     }
+    #[test]
+    fn code_action_ranges_round_up_but_cursors_require_exact_utf16_positions() {
+        let text = "a😀\r\n金\n";
+        for (line, column, exact, rounded) in [
+            (0_u64, 2_u64, None, 5),
+            (0, 4, Some(6), 6),
+            (0, 99, None, 6),
+            (1, 1, Some(10), 10),
+            (2, 0, Some(11), 11),
+            (9, 4, None, 11),
+        ] {
+            let position = lsp_position(line, column);
+            assert_eq!(PositionKind::Cursor.byte_offset(text, &position), exact);
+            let range = lsp_byte_range(text, &lsp_range(line, column, line, column)).unwrap();
+            assert_eq!((range.start, range.end), (rounded, rounded));
+        }
+        assert!(lsp_byte_range(text, &lsp_range(1, 0, 0, 0)).is_none());
+        assert_eq!(lsp_offset_position(text, 3), (0, 1));
+        assert_eq!(lsp_offset_position(text, u32::MAX), (2, 0));
+    }
+
     #[test]
     fn lsp_diagnostics_project_scalar_columns_and_captured_related_sources_to_utf16() {
         let source = SourceFile::new(SourceId(0), "file:///日本語.ko", "金庫😀x\n次😀y");
@@ -2892,14 +2747,15 @@ mod tests {
         };
         let mut documents = HashMap::new();
         let uri = lsp_path_file_uri(&root.join("common.ko")).unwrap();
-        let error = selected_project(&snapshot, &uri, &documents).unwrap_err();
+        let error = selected_target(&snapshot, &uri, &documents).unwrap_err();
         assert!(error.contains("--contract"));
         assert!(error.contains("a, b"));
         let root_uri = lsp_path_file_uri(&root.join("a.ko")).unwrap();
         assert_eq!(
-            selected_project(&snapshot, &root_uri, &documents)
+            selected_target(&snapshot, &root_uri, &documents)
                 .unwrap()
                 .unwrap()
+                .project
                 .graph
                 .as_source()
                 .expect("source graph")
@@ -2939,9 +2795,10 @@ mod tests {
         );
         snapshot.selected_target = Some("b".into());
         assert_eq!(
-            selected_project(&snapshot, &uri, &documents)
+            selected_target(&snapshot, &uri, &documents)
                 .unwrap()
                 .unwrap()
+                .project
                 .graph
                 .as_source()
                 .expect("source graph")
@@ -2952,10 +2809,33 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn standalone_test_lens_uses_exact_path_without_package_flags() {
+        let options = ServerOptions {
+            chain_discriminant: 42,
+            ..ServerOptions::default()
+        };
+        let uri = "file:///demo%20project/tests.ko";
+        let path = "/demo project/tests.ko";
+        let argument = test_lens_argument(uri, path, "works", None, &options);
+        assert_eq!(
+            argument,
+            norito::json!({
+                "uri": uri,
+                "name": "works",
+                "tool": "koto",
+                "chainDiscriminant": 42,
+                "zk": false,
+                "args": ["test", "run", "--filter", "works", "--exact", path, "--chain-discriminant", "42"]
+            })
+        );
+    }
+
+    #[test]
     fn project_test_lenses_keep_exact_locked_package_command() {
-        let mut result = norito::json!([{"command":{"arguments":[{"uri":"file:///workspace/tests/a.ko","name":"works","args":["test","run","--filter","works","--exact","/workspace/tests/a.ko"]}]}}]);
-        project_test_lenses(
-            &mut result,
+        let payload = test_lens_argument(
+            "file:///workspace/tests/a.ko",
+            "/workspace/tests/a.ko",
+            "works",
             Some(&TestContext {
                 manifest_path: "/workspace/Musubi.toml".into(),
                 package: "local/demo".into(),
@@ -2969,7 +2849,6 @@ mod tests {
                 ..ServerOptions::default()
             },
         );
-        let payload = result.pointer("/0/command/arguments/0").unwrap();
         assert_eq!(
             payload.get("tool").and_then(norito::json::Value::as_str),
             Some("musubi")
@@ -3039,16 +2918,19 @@ mod tests {
         let (root, snapshot) = target_selection_fixture();
         for name in ["a.ko", "external.ko"] {
             let uri = lsp_path_file_uri(&root.join(name)).unwrap();
-            let error = selected_project(&snapshot, &uri, &HashMap::new()).unwrap_err();
+            let error = selected_target(&snapshot, &uri, &HashMap::new()).unwrap_err();
             assert!(error.contains("does not own source"), "{error}");
             assert!(error.contains("--contract"), "{error}");
         }
         for name in ["b.ko", "common.ko"] {
             let uri = lsp_path_file_uri(&root.join(name)).unwrap();
-            let project = selected_project(&snapshot, &uri, &HashMap::new())
+            let target = selected_target(&snapshot, &uri, &HashMap::new())
                 .unwrap()
                 .unwrap();
-            assert_eq!(project.graph.as_source().unwrap().root.source_name, "b.ko");
+            assert_eq!(
+                target.project.graph.as_source().unwrap().root.source_name,
+                "b.ko"
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3063,7 +2945,7 @@ mod tests {
                     "module Checks {{ koto_test {{ target: \"./{target}\" }}\n#[test] fn works() {{}} }}"
                 ),
             )]);
-            let error = selected_project(&snapshot, &uri, &documents).unwrap_err();
+            let error = selected_target(&snapshot, &uri, &documents).unwrap_err();
             assert!(error.contains("exact contract root"), "{error}");
         }
         let documents = HashMap::from([(
@@ -3071,7 +2953,7 @@ mod tests {
             "module Checks { koto_test { target: \"./b.ko\" }\n#[test] fn works() {} }".into(),
         )]);
         assert!(
-            selected_project(&snapshot, &uri, &documents)
+            selected_target(&snapshot, &uri, &documents)
                 .unwrap()
                 .is_some()
         );
@@ -3081,11 +2963,97 @@ mod tests {
             "module Checks { koto_test { target: \"./common.ko\" }\n#[test] fn works() {} }".into(),
         )]);
         assert!(
-            selected_project(&snapshot, &uri, &documents)
+            selected_target(&snapshot, &uri, &documents)
                 .unwrap_err()
                 .contains("not an exact contract root")
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn document_reloads_keep_current_overlays_and_selected_test_target() {
+        struct Provider {
+            snapshot: ProjectSnapshot,
+            seen: Vec<Option<String>>,
+        }
+        impl ProjectProvider for Provider {
+            fn reload(
+                &mut self,
+                overlays: &BTreeMap<PathBuf, String>,
+            ) -> Result<ProjectSnapshot, String> {
+                self.seen.push(overlays.values().next().cloned());
+                Ok(self.snapshot.clone())
+            }
+        }
+
+        let (root, snapshot) = target_selection_fixture();
+        let mut provider = Provider {
+            snapshot,
+            seen: Vec::new(),
+        };
+        let uri = lsp_path_file_uri(&root.join("checks.test.ko")).unwrap();
+        let uri = uri.as_str();
+        let reopened = "module Checks { koto_test { target: \"./b.ko\" }\n#[test] fn works() {} }";
+        let mut frames = Vec::new();
+        for message in [
+            norito::json!({"method":"textDocument/didOpen", "params":{
+                "textDocument":{"uri":uri, "version":1, "text":"open"}
+            }}),
+            norito::json!({"method":"textDocument/didChange", "params":{
+                "textDocument":{"uri":uri, "version":2}, "contentChanges":[{"text":"edit"}]
+            }}),
+            norito::json!({"method":"textDocument/didChange", "params":{
+                "textDocument":{"uri":uri, "version":1}, "contentChanges":[{"text":"stale"}]
+            }}),
+            norito::json!({"method":"textDocument/didSave", "params":{"textDocument":{"uri":uri}}}),
+            norito::json!({"method":"workspace/didChangeWatchedFiles", "params":{"changes":[]}}),
+            norito::json!({"method":"textDocument/didClose", "params":{"textDocument":{"uri":uri}}}),
+            norito::json!({"method":"textDocument/didOpen", "params":{
+                "textDocument":{"uri":uri, "version":1, "text":reopened}
+            }}),
+            norito::json!({"method":"textDocument/codeLens","id":1, "params":{"textDocument":{"uri":uri}}}),
+        ] {
+            write_lsp_message(&mut frames, &message).unwrap();
+        }
+        let inbox = lsp_transport::Inbox::new();
+        inbox.read_from(&mut std::io::Cursor::new(frames));
+        let mut output = Vec::new();
+        language_server_dispatch(
+            &inbox,
+            &mut output,
+            Some(&mut provider),
+            &ServerOptions::default(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            provider
+                .seen
+                .iter()
+                .map(Option::as_deref)
+                .collect::<Vec<_>>(),
+            [
+                None,
+                Some("open"),
+                Some("edit"),
+                Some("edit"),
+                Some("edit"),
+                None,
+                Some(reopened)
+            ]
+        );
+        let mut reader = std::io::Cursor::new(output);
+        while let Some(message) = read_lsp_message(&mut reader).unwrap() {
+            if message.get("id").is_some() {
+                let command = message
+                    .pointer("/result/0/command/arguments/0")
+                    .expect("test command");
+                assert_eq!(command.get("tool").unwrap().as_str(), Some("musubi"));
+                assert_eq!(command.get("contract").unwrap().as_str(), Some("b"));
+                assert_eq!(command.get("name").unwrap().as_str(), Some("works"));
+                return;
+            }
+        }
+        panic!("missing code lens response");
     }
     #[test]
     fn wrong_target_semantic_requests_return_errors_without_test_lenses() {

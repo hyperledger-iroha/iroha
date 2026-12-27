@@ -1,6 +1,14 @@
 package org.hyperledger.iroha.sdk.client
 
 import java.math.BigInteger
+import java.net.URI
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.util.Base64
+import java.util.concurrent.CompletableFuture
+import org.hyperledger.iroha.sdk.client.transport.TransportRequest
+import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -20,6 +28,106 @@ import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 class ParliamentApiV1Test {
     private val attemptId = "ab".repeat(32)
     private val proposalId = "cd".repeat(32)
+
+    @Test
+    fun anonymousDraftsVerifyTheExactWalletFrameBeforeLocalSigning() {
+        verifyAnonymousDrafts(authenticated = false)
+    }
+
+    @Test
+    fun anonymousDraftsAuthenticateOnlyThePublicInstruction() {
+        verifyAnonymousDrafts(authenticated = true)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun verifyAnonymousDrafts(authenticated: Boolean) {
+        val fixtures = objectValue(Files.readAllBytes(fixturePath().resolveSibling("anonymous_ballot_http_v1/drafts.json")))
+        for (kind in ParliamentApiV1.AnonymousDraft.entries) {
+            val fixture = fixtures[kind.family] as Map<*, *>
+            val request = fixture["request"] as Map<String, Any?>
+            val hex = if (kind == ParliamentApiV1.AnonymousDraft.CREDENTIAL) {
+                val proof = ByteArray((fixture["proof_bytes"] as Number).toInt()) { (fixture["proof_byte"] as Number).toByte() }
+                (request["registration"] as MutableMap<String, Any?>)["proof"] = Base64.getEncoder().encodeToString(proof)
+                (fixture["payload_prefix_hex"] as String) + AnonymousBallotApiV1.lowerHex(proof)
+            } else {
+                fixture["payload_hex"] as String
+            }
+            val frame = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+            val body = encode(request)
+            val response = mapOf("wire_id" to fixture["wire_id"], "payload_hex" to hex)
+            if (!authenticated) {
+                val expected = ParliamentApiV1.checkAnonymousDraft(kind, body, frame)
+                assertEquals(hex, expected.payloadHex)
+                assertEquals(fixture["wire_id"], expected.wireId)
+                assertEquals(expected, ParliamentApiV1.verifyAnonymousDraftResponse(encode(response), expected))
+                for (bad in listOf("wire_id" to "foreign", "payload_hex" to "ff", "extra" to 1)) {
+                    assertFailsWith<IllegalArgumentException> {
+                        ParliamentApiV1.verifyAnonymousDraftResponse(encode(response + bad), expected)
+                    }
+                }
+                for (fields in fixture["refused_fields"] as List<Map<String, Any?>>) {
+                    assertFailsWith<IllegalArgumentException> {
+                        ParliamentApiV1.checkAnonymousDraft(kind, encode(request + fields), frame)
+                    }
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    ParliamentApiV1.checkAnonymousDraft(kind, body, frame.copyOf(frame.size - 1))
+                }
+                continue
+            }
+            val network = TestNetworkIds.canonical()
+            val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+            val publicKey = TestEd25519Keys.rawPublicKey(keyPair.public)
+            val owner = AccountAddress.fromAccount(publicKey, "ed25519")
+            val auth = ToriiCanonicalRequestAuth(
+                owner.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT),
+                RequestSigner.ed25519(keyPair.private),
+                publicKey,
+            )
+            val executor = object : HttpTransportExecutor {
+                var calls = 0
+                override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                    calls++
+                    assertEquals(fixture["path"], request.uri.rawPath)
+                    assertEquals("POST", request.method)
+                    assertContentEquals(body, request.body)
+                    val headers = request.headers
+                    assertEquals(owner.canonicalHex(), headers.getValue(CanonicalRequestSigner.HEADER_ACCOUNT).single())
+                    val timestamp = headers.getValue(CanonicalRequestSigner.HEADER_TIMESTAMP_MS).single().toLong()
+                    val nonce = headers.getValue(CanonicalRequestSigner.HEADER_NONCE).single()
+                    val signature = headers.getValue(CanonicalRequestSigner.HEADER_SIGNATURE).single()
+                    assertContentEquals(
+                        publicKey,
+                        Base64.getDecoder().decode(headers.getValue(CanonicalRequestSigner.HEADER_PUBLIC_KEY).single()),
+                    )
+                    val verifier = Signature.getInstance("Ed25519")
+                    verifier.initVerify(keyPair.public)
+                    verifier.update(
+                        CanonicalRequestSigner.canonicalRequestSignatureMessage(
+                            network, "POST", request.uri, body, timestamp, nonce,
+                        ),
+                    )
+                    assertTrue(verifier.verify(Base64.getDecoder().decode(signature)))
+                    return CompletableFuture.completedFuture(
+                        TransportResponse(200, encode(response), "OK", mapOf("Content-Type" to listOf("application/json")), request.uri, false),
+                    )
+                }
+            }
+            val config = ClientConfig.builder()
+                .setBaseUri(URI.create("https://torii.example"))
+                .setLocalSigningContext(LocalSigningContext(network))
+                .build()
+            HttpClientTransport(executor, config).use { client ->
+                val expected = client.draftAnonymousParliamentInstructionV1(kind, body, frame, auth).join()
+                assertEquals(hex, expected.payloadHex)
+                assertEquals(fixture["wire_id"], expected.wireId)
+                assertFailsWith<IllegalArgumentException> {
+                    client.draftAnonymousParliamentInstructionV1(kind, encode(request + ("ballot" to "forbidden")), frame, auth)
+                }
+                assertEquals(1, executor.calls)
+            }
+        }
+    }
 
     @Test
     fun sharedFixturePinsEveryPublicTransitionAutomaticOutcomeAndResultRoot() {

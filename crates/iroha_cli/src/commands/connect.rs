@@ -7,6 +7,7 @@ use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use eyre::{Context, Result, eyre};
 use norito::json;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     fmt::{self, Write as _},
@@ -65,9 +66,9 @@ pub mod queue {
     #[derive(Debug, Clone, Args)]
     pub struct Inspect {
         /// Connect session identifier (base64url, no padding). Required unless `--snapshot` is provided.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         pub sid: Option<String>,
-        /// Path to an explicit snapshot JSON file (defaults to `<root>/<sid>/state.json`).
+        /// Explicit snapshot file. The default is `<root>/<sha256 of SID bytes>/state.json`.
         #[arg(long)]
         pub snapshot: Option<PathBuf>,
         /// Root directory containing Connect queue state (defaults to `connect.queue_root` or `~/.iroha/connect`).
@@ -115,6 +116,20 @@ pub mod queue {
             return Err(eyre!(
                 "unsupported connect snapshot schema_version {}; expected 1",
                 snapshot.schema_version
+            ));
+        }
+        let stored_sid = decode_session_id(&snapshot.session_id_base64)
+            .wrap_err("invalid connect snapshot session_id_base64")?;
+        if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(stored_sid)
+            != snapshot.session_id_base64
+        {
+            return Err(eyre!("noncanonical connect snapshot session_id_base64"));
+        }
+        if let Some(sid) = &args.sid
+            && sid.trim() != snapshot.session_id_base64
+        {
+            return Err(eyre!(
+                "connect snapshot session_id_base64 differs from --sid"
             ));
         }
         let session_dir = snapshot_path
@@ -287,8 +302,7 @@ pub mod queue {
     }
     fn derive_session_dir(root: &Path, sid: &str) -> Result<PathBuf> {
         let sid_bytes = decode_session_id(sid)?;
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sid_bytes);
-        Ok(root.join(encoded))
+        Ok(root.join(hex::encode(Sha256::digest(sid_bytes))))
     }
     fn decode_session_id(value: &str) -> Result<Vec<u8>> {
         let trimmed = value.trim();
@@ -496,7 +510,7 @@ pub mod queue {
             }
         }
         fn write_snapshot(dir: &TempDir, sid: &str, snapshot: &ConnectQueueSnapshot) -> PathBuf {
-            let session_dir = dir.path().join(sid);
+            let session_dir = derive_session_dir(dir.path(), sid).unwrap();
             fs::create_dir_all(&session_dir).unwrap();
             let path = session_dir.join("state.json");
             let json_value = json::to_value(snapshot).unwrap();
@@ -530,6 +544,28 @@ pub mod queue {
                     newest_timestamp_ms: None,
                 },
             }
+        }
+        #[test]
+        fn inspect_reads_shared_sdk_snapshot_and_metrics_with_leading_hyphen_sid() {
+            use clap::FromArgMatches as _;
+
+            let root =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sdk/connect_queue_v1");
+            let matches = Inspect::augment_args(clap::Command::new("inspect"))
+                .try_get_matches_from(["inspect", "--sid", "-_8", "--metrics"])
+                .expect("base64url SIDs can start with a hyphen");
+            let args = Inspect::from_arg_matches(&matches).unwrap();
+            let report = build_report(&args, &root).unwrap();
+            assert_eq!(
+                report.snapshot.app_to_wallet.newest_sequence,
+                Some(u64::MAX)
+            );
+            assert_eq!(report.snapshot.wallet_to_app.newest_sequence, None);
+            let metrics = report.metrics.unwrap();
+            assert_eq!(metrics.samples_total, 2);
+            assert_eq!(metrics.state_totals[&ConnectQueueState::Healthy], 1);
+            assert_eq!(metrics.state_totals[&ConnectQueueState::Throttled], 1);
+            assert_eq!(metrics.last_sample_ms, Some(1_700_000_000_001));
         }
         #[test]
         fn inspect_reads_snapshot() {
@@ -618,6 +654,37 @@ pub mod queue {
             );
         }
         #[test]
+        fn inspect_rejects_another_sessions_snapshot_before_loading_metrics() {
+            let tmp = TempDir::new().unwrap();
+            let path = write_snapshot(&tmp, "AQID", &sample_snapshot("BAUG"));
+            fs::write(path.with_file_name("metrics.ndjson"), "incomplete").unwrap();
+            for snapshot in [None, Some(path)] {
+                let args = Inspect {
+                    sid: Some("AQID".to_string()),
+                    snapshot,
+                    root: None,
+                    metrics: true,
+                    format: OutputFormat::Json,
+                };
+                let err = build_report(&args, tmp.path()).expect_err("wrong session must fail");
+                assert!(err.to_string().contains("session_id_base64"), "{err}");
+            }
+        }
+        #[test]
+        fn inspect_rejects_a_noncanonical_session_in_an_explicit_snapshot() {
+            let tmp = TempDir::new().unwrap();
+            let path = write_snapshot(&tmp, "AQID", &sample_snapshot("AQID="));
+            let args = Inspect {
+                sid: None,
+                snapshot: Some(path),
+                root: None,
+                metrics: false,
+                format: OutputFormat::Json,
+            };
+            let err = build_report(&args, tmp.path()).expect_err("invalid snapshot SID must fail");
+            assert!(err.to_string().contains("session_id_base64"), "{err}");
+        }
+        #[test]
         fn inspect_uses_connect_root_when_root_not_provided() {
             let tmp = TempDir::new().unwrap();
             let sid = "AQID";
@@ -634,7 +701,12 @@ pub mod queue {
             let report = build_report(&args, tmp.path()).unwrap();
             assert_eq!(report.snapshot.state, expected_state);
             assert_eq!(report.state_path, state_path.display().to_string());
-            assert!(report.session_dir.ends_with("AQID"));
+            // SHA-256 over bytes 01 02 03, shared with the SDK session directory.
+            assert_eq!(
+                Path::new(&report.session_dir),
+                tmp.path()
+                    .join("039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81")
+            );
         }
         #[test]
         fn connect_queue_state_json_roundtrip() {

@@ -5,6 +5,27 @@ use std::{cell::RefCell, rc::Rc};
 
 type StartupHook = Box<dyn FnOnce(&PreparedLocalnet) -> Result<()>>;
 
+#[cfg(windows)]
+#[test]
+fn confined_drive_paths_keep_the_exact_root_and_component_spelling() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("peer0.toml");
+    std::fs::write(&file, b"test").unwrap();
+    let verbatim = root.canonicalize().unwrap();
+    let verbatim_file = file.canonicalize().unwrap();
+    assert_ne!(root, verbatim);
+    assert!(confined_path(root, &file).unwrap());
+    assert!(confined_path(&verbatim, &verbatim_file).unwrap());
+    assert!(!confined_path(root, &verbatim_file).unwrap());
+    assert!(!confined_path(&verbatim, &file).unwrap());
+    assert!(!confined_path(root, &root.join(r"..\peer0.toml")).unwrap());
+    assert!(!confined_path(root, &root.join(r".\peer0.toml")).unwrap());
+    let mut duplicate = root.as_os_str().to_owned();
+    duplicate.push(r"\\peer0.toml");
+    assert!(!confined_path(root, Path::new(&duplicate)).unwrap());
+}
+
 thread_local! {
     static BEFORE_OPERATION: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BEFORE_STARTUP: RefCell<Option<StartupHook>> = RefCell::new(None);

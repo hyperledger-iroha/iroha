@@ -40,16 +40,19 @@ impl ExecutionOutputProducer<'_, '_, '_> {
                     ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
                 )
             })?;
-            crate::state::c10_trigger_runtime::fill_time_schedule(
+            let deferred = crate::state::c10_trigger_runtime::fill_time_schedule(
                 &self.state.world,
                 &event,
                 height,
                 now,
                 maximum,
                 &mut matched,
-            );
+            )?;
             if matched.len() > maximum {
                 return Err("Time matcher exceeded its frozen capacity".into());
+            }
+            if !deferred.is_empty() {
+                self.defer_unselected_bills(&deferred, now)?;
             }
             let unused = maximum - matched.len();
             self.budget
@@ -80,6 +83,36 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             self.failed = true;
         }
         result
+    }
+
+    // Native Time maintenance runs once, on the same frozen registrations and
+    // before any callback can replace an ID. No invocation, retry, payment or
+    // autonomous attempt is created here. A discarded block drops this update.
+    fn defer_unselected_bills(
+        &mut self,
+        deferred: &[TriggerId],
+        next_interval: u64,
+    ) -> Result<(), ExecutionOutputAttemptError> {
+        use crate::smartcontracts::isi::triggers::BILLING_DEFERRED_AT_MS;
+        use iroha_model_base::name::Name;
+        use iroha_primitives::json::Json;
+
+        let key: Name = BILLING_DEFERRED_AT_MS
+            .parse()
+            .map_err(|_| "invalid billing metadata key")?;
+        let at = Json::from(next_interval);
+        let mut tx = self.state.try_transaction()?;
+        for id in deferred {
+            tx.world
+                .triggers
+                .inspect_by_id_mut(id, |action| {
+                    action.metadata_mut().insert(key.clone(), at.clone());
+                })
+                .ok_or("deferred billing registration disappeared before Time execution")?;
+        }
+        tx.prepare_apply()?;
+        tx.apply_prepared();
+        Ok(())
     }
 
     // True means the existing retry policy suppresses later occurrences this block.

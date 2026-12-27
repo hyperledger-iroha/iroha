@@ -254,7 +254,7 @@ impl Proposal {
 }
 
 /// A Prepare or Commit vote (§3.3).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Encode, Decode, NoritoSchema, IntoSchema)]
+#[derive(Clone, PartialEq, Eq, Debug, Encode, Decode, NoritoSchema, IntoSchema)]
 #[norito_schema(name = "iroha_sumeragi::Vote")]
 pub struct Vote {
     /// Prepare or Commit.
@@ -565,17 +565,85 @@ macro_rules! availability_iterators {
     )*};
 }
 
+// Drive both the preflight and actual admission from one exhaustive traversal.
+// Every carried certificate, including the highest QC nested in a TC, owns a
+// separate potentially large bundle. The original ingress pool must cover each.
+macro_rules! visit_signatures {
+    ($message:expr, [$($mut:tt)?], $sig:ident => $visit:block) => {{
+        macro_rules! signature {
+            ($value:expr) => {{
+                let $sig = &$($mut)? ($value).0;
+                $visit
+            }};
+        }
+        macro_rules! timeout {
+            ($value:expr) => {{
+                signature!($value.agg_sig);
+                if let Some(qc) = &$($mut)? $value.high_pqc {
+                    signature!(qc.agg_sig);
+                }
+            }};
+        }
+        match $message {
+            Self::Proposal(message) => {
+                signature!(message.proposal.sig);
+                if let Some(qc) = &$($mut)? message.proposal.parent_qc {
+                    signature!(qc.agg_sig);
+                }
+                if let Some(tc) = &$($mut)? message.proposal.justify {
+                    timeout!(tc);
+                }
+            }
+            Self::Vote(vote) => signature!(vote.sig),
+            Self::Qc(qc) => signature!(qc.agg_sig),
+            Self::Timeout(vote) => {
+                signature!(vote.sig);
+                if let Some(qc) = &$($mut)? vote.high_pqc {
+                    signature!(qc.agg_sig);
+                }
+            }
+            Self::Tc(tc) => timeout!(tc),
+            Self::Status(status) => {
+                if let Some(echo) = &$($mut)? status.echo {
+                    signature!(echo.sig);
+                }
+                if let Some(qc) = &$($mut)? status.committed_qc {
+                    signature!(qc.agg_sig);
+                }
+                if let Some(qc) = &$($mut)? status.high_pqc {
+                    signature!(qc.agg_sig);
+                }
+                if let Some(tc) = &$($mut)? status.high_tc {
+                    timeout!(tc);
+                }
+            }
+            Self::SyncResponse(response) => {
+                for entry in &$($mut)? response.blocks {
+                    signature!(entry.commit_qc.agg_sig);
+                }
+            }
+            Self::SyncRequest(_) | Self::PayloadRequest(_) | Self::PayloadManifest(_)
+                | Self::ApplicationControl(_) | Self::PayloadChunk(_) => {}
+        }
+    }};
+}
+
 impl WireMessage {
     availability_iterators! {
         availability_frames, iter, [];
         availability_frames_mut, iter_mut, [mut];
     }
 
-    /// Whether every retained availability frame or row belongs to this exact original pool.
+    /// Whether every retained signature, availability frame and row belongs to this exact original pool.
     ///
     /// This performs no allocation or signature validation; those remain independent checks.
     #[must_use]
     pub fn owned_bytes_admitted_to(&self, budget: &iroha_allocation::AllocationBudget) -> bool {
+        visit_signatures!(self, [], sig => {
+            if !sig.admitted_to(budget) {
+                return false;
+            }
+        });
         self.availability_frames()
             .all(|frame| frame.admitted_to(budget))
             && match self {
@@ -584,7 +652,7 @@ impl WireMessage {
             }
     }
 
-    /// Admit every retained availability frame or row before production consensus retention.
+    /// Admit every retained signature, availability frame and row before production consensus retention.
     /// This changes ownership only, never canonical bytes. Completed admissions remain attached
     /// on refusal, so retrying this same message shares those exact owners.
     ///
@@ -595,6 +663,9 @@ impl WireMessage {
         &mut self,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<(), ByteAdmissionError> {
+        visit_signatures!(self, [mut], sig => {
+            sig.admit(budget)?;
+        });
         self.availability_frames_mut()
             .try_for_each(|frame| frame.admit(budget))?;
         if let Self::PayloadChunk(chunk) = self {
@@ -1349,6 +1420,29 @@ mod tests {
     }
 
     #[test]
+    fn lean_bls_replay_signature_envelope() {
+        // Sumeragi.VoteReplayWire and JoinedReplay check these exact v0 frames.
+        for (message, length) in [
+            (WireMessage::Vote(sample_vote(VoteKind::Prepare)), 325),
+            (WireMessage::Qc(sample_qc(VoteKind::Commit, 0)), 331),
+        ] {
+            let packet = message.encode().unwrap();
+            assert_eq!(packet.len(), length);
+            assert_eq!(
+                &packet[6..22],
+                &[
+                    0xfe, 0x7b, 0x9c, 0x43, 0x90, 0xac, 0x67, 0xf4, 0xaa, 0x50, 0x2b, 0xf0, 0x70,
+                    0xfb, 0x06, 0xff
+                ]
+            );
+            assert_eq!(
+                &packet[length - 105..length - 96],
+                &[104, 96, 0, 0, 0, 0, 0, 0, 0]
+            );
+        }
+    }
+
+    #[test]
     fn vote_kind_bytes() {
         assert_eq!(VoteKind::Prepare.byte(), 0x02);
         assert_eq!(VoteKind::Commit.byte(), 0x03);
@@ -1664,7 +1758,7 @@ mod tests {
             matches!(
                 error,
                 CodecError::Resource(ref original) if matches!(original.resource_error(),
-                    norito::core::DecodeResourceError::FieldLengthExceeded { length: 552, limit: 1 })
+                    norito::core::DecodeResourceError::FieldLengthExceeded { length: 566, limit: 1 })
             ),
             "a scoped resource refusal must retain its typed category: {error:?}"
         );
@@ -1982,10 +2076,7 @@ mod tests {
     ///
     /// Proposals, manifests and sync entries carry signed metadata and the availability table,
     /// never the payload; payload bytes travel as rows of at most `MAX_DA_CHUNK_SIZE_BYTES`.
-    /// The certificate/header part and the table each fit `FRAME_OVERHEAD`, but together they
-    /// can exceed it, so the overhead alone is not a complete-frame bound at these generic
-    /// shapes. Every such frame fits twice the overhead, hence the transport limit of every
-    /// admissible chain (`validate_chain` requires at least `minimum_transport_frame_bytes(1)`).
+    /// The allowance covers the full table, maximum signatures and header.
     /// A node accepts these frames within its transport class cap and rejects a shape that
     /// differs from its committee during validation. The application's own consensus keys and
     /// committees are smaller; their complete frames are pinned by the node's serving tests.
@@ -2013,7 +2104,11 @@ mod tests {
             block_hash: h(7),
             result: h(8),
             signers: Bitmap::from_indices(count, (0..count).map(crate::types::index_of)).unwrap(),
-            agg_sig: AggregateSignature([9; SIGNATURE_LEN]),
+            agg_sig: AggregateSignature::from_mldsa(&vec![
+                9;
+                crate::types::MAX_SIGNATURE_BUNDLE_BYTES
+            ])
+            .unwrap(),
         };
         let header = BlockHeader {
             instance: h(1),
@@ -2061,11 +2156,14 @@ mod tests {
                             hq: Some(u64::MAX - 2),
                         })
                         .collect(),
-                    agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
+                    agg_sig: AggregateSignature::from_mldsa(
+                        &vec![10; crate::types::MAX_SIGNATURE_BUNDLE_BYTES],
+                    )
+                    .unwrap(),
                     high_pqc: Some(qc(VoteKind::Prepare, u64::MAX - 2)),
                 }),
                 parent_qc: Some(qc(VoteKind::Commit, u64::MAX)),
-                sig: Signature([13; SIGNATURE_LEN]),
+                sig: Signature::from_mldsa(&vec![13; crate::types::ML_DSA_SIGNATURE_LEN]).unwrap(),
             },
             availability: table.clone(),
         }));
@@ -2091,15 +2189,16 @@ mod tests {
         let overhead = FRAME_OVERHEAD as usize;
         let smallest_transport = usize::try_from(minimum_transport_frame_bytes(1)).unwrap();
         // Measured canonical lengths; a change to any carrier must update them deliberately.
-        for (label, message, measured) in [
-            ("proposal", proposal, 295_504),
-            ("manifest", manifest, 276_904),
-            ("one-entry sync response", sync, 277_364),
-            ("row", row, 262_284),
+        let mut measured = Vec::new();
+        for (label, message) in [
+            ("proposal", proposal),
+            ("manifest", manifest),
+            ("one-entry sync response", sync),
+            ("row", row),
         ] {
             let frame = message.encode().unwrap();
-            assert_eq!(frame.len(), measured, "{label}");
-            assert!(frame.len() <= 2 * overhead, "{label}");
+            measured.push(frame.len());
+            assert!(frame.len() <= overhead, "{label}");
             assert!(frame.len() < smallest_transport, "{label}");
             assert_eq!(WireMessage::decode(&frame, frame.len()).unwrap(), message);
             assert!(
@@ -2107,6 +2206,7 @@ mod tests {
                 "{label} decodes only within its complete length"
             );
         }
+        assert_eq!(measured, [5_767_310, 5_438_007, 5_540_963, 262_284]);
     }
 
     /// The raw classifier refuses what is not a canonical `WireMessage` frame.

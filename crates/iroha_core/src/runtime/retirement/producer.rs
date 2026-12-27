@@ -201,19 +201,33 @@ pub(crate) fn check_transition(
     Ok(())
 }
 
-/// Check the permanent census bound before a change set can publish any new descriptor.
+/// Check the permanent census before a change set can publish any new descriptor.
 /// A future unsupported service retains its own activation semantics; an already selected
 /// permanent history continues to enforce its unchanged finite capacity.
+///
+/// A permanently excluded identity is never published. Its receipt may have been issued for an
+/// identity this root held no descriptor of, so nothing checked that it names native code:
+/// published later and installed or depended on, it would be needed while excluded, and
+/// [`record_block`] would refuse every block. `transitions` are the change set's; each governed
+/// exclusion of an identity this root never published starts one more permanent row.
 pub(crate) fn check_publication_capacity(
     world: &impl WorldReadOnly,
     successor: &RootSelectionV1,
     published: &std::collections::BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+    transitions: &[SelectionTransitionV1],
 ) -> Result<(), String> {
     if !enabled(world.runtime_selection())? && !enabled(successor).unwrap_or(false) {
         return Ok(());
     }
     let rows = world.runtime_retirements();
     let definitions = world.runtime_definitions();
+    if published
+        .keys()
+        .any(|id| rows.get(id).is_some_and(|row| row.receipt.is_some()))
+    {
+        return Err("change set publishes a permanently excluded runtime definition".into());
+    }
+    let unpublished_exclusions = governed_exclusions(world.runtime_selection(), transitions);
     let count = rows
         .iter()
         .map(|_| ())
@@ -227,6 +241,17 @@ pub(crate) fn check_publication_capacity(
             published
                 .keys()
                 .filter(|id| rows.get(id).is_none() && definitions.get(id).is_none())
+                .map(|_| ()),
+        )
+        .chain(
+            unpublished_exclusions
+                .iter()
+                .filter(|id| {
+                    excluded(successor, **id)
+                        && rows.get(id).is_none()
+                        && definitions.get(id).is_none()
+                        && !published.contains_key(id)
+                })
                 .map(|_| ()),
         )
         .take(MAX_RETIREMENT_DEFINITIONS + 1)
@@ -405,15 +430,45 @@ pub(crate) fn record_governed_exclusions(
             world.runtime_retirements.insert(id, row);
         }
     }
+    let start = world
+        .runtime_retirements
+        .iter()
+        .next()
+        .map_or(height, |(_, row)| row.history_started);
+    let mut rows = world.runtime_retirements.iter().count();
     for id in governed_exclusions(previous, &change.transitions) {
         if !excluded(world.runtime_selection.get(), id) {
             continue;
         }
-        if let Some(mut row) = world.runtime_retirements.get(&id).cloned()
-            && row.governed_excluded_at.is_none()
-        {
-            row.governed_excluded_at = Some(height);
-            world.runtime_retirements.insert(id, row);
+        match world.runtime_retirements.get(&id).cloned() {
+            Some(mut row) => {
+                if row.governed_excluded_at.is_none() {
+                    row.governed_excluded_at = Some(height);
+                    world.runtime_retirements.insert(id, row);
+                }
+            }
+            // The census above holds every published definition, so this root never published
+            // the identity and no height needed its code. Governance excludes it by identity;
+            // the root keeps no descriptor of code it never selected.
+            None if world.runtime_definitions.get(&id).is_none() => {
+                rows += 1;
+                if rows > MAX_RETIREMENT_DEFINITIONS {
+                    return Err(StateStorageAdmissionError::UnsupportedRuntime {
+                        height,
+                        reason: "retirement history capacity exhausted".into(),
+                    });
+                }
+                world.runtime_retirements.insert(
+                    id,
+                    RuntimeRetirementStateV1 {
+                        history_started: start,
+                        last_required: None,
+                        governed_excluded_at: Some(height),
+                        receipt: None,
+                    },
+                );
+            }
+            None => {}
         }
     }
     Ok(())
@@ -429,12 +484,11 @@ impl Execute for RetireRuntimeDefinitionV1 {
             return Err(invalid("retirement producer is not selected"));
         }
         validate_persistence(state.world()).map_err(invalid)?;
-        let descriptor = state
-            .world
-            .runtime_definitions
-            .get(&self.definition)
-            .ok_or_else(|| invalid("definition was never published on this root"))?;
-        if !matches!(descriptor, DefinitionDescriptorV1::Implementation(implementation) if matches!(implementation.code, ImplementationCodeV1::Native { .. }))
+        // A descriptor this root published must be native code. An identity it never published
+        // has no descriptor and nothing here depends on it; the governed exclusion row checked
+        // below is then its only history, and its publication is refused from the receipt on.
+        if let Some(descriptor) = state.world.runtime_definitions.get(&self.definition)
+            && !matches!(descriptor, DefinitionDescriptorV1::Implementation(implementation) if matches!(implementation.code, ImplementationCodeV1::Native { .. }))
         {
             return Err(invalid(
                 "stored codecs, readers, profiles and non-native definitions are retained",

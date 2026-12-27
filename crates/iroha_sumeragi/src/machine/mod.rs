@@ -38,7 +38,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use self::{sync::SyncState, votes::Pools};
 use crate::{
-    api::{Action, CoreStatus, Event, Footprint, HaltReason, LocalFault, LocalParams},
+    api::{
+        Action, CoreStatus, CustodyClass, Event, Footprint, HaltReason, LocalFault, LocalParams,
+    },
     crypto::{Crypto, Signer, Verifier},
     message::{
         BlockHeader, Evidence, Proposal, Qc, TimeoutCert, TimeoutVote, Vote, VoteKind, WireMessage,
@@ -150,6 +152,7 @@ pub struct Core {
     peers: BTreeMap<PublicKey, Peer>,
     last_status: Option<Millis>,
     last_rebroadcast: Millis,
+    prepare_replay: prepare_replay::PrepareReplay,
 }
 
 /// A configured or retired key and its restart state (§7.4).
@@ -321,6 +324,8 @@ impl Via {
     fn trusted(self) -> bool {
         matches!(self, Self::Formed | Self::Sync)
             || (cfg!(sumeragi_mutation = "MS21") && matches!(self, Self::Status | Self::ParentQc))
+            // MS21b: a `Qc` message, the route a non-voting set-B member commits by.
+            || (cfg!(sumeragi_mutation = "MS21b") && self == Self::Qc)
     }
 
     /// Entering the next height from this `CommitQC` is a late entry (§6.8 step 5).
@@ -533,6 +538,7 @@ impl Core {
             self.request_proposal();
             self.drive_application_control();
         }
+        self.retire_prepare_replay();
     }
 
     /// The driver may retain work only for this exact applied parent and signing view.
@@ -590,6 +596,90 @@ impl Core {
         Footprint::bound(self.cfg.committee.n(), &self.local, self.w)
     }
 
+    /// Which share of the driver's body-store capacity the body `(height, block_hash)` may
+    /// use (§7.4 body durability): `None` when the core wants no such body (an applied height,
+    /// or a body it neither wants nor holds a certificate for). Read-only; it grants no custody.
+    pub fn custody_class(&self, height: u64, block_hash: &Hash32) -> Option<CustodyClass> {
+        if height <= self.applied {
+            return None;
+        }
+        let named = self
+            .named_bodies()
+            .filter(|(h, bh, _)| *h == height && bh == block_hash)
+            .map(|(_, _, class)| class)
+            .max();
+        if named.is_some() {
+            return named;
+        }
+        let wanted = self
+            .wants
+            .get(block_hash)
+            .is_some_and(|want| want.height == height)
+            || (height == self.height
+                && self
+                    .proposal
+                    .as_ref()
+                    .is_some_and(|held| held.bh == *block_hash));
+        wanted.then_some(CustodyClass::Proposal)
+    }
+
+    /// Whether the core still needs the stored body `(height, block_hash)`: it holds the body
+    /// in memory (its proposal, the recorded proposal it re-sends, the lock or TC block), wants
+    /// it, or a held certificate names it. The driver never releases such a body early
+    /// (§7.4 body durability).
+    pub fn keeps_body(&self, height: u64, block_hash: &Hash32) -> bool {
+        height > self.applied
+            && (self.blocks.contains_key(block_hash)
+                || self.custody_class(height, block_hash).is_some())
+    }
+
+    /// The bodies of unapplied heights named by a certificate the core holds (the
+    /// [`CustodyClass::Certified`] and [`CustodyClass::Committed`] bodies), possibly repeated.
+    /// The driver keeps its certified reserve for them (§7.4).
+    pub fn certified_bodies(&self) -> Vec<(u64, Hash32)> {
+        self.named_bodies().map(|(h, bh, _)| (h, bh)).collect()
+    }
+
+    /// Every body of an unapplied height that a held certificate names, with its class.
+    fn named_bodies(&self) -> impl Iterator<Item = (u64, Hash32, CustodyClass)> + '_ {
+        let committed = self
+            .pending_apply
+            .iter()
+            .map(|entry| (entry.height, entry.block_hash))
+            .chain(
+                self.tip
+                    .commit_qc
+                    .is_some()
+                    .then_some((self.tip.height, self.tip.block_hash)),
+            )
+            .chain(self.sync.buffered_commits())
+            .map(|(h, bh)| (h, bh, CustodyClass::Committed));
+        let certified = [
+            self.high_pqc.as_ref(),
+            self.high_tc.as_ref().and_then(|tc| tc.high_pqc.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|qc| (qc.height, qc.block_hash))
+        .chain(
+            self.proposal
+                .as_ref()
+                .filter(|held| held.expected.is_some())
+                .map(|held| (self.height, held.bh)),
+        )
+        .map(|(h, bh)| (h, bh, CustodyClass::Certified));
+        let applied = self.applied;
+        committed
+            .chain(certified)
+            .filter(move |(h, _, _)| *h > applied)
+    }
+
+    /// The configuration of the current height: the driver sizes body-store admission from its
+    /// committed `max_block_bytes` and data-availability layout (§7.4).
+    pub fn height_config(&self) -> &HeightConfig {
+        &self.cfg
+    }
+
     /// Read-only observation for the simulator's O-LIVE accounting (§13.2): the node is not a
     /// signing member at its height (`CoreStatus::abstaining`, without the footprint).
     #[cfg(any(test, feature = "sim"))]
@@ -627,7 +717,7 @@ impl Core {
 
     fn footprint(&self) -> Footprint {
         Footprint {
-            votes: self.votes.len(),
+            votes: self.votes.len() + self.prepare_replay.votes.len(),
             timeouts: self.timeouts.iter().flatten().count(),
             fresh_payloads: usize::from(
                 self.fresh_build
@@ -992,5 +1082,37 @@ impl Core {
         self.blocks.retain(|bh, _| keep.contains(bh));
         let wanted = self.needed_bodies(false);
         self.wants.retain(|bh, _| wanted.contains(bh));
+    }
+}
+
+// SR46, own history (§12.5). Declared after every item: the formal translators pin source
+// positions in this file (scripts/formal, formal/lean/sumeragi_profile_sites.json).
+mod history;
+mod prepare_replay;
+
+impl Core {
+    /// Upper bound on the views of *all* proposal and Prepare reservations
+    /// at this height when exactly one key (configured and retired combined)
+    /// could have signed here. Includes refused reservations. Used only while
+    /// attaching the driver's restored body inventory after verified startup.
+    ///
+    /// A fresh record, conflicting keys, an observer, an unverified record
+    /// and a lost-key restart provide no bound.
+    pub fn restored_body_signing_ceiling(&self) -> Option<(u64, u64)> {
+        let me = self.signer()?;
+        let record = self.safety.as_ref()?;
+        if self.halted.is_some()
+            || self.keys.len() != 1
+            || self.key_of_slot(me.slot) != Some(&record.key)
+            || record.height != self.height
+        {
+            return None;
+        }
+        let ceiling = record
+            .proposal
+            .as_ref()
+            .map(|proposal| proposal.view)
+            .max(record.prepare.as_ref().map(|vote| vote.view))?;
+        Some((record.height, ceiling))
     }
 }

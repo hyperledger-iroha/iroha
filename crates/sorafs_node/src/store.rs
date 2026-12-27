@@ -45,7 +45,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-const INDEX_VERSION_V1: u8 = 1;
+
+mod inventory;
+use inventory::{INDEX_DIR_NAME, Inventory, ManifestIndexEntry};
+#[cfg(test)]
+use inventory::{INDEX_VERSION_V1, ManifestIndex};
+
+/// Free bytes that an ingest leaves on the filesystem. An eviction must write an index file
+/// and a complete node checkpoint before it frees anything, so a full disk could never recover.
+const CONTROL_WRITE_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 const MANIFEST_DIR_NAME: &str = "manifests";
 const MANIFEST_FILE_NAME: &str = "manifest.to";
 const METADATA_FILE_NAME: &str = "metadata.to";
@@ -53,7 +61,6 @@ const CHUNKS_DIR_NAME: &str = "chunks";
 const GC_TRASH_DIR_NAME: &str = "gc_trash";
 const INGEST_STAGING_DIR_NAME: &str = ".ingest-staging";
 const STORAGE_LOCK_FILE_NAME: &str = ".storage.lock";
-const MAX_STORAGE_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const ATOMIC_PUBLICATION_LOCK_SHARDS: usize = 64;
@@ -190,6 +197,14 @@ pub enum StorageError {
     ManifestExists {
         /// Canonical manifest identifier (hex-encoded digest).
         manifest_id: String,
+    },
+    /// The filesystem cannot take the payload and still leave room for control writes.
+    #[error("storage filesystem is full: required {required} bytes free, available {available}")]
+    DiskSpaceExhausted {
+        /// Free bytes required by running ingests and the control-write headroom.
+        required: u64,
+        /// Free bytes that the filesystem reports.
+        available: u64,
     },
     /// Capacity limit reached while attempting to store a manifest.
     #[error("storage capacity exceeded: required {required} bytes, available {available}")]
@@ -376,13 +391,22 @@ pub struct StorageBackend {
     config: StorageConfig,
     root_dir: PathBuf,
     manifests_dir: PathBuf,
-    index_path: PathBuf,
+    index_dir: PathBuf,
     _lock_file: StorageLock,
     access_counter: AtomicU64,
     durability_healthy: AtomicBool,
     durability_failure: Mutex<Option<String>>,
     retiring_manifests: Mutex<BTreeSet<String>>,
+    /// Evicted payloads that could not be deleted yet, by manifest. Each stays here until a
+    /// later attempt deletes it, and its manifest is not stored again before that.
+    unpurged: Mutex<BTreeMap<String, PathBuf>>,
     publisher_sources: Mutex<PublisherSourceCacheV1>,
+    /// Free space that the host reports in a test.
+    #[cfg(test)]
+    free_space: Mutex<Option<u64>>,
+    /// Serializes durable inventory changes. A commit takes this before `state`, writes
+    /// and syncs without holding `state`, and holds `state` only to install its result.
+    commits: Mutex<()>,
     state: RwLock<StorageState>,
 }
 struct ManifestRetirementIntent<'backend> {
@@ -402,14 +426,14 @@ impl Drop for ManifestRetirementIntent<'_> {
 }
 #[derive(Debug)]
 struct StorageState {
-    index: ManifestIndex,
+    inventory: Inventory,
     manifests: BTreeMap<String, Arc<StoredManifest>>,
+    manifest_cids: ManifestCidIndex,
     total_bytes: u64,
     reserved_bytes: u64,
     pdp_tree_bytes: u64,
     reserved_pdp_tree_bytes: u64,
     inflight_manifests: BTreeSet<String>,
-    chunk_refcounts: Vec<ChunkRefcountEntry>,
 }
 struct IngestReservation<'a> {
     backend: &'a StorageBackend,
@@ -643,7 +667,10 @@ impl Read for AdmittedPayloadReaderV1<'_> {
                         read_verified_chunk(record, self.chunk_index)
                     })
                     .map_err(|_| admitted_payload_scheduler_error())?
-                    .map_err(admitted_payload_chunk_error)?;
+                    .map_err(|error| {
+                        self.manifest.quarantine_damaged(&error);
+                        admitted_payload_chunk_error(error)
+                    })?;
             }
             let chunk_offset = usize::try_from(self.offset - record.offset)
                 .map_err(|_| admitted_payload_read_error())?;
@@ -1309,7 +1336,7 @@ impl StoredPorCommitmentV1 {
         })
     }
     fn digest(&self) -> Result<[u8; 32], StorageError> {
-        let bytes = norito::to_bytes(self)?;
+        let bytes = norito::encode_canonical(self)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(POR_COMMITMENT_DIGEST_DOMAIN_V1);
         hasher.update(
@@ -1325,54 +1352,10 @@ impl StoredPorCommitmentV1 {
         Ok(hasher.finalize().into())
     }
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
-#[norito_schema(name = "sorafs_node::store::ManifestIndex")]
-struct ManifestIndex {
-    version: u8,
-    total_bytes: u64,
-    #[norito(default)]
-    gc_freed_bytes_total: u64,
-    #[norito(default)]
-    gc_evictions_total: u64,
-    #[norito(default)]
-    chunk_refcounts: Vec<ChunkRefcountEntry>,
-    entries: Vec<ManifestIndexEntry>,
-}
-impl Default for ManifestIndex {
-    fn default() -> Self {
-        Self {
-            version: INDEX_VERSION_V1,
-            total_bytes: 0,
-            gc_freed_bytes_total: 0,
-            gc_evictions_total: 0,
-            chunk_refcounts: Vec::new(),
-            entries: Vec::new(),
-        }
-    }
-}
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq)]
 pub(crate) struct ChunkRefcountEntry {
     pub(crate) digest: [u8; 32],
     pub(crate) count: u32,
-}
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
-struct ManifestIndexEntry {
-    manifest_id: String,
-    manifest_cid: Vec<u8>,
-    manifest_digest: [u8; 32],
-    payload_digest: [u8; 32],
-    content_length: u64,
-    chunk_profile_handle: String,
-    chunk_count: u32,
-    por_commitment_digest: [u8; 32],
-    pdp_commitment_digest: Option<[u8; 32]>,
-    stored_at_unix_secs: u64,
-    #[norito(default)]
-    retention_epoch: u64,
-    #[norito(default)]
-    retention_source: Option<RetentionSourceV1>,
-    #[norito(default)]
-    last_access: u64,
 }
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_node::store::StoredManifestRecord")]
@@ -1420,58 +1403,6 @@ struct StoredChunkRole {
     role: ChunkRole,
     #[norito(default)]
     group_id: u32,
-}
-fn try_clone_refcount_entries(
-    entries: &[ChunkRefcountEntry],
-) -> Result<Vec<ChunkRefcountEntry>, StorageError> {
-    let mut cloned = Vec::new();
-    cloned.try_reserve_exact(entries.len()).map_err(|_| {
-        StorageError::ChunkStore(ChunkStoreError::AllocationFailed {
-            context: "chunk reference count snapshot",
-            requested: entries.len(),
-        })
-    })?;
-    cloned.extend_from_slice(entries);
-    Ok(cloned)
-}
-fn try_clone_manifest_index(index: &ManifestIndex) -> Result<ManifestIndex, StorageError> {
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(index.entries.len())
-        .map_err(|_| {
-            StorageError::ChunkStore(ChunkStoreError::AllocationFailed {
-                context: "storage index entries",
-                requested: index.entries.len(),
-            })
-        })?;
-    for entry in &index.entries {
-        entries.push(ManifestIndexEntry {
-            manifest_id: try_clone_text(&entry.manifest_id, "storage index manifest id")?,
-            manifest_cid: try_clone_bytes(&entry.manifest_cid, "storage index manifest CID")?,
-            manifest_digest: entry.manifest_digest,
-            payload_digest: entry.payload_digest,
-            content_length: entry.content_length,
-            chunk_profile_handle: try_clone_text(
-                &entry.chunk_profile_handle,
-                "storage index chunk profile",
-            )?,
-            chunk_count: entry.chunk_count,
-            por_commitment_digest: entry.por_commitment_digest,
-            pdp_commitment_digest: entry.pdp_commitment_digest,
-            stored_at_unix_secs: entry.stored_at_unix_secs,
-            retention_epoch: entry.retention_epoch,
-            retention_source: try_clone_retention_source(entry.retention_source.as_ref())?,
-            last_access: entry.last_access,
-        });
-    }
-    Ok(ManifestIndex {
-        version: index.version,
-        total_bytes: index.total_bytes,
-        gc_freed_bytes_total: index.gc_freed_bytes_total,
-        gc_evictions_total: index.gc_evictions_total,
-        chunk_refcounts: try_clone_refcount_entries(&index.chunk_refcounts)?,
-        entries,
-    })
 }
 fn try_clone_bytes(value: &[u8], context: &'static str) -> Result<Vec<u8>, StorageError> {
     let mut cloned = Vec::new();
@@ -1532,6 +1463,24 @@ fn try_clone_retention_source(
         sources,
     }))
 }
+fn ensure_free_space(available: u64, reserved: u64) -> Result<(), StorageError> {
+    let required = reserved.saturating_add(CONTROL_WRITE_HEADROOM_BYTES);
+    if available < required {
+        return Err(StorageError::DiskSpaceExhausted {
+            required,
+            available,
+        });
+    }
+    Ok(())
+}
+/// The artifact moved or changed under this read. Its stored bytes are not known to be bad,
+/// so the caller can read it again.
+fn unstable_artifact(path: &Path) -> StorageError {
+    StorageError::Io(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!("artifact `{}` changed while being read", path.display()),
+    ))
+}
 fn refcount_allocation_failed(context: &'static str, requested: usize) -> StorageError {
     StorageError::ChunkStore(ChunkStoreError::AllocationFailed { context, requested })
 }
@@ -1560,85 +1509,6 @@ fn counted_refcounts(
         }
     }
     Ok(counts)
-}
-fn collect_refcount_digests(
-    digests: impl ExactSizeIterator<Item = [u8; 32]>,
-) -> Result<Vec<[u8; 32]>, StorageError> {
-    let mut collected = Vec::new();
-    collected
-        .try_reserve_exact(digests.len())
-        .map_err(|_| refcount_allocation_failed("chunk reference count batch", digests.len()))?;
-    collected.extend(digests);
-    Ok(collected)
-}
-/// Return `existing` with one more reference for every digest in `digests`.
-///
-/// The result is exactly what one increment per digest would produce, including the overflow
-/// refusal, built in one merge over the sorted table instead of shifting it once per chunk.
-fn refcounts_with_added(
-    existing: &[ChunkRefcountEntry],
-    digests: impl ExactSizeIterator<Item = [u8; 32]>,
-    path: &Path,
-) -> Result<Vec<ChunkRefcountEntry>, StorageError> {
-    let added = counted_refcounts(collect_refcount_digests(digests)?, path)?;
-    let capacity = existing.len().saturating_add(added.len());
-    let mut merged = Vec::new();
-    merged
-        .try_reserve_exact(capacity)
-        .map_err(|_| refcount_allocation_failed("chunk reference counts", capacity))?;
-    let mut current = existing.iter().peekable();
-    for addition in added {
-        while let Some(entry) = current.next_if(|entry| entry.digest < addition.digest) {
-            merged.push(entry.clone());
-        }
-        match current.next_if(|entry| entry.digest == addition.digest) {
-            Some(entry) => merged.push(ChunkRefcountEntry {
-                digest: entry.digest,
-                count: entry
-                    .count
-                    .checked_add(addition.count)
-                    .ok_or_else(|| corrupt_storage_state(path, "chunk reference count overflow"))?,
-            }),
-            None => merged.push(addition),
-        }
-    }
-    merged.extend(current.cloned());
-    Ok(merged)
-}
-/// Return `existing` with one reference fewer for every digest in `digests`.
-///
-/// Entries reaching zero are removed. A digest without enough positive references is refused,
-/// exactly as one decrement per digest would be, in one merge over the sorted table.
-fn refcounts_with_removed(
-    existing: &[ChunkRefcountEntry],
-    digests: impl ExactSizeIterator<Item = [u8; 32]>,
-    path: &Path,
-) -> Result<Vec<ChunkRefcountEntry>, StorageError> {
-    let removed = counted_refcounts(collect_refcount_digests(digests)?, path)?;
-    let mut remaining = Vec::new();
-    remaining.try_reserve_exact(existing.len()).map_err(|_| {
-        refcount_allocation_failed("chunk reference count snapshot", existing.len())
-    })?;
-    let mut current = existing.iter().peekable();
-    for removal in removed {
-        while let Some(entry) = current.next_if(|entry| entry.digest < removal.digest) {
-            remaining.push(entry.clone());
-        }
-        let count = current
-            .next_if(|entry| entry.digest == removal.digest)
-            .and_then(|entry| entry.count.checked_sub(removal.count))
-            .ok_or_else(|| {
-                corrupt_storage_state(path, "manifest chunk is missing a positive reference count")
-            })?;
-        if count > 0 {
-            remaining.push(ChunkRefcountEntry {
-                digest: removal.digest,
-                count,
-            });
-        }
-    }
-    remaining.extend(current.cloned());
-    Ok(remaining)
 }
 fn corrupt_storage_state(path: &Path, reason: impl Into<String>) -> StorageError {
     StorageError::CorruptStorageState {
@@ -1826,6 +1696,14 @@ fn classify_directory_move_error(
         AtomicWriteError::BeforeCommit(source)
     }
 }
+/// Delete an evicted payload whose first deletion failed. An operator may have removed it.
+fn purge_evicted_payload(path: &Path) -> Result<(), StorageError> {
+    match FileMetadata::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StorageError::Io(error)),
+        Ok(_) => remove_transaction_directory(path),
+    }
+}
 fn remove_transaction_directory(path: &Path) -> Result<(), StorageError> {
     validate_real_directory(path)?;
     let directory = OwnerDirectory::open(path)?;
@@ -1860,6 +1738,19 @@ fn remove_transaction_contents(directory: &OwnerDirectory) -> io::Result<()> {
             ))
         }
     })
+}
+/// Remove temporaries of atomic writes that a crash interrupted. The storage lock
+/// excludes every other writer of these directories.
+fn reclaim_staging(directory: &OwnerDirectory) -> Result<(), StorageError> {
+    let removed = directory.reclaim_atomic_staging()?;
+    if removed != 0 {
+        iroha_logger::warn!(
+            removed,
+            directory = %directory.path().display(),
+            "removed SoraFS files left by interrupted atomic writes"
+        );
+    }
+    Ok(())
 }
 fn clean_stale_ingest_transactions(root_dir: &Path) -> Result<(), StorageError> {
     let staging_root = root_dir.join(INGEST_STAGING_DIR_NAME);
@@ -1941,6 +1832,30 @@ fn recover_gc_transactions(
     }
     Ok(())
 }
+/// Remove what an interrupted repair or publication left beside one manifest's files.
+///
+/// A leftover beside the chunks would make the exact inventory check of every later repair
+/// refuse the manifest. A directory that cannot be used affects only this manifest. The
+/// metadata and payload checks that follow decide whether it is refused or quarantined.
+fn reclaim_manifest_staging(manifest_dir: &Path) -> Result<(), StorageError> {
+    for path in [manifest_dir.to_owned(), manifest_dir.join(CHUNKS_DIR_NAME)] {
+        let reclaimed = OwnerDirectory::open(&path)
+            .map_err(StorageError::Io)
+            .and_then(|directory| reclaim_staging(&directory));
+        match reclaimed {
+            Ok(()) => {}
+            Err(StorageError::Io(error)) if transient_read_error(&error) => {
+                return Err(StorageError::Io(error));
+            }
+            Err(error) => iroha_logger::warn!(
+                %error,
+                path = %path.display(),
+                "cannot reclaim interrupted SoraFS writes of one manifest"
+            ),
+        }
+    }
+    Ok(())
+}
 fn clean_unindexed_manifests(
     manifests_dir: &Path,
     live_manifest_ids: &BTreeSet<String>,
@@ -1971,29 +1886,20 @@ fn read_bounded_regular_file(path: &Path, max_len: u64) -> Result<Vec<u8>, Stora
     let opened_metadata = FileMetadata::of(file.file())?;
     validate_bounded_file_metadata(path, &opened_metadata, max_len)?;
     if !metadata_identifies_same_file(&before_open, &opened_metadata) {
-        return Err(corrupt_storage_state(
-            path,
-            "artifact changed between inspection and open",
-        ));
+        return Err(unstable_artifact(path));
     }
     let length = usize::try_from(opened_metadata.len()).map_err(|_| {
         corrupt_storage_state(path, "artifact length is not representable on this host")
     })?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| {
-        corrupt_storage_state(
-            path,
-            format!("failed to allocate {length} bytes for bounded artifact"),
-        )
-    })?;
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| StorageError::Io(io::ErrorKind::OutOfMemory.into()))?;
     bytes.resize(length, 0);
     file.file_mut().read_exact(&mut bytes)?;
     let mut trailing = [0_u8; 1];
     if file.file_mut().read(&mut trailing)? != 0 {
-        return Err(corrupt_storage_state(
-            path,
-            "artifact changed length while it was being read",
-        ));
+        return Err(unstable_artifact(path));
     }
     let after_read_file = FileMetadata::of(file.file())?;
     let after_read_path = FileMetadata::symlink_metadata(path)?;
@@ -2002,10 +1908,7 @@ fn read_bounded_regular_file(path: &Path, max_len: u64) -> Result<Vec<u8>, Stora
     if !metadata_stable_during_read(&opened_metadata, &after_read_file)
         || !metadata_identifies_same_file(&opened_metadata, &after_read_path)
     {
-        return Err(corrupt_storage_state(
-            path,
-            "artifact identity or contents changed while being read",
-        ));
+        return Err(unstable_artifact(path));
     }
     Ok(bytes)
 }
@@ -2578,50 +2481,36 @@ impl StorageBackend {
         }
         let root_dir = try_clone_path_buf(config.data_dir(), "storage root directory")?;
         let manifests_dir = root_dir.join(MANIFEST_DIR_NAME);
-        let index_path = root_dir.join("index.norito");
+        let index_dir = root_dir.join(INDEX_DIR_NAME);
         validate_atomic_output_path(&root_dir.join(".sorafs-root-probe"))?;
         let root_owner = OwnerDirectory::open_or_create(&root_dir)?;
         validate_atomic_output_path(&root_dir.join(".sorafs-root-probe"))?;
         let lock_file = acquire_storage_lock(&root_dir)?;
         root_owner.ensure_child(MANIFEST_DIR_NAME)?;
         validate_real_directory(&manifests_dir)?;
-        let mut index = if index_path.exists() {
-            let bytes = read_bounded_regular_file(&index_path, MAX_STORAGE_INDEX_BYTES)?;
-            let decoded: ManifestIndex = norito::decode_from_bytes_with_limits(
-                &bytes,
-                storage_decode_limits(MAX_STORAGE_INDEX_BYTES),
-            )?;
-            if norito::to_bytes(&decoded)? != bytes {
-                return Err(corrupt_storage_state(
-                    &index_path,
-                    "storage index is not the canonical Norito encoding",
-                ));
-            }
-            decoded
-        } else {
-            ManifestIndex::default()
-        };
-        if index.version != INDEX_VERSION_V1 {
-            return Err(StorageError::UnsupportedIndexVersion {
-                version: index.version,
-            });
+        let index_owner = root_owner.ensure_child(INDEX_DIR_NAME)?;
+        validate_real_directory(&index_dir)?;
+        reclaim_staging(&root_owner)?;
+        reclaim_staging(&index_owner)?;
+        // One object of that size may be impossible while the capacity is still valid, so an
+        // estimate that does not fit only counts as too much memory.
+        let full_pdp_tree_bytes =
+            pdp_tree_memory_for_payload(config.max_capacity_bytes().0).unwrap_or(u64::MAX);
+        if full_pdp_tree_bytes > config.pdp_tree_memory_limit_bytes().0 {
+            iroha_logger::warn!(
+                required = full_pdp_tree_bytes,
+                configured = config.pdp_tree_memory_limit_bytes().0,
+                "sorafs.storage.pdp_tree_memory_limit_bytes fills before max_capacity_bytes"
+            );
         }
-        if index.entries.len() > config.max_pins() {
-            return Err(StorageError::PinLimitReached {
-                limit: config.max_pins(),
-            });
-        }
+        let mut inventory = Inventory::open(index_dir.clone(), config.max_pins())?;
+        inventory.require_files_of_payloads(&[
+            manifests_dir.clone(),
+            root_dir.join(GC_TRASH_DIR_NAME),
+        ])?;
         let mut indexed_manifest_ids = BTreeSet::new();
-        for entry in &index.entries {
-            validate_manifest_id(&entry.manifest_id, &entry.manifest_digest, &index_path)?;
-            if !indexed_manifest_ids
-                .insert(try_clone_text(&entry.manifest_id, "indexed manifest id")?)
-            {
-                return Err(corrupt_storage_state(
-                    &index_path,
-                    format!("duplicate manifest id {}", entry.manifest_id),
-                ));
-            }
+        for entry in inventory.entries() {
+            indexed_manifest_ids.insert(try_clone_text(&entry.manifest_id, "indexed manifest id")?);
         }
         recover_gc_transactions(&root_dir, &manifests_dir, &indexed_manifest_ids)?;
         clean_unindexed_manifests(&manifests_dir, &indexed_manifest_ids)?;
@@ -2629,24 +2518,21 @@ impl StorageBackend {
         let mut total_bytes = 0_u64;
         let mut pdp_tree_bytes = 0_u64;
         let mut manifests = BTreeMap::new();
-        let mut startup_refcount_digests: Vec<[u8; 32]> = Vec::new();
         let mut access_counter = 0u64;
-        for entry in &mut index.entries {
+        for entry in inventory.entries_mut() {
             let manifest_dir = manifests_dir.join(&entry.manifest_id);
+            reclaim_manifest_staging(&manifest_dir)?;
             let metadata_path = manifest_dir.join(METADATA_FILE_NAME);
             let manifest_path = manifest_dir.join(MANIFEST_FILE_NAME);
             let metadata_bytes =
                 read_bounded_regular_file(&metadata_path, MAX_MANIFEST_METADATA_BYTES)?;
-            let mut record: StoredManifestRecord = norito::decode_from_bytes_with_limits(
+            let mut record: StoredManifestRecord = norito::decode_canonical_with_limits(
                 &metadata_bytes,
                 storage_decode_limits(MAX_MANIFEST_METADATA_BYTES),
-            )?;
-            if norito::to_bytes(&record)? != metadata_bytes {
-                return Err(corrupt_storage_state(
-                    &metadata_path,
-                    "manifest metadata is not the canonical Norito encoding",
-                ));
-            }
+            )
+            .map_err(|error| {
+                corrupt_storage_state(&metadata_path, format!("invalid canonical frame: {error}"))
+            })?;
             let manifest_bytes = read_bounded_regular_file(&manifest_path, MAX_MANIFEST_BYTES)?;
             let manifest: ManifestV1 = norito::decode_from_bytes_with_limits(
                 &manifest_bytes,
@@ -2706,7 +2592,9 @@ impl StorageBackend {
                         .payload_available
                         .store(true, Ordering::Release);
                 }
-                Err(error) if payload_integrity_error(&error) => {
+                // Startup refuses a transient host failure instead of withdrawing a
+                // payload that may be intact.
+                Err(StorageError::ChunkStore(error)) if chunk_damaged(&error) => {
                     iroha_logger::warn!(
                         manifest_id = %stored_manifest.manifest_id(),
                         %error,
@@ -2716,30 +2604,20 @@ impl StorageBackend {
                 Err(error) => return Err(error),
             }
             stored_manifest.pdp_tree_memory_bytes = candidate_pdp_bytes;
-            startup_refcount_digests
-                .try_reserve(stored_manifest.chunk_files.len())
-                .map_err(|_| {
-                    refcount_allocation_failed(
-                        "chunk reference count batch",
-                        stored_manifest.chunk_files.len(),
-                    )
-                })?;
-            startup_refcount_digests
-                .extend(stored_manifest.chunk_files.iter().map(|chunk| chunk.digest));
             total_bytes = total_bytes
                 .checked_add(stored_manifest.content_length)
-                .ok_or_else(|| corrupt_storage_state(&index_path, "total byte count overflow"))?;
+                .ok_or_else(|| corrupt_storage_state(&index_dir, "total byte count overflow"))?;
             pdp_tree_bytes = pdp_tree_bytes
                 .checked_add(candidate_pdp_bytes)
                 .ok_or_else(|| {
-                    corrupt_storage_state(&index_path, "PDP tree byte accounting overflow")
+                    corrupt_storage_state(&index_dir, "PDP tree byte accounting overflow")
                 })?;
             manifests.insert(
                 try_clone_text(&entry.manifest_id, "runtime manifest map key")?,
                 Arc::new(stored_manifest),
             );
         }
-        let chunk_refcounts = counted_refcounts(startup_refcount_digests, &index_path)?;
+        let manifest_cids = ManifestCidIndex::rebuild(&manifests)?;
         let max_capacity = config.max_capacity_bytes().0;
         if total_bytes > max_capacity {
             return Err(StorageError::CapacityExceeded {
@@ -2747,54 +2625,47 @@ impl StorageBackend {
                 available: max_capacity,
             });
         }
-        let mut index_dirty = false;
-        if index.chunk_refcounts != chunk_refcounts {
-            iroha_logger::warn!(
-                stored = index.chunk_refcounts.len(),
-                computed = chunk_refcounts.len(),
-                "chunk refcount index mismatch; rebuilding from manifests"
-            );
-            index.chunk_refcounts = try_clone_refcount_entries(&chunk_refcounts)?;
-            index_dirty = true;
-        }
-        if index.total_bytes != total_bytes {
-            iroha_logger::warn!(
-                stored = index.total_bytes,
-                computed = total_bytes,
-                "storage byte accounting mismatch; rebuilding from manifests"
-            );
-            index.total_bytes = total_bytes;
-            index_dirty = true;
-        }
-        if index_dirty {
-            let bytes = norito::to_bytes(&index)?;
-            ensure_persistent_artifact_size("storage index", &bytes, MAX_STORAGE_INDEX_BYTES)?;
-            write_atomic_classified(&index_path, &bytes)
-                .map_err(AtomicWriteError::into_storage_error)?;
-        }
         let state = StorageState {
-            index,
+            inventory,
             manifests,
+            manifest_cids,
             total_bytes,
             reserved_bytes: 0,
             pdp_tree_bytes,
             reserved_pdp_tree_bytes: 0,
             inflight_manifests: BTreeSet::new(),
-            chunk_refcounts,
         };
-        Ok(Self {
+        let backend = Self {
             config,
             root_dir,
             manifests_dir,
-            index_path,
+            index_dir,
             _lock_file: lock_file,
             access_counter: AtomicU64::new(access_counter),
             durability_healthy: AtomicBool::new(true),
             durability_failure: Mutex::new(None),
             retiring_manifests: Mutex::new(BTreeSet::new()),
+            unpurged: Mutex::new(BTreeMap::new()),
             publisher_sources: Mutex::new(PublisherSourceCacheV1::default()),
+            #[cfg(test)]
+            free_space: Mutex::new(None),
+            commits: Mutex::new(()),
             state: RwLock::new(state),
-        })
+        };
+        // Garbage collection is optional and an idle provider admits no new publisher, so a
+        // restart also frees the staging of assignments that ended meanwhile.
+        if let Err(error) = backend.reclaim_expired_publisher_sources(crate::unix_now_secs()) {
+            iroha_logger::warn!(%error, "cannot reclaim expired publisher staging at startup");
+        }
+        Ok(backend)
+    }
+    /// Free space on the storage volume that this process may use.
+    fn free_disk_bytes(&self) -> Result<u64, StorageError> {
+        #[cfg(test)]
+        if let Some(bytes) = *self.free_space.lock().expect("test free space") {
+            return Ok(bytes);
+        }
+        Ok(self._lock_file.directory.available_bytes()?)
     }
     /// Returns the number of stored manifests.
     #[must_use]
@@ -2862,6 +2733,17 @@ impl StorageBackend {
         }
         self.durability_healthy.store(false, Ordering::Release);
     }
+    /// Exclude every other inventory change until the guard drops.
+    fn begin_commit(&self) -> Result<MutexGuard<'_, ()>, StorageError> {
+        let guard = self
+            .commits
+            .lock()
+            .map_err(|_| StorageError::DurabilityPoisoned {
+                reason: "an earlier storage commit panicked".to_owned(),
+            })?;
+        self.ensure_durability_healthy()?;
+        Ok(guard)
+    }
     fn begin_manifest_retirement(
         &self,
         manifest_id: &str,
@@ -2903,6 +2785,10 @@ impl StorageBackend {
     pub fn root_dir(&self) -> &Path {
         self.root_dir.as_path()
     }
+    /// Limits and provider posture of this open store, including its live ingest budget.
+    pub(crate) fn storage_config(&self) -> &StorageConfig {
+        &self.config
+    }
     /// Returns shared handles to all stored manifest descriptors, ordered by manifest identifier.
     ///
     /// Stored descriptors are immutable: every metadata update installs a new descriptor. A
@@ -2918,54 +2804,61 @@ impl StorageBackend {
             .cloned()
             .collect()
     }
-    /// Returns the count of manifests recorded in the on-disk index.
+    /// Returns how many manifests are stored and how many the on-disk index names, at one time.
     #[must_use]
-    pub(crate) fn index_manifest_count(&self) -> usize {
-        self.state
-            .read()
-            .expect("storage state poisoned")
-            .index
-            .entries
-            .len()
-    }
-    /// Snapshot of chunk refcounts keyed by digest (sorted by digest).
-    #[must_use]
-    pub(crate) fn chunk_refcount_snapshot(&self) -> Vec<ChunkRefcountEntry> {
+    pub(crate) fn manifest_and_index_counts(&self) -> (usize, usize) {
         let state = self.state.read().expect("storage state poisoned");
-        state.chunk_refcounts.clone()
+        (state.manifests.len(), state.inventory.entries().count())
+    }
+    /// Count the stored references to each distinct chunk digest, ordered by digest.
+    ///
+    /// Every manifest keeps its own chunk files, so no deletion depends on these counts.
+    /// Reconciliation derives them from the manifests instead of having every commit
+    /// maintain them.
+    pub(crate) fn chunk_refcount_snapshot(&self) -> Result<Vec<ChunkRefcountEntry>, StorageError> {
+        let manifests = self.manifests();
+        let total = manifests
+            .iter()
+            .map(|manifest| manifest.chunk_files.len())
+            .sum();
+        let mut digests = Vec::new();
+        digests
+            .try_reserve_exact(total)
+            .map_err(|_| refcount_allocation_failed("chunk reference count batch", total))?;
+        for manifest in &manifests {
+            digests.extend(manifest.chunk_files.iter().map(|chunk| chunk.digest));
+        }
+        counted_refcounts(digests, &self.index_dir)
     }
     /// Returns the total GC counters tracked in the index.
     #[must_use]
     pub(crate) fn gc_counters(&self) -> (u64, u64) {
         let state = self.state.read().expect("storage state poisoned");
-        (
-            state.index.gc_freed_bytes_total,
-            state.index.gc_evictions_total,
-        )
+        state.inventory.gc_totals()
     }
     /// Evict a stored manifest and reclaim its payload bytes.
     pub fn evict_manifest(&self, manifest_id: &str) -> Result<u64, StorageError> {
         self.ensure_durability_healthy()?;
         let _retirement_intent = self.begin_manifest_retirement(manifest_id)?;
         loop {
-            let mut state = self.state.write().expect("storage state poisoned");
-            self.ensure_durability_healthy()?;
+            let commit = self.begin_commit()?;
+            let state = self.state.read().expect("storage state poisoned");
             let stored = state
                 .manifests
                 .get(manifest_id)
+                .map(Arc::clone)
                 .ok_or_else(|| StorageError::ManifestNotFound {
                     manifest_id: manifest_id.to_owned(),
-                })?
-                .try_clone_runtime()?;
+                })?;
             let io_lock = Arc::clone(&stored.io_lock);
             let _io_guard = match io_lock.try_write() {
                 Ok(guard) => guard,
                 Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    // Never retain the global state lock while waiting for a callback-scoped
-                    // payload reader. The callback may perform unrelated state inspection, and
-                    // retaining both locks here would create a re-entrant deadlock.
+                    // Never wait for a callback-scoped payload reader while holding a lock it
+                    // may need: the callback can inspect storage or publish a repair.
                     drop(state);
+                    drop(commit);
                     #[cfg(test)]
                     notify_manifest_io_write_wait_for_test(manifest_id);
                     drop(
@@ -2976,7 +2869,6 @@ impl StorageBackend {
                     continue;
                 }
             };
-            self.ensure_durability_healthy()?;
             let manifest_dir = stored
                 .manifest_path()
                 .parent()
@@ -2984,57 +2876,29 @@ impl StorageBackend {
                     corrupt_storage_state(stored.manifest_path(), "manifest path has no parent")
                 })?
                 .to_path_buf();
-            let mut new_index = try_clone_manifest_index(&state.index)?;
-            let refcounts = refcounts_with_removed(
-                &state.chunk_refcounts,
-                stored.chunk_files.iter().map(|chunk| chunk.digest),
-                &self.index_path,
-            )?;
-            let entries_before = new_index.entries.len();
-            new_index
-                .entries
-                .retain(|entry| entry.manifest_id != manifest_id);
-            if entries_before.checked_sub(new_index.entries.len()) != Some(1) {
-                return Err(corrupt_storage_state(
-                    &self.index_path,
-                    "manifest index must contain exactly one entry for eviction",
-                ));
-            }
-            new_index.total_bytes = state
+            let cid_removal = state.manifest_cids.removal_position(&stored)?;
+            let mut change = state.inventory.change(manifest_id)?;
+            change.remove(manifest_id, stored.content_length())?;
+            let new_total_bytes = state
                 .total_bytes
                 .checked_sub(stored.content_length())
                 .ok_or_else(|| {
                     corrupt_storage_state(
-                        &self.index_path,
+                        change.path(),
                         "manifest content length exceeds accounted storage bytes",
                     )
                 })?;
-            new_index.gc_freed_bytes_total = new_index
-                .gc_freed_bytes_total
-                .checked_add(stored.content_length())
-                .ok_or_else(|| {
-                    corrupt_storage_state(&self.index_path, "GC freed-byte counter overflow")
-                })?;
-            new_index.gc_evictions_total = new_index
-                .gc_evictions_total
-                .checked_add(1)
-                .ok_or_else(|| corrupt_storage_state(&self.index_path, "GC counter overflow"))?;
-            new_index.chunk_refcounts = try_clone_refcount_entries(&refcounts)?;
             let new_pdp_tree_bytes = state
                 .pdp_tree_bytes
                 .checked_sub(stored.pdp_tree_memory_bytes)
                 .ok_or_else(|| {
                     corrupt_storage_state(
-                        &self.index_path,
+                        change.path(),
                         "evicted manifest exceeds accounted PDP tree bytes",
                     )
                 })?;
-            let index_bytes = norito::to_bytes(&new_index).map_err(StorageError::Norito)?;
-            ensure_persistent_artifact_size(
-                "storage index",
-                &index_bytes,
-                MAX_STORAGE_INDEX_BYTES,
-            )?;
+            drop(state);
+            let index_bytes = change.encode()?;
             let trash_path = self.gc_trash_path(manifest_id);
             let trash_root = trash_path.parent().ok_or_else(|| {
                 corrupt_storage_state(&trash_path, "GC transaction path has no parent")
@@ -3059,7 +2923,7 @@ impl StorageBackend {
                 }
                 Err(error) => return Err(error.into_storage_error()),
             };
-            let durability_error = match write_atomic_classified(&self.index_path, &index_bytes) {
+            let durability_error = match write_atomic_classified(change.path(), &index_bytes) {
                 Ok(()) => None,
                 Err(error @ AtomicWriteError::DurabilityUncertain { .. }) => Some(error),
                 Err(AtomicWriteError::BeforeCommit(primary)) => {
@@ -3079,26 +2943,51 @@ impl StorageBackend {
                     };
                 }
             };
-            state.index = new_index;
-            state.total_bytes = state.index.total_bytes;
+            let mut state = self.state.write().expect("storage state poisoned");
+            state.total_bytes = new_total_bytes;
+            state.inventory.install(change);
             state.pdp_tree_bytes = new_pdp_tree_bytes;
             state.manifests.remove(manifest_id);
-            state.chunk_refcounts = refcounts;
+            state.manifest_cids.remove(cid_removal);
             drop(state);
             if let Some(error) = durability_error {
                 self.fail_stop_durability(&error);
                 return Err(error.into_storage_error());
             }
-            if let Err(err) = moved_original.remove() {
+            drop(commit);
+            let purged = moved_original.remove();
+            let mut unpurged = self
+                .unpurged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Whatever made an earlier deletion fail may be over by now.
+            unpurged.retain(|_, path| purge_evicted_payload(path).is_err());
+            if let Err(err) = purged {
                 iroha_logger::warn!(
                     %err,
                     manifest_id = %manifest_id,
                     path = %trash_path.display(),
-                    "failed to purge GC trash directory"
+                    "failed to purge GC trash directory; the next eviction tries again"
                 );
+                unpurged.insert(manifest_id.to_owned(), trash_path);
             }
             return Ok(stored.content_length());
         }
+    }
+    /// Delete what an earlier eviction of `manifest_id` could not delete.
+    ///
+    /// Startup cannot tell which copy of a manifest is the good one if it is stored and in the
+    /// trash at once, so the old copy must be gone before the manifest is stored again.
+    fn purge_evicted_copy(&self, manifest_id: &str) -> Result<(), StorageError> {
+        let mut unpurged = self
+            .unpurged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = unpurged.get(manifest_id) {
+            purge_evicted_payload(path)?;
+            unpurged.remove(manifest_id);
+        }
+        Ok(())
     }
     /// Persist stripe layout and chunk roles for an existing manifest.
     #[cfg(test)]
@@ -3163,7 +3052,7 @@ impl StorageBackend {
                     corrupt_storage_state(&updated.manifest_path, "manifest path has no parent")
                 })?
                 .join(METADATA_FILE_NAME);
-            let metadata_bytes = norito::to_bytes(&record)?;
+            let metadata_bytes = norito::encode_canonical(&record)?;
             ensure_persistent_artifact_size(
                 "manifest metadata",
                 &metadata_bytes,
@@ -3284,7 +3173,7 @@ impl StorageBackend {
                     corrupt_storage_state(&updated.manifest_path, "manifest path has no parent")
                 })?
                 .join(METADATA_FILE_NAME);
-            let metadata_bytes = norito::to_bytes(&record)?;
+            let metadata_bytes = norito::encode_canonical(&record)?;
             ensure_persistent_artifact_size(
                 "manifest metadata",
                 &metadata_bytes,
@@ -3345,7 +3234,7 @@ impl StorageBackend {
 
     /// Perform the normal verified ingest, checking live authority just before serialized publication.
     /// The callback must release any external state view before returning; storage never retains it.
-    fn ingest_manifest_guarded<R: Read>(
+    pub(crate) fn ingest_manifest_guarded<R: Read>(
         &self,
         manifest: &ManifestV1,
         plan: &CarBuildPlan,
@@ -3388,6 +3277,10 @@ impl StorageBackend {
                 manifest_id: manifest_id.clone(),
             });
         }
+        // Its eviction is committed, and the old payload is being deleted.
+        if self.manifest_retirement_pending(&manifest_id) {
+            return Err(StorageError::ManifestRetirementInProgress { manifest_id });
+        }
         let reserved_manifest_count = state
             .manifests
             .len()
@@ -3428,6 +3321,8 @@ impl StorageBackend {
                 required: required_pdp_tree_bytes,
                 available: available_pdp_tree_memory,
             })?;
+        // Bytes that running ingests already wrote are counted twice, which only defers this one.
+        ensure_free_space(self.free_disk_bytes()?, new_reserved_bytes)?;
         state.reserved_bytes = new_reserved_bytes;
         state.reserved_pdp_tree_bytes = new_reserved_pdp_tree_bytes;
         state.inflight_manifests.insert(inflight_manifest_id);
@@ -3439,6 +3334,7 @@ impl StorageBackend {
             reserved_pdp_tree_bytes: required_pdp_tree_bytes,
             active: true,
         };
+        self.purge_evicted_copy(&manifest_id)?;
         let manifest_dir = self.manifests_dir.join(&manifest_id);
         let staging_dir = self.ingest_staging_path(&manifest_id);
         let mut staging_guard = StagingDirectory::create(&staging_dir)?;
@@ -3527,18 +3423,21 @@ impl StorageBackend {
                 pdp_tree_memory_bytes: required_pdp_tree_bytes,
             },
         )?;
+        // This manifest stays in flight and its bytes stay reserved, so no other ingest can
+        // claim either while the commit writes without holding the state lock.
+        let _commit = self.begin_commit()?;
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_durability_healthy()?;
         if state.manifests.contains_key(&manifest_id) {
             return Err(StorageError::ManifestExists {
                 manifest_id: manifest_id.clone(),
             });
         }
-        let mut new_index = try_clone_manifest_index(&state.index)?;
-        new_index.total_bytes = state.total_bytes.checked_add(required_bytes).ok_or(
+        let cid_insertion = state.manifest_cids.prepare_insert(&stored_manifest)?;
+        let mut change = state.inventory.change(&manifest_id)?;
+        let new_total_bytes = state.total_bytes.checked_add(required_bytes).ok_or(
             StorageError::CapacityExceeded {
                 required: required_bytes,
                 available: state.available_capacity(self.config.max_capacity_bytes().0),
@@ -3548,7 +3447,7 @@ impl StorageBackend {
             .pdp_tree_bytes
             .checked_add(required_pdp_tree_bytes)
             .ok_or_else(|| {
-                corrupt_storage_state(&self.index_path, "PDP tree byte accounting overflow")
+                corrupt_storage_state(change.path(), "PDP tree byte accounting overflow")
             })?;
         if new_pdp_tree_bytes > self.config.pdp_tree_memory_limit_bytes().0 {
             return Err(StorageError::PdpTreeMemoryExceeded {
@@ -3557,22 +3456,8 @@ impl StorageBackend {
                     .available_pdp_tree_memory(self.config.pdp_tree_memory_limit_bytes().0),
             });
         }
-        let refcounts = refcounts_with_added(
-            &state.chunk_refcounts,
-            stored_manifest
-                .chunk_files
-                .iter()
-                .map(|record| record.digest),
-            &self.index_path,
-        )?;
-        new_index.chunk_refcounts = try_clone_refcount_entries(&refcounts)?;
-        new_index.entries.try_reserve(1).map_err(|_| {
-            StorageError::ChunkStore(ChunkStoreError::AllocationFailed {
-                context: "storage index manifest entry",
-                requested: 1,
-            })
-        })?;
-        new_index.entries.push(ManifestIndexEntry {
+        drop(state);
+        change.add(ManifestIndexEntry {
             manifest_id: try_clone_text(&manifest_id, "storage index manifest id")?,
             manifest_cid: try_clone_bytes(
                 &stored_manifest.manifest_cid,
@@ -3594,48 +3479,42 @@ impl StorageBackend {
                 stored_manifest.retention_source.as_ref(),
             )?,
             last_access,
-        });
-        let index_bytes = match norito::to_bytes(&new_index) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                drop(state);
-                return Err(StorageError::Norito(err));
-            }
-        };
-        ensure_persistent_artifact_size("storage index", &index_bytes, MAX_STORAGE_INDEX_BYTES)?;
+        })?;
+        let index_bytes = change.encode()?;
         match FileMetadata::symlink_metadata(&manifest_dir) {
             Ok(_) => {
-                drop(state);
                 return Err(StorageError::ManifestExists {
                     manifest_id: manifest_id.clone(),
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                drop(state);
-                return Err(StorageError::from(err));
-            }
+            Err(err) => return Err(StorageError::from(err)),
         }
         // All payload and metadata checks are finished. Refusal here leaves the transaction
         // in staging, so the existing guards remove it and release every reservation.
         before_publish(reader)?;
+        // From here on a payload without its index file means that the file was lost.
+        if let Err(error) = change.ensure_file() {
+            if matches!(error, AtomicWriteError::DurabilityUncertain { .. }) {
+                self.fail_stop_durability(&error);
+            }
+            return Err(error.into_storage_error());
+        }
         // Transfer the exact staging original before native publication. No failed move
         // grants the staging guard authority to clean either remaining namespace.
         let staged_original = staging_guard.take_original()?;
         let published_original = match move_original_directory(staged_original, &manifest_dir) {
             Ok(original) => original,
             Err(error @ AtomicWriteError::DurabilityUncertain { .. }) => {
-                drop(state);
                 self.fail_stop_durability(&error);
                 return Err(error.into_storage_error());
             }
             Err(error) => return Err(error.into_storage_error()),
         };
-        let durability_error = match write_atomic_classified(&self.index_path, &index_bytes) {
+        let durability_error = match write_atomic_classified(change.path(), &index_bytes) {
             Ok(()) => None,
             Err(error @ AtomicWriteError::DurabilityUncertain { .. }) => Some(error),
             Err(AtomicWriteError::BeforeCommit(primary)) => {
-                drop(state);
                 if let Err(cleanup) = published_original.remove() {
                     let error = AtomicWriteError::DurabilityUncertain {
                         path: manifest_dir,
@@ -3649,23 +3528,27 @@ impl StorageBackend {
                 return Err(StorageError::Io(primary));
             }
         };
-        let new_total_bytes = new_index.total_bytes;
-        state.index = new_index;
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.total_bytes = new_total_bytes;
+        state.inventory.install(change);
         state.pdp_tree_bytes = new_pdp_tree_bytes;
         state
             .manifests
             .insert(runtime_manifest_id, Arc::new(stored_manifest));
-        state.chunk_refcounts = refcounts;
+        state.manifest_cids.insert_prepared(cid_insertion);
         reservation.release(&mut state);
+        drop(state);
         if let Some(error) = durability_error {
-            drop(state);
             self.fail_stop_durability(&error);
             return Err(error.into_storage_error());
         }
         Ok(manifest_id)
     }
 }
+include!("store_cid_index.rs");
 include!("store_manifest_lookup.rs");
 impl StorageBackend {
     /// Run work while holding the manifest lifecycle read lease.
@@ -3747,7 +3630,7 @@ impl StorageBackend {
             };
             if manifest.manifest_digest != *digest {
                 return Err(corrupt_storage_state(
-                    &self.index_path,
+                    &self.index_dir,
                     "manifest map key disagrees with its canonical digest",
                 ));
             }
@@ -3854,9 +3737,7 @@ impl StorageBackend {
                 previous.checked_add(1)
             })
             .map(|previous| previous + 1)
-            .map_err(|_| {
-                corrupt_storage_state(&self.index_path, "manifest access counter overflow")
-            })
+            .map_err(|_| corrupt_storage_state(&self.index_dir, "manifest access counter overflow"))
     }
     fn with_manifest_for_access<T, F>(&self, manifest_id: &str, work: F) -> Result<T, StorageError>
     where
@@ -3871,8 +3752,8 @@ impl StorageBackend {
                 .last_access
                 .fetch_max(next_access, Ordering::Relaxed);
             let result = work(manifest);
-            if result.as_ref().err().is_some_and(payload_integrity_error) {
-                manifest.payload_available.store(false, Ordering::Release);
+            if let Err(StorageError::ChunkStore(error)) = &result {
+                manifest.quarantine_damaged(error);
             }
             result
         })?
@@ -3897,7 +3778,8 @@ impl StorageBackend {
             let mut expected_chunk = Vec::new();
             for (chunk_index, record) in manifest.chunk_files.iter().enumerate() {
                 self.ensure_durability_healthy()?;
-                let actual = read_verified_chunk(record, chunk_index)?;
+                let actual = read_verified_chunk(record, chunk_index)
+                    .inspect_err(|error| manifest.quarantine_damaged(error))?;
                 expected_chunk.try_reserve(actual.len()).map_err(|_| {
                     StorageError::ChunkStore(ChunkStoreError::AllocationFailed {
                         context: "offline payload verification buffer",
@@ -4015,21 +3897,41 @@ impl StorageBackend {
             read_verified_chunk(record, chunk_index).map_err(StorageError::ChunkStore)
         })
     }
-    /// Read one verified chunk by ordinal without cloning or scanning the manifest plan.
+    /// Read consecutive verified chunks by ordinal without cloning or scanning the plan.
     ///
-    /// Returns `None` when the ordinal is absent. The lifecycle lease, integrity checks,
-    /// unavailable-payload guard and volatile access accounting match other payload reads.
-    pub fn read_chunk_at(
+    /// Starts at `first` and stops at the end of the payload, after `max_chunks`, or before
+    /// the chunk that would take the run past `max_bytes`; the first chunk is returned
+    /// whatever its length. Returns `None` when `first` is absent. One lifecycle lease covers
+    /// the run. The integrity checks, unavailable-payload guard and volatile access accounting
+    /// match other payload reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an absent, retiring or unavailable manifest or a damaged chunk.
+    pub fn read_chunk_run(
         &self,
         manifest_id: &str,
-        index: usize,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
+        first: usize,
+        max_chunks: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageError> {
         self.with_manifest_for_access(manifest_id, |manifest| {
-            manifest
+            let mut run = Vec::new();
+            let mut bytes = 0_usize;
+            for (index, record) in manifest
                 .chunk_files
-                .get(index)
-                .map(|record| read_verified_chunk(record, index).map_err(StorageError::ChunkStore))
-                .transpose()
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(max_chunks)
+            {
+                bytes = bytes.saturating_add(record.length as usize);
+                if !run.is_empty() && bytes > max_bytes {
+                    break;
+                }
+                run.push(read_verified_chunk(record, index).map_err(StorageError::ChunkStore)?);
+            }
+            Ok((!run.is_empty()).then_some(run))
         })
     }
     /// Sample PoR leaves for the specified manifest.
@@ -5132,7 +5034,7 @@ fn write_manifest_metadata(
     record: &StoredManifestRecord,
     metadata_path: &Path,
 ) -> Result<(), StorageError> {
-    let metadata_bytes = norito::to_bytes(record)?;
+    let metadata_bytes = norito::encode_canonical(record)?;
     ensure_persistent_artifact_size(
         "manifest metadata",
         &metadata_bytes,
@@ -5259,10 +5161,34 @@ fn read_into_manifest(
     }
     Ok(())
 }
+/// Reads of one chunk whose file identity or metadata keeps moving underneath them.
+/// A backup or permission tool can touch a healthy file during a read. The next
+/// complete read decides whether its bytes still match.
+const MAX_UNSTABLE_CHUNK_READS: usize = 3;
+
 fn read_verified_chunk(
     record: &ChunkFileRecord,
     chunk_index: usize,
 ) -> Result<Vec<u8>, ChunkStoreError> {
+    for _ in 0..MAX_UNSTABLE_CHUNK_READS {
+        if let Some(bytes) = read_stable_chunk(record, chunk_index)? {
+            return Ok(bytes);
+        }
+    }
+    Err(ChunkStoreError::Io(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "chunk path `{}` kept changing while being read",
+            record.path.display()
+        ),
+    )))
+}
+/// Read and verify one chunk once. Return `None`, without its bytes, when the file
+/// changed during the read.
+fn read_stable_chunk(
+    record: &ChunkFileRecord,
+    chunk_index: usize,
+) -> Result<Option<Vec<u8>>, ChunkStoreError> {
     let expected_len =
         usize::try_from(record.length).map_err(|_| ChunkStoreError::ChunkLengthTooLarge {
             length: usize::MAX,
@@ -5274,10 +5200,7 @@ fn read_verified_chunk(
     let opened_metadata = FileMetadata::of(file.file()).map_err(ChunkStoreError::Io)?;
     validate_chunk_file_metadata(record, &opened_metadata)?;
     if !metadata_identifies_same_file(&before_open, &opened_metadata) {
-        return Err(invalid_chunk_file(
-            record,
-            "changed between inspection and open",
-        ));
+        return Ok(None);
     }
     #[cfg(test)]
     pause_chunk_read_for_test(&record.path)?;
@@ -5307,20 +5230,17 @@ fn read_verified_chunk(
     let after_read_file = FileMetadata::of(file.file()).map_err(ChunkStoreError::Io)?;
     let after_read_path =
         FileMetadata::symlink_metadata(&record.path).map_err(ChunkStoreError::Io)?;
-    file.revalidate().map_err(ChunkStoreError::Io)?;
-    validate_chunk_file_metadata(record, &after_read_path)?;
     if !metadata_stable_during_read(&opened_metadata, &after_read_file)
         || !metadata_identifies_same_file(&opened_metadata, &after_read_path)
     {
-        return Err(invalid_chunk_file(
-            record,
-            "identity or contents changed while being read",
-        ));
+        return Ok(None);
     }
+    file.revalidate().map_err(ChunkStoreError::Io)?;
+    validate_chunk_file_metadata(record, &after_read_path)?;
     if blake3::hash(&bytes).as_bytes() != &record.digest {
         return Err(ChunkStoreError::DigestMismatch { chunk_index });
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 /// Read one complete chunk through the same no-follow, single-link, stable inode/metadata,
 /// exact-length, and digest checks used by normal payload and PDP witness reads.
@@ -5345,9 +5265,11 @@ fn pause_chunk_read_for_test(path: &Path) -> Result<(), ChunkStoreError> {
         hook.entered.send(()).map_err(|_| {
             ChunkStoreError::Io(io::Error::other("chunk-read test observer dropped"))
         })?;
-        hook.release.recv().map_err(|_| {
-            ChunkStoreError::Io(io::Error::other("chunk-read test release dropped"))
-        })?;
+        hook.release
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .map_err(|_| {
+                ChunkStoreError::Io(io::Error::other("chunk-read test was not released"))
+            })?;
     }
     Ok(())
 }
@@ -5405,6 +5327,7 @@ fn invalid_chunk_file(record: &ChunkFileRecord, reason: &str) -> ChunkStoreError
 }
 #[cfg(test)]
 mod tests {
+    include!("store_cid_index_tests.rs");
     include!("store_repair_cursor_tests.rs");
     include!("store_fixture_and_ownership_tests.rs");
     include!("store_manifest_payload_integrity_tests.rs");
@@ -5417,6 +5340,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"GC transaction rollback payload";
         let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xA3);
+        let cid = backend
+            .manifest(&manifest_id)
+            .unwrap()
+            .manifest_cid()
+            .to_vec();
         let manifest_dir = backend.manifests_dir.join(&manifest_id);
         let trash_root = backend.root_dir.join(GC_TRASH_DIR_NAME);
         let trash_path = trash_root.join(format!("{manifest_id}-999-1"));
@@ -5425,6 +5353,13 @@ mod tests {
         fs::rename(&manifest_dir, &trash_path).expect("simulate pre-index GC move");
         let recovered = StorageBackend::new(config).expect("recover pre-index GC transaction");
         assert!(recovered.manifest(&manifest_id).is_some());
+        assert_eq!(
+            recovered
+                .manifest_by_cid_prefer_site(&cid)
+                .unwrap()
+                .manifest_id(),
+            manifest_id
+        );
         assert!(manifest_dir.is_dir());
         assert!(!trash_path.exists());
     }
@@ -5433,6 +5368,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"GC transaction completion payload";
         let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xA4);
+        let cid = backend
+            .manifest(&manifest_id)
+            .unwrap()
+            .manifest_cid()
+            .to_vec();
         let manifest_dir = backend.manifests_dir.join(&manifest_id);
         let trash_root = backend.root_dir.join(GC_TRASH_DIR_NAME);
         let trash_path = trash_root.join(format!("{manifest_id}-999-2"));
@@ -5441,6 +5381,7 @@ mod tests {
         fs::rename(&manifest_dir, &trash_path).expect("simulate committed GC move");
         replace_with_empty_index(&config);
         let recovered = StorageBackend::new(config).expect("finish committed GC transaction");
+        assert!(recovered.manifest_by_cid_prefer_site(&cid).is_none());
         assert_eq!(recovered.manifest_count(), 0);
         assert!(!manifest_dir.exists());
         assert!(!trash_path.exists());
@@ -5463,6 +5404,272 @@ mod tests {
         ));
         assert!(manifest_dir.is_dir());
         assert!(trash_path.is_dir());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_evicted_manifest_returns_only_after_its_old_copy_is_deleted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let payload = b"an old copy must not stop a later start";
+        let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xB1);
+        let plan = single_file_plan(payload).expect("plan");
+        let manifest = test_manifest(payload, &plan, 0xB1);
+        let store = || backend.ingest_manifest(&manifest, &plan, &mut payload.as_slice());
+        let trash = || -> Vec<PathBuf> {
+            fs::read_dir(backend.root_dir.join(GC_TRASH_DIR_NAME))
+                .expect("trash directory")
+                .map(|entry| entry.expect("trash entry").path())
+                .collect()
+        };
+        // Files in a read-only directory cannot be deleted.
+        let evict_without_deleting = || {
+            let chunks = backend
+                .manifests_dir
+                .join(&manifest_id)
+                .join(CHUNKS_DIR_NAME);
+            let writable = fs::metadata(&chunks).expect("chunks").permissions();
+            fs::set_permissions(&chunks, fs::Permissions::from_mode(0o500)).expect("lock");
+            backend.evict_manifest(&manifest_id).expect("evict");
+            let left = trash();
+            assert_eq!(left.len(), 1);
+            (left[0].join(CHUNKS_DIR_NAME), writable)
+        };
+
+        let (chunks, writable) = evict_without_deleting();
+        assert!(matches!(store(), Err(StorageError::Io(_))));
+        assert_eq!(backend.manifest_and_index_counts(), (0, 0));
+        assert_eq!(trash().len(), 1);
+        fs::set_permissions(&chunks, writable).expect("unlock");
+        store().expect("the refused ingest left no reservation behind");
+        assert!(trash().is_empty());
+
+        // The next eviction also deletes what an earlier one left behind.
+        let (chunks, writable) = evict_without_deleting();
+        fs::set_permissions(&chunks, writable).expect("unlock");
+        let other = b"another payload";
+        let other_plan = single_file_plan(other).expect("plan");
+        let other_id = backend
+            .ingest_manifest(
+                &test_manifest(other, &other_plan, 0xB2),
+                &other_plan,
+                &mut other.as_slice(),
+            )
+            .expect("ingest");
+        assert_eq!(trash().len(), 1);
+        backend.evict_manifest(&other_id).expect("evict");
+        assert!(trash().is_empty());
+
+        // A committed eviction still deletes the old payload.
+        let retiring = || {
+            backend
+                .retiring_manifests
+                .lock()
+                .expect("retiring manifests")
+        };
+        retiring().insert(manifest_id.clone());
+        assert!(matches!(
+            store(),
+            Err(StorageError::ManifestRetirementInProgress { .. })
+        ));
+        retiring().remove(&manifest_id);
+        store().expect("ingest");
+        drop(backend);
+        let reopened = StorageBackend::new(config).expect("reopen");
+        assert_eq!(reopened.manifest_and_index_counts(), (1, 1));
+    }
+    #[test]
+    fn startup_refuses_stored_manifests_without_their_index() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let payload = b"a lost inventory must not delete its payloads";
+        let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xA7);
+        let manifest_dir = backend.manifests_dir.join(&manifest_id);
+        let trash_root = backend.root_dir.join(GC_TRASH_DIR_NAME);
+        let index_path = only_index_file(&backend);
+        drop(backend);
+        let saved = index_path.with_file_name("saved-index");
+        let refused = |config: &StorageConfig| {
+            assert!(matches!(
+                StorageBackend::new(config.clone()),
+                Err(StorageError::CorruptStorageState { .. })
+            ));
+        };
+        fs::rename(&index_path, &saved).expect("lose the index");
+        refused(&config);
+        #[cfg(unix)]
+        {
+            // `Path::exists` reports a dangling link as absent.
+            std::os::unix::fs::symlink("absent-target", &index_path).expect("dangling index");
+            assert!(StorageBackend::new(config.clone()).is_err());
+            fs::remove_file(&index_path).expect("remove dangling index");
+        }
+        // Another index file says nothing about this payload.
+        let number = u8::from_str_radix(&manifest_id[..2], 16).expect("canonical manifest id");
+        let other = index_path.with_file_name(format!("{:02x}.norito", number ^ 1));
+        write_empty_index(&other);
+        refused(&config);
+        assert!(manifest_dir.is_dir());
+        // A payload that only a GC transaction still holds is evidence as well.
+        fs::create_dir_all(&trash_root).expect("create GC transaction root");
+        let trash_path = trash_root.join(format!("{manifest_id}-999-5"));
+        fs::rename(&manifest_dir, &trash_path).expect("simulate pre-index GC move");
+        refused(&config);
+        fs::rename(&trash_path, &manifest_dir).expect("restore manifest");
+        assert!(!index_path.exists());
+
+        fs::rename(&saved, &index_path).expect("restore the index");
+        let restored = StorageBackend::new(config).expect("start from the restored index");
+        assert_eq!(
+            restored
+                .read_payload_range(&manifest_id, 0, payload.len())
+                .expect("retained payload"),
+            payload
+        );
+    }
+    #[test]
+    fn an_index_file_exists_before_its_first_payload_moves_into_place() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let config = temp_config(&temp_dir);
+        let backend = StorageBackend::new(config.clone()).expect("backend init");
+        assert!(index_snapshot(&backend).is_empty());
+        let payload = b"the first payload of its index file";
+        let plan = single_file_plan(payload).expect("plan");
+        let manifest = test_manifest(payload, &plan, 0xA9);
+        let id = hex::encode(manifest.digest().expect("digest").as_bytes());
+        let destination = backend.manifests_dir.join(&id);
+        // Something takes the destination at the last moment, so the move fails.
+        let result = backend.ingest_manifest_guarded(
+            &manifest,
+            &plan,
+            &mut payload.as_slice(),
+            (None, None),
+            &mut |_| {
+                fs::create_dir(&destination)?;
+                fs::write(destination.join("stray"), b"not a payload")?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(backend.manifest_count(), 0);
+        let index: ManifestIndex =
+            norito::decode_canonical(&fs::read(only_index_file(&backend)).expect("index file"))
+                .expect("decode index");
+        assert!(index.entries.is_empty());
+        // The same state remains after a crash between the move and its commit.
+        drop(backend);
+        let recovered = StorageBackend::new(config).expect("discard the uncommitted ingest");
+        assert_eq!(recovered.manifest_count(), 0);
+        assert!(!destination.exists());
+        recovered
+            .ingest_manifest(&manifest, &plan, &mut payload.as_slice())
+            .expect("the index file accepts its first manifest");
+    }
+    #[test]
+    fn a_change_rewrites_only_the_index_file_of_its_manifest() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let config = temp_config(&temp_dir);
+        let backend = StorageBackend::new(config.clone()).expect("backend init");
+        let payload = b"each manifest belongs to one index file";
+        let plan = single_file_plan(payload).expect("plan");
+        let store = |marker| {
+            backend
+                .ingest_manifest(
+                    &test_manifest(payload, &plan, marker),
+                    &plan,
+                    &mut payload.as_slice(),
+                )
+                .expect("ingest")
+        };
+        let first = store(1);
+        let file = only_index_file(&backend);
+        // Digests are fixed by the content, so this always finds another first byte.
+        let second = (2..=u8::MAX)
+            .map(store)
+            .find(|id| id[..2] != first[..2])
+            .expect("a manifest of another file");
+        assert_eq!(index_snapshot(&backend).len(), 2);
+        let count = backend.manifest_count();
+        let before = fs::read(&file).expect("first index file");
+        backend.evict_manifest(&second).expect("evict");
+        assert_eq!(fs::read(&file).expect("first index file"), before);
+        assert_eq!(backend.gc_counters(), (payload.len() as u64, 1));
+        drop(backend);
+
+        // The totals and every other manifest survive a restart.
+        let reopened = StorageBackend::new(config.clone()).expect("reopen");
+        assert_eq!(reopened.manifest_count(), count - 1);
+        assert_eq!(reopened.gc_counters(), (payload.len() as u64, 1));
+        assert!(reopened.manifest(&second).is_none());
+        reopened.evict_manifest(&first).expect("evict");
+        assert_eq!(reopened.gc_counters(), (2 * payload.len() as u64, 2));
+        drop(reopened);
+
+        // An entry in the file of another first byte is damage.
+        let number = u8::from_str_radix(&second[..2], 16).expect("canonical manifest id");
+        let digest = [number ^ 1; 32];
+        let second_file = file.with_file_name(format!("{number:02x}.norito"));
+        rewrite_index_file(&second_file, |index| {
+            assert!(index.entries.is_empty());
+            index.entries.push(ManifestIndexEntry {
+                manifest_id: hex::encode(digest),
+                manifest_cid: Vec::new(),
+                manifest_digest: digest,
+                payload_digest: [0; 32],
+                content_length: 0,
+                chunk_profile_handle: String::new(),
+                chunk_count: 0,
+                por_commitment_digest: [0; 32],
+                pdp_commitment_digest: None,
+                stored_at_unix_secs: 0,
+                retention_epoch: 0,
+                retention_source: None,
+                last_access: 0,
+            });
+        });
+        assert!(matches!(
+            StorageBackend::new(config),
+            Err(StorageError::CorruptStorageState { .. })
+        ));
+    }
+    #[test]
+    fn startup_reclaims_interrupted_atomic_writes_only() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let payload = b"an interrupted repair must not block the next one";
+        let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xA8);
+        let stored = backend.manifest(&manifest_id).expect("stored manifest");
+        let chunks_dir = stored.chunk_files[0]
+            .path
+            .parent()
+            .expect("chunk directory")
+            .to_path_buf();
+        let staged = [
+            backend.root_dir.join(".iroha-fs-1-0.tmp"),
+            backend.index_dir.join(".iroha-fs-2-5.tmp"),
+            chunks_dir
+                .parent()
+                .expect("manifest directory")
+                .join(".iroha-fs-7-3.tmp"),
+            chunks_dir.join(".iroha-fs-4242-18.tmp"),
+        ];
+        let unknown = chunks_dir.join("operator-note");
+        drop(stored);
+        drop(backend);
+        for path in staged.iter().chain([&unknown]) {
+            fs::write(path, b"partial").expect("leave a file behind");
+        }
+        let recovered = StorageBackend::new(config).expect("restart");
+        for path in &staged {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert!(unknown.is_file());
+        assert_eq!(
+            staged_directory_entry_count(&chunks_dir).expect("chunk inventory"),
+            recovered
+                .manifest(&manifest_id)
+                .expect("retained manifest")
+                .chunk_files
+                .len()
+                + 1
+        );
     }
     #[test]
     fn startup_removes_unindexed_ingest_commit() {
@@ -5602,6 +5809,95 @@ mod tests {
         assert_staging_empty(&backend);
     }
     #[test]
+    fn the_default_proof_memory_covers_the_default_capacity() {
+        let defaults = StorageConfig::default();
+        assert!(
+            pdp_tree_memory_for_payload(defaults.max_capacity_bytes().0).expect("PDP estimate")
+                <= defaults.pdp_tree_memory_limit_bytes().0
+        );
+    }
+    #[test]
+    fn ingest_leaves_room_for_the_writes_that_reclaim_space() {
+        let required = CONTROL_WRITE_HEADROOM_BYTES + 10;
+        assert!(ensure_free_space(required, 10).is_ok());
+        for (available, reserved) in [(required - 1, 10), (0, 0), (u64::MAX - 1, u64::MAX)] {
+            assert!(matches!(
+                ensure_free_space(available, reserved),
+                Err(StorageError::DiskSpaceExhausted { .. })
+            ));
+        }
+    }
+    #[test]
+    fn reads_and_reservations_continue_while_a_commit_waits() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let stored = b"already admitted content";
+        let (_config, backend, stored_id) = ingest_test_payload(&temp_dir, stored, 0xD8);
+        let slow = b"content whose publication waits for its authority";
+        let slow_plan = single_file_plan(slow).expect("plan");
+        let slow_manifest = test_manifest(slow, &slow_plan, 0xD9);
+        let next = b"content admitted after the slow commit";
+        let next_plan = single_file_plan(next).expect("plan");
+        let next_manifest = test_manifest(next, &next_plan, 0xDA);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (writer, slow_manifest, slow_plan) = (&backend, &slow_manifest, &slow_plan);
+        thread::scope(|scope| {
+            let commit = scope.spawn(move || {
+                writer.ingest_manifest_guarded(
+                    slow_manifest,
+                    slow_plan,
+                    &mut slow.as_slice(),
+                    (None, None),
+                    &mut |_| {
+                        entered_tx.send(()).expect("report the open commit");
+                        // Longer than the read may take, so a blocked read fails the test
+                        // instead of leaving both threads to wait for each other.
+                        release_rx
+                            .recv_timeout(Duration::from_secs(60))
+                            .expect("release the commit");
+                        Ok(())
+                    },
+                )
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the commit reached its authority check");
+            let (read_tx, read_rx) = mpsc::channel();
+            let reader = &backend;
+            let read_id = stored_id.clone();
+            scope.spawn(move || {
+                read_tx
+                    .send((
+                        reader.read_payload_range(&read_id, 0, stored.len()),
+                        reader.manifest_count(),
+                    ))
+                    .expect("report the read");
+            });
+            let (bytes, count) = read_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("a waiting commit must not block reads");
+            assert_eq!(bytes.expect("read admitted content"), stored);
+            assert_eq!(count, 1, "an open commit is not visible");
+            let second = scope.spawn(|| {
+                backend.ingest_manifest(&next_manifest, &next_plan, &mut next.as_slice())
+            });
+            release_tx.send(()).expect("release the commit");
+            commit
+                .join()
+                .expect("commit joins")
+                .expect("commit succeeds");
+            second
+                .join()
+                .expect("second commit joins")
+                .expect("second commit succeeds");
+        });
+        assert_eq!(backend.manifest_and_index_counts(), (3, 3));
+        assert_eq!(
+            backend.total_bytes(),
+            (stored.len() + slow.len() + next.len()) as u64
+        );
+    }
+    #[test]
     fn ingest_final_authority_refusal_never_publishes_or_leaks_reservations() {
         let temporary = tempfile::tempdir().unwrap();
         let config = temp_config(&temporary);
@@ -5612,7 +5908,7 @@ mod tests {
             .pin_policy(PinPolicy::default())
             .build()
             .unwrap();
-        let before = fs::read(&backend.index_path).ok();
+        let before = index_snapshot(&backend);
         let mut reader = payload.as_slice();
         let mut checked = false;
         let result = backend.ingest_manifest_guarded(
@@ -5634,7 +5930,7 @@ mod tests {
             if error.kind() == io::ErrorKind::PermissionDenied));
         assert_eq!(backend.manifest_count(), 0);
         assert_eq!(backend.total_bytes(), 0);
-        assert_eq!(fs::read(&backend.index_path).ok(), before);
+        assert_eq!(index_snapshot(&backend), before);
         assert_staging_empty(&backend);
         let state = backend.state.read().unwrap();
         assert_eq!(state.reserved_bytes, 0);
@@ -5725,7 +6021,7 @@ mod tests {
         );
         assert_eq!(record.manifest_id, manifest_id);
         let index = assert_frame::<ManifestIndex>(
-            &fs::read(&backend.index_path).unwrap(),
+            &fs::read(only_index_file(&backend)).unwrap(),
             "sorafs_node::store::ManifestIndex",
         );
         assert_eq!(index.entries.len(), 1);
@@ -5782,7 +6078,7 @@ mod tests {
             "a rejected manifest must not publish a manifest directory"
         );
         let state = backend.state.read().expect("storage state");
-        assert!(state.index.entries.is_empty());
+        assert!(state.inventory.entries().next().is_none());
         assert!(state.inflight_manifests.is_empty());
         assert_eq!(state.reserved_bytes, 0);
         drop(state);
@@ -6385,7 +6681,7 @@ mod tests {
             .expect("manifest dir")
             .join(METADATA_FILE_NAME);
         let before_metadata = fs::read(&metadata_path).expect("metadata before");
-        let before_index = fs::read(&backend.index_path).expect("index before");
+        let before_index = index_snapshot(&backend);
         let before_modified = fs::metadata(&metadata_path)
             .expect("metadata stat")
             .modified()
@@ -6399,10 +6695,7 @@ mod tests {
             fs::read(&metadata_path).expect("metadata after"),
             before_metadata
         );
-        assert_eq!(
-            fs::read(&backend.index_path).expect("index after"),
-            before_index
-        );
+        assert_eq!(index_snapshot(&backend), before_index);
         assert_eq!(
             fs::metadata(&metadata_path)
                 .expect("metadata stat")
@@ -6553,7 +6846,7 @@ mod tests {
         let stored = backend.manifest(&manifest_id).expect("stored");
         let initial_access = stored.last_access();
         assert!(initial_access > 0);
-        let index_before = fs::read(&backend.index_path).expect("durable index before read");
+        let index_before = index_snapshot(&backend);
         let metadata_path = stored.manifest_path().with_file_name(METADATA_FILE_NAME);
         let metadata_before = fs::read(&metadata_path).expect("durable manifest before read");
         let _slice = backend
@@ -6561,7 +6854,7 @@ mod tests {
             .expect("read");
         let updated = backend.manifest(&manifest_id).expect("stored");
         assert!(updated.last_access() > initial_access);
-        assert_eq!(fs::read(&backend.index_path).unwrap(), index_before);
+        assert_eq!(index_snapshot(&backend), index_before);
         assert_eq!(fs::read(&metadata_path).unwrap(), metadata_before);
         drop(backend);
         let reloaded = StorageBackend::new(temp_config(&temp_dir)).expect("reload");
@@ -6991,7 +7284,42 @@ mod tests {
         assert_eq!(bytes, payload);
     }
     #[test]
-    fn read_chunk_at_verifies_ordinal_and_quarantines_tampering() {
+    fn a_chunk_run_is_consecutive_bounded_and_ends_with_the_payload() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backend = StorageBackend::new(temp_config(&temp_dir)).unwrap();
+        let payload = (0..1_500_000_u32)
+            .map(|value| (value.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect::<Vec<_>>();
+        let plan = single_file_plan(&payload).unwrap();
+        assert!(plan.chunks.len() >= 3, "the fixture needs several chunks");
+        let manifest = test_manifest(&payload, &plan, 0xB3);
+        let id = backend
+            .ingest_manifest(&manifest, &plan, &mut payload.as_slice())
+            .unwrap();
+        let count = plan.chunks.len();
+        let lengths = plan
+            .chunks
+            .iter()
+            .map(|chunk| chunk.length as usize)
+            .collect::<Vec<_>>();
+        let run = |first, chunks, bytes| backend.read_chunk_run(&id, first, chunks, bytes).unwrap();
+
+        let all = run(0, count + 5, usize::MAX).unwrap();
+        assert_eq!(all.len(), count);
+        assert_eq!(all.concat(), payload);
+        assert_eq!(run(1, 1, usize::MAX).unwrap(), all[1..2]);
+        assert_eq!(run(0, count, lengths[0] + lengths[1]).unwrap(), all[..2]);
+        assert_eq!(
+            run(0, count, lengths[0] + lengths[1] - 1).unwrap(),
+            all[..1]
+        );
+        // One chunk is always served, so a small bound cannot stop a transfer.
+        assert_eq!(run(1, count, 1).unwrap(), all[1..2]);
+        assert_eq!(run(count - 1, count, usize::MAX).unwrap(), all[count - 1..]);
+        assert_eq!(run(count, 1, usize::MAX), None);
+    }
+    #[test]
+    fn a_chunk_run_verifies_its_ordinal_and_quarantines_tampering() {
         let temp_dir = tempfile::tempdir().unwrap();
         let backend = StorageBackend::new(temp_config(&temp_dir)).unwrap();
         let payload = b"indexed reads retain integrity and lifecycle checks";
@@ -7001,24 +7329,95 @@ mod tests {
             .ingest_manifest(&manifest, &plan, &mut payload.as_slice())
             .unwrap();
         assert_eq!(
-            backend.read_chunk_at(&id, 0).unwrap().as_deref(),
-            Some(payload.as_slice())
+            backend.read_chunk_run(&id, 0, 1, usize::MAX).unwrap(),
+            Some(vec![payload.to_vec()])
         );
-        assert_eq!(backend.read_chunk_at(&id, 1).unwrap(), None);
+        assert_eq!(backend.read_chunk_run(&id, 1, 1, usize::MAX).unwrap(), None);
         let stored = backend.manifest(&id).unwrap();
         let mut corrupted = payload.to_vec();
         corrupted[0] ^= 0x80;
         fs::write(&stored.chunk(0).unwrap().path, corrupted).unwrap();
         assert!(matches!(
-            backend.read_chunk_at(&id, 0),
+            backend.read_chunk_run(&id, 0, 1, usize::MAX),
             Err(StorageError::ChunkStore(ChunkStoreError::DigestMismatch {
                 chunk_index: 0
             }))
         ));
         assert!(matches!(
-            backend.read_chunk_at(&id, 0),
+            backend.read_chunk_run(&id, 0, 1, usize::MAX),
             Err(StorageError::PayloadUnavailable { .. })
         ));
+    }
+    #[test]
+    fn only_evidence_about_the_stored_bytes_quarantines_a_payload() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::ResourceBusy,
+        ] {
+            assert!(!chunk_damaged(&ChunkStoreError::Io(kind.into())), "{kind}");
+        }
+        #[cfg(unix)]
+        for (code, damaged) in [(23, false), (24, false), (5, true), (2, true), (13, true)] {
+            let error = ChunkStoreError::Io(io::Error::from_raw_os_error(code));
+            assert_eq!(chunk_damaged(&error), damaged, "os error {code}");
+        }
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::UnexpectedEof] {
+            assert!(chunk_damaged(&ChunkStoreError::Io(kind.into())), "{kind}");
+        }
+        assert!(chunk_damaged(&ChunkStoreError::DigestMismatch {
+            chunk_index: 0
+        }));
+        assert!(!chunk_damaged(&ChunkStoreError::AllocationFailed {
+            context: "test",
+            requested: 1,
+        }));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn touching_a_healthy_chunk_during_a_read_does_not_withdraw_it() {
+        let _serial = CHUNK_READ_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let payload = b"a backup agent may touch this file while it is read";
+        let (_config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xB3);
+        let chunk = backend
+            .manifest(&manifest_id)
+            .and_then(|stored| stored.chunk(0).cloned())
+            .expect("stored chunk");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *CHUNK_READ_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ChunkReadTestHook {
+            path: chunk.path.clone(),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        thread::scope(|scope| {
+            let read = scope.spawn(|| backend.read_chunk_run(&manifest_id, 0, 1, usize::MAX));
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the read opened the chunk");
+            fs::File::options()
+                .write(true)
+                .open(&chunk.path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::UNIX_EPOCH))
+                .expect("touch the chunk");
+            release_tx.send(()).expect("release the read");
+            assert_eq!(
+                read.join().expect("reader joins").expect("reread"),
+                Some(vec![payload.to_vec()])
+            );
+        });
+        assert!(
+            backend
+                .manifest(&manifest_id)
+                .expect("stored manifest")
+                .payload_available()
+        );
     }
     #[test]
     fn same_length_chunk_corruption_fails_all_read_paths() {
@@ -7920,7 +8319,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"index validation payload";
         let (config, backend, _) = ingest_test_payload(&temp_dir, payload, 0xC2);
-        let index_path = backend.index_path.clone();
+        let index_path = only_index_file(&backend);
         drop(backend);
         let bytes = fs::read(&index_path).expect("read index");
         let mut index: ManifestIndex = norito::decode_from_bytes(&bytes).expect("decode index");
@@ -7948,7 +8347,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"canonical index encoding";
         let (config, backend, _) = ingest_test_payload(&temp_dir, payload, 0xC9);
-        let index_path = backend.index_path.clone();
+        let index_path = only_index_file(&backend);
         let bytes = fs::read(&index_path).expect("read index");
         let index: ManifestIndex = norito::decode_from_bytes(&bytes).expect("decode index");
         let compressed =
@@ -7976,7 +8375,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"manifest id containment";
         let (config, backend, _) = ingest_test_payload(&temp_dir, payload, 0xC3);
-        let index_path = backend.index_path.clone();
+        let index_path = only_index_file(&backend);
         drop(backend);
         let bytes = fs::read(&index_path).expect("read index");
         let mut index: ManifestIndex = norito::decode_from_bytes(&bytes).expect("decode index");
@@ -8069,7 +8468,7 @@ mod tests {
             let payload = b"hard-linked storage metadata";
             let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xC8);
             let artifact_path = if artifact_name == "index" {
-                backend.index_path.clone()
+                only_index_file(&backend)
             } else {
                 backend.manifests_dir.join(manifest_id).join(artifact_name)
             };
@@ -8501,7 +8900,7 @@ mod tests {
         let payload = b"fail-stop durability payload";
         let (_config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xD3);
         let uncertainty = AtomicWriteError::DurabilityUncertain {
-            path: backend.index_path.clone(),
+            path: only_index_file(&backend),
             source: io::Error::other("injected directory sync failure"),
         };
         backend.fail_stop_durability(&uncertainty);

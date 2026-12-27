@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "session_id_base64": "-_8",
+  "state": "throttled",
+  "reason": "disk_watermark",
+  "warning_watermark": 0.6,
+  "drop_watermark": 0.85,
+  "last_updated_ms": 1700000000001,
+  "app_to_wallet": {
+    "depth": 1,
+    "bytes": 3,
+    "oldest_sequence": 18446744073709551615,
+    "newest_sequence": 18446744073709551615,
+    "oldest_timestamp_ms": 1700000000001,
+    "newest_timestamp_ms": 1700000000001
+  },
+  "wallet_to_app": {
+    "depth": 0,
+    "bytes": 0,
+    "oldest_sequence": null,
+    "newest_sequence": null,
+    "oldest_timestamp_ms": null,
+    "newest_timestamp_ms": null
+  }
+}

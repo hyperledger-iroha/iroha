@@ -460,6 +460,7 @@ fn native(words: &[u32], gas: u64) -> IVM {
         program.extend_from_slice(&word.to_le_bytes());
     }
     let mut vm = IVM::new(gas);
+    vm.attach_access_logs();
     vm.load_program(&program).unwrap();
     vm.set_zk_trace_enabled(true);
     vm

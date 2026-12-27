@@ -19,12 +19,16 @@ expects the following environment variables:
 - `SORA_PAYLOAD` — path to the file or directory you want to package.
 - `SORA_OUTPUT_DIR` — directory for generated artefacts (defaults to `artifacts`).
 - `TORII_URL` — Torii endpoint for manifest submission.
-- `SORA_AUTHORITY` / `SORA_PRIVATE_KEY` — Norito account + Ed25519 private key.
-- Optional: `SORA_PROOF_ENDPOINT`, `SORA_STREAM_TOKEN`, and `SORA_PROVIDER_ID`
-  to exercise the proof streaming command.
+- `SORA_NETWORK_ID` — network identity derived from the expected genesis header.
+- `SORA_RETENTION_EPOCH` — absolute Unix seconds, more than 24 hours after finalized submission.
+- `SORA_AUTHORITY` and `SORA_PRIVATE_KEY_FILE` — an I105 account and its runtime key file.
+- For optional proof streaming, supply the exact HTTPS `SORA_PROOF_ENDPOINT`,
+  the 32-byte lowercase hex `SORA_PROVIDER_ID` and the runtime secret
+  `SORAFS_PROOF_BEARER_TOKEN` together. The pin must already be approved
+  when the stream starts.
 
 The script matches the commands documented in
-`specs/sorafs_cli.md` and prints a JSON summary for each stage so CI jobs
+`specs/sorafs_cli.md` and writes JSON summaries to the output directory so CI jobs
 can archive results.
 
 ```bash

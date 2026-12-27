@@ -97,8 +97,8 @@ mod tests {
         );
         assert_eq!(
             second.canonical_signed_frame.len(),
-            super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES,
-            "the current signed V5 layout and present channel binding define the exact cap"
+            4_525,
+            "BLS V5 layout with a channel binding"
         );
         let first_decoded = decode_delegation(&first.canonical_signed_frame);
         let second_decoded = decode_delegation(&second.canonical_signed_frame);
@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(verified.binding, second.binding);
 
         let mut oversized = second.canonical_signed_frame.clone();
-        oversized.push(0);
+        oversized.resize(super::MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES + 1, 0);
         assert!(matches!(
             super::verify_soranet_transport_delegation_v5(
                 &oversized,
@@ -141,8 +141,8 @@ mod tests {
             )
             .map_err(unwrap_delegation_error),
             Err(crate::SoranetTransportDelegationError::FrameTooLarge {
-                found: 4_526,
-                max: 4_525,
+                found: 12_289,
+                max: 12_288,
             })
         ));
     }
@@ -434,7 +434,7 @@ mod tests {
     }
     fn sample_consensus_config_caps() -> ConsensusConfigCaps {
         ConsensusConfigCaps {
-            execution_policy_hash: [0xB4; 32],
+            execution_policy_hash: [0xB5; 32],
             nexus_policy_digest: [0xA5; 32],
             native_config_fingerprint: [0xC3; 32],
             host_profiles: crate::HostProfileSet::new([[0xE7; 32]]).expect("one profile"),
@@ -442,11 +442,18 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn soranet_handshake_accepts_bls_delegated_dual_online_authentication() {
+        delegated_handshake(Algorithm::BlsNormal).await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn soranet_handshake_accepts_mldsa_delegated_dual_online_authentication() {
+        delegated_handshake(Algorithm::MlDsa).await;
+    }
+    async fn delegated_handshake(suite: Algorithm) {
         let soranet = Arc::new(SoranetHandshakeConfig::defaults());
-        let outbound_keys = KeyPair::try_from_seed(vec![0x81; 32], Algorithm::BlsNormal)
-            .expect("derive outbound BLS peer identity");
-        let inbound_keys = KeyPair::try_from_seed(vec![0x82; 32], Algorithm::BlsNormal)
-            .expect("derive inbound BLS peer identity");
+        let outbound_keys = KeyPair::try_from_seed(vec![0x81; 32], suite)
+            .expect("derive outbound validator identity");
+        let inbound_keys = KeyPair::try_from_seed(vec![0x82; 32], suite)
+            .expect("derive inbound validator identity");
         let inbound_transport_keys = Arc::new(
             KeyPair::try_from_seed(vec![0x83; 32], Algorithm::Ed25519)
                 .expect("derive inbound Ed25519 SoraNet transport identity"),
@@ -506,8 +513,8 @@ mod tests {
             ConnectedTo::send_client_hello::<ChaCha20Poly1305>(outbound),
             ConnectedFrom::read_client_hello::<ChaCha20Poly1305>(inbound),
         );
-        outbound_result.expect("outbound BLS SoraNet handshake");
-        inbound_result.expect("inbound BLS SoraNet handshake");
+        outbound_result.expect("outbound SoraNet handshake");
+        inbound_result.expect("inbound SoraNet handshake");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn soranet_admission_rejects_plain_unbound_transport_before_ticket() {
@@ -566,17 +573,25 @@ mod tests {
         let expected = sample_consensus_config_caps();
         let mut got = expected;
         got.execution_policy_hash[0] ^= 1;
-        let reason = consensus_config_mismatch(&expected, &got)
-            .expect("one-bit execution-policy drift must fail the handshake");
-        assert!(reason.starts_with("execution_policy_hash mismatch"));
+        assert!(
+            matches!(
+                consensus_config_mismatch(&expected, &got),
+                Some(crate::Error::HandshakeExecutionPolicyMismatch { expected: local, found })
+                    if local == expected.execution_policy_hash && found == got.execution_policy_hash
+            ),
+            "one-bit execution-policy drift must fail the handshake"
+        );
     }
     #[test]
     fn consensus_config_mismatch_rejects_nexus_policy_digest_drift() {
         let expected = sample_consensus_config_caps();
         let mut got = expected;
         got.nexus_policy_digest[0] ^= 1;
-        let reason = consensus_config_mismatch(&expected, &got)
-            .expect("one-bit Nexus policy drift must fail the handshake");
+        let Some(crate::Error::HandshakeConsensusMismatch { reason }) =
+            consensus_config_mismatch(&expected, &got)
+        else {
+            panic!("one-bit Nexus policy drift must fail the handshake");
+        };
         assert!(reason.starts_with("nexus_policy_digest mismatch"));
     }
     #[test]
@@ -603,9 +618,8 @@ mod tests {
         let expected = sample_consensus_config_caps();
         let mut got = expected;
         got.host_profiles = set(&[0x77]);
-        assert_eq!(
-            consensus_config_mismatch(&expected, &got),
-            None,
+        assert!(
+            consensus_config_mismatch(&expected, &got).is_none(),
             "host profiles are a requirement check, not an equality check"
         );
     }
@@ -919,11 +933,15 @@ mod tests {
             "expected signature verification failure, got {error:?}"
         );
     }
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_same_name_peer_from_a_different_genesis() {
+    // Exercise the actual signed hello through the transition to Ready.
+    async fn exchange_consensus_hello(
+        sender_network: iroha_data_model::NetworkId,
+        receiver_network: iroha_data_model::NetworkId,
+        sender_caps: Option<crate::ConsensusHandshakeCaps>,
+        receiver_caps: Option<crate::ConsensusHandshakeCaps>,
+    ) -> Result<(), crate::Error> {
         let addr: SocketAddr = "127.0.0.1:1337".parse().unwrap();
-        let display_name = iroha_model_base::chain::ChainId::from("shared-display-name");
-        let key_pair = random_node_key_pair();
+        let key_pair = delegation_test_key(0x41, Algorithm::BlsNormal);
         let cryptographer = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[0x7C; 32])
             .expect("valid key length");
         let (stream_a, stream_b) = tokio::io::duplex(512);
@@ -935,9 +953,9 @@ mod tests {
             key_pair,
             connection: Connection::from_split(1, sender_read, sender_write),
             cryptographer: cryptographer.clone(),
-            network_id: test_network_id("genesis-a"),
+            network_id: sender_network,
             soranet_transport_binding: TEST_SORANET_TRANSPORT_BINDING,
-            consensus_caps: None,
+            consensus_caps: sender_caps,
             confidential_caps: None,
             crypto_caps: None,
             relay_role: RelayRole::Disabled,
@@ -945,13 +963,17 @@ mod tests {
             trust_gossip: true,
         });
         let get_key = GetKey::<ChaCha20Poly1305> {
-            local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
+            local_peer_id: super::PeerId::from(
+                delegation_test_key(0x42, Algorithm::BlsNormal)
+                    .public_key()
+                    .clone(),
+            ),
             connection: Connection::from_split(2, receiver_read, receiver_write),
             expected_peer_id: None,
             cryptographer,
-            network_id: test_network_id("genesis-b"),
+            network_id: receiver_network,
             soranet_transport_binding: TEST_SORANET_TRANSPORT_BINDING,
-            consensus_caps: None,
+            consensus_caps: receiver_caps,
             confidential_caps: None,
             crypto_caps: None,
             relay_role: RelayRole::Disabled,
@@ -962,14 +984,99 @@ mod tests {
             let _ = SendKey::send_our_public_key(send_key).await?;
             Result::<(), crate::Error>::Ok(())
         });
-        let error = match GetKey::read_their_public_key(get_key).await {
-            Ok(_) => panic!("a handshake from a different genesis must be rejected"),
-            Err(error) => error,
-        };
+        let result = GetKey::read_their_public_key(get_key).await;
         sender
             .await
             .expect("sender task panicked")
             .expect("sending handshake should succeed");
+        result.map(|_| ())
+    }
+
+    fn policy_caps(hash: [u8; 32]) -> crate::ConsensusHandshakeCaps {
+        let mut config = sample_consensus_config_caps();
+        config.execution_policy_hash = hash;
+        crate::ConsensusHandshakeCaps {
+            mode: ConsensusMode::Permissioned,
+            proto_version: u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION),
+            consensus_fingerprint: [0x15; 32],
+            config,
+            required_host_profiles: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn signed_peers_refuse_an_empty_execution_policy() {
+        let network = test_network_id("same-genesis");
+        for local in [[0; 32], [0x43; 32]] {
+            let error = exchange_consensus_hello(
+                network,
+                network,
+                Some(policy_caps([0; 32])),
+                Some(policy_caps(local)),
+            )
+            .await
+            .expect_err("an empty execution policy must not reach Ready");
+            assert!(matches!(error,
+                crate::Error::HandshakeExecutionPolicyMismatch { expected, found }
+                    if expected == local && found == [0; 32]
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn signed_peer_policy_mismatch_stops_before_ready() {
+        let network = test_network_id("same-genesis");
+        let local = policy_caps([0x41; 32]);
+        let peer = policy_caps([0x43; 32]);
+        exchange_consensus_hello(network, network, Some(local), Some(local))
+            .await
+            .expect("matching signed policy must reach Ready");
+        let error = match exchange_consensus_hello(network, network, Some(peer), Some(local)).await
+        {
+            Ok(()) => panic!("different signed execution policy reached Ready"),
+            Err(error) => error,
+        };
+        assert!(matches!(error,
+            crate::Error::HandshakeExecutionPolicyMismatch { expected, found }
+                if expected == local.config.execution_policy_hash
+                    && found == peer.config.execution_policy_hash
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn signed_peer_activation_updates_requirements_without_rotating_genesis_policy() {
+        let network = test_network_id("same-genesis");
+        let peer = policy_caps([0x43; 32]);
+        let required = crate::RequiredHostProfiles::leak(crate::HostProfileSet::default());
+        let mut local = peer;
+        local.required_host_profiles = Some(required);
+        let mut unsupported = peer;
+        unsupported.config.host_profiles = crate::HostProfileSet::default();
+        exchange_consensus_hello(network, network, Some(unsupported), Some(local))
+            .await
+            .expect("the profile starts dormant");
+        required.set(local.config.host_profiles);
+        exchange_consensus_hello(network, network, Some(peer), Some(local))
+            .await
+            .expect("a lagging peer with the activated profile can still join");
+        assert!(matches!(
+            exchange_consensus_hello(network, network, Some(unsupported), Some(local)).await,
+            Err(crate::Error::HandshakeConsensusMismatch { reason })
+                if reason.contains("active host profile")
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handshake_rejects_same_name_peer_from_a_different_genesis() {
+        let display_name = iroha_model_base::chain::ChainId::from("shared-display-name");
+        let error = exchange_consensus_hello(
+            test_network_id("genesis-a"),
+            test_network_id("genesis-b"),
+            None,
+            None,
+        )
+        .await
+        .expect_err("a handshake from a different genesis must be rejected");
         assert!(matches!(
             error,
             crate::Error::HandshakeNetworkMismatch { expected, found }
@@ -1421,7 +1528,7 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn outbound_handshake_rejects_non_bls_node_identity() {
+    async fn outbound_handshake_rejects_ed25519_node_identity() {
         let key_pair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let send_key = SendKey::<ChaCha20Poly1305>::new(SendKeyInit {
             our_public_address: "127.0.0.1:1337".parse().expect("address"),
@@ -1440,7 +1547,7 @@ mod tests {
             trust_gossip: true,
         });
         let error = match SendKey::send_our_public_key(send_key).await {
-            Ok(_) => panic!("only BLS-normal node identities may initiate a handshake"),
+            Ok(_) => panic!("Ed25519 is not a validator identity"),
             Err(error) => error,
         };
         assert!(matches!(
@@ -1581,7 +1688,7 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_non_bls_node_identity() {
+    async fn bls_handshake_rejects_other_validator_suites() {
         for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa] {
             let addr: SocketAddr = "127.0.0.1:1443".parse().unwrap();
             let key_pair = KeyPair::random_with_algorithm(algorithm);
@@ -1595,11 +1702,11 @@ mod tests {
                 None,
             );
             hello.signature = Signature::try_new(key_pair.private_key(), &payload)
-                .expect("sign non-BLS rejection fixture")
+                .expect("sign mismatched identity fixture")
                 .payload()
                 .to_vec();
             let err = match read_crafted_handshake_hello(hello, cryptographer).await {
-                Ok(_) => panic!("only BLS-normal node identities are admitted"),
+                Ok(_) => panic!("the handshake must enforce the local validator suite"),
                 Err(error) => error,
             };
             assert!(
@@ -1610,8 +1717,14 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_accepts_matching_transport_binding() {
+        matching_transport_binding(Algorithm::BlsNormal).await;
+        matching_transport_binding(Algorithm::MlDsa).await;
+    }
+    async fn matching_transport_binding(suite: Algorithm) {
         let addr: SocketAddr = "127.0.0.1:1444".parse().unwrap();
-        let key_pair = random_node_key_pair();
+        let key_pair = delegation_test_key(0xb1, suite);
+        let local = delegation_test_key(0xb2, suite);
+        let expected_peer = super::PeerId::from(key_pair.public_key().clone());
         let cryptographer =
             Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[9u8; 32]).unwrap();
         let transport_binding = [0x5Au8; iroha_crypto::Hash::LENGTH];
@@ -1639,14 +1752,14 @@ mod tests {
             trust_gossip: true,
         });
         let get_key = GetKey::<ChaCha20Poly1305> {
-            local_peer_id: super::PeerId::from(random_node_key_pair().public_key().clone()),
+            local_peer_id: super::PeerId::from(local.public_key().clone()),
             connection: Connection::from_split_with_binding(
                 12,
                 receiver_read,
                 receiver_write,
                 transport_binding,
             ),
-            expected_peer_id: None,
+            expected_peer_id: Some(expected_peer),
             cryptographer,
             network_id: test_network_id("test-chain"),
             soranet_transport_binding: TEST_SORANET_TRANSPORT_BINDING,

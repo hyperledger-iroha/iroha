@@ -74,15 +74,21 @@ def inspect_source(root: Path) -> dict[str, object]:
     directory = _source_directory(root)
     files: list[dict[str, str]] = []
     natives: list[dict[str, str]] = []
-    for path in sorted(directory.rglob("*")):
+    # rglob can descend through an NTFS junction before validating its entry.
+    # Inspect each component first, including the cache directory itself.
+    pending = list(directory.iterdir())
+    while pending:
+        path = pending.pop()
         relative = path.relative_to(directory)
-        # Python's generated cache is not a package source. Source qualification
-        # uses a fresh cache prefix and -B, so these files are never its inputs.
-        if "__pycache__" in relative.parts:
-            continue
-        if path.is_symlink():
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
             raise DeliveryError("native source owner contains a symbolic link")
-        if path.is_dir():
+        if getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise DeliveryError("native source owner contains a reparse point")
+        if stat.S_ISDIR(metadata.st_mode):
+            # Source qualification uses a fresh cache prefix and -B.
+            if path.name != "__pycache__":
+                pending.extend(wheel._canonical_directory(path, "native source directory").iterdir())
             continue
         raw, seal = wheel._read_stable_regular_file(
             path, label="original native source member", max_bytes=wheel.MAX_MEMBER_BYTES
@@ -97,6 +103,8 @@ def inspect_source(root: Path) -> dict[str, object]:
         del raw
     if len(natives) > 1:
         raise DeliveryError("native source must contain at most one original extension")
+    # _state validates the serialized spelling, independent of host path ordering.
+    files.sort(key=lambda entry: entry["name"])
     return {"schema": STATE_SCHEMA, "files": files, "native": natives[0] if natives else None}
 
 

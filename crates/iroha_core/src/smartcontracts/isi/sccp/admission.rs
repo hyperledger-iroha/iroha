@@ -13,8 +13,9 @@
 //! a [`SccpPendingIndexV1`] and releases them on commit, expiry and eviction.
 //!
 //! **Per-block cap.** Proposers include at most `max_exempt_transactions_per_block` eligible
-//! transactions per block, and at most one eligible keeper advance per network, and block
-//! validation enforces the same rule with [`block_exempt_cap_ok`]. Both sides count
+//! transactions per block: one keepalive, one forgery evidence, one keeper advance per
+//! source chain, and self-claims within what those quotas leave. Block validation enforces the
+//! same rule with [`block_exempt_cap_ok`]. Both sides count
 //! [`exempt_class_of_entrypoint`] over the external and sealed-reveal entry points against the
 //! committed parent World, so the count never depends on admission-time pre-verification, on
 //! queue history (restarts), or on writes of the block itself: a block a proposer builds is
@@ -34,6 +35,7 @@ use iroha_data_model::{
             SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
         },
     },
+    sccp::params::SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1,
     transaction::{Executable, SignedTransaction, TransactionEntrypoint, TransactionPayload},
 };
 use norito::codec::Encode;
@@ -453,8 +455,9 @@ pub fn exempt_cap(world: &(impl WorldReadOnly + ?Sized)) -> Option<u32> {
 
 /// Return whether a block whose eligible SCCP transactions have `classes`
 /// ([`exempt_class_of_entrypoint`]), in block order, respects the per-block caps of the parent
-/// state `world` (§4.19): at most `max_exempt_transactions_per_block` of them and at most one
-/// keeper advance per network and one forgery-evidence transaction.
+/// state `world` (§4.19): at most one keepalive, one forgery evidence and one keeper advance
+/// per source chain, and at most `max_exempt_transactions_per_block` less those fixed quotas of
+/// self-claims.
 ///
 /// This is the rule [`SccpExemptBlockBudgetV1`] applies during proposal selection, so a block
 /// its proposer built always passes.
@@ -508,13 +511,17 @@ pub struct SccpPendingIndexV1 {
 }
 
 impl SccpPendingIndexV1 {
-    /// Borrow all shared-carrier holders without copying pending transaction graphs.
+    /// Borrow shared carriers in key order, resuming after a previously removed key.
     pub(crate) fn keepalive_holders(
         &self,
+        after: Option<HashOf<TransactionEntrypoint>>,
     ) -> impl Iterator<Item = HashOf<TransactionEntrypoint>> + '_ {
-        self.by_entrypoint.iter().filter_map(|(hash, keys)| {
-            (keys.class == SccpExemptClassV1::Keepalive).then_some(*hash)
-        })
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.by_entrypoint
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .filter_map(|(hash, keys)| {
+                (keys.class == SccpExemptClassV1::Keepalive).then_some(*hash)
+            })
     }
     /// Borrow the current holder of one authority's standalone Keepalive pending slot.
     #[must_use]
@@ -643,7 +650,9 @@ impl SccpPendingIndexV1 {
 /// a whole block, so validation accepts exactly what selection admits.
 #[derive(Debug, Clone)]
 pub struct SccpExemptBlockBudgetV1 {
-    remaining: Option<u32>,
+    /// Self-claims that still fit: the cap less the quotas reserved for the other classes, so
+    /// that no backlog of claims can keep evidence, a due keepalive or an advance out.
+    self_claims: Option<u32>,
     advanced_networks: BTreeSet<SccpNetworkV1>,
     forgery_included: bool,
     keepalive_included: bool,
@@ -663,7 +672,11 @@ impl SccpExemptBlockBudgetV1 {
         parameters: Option<&iroha_data_model::sccp::params::SccpParametersV1>,
     ) -> Self {
         Self {
-            remaining: parameters.map(|parameters| parameters.max_exempt_transactions_per_block),
+            self_claims: parameters.map(|parameters| {
+                parameters
+                    .max_exempt_transactions_per_block
+                    .saturating_sub(SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1)
+            }),
             advanced_networks: BTreeSet::new(),
             forgery_included: false,
             keepalive_included: false,
@@ -676,30 +689,21 @@ impl SccpExemptBlockBudgetV1 {
         let Some(class) = class else {
             return true;
         };
-        if self.remaining == Some(0) {
-            return false;
-        }
-        if class == SccpExemptClassV1::Keepalive {
-            if self.keepalive_included {
-                return false;
+        match class {
+            SccpExemptClassV1::Keepalive => !std::mem::replace(&mut self.keepalive_included, true),
+            SccpExemptClassV1::ForgeryEvidence => {
+                !std::mem::replace(&mut self.forgery_included, true)
             }
-            self.keepalive_included = true;
+            SccpExemptClassV1::KeeperAdvance { network } => self.advanced_networks.insert(network),
+            SccpExemptClassV1::SelfClaim => match self.self_claims.as_mut() {
+                None => true,
+                Some(0) => false,
+                Some(remaining) => {
+                    *remaining -= 1;
+                    true
+                }
+            },
         }
-        if class == SccpExemptClassV1::ForgeryEvidence {
-            if self.forgery_included {
-                return false;
-            }
-            self.forgery_included = true;
-        }
-        if let SccpExemptClassV1::KeeperAdvance { network } = class
-            && !self.advanced_networks.insert(network)
-        {
-            return false;
-        }
-        if let Some(remaining) = self.remaining.as_mut() {
-            *remaining -= 1;
-        }
-        true
     }
 }
 
@@ -960,9 +964,10 @@ mod tests {
         assert!(unbounded.admit(Some(SccpExemptClassV1::SelfClaim)));
         assert!(unbounded.admit(None));
         let mut parameters = SccpParametersV1::taira_default();
-        parameters.max_exempt_transactions_per_block = 2;
+        let cap = SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1 + 2;
+        parameters.max_exempt_transactions_per_block = cap;
         store::parameters::set(&mut stx, Some(parameters));
-        assert_eq!(exempt_cap(&*stx.world), Some(2));
+        assert_eq!(exempt_cap(&*stx.world), Some(cap));
         let mut budget = SccpExemptBlockBudgetV1::new(&*stx.world);
         let advance = SccpExemptClassV1::KeeperAdvance {
             network: SccpNetworkV1::EthereumMainnet,
@@ -974,11 +979,49 @@ mod tests {
         );
         assert!(budget.admit(None), "ordinary transactions are not capped");
         assert!(budget.admit(Some(SccpExemptClassV1::SelfClaim)));
+        assert!(budget.admit(Some(SccpExemptClassV1::SelfClaim)));
         assert!(
             !budget.admit(Some(SccpExemptClassV1::SelfClaim)),
             "cap reached"
         );
         assert!(budget.admit(None));
+    }
+
+    #[test]
+    fn a_backlog_of_self_claims_leaves_every_other_quota_free() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let parameters = SccpParametersV1::taira_default();
+        store::parameters::set(&mut stx, Some(parameters));
+        let mut budget = SccpExemptBlockBudgetV1::new(&*stx.world);
+        let claims = (0..100)
+            .take_while(|_| budget.admit(Some(SccpExemptClassV1::SelfClaim)))
+            .count();
+        assert_eq!(
+            u32::try_from(claims).expect("small"),
+            parameters.max_exempt_transactions_per_block - SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1
+        );
+        let others = [
+            SccpExemptClassV1::ForgeryEvidence,
+            SccpExemptClassV1::Keepalive,
+        ]
+        .into_iter()
+        .chain(
+            iroha_data_model::sccp::registry::SCCP_SOURCE_CHAINS_V1
+                .map(|network| SccpExemptClassV1::KeeperAdvance { network }),
+        )
+        .collect::<Vec<_>>();
+        assert_eq!(
+            others.len() + claims,
+            parameters.max_exempt_transactions_per_block as usize,
+            "the quotas fill the cap exactly"
+        );
+        for class in others {
+            assert!(budget.admit(Some(class)), "{class:?} behind the claims");
+            assert!(!budget.admit(Some(class)), "{class:?} once");
+        }
+        assert!(!budget.admit(Some(SccpExemptClassV1::SelfClaim)));
     }
 
     fn signed(seed: u8, instructions: Vec<InstructionBox>) -> SignedTransaction {
@@ -1073,14 +1116,14 @@ mod tests {
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         let mut parameters = SccpParametersV1::taira_default();
-        parameters.max_exempt_transactions_per_block = 2;
+        parameters.max_exempt_transactions_per_block = SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1 + 1;
         store::parameters::set(&mut stx, Some(parameters));
         let mut budget = SccpExemptBlockBudgetV1::new(&*stx.world);
         assert!(budget.admit(Some(SccpExemptClassV1::ForgeryEvidence)));
         assert!(!budget.admit(Some(SccpExemptClassV1::ForgeryEvidence)));
         assert!(
             budget.admit(Some(SccpExemptClassV1::SelfClaim)),
-            "refusing duplicate evidence consumes no second slot"
+            "evidence consumes no self-claim slot"
         );
         assert!(!budget.admit(Some(SccpExemptClassV1::SelfClaim)));
         assert!(budget.admit(None));
@@ -1198,7 +1241,7 @@ mod tests {
             "no cap without SCCP"
         );
         let mut parameters = SccpParametersV1::taira_default();
-        parameters.max_exempt_transactions_per_block = 2;
+        parameters.max_exempt_transactions_per_block = SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1 + 2;
         store::parameters::set(&mut stx, Some(parameters));
         assert!(block_exempt_cap_ok(&*stx.world, &classes[..2]));
         assert!(!block_exempt_cap_ok(&*stx.world, &classes));

@@ -109,7 +109,8 @@ end RegisterCitizen
 
 namespace UnregisterCitizen
 
-/-- `ensure_citizenship_bond_releasable`, second half: a lock in a referendum that is not closed. -/
+/-- `ensure_citizenship_bond_releasable`: a lock in a referendum whose stored status is not closed.
+The citizen's own referendum is judged at the executing height instead (`previousClosed`). -/
 def activeBallot (s : State P) (o : AccountId) : Bool :=
   s.locks.any fun e => e.1.2 == o &&
     (s.referenda e.1.1).all (fun r => r.status != .closed)
@@ -117,7 +118,7 @@ def activeBallot (s : State P) (o : AccountId) : Bool :=
 def checks (a o : AccountId) (w : World (State P)) : List (Bool × Err) :=
   let s := w.fam
   [(o == a, .unauthorized), ((s.citizens.get o).isSome, .notFound), (!s.retained o, .policy),
-   (!activeBallot s o, .policy)] ++ specChecks w.ledger s.cfg.citizenAsset (bonded s o)
+   (!activeBallot s o, .policy), (previousClosed s o, .policy)] ++ specChecks w.ledger s.cfg.citizenAsset (bonded s o)
 
 def removed (o : AccountId) (s : State P) : State P := { s with citizens := s.citizens.del o }
 
@@ -149,13 +150,15 @@ theorem authority {K : Kernel P} {a o w w'} (h : (exec K a o).run w = .ok ((), w
   have := ((ok_iff ..).1 h).1 (o == a, .unauthorized) (by simp [checks])
   simpa using this
 
-/-- A retained member or an open ballot blocks the release. -/
+/-- A retained member, an open ballot or an open referendum of its own blocks the release. -/
 theorem releasable {K : Kernel P} {a o w w'} (h : (exec K a o).run w = .ok ((), w')) :
-    w.fam.retained o = false ∧ ∀ r k, ((r, o), k) ∈ w.fam.locks →
-      ∃ f, w.fam.referenda r = some f ∧ f.status = .closed := by
+    w.fam.retained o = false ∧ previousClosed w.fam o = true ∧
+      ∀ r k, ((r, o), k) ∈ w.fam.locks →
+        ∃ f, w.fam.referenda r = some f ∧ f.status = .closed := by
   have hr := ((ok_iff ..).1 h).1 (!w.fam.retained o, .policy) (by simp [checks])
   have hb := ((ok_iff ..).1 h).1 (!activeBallot w.fam o, .policy) (by simp [checks])
-  refine ⟨by simpa using hr, fun r k hk => ?_⟩
+  refine ⟨by simpa using hr, ((ok_iff ..).1 h).1 (previousClosed w.fam o, .policy)
+    (by simp [checks]), fun r k hk => ?_⟩
   simp only [Bool.not_eq_true', activeBallot, List.any_eq_false] at hb
   have := hb _ hk
   cases hf : w.fam.referenda r with

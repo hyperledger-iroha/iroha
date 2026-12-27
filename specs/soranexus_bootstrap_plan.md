@@ -40,7 +40,7 @@ summary: Operational plan for bringing the core Nexus validator cluster online b
    - Ensure network firewall rules allow consensus & Torii traffic between nodes.
 2. Start Torii services (REST/WebSocket) on each validator with TLS.
 3. Deploy observer nodes (read-only) for extra resilience.
-4. Use the operator-owned deployment pipeline to provision runtime secrets and the final signed genesis/topology, distribute per-node configs, and start `iroha3d_taira`. The dedicated permissionless-observer `iroha taira join` signed-bootstrap flow is tracked as first-release work; validator activation remains an on-chain staking and peer-lifecycle transition, not a separate admission-token bootstrap. `scripts/taira_devnet.py` is only for disposable local Taira-compatible networks and must never be presented as joining the public testnet.
+4. Use the operator-owned deployment pipeline to provision runtime secrets and the final signed genesis/topology, distribute per-node configs, and start `iroha3d_taira`. Publish the [signed public bootstrap bundle](../configs/soranexus/taira/README.md#sign-a-public-bootstrap-bundle) for `iroha taira join`. Observers synchronize permissionlessly. Validator activation requires on-chain staking, election, beacon custody and a certified boundary. `scripts/taira_devnet.py` is only for disposable local Taira-compatible networks and must never be presented as joining the public testnet.
 5. Execute smoke tests:
    - Submit test transactions via Torii (`iroha tx submit`).
    - Verify block production/finality through telemetry.
